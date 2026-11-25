@@ -64,7 +64,7 @@ fn grasp(arm: ArmId, q: &[f64; ARM_DOF]) -> Isometry3<f64> {
     OPENARM_V2.arms[arm]
         .geometry
         .chain()
-        .root_ee_pose(&OPENARM_V2.arms[arm].base, q)
+        .root_ee_pose(&OPENARM_V2.arms[arm].base_at(None), q)
 }
 
 /// The node over the harness, with no camera, the arms at Ready, and a robot's tree whose

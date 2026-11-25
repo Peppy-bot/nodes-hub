@@ -1,6 +1,6 @@
-//! The node: its state, the followers of the arms' joint positions and of the depth
-//! frames, and the action and the services of motion_planning, the planning scene's
-//! among them.
+//! The node: its state, the followers of the arms' joint positions, of the lift's position
+//! and of the depth frames, and the action and the services of motion_planning, the
+//! planning scene's among them.
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -13,8 +13,8 @@ use camera_core::depth_camera::{
     self, DepthCameraError, DepthExtrinsics, DepthIntrinsics, HeaderMismatch, read_depth_camera,
 };
 use camera_core::encoding::DEPTH_ENCODING;
-use chain_kinematics::ChainFrame;
 use chain_kinematics::nalgebra::Isometry3;
+use chain_kinematics::{BaseFrame, ChainFrame};
 use collision_geometry::chain::BodyGeometry;
 use control_core::fault::Fault;
 use control_core::geometry::{Placed, Pose, Stamped, pose_arrays};
@@ -37,6 +37,7 @@ use peppygen::consumed_services::camera::depth_stream_info;
 use peppygen::consumed_services::geometry::{get_depth_intrinsics, get_depth_to_color_extrinsics};
 use peppygen::consumed_services::identity::{get_description, get_identity};
 use peppygen::consumed_topics::camera::depth_stream;
+use peppygen::consumed_topics::lift_state::lift_states;
 use peppygen::consumed_topics::limb_state::limb_states;
 use peppygen::consumed_topics::transforms::transforms;
 // Named apart from the occupancy_map crate, which holds the map itself.
@@ -61,14 +62,14 @@ use crate::clock::node_clock;
 use crate::config::Config;
 use crate::fingers::{FingerFault, riders_of_the_arms, with_held_objects};
 use crate::follow::follow_tree;
-use crate::history::{ArmJoints, History, Measured};
+use crate::history::{ArmJoints, History, Lagging, Measured, Stream};
 use crate::intake::robot_mask;
 use crate::own_body::OwnBody;
 use crate::request::{
     ArmGoals, ArmStarts, CartesianQuery, CheckQuery, PlanQuery, RequestError, listed,
     parse_cartesian, parse_check, parse_plan,
 };
-use crate::robot::{ArmModel, RobotModel, model};
+use crate::robot::{ArmModel, RobotModel, bases_at, model};
 use crate::scene::{
     ObjectEntry, UnplacedObjects, attach_request, origin, place_objects, read_objects,
     scene_response,
@@ -104,6 +105,13 @@ const AWAITING_FRAME: &str = "no depth frame has reached the map yet";
 /// measured.
 const NO_JOINTS: &str = "no joint positions of the arms have been measured yet; ask again \
                          once limb_state publishes every arm's joints and every gripper's opening";
+/// Why a plan, a check or an attach is refused on a robot whose arms ride a lift before the
+/// lift's position is measured.
+const NO_LIFT: &str = "no position of the lift that carries the arms has been measured yet; ask \
+                       again once lift_state publishes lift_states";
+/// What the node logs on a robot whose arms ride no lift and whose launcher binds lift_state.
+const LIFT_UNUSED: &str = "lift_state is bound, and no arm of the robot rides a lift: the \
+                           planner reads no lift_states";
 /// What the node logs on a robot whose launcher linked no depth camera.
 const NO_CAMERA: &str = "no depth camera is linked to the planner: plans and checks keep \
                          the clearance from the planning scene's objects and from the robot's \
@@ -173,6 +181,39 @@ fn tree_bound(runner: &NodeRunner) -> bool {
     !transforms::bound_producers(runner).is_empty()
 }
 
+/// The lift_state slot, as the launcher bound it for the robot's model.
+#[derive(Debug, Clone, PartialEq)]
+enum LiftSlot {
+    /// The arms ride no lift, and the slot is vacant: the node reads no lift_states.
+    Unused,
+    /// The arms ride no lift, and the slot is bound: the node reads no lift_states.
+    Ignored,
+    /// The arms ride a lift, and the slot is bound: the node follows lift_states.
+    Followed,
+    /// The arms ride a lift, and the slot is vacant: every plan, check and attach is
+    /// refused for the reason given.
+    Vacant(String),
+}
+
+/// Whether the launcher binds a producer of lift_states to the lift_state slot.
+fn lift_bound(runner: &NodeRunner) -> bool {
+    lift_states::bound_producer(runner).is_some()
+}
+
+/// The lift_state slot, bound or not, for a model whose arms ride the lift on `lift_joint`,
+/// none where they ride no lift.
+fn lift_slot(lift_joint: Option<&str>, bound: bool) -> LiftSlot {
+    match (lift_joint, bound) {
+        (None, false) => LiftSlot::Unused,
+        (None, true) => LiftSlot::Ignored,
+        (Some(_), true) => LiftSlot::Followed,
+        (Some(joint), false) => LiftSlot::Vacant(format!(
+            "the arms ride the lift on {joint}, and the launcher leaves the planner's \
+             lift_state vacant; bind lift_state"
+        )),
+    }
+}
+
 /// The map, the stamp of the last depth frame it took in, what it waits on while it has
 /// none, and the instant of the newest joint positions measured when it was last
 /// cleared: a frame stamped at or before that instant marks nothing.
@@ -226,17 +267,21 @@ struct Node<const N: usize, const D: usize, const K: usize> {
     /// time (`report_time`).
     clock: NodeClock,
     arms: PerArm<ArmModel<N>, K>,
-    /// The robot's body around its arms, which the map cuts out of each frame.
+    /// The robot's body around its arms, which the map cuts out of each frame where the lift
+    /// held it then.
     body: BodyGeometry,
     /// The robot's own body, its grippers at the openings it was built with.
     own: OwnBody<N, K>,
+    /// The lift_state slot as the launcher bound it for the robot's model.
+    lift_slot: LiftSlot,
     /// The collision objects, the objects attached to the arms' grasp links, and the
     /// pairs allowed to touch, with where each object no link carries stands in the root
     /// of its frame's chain.
     scene: Mutex<HeldScene>,
     map: Mutex<Map>,
-    /// The measured joint positions and gripper openings, which a depth frame waits on
-    /// until they reach its stamp.
+    /// The measured joint positions and gripper openings, and the lift's measured position
+    /// on a robot whose arms ride a lift, which a depth frame waits on until they reach its
+    /// stamp.
     history: watch::Sender<History<N, K>>,
     /// How many times the history has restarted on a clock that stepped back.
     restarts: AtomicU64,
@@ -264,13 +309,15 @@ fn at_latest<T>(frame: &FrameName, value: T) -> Stamped<T> {
     Stamped::parse(frame.as_str(), None, value).expect("a frame name names a frame")
 }
 
-/// The pose in the robot frame of the grasp link `link` with the arms at `arms`.
+/// The pose in the robot frame of the grasp link `link` with the arms at `arms` on their
+/// bases at `bases`.
 ///
 /// # Panics
 ///
 /// When `link` is no arm's grasp link: the scene attaches objects to grasp links alone.
 fn grasp_pose<const N: usize, const K: usize>(
     models: &PerArm<ArmModel<N>, K>,
+    bases: &PerArm<BaseFrame, K>,
     arms: &ArmJoints<N, K>,
     link: &str,
 ) -> Isometry3<f64> {
@@ -278,7 +325,9 @@ fn grasp_pose<const N: usize, const K: usize>(
         .iter()
         .find(|arm| arm.grasp_link == link)
         .expect("the scene attaches objects to grasp links alone");
-    arm.geometry.chain().root_ee_pose(&arm.base, &arms[arm.id])
+    arm.geometry
+        .chain()
+        .root_ee_pose(&bases[arm.id], &arms[arm.id])
 }
 
 impl<const N: usize, const D: usize, const K: usize> Node<N, D, K> {
@@ -376,19 +425,39 @@ impl<const N: usize, const D: usize, const K: usize> Node<N, D, K> {
         self.report_time(placed.time)
     }
 
-    /// The newest measurement.
-    fn latest(&self) -> Option<Measured<N, K>> {
+    /// The newest measurement; the stream that has measured nothing yet otherwise.
+    fn latest(&self) -> std::result::Result<Measured<N, K>, Stream> {
         self.history.borrow().latest()
     }
 
-    /// The robot's own body with the grippers at the openings of `measured`, or at the
-    /// openings it was built with when nothing is measured.
+    /// The robot's own body with the grippers at the openings of `measured` and the lift at
+    /// its position, or as it was built when nothing is measured.
     fn own_at(&self, measured: Option<&Measured<N, K>>) -> OwnBody<N, K> {
         let mut own = self.own.clone();
         if let Some(measured) = measured {
             own.set_openings(&measured.openings);
+            own.set_lift(measured.lift);
         }
         own
+    }
+
+    /// The refusal of a plan, a check or an attach while `unmeasured` has measured nothing:
+    /// the arms' joints, or the lift's position, which a vacant lift_state never measures.
+    fn unmeasured(&self, unmeasured: Stream) -> Refusal {
+        Refusal::PreconditionFailed(match (unmeasured, &self.lift_slot) {
+            (Stream::Limbs, _) => NO_JOINTS.to_string(),
+            (Stream::Lift, LiftSlot::Vacant(reason)) => reason.clone(),
+            (Stream::Lift, _) => NO_LIFT.to_string(),
+        })
+    }
+
+    /// `latest`, or the refusal of a plan, a check or an attach while a stream it holds has
+    /// measured nothing.
+    fn measured(
+        &self,
+        latest: std::result::Result<Measured<N, K>, Stream>,
+    ) -> std::result::Result<Measured<N, K>, Refusal> {
+        latest.map_err(|unmeasured| self.unmeasured(unmeasured))
     }
 }
 
@@ -485,6 +554,7 @@ impl OnShape for Serve<'_> {
                 model,
                 linked,
                 tree_bound(&self.runner),
+                lift_bound(&self.runner),
             )
             .map_err(|e| e.to_string())
         });
@@ -493,8 +563,8 @@ impl OnShape for Serve<'_> {
 }
 
 /// Serves the node `started` for the robot of model `model_id`, with its followers and
-/// servers, the camera's map as the launcher bound its `slots`. A model that failed to
-/// build, or to start, raises `fault`.
+/// servers, the camera's map as the launcher bound its `slots`, and the lift's position as
+/// it bound the lift_state slot. A model that failed to build, or to start, raises `fault`.
 fn serve_robot<const N: usize, const D: usize, const K: usize>(
     runner: Arc<NodeRunner>,
     fault: Fault,
@@ -511,6 +581,14 @@ fn serve_robot<const N: usize, const D: usize, const K: usize>(
         }
     };
     tokio::spawn(follow_limb_states(runner.clone(), node.clone()));
+    match &node.lift_slot {
+        LiftSlot::Followed => {
+            tokio::spawn(follow_lift_states(runner.clone(), node.clone()));
+        }
+        LiftSlot::Vacant(reason) => error!("lift: {reason}"),
+        LiftSlot::Ignored => info!("{LIFT_UNUSED}"),
+        LiftSlot::Unused => {}
+    }
     match slots {
         CameraSlots::Linked(links) => {
             tokio::spawn(follow_depth(runner.clone(), node.clone(), links));
@@ -613,7 +691,9 @@ fn read(served: Served) -> std::result::Result<Identified, String> {
 
 /// The node at start: the model of the robot of model `model_id`, the robot's tree and its
 /// clock, filled by a publisher of the tree when `tree_bound`, an empty scene of the robot's
-/// links, and an empty map, which reads a camera when `camera_linked`.
+/// links, an empty map, which reads a camera when `camera_linked`, and an empty history,
+/// which holds the lift's position on a robot whose arms ride a lift, followed from
+/// lift_state when `lift_bound`.
 fn start<const N: usize, const D: usize, const K: usize>(
     config: Config,
     (tree, clock): (Arc<RobotTree>, NodeClock),
@@ -621,13 +701,16 @@ fn start<const N: usize, const D: usize, const K: usize>(
     model: RobotModel<N, D, K>,
     camera_linked: bool,
     tree_bound: bool,
+    lift_bound: bool,
 ) -> std::result::Result<Node<N, D, K>, Box<dyn std::error::Error + Send + Sync>> {
     let RobotModel {
         frame,
         arms,
         body,
         own,
+        lift_joint,
     } = model;
+    let lift_slot = lift_slot(lift_joint.as_deref(), lift_bound);
     let links = RobotLinks::new(
         arms.iter()
             .flat_map(|arm| arm.link_names.iter().cloned())
@@ -642,7 +725,7 @@ fn start<const N: usize, const D: usize, const K: usize>(
         config.min_clearance_m,
         config.planning_attempts
     );
-    let history = History::new(HISTORY_SPAN);
+    let history = History::new(HISTORY_SPAN, lift_joint.is_some());
     Ok(Node {
         config,
         frame,
@@ -652,6 +735,7 @@ fn start<const N: usize, const D: usize, const K: usize>(
         arms,
         body,
         own,
+        lift_slot,
         scene: Mutex::new(HeldScene {
             scene: PlanningScene::new(links),
             roots: BTreeMap::new(),
@@ -699,12 +783,10 @@ fn record<const N: usize, const D: usize, const K: usize>(
     message: &limb_states::Message,
     malformed: &LatchedLog,
 ) {
-    let measured = arms_of(&node.arms, message)
-        .zip(openings_of(&node.arms, message))
-        .map(|(arms, openings)| Measured { arms, openings });
-    match measured {
-        Some(measured) => {
-            push_measured(node, message.timestamp, &measured);
+    let limbs = arms_of(&node.arms, message).zip(openings_of(&node.arms, message));
+    match limbs {
+        Some((arms, openings)) => {
+            push_limbs(node, message.timestamp, &arms, &openings);
             malformed.success();
         }
         None => malformed.failure(format!(
@@ -714,28 +796,94 @@ fn record<const N: usize, const D: usize, const K: usize>(
     }
 }
 
-/// Records `measured` in the history at `at`. A stamp before the newest restarts the
-/// history on a clock that stepped back, and clears the map at that stamp; the frames that
-/// wait for joint positions on the clock before it are dropped (`WaitingFrames`).
-fn push_measured<const N: usize, const D: usize, const K: usize>(
+/// Records each lift_states message; a run of messages whose position is not finite logs
+/// once.
+async fn follow_lift_states<const N: usize, const D: usize, const K: usize>(
+    runner: Arc<NodeRunner>,
+    node: Arc<Node<N, D, K>>,
+) {
+    let token = runner.cancellation_token().clone();
+    let mut subscription = match lift_states::subscribe(&runner).await {
+        Ok(subscription) => subscription,
+        Err(e) => return error!("lift_states subscribe: {e}"),
+    };
+    let malformed = LatchedLog::warn("lift_states");
+    receiving::receive(
+        "lift_states",
+        token.cancelled(),
+        async move || subscription.next().await,
+        async move |(_producer, message)| {
+            record_lift(&node, &message, &malformed);
+            ControlFlow::Continue(())
+        },
+    )
+    .await;
+}
+
+/// Records one lift_states message in the history, at its stamp: the lift's position.
+fn record_lift<const N: usize, const D: usize, const K: usize>(
+    node: &Node<N, D, K>,
+    message: &lift_states::Message,
+    malformed: &LatchedLog,
+) {
+    if !message.joint_position.is_finite() {
+        return malformed.failure(format!(
+            "a message holds the lift's position {}, which is not finite",
+            message.joint_position
+        ));
+    }
+    push_lift(node, message.timestamp, message.joint_position);
+    malformed.success();
+}
+
+/// Records each arm's joints, `arms`, and each gripper's opening, `openings`, in the
+/// history at `at` (`push_stamped`).
+fn push_limbs<const N: usize, const D: usize, const K: usize>(
     node: &Node<N, D, K>,
     at: SystemTime,
-    measured: &Measured<N, K>,
+    arms: &ArmJoints<N, K>,
+    openings: &PerArm<f64, K>,
+) {
+    push_stamped(node, Stream::Limbs, at, |history| {
+        history.push_limbs(at, arms, openings)
+    });
+}
+
+/// Records the lift's position, `position`, in the history at `at` (`push_stamped`).
+fn push_lift<const N: usize, const D: usize, const K: usize>(
+    node: &Node<N, D, K>,
+    at: SystemTime,
+    position: f64,
+) {
+    push_stamped(node, Stream::Lift, at, |history| {
+        history.push_lift(at, position)
+    });
+}
+
+/// Records a measurement of `stream` in the history at `at` by `push`. A stamp before the
+/// stream's newest restarts its history on a clock that stepped back, and clears the map at
+/// that stamp; the frames that wait for measurements on the clock before it are dropped
+/// (`WaitingFrames`).
+fn push_stamped<const N: usize, const D: usize, const K: usize>(
+    node: &Node<N, D, K>,
+    stream: Stream,
+    at: SystemTime,
+    push: impl FnOnce(&mut History<N, K>),
 ) {
     let stepped_back = node
         .history
         .borrow()
-        .latest_at()
+        .newest_of(stream)
         .is_some_and(|newest| at < newest);
     if stepped_back {
         node.restarts.fetch_add(1, Ordering::SeqCst);
     }
-    node.history
-        .send_modify(|history| history.push(at, measured));
+    node.history.send_modify(push);
     if stepped_back {
         clear(node);
         info!(
-            "limb_states stepped back to {at:?}: the joint history restarts and the map is cleared"
+            "{} stepped back to {at:?}: the joint history restarts and the map is cleared",
+            stream.topic()
         );
     }
 }
@@ -1095,19 +1243,20 @@ impl<const N: usize, const D: usize, const K: usize> WaitingFrames<N, D, K> {
 
     /// The newest waiting frame whose stamp the newest joint positions have reached, once
     /// one has: so a frame comes while the joint positions lag the camera by more than a
-    /// frame interval. Meanwhile the map waits on the oldest waiting frame. A restart of the
-    /// history drops the frames that wait. `None` once the follower of the frames or the
-    /// history has ended.
+    /// frame interval. The joint positions reach a stamp once every stream of the history
+    /// does, the lift's among them on a robot whose arms ride one. Meanwhile the map waits on
+    /// the oldest waiting frame. A restart of the history drops the frames that wait. `None`
+    /// once the follower of the frames or the history has ended.
     async fn next(&mut self) -> Option<Arc<depth_stream::Message>> {
         loop {
             self.drop_on_restart();
             self.note_arrived()?;
-            let measured_at = self.history.borrow_and_update().latest_at();
-            if let Some(frame) = self.take_measured(measured_at) {
-                self.note_handed_off(measured_at);
+            let lagging = self.history.borrow_and_update().lagging();
+            if let Some(frame) = self.take_measured(lagging.newest) {
+                self.note_handed_off(lagging);
                 return Some(frame);
             }
-            self.note_waiting(measured_at);
+            self.note_waiting(lagging);
             let arrived = tokio::select! {
                 frame = next_frame(&mut self.frames) => Some(frame?),
                 changed = self.history.changed() => {
@@ -1148,29 +1297,31 @@ impl<const N: usize, const D: usize, const K: usize> WaitingFrames<N, D, K> {
 
     /// Notes on the map what it waits on once a frame is handed to the intake: the frame
     /// that still waits, or else the next frame. The intake notes a frame it skips.
-    fn note_handed_off(&self, measured_at: Option<SystemTime>) {
+    fn note_handed_off(&self, lagging: Lagging) {
         match self.oldest {
-            Some(_) => self.note_waiting(measured_at),
+            Some(_) => self.note_waiting(lagging),
             None => self.node.wait_on(AWAITING_FRAME),
         }
     }
 
     /// Notes on the map that the oldest waiting frame, if one waits, waits for the joint
-    /// positions at its stamp, and how far they lag it.
-    fn note_waiting(&self, measured_at: Option<SystemTime>) {
+    /// positions at its stamp, and how far the newest message of the `lagging` stream lags
+    /// it.
+    fn note_waiting(&self, lagging: Lagging) {
         let Some(oldest) = &self.oldest else {
             return;
         };
-        let lag = match measured_at {
+        let topic = lagging.stream.topic();
+        let lag = match lagging.newest {
             Some(newest) => format!(
-                "{:?} after the newest limb_states message",
+                "{:?} after the newest {topic} message",
                 oldest
                     .header
                     .timestamp
                     .duration_since(newest)
                     .unwrap_or(Duration::ZERO)
             ),
-            None => "and no limb_states message has arrived".to_string(),
+            None => format!("and no {topic} message has arrived"),
         };
         self.node.wait_on(format!(
             "a depth frame waits for the joint positions at its stamp, {lag}"
@@ -1251,12 +1402,13 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
 
     /// Takes `frame`, its camera's color optical frame at `color_in_robot` in the robot
     /// frame at `stamp`, the frame's stamp, into the map, with the robot cut out where it
-    /// stood then, its grippers at their openings then and the objects attached to its grasp
-    /// links held there, and the planning scene's other objects where the robot's tree places
-    /// them in the robot frame then (`placements`), unless the camera took it at or before
-    /// the newest joint positions measured when the map was last cleared, whenever it
-    /// arrives. A frame of another encoding than `DEPTH_ENCODING`, or whose objects the tree
-    /// cannot place, is skipped. The caller leaves out a frame the intake `took_recently`.
+    /// stood then, the lift where it stood then, its grippers at their openings then and the
+    /// objects attached to its grasp links held there, and the planning scene's other objects
+    /// where the robot's tree places them in the robot frame then (`placements`), unless the
+    /// camera took it at or before the newest joint positions measured when the map was last
+    /// cleared, whenever it arrives. A frame of another encoding than `DEPTH_ENCODING`, or
+    /// whose objects the tree cannot place, is skipped. The caller leaves out a frame the
+    /// intake `took_recently`.
     fn take(&mut self, frame: &depth_stream::Message, color_in_robot: &Transform, stamp: Stamp) {
         let node = &self.node;
         if frame.encoding != DEPTH_ENCODING {
@@ -1275,6 +1427,7 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
             Err(e) => return self.skip(e.to_string()),
         };
         self.own.set_openings(&measured.openings);
+        self.own.set_lift(measured.lift);
         let fingers = match riders_of_the_arms(&self.own, &node.arms) {
             Ok(fingers) => fingers,
             Err(e) => return self.skip(format!("the robot's fingers: {e}")),
@@ -1296,12 +1449,13 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
         }
         placed.move_into(&mut held);
         let scene = &held.scene;
-        let carried =
-            fingers.map(|arm, fingers| with_held_objects(fingers, &node.arms[arm], scene));
+        let bases = bases_at(&node.arms, measured.lift);
+        let carried = fingers
+            .map(|arm, fingers| with_held_objects(fingers, &node.arms[arm], &bases[arm], scene));
         let robot = robot_mask(
             &node.arms,
             &node.body,
-            &measured.arms,
+            &measured,
             &carried,
             scene,
             node.config.padding,
@@ -1343,14 +1497,11 @@ enum Refusal {
 }
 
 impl From<SceneError> for Refusal {
-    /// The scene refuses a request with rejected, but one whose grasp link stands where
-    /// no measured joint positions place it yet, which plans and checks refuse with the
-    /// same message.
+    /// The scene refuses a request with rejected. An attach or a detach whose grasp link
+    /// stands where no measurement places it yet is refused as a plan or a check is before
+    /// that measurement (`apply_attachment`).
     fn from(error: SceneError) -> Self {
-        match error {
-            SceneError::Unplaced(_) => Self::PreconditionFailed(NO_JOINTS.to_string()),
-            _ => Self::Rejected(error.to_string()),
-        }
+        Self::Rejected(error.to_string())
     }
 }
 
@@ -1539,24 +1690,30 @@ impl<const K: usize> Group<K> {
 
 /// What a plan or a check runs on, taken at once: the planning scene and the map as they
 /// stand and the stamp of the map's newest frame, the arms' last measured joint
-/// positions, and the robot's own body with the grippers at their measured openings.
+/// positions, each arm's base where the lift's last measured position holds it, and the
+/// robot's own body with the grippers at their measured openings and the lift there. The
+/// plan holds the lift where it stands, as MoveIt holds every joint a plan does not name
+/// at the planning scene's state.
 struct Snapshot<const N: usize, const D: usize, const K: usize> {
     scene: PlanningScene,
     voxels: VoxelMap,
     stamp: Option<SystemTime>,
     measured: ArmJoints<N, K>,
+    bases: PerArm<BaseFrame, K>,
     own: OwnBody<N, K>,
 }
 
 impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
     /// The snapshot of `node`'s planning scene and map now, each object no link carries
     /// placed in the robot frame at the latest time (`placements`), with the arms where
-    /// `latest` measured them and `own` at its openings; refused while a linked camera has
-    /// given the map no frame, before the arms' joint positions are measured, and with the
-    /// placement's failure kind, naming the objects, when the robot's tree cannot place one.
+    /// `latest` measured them, on their bases where the lift it measured holds them, and
+    /// `own` at its openings and that lift; refused while a linked camera has given the map
+    /// no frame, before the arms' joint positions are measured, on a robot whose arms ride a
+    /// lift before the lift's position is measured, and with the placement's failure kind,
+    /// naming the objects, when the robot's tree cannot place one.
     fn of(
         node: &Node<N, D, K>,
-        latest: Option<Measured<N, K>>,
+        latest: std::result::Result<Measured<N, K>, Stream>,
         own: OwnBody<N, K>,
     ) -> std::result::Result<Self, PlacingRefusal> {
         let placed = placements(node, LookupTime::Latest)?;
@@ -1566,12 +1723,13 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
             placed.move_into(&mut held);
             (held.scene.clone(), map.voxels.clone(), map.stamp)
         };
-        let measured = measured_arms(latest)?;
+        let measured = node.measured(latest)?;
         Ok(Self {
             scene,
             voxels,
             stamp,
-            measured,
+            measured: measured.arms,
+            bases: bases_at(&node.arms, measured.lift),
             own,
         })
     }
@@ -1601,14 +1759,19 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
             .iter()
             .map(|model| {
                 let fingers = self.own.fingers(model.id, &model.geometry)?;
-                Ok(with_held_objects(fingers, model, &self.scene))
+                Ok(with_held_objects(
+                    fingers,
+                    model,
+                    &self.bases[model.id],
+                    &self.scene,
+                ))
             })
             .collect::<std::result::Result<Vec<_>, FingerFault>>()?;
         let arms = models
             .iter()
             .zip(&carried)
             .map(|(model, riders)| {
-                Arm::new(&model.name, &model.geometry, &model.base).riding(riders)
+                Arm::new(&model.name, &model.geometry, &self.bases[model.id]).riding(riders)
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let arms = Arms::new(arms, Some(self_model));
@@ -1616,9 +1779,9 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
             .iter()
             .map(|model| model.grasp_link.as_str())
             .collect();
-        let objects = self
-            .scene
-            .for_arms(&grasp_links, |link| grasp_pose(&node.arms, standing, link));
+        let objects = self.scene.for_arms(&grasp_links, |link| {
+            grasp_pose(&node.arms, &self.bases, standing, link)
+        });
         let mut placed = self.own.clone();
         let parts = unmoved_parts(&mut placed, standing, &models);
         let stamp_ns = self
@@ -1712,15 +1875,6 @@ fn placements<const N: usize, const D: usize, const K: usize>(
         .map(|((id, in_root), in_robot)| (id.clone(), (in_root.clone(), Isometry3::from(in_robot))))
         .collect();
     Ok(Placements { by_id, times })
-}
-
-/// The arms' joints `latest` measured; refused before they are measured.
-fn measured_arms<const N: usize, const K: usize>(
-    latest: Option<Measured<N, K>>,
-) -> std::result::Result<ArmJoints<N, K>, Refusal> {
-    latest
-        .map(|measured| measured.arms)
-        .ok_or_else(|| Refusal::PreconditionFailed(NO_JOINTS.to_string()))
 }
 
 /// Where each arm stands for a request: at its start in `starts`, or where `measured` has
@@ -1927,14 +2081,16 @@ async fn serve_attachments<const N: usize, const D: usize, const K: usize>(
 }
 
 /// Applies apply_attached_collision_object's `request`: an object attaches to a grasp link,
-/// or detaches from it, where the link stands at the arms' last measured joint positions, and
-/// an attached object clears from the map every voxel it intersects. An attach takes the
-/// object where the robot's tree places it in the robot frame at the latest time
-/// (`placements`), and its link holds it from then on; a detach leaves it where its link
-/// stands, held from then on in the root of the robot frame's chain where the robot frame
-/// stands at the latest time. A placement the tree cannot make refuses the request with its
-/// failure kind, naming the objects it places; an operation the contract does not name is
-/// refused with rejected before any placement.
+/// or detaches from it, where the link stands at the arms' last measured joint positions on
+/// their bases where the lift's last measured position holds them, and an attached object
+/// clears from the map every voxel it intersects. An attach takes the object where the
+/// robot's tree places it in the robot frame at the latest time (`placements`), and its link
+/// holds it from then on; a detach leaves it where its link stands, held from then on in
+/// the root of the robot frame's chain where the robot frame stands at the latest time. A
+/// placement the tree cannot make refuses the request with its failure kind, naming the
+/// objects it places; an operation the contract does not name is refused with rejected
+/// before any placement; a request the scene takes before a measurement places its link is
+/// refused as a plan is before that measurement.
 fn apply_attachment<const N: usize, const D: usize, const K: usize>(
     node: &Node<N, D, K>,
     request: &apply_attached_collision_object::RequestData,
@@ -1957,7 +2113,7 @@ fn apply_attachment<const N: usize, const D: usize, const K: usize>(
             (Some(robot_in_root), None)
         }
     };
-    let measured = node.latest().map(|measured| measured.arms);
+    let measured = node.latest();
     let (mut held, mut map) = node.scene_and_map();
     if let Some(placed) = &placed {
         placed.move_into(&mut held);
@@ -1966,13 +2122,17 @@ fn apply_attachment<const N: usize, const D: usize, const K: usize>(
         .apply_attached_collision_object(
             &attachment,
             |link| {
-                measured
-                    .as_ref()
-                    .map(|arms| grasp_pose(&node.arms, arms, link))
+                measured.as_ref().ok().map(|measured| {
+                    let bases = bases_at(&node.arms, measured.lift);
+                    grasp_pose(&node.arms, &bases, &measured.arms, link)
+                })
             },
             &mut map.voxels,
         )
-        .map_err(Refusal::from)?;
+        .map_err(|error| match (error, &measured) {
+            (SceneError::Unplaced(_), Err(unmeasured)) => node.unmeasured(*unmeasured),
+            (error, _) => Refusal::from(error),
+        })?;
     match robot_in_root {
         None => {
             held.roots.remove(&id);
@@ -2189,7 +2349,7 @@ fn check<const N: usize, const D: usize, const K: usize>(
     let CheckQuery { starts, waypoints } =
         parse_check(request, &node.arms).map_err(Refusal::Rejected)?;
     let latest = node.latest();
-    let own = node.own_at(latest.as_ref());
+    let own = node.own_at(latest.as_ref().ok());
     let snapshot = Snapshot::of(node, latest, own)?;
     let standing = snapshot.standing(&starts);
     let paths: ArmPaths<N, K> = PerArm::from_fn(|arm| waypoints.of(arm));
@@ -2329,7 +2489,7 @@ fn admit<const N: usize, const D: usize, const K: usize>(
     goal: &GoalRequestData,
 ) -> std::result::Result<Taken<N, D, K>, PlacingRefusal> {
     let latest = node.latest();
-    let own = node.own_at(latest.as_ref());
+    let own = node.own_at(latest.as_ref().ok());
     let fingers = riders_of_the_arms(&own, &node.arms)
         .map_err(|e| Refusal::AttemptFailed(format!("the robot's fingers: {e}")))?;
     let query = parse_plan(goal, &node.arms, &fingers, &node.frame, &|stamped| {
@@ -2522,7 +2682,7 @@ fn plan<const N: usize, const D: usize, const K: usize>(
                     let waypoints = paths[*arm]
                         .clone()
                         .unwrap_or_else(|| vec![standing[*arm]; count]);
-                    result_arm(&node.arms[*arm], &waypoints)
+                    result_arm(&node.arms[*arm], &snapshot.bases[*arm], &waypoints)
                 })
                 .collect();
             (node.frame.to_string(), arms, snapshot.stamp)
@@ -2582,7 +2742,7 @@ fn standing_arms_fault<const N: usize, const D: usize, const K: usize>(
                 .find_map(|held| {
                     let error = held.target.error_at(
                         model.geometry.chain(),
-                        &model.base,
+                        &taken.snapshot.bases[arm],
                         &taken.standing[arm],
                     );
                     let tolerance = held.target.tolerance_rad.get();
@@ -2612,12 +2772,10 @@ fn plan_group<'g, const N: usize, const D: usize, const K: usize, const G: usize
     stop: &AtomicBool,
 ) -> std::result::Result<std::result::Result<ArmPaths<N, K>, PlanFailure>, FingerFault> {
     let moving = group.arms();
+    let bases = &taken.snapshot.bases;
     let samplers: Vec<IkGoalSampler<N>> = moving
         .iter()
-        .map(|arm| {
-            let model = &node.arms[*arm];
-            IkGoalSampler::new(model.geometry.chain().clone(), &model.base)
-        })
+        .map(|arm| IkGoalSampler::new(node.arms[*arm].geometry.chain().clone(), &bases[*arm]))
         .collect();
     let goals = moving
         .iter()
@@ -2639,8 +2797,10 @@ fn plan_group<'g, const N: usize, const D: usize, const K: usize, const G: usize
     let standing = PerArm::<(), K>::ids()
         .filter(|arm| !moving.contains(arm))
         .flat_map(|arm| {
-            let model = &node.arms[arm];
-            let posed = model.geometry.chain().at(&model.base, &taken.standing[arm]);
+            let posed = node.arms[arm]
+                .geometry
+                .chain()
+                .at(&bases[arm], &taken.standing[arm]);
             taken.query.path_orientations[arm]
                 .iter()
                 .filter(|held| held.target.reference != Reference::Robot)
@@ -2717,11 +2877,13 @@ fn split<const N: usize, const K: usize, const G: usize>(
 }
 
 /// A Cartesian path the planner takes: its query, where each arm stands for it, the arm it
-/// moves at its start moved inside its joint limits, and the snapshot its states keep clear
-/// of, where it checks collisions.
+/// moves at its start moved inside its joint limits, each arm's base where the lift's
+/// measured position holds it through the path, and the snapshot its states keep clear of,
+/// where it checks collisions.
 struct TakenCartesian<const N: usize, const D: usize, const K: usize> {
     query: CartesianQuery<N, K>,
     standing: ArmJoints<N, K>,
+    bases: PerArm<BaseFrame, K>,
     /// The poses the path passes through, in the robot frame.
     poses: Vec<Isometry3<f64>>,
     snapshot: Option<Snapshot<N, D, K>>,
@@ -2729,35 +2891,47 @@ struct TakenCartesian<const N: usize, const D: usize, const K: usize> {
 
 /// The Cartesian path the planner takes: refused with rejected when it does not parse, with
 /// the placement's failure kind when the robot's tree cannot place its waypoints, and with
-/// precondition_failed before the arms are measured, where it checks collisions before the
-/// planner's depth frame, and when its start lies outside a joint limit by more than the
-/// start tolerance. Waypoints in a link of its arm are placed where the link stands at the
-/// path's start.
+/// precondition_failed before the arms are measured, on a robot whose arms ride a lift
+/// before the lift's position is measured, where it checks collisions before the planner's
+/// depth frame, and when its start lies outside a joint limit by more than the start
+/// tolerance. Waypoints in a link of its arm are placed where the link stands at the path's
+/// start.
 fn admit_cartesian<const N: usize, const D: usize, const K: usize>(
     node: &Node<N, D, K>,
     goal: &plan_cartesian_path::GoalRequestData,
 ) -> std::result::Result<TakenCartesian<N, D, K>, PlacingRefusal> {
     let latest = node.latest();
-    let own = node.own_at(latest.as_ref());
+    let own = node.own_at(latest.as_ref().ok());
     let fingers = riders_of_the_arms(&own, &node.arms)
         .map_err(|e| Refusal::AttemptFailed(format!("the robot's fingers: {e}")))?;
     let query = parse_cartesian(goal, &node.arms, &fingers, &node.frame, &|stamped| {
         node.place(stamped)
     })
     .map_err(|error| node.refusal_of(Record::Goal, error.into()))?;
-    let (standing, snapshot) = if query.avoid_collisions {
+    let (standing, bases, snapshot) = if query.avoid_collisions {
         let snapshot = Snapshot::of(node, latest, own)?;
-        (snapshot.standing(&query.starts), Some(snapshot))
+        (
+            snapshot.standing(&query.starts),
+            snapshot.bases,
+            Some(snapshot),
+        )
     } else {
-        (standing_at(&measured_arms(latest)?, &query.starts), None)
+        let measured = node.measured(latest)?;
+        (
+            standing_at(&measured.arms, &query.starts),
+            bases_at(&node.arms, measured.lift),
+            None,
+        )
     };
     let standing = inside_limits(node, standing, &[query.arm])?;
-    let model = &node.arms[query.arm];
-    let poses = query
-        .poses
-        .at_start(model.geometry.chain(), &model.base, &standing[query.arm]);
+    let poses = query.poses.at_start(
+        node.arms[query.arm].geometry.chain(),
+        &bases[query.arm],
+        &standing[query.arm],
+    );
     Ok(TakenCartesian {
         standing,
+        bases,
         poses,
         query,
         snapshot,
@@ -2805,11 +2979,13 @@ fn cartesian<const N: usize, const D: usize, const K: usize>(
     let TakenCartesian {
         query,
         standing,
+        bases,
         snapshot,
         ..
     } = taken;
     let id = query.arm;
     let model = &node.arms[id];
+    let base = &bases[id];
     let path = match snapshot {
         Some(snapshot) => {
             let self_model = snapshot.own.of_one_arm(NonZeroUsize::MIN, id, standing);
@@ -2833,10 +3009,7 @@ fn cartesian<const N: usize, const D: usize, const K: usize>(
                 .map_err(|fault| PlanEnd::Failed(Kind::AttemptFailed, fault.to_string()))?
         }
         None => {
-            let arms = Arms::new(
-                vec![Arm::new(&model.name, &model.geometry, &model.base)],
-                None,
-            );
+            let arms = Arms::new(vec![Arm::new(&model.name, &model.geometry, base)], None);
             let unchecked = cartesian_request(&node.config, taken, Collisions::Unchecked, stop);
             cartesian_path(&arms, &unchecked)
         }
@@ -2861,7 +3034,7 @@ fn cartesian<const N: usize, const D: usize, const K: usize>(
         .iter()
         .map(|q| {
             let (position, orientation) =
-                pose_arrays(&model.geometry.chain().root_ee_pose(&model.base, q));
+                pose_arrays(&model.geometry.chain().root_ee_pose(base, q));
             plan_cartesian_path::PlanCartesianPathResultWaypointsItem {
                 joint_positions: q.to_vec(),
                 position,
@@ -2885,11 +3058,12 @@ fn self_model_copies(attempts: NonZeroU32) -> NonZeroUsize {
     NonZeroUsize::try_from(attempts.min(PLANNING_THREADS)).expect("a u32 count fits a usize")
 }
 
-/// The answer of `arm`'s planned `waypoints`: where the path starts, and each waypoint
-/// after it with the grasp-point pose there, as limb_state reports it. A path that
-/// stays where it starts has the start as its one waypoint.
+/// The answer of `arm`'s planned `waypoints`, its base at `base`: where the path starts,
+/// and each waypoint after it with the grasp-point pose there, as limb_state reports it. A
+/// path that stays where it starts has the start as its one waypoint.
 fn result_arm<const N: usize>(
     arm: &ArmModel<N>,
+    base: &BaseFrame,
     waypoints: &[[f64; N]],
 ) -> PlanJointPathResultArmsItem {
     let (start, after) = waypoints
@@ -2907,7 +3081,7 @@ fn result_arm<const N: usize>(
             .iter()
             .map(|q| {
                 let (position, orientation) =
-                    pose_arrays(&arm.geometry.chain().root_ee_pose(&arm.base, q));
+                    pose_arrays(&arm.geometry.chain().root_ee_pose(base, q));
                 PlanJointPathResultArmsItemWaypointsItem {
                     joint_positions: q.to_vec(),
                     position,
@@ -2922,7 +3096,10 @@ fn result_arm<const N: usize>(
 mod tests {
     use super::{Node as ANode, *};
 
-    use crate::robot::tests::{ARM_DOF, ARMS, BOTH, DUAL_DOF, Described, LEFT, RIGHT, ready};
+    use crate::robot::tests::{
+        ARM_DOF, ARMS, BOTH, DUAL_DOF, Described, LEFT, RIGHT, SO101_LIFT, SO101_LIFT_POSITIONS,
+        lifted_so101, piece_middle, ready,
+    };
 
     /// The node of OpenArm v2, which these tests run.
     type Node = ANode<ARM_DOF, DUAL_DOF, ARMS>;
@@ -2961,20 +3138,34 @@ mod tests {
     }
 
     /// The node for an OpenArm v2 from `params`, the camera linked or not, on `clock`, with no
-    /// publisher of the robot's tree bound: the robot frame is the root of its own chain.
+    /// publisher of the robot's tree bound, the robot frame the root of its own chain, and
+    /// lift_state vacant, as on a robot with no lift.
     fn started_on(params: &Parameters, camera_linked: bool, clock: NodeClock) -> Node {
-        let config = Config::parse(params).expect("a config");
         let model = Described::bundled("openarm_v2")
             .model()
             .expect("OpenArm v2's model");
+        started_for(params, camera_linked, clock, model, false)
+    }
+
+    /// The node for the robot of `model` from `params`, the camera linked or not, on `clock`,
+    /// with no publisher of the robot's tree bound, and lift_state bound when `lift_bound`.
+    fn started_for<const N: usize, const D: usize, const K: usize>(
+        params: &Parameters,
+        camera_linked: bool,
+        clock: NodeClock,
+        model: RobotModel<N, D, K>,
+        lift_bound: bool,
+    ) -> ANode<N, D, K> {
+        let config = Config::parse(params).expect("a config");
         let tree = RobotTree::new(config.cache_window, clock.clone()).expect("a window");
         start(
             config,
             (Arc::new(tree), clock),
-            "openarm_v2",
+            "the tests' robot",
             model,
             camera_linked,
             false,
+            lift_bound,
         )
         .expect("the node starts")
     }
@@ -3028,12 +3219,15 @@ mod tests {
         Measured {
             arms: PerArm::new([ready(LEFT), ready(RIGHT)]),
             openings: PerArm::new([1.0, 1.0]),
+            lift: None,
         }
     }
 
-    fn snapshot(node: &Node) -> std::result::Result<(), Refusal> {
+    fn snapshot<const N: usize, const D: usize, const K: usize>(
+        node: &ANode<N, D, K>,
+    ) -> std::result::Result<(), Refusal> {
         let latest = node.latest();
-        let own = node.own_at(latest.as_ref());
+        let own = node.own_at(latest.as_ref().ok());
         on_a_runtime(|| Snapshot::of(node, latest, own))
             .map(|_| ())
             .map_err(refused)
@@ -3085,10 +3279,14 @@ mod tests {
 
     /// A goal for the arm `arm` of `node`, from where it stands to every joint within
     /// 0.01 of `q`, in the longest time a plan may take.
-    fn joint_goal(node: &Node, arm: ArmId, q: &[f64; ARM_DOF]) -> GoalRequestData {
+    fn joint_goal<const N: usize, const D: usize, const K: usize>(
+        node: &ANode<N, D, K>,
+        arm: ArmId,
+        q: &[f64; N],
+    ) -> GoalRequestData {
         GoalRequestData {
             arms: vec![GoalArmsItem {
-                arm_name: arm_name(arm),
+                arm_name: node.arms[arm].name.clone(),
                 start_joint_positions: Vec::new(),
             }],
             goal_joint_constraints: node.arms[arm]
@@ -3490,7 +3688,7 @@ mod tests {
             &left
                 .geometry
                 .chain()
-                .root_ee_pose(&left.base, &still().arms[LEFT]),
+                .root_ee_pose(&left.base_at(None), &still().arms[LEFT]),
         );
         let goal = plan_cartesian_path::GoalRequestData {
             arm_name: "left_arm".to_string(),
@@ -3541,6 +3739,254 @@ mod tests {
         assert_eq!(snapshot(&unlinked), Ok(()));
     }
 
+    /// The node of SO-101 on a lift, which the lift tests run.
+    type Lifted = ANode<5, 5, 1>;
+
+    /// SO-101's one arm.
+    const SO101_ARM: ArmId = ArmId::new(0);
+
+    /// SO-101's arm turned to one side of its base, clear of its own links, where the SO-101
+    /// harness suite starts its plans.
+    const SO101_ASIDE: [f64; 5] = [-0.9, -0.6, 0.9, 0.4, 0.0];
+
+    /// The parameters of the lift tests: the OpenArm launchers' parameters with the
+    /// clearance and the padding offset at 0, as SO-101's motion_planner fragment sets them.
+    fn so101_parameters() -> Parameters {
+        Parameters {
+            min_clearance_m: 0.0,
+            padding_offset_m: 0.0,
+            ..parameters()
+        }
+    }
+
+    /// The node for SO-101 on a lift, the camera linked or not, on the wall clock, with
+    /// lift_state bound when `lift_bound`.
+    fn lifted(camera_linked: bool, lift_bound: bool) -> Lifted {
+        let model = lifted_so101()
+            .model()
+            .unwrap_or_else(|error| panic!("SO-101 on a lift: {error}"));
+        started_for(
+            &so101_parameters(),
+            camera_linked,
+            NodeClock::wall(),
+            model,
+            lift_bound,
+        )
+    }
+
+    /// SO-101's arm at `SO101_ASIDE`, its gripper open, and the lift at `lift`.
+    fn aside_on_the_lift(lift: f64) -> Measured<5, 1> {
+        Measured {
+            arms: PerArm::new([SO101_ASIDE]),
+            openings: PerArm::new([1.0]),
+            lift: Some(lift),
+        }
+    }
+
+    /// A lift_states message of the lift at `position`, measured at `at`, at rest.
+    fn lift_states_at(at: SystemTime, position: f64) -> lift_states::Message {
+        lift_states::Message {
+            timestamp: at,
+            joint_position: position,
+            joint_velocity: 0.0,
+        }
+    }
+
+    // On a robot whose arms ride a lift, a plan or a check waits for the lift's position as
+    // for the arms': refused before limb_states, then, with the arms measured, before
+    // lift_states, naming lift_state, and taken once the lift is measured. With lift_state
+    // vacant, every plan and check is refused, naming the slot to bind.
+    #[test]
+    fn a_plan_or_a_check_waits_for_the_lift() {
+        let node = lifted(false, true);
+        assert_eq!(
+            snapshot(&node),
+            Err(Refusal::PreconditionFailed(NO_JOINTS.to_string()))
+        );
+        let aside = aside_on_the_lift(0.1);
+        push_limbs(&node, after(0), &aside.arms, &aside.openings);
+        assert_eq!(
+            snapshot(&node),
+            Err(Refusal::PreconditionFailed(NO_LIFT.to_string()))
+        );
+        push_lift(&node, after(0), 0.1);
+        assert_eq!(snapshot(&node), Ok(()));
+
+        let vacant = lifted(false, false);
+        push_limbs(&vacant, after(0), &aside.arms, &aside.openings);
+        assert_eq!(
+            snapshot(&vacant),
+            Err(Refusal::PreconditionFailed(format!(
+                "the arms ride the lift on {SO101_LIFT}, and the launcher leaves the planner's \
+                 lift_state vacant; bind lift_state"
+            )))
+        );
+    }
+
+    // On a robot whose arms ride no lift the node reads no lift_states, whether the launcher
+    // binds lift_state or not; on one whose arms ride a lift it follows a bound slot, and a
+    // vacant one refuses, naming the lift's joint and the slot to bind.
+    #[test]
+    fn the_lift_slot_follows_the_robots_lift_and_the_binding() {
+        assert_eq!(lift_slot(None, false), LiftSlot::Unused);
+        assert_eq!(lift_slot(None, true), LiftSlot::Ignored);
+        assert_eq!(lift_slot(Some(SO101_LIFT), true), LiftSlot::Followed);
+        assert_eq!(
+            lift_slot(Some(SO101_LIFT), false),
+            LiftSlot::Vacant(format!(
+                "the arms ride the lift on {SO101_LIFT}, and the launcher leaves the planner's \
+                 lift_state vacant; bind lift_state"
+            ))
+        );
+    }
+
+    // A lift_states message records the lift's position, which plans and checks then hold;
+    // one whose position is not finite records nothing.
+    #[test]
+    fn a_lift_states_message_records_the_lift() {
+        let node = lifted(false, true);
+        let malformed = LatchedLog::warn("lift_states");
+        let aside = aside_on_the_lift(0.2);
+        push_limbs(&node, after(1_000), &aside.arms, &aside.openings);
+        record_lift(&node, &lift_states_at(after(1_000), 0.2), &malformed);
+        assert_eq!(node.latest(), Ok(aside.clone()));
+        record_lift(&node, &lift_states_at(after(1_100), f64::NAN), &malformed);
+        assert_eq!(node.latest(), Ok(aside));
+    }
+
+    // A plan holds the lift where it was last measured when the plan was taken, as MoveIt
+    // holds the joints a plan does not name at the planning scene's state: a plan taken
+    // after the lift moved from its lowest to its highest starts from the arm's base at the
+    // lift's new position, the base risen by the lift's rise, and the grasp-point pose of
+    // each of its waypoints follows from its joints on that base; a plan taken before the
+    // move keeps the base it was taken on.
+    #[test]
+    fn a_plan_after_the_lift_moved_starts_from_the_base_where_the_lift_stands() {
+        let node = lifted(false, true);
+        let [lowest, .., highest] = SO101_LIFT_POSITIONS;
+        measure_at(&node, after(0), aside_on_the_lift(lowest));
+        let mut turned = SO101_ASIDE;
+        turned[0] += 0.2;
+        let goal = joint_goal(&node, SO101_ARM, &turned);
+        let before = admit(&node, &goal).expect("the goal is taken");
+        measure_at(&node, after(100), aside_on_the_lift(highest));
+        let after_the_move = admit(&node, &goal).expect("the goal is taken");
+        let model = &node.arms[SO101_ARM];
+        let risen = after_the_move.snapshot.bases[SO101_ARM]
+            .base_in_root()
+            .translation
+            .vector
+            - before.snapshot.bases[SO101_ARM]
+                .base_in_root()
+                .translation
+                .vector;
+        assert!(
+            (risen - Vector3::z() * (highest - lowest)).norm() < 1e-12,
+            "the base rose by {risen}"
+        );
+        for (taken, lift) in [(&before, lowest), (&after_the_move, highest)] {
+            assert_eq!(taken.snapshot.bases[SO101_ARM], model.base_at(Some(lift)));
+            let (_, arms, _) = plan(&node, taken, &AtomicBool::new(false)).expect("a path");
+            let [planned] = arms.as_slice() else {
+                panic!("the answer holds the one arm: {arms:?}");
+            };
+            assert_eq!(planned.start_joint_positions, SO101_ASIDE.to_vec());
+            for waypoint in &planned.waypoints {
+                let q: [f64; 5] = waypoint
+                    .joint_positions
+                    .as_slice()
+                    .try_into()
+                    .expect("a position for each joint");
+                let on_the_lift = model
+                    .geometry
+                    .chain()
+                    .root_ee_pose(&model.base_at(Some(lift)), &q);
+                assert_eq!(
+                    (waypoint.position, waypoint.orientation),
+                    pose_arrays(&on_the_lift),
+                    "a waypoint of the plan at lift {lift}"
+                );
+            }
+        }
+    }
+
+    // The map cuts the robot out of a frame where the lift stood at its stamp: the middle of
+    // a piece of SO-101's base link, which the lift carries, and of its shoulder link, which
+    // the arm's base on the lift carries, as the self model places them with the lift at a
+    // position, lie inside the robot cut out with the lift there; where they stand with the
+    // lift at its lowest lies outside the robot cut out with the lift at its highest.
+    #[test]
+    fn the_robot_is_cut_out_where_the_lift_stood() {
+        let node = lifted(false, true);
+        let unpadded = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
+        let holds = |lift: f64, point: &Point3<f64>| {
+            let fingers = riders_of_the_arms(&node.own, &node.arms).expect("the arm's fingers");
+            let held = lock(&node.scene);
+            robot_mask(
+                &node.arms,
+                &node.body,
+                &aside_on_the_lift(lift),
+                &fingers,
+                &held.scene,
+                unpadded,
+            )
+            .placed()
+            .iter()
+            .any(|part| part.contains(point))
+        };
+        let [lowest, .., highest] = SO101_LIFT_POSITIONS;
+        for link in ["base_link", "shoulder_link"] {
+            let middle = |lift: f64| piece_middle(&node.own, &SO101_ASIDE, lift, link);
+            for lift in SO101_LIFT_POSITIONS {
+                let point = middle(lift);
+                assert!(holds(lift, &point), "{link}'s {point} at lift {lift}");
+            }
+            let low = middle(lowest);
+            assert!(
+                !holds(highest, &low),
+                "{link}'s {low} at lift {lowest}, inside the robot at lift {highest}"
+            );
+        }
+    }
+
+    // On a robot whose arms ride a lift, a frame waits for the lift's position at its stamp as
+    // for the arms': with the arms measured past the frame and the lift short of it, the frame
+    // waits, a refusal naming how far the newest lift_states message lags it, and it comes once
+    // the lift's position reaches it.
+    #[test]
+    fn a_frame_waits_for_the_lift_at_its_stamp() {
+        let node = Arc::new(lifted(true, true));
+        let aside = aside_on_the_lift(0.1);
+        push_limbs(&node, after(1_000), &aside.arms, &aside.openings);
+        push_lift(&node, after(900), 0.1);
+        let (newest, mut waiting) = waiting_frames(&node);
+        send_frame(&newest, 950);
+        assert_eq!(given(&mut waiting), None, "the frame 50 ms past the lift");
+        assert_eq!(
+            snapshot(&node),
+            Err(Refusal::PreconditionFailed(format!(
+                "{NO_DEPTH_FRAME}: a depth frame waits for the joint positions at its stamp, 50ms \
+                 after the newest lift_states message"
+            )))
+        );
+        push_lift(&node, after(1_000), 0.1);
+        assert_eq!(given(&mut waiting), Some(after(950)));
+    }
+
+    // A lift_states message stamped before the newest, as after a clock that stepped back,
+    // restarts the history and clears the map, as a limb_states message does.
+    #[test]
+    fn a_lift_that_steps_back_clears_the_map() {
+        let node = lifted(false, true);
+        for ms in (0..=2_000).step_by(100) {
+            measure_at(&node, after(ms), aside_on_the_lift(0.1));
+        }
+        lock(&node.map).stamp = Some(after(1_000));
+        push_lift(&node, after(500), 0.1);
+        assert_eq!(lock(&node.map).stamp, None);
+        assert_eq!(node.restarts.load(Ordering::SeqCst), 1);
+    }
+
     /// The instant `ms` milliseconds after the epoch.
     fn after(ms: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
@@ -3553,9 +3999,17 @@ mod tests {
         node
     }
 
-    /// Records `measured` in the history of `node` at `at`.
-    fn measure_at(node: &Node, at: SystemTime, measured: Measured<ARM_DOF, ARMS>) {
-        push_measured(node, at, &measured);
+    /// Records `measured` in the history of `node` at `at`, as a limb_states message and, on a
+    /// robot whose arms ride a lift, a lift_states message of that stamp record it.
+    fn measure_at<const N: usize, const D: usize, const K: usize>(
+        node: &ANode<N, D, K>,
+        at: SystemTime,
+        measured: Measured<N, K>,
+    ) {
+        push_limbs(node, at, &measured.arms, &measured.openings);
+        if let Some(lift) = measured.lift {
+            push_lift(node, at, lift);
+        }
     }
 
     /// Both arms of `node` measured every 100 ms from `from_ms` to `to_ms`.
@@ -3852,12 +4306,9 @@ mod tests {
 
     /// The waiting frames of `node`'s depth frames, which the sender gives, and of its
     /// joint positions.
-    fn waiting_frames(
-        node: &Arc<Node>,
-    ) -> (
-        watch::Sender<Newest>,
-        WaitingFrames<ARM_DOF, DUAL_DOF, ARMS>,
-    ) {
+    fn waiting_frames<const N: usize, const D: usize, const K: usize>(
+        node: &Arc<ANode<N, D, K>>,
+    ) -> (watch::Sender<Newest>, WaitingFrames<N, D, K>) {
         let (newest, frames) = watch::channel::<Newest>(None);
         (newest, WaitingFrames::new(node.clone(), frames))
     }
@@ -3868,7 +4319,9 @@ mod tests {
     }
 
     /// The stamp of the frame `waiting` gives now; `None` while every frame waits.
-    fn given(waiting: &mut WaitingFrames<ARM_DOF, DUAL_DOF, ARMS>) -> Option<SystemTime> {
+    fn given<const N: usize, const D: usize, const K: usize>(
+        waiting: &mut WaitingFrames<N, D, K>,
+    ) -> Option<SystemTime> {
         let mut context = Context::from_waker(Waker::noop());
         match std::pin::pin!(waiting.next()).poll(&mut context) {
             Poll::Ready(frame) => Some(frame.expect("the frames' follower runs").header.timestamp),
@@ -4119,12 +4572,13 @@ mod tests {
         let measured = Measured {
             arms: PerArm::new([left, right]),
             openings: PerArm::new([0.25, 0.75]),
+            lift: None,
         };
-        assert_eq!(node.latest().as_ref(), Some(&measured));
+        assert_eq!(node.latest().as_ref(), Ok(&measured));
         let mut opened = node.own.clone();
         opened.set_openings(&PerArm::new([0.25, 0.75]));
         assert_eq!(
-            finger_offsets(&node, &node.own_at(node.latest().as_ref())),
+            finger_offsets(&node, &node.own_at(node.latest().as_ref().ok())),
             finger_offsets(&node, &opened)
         );
         record(
@@ -4132,7 +4586,7 @@ mod tests {
             &limb_states_at(after(1_100), right, left, &[0.5]),
             &malformed,
         );
-        assert_eq!(node.latest().as_ref(), Some(&measured));
+        assert_eq!(node.latest().as_ref(), Ok(&measured));
         let mut broken = left;
         broken[3] = f64::NAN;
         record(
@@ -4140,7 +4594,7 @@ mod tests {
             &limb_states_at(after(1_200), broken, right, &[0.5, 0.5]),
             &malformed,
         );
-        assert_eq!(node.latest().as_ref(), Some(&measured));
+        assert_eq!(node.latest().as_ref(), Ok(&measured));
     }
 
     // The intake cuts the fingers out of a frame where the grippers' openings, read at its
@@ -4287,7 +4741,7 @@ mod tests {
             robot_mask(
                 &node.arms,
                 &node.body,
-                &closed.arms,
+                &closed,
                 &fingers,
                 &held.scene,
                 unpadded,
@@ -4301,7 +4755,10 @@ mod tests {
             .into_iter()
             .flat_map(|arm| {
                 let model = &node.arms[arm];
-                let posed = model.geometry.chain().at(&model.base, &closed.arms[arm]);
+                let posed = model
+                    .geometry
+                    .chain()
+                    .at(&model.base_at(closed.lift), &closed.arms[arm]);
                 shut_fingers[arm]
                     .iter()
                     .flat_map(move |finger| {

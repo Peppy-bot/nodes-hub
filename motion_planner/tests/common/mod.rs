@@ -2,8 +2,8 @@
 //! time each plan asks for and what a refused start says to do, OpenArm v2's model, a depth
 //! camera and the frames it renders of the robot and of boxes, a table across the left arm's
 //! motion and the node with the arm under it once the camera has seen it, the node over the
-//! generated harness with that camera linked or vacant, and the plans and checks of the left
-//! arm.
+//! generated harness with that camera linked or vacant, the plans of either arm, and the
+//! checks of the left arm.
 //!
 //! Each integration test is its own crate, so items unused by one suite are expected;
 //! the allow keeps clippy's -D warnings gate meaningful for the rest.
@@ -153,15 +153,19 @@ pub fn render(
     let chains: Vec<_> = OPENARM_V2
         .arms
         .iter()
-        .map(|arm| (arm.id, arm.base, arm.geometry.mask(none)))
+        .map(|arm| (arm.id, arm.base_at(None), arm.geometry.mask(none)))
         .collect();
-    let body = OPENARM_V2.body.mask(none);
+    let body = OPENARM_V2
+        .body
+        .place(&[])
+        .expect("OpenArm v2 rides no lift")
+        .mask(none);
     let fingers = arms.map(|arms| {
         BodyMask::of(
             BOTH.into_iter().flat_map(|side| {
                 let model = &OPENARM_V2.arms[side];
                 let arm = &model.geometry;
-                let posed = arm.chain().at(&model.base, &arms[side]);
+                let posed = arm.chain().at(&model.base_at(None), &arms[side]);
                 OPENARM_V2
                     .own
                     .fingers(side, arm)
@@ -266,7 +270,7 @@ pub fn table_across(under: &[f64; ARM_DOF], over: &[f64; ARM_DOF]) -> (Solid, f6
     let hand = |q: &[f64; ARM_DOF]| {
         left.geometry
             .chain()
-            .root_ee_pose(&left.base, q)
+            .root_ee_pose(&left.base_at(None), q)
             .translation
             .vector
     };
@@ -353,11 +357,13 @@ pub fn vacant_camera() -> Config {
 }
 
 /// The harness's configuration with the node's parameters `params` and every slot of the
-/// depth camera bound, its transforms slot to one publisher of the robot's tree.
+/// depth camera bound, its transforms slot to one publisher of the robot's tree, and
+/// lift_state vacant, as on a robot with no lift.
 pub fn camera_rig(params: Parameters) -> Config {
     Config {
         parameters: Some(params),
         transforms_instances: 1,
+        lift_state_vacant: true,
         ..Config::default()
     }
 }
@@ -729,7 +735,7 @@ pub async fn publish_arms_with_grippers_at(
                         &OPENARM_V2.arms[arm]
                             .geometry
                             .chain()
-                            .root_ee_pose(&OPENARM_V2.arms[arm].base, &arms[arm]),
+                            .root_ee_pose(&OPENARM_V2.arms[arm].base_at(None), &arms[arm]),
                     );
                     peppygen::consumed_topics::limb_state::limb_states::MessageGraspPointsItem {
                         position,
@@ -782,12 +788,18 @@ pub fn plan_to(q: &[f64; ARM_DOF]) -> GoalRequestData {
 /// A plan of the left arm from `start` (empty: where it stands) to every joint within
 /// 0.01 of `q`.
 pub fn plan_from(start: &[f64], q: &[f64; ARM_DOF]) -> GoalRequestData {
+    plan_of(LEFT, start, q)
+}
+
+/// A plan of OpenArm v2's arm `arm`, or of the arm of a model whose arms bear its arms'
+/// names, from `start` (empty: where it stands) to every joint within 0.01 of `q`.
+pub fn plan_of(arm: ArmId, start: &[f64], q: &[f64; ARM_DOF]) -> GoalRequestData {
     GoalRequestData {
         arms: vec![GoalArmsItem {
-            arm_name: "left_arm".to_string(),
+            arm_name: OPENARM_V2.arms[arm].name.clone(),
             start_joint_positions: start.to_vec(),
         }],
-        goal_joint_constraints: OPENARM_V2.arms[LEFT]
+        goal_joint_constraints: OPENARM_V2.arms[arm]
             .joint_names
             .iter()
             .zip(q)
