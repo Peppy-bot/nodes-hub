@@ -17,7 +17,7 @@ use robot_description::Driven;
 use srs_model::ARM_DOF;
 
 use crate::node::NodeError;
-use crate::robot::{ARMS, LIMBS};
+use arm_control_core::robot::{ARMS, LIMBS};
 
 /// How long the initializer may take to answer each question: the description carries
 /// the collision meshes.

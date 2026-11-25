@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use arm_control_core::test_support::fixed_base;
 use hegel::TestCase;
 use hegel::generators as gs;
 use robot_description::states;
@@ -35,13 +36,14 @@ fn strays(
     start: &Isometry3<f64>,
     end: &Isometry3<f64>,
 ) -> (f64, f64) {
+    let base = fixed_base(model);
     let t0 = Instant::now();
     let traj = played(walk, t0);
     let duration = traj.clock().duration();
     let ab = end.translation.vector - start.translation.vector;
     (0..=400u32)
         .map(|k| {
-            let ee = model.root_ee_pose(&traj.sample(t0 + duration * k / 400));
+            let ee = model.root_ee_pose(&base, &traj.sample(t0 + duration * k / 400));
             let from_start = ee.translation.vector - start.translation.vector;
             let along = if ab.norm_squared() > 0.0 {
                 (from_start.dot(&ab) / ab.norm_squared()).clamp(0.0, 1.0)
@@ -82,8 +84,9 @@ fn swing_of(walk: &[JointVec]) -> f64 {
 #[test]
 fn the_cross_body_pull_is_a_line() {
     let model = v2_right_arm();
+    let base = fixed_base(&model);
     let (start, end, seed) = cross_body_pull(&model);
-    let walk = plan_line(&model, &end, seed).expect("the pull tracks as a line");
+    let walk = plan_line(&model, &base, &end, seed).expect("the pull tracks as a line");
     assert_lands_on(&model, &walk[walk.len() - 1], &end);
     let (off_m, off_rad) = strays(&model, &walk, &start, &end);
     assert!(
@@ -97,12 +100,13 @@ fn the_cross_body_pull_is_a_line() {
 #[test]
 fn the_reported_pull_to_x_minus_02_plans_a_line() {
     let model = v2_right_arm();
+    let base = fixed_base(&model);
     // The recorded pull is a tip coordinate, so -0.2 is placed there and carried to the
     // tool: the same physical motion, in the frame commanded.
     let mut end_tip = tip_in_root(&model, &REPORTED_START);
     end_tip.translation.vector.x = -0.2;
     let end = end_tip * model.tool();
-    let walk = plan_line(&model, &end, REPORTED_START).expect("the pull tracks as a line");
+    let walk = plan_line(&model, &base, &end, REPORTED_START).expect("the pull tracks as a line");
     assert_lands_on(&model, &walk[walk.len() - 1], &end);
 }
 
@@ -111,12 +115,14 @@ fn the_reported_pull_to_x_minus_02_plans_a_line() {
 #[test]
 fn small_nudge_after_the_cross_body_pull_stays_a_quiet_line() {
     let model = v2_right_arm();
+    let base = fixed_base(&model);
     let (_, end, seed) = cross_body_pull(&model);
-    let pull = plan_line(&model, &end, seed).expect("the pull tracks as a line");
+    let pull = plan_line(&model, &base, &end, seed).expect("the pull tracks as a line");
     let parked = pull[pull.len() - 1];
-    let mut nudge_end = model.root_ee_pose(&parked);
+    let mut nudge_end = model.root_ee_pose(&base, &parked);
     nudge_end.translation.vector.x += 0.03;
-    let walk = plan_line(&model, &nudge_end, parked).expect("an ordinary nudge must stay a line");
+    let walk =
+        plan_line(&model, &base, &nudge_end, parked).expect("an ordinary nudge must stay a line");
     let swing = swing_of(&walk);
     assert!(swing <= QUIET_SWING_RAD, "the nudge swings {swing} rad");
 }
@@ -125,9 +131,10 @@ fn small_nudge_after_the_cross_body_pull_stays_a_quiet_line() {
 #[test]
 fn an_easy_move_sweeps_no_joint() {
     let model = v2_right_arm();
+    let base = fixed_base(&model);
     let mut end = ready_pose(&model);
     end.translation.vector.z += 0.05;
-    let walk = plan_line(&model, &end, posture(V2, "right_arm", states::READY))
+    let walk = plan_line(&model, &base, &end, posture(V2, "right_arm", states::READY))
         .expect("small lift from ready is planned");
     let swing = swing_of(&walk);
     assert!(swing <= QUIET_SWING_RAD, "the lift swings {swing} rad");
@@ -138,9 +145,11 @@ fn an_easy_move_sweeps_no_joint() {
 #[test]
 fn the_field_lift_stays_on_the_line_inside_the_limits() {
     let model = v2_left_arm();
-    let mut end = model.root_ee_pose(&REPORTED_START_LEFT);
+    let base = fixed_base(&model);
+    let mut end = model.root_ee_pose(&base, &REPORTED_START_LEFT);
     end.translation.vector.z += 0.25;
-    let walk = plan_line(&model, &end, REPORTED_START_LEFT).expect("the lift must stay a line");
+    let walk =
+        plan_line(&model, &base, &end, REPORTED_START_LEFT).expect("the lift must stay a line");
     let limits = model.limits();
     for (k, q) in walk.iter().enumerate().skip(1) {
         for (i, (&v, limit)) in q.iter().zip(&limits).enumerate() {
@@ -153,7 +162,7 @@ fn the_field_lift_stays_on_the_line_inside_the_limits() {
     let (off_m, off_rad) = strays(
         &model,
         &walk,
-        &model.root_ee_pose(&REPORTED_START_LEFT),
+        &model.root_ee_pose(&base, &REPORTED_START_LEFT),
         &end,
     );
     assert!(
@@ -167,10 +176,11 @@ fn the_field_lift_stays_on_the_line_inside_the_limits() {
 #[test]
 fn a_pure_reorientation_plans_a_line() {
     let model = v2_right_arm();
+    let base = fixed_base(&model);
     let start = ready_pose(&model);
     let mut end = start;
     end.rotation = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), 0.7) * end.rotation;
-    let walk = plan_line(&model, &end, posture(V2, "right_arm", states::READY))
+    let walk = plan_line(&model, &base, &end, posture(V2, "right_arm", states::READY))
         .expect("a 0.7 rad turn from Ready tracks");
     assert!(time_of(&walk) > 0.0);
     assert_lands_on(&model, &walk[walk.len() - 1], &end);
@@ -179,11 +189,12 @@ fn a_pure_reorientation_plans_a_line() {
 #[test]
 fn an_unreachable_goal_has_no_line() {
     let arm = v1_left_arm();
+    let base = fixed_base(&arm);
     let seed = [0.0, 0.3, 0.0, 0.8, 0.0, 0.5, 0.0];
-    let mut unreachable = arm.root_pose(&arm.at(&seed).ee_pose());
+    let mut unreachable = base.root_pose(&arm.at(&base, &seed).ee_pose());
     unreachable.translation.vector.x += 10.0;
     assert_eq!(
-        plan_line(&arm, &unreachable, seed),
+        plan_line(&arm, &base, &unreachable, seed),
         None,
         "10 m away is out of reach"
     );
@@ -194,6 +205,7 @@ fn an_unreachable_goal_has_no_line() {
 #[test]
 fn a_turn_in_place_on_a_joint_limit_takes_the_time_of_its_walk() {
     let model = v2_right_arm();
+    let base = fixed_base(&model);
     let seed: JointVec = [
         -0.5,
         3.3160999999999996,
@@ -216,11 +228,11 @@ fn a_turn_in_place_on_a_joint_limit_takes_the_time_of_its_walk() {
             0.35492938102695715,
         ],
     );
-    let walk = plan_line(&model, &end, seed).expect("the turn tracks");
+    let walk = plan_line(&model, &base, &end, seed).expect("the turn tracks");
     let time_s = time_of(&walk);
     // 2.34 s at the launcher's limits.
     assert!(time_s < 3.0, "the walk takes {time_s} s");
-    let (off_m, off_rad) = strays(&model, &walk, &model.root_ee_pose(&seed), &end);
+    let (off_m, off_rad) = strays(&model, &walk, &model.root_ee_pose(&base, &seed), &end);
     assert!(
         off_m <= STRAY_M && off_rad <= STRAY_RAD,
         "{off_m} m, {off_rad} rad"
@@ -232,6 +244,7 @@ fn a_turn_in_place_on_a_joint_limit_takes_the_time_of_its_walk() {
 #[test]
 fn a_line_past_the_shoulders_near_gimbal_sweeps_no_joint_out_and_back() {
     let model = v2_right_arm();
+    let base = fixed_base(&model);
     let seed: JointVec = [
         0.30536698277083985,
         1.6329557795173737,
@@ -254,7 +267,7 @@ fn a_line_past_the_shoulders_near_gimbal_sweeps_no_joint_out_and_back() {
             0.44957322108241293,
         ],
     );
-    let walk = plan_line(&model, &end, seed).expect("the line tracks");
+    let walk = plan_line(&model, &base, &end, seed).expect("the line tracks");
     let swing = swing_of(&walk);
     assert!(swing <= 1.0, "a joint swings {swing} rad");
 }
@@ -264,6 +277,7 @@ fn a_line_past_the_shoulders_near_gimbal_sweeps_no_joint_out_and_back() {
 #[test]
 fn a_line_no_descent_continues_has_no_plan() {
     let model = v2_right_arm();
+    let base = fixed_base(&model);
     let seed: JointVec = [
         1.8492735835567866,
         1.6619512835286385,
@@ -288,11 +302,11 @@ fn a_line_no_descent_continues_has_no_plan() {
     );
     assert!(
         model
-            .solve_ik(&model.base_pose(&end), ArmAnglePolicy::FromSeed, &seed)
+            .solve_ik(&base.base_pose(&end), ArmAnglePolicy::FromSeed, &seed)
             .is_some(),
         "the goal has a configuration"
     );
-    assert_eq!(plan_line(&model, &end, seed), None);
+    assert_eq!(plan_line(&model, &base, &end, seed), None);
 }
 
 // A move whose steps leave the line between their states: the walk halves them, and the hand
@@ -300,6 +314,7 @@ fn a_line_no_descent_continues_has_no_plan() {
 #[test]
 fn a_line_halves_the_steps_that_leave_the_line() {
     let model = v2_right_arm();
+    let base = fixed_base(&model);
     let seed: JointVec = [
         0.6184468721467242,
         1.7813815400246413,
@@ -322,8 +337,8 @@ fn a_line_halves_the_steps_that_leave_the_line() {
             0.18270058971218298,
         ],
     );
-    let walk = plan_line(&model, &end, seed).expect("the line tracks");
-    let (off_m, off_rad) = strays(&model, &walk, &model.root_ee_pose(&seed), &end);
+    let walk = plan_line(&model, &base, &end, seed).expect("the line tracks");
+    let (off_m, off_rad) = strays(&model, &walk, &model.root_ee_pose(&base, &seed), &end);
     assert!(
         off_m <= STRAY_M && off_rad <= STRAY_RAD,
         "the hand strays {off_m} m and {off_rad} rad"
@@ -344,6 +359,7 @@ fn drawn_unit(tc: &TestCase) -> Unit<Vector3<f64>> {
 fn drawn_move(tc: &TestCase) -> (Arm, JointVec, Isometry3<f64>) {
     let right: bool = tc.draw(gs::booleans());
     let model = if right { v2_right_arm() } else { v2_left_arm() };
+    let base = fixed_base(&model);
     let limits = model.limits();
     let mut seed: JointVec = std::array::from_fn(|i| {
         tc.draw(gs::floats().min_value(limits[i].lo).max_value(limits[i].hi))
@@ -366,7 +382,7 @@ fn drawn_move(tc: &TestCase) -> (Arm, JointVec, Isometry3<f64>) {
     let (direction, axis) = (drawn_unit(tc), drawn_unit(tc));
     let travel: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.5));
     let turn: f64 = tc.draw(gs::floats().min_value(0.0).max_value(0.8));
-    let start = model.root_ee_pose(&seed);
+    let start = model.root_ee_pose(&base, &seed);
     let end = Isometry3::from_parts(
         Translation3::from(start.translation.vector + direction.into_inner() * travel),
         UnitQuaternion::from_axis_angle(&axis, turn) * start.rotation,
@@ -379,11 +395,12 @@ fn drawn_move(tc: &TestCase) -> (Arm, JointVec, Isometry3<f64>) {
 #[hegel::test(test_cases = 200, seed = Some(69))]
 fn a_played_line_keeps_the_hand_on_the_line(tc: TestCase) {
     let (model, seed, end) = drawn_move(&tc);
-    let Some(walk) = plan_line(&model, &end, seed) else {
+    let base = fixed_base(&model);
+    let Some(walk) = plan_line(&model, &base, &end, seed) else {
         tc.event("no line");
         return;
     };
-    let (off_m, off_rad) = strays(&model, &walk, &model.root_ee_pose(&seed), &end);
+    let (off_m, off_rad) = strays(&model, &walk, &model.root_ee_pose(&base, &seed), &end);
     tc.target(off_m);
     assert!(
         off_m <= STRAY_M,
@@ -395,8 +412,10 @@ fn a_played_line_keeps_the_hand_on_the_line(tc: TestCase) {
     );
     let t0 = Instant::now();
     let traj = played(&walk, t0);
-    let landed =
-        model.root_ee_pose(&traj.sample(t0 + traj.clock().duration() + Duration::from_secs(1)));
+    let landed = model.root_ee_pose(
+        &base,
+        &traj.sample(t0 + traj.clock().duration() + Duration::from_secs(1)),
+    );
     let miss = pose_miss(&landed, &end);
     assert!(
         miss.position_m <= 1e-5 && miss.orientation_rad <= 1e-5,
