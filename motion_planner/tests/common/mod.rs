@@ -153,14 +153,15 @@ pub fn render(
     let chains: Vec<_> = OPENARM_V2
         .arms
         .iter()
-        .map(|arm| (arm.id, arm.geometry.mask(none)))
+        .map(|arm| (arm.id, arm.base, arm.geometry.mask(none)))
         .collect();
     let body = OPENARM_V2.body.mask(none);
     let fingers = arms.map(|arms| {
         BodyMask::of(
             BOTH.into_iter().flat_map(|side| {
-                let arm = &OPENARM_V2.arms[side].geometry;
-                let posed = arm.chain().at(&arms[side]);
+                let model = &OPENARM_V2.arms[side];
+                let arm = &model.geometry;
+                let posed = arm.chain().at(&model.base, &arms[side]);
                 OPENARM_V2
                     .own
                     .fingers(side, arm)
@@ -180,7 +181,7 @@ pub fn render(
     let parts: Vec<PlacedMask> = match (arms, &fingers) {
         (Some(arms), Some(fingers)) => chains
             .iter()
-            .map(|(side, mask)| mask.at(&arms[*side]))
+            .map(|(side, base, mask)| mask.at(base, &arms[*side]))
             .chain([fingers.placed(), body.placed()])
             .collect(),
         _ => Vec::new(),
@@ -261,8 +262,14 @@ pub fn along(from: &[f64; ARM_DOF], to: &[f64; ARM_DOF], t: f64) -> [f64; ARM_DO
 /// lies where the grasp point crosses two fifths of the way up, found by bisection. The
 /// table, and the share of the motion at which the grasp point crosses its top.
 pub fn table_across(under: &[f64; ARM_DOF], over: &[f64; ARM_DOF]) -> (Solid, f64) {
-    let left = OPENARM_V2.arms[LEFT].geometry.chain();
-    let hand = |q: &[f64; ARM_DOF]| left.root_ee_pose(q).translation.vector;
+    let left = &OPENARM_V2.arms[LEFT];
+    let hand = |q: &[f64; ARM_DOF]| {
+        left.geometry
+            .chain()
+            .root_ee_pose(&left.base, q)
+            .translation
+            .vector
+    };
     let (low, high) = (hand(under).z, hand(over).z);
     assert!(high - low > 0.15, "the hand rises from {low} to {high}");
     let height = low + (high - low) * 0.4;
@@ -722,7 +729,7 @@ pub async fn publish_arms_with_grippers_at(
                         &OPENARM_V2.arms[arm]
                             .geometry
                             .chain()
-                            .root_ee_pose(&arms[arm]),
+                            .root_ee_pose(&OPENARM_V2.arms[arm].base, &arms[arm]),
                     );
                     peppygen::consumed_topics::limb_state::limb_states::MessageGraspPointsItem {
                         position,

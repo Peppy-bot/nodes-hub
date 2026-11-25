@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use chain_kinematics::nalgebra::{Isometry3, Vector3};
-use chain_kinematics::{ChainSpec, JointKind, JointSelection, Tree};
+use chain_kinematics::{BaseFrame, ChainSpec, JointKind, JointSelection, Tree};
 use collision_geometry::chain::{BodyGeometry, CarriedPart, ChainGeometry, Rider, RiderBody};
 use frame_tree::{FrameName, FrameNameError};
 use motion_planning_core::{Arm, RiderOffTheArm};
@@ -41,6 +41,9 @@ pub struct ArmModel<const N: usize> {
     /// limb_motion enforces, and the collision pieces of its links. Its chain gives the
     /// grasp-point pose limb_state reports.
     pub geometry: ChainGeometry<N>,
+    /// Where the arm's base stands: the frame of every pose the node reads off its chain,
+    /// taken once from the chain's mount, which fixed joints alone make.
+    pub base: BaseFrame,
     /// The arm's joints, in limb_state's order.
     pub joint_names: Vec<String>,
     /// Every link the arm's first joint moves, its gripper's included.
@@ -150,6 +153,10 @@ fn arm_model<const N: usize>(
     )?;
     let tree = geometry.chain().tree();
     stands_fixed(tree, arm)?;
+    let base = geometry
+        .chain()
+        .base_frame_at(&[])
+        .expect("a base that stands fixed takes no mount positions");
     let closing_axis = closing_axis(tree, arm)?;
     Ok(ArmModel {
         id,
@@ -162,6 +169,7 @@ fn arm_model<const N: usize>(
         closing_axis,
         gripper_links: with_pieces(&geometry, moved_by(&geometry, N - 1)),
         geometry,
+        base,
     })
 }
 
@@ -284,7 +292,7 @@ fn built<const N: usize, const D: usize, const K: usize>(
 
 /// Refuses a finger of `fingers` that rides no joint of `arm`, naming the finger.
 fn on_the_arm<const N: usize>(arm: &ArmModel<N>, fingers: &[Rider]) -> Result<(), RiderOffTheArm> {
-    Arm::new(&arm.name, &arm.geometry)
+    Arm::new(&arm.name, &arm.geometry, &arm.base)
         .riding(fingers)
         .map(|_| ())
 }
@@ -316,7 +324,7 @@ fn with_pieces<const N: usize>(geometry: &ChainGeometry<N>, links: Vec<String>) 
 fn moved_by<const N: usize>(geometry: &ChainGeometry<N>, joint: usize) -> Vec<String> {
     let chain = geometry.chain();
     let tree = chain.tree();
-    let link = chain.at(&[0.0; N]).link_name(joint).to_string();
+    let link = chain.link_name(joint).to_string();
     let index = tree
         .link_index(&link)
         .expect("a link of the chain is a link of its tree");
@@ -674,8 +682,8 @@ pub(crate) mod tests {
                     .with_tool_link(&from.grasp_link)
                     .expect("the grasp link is the arm's tool");
             let bent = [0.3, 0.2, -0.4, 1.1, 0.5, -0.3, 0.7];
-            let planned = arm.geometry.chain().root_ee_pose(&bent);
-            let reported = closed_form.root_ee_pose(&bent);
+            let planned = arm.geometry.chain().root_ee_pose(&arm.base, &bent);
+            let reported = closed_form.root_ee_pose(&arm.base, &bent);
             assert!(
                 (planned.translation.vector - reported.translation.vector).norm() < 1e-12
                     && planned.rotation.angle_to(&reported.rotation) < 1e-12,

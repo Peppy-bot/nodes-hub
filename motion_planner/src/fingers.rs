@@ -40,6 +40,6 @@ pub fn with_held_objects<'a, const N: usize>(
 ) -> Vec<Rider<'a>> {
     fingers
         .into_iter()
-        .chain(scene.riders(&arm.grasp_link, &arm.geometry))
+        .chain(scene.riders(&arm.grasp_link, &arm.geometry, &arm.base))
         .collect()
 }

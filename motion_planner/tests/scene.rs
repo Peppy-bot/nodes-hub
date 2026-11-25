@@ -52,7 +52,10 @@ const GRASP_LINK: &str = "openarm_left_tcp";
 
 /// The pose of the left arm's grasp link with the arm at `q`.
 fn grasp_pose(q: &[f64; ARM_DOF]) -> Isometry3<f64> {
-    OPENARM_V2.arms[LEFT].geometry.chain().root_ee_pose(q)
+    OPENARM_V2.arms[LEFT]
+        .geometry
+        .chain()
+        .root_ee_pose(&OPENARM_V2.arms[LEFT].base, q)
 }
 
 /// The left gripper's links, which a held item may touch.
@@ -371,7 +374,7 @@ fn farthest_z(points: impl IntoIterator<Item = Point3<f64>>) -> f64 {
 /// The left gripper where the arm stands at `q`.
 fn left_gripper(q: &[f64; ARM_DOF]) -> Gripper {
     let arm = &OPENARM_V2.arms[LEFT];
-    let posed = arm.geometry.chain().at(q);
+    let posed = arm.geometry.chain().at(&arm.base, q);
     let to_grasp = grasp_pose(q).inverse();
     let fingers: Vec<Vec<Point3<f64>>> = OPENARM_V2
         .own
@@ -403,7 +406,7 @@ fn left_gripper(q: &[f64; ARM_DOF]) -> Gripper {
     assert!(width > 0.02, "the fingers' centers stand {width} m apart");
     let links: Vec<(&str, Point3<f64>)> = arm
         .geometry
-        .place(q)
+        .place(&arm.base, q)
         .pieces()
         .flat_map(|(link, piece)| {
             piece
@@ -835,7 +838,7 @@ async fn a_closed_mesh_about_the_arm_collides_and_an_open_one_is_refused() -> pe
     let (harness, _mocks) = start_without_camera(&arms(under_the_table(), right_ready())).await?;
     let corners: Vec<Point3<f64>> = OPENARM_V2.arms[LEFT]
         .geometry
-        .place(&under_the_table())
+        .place(&OPENARM_V2.arms[LEFT].base, &under_the_table())
         .pieces()
         .flat_map(|(_, piece)| piece.vertices().collect::<Vec<_>>())
         .collect();

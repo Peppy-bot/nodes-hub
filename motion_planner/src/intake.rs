@@ -25,6 +25,7 @@ pub fn robot_mask<'a, const N: usize, const K: usize>(
     let chains: Vec<PosedChain<'a, N>> = PerArm::<(), K>::ids()
         .map(|arm| PosedChain {
             geometry: &models[arm].geometry,
+            base: models[arm].base,
             joints: arms[arm],
             riders: &carried[arm],
         })
