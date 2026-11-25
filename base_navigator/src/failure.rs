@@ -12,7 +12,7 @@
 //! [`Unplaced`](control_core::robot_tree::Unplaced)), through
 //! [`TargetFailure`].
 
-use control_core::robot_tree;
+use control_core::robot_tree::{self, FailureName};
 use peppygen::exposed_actions::base_navigation::{
     back_up, drive_on_heading, navigate_to_pose, spin,
 };
@@ -76,14 +76,14 @@ impl From<FailureKind> for NavigationKind {
     }
 }
 
-impl From<NavigationKind> for navigate_to_pose::FailureKind {
-    fn from(kind: NavigationKind) -> Self {
-        match kind {
-            NavigationKind::Goal(kind) => kind.into(),
-            NavigationKind::Unreachable => Self::Unreachable,
-            NavigationKind::StartInCollision => Self::StartInCollision,
-            NavigationKind::NoPath => Self::NoPath,
-            NavigationKind::NotLocalized => Self::NotLocalized,
+impl FailureName for NavigationKind {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Goal(kind) => kind.name(),
+            Self::Unreachable => navigate_to_pose::FailureKind::Unreachable.as_str(),
+            Self::StartInCollision => navigate_to_pose::FailureKind::StartInCollision.as_str(),
+            Self::NoPath => navigate_to_pose::FailureKind::NoPath.as_str(),
+            Self::NotLocalized => navigate_to_pose::FailureKind::NotLocalized.as_str(),
         }
     }
 }
@@ -125,13 +125,27 @@ mod tests {
         (FailureKind::Blocked, "blocked"),
     ];
 
+    /// The kind a member gets for a failure of `kind`.
+    fn reached<K: FailureName, Member>(
+        kind: K,
+        parse: impl FnOnce(&str) -> Option<Member>,
+    ) -> Member {
+        robot_tree::Failure::new(kind, "").for_member(parse).0
+    }
+
     #[test]
     fn each_member_gets_the_shared_kind_of_the_same_name() {
         for (kind, name) in SHARED {
-            assert_eq!(navigate_to_pose::FailureKind::from(kind).as_str(), name);
-            assert_eq!(spin::FailureKind::from(kind).as_str(), name);
-            assert_eq!(drive_on_heading::FailureKind::from(kind).as_str(), name);
-            assert_eq!(back_up::FailureKind::from(kind).as_str(), name);
+            assert_eq!(
+                reached(kind, navigate_to_pose::FailureKind::parse).as_str(),
+                name
+            );
+            assert_eq!(reached(kind, spin::FailureKind::parse).as_str(), name);
+            assert_eq!(
+                reached(kind, drive_on_heading::FailureKind::parse).as_str(),
+                name
+            );
+            assert_eq!(reached(kind, back_up::FailureKind::parse).as_str(), name);
         }
     }
 
@@ -145,7 +159,10 @@ mod tests {
             (NavigationKind::Goal(FailureKind::Blocked), "blocked"),
         ];
         for (kind, name) in own {
-            assert_eq!(navigate_to_pose::FailureKind::from(kind).as_str(), name);
+            assert_eq!(
+                reached(kind, navigate_to_pose::FailureKind::parse).as_str(),
+                name
+            );
         }
     }
 

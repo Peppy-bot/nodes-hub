@@ -628,7 +628,10 @@ macro_rules! end_move {
                 )
                 .await
             }
-            Finish::Failed(failure) => $ctx.fail(failure.kind.into(), failure.message).await,
+            Finish::Failed(failure) => {
+                let (kind, message) = failure.for_member($action::FailureKind::parse);
+                $ctx.fail(kind, message).await
+            }
         }
     };
 }
@@ -689,7 +692,10 @@ async fn end_navigation(
             ctx.complete_cancelled(reason, record(located), driven_m, action_time)
                 .await
         }
-        Finish::Failed(failure) => ctx.fail(failure.kind.into(), failure.message).await,
+        Finish::Failed(failure) => {
+            let (kind, message) = failure.for_member(navigate_to_pose::FailureKind::parse);
+            ctx.fail(kind, message).await
+        }
     }
 }
 

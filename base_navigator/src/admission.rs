@@ -942,7 +942,7 @@ mod tests {
         let refused = admitted
             .as_ref()
             .err()
-            .map(|failure| (K::from(failure.kind), failure.message.clone()));
+            .map(|failure| failure.clone().for_member(K::parse));
         assert_eq!(
             refused.as_ref().map(|(kind, _)| *kind),
             map_earliest(c),
