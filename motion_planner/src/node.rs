@@ -278,7 +278,7 @@ fn grasp_pose<const N: usize, const K: usize>(
         .iter()
         .find(|arm| arm.grasp_link == link)
         .expect("the scene attaches objects to grasp links alone");
-    arm.geometry.chain().root_ee_pose(&arms[arm.id])
+    arm.geometry.chain().root_ee_pose(&arm.base, &arms[arm.id])
 }
 
 impl<const N: usize, const D: usize, const K: usize> Node<N, D, K> {
@@ -1607,7 +1607,9 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
         let arms = models
             .iter()
             .zip(&carried)
-            .map(|(model, riders)| Arm::new(&model.name, &model.geometry).riding(riders))
+            .map(|(model, riders)| {
+                Arm::new(&model.name, &model.geometry, &model.base).riding(riders)
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let arms = Arms::new(arms, Some(self_model));
         let grasp_links: Vec<&str> = models
@@ -2574,11 +2576,15 @@ fn standing_arms_fault<const N: usize, const D: usize, const K: usize>(
     PerArm::<(), K>::ids()
         .filter(|arm| *arm != moving)
         .find_map(|arm| {
-            let chain = node.arms[arm].geometry.chain();
+            let model = &node.arms[arm];
             (paths[arm].iter())
                 .filter(|held| held.target.reference == Reference::Robot)
                 .find_map(|held| {
-                    let error = held.target.error_at(chain, &taken.standing[arm]);
+                    let error = held.target.error_at(
+                        model.geometry.chain(),
+                        &model.base,
+                        &taken.standing[arm],
+                    );
                     let tolerance = held.target.tolerance_rad.get();
                     (error > tolerance).then(|| {
                         format!(
@@ -2608,7 +2614,10 @@ fn plan_group<'g, const N: usize, const D: usize, const K: usize, const G: usize
     let moving = group.arms();
     let samplers: Vec<IkGoalSampler<N>> = moving
         .iter()
-        .map(|arm| IkGoalSampler::new(node.arms[*arm].geometry.chain().clone()))
+        .map(|arm| {
+            let model = &node.arms[*arm];
+            IkGoalSampler::new(model.geometry.chain().clone(), &model.base)
+        })
         .collect();
     let goals = moving
         .iter()
@@ -2630,7 +2639,8 @@ fn plan_group<'g, const N: usize, const D: usize, const K: usize, const G: usize
     let standing = PerArm::<(), K>::ids()
         .filter(|arm| !moving.contains(arm))
         .flat_map(|arm| {
-            let posed = node.arms[arm].geometry.chain().at(&taken.standing[arm]);
+            let model = &node.arms[arm];
+            let posed = model.geometry.chain().at(&model.base, &taken.standing[arm]);
             taken.query.path_orientations[arm]
                 .iter()
                 .filter(|held| held.target.reference != Reference::Robot)
@@ -2742,9 +2752,10 @@ fn admit_cartesian<const N: usize, const D: usize, const K: usize>(
         (standing_at(&measured_arms(latest)?, &query.starts), None)
     };
     let standing = inside_limits(node, standing, &[query.arm])?;
+    let model = &node.arms[query.arm];
     let poses = query
         .poses
-        .at_start(node.arms[query.arm].geometry.chain(), &standing[query.arm]);
+        .at_start(model.geometry.chain(), &model.base, &standing[query.arm]);
     Ok(TakenCartesian {
         standing,
         poses,
@@ -2822,7 +2833,10 @@ fn cartesian<const N: usize, const D: usize, const K: usize>(
                 .map_err(|fault| PlanEnd::Failed(Kind::AttemptFailed, fault.to_string()))?
         }
         None => {
-            let arms = Arms::new(vec![Arm::new(&model.name, &model.geometry)], None);
+            let arms = Arms::new(
+                vec![Arm::new(&model.name, &model.geometry, &model.base)],
+                None,
+            );
             let unchecked = cartesian_request(&node.config, taken, Collisions::Unchecked, stop);
             cartesian_path(&arms, &unchecked)
         }
@@ -2846,7 +2860,8 @@ fn cartesian<const N: usize, const D: usize, const K: usize>(
         .waypoints
         .iter()
         .map(|q| {
-            let (position, orientation) = pose_arrays(&model.geometry.chain().root_ee_pose(q));
+            let (position, orientation) =
+                pose_arrays(&model.geometry.chain().root_ee_pose(&model.base, q));
             plan_cartesian_path::PlanCartesianPathResultWaypointsItem {
                 joint_positions: q.to_vec(),
                 position,
@@ -2891,7 +2906,8 @@ fn result_arm<const N: usize>(
         waypoints: after
             .iter()
             .map(|q| {
-                let (position, orientation) = pose_arrays(&arm.geometry.chain().root_ee_pose(q));
+                let (position, orientation) =
+                    pose_arrays(&arm.geometry.chain().root_ee_pose(&arm.base, q));
                 PlanJointPathResultArmsItemWaypointsItem {
                     joint_positions: q.to_vec(),
                     position,
@@ -3469,8 +3485,13 @@ mod tests {
         let node = started(&parameters(), false);
         measure_at(&node, SystemTime::UNIX_EPOCH, still());
         let grasp_link = node.arms[LEFT].grasp_link.as_str();
-        let chain = node.arms[LEFT].geometry.chain();
-        let (position, orientation) = pose_arrays(&chain.root_ee_pose(&still().arms[LEFT]));
+        let left = &node.arms[LEFT];
+        let (position, orientation) = pose_arrays(
+            &left
+                .geometry
+                .chain()
+                .root_ee_pose(&left.base, &still().arms[LEFT]),
+        );
         let goal = plan_cartesian_path::GoalRequestData {
             arm_name: "left_arm".to_string(),
             start_joint_positions: Vec::new(),
@@ -4279,7 +4300,8 @@ mod tests {
         let point = BOTH
             .into_iter()
             .flat_map(|arm| {
-                let posed = node.arms[arm].geometry.chain().at(&closed.arms[arm]);
+                let model = &node.arms[arm];
+                let posed = model.geometry.chain().at(&model.base, &closed.arms[arm]);
                 shut_fingers[arm]
                     .iter()
                     .flat_map(move |finger| {

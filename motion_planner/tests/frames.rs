@@ -61,7 +61,10 @@ const MOVED: [f64; 3] = [0.3, 0.0, 0.0];
 
 /// The grasp pose of `arm` of OpenArm v2 at `q`, in the robot frame.
 fn grasp(arm: ArmId, q: &[f64; ARM_DOF]) -> Isometry3<f64> {
-    OPENARM_V2.arms[arm].geometry.chain().root_ee_pose(q)
+    OPENARM_V2.arms[arm]
+        .geometry
+        .chain()
+        .root_ee_pose(&OPENARM_V2.arms[arm].base, q)
 }
 
 /// The node over the harness, with no camera, the arms at Ready, and a robot's tree whose
