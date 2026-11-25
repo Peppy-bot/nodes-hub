@@ -83,6 +83,14 @@ pub enum NodeError {
         source: srs_model::SrsError,
     },
 
+    #[error("place the base '{base}' of the {model} model's {arm}")]
+    ArmBase {
+        model: String,
+        arm: String,
+        base: String,
+        source: srs_model::MountError,
+    },
+
     #[error(transparent)]
     Claim(#[from] instance_lock::Error),
 
@@ -433,12 +441,22 @@ async fn bring_up(
         }
     })?;
     info!("model loaded ({model_id} {}, base '{base_link}')", arm.name);
+    // The arm's base stands fixed on an OpenArm, so its frame takes no mount
+    // positions; a mount with a joint that moves is refused here.
+    let base = model
+        .base_frame_at(&[])
+        .map_err(|source| NodeError::ArmBase {
+            model: model_id.to_owned(),
+            arm: arm.name.clone(),
+            base: base_link.clone(),
+            source,
+        })?;
 
     // Gravity acts along the root's -Z, so it is only correct if the URDF carries the
     // mount tree above base_link to orient that frame. We do not force one (a
     // base-rooted URDF legitimately evaluates gravity in the base frame), so log
     // which frame is in play: identity mount means base_link is the URDF root.
-    if model.base_from_root() == Isometry3::identity() {
+    if base.base_from_root() == Isometry3::identity() {
         warn!(
             "no root->base mount tree above '{base_link}': gravity/Coriolis evaluated in \
              the base frame (correct only if base_link's frame is gravity-aligned)"
@@ -576,6 +594,7 @@ async fn bring_up(
         arm.clone(),
         cfg,
         model,
+        base,
         wiring,
         control::Signals {
             started: control_started_tx,
