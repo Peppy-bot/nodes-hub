@@ -23,8 +23,8 @@ use peppylib::runtime::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
-use crate::actions::COORDINATOR;
-use crate::coordinator::CoordinatorRequest;
+use arm_control_core::actions::COORDINATOR;
+use arm_control_core::coordinator::CoordinatorRequest;
 
 /// Hand a stop to the coordinator, which ends the moves at the start of its
 /// next tick, and return the limbs it stopped, or why it could not, the

@@ -1,5 +1,6 @@
-//! Every publisher the backbone owns, and the one path that stamps, builds,
-//! publishes and reports a message. (Peppy vocabulary throughout: a *publisher*
+//! Every publisher the backbone owns, the one path that stamps, builds,
+//! publishes and reports a message, and the coordination loop's output port
+//! over them ([`Outputs`]). (Peppy vocabulary throughout: a *publisher*
 //! sends on a topic; a pairing *slot* carries one direction of a pairing's two
 //! one-way streams to its one *peer*; "wire" below means the encoded message
 //! on the transport, nothing else.)
@@ -18,10 +19,15 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use arm_control_core::outputs::{LimbStateSnapshot, Outputs};
+use arm_control_core::robot::ARMS;
+use arm_control_core::streams::GripperState;
+use arm_control_core::types::limb_names;
 use control_core::geometry::pose_arrays;
+use control_core::node_clock::wire_from_ns;
 use control_core::robot_tree::RobotTree;
 use control_core::throttle::{LOG_WINDOW, Throttle};
-use frame_tree::{MovingMessage, Publisher as TreePublisher, Stamp};
+use frame_tree::{MovingMessage, Publisher as TreePublisher};
 use peppygen::NodeRunner;
 use peppygen::emitted_topics::collision_status::collision_status;
 use peppygen::emitted_topics::limb_state::limb_states;
@@ -31,22 +37,19 @@ use peppygen::paired_topics::{
     leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper, right_arm, right_gripper,
 };
 use peppylib::{Payload, TopicPublisher};
-use robot_description::PerArm;
+use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
 use tracing::{error, warn};
 
-use crate::robot::ARMS;
-use crate::streams::GripperState;
+use crate::clock;
 use crate::transforms::JointTransforms;
-use crate::types::limb_names;
 
 /// Now on this instance's bound clock: the timeline its messages are
 /// stamped and aged on, and the time of each measurement a report gives.
 /// Errors until the clock delivers its first tick.
-pub(crate) fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(Stamp::from_nanos(ns).time())
+fn clock_now() -> Result<SystemTime, String> {
+    clock::now_ns().map(wire_from_ns)
 }
 
 /// A joint vector slot: `joint_setpoints` downstream and `joint_states`
@@ -85,17 +88,6 @@ type LimbStateBuild = fn(
 /// in its parent frame, and when they all started.
 type TransformsBuild =
     fn(SystemTime, Vec<transforms::MessageTransformsItem>, SystemTime) -> peppygen::Result<Payload>;
-
-/// One whole-robot state snapshot, gathered by the coordinator at the readout
-/// cadence: every limb's measured joints, grasp-point pose, and gripper
-/// opening, in place order like every [`PerArm`], and the time it holds at,
-/// the newest of the arms' joint-state times.
-pub struct LimbStateSnapshot {
-    pub joints: PerArm<JointVec, ARMS>,
-    pub poses: PerArm<Isometry3<f64>, ARMS>,
-    pub openings: PerArm<f64, ARMS>,
-    pub measured_at: SystemTime,
-}
 
 /// One outbound slot: its declared publisher, that slot's generated
 /// `build_message`, and the phrase naming it in a log line.
@@ -304,17 +296,17 @@ impl<Build> Publisher<Build> {
 /// Every publisher the coordination loop owns, declared once at bringup.
 pub struct Publishers {
     /// The governed joint setpoints, one per paired arm.
-    pub arm_setpoints: PerArm<Publisher<JointBuild>, ARMS>,
+    arm_setpoints: PerArm<Publisher<JointBuild>, ARMS>,
     /// The governed gripper opening fractions, one per paired gripper.
-    pub gripper_setpoints: PerArm<Publisher<OpeningBuild>, ARMS>,
+    gripper_setpoints: PerArm<Publisher<OpeningBuild>, ARMS>,
     /// Each arm's measured state, relayed up its leader slot so the leading
     /// node sees the same back-channel a follower gives the backbone.
-    pub arm_states: PerArm<Publisher<JointBuild>, ARMS>,
+    arm_states: PerArm<Publisher<JointBuild>, ARMS>,
     /// Each gripper's measured state, relayed up its leader slot.
-    pub gripper_states: PerArm<Publisher<ApertureBuild>, ARMS>,
+    gripper_states: PerArm<Publisher<ApertureBuild>, ARMS>,
     /// Each arm's measured end-effector pose, relayed up its Cartesian leader
     /// slot in pose mode (an unpaired slot is a no-op).
-    pub arm_pose_states: PerArm<Publisher<PoseBuild>, ARMS>,
+    arm_pose_states: PerArm<Publisher<PoseBuild>, ARMS>,
     /// The governor proximity readout, on its contract-backed topic.
     status: Publisher<StatusBuild>,
     /// The whole-robot state snapshot, on its contract-backed topic.
@@ -438,10 +430,32 @@ impl Publishers {
             .await?,
         })
     }
+}
 
-    /// Publish the operator readout: the nearest checked pair's signed distance
-    /// and link names, plus the governor's disposition of the commanded motion.
-    pub async fn send_status(
+impl Outputs for Publishers {
+    async fn send_arm_setpoint(&self, arm: ArmId, positions: &JointVec, velocities: &JointVec) {
+        self.arm_setpoints[arm].send(positions, velocities).await;
+    }
+
+    async fn send_gripper_setpoint(&self, arm: ArmId, opening: f64, max_effort: Option<f64>) {
+        self.gripper_setpoints[arm].send(opening, max_effort).await;
+    }
+
+    async fn relay_arm_state(&self, arm: ArmId, positions: &JointVec, velocities: &JointVec) {
+        self.arm_states[arm].send(positions, velocities).await;
+    }
+
+    async fn relay_arm_pose(&self, arm: ArmId, measured_at: SystemTime, pose: &Isometry3<f64>) {
+        self.arm_pose_states[arm]
+            .send(&self.robot_frame, measured_at, pose)
+            .await;
+    }
+
+    async fn relay_gripper_state(&self, arm: ArmId, measured: &GripperState) {
+        self.gripper_states[arm].send(measured).await;
+    }
+
+    async fn send_status(
         &self,
         distance: f64,
         link_a: String,
@@ -454,16 +468,11 @@ impl Publishers {
             .await;
     }
 
-    /// The robot frame, which every measured pose this node publishes is in.
-    pub fn robot_frame(&self) -> &str {
-        &self.robot_frame
-    }
-
     /// Publish one whole-robot state snapshot, then the transforms of the
     /// joints it measures under the same timestamp, which the robot's tree
     /// takes as they are published, so a command in a link the backbone
     /// measures is placed by them.
-    pub async fn send_limb_states(&self, snapshot: &LimbStateSnapshot) {
+    async fn send_limb_states(&self, snapshot: &LimbStateSnapshot) {
         let Some(timestamp) = self.limb_states.send(&self.robot_frame, snapshot).await else {
             return;
         };

@@ -21,7 +21,7 @@ use camera_core::pinhole::{DepthModel, Pinhole, UnknownDepthModel};
 use robot_description::chain_kinematics::Tree;
 use robot_description::{ArmId, PerArm, RobotDescription};
 use srs_model::nalgebra::{Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
-use srs_model::{Arm, ArmAnglePolicy, JointVec};
+use srs_model::{Arm, ArmAnglePolicy, BaseFrame, JointVec};
 use workspace_core::design::{
     self, Positions, PositionsAnswer, PositionsReach, ReachMemo, SurfaceAnswer, SurfaceHeight,
     SurfaceReach, ViewCheck,
@@ -30,7 +30,7 @@ use workspace_core::reach::{self as rule, ArmSolver, Attempt, Solves, Unobstruct
 use workspace_core::surface_block::ArmBodies;
 use workspace_core::{Camera, CameraFacts, Depth, Limits, REACH_TOLERANCE, Reach};
 
-use crate::robot::{ARMS, LIMBS};
+use arm_control_core::robot::{ARMS, LIMBS};
 
 /// Why the design gives the workspace no one perception camera it can place.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -184,6 +184,8 @@ fn grasp_pose(target: [f64; 3], rotation: [f64; 9]) -> Isometry3<f64> {
 /// if it has one, and the reach of the surfaces measured last.
 pub struct Workspace {
     arms: PerArm<Arm, ARMS>,
+    /// Where each arm's base stands, the frame its root-frame reads take.
+    bases: PerArm<BaseFrame, ARMS>,
     ready: PerArm<JointVec, ARMS>,
     bodies: Mutex<ArmBodies>,
     perception_camera: Option<PerceptionCamera>,
@@ -192,17 +194,21 @@ pub struct Workspace {
 
 impl Workspace {
     /// The workspace of the robot whose arms are `arms`, each built from its
-    /// arm of `description`, whose Ready posture is `ready` and whose arm
-    /// bodies are `bodies`, with the cameras of `description`. A design with
-    /// more than one camera that could be its perception camera is refused.
+    /// arm of `description` with its base at its frame of `bases`, the frame
+    /// [`Arm::base_frame_at`] gives at the mount's positions, whose Ready posture
+    /// is `ready` and whose arm bodies are `bodies`, with the cameras of
+    /// `description`. A design with more than one camera that could be its
+    /// perception camera is refused.
     pub fn new(
         arms: PerArm<Arm, ARMS>,
+        bases: &PerArm<BaseFrame, ARMS>,
         ready: &PerArm<JointVec, ARMS>,
         bodies: ArmBodies,
         description: &'static RobotDescription,
     ) -> Result<Self, PerceptionCameraError> {
         Ok(Self {
             arms,
+            bases: *bases,
             ready: *ready,
             bodies: Mutex::new(bodies),
             perception_camera: PerceptionCamera::of(description)?,
@@ -281,6 +287,7 @@ impl Workspace {
     fn solver(&self) -> DesignSolver<'_> {
         DesignSolver {
             arms: &self.arms,
+            bases: &self.bases,
             ready: &self.ready,
         }
     }
@@ -290,6 +297,7 @@ impl Workspace {
 /// closed-form inverse kinematics of each arm, seeded at its Ready posture.
 struct DesignSolver<'w> {
     arms: &'w PerArm<Arm, ARMS>,
+    bases: &'w PerArm<BaseFrame, ARMS>,
     ready: &'w PerArm<JointVec, ARMS>,
 }
 
@@ -305,7 +313,7 @@ impl ArmSolver for DesignSolver<'_> {
     }
 
     fn arm_base(&self, arm: usize) -> [f64; 3] {
-        let base = self.arms[ArmId::new(arm)].root_pose(&Isometry3::identity());
+        let base = self.bases[ArmId::new(arm)].root_pose(&Isometry3::identity());
         base.translation.vector.into()
     }
 
@@ -319,9 +327,9 @@ impl ArmSolver for DesignSolver<'_> {
     /// How far short of `target` the arm stops its grasp point in any
     /// orientation, its joint limits aside ([`Arm::position_shortfall`]).
     fn position_shortfall(&mut self, arm: usize, target: [f64; 3]) -> f64 {
-        let model = &self.arms[ArmId::new(arm)];
+        let id = ArmId::new(arm);
         let point = Isometry3::translation(target[0], target[1], target[2]);
-        model.position_shortfall(&model.base_pose(&point).translation.vector)
+        self.arms[id].position_shortfall(&self.bases[id].base_pose(&point).translation.vector)
     }
 
     /// The exact solver, seeded at the Ready posture, finds an in-limit
@@ -331,11 +339,11 @@ impl ArmSolver for DesignSolver<'_> {
     /// orientation ([`Arm::solve_ik_within`]).
     fn reach_pose(&mut self, arm: usize, target: [f64; 3], rotation: [f64; 9]) -> Option<Attempt> {
         let id = ArmId::new(arm);
-        let (model, seed) = (&self.arms[id], &self.ready[id]);
-        let grasp = model.base_pose(&grasp_pose(target, rotation));
+        let (model, base, seed) = (&self.arms[id], &self.bases[id], &self.ready[id]);
+        let grasp = base.base_pose(&grasp_pose(target, rotation));
         let solution =
             model.solve_ik_within(&grasp, REACH_TOLERANCE, ArmAnglePolicy::FromSeed, seed)?;
-        let reached = model.root_ee_pose(&solution.q);
+        let reached = model.root_ee_pose(base, &solution.q);
         Some(Attempt {
             joints: solution.q.to_vec(),
             grasp_point: reached.translation.vector.into(),
@@ -356,12 +364,19 @@ mod tests {
 
     use robot_description::states;
 
-    use crate::test_support::{
-        LEFT, RIGHT, V1, V2, arm_bodies, bundled_arm, description, postures,
+    use arm_control_core::test_support::{
+        LEFT, RIGHT, V1, V2, bundled_arm, description, fixed_base, postures,
     };
+
+    use crate::test_support::arm_bodies;
 
     fn arms(model: &str) -> PerArm<Arm, ARMS> {
         PerArm::from_fn(|arm| bundled_arm(model, arm))
+    }
+
+    /// Where the base of each of `arms` stands, each fixed on an OpenArm.
+    fn bases(arms: &PerArm<Arm, ARMS>) -> PerArm<BaseFrame, ARMS> {
+        PerArm::from_fn(|arm| fixed_base(&arms[arm]))
     }
 
     /// The grasps at `target`, in the robot frame, in the 16 grasp orientations.
@@ -407,7 +422,7 @@ mod tests {
             .into_iter()
             .flat_map(|pose| {
                 arms.iter()
-                    .map(move |arm| arm.reach_shortfall(&arm.base_pose(&pose)))
+                    .map(move |arm| arm.reach_shortfall(&fixed_base(arm).base_pose(&pose)))
             })
             .fold(f64::INFINITY, f64::min)
     }
@@ -428,7 +443,7 @@ mod tests {
     ) -> Option<Solution> {
         let model = &arms[arm];
         model.solve_ik(
-            &model.base_pose(pose),
+            &fixed_base(model).base_pose(pose),
             ArmAnglePolicy::FromSeed,
             &postures(V2, states::READY)[arm],
         )
@@ -446,8 +461,11 @@ mod tests {
     }
 
     fn workspace(model: &str) -> Workspace {
+        let arms = arms(model);
+        let bases = bases(&arms);
         Workspace::new(
-            arms(model),
+            arms,
+            &bases,
             &postures(model, states::READY),
             arm_bodies(model),
             description(model),
@@ -503,7 +521,8 @@ mod tests {
                 else {
                     continue;
                 };
-                let reached = model.root_pose(&model.at(&solution.q).ee_pose());
+                let base = fixed_base(model);
+                let reached = base.root_pose(&model.at(&base, &solution.q).ee_pose());
                 let position = reached.translation.vector;
                 assert!(
                     (position - Vector3::from(target)).norm() < 1e-6,
@@ -698,8 +717,10 @@ mod tests {
             !an_arm_solves_exactly(&arms, grasp_poses(target)),
             "no arm takes a grasp exactly"
         );
+        let bases = bases(&arms);
         let workspace = Workspace::new(
             arms,
+            &bases,
             &postures(V2, states::READY),
             arm_bodies(V2),
             description(V2),

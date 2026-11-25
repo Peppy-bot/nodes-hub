@@ -15,7 +15,7 @@ use frame_tree::{MessageError, MovingMessage};
 use robot_description::{LinkTransform, LinkTransformError, PerArm, RobotDescription};
 use srs_model::JointVec;
 
-use crate::robot::ARMS;
+use arm_control_core::robot::ARMS;
 
 /// Why the transforms of a snapshot make no message.
 #[derive(Debug, thiserror::Error)]
@@ -106,8 +106,8 @@ mod tests {
     use srs_model::nalgebra::Isometry3;
 
     use super::*;
-    use crate::robot::LIMBS;
-    use crate::test_support::{V1, V2, bundled_arm, description};
+    use arm_control_core::robot::LIMBS;
+    use arm_control_core::test_support::{V1, V2, bundled_arm, description, fixed_base};
 
     /// When the transforms of the tests start: a time of its own, apart from
     /// [`MEASURED`].
@@ -178,7 +178,8 @@ mod tests {
             .expect("the transforms of a measurement within the joints' limits");
         for arm in PerArm::<(), ARMS>::ids() {
             let built = bundled_arm(model, arm);
-            let reported = built.root_pose(&built.at(&joints[arm]).ee_pose());
+            let base = fixed_base(&built);
+            let reported = base.root_pose(&built.at(&base, &joints[arm]).ee_pose());
             let grasp_link = &description.arms()[arm.place()].grasp_link;
             let composed = place_of(grasp_link, &message, description);
             let miss = (composed.translation.vector - reported.translation.vector).norm();
