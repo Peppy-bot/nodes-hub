@@ -47,7 +47,10 @@ fn path_through(poses: &[Isometry3<f64>], avoid_collisions: bool) -> GoalRequest
 
 /// The grasp point's pose with the left arm at `q`.
 fn hand(q: &[f64; ARM_DOF]) -> Isometry3<f64> {
-    OPENARM_V2.arms[LEFT].geometry.chain().root_ee_pose(q)
+    OPENARM_V2.arms[LEFT]
+        .geometry
+        .chain()
+        .root_ee_pose(&OPENARM_V2.arms[LEFT].base, q)
 }
 
 /// `pose` moved `m` along z, its orientation kept.

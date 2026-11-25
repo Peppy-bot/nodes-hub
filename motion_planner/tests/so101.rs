@@ -113,7 +113,11 @@ fn chain() -> Chain<ARM_DOF> {
 }
 
 fn tool_pose(q: &[f64; ARM_DOF]) -> Isometry3<f64> {
-    chain().root_ee_pose(q)
+    let chain = chain();
+    let base = chain
+        .base_frame_at(&[])
+        .expect("SO-101's arm stands on fixed joints");
+    chain.root_ee_pose(&base, q)
 }
 
 fn tool_point(q: &[f64; ARM_DOF]) -> [f64; 3] {

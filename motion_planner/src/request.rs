@@ -243,16 +243,17 @@ pub enum CartesianPoses {
 }
 
 impl CartesianPoses {
-    /// The poses in the robot frame, the arm of `chain` at `start`.
+    /// The poses in the robot frame, the arm of `chain` at `start`, its base at `base`.
     pub fn at_start<const N: usize>(
         &self,
         chain: &chain_kinematics::Chain<N>,
+        base: &chain_kinematics::BaseFrame,
         start: &[f64; N],
     ) -> Vec<Isometry3<f64>> {
         match self {
             Self::Robot(poses) => poses.clone(),
             Self::Link { frame, poses } => {
-                let link = ChainFrame::from(*frame).pose_at(&chain.at(start));
+                let link = ChainFrame::from(*frame).pose_at(&chain.at(base, start));
                 poses.iter().map(|pose| link * pose).collect()
             }
         }
@@ -1034,9 +1035,8 @@ fn frame_of<const N: usize>(arm: &ArmModel<N>, fingers: &[Rider], link: &str) ->
     }
     let chain = arm.geometry.chain();
     let tree = chain.tree();
-    let posed = chain.at(&[0.0; N]);
     (0..N).find_map(|segment| {
-        let carrier = posed.link_name(segment);
+        let carrier = chain.link_name(segment);
         let offset = if carrier == link {
             Isometry3::identity()
         } else {
@@ -2047,10 +2047,11 @@ mod tests {
         in_the_hand.waypoints[0].position = [0.0, 0.0, 0.05];
         in_the_hand.waypoints[0].orientation = [0.0, 0.0, 0.0, 1.0];
         let query = parse_cartesian_goal(&in_the_hand).expect("a query");
-        let chain = arms()[LEFT].geometry.chain();
+        let left = &arms()[LEFT];
+        let chain = left.geometry.chain();
         let start = [0.2; ARM_DOF];
-        let hand = chain.root_ee_pose(&start);
-        let [placed] = query.poses.at_start(chain, &start)[..] else {
+        let hand = chain.root_ee_pose(&left.base, &start);
+        let [placed] = query.poses.at_start(chain, &left.base, &start)[..] else {
             panic!("one pose");
         };
         let expected = hand * Isometry3::translation(0.0, 0.0, 0.05);
