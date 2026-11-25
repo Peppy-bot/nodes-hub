@@ -1,11 +1,13 @@
 //! The node's clock, which the wait of each command's placement by the robot's tree
 //! reads: the wall clock, or the simulation clock the launcher binds the node to, fed the
-//! ticks of its domain.
+//! ticks of its domain; and the clock peppy's runtime binds the node to, as
+//! control_core's `RuntimeClock` ([`now_ns`]): the stamp of each message, and the time of
+//! a result that has no measurement.
 
 use std::sync::Arc;
 
 use control_core::fault::Fault;
-use control_core::node_clock::{NodeClock, follow_ticks};
+use control_core::node_clock::{NodeClock, follow_ticks, runtime_now};
 use peppygen::NodeRunner;
 use peppylib::messaging::TopicBuffer;
 use peppylib::runtime::CancellationToken;
@@ -43,6 +45,12 @@ pub(crate) async fn node_clock(
 /// that `stopping` cancels.
 fn clock_closed(fault: Fault, stopping: CancellationToken) -> impl FnOnce() {
     move || fault.raise(CLOCK_CLOSED, || stopping.cancel())
+}
+
+/// The clock peppy's runtime binds the node to, now in nanoseconds, or why it gives no
+/// time ([`RuntimeClock`](control_core::node_clock::RuntimeClock)).
+pub(crate) fn now_ns() -> Result<i64, String> {
+    runtime_now(peppygen::clock::now_ns())
 }
 
 #[cfg(test)]

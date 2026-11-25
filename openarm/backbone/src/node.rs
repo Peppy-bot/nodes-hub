@@ -3,13 +3,22 @@
 //! the self-collision governor from its description, wires the channels, and spawns
 //! the services answered from bringup (workspace) plus the
 //! readiness-gated coordination loop, every action handler and every stream
-//! listener. All motion and stream logic lives in the sibling modules; this is only
-//! the assembly.
+//! listener. All motion logic lives in arm_control_core and all stream logic in the
+//! sibling modules; this is only the assembly.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use arm_control_core::coordinator::{self, ArmChannels};
+use arm_control_core::governor;
+use arm_control_core::liveness;
+use arm_control_core::path_checks::PathChecks;
+use arm_control_core::planner::{PathGuard, PlanConfig, Planner};
+use arm_control_core::robot::{self, ARMS, LIMBS};
+use arm_control_core::streams::LeaderActivity;
+use arm_control_core::types::limb_names;
+use arm_control_core::upstream::{UnknownUpstreamMode, UpstreamMode};
 use control_core::fault::Fault;
 use control_core::move_slot::MoveSlot;
 use control_core::positive_finite::{NotPositiveFinite, PositiveFinite};
@@ -32,20 +41,12 @@ use workspace_core::surface_block::ArmBodies;
 
 use crate::actions;
 use crate::clock;
-use crate::coordinator::{self, ArmChannels};
 use crate::follow::follow_tree;
-use crate::governor;
 use crate::identity;
-use crate::liveness;
-use crate::path_checks::PathChecks;
-use crate::planner::{PathGuard, PlanConfig, Planner};
-use crate::robot::{self, ARMS, LIMBS};
+use crate::publish::Publishers;
 use crate::startup;
 use crate::streams;
-use crate::streams::LeaderActivity;
 use crate::transforms::JointTransforms;
-use crate::types::limb_names;
-use crate::upstream::UpstreamMode;
 use crate::workspace::Workspace;
 use crate::workspace_service;
 
@@ -109,12 +110,18 @@ pub enum NodeError {
     OtherDescription(#[from] OtherDescription),
 
     #[error(transparent)]
-    UpstreamMode(#[from] crate::upstream::UnknownUpstreamMode),
+    UpstreamMode(#[from] UnknownUpstreamMode),
 
     #[error("build the model of {arm}")]
     ArmModel {
         arm: &'static str,
         source: srs_model::SrsError,
+    },
+
+    #[error("place the base of {arm}")]
+    ArmBase {
+        arm: &'static str,
+        source: srs_model::MountError,
     },
 
     #[error("create a scratch dir for the collision meshes")]
@@ -441,6 +448,18 @@ fn run(
     };
     let models = build_arms()?;
     info!("arm models loaded");
+    // Where each arm's base stands: an OpenArm's arms stand on fixed joints, so each
+    // frame takes no mount positions, and a mount with a joint that moves is refused
+    // here. The planners and the workspace read their poses in these frames.
+    let bases = PerArm::from_fn(|arm| {
+        models[arm]
+            .base_frame_at(&[])
+            .map_err(|source| NodeError::ArmBase {
+                arm: LIMBS.arm_name(arm),
+                source,
+            })
+    })
+    .transpose()?;
 
     // The collision model reads the description and the meshes on disk; the file-based
     // builder reads the meshes the bundled model holds, written into a per-process
@@ -480,7 +499,13 @@ fn run(
     // own (the planners own theirs), its ready posture and its perception
     // camera: a design with more than one candidate stops bringup here.
     let bodies = ArmBodies::new(description, meshes_dir)?;
-    let workspace = Arc::new(Workspace::new(build_arms()?, &ready, bodies, description)?);
+    let workspace = Arc::new(Workspace::new(
+        build_arms()?,
+        &bases,
+        &ready,
+        bodies,
+        description,
+    )?);
 
     // The transforms of the joints the coordinator measures, every one
     // started now, at the bringup a process runs once.
@@ -505,8 +530,10 @@ fn run(
         limits,
         start_tolerance_rad: start_tolerance.get(),
         robot_frame,
+        clock: clock::now_ns,
     };
-    let planners = models.map(|arm, model| Planner::new(arm, model, plan_cfg(limits[arm])));
+    let planners =
+        models.map(|arm, model| Planner::new(arm, model, &bases[arm], plan_cfg(limits[arm])));
 
     // Per-arm channels. Listeners fill the watch slots; action handlers send
     // accepted goals; the coordinator reads all of it and, while a move runs,
@@ -581,25 +608,30 @@ fn run(
         // streams governed setpoints once both arms report) and the action
         // handlers are all meant to run for the life of the node.
         let mut set = JoinSet::new();
-        set.spawn(coordinator::run(
-            runner.clone(),
-            governor,
-            planners,
-            channels,
-            request_rx,
-            PathChecks::new(path_checker),
-            config_rx,
-            joint_transforms,
-            tree,
-            coordinator::RunConfig {
-                cycle_period,
-                stale_limit,
-                follower_state_rate_hz,
-                velocity_filter_cutoff_hz,
-                upstream_mode,
-            },
-            token.clone(),
-        ));
+        let coordinating = runner.clone();
+        let stopping = token.clone();
+        set.spawn(async move {
+            let publishers = Publishers::declare(&coordinating, joint_transforms, tree).await?;
+            coordinator::run(
+                publishers,
+                governor,
+                planners,
+                channels,
+                request_rx,
+                PathChecks::new(path_checker),
+                config_rx,
+                coordinator::RunConfig {
+                    cycle_period,
+                    stale_limit,
+                    follower_state_rate_hz,
+                    velocity_filter_cutoff_hz,
+                    upstream_mode,
+                },
+                async move { stopping.cancelled().await },
+            )
+            .await;
+            Ok::<_, peppygen::Error>(())
+        });
         set.spawn(actions::arm::run_move_arm_joints(
             runner.clone(),
             goal_txs.clone(),
@@ -627,12 +659,12 @@ fn run(
         // The limbs the posture moves claim and command: move_to_ready the
         // arms alone, and move_to_home the grippers, which it closes, then
         // the arms.
-        let posture_arms = actions::postures::Limbs {
+        let posture_arms = arm_control_core::actions::postures::Limbs {
             goal_txs,
             move_slots,
             activity: arm_activity.clone(),
         };
-        let posture_grippers = actions::postures::Limbs {
+        let posture_grippers = arm_control_core::actions::postures::Limbs {
             goal_txs: gripper_goal_txs.clone(),
             move_slots: gripper_move_slots.clone(),
             activity: gripper_activity.clone(),
