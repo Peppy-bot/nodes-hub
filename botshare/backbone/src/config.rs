@@ -1,15 +1,16 @@
 //! What the node runs on: its parameters, parsed once at setup ([`BaseParameters`]),
 //! the limits of the base's motion along x and of its turn, linear_limits and
 //! angular_limits as describe_base answers them and base_state's limiter
-//! holds every velocity to, the rest
-//! velocity, and the odometry's window; and, once the robot's initializer
-//! names the robot's model, the model's base ([`BaseModel`]) with them
-//! ([`BaseConfig`]): the wheel geometry and the odometry it starts from, the
-//! rest bounds the geometry gives the rest velocity ([`RestBounds`]), and the
-//! outline; and from the limits and the rest bounds, linear_limits and
-//! angular_limits as describe_base answers them and drive_states carries them
-//! ([`MotionLimits`]). A launch with a value the node cannot run on is refused
-//! at setup, by parameter name.
+//! holds every velocity to, the axes as move_base plans and steers along them,
+//! each way floored at the node's slowest turn rate and drive speeds
+//! ([`MoveAxes`]), the rest velocity, and the odometry's window; and, once
+//! the robot's initializer names the robot's model, the model's base
+//! ([`BaseModel`]) with them ([`BaseConfig`]): the wheel geometry and the
+//! odometry it starts from, the rest bounds the geometry gives the rest
+//! velocity ([`RestBounds`]), and the outline; and from the limits and the
+//! rest bounds, linear_limits and angular_limits as describe_base answers
+//! them and drive_states carries them ([`MotionLimits`]). A launch with a
+//! value the node cannot run on is refused at setup, by parameter name.
 
 use std::num::NonZeroUsize;
 use std::time::{Duration, SystemTime};
@@ -24,7 +25,10 @@ use control_core::time::{SecondsParameterError, duration_parameter, seconds, wai
 use peppygen::Parameters;
 
 use crate::model::{BaseModel, BundledBase, ModelError};
-use crate::move_control::AxisProfile;
+use crate::move_control::{
+    AxisProfile, MoveAxes, NAV2_GOAL_YAW_TOLERANCE_RAD, Way, finer_than, leg_floor, shown_finest,
+    shown_largest,
+};
 use crate::transforms::JointTransforms;
 
 /// A parameter the node cannot run on.
@@ -33,6 +37,17 @@ pub enum ConfigError {
     #[error("parameter {name}")]
     NotPositive {
         name: &'static str,
+        #[source]
+        source: NotPositiveFinite,
+    },
+    /// A floor of move_base's turn or drive, `example` the Nav2 default of
+    /// the same floor.
+    #[error(
+        "parameter {name}: move_base's turns and drives command at least their floor until they reach their end, so give {name} above 0, such as {example}"
+    )]
+    FloorNotPositive {
+        name: &'static str,
+        example: &'static str,
         #[source]
         source: NotPositiveFinite,
     },
@@ -57,12 +72,100 @@ pub enum ConfigError {
         "parameter angular_limits: move_base turns the base the shorter way, so give angular_limits a min_rate below 0 and a max_rate above 0"
     )]
     OneWayTurn,
+    /// A way move_base moves the base whose fastest speed, `speed` (a
+    /// magnitude), lies above 0 and within its axis's `deadband`.
+    #[error(
+        "parameter {}: move_base's legs that way command at most {speed} in magnitude, which base_state's limiter executes as 0 within the deadband of {deadband}, so give {}",
+        .way.parameter(),
+        .way.taken(*.deadband)
+    )]
+    DeadWay {
+        way: WayLimit,
+        speed: f64,
+        deadband: f64,
+    },
     #[error("parameter smoothing_frequency_hz")]
     Smoothing(#[source] LimiterError),
+    /// The overshoot bound of a turn at its floor, `overshoot` as a refusal
+    /// shows it ([`shown_finest`]), past Nav2's default goal yaw tolerance
+    /// ([`NAV2_GOAL_YAW_TOLERANCE_RAD`]), and `largest`, the fastest floor
+    /// whose bound lies within it ([`AxisProfile::fastest_floor_within`]), as
+    /// a refusal shows it ([`shown_largest`]): a min_turn_rate_rad_s of at
+    /// most that, above the deadband, is taken. Each other way it names to
+    /// shorten the bound, a step at the floor and the limiter's stop from it,
+    /// shortens it under its condition.
+    #[error(
+        "parameter min_turn_rate_rad_s: a move_base turn at its floor comes to rest up to {overshoot} rad past its end at smoothing_frequency_hz, angular_limits and min_turn_rate_rad_s, past {most} rad, Nav2's default goal yaw tolerance, within which the base must come to rest, so give a min_turn_rate_rad_s of at most {largest}, or a smaller angular_limits deadband while min_turn_rate_rad_s lies below it, a higher smoothing_frequency_hz, or a larger angular_limits max_deceleration while the floor lies above one step of it",
+        most = NAV2_GOAL_YAW_TOLERANCE_RAD
+    )]
+    TurnOvershootPastNav2GoalYaw { overshoot: f64, largest: f64 },
+    /// `finest` and `least`, twice it, as a refusal shows them
+    /// ([`shown_finest`], [`MoveAxes::least_aim`]).
+    #[error(
+        "parameter rotate_to_heading_min_angle_rad: move_base's drive turns toward its target again past this bearing, and its turn toward the target comes to rest within {finest} rad of it at smoothing_frequency_hz, angular_limits and min_turn_rate_rad_s, so give rotate_to_heading_min_angle_rad of at least twice that, {least}, so the drive holds its bearing, got {angle}"
+    )]
+    AimBelowFinestYaw { angle: f64, finest: f64, least: f64 },
     #[error("parameter velocity_rolling_window_size must be at least 1")]
     EmptyWindow,
     #[error(transparent)]
     Seconds(#[from] SecondsParameterError),
+}
+
+/// A way move_base moves the base, by the limit of its fastest speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WayLimit {
+    /// Ahead: linear_limits' max_velocity.
+    Ahead,
+    /// Backward: linear_limits' min_velocity.
+    Backward,
+    /// Counterclockwise: angular_limits' max_rate.
+    Counterclockwise,
+    /// Clockwise: angular_limits' min_rate.
+    Clockwise,
+}
+
+impl WayLimit {
+    const ALL: [Self; 4] = [
+        Self::Ahead,
+        Self::Backward,
+        Self::Counterclockwise,
+        Self::Clockwise,
+    ];
+
+    /// The way's fastest speed (a magnitude) on `axes`, and its axis's
+    /// deadband.
+    fn speed_and_deadband(self, axes: &BaseAxes) -> (f64, f64) {
+        let BaseAxes { linear, angular } = *axes;
+        match self {
+            Self::Ahead => (linear.max_velocity, linear.deadband),
+            Self::Backward => (-linear.min_velocity, linear.deadband),
+            Self::Counterclockwise => (angular.max_velocity, angular.deadband),
+            Self::Clockwise => (-angular.min_velocity, angular.deadband),
+        }
+    }
+
+    /// The parameter that sets the way's fastest speed.
+    fn parameter(self) -> &'static str {
+        match self {
+            Self::Ahead => "linear_limits.max_velocity",
+            Self::Backward => "linear_limits.min_velocity",
+            Self::Counterclockwise => "angular_limits.max_rate",
+            Self::Clockwise => "angular_limits.min_rate",
+        }
+    }
+
+    /// What the node takes for the way's limit on an axis whose deadband is
+    /// `deadband`.
+    fn taken(self, deadband: f64) -> String {
+        match self {
+            Self::Ahead => format!("a max_velocity above {deadband}"),
+            Self::Backward => format!(
+                "a min_velocity below -{deadband}, or 0 for a base that does not drive backward"
+            ),
+            Self::Counterclockwise => format!("a max_rate above {deadband}"),
+            Self::Clockwise => format!("a min_rate below -{deadband}"),
+        }
+    }
 }
 
 /// The limits of one axis of the base's motion, as describe_base answers them
@@ -109,18 +212,33 @@ impl AxisSpec {
         .map_err(|source| ConfigError::Axis { name, source })
     }
 
-    /// The fastest the axis moves each way, with its acceleration,
-    /// deceleration and deadband: the profile move_base plans and steers a
-    /// leg along it with.
-    pub fn profile(&self) -> AxisProfile {
+    /// The fastest the axis moves each way, with its acceleration and
+    /// deceleration, and the floor of each way from the node's slowest speed
+    /// toward the axis's positive direction, `slowest_positive`, and toward
+    /// its negative one, `slowest_negative`, and from the deadband: the
+    /// profile move_base plans and steers a leg along it with.
+    pub fn profile(&self, slowest_positive: f64, slowest_negative: f64) -> AxisProfile {
+        let way = |speed: f64, slowest: f64| Way {
+            speed,
+            floor: leg_floor(slowest, self.deadband, speed),
+        };
         AxisProfile {
-            positive_speed: self.max_velocity,
-            negative_speed: -self.min_velocity,
+            positive: way(self.max_velocity, slowest_positive),
+            negative: way(-self.min_velocity, slowest_negative),
             acceleration: self.max_acceleration,
             deceleration: self.max_deceleration,
-            deadband: self.deadband,
         }
     }
+}
+
+/// The slowest turn rate (rad/s) and drive speeds (m/s) move_base commands,
+/// each a magnitude: the node's min_turn_rate_rad_s, min_forward_speed_m_s
+/// and min_backward_speed_m_s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlowestSpeeds {
+    pub turn_rate: f64,
+    pub forward: f64,
+    pub backward: f64,
 }
 
 /// The axes a differential base moves along: ahead along x (`linear`) and
@@ -152,6 +270,16 @@ impl BaseAxes {
             velocity_timeout_s,
         })
         .map_err(ConfigError::Smoothing)
+    }
+
+    /// The axes as move_base plans and steers along them under base_state's
+    /// limiter stepping every `dt` (s), each way floored at `slowest`.
+    pub fn move_axes(&self, slowest: SlowestSpeeds, dt: f64) -> MoveAxes {
+        MoveAxes::new(
+            self.linear.profile(slowest.forward, slowest.backward),
+            self.angular.profile(slowest.turn_rate, slowest.turn_rate),
+            dt,
+        )
     }
 }
 
@@ -239,6 +367,9 @@ impl LimiterSettings {
 #[derive(Debug)]
 pub struct BaseParameters {
     pub axes: BaseAxes,
+    /// The axes as move_base plans and steers along them, each way floored at
+    /// the node's slowest turn rate and drive speeds.
+    pub move_axes: MoveAxes,
     /// linear_limits' rest_velocity (m/s): the largest speed each wheel
     /// measures along the floor while the base stands.
     rest_velocity: f64,
@@ -260,6 +391,8 @@ pub struct BaseConfig {
     /// The bundled model the base is built from.
     pub model: &'static robot_description::Model,
     pub axes: BaseAxes,
+    /// The axes as move_base plans and steers along them.
+    pub move_axes: MoveAxes,
     /// base_state's rest bounds, the turn rate's from the wheel geometry
     /// ([`RestBounds::of_wheels`]).
     pub rest: RestBounds,
@@ -334,6 +467,25 @@ fn positive(name: &'static str, value: f64) -> Result<f64, ConfigError> {
         .map_err(|source| ConfigError::NotPositive { name, source })
 }
 
+/// Nav2 1.5.2's default floors (nav2_bringup params/nav2_params.yaml): Spin's
+/// min_rotational_vel (:455), BackUp's minimum_speed (:439) and
+/// DriveOnHeading's (:444).
+const NAV2_TURN_FLOOR: &str = "Spin's min_rotational_vel in Nav2's defaults, 0.4";
+const NAV2_BACKUP_FLOOR: &str = "BackUp's minimum_speed in Nav2's defaults, 0.1";
+const NAV2_DRIVE_FLOOR: &str = "DriveOnHeading's minimum_speed in Nav2's defaults, 0.1";
+
+/// A floor of move_base's turn or drive, `name`, above 0, as the Nav2
+/// default `example` is.
+fn floor(name: &'static str, value: f64, example: &'static str) -> Result<f64, ConfigError> {
+    PositiveFinite::parse(value)
+        .map(PositiveFinite::get)
+        .map_err(|source| ConfigError::FloorNotPositive {
+            name,
+            example,
+            source,
+        })
+}
+
 impl BaseParameters {
     pub fn parse(params: &Parameters) -> Result<Self, ConfigError> {
         let (linear, angular) = (&params.linear_limits, &params.angular_limits);
@@ -364,19 +516,68 @@ impl BaseParameters {
             return Err(ConfigError::OneWayTurn);
         }
         let limiter = axes.limiter_settings(params.smoothing_frequency_hz)?;
+        let dead_way = WayLimit::ALL.into_iter().find_map(|way| {
+            let (speed, deadband) = way.speed_and_deadband(&axes);
+            (speed > 0.0 && speed <= deadband).then_some(ConfigError::DeadWay {
+                way,
+                speed,
+                deadband,
+            })
+        });
+        if let Some(refused) = dead_way {
+            return Err(refused);
+        }
         let step_ns = limiter.period_ns;
         let odometry_window = NonZeroUsize::new(params.velocity_rolling_window_size as usize)
             .ok_or(ConfigError::EmptyWindow)?;
+        let slowest = SlowestSpeeds {
+            turn_rate: floor(
+                "min_turn_rate_rad_s",
+                params.min_turn_rate_rad_s,
+                NAV2_TURN_FLOOR,
+            )?,
+            forward: floor(
+                "min_forward_speed_m_s",
+                params.min_forward_speed_m_s,
+                NAV2_DRIVE_FLOOR,
+            )?,
+            backward: floor(
+                "min_backward_speed_m_s",
+                params.min_backward_speed_m_s,
+                NAV2_BACKUP_FLOOR,
+            )?,
+        };
+        let dt = seconds(step_ns);
+        let move_axes = axes.move_axes(slowest, dt);
+        let finest_yaw = move_axes.finest.yaw;
+        if finest_yaw.is_nan() || finest_yaw > NAV2_GOAL_YAW_TOLERANCE_RAD {
+            let largest = move_axes
+                .angular
+                .fastest_floor_within(NAV2_GOAL_YAW_TOLERANCE_RAD, dt);
+            return Err(ConfigError::TurnOvershootPastNav2GoalYaw {
+                overshoot: shown_finest(finest_yaw),
+                largest: shown_largest(largest),
+            });
+        }
         let rotate_to_heading_min_angle_rad = positive(
             "rotate_to_heading_min_angle_rad",
             params.rotate_to_heading_min_angle_rad,
         )?;
+        let least_aim = move_axes.least_aim();
+        if finer_than(rotate_to_heading_min_angle_rad, least_aim) {
+            return Err(ConfigError::AimBelowFinestYaw {
+                angle: rotate_to_heading_min_angle_rad,
+                finest: shown_finest(finest_yaw),
+                least: shown_finest(least_aim),
+            });
+        }
         let stop_answer_timeout =
             duration_parameter("stop_answer_timeout_s", params.stop_answer_timeout_s)?;
         let cache_window = duration_parameter("cache_window_s", params.cache_window_s)?;
         let lookup_timeout = wait_parameter("lookup_timeout_s", params.lookup_timeout_s)?;
         Ok(Self {
             axes,
+            move_axes,
             rest_velocity,
             limiter,
             step_ns,
@@ -404,6 +605,7 @@ impl BaseParameters {
         Ok(BaseConfig {
             model: bundled,
             axes: self.axes,
+            move_axes: self.move_axes,
             rest: RestBounds::of_wheels(self.rest_velocity, &base.wheels),
             wheels: base.wheels,
             odometry,
