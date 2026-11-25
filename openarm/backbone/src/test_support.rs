@@ -10,12 +10,17 @@ mod params;
 
 pub(crate) use params::params;
 
-/// The arm bodies of `model`, from its bundled description and collision meshes.
+/// The arm bodies of `model`, from its bundled description and the collision meshes it
+/// bundles, written into a scratch directory for the bodies' fit to read.
 pub(crate) fn arm_bodies(model: &str) -> ArmBodies {
-    let meshes = driven(model).model().directory().join("meshes");
+    let meshes = tempfile::tempdir().expect("a scratch directory for the meshes");
+    driven(model)
+        .model()
+        .write_meshes_to(meshes.path())
+        .expect("the bundled meshes write");
     ArmBodies::new(
         description(model),
-        meshes.to_str().expect("the meshes path is UTF-8"),
+        meshes.path().to_str().expect("the meshes path is UTF-8"),
     )
     .expect("the arm bodies of the bundled description")
 }
