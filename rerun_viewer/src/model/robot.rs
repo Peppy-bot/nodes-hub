@@ -672,9 +672,12 @@ mod tests {
                 },
             )
             .unwrap();
-            let posed = chain.at(&joints);
+            let base = chain
+                .base_frame_at(&[])
+                .expect("a chain from the URDF root has no mount");
+            let posed = chain.at(&base, &joints);
             for segment in 0..7 {
-                let link = posed.link_name(segment);
+                let link = chain.link_name(segment);
                 assert!(
                     same_pose(
                         pose_of_link(&poses, link),
