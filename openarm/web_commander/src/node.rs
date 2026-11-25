@@ -1,8 +1,9 @@
 //! Node composition: setup parses every parameter up front and binds the panel,
 //! then, once the robot's initializer names the model, the node bakes the arm models
 //! and gesture registry and wires the state owner, feedback streams, command
-//! publisher, and UI server together. All the real logic lives in the sibling
-//! modules; this is only the assembly.
+//! publisher, the drive controls of a robot that stands on a mobile base, and UI
+//! server together. All the real logic lives in the sibling modules; this is only the
+//! assembly.
 
 use std::net::{AddrParseError, IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -18,6 +19,8 @@ use tracing::info;
 use crate::alerts;
 use crate::collision_status;
 use crate::command_stream;
+use crate::drive::DriveStatus;
+use crate::drive_stream;
 use crate::gestures;
 use crate::gripper_states;
 use crate::identity;
@@ -77,6 +80,9 @@ pub enum NodeError {
 
     #[error("the model the robot's initializer serves")]
     Model(#[source] robot_description::UndrivenModel),
+
+    #[error("the mobile base of the model the robot's initializer serves")]
+    Base(#[source] robot_description::NoDifferentialBase),
 
     #[error(transparent)]
     Limits(#[from] limits::LimitsAlreadySet),
@@ -242,6 +248,7 @@ fn run(
     // limits) and postures; the gripper axis is the unitless opening fraction
     // and everything else in the commander is model-blind.
     let driven = robot::LIMBS.model(model).map_err(NodeError::Model)?;
+    let drives_a_base = robot::drives_a_base(driven.description()).map_err(NodeError::Base)?;
     info!("driving {model}");
     limits::init_limits(driven.joint_limits())?;
     // Arm models for the panel's Cartesian pose fields (pose <-> joints), built
@@ -251,7 +258,10 @@ fn run(
     // clamps into: every gesture is resolved to a feasible joint trajectory
     // here or the node aborts bringup.
     let registry = gestures::Registry::bake(&models, limits::arm_ranges());
-    let state = state::UiState::new(launch.governor, launch.jog);
+    let state = state::UiState {
+        drive: drives_a_base.then(DriveStatus::default),
+        ..state::UiState::new(launch.governor, launch.jog)
+    };
     let command_period = launch.command_period;
 
     // The state owner is the one task that touches UiState; everything else holds a
@@ -291,6 +301,19 @@ fn run(
         token.clone(),
     ));
 
+    // The drive controls of a robot that stands on a mobile base: the owner hands
+    // them the page's controls, and they lead the base on the `base` slot.
+    let drive_events = drives_a_base.then(|| {
+        let (events, page) = mpsc::unbounded_channel();
+        tokio::spawn(drive_stream::run(
+            node_runner.clone(),
+            page,
+            feedback_tx.clone(),
+            token.clone(),
+        ));
+        events
+    });
+
     // The always-on publisher: streams each enabled arm's governed setpoint from
     // the owner's command frame at command_rate_hz. A disabled arm has None in the
     // frame, so nothing is published and the backbone holds its last setpoint.
@@ -316,6 +339,7 @@ fn run(
             feedback_tx,
             frame_tx,
             snapshot_tx,
+            drive_events,
         },
     ));
 
@@ -425,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn both_openarm_models_drive_this_node_and_another_is_refused_by_name() {
+    fn the_models_with_two_openarm_arms_drive_this_node_and_another_is_refused_by_name() {
         for model in ["openarm_v1", "openarm_v2"] {
             robot::LIMBS
                 .model(model)

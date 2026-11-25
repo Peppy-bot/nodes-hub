@@ -17,7 +17,7 @@ use control_core::geometry::pose_arrays;
 use control_core::sync::lock_ignoring_poison;
 use robot_description::{ArmId, Driven, PerArm, RobotDescription, states};
 use srs_model::nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
-use srs_model::{ARM_DOF, Arm, ArmAnglePolicy, JointVec};
+use srs_model::{ARM_DOF, Arm, ArmAnglePolicy, BaseFrame, JointVec};
 
 use crate::robot::ARMS;
 
@@ -36,6 +36,9 @@ pub type Pose = [f64; 6];
 #[derive(Clone)]
 pub struct ArmModels {
     arms: PerArm<Arc<Mutex<Arm>>, ARMS>,
+    /// Where each arm's base stands, the frame every robot-frame pose of its model
+    /// takes.
+    bases: PerArm<BaseFrame, ARMS>,
     velocity_limits: PerArm<JointVec, ARMS>,
     // Robot-frame x/y/z reachable bounds per arm, from the FK envelope (computed once
     // at construction); the panel sizes its position sliders to these.
@@ -55,10 +58,12 @@ impl ArmModels {
     pub fn from_driven(driven: &Driven<ARM_DOF, ARMS>) -> Self {
         let description = driven.description();
         let mut arms = PerArm::from_fn(|arm| build_arm(description, arm));
-        let bounds = PerArm::from_fn(|arm| workspace_aabb(&mut arms[arm]));
+        let bases = PerArm::from_fn(|arm| fixed_base(description, arm, &arms[arm]));
+        let bounds = PerArm::from_fn(|arm| workspace_aabb(&mut arms[arm], &bases[arm]));
         Self {
             velocity_limits: PerArm::from_fn(|arm| velocity_limits(description, arm)),
             arms: arms.map(|_, arm| Arc::new(Mutex::new(arm))),
+            bases,
             bounds,
             ready: postures(driven, states::READY),
             home: postures(driven, states::HOME),
@@ -92,8 +97,8 @@ impl ArmModels {
     /// The end effector's pose at `joints` for `arm`, in the robot frame.
     fn ee_isometry(&self, arm: ArmId, joints: &JointVec) -> Isometry3<f64> {
         let model = lock_ignoring_poison(self.get(arm));
-        let base = model.at(joints).ee_pose();
-        model.root_pose(&base)
+        let base = &self.bases[arm];
+        base.root_pose(&model.at(base, joints).ee_pose())
     }
 
     /// Solve inverse kinematics for a robot-frame end-effector pose (position in
@@ -114,7 +119,7 @@ impl ArmModels {
             Translation3::new(position[0], position[1], position[2]),
             rotation,
         );
-        let base_target = model.base_pose(&target);
+        let base_target = self.bases[arm].base_pose(&target);
         model
             .solve_ik(&base_target, ArmAnglePolicy::FromSeed, seed)
             .map(|s| s.q)
@@ -251,6 +256,18 @@ fn build_arm(description: &RobotDescription, arm: ArmId) -> Arm {
         .unwrap_or_else(|e| panic!("build the {} model: {e}", described.name))
 }
 
+/// Where the base of `model`, `arm`'s model, stands: an OpenArm's arms stand on fixed
+/// joints, so the frame takes no mount positions. A base a moving joint carries aborts
+/// bringup, matching how the backbone fails.
+fn fixed_base(description: &RobotDescription, arm: ArmId, model: &Arm) -> BaseFrame {
+    model.base_frame_at(&[]).unwrap_or_else(|e| {
+        panic!(
+            "place the base of {}: {e}",
+            description.arms()[arm.place()].name
+        )
+    })
+}
+
 /// Per-joint velocity limits (rad/s) of `arm`'s joints, in the arm's order, from the
 /// URDF: the same numbers the backbone's chase enforces, so the gesture bake and the
 /// backbone's follow capability agree by construction.
@@ -308,8 +325,9 @@ pub fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
 /// the local maxima a single arbitrary start would find.
 ///
 /// These bound reach, they do not map it: a target inside the box needs all three
-/// axes together, so the backbone's IK can still refuse one.
-fn workspace_aabb(arm: &mut Arm) -> [[f64; 2]; 3] {
+/// axes together, so the backbone's IK can still refuse one. The arm's base stands at
+/// `base`.
+fn workspace_aabb(arm: &mut Arm, base: &BaseFrame) -> [[f64; 2]; 3] {
     const N: usize = 3;
     let lims = arm.limits();
     let ranges: [(f64, f64); ARM_DOF] = std::array::from_fn(|i| (lims[i].lo, lims[i].hi));
@@ -323,8 +341,10 @@ fn workspace_aabb(arm: &mut Arm) -> [[f64; 2]; 3] {
             let t = step as f64 / (N - 1) as f64;
             ranges[j].0 + t * (ranges[j].1 - ranges[j].0)
         });
-        let base = arm.at(&q).ee_pose();
-        let p = arm.root_pose(&base).translation.vector;
+        let p = base
+            .root_pose(&arm.at(base, &q).ee_pose())
+            .translation
+            .vector;
         for k in 0..3 {
             for (d, sign) in [1.0_f64, -1.0].into_iter().enumerate() {
                 if sign * p[k] > best[k][d].0 {
@@ -334,17 +354,19 @@ fn workspace_aabb(arm: &mut Arm) -> [[f64; 2]; 3] {
         }
     }
     std::array::from_fn(|k| {
-        let hi = ascend(arm, &lims, best[k][0].1, k, 1.0);
-        let lo = ascend(arm, &lims, best[k][1].1, k, -1.0);
+        let hi = ascend(arm, base, &lims, best[k][0].1, k, 1.0);
+        let lo = ascend(arm, base, &lims, best[k][1].1, k, -1.0);
         [lo, hi]
     })
 }
 
 /// Push `q` along the joints that move robot-frame axis `axis` in `sign`'s direction,
-/// clamped into `limits`, and return the extreme reached. Backtracks the step
-/// whenever it overshoots, so it converges rather than oscillating at a bound.
+/// clamped into `limits`, the arm's base at `base`, and return the extreme reached.
+/// Backtracks the step whenever it overshoots, so it converges rather than oscillating
+/// at a bound.
 fn ascend(
     arm: &mut Arm,
+    base: &BaseFrame,
     limits: &[srs_model::Limit; ARM_DOF],
     start: JointVec,
     axis: usize,
@@ -354,19 +376,21 @@ fn ascend(
     // finer than the slider it sizes; the floor ends the walk.
     const STEP_FLOOR_RAD: f64 = 1e-4;
     const MAX_ITERS: usize = 200;
-    let root_from_base = arm.base_from_root().inverse().rotation;
+    let root_from_base = base.base_from_root().inverse().rotation;
     let mut q = start;
     let mut step = 0.2_f64;
     let value = |arm: &mut Arm, q: &JointVec| {
-        let base = arm.at(q).ee_pose();
-        sign * arm.root_pose(&base).translation.vector[axis]
+        sign * base
+            .root_pose(&arm.at(base, q).ee_pose())
+            .translation
+            .vector[axis]
     };
     let mut current = value(arm, &q);
     for _ in 0..MAX_ITERS {
         if step < STEP_FLOOR_RAD {
             break;
         }
-        let jacobian = arm.at(&q).jacobian();
+        let jacobian = arm.at(base, &q).jacobian();
         let gradient: JointVec = std::array::from_fn(|j| {
             let column = jacobian.column(j);
             let linear = Vector3::new(column[0], column[1], column[2]);
