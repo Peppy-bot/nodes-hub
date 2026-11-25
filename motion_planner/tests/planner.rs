@@ -95,7 +95,7 @@ async fn a_plan_or_a_check_waits_for_a_depth_frame() -> peppygen::Result<()> {
         "the path ends at {last:?}, not within 0.01 of {goal:?}"
     );
     let chain = OPENARM_V2.arms[LEFT].geometry.chain();
-    let base = &OPENARM_V2.arms[LEFT].base;
+    let base = &OPENARM_V2.arms[LEFT].base_at(None);
     for waypoint in &arm.waypoints {
         let q: [f64; ARM_DOF] = waypoint.joint_positions.as_slice().try_into().expect("7");
         assert_eq!(
@@ -298,7 +298,7 @@ fn named_axis(name: &str) -> Vector3<f64> {
 /// which its jaws close.
 fn grasp_axes(side: ArmId) -> (Vector3<f64>, Vector3<f64>) {
     let chain = OPENARM_V2.arms[side].geometry.chain();
-    let base = &OPENARM_V2.arms[side].base;
+    let base = &OPENARM_V2.arms[side].base_at(None);
     let q = posture(side, states::READY);
     let grasp = chain.root_ee_pose(base, &q);
     let posed = chain.at(base, &q);
@@ -559,7 +559,7 @@ async fn a_plan_holds_a_link_of_the_arm() -> peppygen::Result<()> {
         OPENARM_V2.arms[LEFT]
             .geometry
             .chain()
-            .at(&OPENARM_V2.arms[LEFT].base, q)
+            .at(&OPENARM_V2.arms[LEFT].base_at(None), q)
             .link_pose_root(3)
     };
     let target = forearm(&left_elbow(1.3));
@@ -603,7 +603,7 @@ async fn a_plan_holds_the_grasp_point_free_about_its_approach_axis() -> peppygen
     let reached = OPENARM_V2.arms[LEFT]
         .geometry
         .chain()
-        .root_ee_pose(&OPENARM_V2.arms[LEFT].base, &left_elbow(1.3));
+        .root_ee_pose(&OPENARM_V2.arms[LEFT].base_at(None), &left_elbow(1.3));
     let turned = reached.rotation * UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 1.0);
     let (position, orientation) = pose_arrays(&Isometry3::from_parts(reached.translation, turned));
     let goal = GoalRequestData {
@@ -651,7 +651,7 @@ fn holding_the_left_hand(
         &OPENARM_V2.arms[LEFT]
             .geometry
             .chain()
-            .root_ee_pose(&OPENARM_V2.arms[LEFT].base, q),
+            .root_ee_pose(&OPENARM_V2.arms[LEFT].base_at(None), q),
     );
     GoalPathOrientationConstraintsItem {
         link_name: "openarm_left_tcp".to_string(),
@@ -669,7 +669,7 @@ fn holding_the_left_hand(
 async fn a_plan_holds_a_path_orientation_at_each_waypoint() -> peppygen::Result<()> {
     let (harness, _mocks) = start_without_camera(&arms(left_ready(), right_ready())).await?;
     let chain = OPENARM_V2.arms[LEFT].geometry.chain();
-    let base = &OPENARM_V2.arms[LEFT].base;
+    let base = &OPENARM_V2.arms[LEFT].base_at(None);
     let from = chain.root_ee_pose(base, &left_ready());
     let position = from.translation.vector + Vector3::new(0.0, -0.05, 0.05);
     for free_axis in ["none", "z"] {

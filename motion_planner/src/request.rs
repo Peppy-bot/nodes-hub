@@ -2049,9 +2049,10 @@ mod tests {
         let query = parse_cartesian_goal(&in_the_hand).expect("a query");
         let left = &arms()[LEFT];
         let chain = left.geometry.chain();
+        let base = left.base_at(None);
         let start = [0.2; ARM_DOF];
-        let hand = chain.root_ee_pose(&left.base, &start);
-        let [placed] = query.poses.at_start(chain, &left.base, &start)[..] else {
+        let hand = chain.root_ee_pose(&base, &start);
+        let [placed] = query.poses.at_start(chain, &base, &start)[..] else {
             panic!("one pose");
         };
         let expected = hand * Isometry3::translation(0.0, 0.0, 0.05);
