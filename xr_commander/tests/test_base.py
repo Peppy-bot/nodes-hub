@@ -306,6 +306,7 @@ class Rig(TickedRig):
             reports=self.reports,
             stops=self.noted,
             peer=lambda: self.robots.peer_of(drive_setpoints, self.robots.chosen()),
+            lift=lambda: None,
         )
         state = panel.snapshot(
             self.session,
