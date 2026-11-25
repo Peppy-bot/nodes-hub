@@ -13,7 +13,8 @@ limb_motion's `execute_joint_path`, passing every arm of the answer and each arm
 
 ```text
  backbone: limb_states ---------> joint history ---+--> cut-out of the robot
- tree: transforms                     (2 s)        |    and of the objects
+           lift_states ------->       (2 s)        |    and of the objects
+ tree: transforms                                  |
    --> the frame each depth frame names, at its stamp
  camera:   depth_stream, geometry --> depth points +--> voxel map (robot frame)
  apply_collision_objects, apply_attached_collision_object,  |
@@ -40,6 +41,10 @@ initializer may start after it, and then starts and serves. The description give
   joints in limb_state's order, with the URDF's limits, which limb_motion enforces;
 - the grasp point's pose, at the end of the arm's chain from its base link to the grasp
   link, where limb_state reports it;
+- the joints that carry each arm's base: fixed joints alone, or the robot's lift, as
+  `lift_state` names a lift, one prismatic joint above the base, which carries every arm
+  that a joint carries. The base stands where the lift's measured position puts it (The
+  lift);
 - the links: every link the arm's first joint moves, its gripper's included; the
   gripper's links, which a held object may touch: every link the arm's last joint moves
   that has collision geometry; the grasp link and its frame's axes: the approach axis is
@@ -47,16 +52,48 @@ initializer may start after it, and then starts and serves. The description give
   the approach axis crossed with the axis a turning finger turns on, as the positive axis
   of the grasp frame it lies along;
 - the body around the arms, the links with collision geometry that fixed joints alone join
-  to the URDF's root, and the robot's self-collision model, which checks every pair of
+  to the URDF's root, and those the lift alone carries, such as its carriage and the mounts
+  of the arms on it, and the robot's self-collision model, which checks every pair of
   bodies but those whose collisions the SRDF disables.
 
 The planner's libraries fix an arm's joint count and the robot's arm count when they
 compile: it plans for one or two arms of five, six or seven joints. A description it cannot
 read or plan for, or collision meshes it cannot write, ends the node with an error that
 names the cause: a URDF or SRDF that does not parse, no arm, arms of different joint
-counts, a shape outside those, an arm whose base a moving joint carries, a gripper finger
-that carries another moving link, a gripper that moves no finger, or a gripper that closes
-along no axis of its grasp frame.
+counts, a shape outside those, an arm whose base moves on any joint but one prismatic
+joint, the error naming every joint that moves it, arms whose bases ride two joints, a
+gripper finger that carries another moving link, a gripper that moves no finger, or a
+gripper that closes along no axis of its grasp frame.
+
+## The lift
+
+On a robot whose arms stand on a lift, such as botshare_openarm_v2, whose two arms stand
+on its lift's carriage, the node reads the lift's position from `lift_states` of the
+`lift_state` slot, and keeps it in the joint history beside the arms' joints at each
+message's stamp. A message whose position is not finite records nothing, and a run of them
+logs once.
+
+- A plan, a Cartesian path, a check and an attach take the lift's newest measured position
+  with the arms' joints, and stand each arm's base where it puts the base: its chain's
+  poses, the grasp-point poses of the answer, the objects its grasp link holds, and the
+  robot's own body, the lift and what it carries among them. A plan then holds the lift
+  there, as MoveIt holds every joint a plan does not name at the planning scene's state: a
+  `lift_states` message after the plan is taken changes nothing of it, and a plan taken
+  after the lift moved starts from the arm's base at the lift's new position. A lift that
+  falls silent leaves its newest position standing, as a silent `limb_states` leaves the
+  arms' joints.
+- Before the first `lift_states` message, a plan, a Cartesian path, a check and an attach
+  are refused with `precondition_failed`, the message saying to ask again once
+  `lift_state` publishes `lift_states`, as before the first `limb_states` message.
+- The map cuts the robot out of each depth frame with the lift where it stood at the
+  frame's stamp, interpolated in the history. A frame waits until the arms' joints and the
+  lift's position both reach its stamp, and a refused plan or check names the stream that
+  lags it. A `lift_states` message stamped before the newest restarts the history and
+  clears the map, as a `limb_states` message does.
+- A robot with no lift leaves `lift_state` vacant, and the node reads no `lift_states`,
+  as it reads none where the launcher binds the slot on such a robot. On a robot whose arms
+  ride a lift, a vacant `lift_state` refuses every plan, Cartesian path, check and attach
+  with `precondition_failed`, the message naming the lift's joint and the slot to bind.
 
 At home, as its SRDF gives it, with the grippers closed, an OpenArm v2's bodies stand
 0.077 m apart at the least, a hand from the torso. At 0.4 of a gripper's opening a finger
@@ -118,7 +155,9 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
 - The robot is cut out of each frame: both arms at the joint positions, and their
   fingers at the grippers' openings, they stood at when the camera took it, read from a
   history of `limb_states` that spans 2 s and interpolated at the frame's stamp, and the
-  body fixed around them. Each collision piece is grown to `padding_scale` about the
+  body around them, each arm's base and the links the lift carries where the lift stood
+  then, read from the same history of `lift_states` on a robot whose arms ride a lift (The
+  lift). Each collision piece is grown to `padding_scale` about the
   mean of its vertices (a box, a cylinder or a sphere about its origin), and holds every
   point within `padding_offset_m` of the scaled piece. MoveIt's robot filter takes the
   same two numbers and grows a body by sharp planes (`collision_geometry`'s README, The
@@ -137,12 +176,14 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
 - A frame waits for the joint positions at its stamp. Two frames wait at most: the
   oldest that has arrived since the map last took one, and the newest after it; a frame
   between them is never taken. The map takes the newer of the two whose stamp a
-  `limb_states` message has reached, so frames come while `limb_states` lags the camera
-  by more than a frame interval. While a frame waits, a refused plan or check names it
-  and how far the newest `limb_states` message lags it. A frame stamped before the
-  oldest joint positions the history holds is skipped.
-- A `limb_states` message stamped before the newest, as after a clock that steps back,
-  restarts the history and clears the map at its stamp: the map waits on its next
+  `limb_states` message has reached, and a `lift_states` message too on a robot whose arms
+  ride a lift, so frames come while `limb_states` lags the camera by more than a frame
+  interval. While a frame waits, a refused plan or check names it and how far the newest
+  message of the stream that lags it, `limb_states` or `lift_states`, lags it. A frame
+  stamped before the oldest joint positions the history holds is skipped.
+- A `limb_states` or a `lift_states` message stamped before the newest of its stream, as
+  after a clock that steps back, restarts the history and clears the map at its stamp:
+  the map waits on its next
   frame, a frame stamped at or before the restart marks nothing, and the frames that
   wait for joint positions on the clock before it are dropped.
 - The deprojection, the history and the cut-out are `motion_planning_core`'s
@@ -321,9 +362,10 @@ each attached object in `frame`, the link that carries it.
   walks by, as MoveIt's execution starts within its `allowed_start_tolerance` and
   checks nothing more.
 - A plan runs on what its admission took: the planning scene, the map, the arms'
-  measured joint positions and the grippers' openings, and the self-collision model at
-  them. A frame, a clear, a change of the scene or a message of limb_states after
-  acceptance changes nothing of it.
+  measured joint positions and the grippers' openings, the lift's measured position on a
+  robot whose arms ride one, and the self-collision model at them. A frame, a clear, a
+  change of the scene or a message of limb_states or lift_states after acceptance changes
+  nothing of it.
 - `planner` names the planner, as MoveIt's `pipeline_id` and `planner_id` do, and
   `refiner` what refines its path, as a MoveIt pipeline chains a refining planner after
   its planner. Each planner plans in the joints' space measured as MoveIt measures it, by
@@ -626,9 +668,11 @@ See `peppy.json5` for the commented list. Every parameter but `occupancy_map_rat
 parameter outside its range stops the node with a message that names it.
 
 The node reads `identity` (`robot_identity:v1`) from the robot's initializer, `limb_state`
-from the backbone, `transforms` from every publisher of the robot's tree (the initializer
+from the backbone, `lift_state` (`lift_state:v1`) from the backbone on a robot whose arms
+ride a lift, `transforms` from every publisher of the robot's tree (the initializer
 and the backbone), and `camera` (`rgbd_camera:v1`) and `geometry` (`camera_geometry:v1`)
-from the depth camera. The camera slots are optional, and bind as the map section says.
+from the depth camera. The camera slots are optional, and bind as the map section says;
+`lift_state` is optional, and binds as The lift says.
 Without a publisher bound to `transforms`, the tree is empty and places the robot frame
 alone, and a value in any other frame is refused with `unknown_frame` at once.
 

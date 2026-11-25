@@ -1,7 +1,7 @@
 //! The robot's own body as a plan meets it: its self-collision model, of `K` arms of `N`
-//! joints, which places the grippers' fingers at their openings, gives the self model of the
-//! arms a plan moves, and places the pieces of the robot that stand still, which an object
-//! an arm carries keeps clear of.
+//! joints, which places the grippers' fingers at their openings and the arms' bases where
+//! the lift holds them, gives the self model of the arms a plan moves, and places the
+//! pieces of the robot that stand still, which an object an arm carries keeps clear of.
 
 use std::num::NonZeroUsize;
 
@@ -25,6 +25,20 @@ impl<const N: usize, const K: usize> OwnBody<N, K> {
     /// Puts the grippers at `openings`.
     pub fn set_openings(&mut self, openings: &PerArm<f64, K>) {
         self.model.set_gripper_openings(&openings.into_array());
+    }
+
+    /// Puts the lift that carries the arms' bases, and what it carries, at `lift`, none on a
+    /// robot whose arms ride no lift.
+    ///
+    /// # Panics
+    ///
+    /// When `lift` holds no position on a robot whose arms ride a lift, or one on a robot
+    /// whose arms ride none: the robot's model takes the lift's joint as the self model's
+    /// one mount joint.
+    pub fn set_lift(&mut self, lift: Option<f64>) {
+        self.model
+            .set_mount_positions(lift.as_slice())
+            .expect("the self model's mount joints are the lift's joint, or none without a lift");
     }
 
     /// The fingers of `arm`, whose links `geometry` holds, as riders of its links at its

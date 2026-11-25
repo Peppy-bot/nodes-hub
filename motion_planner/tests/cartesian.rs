@@ -50,7 +50,7 @@ fn hand(q: &[f64; ARM_DOF]) -> Isometry3<f64> {
     OPENARM_V2.arms[LEFT]
         .geometry
         .chain()
-        .root_ee_pose(&OPENARM_V2.arms[LEFT].base, q)
+        .root_ee_pose(&OPENARM_V2.arms[LEFT].base_at(None), q)
 }
 
 /// `pose` moved `m` along z, its orientation kept.
