@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use peppygen::NodeRunner;
 use peppylib::runtime::CancellationToken;
-use srs_model::{JointVec, Limit};
+use srs_model::{BaseFrame, JointVec, Limit};
 use tokio::sync::oneshot;
 use tracing::{error, info};
 
@@ -82,12 +82,14 @@ pub struct Signals {
 /// watches the control task and, if it ever stops, cancels the node so it restarts
 /// under supervision instead of serving blind. `signals.stopped` is signalled once
 /// a clean stop has disabled the motors, so the shutdown hook in `node` can then
-/// release the lock.
+/// release the lock. The feedforward poses `model` with its base at `base`, the frame
+/// [`srs_model::Arm::base_frame_at`] gives at the mount's positions.
 pub fn spawn(
     runner: &NodeRunner,
     arm: Arc<Mutex<ArmCan>>,
     cfg: ControlConfig,
     model: srs_model::Arm,
+    base: BaseFrame,
     wiring: StreamWiring,
     signals: Signals,
 ) {
@@ -97,6 +99,7 @@ pub fn spawn(
         arm.clone(),
         cfg,
         model,
+        base,
         wiring,
         token.clone(),
         signals,
@@ -130,12 +133,13 @@ async fn supervise(
 /// it upward, and commands the motors to the latest governed setpoint (clamped) with
 /// the feedforward at that setpoint's velocity, holding the measured pose until the
 /// first governed setpoint arrives or whenever the stream is empty, and the setpoint's
-/// position once its stream goes silent. On cancellation it disables the motors and
-/// signals `signals.stopped`.
+/// position once its stream goes silent. The feedforward poses `model` with its base at
+/// `base`. On cancellation it disables the motors and signals `signals.stopped`.
 async fn run_control(
     arm: Arc<Mutex<ArmCan>>,
     cfg: ControlConfig,
     model: srs_model::Arm,
+    base: BaseFrame,
     wiring: StreamWiring,
     token: CancellationToken,
     signals: Signals,
@@ -193,6 +197,7 @@ async fn run_control(
         let governed = *wiring.governed.borrow();
         let tick = tick_command(
             &model,
+            &base,
             &cfg.friction,
             &q,
             governed,
@@ -266,9 +271,12 @@ struct TickCommand {
 /// One tick's command from the measured pose at `now`: the latest governed setpoint
 /// clamped into the joint limits, at zero velocity once [`SETPOINT_STALE_AFTER`] has
 /// passed since it arrived, or the measured pose at zero desired velocity until the
-/// backbone's stream is live, so the arm never lunges before the backbone is up.
+/// backbone's stream is live, so the arm never lunges before the backbone is up. The
+/// feedforward poses `model` with its base at `base`, the frame
+/// [`srs_model::Arm::base_frame_at`] gives at the mount's positions.
 fn tick_command(
     model: &srs_model::Arm,
+    base: &BaseFrame,
     friction: &friction::Params,
     q: &JointVec,
     governed: Option<GovernedSetpoint>,
@@ -284,7 +292,7 @@ fn tick_command(
         Some(setpoint) => clamp_setpoint_to_limits(&setpoint.q_des, &setpoint.dq_des, limits),
         None => (*q, ZERO),
     };
-    let ff_tau = feedforward(model, friction, q, &dq_des);
+    let ff_tau = feedforward(model, base, friction, q, &dq_des);
     TickCommand {
         q_des,
         dq_des,
@@ -295,14 +303,16 @@ fn tick_command(
 /// One tick of rigid-body feedforward: gravity at the measured pose and Coriolis
 /// at the commanded velocity from the posed chain (carrying the distal gripper
 /// payload), plus locally computed friction at the commanded velocity, so the PD
-/// term only corrects residual error.
+/// term only corrects residual error. The chain is posed with its base at `base`,
+/// where gravity reads it.
 fn feedforward(
     model: &srs_model::Arm,
+    base: &BaseFrame,
     friction: &friction::Params,
     q: &JointVec,
     dq_des: &JointVec,
 ) -> JointVec {
-    let posed = model.at(q);
+    let posed = model.at(base, q);
     let gravity = posed.gravity_torques();
     let coriolis = posed.coriolis_torques(dq_des);
     let friction_tau = friction::torques(friction, dq_des);
@@ -387,6 +397,14 @@ mod tests {
     /// A commanded velocity on every joint.
     const DQ: JointVec = [0.3, -0.2, 0.25, 0.4, -0.5, 0.2, 0.1];
 
+    /// Where an OpenArm arm's base stands: fixed joints alone carry it, so its frame
+    /// takes no mount positions.
+    fn fixed_base(model: &srs_model::Arm) -> BaseFrame {
+        model
+            .base_frame_at(&[])
+            .expect("an OpenArm's arms stand on fixed joints")
+    }
+
     /// The v2's right arm, the second of its description.
     fn v2_arm() -> srs_model::Arm {
         let description = robot_description::model("openarm_v2")
@@ -417,7 +435,7 @@ mod tests {
 
     /// Gravity at `q`, with Coriolis and v2's friction at `dq`.
     fn inverse_dynamics(model: &srs_model::Arm, q: &JointVec, dq: &JointVec) -> JointVec {
-        let posed = model.at(q);
+        let posed = model.at(&fixed_base(model), q);
         let (gravity, coriolis) = (posed.gravity_torques(), posed.coriolis_torques(dq));
         let friction = friction::torques(&v2_friction(), dq);
         std::array::from_fn(|i| gravity[i] + coriolis[i] + friction[i])
@@ -430,6 +448,7 @@ mod tests {
         let setpoint = arrived(POSE, DQ);
         let tick = tick_command(
             &model,
+            &fixed_base(&model),
             &v2_friction(),
             &POSE,
             Some(setpoint),
@@ -437,7 +456,7 @@ mod tests {
             setpoint.received,
         );
         assert_eq!(tick.ff_tau, inverse_dynamics(&model, &POSE, &DQ));
-        let posed = model.at(&POSE);
+        let posed = model.at(&fixed_base(&model), &POSE);
         assert!(
             posed.coriolis_torques(&DQ).iter().any(|&tau| tau != 0.0),
             "the velocity turns a Coriolis term on"
@@ -453,6 +472,7 @@ mod tests {
         let tick_with = |version| {
             tick_command(
                 &model,
+                &fixed_base(&model),
                 &friction_of(version),
                 &POSE,
                 Some(setpoint),
@@ -477,6 +497,7 @@ mod tests {
         let setpoint = arrived(ahead, ZERO);
         let tick = tick_command(
             &model,
+            &fixed_base(&model),
             &v2_friction(),
             &POSE,
             Some(setpoint),
@@ -492,7 +513,15 @@ mod tests {
     fn an_arm_with_no_setpoint_holds_where_it_measures() {
         let model = v2_arm();
         let limits = model.limits();
-        let tick = tick_command(&model, &v2_friction(), &POSE, None, &limits, Instant::now());
+        let tick = tick_command(
+            &model,
+            &fixed_base(&model),
+            &v2_friction(),
+            &POSE,
+            None,
+            &limits,
+            Instant::now(),
+        );
         assert_eq!(
             tick,
             TickCommand {
@@ -511,6 +540,7 @@ mod tests {
         let after = |silence| {
             tick_command(
                 &model,
+                &fixed_base(&model),
                 &v2_friction(),
                 &POSE,
                 Some(setpoint),
@@ -538,6 +568,7 @@ mod tests {
         let setpoint = arrived(past_the_limit, [1.0; ARM_DOF]);
         let tick = tick_command(
             &model,
+            &fixed_base(&model),
             &v2_friction(),
             &POSE,
             Some(setpoint),
