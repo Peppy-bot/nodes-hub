@@ -8,6 +8,7 @@ use robot_description::{ArmId, PerArm};
 use serde::Serialize;
 use srs_model::{ARM_DOF, JointVec};
 
+use crate::drive::DriveStatus;
 use crate::gestures::Registry;
 use crate::limits::{arm_limits, gripper_limits};
 use crate::pose::{ArmModels, Pose};
@@ -64,6 +65,9 @@ struct Snapshot {
     // The dataset recorder panel; null when the deployment binds no recorder
     // (the browser hides the panel entirely).
     recorder: Option<RecorderView>,
+    // The drive controls of the robot's base; null for a robot with no base (the
+    // browser draws no drive panel).
+    drive: Option<DriveStatus>,
     status: String,
 }
 
@@ -303,6 +307,7 @@ impl Snapshot {
             health,
             alerts: alert_views(s, now),
             alerts_bound: s.alerts_bound,
+            drive: s.drive.clone(),
             status: s.status.clone(),
         }
     }
@@ -922,6 +927,7 @@ mod tests {
         let registry = registry();
         let mut s = bound_state();
         s.alerts_bound = true;
+        s.drive = Some(DriveStatus::default());
         let t0 = s.created_at;
         s.arm_health[LEFT] = Some(arm_health([HealthLevel::Nominal; ARM_DOF], t0));
         s.gripper_health[LEFT] = Some(gripper_health(HealthLevel::Fault, t0));
@@ -941,6 +947,7 @@ mod tests {
                 "collision_enabled",
                 "d_safe",
                 "d_stop",
+                "drive",
                 "gesture",
                 "gestures",
                 "health",
@@ -950,6 +957,10 @@ mod tests {
                 "recorder",
                 "status",
             ]
+        );
+        assert_eq!(
+            keys(&snap["drive"]),
+            ["change", "line", "mode", "sideways", "why"]
         );
         let arms = snap["arms"].as_array().expect("the arms in place order");
         let names: Vec<(&str, &str)> = arms
