@@ -18,6 +18,7 @@ import peppygen.clock
 from peppygen import NodeBuilder, NodeRunner
 from peppygen.consumed_actions.fleet import changes as fleet_changes
 from peppygen.consumed_actions.fleet import lease as fleet_lease
+from peppygen.consumed_actions.lift_motion import move_lift as lift_motion_move_lift
 from peppygen.consumed_actions.postures import (
     move_to_home as postures_move_to_home,
 )
@@ -30,6 +31,9 @@ from peppygen.consumed_actions.recorder import (
 from peppygen.consumed_services.fleet import check_move as fleet_check_move
 from peppygen.consumed_services.fleet import release as fleet_release
 from peppygen.consumed_services.fleet import take as fleet_take
+from peppygen.consumed_services.lift_state import (
+    describe_lift as lift_state_describe_lift,
+)
 from peppygen.consumed_services.recorder import (
     finish_session as recorder_finish_session,
 )
@@ -42,6 +46,7 @@ from peppygen.consumed_topics.alerts import alerts as alerts_topic
 from peppygen.consumed_topics.color_cameras import (
     video_stream as color_cameras_video_stream,
 )
+from peppygen.consumed_topics.lift_state import lift_states as lift_state_lift_states
 from peppygen.consumed_topics.motor_health import (
     motor_health as motor_health_topic,
 )
@@ -72,6 +77,7 @@ from xr_commander import (
     drive,
     fleet,
     grip_world,
+    lift,
     motor_health,
     page,
     panel,
@@ -200,6 +206,8 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     )
     # Shared by the drive_states listener, the base stream and the panel.
     base_reports = base.BaseReports()
+    # Shared by the lift_states listener, the lift steps and the panel.
+    lift_reports = lift.LiftReports()
     # Each stop of a robot, noted where it stands among the bases' reports.
     stops = base.NotedStops(
         drive.RobotStops(node_runner, robots, robot_stop_stop, fleet_timing),
@@ -420,11 +428,23 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     def slot_peer(topic_module):
         return lambda: robots.peer_of(topic_module, robots.chosen())
 
+    # The steps of the lift of the robot the base grip holds.
+    lift_driver = lift.LiftDriver(
+        node_runner,
+        robots=robots,
+        reports=lift_reports,
+        modules=lift.LiftModules(
+            lift_states=lift_state_lift_states,
+            describe_lift=lift_state_describe_lift,
+            move_lift=lift_motion_move_lift,
+        ),
+    )
     base_source = panel.BaseSource(
         grip=functools.partial(driver.grip_status, grip_world.BASE),
         reports=base_reports,
         stops=stops,
         peer=slot_peer(base_drive_setpoints),
+        lift=lift_driver.line,
     )
     hands = tuple(
         panel.HandSource(
@@ -523,6 +543,28 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                 reports=base_reports,
                 session=session,
                 robots=robots,
+                settings=settings,
+                token=token,
+            )
+        )
+    )
+    tasks.append(
+        asyncio.create_task(
+            publish.drain(
+                node_runner,
+                lift_state_lift_states,
+                "lift_states",
+                lift_reports.record,
+                token,
+            )
+        )
+    )
+    tasks.append(
+        asyncio.create_task(
+            lift.run_lift_steps(
+                lift_driver,
+                driver=driver,
+                session=session,
                 settings=settings,
                 token=token,
             )

@@ -9,7 +9,7 @@
     tag: "v1",
     description: [
       "A teleoperation leader driven from a WebXR headset, for any robot. It needs a headset whose browser reaches its HTTPS page; it opens no device on its host.",
-      "It streams a Cartesian setpoint per hand on pose_link and an opening per hand on gripper_link to the robot it drives, and the velocity of its thumbsticks on drive_link to that robot's base within the limits that the base's drive_states give, relays bound cameras into the headset as WebRTC tracks, and publishes where its page is: the page's URLs. The robot card on its page chooses the robot the hands drive, else the robot they drive while it stays paired, else the first robot paired. The deadman is the grip button, per hand for an arm and either grip for the base; released streams the measured pose, or zero velocity, for a quarter second, then nothing: the arm's follower holds, and the base comes to rest.",
+      "It streams a Cartesian setpoint per hand on pose_link and an opening per hand on gripper_link to the robot it drives, and the velocity of its thumbsticks on drive_link to that robot's base within the limits that the base's drive_states give, steps that robot's lift with lift_motion's goals while the base grip is held and the right thumbstick's up or down holds that stick, each a step on from the position lift_state measures, relays bound cameras into the headset as WebRTC tracks, and publishes where its page is: the page's URLs. The robot card on its page chooses the robot the hands drive, else the robot they drive while it stays paired, else the first robot paired. The deadman is the grip button, per hand for an arm and either grip for the base; released streams the measured pose, or zero velocity, for a quarter second, then nothing: the arm's follower holds, and the base comes to rest.",
       "The headset holds the robot lease of the robot a person drives: a squeeze takes it and stops the moves in flight on that robot, the headset releases it after the release burst of the last hand or of the base once no posture move of its own runs, and it drives only the robots of the fleet listing.",
     ],
     labels: [
@@ -37,6 +37,12 @@
         // The robot stop of each robot: a squeeze stops the moves in
         // flight on the robot it takes.
         { name: "robot_stop", tag: "v1", link_id: "robot_stop", cardinality: "zero_or_more" },
+        // The lift of each robot that has one: lift_state gives its measured
+        // position and its limits, and lift_motion takes the move_lift goal
+        // of each step of the right thumbstick's up and down while the base
+        // grip is held. A robot with neither has no lift to step.
+        { name: "lift_state", tag: "v1", link_id: "lift_state", cardinality: "zero_or_more" },
+        { name: "lift_motion", tag: "v1", link_id: "lift_motion", cardinality: "zero_or_more" },
         // Operator alerts from any producer the launcher wires, listed on
         // the status panel: the headset has no text channel of its own.
         // Unbound, the panel draws no alert section.
@@ -90,6 +96,8 @@
         // The base's state, the limits of its motion, and whether it follows
         // the headset.
         { link_id: "base", name: "drive_states" },
+        // The lift's measured position, from which each step goes.
+        { link_id: "lift_state", name: "lift_states" },
         { link_id: "color_cameras", name: "video_stream" },
         { link_id: "rgbd_cameras", name: "video_stream" },
         { link_id: "alerts", name: "alerts" },
@@ -105,6 +113,8 @@
         { link_id: "sensor_streams", name: "release" },
         // Ends the planned moves in flight on the robot a squeeze takes.
         { link_id: "robot_stop", name: "stop" },
+        // The limits of the lift, within which each step goes.
+        { link_id: "lift_state", name: "describe_lift" },
         // The lease of the robot a person drives, and whether the headset
         // may move a robot whose lease is open or that it calls.
         { link_id: "fleet", name: "take" },
@@ -120,6 +130,8 @@
         { link_id: "fleet", name: "lease" },
         { link_id: "postures", name: "move_to_ready" },
         { link_id: "postures", name: "move_to_home" },
+        // One step of the lift per goal.
+        { link_id: "lift_motion", name: "move_lift" },
         // One dataset episode per goal; cancelling stops and saves it.
         { link_id: "recorder", name: "record_episode" },
       ],

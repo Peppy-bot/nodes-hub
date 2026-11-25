@@ -4,7 +4,8 @@ drive_link while a grip of either hand is held.
 A squeeze takes the robot as it does for an arm (`grip_world`): the lease,
 then robot_stop's stop. The left thumbstick gives the velocity forward and
 back along x and, on a base that drives sideways, along y; the right
-thumbstick's left and right give the turn. A full deflection gives the limit
+thumbstick's left and right give the turn while the turn holds that stick
+(`devices.OneAxisStick`). A full deflection gives the limit
 in its direction that the newest drive_states gives, as base_state's
 describe_base gives it, and a partial one that fraction, so every setpoint
 lies within the base's limits. Each setpoint is in the robot frame at the
@@ -39,6 +40,7 @@ from xr_commander.bus import REAL_CLOCK, CancellationToken, Clock
 from xr_commander.config import Settings
 from xr_commander.devices import (
     RESTING,
+    TURN_HAND,
     FrameSource,
     Hand,
     Thumbstick,
@@ -66,10 +68,9 @@ from xr_commander.grip_world import (
 from xr_commander.publish import GripStream, run_stream
 from xr_commander.robots import PairedRobots
 
-# The thumbstick that gives the velocity along x and y, and the one whose
-# left and right give the turn.
+# The thumbstick that gives the velocity along x and y; `TURN_HAND`'s left
+# and right give the turn.
 LINEAR_HAND = Hand.LEFT
-TURN_HAND = Hand.RIGHT
 
 # A base that has sent no drive_states for longer than this (ns) on the
 # instance's clock does not report: base_state's bound of silence, 0.5 s.
@@ -189,11 +190,9 @@ def _instance_now_ns() -> int:
     return peppygen.clock.now_ns()
 
 
-class BaseReports:
-    """Each paired base's newest drive_states, by the peer that reported it.
-    Every call runs on the loop: the drain records, the stream and the panel
-    read, and each call that reads the instance's clock keeps count of how
-    far it went back."""
+class InstanceTimeline:
+    """The time since the instance's clock was first read (ns), each step back
+    of the clock counted as no time passing. Every call runs on the loop."""
 
     def __init__(self, now_ns: Callable[[], int] = _instance_now_ns) -> None:
         self._now_ns = now_ns
@@ -202,6 +201,39 @@ class BaseReports:
         self._first_ns: int | None = None
         self._read_ns: int | None = None
         self._back_ns = 0
+
+    def elapsed_ns(self) -> int:
+        """Now on the timeline; RuntimeError while the instance's clock gives
+        no reading, as peppygen's clock of a simulation before its first
+        tick."""
+        now = self._now_ns()
+        if self._read_ns is None:
+            self._first_ns = now
+        elif now < self._read_ns:
+            self._back_ns += self._read_ns - now
+        self._read_ns = now
+        return now - self._first_ns + self._back_ns
+
+    def mark(self) -> int:
+        """Now on the timeline. Before the instance's clock gives its first
+        reading, now is that clock's start: no report arrives before that
+        reading, so a time after the start counts at least as long after now
+        on the shared clock."""
+        try:
+            return self.elapsed_ns()
+        except RuntimeError:
+            if self._read_ns is not None:
+                raise
+            return 0
+
+
+class BaseReports:
+    """Each paired base's newest drive_states, by the peer that reported it.
+    Every call runs on the loop: the drain records, the stream and the panel
+    read, each on the elapsed instance clock (`InstanceTimeline`)."""
+
+    def __init__(self, now_ns: Callable[[], int] = _instance_now_ns) -> None:
+        self._timeline = InstanceTimeline(now_ns)
         self._newest: dict[object, BaseReport] = {}
         # Why the newest drive_states of each base was dropped, until one is
         # kept.
@@ -222,33 +254,13 @@ class BaseReports:
             follow_state=follow_state,
             mode=message.mode,
             limits=limits,
-            arrived_ns=self._elapsed_ns(),
+            arrived_ns=self._timeline.elapsed_ns(),
         )
         self._dropped.pop(peer, None)
 
-    def _elapsed_ns(self) -> int:
-        """The time since the instance's clock was first read, each step back
-        of the clock counted as no time passing."""
-        now = self._now_ns()
-        if self._read_ns is None:
-            self._first_ns = now
-        elif now < self._read_ns:
-            self._back_ns += self._read_ns - now
-        self._read_ns = now
-        return now - self._first_ns + self._back_ns
-
     def mark(self) -> int:
-        """Now on the elapsed instance clock (ns). Before the instance's clock
-        gives its first reading, as peppygen's clock of a simulation before
-        its first tick, now is that clock's start: no report arrives before
-        that reading, so a time after the start counts at least as long after
-        now on the shared clock."""
-        try:
-            return self._elapsed_ns()
-        except RuntimeError:
-            if self._read_ns is not None:
-                raise
-            return 0
+        """Now on the elapsed instance clock (ns) (`InstanceTimeline.mark`)."""
+        return self._timeline.mark()
 
     def newest(self, peer) -> BaseReport | None:
         """`peer`'s newest report while the base reports: None before its
@@ -257,7 +269,7 @@ class BaseReports:
         report = self._newest.get(peer) if peer is not None else None
         if report is None:
             return None
-        if self._elapsed_ns() - report.arrived_ns > REPORT_SILENCE_NS:
+        if self._timeline.elapsed_ns() - report.arrived_ns > REPORT_SILENCE_NS:
             return None
         return report
 
