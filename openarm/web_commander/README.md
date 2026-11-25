@@ -1,9 +1,11 @@
 # openarm_web_commander
 
-The browser control panel for the OpenArm (either model). It serves a page on
-port 8765 by default, with one card per arm and one per gripper, each titled
-with the name the wire carries (`left_arm`, `left_gripper`, ...), and three
-interaction modes:
+The browser control panel of a robot with two OpenArm arms: the OpenArm (either
+model) on its table, or botshare's platform on its mobile base
+(`botshare_openarm_v2`). It serves a page on port 8765 by default, with one card
+per arm and one per gripper, each titled with the name the wire carries
+(`left_arm`, `left_gripper`, ...), a card for the base on a robot that stands on
+one, and three interaction modes:
 
 - **Streaming**: deadman-gated live control. Enabling an arm streams its joint
   and gripper setpoints continuously on its joint_link / gripper_link pairing
@@ -64,6 +66,43 @@ and the models of the panel's shape. The UI won't let you ask for an
 angle the arm can't physically reach, and closing the page drops every deadman
 and stops any playing gesture.
 
+### Drive controls
+
+On a robot whose model stands on a mobile base (a differential base: two
+wheels, the continuous joints that no group of its SRDF holds), the **base**
+card drives the base over `drive_link`, as its leader on the `base` slot,
+through the robot's backbone. A robot with no base has no card, and the panel
+sends nothing on the slot.
+
+- **The stick.** Held with the pointer, up and down drive forward and back,
+  left and right turn; let go, it rests. On a base that drives sideways, a
+  second stick drives left and right.
+- **The arrow keys**, from anywhere on the page but a field, a slider or a
+  menu: up and down drive forward and back, left and right turn. With Shift
+  held, left and right drive sideways on a base that drives sideways.
+- **A gamepad** of the standard mapping drives while its right shoulder
+  button is held: the left stick forward, back and sideways, the right
+  stick's left and right the turn.
+
+A stick rests while it lies within 0.05 of its center; past it, the
+deflection beyond 0.05 is scaled so that a full deflection gives 1. A full
+deflection asks for the base's limit in its direction, as its newest
+`drive_states` gives it (base_state's `describe_base` limits), and a partial
+one that fraction; on each axis the controls together give the deflection of
+the largest magnitude. While the base follows, the node sends it the setpoint
+every 0.05 s on its clock, in the robot frame at the latest time. When the
+controls rest, the page goes silent for 0.25 s, the page's socket closes or the
+base stops following, the node sends the release burst, zeros every 0.05 s for
+0.25 s and at least 3 of them, then nothing, and the base comes to rest.
+
+The card's line says whether the base follows, or why not: its
+`drive_states` cannot be read, it does not report, or its `follow_state` holds
+it (its mode, a silence of its motion sensing, a robot stop, a goal of its base
+node). A page that loses focus or hides, a closed socket, the Motors tab and
+each change of the base's pair rest every control, and a control held through
+a rest drives again only from a new press. control_core's `drive_controls`
+maps the controls to setpoints, as it does for Waldo's drive controls.
+
 ## Build
 
 ```sh
@@ -105,8 +144,12 @@ peppy node run openarm_web_commander:v1 \
     --link observed_left_arm@left_arm_inst \
     --link observed_right_arm@right_arm_inst \
     --link observed_left_gripper@left_gripper_inst \
-    --link observed_right_gripper@right_gripper_inst
+    --link observed_right_gripper@right_gripper_inst \
+    --vacant-link 'base=the OpenArm on its table has no mobile base'
 ```
+
+On botshare's platform, the `base` slot pairs with the backbone's leader slot
+of the base: `--link base@backbone_inst/leader_base`.
 
 Then open the panel at one of the URLs the command prints under `Web pages:`
 (`peppy stack list` shows them again under `Instance endpoints`). `http_port`

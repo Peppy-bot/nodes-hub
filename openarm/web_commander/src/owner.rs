@@ -3,12 +3,14 @@
 //!
 //!   - the WS server sends operator input as `UiMsg` (a wire `Command` or a
 //!     disconnect) on the command channel;
-//!   - the state streams (arm/gripper/collision/motor health/alerts) and the
-//!     discrete goal tasks send measured state and goal outcomes as `Feedback`;
+//!   - the state streams (arm/gripper/collision/motor health/alerts), the
+//!     discrete goal tasks and the drive controls' task send measured state, goal
+//!     outcomes and what the drive controls show as `Feedback`;
 //!   - the owner publishes the browser snapshot (pre-serialized) and the per-tick
-//!     `CommandFrame` (the setpoints to stream) on two watch channels.
+//!     `CommandFrame` (the setpoints to stream) on two watch channels, and hands the
+//!     page's drive controls to the drive controls' task, which leads the base.
 //!
-//! The owner is also the single motion authority: once per tick it advances each
+//! The owner is also the arms' single motion authority: once per tick it advances each
 //! arm's joint jog and republishes the frame. Because it is the only writer, the
 //! tick decision and every reducer are ordinary synchronous functions on owned
 //! state, with no lock discipline to reason about.
@@ -16,6 +18,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use control_core::drive_controls::Deflection;
 use control_core::geometry::Pose;
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
 use peppygen::NodeRunner;
@@ -27,6 +30,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken as GoalToken;
 
 use crate::command_stream::CommandFrame;
+use crate::drive::{Change, DriveStatus, PageEvent};
 use crate::gestures::{BakedGesture, Registry, advance_gesture_step, lead_in_duration};
 use crate::limits::{clamp_to_limits, gripper_limits};
 use crate::pose::{ArmModels, JogCaps, JointJog, JointJogStep, dist3, joint_jog_tick};
@@ -106,6 +110,8 @@ pub enum Feedback {
     SessionFinished {
         summary: String,
     },
+    /// What the drive controls show, whenever it changes.
+    Drive(DriveStatus),
 }
 
 /// A discrete arm move, resolved to what the goal task needs. A move that preempts an
@@ -147,17 +153,22 @@ struct Owner {
     // A discrete arm move queued behind the in-flight one it preempted; fired when that
     // one reports done (the backbone is single-flight, so they must not overlap).
     pending: PerArm<Option<ArmGoal>, ARMS>,
+    /// The drive controls' task, which takes the page's drive controls; none for a robot
+    /// with no base.
+    drive_events: Option<mpsc::UnboundedSender<PageEvent>>,
 }
 
 /// The owner's channel ends, grouped for [`run`]: operator commands and feedback
-/// flow in, the command frame and the browser snapshot flow out. `feedback_tx` is
-/// the sender end the owner clones into each goal task it spawns.
+/// flow in, the command frame, the browser snapshot and the page's drive controls
+/// flow out. `feedback_tx` is the sender end the owner clones into each goal task it
+/// spawns; `drive_events` is none for a robot with no base.
 pub struct Channels {
     pub command_rx: mpsc::Receiver<UiMsg>,
     pub feedback_rx: mpsc::Receiver<Feedback>,
     pub feedback_tx: mpsc::Sender<Feedback>,
     pub frame_tx: watch::Sender<CommandFrame>,
     pub snapshot_tx: watch::Sender<String>,
+    pub drive_events: Option<mpsc::UnboundedSender<PageEvent>>,
 }
 
 /// Run the owner until shutdown. Owns `state`; every other task holds only a channel
@@ -177,6 +188,7 @@ pub async fn run(
         feedback_tx,
         frame_tx,
         snapshot_tx,
+        drive_events,
     } = channels;
     let mut owner = Owner {
         state,
@@ -186,6 +198,7 @@ pub async fn run(
         token: token.clone(),
         feedback_tx,
         pending: PerArm::from_fn(|_| None),
+        drive_events,
     };
     owner.state.recorder.available = record::available(&owner.runner);
     owner.state.health_bound = motor_health::available(&owner.runner);
@@ -291,15 +304,49 @@ impl Owner {
     fn reduce_ui(&mut self, msg: UiMsg) {
         match msg {
             UiMsg::Command(cmd) => self.reduce_command(cmd),
-            UiMsg::Unreadable(reason) => self.state.set_status(format!(
-                "the panel sent a command this node could not read: {reason}"
-            )),
+            // A command the node cannot read may be the page's drive controls: they
+            // rest, as they do when the page's socket closes.
+            UiMsg::Unreadable(reason) => {
+                self.send_to_drive(PageEvent::Rest);
+                self.state.set_status(format!(
+                    "the panel sent a command this node could not read: {reason}"
+                ));
+            }
             UiMsg::Disconnect => self.on_disconnect(),
         }
     }
 
     fn on_disconnect(&mut self) {
         reset_on_disconnect(&mut self.state);
+        self.send_to_drive(PageEvent::Rest);
+    }
+
+    /// Hands `event` to the drive controls' task, while the robot has a base.
+    fn send_to_drive(&self, event: PageEvent) {
+        if let Some(events) = &self.drive_events {
+            // The task ends only as the node stops, so a send that fails has no task
+            // to reach.
+            let _ = events.send(event);
+        }
+    }
+
+    /// The page's drive controls, `x`, `y` and `turn`, acting on the drive controls' count
+    /// `change`: controls outside -1 to 1 rest every control, and the status says why. A
+    /// robot with no base has no drive controls, and the status says so.
+    fn drive_controls(&mut self, x: f64, y: f64, turn: f64, change: Change) {
+        if self.drive_events.is_none() {
+            self.state
+                .set_status("this robot has no mobile base: the panel drives none");
+            return;
+        }
+        match Deflection::parse(x, y, turn) {
+            Ok(deflection) => self.send_to_drive(PageEvent::Controls { deflection, change }),
+            Err(e) => {
+                self.send_to_drive(PageEvent::Rest);
+                self.state
+                    .set_status(format!("drive controls refused: {e}"));
+            }
+        }
     }
 
     fn reduce_command(&mut self, cmd: Command) {
@@ -638,6 +685,9 @@ impl Owner {
                      gripper opening={max_gripper_rate_frac_s} /s"
                 ));
             }
+            Command::DriveControls { x, y, turn, change } => {
+                self.drive_controls(x, y, turn, change);
+            }
         }
     }
 
@@ -702,6 +752,9 @@ impl Owner {
             Feedback::SessionFinished { summary } => {
                 self.state.recorder.finishing = false;
                 self.state.set_status(summary);
+            }
+            Feedback::Drive(status) => {
+                self.state.drive = Some(status);
             }
         }
     }

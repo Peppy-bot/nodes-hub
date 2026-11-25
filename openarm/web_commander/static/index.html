@@ -280,6 +280,17 @@
      let them read as current. */
   .panel.stale { opacity: 0.45; }
 
+  /* The drive controls of the base: a round pad for forward, back and the
+     turn, a flat one for sideways, each with a knob that shows its push. */
+  .drive-sticks { display: flex; gap: 14px; justify-content: center; align-items: center; margin: 10px 0; }
+  .stick {
+    position: relative; display: flex; align-items: center; justify-content: center;
+    width: 96px; height: 96px; padding: 0; border-radius: 999px; touch-action: none;
+  }
+  .stick.horizontal { height: 40px; }
+  .stick .knob { width: 32px; height: 32px; border-radius: 999px; background: var(--ink-70); pointer-events: none; }
+  .drive-line { margin: 0 0 6px; }
+
   #record_btn.recording { background:#c0392b; color:#fff; border-color:#c0392b; }
   #record_btn.saving, #finish_btn.saving { background:#e67e22; color:#fff; border-color:#e67e22; animation: record_saving 1.1s ease-in-out infinite; }
   @keyframes record_saving { 50% { opacity: 0.55; } }
@@ -313,6 +324,7 @@
 
   <div class="row" id="arm_row"></div>
   <div class="row" id="gripper_row"></div>
+  <div class="row" id="drive_row" style="display:none; justify-content:center;"></div>
   <div class="row" id="governor_row" style="justify-content:center; gap:18px; align-items:center; flex-wrap:wrap;">
     <label style="display:flex; align-items:center; gap:8px;">
       <input type="checkbox" id="collision_chk" onchange="set_collision(this.checked)" checked>
@@ -956,6 +968,7 @@ function refresh_row_visibility() {
   $('motors_row').style.display = controls ? 'none' : '';
   $('gesture_row').style.display = uiMode === 'gestures' ? '' : 'none';
   $('record_row').style.display = controls && recorderBound ? '' : 'none';
+  $('drive_row').style.display = controls && drive.status !== null ? '' : 'none';
 }
 
 function set_ui_mode(mode) {
@@ -963,6 +976,8 @@ function set_ui_mode(mode) {
   uiMode = mode;
   for (const m of UI_MODES) $(`mode_${m}`).classList.toggle('on', mode === m);
   refresh_row_visibility();
+  // The Motors tab hides the drive controls: every control rests.
+  if (mode === 'motors') rest_drive();
   if (mode !== 'streaming') {
     for (const arm of ARMS) {
       if (enabled[arm] && ws && ws.readyState === 1) {
@@ -1221,6 +1236,7 @@ function apply_snapshot(snap) {
   update_health_attention(snap);
   update_motors(snap);
   update_alerts(snap);
+  update_drive(snap);
   $('status').textContent = snap.status;
 }
 
@@ -1494,6 +1510,365 @@ function send_governor_params() {
   }));
 }
 
+// ---------------------------- drive controls ----------------------------
+// The drive controls of a robot that stands on a mobile base (the snapshot's
+// `drive`, null for a robot with no base): the on-page stick (up and down drive
+// forward and back, left and right turn), the sideways stick on a base that
+// drives sideways, the arrow keys from anywhere on the page but a field or a
+// menu (with Shift, left and right drive sideways on such a base), and a
+// gamepad of the standard mapping while its right shoulder button is held. The
+// page reports the controls at each change, and again every DRIVE_REPORT_MS
+// while one is out of rest, with the count the snapshot last told. A page that
+// loses focus or hides, a closed socket, the Motors tab and each count that
+// differs from the page's rest every control; a control held through a rest
+// drives again only from a new press: a key once it is released and pressed
+// again, a stick once a pointer goes down on it again, a gamepad once its
+// shoulder button is read released and is held again.
+
+// A stick rests while it lies within 0.05 of its center, as the sticks of
+// xr_commander and of Waldo's drive controls rest.
+const DRIVE_REST_BAND = 0.05;
+// How often the page reads its controls and, while one is out of rest, reports
+// them again (ms): each step of the node's 20 Hz stream, five reports within
+// the 0.25 s after which the node rests the controls of a silent page.
+const DRIVE_REPORT_MS = 50;
+// The keys that drive, by KeyboardEvent.key.
+const DRIVE_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+// A gamepad of the standard mapping (W3C Gamepad): the left stick's left and
+// right and its up and down (down +), the right stick's left and right, and
+// the right shoulder button, the deadman.
+const PAD_LEFT_X = 0;
+const PAD_LEFT_Y = 1;
+const PAD_RIGHT_X = 2;
+const PAD_DEADMAN = 5;
+// How far a knob travels from its pad's center at full push, and how far from
+// the center the pointer gives a full push (CSS px): the pad's radius less the
+// knob's.
+const STICK_TRAVEL_PX = 32;
+// Every control at rest; each axis a fraction of full deflection from -1 to
+// 1: x forward, y leftward, turn counterclockwise.
+const DRIVE_REST = {x: 0, y: 0, turn: 0};
+const STICK_CENTER = {right: 0, up: 0};
+// Each on-page stick by its name: its pad, and whether it moves left and right
+// alone.
+const STICK_PADS = {drive: {id: 'drive_stick', axes: 'both'}, sideways: {id: 'drive_sideways', axes: 'horizontal'}};
+
+const drive = {
+  // What the snapshot last told of the drive controls; null for a robot with no
+  // base.
+  status: null,
+  // The count the page acts on: null until a snapshot tells one, and from each
+  // close of the socket to the next snapshot.
+  change: null,
+  focused: document.hasFocus(),
+  visible: document.visibilityState === 'visible',
+  // The arrow keys held that drive, and those down that drive nothing until
+  // their keyup.
+  held: new Set(),
+  downNotHeld: new Set(),
+  shift: false,
+  // Each stick's pointer, null while none pushes it, and its push.
+  sticks: {drive: {pointer: null, push: STICK_CENTER}, sideways: {pointer: null, push: STICK_CENTER}},
+  // The indexes of the gamepads that may drive: each was read with its
+  // deadman released, and stayed connected, since the last rest; and whether
+  // the last read found one holding its deadman outside them.
+  padsMayDrive: new Set(),
+  padWaits: false,
+  // The controls as the last read gave them, and as the page last reported.
+  controls: DRIVE_REST,
+  reported: DRIVE_REST,
+};
+
+// `value` the other way, as down is to up, with 0 kept at +0.
+function opposite(value) { return value === 0 ? 0 : -value; }
+
+// A stick's deflection `value` past its rest band, scaled so that a full
+// deflection gives 1: 0 within DRIVE_REST_BAND of the center, else
+// (|value| - 0.05) / 0.95 with the sign of `value`.
+function past_rest_band(value) {
+  const magnitude = Math.min(Math.abs(value), 1);
+  if (magnitude <= DRIVE_REST_BAND) return 0;
+  return (Math.sign(value) * (magnitude - DRIVE_REST_BAND)) / (1 - DRIVE_REST_BAND);
+}
+
+function rests(d) { return d.x === 0 && d.y === 0 && d.turn === 0; }
+function same_deflection(a, b) { return a.x === b.x && a.y === b.y && a.turn === b.turn; }
+
+// The controls together: on each axis, the deflection of the largest magnitude
+// among `deflections`, the first of them on a tie.
+function combined(deflections) {
+  const strongest = axis => deflections.reduce((kept, d) => (Math.abs(d[axis]) > Math.abs(kept) ? d[axis] : kept), 0);
+  return {x: strongest('x'), y: strongest('y'), turn: strongest('turn')};
+}
+
+// Whether the base drives sideways, its range along y not 0 to 0.
+function drives_sideways() { return drive.status !== null && drive.status.sideways === true; }
+// Whether the drive controls show: on a robot with a base, outside the Motors tab.
+function drive_shown() { return drive.status !== null && uiMode !== 'motors'; }
+// Whether the controls may drive: they show, and the page has the focus and shows.
+function drive_attended() { return drive_shown() && drive.focused && drive.visible; }
+
+// Whether a key pressed on `target` drives: everywhere but in a field that
+// takes text or a slider, and in a menu, where the arrows move within it.
+function drives_from(target) {
+  if (!(target instanceof Element)) return true;
+  if (target instanceof HTMLElement && target.isContentEditable) return false;
+  return target.closest('input, textarea, select, [role="combobox"], [role="listbox"], [role="option"], [role="menu"]') === null;
+}
+
+// The deflection of the arrow keys held: up forward, down back, left and right
+// the turn, and with Shift on a base that drives sideways, left and right
+// sideways in place of the turn. Opposite keys cancel.
+function keys_deflection() {
+  const along = (plus, minus) => Number(drive.held.has(plus)) - Number(drive.held.has(minus));
+  const leftward = along('ArrowLeft', 'ArrowRight');
+  const strafing = drive.shift && drives_sideways();
+  return {x: along('ArrowUp', 'ArrowDown'), y: strafing ? leftward : 0, turn: strafing ? 0 : leftward};
+}
+
+// The deflections of the on-page sticks, each past its rest band: the drive
+// stick up forward and left the turn counterclockwise, the sideways stick left
+// leftward on a base that drives sideways.
+function sticks_deflection() {
+  const forward = drive.sticks.drive.push;
+  const sideways = drive.sticks.sideways.push;
+  return [
+    {x: past_rest_band(forward.up), y: 0, turn: opposite(past_rest_band(forward.right))},
+    drives_sideways() ? {x: 0, y: opposite(past_rest_band(sideways.right)), turn: 0} : DRIVE_REST,
+  ];
+}
+
+function deadman_held(pad) { return pad.mapping === 'standard' && pad.buttons[PAD_DEADMAN]?.pressed === true; }
+
+// The deflection of `pad` while its deadman is held: the left stick forward and
+// back, and sideways on a base that drives sideways, the right stick's left and
+// right the turn, each past its rest band. Each axis of the standard mapping
+// grows rightward and downward.
+function pad_deflection(pad) {
+  if (!deadman_held(pad)) return DRIVE_REST;
+  const left_or_up = index => opposite(past_rest_band(pad.axes[index] ?? 0));
+  return {x: left_or_up(PAD_LEFT_Y), y: drives_sideways() ? left_or_up(PAD_LEFT_X) : 0, turn: left_or_up(PAD_RIGHT_X)};
+}
+
+// Every control rests: each key held drives nothing until its keyup, Shift is
+// let go, each stick lets its pointer go, and no gamepad drives until it is
+// read with its deadman released.
+function rest_drive() {
+  for (const key of drive.held) drive.downNotHeld.add(key);
+  drive.held.clear();
+  drive.shift = false;
+  for (const name of Object.keys(STICK_PADS)) let_go_stick(name);
+  drive.padsMayDrive.clear();
+}
+
+// The page loses the focus or hides: every control rests, and the keys down
+// are forgotten, as their keyups do not reach it.
+function leave_drive() {
+  rest_drive();
+  drive.downNotHeld.clear();
+}
+
+// The stick `name` lets its pointer go, and its knob returns to the center.
+function let_go_stick(name) {
+  const stick = drive.sticks[name];
+  const pad = $(STICK_PADS[name].id);
+  if (stick.pointer !== null && pad !== null && pad.hasPointerCapture(stick.pointer)) {
+    pad.releasePointerCapture(stick.pointer);
+  }
+  stick.pointer = null;
+  stick.push = STICK_CENTER;
+}
+
+// Every control now: the keys, the sticks and each gamepad that may drive, while
+// the controls may drive; every control at rest otherwise.
+function read_drive() {
+  if (!drive_attended()) {
+    drive.padWaits = false;
+    return DRIVE_REST;
+  }
+  // A browser without the Gamepad API has no gamepad to read.
+  const pads = Array.from(navigator.getGamepads?.() ?? []).flatMap((pad, index) =>
+    pad !== null && pad.connected && pad.mapping === 'standard' ? [{index, pad}] : []);
+  drive.padsMayDrive = new Set(pads
+    .filter(({index, pad}) => drive.padsMayDrive.has(index) || !deadman_held(pad))
+    .map(({index}) => index));
+  drive.padWaits = pads.some(({index, pad}) => !drive.padsMayDrive.has(index) && deadman_held(pad));
+  return combined([
+    keys_deflection(),
+    ...sticks_deflection(),
+    ...pads.filter(({index}) => drive.padsMayDrive.has(index)).map(({pad}) => pad_deflection(pad)),
+  ]);
+}
+
+// Reads the controls and reports them when they differ from the last report,
+// or at each step (`again`) while one is out of rest. A report that cannot
+// leave rests every control, as the node rests them on a lost socket.
+function report_drive(again) {
+  drive.controls = read_drive();
+  const controls = drive.controls;
+  const due = !same_deflection(controls, drive.reported) || (again && !rests(controls));
+  if (due && drive.change !== null && ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({cmd: 'drive_controls', x: controls.x, y: controls.y, turn: controls.turn, change: drive.change}));
+    drive.reported = controls;
+  } else if (due) {
+    drive.reported = DRIVE_REST;
+    rest_drive();
+  }
+  render_drive();
+}
+
+// Whether the line asks to release first: the base follows, every control
+// reads rest, and a control held through a rest is still down: an arrow key,
+// or, while the controls may drive, a gamepad's deadman.
+function release_first() {
+  return drive.change !== null && rests(drive.controls)
+    && (drive.downNotHeld.size > 0 || (drive_attended() && drive.padWaits));
+}
+
+// The line under the controls: whether the base follows them, or why not and
+// what to do.
+function drive_line_text(status) {
+  switch (status.line) {
+    case null: return "No base is paired into this panel's base slot: pair the base's leader slot into it.";
+    case 'unreadable': return `The base's drive_states cannot be read (${status.why}). Check its base node.`;
+    case 'not_reporting': return 'The base does not report. Check its base node.';
+    case 'base_mode': return `The base takes no velocity in its mode, ${status.mode}: release what holds it, such as its emergency stop.`;
+    case 'base_silence': return "The base's motion sensing is silent: the base rests until its sensing reports and 0.5 s pass with no setpoint.";
+    case 'robot_stop': return 'A robot stop holds the base.';
+    case 'follower_goal': return 'A goal of the base node holds the base: cancel it or let it end.';
+    case 'following': return release_first() ? 'Release every control to drive the base.' : 'Driving the base.';
+  }
+}
+
+function render_drive() {
+  const status = drive.status;
+  if (status === null || $('drive_panel') === null) return;
+  const line = $('drive_line');
+  line.textContent = drive_line_text(status);
+  line.dataset.line = status.line ?? 'unpaired';
+  const driving = status.line === 'following' && !rests(drive.controls);
+  const badge = $('drive_badge');
+  badge.textContent = status.line === null ? 'unpaired' : status.line === 'following' ? (driving ? 'driving' : 'idle') : 'held';
+  badge.className = 'badge' + (driving ? ' stream' : status.line !== null && status.line !== 'following' ? ' flight' : '');
+  $('drive_sideways').hidden = !drives_sideways();
+  $('drive_keys').textContent = (drives_sideways()
+    ? 'Arrows drive and turn, Shift with left and right drives sideways.'
+    : 'Arrows drive and turn.') + ' A gamepad drives while its right shoulder button is held.';
+  for (const [name, {id}] of Object.entries(STICK_PADS)) {
+    const push = drive.sticks[name].push;
+    $(id).firstElementChild.style.transform = `translate(${push.right * STICK_TRAVEL_PX}px, ${-push.up * STICK_TRAVEL_PX}px)`;
+  }
+}
+
+// The push of the pointer of `event` on `pad`, y downward: within the rim, a
+// pointer past it at the rim in its direction. A stick of the horizontal axis
+// alone takes no up.
+function stick_push(pad, event, axes) {
+  const rect = pad.getBoundingClientRect();
+  const right = (event.clientX - (rect.left + rect.width / 2)) / STICK_TRAVEL_PX;
+  const up = axes === 'horizontal' ? 0 : opposite((event.clientY - (rect.top + rect.height / 2)) / STICK_TRAVEL_PX);
+  const reach = Math.max(1, Math.hypot(right, up));
+  return {right: right / reach, up: up / reach};
+}
+
+// The stick `name` follows the one pointer that goes down on it until that
+// pointer lifts, the pad holding it captured.
+function attach_stick(name) {
+  const stick = drive.sticks[name];
+  const {id, axes} = STICK_PADS[name];
+  const pad = $(id);
+  pad.addEventListener('pointerdown', (event) => {
+    if (stick.pointer !== null) return;
+    stick.pointer = event.pointerId;
+    stick.push = stick_push(pad, event, axes);
+    pad.setPointerCapture(event.pointerId);
+    report_drive(false);
+  });
+  pad.addEventListener('pointermove', (event) => {
+    if (stick.pointer !== event.pointerId) return;
+    stick.push = stick_push(pad, event, axes);
+    report_drive(false);
+  });
+  const lift = (event) => {
+    if (stick.pointer !== event.pointerId) return;
+    stick.pointer = null;
+    stick.push = STICK_CENTER;
+    report_drive(false);
+  };
+  for (const kind of ['pointerup', 'pointercancel', 'lostpointercapture']) pad.addEventListener(kind, lift);
+}
+
+// The base's card: its line, the sticks and the keys' hint.
+function build_drive() {
+  const panel = add_panel('drive_row', 'drive_panel');
+  panel.style.flex = '0 1 420px';
+  panel.innerHTML = `
+    <div class="panel-head"><span>base</span><span class="badge" id="drive_badge">idle</span></div>
+    <p class="drive-line" id="drive_line"></p>
+    <div class="drive-sticks">
+      <button type="button" class="stick" id="drive_stick" aria-label="Drive: up and down forward and back, left and right turn"><span class="knob"></span></button>
+      <button type="button" class="stick horizontal" id="drive_sideways" aria-label="Sideways: left and right" hidden><span class="knob"></span></button>
+    </div>
+    <p class="dim" id="drive_keys"></p>`;
+  for (const name of Object.keys(STICK_PADS)) attach_stick(name);
+}
+
+// The snapshot's drive status: each count other than the page's, the first of
+// each socket among them, rests every control, and a base that stops driving
+// sideways lets the sideways stick go.
+function update_drive(snap) {
+  const status = snap.drive;
+  drive.status = status;
+  refresh_row_visibility();
+  if (status === null) return;
+  if ($('drive_panel') === null) build_drive();
+  if (status.change !== drive.change) rest_drive();
+  if (status.sideways !== true) let_go_stick('sideways');
+  drive.change = status.change;
+  render_drive();
+}
+
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Shift') {
+    if (drive_shown()) drive.shift = true;
+    report_drive(false);
+    return;
+  }
+  if (!DRIVE_KEYS.includes(event.key) || !drives_from(event.target)) return;
+  const takes = drive_shown() && !(event.altKey || event.ctrlKey || event.metaKey);
+  // An arrow key the page takes moves the base, never the page.
+  if (takes) event.preventDefault();
+  if (drive.held.has(event.key) || drive.downNotHeld.has(event.key)) return;
+  if (event.repeat || !takes) drive.downNotHeld.add(event.key);
+  else {
+    drive.shift = event.shiftKey;
+    drive.held.add(event.key);
+  }
+  report_drive(false);
+});
+window.addEventListener('keyup', (event) => {
+  if (event.key === 'Shift') drive.shift = false;
+  else if (DRIVE_KEYS.includes(event.key)) {
+    drive.shift = event.shiftKey;
+    drive.held.delete(event.key);
+    drive.downNotHeld.delete(event.key);
+  } else return;
+  report_drive(false);
+});
+window.addEventListener('blur', () => {
+  drive.focused = false;
+  leave_drive();
+  report_drive(false);
+});
+window.addEventListener('focus', () => { drive.focused = true; });
+document.addEventListener('visibilitychange', () => {
+  drive.visible = document.visibilityState === 'visible';
+  if (!drive.visible) leave_drive();
+  report_drive(false);
+});
+window.addEventListener('gamepaddisconnected', (event) => { drive.padsMayDrive.delete(event.gamepad.index); });
+setInterval(() => report_drive(true), DRIVE_REPORT_MS);
+
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -1520,6 +1895,10 @@ function connect() {
     $('health_banner').hidden = true;
     delete $('mode_motors').dataset.sev;
     $('alerts').replaceChildren();
+    // The node rests the drive controls of a closed socket: the page acts on no
+    // count until the next snapshot, and every control rests.
+    drive.change = null;
+    rest_drive();
     setTimeout(connect, 1000);
   };
   ws.onmessage = (e) => {
