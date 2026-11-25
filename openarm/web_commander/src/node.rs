@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn the_models_with_two_openarm_arms_drive_this_node_and_another_is_refused_by_name() {
-        for model in ["openarm_v1", "openarm_v2"] {
+        for model in ["openarm_v1", "openarm_v2", "botshare_openarm_v2"] {
             robot::LIMBS
                 .model(model)
                 .unwrap_or_else(|error| panic!("{model}: {error}"));
