@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Protocol
 
+from control_core_py.drive_controls import STICK_REST_BAND
 from control_core_py.geometry import Pose
 
 from xr_commander.bus import REAL_CLOCK, Clock
@@ -30,6 +31,9 @@ class Hand(StrEnum):
 POSTURE_HAND = Hand.RIGHT
 # The controller whose face buttons drive the recorder.
 RECORDER_HAND = Hand.LEFT
+# The controller whose thumbstick's left and right turn the base and whose up
+# and down step the lift, one axis at a time (`OneAxisStick`).
+TURN_HAND = Hand.RIGHT
 
 # WebXR `xr-standard` gamepad indices (oculus-touch-v3).
 TRIGGER_BUTTON = 0
@@ -41,8 +45,6 @@ SECONDARY_BUTTON = 5
 # The thumbstick's axes (WebXR Gamepads Module, sec. 3.3 "xr-standard").
 THUMBSTICK_X_AXIS = 2
 THUMBSTICK_Y_AXIS = 3
-# A stick rests within this deflection of its center: joy's `deadzone`.
-STICK_REST_BAND = 0.05
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,68 @@ class Thumbstick:
 
 
 RESTING = Thumbstick()
+
+
+class StickAxis(StrEnum):
+    """An axis of the thumbstick that turns the base and steps the lift."""
+
+    # Left and right: the base's turn.
+    TURN = "turn"
+    # Up and down: the lift's steps.
+    LIFT = "lift"
+
+
+@dataclass(frozen=True)
+class OneAxisStick:
+    """The one-axis rule of the thumbstick that turns the base and steps the
+    lift: the axis that leaves the rest band first takes the stick until the
+    stick is back within the rest band on both axes, and the other axis
+    counts as at rest meanwhile. When both leave the rest band in the same
+    reading, the axis of the larger deflection takes the stick, the turn on a
+    tie. So a diagonal push turns the base or steps the lift, never both.
+
+    A reading is a `Thumbstick`, past the rest band already: an axis lies
+    within the rest band exactly where it is 0. `holder` is the axis that
+    holds the stick, None while it rests."""
+
+    holder: StickAxis | None = None
+
+    def register(self, stick: Thumbstick) -> tuple[OneAxisStick, Thumbstick]:
+        """The rule after a reading of `stick`, and the stick as it registers:
+        `forward` the lift's axis and `left` the turn's, the axis that does
+        not hold the stick at rest."""
+        rule = OneAxisStick(self._holder_at(stick))
+        match rule.holder:
+            case StickAxis.TURN:
+                return rule, Thumbstick(forward=0.0, left=stick.left)
+            case StickAxis.LIFT:
+                return rule, Thumbstick(forward=stick.forward, left=0.0)
+            case None:
+                return rule, RESTING
+
+    def _holder_at(self, stick: Thumbstick) -> StickAxis | None:
+        turns = stick.left != 0.0
+        lifts = stick.forward != 0.0
+        if not turns and not lifts:
+            return None
+        if self.holder is not None:
+            return self.holder
+        if turns and abs(stick.left) >= abs(stick.forward):
+            return StickAxis.TURN
+        return StickAxis.LIFT
+
+
+def register_turn_and_lift(
+    rule: OneAxisStick, hands: Mapping[Hand, HandSample]
+) -> tuple[OneAxisStick, dict[Hand, HandSample]]:
+    """The rule after a frame's `hands`, and the hands with `TURN_HAND`'s
+    thumbstick as the rule registers it. An untracked `TURN_HAND` reads as a
+    stick at rest."""
+    sample = hands.get(TURN_HAND)
+    rule, stick = rule.register(sample.thumbstick if sample else RESTING)
+    if sample is None:
+        return rule, dict(hands)
+    return rule, {**hands, TURN_HAND: replace(sample, thumbstick=stick)}
 
 
 @dataclass(frozen=True)

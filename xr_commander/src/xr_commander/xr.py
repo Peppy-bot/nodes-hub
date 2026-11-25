@@ -22,7 +22,12 @@ from teleop_xr.config import TeleopSettings, ViewConfig
 from teleop_xr.video_stream import VideoSource
 
 from xr_commander.bus import REAL_CLOCK, log
-from xr_commander.devices import XrFrame, parse_hands
+from xr_commander.devices import (
+    OneAxisStick,
+    XrFrame,
+    parse_hands,
+    register_turn_and_lift,
+)
 
 _SERVER_START_TIMEOUT_S = 5.0
 _SERVER_STOP_TIMEOUT_S = 2.0
@@ -67,9 +72,11 @@ class XrSession:
     """Owns the teleop_xr server and the latest frame it produced.
 
     The server runs its own loop on a thread; the lock covers the frame
-    hand-off, and the frames themselves are immutable. The views are the
-    headset's panels, one per named video source: the session's own, floating
-    above the row of the ones `show_views` names, on every page.
+    hand-off, and the frames themselves are immutable. Each frame's right
+    thumbstick is registered by the one-axis rule (`devices.OneAxisStick`),
+    each update of the headset one reading of it. The views are the headset's
+    panels, one per named video source: the session's own, floating above the
+    row of the ones `show_views` names, on every page.
     """
 
     def __init__(
@@ -83,6 +90,8 @@ class XrSession:
     ) -> None:
         self._lock = threading.Lock()
         self._latest: XrFrame | None = None
+        # Stepped on the server's thread alone, at each update.
+        self._turn_or_lift = OneAxisStick()
         self._thread: threading.Thread | None = None
         self._own_sources = dict(video_sources)
 
@@ -121,10 +130,10 @@ class XrSession:
 
     def _on_xr_update(self, _pose, message) -> None:
         devices = (message or {}).get("devices") or []
-        frame = XrFrame(
-            received_monotonic_s=REAL_CLOCK.monotonic(),
-            hands=parse_hands(devices),
+        self._turn_or_lift, hands = register_turn_and_lift(
+            self._turn_or_lift, parse_hands(devices)
         )
+        frame = XrFrame(received_monotonic_s=REAL_CLOCK.monotonic(), hands=hands)
         with self._lock:
             self._latest = frame
 

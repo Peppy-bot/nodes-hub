@@ -5,7 +5,8 @@ import threading
 import teleop_xr
 from teleop_xr.config import TeleopSettings, ViewConfig
 
-from tests.helpers import FORM, asgi_request, frontend_app
+from tests.helpers import FORM, asgi_request, controller, frontend_app
+from xr_commander.devices import RESTING, Thumbstick, past_rest_band
 from xr_commander.task_page import PATH, TaskLabel, build_router
 from xr_commander.xr import XrSession, include_router_first, wait_until_started
 
@@ -107,6 +108,33 @@ def test_a_panel_change_is_shown_on_the_running_servers_loop(tmp_path):
     # Stopped, there is no page to show a change on.
     session.show_views({})
     assert len(shown) == 1
+
+
+def test_each_update_of_the_headset_is_one_reading_of_the_right_sticks_rule(
+    tmp_path,
+):
+    from xr_commander import tls
+
+    cert, key = tls.ensure_certificate(tmp_path)
+    session = XrSession(
+        host="127.0.0.1",
+        port=0,
+        tls_cert_path=cert,
+        tls_key_path=key,
+        video_sources={},
+    )
+
+    def update(axes) -> Thumbstick:
+        session._on_xr_update(None, {"devices": [controller("right", axes=axes)]})
+        return session.latest().hand("right").thumbstick
+
+    turning = Thumbstick(forward=0.0, left=past_rest_band(0.6))
+    assert update((0.0, 0.0, -0.6, 0.0)) == turning
+    assert update((0.0, 0.0, -0.6, -0.9)) == turning, "the turn holds the stick"
+    assert update((0.0, 0.0, 0.0, 0.0)) == RESTING
+    assert update((0.0, 0.0, -0.6, -0.9)) == Thumbstick(
+        forward=past_rest_band(0.9), left=0.0
+    ), "both at once: the larger, the lift, takes it"
 
 
 def test_the_installed_teleop_xr_offers_what_the_session_uses():
