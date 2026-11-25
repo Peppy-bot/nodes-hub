@@ -2,11 +2,16 @@
 //! describe_base; once the robot's initializer names the robot's model on robot_identity
 //! and serves its description, and reports the robot ready on robot_ready, spawn the
 //! control loop, the stream listeners, the action handlers and the robot stop for that
-//! model's base. All motion lives in the sibling modules; this is only the assembly.
+//! model's base. All motion lives in base_control_core; this is only the assembly.
 
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use base_control_core::config::{BaseConfig, BaseParameters, ConfigError};
+use base_control_core::control::{self, Base, Publishers};
+use base_control_core::model::ModelError;
+use base_control_core::status::BaseStatus;
+use base_control_core::transforms::robot_frame;
 use control_core::fault::Fault;
 use control_core::move_slot::MoveSlot;
 use control_core::robot_tree::{Placer, RobotTree};
@@ -18,16 +23,13 @@ use tracing::{error, info};
 
 use crate::actions;
 use crate::clock;
-use crate::config::{BaseConfig, BaseParameters, ConfigError};
-use crate::control::{self, Base, Publishers};
+use crate::config::base_params;
 use crate::follow::follow_tree;
 use crate::identity;
-use crate::model::ModelError;
+use crate::port::{self, Port};
 use crate::services;
 use crate::startup;
-use crate::status::BaseStatus;
 use crate::streams;
-use crate::transforms::robot_frame;
 
 /// Everything this node refuses to run on: a parameter, by name, or the
 /// runtime's own failure, passed through unchanged. A refusal `setup`
@@ -92,7 +94,7 @@ async fn assemble(
     // limiter, is this instance's bound clock.
     peppygen::clock::init(&runner).await?;
     let started = SystemTime::now();
-    let parameters = BaseParameters::parse(&params)?;
+    let parameters = BaseParameters::parse(&base_params(&params))?;
     // The robot's tree, on the same clock, filled from the start, so a goal's
     // placement finds every transform published since.
     let tree_clock = clock::node_clock(&runner, fault.clone()).await?;
@@ -101,7 +103,7 @@ async fn assemble(
             .expect("duration_from_secs gives a window above 0"),
     );
     follow_tree(&runner, tree.clone()).await?;
-    let publishers = Publishers::declare(&runner, tree.clone()).await?;
+    let publishers = port::publishers(&runner, tree.clone()).await?;
     let token = runner.cancellation_token().clone();
     let run = run_once_identified(runner, parameters, tree, publishers, fault.clone(), started);
     tokio::spawn(
@@ -119,7 +121,7 @@ async fn run_once_identified(
     runner: Arc<NodeRunner>,
     parameters: BaseParameters,
     tree: Arc<RobotTree>,
-    publishers: Publishers,
+    publishers: Publishers<Port>,
     fault: Fault,
     started: SystemTime,
 ) {
@@ -159,7 +161,7 @@ async fn run(
     runner: Arc<NodeRunner>,
     config: Arc<BaseConfig>,
     placer: Arc<Placer>,
-    publishers: Publishers,
+    publishers: Publishers<Port>,
 ) {
     let token = runner.cancellation_token().clone();
     let status = BaseStatus::default();
@@ -167,7 +169,13 @@ async fn run(
     // One event waits for the control loop at a time: each source waits for
     // the loop to take its last event before it hands it the next.
     let (events_tx, events_rx) = mpsc::channel(1);
-    let base = Base::new(config.clone(), status.clone(), slot.clone(), publishers);
+    let base = Base::new(
+        config.clone(),
+        status.clone(),
+        slot.clone(),
+        publishers,
+        clock::now_ns,
+    );
 
     let mut set = JoinSet::new();
     {

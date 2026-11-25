@@ -10,10 +10,10 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 peppygen = { path = ".peppy/libs/peppygen" }
 peppylib = { path = ".peppy/libs/peppylib" }
+base_control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "base_control_core" }
 control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core" }
 robot_description = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "robot_description" }
 frame_tree = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "frame_tree" }
 
 [dev-dependencies]
-hegeltest = { version = "0.51", features = ["static-engine"] }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }

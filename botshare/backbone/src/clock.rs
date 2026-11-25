@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use control_core::fault::Fault;
-use control_core::node_clock::{NodeClock, follow_ticks};
+use control_core::node_clock::{NodeClock, follow_ticks, runtime_now};
 use frame_tree::Stamp;
 use peppygen::NodeRunner;
 use peppylib::messaging::TopicBuffer;
@@ -48,12 +48,11 @@ fn clock_closed(fault: Fault, stopping: CancellationToken) -> impl FnOnce() {
     move || fault.raise(CLOCK_CLOSED, || stopping.cancel())
 }
 
-/// The node's clock now, in nanoseconds, or `None` while it reads no time:
-/// on a simulated domain before its first tick.
-pub fn now_ns() -> Option<i64> {
-    peppygen::clock::now_ns()
-        .ok()
-        .and_then(|now| i64::try_from(now).ok())
+/// The clock peppy's runtime binds the node to, now in nanoseconds, or why it gives no
+/// time ([`RuntimeClock`](control_core::node_clock::RuntimeClock)): on a simulated domain
+/// before its first tick.
+pub fn now_ns() -> Result<i64, String> {
+    runtime_now(peppygen::clock::now_ns())
 }
 
 /// A wire time as nanoseconds on the node's clock, as its [`Stamp`] counts

@@ -11,7 +11,8 @@ simulation, and the launcher decides what pairs there.
 The node asks the robot's initializer for the robot's model on
 robot_identity's `get_identity`, and for the digest of the description it
 serves on `get_description`, as openarm_backbone does (`identity.rs`): the
-model's URDF in robot_description gives the base (`model.rs`), and the node
+model's URDF in robot_description gives the base (base_control_core's
+`model`), and the node
 holds the served digest to the one of the bundled description it was built
 with. It answers `describe_base` from then, and runs its goals, its streams
 and the robot stop once the initializer reports the robot ready on
@@ -35,7 +36,7 @@ long): the messages of the publishers bound to its `other_transforms` link,
 the robot's initializer with the model's fixed joints, and the transforms it
 publishes itself, odom to base_footprint and its wheel joints, each taken into
 the tree as it publishes them (`follow.rs` follows the others, and
-`control.rs` takes its own). Each goal and each setpoint is placed by the
+base_control_core's control loop takes its own). Each goal and each setpoint is placed by the
 tree, waiting up to `lookup_timeout_s` on the node's clock for it
 (control_core's `Placer`): a move_base target in odom and in the robot frame,
 where its frame stands at the latest time or, at a timestamp, where it stood
@@ -60,7 +61,7 @@ their own time, so a velocity in the robot frame stands in it at any time.
 
 ## The step
 
-`control::run` owns the loop. It takes every event in arrival order: a wheel
+base_control_core's `control::run` owns the loop. It takes every event in arrival order: a wheel
 measurement, a leader's setpoint, an accepted goal and a robot stop. After
 each, and at each poll of one step of wall time, it reads the node's clock
 (`peppygen::clock`, the simulation's clock in a simulation) and runs every step
@@ -118,7 +119,7 @@ odometry started over`.
 ## The follower
 
 The node follows its one leader of drive_link by the arrival of each
-setpoint on the node's clock (`follower.rs`). The leader streams from each
+setpoint on the node's clock (base_control_core's `follower`). The leader streams from each
 setpoint that arrives until more than 0.5 s pass with no setpoint. The base
 follows the leader's setpoints while no hold keeps the base from it; a
 setpoint that arrives during a hold is dropped, and counts for every 0.5 s
@@ -186,10 +187,10 @@ whose stamp lies within 0.2 s of the newest lies within its rest bound,
 `linear_limits.rest_velocity`, 0 along y, and for the turn rate twice
 `linear_limits.rest_velocity` over the wheel separation, the turn of the two
 wheels each at `linear_limits.rest_velocity` as the odometry reads it
-(`config.rs`'s `RestBounds`, `rest.rs`).
+(base_control_core's `config::RestBounds` and `rest`).
 
 The node publishes the transforms it measures on `transforms`, each set in a
-message of its own (`transforms.rs`). Before each `base_states` goes the
+message of its own (base_control_core's `transforms`). Before each `base_states` goes the
 transform odom to base_footprint at the pose the state reports, under the
 state's stamp and started at its `odometry_start_timestamp`, so it starts over
 with each epoch. The robot's tree takes it first, and the goals are placed by
@@ -204,7 +205,8 @@ publishes nothing on `static_transforms`.
 
 ## Goals
 
-The handlers check each goal in base_motion's order (`goal.rs`, `actions.rs`):
+The handlers check each goal in base_motion's order (base_control_core's
+`goal`, and `actions.rs`):
 they refuse a value the base does not take with `rejected`; place the goal by
 the robot's tree, refusing one the tree cannot place with the kind of the
 lookup, `unknown_frame`, `no_chain`, `extrapolation` or `broken_tree`; refuse
@@ -235,7 +237,7 @@ reached 0, its message giving the base's velocity then.
 
 `move_base` takes a target, which it places in odom at acceptance and steers
 to there, settle tolerances no finer than the base takes, and a duration and a
-settle timeout from 0 to 60 s (`move_control.rs`). The plan times, from where
+settle timeout from 0 to 60 s (base_control_core's `move_control`). The plan times, from where
 the robot frame stands at acceptance, the turn toward the target, the drive
 ahead and the turn to the target's heading, each turn the shorter way, as the
 fastest moves describe_base's limits allow at the speed of the way each leg
@@ -324,9 +326,11 @@ derived from `linear_limits.rest_velocity` as above, and the four corners of
 its footprint, counterclockwise, in base_footprint at every time. Each
 `drive_states` gives the leader the same `linear_limits` and
 `angular_limits`: `describe_base` and `drive_states` take them from
-`BaseConfig::motion_limits` (`config.rs`).
+base_control_core's `BaseConfig::motion_limits`.
 
 ## Module map
+
+The node holds its contracts' generated types and the glue around them:
 
 | Module | Owns |
 |---|---|
@@ -335,21 +339,31 @@ its footprint, counterclockwise, in base_footprint at every time. Each
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer |
 | `startup.rs` | the wait for the robot's initializer to report the robot ready |
 | `follow.rs` | the other publishers of the robot's tree, taken into it |
-| `config.rs` | every parameter parsed once, refused by name, and with the model's base, what the node runs on |
-| `model.rs` | the base a model's URDF gives: its wheels and its outline |
-| `control.rs` | the control loop: events, steps, the odometry epochs, the goal in flight, the wheel setpoints, the reports and the transforms |
-| `transforms.rs` | the messages of transforms: odom to base_footprint, and the wheel joints at their angles |
-| `follower.rs` | whether the base follows its leader of drive_link, and the holds that keep the base from it |
-| `reports.rs` | the reports that wait for a publish, and the newest one the clock has reached |
-| `rest.rs` | base_state's rest over the last 0.2 s of base_states |
-| `move_control.rs` | move_base's plan and its steering, pure |
-| `goal.rs` | the base_motion goals parsed off the wire, and their placed values held to the floor plane and the base's limits |
-| `status.rs` | what a goal is admitted on |
+| `config.rs` | the generated parameters as base_control_core takes them |
+| `port.rs` | the control loop's port: the generated publishers it publishes through, and the generated goal contexts it ends and gives feedback through |
+| `transforms.rs` | the messages of transforms as the generated topic carries them |
 | `actions.rs` | the drive_base and move_base handlers |
 | `streams.rs` | the wheel and setpoint subscriptions |
 | `services.rs` | describe_base and the robot stop |
-| `failure.rs` | the failure kinds of the goals, given to each generated member with those of a placement |
+| `failure.rs` | the tests that hold each generated member to the failure kinds of the goals and those of a placement |
 | `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds, and the wire times |
+
+base_control_core holds the base's control:
+
+| Module | Owns |
+|---|---|
+| `config` | every parameter parsed once, refused by name, and with the model's base, what the node runs on |
+| `model` | the base a model's URDF gives: its wheels and its outline |
+| `control` | the control loop: events, steps, the odometry epochs, the goal in flight, the wheel setpoints, the reports and the transforms |
+| `port` | what the control loop sends through the node: the messages of its streams and the ends of its goals |
+| `transforms` | the messages of transforms: odom to base_footprint, and the wheel joints at their angles |
+| `follower` | whether the base follows its leader of drive_link, and the holds that keep the base from it |
+| `reports` | the reports that wait for a publish, and the newest one the clock has reached |
+| `rest` | base_state's rest over the last 0.2 s of base_states |
+| `move_control` | move_base's plan and its steering, pure |
+| `goal` | the base_motion goals parsed off the wire, and their placed values held to the floor plane and the base's limits |
+| `status` | what a goal is admitted on |
+| `failure` | the failure kinds of the goals, each named as the contracts name it |
 
 ## Parameters and links
 

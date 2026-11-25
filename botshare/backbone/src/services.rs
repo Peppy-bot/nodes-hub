@@ -5,19 +5,26 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base_control_core::config::{BaseConfig, MotionLimits};
+use base_control_core::control::Event;
+use base_control_core::transforms::ROBOT_FRAME;
 use control_core::asking::ask_loop;
 use control_core::serving;
 use control_core::sync::wait_for;
 use peppygen::NodeRunner;
 use peppygen::exposed_services::base_state::describe_base;
 use peppygen::exposed_services::robot_stop::stop;
+use peppygen::paired_topics::base::joint_setpoints;
 use peppylib::runtime::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
-use crate::config::{BaseConfig, MotionLimits};
-use crate::control::{BASE_NAME, Event};
-use crate::transforms::ROBOT_FRAME;
+use crate::port::Port;
+
+/// The base's part name: the link id of its wheels' pairing slot, the name
+/// describe_base answers and the name a robot stop answers when it stopped
+/// the base.
+const BASE_NAME: &str = joint_setpoints::LINK_ID;
 
 /// What describe_base answers: the base's name, its measured odometry, its
 /// limits ([`BaseConfig::motion_limits`]), and its outline in the robot
@@ -67,12 +74,20 @@ pub async fn serve_describe_base(runner: Arc<NodeRunner>, config: Arc<BaseConfig
     .await;
 }
 
+/// The parts a robot stop answers it stopped: the base, when it did.
+fn parts_stopped(stopped_base: bool) -> Vec<String> {
+    match stopped_base {
+        true => vec![BASE_NAME.to_string()],
+        false => Vec::new(),
+    }
+}
+
 /// Hand the robot stop to the control loop and return the parts it stopped,
 /// or why it could not, the loop taken and answered within `timeout`
 /// ([`ask_loop`]): the stop waits within `timeout` for its place in the loop's
 /// one queue, which the wheels' measurements and the leader's setpoints share.
 fn stop_moves(
-    events: &mpsc::Sender<Event>,
+    events: &mpsc::Sender<Event<Port>>,
     reason: String,
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
@@ -84,6 +99,7 @@ fn stop_moves(
         answer,
         timeout,
     ))
+    .map(parts_stopped)
     .inspect_err(|reason| error!("stop: {reason}"))
 }
 
@@ -93,7 +109,7 @@ fn stop_moves(
 pub async fn run_robot_stop(
     runner: Arc<NodeRunner>,
     token: CancellationToken,
-    events: mpsc::Sender<Event>,
+    events: mpsc::Sender<Event<Port>>,
     answer_timeout: Duration,
 ) {
     serving::serve("robot_stop", token.cancelled(), || {

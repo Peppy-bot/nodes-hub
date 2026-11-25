@@ -15,6 +15,8 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
+use base_control_core::control::{Event, WheelState};
+use base_control_core::goal::velocity_off_the_floor;
 use control_core::geometry::{Stamped, Twist};
 use control_core::receiving::receive;
 use control_core::robot_tree::Placer;
@@ -27,11 +29,10 @@ use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::clock;
-use crate::control::{Event, WheelState};
-use crate::goal::velocity_off_the_floor;
+use crate::port::Port;
 
 /// Receive the wheels' measured angles until the node cancels.
-pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: mpsc::Sender<Event>) {
+pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: mpsc::Sender<Event<Port>>) {
     let mut subscription = match joint_states::subscribe(&runner).await {
         Ok(subscription) => subscription,
         Err(e) => return error!("wheel joint_states subscribe: {e}"),
@@ -72,7 +73,7 @@ pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: mpsc::Sender<Ev
 pub async fn run_setpoint_listener(
     runner: Arc<NodeRunner>,
     placer: Arc<Placer>,
-    events: mpsc::Sender<Event>,
+    events: mpsc::Sender<Event<Port>>,
 ) {
     let mut subscription = match drive_setpoints::subscribe(&runner).await {
         Ok(subscription) => subscription,
@@ -84,7 +85,7 @@ pub async fn run_setpoint_listener(
         runner.cancellation_token().cancelled(),
         async move || subscription.next().await,
         async move |(_peer, message): (peppygen::PeerInfo, drive_setpoints::Message)| {
-            let Some(received_ns) = clock::now_ns() else {
+            let Ok(received_ns) = clock::now_ns() else {
                 return ControlFlow::Continue(());
             };
             let velocity = match placed_setpoint(&placer, message).await {

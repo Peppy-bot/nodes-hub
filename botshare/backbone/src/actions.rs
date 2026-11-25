@@ -7,6 +7,15 @@
 
 use std::sync::Arc;
 
+use base_control_core::config::BaseConfig;
+use base_control_core::control::{AcceptedGoal, Event};
+use base_control_core::failure::{Failure, FailureKind, TargetFailure};
+use base_control_core::goal::{
+    DriveGoal, DriveRequest, GoalTarget, GoalVelocity, MoveGoal, MoveRequest, drive_fields,
+    drive_request, move_fields, move_request,
+};
+use base_control_core::status::{Admitted, BaseStatus};
+use base_control_core::transforms::odometry_frame;
 use control_core::move_slot::MoveSlot;
 use control_core::robot_tree::{Placer, Unplaced};
 use control_core::sync::lock_ignoring_poison;
@@ -16,17 +25,42 @@ use tokio::sync::mpsc;
 use tracing::error;
 
 use crate::clock;
-use crate::config::BaseConfig;
-use crate::control::{AcceptedGoal, Event};
-use crate::failure::{Failure, FailureKind, TargetFailure};
-use crate::goal::{
-    DriveRequest, MoveRequest, drive_fields, drive_request, move_fields, move_request,
-};
-use crate::status::{Admitted, BaseStatus};
-use crate::transforms::odometry_frame;
+use crate::port::{DriveContext, MoveContext, Port};
 
 fn rejected(reason: String) -> TargetFailure {
     Failure::new(FailureKind::Rejected, reason).into()
+}
+
+/// A drive_base goal as base_control_core parses it, field for field.
+fn drive_goal(data: &drive_base::GoalRequestData) -> DriveGoal {
+    let velocity = &data.velocity;
+    DriveGoal {
+        velocity: GoalVelocity {
+            frame: velocity.frame.clone(),
+            timestamp: velocity.timestamp,
+            linear_velocity: velocity.linear_velocity,
+            angular_velocity: velocity.angular_velocity,
+        },
+        hold_duration_s: data.hold_duration_s,
+        settle_timeout_s: data.settle_timeout_s,
+    }
+}
+
+/// A move_base goal as base_control_core parses it, field for field.
+fn move_goal(data: &move_base::GoalRequestData) -> MoveGoal {
+    let target = &data.target;
+    MoveGoal {
+        target: GoalTarget {
+            frame: target.frame.clone(),
+            timestamp: target.timestamp,
+            position: target.position,
+            orientation: target.orientation,
+        },
+        duration_s: data.duration_s,
+        settle_position_tolerance_m: data.settle_position_tolerance_m,
+        settle_orientation_tolerance_rad: data.settle_orientation_tolerance_rad,
+        settle_timeout_s: data.settle_timeout_s,
+    }
 }
 
 /// A drive_base goal off the wire: its fields, its velocity placed in the
@@ -36,7 +70,7 @@ fn drive(
     config: &BaseConfig,
     placer: &Placer,
 ) -> std::result::Result<DriveRequest, TargetFailure> {
-    let fields = drive_fields(data, placer).map_err(rejected)?;
+    let fields = drive_fields(&drive_goal(data), placer).map_err(rejected)?;
     let placed = placer
         .place_velocity_now(&fields.velocity)
         .map_err(|e| Unplaced::of("the velocity", &e))?;
@@ -50,7 +84,8 @@ fn movement(
     config: &BaseConfig,
     placer: &Placer,
 ) -> std::result::Result<MoveRequest, TargetFailure> {
-    let fields = move_fields(data, placer, &config.move_axes).map_err(rejected)?;
+    let fields =
+        move_fields(&move_goal(data), placer, config.move_axes.finest).map_err(rejected)?;
     let unplaced = |e| Unplaced::of("the target", &e);
     let in_odometry = placer
         .place_in_now(&fields.target, &odometry_frame())
@@ -79,24 +114,24 @@ fn admit<R>(
 ) -> std::result::Result<(R, Admitted), TargetFailure> {
     let placed_by = status.odometry_start();
     let request = place()?;
-    let admitted = status.admit(clock::now_ns(), placed_by, slot)?;
+    let admitted = status.admit(clock::now_ns().ok(), placed_by, slot)?;
     Ok((request, admitted))
 }
 
 /// Expose the action `$action` as `$fn_name`: parse and place each goal with
 /// `$parse`, admit it, and hand it to the control loop as
-/// `AcceptedGoal::$variant`.
+/// `AcceptedGoal::$variant`, its generated context in a `$context`.
 /// Written once here because the two generated action modules carry
 /// distinct types with an identical surface.
 macro_rules! goal_runner {
-    ($fn_name:ident, $action:ident, $parse:expr, $variant:ident) => {
+    ($fn_name:ident, $action:ident, $parse:expr, $variant:ident, $context:ident) => {
         pub async fn $fn_name(
             runner: Arc<NodeRunner>,
             config: Arc<BaseConfig>,
             placer: Arc<Placer>,
             status: BaseStatus,
             slot: MoveSlot,
-            events: mpsc::Sender<Event>,
+            events: mpsc::Sender<Event<Port>>,
         ) -> Result<()> {
             let parse: fn(
                 &$action::GoalRequestData,
@@ -131,7 +166,7 @@ macro_rules! goal_runner {
                     .expect("the decider keeps the goal it accepts");
                 let goal = AcceptedGoal::$variant {
                     request,
-                    ctx: Box::new(ctx),
+                    ctx: Box::new($context(ctx)),
                     claim,
                 };
                 if events.send(Event::Goal(goal)).await.is_err() {
@@ -143,8 +178,8 @@ macro_rules! goal_runner {
     };
 }
 
-goal_runner!(run_drive_base, drive_base, drive, Drive);
-goal_runner!(run_move_base, move_base, movement, Move);
+goal_runner!(run_drive_base, drive_base, drive, Drive, DriveContext);
+goal_runner!(run_move_base, move_base, movement, Move, MoveContext);
 
 #[cfg(test)]
 mod tests {
@@ -153,14 +188,15 @@ mod tests {
     use std::f64::consts::FRAC_PI_2;
     use std::time::{Duration, SystemTime};
 
+    use base_control_core::config::BaseParameters;
+    use base_control_core::transforms::robot_frame;
     use control_core::node_clock::NodeClock;
     use control_core::robot_tree::RobotTree;
     use frame_tree::arithmetic::quaternion_of_yaw;
     use frame_tree::{Publisher, StaticMessage, TransformRecord};
 
-    use crate::config::BaseParameters;
+    use crate::config::base_params;
     use crate::test_rig::params;
-    use crate::transforms::robot_frame;
 
     // A drive_base velocity in a frame turned a quarter turn about +z from the
     // robot frame is placed in the robot frame before the base's limits judge
@@ -186,7 +222,7 @@ mod tests {
         tree.take_static(&initializer, &turned)
             .expect("the turned frame");
         let placer = Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO);
-        let config = BaseParameters::parse(&params())
+        let config = BaseParameters::parse(&base_params(&params()))
             .expect("the rig's parameters")
             .configure("botshare_base", SystemTime::UNIX_EPOCH)
             .expect("the bundled base");
