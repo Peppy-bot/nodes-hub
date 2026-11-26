@@ -13,7 +13,7 @@ one, and three interaction modes:
   target ramps under the jog's speed and acceleration limits, and the gripper
   slider. The x/y/z sliders and the orientation arcball read the pose of the
   joint target here, in the robot frame, the root link of the robot's
-  description.
+  description, with the arm's base where it stands (**The lift**).
 - **Actions**: compose a target, either on the joint sliders or as a
   robot-frame pose on the x/y/z sliders and the arcball, then **Execute** fires
   a discrete governed move on the `limb_motion` contract slot
@@ -103,6 +103,21 @@ each change of the base's pair rest every control, and a control held through
 a rest drives again only from a new press. control_core's `drive_controls`
 maps the controls to setpoints, as it does for Waldo's drive controls.
 
+### The lift
+
+On a robot whose arms ride a lift, botshare's platform among them, the panel
+reads the lift's position from `lift_states` on its `lift_state` slot, which
+the robot's backbone serves. Each arm's poses, its x/y/z sliders' reach among
+them, read with its base where the lift's newest measured position puts it:
+the lift moves every point it carries along +Z of the robot frame, so the
+reach is the arm's reach with the lift at its lower limit, raised by the
+lift's travel from there. Until the first `lift_states` the arms take no
+place: their pose readouts show `---`, the x/y/z sliders take no input, and a
+pose move does not fire, the status line saying why. A lift that falls silent
+leaves its newest position standing. A joint move and a gesture play in joint
+space, the same at any position of the lift. A robot with no lift reads no
+`lift_states`.
+
 ## Build
 
 ```sh
@@ -145,11 +160,13 @@ peppy node run openarm_web_commander:v1 \
     --link observed_right_arm@right_arm_inst \
     --link observed_left_gripper@left_gripper_inst \
     --link observed_right_gripper@right_gripper_inst \
-    --vacant-link 'base=the OpenArm on its table has no mobile base'
+    --vacant-link 'base=the OpenArm on its table has no mobile base' \
+    --vacant-link 'lift_state=the OpenArm on its table has no lift'
 ```
 
 On botshare's platform, the `base` slot pairs with the backbone's leader slot
-of the base: `--link base@backbone_inst/leader_base`.
+of the base, and the `lift_state` slot links the backbone:
+`--link base@backbone_inst/leader_base --link lift_state@backbone_inst`.
 
 Then open the panel at one of the URLs the command prints under `Web pages:`
 (`peppy stack list` shows them again under `Instance endpoints`). `http_port`

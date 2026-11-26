@@ -1098,8 +1098,9 @@ function apply_snapshot(snap) {
   const composing = uiMode === 'actions';
   document.body.classList.toggle('actions-mode', composing);
   // Shared robot-frame position axis across the arms: every x/y/z track spans it, so
-  // the rows align; each arm's reachable band is grayed per axis below.
-  const posBounds = snap.arms.flatMap(entry => entry.arm.pos_bounds);
+  // the rows align; each arm's reachable band is grayed per axis below. An arm that
+  // takes no place yet, on a lift that has measured no position, has no band.
+  const posBounds = snap.arms.flatMap(entry => entry.arm.pos_bounds ?? []);
   const posMin = Math.min(...posBounds.map(b => b[0]));
   const posMax = Math.max(...posBounds.map(b => b[1]));
   for (const arm of ARMS) {
@@ -1150,19 +1151,24 @@ function apply_snapshot(snap) {
     for (const ax of POS_AXES) {
       const i = ax.i;
       // The track spans the shared cross-arm axis; this arm's reach on this axis
-      // (pos_bounds, per generation) grays the dead ends and bounds the thumb.
-      const [pmin, pmax] = a.pos_bounds[i];
+      // (pos_bounds, per generation) grays the dead ends and bounds the thumb. An arm
+      // with no place takes no pose input.
       const el = $(`${arm}_p${i}`);
-      el.disabled = !composing;
-      el.classList.toggle('readonly-track', !composing);
-      if (el.min != posMin) el.min = posMin;
-      if (el.max != posMax) el.max = posMax;
-      set_reachable(`${arm}_p${i}`, pmin, pmax, posMin, posMax, fmt);
+      const placed = a.pos_bounds !== null;
+      el.disabled = !composing || !placed;
+      el.classList.toggle('readonly-track', !composing || !placed);
+      if (placed) {
+        const [pmin, pmax] = a.pos_bounds[i];
+        if (el.min != posMin) el.min = posMin;
+        if (el.max != posMax) el.max = posMax;
+        set_reachable(`${arm}_p${i}`, pmin, pmax, posMin, posMax, fmt);
+      }
       $(`${arm}_p${i}_f`).textContent = a.pose_feedback ? fmt(a.pose_feedback[i]) : '---';
       const composingPose = uiMode === 'actions' && touched[arm] === 'pose';
       if (!composingPose && document.activeElement !== el) {
         const src = a.pose;
         if (src) { el.value = src[i]; $(`${arm}_p${i}_t`).textContent = fmt(src[i]); }
+        else $(`${arm}_p${i}_t`).textContent = '---';
       }
       place_caret(`${arm}_p${i}`, a.pose_feedback ? a.pose_feedback[i] : null, posMin, posMax);
     }

@@ -3,7 +3,7 @@
 //!
 //!   - the WS server sends operator input as `UiMsg` (a wire `Command` or a
 //!     disconnect) on the command channel;
-//!   - the state streams (arm/gripper/collision/motor health/alerts), the
+//!   - the state streams (arm/gripper/lift/collision/motor health/alerts), the
 //!     discrete goal tasks and the drive controls' task send measured state, goal
 //!     outcomes and what the drive controls show as `Feedback`;
 //!   - the owner publishes the browser snapshot (pre-serialized) and the per-tick
@@ -33,7 +33,7 @@ use crate::command_stream::CommandFrame;
 use crate::drive::{Change, DriveStatus, PageEvent};
 use crate::gestures::{BakedGesture, Registry, advance_gesture_step, lead_in_duration};
 use crate::limits::{clamp_to_limits, gripper_limits};
-use crate::pose::{ArmModels, JogCaps, JointJog, JointJogStep, dist3, joint_jog_tick};
+use crate::pose::{ArmModels, JogCaps, JointJog, JointJogStep, PlacedArms, dist3, joint_jog_tick};
 use crate::robot::{self, ARMS};
 use crate::snapshot::build_snapshot_json;
 use crate::state::{
@@ -70,6 +70,8 @@ pub enum Feedback {
         // The gripper's reported effort ceiling (0 = no effort control).
         max_effort: f64,
     },
+    /// The lift's measured position (m), as lift_states gives it.
+    LiftMeasured(f64),
     Proximity(Proximity),
     // Boxed: seven readings dwarf every other variant, and this channel also
     // carries the high-rate measured-state stream.
@@ -368,8 +370,11 @@ impl Owner {
                     return;
                 }
                 clamp_to_limits(&mut joints, arm);
-                let target_ee = self.ee_position(arm, &joints);
-                let duration_s = match self.floored_duration(arm, target_ee, duration_s) {
+                // Both ends of a joint move are poses of the arm, as far apart wherever
+                // the lift that carries it stands.
+                let placed = self.models.lowest();
+                let target_ee = ee_position(&placed, arm, &joints);
+                let duration_s = match self.floored_duration(&placed, arm, target_ee, duration_s) {
                     Ok(duration_s) => duration_s,
                     Err(refusal) => {
                         self.status(arm, Limb::Arm, &refusal);
@@ -415,6 +420,17 @@ impl Owner {
                         return;
                     }
                 };
+                // The pose is in the robot frame: the arm's base stands where the lift's
+                // newest measured position puts it.
+                let Some(placed) = self.models.placed(self.state.lift_position) else {
+                    self.status(
+                        arm,
+                        Limb::Arm,
+                        "no measured lift position yet, not firing: the panel places the \
+                         arms the lift carries from lift_state's lift_states",
+                    );
+                    return;
+                };
                 let seed = self.state.arms[arm].joints;
                 // Preview the pose as joints (seeded from the current target) so both
                 // the sliders and the FK readout show where it is going. A pose with no
@@ -422,7 +438,7 @@ impl Owner {
                 // tolerances and can serve poses only approximately reachable, so its
                 // decision is the refusal that matters. Without a solution the preview
                 // holds the current joints, since there is no configuration to show.
-                let target_joints = match self.models.solve_ik(
+                let target_joints = match placed.solve_ik(
                     arm,
                     target.position().position(),
                     target.orientation().into(),
@@ -434,7 +450,7 @@ impl Owner {
                     }
                     None => seed,
                 };
-                let duration_s = match self.floored_duration(arm, position, duration_s) {
+                let duration_s = match self.floored_duration(&placed, arm, position, duration_s) {
                     Ok(duration_s) => duration_s,
                     Err(refusal) => {
                         self.status(arm, Limb::Arm, &refusal);
@@ -711,6 +727,9 @@ impl Owner {
                 self.state.grippers[arm].last_feedback = Some(opening);
                 self.state.grippers[arm].effort_ceiling = Some(max_effort);
             }
+            Feedback::LiftMeasured(position) => {
+                self.state.lift_position = Some(position);
+            }
             Feedback::Proximity(proximity) => {
                 self.state.proximity = Some(proximity);
             }
@@ -807,24 +826,20 @@ impl Owner {
         self.status(arm, Limb::Arm, &format!("firing {action}"));
     }
 
-    // Robot-frame end-effector position (x, y, z) of a joint target.
-    fn ee_position(&self, arm: ArmId, joints: &JointVec) -> [f64; 3] {
-        let p = self.models.ee_pose_root(arm, joints);
-        [p[0], p[1], p[2]]
-    }
-
     // Floor a requested arm-move duration so the straight-line EE speed stays under the
     // governor cap (time >= distance / cap), or refuse a move that needs longer than a
-    // move may take at that cap. With no measured pose yet, just sanitize.
+    // move may take at that cap, the arm's measured pose read where `placed` stands its
+    // base. With no measured pose yet, just sanitize.
     fn floored_duration(
         &self,
+        placed: &PlacedArms<'_>,
         arm: ArmId,
         target_ee: [f64; 3],
         requested_s: f64,
     ) -> Result<f64, String> {
         match self.state.arms[arm].last_feedback {
             Some(measured) => {
-                let dist = dist3(self.ee_position(arm, &measured), target_ee);
+                let dist = dist3(ee_position(placed, arm, &measured), target_ee);
                 ee_speed_floored(
                     sane_duration(requested_s),
                     dist,
@@ -839,6 +854,13 @@ impl Owner {
         self.state
             .set_status(format!("{}: {what}", limb.name_of(arm)));
     }
+}
+
+// Robot-frame end-effector position (x, y, z) of a joint target, its base where
+// `placed` stands it.
+fn ee_position(placed: &PlacedArms<'_>, arm: ArmId, joints: &JointVec) -> [f64; 3] {
+    let p = placed.ee_pose_root(arm, joints);
+    [p[0], p[1], p[2]]
 }
 
 // Clamp a requested move duration into the contract's range (finite, 0..=60 s).
