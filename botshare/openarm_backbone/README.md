@@ -152,10 +152,19 @@ that loop, and the other loop's stop still runs.
 
 ## parts_within_footprint
 
-Each base_states carries whether the robot's parts stand within the base's
-footprint at its timestamp, from the flags a readout of the arms records,
-kept over the arms' stale limit (four periods of `follower_state_rate_hz`).
-No readout records one, so the flag reads false.
+Each base_states, and each drive_states, carries whether the robot's parts
+stand within the base's footprint at its timestamp. The coordination loop
+judges it on each tick whose arms and grippers all report fresh: each limb's
+bodies at their measured joints and openings, on the lift's newest
+measurement, projected on the floor with their rounding, lie within the
+outline describe_base answers (arm_control_core's parts readout), and it
+records the flag at the newest of the arms' measurement times. The base's
+loop reads the newest flag at or before each base_states' timestamp, from the
+flags of the arms' stale limit before it (four periods of
+`follower_state_rate_hz`); with none, as before the first and once the limbs
+stay stale past that limit, the flag reads false. At Home with the grippers
+closed the arms stand within the footprint; an arm raised out to its side
+does not.
 
 ## Module map
 
