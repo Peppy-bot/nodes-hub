@@ -24,6 +24,7 @@ use control_core::move_slot::MoveSlot;
 use control_core::positive_finite::{NotPositiveFinite, PositiveFinite};
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::serving;
+use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use control_core::time::{
     RateOutOfRange, SecondsParameterError, duration_parameter, period_from_hz, wait_parameter,
 };
@@ -35,7 +36,7 @@ use robot_description::{Driven, OtherDescription, PerArm, states};
 use srs_model::{ARM_DOF, JointVec};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tracing::{error, info};
+use tracing::info;
 
 use workspace_core::surface_block::ArmBodies;
 
@@ -175,20 +176,6 @@ impl From<NodeError> for peppygen::Error {
             other => peppygen::Error::Node(Box::new(other)),
         }
     }
-}
-
-/// Spawn a task meant to run for the life of the node (an inbound listener
-/// or a service loop) into the backbone's supervised task set, adapting its
-/// `()` output to the set's `Result` so its exit trips the fatal-first-exit
-/// like any other backbone task.
-fn spawn_supervised<F>(set: &mut JoinSet<Result<()>>, task: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    set.spawn(async move {
-        task.await;
-        Ok(())
-    });
 }
 
 /// The per-joint caps of one kind, each a positive finite number, or the
@@ -758,20 +745,7 @@ fn run(
             streams::run_governor_config_listener(runner.clone(), config_tx),
         );
 
-        // The first task to finish ends the node: it cancels the node, every
-        // other task stops and the process exits.
-        if let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(Ok(())) => error!("backbone task exited; shutting node down"),
-                Ok(Err(e)) => error!(error = %e, "backbone task failed; shutting node down"),
-                Err(e) if e.is_panic() => {
-                    error!(error = %e, "backbone task panicked; shutting node down")
-                }
-                Err(e) => error!(error = %e, "backbone task join failed; shutting node down"),
-            }
-        }
-        token.cancel();
-        set.shutdown().await;
+        end_at_first_exit(set, "backbone", || token.cancel()).await;
     });
 
     Ok(())
