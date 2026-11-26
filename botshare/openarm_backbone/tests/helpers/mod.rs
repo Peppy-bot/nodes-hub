@@ -53,7 +53,8 @@ pub const WHEEL_RADIUS_M: f64 = 0.1;
 /// Plays a part on its pair's mock `$pair`, which the follower holds for as
 /// long as it runs: from `$start`, it publishes `$state(positions,
 /// timestamp)` on the pair's `$states` every [`STATE_PUMP_PERIOD`] and takes
-/// the positions `$setpoint(message)` of each setpoint on its `$setpoints`.
+/// the positions and the velocities `$setpoint(message)` of each setpoint on
+/// its `$setpoints`.
 macro_rules! follow {
     ($pair:expr, $states:ident, $setpoints:ident, $start:expr, $state:expr, $setpoint:expr $(,)?) => {{
         let pair = $pair;
@@ -61,8 +62,12 @@ macro_rules! follow {
         let (positions_tx, positions) = watch::channel(start.clone());
         let received = Arc::new(Mutex::new(Vec::new()));
         let record = received.clone();
+        let rates = Arc::new(Mutex::new(Vec::new()));
+        let record_rates = rates.clone();
         let silent = Arc::new(AtomicBool::new(false));
         let quiet = silent.clone();
+        let reported_at = Arc::new(Mutex::new(None::<Vec<f64>>));
+        let reporting_at = reported_at.clone();
         tokio::spawn(async move {
             let mut pair = pair;
             if !matches!(
@@ -79,16 +84,23 @@ macro_rules! follow {
                         if quiet.load(Ordering::SeqCst) {
                             continue;
                         }
-                        let state = $state(&standing, SystemTime::now());
+                        let reported = reporting_at
+                            .lock()
+                            .expect("no panic while reporting")
+                            .clone()
+                            .unwrap_or_else(|| standing.clone());
+                        let state = $state(&reported, SystemTime::now());
                         if pair.$states.publish(&state).await.is_err() {
                             return;
                         }
                     }
                     received = pair.$setpoints.next() => match received {
                         Ok(Some(message)) => {
-                            standing = $setpoint(message);
+                            let (taken, velocities): (Vec<f64>, Vec<f64>) = $setpoint(message);
+                            standing = taken;
                             positions_tx.send_replace(standing.clone());
                             record.lock().expect("no panic while recording").push(standing.clone());
+                            record_rates.lock().expect("no panic while recording").push(velocities);
                         }
                         Ok(None) => return,
                         Err(_) => {}
@@ -99,7 +111,9 @@ macro_rules! follow {
         Follower {
             positions,
             received,
+            rates,
             silent,
+            reported_at,
         }
     }};
 }
@@ -120,7 +134,10 @@ macro_rules! follow_arm {
                     efforts: Vec::new(),
                 }
             },
-            |message: peppygen::mock::pairings::$pair::joint_setpoints::Message| message.positions,
+            |message: peppygen::mock::pairings::$pair::joint_setpoints::Message| (
+                message.positions,
+                message.velocities
+            ),
         )
     };
 }
@@ -141,9 +158,10 @@ macro_rules! follow_gripper {
                     max_effort: 1.0,
                 }
             },
-            |message: peppygen::mock::pairings::$pair::gripper_setpoints::Message| vec![
-                message.opening
-            ],
+            |message: peppygen::mock::pairings::$pair::gripper_setpoints::Message| (
+                vec![message.opening],
+                Vec::new()
+            ),
         )
     };
 }
@@ -165,9 +183,10 @@ macro_rules! follow_lift {
                     efforts: Vec::new(),
                 }
             },
-            |message: peppygen::mock::pairings::$pair::joint_setpoints::Message| message
-                .positions
-                .to_vec(),
+            |message: peppygen::mock::pairings::$pair::joint_setpoints::Message| (
+                message.positions.to_vec(),
+                message.velocities.to_vec()
+            ),
         )
     };
 }
@@ -596,22 +615,39 @@ pub struct Leaders {
 
 /// A part played by a follower that publishes its state every
 /// [`STATE_PUMP_PERIOD`], stamped with the wall clock, the node's clock, and
-/// stands at each setpoint it takes: `positions` where it stands, and
-/// `received` every setpoint it took, in order. A follower made silent
-/// publishes nothing until it reports again.
+/// stands at each setpoint it takes: `positions` where it stands, `received`
+/// the positions of every setpoint it took, in order, and `rates` their
+/// velocities. A follower made silent publishes nothing until it reports
+/// again; one told where to report publishes that position from then on,
+/// wherever it stands.
 pub struct Follower {
     pub positions: watch::Receiver<Vec<f64>>,
     received: Arc<Mutex<Vec<Vec<f64>>>>,
+    rates: Arc<Mutex<Vec<Vec<f64>>>>,
     silent: Arc<AtomicBool>,
+    reported_at: Arc<Mutex<Option<Vec<f64>>>>,
 }
 
 impl Follower {
-    /// Every setpoint the part took so far.
+    /// The positions of every setpoint the part took so far.
     pub fn received(&self) -> Vec<Vec<f64>> {
         self.received
             .lock()
             .expect("no panic while recording")
             .clone()
+    }
+
+    /// The velocities of every setpoint the part took so far, in the order of
+    /// [`Follower::received`].
+    pub fn rates(&self) -> Vec<Vec<f64>> {
+        self.rates.lock().expect("no panic while recording").clone()
+    }
+
+    /// Publish `positions` as the part's state from now on, wherever its
+    /// setpoints stand it, as a part that lags its command or that something
+    /// holds.
+    pub fn report_at(&self, positions: Vec<f64>) {
+        *self.reported_at.lock().expect("no panic while reporting") = Some(positions);
     }
 
     /// Stop publishing the part's state.
@@ -622,6 +658,15 @@ impl Follower {
     /// Publish the part's state again.
     pub fn report(&self) {
         self.silent.store(false, Ordering::SeqCst);
+    }
+
+    /// Wait until the part stands where `at` holds.
+    pub async fn stands(&self, at: impl Fn(&[f64]) -> bool) {
+        let mut positions = self.positions.clone();
+        tokio::time::timeout(ANSWER_BUDGET, positions.wait_for(|standing| at(standing)))
+            .await
+            .expect("the node moves the part there")
+            .expect("the follower runs");
     }
 
     /// Wait until the part took `count` setpoints.
