@@ -2,8 +2,9 @@
 //! in lift_motion's order, alone and two at once, a move that completes with
 //! lift_states, limb_states and the lift's transform at one time, the stops of
 //! a move before and once the lift moved, a move sent on the result of the
-//! last, the refusals between the lift's goals and the arms', the arms on a
-//! lift whose sensing falls silent, and the governor at both ends of the lift.
+//! last, the refusals between the lift's goals and the arms', the check before
+//! the lift moves and the guard while it moves, the arms on a lift whose
+//! sensing falls silent, and the governor at both ends of the lift.
 
 use peppygen::exposed_actions::lift_motion::move_lift::GoalRequestData;
 use peppygen::fixtures::exposed_actions::base_motion::drive_base;
@@ -1208,5 +1209,180 @@ async fn a_lift_falling_silent_away_from_its_command_fails_an_arm_move_and_holds
         "the arm holds at joints it measured: {held:?}"
     );
     assert!(short_of(held, left_ready()), "{held:?}");
+    rig.shutdown().await;
+}
+
+/// A pose of the left arm whose gripper a lowering lift brings onto the top
+/// of the column's fixed stage, the lift at its highest, 0.350 m. Measured
+/// over the bundled URDF and SRDF as criterion 17's start and target are,
+/// found by Nelder-Mead from the configurations 0.002 m off the column that
+/// gave that start:
+/// - At lift 0.350 the nearest pair stands 0.0175 m off, lift_carriage_link
+///   and openarm_left_ee_base_link, and the column 0.0441 m off ee_link1.
+/// - Lowering the lift in steps of 0.0005 m, the column comes within 0.02 m
+///   of ee_link1 from lift 0.3180 and within 0.005 m at lift 0.2965
+///   (0.0048 m), the first pair to; every other pair stands 0.0175 m off or
+///   farther over the lowering.
+/// - The straight joint path from Home to the pose keeps every pair 0.0175 m
+///   off or farther at lifts 0.350, 0.340, 0.330 and 0.320, the nearest at
+///   the pose.
+const LEFT_OVER_THE_COLUMN: [f64; 7] = [0.1243, -0.1692, 1.2343, 0.7244, 1.2529, 0.4895, 0.6353];
+
+/// A move_lift goal that lowers the lift from its highest to 0.200 m, past
+/// the lift at which [`LEFT_OVER_THE_COLUMN`] meets the column, as fast as
+/// it moves, settled within 1 mm by 1 s past its planned end.
+fn lowering_goal() -> GoalRequestData {
+    GoalRequestData {
+        joint_position: 0.2,
+        duration_s: 0.0,
+        settle_tolerance_m: 0.001,
+        settle_timeout_s: 1.0,
+    }
+}
+
+// With the left arm posed over the column's fixed stage, a move_lift whose
+// lowering brings the arm onto it fails `unreachable` from the check before
+// the lift moves, and leaves the lift's command where it stood (lift_motion
+// :10, :13, :14).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_check_before_the_lift_moves_fails_a_lowering_onto_the_column() {
+    let (mut rig, _wheels, parts) = reporting(UPPER_M).await;
+    standing(&mut rig).await;
+    parts.left_arm.took(1).await;
+    move_left_arm_to(&rig, LEFT_OVER_THE_COLUMN, 2.0).await;
+    let goal = send_lift(&rig, &lowering_goal()).await;
+    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
+    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+    let move_lift::ResultOutcome::Failed(failure) = result.outcome else {
+        panic!("the check fails the move: {:?}", result.outcome);
+    };
+    assert_eq!(
+        failure.kind,
+        move_lift::FailureKind::Unreachable,
+        "{}",
+        failure.message
+    );
+    assert!(
+        parts
+            .lift
+            .received()
+            .iter()
+            .all(|command| command[0] == UPPER_M),
+        "the command stands where it stood: {:?}",
+        parts.lift.received()
+    );
+    rig.shutdown().await;
+}
+
+/// How many periods of [`helpers::STATE_PUMP_PERIOD`] the leader of the left
+/// arm takes from Home to its pose over the column: 1 s, of the 1.8 s the
+/// lift takes from its highest to the band.
+const LEAD_TICKS: u32 = 100;
+
+/// The leader of the left arm's joint_link on `leader`, its pair's
+/// publisher: setpoints every [`helpers::STATE_PUMP_PERIOD`] along the
+/// straight joint path from `from` to `to` over `ticks` periods, then at
+/// `to`, until the task is aborted.
+fn lead_the_left_arm(
+    leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
+    from: [f64; 7],
+    to: [f64; 7],
+    ticks: u32,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(helpers::STATE_PUMP_PERIOD);
+        for tick in 0_u32.. {
+            ticker.tick().await;
+            let along = (f64::from(tick) / f64::from(ticks)).min(1.0);
+            let setpoint = peppygen::mock::pairings::leader_left_arm::joint_setpoints::Message {
+                timestamp: std::time::SystemTime::now(),
+                positions: from
+                    .iter()
+                    .zip(to)
+                    .map(|(from, to)| from + (to - from) * along)
+                    .collect(),
+                velocities: Vec::new(),
+                efforts: Vec::new(),
+            };
+            if leader.publish(&setpoint).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+// The lift lowers with the arms clear, its check passed, and a joint_link
+// leader then brings the left arm over the column's fixed stage, into the
+// lift's way (lift_motion :9, :10): the guard judges each command of the lift
+// as it judges an arm's, so as the column nears the lift's steps shrink below
+// its full step in the band, the guard holds it off the column at the stop
+// distance, and the goal ends `timeout` with the lift short of its target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_bringing_an_arm_into_the_lifts_way_holds_the_lift_at_the_stop_distance() {
+    use peppygen::mock::pairings::leader_left_arm;
+    let (mut rig, _wheels, parts) = reporting(UPPER_M).await;
+    standing(&mut rig).await;
+    parts.left_arm.took(1).await;
+    let goal = send_lift(&rig, &lowering_goal()).await;
+    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
+    parts.lift.stands(|at| at[0] < UPPER_M).await;
+    let leader_left_arm::Mock {
+        joint_setpoints, ..
+    } = parts.leaders.left_arm;
+    let leading = lead_the_left_arm(
+        joint_setpoints,
+        helpers::home("left_arm").try_into().expect("seven joints"),
+        LEFT_OVER_THE_COLUMN,
+        LEAD_TICKS,
+    );
+    let (nearest, result) = nearest_until(
+        &mut rig.harness.emitted.collision_status_collision_status,
+        goal.get_result(ANSWER_BUDGET),
+    )
+    .await;
+    let outcome = result.expect("a result").outcome;
+    let move_lift::ResultOutcome::Failed(failure) = outcome else {
+        panic!("the held lift does not settle: {outcome:?}");
+    };
+    assert_eq!(
+        failure.kind,
+        move_lift::FailureKind::Timeout,
+        "{}",
+        failure.message
+    );
+    assert_held_off_the_column(&nearest);
+    let commands: Vec<f64> = parts
+        .lift
+        .received()
+        .iter()
+        .map(|command| command[0])
+        .collect();
+    let full_step = MAX_VELOCITY_M_S * CONTROL_PERIOD_S;
+    let steps: Vec<f64> = commands.windows(2).map(|pair| pair[0] - pair[1]).collect();
+    let last_full = steps
+        .iter()
+        .rposition(|step| (step - full_step).abs() <= 1e-12)
+        .expect("the lift lowers at its fastest first");
+    let in_the_band: Vec<f64> = steps[last_full + 1..]
+        .iter()
+        .copied()
+        .filter(|step| *step > 0.0)
+        .collect();
+    assert!(
+        !in_the_band.is_empty() && in_the_band.iter().all(|step| *step < full_step),
+        "the lift's steps shrink in the band: {in_the_band:?}"
+    );
+    assert!(
+        in_the_band
+            .last()
+            .is_some_and(|step| *step < full_step / 4.0),
+        "the guard holds the lift: {in_the_band:?}"
+    );
+    let stood = *commands.last().expect("a setpoint");
+    assert!(
+        stood > lowering_goal().joint_position + lowering_goal().settle_tolerance_m,
+        "the lift stands short of its target: {stood} m"
+    );
+    leading.abort();
     rig.shutdown().await;
 }
