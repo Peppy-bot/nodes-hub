@@ -313,15 +313,17 @@ pub(crate) enum Command {
     // Finalize and mirror the current session's dataset and open a fresh one;
     // the finished directory becomes replayable. Refused while recording.
     FinishSession,
-    // The drive controls of the robot's base, each axis a fraction of full
-    // deflection from -1 to 1 past each stick's rest band (`x` forward, `y`
-    // leftward, `turn` counterclockwise), acting on the drive status's `change`,
-    // the count the snapshot last told. The page sends them at each change and
-    // every 0.05 s while a control is out of rest.
+    // The drive controls of the robot's base and of its lift, each axis a fraction
+    // of full deflection from -1 to 1 past each stick's rest band (`x` forward, `y`
+    // leftward, `turn` counterclockwise, `lift` up, a step of the lift while held),
+    // acting on the drive status's `change`, the count the snapshot last told. The
+    // page sends them at each change and every 0.05 s while a control is out of
+    // rest.
     DriveControls {
         x: f64,
         y: f64,
         turn: f64,
+        lift: f64,
         change: Change,
     },
 }

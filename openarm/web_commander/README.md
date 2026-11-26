@@ -4,8 +4,8 @@ The browser control panel of a robot with two OpenArm arms: the OpenArm (either
 model) on its table, or botshare's platform on its mobile base
 (`botshare_openarm_v2`). It serves a page on port 8765 by default, with one card
 per arm and one per gripper, each titled with the name the wire carries
-(`left_arm`, `left_gripper`, ...), a card for the base on a robot that stands on
-one, and three interaction modes:
+(`left_arm`, `left_gripper`, ...), a card for the base and one for the lift on a
+robot that stands on a base, and three interaction modes:
 
 - **Streaming**: deadman-gated live control. Enabling an arm streams its joint
   and gripper setpoints continuously on its joint_link / gripper_link pairing
@@ -82,9 +82,11 @@ sends nothing on the slot.
   held, left and right drive sideways on a base that drives sideways.
 - **A gamepad** of the standard mapping drives while its right shoulder
   button is held: the left stick forward, back and sideways, the right
-  stick's left and right the turn.
+  stick's left and right the turn, and its up and down the steps of the lift
+  (**The lift**).
 
-A stick rests while it lies within 0.05 of its center; past it, the
+A stick rests while it lies within 0.05 of its center, control_core's rest
+band, which the node sends the page in each snapshot; past it, the
 deflection beyond 0.05 is scaled so that a full deflection gives 1. A full
 deflection asks for the base's limit in its direction, as its newest
 `drive_states` gives it (base_state's `describe_base` limits), and a partial
@@ -117,6 +119,45 @@ pose move does not fire, the status line saying why. A lift that falls silent
 leaves its newest position standing. A joint move and a gesture play in joint
 space, the same at any position of the lift. A robot with no lift reads no
 `lift_states`.
+
+The **lift** card steps the lift, as `lift_motion`'s leader on the
+`lift_motion` slot, which the robot's backbone serves. The node asks the
+lift's `describe_lift` once, and again at a press of a step after a call
+that failed. A step goes while it is held: the card's **Step up** or **Step
+down** button held with the pointer, PageUp or PageDown from where the arrow
+keys drive, or the gamepad's right stick's up or down while its right
+shoulder button is held. The right stick, and the turn and the lift of the
+controls together, register one axis at a time: the axis that leaves its rest
+first, the turn or the lift, holds until both rest, and the other counts as at
+rest meanwhile; when both leave their rest at once, the larger takes it, the
+turn on a tie. So a diagonal push turns the base or steps the lift, never
+both.
+
+While a step is held, the node sends `move_lift` goals, one at a time. On a
+lift with named states, each goes to the nearest named state more than 0.002 m
+above the lift's newest measured position for a step up, or below it for a
+step down, and settles within 0.002 m of it. On a lift with none, each goes to
+the newest measured position plus `describe_lift`'s `step_length` for a step
+up, or minus it for a step down, within the lift's limits, and settles within
+half its travel; a step of less than 0.001 m sends no goal. Each asks
+`duration_s` 0, the fastest the lift's limits allow, and `settle_timeout_s`
+the time its travel takes at `max_velocity`, at most 60. When a goal completes
+and the step is still held, the next goes from the new measured position. When
+the step is released, when the page goes silent for 0.25 s, and when its
+socket closes, the node cancels the running goal. A goal the lift's node
+refuses (`leader_streaming` while this panel drives the base,
+`precondition_failed` while the base moves), one that fails, one that another
+caller ends, such as a robot stop, one that reaches the last step in its
+direction, and a press with no step left that way stop the held step: nothing
+more goes until it is released.
+
+The card's line says how the steps go: the target of the goal that runs,
+that the lift stops, that it stands at its highest or lowest step, each
+refusal, failure and end with why, until the next press, and, while a step is
+held and no goal goes, that the panel reaches no lift (its `lift_state` or
+`lift_motion` slot vacant), that it reads the lift's description, that the
+description cannot be read, with why, or that the lift does not report (no
+`lift_states` within 0.5 s, `lift_state`'s bound of silence).
 
 ## Build
 
@@ -161,12 +202,14 @@ peppy node run openarm_web_commander:v1 \
     --link observed_left_gripper@left_gripper_inst \
     --link observed_right_gripper@right_gripper_inst \
     --vacant-link 'base=the OpenArm on its table has no mobile base' \
-    --vacant-link 'lift_state=the OpenArm on its table has no lift'
+    --vacant-link 'lift_state=the OpenArm on its table has no lift' \
+    --vacant-link 'lift_motion=the OpenArm on its table has no lift'
 ```
 
 On botshare's platform, the `base` slot pairs with the backbone's leader slot
-of the base, and the `lift_state` slot links the backbone:
-`--link base@backbone_inst/leader_base --link lift_state@backbone_inst`.
+of the base, and the `lift_state` and `lift_motion` slots link the backbone:
+`--link base@backbone_inst/leader_base --link lift_state@backbone_inst
+--link lift_motion@backbone_inst`.
 
 Then open the panel at one of the URLs the command prints under `Web pages:`
 (`peppy stack list` shows them again under `Instance endpoints`). `http_port`

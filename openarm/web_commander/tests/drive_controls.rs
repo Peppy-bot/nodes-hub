@@ -140,7 +140,8 @@ impl<'h> TestClock<'h> {
 }
 
 /// What the panel shows of the drive controls of a standing base, after `change` changes
-/// of its pair, which drives `sideways` or not, its line `line`.
+/// of its pair, which drives `sideways` or not, its line `line`, with no step of the lift
+/// held and control_core's rest band.
 fn drive_status(change: u64, sideways: bool, line: &str) -> Value {
     json!({
         "change": change,
@@ -148,6 +149,10 @@ fn drive_status(change: u64, sideways: bool, line: &str) -> Value {
         "line": line,
         "mode": "standing",
         "why": null,
+        "lift_line": null,
+        "lift_target": null,
+        "lift_why": null,
+        "rest_band": 0.05,
     })
 }
 
@@ -181,9 +186,11 @@ async fn told(
     }
 }
 
-/// The page's drive controls at `x`, `y` and `turn`, acting on the count `change`.
+/// The page's drive controls at `x`, `y` and `turn`, its control of the lift at rest,
+/// acting on the count `change`.
 fn controls(x: f64, y: f64, turn: f64, change: u64) -> String {
-    json!({ "cmd": "drive_controls", "x": x, "y": y, "turn": turn, "change": change }).to_string()
+    json!({ "cmd": "drive_controls", "x": x, "y": y, "turn": turn, "lift": 0, "change": change })
+        .to_string()
 }
 
 async fn next_setpoint(mocks: &mut Mocks) -> peppygen::Result<drive_setpoints::Message> {

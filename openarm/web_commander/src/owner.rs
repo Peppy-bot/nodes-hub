@@ -8,7 +8,8 @@
 //!     outcomes and what the drive controls show as `Feedback`;
 //!   - the owner publishes the browser snapshot (pre-serialized) and the per-tick
 //!     `CommandFrame` (the setpoints to stream) on two watch channels, and hands the
-//!     page's drive controls to the drive controls' task, which leads the base.
+//!     page's drive controls and the lift's measured positions to the drive controls'
+//!     task, which leads the base and steps the lift.
 //!
 //! The owner is also the arms' single motion authority: once per tick it advances each
 //! arm's joint jog and republishes the frame. Because it is the only writer, the
@@ -18,7 +19,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use control_core::drive_controls::Deflection;
+use control_core::drive_controls::{Deflection, LiftDeflection};
 use control_core::geometry::Pose;
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
 use peppygen::NodeRunner;
@@ -31,6 +32,7 @@ use tokio_util::sync::CancellationToken as GoalToken;
 
 use crate::command_stream::CommandFrame;
 use crate::drive::{Change, DriveStatus, PageEvent};
+use crate::drive_stream::DriveEvent;
 use crate::gestures::{BakedGesture, Registry, advance_gesture_step, lead_in_duration};
 use crate::limits::{clamp_to_limits, gripper_limits};
 use crate::pose::{ArmModels, JogCaps, JointJog, JointJogStep, PlacedArms, dist3, joint_jog_tick};
@@ -155,13 +157,13 @@ struct Owner {
     // A discrete arm move queued behind the in-flight one it preempted; fired when that
     // one reports done (the backbone is single-flight, so they must not overlap).
     pending: PerArm<Option<ArmGoal>, ARMS>,
-    /// The drive controls' task, which takes the page's drive controls; none for a robot
-    /// with no base.
-    drive_events: Option<mpsc::UnboundedSender<PageEvent>>,
+    /// The drive controls' task, which takes the page's drive controls and the lift's
+    /// measured positions; none for a robot with no base.
+    drive_events: Option<mpsc::UnboundedSender<DriveEvent>>,
 }
 
 /// The owner's channel ends, grouped for [`run`]: operator commands and feedback
-/// flow in, the command frame, the browser snapshot and the page's drive controls
+/// flow in, the command frame, the browser snapshot and what the drive controls take
 /// flow out. `feedback_tx` is the sender end the owner clones into each goal task it
 /// spawns; `drive_events` is none for a robot with no base.
 pub struct Channels {
@@ -170,7 +172,7 @@ pub struct Channels {
     pub feedback_tx: mpsc::Sender<Feedback>,
     pub frame_tx: watch::Sender<CommandFrame>,
     pub snapshot_tx: watch::Sender<String>,
-    pub drive_events: Option<mpsc::UnboundedSender<PageEvent>>,
+    pub drive_events: Option<mpsc::UnboundedSender<DriveEvent>>,
 }
 
 /// Run the owner until shutdown. Owns `state`; every other task holds only a channel
@@ -309,7 +311,7 @@ impl Owner {
             // A command the node cannot read may be the page's drive controls: they
             // rest, as they do when the page's socket closes.
             UiMsg::Unreadable(reason) => {
-                self.send_to_drive(PageEvent::Rest);
+                self.send_to_drive(DriveEvent::Page(PageEvent::Rest));
                 self.state.set_status(format!(
                     "the panel sent a command this node could not read: {reason}"
                 ));
@@ -320,11 +322,11 @@ impl Owner {
 
     fn on_disconnect(&mut self) {
         reset_on_disconnect(&mut self.state);
-        self.send_to_drive(PageEvent::Rest);
+        self.send_to_drive(DriveEvent::Page(PageEvent::Rest));
     }
 
     /// Hands `event` to the drive controls' task, while the robot has a base.
-    fn send_to_drive(&self, event: PageEvent) {
+    fn send_to_drive(&self, event: DriveEvent) {
         if let Some(events) = &self.drive_events {
             // The task ends only as the node stops, so a send that fails has no task
             // to reach.
@@ -332,19 +334,26 @@ impl Owner {
         }
     }
 
-    /// The page's drive controls, `x`, `y` and `turn`, acting on the drive controls' count
-    /// `change`: controls outside -1 to 1 rest every control, and the status says why. A
-    /// robot with no base has no drive controls, and the status says so.
-    fn drive_controls(&mut self, x: f64, y: f64, turn: f64, change: Change) {
+    /// The page's drive controls, `x`, `y` and `turn`, and its control of the lift, `lift`,
+    /// acting on the drive controls' count `change`: controls outside -1 to 1 rest every
+    /// control, and the status says why. A robot with no base has no drive controls, and
+    /// the status says so.
+    fn drive_controls(&mut self, x: f64, y: f64, turn: f64, lift: f64, change: Change) {
         if self.drive_events.is_none() {
             self.state
                 .set_status("this robot has no mobile base: the panel drives none");
             return;
         }
-        match Deflection::parse(x, y, turn) {
-            Ok(deflection) => self.send_to_drive(PageEvent::Controls { deflection, change }),
+        let controls = Deflection::parse(x, y, turn)
+            .and_then(|deflection| LiftDeflection::parse(lift).map(|lift| (deflection, lift)));
+        match controls {
+            Ok((deflection, lift)) => self.send_to_drive(DriveEvent::Page(PageEvent::Controls {
+                deflection,
+                lift,
+                change,
+            })),
             Err(e) => {
-                self.send_to_drive(PageEvent::Rest);
+                self.send_to_drive(DriveEvent::Page(PageEvent::Rest));
                 self.state
                     .set_status(format!("drive controls refused: {e}"));
             }
@@ -701,8 +710,14 @@ impl Owner {
                      gripper opening={max_gripper_rate_frac_s} /s"
                 ));
             }
-            Command::DriveControls { x, y, turn, change } => {
-                self.drive_controls(x, y, turn, change);
+            Command::DriveControls {
+                x,
+                y,
+                turn,
+                lift,
+                change,
+            } => {
+                self.drive_controls(x, y, turn, lift, change);
             }
         }
     }
@@ -729,6 +744,7 @@ impl Owner {
             }
             Feedback::LiftMeasured(position) => {
                 self.state.lift_position = Some(position);
+                self.send_to_drive(DriveEvent::LiftMeasured(position));
             }
             Feedback::Proximity(proximity) => {
                 self.state.proximity = Some(proximity);
