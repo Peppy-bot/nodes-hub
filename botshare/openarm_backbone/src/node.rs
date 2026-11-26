@@ -14,7 +14,7 @@ use arm_control_core::actions::postures::Limbs;
 use arm_control_core::bringup::{self, Bringup, BringupError, NodeEnds};
 use arm_control_core::config::{self as arm_config, ArmLaunch};
 use arm_control_core::coordinator;
-use arm_control_core::lift::{Lift, LiftState};
+use arm_control_core::lift::{Lift, LiftGoal, LiftState};
 use arm_control_core::robot::{self, ARMS};
 use arm_control_core::types::limb_names;
 use arm_control_core::upstream::UpstreamMode;
@@ -45,6 +45,7 @@ use crate::clock;
 use crate::config::{arm_params, base_params};
 use crate::follow::follow_tree;
 use crate::identity::{self, Identified};
+use crate::lift::admission::LiftAdmission;
 use crate::lift::{self, LiftModelError, run::LiftRun};
 use crate::services;
 use crate::startup;
@@ -238,6 +239,8 @@ struct Robot {
     home: PerArm<JointVec, ARMS>,
     lift: Lift<lift::port::Port>,
     lift_measured: watch::Sender<Option<LiftState>>,
+    lift_admission: LiftAdmission,
+    lift_goals: mpsc::Sender<LiftGoal>,
     arms_transforms: TopicPublisher,
 }
 
@@ -257,6 +260,7 @@ fn bring_up(
         base,
         lift: lift_model,
     } = identified;
+    let lift_model = Arc::new(lift_model);
     // The robot's description, held to the arms this node drives, for the life of
     // the process: the arm models, the self-collision model, the transforms and the
     // postures all read it, and name what they read by its names.
@@ -289,14 +293,24 @@ fn bring_up(
     ));
     let arms = bringup::bringup(driven, &launch.arms, clock::now_ns, SystemTime::now())?;
     let status = BaseStatus::default();
+    let base_slot = MoveSlot::default();
     let (lift_measured, measured) = watch::channel(None);
-    // No handler sends a goal of the lift.
-    let (_lift_goals, lift_goals) = mpsc::channel(1);
+    let (lift_goals_tx, lift_goals) = mpsc::channel(1);
+    let lift_slot = MoveSlot::default();
+    let lift_admission = LiftAdmission {
+        lift: lift_model.clone(),
+        measured: measured.clone(),
+        lift_slot: lift_slot.clone(),
+        arm_slots: arms.ends.move_slots.clone(),
+        gripper_slots: arms.ends.gripper_move_slots.clone(),
+        base: status.clone(),
+        base_slot: base_slot.clone(),
+    };
     let lift = Lift::new(
         model,
         measured,
         lift_goals,
-        MoveSlot::default(),
+        lift_slot,
         Box::new(LiftRun::new(
             model.max_velocity,
             launch.arms.cycle_period.as_secs_f64(),
@@ -304,7 +318,13 @@ fn bring_up(
         )),
         publishers.lift,
     );
+    // What the base and the lift are, answered for the life of the node from the
+    // parameters and the model alone, so ahead of the readiness gate.
     tokio::spawn(services::serve_describe_base(runner.clone(), base.clone()));
+    tokio::spawn(services::serve_describe_lift(
+        runner.clone(),
+        lift_model.clone(),
+    ));
     // Whether the arms stand within the base's footprint, kept over the arms'
     // stale limit: read false while no readout of the arms records it.
     let parts = StampedFlags::new(launch.arms.stale_limit);
@@ -315,7 +335,7 @@ fn bring_up(
         placer,
         base_publishers: publishers.base,
         status,
-        base_slot: MoveSlot::default(),
+        base_slot,
         parts,
         arms,
         robot_frame,
@@ -323,6 +343,8 @@ fn bring_up(
         home,
         lift,
         lift_measured,
+        lift_admission,
+        lift_goals: lift_goals_tx,
         arms_transforms: publishers.transforms,
     })
 }
@@ -346,6 +368,8 @@ async fn run(runner: Arc<NodeRunner>, robot: Robot) {
         home,
         lift,
         lift_measured,
+        lift_admission,
+        lift_goals,
         arms_transforms,
     } = robot;
     let token = runner.cancellation_token().clone();
@@ -507,6 +531,11 @@ async fn run(runner: Arc<NodeRunner>, robot: Robot) {
         Some(posture_grippers),
         request_tx.clone(),
         robot_frame,
+    ));
+    set.spawn(lift::action::run_move_lift(
+        runner.clone(),
+        lift_admission,
+        lift_goals,
     ));
     set.spawn(arms::actions::gripper::run_move_gripper(
         runner.clone(),

@@ -70,7 +70,8 @@ query of the tick takes it as the position of the arms' mount. The loop
 commands the lift once a tick while it reports, where the run of its goals
 wants it (`lift/run.rs`), each command judged by the governor with the arms
 where the tick governed them, and stamped on the runtime clock; with no goal
-the command holds where it stands. Each limb_states carries the lift's
+the command holds where a completed goal left it, its target, or where
+another goal's end left it. Each limb_states carries the lift's
 newest measurement at or before its time, its grasp points and its
 transforms stand on that position, the transforms carry `lift_joint`, and a
 lift_states of that measurement goes out at the same timestamp. While the
@@ -79,14 +80,75 @@ arm whose lift's last measurement lies the governor's stop distance or
 farther from the lift's command is held where it stands, its moves failing
 with `attempt_failed`.
 
+### describe_lift
+
+`describe_lift` answers from the robot's model for the life of the node, ahead
+of the readiness gate: the lift's name, `lift`, its joint, its limits of
+position, velocity and effort, its named states by position from lowest to
+highest, and its step, the least spacing between adjacent named states, 0.175
+m on the platform.
+
+### move_lift
+
+The handler admits one goal at a time, in lift_motion's order
+(`lift/admission.rs`):
+
+1. `rejected`: a duration_s or a settle_timeout_s outside 0 to 60 s, a
+   settle_tolerance_m that is not positive, a joint_position that is not
+   finite;
+2. a joint_position up to 0.001 m outside the limits runs at the nearer limit;
+   farther out, `rejected`, naming the target and both limits;
+3. a move from the lift's newest measurement that its max_velocity cannot run
+   within 60 s: `rejected`, giving its time;
+4. `resource_unavailable`: the runtime clock gives no time, the lift's sensing
+   is silent, the base's sensing is silent;
+5. `precondition_failed`: another move_lift runs; a goal of limb_motion or
+   postures holds an arm, then a gripper, naming the limb; the goal holds each
+   limb's slot from then, and a goal of a limb is refused "a goal of
+   lift_motion runs on the lift: wait for it to end, then retry", while the
+   leaders' streams of the limbs run on;
+6. the hold of the base (base_control_core's `BaseStatus::hold`):
+   `leader_streaming` while the leader of drive_link streams, and
+   `precondition_failed` while the newest base_states does not report the base
+   standing and while a goal of base_motion runs; the hold keeps the base from
+   its leader and from base_motion until the goal ends;
+7. the claim of the lift's slot, last, so a stop marks only a goal admitted
+   whole.
+
+The coordination loop takes the goal and checks the move first: over the span
+that holds the lift's measured position, its command and the target, at most
+0.005 of the lift's range apart, every limb where it measures. A move the
+guard would hold short fails `unreachable`. Once the check passes, the plan
+runs on the runtime clock from the command sent last to the target, in the
+longer of duration_s and the time max_velocity takes, at constant velocity;
+each tick the command chases the plan's position at that time by at most
+max_velocity over the loop's period, and the guard judges it as it judges an
+arm's step. Each tick the first end that holds ends the goal: a cancel or
+robot_stop's stop; the lift's or the base's silence, or the runtime clock
+going back (`resource_unavailable`); the base moving (`attempt_failed`); at
+or after the planned end, the lift within settle_tolerance_m of the target
+(completed); past the planned end and settle_timeout_s (`timeout`, saying how
+far the lift stands). A goal that completes leaves the lift commanded to its
+target. A goal cancelled, stopped or failed once the lift moved holds: the
+command chases the position the lift measured at the end, each step a hold
+step whose velocity is that of no step, and the goal replies once the command
+stands there or the guard holds it short, holding the base until then. A goal
+that ends before the lift moved, or on the lift's silence, replies on its
+tick and leaves the command where it was. Each end frees every slot the goal
+held before its reply goes out, so a goal sent on the reply is admitted. The
+result gives the lift's newest measured position and the wall time since the
+loop took the goal.
+
 ## The robot stop
 
 robot_stop's `stop` asks the base's control loop and the arms' coordination
 loop together, each within `stop_answer_timeout_s` (`services.rs`). The answer
 names every part either loop stopped, sorted, each once: the base, each arm
-and gripper, and the lift. A loop that does not take and answer the stop in
-time gives an error reply with `attempt_failed` naming that loop, and the
-other loop's stop still runs.
+and gripper, and the lift. A move_lift that runs ends cancelled for the stop,
+the reason of a cancel its caller sent first kept, and the stop names the
+lift; a move_lift in its hold keeps its end. A loop that does not take and
+answer the stop in time gives an error reply with `attempt_failed` naming
+that loop, and the other loop's stop still runs.
 
 ## parts_within_footprint
 
@@ -103,6 +165,8 @@ No readout records one, so the flag reads false.
 | `node.rs` | bringup: the parameters, the robot's tree, the limb names, the arms' bringup and the lift once the model is named, both loops once the robot is ready, task supervision; the first task to exit takes the node down |
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer, held to the arms, the body, the base and the lift this node drives |
 | `lift/mod.rs` | the lift this node runs: its name, its step |
+| `lift/admission.rs` | move_lift's admission, in lift_motion's order |
+| `lift/action.rs` | the move_lift handler and its generated context |
 | `lift/run.rs` | the run of the lift's goals in the coordination loop: the check, the plan and its chase, the ends and the hold after them |
 | `lift/port.rs` | the lift's sends: its joint_setpoints and lift_states |
 | `lift/streams.rs` | the lift's joint_states subscription |
@@ -118,7 +182,7 @@ No readout records one, so the flag reads false.
 | `base/streams.rs` | the wheel and drive_link setpoint subscriptions |
 | `generated.rs` | the wrapper of a generated goal context behind the libraries' context traits, and the end it sends |
 | `transforms.rs` | the messages of transforms as the generated topic carries them |
-| `services.rs` | describe_base and the robot stop over both loops |
+| `services.rs` | describe_base, describe_lift and the robot stop over both loops |
 | `failure.rs` | the tests that hold each generated member to the failure kinds of its goals and those of a placement |
 | `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds |
 
