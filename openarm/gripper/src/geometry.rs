@@ -147,14 +147,19 @@ mod tests {
         }
     }
 
+    // Each model's two pinch grippers open toward mirrored motor angles, the first
+    // arm's positive.
     #[test]
-    fn the_pinch_grippers_open_toward_mirrored_motor_angles() {
+    fn the_pinch_grippers_of_each_model_open_toward_mirrored_motor_angles() {
         let opens = open_angles(Mechanism::PinchFingers);
-        let [first, second] = opens[..] else {
-            panic!("two grippers, got {opens:?}");
-        };
-        assert!(first > 0.0, "{opens:?}");
-        assert_eq!(first, -second);
+        assert_eq!(opens.len() % 2, 0, "two grippers a model: {opens:?}");
+        for pair in opens.chunks(2) {
+            let [first, second] = pair[..] else {
+                unreachable!("chunks of two")
+            };
+            assert!(first > 0.0, "{opens:?}");
+            assert_eq!(first, -second, "{opens:?}");
+        }
     }
 
     #[test]
