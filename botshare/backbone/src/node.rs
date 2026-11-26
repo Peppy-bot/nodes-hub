@@ -15,11 +15,12 @@ use base_control_core::transforms::robot_frame;
 use control_core::fault::Fault;
 use control_core::move_slot::MoveSlot;
 use control_core::robot_tree::{Placer, RobotTree};
+use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use peppygen::{NodeRunner, Parameters, Result};
 use robot_description::OtherDescription;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tracing::{error, info};
+use tracing::info;
 
 use crate::actions;
 use crate::clock;
@@ -59,18 +60,6 @@ impl From<NodeError> for peppygen::Error {
             other => peppygen::Error::Node(Box::new(other)),
         }
     }
-}
-
-/// Spawn a task meant to run for the life of the node into the supervised
-/// set, so its exit takes the node down like any other task's.
-fn spawn_supervised<F>(set: &mut JoinSet<Result<()>>, task: F)
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    set.spawn(async move {
-        task.await;
-        Ok(())
-    });
 }
 
 /// The node's whole runtime, in the shape `NodeBuilder::run` and the test harness take
@@ -218,18 +207,5 @@ async fn run(
         ),
     );
 
-    // The first task to finish ends the node: it cancels the node, every
-    // other task stops and the process exits, the log naming the task.
-    if let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(Ok(())) => error!("base task exited; shutting node down"),
-            Ok(Err(e)) => error!(error = %e, "base task failed; shutting node down"),
-            Err(e) if e.is_panic() => {
-                error!(error = %e, "base task panicked; shutting node down")
-            }
-            Err(e) => error!(error = %e, "base task join failed; shutting node down"),
-        }
-    }
-    token.cancel();
-    set.shutdown().await;
+    end_at_first_exit(set, "base", || token.cancel()).await;
 }
