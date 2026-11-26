@@ -421,6 +421,19 @@ fn left_arm_to_ready(duration_s: f64) -> move_arm_joints::GoalRequestData {
     left_arm_goal(left_ready(), duration_s, 5.0)
 }
 
+/// Move the left arm to `target` over `duration_s`, and wait for the move
+/// to complete there.
+async fn move_left_arm_to(rig: &Rig, target: [f64; 7], duration_s: f64) {
+    let goal = send_arm(rig, &left_arm_goal(target, duration_s, 5.0)).await;
+    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
+    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+    assert!(
+        matches!(result.outcome, move_arm_joints::ResultOutcome::Completed(_)),
+        "the left arm reaches {target:?}: {:?}",
+        result.outcome
+    );
+}
+
 /// Whether the arm standing at `stood` stands farther than its settle
 /// tolerance from `target` in a joint.
 fn short_of(stood: &[f64], target: [f64; 7]) -> bool {
@@ -521,9 +534,8 @@ async fn the_lifts_goals_and_the_arms_and_the_bases_refuse_each_other() {
 }
 
 /// The left arm's joints at which the governor's model measured it deepest in
-/// lift_column_base_link at each lift end, Must 12's check
-/// (b12-streams/must12-reach-1125.log): at lift 0, its ee_link2 0.0914 m deep,
-/// and at 0.350 0.0197 m deep.
+/// lift_column_base_link at the lift's lowest, Must 12's check
+/// (b12-streams/must12-reach-1125.log): its ee_link2 0.0914 m deep.
 const LEFT_INTO_THE_COLUMN_AT_0: [f64; 7] = [
     -3.19719365234375,
     -2.575518235025149,
@@ -533,56 +545,47 @@ const LEFT_INTO_THE_COLUMN_AT_0: [f64; 7] = [
     0.24416395084205733,
     -0.06682214532871966,
 ];
-const LEFT_INTO_THE_COLUMN_AT_0_35: [f64; 7] = [
-    -2.964536181640625,
-    -3.1671324035970128,
-    -1.0641227519999998,
-    0.1639952400785387,
-    -1.0300697220135238,
-    0.6467498546969647,
-    -0.6960373702422143,
-];
+
+/// A start and a target of the left arm at the lift's highest, 0.350 m,
+/// whose straight joint path meets lift_column_base_link first. There the
+/// grippers alone reach the column's fixed stage, at its top, whose front
+/// face stands 15 mm proud of the carriage's (x 0.1800 m against 0.1648 m).
+/// Measured over the bundled URDF and SRDF with python-fcl, each collision
+/// element its convex hull, every pair checked that the SRDF does not
+/// disable, the right arm at Home and both grippers at 0.5; a search from
+/// configurations 0.002 m off the column gave the start and the path's
+/// direction, and the target runs three times as far along it:
+/// - At the start every pair stands 0.0400 m off or farther, the nearest
+///   openarm_left_ee_link1 and the column, and the straight path from Home
+///   to it keeps every pair 0.0400 m off.
+/// - Along the path to the target, in joint steps of 0.001 rad, the column
+///   comes within 0.02 m of ee_link1 at s = 0.0933 and within 0.005 m at
+///   s = 0.1567 (0.0044 m), the first pair to; every other pair stands
+///   0.0200 m off or farther up to there, the nearest lift_carriage_link.
+/// - There the arm stands 0.2522 rad short of the target in its farthest
+///   joint.
+const LEFT_START_AT_0_35: [f64; 7] = [0.1824, -0.0418, 0.4883, 0.3603, -0.2575, 0.15, -0.0497];
+const LEFT_INTO_THE_COLUMN_AT_0_35: [f64; 7] =
+    [0.4815, 0.0104, 0.5705, 0.2118, -0.2158, 0.0789, -0.0917];
+
+/// The fixed stage of the lift's column, a link of the base.
+const COLUMN: &str = "lift_column_base_link";
 
 /// How far (m) below the stop distance the nearest pair may stand: the
 /// governor's floor of one probe step.
 const FLOOR_SLACK_M: f64 = 0.0005;
 
-/// With the lift at `lift_at`, a move_arm_joints of the left arm toward
-/// `into_the_column` stops where the governor holds it: the move does not
-/// settle, the arm stops short of its target, and the nearest pair the
-/// governor reports, the arm and `holding`, a link of the lift's column or
-/// carriage, stays at least the stop distance apart and within the band
-/// (criterion 17).
-async fn the_governor_holds_the_left_arm_off_the_column(
-    lift_at: f64,
-    into_the_column: [f64; 7],
-    holding: &str,
-) {
-    let (mut rig, _wheels, parts) = reporting(lift_at).await;
-    parts.left_arm.took(1).await;
-    let goal = move_arm_joints::send_goal(
-        &rig.harness,
-        &move_arm_joints::GoalRequestData {
-            arm_name: "left_arm".to_string(),
-            joint_positions: into_the_column,
-            duration_s: 4.0,
-            settle_tolerances_rad: [0.05; 7],
-            settle_timeout_s: 1.0,
-            contact_gap_m: 0.0,
-        },
-        peppygen::DEFAULT_FEEDBACK_BOUND,
-        ANSWER_BUDGET,
-    )
-    .await
-    .expect("move_arm_joints answers");
-    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
-    let statuses = &mut rig.harness.emitted.collision_status_collision_status;
-    let result = goal.get_result(ANSWER_BUDGET);
-    tokio::pin!(result);
+/// The nearest pair the governor reported in `statuses` until `until`
+/// gives its value, and that value: the distance (m) and the two links.
+async fn nearest_until<T>(
+    statuses: &mut peppygen::fixtures::emitted_topics::collision_status::collision_status::Subscription,
+    until: impl std::future::Future<Output = T>,
+) -> ((f64, String, String), T) {
+    tokio::pin!(until);
     let mut nearest = (f64::INFINITY, String::new(), String::new());
-    let outcome = loop {
+    let value = loop {
         tokio::select! {
-            result = &mut result => break result.expect("a result").outcome,
+            value = &mut until => break value,
             status = statuses.next() => {
                 let status = status.expect("collision_status receive").expect("collision_status open");
                 if status.distance < nearest.0 {
@@ -591,48 +594,72 @@ async fn the_governor_holds_the_left_arm_off_the_column(
             }
         }
     };
+    (nearest, value)
+}
+
+/// Assert that `nearest`, the nearest pair the governor reported, is a
+/// link's and the column's, at least the stop distance apart and within the
+/// band.
+fn assert_held_off_the_column((distance, link_a, link_b): &(f64, String, String)) {
+    assert!(
+        link_a == COLUMN || link_b == COLUMN,
+        "the nearest pair is the column's: {link_a} and {link_b}, {distance} m"
+    );
+    assert!(
+        (helpers::D_STOP_M - FLOOR_SLACK_M..helpers::D_SAFE_M).contains(distance),
+        "held within the band, at least the stop distance from the column: {distance} m"
+    );
+}
+
+/// With the lift at `lift_at` and the left arm at `start`, Home where it
+/// gives none, a move_arm_joints of the left arm toward `into_the_column`
+/// stops where the governor holds it: the move does not settle, the arm
+/// stops short of its target, and the nearest pair the governor reports is
+/// the arm's and the column's, at least the stop distance apart and within
+/// the band (criterion 17). The move from Home to `start` keeps every pair
+/// 0.04 m off or farther, outside the band.
+async fn the_governor_holds_the_left_arm_off_the_column(
+    lift_at: f64,
+    start: Option<[f64; 7]>,
+    into_the_column: [f64; 7],
+) {
+    let (mut rig, _wheels, parts) = reporting(lift_at).await;
+    parts.left_arm.took(1).await;
+    if let Some(start) = start {
+        move_left_arm_to(&rig, start, 2.0).await;
+    }
+    let goal = send_arm(&rig, &left_arm_goal(into_the_column, 4.0, 1.0)).await;
+    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
+    let (nearest, result) = nearest_until(
+        &mut rig.harness.emitted.collision_status_collision_status,
+        goal.get_result(ANSWER_BUDGET),
+    )
+    .await;
+    let outcome = result.expect("a result").outcome;
     assert!(
         matches!(&outcome, move_arm_joints::ResultOutcome::Failed(failure) if failure.kind == move_arm_joints::FailureKind::Timeout),
         "the held move does not settle: {outcome:?}"
     );
-    let (distance, link_a, link_b) = nearest;
-    assert!(
-        link_a == holding || link_b == holding,
-        "the nearest pair is {holding}'s: {link_a} and {link_b}, {distance} m"
-    );
-    assert!(
-        (helpers::D_STOP_M - FLOOR_SLACK_M..helpers::D_SAFE_M).contains(&distance),
-        "the arm stops within the band, at least the stop distance from the column: \
-         {distance} m"
-    );
+    assert_held_off_the_column(&nearest);
     let stood = parts.left_arm.positions.borrow().clone();
-    let short_by = stood
-        .iter()
-        .zip(into_the_column)
-        .map(|(got, want)| (got - want).abs())
-        .fold(0.0, f64::max);
-    assert!(short_by > 0.05, "the arm reached the column: {stood:?}");
+    assert!(
+        short_of(&stood, into_the_column),
+        "the arm reached the column: {stood:?}"
+    );
     rig.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn at_the_lifts_lowest_the_governor_holds_an_arm_off_the_column() {
-    the_governor_holds_the_left_arm_off_the_column(
-        0.0,
-        LEFT_INTO_THE_COLUMN_AT_0,
-        "lift_column_base_link",
-    )
-    .await;
+    the_governor_holds_the_left_arm_off_the_column(0.0, None, LEFT_INTO_THE_COLUMN_AT_0).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn at_the_lifts_highest_the_governor_holds_an_arm_off_the_column() {
-    // On its way from Home toward the column at the lift's highest, the arm's
-    // ee_link2 meets the carriage first, which the governor holds it off.
     the_governor_holds_the_left_arm_off_the_column(
         UPPER_M,
+        Some(LEFT_START_AT_0_35),
         LEFT_INTO_THE_COLUMN_AT_0_35,
-        "lift_carriage_link",
     )
     .await;
 }
