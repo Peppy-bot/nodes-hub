@@ -36,7 +36,7 @@ use crate::clock;
 use crate::config::arm_params;
 use crate::follow::follow_tree;
 use crate::identity;
-use crate::publish::Publishers;
+use crate::port;
 use crate::startup;
 use crate::streams;
 use crate::workspace::Workspace;
@@ -281,7 +281,7 @@ fn run(
         let coordinating = runner.clone();
         let stopping = token.clone();
         set.spawn(async move {
-            let publishers = Publishers::declare(&coordinating, joint_transforms, tree).await?;
+            let publishers = port::publishers(&coordinating, joint_transforms, tree).await?;
             coordinator::run(
                 publishers,
                 governor,
