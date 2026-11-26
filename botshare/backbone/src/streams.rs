@@ -18,6 +18,7 @@ use std::time::Instant;
 use base_control_core::control::{Event, WheelState};
 use base_control_core::goal::velocity_off_the_floor;
 use control_core::geometry::{Stamped, Twist};
+use control_core::node_clock::ns_from_wire;
 use control_core::receiving::receive;
 use control_core::robot_tree::Placer;
 use control_core::throttle::{LOG_WINDOW, Throttle};
@@ -44,8 +45,7 @@ pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: mpsc::Sender<Ev
         async move || subscription.next().await,
         async move |(peer, message): (peppygen::PeerInfo, joint_states::Message)| {
             let finite = message.positions.iter().all(|angle| angle.is_finite());
-            let Some(timestamp_ns) = clock::ns_from_wire(message.timestamp).filter(|_| finite)
-            else {
+            let Some(timestamp_ns) = ns_from_wire(message.timestamp).filter(|_| finite) else {
                 warn_dropped(
                     &mut drop_log,
                     Instant::now(),
