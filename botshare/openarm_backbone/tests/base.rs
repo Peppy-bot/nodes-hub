@@ -33,9 +33,9 @@ async fn first_base_state(rig: &mut Rig) {
 }
 
 /// The node driving the platform, its wheels reporting and its odometry
-/// reported.
+/// reported, its other parts each standing where the rig starts it.
 async fn started() -> (Rig, Wheels) {
-    let (mut rig, wheels) = Rig::start().await;
+    let (mut rig, wheels, _parts) = Rig::start().await;
     first_base_state(&mut rig).await;
     (rig, wheels)
 }

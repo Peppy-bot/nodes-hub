@@ -22,9 +22,10 @@ use peppygen::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::paired_topics::base::joint_setpoints;
 use peppygen::paired_topics::leader_base::drive_states;
 use peppygen::{NodeRunner, Result};
-use peppylib::{Payload, TopicPublisher};
+use peppylib::TopicPublisher;
 
 use crate::generated::Generated;
+use crate::port::publish;
 use crate::transforms;
 
 /// The publishers of the topics the base's control loop publishes on.
@@ -56,19 +57,6 @@ pub async fn publishers(
         instance_id: processor.bound_instance_id().to_owned(),
     };
     Ok(Publishers::new(port, tree, measured_by))
-}
-
-/// Publish `message` on `publisher`, or say why it was not built or not
-/// published.
-async fn publish(
-    publisher: &TopicPublisher,
-    message: Result<Payload>,
-) -> std::result::Result<(), PortError> {
-    let message = message.map_err(|e| PortError::Build(e.to_string()))?;
-    publisher
-        .publish(message)
-        .await
-        .map_err(|e| PortError::Publish(e.to_string()))
 }
 
 impl BasePort for Port {

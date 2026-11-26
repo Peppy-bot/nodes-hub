@@ -1,7 +1,13 @@
 //! The lift that carries the arms, as this backbone runs it: robot_description's
 //! lift of the robot's model ([`LiftModel`]), whose part name is the link id of
 //! the lift's pairing slot ([`LIFT_NAME`]) and whose step is the least spacing
-//! between its named states.
+//! between its named states; the run of its goals in arm_control_core's
+//! coordination loop (`run`), its sends (`port`) and its measured state
+//! (`streams`).
+
+pub mod port;
+pub mod run;
+pub mod streams;
 
 use peppygen::paired_topics::lift::joint_setpoints;
 use robot_description::Lift;

@@ -114,7 +114,7 @@ pub async fn run_setpoint_listener(
 
 /// Log `dropped`, why a stream dropped a message at `now`, at most once per
 /// [`LOG_WINDOW`] of the stream's `drop_log`.
-fn warn_dropped(drop_log: &mut Throttle, now: Instant, dropped: impl Display) {
+pub(crate) fn warn_dropped(drop_log: &mut Throttle, now: Instant, dropped: impl Display) {
     if drop_log.admit_at(now) {
         warn!("{dropped}");
     }

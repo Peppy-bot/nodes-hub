@@ -1,10 +1,13 @@
 //! The services the backbone answers: what the base is (describe_base), from
 //! the parameters and the robot's model, and the robot stop of robot_stop,
-//! which the base's control loop carries out.
+//! which the base's control loop and the arms' coordination loop, which runs
+//! the lift too, carry out together.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use arm_control_core::actions::COORDINATOR;
+use arm_control_core::coordinator::CoordinatorRequest;
 use base_control_core::config::{BaseConfig, MotionLimits};
 use base_control_core::control::Event;
 use base_control_core::transforms::ROBOT_FRAME;
@@ -74,32 +77,62 @@ pub async fn serve_describe_base(runner: Arc<NodeRunner>, config: Arc<BaseConfig
     .await;
 }
 
-/// The parts a robot stop answers it stopped: the base, when it did.
-fn parts_stopped(stopped_base: bool) -> Vec<String> {
-    match stopped_base {
-        true => vec![BASE_NAME.to_string()],
-        false => Vec::new(),
+/// The name an ask of the base's control loop gives it in its errors
+/// ([`ask_loop`]).
+const BASE_LOOP: &str = "base's control loop";
+
+/// The parts a robot stop answers it stopped: the limbs and the lift the
+/// coordination loop names, `arms`, and the base, when its loop stopped it,
+/// sorted, each once.
+fn parts_stopped(arms: Vec<String>, stopped_base: bool) -> Vec<String> {
+    let mut stopped = arms;
+    if stopped_base {
+        stopped.push(BASE_NAME.to_string());
     }
+    stopped.sort_unstable();
+    stopped.dedup();
+    stopped
 }
 
-/// Hand the robot stop to the control loop and return the parts it stopped,
-/// or why it could not, the loop taken and answered within `timeout`
-/// ([`ask_loop`]): the stop waits within `timeout` for its place in the loop's
-/// one queue, which the wheels' measurements and the leader's setpoints share.
-fn stop_moves(
-    events: &mpsc::Sender<Event<Port>>,
-    reason: String,
-    timeout: Duration,
-) -> Result<Vec<String>, String> {
-    let (reply, answer) = oneshot::channel();
-    wait_for(ask_loop(
-        "control loop",
-        events,
-        Event::Stop { reason, reply },
-        answer,
-        timeout,
-    ))
-    .map(parts_stopped)
+/// The loops a robot stop asks: the base's control loop and the arms'
+/// coordination loop, which runs the lift too.
+pub struct Loops {
+    pub base: mpsc::Sender<Event<Port>>,
+    pub coordinator: mpsc::Sender<CoordinatorRequest>,
+}
+
+/// Hand the robot stop to both loops at once and return the parts they
+/// stopped, or why one could not, each loop taken and answered within
+/// `timeout` ([`ask_loop`]): a loop that does not answer gives its error,
+/// both errors when neither answers, and a stop a loop took still runs.
+fn stop_moves(loops: &Loops, reason: String, timeout: Duration) -> Result<Vec<String>, String> {
+    let (base_reply, base_answer) = oneshot::channel();
+    let (arms_reply, arms_answer) = oneshot::channel();
+    let base_stop = Event::Stop {
+        reason: reason.clone(),
+        reply: base_reply,
+    };
+    let arms_stop = CoordinatorRequest::Stop {
+        reason,
+        reply: arms_reply,
+    };
+    let (base, arms) = wait_for(async {
+        tokio::join!(
+            ask_loop(BASE_LOOP, &loops.base, base_stop, base_answer, timeout),
+            ask_loop(
+                COORDINATOR,
+                &loops.coordinator,
+                arms_stop,
+                arms_answer,
+                timeout
+            ),
+        )
+    });
+    match (arms, base) {
+        (Ok(arms), Ok(base)) => Ok(parts_stopped(arms, base)),
+        (Ok(_), Err(failed)) | (Err(failed), Ok(_)) => Err(failed),
+        (Err(arms), Err(base)) => Err(format!("{arms}; {base}")),
+    }
     .inspect_err(|reason| error!("stop: {reason}"))
 }
 
@@ -109,15 +142,62 @@ fn stop_moves(
 pub async fn run_robot_stop(
     runner: Arc<NodeRunner>,
     token: CancellationToken,
-    events: mpsc::Sender<Event<Port>>,
+    loops: Loops,
     answer_timeout: Duration,
 ) {
     serving::serve("robot_stop", token.cancelled(), || {
         stop::handle_requests(&runner, |request| {
-            stop_moves(&events, request.data.reason, answer_timeout)
+            stop_moves(&loops, request.data.reason, answer_timeout)
                 .map(stop::Response::new)
                 .map_err(|reason| stop::Failure::new(stop::FailureKind::AttemptFailed, reason))
         })
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A stop that one loop takes and answers and the other never reads fails
+    // within its answer time, naming the loop that did not answer, and the
+    // loop that answered runs its stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_that_one_loop_does_not_answer_fails_naming_it() {
+        let (base, mut base_events) = mpsc::channel(1);
+        let (coordinator, _unread) = mpsc::channel(1);
+        let answering = tokio::spawn(async move {
+            let Some(Event::Stop { reason, reply }) = base_events.recv().await else {
+                panic!("the base's loop takes the stop");
+            };
+            let _ = reply.send(true);
+            reason
+        });
+        let answer_timeout = Duration::from_secs(1);
+        let loops = Loops { base, coordinator };
+        assert_eq!(
+            stop_moves(&loops, "the operator asked".to_string(), answer_timeout),
+            Err(format!(
+                "the {COORDINATOR} did not answer within {answer_timeout:?}: call again, and \
+                 check the node's log for what holds up the {COORDINATOR}"
+            ))
+        );
+        assert_eq!(
+            answering.await.expect("the base's loop runs"),
+            "the operator asked"
+        );
+    }
+
+    // The parts both loops stopped, the base among them, sorted and each
+    // once.
+    #[test]
+    fn the_parts_both_loops_stopped_are_sorted_each_once() {
+        let arms = vec!["right_arm".to_string(), "lift".to_string()];
+        assert_eq!(
+            parts_stopped(arms.clone(), true),
+            ["base", "lift", "right_arm"]
+        );
+        assert_eq!(parts_stopped(arms, false), ["lift", "right_arm"]);
+        assert_eq!(parts_stopped(Vec::new(), false), Vec::<String>::new());
+    }
 }
