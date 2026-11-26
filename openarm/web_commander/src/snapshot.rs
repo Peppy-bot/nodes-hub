@@ -972,7 +972,17 @@ mod tests {
         );
         assert_eq!(
             keys(&snap["drive"]),
-            ["change", "line", "mode", "sideways", "why"]
+            [
+                "change",
+                "lift_line",
+                "lift_target",
+                "lift_why",
+                "line",
+                "mode",
+                "rest_band",
+                "sideways",
+                "why"
+            ]
         );
         let arms = snap["arms"].as_array().expect("the arms in place order");
         let names: Vec<(&str, &str)> = arms

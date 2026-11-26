@@ -20,7 +20,7 @@ use crate::alerts;
 use crate::collision_status;
 use crate::command_stream;
 use crate::drive::DriveStatus;
-use crate::drive_stream;
+use crate::drive_stream::{self, LiftNodes};
 use crate::gestures;
 use crate::gripper_states;
 use crate::identity;
@@ -312,14 +312,21 @@ fn run(
     }
 
     // The drive controls of a robot that stands on a mobile base: the owner hands
-    // them the page's controls, and they lead the base on the `base` slot.
+    // them the page's controls and the lift's measured positions, and they lead the
+    // base on the `base` slot and step the lift that carries the arms, while its
+    // lift_state and lift_motion slots are bound.
     let drive_events = drives_a_base.then(|| {
-        let (events, page) = mpsc::unbounded_channel();
+        let (events, received) = mpsc::unbounded_channel();
+        let lift = models
+            .arms_ride_the_lift()
+            .then(|| LiftNodes::bound(&node_runner))
+            .flatten();
         tokio::spawn(drive_stream::run(
             node_runner.clone(),
-            page,
+            received,
             feedback_tx.clone(),
             token.clone(),
+            lift,
         ));
         events
     });
