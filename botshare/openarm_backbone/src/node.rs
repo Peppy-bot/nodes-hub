@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use arm_control_core::actions::postures::Limbs;
 use arm_control_core::bringup::{self, Bringup, BringupError, NodeEnds};
 use arm_control_core::config::{self as arm_config, ArmLaunch};
-use arm_control_core::coordinator;
+use arm_control_core::coordinator::{self, PartsReadout};
 use arm_control_core::lift::{Lift, LiftGoal, LiftState};
 use arm_control_core::robot::{self, ARMS};
 use arm_control_core::types::limb_names;
@@ -291,7 +291,15 @@ fn bring_up(
         base_robot_frame(),
         launch.base.lookup_timeout,
     ));
-    let arms = bringup::bringup(driven, &launch.arms, clock::now_ns, SystemTime::now())?;
+    let mut arms = bringup::bringup(driven, &launch.arms, clock::now_ns, SystemTime::now())?;
+    // Whether the limbs stand within the base's footprint: the coordination
+    // loop records it on each tick whose limbs are all live, kept over the
+    // arms' stale limit, and each base_states reads it at its timestamp.
+    let parts = StampedFlags::new(launch.arms.stale_limit);
+    arms.run_config.parts = Some(PartsReadout {
+        footprint: base.footprint.clone(),
+        flags: parts.clone(),
+    });
     let status = BaseStatus::default();
     let base_slot = MoveSlot::default();
     let (lift_measured, measured) = watch::channel(None);
@@ -325,9 +333,6 @@ fn bring_up(
         runner.clone(),
         lift_model.clone(),
     ));
-    // Whether the arms stand within the base's footprint, kept over the arms'
-    // stale limit: read false while no readout of the arms records it.
-    let parts = StampedFlags::new(launch.arms.stale_limit);
     Ok(Robot {
         launch,
         tree,
