@@ -4,11 +4,9 @@
 //! compares times.
 
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use control_core::fault::Fault;
 use control_core::node_clock::{NodeClock, follow_ticks, runtime_now};
-use frame_tree::Stamp;
 use peppygen::NodeRunner;
 use peppylib::messaging::TopicBuffer;
 use peppylib::runtime::CancellationToken;
@@ -55,31 +53,9 @@ pub fn now_ns() -> Result<i64, String> {
     runtime_now(peppygen::clock::now_ns())
 }
 
-/// A wire time as nanoseconds on the node's clock, as its [`Stamp`] counts
-/// them, or `None` for a time no stamp holds: one before the clock's origin.
-pub fn ns_from_wire(time: SystemTime) -> Option<i64> {
-    Stamp::from_time(time)
-        .ok()
-        .and_then(|stamp| i64::try_from(stamp.as_nanos()).ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use control_core::node_clock::wire_from_ns;
-
-    #[test]
-    fn a_wire_time_and_its_nanoseconds_round_trip() {
-        let time_ns = 1_234_567_891_011;
-        assert_eq!(ns_from_wire(wire_from_ns(time_ns)), Some(time_ns));
-    }
-
-    #[test]
-    fn a_time_before_the_clock_origin_reads_none() {
-        let before = SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1);
-        assert_eq!(ns_from_wire(before), None);
-    }
 
     #[tokio::test]
     async fn the_end_of_the_simulation_clocks_ticks_raises_the_fault_and_stops_the_node() {
