@@ -43,6 +43,10 @@ const PUMP_TIMEOUT: Duration = Duration::from_secs(120);
 /// the 0.5 s silence of the wheels and the lift.
 pub const STATE_PUMP_PERIOD: Duration = Duration::from_millis(10);
 
+/// The period of the setpoints of the leader of drive_link: well inside
+/// drive_link's 0.5 s.
+pub const LEADER_PERIOD: Duration = Duration::from_millis(50);
+
 /// The radius (m) of the platform's wheels, as its URDF gives them.
 pub const WHEEL_RADIUS_M: f64 = 0.1;
 
@@ -399,10 +403,12 @@ fn answer_readiness(
 /// The wheels, played by a follower that publishes the wheel angles every
 /// [`STATE_PUMP_PERIOD`], stamped with the wall clock, the node's clock, and
 /// stands at each setpoint it takes: its `positions` the angles of the newest,
-/// and `setpoints` every setpoint it took, in order.
+/// and `setpoints` every setpoint it took, in order. Wheels made silent
+/// publish nothing from then on.
 pub struct Wheels {
     pub positions: watch::Receiver<[f64; 2]>,
     setpoints: Arc<Mutex<Vec<base::joint_setpoints::Message>>>,
+    silent: Arc<AtomicBool>,
 }
 
 impl Wheels {
@@ -412,6 +418,8 @@ impl Wheels {
         let (positions_tx, positions) = watch::channel([0.0; 2]);
         let taken = Arc::new(Mutex::new(Vec::new()));
         let record = taken.clone();
+        let silent = Arc::new(AtomicBool::new(false));
+        let quiet = silent.clone();
         tokio::spawn(async move {
             let mut pair = pair;
             if !matches!(
@@ -425,6 +433,9 @@ impl Wheels {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        if quiet.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         let state = base::joint_states::Message {
                             timestamp: SystemTime::now(),
                             positions: angles,
@@ -450,7 +461,13 @@ impl Wheels {
         Self {
             positions,
             setpoints: taken,
+            silent,
         }
+    }
+
+    /// Stop publishing the wheels' state.
+    pub fn fall_silent(&self) {
+        self.silent.store(true, Ordering::SeqCst);
     }
 
     /// Every setpoint the wheels took so far.
@@ -478,6 +495,30 @@ impl Wheels {
 /// The forward speed (m/s) of a wheel setpoint's rates.
 pub fn forward_speed(setpoint: &base::joint_setpoints::Message) -> f64 {
     (setpoint.velocities[0] + setpoint.velocities[1]) * WHEEL_RADIUS_M / 2.0
+}
+
+/// The leader of drive_link: setpoints of `linear_x` (m/s) ahead on
+/// `leader`, the leader's pair's publisher, stamped with the wall clock, the
+/// node's clock, every [`LEADER_PERIOD`], until the task is aborted.
+pub fn lead_the_base(
+    leader: Arc<leader_base::drive_setpoints::Publisher>,
+    linear_x: f64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(LEADER_PERIOD);
+        loop {
+            ticker.tick().await;
+            let setpoint = leader_base::drive_setpoints::Message {
+                frame: None,
+                timestamp: Some(SystemTime::now()),
+                linear_velocity: [linear_x, 0.0, 0.0],
+                angular_velocity: [0.0; 3],
+            };
+            if leader.publish(&setpoint).await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 /// A velocity in the robot frame at the latest time: `linear_x` (m/s) ahead.
