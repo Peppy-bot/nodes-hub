@@ -3,7 +3,8 @@
 //! come up cleanly, stream `governor_control` from its launch parameters, keep
 //! every pairing setpoint stream silent while the deadmen are off, render
 //! the unbound slots as unbound on its panel, and, on the OpenArm's model, which
-//! stands on no mobile base, draw no drive controls and lead no base.
+//! stands on no mobile base and has no lift, draw no drive controls, lead no base and
+//! read no lift_states.
 //!
 //! One booting test per binary: `limits::init_limits` is once-per-process.
 
@@ -97,6 +98,16 @@ async fn boots_clean_with_empty_zero_or_more_slots() -> peppygen::Result<()> {
     assert!(
         quiet.is_err(),
         "the base slot must stay silent on a robot with no base"
+    );
+    // Nor does it have a lift: the panel reads no lift_states, though the launch binds
+    // the slot.
+    let lift_state = mocks.deps.lift_state.as_ref().expect("the slot is bound");
+    assert!(
+        !lift_state
+            .lift_states
+            .wait_for_subscriber(Duration::from_millis(400))
+            .await?,
+        "a robot with no lift reads no lift_states"
     );
 
     harness.shutdown().await

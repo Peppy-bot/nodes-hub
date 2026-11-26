@@ -15,6 +15,7 @@ mod gestures;
 mod gripper_states;
 mod identity;
 mod joint_states;
+mod lift_states;
 mod limits;
 mod motor_health;
 mod move_arm;

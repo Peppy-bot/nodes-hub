@@ -11,7 +11,7 @@ use srs_model::{ARM_DOF, JointVec};
 use crate::drive::DriveStatus;
 use crate::gestures::Registry;
 use crate::limits::{arm_limits, gripper_limits};
-use crate::pose::{ArmModels, Pose};
+use crate::pose::{ArmModels, PlacedArms, Pose};
 use crate::robot::{self, ARMS};
 use crate::state::{
     Alert, ArmTarget, Disposition, GesturePhase, GovernorSettings, GripperTarget, HealthLevel,
@@ -217,18 +217,21 @@ struct ArmView {
     // these joints.
     home: JointVec,
     // Robot-frame x/y/z reachable bounds [[min, max]; 3]; the browser bounds its
-    // position sliders with these (per model, from the arm's FK envelope).
-    pos_bounds: [[f64; 2]; 3],
+    // position sliders with these (per model, from the arm's FK envelope, raised with
+    // the lift on a robot whose arms ride one). This and every robot-frame field below
+    // are `null` while the arm takes no place: on a robot whose arms ride a lift, until
+    // the lift's first lift_states.
+    pos_bounds: Option<[[f64; 2]; 3]>,
     // Robot-frame end-effector pose [x, y, z, roll, pitch, yaw] of the joint target
     // (FK), so moving a joint updates the panel's pose fields.
-    pose: Pose,
-    // Same for the measured joints, `null` until the first state arrives; the panel
-    // shows it beside the target pose the way it does per-joint feedback.
+    pose: Option<Pose>,
+    // Same for the measured joints, `null` until the first state arrives too; the
+    // panel shows it beside the target pose the way it does per-joint feedback.
     pose_feedback: Option<Pose>,
     // Robot-frame end-effector orientation as a quaternion [x, y, z, w] for the target
     // (FK of the joint target) and the measured pose. The arcball composes on these,
     // so orientation never round-trips through euler on the wire.
-    orientation: [f64; 4],
+    orientation: Option<[f64; 4]>,
     orientation_feedback: Option<[f64; 4]>,
 }
 
@@ -251,6 +254,7 @@ struct GripperView {
 impl Snapshot {
     fn build(s: &UiState, now: Instant, models: &ArmModels, registry: &Registry) -> Self {
         let (health, arm_health) = health_panel_view(s, now);
+        let placed = models.placed(s.lift_position);
         Self {
             arms: PerArm::<(), ARMS>::ids()
                 .zip(arm_health)
@@ -258,7 +262,7 @@ impl Snapshot {
                     name: robot::LIMBS.arm_name(arm),
                     gripper_name: robot::LIMBS.gripper_name(arm),
                     enabled: s.enabled[arm],
-                    arm: arm_view(&s.arms[arm], arm, models),
+                    arm: arm_view(&s.arms[arm], arm, models, placed.as_ref()),
                     gripper: gripper_view(&s.grippers[arm]),
                     health,
                 })
@@ -509,7 +513,15 @@ fn health_panel_view(s: &UiState, now: Instant) -> (HealthPanelView, PerArm<ArmH
     (panel, views)
 }
 
-fn arm_view(a: &ArmTarget, arm: ArmId, models: &ArmModels) -> ArmView {
+/// `arm`'s view, its robot-frame fields read where `placed` stands its base, each null
+/// while the arms take no place.
+fn arm_view(
+    a: &ArmTarget,
+    arm: ArmId,
+    models: &ArmModels,
+    placed: Option<&PlacedArms<'_>>,
+) -> ArmView {
+    let measured = placed.zip(a.last_feedback);
     ArmView {
         joints: a.joints,
         feedback: a.last_feedback,
@@ -517,11 +529,11 @@ fn arm_view(a: &ArmTarget, arm: ArmId, models: &ArmModels) -> ArmView {
         limits: *arm_limits(arm),
         ready: models.ready(arm),
         home: models.home(arm),
-        pos_bounds: models.pos_bounds(arm),
-        pose: models.ee_pose_root(arm, &a.joints),
-        pose_feedback: a.last_feedback.map(|fb| models.ee_pose_root(arm, &fb)),
-        orientation: models.ee_quat_root(arm, &a.joints),
-        orientation_feedback: a.last_feedback.map(|fb| models.ee_quat_root(arm, &fb)),
+        pos_bounds: placed.map(|placed| placed.pos_bounds(arm)),
+        pose: placed.map(|placed| placed.ee_pose_root(arm, &a.joints)),
+        pose_feedback: measured.map(|(placed, fb)| placed.ee_pose_root(arm, &fb)),
+        orientation: placed.map(|placed| placed.ee_quat_root(arm, &a.joints)),
+        orientation_feedback: measured.map(|(placed, fb)| placed.ee_quat_root(arm, &fb)),
     }
 }
 

@@ -9,6 +9,7 @@
       "The browser control panel of a robot with two OpenArm arms: the OpenArm of either hardware generation, or botshare's platform on its mobile base. It opens no device: it needs only a browser that reaches its page.",
       "The panel streams arm and gripper setpoints to the robot's backbone over the joint_link and gripper_link pairings (the backbone governs and streams them again), reads the live state by observing the downstream pairings of the backbone, jogs the arm in joint space, and sends move_arm_joints, move_arm and move_gripper goals through the limb_motion slot. It also controls the self-collision governor of the backbone at run time, and records episodes when a recorder is bound.",
       "On a robot whose model stands on a mobile base, the panel's on-page stick, arrow keys and gamepad drive the base over drive_link, scaled to the limits that the base's drive_states give; released, the panel streams zero velocity for a quarter second, then nothing, and the base comes to rest. The panel shows whether the base follows, or the hold that keeps it.",
+      "On a robot whose arms ride a lift, the panel reads the arms' poses with their bases where the lift's newest position that lift_state measures puts them.",
     ],
     implements: [
       // Runtime on/off for the backbone's self-collision governor, driven by the UI.
@@ -41,7 +42,12 @@
         { name: "motor_health", tag: "v1", link_id: "motor_health", cardinality: "zero_or_more" },
         // Operator alerts from any producer the launcher wires; the panel
         // renders them without knowing what any producer measures.
-        { name: "alert", tag: "v1", link_id: "alerts", cardinality: "zero_or_more" }
+        { name: "alert", tag: "v1", link_id: "alerts", cardinality: "zero_or_more" },
+        // The lift that carries the arms, on a robot whose arms ride one:
+        // lift_state gives its measured position, which places the arms'
+        // bases. Vacant on a robot with no lift, whose panel reads no
+        // lift_states.
+        { name: "lift_state", tag: "v1", link_id: "lift_state", cardinality: "zero_or_one" }
       ],
       pairings: [
         // The exclusive command loop with the backbone, one slot per driven
@@ -140,6 +146,8 @@
         // The base's state, the limits of its motion, and whether it follows
         // the panel.
         { link_id: "base", name: "drive_states" },
+        // The lift's measured position, which places the arms' bases.
+        { link_id: "lift_state", name: "lift_states" },
       ]
     }
   },

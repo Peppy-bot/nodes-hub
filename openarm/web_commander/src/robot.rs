@@ -32,7 +32,7 @@ pub fn drives_a_base(description: &RobotDescription) -> Result<bool, NoDifferent
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::driven;
+    use crate::test_support::{PLATFORM, driven};
 
     #[test]
     fn an_openarm_on_its_table_has_no_base_and_botshares_platform_has_one() {
@@ -44,7 +44,7 @@ mod tests {
             );
         }
         assert_eq!(
-            drives_a_base(driven("botshare_openarm_v2").description()).map_err(|e| e.to_string()),
+            drives_a_base(driven(PLATFORM).description()).map_err(|e| e.to_string()),
             Ok(true)
         );
     }

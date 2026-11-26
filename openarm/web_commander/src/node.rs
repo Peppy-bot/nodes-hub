@@ -1,9 +1,9 @@
 //! Node composition: setup parses every parameter up front and binds the panel,
 //! then, once the robot's initializer names the model, the node bakes the arm models
-//! and gesture registry and wires the state owner, feedback streams, command
-//! publisher, the drive controls of a robot that stands on a mobile base, and UI
-//! server together. All the real logic lives in the sibling modules; this is only the
-//! assembly.
+//! and gesture registry and wires the state owner, feedback streams (the lift's
+//! position among them on a robot whose arms ride a lift), command publisher, the
+//! drive controls of a robot that stands on a mobile base, and UI server together.
+//! All the real logic lives in the sibling modules; this is only the assembly.
 
 use std::net::{AddrParseError, IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use crate::gestures;
 use crate::gripper_states;
 use crate::identity;
 use crate::joint_states;
+use crate::lift_states;
 use crate::limits;
 use crate::motor_health;
 use crate::owner;
@@ -300,6 +301,15 @@ fn run(
         feedback_tx.clone(),
         token.clone(),
     ));
+    // The arms the lift carries stand where its position puts them. A robot with no
+    // lift reads no lift_states.
+    if models.arms_ride_the_lift() {
+        tokio::spawn(lift_states::run(
+            node_runner.clone(),
+            feedback_tx.clone(),
+            token.clone(),
+        ));
+    }
 
     // The drive controls of a robot that stands on a mobile base: the owner hands
     // them the page's controls, and they lead the base on the `base` slot.
@@ -374,7 +384,7 @@ fn panel_address(params: &Parameters) -> NodeResult<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::driven;
+    use crate::test_support::{PLATFORM, driven};
 
     /// A launch the node accepts, for the cases that spoil one field of it.
     fn params() -> Parameters {
@@ -450,7 +460,7 @@ mod tests {
 
     #[test]
     fn the_models_with_two_openarm_arms_drive_this_node_and_another_is_refused_by_name() {
-        for model in ["openarm_v1", "openarm_v2", "botshare_openarm_v2"] {
+        for model in ["openarm_v1", "openarm_v2", PLATFORM] {
             robot::LIMBS
                 .model(model)
                 .unwrap_or_else(|error| panic!("{model}: {error}"));
