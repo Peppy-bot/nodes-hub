@@ -2,8 +2,8 @@
 //! in lift_motion's order, alone and two at once, a move that completes with
 //! lift_states, limb_states and the lift's transform at one time, the stops of
 //! a move before and once the lift moved, a move sent on the result of the
-//! last, the refusals between the lift's goals and the arms', and the governor
-//! at both ends of the lift.
+//! last, the refusals between the lift's goals and the arms', the arms on a
+//! lift whose sensing falls silent, and the governor at both ends of the lift.
 
 use peppygen::exposed_actions::lift_motion::move_lift::GoalRequestData;
 use peppygen::fixtures::exposed_actions::base_motion::drive_base;
@@ -419,6 +419,15 @@ fn left_ready() -> [f64; 7] {
 /// A move_arm_joints goal of the left arm to Ready over `duration_s`.
 fn left_arm_to_ready(duration_s: f64) -> move_arm_joints::GoalRequestData {
     left_arm_goal(left_ready(), duration_s, 5.0)
+}
+
+/// Whether the arm standing at `stood` stands farther than its settle
+/// tolerance from `target` in a joint.
+fn short_of(stood: &[f64], target: [f64; 7]) -> bool {
+    stood
+        .iter()
+        .zip(target)
+        .any(|(got, want)| (got - want).abs() > ARM_SETTLE_TOLERANCE_RAD)
 }
 
 /// The error reply of check_arm_move to a plan check of the left arm.
@@ -1089,5 +1098,88 @@ async fn a_stop_once_the_lift_moved_holds_it_where_it_measures() {
             carry * pair[0]
         );
     }
+    rig.shutdown().await;
+}
+
+// The lift's sensing falling silent with the lift at its command leaves a
+// move of an arm running to its end (limb_motion :17, D11): the lift stands
+// where the loop commands it, so the arm's frame holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_falling_silent_at_its_command_leaves_an_arm_move_running() {
+    let (rig, _wheels, parts) = reporting(0.1).await;
+    parts.left_arm.took(1).await;
+    let arm = send_arm(&rig, &left_arm_to_ready(5.0)).await;
+    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
+    parts.lift.fall_silent();
+    let by_the_lift = refusal_once(&rig, &c4_goal(), |refusal| {
+        refusal.kind == move_lift::FailureKind::ResourceUnavailable
+    })
+    .await;
+    assert_eq!(by_the_lift.message, LIFT_SILENT);
+    let stood = parts.left_arm.positions.borrow().clone();
+    assert!(
+        short_of(&stood, left_ready()),
+        "the arm's move still runs while the lift is silent: {stood:?}"
+    );
+    let result = arm.get_result(ANSWER_BUDGET).await.expect("a result");
+    assert!(
+        matches!(result.outcome, move_arm_joints::ResultOutcome::Completed(_)),
+        "{:?}",
+        result.outcome
+    );
+    rig.shutdown().await;
+}
+
+/// How far (m) past the governor's stop distance from its command the lift
+/// reports before it falls silent.
+const PAST_THE_STOP_DISTANCE_M: f64 = 0.001;
+
+// The lift's sensing falling silent with the lift the governor's stop
+// distance or farther from its command fails a move of an arm attempt_failed
+// naming the lift's silence, and the arm holds at the joints it measured
+// (limb_motion :14, :17, D11): once the lift reports again, each setpoint of
+// the arm stands at one of the positions it took before the failure, short of
+// the move's target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_falling_silent_away_from_its_command_fails_an_arm_move_and_holds_the_arm() {
+    let (mut rig, _wheels, parts) = reporting(0.1).await;
+    parts.left_arm.took(1).await;
+    let arm = send_arm(&rig, &left_arm_to_ready(30.0)).await;
+    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
+    let moving = parts.left_arm.received().len();
+    parts.left_arm.took(moving + 5).await;
+    let away = 0.1 + helpers::D_STOP_M + PAST_THE_STOP_DISTANCE_M;
+    parts.lift.report_at(vec![away]);
+    lift_reads(&mut rig, away).await;
+    parts.lift.fall_silent();
+    let result = arm.get_result(ANSWER_BUDGET).await.expect("a result");
+    let move_arm_joints::ResultOutcome::Failed(failure) = result.outcome else {
+        panic!("the lift's silence fails the move: {:?}", result.outcome);
+    };
+    assert_eq!(
+        (failure.kind, failure.message.as_str()),
+        (
+            move_arm_joints::FailureKind::AttemptFailed,
+            "the lift's position sensing fell silent with the lift away from its command: the \
+             arm holds where it stands"
+        )
+    );
+    let taken_before = parts.left_arm.received();
+    parts.lift.report();
+    parts.left_arm.took(taken_before.len() + 5).await;
+    let taken = parts.left_arm.received();
+    let held = taken.last().expect("a setpoint");
+    assert!(
+        taken[taken.len() - 3..]
+            .iter()
+            .all(|setpoint| setpoint == held),
+        "the arm holds: {:?}",
+        &taken[taken.len() - 3..]
+    );
+    assert!(
+        taken_before.contains(held),
+        "the arm holds at joints it measured: {held:?}"
+    );
+    assert!(short_of(held, left_ready()), "{held:?}");
     rig.shutdown().await;
 }
