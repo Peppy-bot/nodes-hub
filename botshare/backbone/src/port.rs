@@ -2,8 +2,8 @@
 //! publishers of joint_link's joint_setpoints, base_state's base_states,
 //! drive_link's drive_states and transforms, each message built from
 //! base_control_core's, and the generated goal contexts of base_motion's
-//! drive_base and move_base, each goal ended and given its feedback from
-//! base_control_core's ([`GoalContext`], [`MoveFeedback`]).
+//! drive_base and move_base ([`Generated`]), each goal ended and given its
+//! feedback from base_control_core's ([`GoalContext`], [`MoveFeedback`]).
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -24,6 +24,7 @@ use peppygen::paired_topics::leader_base::drive_states;
 use peppygen::{NodeRunner, Result};
 use peppylib::{Payload, TopicPublisher};
 
+use crate::generated::Generated;
 use crate::transforms;
 
 /// The publishers of the topics the control loop publishes on.
@@ -66,8 +67,8 @@ async fn publish(
 }
 
 impl BasePort for Port {
-    type DriveContext = DriveContext;
-    type MoveContext = MoveContext;
+    type DriveContext = Generated<drive_base::GoalContext>;
+    type MoveContext = Generated<move_base::GoalContext>;
 
     async fn send_wheel_setpoint(
         &self,
@@ -150,15 +151,13 @@ impl BasePort for Port {
     }
 }
 
-/// `$context`, an accepted goal of `$action` in its generated context, as the
-/// control loop ends it, with its final pose given as `$action`'s
-/// `$final_pose` type. Written once here because the two generated contexts
-/// carry distinct types with an identical surface.
+/// base_control_core's goal context for the generated context of `$action`:
+/// the control loop reads each accepted goal's cancel and ends it, its final
+/// pose given as `$action`'s `$final_pose` type. Written once here because the
+/// two generated contexts carry distinct types with an identical surface.
 macro_rules! goal_context {
-    ($context:ident, $action:ident::$final_pose:ident) => {
-        pub struct $context(pub $action::GoalContext);
-
-        impl GoalContext for $context {
+    ($action:ident::$final_pose:ident) => {
+        impl GoalContext for Generated<$action::GoalContext> {
             fn cancel_reason(&self) -> Option<String> {
                 self.0
                     .cancel_cause()
@@ -197,10 +196,10 @@ macro_rules! goal_context {
     };
 }
 
-goal_context!(DriveContext, drive_base::DriveBaseResultFinalPose);
-goal_context!(MoveContext, move_base::MoveBaseResultFinalPose);
+goal_context!(drive_base::DriveBaseResultFinalPose);
+goal_context!(move_base::MoveBaseResultFinalPose);
 
-impl MoveFeedback for MoveContext {
+impl MoveFeedback for Generated<move_base::GoalContext> {
     async fn publish_feedback(
         &self,
         distance_remaining_m: f64,

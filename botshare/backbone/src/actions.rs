@@ -23,7 +23,8 @@ use tokio::sync::mpsc;
 use tracing::error;
 
 use crate::clock;
-use crate::port::{DriveContext, MoveContext, Port};
+use crate::generated::Generated;
+use crate::port::Port;
 
 /// A drive_base goal off the wire, its fields as base_control_core parses
 /// them, field for field, placed by `placer` and held to the base's limits
@@ -73,11 +74,12 @@ fn movement(
 
 /// Expose the action `$action` as `$fn_name`: parse and place each goal with
 /// `$parse`, admit it, and hand it to the control loop as
-/// `AcceptedGoal::$variant`, its generated context in a `$context`.
+/// `AcceptedGoal::$variant`, its generated context behind base_control_core's
+/// context traits ([`Generated`]).
 /// Written once here because the two generated action modules carry
 /// distinct types with an identical surface.
 macro_rules! goal_runner {
-    ($fn_name:ident, $action:ident, $parse:expr, $variant:ident, $context:ident) => {
+    ($fn_name:ident, $action:ident, $parse:expr, $variant:ident) => {
         pub async fn $fn_name(
             runner: Arc<NodeRunner>,
             config: Arc<BaseConfig>,
@@ -124,7 +126,7 @@ macro_rules! goal_runner {
                     .expect("the decider keeps the goal it accepts");
                 let goal = AcceptedGoal::$variant {
                     request,
-                    ctx: Box::new($context(ctx)),
+                    ctx: Box::new(Generated(ctx)),
                     claim,
                 };
                 if events.send(Event::Goal(goal)).await.is_err() {
@@ -136,8 +138,8 @@ macro_rules! goal_runner {
     };
 }
 
-goal_runner!(run_drive_base, drive_base, drive, Drive, DriveContext);
-goal_runner!(run_move_base, move_base, movement, Move, MoveContext);
+goal_runner!(run_drive_base, drive_base, drive, Drive);
+goal_runner!(run_move_base, move_base, movement, Move);
 
 #[cfg(test)]
 mod tests {
