@@ -684,8 +684,9 @@ The backbone reads the robot's model from the robot's initializer on its
 initializer may start after it, and asks again each second until the
 initializer answers. A model whose arms are not `left_arm` and `right_arm` of
 seven joints, each with its gripper, ends the node with an error that names the
-served model and the models of this shape, as does an initializer that serves
-another build of the model's description.
+served model and the models of this shape, as does a model whose arms stand on
+another body than a fixed one, such as botshare's platform, and an initializer
+that serves another build of the model's description.
 
 The `other_transforms` link takes one or more publishers of `transforms`: bind it to the
 robot's initializer and, where the robot has one, to the base. The backbone
