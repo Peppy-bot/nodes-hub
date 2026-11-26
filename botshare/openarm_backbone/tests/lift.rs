@@ -651,3 +651,89 @@ async fn a_move_lift_and_the_leader_of_the_base_refuse_each_other() {
     leading.abort();
     rig.shutdown().await;
 }
+
+// During a move_lift a posture is refused naming its first arm, in the
+// lift's words; during a gripper goal and during a posture a move_lift is
+// refused naming the limb (lift_motion :12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lifts_goals_and_the_postures_and_the_grippers_refuse_each_other() {
+    use peppygen::fixtures::exposed_actions::limb_motion::move_gripper;
+    use peppygen::fixtures::exposed_actions::postures::move_to_ready;
+    let (mut rig, _wheels, parts) = reporting(0.1).await;
+    standing(&mut rig).await;
+    parts.left_arm.took(1).await;
+    let to_ready = |duration_s| move_to_ready::GoalRequestData { duration_s };
+    let lifting = send_lift(&rig, &c4_goal()).await;
+    assert!(lifting.refusal.is_none(), "{:?}", lifting.refusal);
+    let posture = move_to_ready::send_goal(
+        &rig.harness,
+        &to_ready(1.0),
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        ANSWER_BUDGET,
+    )
+    .await
+    .expect("move_to_ready answers");
+    let refusal = posture.refusal.expect("a posture during a move_lift");
+    assert_eq!(refusal.kind, move_to_ready::FailureKind::PreconditionFailed);
+    assert_eq!(
+        refusal.message,
+        "left_arm: a goal of lift_motion runs on the lift: wait for it to end, then retry"
+    );
+    lifting
+        .cancel_goal(ANSWER_BUDGET)
+        .await
+        .expect("the cancel answers");
+    lifting.get_result(ANSWER_BUDGET).await.expect("a result");
+
+    let gripping = move_gripper::send_goal(
+        &rig.harness,
+        &move_gripper::GoalRequestData {
+            gripper_name: "left_gripper".to_string(),
+            opening: 0.1,
+            max_effort: 0.0,
+            settle_timeout_s: 30.0,
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        ANSWER_BUDGET,
+    )
+    .await
+    .expect("move_gripper answers");
+    assert!(gripping.refusal.is_none(), "{:?}", gripping.refusal);
+    let refused = send_lift(&rig, &c4_goal()).await;
+    let refusal = refused.refusal.expect("a move_lift during a gripper goal");
+    assert_eq!(refusal.kind, move_lift::FailureKind::PreconditionFailed);
+    assert!(
+        refusal.message.starts_with("left_gripper: "),
+        "{}",
+        refusal.message
+    );
+    gripping
+        .cancel_goal(ANSWER_BUDGET)
+        .await
+        .expect("the cancel answers");
+    gripping.get_result(ANSWER_BUDGET).await.expect("a result");
+
+    let posture = move_to_ready::send_goal(
+        &rig.harness,
+        &to_ready(30.0),
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        ANSWER_BUDGET,
+    )
+    .await
+    .expect("move_to_ready answers");
+    assert!(posture.refusal.is_none(), "{:?}", posture.refusal);
+    let refused = send_lift(&rig, &c4_goal()).await;
+    let refusal = refused.refusal.expect("a move_lift during a posture");
+    assert_eq!(refusal.kind, move_lift::FailureKind::PreconditionFailed);
+    assert!(
+        refusal.message.starts_with("left_arm: "),
+        "{}",
+        refusal.message
+    );
+    posture
+        .cancel_goal(ANSWER_BUDGET)
+        .await
+        .expect("the cancel answers");
+    posture.get_result(ANSWER_BUDGET).await.expect("a result");
+    rig.shutdown().await;
+}
