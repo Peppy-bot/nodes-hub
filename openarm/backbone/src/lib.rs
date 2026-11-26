@@ -31,6 +31,7 @@ mod config;
 #[cfg(test)]
 mod failure;
 mod follow;
+mod generated;
 mod identity;
 mod node;
 mod port;

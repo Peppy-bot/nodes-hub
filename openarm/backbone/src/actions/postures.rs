@@ -24,8 +24,8 @@ use srs_model::JointVec;
 use tokio::sync::mpsc;
 use tracing::error;
 
-use crate::actions::Generated;
 use crate::clock::now_ns;
+use crate::generated::Generated;
 
 /// Expand one posture action's run loop: expose it, admit each goal
 /// ([`admit_posture`]), run it ([`run_posture`]) and end it: a goal that

@@ -37,7 +37,8 @@ use srs_model::{ARM_DOF, JointVec, Limit};
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
-use crate::actions::{Generated, goal_end};
+use crate::actions::goal_end;
+use crate::generated::Generated;
 
 /// The fields of a `move_arm_joints` goal, as the admission takes them.
 fn joint_move_fields(d: &move_arm_joints::GoalRequestData) -> JointMoveFields<'_> {
