@@ -27,6 +27,7 @@
 
 mod actions;
 mod clock;
+mod config;
 #[cfg(test)]
 mod failure;
 mod follow;
@@ -37,7 +38,6 @@ mod startup;
 mod streams;
 #[cfg(test)]
 mod test_support;
-mod transforms;
 mod workspace;
 mod workspace_service;
 
