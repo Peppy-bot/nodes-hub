@@ -14,6 +14,13 @@ base, the odometry and the reports, and the base_motion goals are described in
 [botshare_backbone's README](../backbone/README.md), and hold here word for
 word for the `base` link and the `leader_base` link.
 
+The arms' control is arm_control_core's and runs as it runs in
+openarm_backbone: the tick, the governed pipeline, the arms' and grippers'
+goals, their leaders, limb_states and the plan check are described in
+[openarm_backbone's README](../../openarm/backbone/README.md), and hold here
+for the four limb links and the six leader links, with the lift below. The
+node has no workspace service.
+
 ## The robot it drives
 
 The node asks the robot's initializer for the robot's model on
@@ -49,7 +56,37 @@ long): the messages of the publishers bound to its `other_transforms` link,
 the robot's initializer with the model's fixed joints, and the transforms it
 publishes itself, odom to base_footprint and the wheel joints, each taken into
 the tree as it publishes them. Each goal and each setpoint is placed by the
-tree, waiting up to `lookup_timeout_s` on the node's clock for it.
+tree, waiting up to `lookup_timeout_s` on the node's clock for it. The
+node declares one publisher of transforms, which both loops publish through.
+
+## The lift
+
+The lift's follower reports the lift's position and velocity on the `lift`
+pair's joint_states (`lift/streams.rs`); a measurement of a value that is not
+finite is dropped. The coordination loop waits for the lift's first
+measurement as it waits for each limb's, and from then reads the lift once a
+tick: every arm stands on the frame of that position, and every governor
+query of the tick takes it as the position of the arms' mount. The loop
+commands the lift once a tick while it reports, where the run of its goals
+wants it (`lift/run.rs`), each command judged by the governor with the arms
+where the tick governed them, and stamped on the runtime clock; with no goal
+the command holds where it stands. Each limb_states carries the lift's
+newest measurement at or before its time, its grasp points and its
+transforms stand on that position, the transforms carry `lift_joint`, and a
+lift_states of that measurement goes out at the same timestamp. While the
+lift's sensing is silent, no limb_states and no lift_states go out, and an
+arm whose lift's last measurement lies the governor's stop distance or
+farther from the lift's command is held where it stands, its moves failing
+with `attempt_failed`.
+
+## The robot stop
+
+robot_stop's `stop` asks the base's control loop and the arms' coordination
+loop together, each within `stop_answer_timeout_s` (`services.rs`). The answer
+names every part either loop stopped, sorted, each once: the base, each arm
+and gripper, and the lift. A loop that does not take and answer the stop in
+time gives an error reply with `attempt_failed` naming that loop, and the
+other loop's stop still runs.
 
 ## parts_within_footprint
 
@@ -63,18 +100,25 @@ No readout records one, so the flag reads false.
 | Module | Owns |
 |---|---|
 | `main.rs` | tracing, then the node runtime running `setup` |
-| `node.rs` | bringup: the parameters, the robot's tree, the base's loop once the model is named and the robot ready, task supervision; the first task to exit takes the node down |
+| `node.rs` | bringup: the parameters, the robot's tree, the limb names, the arms' bringup and the lift once the model is named, both loops once the robot is ready, task supervision; the first task to exit takes the node down |
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer, held to the arms, the body, the base and the lift this node drives |
 | `lift/mod.rs` | the lift this node runs: its name, its step |
+| `lift/run.rs` | the run of the lift's goals in the coordination loop: the check, the plan and its chase, the ends and the hold after them |
+| `lift/port.rs` | the lift's sends: its joint_setpoints and lift_states |
+| `lift/streams.rs` | the lift's joint_states subscription |
+| `arms/port.rs` | the coordination loop's port: the generated publishers it publishes through |
+| `arms/actions/` | the limb_motion and postures handlers and the plan check |
+| `arms/streams.rs` | the subscriptions of the arms' and grippers' leaders and followers and of the governor controls |
+| `port.rs` | the one send of the node's ports |
 | `startup.rs` | the wait for the robot's initializer to report the robot ready |
 | `follow.rs` | the other publishers of the robot's tree, taken into it |
 | `config.rs` | the generated parameters as base_control_core and arm_control_core take them |
 | `base/port.rs` | the base's loop's port: the generated publishers it publishes through, and the generated goal contexts it ends and gives feedback through |
 | `base/actions.rs` | the drive_base and move_base handlers |
 | `base/streams.rs` | the wheel and drive_link setpoint subscriptions |
-| `generated.rs` | the wrapper of a generated goal context behind the libraries' context traits |
+| `generated.rs` | the wrapper of a generated goal context behind the libraries' context traits, and the end it sends |
 | `transforms.rs` | the messages of transforms as the generated topic carries them |
-| `services.rs` | describe_base and the robot stop |
+| `services.rs` | describe_base and the robot stop over both loops |
 | `failure.rs` | the tests that hold each generated member to the failure kinds of its goals and those of a placement |
 | `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds |
 

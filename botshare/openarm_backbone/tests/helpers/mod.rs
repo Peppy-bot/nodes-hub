@@ -22,7 +22,11 @@ use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::robot_stop::stop;
 use peppygen::fixtures::harness::{Config, Harness, Mocks, PairingMocks};
 use peppygen::mock::deps::robot_identity;
-use peppygen::mock::pairings::base;
+use peppygen::mock::pairings::{
+    base, leader_base, leader_left_arm, leader_left_arm_pose, leader_right_arm,
+    leader_right_arm_pose,
+};
+use robot_description::states;
 use tokio::sync::watch;
 
 pub use params::*;
@@ -42,6 +46,128 @@ pub const STATE_PUMP_PERIOD: Duration = Duration::from_millis(10);
 /// The radius (m) of the platform's wheels, as its URDF gives them.
 pub const WHEEL_RADIUS_M: f64 = 0.1;
 
+/// Plays a part on its pair's mock `$pair`, which the follower holds for as
+/// long as it runs: from `$start`, it publishes `$state(positions,
+/// timestamp)` on the pair's `$states` every [`STATE_PUMP_PERIOD`] and takes
+/// the positions `$setpoint(message)` of each setpoint on its `$setpoints`.
+macro_rules! follow {
+    ($pair:expr, $states:ident, $setpoints:ident, $start:expr, $state:expr, $setpoint:expr $(,)?) => {{
+        let pair = $pair;
+        let start: Vec<f64> = $start;
+        let (positions_tx, positions) = watch::channel(start.clone());
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let record = received.clone();
+        let silent = Arc::new(AtomicBool::new(false));
+        let quiet = silent.clone();
+        tokio::spawn(async move {
+            let mut pair = pair;
+            if !matches!(
+                pair.$states.wait_for_subscriber(PUMP_TIMEOUT).await,
+                Ok(true)
+            ) {
+                return;
+            }
+            let mut standing = start;
+            let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if quiet.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        let state = $state(&standing, SystemTime::now());
+                        if pair.$states.publish(&state).await.is_err() {
+                            return;
+                        }
+                    }
+                    received = pair.$setpoints.next() => match received {
+                        Ok(Some(message)) => {
+                            standing = $setpoint(message);
+                            positions_tx.send_replace(standing.clone());
+                            record.lock().expect("no panic while recording").push(standing.clone());
+                        }
+                        Ok(None) => return,
+                        Err(_) => {}
+                    },
+                }
+            }
+        });
+        Follower {
+            positions,
+            received,
+            silent,
+        }
+    }};
+}
+
+/// Plays the arm of the pair `$pair`, a module of the mocks, from `$start`.
+macro_rules! follow_arm {
+    ($pair:ident, $start:expr) => {
+        follow!(
+            $pair,
+            joint_states,
+            joint_setpoints,
+            $start,
+            |positions: &Vec<f64>, timestamp| {
+                peppygen::mock::pairings::$pair::joint_states::Message {
+                    timestamp,
+                    positions: positions.clone(),
+                    velocities: vec![0.0; positions.len()],
+                    efforts: Vec::new(),
+                }
+            },
+            |message: peppygen::mock::pairings::$pair::joint_setpoints::Message| message.positions,
+        )
+    };
+}
+
+/// Plays the gripper of the pair `$pair`, a module of the mocks, half open.
+macro_rules! follow_gripper {
+    ($pair:ident) => {
+        follow!(
+            $pair,
+            gripper_states,
+            gripper_setpoints,
+            vec![0.5],
+            |opening: &Vec<f64>, timestamp| {
+                peppygen::mock::pairings::$pair::gripper_states::Message {
+                    timestamp,
+                    opening: opening[0],
+                    effort: 0.0,
+                    max_effort: 1.0,
+                }
+            },
+            |message: peppygen::mock::pairings::$pair::gripper_setpoints::Message| vec![
+                message.opening
+            ],
+        )
+    };
+}
+
+/// Plays the lift of the pair `$pair`, a module of the mocks, at `$start`
+/// (m), its velocity 0.
+macro_rules! follow_lift {
+    ($pair:ident, $start:expr) => {
+        follow!(
+            $pair,
+            joint_states,
+            joint_setpoints,
+            vec![$start],
+            |position: &Vec<f64>, timestamp| {
+                peppygen::mock::pairings::$pair::joint_states::Message {
+                    timestamp,
+                    positions: [position[0]],
+                    velocities: [0.0],
+                    efforts: Vec::new(),
+                }
+            },
+            |message: peppygen::mock::pairings::$pair::joint_setpoints::Message| message
+                .positions
+                .to_vec(),
+        )
+    };
+}
+
 /// The node booted over the harness, with the robot's initializer played by
 /// mocks.
 pub struct Rig {
@@ -60,11 +186,16 @@ impl Rig {
     /// names the robot's model, and the mocks of its pairing slots. The
     /// initializer answers every readiness poll with [`Rig::ready`].
     pub async fn boot_unnamed() -> (Self, PairingMocks) {
+        Self::boot_unnamed_with(params()).await
+    }
+
+    /// [`Rig::boot_unnamed`], the node's parameters `parameters`.
+    pub async fn boot_unnamed_with(parameters: peppygen::Parameters) -> (Self, PairingMocks) {
         let fault = Fault::default();
         let raised = fault.clone();
         let (harness, mocks) = Harness::start_with(
             Config {
-                parameters: Some(params()),
+                parameters: Some(parameters),
                 collision_ctrl_vacant: true,
                 ..Config::default()
             },
@@ -131,13 +262,58 @@ impl Rig {
     }
 
     /// The node driving the platform, the robot ready, the wheels played by
-    /// a follower that stands at each setpoint ([`Wheels`]).
-    pub async fn start() -> (Self, Wheels) {
-        let (rig, pairings) = Self::boot_unnamed().await;
+    /// a follower that stands at each setpoint ([`Wheels`]), and the arms,
+    /// the grippers and the lift by followers that stand at each setpoint
+    /// ([`Follower`]), each arm at Home, each gripper half open and the lift
+    /// at `lift_at` (m) until their first setpoint.
+    pub async fn start_with_lift_at(lift_at: f64) -> (Self, Wheels, Parts) {
+        Self::start_with(params(), lift_at).await
+    }
+
+    /// [`Rig::start_with_lift_at`], the node's parameters `parameters`.
+    pub async fn start_with(
+        parameters: peppygen::Parameters,
+        lift_at: f64,
+    ) -> (Self, Wheels, Parts) {
+        let (rig, pairings) = Self::boot_unnamed_with(parameters).await;
         rig.identify_as(MODEL).await;
         rig.ready.store(true, Ordering::SeqCst);
-        let wheels = Wheels::spawn(pairings.base);
-        (rig, wheels)
+        let PairingMocks {
+            base,
+            lift,
+            left_arm,
+            right_arm,
+            left_gripper,
+            right_gripper,
+            leader_left_arm,
+            leader_right_arm,
+            leader_left_arm_pose,
+            leader_right_arm_pose,
+            leader_base,
+            ..
+        } = pairings;
+        let wheels = Wheels::spawn(base);
+        let parts = Parts {
+            left_arm: follow_arm!(left_arm, home("left_arm")),
+            right_arm: follow_arm!(right_arm, home("right_arm")),
+            left_gripper: follow_gripper!(left_gripper),
+            right_gripper: follow_gripper!(right_gripper),
+            lift: follow_lift!(lift, lift_at),
+            leaders: Leaders {
+                left_arm: leader_left_arm,
+                right_arm: leader_right_arm,
+                left_arm_pose: leader_left_arm_pose,
+                right_arm_pose: leader_right_arm_pose,
+                base: leader_base,
+            },
+        };
+        (rig, wheels, parts)
+    }
+
+    /// The node driving the platform with its lift at its lowest
+    /// ([`Rig::start_with_lift_at`]).
+    pub async fn start() -> (Self, Wheels, Parts) {
+        Self::start_with_lift_at(0.0).await
     }
 
     /// The fault that ended the node, once it ended it, with each error it
@@ -339,5 +515,83 @@ pub fn move_ahead_goal(x: f64) -> move_base::GoalRequestData {
         settle_position_tolerance_m: 0.02,
         settle_orientation_tolerance_rad: 0.03,
         settle_timeout_s: 2.0,
+    }
+}
+
+/// The Home posture of the arm `arm_name` of the platform, where the rig
+/// seeds its follower.
+pub fn home(arm_name: &str) -> Vec<f64> {
+    posture(arm_name, states::HOME)
+}
+
+/// The posture `state` of the arm `arm_name` of the platform.
+pub fn posture(arm_name: &str, state: &str) -> Vec<f64> {
+    robot_description::model(MODEL)
+        .expect("the bundled platform")
+        .description()
+        .state(arm_name, state)
+        .expect("each arm's posture")
+        .to_vec()
+}
+
+/// The followers of the robot's parts, and the mocks of the leaders' pairs.
+pub struct Parts {
+    pub left_arm: Follower,
+    pub right_arm: Follower,
+    pub left_gripper: Follower,
+    pub right_gripper: Follower,
+    pub lift: Follower,
+    pub leaders: Leaders,
+}
+
+/// The mocks of the leaders' pairs of the arms and of the base.
+pub struct Leaders {
+    pub left_arm: leader_left_arm::Mock,
+    pub right_arm: leader_right_arm::Mock,
+    pub left_arm_pose: leader_left_arm_pose::Mock,
+    pub right_arm_pose: leader_right_arm_pose::Mock,
+    pub base: leader_base::Mock,
+}
+
+/// A part played by a follower that publishes its state every
+/// [`STATE_PUMP_PERIOD`], stamped with the wall clock, the node's clock, and
+/// stands at each setpoint it takes: `positions` where it stands, and
+/// `received` every setpoint it took, in order. A follower made silent
+/// publishes nothing until it reports again.
+pub struct Follower {
+    pub positions: watch::Receiver<Vec<f64>>,
+    received: Arc<Mutex<Vec<Vec<f64>>>>,
+    silent: Arc<AtomicBool>,
+}
+
+impl Follower {
+    /// Every setpoint the part took so far.
+    pub fn received(&self) -> Vec<Vec<f64>> {
+        self.received
+            .lock()
+            .expect("no panic while recording")
+            .clone()
+    }
+
+    /// Stop publishing the part's state.
+    pub fn fall_silent(&self) {
+        self.silent.store(true, Ordering::SeqCst);
+    }
+
+    /// Publish the part's state again.
+    pub fn report(&self) {
+        self.silent.store(false, Ordering::SeqCst);
+    }
+
+    /// Wait until the part took `count` setpoints.
+    pub async fn took(&self, count: usize) {
+        let mut positions = self.positions.clone();
+        tokio::time::timeout(ANSWER_BUDGET, async {
+            while self.received().len() < count {
+                positions.changed().await.expect("the follower runs");
+            }
+        })
+        .await
+        .expect("the node streams to the part");
     }
 }
