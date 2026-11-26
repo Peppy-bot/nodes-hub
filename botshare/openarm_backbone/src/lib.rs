@@ -25,6 +25,7 @@
 
 #![forbid(unsafe_code)]
 
+mod arms;
 mod base;
 mod clock;
 mod config;
@@ -35,6 +36,7 @@ mod generated;
 mod identity;
 mod lift;
 mod node;
+mod port;
 mod services;
 mod startup;
 #[cfg(test)]
