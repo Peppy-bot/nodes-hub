@@ -83,6 +83,12 @@ pub enum NodeError {
         source: srs_model::SrsError,
     },
 
+    #[error("read the lift of the {model} model")]
+    Lift {
+        model: String,
+        source: robot_description::LiftError,
+    },
+
     #[error("place the base '{base}' of the {model} model's {arm}")]
     ArmBase {
         model: String,
@@ -215,6 +221,42 @@ fn configure(model: &str, arm_id: u8) -> NodeResult<Config> {
         arm,
         friction,
     })
+}
+
+/// Where the arm's base stands for the gravity and Coriolis feedforward: fixed
+/// joints alone carry it on an OpenArm, and on botshare's platform the lift alone,
+/// which moves it along +Z of the root frame (lift_state), so its frame at the
+/// lift's lower limit turns as at every position of the lift. A mount of any other
+/// joint that moves is refused, naming its joints.
+fn base_frame(
+    model_id: &str,
+    description: &RobotDescription,
+    arm: &robot_description::Arm,
+    model: &srs_model::Arm,
+) -> NodeResult<srs_model::BaseFrame> {
+    let lift = description.lift().map_err(|source| NodeError::Lift {
+        model: model_id.to_owned(),
+        source,
+    })?;
+    let mount = model.mount();
+    let carried_by_the_lift_alone = lift.filter(|lift| {
+        mount
+            .joints()
+            .map(|joint| joint.name.as_str())
+            .eq([lift.joint.as_str()])
+    });
+    let positions: Vec<f64> = carried_by_the_lift_alone
+        .map(|lift| lift.lower)
+        .into_iter()
+        .collect();
+    model
+        .base_frame_at(&positions)
+        .map_err(|source| NodeError::ArmBase {
+            model: model_id.to_owned(),
+            arm: arm.name.clone(),
+            base: arm.base_link.clone(),
+            source,
+        })
 }
 
 /// Readiness as the initializer sees it. A latched fault or a started
@@ -441,16 +483,7 @@ async fn bring_up(
         }
     })?;
     info!("model loaded ({model_id} {}, base '{base_link}')", arm.name);
-    // The arm's base stands fixed on an OpenArm, so its frame takes no mount
-    // positions; a mount with a joint that moves is refused here.
-    let base = model
-        .base_frame_at(&[])
-        .map_err(|source| NodeError::ArmBase {
-            model: model_id.to_owned(),
-            arm: arm.name.clone(),
-            base: base_link.clone(),
-            source,
-        })?;
+    let base = base_frame(model_id, &description, &arm, &model)?;
 
     // Gravity acts along the root's -Z, so it is only correct if the URDF carries the
     // mount tree above base_link to orient that frame. We do not force one (a
@@ -803,6 +836,33 @@ mod tests {
 
     /// A model this node drives no arm of is refused naming the models it drives,
     /// whether robot_description bundles it or not.
+    /// Each arm of each model this node drives stands its base: fixed on an
+    /// OpenArm, and on the platform at the lift's lower limit, whose frame turns as
+    /// the frame at the lift's upper limit does.
+    #[test]
+    fn every_arm_of_every_driven_model_stands_its_base_turned_as_at_any_lift() {
+        for (model, _) in DRIVEN_MODELS {
+            let description = description_of(model);
+            for arm in description.arms() {
+                let srs = srs_model::Arm::from_description(&description, arm)
+                    .unwrap_or_else(|e| panic!("{model} {}: {e}", arm.name));
+                let base = base_frame(model, &description, arm, &srs)
+                    .unwrap_or_else(|e| panic!("{model} {}: {e}", arm.name));
+                let Some(lift) = description.lift().expect("a bundled lift reads") else {
+                    assert_eq!(base, srs.base_frame_at(&[]).expect("a fixed base"));
+                    continue;
+                };
+                assert_eq!(base, srs.base_frame_at(&[lift.lower]).expect("the lift's"));
+                let top = srs.base_frame_at(&[lift.upper]).expect("the lift's");
+                let turn = base
+                    .base_from_root()
+                    .rotation
+                    .angle_to(&top.base_from_root().rotation);
+                assert!(turn <= 1e-12, "{model} {}: {turn} rad", arm.name);
+            }
+        }
+    }
+
     #[test]
     fn an_undriven_model_is_refused_naming_the_driven_ones() {
         for model in ["so101", "openarm_v3"] {
