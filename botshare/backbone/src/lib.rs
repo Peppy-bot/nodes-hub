@@ -12,9 +12,10 @@
 //! control loop, the goals and their admission. This crate holds the
 //! generated types of the node's contracts and the glue around them: the
 //! parameters (`config`), the port the control loop publishes and ends its
-//! goals through (`port`), the subscriptions (`streams`), the action handlers
-//! (`actions`), the services (`services`), and the node's clock, startup and
-//! assembly.
+//! goals through (`port`), each generated goal context behind
+//! base_control_core's context traits (`generated`), the subscriptions
+//! (`streams`), the action handlers (`actions`), the services (`services`),
+//! and the node's clock, startup and assembly.
 //!
 //! The library crate exists so the harness tests boot the node in-process:
 //! [`setup`] is the node's whole entry point, and `src/main.rs` only hands it
@@ -28,6 +29,7 @@ mod config;
 #[cfg(test)]
 mod failure;
 mod follow;
+mod generated;
 mod identity;
 mod node;
 mod port;
