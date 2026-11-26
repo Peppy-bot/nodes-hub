@@ -253,8 +253,8 @@ fn run(
         gripper_goals: gripper_goal_txs,
         move_slots,
         gripper_move_slots,
-        fresh,
-        gripper_fresh,
+        readiness,
+        gripper_readiness,
         requests: request_tx,
     } = ends;
     let upstream_mode = launch.upstream_mode;
@@ -305,14 +305,14 @@ fn run(
             runner.clone(),
             goal_txs.clone(),
             move_slots.clone(),
-            fresh.clone(),
+            readiness.clone(),
             arm_activity.clone(),
             limits,
         ));
         set.spawn(actions::path::run_execute_joint_path(
             runner.clone(),
             move_slots.clone(),
-            fresh.clone(),
+            readiness.clone(),
             arm_activity.clone(),
             limits,
             request_tx.clone(),
@@ -322,7 +322,7 @@ fn run(
             placer.clone(),
             goal_txs.clone(),
             move_slots.clone(),
-            fresh.clone(),
+            readiness.clone(),
             arm_activity.clone(),
         ));
         // The limbs the posture moves claim and command: move_to_ready the
@@ -342,7 +342,7 @@ fn run(
             runner.clone(),
             posture_arms.clone(),
             ready,
-            fresh.clone(),
+            readiness.clone(),
             None,
             request_tx.clone(),
             robot_frame,
@@ -351,7 +351,7 @@ fn run(
             runner.clone(),
             posture_arms,
             home,
-            fresh.clone(),
+            readiness.clone(),
             Some(posture_grippers),
             request_tx.clone(),
             robot_frame,
@@ -360,7 +360,7 @@ fn run(
             runner.clone(),
             gripper_goal_txs,
             gripper_move_slots,
-            gripper_fresh.clone(),
+            gripper_readiness.clone(),
             gripper_activity.clone(),
         ));
         spawn_supervised(
@@ -379,7 +379,7 @@ fn run(
                 token.clone(),
                 placer.clone(),
                 request_tx,
-                fresh.clone(),
+                readiness.clone(),
                 arm_activity.clone(),
             ),
         );

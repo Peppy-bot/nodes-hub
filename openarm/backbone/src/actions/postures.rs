@@ -5,7 +5,6 @@
 //! with the grasp pose of each arm the coordinator measures then.
 
 use std::future::Future;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use arm_control_core::actions::postures::{
@@ -13,6 +12,7 @@ use arm_control_core::actions::postures::{
 };
 use arm_control_core::coordinator::CoordinatorRequest;
 use arm_control_core::gripper_move::GripperGoal;
+use arm_control_core::liveness::SharedReadiness;
 use arm_control_core::planner::Goal;
 use arm_control_core::robot::ARMS;
 use control_core::move_seconds::MoveSeconds;
@@ -32,7 +32,7 @@ use crate::generated::Generated;
 /// completes or ends cancelled gives the grasp poses that the coordinator
 /// measures then, in `robot_frame`, as `$grasp_point`, the action's item of
 /// its grasp points. `posture` is each arm's posture the action moves it to.
-/// `arms_fresh` tells whether the followers of the arms deliver fresh state.
+/// `arms_readiness` tells whether the arms can take a move.
 /// `grippers` are the grippers that the action closes
 /// ahead of the arms, or `None` for an action that sends them no command.
 /// One goal at a time; a goal arriving mid-move waits unread until this one
@@ -56,7 +56,7 @@ macro_rules! posture_runner {
             runner: Arc<NodeRunner>,
             arms: Limbs<Goal>,
             posture: PerArm<JointVec, ARMS>,
-            arms_fresh: PerArm<Arc<AtomicBool>, ARMS>,
+            arms_readiness: PerArm<SharedReadiness, ARMS>,
             grippers: Option<Limbs<GripperGoal>>,
             requests: mpsc::Sender<CoordinatorRequest>,
             robot_frame: &'static str,
@@ -79,7 +79,7 @@ macro_rules! posture_runner {
                         let admitted = admit_posture(
                             req.data.duration_s,
                             &arms,
-                            &arms_fresh,
+                            &arms_readiness,
                             grippers.as_ref(),
                         );
                         Ok(match admitted {
