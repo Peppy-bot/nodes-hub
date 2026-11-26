@@ -6,16 +6,18 @@
 //! lens, never stored state, and a pose move is the backbone's move_arm action.
 //!
 //! Poses are in the robot frame, the root link of the robot's description, the
-//! frame a pose move names to the backbone. Orientation is exposed as
-//! intrinsic-XYZ roll/pitch/yaw via nalgebra's `euler_angles` round-trip for
-//! display; the arcball composes orientation on quaternions, so no euler
-//! component is ever interpolated.
+//! frame a pose move names to the backbone. An arm's base stands where fixed joints
+//! hold it, or on the robot's lift, which moves it along +Z of the robot frame
+//! (lift_state); [`PlacedArms`] reads each arm's poses with its base where it stands.
+//! Orientation is exposed as intrinsic-XYZ roll/pitch/yaw via nalgebra's
+//! `euler_angles` round-trip for display; the arcball composes orientation on
+//! quaternions, so no euler component is ever interpolated.
 
 use std::sync::{Arc, Mutex};
 
 use control_core::geometry::pose_arrays;
 use control_core::sync::lock_ignoring_poison;
-use robot_description::{ArmId, Driven, PerArm, RobotDescription, states};
+use robot_description::{ArmId, Driven, Lift, PerArm, RobotDescription, states};
 use srs_model::nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
 use srs_model::{ARM_DOF, Arm, ArmAnglePolicy, BaseFrame, JointVec};
 
@@ -25,9 +27,9 @@ use crate::robot::ARMS;
 /// radians): the form the panel edits and displays.
 pub type Pose = [f64; 6];
 
-/// Each arm's model (FK/IK/limits) behind a mutex, plus each arm's URDF joint
-/// velocity limits and its ready and home postures, and the robot frame their
-/// poses are in.
+/// Each arm's model (FK/IK/limits) behind a mutex, what carries its base and where
+/// the base stands lowest, plus each arm's URDF joint velocity limits and its ready
+/// and home postures, and the robot frame their poses are in.
 ///
 /// Each lock is held only for a single synchronous kinematics call and never
 /// across an `.await`. The owner task is the sole caller, so the locks are
@@ -36,16 +38,35 @@ pub type Pose = [f64; 6];
 #[derive(Clone)]
 pub struct ArmModels {
     arms: PerArm<Arc<Mutex<Arm>>, ARMS>,
-    /// Where each arm's base stands, the frame every robot-frame pose of its model
-    /// takes.
-    bases: PerArm<BaseFrame, ARMS>,
+    /// What carries each arm's base.
+    mounts: PerArm<ArmMount, ARMS>,
+    /// Where each arm's base stands lowest: where fixed joints hold it, or with the lift
+    /// at its lower limit.
+    lowest: PerArm<BaseFrame, ARMS>,
     velocity_limits: PerArm<JointVec, ARMS>,
-    // Robot-frame x/y/z reachable bounds per arm, from the FK envelope (computed once
-    // at construction); the panel sizes its position sliders to these.
-    bounds: PerArm<[[f64; 2]; 3], ARMS>,
+    // Robot-frame x/y/z reachable bounds per arm, its base at its lowest, from the FK
+    // envelope (computed once at construction); the panel sizes its position sliders to
+    // these, raised with the lift.
+    lowest_bounds: PerArm<[[f64; 2]; 3], ARMS>,
     ready: PerArm<JointVec, ARMS>,
     home: PerArm<JointVec, ARMS>,
     robot_frame: String,
+}
+
+/// What carries an arm's base: fixed joints alone, or the robot's lift alone, whose
+/// lower limit (m) is where the base stands lowest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ArmMount {
+    FixedJoints,
+    Lift { lower: f64 },
+}
+
+/// Where an arm's base stands: its frame, and how far above its lowest the lift raises
+/// it (m), 0 for a base that fixed joints carry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stand {
+    base: BaseFrame,
+    raised: f64,
 }
 
 impl ArmModels {
@@ -57,14 +78,19 @@ impl ArmModels {
     /// postures are the SRDF's. The robot frame is the description's root link.
     pub fn from_driven(driven: &Driven<ARM_DOF, ARMS>) -> Self {
         let description = driven.description();
+        let lift = description
+            .lift()
+            .unwrap_or_else(|e| panic!("the lift of {}: {e}", driven.model().id()));
         let mut arms = PerArm::from_fn(|arm| build_arm(description, arm));
-        let bases = PerArm::from_fn(|arm| fixed_base(description, arm, &arms[arm]));
-        let bounds = PerArm::from_fn(|arm| workspace_aabb(&mut arms[arm], &bases[arm]));
+        let mounts = PerArm::from_fn(|arm| mount_of(description, arm, &arms[arm], lift.as_ref()));
+        let lowest = PerArm::from_fn(|arm| lowest_base(&arms[arm], mounts[arm]));
+        let lowest_bounds = PerArm::from_fn(|arm| workspace_aabb(&mut arms[arm], &lowest[arm]));
         Self {
             velocity_limits: PerArm::from_fn(|arm| velocity_limits(description, arm)),
             arms: arms.map(|_, arm| Arc::new(Mutex::new(arm))),
-            bases,
-            bounds,
+            mounts,
+            lowest,
+            lowest_bounds,
             ready: postures(driven, states::READY),
             home: postures(driven, states::HOME),
             robot_frame: description.root_link().to_owned(),
@@ -77,6 +103,88 @@ impl ArmModels {
         &self.robot_frame
     }
 
+    /// Whether the robot's lift carries an arm's base.
+    pub fn arms_ride_the_lift(&self) -> bool {
+        self.mounts
+            .iter()
+            .any(|mount| matches!(mount, ArmMount::Lift { .. }))
+    }
+
+    /// The arms placed where their bases stand with the robot's lift at `lift` (m), its
+    /// newest measured position, none before the first: a base that fixed joints carry
+    /// stands where they hold it whatever `lift`, and one the lift carries where `lift`
+    /// puts it, so the arms take no place while the lift carries a base and `lift` is
+    /// none.
+    pub fn placed(&self, lift: Option<f64>) -> Option<PlacedArms<'_>> {
+        let stands = PerArm::from_fn(|arm| match self.mounts[arm] {
+            ArmMount::FixedJoints => Some(Stand {
+                base: self.lowest[arm],
+                raised: 0.0,
+            }),
+            ArmMount::Lift { lower } => lift.map(|position| Stand {
+                base: self.base_on_the_lift(arm, position),
+                raised: position - lower,
+            }),
+        })
+        .transpose()?;
+        Some(PlacedArms {
+            models: self,
+            stands,
+        })
+    }
+
+    /// The arms placed at their lowest: the lift at its lower limit, and each base that
+    /// fixed joints carry where they hold it. The gestures are baked so: a gesture plays
+    /// in joint space, the same at any position of the lift.
+    pub fn lowest(&self) -> PlacedArms<'_> {
+        PlacedArms {
+            models: self,
+            stands: PerArm::from_fn(|arm| Stand {
+                base: self.lowest[arm],
+                raised: 0.0,
+            }),
+        }
+    }
+
+    /// Where the base of `arm`, which the lift carries, stands with the lift at
+    /// `position` (m).
+    fn base_on_the_lift(&self, arm: ArmId, position: f64) -> BaseFrame {
+        lock_ignoring_poison(self.get(arm))
+            .base_frame_at(&[position])
+            .expect("a base the lift alone carries stands at the lift's one position")
+    }
+
+    fn get(&self, arm: ArmId) -> &Arc<Mutex<Arm>> {
+        &self.arms[arm]
+    }
+
+    /// Per-joint URDF velocity limits (rad/s) for `arm`: the budget the backbone's
+    /// chase enforces, which the gesture bake asserts its trajectories against.
+    pub(crate) fn velocity_limits(&self, arm: ArmId) -> &JointVec {
+        &self.velocity_limits[arm]
+    }
+
+    /// `arm`'s ready posture, the SRDF's: the backbone's move_to_ready lands on it, the
+    /// gestures anchor on it, and the panel's Ready Pose button fires it.
+    pub fn ready(&self, arm: ArmId) -> JointVec {
+        self.ready[arm]
+    }
+
+    /// `arm`'s home posture, the SRDF's: the backbone's move_to_home and the panel's
+    /// Home Pose button land on it.
+    pub fn home(&self, arm: ArmId) -> JointVec {
+        self.home[arm]
+    }
+}
+
+/// The arms of [`ArmModels`] with each base where it stands: every robot-frame read of
+/// an arm's model takes its base there.
+pub struct PlacedArms<'m> {
+    models: &'m ArmModels,
+    stands: PerArm<Stand, ARMS>,
+}
+
+impl PlacedArms<'_> {
     /// Robot-frame end-effector pose of `joints` for `arm`.
     pub fn ee_pose_root(&self, arm: ArmId, joints: &JointVec) -> Pose {
         decompose(&self.ee_isometry(arm, joints))
@@ -96,8 +204,8 @@ impl ArmModels {
 
     /// The end effector's pose at `joints` for `arm`, in the robot frame.
     fn ee_isometry(&self, arm: ArmId, joints: &JointVec) -> Isometry3<f64> {
-        let model = lock_ignoring_poison(self.get(arm));
-        let base = &self.bases[arm];
+        let model = lock_ignoring_poison(self.models.get(arm));
+        let base = &self.stands[arm].base;
         base.root_pose(&model.at(base, joints).ee_pose())
     }
 
@@ -114,43 +222,26 @@ impl ArmModels {
         rotation: UnitQuaternion<f64>,
         seed: &JointVec,
     ) -> Option<JointVec> {
-        let model = lock_ignoring_poison(self.get(arm));
+        let model = lock_ignoring_poison(self.models.get(arm));
         let target = Isometry3::from_parts(
             Translation3::new(position[0], position[1], position[2]),
             rotation,
         );
-        let base_target = self.bases[arm].base_pose(&target);
+        let base_target = self.stands[arm].base.base_pose(&target);
         model
             .solve_ik(&base_target, ArmAnglePolicy::FromSeed, seed)
             .map(|s| s.q)
     }
 
-    fn get(&self, arm: ArmId) -> &Arc<Mutex<Arm>> {
-        &self.arms[arm]
-    }
-
-    /// Per-joint URDF velocity limits (rad/s) for `arm`: the budget the backbone's
-    /// chase enforces, which the gesture bake asserts its trajectories against.
-    pub(crate) fn velocity_limits(&self, arm: ArmId) -> &JointVec {
-        &self.velocity_limits[arm]
-    }
-
     /// Robot-frame x/y/z reachable bounds `[[min, max]; 3]` for `arm`, so the panel
-    /// sizes its position sliders to the arm's actual reach (correct per model).
+    /// sizes its position sliders to the arm's actual reach (correct per model): the
+    /// bounds at its lowest, raised along z by as much as the lift raises its base,
+    /// since the lift moves every point it carries by its travel along +Z of the robot
+    /// frame.
     pub fn pos_bounds(&self, arm: ArmId) -> [[f64; 2]; 3] {
-        self.bounds[arm]
-    }
-
-    /// `arm`'s ready posture, the SRDF's: the backbone's move_to_ready lands on it, the
-    /// gestures anchor on it, and the panel's Ready Pose button fires it.
-    pub fn ready(&self, arm: ArmId) -> JointVec {
-        self.ready[arm]
-    }
-
-    /// `arm`'s home posture, the SRDF's: the backbone's move_to_home and the panel's
-    /// Home Pose button land on it.
-    pub fn home(&self, arm: ArmId) -> JointVec {
-        self.home[arm]
+        let [x, y, [z_lo, z_hi]] = self.models.lowest_bounds[arm];
+        let raised = self.stands[arm].raised;
+        [x, y, [z_lo + raised, z_hi + raised]]
     }
 }
 
@@ -256,16 +347,42 @@ fn build_arm(description: &RobotDescription, arm: ArmId) -> Arm {
         .unwrap_or_else(|e| panic!("build the {} model: {e}", described.name))
 }
 
-/// Where the base of `model`, `arm`'s model, stands: an OpenArm's arms stand on fixed
-/// joints, so the frame takes no mount positions. A base a moving joint carries aborts
-/// bringup, matching how the backbone fails.
-fn fixed_base(description: &RobotDescription, arm: ArmId, model: &Arm) -> BaseFrame {
-    model.base_frame_at(&[]).unwrap_or_else(|e| {
-        panic!(
-            "place the base of {}: {e}",
-            description.arms()[arm.place()].name
-        )
-    })
+/// What carries the base of `model`, `arm`'s model: fixed joints alone, or the robot's
+/// lift `lift` alone. A base that any other joint moves aborts bringup, naming the
+/// joints, matching how the backbone fails.
+fn mount_of(
+    description: &RobotDescription,
+    arm: ArmId,
+    model: &Arm,
+    lift: Option<&Lift>,
+) -> ArmMount {
+    let moving: Vec<&str> = model
+        .mount()
+        .joints()
+        .map(|joint| joint.name.as_str())
+        .collect();
+    match (moving.as_slice(), lift) {
+        ([], _) => ArmMount::FixedJoints,
+        ([joint], Some(lift)) if *joint == lift.joint => ArmMount::Lift { lower: lift.lower },
+        (joints, _) => panic!(
+            "place the base of {}: it moves on {}; the panel's arms stand on fixed joints or \
+             on the robot's lift",
+            description.arms()[arm.place()].name,
+            joints.join(" and ")
+        ),
+    }
+}
+
+/// Where the base of `model`, carried by `mount`, stands lowest: where fixed joints
+/// hold it, or with the lift at its lower limit.
+fn lowest_base(model: &Arm, mount: ArmMount) -> BaseFrame {
+    let positions: &[f64] = match &mount {
+        ArmMount::FixedJoints => &[],
+        ArmMount::Lift { lower } => std::slice::from_ref(lower),
+    };
+    model
+        .base_frame_at(positions)
+        .expect("a base takes the lift's one position when the lift carries it, and none otherwise")
 }
 
 /// Per-joint velocity limits (rad/s) of `arm`'s joints, in the arm's order, from the
@@ -415,22 +532,19 @@ fn ascend(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
-    use crate::limits::{arm_limits, init_limits_for_tests};
-    use crate::test_support::{LEFT, caps, driven, models};
+    use crate::test_support::{LEFT, PLATFORM, caps, driven, models};
 
     /// A 100 Hz command tick.
     const DT_S: f64 = 0.01;
+    /// The platform's lift at its upper limit (m).
+    const LIFTED_M: f64 = 0.35;
 
-    #[test]
-    fn no_reachable_pose_falls_outside_the_bounds() {
-        // The bound the panel must not get wrong is the tight one: a slider that
-        // cannot dial a pose the arm can reach strands the operator. Sampling
-        // cannot prove the extremes are attained (the ascent attains them by
-        // construction, from a real in-limit configuration), but it does prove
-        // nothing reachable sits outside them. Walks a golden-ratio lattice rather
-        // than the grid the bounds were built from, so the poses are ones the
-        // construction never saw.
+    /// The `step`-th configuration of a golden-ratio lattice over the joint ranges
+    /// `limits`: poses the bounds' grid never saw.
+    fn lattice(limits: &[[f64; 2]; ARM_DOF], step: usize) -> JointVec {
         const GOLDEN: JointVec = [
             0.618_033_988_75,
             0.381_966_011_25,
@@ -440,21 +554,24 @@ mod tests {
             0.055_728_090_0,
             0.034_441_853_75,
         ];
-        init_limits_for_tests();
-        let m = models();
+        std::array::from_fn(|i| {
+            let t = (GOLDEN[i] * (step + 1) as f64).fract();
+            limits[i][0] + t * (limits[i][1] - limits[i][0])
+        })
+    }
+
+    /// Asserts that no pose `placed` reaches within the joint limits of `model` falls
+    /// outside its bounds.
+    fn assert_reach_within_the_bounds(placed: &PlacedArms<'_>, model: &str) {
+        let limits = driven(model).joint_limits();
         for arm in PerArm::<(), ARMS>::ids() {
-            let bounds = m.pos_bounds(arm);
-            let limits = arm_limits(arm);
+            let bounds = placed.pos_bounds(arm);
             for step in 0..5000 {
-                let q: JointVec = std::array::from_fn(|i| {
-                    let t = (GOLDEN[i] * (step + 1) as f64).fract();
-                    limits[i][0] + t * (limits[i][1] - limits[i][0])
-                });
-                let p = m.ee_pose_root(arm, &q);
+                let p = placed.ee_pose_root(arm, &lattice(&limits[arm], step));
                 for k in 0..3 {
                     assert!(
                         p[k] >= bounds[k][0] && p[k] <= bounds[k][1],
-                        "{arm:?} axis {k}: reachable {} outside {:?}",
+                        "{model} {arm:?} axis {k}: reachable {} outside {:?}",
                         p[k],
                         bounds[k]
                     );
@@ -464,15 +581,30 @@ mod tests {
     }
 
     #[test]
+    fn no_reachable_pose_falls_outside_the_bounds() {
+        // The bound the panel must not get wrong is the tight one: a slider that
+        // cannot dial a pose the arm can reach strands the operator. Sampling
+        // cannot prove the extremes are attained (the ascent attains them by
+        // construction, from a real in-limit configuration), but it does prove
+        // nothing reachable sits outside them, on a fixed body and on the platform's
+        // lift at its top, where the bounds rise with it.
+        assert_reach_within_the_bounds(&models().lowest(), "openarm_v2");
+        let platform = ArmModels::from_driven(&driven(PLATFORM));
+        let lifted = platform.placed(Some(LIFTED_M)).expect("a lift position");
+        assert_reach_within_the_bounds(&lifted, PLATFORM);
+    }
+
+    #[test]
     fn workspace_bounds_are_sane_and_contain_home() {
         let m = models();
+        let placed = m.lowest();
         for arm in PerArm::<(), ARMS>::ids() {
-            let b = m.pos_bounds(arm);
+            let b = placed.pos_bounds(arm);
             for [lo, hi] in b {
                 assert!(lo < hi, "bound [{lo}, {hi}] must be non-empty");
             }
             // A known-reachable pose, the arm's home posture, sits inside.
-            let home = m.ee_pose_root(arm, &m.home(arm));
+            let home = placed.ee_pose_root(arm, &m.home(arm));
             for k in 0..3 {
                 assert!(
                     b[k][0] <= home[k] && home[k] <= b[k][1],
@@ -488,26 +620,139 @@ mod tests {
     fn solve_ik_re_solves_the_pose_of_a_configuration_near_its_seed() {
         // The Actions-mode preview and the gesture bake seed the solve from the
         // configuration they stand at, so the pose of that configuration solves
-        // back to it.
-        let m = models();
+        // back to it, on a fixed body and on the platform's raised lift.
+        let openarm = models();
+        let platform = ArmModels::from_driven(&driven(PLATFORM));
+        let lifted = platform.placed(Some(LIFTED_M)).expect("a lift position");
         let q = [0.3, 0.1, 0.2, 0.8, 0.3, 0.2, 0.15];
-        let p = m.ee_pose_root(LEFT, &q);
-        let rotation = UnitQuaternion::from_euler_angles(p[3], p[4], p[5]);
-        let solved = m
-            .solve_ik(LEFT, [p[0], p[1], p[2]], rotation, &q)
-            .expect("a pose the arm stands at has a solution");
-        for i in 0..ARM_DOF {
+        for placed in [openarm.lowest(), lifted] {
+            let p = placed.ee_pose_root(LEFT, &q);
+            let rotation = UnitQuaternion::from_euler_angles(p[3], p[4], p[5]);
+            let solved = placed
+                .solve_ik(LEFT, [p[0], p[1], p[2]], rotation, &q)
+                .expect("a pose the arm stands at has a solution");
+            for i in 0..ARM_DOF {
+                assert!(
+                    (solved[i] - q[i]).abs() < 1e-3,
+                    "joint {i}: solved {} for seed {}",
+                    solved[i],
+                    q[i]
+                );
+            }
             assert!(
-                (solved[i] - q[i]).abs() < 1e-3,
-                "joint {i}: solved {} for seed {}",
-                solved[i],
-                q[i]
+                placed
+                    .solve_ik(LEFT, [p[0] + 2.0, p[1], p[2]], rotation, &q)
+                    .is_none(),
+                "two metres out of reach has no solution"
             );
         }
-        assert!(
-            m.solve_ik(LEFT, [p[0] + 2.0, p[1], p[2]], rotation, &q)
-                .is_none(),
-            "two metres out of reach has no solution"
+    }
+
+    /// The pose of `link` in the robot frame through the description's transforms, as
+    /// the robot's publishers send them on transforms: each joint on the path from the
+    /// root link at its position in `positions`.
+    fn through_the_tree(
+        description: &RobotDescription,
+        link: &str,
+        positions: &HashMap<&str, f64>,
+    ) -> Isometry3<f64> {
+        let parents: HashMap<&str, (&str, Isometry3<f64>)> = description
+            .fixed_transforms()
+            .into_iter()
+            .chain(description.transforms_at(positions))
+            .map(|transform| (transform.child, (transform.parent, transform.pose)))
+            .collect();
+        let mut pose = Isometry3::identity();
+        let mut at = link;
+        while let Some((parent, from_parent)) = parents.get(at) {
+            pose = from_parent * pose;
+            at = parent;
+        }
+        assert_eq!(
+            at,
+            description.root_link(),
+            "{link} hangs from the root link"
+        );
+        pose
+    }
+
+    // On the platform, each arm's pose with the lift at its top is its grasp link's
+    // pose through the robot's tree, the lift's joint among the joints of its path.
+    #[test]
+    fn on_the_platform_an_arms_pose_with_the_lift_raised_is_its_grasp_links_pose_through_the_lift()
+    {
+        let driven = driven(PLATFORM);
+        let description = driven.description();
+        let lift = description.lift().unwrap().expect("the platform's lift");
+        let m = ArmModels::from_driven(&driven);
+        let placed = m.placed(Some(LIFTED_M)).expect("a lift position");
+        for arm in PerArm::<(), ARMS>::ids() {
+            let described = &description.arms()[arm.place()];
+            let lattice_point = lattice(&driven.joint_limits()[arm], 7);
+            for q in [m.ready(arm), m.home(arm), lattice_point] {
+                let positions: HashMap<&str, f64> = described
+                    .joints
+                    .iter()
+                    .map(String::as_str)
+                    .zip(q)
+                    .chain([(lift.joint.as_str(), LIFTED_M)])
+                    .collect();
+                let expected = through_the_tree(description, &described.grasp_link, &positions);
+                let pose = placed.ee_pose_root(arm, &q);
+                let at = Vector3::new(pose[0], pose[1], pose[2]);
+                assert!(
+                    (at - expected.translation.vector).norm() < 1e-9,
+                    "{arm:?} at {q:?}: {at:?}, through the tree {:?}",
+                    expected.translation.vector
+                );
+                let turned = placed
+                    .ee_rotation_root(arm, &q)
+                    .angle_to(&expected.rotation);
+                assert!(turned < 1e-9, "{arm:?} at {q:?}: turned {turned} rad");
+            }
+        }
+    }
+
+    // A base that the lift carries takes no place before the lift's first position, and
+    // stands raised by the lift's travel above its lowest; a base that fixed joints carry
+    // stands where they hold it at once, whatever the lift.
+    #[test]
+    fn the_lift_places_the_bases_it_carries_and_moves_no_other() {
+        let platform = ArmModels::from_driven(&driven(PLATFORM));
+        assert!(platform.placed(None).is_none(), "no lift position yet");
+        let lifted = platform.placed(Some(LIFTED_M)).expect("a lift position");
+        let lowest = platform.lowest();
+        for arm in PerArm::<(), ARMS>::ids() {
+            let [x, y, [z_lo, z_hi]] = lowest.pos_bounds(arm);
+            assert_eq!(
+                lifted.pos_bounds(arm),
+                [x, y, [z_lo + LIFTED_M, z_hi + LIFTED_M]]
+            );
+            let q = platform.ready(arm);
+            let mut expected = lowest.ee_pose_root(arm, &q);
+            expected[2] += LIFTED_M;
+            let raised = lifted.ee_pose_root(arm, &q);
+            assert!(
+                raised
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-12),
+                "{arm:?}: {raised:?}, the lowest pose raised {expected:?}"
+            );
+        }
+        let openarm = models();
+        let fixed = openarm.placed(None).expect("fixed joints need no lift");
+        let q = openarm.ready(LEFT);
+        assert_eq!(
+            fixed.ee_pose_root(LEFT, &q),
+            openarm.lowest().ee_pose_root(LEFT, &q)
+        );
+        assert_eq!(
+            openarm
+                .placed(Some(LIFTED_M))
+                .expect("fixed joints need no lift")
+                .pos_bounds(LEFT),
+            fixed.pos_bounds(LEFT)
         );
     }
 
