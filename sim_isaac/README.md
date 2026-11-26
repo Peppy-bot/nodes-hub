@@ -785,7 +785,7 @@ baked stage, as in the image, the suite reads that stage.
 
 The botshare base's stage is built from its MuJoCo model, as the SO-101's is:
 the one in the release of Waldo's catalogue, which Waldo's
-`tools/botshare_base` writes from the base's URDF, `robot_description`'s, so
+`tools/botshare` writes from the base's URDF, `robot_description`'s, so
 the URDF is the one source of its geometry, and which the MuJoCo node bakes
 and Waldo loads. `scripts/build_botshare_base.py` compiles that MJCF with its
 mount body free and each body no joint moves fused into the body it hangs

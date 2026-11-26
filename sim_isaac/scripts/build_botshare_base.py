@@ -3,7 +3,7 @@
 
 The botshare base is botshare.ai's OpenAMRobot 2.0 base, robot_description's
 model botshare_base. Its model is the one in the release of Waldo's catalogue:
-the MJCF Waldo's tools/botshare_base writes from the base's URDF, with the
+the MJCF Waldo's tools/botshare writes from the base's URDF, with the
 meshes its tree stages from botshare's openamr-platform-sw. The MuJoCo node
 bakes the same model and Waldo loads it, so the three engines stand the same
 robot, and the URDF is the one source of its geometry.
