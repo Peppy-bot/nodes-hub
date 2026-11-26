@@ -4,7 +4,6 @@
 //! its member's failure kinds, and runs each accepted goal on its own task
 //! ([`run_path`]), ending the goal from how its path ends.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use arm_control_core::actions::path::{
@@ -13,6 +12,7 @@ use arm_control_core::actions::path::{
 };
 use arm_control_core::coordinator::CoordinatorRequest;
 use arm_control_core::failure::{Failure, FailureKind};
+use arm_control_core::liveness::SharedReadiness;
 use arm_control_core::robot::ARMS;
 use arm_control_core::streams::LeaderActivity;
 use control_core::move_slot::MoveSlot;
@@ -67,7 +67,7 @@ fn result_arms(arms: Vec<PathArmResult>) -> Vec<ExecuteJointPathResultArmsItem> 
 pub async fn run_execute_joint_path(
     runner: Arc<NodeRunner>,
     move_slots: PerArm<MoveSlot, ARMS>,
-    fresh: PerArm<Arc<AtomicBool>, ARMS>,
+    readiness: PerArm<SharedReadiness, ARMS>,
     activity: PerArm<LeaderActivity, ARMS>,
     limits: PerArm<[Limit; ARM_DOF], ARMS>,
     requests: mpsc::Sender<CoordinatorRequest>,
@@ -80,7 +80,8 @@ pub async fn run_execute_joint_path(
                 let admitted = execute_joint_path_goal(&path_goal_fields(&req.data), &limits)
                     .map_err(|reason| Failure::new(FailureKind::Rejected, reason))
                     .and_then(|goal| {
-                        let claims = admit_arms(&goal.path.arms, &fresh, &activity, &move_slots)?;
+                        let claims =
+                            admit_arms(&goal.path.arms, &readiness, &activity, &move_slots)?;
                         Ok((goal, claims))
                     });
                 Ok(match admitted {

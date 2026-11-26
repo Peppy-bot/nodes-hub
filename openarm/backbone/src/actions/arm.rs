@@ -6,7 +6,6 @@
 //! arm's planner with its generated context, which the planner ends
 //! ([`MoveArmJointsContext`], [`MoveArmContext`]).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arm_control_core::actions::arm::{
@@ -18,6 +17,7 @@ use arm_control_core::actions::{
 };
 use arm_control_core::coordinator::CoordinatorRequest;
 use arm_control_core::failure::{Failure, FailureKind, PathFailure, TargetFailure};
+use arm_control_core::liveness::SharedReadiness;
 use arm_control_core::planner::{
     FinalPose, Goal, GoalEnd, JointReply, MoveArmContext, MoveArmJointsContext, PlanCheck,
 };
@@ -168,7 +168,7 @@ pub async fn run_move_arm_joints(
     runner: Arc<NodeRunner>,
     goal_txs: PerArm<mpsc::Sender<Goal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
-    fresh: PerArm<Arc<AtomicBool>, ARMS>,
+    readiness: PerArm<SharedReadiness, ARMS>,
     activity: PerArm<LeaderActivity, ARMS>,
     limits: PerArm<[Limit; ARM_DOF], ARMS>,
 ) -> Result<()> {
@@ -181,8 +181,12 @@ pub async fn run_move_arm_joints(
                     .map_err(|reason| Failure::new(FailureKind::Rejected, reason))
                     .and_then(|request| {
                         let arm = request.arm;
-                        let move_slot =
-                            admit_limb(&fresh[arm], &activity[arm], &move_slots[arm], &ARM_WORDS)?;
+                        let move_slot = admit_limb(
+                            &readiness[arm],
+                            &activity[arm],
+                            &move_slots[arm],
+                            &ARM_WORDS,
+                        )?;
                         Ok((request, move_slot))
                     });
                 Ok(match admitted {
@@ -228,7 +232,7 @@ pub async fn run_move_arm(
     placer: Arc<Placer>,
     goal_txs: PerArm<mpsc::Sender<Goal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
-    fresh: PerArm<Arc<AtomicBool>, ARMS>,
+    readiness: PerArm<SharedReadiness, ARMS>,
     activity: PerArm<LeaderActivity, ARMS>,
 ) -> Result<()> {
     let mut handle = move_arm::ActionHandle::expose(&runner).await?;
@@ -239,8 +243,12 @@ pub async fn run_move_arm(
                 let admitted = move_arm_goal(&placer, move_arm_fields(&placer, &req.data))
                     .and_then(|goal| {
                         let arm = goal.request.arm;
-                        let move_slot =
-                            admit_limb(&fresh[arm], &activity[arm], &move_slots[arm], &ARM_WORDS)?;
+                        let move_slot = admit_limb(
+                            &readiness[arm],
+                            &activity[arm],
+                            &move_slots[arm],
+                            &ARM_WORDS,
+                        )?;
                         Ok((goal, move_slot))
                     });
                 Ok(match admitted {
@@ -292,12 +300,12 @@ pub async fn run_check_arm_move(
     token: CancellationToken,
     placer: Arc<Placer>,
     requests: mpsc::Sender<CoordinatorRequest>,
-    fresh: PerArm<Arc<AtomicBool>, ARMS>,
+    readiness: PerArm<SharedReadiness, ARMS>,
     activity: PerArm<LeaderActivity, ARMS>,
 ) {
     serving::serve("check_arm_move", token.cancelled(), || {
         check_arm_move::handle_requests(&runner, |req| {
-            check_plan(&placer, &requests, &fresh, &activity, &req.data).map_err(|f| {
+            check_plan(&placer, &requests, &readiness, &activity, &req.data).map_err(|f| {
                 let (kind, message) = f.for_member(check_arm_move::FailureKind::parse);
                 check_arm_move::Failure::new(kind, message)
             })
@@ -311,7 +319,7 @@ pub async fn run_check_arm_move(
 fn check_plan(
     placer: &Placer,
     requests: &mpsc::Sender<CoordinatorRequest>,
-    fresh: &PerArm<Arc<AtomicBool>, ARMS>,
+    readiness: &PerArm<SharedReadiness, ARMS>,
     activity: &PerArm<LeaderActivity, ARMS>,
     d: &check_arm_move::RequestData,
 ) -> std::result::Result<check_arm_move::Response, TargetFailure> {
@@ -323,11 +331,7 @@ fn check_plan(
     };
     let request = placed_request(placer, arm_move_fields(&d.arm_name, target, d.duration_s)?)?;
     let arm = request.arm;
-    check_limb_free(
-        fresh[arm].load(Ordering::Acquire),
-        activity[arm].streaming(),
-        &ARM_WORDS,
-    )?;
+    check_limb_free(readiness[arm].get(), activity[arm].streaming(), &ARM_WORDS)?;
     let (reply, answer) = oneshot::channel();
     let checked = wait_for(ask_loop(
         COORDINATOR,
