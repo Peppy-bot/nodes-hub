@@ -13,6 +13,7 @@ use base_control_core::model::ModelError;
 use base_control_core::status::BaseStatus;
 use base_control_core::transforms::robot_frame;
 use control_core::fault::Fault;
+use control_core::footprint::PartsWithinFootprint;
 use control_core::move_slot::MoveSlot;
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::supervision::{end_at_first_exit, spawn_supervised};
@@ -162,6 +163,7 @@ async fn run(
         config.clone(),
         status.clone(),
         slot.clone(),
+        PartsWithinFootprint::NoLimbs,
         publishers,
         clock::now_ns,
     );
