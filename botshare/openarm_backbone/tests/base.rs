@@ -3,8 +3,6 @@
 //! base_control_core's own suite and botshare_backbone's prove the base's
 //! control; these prove the node runs it on the platform.
 
-use std::time::{Duration, SystemTime};
-
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::base_state::describe_base;
 use peppygen::mock::pairings::leader_base;
@@ -12,7 +10,7 @@ use peppygen::mock::pairings::leader_base;
 mod helpers;
 use helpers::{
     ANSWER_BUDGET, MAX_LINEAR_SPEED_M_S, MODEL, Rig, Wheels, drive_goal, forward_speed,
-    move_ahead_goal,
+    lead_the_base, move_ahead_goal,
 };
 
 /// How far a speed the tests compare lies from the one they expect: the
@@ -118,29 +116,6 @@ async fn a_move_base_moves_the_base_to_its_target() {
     rig.shutdown().await;
 }
 
-/// The leader's setpoints of `linear_x` (m/s) ahead, published every 50 ms,
-/// well inside drive_link's 0.5 s, until the task is aborted.
-fn lead(
-    leader: leader_base::drive_setpoints::Publisher,
-    linear_x: f64,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(50));
-        loop {
-            ticker.tick().await;
-            let setpoint = leader_base::drive_setpoints::Message {
-                frame: None,
-                timestamp: Some(SystemTime::now()),
-                linear_velocity: [linear_x, 0.0, 0.0],
-                angular_velocity: [0.0; 3],
-            };
-            if leader.publish(&setpoint).await.is_err() {
-                return;
-            }
-        }
-    })
-}
-
 // The leader of drive_link drives the base, and drive_states tells it the
 // base follows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -155,7 +130,7 @@ async fn the_leader_of_drive_link_drives_the_base() {
         mut drive_states,
         ..
     } = pairings.leader_base;
-    let leading = lead(drive_setpoints, 0.1);
+    let leading = lead_the_base(std::sync::Arc::new(drive_setpoints), 0.1);
     tokio::time::timeout(ANSWER_BUDGET, async {
         loop {
             let state = drive_states
