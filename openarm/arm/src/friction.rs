@@ -56,9 +56,12 @@ const V2: Params = Params {
 };
 
 /// Each model whose arms this node drives, by its robot_identity model id, with the
-/// friction constants of its arms.
-pub(crate) const DRIVEN_MODELS: DrivenModels<Params, 2> =
-    DrivenModels::new([("openarm_v1", V1), ("openarm_v2", V2)]);
+/// friction constants of its arms: botshare's platform carries OpenArm v2's arms.
+pub(crate) const DRIVEN_MODELS: DrivenModels<Params, 3> = DrivenModels::new([
+    ("openarm_v1", V1),
+    ("openarm_v2", V2),
+    ("botshare_openarm_v2", V2),
+]);
 
 /// Friction torque at velocity `dq` for the given constants.
 pub fn torques(p: &Params, dq: &JointVec) -> JointVec {
@@ -124,7 +127,11 @@ mod tests {
 
     #[test]
     fn each_model_reads_its_own_constants() {
-        for (model, constants) in [("openarm_v1", V1), ("openarm_v2", V2)] {
+        for (model, constants) in [
+            ("openarm_v1", V1),
+            ("openarm_v2", V2),
+            ("botshare_openarm_v2", V2),
+        ] {
             let (bundled, friction) = DRIVEN_MODELS.model(model).expect("driven");
             assert_eq!((bundled.id(), friction), (model, constants));
         }
@@ -141,7 +148,7 @@ mod tests {
                     .to_string(),
                 format!(
                     "model {model} is no model this node drives; it drives \"openarm_v1\" and \
-                     \"openarm_v2\""
+                     \"openarm_v2\" and \"botshare_openarm_v2\""
                 )
             );
         }
