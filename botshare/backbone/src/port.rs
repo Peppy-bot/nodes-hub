@@ -11,9 +11,10 @@ use std::time::SystemTime;
 use base_control_core::config::MotionLimits;
 use base_control_core::control::{Ending, Outcome, Publishers};
 use base_control_core::port::{
-    BasePort, BaseState, DriveState, GoalContext, GoalEnd, MoveFeedback, PortError,
+    BasePort, BaseState, DriveState, GoalContext, GoalEnd, MoveFeedback,
 };
 use control_core::odometry::WheelSetpoint;
+use control_core::port::PortError;
 use control_core::robot_tree::RobotTree;
 use frame_tree::{MovingMessage, Publisher as TreePublisher};
 use peppygen::emitted_topics::base_state::base_states;
