@@ -1,10 +1,11 @@
-//! The lift on the wall clock: what describe_lift answers, move_lift's refusals
-//! in lift_motion's order, alone and two at once, a move that completes with
-//! lift_states, limb_states and the lift's transform at one time, the stops of
-//! a move before and once the lift moved, a move sent on the result of the
-//! last, the refusals between the lift's goals and the arms', the check before
-//! the lift moves and the guard while it moves, the arms on a lift whose
-//! sensing falls silent, and the governor at both ends of the lift.
+//! The lift on the wall clock: what describe_lift answers, move_lift's
+//! refusals in lift_motion's order, alone and two at once, a move that
+//! completes with lift_states, limb_states and the lift's transform at one
+//! time, the stops of a move before and once the lift moved, a move sent on
+//! the result of the last, the refusals between the lift's goals and the
+//! arms', the check before the lift moves and the guard while it moves, the
+//! arms on a lift whose sensing falls silent, a grasp point a leader holds
+//! while the lift runs, and the governor at both ends of the lift.
 
 use peppygen::exposed_actions::lift_motion::move_lift::GoalRequestData;
 use peppygen::fixtures::exposed_actions::base_motion::drive_base;
@@ -1209,6 +1210,202 @@ async fn a_lift_falling_silent_away_from_its_command_fails_an_arm_move_and_holds
         "the arm holds at joints it measured: {held:?}"
     );
     assert!(short_of(held, left_ready()), "{held:?}");
+    rig.shutdown().await;
+}
+
+/// Criterion 16's start of the left arm at the lift's lowest. Measured over
+/// the bundled URDF and SRDF, distances with python-fcl as for criterion 17's
+/// poses: the grasp pose of a configuration at lift 0.175 m, held over the
+/// whole stroke by damped least squares (lambda 0.05, chain_kinematics'
+/// DEFAULT_DLS_LAMBDA, the joints clamped to their limits) in steps of
+/// 0.001 m, solved down to lift 0, gives this start, rounded to 1e-4 rad.
+/// Its grasp point stands at (0.6369, 0.2658, 1.1345) m in the robot frame.
+/// Holding its grasp pose while the lift rises from 0 to 0.350 m the solve
+/// stays within 1e-7 m and 1e-7 rad, each joint 0.291 rad or more inside its
+/// limits (the nearest joint 6), the least singular value of the Jacobian
+/// 0.0752 or more, and every checked pair 0.0583 m off or farther
+/// (getac_tablet_link and openarm_left_link2); the joints travel up to
+/// 1.237 rad (joint 7). The straight joint path from Home to the start keeps
+/// every pair 0.0583 m off.
+const LEFT_HOLDING_START: [f64; 7] = [-1.194, -1.0875, 0.4326, 1.4778, 0.0378, 0.0706, -0.6409];
+
+/// How far (m) a pose_states may stand from the grasp point its leader holds
+/// while the lift runs: the lift's travel over a few ticks, 0.36 mm a tick,
+/// between the measurement the arm's command is solved on and the one its
+/// pose is reported on.
+const HELD_POSE_TOLERANCE_M: f64 = 0.002;
+/// How far (m) a pose_states of parts at rest may stand from the grasp point
+/// the robot's model puts at their positions.
+const AT_REST_TOLERANCE_M: f64 = 1e-6;
+
+/// The left arm's grasp pose in the robot frame at `joints`, the lift at
+/// `lift` (m), by the robot's model: the position (m) and the orientation, a
+/// unit quaternion [x, y, z, w], of forward kinematics through the lift.
+fn left_grasp_pose(joints: &[f64], lift: f64) -> ([f64; 3], [f64; 4]) {
+    let description = robot_description::model(MODEL)
+        .expect("the bundled platform")
+        .description();
+    let arm = description
+        .arms()
+        .iter()
+        .find(|arm| arm.name == "left_arm")
+        .expect("the platform's left arm");
+    let model = srs_model::Arm::from_description(&description, arm).expect("the left arm's model");
+    let base = model
+        .base_frame_at(&[lift])
+        .expect("the lift alone carries the arm");
+    let joints: [f64; 7] = joints.try_into().expect("seven joints");
+    let pose = model.root_ee_pose(&base, &joints);
+    let at = pose.translation.vector;
+    let turned = pose.rotation.quaternion().coords;
+    ([at.x, at.y, at.z], [turned.x, turned.y, turned.z, turned.w])
+}
+
+/// The distance (m) between `a` and `b`.
+fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a - b).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// The first pose_states of `pose_states` stamped at `from` or later.
+async fn pose_state_from(
+    pose_states: &mut peppygen::mock::pairings::leader_left_arm_pose::pose_states::Subscription,
+    from: std::time::SystemTime,
+) -> peppygen::mock::pairings::leader_left_arm_pose::pose_states::Message {
+    tokio::time::timeout(ANSWER_BUDGET, async {
+        loop {
+            let state = pose_states
+                .next()
+                .await
+                .expect("pose_states receive")
+                .expect("pose_states open");
+            if state.timestamp >= from {
+                return state;
+            }
+        }
+    })
+    .await
+    .expect("the node relays the arm's pose")
+}
+
+/// Assert that `state`, a pose_states of the left arm and the lift at rest,
+/// stands where the robot's model puts the grasp point of the positions of
+/// `arm`, the left arm's follower, and `lift`, the lift's.
+fn assert_at_the_models_grasp_point(
+    state: &peppygen::mock::pairings::leader_left_arm_pose::pose_states::Message,
+    arm: &helpers::Follower,
+    lift: &helpers::Follower,
+) {
+    let joints = arm.positions.borrow().clone();
+    let lift = lift.positions.borrow()[0];
+    let (at, _) = left_grasp_pose(&joints, lift);
+    assert!(
+        distance(state.position, at) <= AT_REST_TOLERANCE_M,
+        "pose_states {:?}, the model's grasp point {at:?} at lift {lift} m",
+        state.position
+    );
+}
+
+// A pose_link leader holds its arm's grasp point while the lift runs from 0
+// to 0.350 m (criterion 16, lift_motion :9): pose_states stay on the held
+// point through the stroke, the arm's joints following the lift, and at both
+// ends pose_states stand where the robot's model puts the grasp point of the
+// arm's and the lift's positions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_grasp_point_stays_where_it_stands_while_the_lift_runs() {
+    use peppygen::mock::pairings::leader_left_arm_pose;
+    let (mut rig, _wheels, parts) = reporting_with(
+        peppygen::Parameters {
+            upstream_mode: "pose".to_string(),
+            ..helpers::params()
+        },
+        0.0,
+    )
+    .await;
+    standing(&mut rig).await;
+    parts.left_arm.took(1).await;
+    move_left_arm_to(&rig, LEFT_HOLDING_START, 2.0).await;
+    let (held, orientation) = left_grasp_pose(&LEFT_HOLDING_START, 0.0);
+    let leader_left_arm_pose::Mock {
+        pose_setpoints,
+        mut pose_states,
+        ..
+    } = parts.leaders.left_arm_pose;
+    let setpoint = peppygen::paired_topics::leader_left_arm_pose::pose_setpoints::Message {
+        frame: None,
+        timestamp: None,
+        position: held,
+        orientation,
+    };
+    let streaming = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(helpers::STATE_PUMP_PERIOD);
+        loop {
+            ticker.tick().await;
+            if pose_setpoints.publish(&setpoint).await.is_err() {
+                return;
+            }
+        }
+    });
+    parts
+        .left_arm
+        .took(parts.left_arm.received().len() + 10)
+        .await;
+    let at_the_lowest = pose_state_from(&mut pose_states, std::time::SystemTime::now()).await;
+    assert_at_the_models_grasp_point(&at_the_lowest, &parts.left_arm, &parts.lift);
+
+    let goal = send_lift(
+        &rig,
+        &GoalRequestData {
+            joint_position: UPPER_M,
+            duration_s: 0.0,
+            settle_tolerance_m: 0.001,
+            settle_timeout_s: 2.0,
+        },
+    )
+    .await;
+    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
+    let result = goal.get_result(ANSWER_BUDGET);
+    tokio::pin!(result);
+    let mut highest_seen = 0.0_f64;
+    let outcome = loop {
+        tokio::select! {
+            result = &mut result => break result.expect("a result").outcome,
+            state = pose_states.next() => {
+                let state = state.expect("pose_states receive").expect("pose_states open");
+                let off = distance(state.position, held);
+                assert!(
+                    off <= HELD_POSE_TOLERANCE_M,
+                    "the grasp point stands {off} m off the held point with the lift at {} m",
+                    parts.lift.positions.borrow()[0]
+                );
+                highest_seen = highest_seen.max(parts.lift.positions.borrow()[0]);
+            }
+        }
+    };
+    assert!(
+        matches!(outcome, move_lift::ResultOutcome::Completed(_)),
+        "the stroke completes: {outcome:?}"
+    );
+    assert!(
+        highest_seen >= UPPER_M - 0.001,
+        "pose_states ran through the stroke, to the lift at {highest_seen} m"
+    );
+
+    parts
+        .left_arm
+        .took(parts.left_arm.received().len() + 10)
+        .await;
+    let at_the_highest = pose_state_from(&mut pose_states, std::time::SystemTime::now()).await;
+    assert!(
+        distance(at_the_highest.position, held) <= HELD_POSE_TOLERANCE_M,
+        "{:?}",
+        at_the_highest.position
+    );
+    assert_at_the_models_grasp_point(&at_the_highest, &parts.left_arm, &parts.lift);
+    streaming.abort();
     rig.shutdown().await;
 }
 
