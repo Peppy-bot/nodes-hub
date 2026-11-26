@@ -38,9 +38,10 @@ pub enum Mechanism {
 
 /// Each model whose gripper this node drives, by its robot_identity model id,
 /// with the mechanism that gripper is.
-pub(crate) const DRIVEN_MODELS: DrivenModels<Mechanism, 2> = DrivenModels::new([
+pub(crate) const DRIVEN_MODELS: DrivenModels<Mechanism, 3> = DrivenModels::new([
     ("openarm_v1", Mechanism::ParallelJaws),
     ("openarm_v2", Mechanism::PinchFingers),
+    ("botshare_openarm_v2", Mechanism::PinchFingers),
 ]);
 
 impl Mechanism {
