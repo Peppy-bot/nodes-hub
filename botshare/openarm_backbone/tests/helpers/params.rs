@@ -39,6 +39,9 @@ pub const CONTROL_RATE_HZ: u32 = 50;
 /// an 80 ms stale window, above the 10 ms state pumps even on a loaded
 /// machine.
 pub const FOLLOWER_STATE_RATE_HZ: u32 = 50;
+/// The cutoff of the low-pass filter of the arms' and the lift's published
+/// velocities: the parameter's default.
+pub const VELOCITY_FILTER_CUTOFF_HZ: f64 = 15.0;
 /// The governor's band (m), the launchers' values.
 pub const D_STOP_M: f64 = 0.005;
 pub const D_SAFE_M: f64 = 0.02;
@@ -103,7 +106,7 @@ pub fn params() -> peppygen::Parameters {
         max_joint_acceleration_rad_s2_7: 5.0,
         start_tolerance_rad: 0.01,
         upstream_mode: "joints".to_string(),
-        velocity_filter_cutoff_hz: 15.0,
+        velocity_filter_cutoff_hz: VELOCITY_FILTER_CUTOFF_HZ,
         stop_answer_timeout_s: STOP_ANSWER_TIMEOUT_S,
         cache_window_s: CACHE_WINDOW_S,
         lookup_timeout_s: LOOKUP_TIMEOUT_S,
