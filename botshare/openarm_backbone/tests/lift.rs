@@ -506,3 +506,148 @@ async fn at_the_lifts_highest_the_governor_holds_an_arm_off_the_column() {
     )
     .await;
 }
+
+// The lift's follower falling silent mid-move fails the move
+// resource_unavailable, and the lift's command stays where it was: the first
+// setpoint once the follower reports again is the last one before the
+// silence (lift_motion :13, :14).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lift_falling_silent_mid_move_fails_it_and_keeps_its_command() {
+    let (mut rig, _wheels, parts) = reporting(0.1).await;
+    standing(&mut rig).await;
+    let goal = send_lift(&rig, &c4_goal()).await;
+    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
+    let moving = parts.lift.received().len();
+    parts.lift.took(moving + 5).await;
+    parts.lift.fall_silent();
+    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+    let move_lift::ResultOutcome::Failed(failure) = result.outcome else {
+        panic!("the silence fails the move: {:?}", result.outcome);
+    };
+    assert_eq!(failure.kind, move_lift::FailureKind::ResourceUnavailable);
+    let last = parts.lift.received().last().cloned().expect("a setpoint");
+    let before = parts.lift.received().len();
+    parts.lift.report();
+    parts.lift.took(before + 1).await;
+    assert_eq!(parts.lift.received()[before], last);
+    rig.shutdown().await;
+}
+
+// A move_lift sent on a move_arm_joints' result runs, and so does a
+// drive_base sent on that move_lift's result: each end frees every slot it
+// held before its reply goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goals_sent_on_a_result_find_their_slots_free() {
+    let (mut rig, _wheels, parts) = reporting(0.1).await;
+    standing(&mut rig).await;
+    parts.left_arm.took(1).await;
+    let arm = move_arm_joints::send_goal(
+        &rig.harness,
+        &left_arm_to_ready(1.0),
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        ANSWER_BUDGET,
+    )
+    .await
+    .expect("move_arm_joints answers");
+    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
+    arm.get_result(ANSWER_BUDGET).await.expect("a result");
+    let lifting = send_lift(
+        &rig,
+        &GoalRequestData {
+            joint_position: 0.1009,
+            ..c4_goal()
+        },
+    )
+    .await;
+    assert!(lifting.refusal.is_none(), "{:?}", lifting.refusal);
+    lifting.get_result(ANSWER_BUDGET).await.expect("a result");
+    let drive = rig.send_drive(&drive_goal(0.1, 0.2)).await;
+    assert!(drive.refusal.is_none(), "{:?}", drive.refusal);
+    rig.shutdown().await;
+}
+
+/// Wait until the base's leader reads `follow_state` in a drive_states.
+async fn follow_state_reads(
+    drive_states: &mut peppygen::mock::pairings::leader_base::drive_states::Subscription,
+    follow_state: &str,
+) {
+    tokio::time::timeout(ANSWER_BUDGET, async {
+        loop {
+            let state = drive_states
+                .next()
+                .await
+                .expect("drive_states receive")
+                .expect("drive_states open");
+            if state.follow_state == follow_state {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("drive_states read {follow_state}"));
+}
+
+// While the leader of drive_link streams, a move_lift is refused
+// leader_streaming; a move_lift admitted once the stream ends holds the base
+// from the leader, drive_states reading follower_goal, and once it ends the
+// base follows its leader again (criterion 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_lift_and_the_leader_of_the_base_refuse_each_other() {
+    use peppygen::mock::pairings::leader_base;
+    let (mut rig, _wheels, parts) = reporting(0.1).await;
+    standing(&mut rig).await;
+    let leader_base::Mock {
+        drive_setpoints,
+        mut drive_states,
+        ..
+    } = parts.leaders.base;
+    let leader = std::sync::Arc::new(drive_setpoints);
+    let lead = |leader: std::sync::Arc<leader_base::drive_setpoints::Publisher>| {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(50));
+            loop {
+                ticker.tick().await;
+                let still = leader_base::drive_setpoints::Message {
+                    frame: None,
+                    timestamp: None,
+                    linear_velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                };
+                if leader.publish(&still).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    let leading = lead(leader.clone());
+    follow_state_reads(&mut drive_states, "following").await;
+    let refused = send_lift(&rig, &c4_goal()).await;
+    let refusal = refused
+        .refusal
+        .expect("a move_lift while the leader streams");
+    assert_eq!(refusal.kind, move_lift::FailureKind::LeaderStreaming);
+    leading.abort();
+
+    let lifting = tokio::time::timeout(ANSWER_BUDGET, async {
+        loop {
+            let goal = send_lift(&rig, &c4_goal()).await;
+            match &goal.refusal {
+                None => return goal,
+                Some(refusal) if refusal.kind == move_lift::FailureKind::LeaderStreaming => {}
+                Some(refusal) => panic!("refused once the stream ends: {refusal:?}"),
+            }
+        }
+    })
+    .await
+    .expect("a move_lift is admitted once the leader's stream ends");
+    let leading = lead(leader);
+    follow_state_reads(&mut drive_states, "follower_goal").await;
+    lifting
+        .cancel_goal(ANSWER_BUDGET)
+        .await
+        .expect("the cancel answers");
+    lifting.get_result(ANSWER_BUDGET).await.expect("a result");
+    follow_state_reads(&mut drive_states, "following").await;
+    leading.abort();
+    rig.shutdown().await;
+}
