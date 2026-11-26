@@ -1,23 +1,21 @@
-//! The base_motion actions: each goal is parsed off the wire and refused with
-//! `rejected` for a value the base does not take, placed by the robot's tree
-//! and refused with the lookup's failure kind where the tree cannot place it,
-//! held to the floor plane and the base's limits, then admitted against the
-//! base's state ([`BaseStatus::admit`]), and handed with its claim on the
-//! base to the control loop, which runs it and ends it.
+//! The base_motion actions: each goal's generated request goes to
+//! base_control_core's goal, which parses it off the wire, places it by the
+//! robot's tree, holds it to the floor plane and the base's limits, and admits
+//! it against the base's state ([`goal::admit`]), each refusal in its failure
+//! kind; an admitted goal goes with its claim on the base to the control loop,
+//! which runs it and ends it.
 
 use std::sync::Arc;
 
 use base_control_core::config::BaseConfig;
 use base_control_core::control::{AcceptedGoal, Event};
-use base_control_core::failure::{Failure, FailureKind, TargetFailure};
+use base_control_core::failure::TargetFailure;
 use base_control_core::goal::{
-    DriveGoal, DriveRequest, GoalTarget, GoalVelocity, MoveGoal, MoveRequest, drive_fields,
-    drive_request, move_fields, move_request,
+    self, DriveGoal, DriveRequest, GoalTarget, GoalVelocity, MoveGoal, MoveRequest,
 };
-use base_control_core::status::{Admitted, BaseStatus};
-use base_control_core::transforms::odometry_frame;
+use base_control_core::status::BaseStatus;
 use control_core::move_slot::MoveSlot;
-use control_core::robot_tree::{Placer, Unplaced};
+use control_core::robot_tree::Placer;
 use control_core::sync::lock_ignoring_poison;
 use peppygen::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::{NodeRunner, Result};
@@ -27,14 +25,16 @@ use tracing::error;
 use crate::clock;
 use crate::port::{DriveContext, MoveContext, Port};
 
-fn rejected(reason: String) -> TargetFailure {
-    Failure::new(FailureKind::Rejected, reason).into()
-}
-
-/// A drive_base goal as base_control_core parses it, field for field.
-fn drive_goal(data: &drive_base::GoalRequestData) -> DriveGoal {
+/// A drive_base goal off the wire, its fields as base_control_core parses
+/// them, field for field, placed by `placer` and held to the base's limits
+/// ([`goal::drive`]).
+fn drive(
+    data: &drive_base::GoalRequestData,
+    config: &BaseConfig,
+    placer: &Placer,
+) -> std::result::Result<DriveRequest, TargetFailure> {
     let velocity = &data.velocity;
-    DriveGoal {
+    let request = DriveGoal {
         velocity: GoalVelocity {
             frame: velocity.frame.clone(),
             timestamp: velocity.timestamp,
@@ -43,13 +43,20 @@ fn drive_goal(data: &drive_base::GoalRequestData) -> DriveGoal {
         },
         hold_duration_s: data.hold_duration_s,
         settle_timeout_s: data.settle_timeout_s,
-    }
+    };
+    goal::drive(&request, config, placer)
 }
 
-/// A move_base goal as base_control_core parses it, field for field.
-fn move_goal(data: &move_base::GoalRequestData) -> MoveGoal {
+/// A move_base goal off the wire, its fields as base_control_core parses
+/// them, field for field, placed by `placer`, held to the floor plane and
+/// planned ([`goal::movement`]).
+fn movement(
+    data: &move_base::GoalRequestData,
+    config: &BaseConfig,
+    placer: &Placer,
+) -> std::result::Result<MoveRequest, TargetFailure> {
     let target = &data.target;
-    MoveGoal {
+    let request = MoveGoal {
         target: GoalTarget {
             frame: target.frame.clone(),
             timestamp: target.timestamp,
@@ -60,62 +67,8 @@ fn move_goal(data: &move_base::GoalRequestData) -> MoveGoal {
         settle_position_tolerance_m: data.settle_position_tolerance_m,
         settle_orientation_tolerance_rad: data.settle_orientation_tolerance_rad,
         settle_timeout_s: data.settle_timeout_s,
-    }
-}
-
-/// A drive_base goal off the wire: its fields, its velocity placed in the
-/// robot frame by `placer`, then held to the base's limits.
-fn drive(
-    data: &drive_base::GoalRequestData,
-    config: &BaseConfig,
-    placer: &Placer,
-) -> std::result::Result<DriveRequest, TargetFailure> {
-    let fields = drive_fields(&drive_goal(data), placer).map_err(rejected)?;
-    let placed = placer
-        .place_velocity_now(&fields.velocity)
-        .map_err(|e| Unplaced::of("the velocity", &e))?;
-    drive_request(fields, placed, &config.axes).map_err(rejected)
-}
-
-/// A move_base goal off the wire: its fields, its target placed by `placer` in
-/// odom and in the robot frame, then held to the floor plane and planned.
-fn movement(
-    data: &move_base::GoalRequestData,
-    config: &BaseConfig,
-    placer: &Placer,
-) -> std::result::Result<MoveRequest, TargetFailure> {
-    let fields =
-        move_fields(&move_goal(data), placer, config.move_axes.finest).map_err(rejected)?;
-    let unplaced = |e| Unplaced::of("the target", &e);
-    let in_odometry = placer
-        .place_in_now(&fields.target, &odometry_frame())
-        .map_err(unplaced)?
-        .value;
-    let from_robot = placer.place_now(&fields.target).map_err(unplaced)?.value;
-    move_request(
-        fields,
-        in_odometry,
-        from_robot,
-        &config.move_axes,
-        config.rotate_to_heading_min_angle_rad,
-    )
-    .map_err(rejected)
-}
-
-/// The goal's request parsed and placed by `place`, then the base's move slot
-/// claimed for it, or the refusal. The odometry the robot's tree places by is
-/// read before the placement, and the goal is admitted on it: the control
-/// loop fails a goal whose odometry started over since
-/// ([`BaseStatus::odometry_start`]).
-fn admit<R>(
-    place: impl FnOnce() -> std::result::Result<R, TargetFailure>,
-    status: &BaseStatus,
-    slot: &MoveSlot,
-) -> std::result::Result<(R, Admitted), TargetFailure> {
-    let placed_by = status.odometry_start();
-    let request = place()?;
-    let admitted = status.admit(clock::now_ns().ok(), placed_by, slot)?;
-    Ok((request, admitted))
+    };
+    goal::movement(&request, config, placer)
 }
 
 /// Expose the action `$action` as `$fn_name`: parse and place each goal with
@@ -146,7 +99,12 @@ macro_rules! goal_runner {
                 let accepted = handle
                     .handle_goal_next_request(|request| {
                         Ok(
-                            match admit(|| parse(&request.data, &config, &placer), &status, &slot) {
+                            match goal::admit(
+                                || parse(&request.data, &config, &placer),
+                                &status,
+                                &slot,
+                                clock::now_ns,
+                            ) {
                                 Ok(goal) => {
                                     *lock_ignoring_poison(&admitted) = Some(goal);
                                     $action::GoalDecision::accept()
