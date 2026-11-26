@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use arm_control_core::bringup::{self, Bringup, BringupError, NodeEnds};
 use arm_control_core::config::{ArmLaunch, ConfigError};
 use arm_control_core::coordinator;
+use arm_control_core::lift::{Lift, NoLift};
 use arm_control_core::robot::{self, ARMS};
 use arm_control_core::types::limb_names;
 use arm_control_core::upstream::UpstreamMode;
@@ -219,6 +220,9 @@ fn run(
         stamping,
         limits,
         bases,
+        // An OpenArm stands on a fixed body, which carries no lift: the
+        // robot's identity refuses a model of any other body.
+        lift: _,
         meshes,
         ends,
     } = bringup::bringup(driven, &launch, clock::now_ns, SystemTime::now())?;
@@ -287,6 +291,7 @@ fn run(
                 governor,
                 planners,
                 channels,
+                None::<Lift<NoLift>>,
                 request_rx,
                 path_checks,
                 config_rx,
