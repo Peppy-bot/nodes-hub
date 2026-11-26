@@ -83,7 +83,7 @@ async fn boots_clean_with_empty_zero_or_more_slots() -> peppygen::Result<()> {
     // The OpenArm on its table stands on no mobile base: the panel draws no
     // drive controls, refuses the page's, and sends nothing on the base slot.
     assert!(snapshot["drive"].is_null(), "no base on {}", helpers::MODEL);
-    ws.send_text(r#"{"cmd":"drive_controls","x":1,"y":0,"turn":0,"change":0}"#)
+    ws.send_text(r#"{"cmd":"drive_controls","x":1,"y":0,"turn":0,"lift":1,"change":0}"#)
         .await
         .expect("send drive_controls");
     ws.snapshot_until(Duration::from_secs(10), "no base to drive", |s| {
