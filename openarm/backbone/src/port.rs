@@ -20,10 +20,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use arm_control_core::outputs::{LimbStateSnapshot, Outputs, Publishers};
+use arm_control_core::outputs::{LimbStateSnapshot, Outputs, Publishers, Stamping};
 use arm_control_core::robot::ARMS;
 use arm_control_core::streams::GripperState;
-use arm_control_core::transforms::JointTransforms;
 use arm_control_core::types::limb_names;
 use control_core::geometry::pose_arrays;
 use control_core::port::PortError;
@@ -42,8 +41,6 @@ use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
 use tracing::error;
-
-use crate::clock;
 
 /// A joint vector slot: `joint_setpoints` downstream and `joint_states`
 /// upstream share this schema.
@@ -275,12 +272,12 @@ pub struct Port {
 }
 
 /// The coordination loop's outputs, each publisher declared on `runner`, each
-/// message stamped on the runtime clock, the transforms of each snapshot
-/// worked out by `joint_transforms` and taken into `tree` as this instance
+/// message stamped and worked out as the arms' bringup gives in `stamping`,
+/// the transforms of each snapshot taken into `tree` as this instance
 /// publishes them: its core node and its instance id.
 pub async fn publishers(
     runner: &NodeRunner,
-    joint_transforms: JointTransforms,
+    stamping: Stamping,
     tree: Arc<RobotTree>,
 ) -> peppygen::Result<Publishers<Port>> {
     let processor = runner.processor();
@@ -378,13 +375,7 @@ pub async fn publishers(
         core_node: processor.bound_core_node().to_owned(),
         instance_id: processor.bound_instance_id().to_owned(),
     };
-    Ok(Publishers::new(
-        port,
-        clock::now_ns,
-        joint_transforms,
-        tree,
-        measured_by,
-    ))
+    Ok(Publishers::new(port, stamping, tree, measured_by))
 }
 
 impl Outputs for Port {

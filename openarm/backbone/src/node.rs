@@ -216,7 +216,7 @@ fn run(
         path_checks,
         governor_config: config_rx,
         run_config,
-        transforms: joint_transforms,
+        stamping,
         limits,
         bases,
         meshes,
@@ -281,7 +281,7 @@ fn run(
         let coordinating = runner.clone();
         let stopping = token.clone();
         set.spawn(async move {
-            let publishers = port::publishers(&coordinating, joint_transforms, tree).await?;
+            let publishers = port::publishers(&coordinating, stamping, tree).await?;
             coordinator::run(
                 publishers,
                 governor,
