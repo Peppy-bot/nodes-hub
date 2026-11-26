@@ -1,8 +1,9 @@
 //! The lift on the wall clock: what describe_lift answers, move_lift's refusals
 //! in lift_motion's order, alone and two at once, a move that completes with
-//! lift_states, limb_states and the lift's transform at one time, a stop of a
-//! move, a move sent on the result of the last, the refusals between the lift's
-//! goals and the arms', and the governor at both ends of the lift.
+//! lift_states, limb_states and the lift's transform at one time, the stops of
+//! a move before and once the lift moved, a move sent on the result of the
+//! last, the refusals between the lift's goals and the arms', and the governor
+//! at both ends of the lift.
 
 use peppygen::exposed_actions::lift_motion::move_lift::GoalRequestData;
 use peppygen::fixtures::exposed_actions::base_motion::drive_base;
@@ -151,6 +152,27 @@ async fn base_mode_reads(rig: &mut Rig, mode: &str) {
 /// move_lift's hold of the base reads it.
 async fn standing(rig: &mut Rig) {
     base_mode_reads(rig, "standing").await;
+}
+
+/// Wait for a lift_states that reports the lift at `position` (m).
+async fn lift_reads(rig: &mut Rig, position: f64) {
+    tokio::time::timeout(ANSWER_BUDGET, async {
+        loop {
+            let state = rig
+                .harness
+                .emitted
+                .lift_state_lift_states
+                .next()
+                .await
+                .expect("lift_states receive")
+                .expect("lift_states open");
+            if state.joint_position == position {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("lift_states report the lift at {position} m"));
 }
 
 // describe_lift answers the platform's lift before the robot is ready: its
@@ -993,5 +1015,79 @@ async fn of_two_refusals_of_the_limbs_and_the_base_the_earlier_refuses() {
         .await
         .expect("the cancel answers");
     gripping.get_result(ANSWER_BUDGET).await.expect("a result");
+    rig.shutdown().await;
+}
+
+/// How far (m) behind its command the lift's follower reports in a test of
+/// a lift that lags its command.
+const LAG_M: f64 = 0.002;
+
+/// The factor by which the low-pass filter of the published velocities
+/// carries its last value into a tick of no step, as control_core's
+/// LowPassFilter sets it from its cutoff and the loop's period.
+fn velocity_filter_carry() -> f64 {
+    1.0 / (1.0 + CONTROL_PERIOD_S * std::f64::consts::TAU * helpers::VELOCITY_FILTER_CUTOFF_HZ)
+}
+
+// A stop once the lift moved ends the move cancelled for the stop and names
+// the lift, and the lift holds where it measures (criteria 5 and 11,
+// lift_motion :14): its command steps from the last of the plan to the
+// position the lift measured at the stop and stays there, the result gives
+// that position, and each step of the hold asks the filtered rate of no step,
+// the last velocity carried by the filter's factor a tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_once_the_lift_moved_holds_it_where_it_measures() {
+    let (mut rig, _wheels, parts) = reporting(0.1).await;
+    standing(&mut rig).await;
+    let goal = send_lift(&rig, &c4_goal()).await;
+    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
+    parts.lift.stands(|at| at[0] >= 0.1 + LAG_M).await;
+    let commanded = parts.lift.positions.borrow()[0];
+    let measured = commanded - LAG_M;
+    parts.lift.report_at(vec![measured]);
+    lift_reads(&mut rig, measured).await;
+    assert_eq!(rig.stop("the operator asked").await, ["lift"]);
+    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+    let move_lift::ResultOutcome::Cancelled { reason, data } = result.outcome else {
+        panic!("the stop cancels the move: {:?}", result.outcome);
+    };
+    assert_eq!(reason, "stopped: the operator asked");
+    assert_eq!(data.final_joint_position, measured);
+
+    let replied = parts.lift.received().len();
+    parts.lift.took(replied + 3).await;
+    let commands: Vec<f64> = parts
+        .lift
+        .received()
+        .iter()
+        .map(|command| command[0])
+        .collect();
+    let rates: Vec<f64> = parts.lift.rates().iter().map(|rate| rate[0]).collect();
+    let last_of_the_plan = commands
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(index, _)| index)
+        .expect("a setpoint");
+    let held = &commands[last_of_the_plan..];
+    assert!(
+        held.windows(2).all(|pair| pair[1] <= pair[0]),
+        "the hold steps back to the measured position: {held:?}"
+    );
+    assert_eq!(commands.last().copied(), Some(measured), "{held:?}");
+    assert!(
+        rates[last_of_the_plan] > 0.0,
+        "the plan raises the lift: {rates:?}"
+    );
+    let carry = velocity_filter_carry();
+    for (step, pair) in rates[last_of_the_plan..].windows(2).enumerate() {
+        assert!(
+            (pair[1] - carry * pair[0]).abs() <= 1e-12 * pair[0].abs(),
+            "hold step {step}: {} after {}, the filtered rate of no step is {}",
+            pair[1],
+            pair[0],
+            carry * pair[0]
+        );
+    }
     rig.shutdown().await;
 }
