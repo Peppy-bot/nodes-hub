@@ -25,7 +25,8 @@ use robot_description::PerArm;
 use tokio::sync::mpsc;
 use tracing::error;
 
-use crate::actions::{Generated, goal_end};
+use crate::actions::goal_end;
+use crate::generated::Generated;
 
 /// The fields of a `move_gripper` goal, as the admission takes them.
 fn gripper_goal_fields(d: &move_gripper::GoalRequestData) -> GripperGoalFields<'_> {
