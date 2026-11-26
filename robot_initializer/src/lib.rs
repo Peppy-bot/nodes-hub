@@ -71,7 +71,9 @@ pub async fn setup_with_clock<C: StandClock>(
     identity::serve(identity.clone(), runner.clone());
     description::serve(model, runner.clone());
     guide::serve(Guide::of(&description), runner.clone());
-    sensors::serve(SensorMounts::of(&description), runner.clone());
+    let mounts =
+        SensorMounts::of(&description).map_err(|refusal| refused(format!("lift: {refusal}")))?;
+    sensors::serve(mounts, runner.clone());
     static_transforms::publish(&description, &runner).await?;
     match join::scene(&identity, &description, &params.placement, &runner, clock).await? {
         Joined::OwnHardware | Joined::Standing => readiness::serve(runner, model.id()),
