@@ -36,13 +36,13 @@ long): the messages of the publishers bound to its `other_transforms` link,
 the robot's initializer with the model's fixed joints, and the transforms it
 publishes itself, odom to base_footprint and its wheel joints, each taken into
 the tree as it publishes them (`follow.rs` follows the others, and
-base_control_core's control loop takes its own). Each goal and each setpoint is placed by the
-tree, waiting up to `lookup_timeout_s` on the node's clock for it
-(control_core's `Placer`): a move_base target in odom and in the robot frame,
-where its frame stands at the latest time or, at a timestamp, where it stood
-then, through the root of its frame's chain; a drive_base velocity and each
-drive_link setpoint in the robot frame, by the place of their frame there at
-their own time, so a velocity in the robot frame stands in it at any time.
+base_control_core's control loop takes its own). Each goal and each setpoint
+is placed by the tree, waiting up to `lookup_timeout_s` on the node's clock
+for it (control_core's `Placer`): a move_base target in odom and in the robot
+frame, where its frame stands at the latest time or, at a timestamp, where it
+stood then, through the root of its frame's chain; a drive_base velocity and
+each drive_link setpoint in the robot frame, by the place of their frame there
+at their own time, so a velocity in the robot frame stands in it at any time.
 
 ```text
    leader_base (drive_link, follower, one leader)         base_motion: drive_base, move_base
@@ -61,13 +61,14 @@ their own time, so a velocity in the robot frame stands in it at any time.
 
 ## The step
 
-base_control_core's `control::run` owns the loop. It takes every event in arrival order: a wheel
-measurement, a leader's setpoint, an accepted goal and a robot stop. After
-each, and at each poll of one step of wall time, it reads the node's clock
-(`peppygen::clock`, the simulation's clock in a simulation) and runs every step
-that is due. Steps fall on whole multiples of `1 / smoothing_frequency_hz` of
-that clock, so a slow or paused simulation steps on its own time, and a loop
-that catches up several steps runs each at its own time. Each step, in order:
+base_control_core's `control::run` owns the loop. It takes every event in
+arrival order: a wheel measurement, a leader's setpoint, an accepted goal and
+a robot stop. After each, and at each poll of one step of wall time, it reads
+the node's clock (`peppygen::clock`, the simulation's clock in a simulation)
+and runs every step that is due. Steps fall on whole multiples of `1 /
+smoothing_frequency_hz` of that clock, so a slow or paused simulation steps on
+its own time, and a loop that catches up several steps runs each at its own
+time. Each step, in order:
 
 1. **The wheels**: the step judges them at its time. They are silent before
    their first measurement and while their newest measurement, by its stamp,
@@ -118,10 +119,10 @@ odometry started over`.
 
 ## The follower
 
-The node follows its one leader of drive_link by the arrival of each
-setpoint on the node's clock (base_control_core's `follower`). The leader streams from each
-setpoint that arrives until more than 0.5 s pass with no setpoint. The base
-follows the leader's setpoints while no hold keeps the base from it; a
+The node follows its one leader of drive_link by the arrival of each setpoint
+on the node's clock (base_control_core's `follower`). The leader streams from
+each setpoint that arrives until more than 0.5 s pass with no setpoint. The
+base follows the leader's setpoints while no hold keeps the base from it; a
 setpoint that arrives during a hold is dropped, and counts for every 0.5 s
 rule. Three holds keep the base from the leader, and `drive_states` names the
 first that holds in its `follow_state`:
@@ -190,23 +191,23 @@ wheels each at `linear_limits.rest_velocity` as the odometry reads it
 (base_control_core's `config::RestBounds` and `rest`).
 
 The node publishes the transforms it measures on `transforms`, each set in a
-message of its own (base_control_core's `transforms`). Before each `base_states` goes the
-transform odom to base_footprint at the pose the state reports, under the
-state's stamp and started at its `odometry_start_timestamp`, so it starts over
-with each epoch. The robot's tree takes it first, and the goals are placed by
-that odometry from then: a goal sent on a `base_states` is placed by the
-odometry it reports, and a goal placed by an odometry before a start-over
-fails as the loop takes it. At each measurement the odometry takes go the
-transforms of the two wheel joints, each wheel's link at its joint's origin
-turned about its axle by its measured angle, under the measurement's stamp and
-started when the node started, so an epoch that starts over leaves their
-start. The model's fixed joints are the robot initializer's: the node
-publishes nothing on `static_transforms`.
+message of its own (base_control_core's `transforms`). Before each
+`base_states` goes the transform odom to base_footprint at the pose the state
+reports, under the state's stamp and started at its
+`odometry_start_timestamp`, so it starts over with each epoch. The robot's
+tree takes it first, and the goals are placed by that odometry from then: a
+goal sent on a `base_states` is placed by the odometry it reports, and a goal
+placed by an odometry before a start-over fails as the loop takes it. At each
+measurement the odometry takes go the transforms of the two wheel joints, each
+wheel's link at its joint's origin turned about its axle by its measured
+angle, under the measurement's stamp and started when the node started, so an
+epoch that starts over leaves their start. The model's fixed joints are the
+robot initializer's: the node publishes nothing on `static_transforms`.
 
 ## Goals
 
 The handlers check each goal in base_motion's order (base_control_core's
-`goal`, and `actions.rs`):
+`goal`):
 they refuse a value the base does not take with `rejected`; place the goal by
 the robot's tree, refusing one the tree cannot place with the kind of the
 lookup, `unknown_frame`, `no_chain`, `extrapolation` or `broken_tree`; refuse
@@ -237,18 +238,18 @@ reached 0, its message giving the base's velocity then.
 
 `move_base` takes a target, which it places in odom at acceptance and steers
 to there, settle tolerances no finer than the base takes, and a duration and a
-settle timeout from 0 to 60 s (base_control_core's `move_control`). The plan times, from where
-the robot frame stands at acceptance, the turn toward the target, the drive
-ahead and the turn to the target's heading, each turn the shorter way, as the
-fastest moves describe_base's limits allow at the speed of the way each leg
-goes, and scales each leg's speed to take the requested duration. The node
-takes a base that drives ahead and turns both ways: `linear_limits`'
-max_velocity above 0, and `angular_limits`' min_rate below 0 and max_rate
-above 0. A move whose plan takes longer than 60 s, as the fastest move to a
-far target does on a slow base, is refused, the refusal giving its time and
-saying to split it into moves to nearer targets. Each step steers on the
-odometry and the limiter's velocity: a turn as Nav2's Spin turns, a drive as
-Nav2's DriveOnHeading drives, ramping from the limiter's velocity, where
+settle timeout from 0 to 60 s (base_control_core's `move_control`). The plan
+times, from where the robot frame stands at acceptance, the turn toward the
+target, the drive ahead and the turn to the target's heading, each turn the
+shorter way, as the fastest moves describe_base's limits allow at the speed of
+the way each leg goes, and scales each leg's speed to take the requested
+duration. The node takes a base that drives ahead and turns both ways:
+`linear_limits`' max_velocity above 0, and `angular_limits`' min_rate below 0
+and max_rate above 0. A move whose plan takes longer than 60 s, as the fastest
+move to a far target does on a slow base, is refused, the refusal giving its
+time and saying to split it into moves to nearer targets. Each step steers on
+the odometry and the limiter's velocity: a turn as Nav2's Spin turns, a drive
+as Nav2's DriveOnHeading drives, ramping from the limiter's velocity, where
 DriveOnHeading ramps from its own last command, each braking at the speed from
 which the limiter's steps stop the base on the end of its leg, and each at
 least its floor: the node's `min_turn_rate_rad_s`, Spin's min_rotational_vel,
@@ -261,46 +262,44 @@ that way. The node refuses a way the base moves whose fastest speed lies above
 `angular_limits`' min_rate and max_rate. A leg ends on its measured progress,
 as Spin and DriveOnHeading end: a turn once less than 1e-6 rad of it remains
 on the odometry, Spin's end, and a drive once the odometry has covered its
-distance along the heading. The drive goes the way the
-limiter moves the base, and toward the target from rest. At its end a leg
-commands 0 on its axis, and the limiter brings the base to rest at the
-deceleration. A leg on its stopping speed stops on its end, and a leg at its
-floor passes its end by at most one step at the floor and the limiter's stop
-from the floor, the overshoot bound of its axis. The drive starts when its
-target lies ahead, and the base turns toward the target otherwise. The drive
-turns toward the target again once the target's bearing leaves its aim: the
-orientation tolerance, at least twice the finest orientation tolerance and
-at most the node's `rotate_to_heading_min_angle_rad`, as Nav2's regulated
-pure pursuit's rotate_to_heading_min_angle. A turn toward the target passes
-its end by at most the finest orientation tolerance, so an aim of twice that
-leaves the drive a bearing it holds. A leg that ends with the base outside
-the tolerances starts again from where the base stands. The finest tolerances
-the node takes are the overshoot bounds at the floors and the limiter: a
-position tolerance of at least the drive's, and an orientation tolerance of
-at least the turn's and at least 1e-6 rad, Spin's end. A finer one, below the
-finest by more than 1e-9 of it, is refused with `rejected`, the message
-naming the finest to 9 significant digits, and so is an orientation
-tolerance below 1e-6 rad by any amount. A base at rest outside its
-tolerances so has a leg that runs and moves the base, and each leg that ends
-comes to rest within its tolerance of its end. A drive comes to rest within
-its overshoot bound past its end, so a base that drives backward backs up
-only to a target that lies behind it past that bound, as after a move that
-starts while the base still rolls, and turns toward a target it passed
-abeam. The node refuses a turn whose overshoot bound lies past 0.25 rad,
-Nav2's default goal yaw tolerance (nav2_controller's SimpleGoalChecker), the
-refusal naming what shortens it. Measured on sweeps over targets and limits,
-a turn toward the target and the drive then close to about the finest
-position tolerance over the cosine of the finest orientation tolerance, at
-most 1.032 times the finest position tolerance within 0.25 rad, and the
-moves settle. These bounds hold on odometry that gives the pose of the
-current step. On odometry that lags by one step, a leg at its floor comes
-one step at the floor farther past its end, `min_turn_rate_rad_s` times the
+distance along the heading. The drive goes the way the limiter moves the base,
+and toward the target from rest. At its end a leg commands 0 on its axis, and
+the limiter brings the base to rest at the deceleration. A leg on its stopping
+speed stops on its end, and a leg at its floor passes its end by at most one
+step at the floor and the limiter's stop from the floor, the overshoot bound
+of its axis. The drive starts when its target lies ahead, and the base turns
+toward the target otherwise. The drive turns toward the target again once the
+target's bearing leaves its aim: the orientation tolerance, at least twice the
+finest orientation tolerance and at most the node's
+`rotate_to_heading_min_angle_rad`, as Nav2's regulated pure pursuit's
+rotate_to_heading_min_angle. A turn toward the target passes its end by at
+most the finest orientation tolerance, so an aim of twice that leaves the
+drive a bearing it holds. A leg that ends with the base outside the tolerances
+starts again from where the base stands. The finest tolerances the node takes
+are the overshoot bounds at the floors and the limiter: a position tolerance
+of at least the drive's, and an orientation tolerance of at least the turn's
+and at least 1e-6 rad, Spin's end. A finer one, below the finest by more than
+1e-9 of it, is refused with `rejected`, the message naming the finest to 9
+significant digits, and so is an orientation tolerance below 1e-6 rad by any
+amount. A base at rest outside its tolerances so has a leg that runs and moves
+the base, and each leg that ends comes to rest within its tolerance of its
+end. A drive comes to rest within its overshoot bound past its end, so a base
+that drives backward backs up only to a target that lies behind it past that
+bound, as after a move that starts while the base still rolls, and turns
+toward a target it passed abeam. The node refuses a turn whose overshoot bound
+lies past 0.25 rad, Nav2's default goal yaw tolerance (nav2_controller's
+SimpleGoalChecker), the refusal naming what shortens it. Measured on sweeps
+over targets and limits, a turn toward the target and the drive then close to
+about the finest position tolerance over the cosine of the finest orientation
+tolerance, at most 1.032 times the finest position tolerance within 0.25 rad,
+and the moves settle. These bounds hold on odometry that gives the pose of the
+current step. On odometry that lags by one step, a leg at its floor comes one
+step at the floor farther past its end, `min_turn_rate_rad_s` times the
 limiter's step for a turn, and the base may need a coarser tolerance to
-settle.
-The move completes once, at or after its planned end, the base rests within
-both tolerances, and fails with `timeout` at the settle timeout after the
-planned end. The message gives how far the base stands from the target, each
-tolerance it stands past, and what to do by how the base stands: a longer
+settle. The move completes once, at or after its planned end, the base rests
+within both tolerances, and fails with `timeout` at the settle timeout after
+the planned end. The message gives how far the base stands from the target,
+each tolerance it stands past, and what to do by how the base stands: a longer
 `settle_timeout_s`, or looser tolerances, for a base that has not come to
 rest; a clear way for one that rests while move_base has driven it through
 base_state's 0.2 s of rest, as an obstacle holds it; a longer
