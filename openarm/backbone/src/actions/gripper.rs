@@ -5,7 +5,6 @@
 //! coordinator with its generated context, which the coordinator ends
 //! ([`MoveGripperContext`]).
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use arm_control_core::actions::gripper::{
@@ -14,6 +13,7 @@ use arm_control_core::actions::gripper::{
 use arm_control_core::actions::{GRIPPER_WORDS, admit_limb};
 use arm_control_core::failure::{Failure, FailureKind};
 use arm_control_core::gripper_move::{EffortCap, GripperGoal, GripperReply, MoveGripperContext};
+use arm_control_core::liveness::SharedReadiness;
 use arm_control_core::planner::GoalEnd;
 use arm_control_core::robot::ARMS;
 use arm_control_core::streams::LeaderActivity;
@@ -75,7 +75,7 @@ pub async fn run_move_gripper(
     runner: Arc<NodeRunner>,
     goal_txs: PerArm<mpsc::Sender<GripperGoal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
-    fresh: PerArm<Arc<AtomicBool>, ARMS>,
+    readiness: PerArm<SharedReadiness, ARMS>,
     activity: PerArm<LeaderActivity, ARMS>,
 ) -> Result<()> {
     let mut handle = move_gripper::ActionHandle::expose(&runner).await?;
@@ -88,7 +88,7 @@ pub async fn run_move_gripper(
                     .and_then(|request| {
                         let arm = request.arm;
                         let move_slot = admit_limb(
-                            &fresh[arm],
+                            &readiness[arm],
                             &activity[arm],
                             &move_slots[arm],
                             &GRIPPER_WORDS,
