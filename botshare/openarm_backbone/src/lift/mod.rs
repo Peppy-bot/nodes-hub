@@ -1,10 +1,13 @@
 //! The lift that carries the arms, as this backbone runs it: robot_description's
 //! lift of the robot's model ([`LiftModel`]), whose part name is the link id of
 //! the lift's pairing slot ([`LIFT_NAME`]) and whose step is the least spacing
-//! between its named states; the run of its goals in arm_control_core's
+//! between its named states; the admission of its goals (`admission`) and
+//! their handler (`action`), the run of its goals in arm_control_core's
 //! coordination loop (`run`), its sends (`port`) and its measured state
 //! (`streams`).
 
+pub mod action;
+pub mod admission;
 pub mod port;
 pub mod run;
 pub mod streams;

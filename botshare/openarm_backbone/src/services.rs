@@ -1,5 +1,6 @@
 //! The services the backbone answers: what the base is (describe_base), from
-//! the parameters and the robot's model, and the robot stop of robot_stop,
+//! the parameters and the robot's model, what the lift is (describe_lift),
+//! from the robot's model, and the robot stop of robot_stop,
 //! which the base's control loop and the arms' coordination loop, which runs
 //! the lift too, carry out together.
 
@@ -16,6 +17,7 @@ use control_core::serving;
 use control_core::sync::wait_for;
 use peppygen::NodeRunner;
 use peppygen::exposed_services::base_state::describe_base;
+use peppygen::exposed_services::lift_state::describe_lift;
 use peppygen::exposed_services::robot_stop::stop;
 use peppygen::paired_topics::base::joint_setpoints;
 use peppylib::runtime::CancellationToken;
@@ -23,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
 use crate::base::port::Port;
+use crate::lift::LiftModel;
 
 /// The base's part name: the link id of its wheels' pairing slot, the name
 /// describe_base answers and the name a robot stop answers when it stopped
@@ -73,6 +76,40 @@ pub async fn serve_describe_base(runner: Arc<NodeRunner>, config: Arc<BaseConfig
     let token = runner.cancellation_token().clone();
     serving::serve("describe_base", token.cancelled(), || {
         describe_base::handle_requests(&runner, |_request| Ok(base_description(&config)))
+    })
+    .await;
+}
+
+/// What describe_lift answers: the lift's name, its joint, its limits and its
+/// named states, from the robot's model, and its step, the least spacing
+/// between adjacent named states.
+fn lift_description(lift: &LiftModel) -> describe_lift::Response {
+    let model = lift.lift();
+    describe_lift::Response::new(
+        model.name.clone(),
+        model.joint.clone(),
+        model.lower,
+        model.upper,
+        model.max_velocity,
+        model.max_effort,
+        model
+            .named_states
+            .as_slice()
+            .iter()
+            .map(|state| describe_lift::ResponseNamedStatesItem {
+                name: state.name.clone(),
+                joint_position: state.joint_position,
+            })
+            .collect(),
+        lift.step_length(),
+    )
+}
+
+/// Serve describe_lift until the node cancels.
+pub async fn serve_describe_lift(runner: Arc<NodeRunner>, lift: Arc<LiftModel>) {
+    let token = runner.cancellation_token().clone();
+    serving::serve("describe_lift", token.cancelled(), || {
+        describe_lift::handle_requests(&runner, |_request| Ok(lift_description(&lift)))
     })
     .await;
 }
