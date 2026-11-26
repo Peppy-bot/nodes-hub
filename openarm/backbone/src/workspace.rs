@@ -30,7 +30,7 @@ use workspace_core::reach::{self as rule, ArmSolver, Attempt, Solves, Unobstruct
 use workspace_core::surface_block::ArmBodies;
 use workspace_core::{Camera, CameraFacts, Depth, Limits, REACH_TOLERANCE, Reach};
 
-use arm_control_core::robot::{ARMS, LIMBS};
+use arm_control_core::robot::{ARMS, arm_name};
 
 /// Why the design gives the workspace no one perception camera it can place.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -308,7 +308,7 @@ impl ArmSolver for DesignSolver<'_> {
 
     fn arm_names(&self) -> Vec<String> {
         PerArm::<(), ARMS>::ids()
-            .map(|arm| LIMBS.arm_name(arm).to_owned())
+            .map(|arm| arm_name(arm).to_owned())
             .collect()
     }
 
@@ -513,7 +513,7 @@ mod tests {
         let target = [0.30, 0.0, 0.45];
         let arms = arms(V2);
         for arm in PerArm::<(), ARMS>::ids() {
-            let (model, name) = (&arms[arm], LIMBS.arm_name(arm));
+            let (model, name) = (&arms[arm], arm_name(arm));
             let mut solved_directions = Vec::new();
             for orientation in GraspOrientation::all() {
                 let Some(solution) =
@@ -729,7 +729,7 @@ mod tests {
         assert_eq!(
             workspace.reach(target),
             Reach::Reached {
-                arm: LIMBS.arm_name(LEFT).to_owned()
+                arm: arm_name(LEFT).to_owned()
             }
         );
     }
@@ -740,14 +740,7 @@ mod tests {
         let reaches =
             [[0.30, 0.2, 0.45], [0.30, -0.2, 0.45], [0.30, 0.0, 0.45]].map(|point| v2.reach(point));
         let arms = reaches.each_ref().map(Reach::arm);
-        assert_eq!(
-            arms,
-            [
-                LIMBS.arm_name(LEFT),
-                LIMBS.arm_name(RIGHT),
-                LIMBS.arm_name(LEFT)
-            ]
-        );
+        assert_eq!(arms, [arm_name(LEFT), arm_name(RIGHT), arm_name(LEFT)]);
     }
 
     #[test]
