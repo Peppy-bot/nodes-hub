@@ -586,7 +586,8 @@ mod tests {
     }
 
     /// The loop of the tests around a run: the lift's follower stands at
-    /// each command, and the guard lets each command through.
+    /// each command, and the guard lets each command through, or holds it
+    /// where it stood while `guard_holds`.
     struct Loop {
         run: LiftRun<TestBase>,
         base: TestBase,
@@ -596,6 +597,7 @@ mod tests {
         seen: Arc<Mutex<Vec<(Seen, bool)>>>,
         /// Every command the loop sent, in order.
         sent: Vec<LiftCommand>,
+        guard_holds: bool,
     }
 
     impl Loop {
@@ -610,6 +612,7 @@ mod tests {
                 cancel: Arc::default(),
                 seen: Arc::default(),
                 sent: Vec::new(),
+                guard_holds: false,
             }
         }
 
@@ -641,8 +644,8 @@ mod tests {
         }
 
         /// One tick at `now_ns`, with `arrived` and `verdict`: the step the
-        /// run asks for, the command sent as the guard lets it through and
-        /// the reply of a goal that ends.
+        /// run asks for, the command sent as the guard lets it through or
+        /// holds it, and the reply of a goal that ends.
         async fn tick(
             &mut self,
             now_ns: Option<i64>,
@@ -661,9 +664,17 @@ mod tests {
                 verdict,
             });
             let sent = step.command.map(|command| {
-                self.sent.push(command);
+                let position = if self.guard_holds {
+                    self.commanded
+                } else {
+                    command.position
+                };
+                self.sent.push(LiftCommand {
+                    position,
+                    ..command
+                });
                 LiftSent {
-                    command: command.position,
+                    command: position,
                     wanted: command.position,
                 }
             });
@@ -931,6 +942,79 @@ mod tests {
         let jittered = loop_ticks(1_200_000_000, |index| [0, 4_000_000, -3_000_000][index % 3]);
         let (_, jittering) = chase_under(target, duration, &jittered, |tick| tick).await;
         assert_chases_onto(&jittering, &jittered, target, end_ns + 4_000_000);
+    }
+
+    // A command the guard holds short resumes the plan from where it stood
+    // once let through, at most max_velocity times the period a tick: below
+    // max_velocity the plan makes up the held ticks, and the command stands
+    // on the target within one tick of the planned end.
+    #[tokio::test]
+    async fn a_held_command_resumes_the_plan_from_where_it_stood() {
+        let target = 0.009;
+        let end_ns = START_NS + PERIOD_NS + 1_000_000_000;
+        let ticks = loop_ticks(1_200_000_000, |_| 0);
+        let held = 20..30;
+        let mut sim = Loop::at(0.0);
+        let (goal, _slot) = sim.goal(
+            target,
+            Duration::from_secs(1),
+            0.001,
+            Duration::from_secs(1),
+        );
+        sim.take_and_pass(goal, START_NS).await;
+        let mut commands = Vec::new();
+        for (index, &tick_ns) in ticks.iter().enumerate() {
+            sim.guard_holds = held.contains(&index);
+            sim.tick(Some(tick_ns), None, None).await;
+            commands.push(sim.commanded);
+        }
+        let stood = commands[held.start - 1];
+        assert!(
+            commands[held.clone()]
+                .iter()
+                .all(|&command| command == stood),
+            "{commands:?}"
+        );
+        assert!(
+            (commands[held.end] - stood - STEP_M).abs() < 1e-15,
+            "the first step past the hold runs at max_velocity: {}",
+            commands[held.end] - stood
+        );
+        assert_chases_onto(&commands, &ticks, target, end_ns);
+    }
+
+    // The plan's commands ask the lift for their step's rate, and the
+    // commands of the idle lift, of the check and of the hold after an end
+    // are hold steps, which ask for the filtered rate of no step.
+    #[tokio::test]
+    async fn the_plans_commands_ask_their_rate_and_every_other_is_a_hold_step() {
+        let holds = |step: LiftStep| step.command.map(|command| command.holds);
+        let mut sim = Loop::at(0.0);
+        let mut now = START_NS;
+        assert_eq!(holds(sim.tick(Some(now), None, None).await), Some(true));
+        let (goal, _slot) = sim.goal(0.1, Duration::ZERO, 0.001, Duration::from_secs(1));
+        now += PERIOD_NS;
+        assert_eq!(
+            holds(sim.tick(Some(now), Some(goal), None).await),
+            Some(true)
+        );
+        now += PERIOD_NS;
+        assert_eq!(
+            holds(sim.tick(Some(now), None, Some(Ok(()))).await),
+            Some(false)
+        );
+        for _ in 0..5 {
+            now += PERIOD_NS;
+            assert_eq!(holds(sim.tick(Some(now), None, None).await), Some(false));
+        }
+        sim.measured = Some(sim.commanded - 2.0 * STEP_M);
+        *sim.cancel.lock().expect("no panic") = Some("cancelled by its caller".into());
+        while sim.seen().is_empty() {
+            now += PERIOD_NS;
+            assert_eq!(holds(sim.tick(Some(now), None, None).await), Some(true));
+        }
+        now += PERIOD_NS;
+        assert_eq!(holds(sim.tick(Some(now), None, None).await), Some(true));
     }
 
     // A goal that settles completes at its planned end, its slot freed before
