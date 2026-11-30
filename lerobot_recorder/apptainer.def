@@ -20,8 +20,9 @@ From: peppybot/python-uv-base:latest
     export UV_PYTHON_INSTALL_DIR=/opt/uv-python
 
     # lerobot encodes episode video through ffmpeg.
-    apt-get update && apt-get install -y --no-install-recommends ffmpeg \
-        && rm -rf /var/lib/apt/lists/*
+    apt-get update
+    apt-get install -y --no-install-recommends ffmpeg
+    rm -rf /var/lib/apt/lists/*
 
     cd /opt/lerobot_recorder
     uv python install

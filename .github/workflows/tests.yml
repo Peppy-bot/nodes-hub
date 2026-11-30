@@ -306,8 +306,9 @@ jobs:
 
       # Discovery decides what the rest of this job runs, so its own suite runs
       # first: a selection bug is the one kind that goes unnoticed, because it
-      # reports success over the suites it never selected.
-      - name: Run the discovery script's own tests
+      # reports success over the suites it never selected. The same step holds
+      # every recipe to the rules of test_recipes.py, before a build of one.
+      - name: Run the tests of the CI scripts and the rules of the recipes
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
       - name: Discover the tests this change reaches
