@@ -394,6 +394,10 @@ jobs:
       - name: Verify the lockfile
         run: gh actions-lock --verify
 
+      # The workflow OpenCodeReview gives what the actions of peppy that it
+      # runs need, at the commit of peppy that the lockfile pins.
+      - uses: Peppy-bot/peppy/.github/actions/open-code-review/check@dev
+
   # The one status check the org ruleset requires on main. It is green only
   # when every job above succeeded or was skipped, so a red job blocks the
   # merge whichever job it ran in.
