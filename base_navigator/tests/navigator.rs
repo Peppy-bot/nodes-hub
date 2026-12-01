@@ -820,9 +820,10 @@ async fn an_obstacle_placed_ahead_of_the_moving_base_slows_it_and_stops_it_befor
     rig.shutdown().await;
 }
 
-// A step down across the way ahead stops the base before its edge.
+// A step down across the way ahead is never driven over, and the navigation
+// fails once its goal lies off the grid centered on the base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_step_down_ahead_of_the_base_stops_it_before_the_edge() {
+async fn a_step_down_across_the_way_ahead_is_never_driven_over() {
     let (min, max) = ([1.0, -2.4], [2.0, 2.4]);
     let mut rig = Rig::start(Scene::with_pit(min, max, 0.25)).await;
     let handle = rig.send_when_ready(&goal(2.3, 0.0)).await;
@@ -835,11 +836,9 @@ async fn a_step_down_ahead_of_the_base_stops_it_before_the_edge() {
     })
     .await;
     let result = outcome::navigate_to_pose::result_of(&handle).await;
-    assert!(
-        matches!(result.outcome, navigate_to_pose::ResultOutcome::Failed(_)),
-        "{:?}",
-        result.outcome
-    );
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(failure.kind, FailureKind::AttemptFailed, "{failure:?}");
+    assert_names(&failure.message, &["the goal", "lies off the grid"]);
     rig.shutdown().await;
 }
 
@@ -3753,20 +3752,7 @@ async fn a_map_goal_after_a_late_describe_base_read_waits_the_source_timeout_fro
         within("the fake's answer of get_map_state", answered.changed())
             .await
             .expect("the fake counts its answers while it lives");
-        let mut steps = 0;
-        loop {
-            let answer = tokio::select! {
-                biased;
-                handle = &mut sent => Some(handle),
-                () = std::future::ready(()) => None,
-            };
-            if let Some(handle) = answer {
-                break handle.expect("navigate_to_pose answers");
-            }
-            assert!(steps < READY_STEPS, "the node answers the goal");
-            steps += 1;
-            rig.world.step(&rig.harness.clock).await;
-        }
+        rig.world.answer_stepping(&rig.harness.clock, sent).await
     };
     assert!(handle.accepted, "{:?}", handle.refusal);
     rig.shutdown().await;

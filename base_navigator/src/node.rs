@@ -4,6 +4,9 @@
 //! describe_base's reader, the sensors' descriptions, each sensor's intake, the
 //! depth listener and the scan listener, map_grids' and map_poses' listeners
 //! while the room_map link is bound, the four action handlers and clear_grid.
+//! Under a test rig's [`Lockstep`], the listeners and the control loop report
+//! to the rig and the action handlers hand each accepted goal to the control
+//! loop through its start gate; the node [`setup`] assembles has no lockstep.
 //! Every behavior lives in the sibling modules; this is only the assembly. The
 //! setup refuses slots that bind no sensor, and waits for no base, no sensor
 //! and no map: until they answer, a goal waits up to the source timeout and is
@@ -32,6 +35,7 @@ use crate::follow::{follow_tree, robot_frame};
 use crate::grid::GridSlot;
 use crate::intake::{self, Intake};
 use crate::link::{self, Link};
+use crate::lockstep::{Lockstep, Reporter};
 use crate::planning::{Planner, Planning};
 use crate::room_map::{self, PoseFollower, RoomLink};
 use crate::sensors::{SensorKind, read_slots, run_descriptions};
@@ -75,33 +79,46 @@ where
     });
 }
 
-/// The node's whole runtime, in the shape `NodeBuilder::run` and the test
-/// harness take once `fault` is bound: [`setup_with`] a planner that runs
-/// each plan at once.
+/// The node's whole runtime, in the shape `NodeBuilder::run` takes once
+/// `fault` is bound: a planner that runs each plan at once, and no lockstep,
+/// so no listener reports and no goal waits at a start gate.
 pub async fn setup(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
-    setup_with(params, runner, fault, Planner::default()).await
+    assemble(params, runner, fault, Planner::default(), None)
+        .await
+        .map_err(Into::into)
 }
 
-/// The node's whole runtime with `planner` running its plans: parse the
-/// parameters, start the robot's tree, and spawn every task. The end of a
-/// simulation clock's ticks raises `fault`.
+/// The node's whole runtime as a test rig boots it, in the shape the test
+/// harness takes once `fault`, `planner` and `lockstep` are bound: `planner`
+/// runs its plans, and the node reports to the rig and passes each accepted
+/// goal through the start gate of `lockstep`. The end of a simulation clock's
+/// ticks raises `fault`.
 pub async fn setup_with(
     params: Parameters,
     runner: Arc<NodeRunner>,
     fault: Fault,
     planner: Planner,
+    lockstep: Lockstep,
 ) -> Result<()> {
-    assemble(params, runner, fault, planner)
+    assemble(params, runner, fault, planner, Some(lockstep))
         .await
         .map_err(Into::into)
 }
 
+/// Parse the parameters, start the robot's tree, and spawn every task, the
+/// listeners and the control loop reporting to the rig of `lockstep` and the
+/// action handlers passing its start gate, when a rig steps the node.
 async fn assemble(
     params: Parameters,
     runner: Arc<NodeRunner>,
     fault: Fault,
     planner: Planner,
+    lockstep: Option<Lockstep>,
 ) -> std::result::Result<(), NodeError> {
+    let (reporter, starts) = match lockstep {
+        Some(Lockstep { reporter, starts }) => (reporter, Some(starts)),
+        None => (Reporter::default(), None),
+    };
     peppygen::clock::init(&runner).await?;
     let config = Arc::new(NavigatorConfig::parse(&params)?);
     if let Some(warning) = config.approach_warning() {
@@ -148,7 +165,11 @@ async fn assemble(
         sensors: sensors.clone(),
         room: room.clone(),
     };
-    let navigator = Navigator::new(shared.clone(), Planning::new(planner, config.planner));
+    let navigator = Navigator::new(
+        shared.clone(),
+        Planning::new(planner, config.planner, reporter.clone()),
+        reporter.clone(),
+    );
     let setpoints = drive_setpoints::declare_publisher(&runner).await?;
     let admission = Admission {
         shared,
@@ -171,7 +192,7 @@ async fn assemble(
     if let Some(room) = room {
         spawn_supervised(
             &mut set,
-            room_map::run_grid_listener(runner.clone(), room.map.clone()),
+            room_map::run_grid_listener(runner.clone(), room.map.clone(), reporter.clone()),
         );
         let follower = PoseFollower {
             room: room.map.clone(),
@@ -179,12 +200,20 @@ async fn assemble(
             link: link.clone(),
             clock: clock.clone(),
             lookup_timeout: config.lookup_timeout,
+            reporter: reporter.clone(),
         };
         spawn_supervised(&mut set, follower.run(runner.clone()));
     }
     spawn_supervised(
         &mut set,
-        link::run_listener(runner.clone(), clock.clone(), link, grid.clone(), starts_tx),
+        link::run_listener(
+            runner.clone(),
+            clock.clone(),
+            link,
+            grid.clone(),
+            starts_tx,
+            reporter.clone(),
+        ),
     );
     spawn_supervised(
         &mut set,
@@ -209,6 +238,7 @@ async fn assemble(
             tree: tree.clone(),
             grid: grid.clone(),
             lookup_timeout: config.lookup_timeout,
+            reporter: reporter.clone(),
         };
         match slot.kind {
             SensorKind::DepthCamera { .. } => {
@@ -240,21 +270,25 @@ async fn assemble(
         runner.clone(),
         admission.clone(),
         events_tx.clone(),
+        starts.clone(),
     ));
     set.spawn(actions::run_spin(
         runner.clone(),
         admission.clone(),
         events_tx.clone(),
+        starts.clone(),
     ));
     set.spawn(actions::run_drive_on_heading(
         runner.clone(),
         admission.clone(),
         events_tx.clone(),
+        starts.clone(),
     ));
     set.spawn(actions::run_back_up(
         runner.clone(),
         admission,
         events_tx.clone(),
+        starts,
     ));
     spawn_supervised(&mut set, services::serve_clear_grid(runner, events_tx));
 

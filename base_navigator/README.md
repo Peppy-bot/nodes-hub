@@ -204,32 +204,37 @@ tests and the harness tests run; the launcher's fragment holds Nav2's defaults, 
 
 Each module's unit tests run on simulated clocks or on times they set: the admission's order of
 checks, the shared endings and the release burst, the tries and recoveries of a navigation with
-plans run in the test, the gated planner, the turns, the straight drives and the moves, the follow,
-the grid's marks, clearing and centering, the sensors' pairing and refusals, a depth frame and a
-scan placed by the tree (a scan swept while the base turns, clockwise and counterclockwise),
-describe_base's parse and wait, a map's grids, the placement of map_poses and the causes of a step
-in map in order, the plan's lattice, and the map checks of a goal over drawn map states.
+plans run in the test, the gated planner, the lockstep's start gate and the order of its reports,
+the turns, the straight drives and the moves, the follow, the grid's marks, clearing and centering,
+the sensors' pairing and refusals, a depth frame and a scan placed by the tree (a scan swept while
+the base turns, clockwise and counterclockwise), describe_base's parse and wait, a map's grids, the
+placement of map_poses and the causes of a step in map in order, the plan's lattice, and the map
+checks of a goal over drawn map states.
 
 The harness tests (`tests/navigator.rs`) boot the node in-process through `setup_with` on a
 simulated clock the test ticks, against a mock base of drive_link that commands each setpoint
-through base_state's limiter and reports drive_states with the transform odom to base_footprint,
-the robot's sensors and their fixed frames, describe_base, depth cameras that render boxes, tables,
+through base_state's limiter and reports drive_states with the transform odom to base_footprint, the
+robot's sensors and their fixed frames, describe_base, depth cameras that render boxes, tables,
 drops and the base's own deck, from a body that can rest tilted, and 2-D lidars, bound when a test
-asks, whose rays each render the boxes from where the base stood at the ray's time. The rig steps
-the node through its wire alone: each step publishes the step's drive_states, frames and scans and
-ticks the clock; while a goal runs, it waits for the goal's feedback of that step or the end of its
-feedback, and it keeps each setpoint by its stamp. The wire orders neither the node's taking of a
-step's inputs nor a plan's end against the tick, so each test asserts what holds whichever step
-these land on. They cover the refusals in base_navigation's order, the drives around what the
-cameras see, a grid read from a lidar alone, its silence, its dropped scans and its refusal when
-a part carries it, the marks of a tilted base beside a drop, the recoveries, a plan held while the
-controller and the stop step, the replacement, the cancels and the holds, the release burst, the
-order of endings within a step, the silences, the odometry's start-over, the rolling grid, the
-moves, a clock that lags the messages or leaps, and, against a fake room_map that gives maps of
-boxes, a map_poses after each report of the base and get_map_state's answer as the test sets them,
-the navigations in map: their refusals, drives to places in a map turned in the world, past the
-grid of the floor, around a wall only the map holds and a box only the lidar sees, the stop and a
-recovery turn on map-only cells, a start in collision with a map cell, a goal admitted on a late
-map_poses and after an odometry restart, and the endings of a load_map, a load of the loaded map,
-a start_mapping, a remove_map and scans that stop matching, and the finish_mapping that leaves the
-navigation running.
+asks, whose rays each render the boxes from where the base stood at the ray's time. The rig steps in
+lock with the node through the node's lockstep: each step publishes the step's drive_states, frames
+and scans, waits until the node took each and until each plan the node asked for ended, ticks the
+clock, and waits until the node's control loop ran that step and, when the step streams a setpoint,
+until that setpoint arrived. The step after the one that asked for a plan so takes the plan's
+outcome; a plan a test holds is waited for once the test released it. A goal the node accepts starts
+at the rig's next step once the rig has seen the acceptance; while a goal runs, the rig reads the
+goal's feedback of that step or the end of its feedback, and it keeps each setpoint by its stamp. A
+reading placed by a transform the rig has not published yet lands on whichever step it lands on, and
+each test asserts what holds either way. They cover the refusals in base_navigation's order, the
+drives around what the cameras see, a grid read from a lidar alone, its silence, its dropped scans
+and its refusal when a part carries it, the marks of a tilted base beside a drop, the recoveries, a
+plan held while the controller and the stop step, the replacement, the cancels and the holds, the
+release burst, the order of endings within a step, the silences, the odometry's start-over, the
+rolling grid, the moves, a clock that lags the messages or leaps, and, against a fake room_map that
+gives maps of boxes, a map_poses after each report of the base and get_map_state's answer as the
+test sets them, the navigations in map: their refusals, drives to places in a map turned in the
+world, past the grid of the floor, around a wall only the map holds and a box only the lidar sees,
+the stop and a recovery turn on map-only cells, a start in collision with a map cell, a goal
+admitted on a late map_poses and after an odometry restart, and the endings of a load_map, a load of
+the loaded map, a start_mapping, a remove_map and scans that stop matching, and the finish_mapping
+that leaves the navigation running.

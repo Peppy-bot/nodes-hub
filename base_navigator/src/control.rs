@@ -44,6 +44,9 @@
 //! ends during it starts it again from that ending. The grid rolls with the
 //! base while a goal runs or the burst streams, and stays where it stands once
 //! neither does.
+//!
+//! The loop reports each step it ran and each goal it took, and its planning
+//! each plan asked for and each plan's end, to a test rig's lockstep.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -78,6 +81,7 @@ use crate::failure::{
 use crate::follow::{MAP_FRAME, ODOMETRY_FRAME};
 use crate::grid::{GridSlot, Rolling};
 use crate::link::{DriveState, Received, Reports};
+use crate::lockstep::{Report, Reporter};
 use crate::moves::{Move, MoveFeedback, MoveInputs, MoveStep};
 use crate::planning::{MapLayers, PlanGrid, Planning};
 use crate::recovery::{Direction, SpinRequest, StraightRequest};
@@ -816,10 +820,12 @@ pub struct Navigator {
     goal: Option<RunningGoal>,
     stream: SetpointStream,
     last_step_ns: Option<i64>,
+    /// Where the loop reports each step it ran and each goal it took.
+    reporter: Reporter,
 }
 
 impl Navigator {
-    pub fn new(shared: Shared, planning: Planning) -> Self {
+    pub fn new(shared: Shared, planning: Planning, reporter: Reporter) -> Self {
         let rolling = lock_ignoring_poison(&shared.grid).rolling();
         Self {
             shared,
@@ -828,12 +834,16 @@ impl Navigator {
             goal: None,
             stream: SetpointStream::default(),
             last_step_ns: None,
+            reporter,
         }
     }
 
     pub async fn handle(&mut self, event: Event) {
         match event {
-            Event::Goal(goal) => self.start(*goal).await,
+            Event::Goal(goal) => {
+                self.start(*goal).await;
+                self.reporter.report(|| Report::GoalStarted);
+            }
             Event::ClearGrid { reply } => {
                 lock_ignoring_poison(&self.shared.grid).clear();
                 info!("clear_grid: the grid is empty");
@@ -983,7 +993,12 @@ impl Navigator {
             }
         }
         self.last_step_ns = Some(due);
-        self.step(due).await.map(|setpoint| (setpoint, due))
+        let setpoint = self.step(due).await;
+        self.reporter.report(|| Report::Step {
+            at_ns: due,
+            streams: setpoint.is_some(),
+        });
+        setpoint.map(|setpoint| (setpoint, due))
     }
 
     /// One step at `now_ns`: the goal in flight steps or ends, and the step
@@ -1298,6 +1313,7 @@ mod tests {
     use control_core::drive_link::WINDOW_NS;
 
     use crate::link::Link;
+    use crate::lockstep::Lockstep;
     use crate::planning::Planner;
 
     const NOW_NS: i64 = 10_000_000_000;
@@ -1783,11 +1799,45 @@ mod tests {
             sensors: Arc::new(sensors_of(vec![camera_slot("front")])),
             room: None,
         };
-        let planning = Planning::new(Planner::default(), config.planner);
+        let planning = Planning::new(Planner::default(), config.planner, Reporter::default());
         Navigator {
             stream: streaming(),
-            ..Navigator::new(shared, planning)
+            ..Navigator::new(shared, planning, Reporter::default())
         }
+    }
+
+    // The loop's report of a step says whether the step streams a setpoint: a step of
+    // the release burst does, and a step with no goal and no burst does not. A step
+    // asked for again runs nothing and reports nothing.
+    #[tokio::test]
+    async fn a_steps_report_says_whether_the_step_streams_a_setpoint() {
+        let (lockstep, mut rig) = Lockstep::paired();
+        let mut bursting = Navigator {
+            reporter: lockstep.reporter.clone(),
+            ..after_a_goal_streamed()
+        };
+        bursting.goal_ended(0, Some(FollowState::Following));
+        assert_eq!(bursting.advance().await, Some((PlanarTwist::ZERO, 0)));
+        let streamed = Report::Step {
+            at_ns: 0,
+            streams: true,
+        };
+        assert_eq!(rig.try_next_report(), Some(streamed));
+        assert_eq!(bursting.advance().await, None, "the step at 0 ran");
+        assert_eq!(rig.try_next_report(), None);
+
+        let (lockstep, mut rig) = Lockstep::paired();
+        let mut idle = Navigator {
+            reporter: lockstep.reporter.clone(),
+            stream: SetpointStream::default(),
+            ..after_a_goal_streamed()
+        };
+        assert_eq!(idle.advance().await, None, "no goal and no burst");
+        let silent = Report::Step {
+            at_ns: 0,
+            streams: false,
+        };
+        assert_eq!(rig.try_next_report(), Some(silent));
     }
 
     /// Whether a reading with the base at x 2 m centers the grid of

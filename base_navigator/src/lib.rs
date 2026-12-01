@@ -24,11 +24,16 @@
 //! - [`control`]: the loop that steps the goal on the node's clock, ends it by
 //!   what drive_states reports, and streams the release burst.
 //! - [`actions`], [`services`]: the four actions and clear_grid.
+//! - [`lockstep`]: the seam through which a test rig steps in lock with the
+//!   node: the reports of each reading taken, each step run, each goal
+//!   taken, each plan asked for and each plan ended, and the start gate of
+//!   accepted goals.
 //!
 //! The library crate exists so the harness tests boot the node in-process:
 //! [`setup`] is the node's whole entry point, and `src/main.rs` only hands it
 //! to `NodeBuilder::run`; [`setup_with`] takes the [`Planner`] whose
-//! [`PlanGate`] holds a plan running.
+//! [`PlanGate`] holds a plan running, and the [`Lockstep`] whose
+//! [`LockstepRig`] steps the node.
 
 #![forbid(unsafe_code)]
 
@@ -46,6 +51,7 @@ mod following;
 mod grid;
 mod intake;
 mod link;
+mod lockstep;
 mod moves;
 mod node;
 mod planning;
@@ -54,5 +60,6 @@ mod room_map;
 mod sensors;
 mod services;
 
+pub use lockstep::{Lockstep, LockstepRig, Report};
 pub use node::{NodeError, setup, setup_with};
 pub use planning::{PlanGate, Planner};

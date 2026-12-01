@@ -6,7 +6,8 @@
 //! request of the node waits in the mock when the rig shuts down, counting the
 //! asks it answered. The test switches map_poses off, skips the next few,
 //! reports the base not localized in the next few, and holds the answers of
-//! get_map_state, as a silent mapper holds them.
+//! get_map_state, as a silent mapper holds them. Each grid and each map_poses
+//! it publishes joins the readings the rig awaits ([`super::lockstep`]).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -18,7 +19,9 @@ use peppygen::mock::deps::room_map::{self, map_grids, map_poses};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::lockstep::{Awaited, Reading, Stream};
 use super::mock_base::Planar;
+use super::ns;
 use super::scene::Box3;
 
 /// The map frame, as room_map names it.
@@ -223,13 +226,15 @@ fn map_pose(
 }
 
 /// The fake room_map: its mock, the state the test sets, the task that
-/// answers get_map_state, which ends with the fake, and the number of asks it
-/// answered.
+/// answers get_map_state, which ends with the fake, the number of asks it
+/// answered, and the readings the rig awaits, which each grid and each
+/// map_poses it publishes joins.
 pub struct FakeRoomMap {
     mock: Arc<room_map::Mock>,
     pub state: Arc<Mutex<RoomState>>,
     answering: JoinHandle<()>,
     answered: watch::Receiver<u64>,
+    awaited: Awaited,
 }
 
 impl Drop for FakeRoomMap {
@@ -263,8 +268,9 @@ async fn answer_each(
 }
 
 impl FakeRoomMap {
-    /// The fake on `mock`, giving `state`.
-    pub fn new(mock: room_map::Mock, state: RoomState) -> Self {
+    /// The fake on `mock`, giving `state`, each of its publishes joining
+    /// `awaited`.
+    pub fn new(mock: room_map::Mock, state: RoomState, awaited: Awaited) -> Self {
         let mock = Arc::new(mock);
         let state = Arc::new(Mutex::new(state));
         let (counting, answered) = watch::channel(0);
@@ -274,6 +280,7 @@ impl FakeRoomMap {
             state,
             answering,
             answered,
+            awaited,
         }
     }
 
@@ -299,6 +306,10 @@ impl FakeRoomMap {
             .publish(&map.grid(timestamp))
             .await
             .expect("the fake publishes the map's grid");
+        self.awaited.published(Reading {
+            stream: Stream::MapGrids,
+            stamp_ns: ns(timestamp),
+        });
     }
 
     /// Publish the map_poses that follows the report stamped `timestamp`, the
@@ -311,6 +322,12 @@ impl FakeRoomMap {
                 .publish(&pose)
                 .await
                 .expect("the fake publishes map_poses");
+            let stamp_ns = ns(timestamp);
+            let reading = Reading {
+                stream: Stream::MapPoses,
+                stamp_ns,
+            };
+            self.awaited.published_placed(reading, stamp_ns, stamp_ns);
         }
     }
 }

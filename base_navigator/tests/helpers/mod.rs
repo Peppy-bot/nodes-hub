@@ -19,26 +19,36 @@
 //!
 //! Each step moves the base by the velocity it executes, publishes the
 //! odometry, each camera's frame of the step's time and each lidar's scan whose
-//! sweep ends at that time, and ticks the clock to that time. While a goal
-//! runs, the step waits for the goal's feedback of that step, or for the end of
-//! its feedback, which the node gives at the step that ends the goal: the rig
-//! and the node step together. A goal in map waits, the clock standing still,
-//! for the fake room_map's answer of get_map_state ([`Rig::send_stepping`]).
+//! sweep ends at that time, and ticks the clock to that time. The rig steps in
+//! lock with the node through the node's lockstep ([`lockstep`]): it waits
+//! until the node took each reading it publishes before the next goes out,
+//! ticks the clock once the node took them all and each plan the node asked
+//! for ended, and waits until the node's control loop ran its step of that
+//! time, so a plan's outcome is taken by the step after the one that asked
+//! for it; a plan a test holds ([`Plans::Held`]) is waited for once the test
+//! released it, and the rig ticks while it is held. A goal the node accepts
+//! waits at the start gate until the rig has seen the acceptance, so the
+//! goal's first step is the rig's next. While a goal runs, the step reads the
+//! goal's feedback of that step, or the end of its feedback, which the node
+//! gives at the step that ends the goal. A goal in map waits, the clock
+//! standing still, for the fake room_map's answer of get_map_state
+//! ([`Rig::send_stepping`]).
 //! The node stamps each setpoint with its step's time, and the rig keeps each
-//! by its stamp. The base commands a setpoint from the step after it arrives;
-//! a step of a spin, a drive_on_heading or a back_up, each of which streams a
-//! setpoint, waits for it. A setpoint that arrives proves that every setpoint
-//! the node streamed before it arrived, since the node streams them in order
-//! on one publisher.
+//! by its stamp. The base commands a setpoint from the step after it arrives,
+//! and the rig waits for the setpoint of each step whose report says it
+//! streams one. A setpoint that arrives proves that every setpoint the node
+//! streamed before it arrived, since the node streams them in order on one
+//! publisher.
 //!
-//! The wire orders none of these against the clock's tick: the node's taking
-//! of a step's drive_states, depth frames and scans, a plan finishing, a goal
-//! reaching the node's control loop after its acceptance, and a navigation's
-//! setpoint reaching the base before the rig's next step. The tests assert
-//! what holds whichever step each of these lands on. The clock can lag the
-//! messages by a fixed time, and can leap: the inputs of the steps it leaps
-//! over arrive while it stands still.
+//! The wire orders none of these against the clock's tick: a reading the node
+//! places by a transform the rig has not published yet, as when the odometry
+//! lags the sensors, and describe_base's answer and the sensors' descriptions
+//! reaching the node. The tests assert what holds whichever step each of
+//! these lands on. The clock can lag the messages by a fixed time, and can
+//! leap: the inputs of the steps it leaps over arrive, each taken, while it
+//! stands still.
 
+pub mod lockstep;
 pub mod log;
 pub mod mock_base;
 pub mod room_map;
@@ -49,10 +59,11 @@ use std::f64::consts::PI;
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::ops::RangeBounds;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use base_navigator::{PlanGate, Planner};
+use base_navigator::{Lockstep, LockstepRig, PlanGate, Planner};
 use control_core::fault::Fault;
 use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
@@ -80,6 +91,7 @@ use peppygen::paired_topics::base::drive_states::{
 use peppylib::testing::{HarnessClock, MockClock};
 use tokio::sync::Mutex;
 
+use self::lockstep::{Awaited, NodeLock, Reading, Stream};
 use self::log::logged_with;
 use control_core::drive_link::FollowState;
 use mock_base::{Limits, MockBase, Planar};
@@ -314,8 +326,11 @@ pub const DECK_AT_OUTLINE_HALF: [f64; 3] = [0.22, 0.2, 0.15];
 /// a bound on a test that fails, never a pass condition.
 pub const ANSWER_BUDGET: Duration = Duration::from_secs(30);
 
-/// How many steps a goal waits for the node to know the base and every
-/// sensor: a bound on a test that fails, never a pass condition.
+/// How many steps the rig takes while it waits on the node: for the node to
+/// know the base and every sensor, to log a message or to refuse a goal as a
+/// test expects, a bound on a test that fails, never a pass condition; for the
+/// node's answer of a goal, the steps after which the clock stands still until
+/// the node answers ([`World::answer_stepping`]).
 pub const READY_STEPS: usize = 100;
 
 /// How many steps a drive takes at most before a test calls it stuck: 60 s of
@@ -505,14 +520,6 @@ pub enum Feedback {
     BackUp(back_up::Feedback),
 }
 
-impl Feedback {
-    /// Whether the step that gave this feedback streamed a setpoint: each
-    /// step of a spin, a drive_on_heading or a back_up that runs on does.
-    fn streams(&self) -> bool {
-        !matches!(self, Self::Navigate(_))
-    }
-}
-
 /// One step of the node, as the rig saw it.
 #[derive(Clone, Debug)]
 pub struct StepSeen {
@@ -644,6 +651,10 @@ pub struct World {
     pub base_state: base_state::Mock,
     /// The fake room_map, while the rig binds the room_map link.
     pub room: Option<FakeRoomMap>,
+    /// The node's reports, which the rig steps in lock with.
+    lock: NodeLock,
+    /// The readings the rig published that the node takes before the rig goes on.
+    awaited: Awaited,
     /// Every setpoint the node streamed that arrived, by its stamp on the
     /// node's clock (ns).
     streamed: BTreeMap<i64, Setpoint>,
@@ -666,6 +677,7 @@ impl World {
     pub fn release_plans(&mut self, count: usize) {
         let gate = self.gate.as_ref().expect("the node's plans are held");
         gate.release(count);
+        self.lock.plans_released(count);
     }
 
     /// How many plans the node asked of its held planner.
@@ -725,8 +737,10 @@ impl World {
     }
 
     /// Publish the backbone's transform odom to base_footprint of `report`'s
-    /// stamp, in the odometry it started.
-    pub async fn publish_odometry_transform(&self, report: &OdometryReport) {
+    /// stamp, in the odometry it started, once the node took every reading the
+    /// rig awaits.
+    pub async fn publish_odometry_transform(&mut self, report: &OdometryReport) {
+        self.lock.until_taken().await;
         let position = [report.odometry.x, report.odometry.y, 0.0];
         let orientation = quaternion_of_yaw(report.odometry.yaw);
         self.wire
@@ -746,9 +760,11 @@ impl World {
             })
             .await
             .expect("the backbone publishes the odometry's transform");
+        self.awaited
+            .transform_published(report.start_ns, report.stamp_ns);
     }
 
-    /// Publish `report`'s drive_states, kept by its stamp.
+    /// Publish `report`'s drive_states, kept by its stamp, and wait until the node took it.
     pub async fn publish_drive_states(&mut self, report: &OdometryReport) {
         let position = [report.odometry.x, report.odometry.y, 0.0];
         let orientation = quaternion_of_yaw(report.odometry.yaw);
@@ -784,6 +800,11 @@ impl World {
             .expect("the base publishes drive_states");
         self.reported
             .insert(report.stamp_ns, (report.odometry, report.velocity));
+        self.awaited.published(Reading {
+            stream: Stream::DriveStates,
+            stamp_ns: report.stamp_ns,
+        });
+        self.lock.until_taken().await;
     }
 
     /// The base's body in the world where the robot frame stands at `truth`,
@@ -810,7 +831,8 @@ impl World {
     }
 
     /// Publish each camera's frame of the newest step, rendered from where the
-    /// base stands in the world.
+    /// base stands in the world, each awaited as [`Awaited::published_placed`]
+    /// says.
     async fn publish_frames(&mut self) {
         let truth = self.base.truth;
         let body = self.body(truth);
@@ -836,6 +858,13 @@ impl World {
                 })
                 .await
                 .expect("the camera publishes its frame");
+            let frame = Reading {
+                stream: Stream::DepthFrames(mount.name.to_string()),
+                stamp_ns: self.now_ns,
+            };
+            self.awaited
+                .published_placed(frame, self.now_ns, self.now_ns);
+            self.lock.until_taken().await;
         }
         self.frames_sent = sent;
     }
@@ -843,6 +872,8 @@ impl World {
     /// Publish each lidar's scan of the newest step, its sweep ending at the
     /// step's time: each ray rendered from where the base stood at the ray's
     /// time, between where it stood at the step before and where it stands.
+    /// Each scan is awaited as [`Awaited::published_placed`] says, placed from
+    /// its first ray to its last.
     async fn publish_scans(&mut self) {
         let step_start_ns = self.now_ns - STEP_NS;
         let mut sent = self.scans_sent;
@@ -880,13 +911,20 @@ impl World {
                 })
                 .await
                 .expect("the lidar publishes its scan");
+            let scan = Reading {
+                stream: Stream::Scans(mount.name.to_string()),
+                stamp_ns: first_ray_ns,
+            };
+            self.awaited
+                .published_placed(scan, first_ray_ns, self.now_ns);
+            self.lock.until_taken().await;
         }
         self.scans_sent = sent;
     }
 
     /// Publish the inputs of the newest step: the base's report once its lag
     /// passed, with room_map's map_poses after it, then each camera's frame
-    /// and each lidar's scan.
+    /// and each lidar's scan, each awaited before the next goes out.
     async fn publish_inputs(&mut self) {
         if self.base_reports {
             self.reports.push_back(self.report());
@@ -897,6 +935,7 @@ impl World {
             if let Some(room) = &self.room {
                 room.follow_report(wire(report.stamp_ns), report.truth)
                     .await;
+                self.lock.until_taken().await;
             }
         }
         if self.cameras_on {
@@ -966,16 +1005,21 @@ impl World {
         }
     }
 
-    /// Tick the node's clock to the newest step's time and see the node's
-    /// step of that time: the feedback, or the end, of the goal in flight,
-    /// and the setpoints that arrived, the one of a step that streams one
-    /// waited for.
+    /// Once the node took every reading the rig awaits and each plan it asked
+    /// for that may run ended, tick the node's clock to the newest step's
+    /// time, wait until the control loop ran its step of
+    /// that time, and see that step: the feedback, or the end, of the goal in
+    /// flight, and the setpoints that arrived, the step's own waited for when
+    /// its report says it streams one.
     pub async fn tick_and_see(&mut self, clock: &MockClock) -> StepSeen {
+        self.lock.until_taken().await;
+        self.lock.until_plans_ended().await;
         let at_ns = self.node_ns(self.now_ns);
         clock
             .tick(u64::try_from(at_ns).expect("a time after the clock's origin"))
             .await
             .expect("the clock ticks");
+        let streams = self.lock.until_stepped(at_ns).await;
         let (feedback, goal_ended) = match &self.in_flight {
             Some(goal) => match within("the goal's step", goal.next_step()).await {
                 Some(feedback) => (Some(feedback), false),
@@ -986,7 +1030,7 @@ impl World {
         if goal_ended {
             self.in_flight = None;
         }
-        if feedback.as_ref().is_some_and(Feedback::streams) {
+        if streams {
             self.until_setpoint_from(at_ns).await;
         }
         self.take_arrived().await;
@@ -1045,13 +1089,14 @@ struct Booted {
     harness: Harness,
     mocks: Mocks,
     gate: Option<PlanGate>,
+    lockstep: LockstepRig,
 }
 
 /// The node booted on the harness's simulated clock with `params`, its
 /// cameras the mocks named after `mounts` in both camera slots, its lidars the
 /// mocks named after `lidars`, the robot's tree bound to the backbone and the
 /// initializer, its room_map link bound to the mock when `room_map` and vacant
-/// otherwise, and its planner running `plans`.
+/// otherwise, its planner running `plans`, and the rig's side of its lockstep.
 async fn boot(
     params: peppygen::Parameters,
     mounts: &[Mount],
@@ -1069,6 +1114,7 @@ async fn boot(
             (planner, Some(gate))
         }
     };
+    let (node_lockstep, lockstep) = Lockstep::paired();
     let (harness, mocks) = Harness::start_with(
         Config {
             parameters: Some(params),
@@ -1080,7 +1126,9 @@ async fn boot(
             transforms_instance_ids: vec![BACKBONE.to_string(), INITIALIZER.to_string()],
             ..Config::default()
         },
-        move |params, runner| base_navigator::setup_with(params, runner, fault, planner),
+        move |params, runner| {
+            base_navigator::setup_with(params, runner, fault, planner, node_lockstep)
+        },
     )
     .await
     .expect("the harness starts the node");
@@ -1088,6 +1136,7 @@ async fn boot(
         harness,
         mocks,
         gate,
+        lockstep,
     }
 }
 
@@ -1191,7 +1240,8 @@ pub struct Rig {
 /// The senders of goals to an action, written once here because the four
 /// generated action modules carry distinct types with an identical surface.
 /// [`sender!`] sends a goal now, with the clock standing still; a goal the
-/// node accepts is the goal in flight, its `$variant` of [`InFlight`].
+/// node accepts is the goal in flight, its `$variant` of [`InFlight`], once
+/// the control loop took it ([`World::sent`]).
 macro_rules! sender {
     ($send:ident, $action:ident, $variant:ident) => {
         /// Send `goal` now; the clock stands still while the node answers.
@@ -1203,7 +1253,7 @@ macro_rules! sender {
             let handle = within(stringify!($action), sent)
                 .await
                 .expect(concat!(stringify!($action), " answers"));
-            self.world.sent(handle, InFlight::$variant)
+            self.world.sent(handle, InFlight::$variant).await
         }
     };
 }
@@ -1257,14 +1307,54 @@ macro_rules! sent {
 sent!(navigate_to_pose, spin, drive_on_heading, back_up);
 
 impl World {
-    /// The goal of `handle`, which the node answered: the goal in flight,
-    /// `in_flight` of its handle, once the node accepted it.
-    fn sent<H, F>(&mut self, handle: H, in_flight: impl FnOnce(Shared<H>) -> InFlight) -> Goal<H, F>
+    /// The node's answer of `sent`, a navigation sent to it, as [`World::sent`]
+    /// keeps it: the rig steps while the node has not answered, so that a goal
+    /// whose checks wait on the node's clock is answered once the clock reaches
+    /// the end of the wait; after [`READY_STEPS`] steps, past every such wait,
+    /// the clock stands still until the node answers.
+    pub async fn answer_stepping<F>(
+        &mut self,
+        clock: &MockClock,
+        mut sent: Pin<&mut F>,
+    ) -> Goal<navigate_to_pose::GoalHandle, navigate_to_pose::Failure>
+    where
+        F: Future<Output = peppygen::Result<navigate_to_pose::GoalHandle>>,
+    {
+        for _ in 0..READY_STEPS {
+            let answered = tokio::select! {
+                biased;
+                handle = sent.as_mut() => Some(handle),
+                () = std::future::ready(()) => None,
+            };
+            if let Some(handle) = answered {
+                let handle = handle.expect("navigate_to_pose answers");
+                return self.sent(handle, InFlight::Navigate).await;
+            }
+            self.step(clock).await;
+        }
+        let waited = format!("the node's answer of the goal after {READY_STEPS} steps");
+        let handle = within(waited, sent)
+            .await
+            .expect("navigate_to_pose answers");
+        self.sent(handle, InFlight::Navigate).await
+    }
+
+    /// The goal of `handle`, which the node answered. A goal the node accepted
+    /// passes the start gate and the rig waits until the control loop took it:
+    /// the loop ran the step of the rig's newest tick, so the goal's first step
+    /// is the rig's next. It is then the goal in flight, `in_flight` of its
+    /// handle.
+    async fn sent<H, F>(
+        &mut self,
+        handle: H,
+        in_flight: impl FnOnce(Shared<H>) -> InFlight,
+    ) -> Goal<H, F>
     where
         Goal<H, F>: From<H>,
     {
         let goal = Goal::from(handle);
         if goal.accepted {
+            self.lock.start_a_goal().await;
             self.in_flight = Some(in_flight(goal.handle.clone()));
         }
         goal
@@ -1310,11 +1400,13 @@ impl Rig {
             harness,
             mocks,
             gate,
+            lockstep,
         } = boot(params, mounts, lidars, room.is_some(), plans).await;
         let Mocks { deps, pairings, .. } = mocks;
+        let awaited = Awaited::default();
         let room = room.map(|state| {
             let mock = deps.room_map.expect("the harness binds the room_map mock");
-            FakeRoomMap::new(mock, state)
+            FakeRoomMap::new(mock, state, awaited.clone())
         });
         deps.sensor_mounts
             .describe_sensors
@@ -1324,6 +1416,7 @@ impl Rig {
         let [backbone, initializer] = <[_; 2]>::try_from(deps.transforms)
             .unwrap_or_else(|_| panic!("the rig binds the backbone and the initializer"));
         fix_the_sensors(&initializer, mounts, lidars).await;
+        let plans_held = gate.is_some();
         let mut world = World {
             now_ns: START_NS - STEP_NS,
             base: MockBase::new(LIMITS, ODOMETRY_STARTED_AT_NS),
@@ -1341,6 +1434,8 @@ impl Rig {
             gate,
             base_state: deps.base_state,
             room,
+            lock: NodeLock::new(lockstep, awaited.clone(), plans_held),
+            awaited,
             streamed: BTreeMap::new(),
             reported: BTreeMap::new(),
             wire: Wire {
@@ -1554,7 +1649,8 @@ impl Rig {
     /// the end of the wait. A goal in map against a fake room_map that answers
     /// get_map_state first waits, the clock standing still, until the fake
     /// answered an ask after the send, so every map_poses of the steps arrives
-    /// after the node asked, whatever the host's speed.
+    /// after the node asked, whatever the host's speed. The rig steps while the
+    /// node has not answered as [`World::answer_stepping`] does.
     pub async fn send_stepping(
         &mut self,
         goal: &navigate_to_pose::GoalRequestData,
@@ -1581,22 +1677,10 @@ impl Rig {
             .await;
             if let Some(handle) = first {
                 let handle = handle.expect("navigate_to_pose answers");
-                return self.world.sent(handle, InFlight::Navigate);
+                return self.world.sent(handle, InFlight::Navigate).await;
             }
         }
-        for _ in 0..READY_STEPS {
-            let answered = tokio::select! {
-                biased;
-                handle = &mut sent => Some(handle),
-                () = std::future::ready(()) => None,
-            };
-            if let Some(handle) = answered {
-                let handle = handle.expect("navigate_to_pose answers");
-                return self.world.sent(handle, InFlight::Navigate);
-            }
-            self.world.step(&self.harness.clock).await;
-        }
-        panic!("the node did not answer the goal in {READY_STEPS} steps");
+        self.world.answer_stepping(&self.harness.clock, sent).await
     }
 
     /// The failure `goal` is refused with now.

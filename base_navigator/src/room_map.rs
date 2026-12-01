@@ -61,6 +61,7 @@ use crate::base::ANSWER_TIMEOUT;
 use crate::clock;
 use crate::follow::{MAP_FRAME, robot_in_odom};
 use crate::link::Link;
+use crate::lockstep::{Report, Reporter};
 
 /// An unknown cell's value in map_grids: the occupancy grid's -1 read unsigned.
 const UNKNOWN_VALUE: u8 = 255;
@@ -735,8 +736,8 @@ impl RoomLink {
 }
 
 /// Receive map_grids until the node cancels, each into `room`, logging the first grid of
-/// each load and each dropped grid.
-pub async fn run_grid_listener(runner: Arc<NodeRunner>, room: Arc<RoomMap>) {
+/// each load and each dropped grid, and reporting each grid taken or dropped to `reporter`.
+pub async fn run_grid_listener(runner: Arc<NodeRunner>, room: Arc<RoomMap>, reporter: Reporter) {
     let mut subscription = match map_grids::subscribe(&runner).await {
         Ok(subscription) => subscription,
         Err(e) => return error!("map_grids subscribe: {e}"),
@@ -747,6 +748,7 @@ pub async fn run_grid_listener(runner: Arc<NodeRunner>, room: Arc<RoomMap>) {
         runner.cancellation_token().cancelled(),
         async move || subscription.next().await,
         async move |(_producer, message): (ProducerRef, map_grids::Message)| {
+            let stamp = message.timestamp;
             match tokio::task::block_in_place(|| room.take_grid(message)) {
                 Ok(first) => {
                     dropped.success();
@@ -756,6 +758,7 @@ pub async fn run_grid_listener(runner: Arc<NodeRunner>, room: Arc<RoomMap>) {
                 }
                 Err(reason) => dropped.failure(format!("dropping a grid: {reason}")),
             }
+            reporter.report(|| Report::MapGrid(stamp));
             ControlFlow::Continue(())
         },
     )
@@ -764,13 +767,14 @@ pub async fn run_grid_listener(runner: Arc<NodeRunner>, room: Arc<RoomMap>) {
 
 /// What the map_poses listener places each map_poses by: the robot's tree, each lookup
 /// waiting up to `lookup_timeout`, drive_states for the odometry it is placed in, and the
-/// node's clock for its arrival.
+/// node's clock for its arrival; and where it reports each map_poses placed or dropped.
 pub struct PoseFollower {
     pub room: Arc<RoomMap>,
     pub tree: Arc<RobotTree>,
     pub link: Arc<Mutex<Link>>,
     pub clock: NodeClock,
     pub lookup_timeout: Duration,
+    pub reporter: Reporter,
 }
 
 impl PoseFollower {
@@ -800,7 +804,7 @@ impl PoseFollower {
     }
 
     /// Receive map_poses until the node cancels, placing each as it arrives into the room,
-    /// logging each dropped map_poses.
+    /// logging each dropped map_poses, and reporting each placed or dropped.
     pub async fn run(self, runner: Arc<NodeRunner>) {
         let mut subscription = match map_poses::subscribe(&runner).await {
             Ok(subscription) => subscription,
@@ -820,6 +824,7 @@ impl PoseFollower {
                     Err(reason) => dropped.failure(format!("dropping a map_poses: {reason}")),
                 }
                 self.room.take_estimate(placed);
+                self.reporter.report(|| Report::MapPoses(message.timestamp));
                 ControlFlow::Continue(())
             },
         )
@@ -1014,6 +1019,7 @@ mod tests {
             link: Arc::new(Mutex::new(link)),
             clock: NodeClock::wall(),
             lookup_timeout: Duration::ZERO,
+            reporter: Reporter::default(),
         };
         let refused = follower
             .place(&map_pose("lab", PlanarPose::IDENTITY, true), 0, 1)

@@ -18,7 +18,8 @@
 //! the reading's time, a scan's first ray, while a goal runs or the release burst after it
 //! streams; the grid notes the reading's arrival for the stop. A reading the tree cannot place
 //! goes into none and is logged with the lookup's failure kind, unknown_frame among them, and
-//! its sensor records why.
+//! its sensor records why. The intake reports each reading it inserted or dropped to a test
+//! rig's lockstep.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -48,6 +49,7 @@ use crate::cameras::Camera;
 use crate::clock;
 use crate::follow::{robot_frame, robot_in_odom, unplaced};
 use crate::grid::{GridSlot, LiveGrid};
+use crate::lockstep::{Report, Reporter};
 use crate::sensors::Sensors;
 
 /// One reading and its arrival (ns) on the node's clock.
@@ -160,13 +162,15 @@ fn stamp_after(stamp: Stamp, offset_s: f64) -> Option<Stamp> {
         .map(Stamp::from_nanos)
 }
 
-/// The intake of the sensor at `source`.
+/// The intake of the sensor at `source`, which reports each reading it inserted or dropped
+/// to `reporter`.
 pub struct Intake {
     pub source: usize,
     pub sensors: Arc<Sensors>,
     pub tree: Arc<RobotTree>,
     pub grid: Arc<Mutex<GridSlot>>,
     pub lookup_timeout: Duration,
+    pub reporter: Reporter,
 }
 
 impl Intake {
@@ -375,8 +379,13 @@ impl Intake {
         mut frames: watch::Receiver<Option<Arrived<depth_stream::Message>>>,
     ) {
         let dropped = self.dropped_log();
+        let camera = &self.sensors.slots()[self.source].name;
         while let Some(arrived) = next_newest(&mut frames).await {
             self.handle_depth_frame(&arrived, &dropped).await;
+            self.reporter.report(|| Report::DepthFrame {
+                camera: camera.clone(),
+                stamp: arrived.reading.header.timestamp,
+            });
         }
     }
 
@@ -387,8 +396,13 @@ impl Intake {
         mut scans: watch::Receiver<Option<Arrived<scan_stream::Message>>>,
     ) {
         let dropped = self.dropped_log();
+        let lidar = &self.sensors.slots()[self.source].name;
         while let Some(arrived) = next_newest(&mut scans).await {
             self.handle_scan(&arrived, &dropped).await;
+            self.reporter.report(|| Report::Scan {
+                lidar: lidar.clone(),
+                stamp: arrived.reading.header.timestamp,
+            });
         }
     }
 }
@@ -500,6 +514,7 @@ mod tests {
             tree,
             grid: Arc::new(Mutex::new(grid_slot)),
             lookup_timeout: Duration::ZERO,
+            reporter: Reporter::default(),
         }
     }
 

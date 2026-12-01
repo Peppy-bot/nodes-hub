@@ -2,7 +2,9 @@
 //! order against what the navigator knows when it arrives
 //! ([`Admission`]), refused with the kind of the earliest check it fails, or
 //! accepted and handed to the control loop, where it replaces the goal in
-//! flight. A refused goal leaves the goal in flight as it was.
+//! flight. A refused goal leaves the goal in flight as it was. Under a test
+//! rig's lockstep, an accepted goal waits at the start gate until the rig lets
+//! it start, and is handed to the control loop then.
 
 use std::sync::Arc;
 
@@ -17,17 +19,20 @@ use tracing::error;
 
 use crate::admission::Admission;
 use crate::control::{AcceptedGoal, Event};
+use crate::lockstep::StartGate;
 
 /// Expose the action `$action` as `$fn_name`: check each goal with the
 /// admission's `$check`, and hand an accepted one to the control loop as
-/// `AcceptedGoal::$variant`. Written once here because the four generated
-/// action modules carry distinct types with an identical surface.
+/// `AcceptedGoal::$variant`, once it passed the start gate of a test rig's
+/// lockstep, when the node has one. Written once here because the four
+/// generated action modules carry distinct types with an identical surface.
 macro_rules! goal_runner {
     ($fn_name:ident, $action:ident, $check:ident, $variant:ident) => {
         pub async fn $fn_name(
             runner: Arc<NodeRunner>,
             admission: Admission,
             events: mpsc::Sender<Event>,
+            starts: Option<StartGate>,
         ) -> Result<()> {
             let mut handle = $action::ActionHandle::expose(&runner).await?;
             loop {
@@ -58,6 +63,9 @@ macro_rules! goal_runner {
                     ctx: Box::new(ctx),
                     admitted,
                 };
+                if let Some(starts) = &starts {
+                    starts.pass().await;
+                }
                 if events.send(Event::Goal(Box::new(goal))).await.is_err() {
                     error!("{}: the control loop is not running", stringify!($action));
                     return Ok(());

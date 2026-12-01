@@ -27,6 +27,7 @@ use navigation_core::planner::{PlanError, PlannerParams, plan};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Semaphore, oneshot};
 
+use crate::lockstep::{Report, Reporter};
 use crate::room_map::{MapGrid, PlanLattice};
 
 /// A path the planner found: its poses in the frame its navigation runs in,
@@ -219,21 +220,23 @@ struct Pending {
     outcome: oneshot::Receiver<Outcome>,
 }
 
-/// The control loop's planning: the planner, its settings, and the plan
-/// running.
+/// The control loop's planning: the planner, its settings, the plan running,
+/// and where it reports each plan asked for and each plan's end.
 pub struct Planning {
     planner: Planner,
     params: PlannerParams,
     pending: Option<Pending>,
+    reporter: Reporter,
 }
 
 impl Planning {
-    /// The planning of `planner` with `params`.
-    pub fn new(planner: Planner, params: PlannerParams) -> Self {
+    /// The planning of `planner` with `params`, reporting to `reporter`.
+    pub fn new(planner: Planner, params: PlannerParams, reporter: Reporter) -> Self {
         Self {
             planner,
             params,
             pending: None,
+            reporter,
         }
     }
 
@@ -245,6 +248,7 @@ impl Planning {
         let gate = self.planner.gate.clone();
         let params = self.params;
         let in_map = matches!(grid, PlanGrid::Map(_));
+        let reporter = self.reporter.clone();
         tokio::spawn(async move {
             if let Some(gate) = gate {
                 let Ok(permit) = gate.permits.acquire().await else {
@@ -272,6 +276,7 @@ impl Planning {
             if let Ok(outcome) = outcome {
                 let _ = sender.send(outcome);
             }
+            reporter.report(|| Report::PlanEnded);
         });
         self.pending = Some(Pending {
             id: request.id,
@@ -288,6 +293,7 @@ impl Planning {
             planned: Planned::GridRefused(why),
             map_grid: None,
         });
+        self.reporter.report(|| Report::PlanEnded);
         self.pending = Some(Pending {
             id: request.id,
             outcome,
@@ -314,11 +320,13 @@ impl Planning {
         })
     }
 
-    /// Counts a plan asked on the gate of a gated planner.
+    /// Counts a plan asked: on the gate of a gated planner, and to the rig
+    /// that steps the node.
     fn count_asked(&self) {
         if let Some(gate) = &self.planner.gate {
             gate.asked.fetch_add(1, Ordering::SeqCst);
         }
+        self.reporter.report(|| Report::PlanAsked);
     }
 
     /// Forget the plan running: no step takes its outcome.
@@ -331,7 +339,7 @@ impl Planning {
 mod tests {
     use super::*;
 
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     use control_core::positive_finite::PositiveFinite;
     use navigation_core::saved_grid::MapExtent;
@@ -341,6 +349,7 @@ mod tests {
     use crate::config::tests::config;
     use crate::follow::MAP_FRAME;
     use crate::grid::tests::grid;
+    use crate::lockstep::Lockstep;
     use crate::room_map::{AdmittedMap, LoadedGrid, MapRun};
 
     // A path holds at least one pose.
@@ -385,10 +394,12 @@ mod tests {
     // A gated plan stays unfinished at every step until its gate lets
     // it start, and then finishes with the path of its ask; the gate counts
     // it asked, and a plan on the grid of the floor hands back no grid in map.
+    // The plan is reported asked at once, and ended once its outcome is sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_gated_plan_finishes_only_once_released() {
         let (planner, gate) = Planner::gated();
-        let mut planning = Planning::new(planner, config().planner);
+        let (lockstep, mut rig) = Lockstep::paired();
+        let mut planning = Planning::new(planner, config().planner, lockstep.reporter.clone());
         let occupancy = grid().occupancy().expect("an occupancy");
         planning.start(
             request(7),
@@ -396,12 +407,24 @@ mod tests {
             base(1.0).padded_footprint,
         );
         assert_eq!(gate.asked(), 1);
+        assert_eq!(rig.try_next_report(), Some(Report::PlanAsked));
         for _ in 0..10 {
             tokio::task::yield_now().await;
             assert_eq!(planning.finished(), None, "the gate holds the plan");
         }
+        assert_eq!(rig.try_next_report(), None, "a held plan has not ended");
         gate.release(1);
-        let Outcome { planned, map_grid } = outcome(&mut planning).await;
+        let ended = tokio::time::timeout(Duration::from_secs(30), rig.next_report())
+            .await
+            .expect("the released plan ends");
+        assert_eq!(ended, Some(Report::PlanEnded));
+        let Outcome { planned, map_grid } = planning
+            .pending
+            .as_mut()
+            .expect("a plan runs")
+            .outcome
+            .try_recv()
+            .expect("the outcome is sent before the plan's end is reported");
         assert!(map_grid.is_none());
         let Planned::Path(path) = planned else {
             panic!("a path on an empty grid");
@@ -417,7 +440,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_new_plan_replaces_the_one_running() {
         let (planner, gate) = Planner::gated();
-        let mut planning = Planning::new(planner, config().planner);
+        let mut planning = Planning::new(planner, config().planner, Reporter::default());
         let occupancy = grid().occupancy().expect("an occupancy");
         planning.start(
             request(1),
@@ -494,7 +517,7 @@ mod tests {
             obstacles,
             inflation: base(1.0).inflation,
         };
-        let mut planning = Planning::new(Planner::default(), config().planner);
+        let mut planning = Planning::new(Planner::default(), config().planner, Reporter::default());
         let across = PlanRequest {
             id: 4,
             start: PlanarPose::new(0.5, 0.5, 0.0).unwrap(),
@@ -529,8 +552,15 @@ mod tests {
     // refused with the reason.
     #[test]
     fn a_plan_whose_grid_was_not_built_finishes_refused() {
-        let mut planning = Planning::new(Planner::default(), config().planner);
+        let (lockstep, mut rig) = Lockstep::paired();
+        let mut planning = Planning::new(
+            Planner::default(),
+            config().planner,
+            lockstep.reporter.clone(),
+        );
         planning.refuse(request(3), "the extent spans too many cells".to_string());
+        assert_eq!(rig.try_next_report(), Some(Report::PlanAsked));
+        assert_eq!(rig.try_next_report(), Some(Report::PlanEnded));
         assert_eq!(
             planning.finished(),
             Some(PlanDone {
