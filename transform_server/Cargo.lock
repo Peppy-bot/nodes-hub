@@ -4650,7 +4650,7 @@ dependencies = [
 [[package]]
 name = "zenoh"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -4700,7 +4700,7 @@ dependencies = [
 [[package]]
 name = "zenoh-buffers"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "zenoh-collections",
 ]
@@ -4708,7 +4708,7 @@ dependencies = [
 [[package]]
 name = "zenoh-codec"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "rand 0.8.8",
  "tracing",
@@ -4720,7 +4720,7 @@ dependencies = [
 [[package]]
 name = "zenoh-collections"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "ahash",
 ]
@@ -4728,7 +4728,7 @@ dependencies = [
 [[package]]
 name = "zenoh-config"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "json5",
  "nonempty-collections",
@@ -4753,7 +4753,7 @@ dependencies = [
 [[package]]
 name = "zenoh-core"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "lazy_static",
  "tokio",
@@ -4764,7 +4764,7 @@ dependencies = [
 [[package]]
 name = "zenoh-crypto"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "aes",
  "hmac",
@@ -4777,7 +4777,7 @@ dependencies = [
 [[package]]
 name = "zenoh-ext"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "bincode",
  "flume 0.11.1",
@@ -4797,7 +4797,7 @@ dependencies = [
 [[package]]
 name = "zenoh-keyexpr"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "getrandom 0.2.17",
  "hashbrown 0.16.1",
@@ -4812,7 +4812,7 @@ dependencies = [
 [[package]]
 name = "zenoh-link"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "zenoh-config",
  "zenoh-link-commons",
@@ -4830,7 +4830,7 @@ dependencies = [
 [[package]]
 name = "zenoh-link-commons"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4866,7 +4866,7 @@ dependencies = [
 [[package]]
 name = "zenoh-link-quic"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "rustls-webpki",
@@ -4882,7 +4882,7 @@ dependencies = [
 [[package]]
 name = "zenoh-link-quic_datagram"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "rustls-webpki",
@@ -4898,7 +4898,7 @@ dependencies = [
 [[package]]
 name = "zenoh-link-tcp"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "socket2 0.5.10",
@@ -4915,7 +4915,7 @@ dependencies = [
 [[package]]
 name = "zenoh-link-tls"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4943,7 +4943,7 @@ dependencies = [
 [[package]]
 name = "zenoh-link-udp"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "libc",
@@ -4965,7 +4965,7 @@ dependencies = [
 [[package]]
 name = "zenoh-link-unixsock_stream"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "nix",
@@ -4983,7 +4983,7 @@ dependencies = [
 [[package]]
 name = "zenoh-link-ws"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -5003,7 +5003,7 @@ dependencies = [
 [[package]]
 name = "zenoh-macros"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5014,7 +5014,7 @@ dependencies = [
 [[package]]
 name = "zenoh-plugin-trait"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "git-version",
  "libloading",
@@ -5031,7 +5031,7 @@ dependencies = [
 [[package]]
 name = "zenoh-protocol"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "const_format",
  "rand 0.8.8",
@@ -5046,7 +5046,7 @@ dependencies = [
 [[package]]
 name = "zenoh-result"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "anyhow",
 ]
@@ -5054,7 +5054,7 @@ dependencies = [
 [[package]]
 name = "zenoh-runtime"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "lazy_static",
  "ron",
@@ -5068,7 +5068,7 @@ dependencies = [
 [[package]]
 name = "zenoh-sync"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "arc-swap",
  "event-listener",
@@ -5082,7 +5082,7 @@ dependencies = [
 [[package]]
 name = "zenoh-task"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "futures",
  "tokio",
@@ -5095,7 +5095,7 @@ dependencies = [
 [[package]]
 name = "zenoh-transport"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "crossbeam-utils",
@@ -5129,7 +5129,7 @@ dependencies = [
 [[package]]
 name = "zenoh-util"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-1#46ca5959d5e54348d4d0ac8f8ff5dcac6ca46435"
+source = "git+https://github.com/Peppy-bot/zenoh?tag=1.10.2-2#d65967aaa78196ebbcc52d84d204674d9b291f12"
 dependencies = [
  "async-trait",
  "const_format",
