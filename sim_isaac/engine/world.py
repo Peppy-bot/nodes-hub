@@ -67,6 +67,11 @@ GPU_DYNAMICS = "physxScene:enableGPUDynamics"
 BROADPHASE = "physxScene:broadphaseType"
 CPU_BROADPHASE = "MBP"
 
+# The pull of gravity the stage's physics scene authors, down -z of world
+# (m/s^2): the earth gravity MuJoCo pulls with by default. The slide of a
+# robot's lift carries its load against it.
+GRAVITY_M_S2 = 9.81
+
 # Where a joint's drive and its PhysX joint state are authored, by the kind
 # of joint: USD writes a revolute joint's positions in degrees and a
 # prismatic joint's in the stage's own length unit, which is the metre.
@@ -121,6 +126,13 @@ def _degree_of_freedom(joint, known: IsaacModel, name: str):
     )
 
 
+def _joints_of(root) -> list:
+    """Every joint prim under `root`, as a UsdPhysics.Joint."""
+    from pxr import Usd, UsdPhysics  # pylint: disable=C0415
+
+    return [UsdPhysics.Joint(prim) for prim in Usd.PrimRange(root) if prim.IsA(UsdPhysics.Joint)]
+
+
 def _moving_joints(root) -> dict:
     """The revolute and prismatic joint prims under `root`, by name."""
     from pxr import Usd, UsdPhysics  # pylint: disable=C0415
@@ -130,6 +142,25 @@ def _moving_joints(root) -> dict:
         for prim in Usd.PrimRange(root)
         if prim.IsA(UsdPhysics.RevoluteJoint) or prim.IsA(UsdPhysics.PrismaticJoint)
     }
+
+
+def _mass_of(body) -> Optional[float]:
+    """The mass the MassAPI of the prim `body` gives it (kg); None for a
+    prim the stage does not hold or that carries no MassAPI."""
+    from pxr import UsdPhysics  # pylint: disable=C0415
+
+    if not body.IsValid() or not body.HasAPI(UsdPhysics.MassAPI):
+        return None
+    return UsdPhysics.MassAPI(body).GetMassAttr().Get()
+
+
+def _with_the_bodies_below(bodies, hangings: list[tuple[frozenset, frozenset]]) -> frozenset:
+    """`bodies`, by their prims' paths, and every body that hangs from one of
+    them, joint by joint: `hangings` holds the bodies each joint of a stage
+    hangs, (its body0's, its body1's)."""
+    held = frozenset(bodies)
+    below = frozenset(child for parents, children in hangings if parents & held for child in children)
+    return held if below <= held else _with_the_bodies_below(held | below, hangings)
 
 
 def _stage_limits(prim) -> tuple[float, float]:
@@ -145,9 +176,10 @@ def _stage_limits(prim) -> tuple[float, float]:
     return float(joint.GetLowerLimitAttr().Get()), float(joint.GetUpperLimitAttr().Get())
 
 
-# What a wheel's drive that is not its rate loop asks for.
+# What a stage that is not its robot's asks for.
 _REBUILD_THE_BUNDLE = (
-    "Pin the asset bundle scripts/build_botshare_base.py builds in sim_base_images/isaac_assets.env"
+    "Pin the asset bundle built for this description in sim_base_images/isaac_assets.env and rebuild "
+    "the base image: bash sim_base_images/build_base_images.sh --isaac-only"
 )
 
 
@@ -162,9 +194,9 @@ def _rolling_differences(root, known: IsaacModel) -> list[str]:
     description's root link, is the rigid body no joint moves, which the
     articulation is rooted at and the robot is read at, and no joint holds it
     to the world."""
-    from pxr import Usd, UsdPhysics  # pylint: disable=C0415
+    from pxr import UsdPhysics  # pylint: disable=C0415
 
-    joints = [UsdPhysics.Joint(prim) for prim in Usd.PrimRange(root) if prim.IsA(UsdPhysics.Joint)]
+    joints = _joints_of(root)
     frame = known.prim_of(known.root_link)
     differences = [
         f"'{joint.GetPrim().GetName()}' holds it to the world, and a robot that rolls stands free"
@@ -212,9 +244,10 @@ class Robot:
     """One robot in the stage: the name it stands under, the model it is,
     where: the pose of its base in world, whose orientation turns about +z
     alone, how fast its robot frame moves in world at its origin, at rest
-    for a robot fixed to the world, and the rate loop of each wheel of its
-    base as its stage authors it, left then right, none for a robot that
-    stands where it is placed."""
+    for a robot fixed to the world, the rate loop of each wheel of its base
+    as its stage authors it, left then right, none for a robot that stands
+    where it is placed, and the mass the slide of its lift carries as its
+    stage gives it, none for a robot without a lift."""
 
     instance: str
     known: IsaacModel
@@ -222,6 +255,9 @@ class Robot:
     linear_velocity: tuple[float, float, float] = AT_REST
     angular_velocity: tuple[float, float, float] = AT_REST
     wheel_loops: tuple[RateLoopGains, ...] = ()
+    # The mass of the body the slide of its lift moves and of every body that
+    # hangs from it (kg).
+    carried_kg: Optional[float] = None
     # The pose of its robot frame in world as the articulation's root last
     # read it, tilted as its body is; None while the robot frame stands at
     # its placement: a robot fixed to the world, and a robot that rolls
@@ -380,12 +416,16 @@ class World:
     @staticmethod
     def _physics_scene(stage):
         """The stage's physics scene, defined under /World when the stage has
-        none, simulating on the CPU pipeline."""
-        from pxr import Sdf, UsdPhysics  # pylint: disable=C0415
+        none, simulating on the CPU pipeline, its gravity GRAVITY_M_S2 down
+        -z of world."""
+        from pxr import Gf, Sdf, UsdPhysics  # pylint: disable=C0415
 
         scene = next((prim for prim in stage.Traverse() if prim.IsA(UsdPhysics.Scene)), None)
         if scene is None:
             scene = UsdPhysics.Scene.Define(stage, f"{WORLD_PRIM}/physicsScene").GetPrim()
+        gravity = UsdPhysics.Scene(scene)
+        gravity.CreateGravityDirectionAttr(Gf.Vec3f(0.0, 0.0, -1.0))
+        gravity.CreateGravityMagnitudeAttr(GRAVITY_M_S2)
         scene.AddAppliedSchema(PHYSX_SCENE_API)
         scene.CreateAttribute(GPU_DYNAMICS, Sdf.ValueTypeNames.Bool, False).Set(False)
         scene.CreateAttribute(
@@ -407,7 +447,7 @@ class World:
                 )
         robot = Robot(instance=instance, known=known, placement=placement)
         try:
-            robot = replace(robot, wheel_loops=self._reference(robot, self._head_camera_pack))
+            robot = self._reference(robot, self._head_camera_pack)
         except Exception:
             # What the reference authored before it failed comes off the
             # stage, so a robot that cannot join leaves the stage as it was.
@@ -589,15 +629,13 @@ class World:
         omni.usd.get_context().get_stage().RemovePrim(robot.prim())
 
     @staticmethod
-    def _reference(
-        robot: Robot, head_camera_pack: Optional[head_camera.Pack]
-    ) -> tuple[RateLoopGains, ...]:
+    def _reference(robot: Robot, head_camera_pack: Optional[head_camera.Pack]) -> Robot:
         """Puts a model's stage under this robot's prim, at its placement,
         holds the stage to the robot's description, and authors on it what
         its model's entry asks for: the posture the robot starts in, each finger that mimics another bound to it, its
         links out of gravity's reach, and the head camera on its pedestal.
-        Returns the rate loop of each wheel of its base, as its stage
-        authors it.
+        Returns the robot with the rate loop of each wheel of its base and
+        the mass its lift carries, as its stage gives them.
 
         The reference brings the model's own transform ops along, and these
         models orient by quaternion, which XformCommonAPI does not carry: it
@@ -636,7 +674,11 @@ class World:
                 body,
                 head_camera_pack.directory,
             )
-        return World._wheel_loops(prim, known)
+        return replace(
+            robot,
+            wheel_loops=World._wheel_loops(prim, known),
+            carried_kg=World._carried_mass(prim, known),
+        )
 
     @staticmethod
     def _wheel_loops(root, known: IsaacModel) -> tuple[RateLoopGains, ...]:
@@ -692,10 +734,53 @@ class World:
         return tuple(loops)
 
     @staticmethod
+    def _carried_mass(root, known: IsaacModel) -> Optional[float]:
+        """The mass the slide of the robot's lift carries (kg), as its stage
+        gives each body's mass: the body the slide moves and every body that
+        hangs from it, joint by joint. None for a robot without a lift. A
+        slide the stage lacks, one that moves no body, and a carried body
+        whose mass is no positive finite number, are refused."""
+        from pxr import UsdPhysics  # pylint: disable=C0415
+
+        lift = known.entry.lift
+        if lift is None:
+            return None
+        slide = _joints_named(root, {lift.joint}).get(lift.joint)
+        if slide is None:
+            raise RuntimeError(
+                f"{known.stage} has no joint '{lift.joint}', the slide of its lift. {_REBUILD_THE_BUNDLE}"
+            )
+        hangings = [
+            (frozenset(joint.GetBody0Rel().GetTargets()), frozenset(joint.GetBody1Rel().GetTargets()))
+            for joint in _joints_of(root)
+        ]
+        moved = UsdPhysics.Joint(slide).GetBody1Rel().GetTargets()
+        if not moved:
+            raise RuntimeError(
+                f"{known.stage} hangs no body from the slide '{lift.joint}' of its lift: the slide moves the "
+                f"lift's carriage. {_REBUILD_THE_BUNDLE}"
+            )
+        stage = root.GetStage()
+        masses = {
+            body.name: _mass_of(stage.GetPrimAtPath(body)) for body in _with_the_bodies_below(moved, hangings)
+        }
+        unusable = {
+            body: mass
+            for body, mass in sorted(masses.items())
+            if mass is None or not math.isfinite(mass) or mass <= 0.0
+        }
+        if unusable:
+            raise RuntimeError(
+                f"{known.stage} gives the bodies the slide '{lift.joint}' of its lift carries {unusable}: "
+                f"each takes a positive mass. {_REBUILD_THE_BUNDLE}"
+            )
+        return sum(masses.values())
+
+    @staticmethod
     def _hold_to_description(root, known: IsaacModel) -> None:
         """Refuses a stage whose joints are not the description's: each joint
-        a limb or the base of the robot moves is a revolute or prismatic
-        joint of the stage with the description's limits, within
+        a limb, the base or the lift of the robot moves is a revolute or
+        prismatic joint of the stage with the description's limits, within
         LIMIT_TOLERANCE, none on a wheel that turns without end; a finger that
         follows another holds the description's limits within its own, the
         joint it follows placing it; every other revolute or prismatic joint
@@ -737,9 +822,7 @@ class World:
             raise RuntimeError(
                 f"{known.stage} is not the {known.model} its description describes: "
                 + "; ".join(differences)
-                + ". Pin the asset bundle built for this description in "
-                "sim_base_images/isaac_assets.env and rebuild the base image: "
-                "bash sim_base_images/build_base_images.sh --isaac-only"
+                + f". {_REBUILD_THE_BUNDLE}"
             )
 
     @staticmethod

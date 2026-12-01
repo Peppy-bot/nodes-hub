@@ -6,11 +6,12 @@ the engine imports, once, ahead of the engine's own imports. Every suite that
 needs the runtime imports it, so they all meet the same modules whichever of
 them a session collects first.
 
-The pairing modules follow the node's six slots. A slot's pairs are the
-slot's, so every topic module of a slot reads the same members, exactly as the
-generated `peers()` does. A setpoint module hands the engine the arrivals a
-test queued and then ends its subscription, and every publisher records the
-peer each payload was addressed to, so nothing here waits on a clock.
+The pairing modules follow the node's seven slots, from `arms` to `lifts`
+(SLOT_TOPICS). A slot's pairs are the slot's, so every topic module of a slot
+reads the same members, exactly as the generated `peers()` does. A setpoint
+module hands the engine the arrivals a test queued and then ends its
+subscription, and every publisher records the peer each payload was
+addressed to, so nothing here waits on a clock.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ SLOT_TOPICS = {
     "rgb_cameras": ("video_stream", "stream_info", "geometry"),
     "rgbd_cameras": ("video_stream", "depth_stream", "stream_info", "geometry"),
     "lidars": ("scan_stream",),
+    "lifts": ("joint_setpoints", "joint_states"),
 }
 
 # The core node every fake instance runs on.

@@ -42,29 +42,32 @@ echo "==> Downloading the Isaac Sim bundles..."
 # where the node's model entries look their stages up. Every pin is
 # checked, every archive downloaded and verified, and every stage checked
 # before the output is touched, so a failure leaves nothing half staged.
-ROBOTS=(openarm so101 botshare_base)
+ROBOTS=(openarm so101 botshare_base botshare_openarm_v2)
 # The prefix of each robot's pins in isaac_assets.env, <prefix>_KEY and
 # <prefix>_SHA256.
-PINS=(ISAAC_ASSETS SO101_ASSETS BOTSHARE_BASE_ASSETS)
+PINS=(ISAAC_ASSETS SO101_ASSETS BOTSHARE_BASE_ASSETS BOTSHARE_OPENARM_V2_ASSETS)
 KEYS=(
     "${ISAAC_ASSETS_KEY:?ISAAC_ASSETS_KEY must be set}"
     "${SO101_ASSETS_KEY:?SO101_ASSETS_KEY must be set}"
     "${BOTSHARE_BASE_ASSETS_KEY:?BOTSHARE_BASE_ASSETS_KEY must be set}"
+    "${BOTSHARE_OPENARM_V2_ASSETS_KEY:?BOTSHARE_OPENARM_V2_ASSETS_KEY must be set}"
 )
 CHECKSUMS=(
     "${ISAAC_ASSETS_SHA256:?ISAAC_ASSETS_SHA256 must be set}"
     "${SO101_ASSETS_SHA256:?SO101_ASSETS_SHA256 must be set}"
     "${BOTSHARE_BASE_ASSETS_SHA256:?BOTSHARE_BASE_ASSETS_SHA256 must be set}"
+    "${BOTSHARE_OPENARM_V2_ASSETS_SHA256:?BOTSHARE_OPENARM_V2_ASSETS_SHA256 must be set}"
 )
-# The SO-101 and botshare base bundles are pinned a second time, by the
-# checksum of the stage each holds as <robot>.usd, which
-# sim_isaac/tests/test_<robot>_stage.py holds to the stage the tree builds,
-# each with the prefix of its bundle's pins.
-STAGED_ROBOTS=(so101 botshare_base)
-STAGED_PINS=(SO101 BOTSHARE_BASE)
+# The bundles of the SO-101, the botshare base and botshare's OpenArm-ready
+# platform are pinned a second time, by the checksum of the stage each holds
+# as <robot>.usd, which sim_isaac/tests/test_<robot>_stage.py holds to the
+# stage the tree builds, each with the prefix of its bundle's pins.
+STAGED_ROBOTS=(so101 botshare_base botshare_openarm_v2)
+STAGED_PINS=(SO101 BOTSHARE_BASE BOTSHARE_OPENARM_V2)
 STAGE_CHECKSUMS=(
     "${SO101_STAGE_SHA256:?SO101_STAGE_SHA256 must be set}"
     "${BOTSHARE_BASE_STAGE_SHA256:?BOTSHARE_BASE_STAGE_SHA256 must be set}"
+    "${BOTSHARE_OPENARM_V2_STAGE_SHA256:?BOTSHARE_OPENARM_V2_STAGE_SHA256 must be set}"
 )
 for i in "${!ROBOTS[@]}"; do
     if [[ "${KEYS[$i]}" != *.tar.gz || ! "${CHECKSUMS[$i]}" =~ ^[0-9a-f]{64}$ ]]; then

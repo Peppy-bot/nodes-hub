@@ -1,0 +1,28 @@
+// What this engine alone knows about botshare's OpenArm-ready platform. Its
+// base, its wheels, its lift, its arms, its grippers, its cameras and its
+// lidar come from the robot's description, through sim_robot_core's entry of
+// the same name, and each wheel's rate loop and the servo of its lift's slide
+// and of each arm and finger joint from its stage.
+{
+  // The robot's USD, under PEPPY_ROBOT_ASSETS_DIR, which
+  // scripts/build_botshare_openarm_v2.py writes from the platform's MuJoCo
+  // model in Waldo's catalogue: each wheel's drive the rate loop that model
+  // runs it with, and the drive of the lift's slide and of each arm and
+  // finger joint the position servo it runs that joint with. The engine
+  // references it under a prim of the robot's own name, so the stage's
+  // default prim is the robot's prim.
+  stage: "botshare_openarm_v2/botshare_openarm_v2.usd",
+
+  // The stage's default prim carries the articulation root, with no joint to
+  // the world: the platform rolls on its wheels. Every link is a prim named
+  // after its URDF link under it, which is where each camera hanging from a
+  // link is defined and the lidar's frame on lidar_link placed.
+  articulation_root: ".",
+
+  // The platform stands with gravity on every link: its arms hold on their
+  // servos alone, and its lift's slide carries what it lifts as a joint
+  // effort. This engine's compensation takes gravity off every rigid body
+  // under the robot's prim, its base and its wheels among them, and a robot
+  // that rolls grips the floor by its weight.
+  gravity_compensation: false,
+}
