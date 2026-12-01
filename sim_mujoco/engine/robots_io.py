@@ -3,7 +3,7 @@
 
 A robot joins by attaching with the copy it runs as, the model it is and
 where it stands, and its goal runs for as long as it is in the scene. Its
-limbs and its base reach it through its own pairs, so nothing here carries
+limbs, its lift and its base reach it through its own pairs, so nothing here carries
 motion: what this serves is who may join, where, how long they stay, and
 whether the robot that joined is ready to be driven.
 
@@ -84,7 +84,7 @@ class Ending(enum.Enum):
 class RobotsIO:
     """Serves how a robot joins the scene and whether it is ready: who may
     attach, where they stand, how long they stay, and whether each holds a
-    pair for every limb and the base its model has."""
+    pair for every limb, the lift and the base its model has."""
 
     def __init__(
         self,
@@ -99,16 +99,16 @@ class RobotsIO:
     ) -> None:
         self._node_runner = node_runner
         self._loop = loop
-        # The models this engine stands, each with the limbs, the base, the
-        # cameras and the lidars a robot of it pairs.
+        # The models this engine stands, each with the limbs, the lift, the
+        # base, the cameras and the lidars a robot of it pairs.
         self._models = models
         self._robots = robots
         # The robots standing in the scene, and the scene they compose.
         self._world = world
         # The changes waiting for the thread that steps the scene.
         self._edits = edits
-        # The limb and base pairs, which are what a robot is driven through and
-        # what keeps it in the scene.
+        # The limb, lift and base pairs, which are what a robot is driven
+        # through and what keeps it in the scene.
         self._io = io
         if pair_grace_s <= 0.0:
             raise ValueError(
@@ -373,9 +373,9 @@ class RobotsIO:
 
     async def _stay(self, context: attach.GoalContext) -> None:
         """One robot's stay in the scene: it joins, it is driven through its
-        limb and base pairs, and it leaves when the goal is cancelled, when its pairs
-        have not been its model's for the pair grace time, or when the engine
-        stops.
+        limb, lift and base pairs, and it leaves when the goal is cancelled,
+        when its pairs have not been its model's for the pair grace time, or
+        when the engine stops.
 
         A goal admitted for the robot its caller already stands takes that
         stay over instead: the scene is untouched, and the goal that hosted
@@ -542,10 +542,10 @@ class RobotsIO:
         pairs are not its model's now, and were not for the pair grace time.
         They are read here as well as on the watcher's tick, so a robot still
         holding them keeps its place however long the node loop went without
-        starting its pair grace time again, and a robot no limb or base
+        starting its pair grace time again, and a robot no limb, lift or base
         reached yet keeps its place for as long as its goal runs. A robot
         holding no pair is told so, and any other which of its pairs and its
-        model's limbs, base, cameras and lidars differ."""
+        model's limbs, lift, base, cameras and lidars differ."""
         now = self._loop.time()
         held = self._io.held_by(robot.name)
         mismatch = robot.entry.mismatch(held)
@@ -592,9 +592,10 @@ class RobotsIO:
 
     def _ready(self, request: is_ready.Request) -> is_ready.Response:
         """Whether the asking instance's robot is ready to be driven: it
-        stands in the scene and holds a pair for every limb and the base of
-        its model, so a setpoint reaches each one and its state comes back. A
-        robot's parts go ready together, so one answer covers them all."""
+        stands in the scene and holds a pair for every limb, the lift and the
+        base of its model, so a setpoint reaches each one and its state comes
+        back. A robot's parts go ready together, so one answer covers them
+        all."""
         caller = Caller(core_node=request.core_node, instance_id=request.instance_id)
         robot = self._robots.of_caller(caller)
         ready = (

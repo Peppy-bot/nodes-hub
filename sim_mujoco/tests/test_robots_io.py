@@ -86,11 +86,11 @@ PAIR_GRACE = "2.0s, the pair grace time this scene gives"
 OPENARM_V2_HAS = (
     "the model openarm_v2 has arms ['left_arm', 'right_arm'], "
     "grippers ['left_gripper', 'right_gripper'], bases [], rgb_cameras ['wrist_left', 'wrist_right'], "
-    "rgbd_cameras ['chest'], lidars []"
+    "rgbd_cameras ['chest'], lidars [], lifts []"
 )
 SO101_HAS = (
     "the model so101 has arms ['arm'], grippers ['gripper'], bases [], rgb_cameras ['wrist'], "
-    "rgbd_cameras [], lidars []"
+    "rgbd_cameras [], lidars [], lifts []"
 )
 
 
@@ -194,7 +194,7 @@ def test_a_model_the_engine_has_no_entry_for_is_rejected_with_the_ones_it_stands
     io = _robots_io()
     decision = io._admit(_request(model="openarm_v9", described_as="openarm_v2"))
     assert _refused(decision, FailureKind.REJECTED) == (
-        "unknown model 'openarm_v9': this engine stands botshare_base, openarm_v1, openarm_v2, so101"
+        "unknown model 'openarm_v9': this engine stands botshare_base, botshare_openarm_v2, openarm_v1, openarm_v2, so101"
     )
     assert io._robots.robots() == []
 
@@ -393,9 +393,9 @@ def test_a_pair_grace_time_no_robot_can_keep_is_refused_as_the_engine_is_built()
 
 
 class _Pairs:
-    """What each robot holds on the six slots, the limbs', the base's, the
-    cameras' and the lidars', as the engine reads its pairs, and the
-    setpoints each reading drops of the bases whose pair is gone."""
+    """What each robot holds on the seven slots, the limbs', the base's, the
+    cameras', the lidars' and the lift's, as the engine reads its pairs, and
+    the setpoints each reading drops of the bases whose pair is gone."""
 
     def __init__(self, held: dict) -> None:
         self.held = dict(held)
@@ -689,7 +689,7 @@ class TestPairGrace:
         assert io._lapse(io._robots.of_name("alpha")) == (
             f"this robot's pairs were not its model's for {PAIR_GRACE}: its pairs name "
             "arms ['left_arm', 'right_arm'], grippers ['left_gripper'], bases [], rgb_cameras [], "
-            f"rgbd_cameras [], lidars [], and {OPENARM_V2_HAS}"
+            f"rgbd_cameras [], lidars [], lifts [], and {OPENARM_V2_HAS}"
         )
 
     def test_a_robot_streaming_a_camera_its_model_lacks_lapses_naming_both_lists(self):
@@ -701,7 +701,7 @@ class TestPairGrace:
         assert io._lapse(io._robots.of_name("alpha")) == (
             f"this robot's pairs were not its model's for {PAIR_GRACE}: its pairs name "
             "arms ['arm'], grippers ['gripper'], bases [], rgb_cameras [], rgbd_cameras ['chest'], "
-            f"lidars [], and {SO101_HAS}"
+            f"lidars [], lifts [], and {SO101_HAS}"
         )
 
     def test_a_robot_paired_as_another_model_has_its_stay_ended_naming_both_lists(self):
@@ -720,7 +720,7 @@ class TestPairGrace:
         assert why == (
             f"this robot's pairs were not its model's for {PAIR_GRACE}: its pairs name "
             "arms ['left_arm', 'right_arm'], grippers ['left_gripper', 'right_gripper'], "
-            f"bases [], rgb_cameras [], rgbd_cameras [], lidars [], and {SO101_HAS}"
+            f"bases [], rgb_cameras [], rgbd_cameras [], lidars [], lifts [], and {SO101_HAS}"
         )
         assert io._robots.of_name("alpha").last_paired_s == 0.0
 
@@ -758,13 +758,13 @@ class TestPairGrace:
 
 
 class TestAFleetsPairGraceTimes:
-    """Every robot of a fleet holds its own pairs on the six slots this
-    engine declares, from its arms to its lidars, so each one's pair grace
+    """Every robot of a fleet holds its own pairs on the seven slots this
+    engine declares, from its arms to its lifts, so each one's pair grace
     time and each one's readiness is read off its own."""
 
     def test_each_robot_is_held_to_its_own_model(self):
-        """An SO-101 stands beside an OpenArm on the same six slots, the
-        lidars' among them. Each holds its own model's limbs, and neither is
+        """An SO-101 stands beside an OpenArm on the same seven slots, the
+        lidars' and the lifts' among them. Each holds its own model's limbs, and neither is
         asked for the other's."""
         io = _fleet_io_at(
             now_s=10.0,

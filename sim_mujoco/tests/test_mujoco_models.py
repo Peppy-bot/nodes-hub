@@ -55,7 +55,7 @@ def _driver_gains() -> tuple[ServoGains, ...]:
 
 class TestTheShippedModels:
     def test_the_engine_stands_the_models_it_has_an_entry_for(self):
-        assert MujocoModels.read().names() == ["botshare_base", "openarm_v1", "openarm_v2", "so101"]
+        assert MujocoModels.read().names() == ["botshare_base", "botshare_openarm_v2", "openarm_v1", "openarm_v2", "so101"]
 
     @pytest.mark.parametrize("model", ["openarm_v1", "openarm_v2"])
     def test_an_openarm_runs_the_real_arms_gains_on_every_arm(self, model):
@@ -96,7 +96,7 @@ class TestTheShippedModels:
     def test_an_unknown_model_says_what_the_engine_stands(self):
         with pytest.raises(
             ValueError,
-            match="unknown model 'openarm_v3': this engine stands botshare_base, openarm_v1, openarm_v2, so101",
+            match="unknown model 'openarm_v3': this engine stands botshare_base, botshare_openarm_v2, openarm_v1, openarm_v2, so101",
         ):
             MujocoModels.read().of("openarm_v3", bundled("so101").description())
 
@@ -209,6 +209,8 @@ class TestTheStance:
         ):
             stood(WHEELED_ENTRY, release, parse("wheeled", {}))
 
-    def test_a_rolling_robot_whose_weight_the_release_compensates_is_refused(self):
-        with pytest.raises(ModelEntryError, match="a rolling robot rests its weight on its wheels"):
-            known("wheeled", WHEELED_ENTRY, Path("wheeled.xml"), "chassis", gravity_compensation=True)
+    def test_a_rolling_robot_takes_no_compensation_whatever_the_release_asks(self):
+        rolling = known("wheeled", WHEELED_ENTRY, Path("wheeled.xml"), "chassis", gravity_compensation=True)
+
+        assert (rolling.robot.gravity_compensation, rolling.compensated) == (True, False)
+        assert _known(gravity_compensation=True).compensated

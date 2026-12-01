@@ -1,13 +1,14 @@
-"""Which robot, limb, base, camera and lidar a pair names, and what that
-decides.
+"""Which robot, limb, base, camera, lidar and lift a pair names, and what
+that decides.
 
 Every robot's limbs reach the engine on two slots, its base on a third, its
-cameras on two more and its lidars on a sixth, each holding any number of
-pairs. The copy a pair carries is the robot that attached under that name,
-the link it comes from on the robot's side is its limb or its base, and its
-relay's name in the copy is its camera or its lidar. These cover the ways
-that is read: a setpoint arriving on a pair, a state, a frame or a scan
-published back on one, and what a robot holds.
+cameras on two more, its lidars on a sixth and its lift on a seventh, each
+holding any number of pairs. The copy a pair carries is the robot that
+attached under that name, the link it comes from on the robot's side is its
+limb, its base or its lift, and its relay's name in the copy is its camera
+or its lidar. These cover the ways that is read: a setpoint arriving on a
+pair, a state, a frame or a scan published back on one, and what a robot
+holds.
 """
 
 from __future__ import annotations
@@ -52,6 +53,8 @@ INDIA_BASE = member("india_base_inst", "base", "india")
 # A lidar pair comes from its relay, named after the lidar in the copy.
 INDIA_LIDAR = member("india_lidar", "simulation", "india")
 JULIET_LIDAR = member("juliet_lidar", "simulation", "juliet")
+# A backbone leads its robot's lift from the link named after the lift group.
+LIMA_LIFT = member("lima_backbone_inst", "lift", "lima")
 # An OpenArm's arm moves seven joints.
 OPENARM_ARM = 7
 
@@ -91,15 +94,16 @@ async def _drain(loop_turns: int = 10) -> None:
         await asyncio.sleep(0)
 
 
-def _serve(scene, arms=(), grippers=(), bases=()) -> None:
+def _serve(scene, arms=(), grippers=(), bases=(), lifts=()) -> None:
     """Starts the transport with these setpoints queued on the two limb
-    slots and the base slot, waits until each consume task took every
-    arrival of its subscription, and stops the service that runs for the
-    node's life."""
+    slots, the base slot and the lift slot, waits until each consume task
+    took every arrival of its subscription, and stops the service that runs
+    for the node's life."""
     ended = [
         queue("arms", "joint_setpoints", arms),
         queue("grippers", "gripper_setpoints", grippers),
         queue("bases", "joint_setpoints", bases),
+        queue("lifts", "joint_setpoints", lifts),
     ]
 
     async def serve() -> None:
@@ -629,6 +633,40 @@ class TestTheBase:
         _publishes(scene)
 
         assert _sent("bases", "joint_states") == [(INDIA_BASE.info, (0.0, [0.1, 0.2], [1.0, 1.5], []))]
+
+
+class TestLifts:
+    def test_a_lift_takes_the_latest_setpoint_of_the_pair_named_after_its_group(self, scene):
+        _admit(scene, "lima", "botshare_openarm_v2")
+        pair("lifts", LIMA_LIFT)
+
+        _serve(
+            scene,
+            lifts=[_arm_setpoint(LIMA_LIFT, [0.1]), _arm_setpoint(LIMA_LIFT, [0.2], [0.018])],
+        )
+
+        assert scene.io.setpoints.lift("lima", "lift") == JointSetpoint((0.2,), (0.018,))
+        assert scene.io.held_by("lima") == Held(lifts=frozenset({"lift"}))
+
+    def test_a_lift_pair_of_a_robot_with_no_lift_drives_nothing(self, scene):
+        _admit(scene, "india", "botshare_base")
+        stray = member("india_backbone_inst", "lift", "india")
+        pair("lifts", stray)
+
+        _serve(scene, lifts=[_arm_setpoint(stray, [0.1])])
+
+        assert scene.io.setpoints.lift("india", "lift") is None
+
+    def test_the_slides_state_goes_back_on_the_lift_pair_of_its_robot(self, scene):
+        _admit(scene, "lima", "botshare_openarm_v2")
+        pair("lifts", LIMA_LIFT)
+        _serve(scene)
+
+        scene.io.publish_lift_states("lima", "lift", [0.175], [0.018])
+        scene.io.publish_lift_states("india", "lift", [0.1], [0.0])
+        _publishes(scene)
+
+        assert _sent("lifts", "joint_states") == [(LIMA_LIFT.info, (0.0, [0.175], [0.018], []))]
 
 
 class TestObjectState:
