@@ -1,14 +1,14 @@
-"""Which robot, limb, base, camera and lidar a pair names, and what that
-decides.
+"""Which robot, limb, base, camera, lidar and lift a pair names, and what
+that decides.
 
 Every robot's limbs reach the engine on two slots, its base on one more, its
-cameras on two more and its lidars on one more, each holding any number of
-pairs. The copy a pair carries is the robot that attached under that name,
-the link it comes from on the robot's side is its limb or its base, and its
-relay's name in the copy is its camera or its lidar. These cover the ways
-that is read: a setpoint arriving on a pair, a state, a frame or a scan
-published back on one, what a robot holds, which robots a rig is rendered
-for and which lidars are swept.
+cameras on two more, its lidars on one more and its lift on one more, each
+holding any number of pairs. The copy a pair carries is the robot that
+attached under that name, the link it comes from on the robot's side is its
+limb, its base or its lift, and its relay's name in the copy is its camera
+or its lidar. These cover the ways that is read: a setpoint arriving on a
+pair, a state, a frame or a scan published back on one, what a robot holds,
+which robots a rig is rendered for and which lidars are swept.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import pytest
 from robot_description_py import model as bundled
 from sim_robot_core.cameras import DEPTH_TO_COLOR, pinhole
 from sim_robot_core.models import shipped_entry
-from sim_robot_core.pairs import ARMS, BASES, GRIPPERS, LIDARS, RGB_CAMERAS, RGBD_CAMERAS, Held
+from sim_robot_core.pairs import ARMS, BASES, GRIPPERS, LIDARS, LIFTS, RGB_CAMERAS, RGBD_CAMERAS, Held
 from sim_robot_core.registry import Caller, Registry
 from sim_robot_core.setpoints import MAX_VALUE, GripperSetpoint, JointSetpoint
 
@@ -53,6 +53,8 @@ CHARLO_WRIST = member("charlo_wrist", "simulation", "charlo")
 DELTA_BASE = member("delta_backbone_inst", "base", "delta")
 # A lidar pair comes from its relay, named after the lidar in the copy.
 DELTA_LIDAR = member("delta_lidar", "simulation", "delta")
+# A backbone leads its robot's lift from the link named after the lift group.
+LIMA_LIFT = member("lima_backbone_inst", "lift", "lima")
 
 
 @pytest.fixture(name="scene")
@@ -90,13 +92,14 @@ async def _drain(loop_turns: int = 10) -> None:
         await asyncio.sleep(0)
 
 
-def _serve(scene, arms=(), grippers=(), bases=()) -> None:
+def _serve(scene, arms=(), grippers=(), bases=(), lifts=()) -> None:
     """Starts the transport with these setpoints queued on the two limb
-    slots and the base slot, and runs each consume task to the end of its
-    subscription."""
+    slots, the base slot and the lift slot, and runs each consume task to
+    the end of its subscription."""
     topic("arms", "joint_setpoints").arrivals = list(arms)
     topic("grippers", "gripper_setpoints").arrivals = list(grippers)
     topic("bases", "joint_setpoints").arrivals = list(bases)
+    topic("lifts", "joint_setpoints").arrivals = list(lifts)
 
     async def serve() -> None:
         await scene.io.start()
@@ -119,7 +122,7 @@ class TestTheNodesSlots:
     def node_fixture(self):
         return pyjson5.loads((Path(__file__).resolve().parents[1] / "peppy.json5").read_text())
 
-    def test_the_node_declares_the_six_slots_every_pair_is_read_from(self, node):
+    def test_the_node_declares_the_seven_slots_every_pair_is_read_from(self, node):
         assert node["manifest"]["name"] == "sim_isaac"
         pairings = {
             pairing["link_id"]: (pairing["name"], pairing["role"], pairing["cardinality"])
@@ -132,6 +135,7 @@ class TestTheNodesSlots:
             RGB_CAMERAS: ("sim_rgb_camera_link", "camera", "zero_or_more"),
             RGBD_CAMERAS: ("sim_rgbd_camera_link", "camera", "zero_or_more"),
             LIDARS: ("sim_lidar_2d_link", "lidar", "zero_or_more"),
+            LIFTS: ("joint_link", "follower", "zero_or_more"),
         }
 
     def test_the_faked_runtime_carries_the_topics_the_node_declares_on_them(self, node):
@@ -695,3 +699,38 @@ class TestBases:
 
         # The engine measures no joint torques, so efforts ride empty.
         assert _sent("bases", "joint_states") == [(DELTA_BASE.info, (0.0, [7.5, -7.5], [1.0, -1.0], []))]
+
+
+class TestLifts:
+    def test_a_lift_takes_the_latest_setpoint_of_the_pair_named_after_its_group(self, scene):
+        _admit(scene, "lima", "botshare_openarm_v2")
+        pair("lifts", LIMA_LIFT)
+
+        _serve(
+            scene,
+            lifts=[_arm_setpoint(LIMA_LIFT, [0.1]), _arm_setpoint(LIMA_LIFT, [0.2], [0.018])],
+        )
+
+        assert scene.io.setpoints.lift("lima", "lift") == _arm([0.2], [0.018])
+        assert scene.io.held_by("lima") == Held(lifts=frozenset({"lift"}))
+
+    def test_a_lift_pair_of_a_robot_with_no_lift_drives_nothing(self, scene):
+        _admit(scene, "delta", "botshare_base")
+        stray = member("delta_backbone_inst", "lift", "delta")
+        pair("lifts", stray)
+
+        _serve(scene, lifts=[_arm_setpoint(stray, [0.1])])
+
+        assert scene.io.setpoints.lift("delta", "lift") is None
+
+    def test_the_slides_state_goes_back_on_the_lift_pair_of_its_robot(self, scene):
+        _admit(scene, "lima", "botshare_openarm_v2")
+        pair("lifts", LIMA_LIFT)
+        _serve(scene)
+
+        scene.io.publish_lift_states("lima", "lift", [0.175], [0.018])
+        scene.io.publish_lift_states("delta", "lift", [0.1], [0.0])
+        _publishes(scene)
+
+        # The engine measures no joint forces, so efforts ride empty.
+        assert _sent("lifts", "joint_states") == [(LIMA_LIFT.info, (0.0, [0.175], [0.018], []))]

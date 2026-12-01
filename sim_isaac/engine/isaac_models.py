@@ -1,16 +1,17 @@
 """The models this engine stands, one entry per model under models/.
 
-What a robot of a model is made of (its limbs, base, joints, cameras, lidars
-and start posture) comes from the description its attach goal carries, through
-sim_robot_core's entry of the same model, shared with every engine, and so
-does the effort ceiling of each of its limbs' PhysX drives, the effort limit
-the description gives the drive's joint. What is here is what Isaac Sim alone
-knows about the model: the USD stage it references, where that stage keeps
-its articulation root and its links, the gains of its limbs' PhysX drives,
-and whether its weight is compensated. A base's wheels run the drives their
-stage authors. The engine reads every entry here when it
-starts, and holds one to a robot's description when the robot attaches. A
-model with no entry here is refused, and none falls back to another's.
+What a robot of a model is made of (its limbs, base, lift, joints, cameras,
+lidars and start posture) comes from the description its attach goal carries,
+through sim_robot_core's entry of the same model, shared with every engine,
+and so does the effort ceiling of each of its limbs' PhysX drives, the effort
+limit the description gives the drive's joint. What is here is what Isaac Sim
+alone knows about the model: the USD stage it references, where that stage
+keeps its articulation root and its links, the gains of its limbs' PhysX
+drives, and whether its weight is compensated. A base's wheels and a lift's
+slide run the drives their stage authors (authored_drives). The engine reads
+every entry here when it starts, and holds one to a robot's description when
+the robot attaches. A model with no entry here is refused, and none falls
+back to another's.
 """
 
 from __future__ import annotations
@@ -160,13 +161,20 @@ class IsaacModel:
         return _drive_params(gripper.driven_joints(), self.gripper_gains, self.effort_limits)
 
 
+def authored_drives(joints: tuple[str, ...]) -> dict:
+    """What an actuator controller applies to the drives of `joints` that
+    their stage authors: no gain and no ceiling, so each keeps its stage's
+    drive."""
+    return {"joint_names": list(joints), "kp": [], "kd": [], "max_efforts": []}
+
+
 def _drive_params(joints: tuple[str, ...], gains: Optional[DriveGains], effort_limits: dict) -> dict:
     """What one limb's actuator controller applies to the drives of `joints`:
     `gains`, each drive capped at its joint's effort limit in
     `effort_limits`, or nothing for a limb driven by the gains its stage
     authors."""
     if gains is None:
-        return {"joint_names": list(joints), "kp": [], "kd": [], "max_efforts": []}
+        return authored_drives(joints)
     return {
         "joint_names": list(joints),
         "kp": list(gains.kp),

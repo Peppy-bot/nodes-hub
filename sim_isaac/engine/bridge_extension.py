@@ -2,24 +2,28 @@
 # pylint: disable=R0902,C0413
 """IsaacBridgeExtension owns the per-step bridge for the Isaac stage. Isaac's
 sim_app.update() advances physics on the main thread; each step this
-extension applies the latest setpoint of every robot's limbs and base, runs
-the rate loop of each wheel (wheel_loop), records where the wheels carried
-each robot that rolls, reads the measured joint and gripper state, and
-(throttled to state_rate_hz) publishes the engine clock, the time Isaac's
-timeline played (`_engine_time_s`), followed by the state it stamps: each
-robot's joint, wheel and gripper states and a snapshot of every spawned
-object and standing robot. Each step also sweeps every lidar a robot holds a
-pair for on the engine clock (exts.lidar_sensor).
+extension applies the latest setpoint of every robot's limbs, base and lift,
+runs the rate loop of each wheel (wheel_loop), holds the weight each lift
+carries on its slide, records where the wheels carried each robot that rolls,
+reads the measured joint and gripper state, and (throttled to state_rate_hz)
+publishes the engine clock, the time Isaac's timeline played
+(`_engine_time_s`), followed by the state it stamps: each robot's joint,
+wheel, lift and gripper states and a snapshot of every spawned object and
+standing robot. Each step also sweeps every lidar a robot holds a pair for on
+the engine clock (exts.lidar_sensor).
 
-Every robot is commanded through its own limb and base pairs and publishes
-its state back on them; the copy a pair carries is the robot it belongs to,
-and the parts it is driven by are its own model's. A base's wheels run at the
-rates of its pair's latest setpoint, and at rate 0 while it holds none; once
-a reading of the pairs finds that pair gone, or the setpoint outlives its
-leader's window on the engine's clock, they are held where they stand, the
-integral of each wheel's loop cleared (sim_robot_core.setpoints). Transport is
-typed peppygen via SimTopicIO; there is no JSON and no raw peppylib on the
-path.
+Every robot is commanded through its own limb, base and lift pairs and
+publishes its state back on them; the copy a pair carries is the robot it
+belongs to, and the parts it is driven by are its own model's. A lift's slide
+runs the position drive its stage authors, the drive's target moving toward
+the latest setpoint at no more than the lift's top speed, from where the
+slide stands on the first step after its views are taken
+(sim_robot_core.setpoints.lift_command). A base's wheels run at the rates of
+its pair's latest setpoint, and at rate 0 while it holds none; once a reading
+of the pairs finds that pair gone, or the setpoint outlives its leader's
+window on the engine's clock, they are held where they stand, the integral of
+each wheel's loop cleared (sim_robot_core.setpoints). Transport is typed
+peppygen via SimTopicIO; there is no JSON and no raw peppylib on the path.
 """
 from __future__ import annotations
 
@@ -28,14 +32,15 @@ import logging
 import time
 from typing import TYPE_CHECKING, Callable, Optional
 
-from control_core_py.geometry import Pose
+from control_core_py.geometry import Pose, rotate
 from robot_description_py import FingerSpan
 from sim_robot_core.cameras import FramePacer
 from sim_robot_core.registry import Registry
-from sim_robot_core.setpoints import GripperSetpoint, JointSetpoint
+from sim_robot_core.setpoints import GripperSetpoint, JointSetpoint, LiftCommand, lift_command
 
+from isaac_models import authored_drives
 from wheel_loop import WheelLoop
-from world import Robot, World
+from world import GRAVITY_M_S2, Robot, World
 from exts import (
     IsaacActuatorCtrl,
     IsaacArticulation,
@@ -49,13 +54,26 @@ if TYPE_CHECKING:  # the transport, which carries the node runtime with it
 
 logger = logging.getLogger(__name__)
 
+# The axis the slide of a robot's lift moves along: +z of the robot's root
+# link (sim_robot_core.models.Lift).
+_LIFT_AXIS = (0.0, 0.0, 1.0)
+
+
+def _held_weight(carried_kg: float, root_orientation) -> float:
+    """The joint effort (N) that holds `carried_kg` on the slide of a lift
+    against the stage's gravity, GRAVITY_M_S2 down -z of world: the weight of
+    the carried mass along the slide's axis, as the robot's root link stands
+    turned to `root_orientation` (x, y, z, w) in world."""
+    return carried_kg * GRAVITY_M_S2 * rotate(root_orientation, _LIFT_AXIS)[2]
+
 
 class RobotLimbs:
     """One robot's limbs on the stage, as its model's entry names them: the
-    view that reads its articulation, a controller per limb, and the sensor
-    that reads each gripper. Isaac registers a view under a name, so every
-    view here carries the name of the robot it belongs to, and a limb's the
-    name of its limb, which no other limb of its model shares."""
+    view that reads its articulation, a controller per limb, of its base's
+    wheels and of its lift's slide, and the sensor that reads each gripper.
+    Isaac registers a view under a name, so every view here carries the name
+    of the robot it belongs to, and a limb's the name of its limb, which no
+    other limb of its model shares."""
 
     def __init__(self, robot: Robot) -> None:
         self.robot = robot
@@ -106,10 +124,28 @@ class RobotLimbs:
             else IsaacActuatorCtrl(
                 prim,
                 joint_names=list(base.wheels),
-                params={"joint_names": list(base.wheels), "kp": [], "kd": [], "max_efforts": []},
+                params=authored_drives(base.wheels),
                 name=f"{base.name}_{view}",
             )
         )
+        # The controller of the lift's slide, on the position drive its stage
+        # authors, which it keeps, and the joint effort that holds the weight
+        # the slide carries; none for a robot without a lift.
+        lift = self.entry.lift
+        self.lift_actuator: Optional[IsaacActuatorCtrl] = (
+            None
+            if lift is None
+            else IsaacActuatorCtrl(
+                prim,
+                joint_names=[lift.joint],
+                params=authored_drives((lift.joint,)),
+                name=f"{lift.name}_{view}",
+            )
+        )
+        # The command the slide's drive ran on the last step these views
+        # took, none before their first: the drive's target starts where the
+        # slide stands.
+        self.lift_command: Optional[LiftCommand] = None
         self.joint_index: dict[str, int] = {}
         # Where the gripper's closed and open states put each finger joint,
         # as the robot's description gives them; measured positions read
@@ -126,6 +162,7 @@ class RobotLimbs:
             *self.gripper_actuators.values(),
             *self.gripper_sensors.values(),
             *([] if self.base_actuator is None else [self.base_actuator]),
+            *([] if self.lift_actuator is None else [self.lift_actuator]),
         ]
 
     def setup(self) -> bool:
@@ -160,6 +197,7 @@ class RobotLimbs:
         self.joint_index = {}
         self.spans = {}
         self.applied_effort = {}
+        self.lift_command = None
         self.ready = False
 
 
@@ -454,6 +492,8 @@ class IsaacBridgeExtension:
             self._apply(limbs, *self._setpoints(limbs))
             if limbs.base_actuator is not None:
                 self._drive_base(limbs, now_s, elapsed_s)
+            if limbs.lift_actuator is not None:
+                self._drive_lift(limbs, elapsed_s)
 
     def _drive_base(self, limbs: RobotLimbs, now_s: float, elapsed_s: float) -> None:
         """Runs each wheel's rate loop over the `elapsed_s` since the last
@@ -485,6 +525,33 @@ class IsaacBridgeExtension:
                 for wheel, loop, gain in zip(wheels, loops, gains, strict=True)
             }
         )
+
+    def _drive_lift(self, limbs: RobotLimbs, elapsed_s: float) -> None:
+        """Holds the weight the robot's lift carries on its slide as a joint
+        effort (_held_weight), and runs the slide's drive on the command the
+        lift's latest setpoint gives for this step: the target moved toward
+        the setpoint by at most the lift's top speed over the `elapsed_s`
+        since the last step, from the last command, or from where the slide
+        stands on the first step of these views, with the setpoint's velocity
+        as the drive's target velocity (sim_robot_core.setpoints.lift_command).
+        A lift no setpoint reached holds where its drive stands; a step whose
+        target is not written keeps the command before it."""
+        lift = limbs.entry.lift
+        states = limbs.articulation.get_joint_states()
+        root = limbs.articulation.get_root_state()
+        if states is None or root is None:
+            return
+        _, orientation, _, _ = root
+        limbs.lift_actuator.write_efforts({lift.joint: _held_weight(limbs.robot.carried_kg, orientation)})
+        setpoint = self._io.setpoints.lift(limbs.robot.instance, lift.name)
+        if setpoint is None:
+            return
+        positions, _ = states
+        command = lift_command(
+            lift, setpoint, elapsed_s, limbs.lift_command, positions[limbs.joint_index[lift.joint]]
+        )
+        if limbs.lift_actuator.write_targets({lift.joint: command.target}, {lift.joint: command.velocity}):
+            limbs.lift_command = command
 
     def _roll(self, ready: list[RobotLimbs], stamp_s: float) -> None:
         """Records the step the engine stamps `stamp_s`: where the wheels
@@ -597,6 +664,7 @@ class IsaacBridgeExtension:
             ]
             self._publish_pairs(limbs, arms, grippers)
             self._publish_base(limbs, velocities)
+            self._publish_lift(limbs, positions, velocities)
 
         # A full snapshot of the spawned objects rides the same tick; it is
         # the one get_object_states answers until the next capture.
@@ -625,6 +693,15 @@ class IsaacBridgeExtension:
             [loop.angle for loop in loops],
             [velocities[limbs.joint_index[wheel]] for wheel in base.wheels],
         )
+
+    def _publish_lift(self, limbs: RobotLimbs, positions: list[float], velocities: list[float]) -> None:
+        """The slide's measured position and velocity back on the lift's
+        pair."""
+        lift = limbs.entry.lift
+        if lift is None:
+            return
+        row = limbs.joint_index[lift.joint]
+        self._io.publish_lift_states(limbs.robot.instance, lift.name, [positions[row]], [velocities[row]])
 
     @staticmethod
     def _gripper_state(limbs: RobotLimbs, name: str):

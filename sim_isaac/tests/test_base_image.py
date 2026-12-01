@@ -78,7 +78,7 @@ def test_base_image_bakes_one_directory_per_robot_where_the_node_looks_stages_up
     assert "&& cp -r /tmp/.peppy_isaac_bundles/. /opt/robot_assets/ \\\n" in dockerfile
     download = (IMAGES_DIR / "download_assets.sh").read_text()
     assert 'OUTPUT_DIR="${OUTPUT_DIR:-/tmp/.peppy_isaac_bundles}"' in download
-    assert "ROBOTS=(openarm so101 botshare_base)" in download
+    assert "ROBOTS=(openarm so101 botshare_base botshare_openarm_v2)" in download
     pins = (IMAGES_DIR / "isaac_assets.env").read_text()
     for robot, (pin, _) in _BUNDLES.items():
         key = f"{pin}_KEY"
@@ -95,7 +95,7 @@ def test_base_image_bakes_one_directory_per_robot_where_the_node_looks_stages_up
 
 
 def test_base_image_installs_the_packages_the_engines_share():
-    # The registry, the six slots, the model entries, the camera and lidar
+    # The registry, the seven slots, the model entries, the camera and lidar
     # configurations and world come from sim_robot_core, the robots'
     # descriptions from robot_description_py, and the geometry types from
     # control_core_py, each pinned to the commit these suites run the engine
@@ -165,7 +165,8 @@ def test_node_stages_the_head_camera_pack_where_launch_reads_it():
 
 
 # Small opaque USD payloads keep the installer tests independent of USD: the
-# OpenArm bundle's files, the SO-101's and the botshare base's.
+# OpenArm bundle's files, the SO-101's, the botshare base's and those of
+# botshare's OpenArm-ready platform.
 _OPENARM_FILES = {
     "openarm_bimanual.usd": b"original v1 stage",
     "openarm_bimanual_v2.usd": b"prepared v2 stage",
@@ -191,6 +192,12 @@ _BOTSHARE_BASE_FILES = {
     "NOTICE.md": b"meshes notice",
     "bundle_manifest.json": b'{"fixture": "botshare base provenance"}\n',
 }
+_BOTSHARE_OPENARM_V2_FILES = {
+    "botshare_openarm_v2.usd": b"built platform stage",
+    "openamr-platform-sw-LICENSE": b"base license",
+    "openarm_description-LICENSE.txt": b"arms license",
+    "bundle_manifest.json": b'{"fixture": "platform provenance"}\n',
+}
 
 # Each bundle the installer fetches, in its order, by its robot: what the
 # names of its pins in isaac_assets.env start with, and its files.
@@ -198,12 +205,14 @@ _BUNDLES = {
     "openarm": ("ISAAC_ASSETS", _OPENARM_FILES),
     "so101": ("SO101_ASSETS", _SO101_FILES),
     "botshare_base": ("BOTSHARE_BASE_ASSETS", _BOTSHARE_BASE_FILES),
+    "botshare_openarm_v2": ("BOTSHARE_OPENARM_V2_ASSETS", _BOTSHARE_OPENARM_V2_FILES),
 }
 # Each bundle the installer checks the stage of, in its order, by its robot:
 # the stage's file in the bundle and the pin of its checksum.
 _STAGES = {
     "so101": ("so101.usd", "SO101_STAGE_SHA256"),
     "botshare_base": ("botshare_base.usd", "BOTSHARE_BASE_STAGE_SHA256"),
+    "botshare_openarm_v2": ("botshare_openarm_v2.usd", "BOTSHARE_OPENARM_V2_STAGE_SHA256"),
 }
 
 
@@ -368,9 +377,9 @@ def test_isaac_installer_fetches_only_pinned_keys_and_extracts_each_bundle_under
         for path in output.rglob("*")
         if path.is_file()
     } == files
-    # The SO-101's stage and the botshare base's are read out of their
-    # archives to be checked, then each bundle is extracted.
-    assert [call[0] for call in _tar_calls(tmp_path)] == ["-xzOf", "-xzOf", "-xzf", "-xzf", "-xzf"]
+    # The stage of each bundle _STAGES names is read out of its archive to
+    # be checked, then each bundle is extracted.
+    assert [call[0] for call in _tar_calls(tmp_path)] == ["-xzOf"] * len(_STAGES) + ["-xzf"] * len(_BUNDLES)
     assert list((tmp_path / "scratch").iterdir()) == []
 
 
@@ -436,7 +445,9 @@ def test_isaac_installer_refuses_missing_or_placeholder_checksum(tmp_path, pin, 
 
 # Each bundle whose stage is checked, and the number of stages the installer
 # reads, up to and including the one it refuses.
-@pytest.mark.parametrize(("robot", "stages_read"), [("so101", 1), ("botshare_base", 2)])
+@pytest.mark.parametrize(
+    ("robot", "stages_read"), [("so101", 1), ("botshare_base", 2), ("botshare_openarm_v2", 3)]
+)
 def test_isaac_installer_refuses_a_bundle_whose_stage_is_not_the_pinned_one(
     tmp_path, robot, stages_read
 ):

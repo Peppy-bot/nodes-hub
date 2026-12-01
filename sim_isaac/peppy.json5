@@ -8,7 +8,7 @@
     tag: "v1",
     description: [
       "The Isaac Sim simulation: it stands any number of robots, of any model it has an entry for, on one stage, and streams its view over WebRTC. It needs an NVIDIA GPU with the proprietary driver on its machine.",
-      "A robot joins by attaching over the simulation_robot contract, naming the copy it runs as, the model it is and where it stands; the engine references that model's stage and drives it for as long as the robot stays. The engine plays the follower role of every one of the robot's limb pairings and of its base's: the robot's backbone or base node leads each pair and the simulation's measured state streams back on it. Whether a robot stands with a pair for every limb and the base of its model is its readiness, answered on the same contract.",
+      "A robot joins by attaching over the simulation_robot contract, naming the copy it runs as, the model it is and where it stands; the engine references that model's stage and drives it for as long as the robot stays. The engine plays the follower role of every one of the robot's limb pairings, of its base's and of its lift's: the robot's backbone or base node leads each pair and the simulation's measured state streams back on it. Whether a robot stands with a pair for every limb, the lift and the base of its model is its readiness, answered on the same contract.",
       "The node also implements scene_manipulation, the runtime scene and object services and actions that tools such as scene_commander consume, and object_state, which reports what those tools spawned, streamed and on demand. These interfaces use stable asset_id and object_id identifiers rather than Isaac USD paths.",
     ],
 
@@ -23,8 +23,8 @@
       // How a robot joins this stage: it attaches with the copy it runs as,
       // its model and where it stands, and stays for as long as its goal
       // runs. Any number of robots stand at a time, each of its own model.
-      // Whether the asking instance's robot stands with every limb of its
-      // model paired is its readiness.
+      // Whether the asking instance's robot stands with every limb, the lift
+      // and the base of its model paired is its readiness.
       { name: "simulation_robot", tag: "v1", link_id: "robots" },
     ],
 
@@ -37,7 +37,8 @@
         // is the link it comes from on the robot's side (left_arm, arm), so
         // nothing on the wire carries an arm_id or a robot id, and robots of
         // any models pair here side by side. A robot whose pairs are not the
-        // limbs, cameras and lidars of its model does not stay.
+        // limbs, the lift, the base, the cameras and the lidars of its model
+        // does not stay.
         { name: "joint_link", tag: "v1", role: "follower", link_id: "arms", cardinality: "zero_or_more" },
         { name: "gripper_link", tag: "v1", role: "follower", link_id: "grippers", cardinality: "zero_or_more" },
         // A rolling robot's base: each wheel runs at the velocity its base
@@ -60,6 +61,14 @@
         // and it is swept for the robot of its pair, so a stack that pairs no
         // lidar sweeps none and pays for none.
         { name: "sim_lidar_2d_link", tag: "v1", role: "lidar", link_id: "lidars", cardinality: "zero_or_more" },
+        // A robot's lift: its slide follows the position of each setpoint
+        // its backbone streams, the target of its drive moving toward it at
+        // no more than the lift's top speed, as the lift's drive runs it in
+        // position mode, and its measured position and velocity stream back
+        // on the same pair. A pair's lift is the link it comes from on the
+        // robot's side, the name of the lift group of the robot's description
+        // (lift).
+        { name: "joint_link", tag: "v1", role: "follower", link_id: "lifts", cardinality: "zero_or_more" },
       ],
     },
   },
@@ -114,7 +123,7 @@
     },
 
     // ------------------------------------------------------------------
-    // Limb, camera, lidar and object streams
+    // Limb, base, lift, camera, lidar and object streams
     // ------------------------------------------------------------------
     topics: {
       emits: [
@@ -129,6 +138,7 @@
         { link_id: "rgbd_cameras", name: "stream_info" },
         { link_id: "rgbd_cameras", name: "geometry" },
         { link_id: "lidars", name: "scan_stream" },
+        { link_id: "lifts", name: "joint_states" },
         { link_id: "objects", name: "object_states" },
       ],
 
@@ -136,6 +146,7 @@
         { link_id: "arms", name: "joint_setpoints" },
         { link_id: "grippers", name: "gripper_setpoints" },
         { link_id: "bases", name: "joint_setpoints" },
+        { link_id: "lifts", name: "joint_setpoints" },
       ],
     },
   },
@@ -165,7 +176,8 @@
     },
 
     parameters: {
-      // Rate in Hz of the measured joint_states / gripper_states streams.
+      // Rate in Hz of the measured-state streams (the arms', the bases' and
+      // the lifts' joint_states, gripper_states).
       // Where the deployment names this simulation its clock domain's
       // publisher, the same rate is how often that domain advances, so it
       // also sets how finely every instance bound to it can read time.
@@ -181,12 +193,12 @@
       },
 
       // The pair grace time: how long a robot may go without holding the
-      // pairs its model asks for before it leaves the stage, once a limb
-      // first reached it. A robot's pairs dissolve when its nodes stop, so a
-      // robot whose process is gone leaves within this window, and one paired
-      // as another model stays this long before its stay ends naming both
-      // lists; a robot no limb reached yet stays for as long as its goal
-      // does.
+      // pairs its model asks for before it leaves the stage, once a limb, its
+      // lift or its base first reached it. A robot's pairs dissolve when its
+      // nodes stop, so a robot whose process is gone leaves within this
+      // window, and one paired as another model stays this long before its
+      // stay ends naming both lists; a robot no limb, lift or base reached
+      // yet stays for as long as its goal does.
       robot_pair_grace_ms: { $type: "u32", $default: 2000 },
 
       // Render and stream the cameras of each robot's own model on the

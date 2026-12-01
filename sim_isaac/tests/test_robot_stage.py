@@ -366,6 +366,14 @@ OPENARM_LIMBS = Held(
     grippers=frozenset({"left_gripper", "right_gripper"}),
 )
 SO101_LIMBS = Held(arms=frozenset({"arm"}), grippers=frozenset({"gripper"}))
+# What botshare's OpenArm-ready platform holds once every limb, its base and
+# its lift are paired.
+PLATFORM_PARTS = Held(
+    arms=OPENARM_LIMBS.arms,
+    grippers=OPENARM_LIMBS.grippers,
+    bases=frozenset({"base"}),
+    lifts=frozenset({"lift"}),
+)
 
 # The pair grace time every pair grace test gives, in the words a stay's
 # ending says it.
@@ -375,16 +383,16 @@ PAIR_GRACE = "2.0s, the pair grace time this scene gives"
 OPENARM_V2_HAS = (
     "the model openarm_v2 has arms ['left_arm', 'right_arm'], "
     "grippers ['left_gripper', 'right_gripper'], bases [], rgb_cameras ['wrist_left', 'wrist_right'], "
-    "rgbd_cameras ['chest'], lidars []"
+    "rgbd_cameras ['chest'], lidars [], lifts []"
 )
 SO101_HAS = (
     "the model so101 has arms ['arm'], grippers ['gripper'], bases [], rgb_cameras ['wrist'], "
-    "rgbd_cameras [], lidars []"
+    "rgbd_cameras [], lidars [], lifts []"
 )
 
 
 class _Pairs:
-    """What each robot holds on the six slots, as the engine reads its
+    """What each robot holds on the seven slots, as the engine reads its
     pairs, and the setpoints of every robot."""
 
     def __init__(self, held: dict) -> None:
@@ -652,7 +660,7 @@ class TestPairGrace:
         assert io._lapse(io._robots.of_name("alpha")) == (
             f"this robot's pairs were not its model's for {PAIR_GRACE}: its pairs name "
             "arms ['left_arm', 'right_arm'], grippers ['left_gripper'], bases [], rgb_cameras [], "
-            f"rgbd_cameras [], lidars [], and {OPENARM_V2_HAS}"
+            f"rgbd_cameras [], lidars [], lifts [], and {OPENARM_V2_HAS}"
         )
 
     def test_a_robot_streaming_a_camera_its_model_lacks_lapses_naming_both_lists(self):
@@ -664,11 +672,11 @@ class TestPairGrace:
         assert io._lapse(io._robots.of_name("charlo")) == (
             f"this robot's pairs were not its model's for {PAIR_GRACE}: its pairs name "
             "arms ['arm'], grippers ['gripper'], bases [], rgb_cameras [], rgbd_cameras ['chest'], "
-            f"lidars [], and {SO101_HAS}"
+            f"lidars [], lifts [], and {SO101_HAS}"
         )
 
     def test_each_robot_of_a_fleet_is_held_to_its_own_model(self):
-        """An SO-101 stands beside an OpenArm on the same six slots. Each
+        """An SO-101 stands beside an OpenArm on the same seven slots. Each
         holds its own model's limbs, and neither is asked for the other's."""
         io = _fleet_io_at(
             now_s=10.0,
@@ -698,7 +706,7 @@ class TestPairGrace:
         assert why == (
             f"this robot's pairs were not its model's for {PAIR_GRACE}: its pairs name "
             "arms ['left_arm', 'right_arm'], grippers ['left_gripper', 'right_gripper'], "
-            f"bases [], rgb_cameras [], rgbd_cameras [], lidars [], and {SO101_HAS}"
+            f"bases [], rgb_cameras [], rgbd_cameras [], lidars [], lifts [], and {SO101_HAS}"
         )
         assert io._robots.of_name("charlo").last_paired_s == 0.0
         assert io._lapse(io._robots.of_name("alpha")) is None
@@ -761,6 +769,14 @@ class TestReadiness:
             assert not self._ready(self._standing({"alpha": ("openarm_v2", held)}), "alpha")
         jawless = Held(arms=SO101_LIMBS.arms)
         assert not self._ready(self._standing({"charlo": ("so101", jawless)}), "charlo")
+
+    def test_a_platform_is_ready_with_every_limb_its_base_and_its_lift(self):
+        io = self._standing({"lima": ("botshare_openarm_v2", PLATFORM_PARTS)})
+        assert self._ready(io, "lima")
+
+    def test_a_platform_whose_lift_is_not_paired_is_never_ready(self):
+        held = Held(arms=PLATFORM_PARTS.arms, grippers=PLATFORM_PARTS.grippers, bases=PLATFORM_PARTS.bases)
+        assert not self._ready(self._standing({"lima": ("botshare_openarm_v2", held)}), "lima")
 
     def test_a_camera_left_unpaired_does_not_hold_readiness_back(self):
         io = self._standing({"charlo": ("so101", SO101_LIMBS)})
@@ -859,7 +875,8 @@ class TestAdmission:
 
         assert decision.refusal.kind is FailureKind.REJECTED
         assert decision.refusal.message == (
-            "unknown model 'openarm_v9': this engine stands botshare_base, openarm_v1, openarm_v2, so101"
+            "unknown model 'openarm_v9': this engine stands botshare_base, botshare_openarm_v2, openarm_v1, "
+            "openarm_v2, so101"
         )
         assert io._robots.robots() == []
         assert io._promises == {}

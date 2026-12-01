@@ -503,7 +503,7 @@ def test_a_robot_that_rolls_is_stood_where_it_rolled_before_the_stage_is_edited(
 def test_a_robot_that_joins_stands_on_the_stages_floor_until_the_floor_is_judged_under_it(monkeypatch):
     world_module = _world_module()
     world = world_module.World(head_camera_pack=None)
-    monkeypatch.setattr(world, "_reference", lambda robot, pack: ())
+    monkeypatch.setattr(world, "_reference", lambda robot, pack: robot)
     stage = Usd.Stage.CreateInMemory()
     _live(monkeypatch, stage)
 

@@ -2,7 +2,8 @@
 model starts in, written to each joint's PhysX state and to the target of
 each joint's drive in the units USD keeps them in, each finger that mimics
 another bound to it, and gravity taken off the robot's own links and off
-nothing else on the stage."""
+nothing else on the stage; and what is read off its stage as it joins, each
+wheel's rate loop and the mass its lift's slide carries."""
 
 import math
 import sys
@@ -200,6 +201,7 @@ def _rig_of_followers(*pairs):
         lidars=(),
         start_posture={joint: 0.0 for joint in joints},
         base=None,
+        lift=None,
     )
     raw = {"stage": "rig/rig.usd", "articulation_root": "."}
     return isaac_models.stood("rig", rig, isaac_models.parse("rig", raw), {}, {}, "base_link")
@@ -553,3 +555,87 @@ class TestAWheelsLoop:
 
         with pytest.raises(RuntimeError, match=r"gives the wheel 'left_wheel_joint' \{'maximum force': inf\}"):
             world.World._wheel_loops(root, model_known)
+
+
+def _lifting_stage(masses: dict[str, float]):
+    """botshare's OpenArm-ready platform as the mass its lift carries reads
+    it: each body of `masses` a rigid body of that mass under the robot's
+    prim, the slide hanging the carriage from the robot frame, an arm link
+    and a finger hanging from the carriage joint by joint, and a wheel from
+    the robot frame."""
+    stage = Usd.Stage.CreateInMemory()
+    root = stage.DefinePrim("/World/lima", "Xform")
+    for body, mass in masses.items():
+        prim = UsdGeom.Xform.Define(stage, f"/World/lima/{body}").GetPrim()
+        UsdPhysics.RigidBodyAPI.Apply(prim)
+        UsdPhysics.MassAPI.Apply(prim).CreateMassAttr(mass)
+    for joint, kind, parent, child in (
+        ("lift_joint", UsdPhysics.PrismaticJoint, "base_footprint", "lift_carriage_link"),
+        ("openarm_left_joint1", UsdPhysics.RevoluteJoint, "lift_carriage_link", "openarm_left_link1"),
+        ("openarm_left_finger_joint1", UsdPhysics.RevoluteJoint, "openarm_left_link1", "openarm_left_left_finger"),
+        ("left_wheel_joint", UsdPhysics.RevoluteJoint, "base_footprint", "left_wheel_link"),
+    ):
+        hung = kind.Define(stage, f"/World/lima/joints/{joint}")
+        hung.CreateBody0Rel().SetTargets([f"/World/lima/{parent}"])
+        hung.CreateBody1Rel().SetTargets([f"/World/lima/{child}"])
+    return stage, root, known("botshare_openarm_v2")
+
+
+# What each body of the lifting stage weighs (kg): what the slide carries
+# sums to 7.5.
+_MASSES = {
+    "base_footprint": 40.0,
+    "left_wheel_link": 2.0,
+    "lift_carriage_link": 4.0,
+    "openarm_left_link1": 3.0,
+    "openarm_left_left_finger": 0.5,
+}
+
+
+class TestTheLiftsLoad:
+    def test_the_slide_carries_the_body_it_moves_and_every_body_hanging_from_it(self):
+        world = world_module()
+        _, root, model_known = _lifting_stage(_MASSES)
+
+        assert world.World._carried_mass(root, model_known) == pytest.approx(7.5)
+
+    def test_a_robot_with_no_lift_carries_nothing(self):
+        world = world_module()
+        _, root, model_known = _rolling_stage()
+
+        assert world.World._carried_mass(root, model_known) is None
+
+    @pytest.mark.parametrize("mass", [0.0, -1.0, float("inf"), float("nan")])
+    def test_a_carried_body_whose_mass_is_no_positive_number_is_refused_naming_it(self, mass):
+        world = world_module()
+        _, root, model_known = _lifting_stage({**_MASSES, "openarm_left_left_finger": mass})
+
+        with pytest.raises(
+            RuntimeError,
+            match=r"gives the bodies the slide 'lift_joint' of its lift carries \{'openarm_left_left_finger'",
+        ):
+            world.World._carried_mass(root, model_known)
+
+    def test_a_carried_body_with_no_mass_is_refused_naming_it(self):
+        world = world_module()
+        stage, root, model_known = _lifting_stage(_MASSES)
+        stage.GetPrimAtPath("/World/lima/openarm_left_link1").RemoveAPI(UsdPhysics.MassAPI)
+
+        with pytest.raises(RuntimeError, match=r"\{'openarm_left_link1': None\}"):
+            world.World._carried_mass(root, model_known)
+
+    def test_a_stage_with_no_slide_is_refused(self):
+        world = world_module()
+        stage, root, model_known = _lifting_stage(_MASSES)
+        stage.RemovePrim("/World/lima/joints/lift_joint")
+
+        with pytest.raises(RuntimeError, match=r"has no joint 'lift_joint', the slide of its lift"):
+            world.World._carried_mass(root, model_known)
+
+    def test_a_slide_that_hangs_no_body_is_refused(self):
+        world = world_module()
+        stage, root, model_known = _lifting_stage(_MASSES)
+        UsdPhysics.Joint(stage.GetPrimAtPath("/World/lima/joints/lift_joint")).GetBody1Rel().ClearTargets(True)
+
+        with pytest.raises(RuntimeError, match=r"hangs no body from the slide 'lift_joint' of its lift"):
+            world.World._carried_mass(root, model_known)
