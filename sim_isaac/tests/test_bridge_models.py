@@ -1,10 +1,11 @@
 """Every robot on the stage is driven as the model it joined as: its limbs
 under the names its own robot answers to, its drives under its own model's
 gains, its gripper opening mapped onto its own fingers' travel, its base's
-wheels on their rate loops, the rig of its own model's cameras and the sweep
-of each of its model's lidars it pairs. An SO-101 stands beside an OpenArm
-here, and a botshare base rolls beside them, on stand-in views, so nothing of
-one leaks into another.
+wheels on their rate loops, its lift's slide on the drive its stage authors,
+carrying its load, the rig of its own model's cameras and the sweep of each
+of its model's lidars it pairs. An SO-101 stands beside an OpenArm here, and
+a botshare base and botshare's OpenArm-ready platform roll beside them, on
+stand-in views, so nothing of one leaks into another.
 """
 
 import importlib.util
@@ -91,7 +92,9 @@ class _Views:
         return built
 
     def actuator(self, prim, joint_names, params, name):
-        built = Mock(spec=["setup", "teardown", "write_targets", "set_force_limit", "write_velocity_targets"])
+        built = Mock(
+            spec=["setup", "teardown", "write_targets", "set_force_limit", "write_velocity_targets", "write_efforts"]
+        )
         built.setup.return_value = True
         built.set_force_limit.return_value = True
         self.actuators[name] = (prim, joint_names, params, built)
@@ -155,6 +158,7 @@ def _robot(engine, instance: str, known):
         *entry.finger_joints(),
         *entry.arm_joints(),
         *entry.wheel_joints(),
+        *entry.lift_joints(),
     ]
     return robot
 
@@ -453,23 +457,21 @@ _LOOPS = (
 )
 
 
-@pytest.fixture(name="rolling")
-def _rolling(engine, monkeypatch):
-    """A botshare base on the stage, its wheels' loops as its stage authors
-    them, its engine clock under the test's hand."""
-    import dataclasses  # pylint: disable=C0415
-
-    robot = dataclasses.replace(
-        _robot(engine, "delta", _world.known("botshare_base")), wheel_loops=_LOOPS
-    )
+def _standing_alone(engine, monkeypatch, robot):
+    """The bridge of a stage `robot` stands on alone, no setpoint reaching
+    any of its parts and no camera or lidar paired, its engine clock under
+    the test's hand."""
     world, io, registry = Mock(), Mock(), Mock()
     world.robots.return_value = [robot]
     world.take_set_down.return_value = set()
-    registry.standing.return_value = {"delta": Mock()}
+    registry.standing.return_value = {robot.instance: Mock()}
     io.camera_robots.return_value = set()
     io.lidar_pairs.return_value = set()
+    io.setpoints.arm.return_value = None
+    io.setpoints.gripper.return_value = None
     io.setpoints.base.return_value = None
     io.setpoints.take_base_release.return_value = False
+    io.setpoints.lift.return_value = None
     objects = Mock()
     objects.capture_object_states.return_value = None
     bridge = engine.IsaacBridgeExtension(world, io, registry, objects, state_rate_hz=60, renders=False)
@@ -480,6 +482,18 @@ def _rolling(engine, monkeypatch):
     bridge._state_pacer = Mock(take_if_due=Mock(return_value=True))
     bridge.bind()
     return bridge
+
+
+@pytest.fixture(name="rolling")
+def _rolling(engine, monkeypatch):
+    """A botshare base on the stage, its wheels' loops as its stage authors
+    them, its engine clock under the test's hand."""
+    import dataclasses  # pylint: disable=C0415
+
+    robot = dataclasses.replace(
+        _robot(engine, "delta", _world.known("botshare_base")), wheel_loops=_LOOPS
+    )
+    return _standing_alone(engine, monkeypatch, robot)
 
 
 _WHEELS = ("left_wheel_joint", "right_wheel_joint")
@@ -733,3 +747,140 @@ class TestSweeps:
         sweep.teardown.assert_called_once_with()
         assert rolling._lidar_sensors == {("delta", "lidar"): sweep}
         assert len(engine.views.sweeps) == 1, "a sweep is mounted once per pair"
+
+
+# The mass the platform's slide carries in these tests (kg).
+_CARRIED_KG = 20.0
+_SLIDE = "lift_joint"
+# The platform's root as it stands upright and still in world: position,
+# orientation (x, y, z, w), linear and angular velocity.
+_UPRIGHT = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+
+@pytest.fixture(name="lifting")
+def _lifting(engine, monkeypatch):
+    """botshare's OpenArm-ready platform on the stage, upright, its wheels'
+    loops as its stage authors them and its slide carrying _CARRIED_KG."""
+    import dataclasses  # pylint: disable=C0415
+
+    robot = dataclasses.replace(
+        _robot(engine, "lima", _world.known("botshare_openarm_v2")), wheel_loops=_LOOPS, carried_kg=_CARRIED_KG
+    )
+    engine.views.roots[robot.articulation()] = _UPRIGHT
+    return _standing_alone(engine, monkeypatch, robot)
+
+
+def _slide(engine):
+    """The stand-in controller of the platform's slide."""
+    return engine.views.actuators["lift_lima"][3]
+
+
+def _lift_step_at(lifting, now_s, slide=0.0, rate=0.0):
+    """Steps the bridge at `now_s` with the slide read at this position
+    (m) and velocity (m/s)."""
+    lifting.clock["now_s"] = now_s
+    views = sys.modules[type(lifting).__module__].views
+    views.positions[("/World/lima", _SLIDE)] = slide
+    views.velocities[("/World/lima", _SLIDE)] = rate
+    lifting.step()
+
+
+def _slide_targets(engine) -> list:
+    """Each target written to the slide's drive, as (position, velocity)."""
+    return [
+        (positions[_SLIDE], velocities[_SLIDE])
+        for positions, velocities in (call.args for call in _slide(engine).write_targets.call_args_list)
+    ]
+
+
+class TestDrivingALift:
+    def test_the_slide_keeps_the_drive_its_stage_authors(self, engine, lifting):
+        """The engine applies no gain of its own to the slide's drive."""
+        prim, joints, params, _ = engine.views.actuators["lift_lima"]
+        assert (prim, joints) == ("/World/lima", [_SLIDE])
+        assert params == {"joint_names": [_SLIDE], "kp": [], "kd": [], "max_efforts": []}
+
+    def test_the_slide_carries_its_weight_as_a_joint_effort_each_step(self, engine, lifting):
+        _lift_step_at(lifting, 0.0)
+        _lift_step_at(lifting, _STEP_S)
+
+        assert [call.args for call in _slide(engine).write_efforts.call_args_list] == [
+            ({_SLIDE: pytest.approx(_CARRIED_KG * engine.GRAVITY_M_S2)},)
+        ] * 2
+
+    def test_the_weight_the_slide_carries_is_taken_along_the_tilt_of_its_root(self, engine, lifting):
+        """The slide moves along +z of the root link, which a pitch of 0.1
+        rad turns off the vertical."""
+        tilted = product(quaternion_of_yaw(0.5), (0.0, math.sin(0.05), 0.0, math.cos(0.05)))
+        engine.views.roots["/World/lima"] = ((1.0, 2.0, 0.01), tilted, (0.0,) * 3, (0.0,) * 3)
+
+        _lift_step_at(lifting, 0.0)
+
+        (efforts,) = _slide(engine).write_efforts.call_args.args
+        assert efforts == {_SLIDE: pytest.approx(_CARRIED_KG * engine.GRAVITY_M_S2 * math.cos(0.1))}
+
+    def test_a_lift_no_setpoint_reached_holds_where_its_drive_stands(self, engine, lifting):
+        _lift_step_at(lifting, 0.0, slide=0.1)
+        _lift_step_at(lifting, _STEP_S, slide=0.1)
+
+        _slide(engine).write_targets.assert_not_called()
+
+    def test_the_target_moves_toward_the_setpoint_at_the_lifts_top_speed_from_where_the_slide_stands(
+        self, engine, lifting
+    ):
+        """The first step starts the target where the slide stands; each step
+        after moves it on from the target before, by the lift's top speed over
+        the engine time since the step before, whatever the slide reads."""
+        speed = lifting._limbs["lima"].entry.lift.max_velocity
+        lifting._io.setpoints.lift.return_value = JointSetpoint(positions=(0.35,), velocities=(speed,))
+
+        _lift_step_at(lifting, 0.0, slide=0.1)
+        _lift_step_at(lifting, _STEP_S, slide=0.1)
+        _lift_step_at(lifting, 3 * _STEP_S, slide=0.0)
+
+        lifting._io.setpoints.lift.assert_called_with("lima", "lift")
+        assert _slide_targets(engine) == [
+            (pytest.approx(0.1), speed),
+            (pytest.approx(0.1 + speed * _STEP_S), speed),
+            (pytest.approx(0.1 + 3 * speed * _STEP_S), speed),
+        ]
+
+    def test_views_taken_again_start_the_target_where_the_slide_stands(self, engine, lifting):
+        """A stopping timeline sets the slide back on its stage, and the views
+        are taken again after it."""
+        speed = lifting._limbs["lima"].entry.lift.max_velocity
+        lifting._io.setpoints.lift.return_value = JointSetpoint(positions=(0.35,), velocities=())
+        _lift_step_at(lifting, 0.0, slide=0.2)
+        _lift_step_at(lifting, _STEP_S, slide=0.2)
+
+        lifting.unbind()
+        lifting.bind()
+        _lift_step_at(lifting, 2 * _STEP_S, slide=0.0)
+
+        assert _slide_targets(engine)[-1] == (pytest.approx(speed * _STEP_S), 0.0)
+
+    def test_a_step_whose_target_is_not_written_keeps_the_command_before_it(self, engine, lifting):
+        speed = lifting._limbs["lima"].entry.lift.max_velocity
+        lifting._io.setpoints.lift.return_value = JointSetpoint(positions=(0.35,), velocities=())
+        _lift_step_at(lifting, 0.0, slide=0.1)
+        _slide(engine).write_targets.return_value = 0
+        _lift_step_at(lifting, _STEP_S, slide=0.1)
+        _slide(engine).write_targets.return_value = 1
+
+        _lift_step_at(lifting, 2 * _STEP_S, slide=0.1)
+
+        assert _slide_targets(engine)[-1] == (pytest.approx(0.1 + speed * _STEP_S), 0.0)
+
+    def test_a_step_whose_root_does_not_read_writes_nothing_to_the_slide(self, engine, lifting):
+        engine.views.roots["/World/lima"] = None
+        lifting._io.setpoints.lift.return_value = JointSetpoint(positions=(0.35,), velocities=())
+
+        _lift_step_at(lifting, 0.0, slide=0.1)
+
+        _slide(engine).write_efforts.assert_not_called()
+        _slide(engine).write_targets.assert_not_called()
+
+    def test_the_slides_state_is_its_measured_position_and_velocity(self, engine, lifting):
+        _lift_step_at(lifting, 0.0, slide=0.175, rate=0.018)
+
+        lifting._io.publish_lift_states.assert_called_once_with("lima", "lift", [0.175], [0.018])

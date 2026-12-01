@@ -1,7 +1,7 @@
 """One limb's actuator controller against a stand-in articulation view: the
 gains and effort ceilings of the robot's own model reach the drives of that
-limb's joints and no others, and a limb whose model carries none keeps the
-drives its stage authors."""
+limb's joints and no others, a limb whose model carries none keeps the
+drives its stage authors, and a joint effort reaches the joint it names."""
 
 import sys
 from pathlib import Path
@@ -17,6 +17,7 @@ sys.path.insert(0, str(_ENGINE_DIR))
 sys.path.insert(0, str(_ENGINE_DIR / "exts"))
 
 import actuator_ctrl  # noqa: E402  pylint: disable=C0413
+from isaac_models import authored_drives  # noqa: E402  pylint: disable=C0413
 
 
 class _View:
@@ -30,6 +31,7 @@ class _View:
         self.prim, self.name = prim_paths_expr, name
         self.gains = None
         self.max_efforts = [100.0] * len(self.dof_names)
+        self.efforts = None
 
     def initialize(self):
         pass
@@ -46,6 +48,9 @@ class _View:
 
     def get_max_efforts(self):
         return np.array([self.max_efforts])
+
+    def set_joint_efforts(self, efforts, joint_indices):
+        self.efforts = (efforts[0].tolist(), joint_indices.tolist())
 
 
 @pytest.fixture(name="views")
@@ -116,6 +121,23 @@ def test_a_limb_whose_model_carries_no_gains_keeps_the_drives_its_stage_authors(
     assert ctrl.setup()
     assert built[0].gains is None
     assert built[0].max_efforts == [100.0]
+
+
+def test_a_joint_effort_reaches_the_joint_it_names_and_no_joint_of_another_controller(views):
+    """A lift's slide takes the effort that holds its load; the wheel beside
+    it on the articulation is another controller's."""
+    view_type, built = views
+    view_type.dof_names = ["left_wheel_joint", "lift_joint"]
+    view_type.inertia = [0.0, 0.0]
+    ctrl = actuator_ctrl.IsaacActuatorCtrl(
+        "/World/lima", ["lift_joint"], name="lift_lima", params=authored_drives(("lift_joint",))
+    )
+    assert ctrl.write_efforts({"lift_joint": 194.2}) == 0, "nothing is written before setup"
+    assert ctrl.setup()
+
+    assert ctrl.write_efforts({"lift_joint": 194.2, "left_wheel_joint": 1.0}) == 1
+
+    assert built[0].efforts == ([pytest.approx(194.2)], [1])
 
 
 def test_an_unset_wire_effort_restores_the_models_own_ceiling(views):
