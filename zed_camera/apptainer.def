@@ -19,7 +19,8 @@ From: peppybot/rust-cargo-base
     cd /opt/zed_camera
     cargo build --release
 
-    apt-get clean && rm -rf /var/lib/apt/lists/*
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
 
 %runscript
     cd /opt/zed_camera
