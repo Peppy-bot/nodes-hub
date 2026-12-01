@@ -1,13 +1,15 @@
 """The models this engine stands, one entry per model under models/.
 
-What a robot of a model is made of (its limbs, its base, its joints, cameras
-and start posture) comes from the description its attach goal carries,
-through sim_robot_core's entry of the same model, shared with every engine.
-Its MuJoCo model (the MJCF it is attached from, the body that carries it,
-whether that body rolls, the body of each URDF link the file names otherwise,
-its weight compensation and its servo gains) is the release of Waldo's
-catalogue the base image bakes
-(catalogue_robots), which Waldo stands its robots from too. What is here is
+What a robot of a model is made of (its limbs, its base, its lift, its
+joints, cameras and start posture) comes from the description its attach
+goal carries, through sim_robot_core's entry of the same model, shared with
+every engine. Its MuJoCo model (the MJCF it is attached from, the body that
+carries it, whether that body rolls, the body of each URDF link the file
+names otherwise, its weight compensation and its servo gains) is the release
+of Waldo's catalogue the base image bakes (catalogue_robots), which Waldo
+stands its robots from too. A rolling robot takes no compensation here: its
+arms hold on their servos alone and its lift carries what it lifts
+(exts.lift_drive). What is here is
 what this engine alone decides about a model: the light rig and the floor.
 The engine reads every entry here when it starts, and holds one to a robot's
 description when the robot attaches. A model with no entry here is refused,
@@ -71,6 +73,15 @@ class MujocoModel:
         """Whether the robot rolls on the wheels of its base, free on the
         floor, its placement where it starts."""
         return self.entry.rolls
+
+    @property
+    def compensated(self) -> bool:
+        """Whether the robot's weight is compensated: where the release asks
+        for it, on a robot that does not roll. MuJoCo's compensation takes the
+        weight of each compensated body off whatever carries it; the engine
+        compensates no rolling robot, so its wheels carry its whole weight
+        and its arms hold on their servos alone."""
+        return self.robot.gravity_compensation and not self.rolls
 
     def scene_path(self) -> Path:
         """The MJCF on disk."""
@@ -151,7 +162,8 @@ def stood(entry: ModelEntry, robot: CatalogueRobot, fields: dict) -> MujocoModel
     robot that `entry` describes stands: the release's gains name the arms of
     the description, with one gain per joint, and the release stands the
     robot rolling exactly when its description gives it a base, which then
-    carries its whole weight on its wheels."""
+    carries its whole weight on its wheels, whatever compensation the
+    release asks for (MujocoModel.compensated)."""
     if robot.rolls and entry.base is None:
         raise robot_fail(
             robot,
@@ -163,11 +175,6 @@ def stood(entry: ModelEntry, robot: CatalogueRobot, fields: dict) -> MujocoModel
             robot,
             f"the description gives a base on the wheels {list(entry.base.wheels)}, and its "
             "mount.stance is not rolling: give the robot the mount.stance rolling",
-        )
-    if robot.rolls and robot.gravity_compensation:
-        raise robot_fail(
-            robot,
-            "a rolling robot rests its weight on its wheels: leave gravityCompensation out",
         )
     arms = {arm.name: arm for arm in entry.arms}
     for name in sorted(set(robot.arm_gains) | set(robot.gripper_gains)):

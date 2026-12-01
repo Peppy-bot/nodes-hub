@@ -1,0 +1,9 @@
+// What this engine alone decides about botshare's OpenArm-ready platform:
+// nothing beyond what it decides for every robot. Its wheels, its lift, its
+// arms, its cameras and its lidar come from the robot's description, through
+// sim_robot_core's entry of the same name, and its MuJoCo model, its arms'
+// servo gains, each wheel's rate loop and its lift's servo among it, from the
+// release of Waldo's catalogue the base image bakes. It rolls on the floor the
+// scene lays for every robot that rolls, lit by the light the scene lays
+// with that floor, and takes no compensation, as no robot that rolls does.
+{}
