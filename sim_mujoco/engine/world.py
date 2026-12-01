@@ -5,9 +5,10 @@ The scene opens empty and every robot is attached into it under a prefix of
 its own name, so two robots of the same model keep their own joints,
 actuators and cameras, and taking one out is composing the scene again
 without it. What is attached is the body of its model's MJCF that carries
-the whole robot, with its servos and weight compensation as the release of
-Waldo's catalogue gives them and the cameras of its description; where it
-stands is its placement. A robot that rolls hangs from the world on a free
+the whole robot, with its servos as the release of Waldo's catalogue gives
+them, its weight compensated where the release asks for it on a robot that
+does not roll, and the cameras of its description; where it stands is its
+placement. A robot that rolls hangs from the world on a free
 joint of its own, named as the robot is: its placement is where it starts,
 it settles onto the floor the scene lays for it, its wheels carry it from
 there, and its placement follows it (`World.follow`), so the spacing rule
@@ -272,7 +273,7 @@ class World:
 
     def _model_spec(self, robot: Robot):
         """One robot's model as it is attached: its MJCF with its servos and
-        its weight compensated as the release gives them, and the cameras of
+        its weight compensation as compile_spec gives them, and the cameras of
         its own rig when the engine renders."""
         known = robot.known
         spec = compile_spec(known)
@@ -388,17 +389,24 @@ def _settings_fields(settings) -> list[str]:
 def compile_spec(known: MujocoModel):
     """The spec of a model's MJCF: each joint the release gives gains for
     driven by a position servo at those gains, the robot's weight compensated
-    where the release asks for it, and no keyframe, as the robot starts in
-    the posture of its description. The model keeps the solver settings its
-    own file asks for."""
+    where the release asks for it on a robot that does not roll
+    (MujocoModel.compensated), and no keyframe, as the robot starts in the
+    posture of its description. The model keeps the solver settings its own
+    file asks for."""
     import mujoco  # pylint: disable=C0415
 
     spec = mujoco.MjSpec.from_file(str(known.scene_path()))
     for key in list(spec.keys):
         spec.delete(key)
     _set_servos(spec, known)
-    if known.robot.gravity_compensation:
+    if known.compensated:
         _compensate_gravity(spec, known)
+    elif known.robot.gravity_compensation:
+        logger.info(
+            "the release compensates the weight of %s, and a rolling robot takes no compensation "
+            "in MuJoCo: its arms hold on their servos alone",
+            known.model,
+        )
     return spec
 
 

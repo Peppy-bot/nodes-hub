@@ -18,6 +18,8 @@ import robot_description_py
 from control_core_py.geometry import normalized, rotation_of
 from entries import placement_at, staged_release
 from sim_robot_core.cameras import camera_pose
+from sim_robot_core.setpoints import JointSetpoint
+from bridge_fakes import FakeIO
 
 import runtime_fakes  # noqa: F401  pylint: disable=W0611  (installs the runtime the bridge imports)
 
@@ -29,7 +31,7 @@ from world import World, compile_spec  # noqa: E402  pylint: disable=C0413
 
 # The name each robot stands under, which every name it answers to carries.
 ROBOT = "charlo"
-MODELS = ("openarm_v1", "openarm_v2", "so101", "botshare_base")
+MODELS = ("openarm_v1", "openarm_v2", "so101", "botshare_base", "botshare_openarm_v2")
 # The URDFs round their limits to five decimals and the MJCFs write seven.
 LIMIT_TOLERANCE_RAD = 1e-4
 POSITION_TOLERANCE_M = 1e-4
@@ -52,18 +54,24 @@ def _known(model: str):
     return MujocoModels.read().of(model, _described(model))
 
 
-def _standing(model: str, renders: bool = False):
-    """The scene composed and started the way a stand starts it."""
+def _bridged(model: str, io=None, renders: bool = False):
+    """The scene composed and started the way a stand starts it, with the
+    bridge that steps it."""
     known = _known(model)
     world = World(renders=renders)
     robot = world.add(ROBOT, known, world.free_spot())
     compiled = world.compose().compile()
     data = mujoco.MjData(compiled)
     mujoco.mj_forward(compiled, data)
-    MujocoBridgeExtension(compiled, data, None, world, 50, renders=False, time_base_s=0.0).startup(
-        posture_for=[robot]
-    )
+    bridge = MujocoBridgeExtension(compiled, data, io, world, 50, renders=False, time_base_s=0.0)
+    bridge.startup(posture_for=[robot])
     mujoco.mj_forward(compiled, data)
+    return known, compiled, data, bridge
+
+
+def _standing(model: str, renders: bool = False):
+    """The scene composed and started the way a stand starts it."""
+    known, compiled, data, _ = _bridged(model, renders=renders)
     return known, compiled, data
 
 
@@ -98,15 +106,45 @@ class TestStartPosture:
         }
         assert started == pytest.approx(known.entry.start_posture)
 
-    def test_the_servos_hold_every_joint_where_it_starts(self, model):
+    # A robot the engine compensates carries no static load, so its servos
+    # hold each joint at its start; the botshare platform's arms, which the
+    # engine leaves uncompensated, settle off it by their load over their
+    # servos' stiffness.
+    def test_the_servos_hold_every_joint_where_its_static_load_leaves_it(self, model):
         known, compiled, data = _standing(model)
+        mujoco.mj_forward(compiled, data)
+        settled = {
+            joint: start + _static_sag(compiled, data, f"{ROBOT}/{joint}")
+            for joint, start in known.entry.start_posture.items()
+        }
         for _ in range(200):
             mujoco.mj_step(compiled, data)
         held = {
             joint: float(data.qpos[compiled.joint(f"{ROBOT}/{joint}").qposadr[0]])
             for joint in known.entry.start_posture
         }
-        assert held == pytest.approx(known.entry.start_posture, abs=1e-3)
+        assert held == pytest.approx(settled, abs=1e-3)
+
+
+def _static_sag(compiled, data, joint: str) -> float:
+    """How far the position servos of `joint` let its static load move it off
+    their target: the generalized force the joint carries at rest, gravity
+    net of the model's compensation (qfrc_bias less qfrc_passive), over the
+    stiffness of the servos that drive it, each of which pushes
+    kp (target - q) through its gear; 0 for a joint no servo of its own
+    drives, such as a finger an equality couples to its pair."""
+    model_joint = compiled.joint(joint)
+    servos = [
+        actuator
+        for actuator in range(compiled.nu)
+        if compiled.actuator_trntype[actuator] == mujoco.mjtTrn.mjTRN_JOINT
+        and compiled.actuator_trnid[actuator][0] == model_joint.id
+    ]
+    stiffness = sum(-compiled.actuator_biasprm[servo][1] * compiled.actuator_gear[servo][0] ** 2 for servo in servos)
+    if stiffness == 0.0:
+        return 0.0
+    dof = model_joint.dofadr[0]
+    return -float(data.qfrc_bias[dof] - data.qfrc_passive[dof]) / stiffness
 
 
 # The SO-101's tool frame: the fixed joint of the URDF that places it on the
@@ -284,3 +322,58 @@ class TestTheBotshareBase:
         compiled = world.compose().compile()
         joints = {compiled.joint(joint).name for joint in range(compiled.njnt)}
         assert {"india", "india/left_wheel_joint", "alpha/openarm_left_joint1"} <= joints
+
+
+# The lift's tracking bound: a critically damped servo lags a ramp at the
+# lift's top speed by a millimetre without its velocity fed forward, and the
+# servo writes that feedforward.
+LIFT_TRACKING_M = 0.001
+# How long the carriage stands at each end of the stroke once the stream
+# ends there.
+LIFT_HOLD_S = 1.0
+
+
+class TestTheBotshareOpenArmPlatform:
+    @staticmethod
+    def _stroke(io, compiled, data, bridge, lift, start: float, end: float) -> list[float]:
+        """Streams the lift from `start` to `end` at its top speed, its
+        velocity with it, as a leader streams a stroke, then the end at rest
+        for LIFT_HOLD_S; the carriage's distance from its servo's target at
+        each step."""
+        timestep = float(compiled.opt.timestep)
+        stride = lift.max_velocity * timestep
+        direction = 1.0 if end >= start else -1.0
+        stroke_steps = math.ceil(abs(end - start) / stride)
+        hold_steps = math.ceil(LIFT_HOLD_S / timestep)
+        joint = compiled.joint(f"{ROBOT}/{lift.joint}").qposadr[0]
+        lags = []
+        for step in range(1, stroke_steps + hold_steps + 1):
+            moving = step < stroke_steps
+            aim = start + direction * stride * step if moving else end
+            io.setpoints.lifts[(ROBOT, lift.name)] = JointSetpoint(
+                (aim,), (direction * lift.max_velocity if moving else 0.0,)
+            )
+            bridge.step()
+            command = bridge._limbs[ROBOT].lift_command  # pylint: disable=W0212
+            lags.append(abs(command.target - float(data.qpos[joint])))
+        return lags
+
+    def test_its_carriage_tracks_its_stroke_up_and_back_and_stands_at_each_end(self):
+        """The release's servo on the slide, with the carried weight on the
+        slide, follows the lift's whole stroke at its top speed within the
+        tracking bound at every step, up and back down, and stands at each
+        end."""
+        io = FakeIO()
+        known, compiled, data, bridge = _bridged("botshare_openarm_v2", io)
+        lift = known.entry.lift
+        joint = compiled.joint(f"{ROBOT}/{lift.joint}").qposadr[0]
+
+        up = self._stroke(io, compiled, data, bridge, lift, lift.lower, lift.upper)
+        top = float(data.qpos[joint])
+        down = self._stroke(io, compiled, data, bridge, lift, lift.upper, lift.lower)
+
+        assert max(up) <= LIFT_TRACKING_M
+        assert top == pytest.approx(lift.upper, abs=LIFT_TRACKING_M)
+        assert max(down) <= LIFT_TRACKING_M
+        assert float(data.qpos[joint]) == pytest.approx(lift.lower, abs=LIFT_TRACKING_M)
+

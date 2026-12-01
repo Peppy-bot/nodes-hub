@@ -109,6 +109,7 @@ def known_model(cameras, link_bodies=None, camera_lights=True):
         lidars=(),
         start_posture={},
         base=None,
+        lift=None,
     )
     return known(
         "test",

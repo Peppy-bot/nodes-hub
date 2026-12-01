@@ -1,6 +1,6 @@
 """The entries of the robots these suites stand: what a description gives a
 robot (its arms, its grippers with where each finger closes and opens, its
-base, its cameras, its lidars and its start posture), and what the release
+base, its lift, its cameras, its lidars and its start posture), and what the release
 of Waldo's catalogue gives its MuJoCo model, written out for a fake robot of
 a test; and where a test stands a robot."""
 
@@ -13,7 +13,7 @@ from control_core_py.geometry import Pose, quaternion_of_yaw
 from robot_description_py import FingerSpan
 from sim_robot_core.cameras import CameraConfig
 from sim_robot_core.lidars import LidarConfig
-from sim_robot_core.models import Arm, Base, Gripper, ModelEntry
+from sim_robot_core.models import Arm, Base, Gripper, Lift, ModelEntry
 from sim_robot_core.pairs import BASE_NAME
 
 _ENGINE_DIR = Path(__file__).resolve().parents[1] / "engine"
@@ -63,12 +63,13 @@ def entry(
     start_posture: dict | None = None,
     wheels: tuple[str, ...] = (),
     lidars: tuple[LidarConfig, ...] = (),
+    lift: Lift | None = None,
 ) -> ModelEntry:
     """The entry of a robot of `model`: `arms` maps each arm to its joints,
     `grippers` each gripper to its fingers, each finger a joint that moves of
-    its own with the position it closes at and the one it opens at, and
-    `wheels` are the joints of its base's wheels, left then right, none for a
-    robot without a base."""
+    its own with the position it closes at and the one it opens at, `wheels`
+    are the joints of its base's wheels, left then right, none for a robot
+    without a base, and `lift` its lift, none for a robot without one."""
     return ModelEntry(
         model=model,
         arms=tuple(Arm(name=name, joints=tuple(joints)) for name, joints in (arms or {}).items()),
@@ -85,6 +86,7 @@ def entry(
         lidars=lidars,
         start_posture=dict(start_posture or {}),
         base=Base(name=BASE_NAME, wheels=tuple(wheels)) if wheels else None,
+        lift=lift,
     )
 
 
@@ -178,9 +180,10 @@ WHEELED_MOUNT = "chassis"
 WHEELED_ENTRY = entry("wheeled", wheels=("left_wheel", "right_wheel"))
 
 
-def wheeled(directory: Path, xml: str = WHEELED) -> MujocoModel:
+def wheeled(directory: Path, xml: str = WHEELED, **release) -> MujocoModel:
     """The wheeled base as this engine stands it, its MJCF `xml` written into
-    `directory`."""
+    `directory`, with what the release gives (`release`, as `known` takes
+    it)."""
     scene = directory / "wheeled.xml"
     scene.write_text(xml)
-    return known("wheeled", WHEELED_ENTRY, scene, WHEELED_MOUNT)
+    return known("wheeled", WHEELED_ENTRY, scene, WHEELED_MOUNT, **release)
