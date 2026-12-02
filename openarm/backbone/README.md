@@ -73,6 +73,14 @@ fingers identically.
    `pose_states`, in the robot frame at the time its follower stamped the
    joints), and the proximity readout at ~20 Hz.
 
+A runtime clock that reads earlier than at the last tick, as a restarted
+simulation's clock does, ends on that tick every arm and gripper move admitted
+before it: once the tick has served its requests (a robot stop served on it ends
+its moves cancelled), each such move still running fails with
+`resource_unavailable` and `the arms' clock went back`, and each part holds as a
+robot stop holds it. A goal admitted before the step back fails the same way
+when it starts.
+
 The action handlers admit goals before the loop runs them, and refuse each
 goal with a failure kind of the limb_motion and postures contracts. A goal on
 a limb whose follower delivers no fresh state, before its first state or after
@@ -238,7 +246,7 @@ What the arm is commanded to after a move depends on how the move ended
 | End of the move | The arm's command from then on |
 |---|---|
 | Settled | the target of the move |
-| Ended on contact, failed with `timeout`, cancelled, or ended by `stop`, once the planner had started the move | it moves to the joints the arm measures on that tick, clamped into its joint limits, and holds them: an arm that an object holds short of its command stops pushing on it |
+| Ended on contact, failed with `timeout`, cancelled, ended by `stop`, or failed for the clock going back, once the planner had started the move | it moves to the joints the arm measures on that tick, clamped into its joint limits, and holds them: an arm that an object holds short of its command stops pushing on it |
 | Ended with no fresh measurement of the arm (its follower stopped reporting) | the command it was last governed to |
 | Refused, failed before the planner started the move, or ended while a joint path waited for its judgment | the command as it was |
 
@@ -286,6 +294,7 @@ measured when the move ended and `action_time` runs to that moment.
 | The jaws stood still at or after the planned end, on the target or stopped short of it by an object, the effort cap or the collision guard | completes, `settled` true |
 | `settle_timeout_s` after the planned end, before the jaws stood still | completes, `settled` false |
 | The follower stops reporting during the move | fails with `resource_unavailable` and `the follower stopped reporting`, no result |
+| The runtime clock steps back during the move | fails with `resource_unavailable` and `the arms' clock went back`, no result |
 | Cancelled before it completes | ends cancelled for the reason of the cancel, `settled` false |
 
 The caller judges a grasp from `final_opening`. After the move, the backbone

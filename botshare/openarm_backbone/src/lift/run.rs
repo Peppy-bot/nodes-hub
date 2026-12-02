@@ -230,8 +230,6 @@ pub struct LiftRun<B> {
     finishing: Option<End>,
     /// The reason of robot_stop's stop that ended the running goal.
     stopped: Option<String>,
-    /// The runtime clock's time on the last tick that gave one (ns).
-    last_now_ns: Option<i64>,
     /// The newest position the lift measured.
     newest: Option<f64>,
     /// Where the lift is commanded to between goals, none before the first
@@ -254,7 +252,6 @@ impl<B: BaseReading> LiftRun<B> {
             commanded: 0.0,
             finishing: None,
             stopped: None,
-            last_now_ns: None,
             newest: None,
             idle_at: None,
             replied: None,
@@ -309,6 +306,7 @@ impl<B: BaseReading> LiftControl for LiftRun<B> {
     fn tick(&mut self, tick: LiftTick) -> LiftStep {
         let LiftTick {
             now_ns,
+            clock_went_back: clock_back,
             measured,
             commanded,
             arrived,
@@ -316,9 +314,6 @@ impl<B: BaseReading> LiftControl for LiftRun<B> {
         } = tick;
         self.replied = None;
         self.commanded = commanded;
-        let clock_back =
-            matches!((self.last_now_ns, now_ns), (Some(last), Some(now)) if now < last);
-        self.last_now_ns = now_ns.or(self.last_now_ns);
         if let Some(measured) = measured {
             self.newest = Some(measured.position);
         }
@@ -500,6 +495,7 @@ mod tests {
 
     use arm_control_core::lift::{LiftRequest, LiftState};
     use arm_control_core::settle::Settle;
+    use control_core::loop_time::LastTick;
     use control_core::move_slot::MoveSlot;
 
     /// The platform's lift's fastest (m/s).
@@ -586,10 +582,13 @@ mod tests {
     }
 
     /// The loop of the tests around a run: the lift's follower stands at
-    /// each command, and the guard lets each command through, or holds it
-    /// where it stood while `guard_holds`.
+    /// each command, the guard lets each command through, or holds it where
+    /// it stood while `guard_holds`, and a tick whose time lies before the
+    /// last tick's is a step back of the runtime clock, as the coordination
+    /// loop reads it.
     struct Loop {
         run: LiftRun<TestBase>,
+        runtime_ticks: LastTick<i64>,
         base: TestBase,
         commanded: f64,
         measured: Option<f64>,
@@ -606,6 +605,7 @@ mod tests {
             let base = TestBase::resting();
             Self {
                 run: LiftRun::new(MAX_VELOCITY, PERIOD_S, base.clone()),
+                runtime_ticks: LastTick::none(),
                 base,
                 commanded: at,
                 measured: Some(at),
@@ -652,8 +652,10 @@ mod tests {
             arrived: Option<LiftGoal>,
             verdict: Option<arm_control_core::path_checks::Verdict>,
         ) -> LiftStep {
+            let clock_went_back = self.runtime_ticks.went_back_to(now_ns).is_some();
             let step = self.run.tick(LiftTick {
                 now_ns,
+                clock_went_back,
                 measured: self.measured.map(|position| LiftState {
                     position,
                     velocity: 0.0,

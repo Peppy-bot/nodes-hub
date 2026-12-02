@@ -25,7 +25,9 @@ use base_control_core::status::BaseStatus;
 use base_control_core::transforms::robot_frame as base_robot_frame;
 use control_core::fault::Fault;
 use control_core::footprint::{PartsWithinFootprint, StampedFlags};
+use control_core::loop_time::LoopTime;
 use control_core::move_slot::MoveSlot;
+use control_core::node_clock::NodeClock;
 use control_core::port::declared;
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::serving;
@@ -99,6 +101,27 @@ impl From<NodeError> for peppygen::Error {
     }
 }
 
+/// The time the arms' coordination loop runs on.
+pub enum ArmsTime {
+    /// The host's: tokio's timer paces the loop, and `Instant::now()` times the arms' and
+    /// grippers' moves, settles, stale limits and leaders' windows. A step back of the node's
+    /// runtime clock ends the moves admitted before it, as on the node's clock.
+    Host,
+    /// The node's clock: its ticks pace the loop, and the runtime clock's readings time the
+    /// arms' and grippers' moves, settles, stale limits and leaders' windows.
+    NodeClock,
+}
+
+impl ArmsTime {
+    /// The loop's time on the node's runtime clock and `node_clock`, the node's clock.
+    fn loop_time(self, node_clock: NodeClock) -> LoopTime {
+        match self {
+            Self::Host => LoopTime::host(clock::now_ns),
+            Self::NodeClock => LoopTime::node(clock::now_ns, node_clock),
+        }
+    }
+}
+
 /// The parameters of both halves of the robot, parsed.
 struct Launch {
     arms: ArmLaunch,
@@ -110,14 +133,30 @@ struct Launch {
 /// of its own, ask the robot's initializer for the model and run the robot for it. The
 /// initializer may start after this node, so `setup` returns without its answer, and a
 /// robot this node cannot run raises `fault`, as does the end of a simulation clock's
-/// ticks.
+/// ticks. The arms' coordination loop runs on the host's time ([`ArmsTime::Host`]).
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
-    assemble(params, node_runner, fault)
+    setup_with(params, node_runner, fault, ArmsTime::Host).await
+}
+
+/// The node's whole runtime as [`setup`] gives it, with the arms' coordination loop on
+/// `arms_time`.
+pub async fn setup_with(
+    params: Parameters,
+    node_runner: Arc<NodeRunner>,
+    fault: Fault,
+    arms_time: ArmsTime,
+) -> Result<()> {
+    assemble(params, node_runner, fault, arms_time)
         .await
         .map_err(Into::into)
 }
 
-async fn assemble(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) -> NodeResult {
+async fn assemble(
+    params: Parameters,
+    runner: Arc<NodeRunner>,
+    fault: Fault,
+    arms_time: ArmsTime,
+) -> NodeResult {
     let launch = Launch {
         arms: ArmLaunch::parse(&arm_params(&params))?,
         base: BaseParameters::parse(&base_params(&params))?,
@@ -130,6 +169,7 @@ async fn assemble(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) -> 
     // The robot's tree, on the same clock, filled from the start, so a
     // placement finds every transform published since.
     let tree_clock = clock::node_clock(&runner, fault.clone()).await?;
+    let loop_time = arms_time.loop_time(tree_clock.clone());
     let tree = Arc::new(
         RobotTree::new(launch.base.cache_window, tree_clock)
             .expect("duration_from_secs gives a window above 0"),
@@ -156,7 +196,15 @@ async fn assemble(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) -> 
         transforms,
     };
     let token = runner.cancellation_token().clone();
-    let run = run_once_identified(runner, launch, tree, publishers, fault.clone(), started);
+    let run = run_once_identified(
+        runner,
+        launch,
+        loop_time,
+        tree,
+        publishers,
+        fault.clone(),
+        started,
+    );
     tokio::spawn(
         fault.raise_on_panic("the start for the robot's model", run, move || {
             token.cancel()
@@ -187,11 +235,13 @@ fn serve_limb_names(node_runner: &Arc<NodeRunner>) {
 }
 
 /// Asks the robot's initializer for the model until it answers, then runs the robot
-/// for it. A model this node does not drive, or a description it cannot build from,
-/// raises `fault`. The node `started` on the wall clock.
+/// for it, the arms' coordination loop on `loop_time`. A model this node does not drive,
+/// or a description it cannot build from, raises `fault`. The node `started` on the wall
+/// clock.
 async fn run_once_identified(
     runner: Arc<NodeRunner>,
     launch: Launch,
+    loop_time: LoopTime,
     tree: Arc<RobotTree>,
     publishers: NodePublishers,
     fault: Fault,
@@ -202,7 +252,7 @@ async fn run_once_identified(
         return;
     };
     let ran = match identified {
-        Ok(identified) => bring_up(&runner, launch, tree, publishers, identified),
+        Ok(identified) => bring_up(&runner, launch, loop_time, tree, publishers, identified),
         Err(refusal) => Err(refusal),
     };
     match ran {
@@ -245,13 +295,14 @@ struct Robot {
     arms_transforms: TopicPublisher,
 }
 
-/// Brings the robot of `identified` up: the arms on arm_control_core's bringup, the
-/// lift that carries them, and the base, and serves describe_base, which its
-/// parameters and its model answer for the life of the node, so ahead of the
-/// readiness gate.
+/// Brings the robot of `identified` up: the arms on arm_control_core's bringup, their
+/// coordination loop on `loop_time`, the lift that carries them, and the base, and serves
+/// describe_base, which its parameters and its model answer for the life of the node, so
+/// ahead of the readiness gate.
 fn bring_up(
     runner: &Arc<NodeRunner>,
     launch: Launch,
+    loop_time: LoopTime,
     tree: Arc<RobotTree>,
     publishers: NodePublishers,
     identified: Identified,
@@ -292,7 +343,7 @@ fn bring_up(
         base_robot_frame(),
         launch.base.lookup_timeout,
     ));
-    let mut arms = bringup::bringup(driven, &launch.arms, clock::now_ns, SystemTime::now())?;
+    let mut arms = bringup::bringup(driven, &launch.arms, loop_time, SystemTime::now())?;
     // Whether the limbs stand within the base's footprint: the coordination
     // loop records it on each tick whose limbs are all live, kept over the
     // arms' stale limit, and each base_states reads it at its timestamp.

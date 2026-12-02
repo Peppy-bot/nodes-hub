@@ -1,29 +1,65 @@
-//! The lift on the wall clock: what describe_lift answers, move_lift's
-//! refusals in lift_motion's order, alone and two at once, a move that
-//! completes with lift_states, limb_states and the lift's transform at one
-//! time, the stops of a move before and once the lift moved, a move sent on
-//! the result of the last, the refusals between the lift's goals and the
-//! arms', the check before the lift moves and the guard while it moves, the
-//! arms on a lift whose sensing falls silent, the silence of a lift whose
-//! last state is stamped ahead of the clock, a grasp point a leader holds
-//! while the lift runs, and the governor at both ends of the lift.
+//! The lift on a clock the test steps: what describe_lift answers, move_lift's
+//! refusals in lift_motion's order, alone and two at once, a move_lift before
+//! the coordination loop's first tick, a move that completes with
+//! lift_states, limb_states and the lift's transform at one time, the stops
+//! of a move before and once the lift moved, a move sent on the result of the
+//! last, a lift that stops short of its target, the refusals between the
+//! lift's goals and the arms', the check before the lift moves and the guard
+//! while it moves, the arms on a lift whose sensing falls silent, the silence
+//! of a lift whose last state is stamped ahead of the clock, a grasp point a
+//! leader holds while the lift runs, and the governor at both ends of the
+//! lift.
 
+use control_core::test_support::{ANSWER_BUDGET, ns};
 use peppygen::exposed_actions::lift_motion::move_lift::GoalRequestData;
-use peppygen::fixtures::exposed_actions::base_motion::drive_base;
+use peppygen::fixtures::emitted_topics::collision_status::collision_status;
+use peppygen::fixtures::emitted_topics::lift_state::lift_states;
 use peppygen::fixtures::exposed_actions::lift_motion::move_lift;
-use peppygen::fixtures::exposed_actions::limb_motion::move_arm_joints;
+use peppygen::fixtures::exposed_actions::limb_motion::{move_arm_joints, move_gripper};
+use peppygen::fixtures::exposed_actions::postures::move_to_ready;
 use peppygen::fixtures::exposed_services::lift_state::describe_lift;
 use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
-use robot_description::states;
+use peppygen::mock::pairings::leader_left_arm_pose::pose_states;
 
 mod helpers;
-use helpers::{ANSWER_BUDGET, MODEL, Parts, Rig, drive_goal, lead_the_base, posture};
+use helpers::{
+    ARM_SETTLE_TIMEOUT_S, ARM_SETTLE_TOLERANCE_RAD, LIMB_CANCEL_STEPS, MODEL, Moving, Node,
+    OUTLASTS_THE_TEST_S, REACHED_M, Rig, STEP_NS, SentGoal, World, check_the_left_arm, distance,
+    drive_goal, drive_stops_within, left_arm_goal, left_arm_outcome, left_arm_to_ready, left_ready,
+    limiter_steps, start_left_arm_move, steps_in, steps_ns, steps_past, turning,
+};
 
 /// The platform's lift's limits (m) and its fastest (m/s).
 const UPPER_M: f64 = 0.35;
 const MAX_VELOCITY_M_S: f64 = 0.018;
 /// The period of the loop that runs the arms and the lift (s).
 const CONTROL_PERIOD_S: f64 = 1.0 / helpers::CONTROL_RATE_HZ as f64;
+
+/// How old (s) a measurement of the lift grows before the lift's position
+/// sensing is silent (contracts-hub robot/lift_state.json5:10).
+const LIFT_SILENCE_S: f64 = 0.5;
+/// How old (s) the wheels' newest measurement grows before the base's
+/// motion sensing is silent (contracts-hub robot/base_state.json5:14).
+const BASE_SILENCE_S: f64 = 0.5;
+/// How long (s) drive_link's leader streams past a setpoint that arrives
+/// (pairings-hub robot/drive_link.json5:9).
+const LEADER_WINDOW_S: f64 = 0.5;
+/// How far back (s) from the newest base_states base_state's rest looks
+/// (contracts-hub robot/base_state.json5:14).
+const REST_WINDOW_S: f64 = 0.2;
+
+/// How many steps a move_lift whose lift moved replies within once a cancel
+/// ends it, from the cancel's answer: the loop reads the cancel on its next
+/// tick and holds the lift where it measures, at most a tick's travel from
+/// its command, since the lift's follower stands at each setpoint; the hold
+/// replies once its command stands there, on that tick, or on the next when
+/// the travel exceeds a tick's by a rounding.
+const LIFT_CANCEL_STEPS: u32 = 2;
+
+/// How many steps pass before drive_states carry what holds the base at the
+/// rig's time: the base reads its holds as it publishes the states of each
+/// step.
+const HOLDS_SHOW_STEPS: u32 = 1;
 
 /// move_lift's refusals while the lift's position sensing and the base's
 /// motion sensing are silent, and while the base moves.
@@ -46,136 +82,137 @@ fn c4_goal() -> GoalRequestData {
     }
 }
 
-async fn send_lift(rig: &Rig, goal: &GoalRequestData) -> move_lift::GoalHandle {
-    move_lift::send_goal(
-        &rig.harness,
-        goal,
-        peppygen::DEFAULT_FEEDBACK_BOUND,
-        ANSWER_BUDGET,
-    )
-    .await
-    .expect("move_lift answers")
+/// C4's target over [`OUTLASTS_THE_TEST_S`]: a move that runs through two
+/// waits at the host's pace.
+fn running_goal() -> GoalRequestData {
+    GoalRequestData {
+        duration_s: OUTLASTS_THE_TEST_S,
+        ..c4_goal()
+    }
 }
 
 /// The refusal of `goal`, which the node refuses.
 async fn refusal_of(rig: &Rig, goal: &GoalRequestData) -> move_lift::Failure {
-    send_lift(rig, goal)
+    rig.node
+        .send_lift(goal)
         .await
         .refusal
         .expect("the node refuses the goal")
 }
 
-/// Send `goal` until the node refuses it with a refusal that `changed`
-/// tells from the one before, once what the scenario changed reaches the
-/// node, and give that refusal. The node admits none of them.
-async fn refusal_once(
+/// The refusal of [`c4_goal`], which the node refuses, when `picks` picks
+/// it.
+async fn c4_refusal_where(
     rig: &Rig,
-    goal: &GoalRequestData,
-    changed: impl Fn(&move_lift::Failure) -> bool,
-) -> move_lift::Failure {
-    tokio::time::timeout(ANSWER_BUDGET, async {
-        loop {
-            let refusal = refusal_of(rig, goal).await;
-            if changed(&refusal) {
-                return refusal;
-            }
-        }
+    picks: impl FnOnce(&move_lift::Failure) -> bool,
+) -> Option<move_lift::Failure> {
+    Some(refusal_of(rig, &c4_goal()).await).filter(picks)
+}
+
+/// The node with the lift at `lift_at` (m), once base_states report the
+/// base standing, as a move_lift's hold of the base reads it.
+async fn standing_at(lift_at: f64) -> Rig {
+    standing_with(helpers::params(), lift_at).await
+}
+
+/// [`standing_at`], the node's parameters `parameters`.
+async fn standing_with(parameters: peppygen::Parameters, lift_at: f64) -> Rig {
+    let mut rig = Rig::start_with(parameters, lift_at).await;
+    rig.step_until(
+        steps_in(REST_WINDOW_S),
+        "base_states report the base standing",
+        base_mode_is("standing"),
+    )
+    .await;
+    rig
+}
+
+/// Whether the newest base_states report the base in the mode `mode`.
+fn base_mode_is(mode: &str) -> impl FnMut(&World) -> Option<()> + '_ {
+    move |world| (world.base().mode == mode).then_some(())
+}
+
+/// Step until drive_states tell the base's leader `follow_state`, which
+/// holds at the rig's time.
+async fn leader_reads(rig: &mut Rig, follow_state: &str) {
+    rig.step_until(
+        HOLDS_SHOW_STEPS,
+        format!("drive_states read {follow_state}"),
+        |world| (world.drive().follow_state == follow_state).then_some(()),
+    )
+    .await;
+}
+
+/// The first lift_states that `holds` picks: lift_states reports the lift
+/// as of the limbs' states the loop has taken, which their listeners deliver
+/// on the host's time, so the rig steps at the host's pace until it reads
+/// one.
+async fn lift_states_report(
+    rig: &mut Rig,
+    what: impl std::fmt::Display,
+    holds: impl Fn(&lift_states::Message) -> bool,
+) -> lift_states::Message {
+    rig.pace_until(what, |world| {
+        world
+            .seen
+            .lift_states
+            .iter()
+            .find(|state| holds(state))
+            .cloned()
     })
     .await
-    .expect("the refusal changes")
 }
 
-async fn send_arm(
-    rig: &Rig,
-    goal: &move_arm_joints::GoalRequestData,
-) -> move_arm_joints::GoalHandle {
-    move_arm_joints::send_goal(
-        &rig.harness,
-        goal,
-        peppygen::DEFAULT_FEEDBACK_BOUND,
-        ANSWER_BUDGET,
-    )
-    .await
-    .expect("move_arm_joints answers")
-}
-
-/// The node with the lift at `lift_at` (m), once its first lift_states, so
-/// every part reports, and its first base_states.
-async fn reporting(lift_at: f64) -> (Rig, helpers::Wheels, Parts) {
-    reporting_with(helpers::params(), lift_at).await
-}
-
-/// [`reporting`], the node's parameters `parameters`.
-async fn reporting_with(
-    parameters: peppygen::Parameters,
-    lift_at: f64,
-) -> (Rig, helpers::Wheels, Parts) {
-    let (mut rig, wheels, parts) = Rig::start_with(parameters, lift_at).await;
-    tokio::time::timeout(
-        ANSWER_BUDGET,
-        rig.harness.emitted.lift_state_lift_states.next(),
-    )
-    .await
-    .expect("the node reports the lift")
-    .expect("lift_states receive")
-    .expect("lift_states open");
-    tokio::time::timeout(
-        ANSWER_BUDGET,
-        rig.harness.emitted.base_state_base_states.next(),
-    )
-    .await
-    .expect("the node reports the base")
-    .expect("base_states receive")
-    .expect("base_states open");
-    (rig, wheels, parts)
-}
-
-/// Wait for a base_states of the mode `mode`.
-async fn base_mode_reads(rig: &mut Rig, mode: &str) {
-    tokio::time::timeout(ANSWER_BUDGET, async {
-        loop {
-            let state = rig
-                .harness
-                .emitted
-                .base_state_base_states
-                .next()
-                .await
-                .expect("base_states receive")
-                .expect("base_states open");
-            if state.mode == mode {
-                return;
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("base_states report the base {mode}"));
-}
-
-/// Wait for the base's newest base_states to report it standing, as a
-/// move_lift's hold of the base reads it.
-async fn standing(rig: &mut Rig) {
-    base_mode_reads(rig, "standing").await;
-}
-
-/// Wait for a lift_states that reports the lift at `position` (m).
+/// Step at the host's pace until a lift_states reports the lift at
+/// `position` (m), which its follower reports from the next step on.
 async fn lift_reads(rig: &mut Rig, position: f64) {
-    tokio::time::timeout(ANSWER_BUDGET, async {
-        loop {
-            let state = rig
-                .harness
-                .emitted
-                .lift_state_lift_states
-                .next()
-                .await
-                .expect("lift_states receive")
-                .expect("lift_states open");
-            if state.joint_position == position {
-                return;
-            }
-        }
+    lift_states_report(
+        rig,
+        format!("lift_states report the lift at {position} m"),
+        |state| state.joint_position == position,
+    )
+    .await;
+}
+
+/// How long (s) the node plans a move of the lift of `goal` from `from` (m)
+/// over: the goal's duration, or its travel at the lift's fastest when that
+/// is longer.
+fn lift_plan_s(goal: &GoalRequestData, from: f64) -> f64 {
+    ((goal.joint_position - from).abs() / MAX_VELOCITY_M_S).max(goal.duration_s)
+}
+
+/// Step at the host's pace until the lift's first command off `from` (m),
+/// where it stood when its move was sent, and give that command's stamp
+/// (ns): the loop takes a goal on a tick the host picks, judges the move
+/// beside the loop, plans it on the tick the verdict lands on, a tick the
+/// host picks too, and sends that command on the next.
+async fn lift_leaves(rig: &mut Rig, from: f64) -> i64 {
+    rig.pace_until("the lift's first command off its start", |world| {
+        world.lift.stands_off(&[from])
     })
     .await
-    .unwrap_or_else(|_| panic!("lift_states report the lift at {position} m"));
+}
+
+/// Send `goal`, a move of the lift off where its command stands that the
+/// node accepts, and step at the host's pace until its first command off its
+/// start ([`lift_leaves`]). The move runs over [`lift_plan_s`].
+async fn start_lift_move(rig: &mut Rig, goal: &GoalRequestData) -> Moving<move_lift::GoalHandle> {
+    let from = rig.world.lift.stands()[0];
+    let sent = rig.node.send_lift(goal).await;
+    assert!(sent.refusal.is_none(), "{:?}", sent.refusal);
+    let first_ns = lift_leaves(rig, from).await;
+    Moving::new(
+        sent,
+        first_ns,
+        lift_plan_s(goal, from),
+        goal.settle_timeout_s,
+    )
+}
+
+/// The outcome of a move of the lift of `goal` ([`start_lift_move`],
+/// [`Moving::outcome`]).
+async fn lift_outcome(rig: &mut Rig, goal: &GoalRequestData) -> move_lift::ResultOutcome {
+    start_lift_move(rig, goal).await.outcome(rig).await
 }
 
 // describe_lift answers the platform's lift before the robot is ready: its
@@ -183,9 +220,9 @@ async fn lift_reads(rig: &mut Rig, position: f64) {
 // least spacing between them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn describe_lift_answers_the_platforms_lift_before_the_robot_is_ready() {
-    let (rig, _pairings) = Rig::boot_unnamed().await;
-    rig.identify_as(MODEL).await;
-    let lift = describe_lift::poll(&rig.harness, ANSWER_BUDGET)
+    let (node, _pairings) = Node::boot().await;
+    node.identify_as(MODEL).await;
+    let lift = describe_lift::poll(&node.harness, ANSWER_BUDGET)
         .await
         .expect("describe_lift answers before the robot is ready");
     assert_eq!(
@@ -212,24 +249,57 @@ async fn describe_lift_answers_the_platforms_lift_before_the_robot_is_ready() {
         "{}",
         lift.step_length
     );
+    node.shutdown().await;
+}
+
+// A move_lift sent before the coordination loop's first tick is refused
+// resource_unavailable for the lift's silence, before the lift reports and
+// while it reports (lift_motion :12): the admission reads the lift's silence
+// as the loop judged it on its last tick, and before its first the loop
+// judged nothing. The right arm stays silent, so the loop, which starts on
+// the first state of each part, never ticks; the rig's first step publishes
+// the wheels' state alone and gives the clock its first time, and the lift
+// reports from the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_lift_before_the_loops_first_tick_is_refused_for_the_lifts_silence() {
+    /// How many steps the lift reports on before the second goal.
+    const LIFT_REPORTS: u32 = 2;
+    let mut rig = Rig::boot(helpers::params(), 0.1).await;
+    rig.world.right_arm.fall_silent();
+    rig.step().await;
+    let before_the_lift_reports = refusal_of(&rig, &c4_goal()).await;
+    for _ in 0..LIFT_REPORTS {
+        rig.step().await;
+    }
+    // The second goal tells the loop's judgment from the lift's own stream
+    // once the lift's listener has taken one of the lift's two states, which
+    // nothing the node sends before the loop's first tick acknowledges: the
+    // test assumes the listener takes a state within the two steps.
+    let while_the_lift_reports = refusal_of(&rig, &c4_goal()).await;
+    for refusal in [before_the_lift_reports, while_the_lift_reports] {
+        assert_eq!(
+            (refusal.kind, refusal.message.as_str()),
+            (move_lift::FailureKind::ResourceUnavailable, LIFT_SILENT)
+        );
+    }
     rig.shutdown().await;
 }
 
 // A target 0.002 m over the upper limit is rejected naming it and both
 // limits; one 0.0005 m over runs at the limit and settles there; a duration
-// of 61 s is rejected (criterion 6).
+// of 61 s is rejected (criterion 6). The move at the limit runs from where
+// the lift stands, so its command never leaves its start, and it completes
+// on the tick the check's verdict lands on, a tick the host picks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn targets_past_the_margin_and_durations_past_60_s_are_rejected() {
-    let (mut rig, _wheels, _parts) = reporting(UPPER_M).await;
-    standing(&mut rig).await;
-    let over = send_lift(
-        &rig,
-        &GoalRequestData {
+    let mut rig = standing_at(UPPER_M).await;
+    let over = rig
+        .node
+        .send_lift(&GoalRequestData {
             joint_position: UPPER_M + 0.002,
             ..c4_goal()
-        },
-    )
-    .await;
+        })
+        .await;
     let refusal = over.refusal.expect("a target past the margin");
     assert_eq!(refusal.kind, move_lift::FailureKind::Rejected);
     assert!(
@@ -237,30 +307,28 @@ async fn targets_past_the_margin_and_durations_past_60_s_are_rejected() {
         "{}",
         refusal.message
     );
-    let long = send_lift(
-        &rig,
-        &GoalRequestData {
+    let long = rig
+        .node
+        .send_lift(&GoalRequestData {
             duration_s: 61.0,
             ..c4_goal()
-        },
-    )
-    .await;
+        })
+        .await;
     assert_eq!(
         long.refusal.expect("a duration over 60 s").kind,
         move_lift::FailureKind::Rejected
     );
-    let within = send_lift(
-        &rig,
-        &GoalRequestData {
+    let within = rig
+        .node
+        .send_lift(&GoalRequestData {
             joint_position: UPPER_M + 0.0005,
             ..c4_goal()
-        },
-    )
-    .await;
+        })
+        .await;
     assert!(within.refusal.is_none(), "{:?}", within.refusal);
-    let result = within.get_result(ANSWER_BUDGET).await.expect("a result");
-    let move_lift::ResultOutcome::Completed(data) = result.outcome else {
-        panic!("the move at the limit completes: {:?}", result.outcome);
+    let outcome = rig.outcome_at_the_hosts_pace(&within).await;
+    let move_lift::ResultOutcome::Completed(data) = outcome else {
+        panic!("the move at the limit completes: {outcome:?}");
     };
     assert!(
         (data.final_joint_position - UPPER_M).abs() <= 0.001,
@@ -272,168 +340,120 @@ async fn targets_past_the_margin_and_durations_past_60_s_are_rejected() {
 
 // A move_lift to 0.200 m from the lowest completes (criterion 4): each
 // lift_states has the timestamp of a limb_states, and the transforms at that
-// time carry the lift's joint, lift_carriage_link on the column.
+// time carry the lift's joint, lift_carriage_link on the column. The node
+// sends the limb_states and the transforms of a time before its lift_states.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_lift_to_0_2_completes_and_reports_the_lift_at_the_limbs_times() {
-    let (mut rig, _wheels, parts) = reporting(0.0).await;
-    standing(&mut rig).await;
-    let goal = send_lift(&rig, &c4_goal()).await;
-    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
-    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
-    let move_lift::ResultOutcome::Completed(data) = result.outcome else {
-        panic!("the move completes: {:?}", result.outcome);
+    let mut rig = standing_at(0.0).await;
+    let outcome = lift_outcome(&mut rig, &c4_goal()).await;
+    let move_lift::ResultOutcome::Completed(data) = outcome else {
+        panic!("the move completes: {outcome:?}");
     };
     assert!((data.final_joint_position - 0.2).abs() <= 0.001, "{data:?}");
-    let commands = parts.lift.received();
-    for pair in commands.windows(2) {
+    for pair in rig.world.lift.taken().windows(2) {
+        let step = pair[1].positions[0] - pair[0].positions[0];
         assert!(
-            (pair[1][0] - pair[0][0]).abs() <= MAX_VELOCITY_M_S * CONTROL_PERIOD_S + 1e-12,
-            "a step of {} m over one tick",
-            pair[1][0] - pair[0][0]
+            step.abs() <= MAX_VELOCITY_M_S * CONTROL_PERIOD_S + 1e-12,
+            "a step of {step} m over one tick"
         );
     }
-    let lift_state = loop {
-        let state = tokio::time::timeout(
-            ANSWER_BUDGET,
-            rig.harness.emitted.lift_state_lift_states.next(),
+    let lift_state = lift_states_report(&mut rig, "a lift_states of the lift at 0.2 m", |state| {
+        (state.joint_position - 0.2).abs() <= 0.001
+    })
+    .await;
+    rig.step_until(0, "a limb_states of the lift_states' timestamp", |world| {
+        world
+            .seen
+            .limb_states
+            .iter()
+            .any(|snapshot| snapshot.timestamp == lift_state.timestamp)
+            .then_some(())
+    })
+    .await;
+    let carriage = rig
+        .step_until(
+            0,
+            "the transforms of the lift's joint at the lift_states' time",
+            |world| {
+                world
+                    .seen
+                    .transforms
+                    .iter()
+                    .filter(|message| message.timestamp == lift_state.timestamp)
+                    .flat_map(|message| &message.transforms)
+                    .find(|record| record.child_frame == "lift_carriage_link")
+                    .cloned()
+            },
         )
-        .await
-        .expect("the node reports the lift")
-        .expect("lift_states receive")
-        .expect("lift_states open");
-        if (state.joint_position - 0.2).abs() <= 0.001 {
-            break state;
-        }
-    };
-    let limb_states = &mut rig.harness.emitted.limb_state_limb_states;
-    tokio::time::timeout(ANSWER_BUDGET, async {
-        loop {
-            let snapshot = limb_states
-                .next()
-                .await
-                .expect("limb_states receive")
-                .expect("limb_states open");
-            if snapshot.timestamp == lift_state.timestamp {
-                return;
-            }
-        }
-    })
-    .await
-    .expect("a limb_states of the lift_states' timestamp");
-    let transforms = &mut rig.harness.emitted.transforms_transforms;
-    tokio::time::timeout(ANSWER_BUDGET, async {
-        loop {
-            let message = transforms
-                .next()
-                .await
-                .expect("transforms receive")
-                .expect("transforms open");
-            let carriage = message
-                .transforms
-                .iter()
-                .find(|record| record.child_frame == "lift_carriage_link");
-            if let Some(carriage) = carriage
-                && message.timestamp == lift_state.timestamp
-            {
-                assert_eq!(carriage.frame, "lift_column_base_link");
-                assert!(
-                    (carriage.position[2] - (0.53 + lift_state.joint_position)).abs() < 1e-9,
-                    "{carriage:?}"
-                );
-                return;
-            }
-        }
-    })
-    .await
-    .expect("the transforms carry the lift's joint at the lift_states' time");
+        .await;
+    assert_eq!(carriage.frame, "lift_column_base_link");
+    assert!(
+        (carriage.position[2] - (0.53 + lift_state.joint_position)).abs() < 1e-9,
+        "{carriage:?}"
+    );
     rig.shutdown().await;
 }
 
-// A stop right after a move_lift's acceptance ends it cancelled for the stop,
-// names the lift, and leaves the command where it was; a move_lift sent on
-// the result runs.
+// A stop of a running move_lift whose command has not moved ends it
+// cancelled for the stop and names the lift, and the lift's command stands
+// where it stood through the stop and on the steps after its result; a
+// move_lift sent on the result completes. The move runs to where the lift
+// stands, so its command never leaves its start, over OUTLASTS_THE_TEST_S:
+// it runs through the wait at the host's pace for the stop's answer. The
+// loop ends the move on the tick that takes the stop, or, a goal yet to
+// reach the loop, on the tick that takes the goal, each a tick the host
+// picks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stop_right_after_acceptance_cancels_the_move_and_the_next_runs() {
-    let (mut rig, _wheels, parts) = reporting(0.1).await;
-    standing(&mut rig).await;
-    let goal = send_lift(&rig, &c4_goal()).await;
+async fn a_stop_before_the_lift_moved_cancels_the_move_and_the_next_runs() {
+    /// How many steps after the result the test reads the lift's command on.
+    const STEPS_AFTER: u32 = 3;
+    let from = 0.1;
+    let mut rig = standing_at(from).await;
+    let goal = rig
+        .node
+        .send_lift(&GoalRequestData {
+            joint_position: from,
+            duration_s: OUTLASTS_THE_TEST_S,
+            ..c4_goal()
+        })
+        .await;
     assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
     assert_eq!(rig.stop("the operator asked").await, ["lift"]);
-    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
-    let move_lift::ResultOutcome::Cancelled { reason, .. } = result.outcome else {
-        panic!("the stop cancels the move: {:?}", result.outcome);
-    };
-    assert_eq!(reason, "stopped: the operator asked");
-    assert!(
-        parts
-            .lift
-            .received()
-            .iter()
-            .all(|command| (command[0] - 0.1).abs() <= 1e-12),
-        "{:?}",
-        parts.lift.received()
+    assert_eq!(
+        rig.cancelled_at_the_hosts_pace(&goal).await,
+        "stopped: the operator asked"
     );
-    let next = send_lift(
-        &rig,
+    for _ in 0..STEPS_AFTER {
+        rig.step().await;
+    }
+    let commands = rig.world.lift.taken();
+    assert!(
+        commands.iter().all(|command| command.positions[0] == from),
+        "{commands:?}"
+    );
+    let outcome = lift_outcome(
+        &mut rig,
         &GoalRequestData {
             joint_position: 0.1009,
             ..c4_goal()
         },
     )
     .await;
-    assert!(next.refusal.is_none(), "{:?}", next.refusal);
-    let result = next.get_result(ANSWER_BUDGET).await.expect("a result");
     assert!(
-        matches!(result.outcome, move_lift::ResultOutcome::Completed(_)),
-        "{:?}",
-        result.outcome
+        matches!(outcome, move_lift::ResultOutcome::Completed(_)),
+        "{outcome:?}"
     );
     rig.shutdown().await;
 }
 
-/// How far (rad) a settled arm joint stands from its target.
-const ARM_SETTLE_TOLERANCE_RAD: f64 = 0.05;
-
-/// A move_arm_joints goal of the left arm to `target` over `duration_s`,
-/// settled within [`ARM_SETTLE_TOLERANCE_RAD`] by `settle_timeout_s` past
-/// its planned end, with no contact check.
-fn left_arm_goal(
-    target: [f64; 7],
-    duration_s: f64,
-    settle_timeout_s: f64,
-) -> move_arm_joints::GoalRequestData {
-    move_arm_joints::GoalRequestData {
-        arm_name: "left_arm".to_string(),
-        joint_positions: target,
-        duration_s,
-        settle_tolerances_rad: [ARM_SETTLE_TOLERANCE_RAD; 7],
-        settle_timeout_s,
-        contact_gap_m: 0.0,
-    }
-}
-
-/// The left arm's joints at Ready.
-fn left_ready() -> [f64; 7] {
-    posture("left_arm", states::READY)
-        .try_into()
-        .expect("seven joints")
-}
-
-/// A move_arm_joints goal of the left arm to Ready over `duration_s`.
-fn left_arm_to_ready(duration_s: f64) -> move_arm_joints::GoalRequestData {
-    left_arm_goal(left_ready(), duration_s, 5.0)
-}
-
-/// Move the left arm to `target` over `duration_s`, and wait for the move
-/// to complete there.
-async fn move_left_arm_to(rig: &Rig, target: [f64; 7], duration_s: f64) {
-    let goal = send_arm(rig, &left_arm_goal(target, duration_s, 5.0)).await;
-    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
-    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+/// The outcome of a move of the left arm to `target` over `duration_s`,
+/// which completes there.
+async fn move_left_arm_to(rig: &mut Rig, target: [f64; 7], duration_s: f64) {
+    let goal = left_arm_goal(target, duration_s, ARM_SETTLE_TIMEOUT_S);
+    let outcome = left_arm_outcome(rig, &goal).await;
     assert!(
-        matches!(result.outcome, move_arm_joints::ResultOutcome::Completed(_)),
-        "the left arm reaches {target:?}: {:?}",
-        result.outcome
+        matches!(outcome, move_arm_joints::ResultOutcome::Completed(_)),
+        "the left arm reaches {target:?}: {outcome:?}"
     );
 }
 
@@ -446,20 +466,10 @@ fn short_of(stood: &[f64], target: [f64; 7]) -> bool {
         .any(|(got, want)| (got - want).abs() > ARM_SETTLE_TOLERANCE_RAD)
 }
 
-/// The error reply of check_arm_move to a plan check of the left arm.
-async fn check_refusal_of_the_left_arm(rig: &Rig) -> check_arm_move::Failure {
-    use peppygen::exposed_services::limb_motion::check_arm_move::CheckArmMoveTarget;
-    let check = check_arm_move::RequestData {
-        arm_name: "left_arm".to_string(),
-        target: CheckArmMoveTarget {
-            frame: None,
-            timestamp: None,
-            position: [0.5, 0.2, 1.0],
-            orientation: None,
-        },
-        duration_s: 1.0,
-    };
-    match check_arm_move::poll(&rig.harness, &check, ANSWER_BUDGET).await {
+/// The error reply of check_arm_move to a plan check of the left arm
+/// ([`check_the_left_arm`]).
+async fn check_refusal_of_the_left_arm(rig: &mut Rig) -> check_arm_move::Failure {
+    match check_the_left_arm(rig).await {
         Ok(response) => panic!("an error reply, not {response:?}"),
         Err(e) => check_arm_move::Failure::of(&e)
             .unwrap_or_else(|| panic!("an error reply of check_arm_move, not {e}")),
@@ -469,22 +479,21 @@ async fn check_refusal_of_the_left_arm(rig: &Rig) -> check_arm_move::Failure {
 // During a move_lift an arm goal and a plan check of the arm are refused in
 // the lift's words (limb_motion :162), and during an arm goal a move_lift is
 // refused naming the arm; during a drive_base a move_lift is refused
-// precondition_failed (lift_motion :12).
+// precondition_failed (lift_motion :12). The lift's move runs through the
+// waits at the host's pace for its start and for the plan check's answer,
+// and the arm's move and the drive each through the one for its start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lifts_goals_and_the_arms_and_the_bases_refuse_each_other() {
-    let (mut rig, wheels, parts) = reporting(0.1).await;
-    standing(&mut rig).await;
-    parts.left_arm.took(1).await;
-    let lifting = send_lift(&rig, &c4_goal()).await;
-    assert!(lifting.refusal.is_none(), "{:?}", lifting.refusal);
-    let arm = send_arm(&rig, &left_arm_to_ready(1.0)).await;
+    let mut rig = standing_at(0.1).await;
+    let lifting = start_lift_move(&mut rig, &running_goal()).await;
+    let arm = rig.node.send_arm(&left_arm_to_ready(1.0)).await;
     let refusal = arm.refusal.expect("an arm goal during a move_lift");
     assert_eq!(
         refusal.kind,
         move_arm_joints::FailureKind::PreconditionFailed
     );
     assert_eq!(refusal.message, LIFT_GOAL_RUNS);
-    let check = check_refusal_of_the_left_arm(&rig).await;
+    let check = check_refusal_of_the_left_arm(&mut rig).await;
     assert_eq!(
         (check.kind, check.message.as_str()),
         (
@@ -492,15 +501,11 @@ async fn the_lifts_goals_and_the_arms_and_the_bases_refuse_each_other() {
             LIFT_GOAL_RUNS
         )
     );
-    lifting
-        .cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    lifting.get_result(ANSWER_BUDGET).await.expect("a result");
+    lifting.goal.cancel().await;
+    rig.cancelled_within(LIFT_CANCEL_STEPS, &lifting.goal).await;
 
-    let arm = send_arm(&rig, &left_arm_to_ready(30.0)).await;
-    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
-    let refused = send_lift(&rig, &c4_goal()).await;
+    let arm = start_left_arm_move(&mut rig, &left_arm_to_ready(OUTLASTS_THE_TEST_S)).await;
+    let refused = rig.node.send_lift(&c4_goal()).await;
     let refusal = refused.refusal.expect("a move_lift during an arm goal");
     assert_eq!(refusal.kind, move_lift::FailureKind::PreconditionFailed);
     assert!(
@@ -508,31 +513,22 @@ async fn the_lifts_goals_and_the_arms_and_the_bases_refuse_each_other() {
         "{}",
         refusal.message
     );
-    arm.cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    arm.get_result(ANSWER_BUDGET).await.expect("a result");
+    arm.goal.cancel().await;
+    rig.cancelled_within(LIMB_CANCEL_STEPS, &arm.goal).await;
 
-    let drive = rig.send_drive(&drive_goal(0.1, 30.0)).await;
+    let drive = rig
+        .node
+        .send_drive(&drive_goal(0.1, OUTLASTS_THE_TEST_S))
+        .await;
     assert!(drive.refusal.is_none(), "{:?}", drive.refusal);
-    wheels.turning().await;
-    let refused = send_lift(&rig, &c4_goal()).await;
+    turning(&mut rig).await;
+    let refused = rig.node.send_lift(&c4_goal()).await;
     assert_eq!(
         refused.refusal.expect("a move_lift during a drive").kind,
         move_lift::FailureKind::PreconditionFailed
     );
-    drive
-        .cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    assert!(matches!(
-        drive
-            .get_result(ANSWER_BUDGET)
-            .await
-            .expect("a result")
-            .outcome,
-        drive_base::ResultOutcome::Cancelled { .. }
-    ));
+    drive.cancel().await;
+    rig.cancelled_within(drive_stops_within(), &drive).await;
     rig.shutdown().await;
 }
 
@@ -578,26 +574,33 @@ const COLUMN: &str = "lift_column_base_link";
 /// governor's floor of one probe step.
 const FLOOR_SLACK_M: f64 = 0.0005;
 
-/// The nearest pair the governor reported in `statuses` until `until`
-/// gives its value, and that value: the distance (m) and the two links.
-async fn nearest_until<T>(
-    statuses: &mut peppygen::fixtures::emitted_topics::collision_status::collision_status::Subscription,
-    until: impl std::future::Future<Output = T>,
-) -> ((f64, String, String), T) {
-    tokio::pin!(until);
-    let mut nearest = (f64::INFINITY, String::new(), String::new());
-    let value = loop {
-        tokio::select! {
-            value = &mut until => break value,
-            status = statuses.next() => {
-                let status = status.expect("collision_status receive").expect("collision_status open");
-                if status.distance < nearest.0 {
-                    nearest = (status.distance, status.link_a, status.link_b);
-                }
-            }
-        }
-    };
-    (nearest, value)
+/// Read what arrives, the clock standing, until a collision_status of a
+/// pair within the governor's band has arrived since the `reported_before`th
+/// of the test: the node sent it before the move the governor held ended.
+async fn reported_in_the_band(rig: &mut Rig, reported_before: usize) {
+    rig.step_until(0, "a collision_status of a pair within the band", |world| {
+        world.seen.collision_status[reported_before..]
+            .iter()
+            .any(|status| status.distance < helpers::D_SAFE_M)
+            .then_some(())
+    })
+    .await;
+}
+
+/// The nearest pair the governor reported in `statuses`: the distance (m)
+/// and the two links.
+fn nearest_of(statuses: &[collision_status::Message]) -> (f64, String, String) {
+    statuses
+        .iter()
+        .min_by(|a, b| a.distance.total_cmp(&b.distance))
+        .map(|status| {
+            (
+                status.distance,
+                status.link_a.clone(),
+                status.link_b.clone(),
+            )
+        })
+        .expect("a collision_status")
 }
 
 /// Assert that `nearest`, the nearest pair the governor reported, is a
@@ -626,27 +629,23 @@ async fn the_governor_holds_the_left_arm_off_the_column(
     start: Option<[f64; 7]>,
     into_the_column: [f64; 7],
 ) {
-    let (mut rig, _wheels, parts) = reporting(lift_at).await;
-    parts.left_arm.took(1).await;
+    let mut rig = Rig::start(lift_at).await;
     if let Some(start) = start {
-        move_left_arm_to(&rig, start, 2.0).await;
+        move_left_arm_to(&mut rig, start, 2.0).await;
     }
-    let goal = send_arm(&rig, &left_arm_goal(into_the_column, 4.0, 1.0)).await;
-    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
-    let (nearest, result) = nearest_until(
-        &mut rig.harness.emitted.collision_status_collision_status,
-        goal.get_result(ANSWER_BUDGET),
-    )
-    .await;
-    let outcome = result.expect("a result").outcome;
+    let reported_before = rig.world.seen.collision_status.len();
+    let outcome = left_arm_outcome(&mut rig, &left_arm_goal(into_the_column, 4.0, 1.0)).await;
     assert!(
         matches!(&outcome, move_arm_joints::ResultOutcome::Failed(failure) if failure.kind == move_arm_joints::FailureKind::Timeout),
         "the held move does not settle: {outcome:?}"
     );
-    assert_held_off_the_column(&nearest);
-    let stood = parts.left_arm.positions.borrow().clone();
+    reported_in_the_band(&mut rig, reported_before).await;
+    assert_held_off_the_column(&nearest_of(
+        &rig.world.seen.collision_status[reported_before..],
+    ));
+    let stood = rig.world.left_arm.stands();
     assert!(
-        short_of(&stood, into_the_column),
+        short_of(stood, into_the_column),
         "the arm reached the column: {stood:?}"
     );
     rig.shutdown().await;
@@ -667,29 +666,120 @@ async fn at_the_lifts_highest_the_governor_holds_an_arm_off_the_column() {
     .await;
 }
 
+/// The time (ns) of the loop's first tick on which it finds the lift silent
+/// once its follower falls silent now: the tick more than lift_state's
+/// silence past the lift's last state, which counts at its stamp.
+fn lift_silent_from_ns(world: &World) -> i64 {
+    world.lift.reported_last_ns() + steps_ns(steps_past(LIFT_SILENCE_S))
+}
+
 // The lift's follower falling silent mid-move fails the move
-// resource_unavailable, and the lift's command stays where it was: the first
-// setpoint once the follower reports again is the last one before the
-// silence (lift_motion :13, :14).
+// resource_unavailable on the loop's first tick past lift_state's 0.5 s of
+// silence, counted on the rig's clock from the follower's last state, and
+// the lift's command stays where it was: the first setpoint once the
+// follower reports again is the last one before the silence (lift_motion
+// :13, :14).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lift_falling_silent_mid_move_fails_it_and_keeps_its_command() {
-    let (mut rig, _wheels, parts) = reporting(0.1).await;
-    standing(&mut rig).await;
-    let goal = send_lift(&rig, &c4_goal()).await;
-    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
-    let moving = parts.lift.received().len();
-    parts.lift.took(moving + 5).await;
-    parts.lift.fall_silent();
-    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
-    let move_lift::ResultOutcome::Failed(failure) = result.outcome else {
-        panic!("the silence fails the move: {:?}", result.outcome);
+    let mut rig = standing_at(0.1).await;
+    let lifting = start_lift_move(&mut rig, &c4_goal()).await;
+    rig.world.lift.fall_silent();
+    let failed_ns = lift_silent_from_ns(&rig.world);
+    let steps = rig.world.steps_to(failed_ns);
+    let outcome = rig.outcome_on_the_tick(steps, &lifting.goal).await;
+    let move_lift::ResultOutcome::Failed(failure) = outcome else {
+        panic!("the silence fails the move: {outcome:?}");
     };
     assert_eq!(failure.kind, move_lift::FailureKind::ResourceUnavailable);
-    let last = parts.lift.received().last().cloned().expect("a setpoint");
-    let before = parts.lift.received().len();
-    parts.lift.report();
-    parts.lift.took(before + 1).await;
-    assert_eq!(parts.lift.received()[before], last);
+    rig.world.lift.report();
+    // The loop sends a silent lift no setpoint, so each setpoint stamped at
+    // or after the failure follows a state the lift reports again with,
+    // which its listener delivers on the host's time; the node sends the
+    // lift's setpoints in order, so the first of them shows each before it.
+    let first_again = rig
+        .pace_until(
+            "a setpoint once the lift's follower reports again",
+            |world| {
+                world
+                    .lift
+                    .taken()
+                    .iter()
+                    .position(|command| command.at_ns >= failed_ns)
+            },
+        )
+        .await;
+    let taken = rig.world.lift.taken();
+    assert_eq!(
+        taken[first_again].positions,
+        taken[first_again - 1].positions
+    );
+    rig.shutdown().await;
+}
+
+/// The settle tolerance (m) of a test of a lift that stops short of its
+/// target, and how far (m) short it stops: outside that tolerance, and within
+/// the most one tick sends, 0.36 mm, so the hold at the move's end stands the
+/// command at the lift on the tick that ends the move.
+const FINE_TOLERANCE_M: f64 = 0.0001;
+const STOPS_SHORT_M: f64 = 0.0002;
+const _: () = assert!(
+    FINE_TOLERANCE_M < STOPS_SHORT_M && STOPS_SHORT_M < MAX_VELOCITY_M_S * CONTROL_PERIOD_S
+);
+
+// A lift that stops short of its target, outside the goal's settle tolerance,
+// fails the move `timeout` once the goal's settle timeout passed after its
+// planned end on the rig's clock (lift_motion :13). The plan's travel, 0.556 s
+// at the lift's fastest, ends between two ticks, so the planned end lies
+// before the first command on the target, the first tick at or past it, and
+// the first tick past the settle timeout lies that timeout after that
+// command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_that_stops_short_of_its_target_fails_at_its_settle_timeout() {
+    /// The goal's settle timeout (s).
+    const SETTLE_TIMEOUT_S: f64 = 1.0;
+    let from = 0.1;
+    let target = GoalRequestData {
+        joint_position: 0.11,
+        duration_s: 0.0,
+        settle_tolerance_m: FINE_TOLERANCE_M,
+        settle_timeout_s: SETTLE_TIMEOUT_S,
+    };
+    let travel_s = lift_plan_s(&target, from);
+    let travel_ns = (travel_s * 1e9).ceil() as i64;
+    assert_ne!(
+        travel_ns % STEP_NS,
+        0,
+        "the plan's travel ends between two ticks"
+    );
+    let stop_m = target.joint_position - STOPS_SHORT_M;
+    let mut rig = standing_at(from).await;
+    let lifting = start_lift_move(&mut rig, &target).await;
+    rig.step_until(steps_in(travel_s), "the lift reaches its stop", |world| {
+        (world.lift.stands()[0] >= stop_m).then_some(())
+    })
+    .await;
+    rig.world.lift.report_at(vec![stop_m]);
+    let on_target_ns = rig
+        .step_until(
+            steps_in(travel_s),
+            "the lift's first command on its target",
+            |world| {
+                (world.lift.stands()[0] == target.joint_position).then(|| world.lift.took_last_ns())
+            },
+        )
+        .await;
+    let failed_ns = on_target_ns + steps_ns(steps_in(SETTLE_TIMEOUT_S));
+    let steps = rig.world.steps_to(failed_ns);
+    let outcome = rig.outcome_on_the_tick(steps, &lifting.goal).await;
+    let move_lift::ResultOutcome::Failed(failure) = outcome else {
+        panic!("the lift's stop fails the move: {outcome:?}");
+    };
+    assert_eq!(
+        failure.kind,
+        move_lift::FailureKind::Timeout,
+        "{}",
+        failure.message
+    );
     rig.shutdown().await;
 }
 
@@ -698,146 +788,148 @@ async fn the_lift_falling_silent_mid_move_fails_it_and_keeps_its_command() {
 // held before its reply goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn goals_sent_on_a_result_find_their_slots_free() {
-    let (mut rig, _wheels, parts) = reporting(0.1).await;
-    standing(&mut rig).await;
-    parts.left_arm.took(1).await;
-    let arm = send_arm(&rig, &left_arm_to_ready(1.0)).await;
-    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
-    arm.get_result(ANSWER_BUDGET).await.expect("a result");
-    let lifting = send_lift(
-        &rig,
+    let mut rig = standing_at(0.1).await;
+    let outcome = left_arm_outcome(&mut rig, &left_arm_to_ready(1.0)).await;
+    assert!(
+        matches!(outcome, move_arm_joints::ResultOutcome::Completed(_)),
+        "{outcome:?}"
+    );
+    let outcome = lift_outcome(
+        &mut rig,
         &GoalRequestData {
             joint_position: 0.1009,
             ..c4_goal()
         },
     )
     .await;
-    assert!(lifting.refusal.is_none(), "{:?}", lifting.refusal);
-    lifting.get_result(ANSWER_BUDGET).await.expect("a result");
-    let drive = rig.send_drive(&drive_goal(0.1, 0.2)).await;
+    assert!(
+        matches!(outcome, move_lift::ResultOutcome::Completed(_)),
+        "{outcome:?}"
+    );
+    let drive = rig.node.send_drive(&drive_goal(0.1, 0.2)).await;
     assert!(drive.refusal.is_none(), "{:?}", drive.refusal);
     rig.shutdown().await;
 }
 
-/// Wait until the base's leader reads `follow_state` in a drive_states.
-async fn follow_state_reads(
-    drive_states: &mut peppygen::mock::pairings::leader_base::drive_states::Subscription,
-    follow_state: &str,
-) {
-    tokio::time::timeout(ANSWER_BUDGET, async {
-        loop {
-            let state = drive_states
-                .next()
-                .await
-                .expect("drive_states receive")
-                .expect("drive_states open");
-            if state.follow_state == follow_state {
-                return;
+/// Send [`running_goal`], stepping at the host's pace while the node refuses it
+/// for the leader's stream, until the node admits it, and give it with the
+/// rig's time then (ns), which the admission read with the clock standing:
+/// the stream ends more than drive_link's window after the base's loop took
+/// the leader's last setpoint, which reaches it in real time.
+async fn admitted_once_the_stream_ends(rig: &mut Rig) -> (move_lift::GoalHandle, i64) {
+    rig.pace_until_asked(
+        "the node admits a move_lift once the leader's stream ends",
+        async |rig: &Rig| {
+            let goal = rig.node.send_lift(&running_goal()).await;
+            match &goal.refusal {
+                None => Some((goal, rig.world.now_ns())),
+                Some(refusal) if refusal.kind == move_lift::FailureKind::LeaderStreaming => None,
+                Some(refusal) => panic!("refused once the stream ends: {refusal:?}"),
             }
-        }
-    })
+        },
+    )
     .await
-    .unwrap_or_else(|_| panic!("drive_states read {follow_state}"));
 }
 
 // While the leader of drive_link streams, a move_lift is refused
 // leader_streaming; a move_lift admitted once the stream ends holds the base
 // from the leader, drive_states reading follower_goal, and once it ends the
-// base follows its leader again (criterion 5).
+// base follows its leader again (criterion 5). The leader's setpoints reach
+// the base's loop in real time, and it streams through each wait at the
+// host's pace; the admitted move runs through the one for its start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_lift_and_the_leader_of_the_base_refuse_each_other() {
-    use peppygen::mock::pairings::leader_base;
-    let (mut rig, _wheels, parts) = reporting(0.1).await;
-    standing(&mut rig).await;
-    let leader_base::Mock {
-        drive_setpoints,
-        mut drive_states,
-        ..
-    } = parts.leaders.base;
-    let leader = std::sync::Arc::new(drive_setpoints);
+    let from = 0.1;
+    let mut rig = standing_at(from).await;
     // The base moves on the leader's setpoints, so the node holds them, and
     // stands while the leader streams a rest.
-    let moving = lead_the_base(leader.clone(), 0.1);
-    base_mode_reads(&mut rig, "moving").await;
-    moving.abort();
-    let leading = lead_the_base(leader.clone(), 0.0);
-    standing(&mut rig).await;
-    let refused = send_lift(&rig, &c4_goal()).await;
-    let refusal = refused
-        .refusal
-        .expect("a move_lift while the leader streams");
+    rig.world.lead_the_base(Some(0.1));
+    rig.pace_until("base_states report the base moving", base_mode_is("moving"))
+        .await;
+    rig.world.lead_the_base(Some(0.0));
+    rig.pace_until(
+        "base_states report the base standing",
+        base_mode_is("standing"),
+    )
+    .await;
+    let refusal = refusal_of(&rig, &c4_goal()).await;
     assert_eq!(refusal.kind, move_lift::FailureKind::LeaderStreaming);
-    leading.abort();
+    rig.world.lead_the_base(None);
+    let last_setpoint_ns = rig.world.now_ns();
 
-    let lifting = tokio::time::timeout(ANSWER_BUDGET, async {
-        loop {
-            let goal = send_lift(&rig, &c4_goal()).await;
-            match &goal.refusal {
-                None => return goal,
-                Some(refusal) if refusal.kind == move_lift::FailureKind::LeaderStreaming => {}
-                Some(refusal) => panic!("refused once the stream ends: {refusal:?}"),
-            }
-        }
-    })
-    .await
-    .expect("a move_lift is admitted once the leader's stream ends");
-    let leading = lead_the_base(leader, 0.0);
-    follow_state_reads(&mut drive_states, "follower_goal").await;
-    lifting
-        .cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    lifting.get_result(ANSWER_BUDGET).await.expect("a result");
-    follow_state_reads(&mut drive_states, "following").await;
-    leading.abort();
+    let (lifting, admitted_ns) = admitted_once_the_stream_ends(&mut rig).await;
+    // The base's loop takes the leader's last setpoint no sooner than the
+    // clock reads the step before its stamp.
+    let stream_ends_ns = last_setpoint_ns - STEP_NS + steps_ns(steps_past(LEADER_WINDOW_S));
+    assert!(
+        admitted_ns >= stream_ends_ns,
+        "admitted at {admitted_ns} ns, before the stream ends at {stream_ends_ns} ns"
+    );
+    rig.world.lead_the_base(Some(0.0));
+    leader_reads(&mut rig, "follower_goal").await;
+    lift_leaves(&mut rig, from).await;
+    lifting.cancel().await;
+    rig.cancelled_within(LIFT_CANCEL_STEPS, &lifting).await;
+    leader_reads(&mut rig, "following").await;
     rig.shutdown().await;
+}
+
+/// The grippers' opening rate (fraction of the travel per second) of a test
+/// whose gripper goal runs through it: a travel of 0.4 takes 20 s.
+const SLOW_GRIPPER_RATE_FRAC_S: f64 = 0.02;
+
+/// The rig's parameters, the grippers opening at
+/// [`SLOW_GRIPPER_RATE_FRAC_S`].
+fn slow_gripper_params() -> peppygen::Parameters {
+    peppygen::Parameters {
+        max_gripper_rate_frac_s: SLOW_GRIPPER_RATE_FRAC_S,
+        ..helpers::params()
+    }
+}
+
+/// Send a move_gripper goal of the left gripper to 0.1 open, which the node
+/// accepts, and step at the host's pace until the gripper's first setpoint
+/// off where it stands: the loop takes the goal on a tick the host picks.
+async fn start_left_gripper_move(rig: &mut Rig) -> move_gripper::GoalHandle {
+    let from = rig.world.left_gripper.stands().to_vec();
+    let gripping = rig
+        .node
+        .send_gripper(&move_gripper::GoalRequestData {
+            gripper_name: "left_gripper".to_string(),
+            opening: 0.1,
+            max_effort: 0.0,
+            settle_timeout_s: OUTLASTS_THE_TEST_S,
+        })
+        .await;
+    assert!(gripping.refusal.is_none(), "{:?}", gripping.refusal);
+    rig.pace_until("the left gripper's first setpoint", |world| {
+        world.left_gripper.stands_off(&from)
+    })
+    .await;
+    gripping
 }
 
 // During a move_lift a posture is refused naming its first arm, in the
 // lift's words; during a gripper goal and during a posture a move_lift is
-// refused naming the limb (lift_motion :12).
+// refused naming the limb (lift_motion :12). The lift's move runs through
+// the wait at the host's pace for its start; the grippers open slowly, so
+// the gripper's goal runs 20 s, through the one for its start; and the
+// posture runs OUTLASTS_THE_TEST_S. A posture ends once the coordination
+// loop gives it the arms' grasp poses, on a tick the host picks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lifts_goals_and_the_postures_and_the_grippers_refuse_each_other() {
-    use peppygen::fixtures::exposed_actions::limb_motion::move_gripper;
-    use peppygen::fixtures::exposed_actions::postures::move_to_ready;
-    let (mut rig, _wheels, parts) = reporting(0.1).await;
-    standing(&mut rig).await;
-    parts.left_arm.took(1).await;
+    let mut rig = standing_with(slow_gripper_params(), 0.1).await;
     let to_ready = |duration_s| move_to_ready::GoalRequestData { duration_s };
-    let lifting = send_lift(&rig, &c4_goal()).await;
-    assert!(lifting.refusal.is_none(), "{:?}", lifting.refusal);
-    let posture = move_to_ready::send_goal(
-        &rig.harness,
-        &to_ready(1.0),
-        peppygen::DEFAULT_FEEDBACK_BOUND,
-        ANSWER_BUDGET,
-    )
-    .await
-    .expect("move_to_ready answers");
+    let lifting = start_lift_move(&mut rig, &running_goal()).await;
+    let posture = rig.node.send_to_ready(&to_ready(1.0)).await;
     let refusal = posture.refusal.expect("a posture during a move_lift");
     assert_eq!(refusal.kind, move_to_ready::FailureKind::PreconditionFailed);
     assert_eq!(refusal.message, format!("left_arm: {LIFT_GOAL_RUNS}"));
-    lifting
-        .cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    lifting.get_result(ANSWER_BUDGET).await.expect("a result");
+    lifting.goal.cancel().await;
+    rig.cancelled_within(LIFT_CANCEL_STEPS, &lifting.goal).await;
 
-    let gripping = move_gripper::send_goal(
-        &rig.harness,
-        &move_gripper::GoalRequestData {
-            gripper_name: "left_gripper".to_string(),
-            opening: 0.1,
-            max_effort: 0.0,
-            settle_timeout_s: 30.0,
-        },
-        peppygen::DEFAULT_FEEDBACK_BOUND,
-        ANSWER_BUDGET,
-    )
-    .await
-    .expect("move_gripper answers");
-    assert!(gripping.refusal.is_none(), "{:?}", gripping.refusal);
-    let refused = send_lift(&rig, &c4_goal()).await;
+    let gripping = start_left_gripper_move(&mut rig).await;
+    let refused = rig.node.send_lift(&c4_goal()).await;
     let refusal = refused.refusal.expect("a move_lift during a gripper goal");
     assert_eq!(refusal.kind, move_lift::FailureKind::PreconditionFailed);
     assert!(
@@ -845,22 +937,12 @@ async fn the_lifts_goals_and_the_postures_and_the_grippers_refuse_each_other() {
         "{}",
         refusal.message
     );
-    gripping
-        .cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    gripping.get_result(ANSWER_BUDGET).await.expect("a result");
+    gripping.cancel().await;
+    rig.cancelled_within(LIMB_CANCEL_STEPS, &gripping).await;
 
-    let posture = move_to_ready::send_goal(
-        &rig.harness,
-        &to_ready(30.0),
-        peppygen::DEFAULT_FEEDBACK_BOUND,
-        ANSWER_BUDGET,
-    )
-    .await
-    .expect("move_to_ready answers");
+    let posture = rig.node.send_to_ready(&to_ready(OUTLASTS_THE_TEST_S)).await;
     assert!(posture.refusal.is_none(), "{:?}", posture.refusal);
-    let refused = send_lift(&rig, &c4_goal()).await;
+    let refused = rig.node.send_lift(&c4_goal()).await;
     let refusal = refused.refusal.expect("a move_lift during a posture");
     assert_eq!(refusal.kind, move_lift::FailureKind::PreconditionFailed);
     assert!(
@@ -868,11 +950,8 @@ async fn the_lifts_goals_and_the_postures_and_the_grippers_refuse_each_other() {
         "{}",
         refusal.message
     );
-    posture
-        .cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    posture.get_result(ANSWER_BUDGET).await.expect("a result");
+    posture.cancel().await;
+    rig.cancelled_at_the_hosts_pace(&posture).await;
     rig.shutdown().await;
 }
 
@@ -881,15 +960,14 @@ async fn the_lifts_goals_and_the_postures_and_the_grippers_refuse_each_other() {
 // an arm, the lift's silence before the base's, a target past the margin
 // before the lift's silence, and a value the goal does not take before a
 // target past the margin. The lift falls silent at its command, so the arm's
-// goal runs through the silences (D11). No move of this lift takes over
-// 60 s, 0.350 m at 0.018 m/s taking 19.4 s, so that refusal holds alone.
+// goal runs through the silences (D11), and it runs OUTLASTS_THE_TEST_S
+// through the wait at the host's pace for its start. No move of this lift
+// takes over 60 s, 0.350 m at 0.018 m/s taking 19.4 s, so that refusal holds
+// alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_two_refusals_of_the_values_and_the_silences_the_earlier_refuses() {
-    let (mut rig, wheels, parts) = reporting(0.1).await;
-    standing(&mut rig).await;
-    parts.left_arm.took(1).await;
-    let arm = send_arm(&rig, &left_arm_to_ready(30.0)).await;
-    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
+    let mut rig = standing_at(0.1).await;
+    let arm = start_left_arm_move(&mut rig, &left_arm_to_ready(OUTLASTS_THE_TEST_S)).await;
     let by_the_arm = refusal_of(&rig, &c4_goal()).await;
     assert!(
         by_the_arm.message.starts_with("left_arm: "),
@@ -897,19 +975,37 @@ async fn of_two_refusals_of_the_values_and_the_silences_the_earlier_refuses() {
         by_the_arm.message
     );
 
-    wheels.fall_silent();
-    let by_the_base = refusal_once(&rig, &c4_goal(), |refusal| {
-        refusal.kind != move_lift::FailureKind::PreconditionFailed
-    })
-    .await;
+    // The base's control loop finds the wheels silent on its first step past
+    // base_state's silence, which lies at most a step of its limiter after
+    // the silence, and which it runs once it reads the clock on the host's
+    // time.
+    rig.world.wheels.fall_silent();
+    let by_the_base = rig
+        .step_until_asked(
+            steps_in(BASE_SILENCE_S) + limiter_steps(1),
+            "a refusal by the base's silence",
+            async |rig: &Rig| {
+                c4_refusal_where(rig, |refusal| {
+                    refusal.kind != move_lift::FailureKind::PreconditionFailed
+                })
+                .await
+            },
+        )
+        .await;
     assert_eq!(
         (by_the_base.kind, by_the_base.message.as_str()),
         (move_lift::FailureKind::ResourceUnavailable, BASE_SILENT)
     );
 
-    parts.lift.fall_silent();
-    let by_the_lift =
-        refusal_once(&rig, &c4_goal(), |refusal| refusal.message != BASE_SILENT).await;
+    rig.world.lift.fall_silent();
+    let steps = rig.world.steps_to(lift_silent_from_ns(&rig.world));
+    let by_the_lift = rig
+        .asked_on_the_tick(
+            steps,
+            "a refusal by the lift's silence",
+            async |rig: &Rig| c4_refusal_where(rig, |refusal| refusal.message != BASE_SILENT).await,
+        )
+        .await;
     assert_eq!(
         (by_the_lift.kind, by_the_lift.message.as_str()),
         (move_lift::FailureKind::ResourceUnavailable, LIFT_SILENT)
@@ -943,86 +1039,50 @@ async fn of_two_refusals_of_the_values_and_the_silences_the_earlier_refuses() {
         by_the_value.message
     );
 
-    arm.cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    let outcome = arm
-        .get_result(ANSWER_BUDGET)
-        .await
-        .expect("a result")
-        .outcome;
-    assert!(
-        matches!(outcome, move_arm_joints::ResultOutcome::Cancelled { .. }),
-        "the arm's goal runs through the silences: {outcome:?}"
-    );
+    arm.goal.cancel().await;
+    rig.cancelled_within(LIMB_CANCEL_STEPS, &arm.goal).await;
     rig.shutdown().await;
 }
-
-/// The grippers' opening rate (fraction of the travel per second) of a test
-/// whose gripper goal runs through it: a travel of 0.4 takes 20 s.
-const SLOW_GRIPPER_RATE_FRAC_S: f64 = 0.02;
 
 // Of two refusals that hold at once, the earlier in lift_motion's order
 // refuses a move_lift (lift_motion :12): the base's motion before a goal of
 // base_motion that holds the base, the leader of drive_link streaming before
 // the base's motion, a goal of a gripper before the leader, and a goal of an
-// arm before a goal of its gripper. The grippers open slowly, so the
-// gripper's goal runs through the test.
+// arm before a goal of its gripper. The drive and the arm's move run
+// OUTLASTS_THE_TEST_S, and the grippers open slowly, so the gripper's goal
+// runs 20 s, through the waits at the host's pace for its start and for the
+// arm's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_two_refusals_of_the_limbs_and_the_base_the_earlier_refuses() {
-    use peppygen::fixtures::exposed_actions::limb_motion::move_gripper;
-    use peppygen::mock::pairings::leader_base;
-    let (mut rig, _wheels, parts) = reporting_with(
-        peppygen::Parameters {
-            max_gripper_rate_frac_s: SLOW_GRIPPER_RATE_FRAC_S,
-            ..helpers::params()
-        },
-        0.1,
-    )
-    .await;
-    standing(&mut rig).await;
-    parts.left_arm.took(1).await;
+    let mut rig = standing_with(slow_gripper_params(), 0.1).await;
 
-    let drive = rig.send_drive(&drive_goal(0.1, 30.0)).await;
+    let drive = rig
+        .node
+        .send_drive(&drive_goal(0.1, OUTLASTS_THE_TEST_S))
+        .await;
     assert!(drive.refusal.is_none(), "{:?}", drive.refusal);
-    base_mode_reads(&mut rig, "moving").await;
+    rig.pace_until("base_states report the base moving", base_mode_is("moving"))
+        .await;
     let by_the_motion = refusal_of(&rig, &c4_goal()).await;
     assert_eq!(
         (by_the_motion.kind, by_the_motion.message.as_str()),
         (move_lift::FailureKind::PreconditionFailed, BASE_MOVES)
     );
-    drive
-        .cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    drive.get_result(ANSWER_BUDGET).await.expect("a result");
-    standing(&mut rig).await;
+    drive.cancel().await;
+    rig.cancelled_within(drive_stops_within(), &drive).await;
+    // The base comes to rest from the drive's speed within a step of its
+    // limiter and its rest window, inside the drive's settle timeout, so the
+    // drive ends once the base rests, which base_states report as standing.
+    assert_eq!(rig.world.base().mode, "standing");
 
-    let leader_base::Mock {
-        drive_setpoints,
-        mut drive_states,
-        ..
-    } = parts.leaders.base;
-    let leading = lead_the_base(std::sync::Arc::new(drive_setpoints), 0.1);
-    follow_state_reads(&mut drive_states, "following").await;
-    base_mode_reads(&mut rig, "moving").await;
+    rig.world.lead_the_base(Some(0.1));
+    leader_reads(&mut rig, "following").await;
+    rig.pace_until("base_states report the base moving", base_mode_is("moving"))
+        .await;
     let by_the_leader = refusal_of(&rig, &c4_goal()).await;
     assert_eq!(by_the_leader.kind, move_lift::FailureKind::LeaderStreaming);
 
-    let gripping = move_gripper::send_goal(
-        &rig.harness,
-        &move_gripper::GoalRequestData {
-            gripper_name: "left_gripper".to_string(),
-            opening: 0.1,
-            max_effort: 0.0,
-            settle_timeout_s: 30.0,
-        },
-        peppygen::DEFAULT_FEEDBACK_BOUND,
-        ANSWER_BUDGET,
-    )
-    .await
-    .expect("move_gripper answers");
-    assert!(gripping.refusal.is_none(), "{:?}", gripping.refusal);
+    let gripping = start_left_gripper_move(&mut rig).await;
     let by_the_gripper = refusal_of(&rig, &c4_goal()).await;
     assert_eq!(
         by_the_gripper.kind,
@@ -1034,8 +1094,7 @@ async fn of_two_refusals_of_the_limbs_and_the_base_the_earlier_refuses() {
         by_the_gripper.message
     );
 
-    let arm = send_arm(&rig, &left_arm_to_ready(30.0)).await;
-    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
+    let arm = start_left_arm_move(&mut rig, &left_arm_to_ready(OUTLASTS_THE_TEST_S)).await;
     let by_the_arm = refusal_of(&rig, &c4_goal()).await;
     assert_eq!(by_the_arm.kind, move_lift::FailureKind::PreconditionFailed);
     assert!(
@@ -1044,16 +1103,11 @@ async fn of_two_refusals_of_the_limbs_and_the_base_the_earlier_refuses() {
         by_the_arm.message
     );
 
-    leading.abort();
-    arm.cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    arm.get_result(ANSWER_BUDGET).await.expect("a result");
-    gripping
-        .cancel_goal(ANSWER_BUDGET)
-        .await
-        .expect("the cancel answers");
-    gripping.get_result(ANSWER_BUDGET).await.expect("a result");
+    rig.world.lead_the_base(None);
+    arm.goal.cancel().await;
+    rig.cancelled_within(LIMB_CANCEL_STEPS, &arm.goal).await;
+    gripping.cancel().await;
+    rig.cancelled_within(LIMB_CANCEL_STEPS, &gripping).await;
     rig.shutdown().await;
 }
 
@@ -1071,37 +1125,61 @@ fn velocity_filter_carry() -> f64 {
 // A stop once the lift moved ends the move cancelled for the stop and names
 // the lift, and the lift holds where it measures (criteria 5 and 11,
 // lift_motion :14): its command steps from the last of the plan to the
-// position the lift measured at the stop and stays there, the result gives
-// that position, and each step of the hold asks the filtered rate of no step,
-// the last velocity carried by the filter's factor a tick.
+// position the lift measured at the stop and stays there, the move replies
+// on the tick its command stands there with that position, and each step of
+// the hold asks the filtered rate of no step, the last velocity carried by
+// the filter's factor a tick. The lift reports short of its command, so the
+// move runs on through its settle timeout of OUTLASTS_THE_TEST_S, through
+// the wait at the host's pace for the stop's answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_once_the_lift_moved_holds_it_where_it_measures() {
-    let (mut rig, _wheels, parts) = reporting(0.1).await;
-    standing(&mut rig).await;
-    let goal = send_lift(&rig, &c4_goal()).await;
-    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
-    parts.lift.stands(|at| at[0] >= 0.1 + LAG_M).await;
-    let commanded = parts.lift.positions.borrow()[0];
-    let measured = commanded - LAG_M;
-    parts.lift.report_at(vec![measured]);
+    /// How many setpoints of the hold after the reply the test reads.
+    const HELD_SETPOINTS: u32 = 3;
+    /// The ticks a hold takes past whole ticks of its travel: one, for a
+    /// distance a rounding puts past a whole number of ticks' travel.
+    const ROUNDING_TICKS: u32 = 1;
+    let mut rig = standing_at(0.1).await;
+    let lifting = start_lift_move(
+        &mut rig,
+        &GoalRequestData {
+            settle_timeout_s: OUTLASTS_THE_TEST_S,
+            ..c4_goal()
+        },
+    )
+    .await;
+    rig.step_until(
+        steps_in(LAG_M / MAX_VELOCITY_M_S),
+        "the lift's command rises by the lag",
+        |world| (world.lift.stands()[0] >= 0.1 + LAG_M).then_some(()),
+    )
+    .await;
+    let measured = rig.world.lift.stands()[0] - LAG_M;
+    rig.world.lift.report_at(vec![measured]);
     lift_reads(&mut rig, measured).await;
     assert_eq!(rig.stop("the operator asked").await, ["lift"]);
-    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
-    let move_lift::ResultOutcome::Cancelled { reason, data } = result.outcome else {
-        panic!("the stop cancels the move: {:?}", result.outcome);
+    // The hold steps the command back to the lift by the most a tick sends.
+    let held_back_s = (rig.world.lift.stands()[0] - measured) / MAX_VELOCITY_M_S;
+    rig.step_until(
+        steps_in(held_back_s) + ROUNDING_TICKS,
+        "the hold's command stands at the measured position",
+        |world| (world.lift.stands()[0] == measured).then_some(()),
+    )
+    .await;
+    let outcome = rig.outcome_within(0, &lifting.goal).await;
+    let move_lift::ResultOutcome::Cancelled { reason, data } = outcome else {
+        panic!("the stop cancels the move: {outcome:?}");
     };
     assert_eq!(reason, "stopped: the operator asked");
     assert_eq!(data.final_joint_position, measured);
 
-    let replied = parts.lift.received().len();
-    parts.lift.took(replied + 3).await;
-    let commands: Vec<f64> = parts
-        .lift
-        .received()
-        .iter()
-        .map(|command| command[0])
-        .collect();
-    let rates: Vec<f64> = parts.lift.rates().iter().map(|rate| rate[0]).collect();
+    let replied = rig.world.lift.taken().len();
+    for _ in 0..HELD_SETPOINTS {
+        rig.step().await;
+    }
+    let taken = rig.world.lift.taken();
+    assert_eq!(taken.len(), replied + HELD_SETPOINTS as usize);
+    let commands: Vec<f64> = taken.iter().map(|command| command.positions[0]).collect();
+    let rates: Vec<f64> = taken.iter().map(|command| command.velocities[0]).collect();
     let last_of_the_plan = commands
         .iter()
         .enumerate()
@@ -1133,50 +1211,69 @@ async fn a_stop_once_the_lift_moved_holds_it_where_it_measures() {
 
 // The lift's sensing falling silent with the lift at its command leaves a
 // move of an arm running to its end (limb_motion :17, D11): the lift stands
-// where the loop commands it, so the arm's frame holds.
+// where the loop commands it, so the arm's frame holds. The loop finds the
+// lift silent on its first tick past lift_state's 0.5 s from the lift's last
+// state, early in the arm's move of 5 s, which then stands short of its
+// target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lift_falling_silent_at_its_command_leaves_an_arm_move_running() {
-    let (rig, _wheels, parts) = reporting(0.1).await;
-    parts.left_arm.took(1).await;
-    let arm = send_arm(&rig, &left_arm_to_ready(5.0)).await;
-    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
-    parts.lift.fall_silent();
-    let by_the_lift = refusal_once(&rig, &c4_goal(), |refusal| {
-        refusal.kind == move_lift::FailureKind::ResourceUnavailable
-    })
-    .await;
+    let mut rig = Rig::start(0.1).await;
+    let moving = start_left_arm_move(&mut rig, &left_arm_to_ready(5.0)).await;
+    rig.world.lift.fall_silent();
+    let steps = rig.world.steps_to(lift_silent_from_ns(&rig.world));
+    let by_the_lift = rig
+        .asked_on_the_tick(
+            steps,
+            "a refusal by the lift's silence",
+            async |rig: &Rig| {
+                c4_refusal_where(rig, |refusal| {
+                    refusal.kind == move_lift::FailureKind::ResourceUnavailable
+                })
+                .await
+            },
+        )
+        .await;
     assert_eq!(by_the_lift.message, LIFT_SILENT);
-    let stood = parts.left_arm.positions.borrow().clone();
+    let stood = rig.world.left_arm.stands();
     assert!(
-        short_of(&stood, left_ready()),
+        short_of(stood, left_ready()),
         "the arm's move still runs while the lift is silent: {stood:?}"
     );
-    let result = arm.get_result(ANSWER_BUDGET).await.expect("a result");
+    let outcome = moving.outcome(&mut rig).await;
     assert!(
-        matches!(result.outcome, move_arm_joints::ResultOutcome::Completed(_)),
-        "{:?}",
-        result.outcome
+        matches!(outcome, move_arm_joints::ResultOutcome::Completed(_)),
+        "{outcome:?}"
     );
     rig.shutdown().await;
 }
 
 // A lift whose follower's last state is stamped ahead of the runtime clock
 // is silent 0.5 s after that state arrives, as lift_state counts a
-// measurement, and refuses a move_lift for its silence. The stamp lies twice
-// the answer budget ahead, past every wait of the test, and so does the end
-// of the arm's goal, which refuses each move_lift until the lift is silent.
+// measurement, and refuses a move_lift for its silence. The state counts at
+// its arrival, the tick that takes it from its listener, a tick the host
+// picks, so the rig steps at the host's pace until the node refuses a
+// move_lift for the silence. The stamp lies OUTLASTS_THE_TEST_S ahead of the
+// clock, and the arm's goal, which refuses each move_lift until the lift is
+// silent, runs OUTLASTS_THE_TEST_S, each through that wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lift_silent_after_a_last_state_stamped_ahead_refuses_a_move_lift() {
-    let (rig, _wheels, parts) = reporting(0.1).await;
-    parts.left_arm.took(1).await;
-    let past_the_test = 2 * ANSWER_BUDGET;
-    let arm = send_arm(&rig, &left_arm_to_ready(past_the_test.as_secs_f64())).await;
+    let mut rig = Rig::start(0.1).await;
+    let arm = rig
+        .node
+        .send_arm(&left_arm_to_ready(OUTLASTS_THE_TEST_S))
+        .await;
     assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
-    parts.lift.fall_silent_after_a_state_stamped(past_the_test);
-    let by_the_lift = refusal_once(&rig, &c4_goal(), |refusal| {
-        refusal.kind == move_lift::FailureKind::ResourceUnavailable
-    })
-    .await;
+    rig.world
+        .lift
+        .fall_silent_after_a_state_stamped(steps_ns(steps_in(OUTLASTS_THE_TEST_S)));
+    let by_the_lift = rig
+        .pace_until_asked("a refusal by the lift's silence", async |rig: &Rig| {
+            c4_refusal_where(rig, |refusal| {
+                refusal.kind == move_lift::FailureKind::ResourceUnavailable
+            })
+            .await
+        })
+        .await;
     assert_eq!(by_the_lift.message, LIFT_SILENT);
     rig.shutdown().await;
 }
@@ -1184,28 +1281,43 @@ async fn a_lift_silent_after_a_last_state_stamped_ahead_refuses_a_move_lift() {
 /// How far (m) past the governor's stop distance from its command the lift
 /// reports before it falls silent.
 const PAST_THE_STOP_DISTANCE_M: f64 = 0.001;
+/// How far (rad) in each joint behind its command the left arm's follower
+/// reports, so the joints the arm measures are none of its setpoints.
+const ARM_LAG_RAD: f64 = 0.01;
 
 // The lift's sensing falling silent with the lift the governor's stop
 // distance or farther from its command fails a move of an arm attempt_failed
 // naming the lift's silence, and the arm holds at the joints it measured
-// (limb_motion :14, :17, D11): once the lift reports again, each setpoint of
-// the arm stands at one of the positions it took before the failure, short of
-// the move's target.
+// (limb_motion :14, :17, D11): the arm's follower reports joints a lag
+// behind its command, the loop fails the move on its first tick past
+// lift_state's 0.5 s from the lift's last state, and from the tick after it,
+// the lift reporting again, each setpoint of the arm stands at the joints
+// its follower reports, short of the move's target. The move runs
+// OUTLASTS_THE_TEST_S through the waits at the host's pace for its start and
+// for the lift_states of the lift away from its command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lift_falling_silent_away_from_its_command_fails_an_arm_move_and_holds_the_arm() {
-    let (mut rig, _wheels, parts) = reporting(0.1).await;
-    parts.left_arm.took(1).await;
-    let arm = send_arm(&rig, &left_arm_to_ready(30.0)).await;
-    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
-    let moving = parts.left_arm.received().len();
-    parts.left_arm.took(moving + 5).await;
+    /// How many setpoints of the arm's hold the test reads.
+    const HELD_SETPOINTS: u32 = 5;
+    let mut rig = Rig::start(0.1).await;
+    let moving = start_left_arm_move(&mut rig, &left_arm_to_ready(OUTLASTS_THE_TEST_S)).await;
+    let measured: Vec<f64> = rig
+        .world
+        .left_arm
+        .stands()
+        .iter()
+        .map(|joint| joint - ARM_LAG_RAD)
+        .collect();
+    rig.world.left_arm.report_at(measured.clone());
     let away = 0.1 + helpers::D_STOP_M + PAST_THE_STOP_DISTANCE_M;
-    parts.lift.report_at(vec![away]);
+    rig.world.lift.report_at(vec![away]);
     lift_reads(&mut rig, away).await;
-    parts.lift.fall_silent();
-    let result = arm.get_result(ANSWER_BUDGET).await.expect("a result");
-    let move_arm_joints::ResultOutcome::Failed(failure) = result.outcome else {
-        panic!("the lift's silence fails the move: {:?}", result.outcome);
+    rig.world.lift.fall_silent();
+    let failed_ns = lift_silent_from_ns(&rig.world);
+    let steps = rig.world.steps_to(failed_ns);
+    let outcome = rig.outcome_on_the_tick(steps, &moving.goal).await;
+    let move_arm_joints::ResultOutcome::Failed(failure) = outcome else {
+        panic!("the lift's silence fails the move: {outcome:?}");
     };
     assert_eq!(
         (failure.kind, failure.message.as_str()),
@@ -1215,22 +1327,24 @@ async fn a_lift_falling_silent_away_from_its_command_fails_an_arm_move_and_holds
              arm holds where it stands"
         )
     );
-    let taken_before = parts.left_arm.received();
-    parts.lift.report();
-    parts.left_arm.took(taken_before.len() + 5).await;
-    let taken = parts.left_arm.received();
-    let held = taken.last().expect("a setpoint");
+    rig.world.lift.report();
+    for _ in 0..HELD_SETPOINTS {
+        rig.step().await;
+    }
+    let arm = &rig.world.left_arm;
+    let held = arm.stands();
+    let after_the_failure: Vec<&[f64]> = arm
+        .taken()
+        .iter()
+        .filter(|setpoint| setpoint.at_ns > failed_ns)
+        .map(|setpoint| setpoint.positions.as_slice())
+        .collect();
+    assert_eq!(after_the_failure.len(), HELD_SETPOINTS as usize);
     assert!(
-        taken[taken.len() - 3..]
-            .iter()
-            .all(|setpoint| setpoint == held),
-        "the arm holds: {:?}",
-        &taken[taken.len() - 3..]
+        after_the_failure.iter().all(|setpoint| *setpoint == held),
+        "the arm holds: {after_the_failure:?}"
     );
-    assert!(
-        taken_before.contains(held),
-        "the arm holds at joints it measured: {held:?}"
-    );
+    assert_eq!(held, measured, "the arm holds at the joints it measured");
     assert!(short_of(held, left_ready()), "{held:?}");
     rig.shutdown().await;
 }
@@ -1260,6 +1374,10 @@ const HELD_POSE_TOLERANCE_M: f64 = 0.002;
 /// point the robot's model puts at the positions the arm and the lift
 /// reported as of its time.
 const AT_REST_TOLERANCE_M: f64 = 1e-6;
+/// How far (m) off the held grasp point the leader first leads the arm: ten
+/// times [`REACHED_M`], so a pose_states at the held point stands outside
+/// the reach of that lead.
+const LEAD_OFF_M: f64 = 10.0 * REACHED_M;
 
 /// The left arm's grasp pose in the robot frame at `joints`, the lift at
 /// `lift` (m), by the robot's model: the position (m) and the orientation, a
@@ -1284,56 +1402,21 @@ fn left_grasp_pose(joints: &[f64], lift: f64) -> ([f64; 3], [f64; 4]) {
     ([at.x, at.y, at.z], [turned.x, turned.y, turned.z, turned.w])
 }
 
-/// The distance (m) between `a` and `b`.
-fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| (a - b).powi(2))
-        .sum::<f64>()
-        .sqrt()
-}
-
-/// The first pose_states of `pose_states` stamped at `from` or later.
-async fn pose_state_from(
-    pose_states: &mut peppygen::mock::pairings::leader_left_arm_pose::pose_states::Subscription,
-    from: std::time::SystemTime,
-) -> peppygen::mock::pairings::leader_left_arm_pose::pose_states::Message {
-    tokio::time::timeout(ANSWER_BUDGET, async {
-        loop {
-            let state = pose_states
-                .next()
-                .await
-                .expect("pose_states receive")
-                .expect("pose_states open");
-            if state.timestamp >= from {
-                return state;
-            }
-        }
-    })
-    .await
-    .expect("the node relays the arm's pose")
-}
-
 /// Assert that `state`, a pose_states of the left arm with the lift at rest,
 /// stands where the robot's model puts the grasp point of the positions that
-/// `arm`, the left arm's follower, and `lift`, the lift's, reported as of the
-/// state's time. The lift is at rest when its newest report stands at its
-/// newest setpoint.
-fn assert_at_the_models_grasp_point(
-    state: &peppygen::mock::pairings::leader_left_arm_pose::pose_states::Message,
-    arm: &helpers::Follower,
-    lift: &helpers::Follower,
-) {
-    let newest_report = lift.reported_as_of(std::time::SystemTime::now());
-    let newest_setpoint = lift.positions.borrow().clone();
+/// the left arm's follower and the lift's reported as of the state's time.
+/// The lift is at rest when its newest report stands at its newest setpoint.
+fn assert_at_the_models_grasp_point(state: &pose_states::Message, world: &World) {
     assert_eq!(
-        newest_report, newest_setpoint,
+        world.lift.reported_as_of(world.now_ns()),
+        world.lift.stands(),
         "the lift's newest report stands off its newest setpoint: \
          assert_at_the_models_grasp_point needs the lift at rest"
     );
-    let joints = arm.reported_as_of(state.timestamp);
-    let lift = lift.reported_as_of(state.timestamp)[0];
-    let (at, _) = left_grasp_pose(&joints, lift);
+    let at_ns = ns(state.timestamp);
+    let joints = world.left_arm.reported_as_of(at_ns);
+    let lift = world.lift.reported_as_of(at_ns)[0];
+    let (at, _) = left_grasp_pose(joints, lift);
     assert!(
         distance(state.position, at) <= AT_REST_TOLERANCE_M,
         "pose_states {:?}, the model's grasp point {at:?} at lift {lift} m",
@@ -1345,11 +1428,14 @@ fn assert_at_the_models_grasp_point(
 // to 0.350 m (criterion 16, lift_motion :9): pose_states stay on the held
 // point through the stroke, the arm's joints following the lift, and at both
 // ends pose_states stand where the robot's model puts the grasp point of the
-// positions the arm and the lift reported as of the pose_states' time.
+// positions the arm and the lift reported as of the pose_states' time. The
+// leader first leads the arm LEAD_OFF_M off the held point, then back to
+// it, so the arm follows the leader's stream before the stroke starts. The
+// stroke settles within 2 s of its planned end: the loop takes every tick of
+// the rig's clock, so the lift's command stands on its target at that end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_grasp_point_stays_where_it_stands_while_the_lift_runs() {
-    use peppygen::mock::pairings::leader_left_arm_pose;
-    let (mut rig, _wheels, parts) = reporting_with(
+    let mut rig = standing_with(
         peppygen::Parameters {
             upstream_mode: "pose".to_string(),
             ..helpers::params()
@@ -1357,87 +1443,50 @@ async fn a_held_grasp_point_stays_where_it_stands_while_the_lift_runs() {
         0.0,
     )
     .await;
-    standing(&mut rig).await;
-    parts.left_arm.took(1).await;
-    move_left_arm_to(&rig, LEFT_HOLDING_START, 2.0).await;
+    move_left_arm_to(&mut rig, LEFT_HOLDING_START, 2.0).await;
     let (held, orientation) = left_grasp_pose(&LEFT_HOLDING_START, 0.0);
-    let leader_left_arm_pose::Mock {
-        pose_setpoints,
-        mut pose_states,
-        ..
-    } = parts.leaders.left_arm_pose;
-    let setpoint = peppygen::paired_topics::leader_left_arm_pose::pose_setpoints::Message {
-        frame: None,
-        timestamp: None,
-        position: held,
-        orientation,
-    };
-    let streaming = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(helpers::STATE_PUMP_PERIOD);
-        loop {
-            ticker.tick().await;
-            if pose_setpoints.publish(&setpoint).await.is_err() {
-                return;
-            }
-        }
-    });
-    parts
-        .left_arm
-        .took(parts.left_arm.received().len() + 10)
+    rig.left_grasp_point_reaches([held[0], held[1], held[2] + LEAD_OFF_M], orientation)
         .await;
-    let at_the_lowest = pose_state_from(&mut pose_states, std::time::SystemTime::now()).await;
-    assert_at_the_models_grasp_point(&at_the_lowest, &parts.left_arm, &parts.lift);
+    let at_the_lowest = rig.left_grasp_point_reaches(held, orientation).await;
+    assert_at_the_models_grasp_point(&at_the_lowest, &rig.world);
 
-    let goal = send_lift(
-        &rig,
-        &GoalRequestData {
-            joint_position: UPPER_M,
-            duration_s: 0.0,
-            settle_tolerance_m: 0.001,
-            settle_timeout_s: 2.0,
-        },
-    )
-    .await;
-    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
-    let result = goal.get_result(ANSWER_BUDGET);
-    tokio::pin!(result);
-    let mut highest_seen = 0.0_f64;
-    let outcome = loop {
-        tokio::select! {
-            result = &mut result => break result.expect("a result").outcome,
-            state = pose_states.next() => {
-                let state = state.expect("pose_states receive").expect("pose_states open");
-                let off = distance(state.position, held);
-                assert!(
-                    off <= HELD_POSE_TOLERANCE_M,
-                    "the grasp point stands {off} m off the held point with the lift at {} m",
-                    parts.lift.reported_as_of(state.timestamp)[0]
-                );
-                highest_seen = highest_seen.max(parts.lift.positions.borrow()[0]);
-            }
-        }
+    let stroke = GoalRequestData {
+        joint_position: UPPER_M,
+        duration_s: 0.0,
+        settle_tolerance_m: 0.001,
+        settle_timeout_s: 2.0,
     };
+    let relayed_before = rig.world.seen.left_pose_states.len();
+    let outcome = lift_outcome(&mut rig, &stroke).await;
     assert!(
         matches!(outcome, move_lift::ResultOutcome::Completed(_)),
         "the stroke completes: {outcome:?}"
     );
-    assert!(
-        highest_seen >= UPPER_M - 0.001,
-        "pose_states ran through the stroke, to the lift at {highest_seen} m"
-    );
+    // pose_states run through the stroke: the stroke completes once the lift
+    // reports within its settle tolerance of its target, and the loop relays
+    // the arm's pose at the stamp of the arm's newest state it has taken,
+    // which its listener delivers on the host's time.
+    rig.pace_until("a pose_states of the lift at the stroke's end", |world| {
+        world.seen.left_pose_states[relayed_before..]
+            .iter()
+            .any(|state| {
+                world.lift.reported_as_of(ns(state.timestamp))[0]
+                    >= UPPER_M - stroke.settle_tolerance_m
+            })
+            .then_some(())
+    })
+    .await;
+    for state in &rig.world.seen.left_pose_states[relayed_before..] {
+        let off = distance(state.position, held);
+        assert!(
+            off <= HELD_POSE_TOLERANCE_M,
+            "the grasp point stands {off} m off the held point with the lift at {} m",
+            rig.world.lift.reported_as_of(ns(state.timestamp))[0]
+        );
+    }
 
-    parts
-        .left_arm
-        .took(parts.left_arm.received().len() + 10)
-        .await;
-    let at_the_highest = pose_state_from(&mut pose_states, std::time::SystemTime::now()).await;
-    assert!(
-        distance(at_the_highest.position, held) <= HELD_POSE_TOLERANCE_M,
-        "{:?}",
-        at_the_highest.position
-    );
-    assert_at_the_models_grasp_point(&at_the_highest, &parts.left_arm, &parts.lift);
-    streaming.abort();
+    let at_the_highest = rig.left_grasp_point_reaches(held, orientation).await;
+    assert_at_the_models_grasp_point(&at_the_highest, &rig.world);
     rig.shutdown().await;
 }
 
@@ -1472,18 +1521,17 @@ fn lowering_goal() -> GoalRequestData {
 // With the left arm posed over the column's fixed stage, a move_lift whose
 // lowering brings the arm onto it fails `unreachable` from the check before
 // the lift moves, and leaves the lift's command where it stood (lift_motion
-// :10, :13, :14).
+// :10, :13, :14). The check's verdict fails the move on the tick it lands
+// on, a tick the host picks, before the move's plan starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_check_before_the_lift_moves_fails_a_lowering_onto_the_column() {
-    let (mut rig, _wheels, parts) = reporting(UPPER_M).await;
-    standing(&mut rig).await;
-    parts.left_arm.took(1).await;
-    move_left_arm_to(&rig, LEFT_OVER_THE_COLUMN, 2.0).await;
-    let goal = send_lift(&rig, &lowering_goal()).await;
+    let mut rig = standing_at(UPPER_M).await;
+    move_left_arm_to(&mut rig, LEFT_OVER_THE_COLUMN, 2.0).await;
+    let goal = rig.node.send_lift(&lowering_goal()).await;
     assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
-    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
-    let move_lift::ResultOutcome::Failed(failure) = result.outcome else {
-        panic!("the check fails the move: {:?}", result.outcome);
+    let outcome = rig.outcome_at_the_hosts_pace(&goal).await;
+    let move_lift::ResultOutcome::Failed(failure) = outcome else {
+        panic!("the check fails the move: {outcome:?}");
     };
     assert_eq!(
         failure.kind,
@@ -1492,53 +1540,22 @@ async fn the_check_before_the_lift_moves_fails_a_lowering_onto_the_column() {
         failure.message
     );
     assert!(
-        parts
+        rig.world
             .lift
-            .received()
+            .taken()
             .iter()
-            .all(|command| command[0] == UPPER_M),
+            .all(|command| command.positions[0] == UPPER_M),
         "the command stands where it stood: {:?}",
-        parts.lift.received()
+        rig.world.lift.taken()
     );
     rig.shutdown().await;
 }
 
-/// How many periods of [`helpers::STATE_PUMP_PERIOD`] the leader of the left
-/// arm takes from Home to its pose over the column: 1 s, of the 1.8 s the
-/// lift takes from its highest to the band.
-const LEAD_TICKS: u32 = 100;
-
-/// The leader of the left arm's joint_link on `leader`, its pair's
-/// publisher: setpoints every [`helpers::STATE_PUMP_PERIOD`] along the
-/// straight joint path from `from` to `to` over `ticks` periods, then at
-/// `to`, until the task is aborted.
-fn lead_the_left_arm(
-    leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
-    from: [f64; 7],
-    to: [f64; 7],
-    ticks: u32,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(helpers::STATE_PUMP_PERIOD);
-        for tick in 0_u32.. {
-            ticker.tick().await;
-            let along = (f64::from(tick) / f64::from(ticks)).min(1.0);
-            let setpoint = peppygen::mock::pairings::leader_left_arm::joint_setpoints::Message {
-                timestamp: std::time::SystemTime::now(),
-                positions: from
-                    .iter()
-                    .zip(to)
-                    .map(|(from, to)| from + (to - from) * along)
-                    .collect(),
-                velocities: Vec::new(),
-                efforts: Vec::new(),
-            };
-            if leader.publish(&setpoint).await.is_err() {
-                return;
-            }
-        }
-    })
-}
+/// How long (s) the leader of the left arm takes from Home to its pose over
+/// the column: of the 1.8 s the lift takes from its highest to the band, so
+/// the arm stands over the column, a step of the leader a step of the lift,
+/// with the lift 0.018 m down, above the band.
+const LEAD_S: f64 = 1.0;
 
 // The lift lowers with the arms clear, its check passed, and a joint_link
 // leader then brings the left arm over the column's fixed stage, into the
@@ -1548,28 +1565,15 @@ fn lead_the_left_arm(
 // distance, and the goal ends `timeout` with the lift short of its target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_bringing_an_arm_into_the_lifts_way_holds_the_lift_at_the_stop_distance() {
-    use peppygen::mock::pairings::leader_left_arm;
-    let (mut rig, _wheels, parts) = reporting(UPPER_M).await;
-    standing(&mut rig).await;
-    parts.left_arm.took(1).await;
-    let goal = send_lift(&rig, &lowering_goal()).await;
-    assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
-    parts.lift.stands(|at| at[0] < UPPER_M).await;
-    let leader_left_arm::Mock {
-        joint_setpoints, ..
-    } = parts.leaders.left_arm;
-    let leading = lead_the_left_arm(
-        joint_setpoints,
+    let mut rig = standing_at(UPPER_M).await;
+    let lowering = start_lift_move(&mut rig, &lowering_goal()).await;
+    rig.world.lead_the_left_arm(
         helpers::home("left_arm").try_into().expect("seven joints"),
         LEFT_OVER_THE_COLUMN,
-        LEAD_TICKS,
+        steps_in(LEAD_S),
     );
-    let (nearest, result) = nearest_until(
-        &mut rig.harness.emitted.collision_status_collision_status,
-        goal.get_result(ANSWER_BUDGET),
-    )
-    .await;
-    let outcome = result.expect("a result").outcome;
+    let reported_before = rig.world.seen.collision_status.len();
+    let outcome = lowering.outcome(&mut rig).await;
     let move_lift::ResultOutcome::Failed(failure) = outcome else {
         panic!("the held lift does not settle: {outcome:?}");
     };
@@ -1579,12 +1583,16 @@ async fn a_leader_bringing_an_arm_into_the_lifts_way_holds_the_lift_at_the_stop_
         "{}",
         failure.message
     );
-    assert_held_off_the_column(&nearest);
-    let commands: Vec<f64> = parts
+    reported_in_the_band(&mut rig, reported_before).await;
+    assert_held_off_the_column(&nearest_of(
+        &rig.world.seen.collision_status[reported_before..],
+    ));
+    let commands: Vec<f64> = rig
+        .world
         .lift
-        .received()
+        .taken()
         .iter()
-        .map(|command| command[0])
+        .map(|command| command.positions[0])
         .collect();
     let full_step = MAX_VELOCITY_M_S * CONTROL_PERIOD_S;
     let steps: Vec<f64> = commands.windows(2).map(|pair| pair[0] - pair[1]).collect();
@@ -1612,6 +1620,5 @@ async fn a_leader_bringing_an_arm_into_the_lifts_way_holds_the_lift_at_the_stop_
         stood > lowering_goal().joint_position + lowering_goal().settle_tolerance_m,
         "the lift stands short of its target: {stood} m"
     );
-    leading.abort();
     rig.shutdown().await;
 }
