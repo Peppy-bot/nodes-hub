@@ -5,11 +5,12 @@
 // frame where they stood, and plans with OMPL, keeping a clearance from the
 // map, the objects and the robot's own body, every other joint held where it
 // stands, the lift that carries the arms on a robot that has one among them,
-// and the objects attached to a planned arm's grasp link carried with it. It checks joint paths from other sources the same way, describes the arms
-// by the names its goals take, and holds the planning scene: the collision
-// objects, the objects attached to an arm's grasp link, and the pairs allowed
-// to touch. It moves nothing: a caller runs a path with limb_motion's
-// execute_joint_path. See README.md.
+// and the objects attached to a planned arm's grasp link carried with it. It
+// checks joint paths from other sources the same way, describes the arms by the
+// names its goals take, and holds the planning scene: the collision objects, the
+// objects attached to an arm's grasp link, and the pairs allowed to touch. It
+// moves nothing: a caller runs a path with limb_motion's execute_joint_path. See
+// README.md.
 {
   peppy_schema: "node/v1",
   manifest: {
