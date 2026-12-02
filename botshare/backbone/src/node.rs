@@ -15,6 +15,7 @@ use base_control_core::transforms::robot_frame;
 use control_core::fault::Fault;
 use control_core::footprint::PartsWithinFootprint;
 use control_core::move_slot::MoveSlot;
+use control_core::port::declared;
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use peppygen::{NodeRunner, Parameters, Result};
@@ -32,6 +33,7 @@ use crate::port::{self, Port};
 use crate::services;
 use crate::startup;
 use crate::streams;
+use crate::transforms;
 
 /// Everything this node refuses to run on: a parameter, by name, or the
 /// runtime's own failure, passed through unchanged. A refusal `setup`
@@ -93,7 +95,8 @@ async fn assemble(
             .expect("duration_from_secs gives a window above 0"),
     );
     follow_tree(&runner, tree.clone()).await?;
-    let publishers = port::publishers(&runner, tree.clone()).await?;
+    let transforms = declared("transforms", transforms::declare_publisher(&runner)).await?;
+    let publishers = port::publishers(&runner, tree.clone(), transforms).await?;
     let token = runner.cancellation_token().clone();
     let run = run_once_identified(runner, parameters, tree, publishers, fault.clone(), started);
     tokio::spawn(

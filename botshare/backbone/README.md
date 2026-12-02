@@ -354,7 +354,7 @@ base_control_core holds the base's control:
 | `config` | every parameter parsed once, refused by name, and with the model's base, what the node runs on |
 | `model` | the base a model's URDF gives: its wheels and its outline |
 | `control` | the control loop: events, steps, the odometry epochs, the goal in flight, the wheel setpoints, the reports and the transforms |
-| `port` | what the control loop sends through the node: the messages of its streams and the ends of its goals |
+| `port` | what the control loop sends through the node: the messages of its streams and the ends of its goals, over the node's messaging (`base_port!`) |
 | `transforms` | the messages of transforms: odom to base_footprint, and the wheel joints at their angles |
 | `follower` | whether the base follows its leader of drive_link, and the holds that keep the base from it |
 | `reports` | the reports that wait for a publish, and the newest one the clock has reached |
