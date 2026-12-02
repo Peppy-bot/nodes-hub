@@ -34,7 +34,7 @@ from the compiled model as the botshare base's is (scripts/mujoco_usd.py,
 - the lift's slide is a prismatic joint along its axis with the
   description's travel and a linear force drive of the MJCF's position servo
   on it: its kp as the drive's stiffness (N/m), its kv as its damping
-  (N*s/m) and its force cap as its maximum force (N);
+  (N*s/m) and its force cap, the URDF's effort, as its maximum force (N);
 - each arm joint and finger joint is a revolute joint about its axis with
   the description's limits and the MJCF's armature; one that a position
   servo of the MJCF drives has an angular force drive of that servo, its kp
@@ -236,7 +236,7 @@ def define_lift_joint(stage, model: mujoco.MjModel, joint: str, links: dict, lim
     servo drives is refused."""
     joint_id = model.joint(joint).id
     axis, turn = joint_axis(model, joint_id)
-    servo = position_servo(model, joint, joint_id)
+    servo = position_servo(model, joint, joint_id, limit.effort)
     if servo is None:
         raise ValueError(
             f"the lift's joint '{joint}': no actuator drives it; drive it with one <position> actuator, its kp "
@@ -259,7 +259,8 @@ def define_limb_joint(stage, model: mujoco.MjModel, joint_id: int, links: dict, 
     drives that the description has follow another, are refused."""
     joint = model.joint(joint_id).name
     axis, turn = joint_axis(model, joint_id)
-    servo = position_servo(model, joint, joint_id)
+    limit = description.limits[joint]
+    servo = position_servo(model, joint, joint_id, limit.effort)
     followed = description.followers.get(joint)
     if servo is None and followed is None:
         raise ValueError(
@@ -271,7 +272,6 @@ def define_limb_joint(stage, model: mujoco.MjModel, joint_id: int, links: dict, 
             f"joint '{joint}': the description has it follow '{followed}', and an actuator of the MJCF drives "
             "it; drive the joint it follows alone, and couple the two with an equality"
         )
-    limit = description.limits[joint]
     prim = UsdPhysics.RevoluteJoint.Define(stage, f"{PATHS.joints}/{joint}")
     place_joint(prim, PATHS, model, joint_id, links, axis, turn)
     prim.CreateLowerLimitAttr(math.degrees(limit.lower))

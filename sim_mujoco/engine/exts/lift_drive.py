@@ -30,12 +30,13 @@ logger = logging.getLogger(__name__)
 
 class MujocoLiftDrive:
     """Drives the slide of one robot's lift, by the joint's name in the
-    scene."""
+    scene, its servo capped at `effort`, the lift's largest force (N)."""
 
-    def __init__(self, model, data, joint: str) -> None:
+    def __init__(self, model, data, joint: str, effort: float) -> None:
         self._model = model
         self._data = data
         self._joint = joint
+        self._effort = effort
         self._joint_id = -1
         self._qpos = -1
         self._dof = -1
@@ -47,7 +48,7 @@ class MujocoLiftDrive:
 
     def setup(self) -> None:
         """Resolves the slide and its servo: a slide joint that one position
-        servo of gear 1 drives, capped evenly. Anything else raises
+        servo of gear 1 drives, capped at the lift's effort. Anything else raises
         RuntimeError naming the joint and what its MJCF needs. The slide
         carries its weight from here on (`carry_weight`)."""
         import mujoco  # pylint: disable=E0401,C0415
@@ -60,7 +61,7 @@ class MujocoLiftDrive:
         if int(model.jnt_type[joint]) != int(mujoco.mjtJoint.mjJNT_SLIDE):
             raise RuntimeError(f"{where} is not a slide: a lift moves on one")
         try:
-            servo = position_servo(model, self._joint, joint)
+            servo = position_servo(model, self._joint, joint, self._effort)
         except ValueError as refusal:
             raise RuntimeError(str(refusal)) from refusal
         if servo is None:

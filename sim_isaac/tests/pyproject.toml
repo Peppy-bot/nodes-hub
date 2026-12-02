@@ -53,6 +53,6 @@ dev = [
 package = false
 
 [tool.uv.sources]
-control_core_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "control_core_py", rev = "13130222b40a41a6bccdb9ad7cf4f8e63d1696d0" }
-sim_robot_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "sim_robot_core", rev = "13130222b40a41a6bccdb9ad7cf4f8e63d1696d0" }
-robot_description_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "robot_description_py", rev = "13130222b40a41a6bccdb9ad7cf4f8e63d1696d0" }
+control_core_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "control_core_py", rev = "a4659e6adf521dba9c6aa54f607ea3037d0343db" }
+sim_robot_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "sim_robot_core", rev = "a4659e6adf521dba9c6aa54f607ea3037d0343db" }
+robot_description_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "robot_description_py", rev = "a4659e6adf521dba9c6aa54f607ea3037d0343db" }
