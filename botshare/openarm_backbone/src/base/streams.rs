@@ -15,7 +15,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
-use base_control_core::control::{Event, WheelState};
+use base_control_core::control::{Event, EventSender, WheelState};
 use base_control_core::goal::velocity_off_the_floor;
 use control_core::geometry::{Stamped, Twist};
 use control_core::node_clock::ns_from_wire;
@@ -26,14 +26,13 @@ use control_core::twist::PlanarTwist;
 use peppygen::NodeRunner;
 use peppygen::paired_topics::base::joint_states;
 use peppygen::paired_topics::leader_base::drive_setpoints;
-use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::base::port::Port;
 use crate::clock;
 
 /// Receive the wheels' measured angles until the node cancels.
-pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: mpsc::Sender<Event<Port>>) {
+pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: EventSender<Port>) {
     let mut subscription = match joint_states::subscribe(&runner).await {
         Ok(subscription) => subscription,
         Err(e) => return error!("wheel joint_states subscribe: {e}"),
@@ -73,7 +72,7 @@ pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: mpsc::Sender<Ev
 pub async fn run_setpoint_listener(
     runner: Arc<NodeRunner>,
     placer: Arc<Placer>,
-    events: mpsc::Sender<Event<Port>>,
+    events: EventSender<Port>,
 ) {
     let mut subscription = match drive_setpoints::subscribe(&runner).await {
         Ok(subscription) => subscription,

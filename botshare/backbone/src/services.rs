@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base_control_core::config::{BaseConfig, MotionLimits};
-use base_control_core::control::Event;
+use base_control_core::control::{Event, EventSender};
 use base_control_core::transforms::ROBOT_FRAME;
 use control_core::asking::ask_loop;
 use control_core::serving;
@@ -16,7 +16,7 @@ use peppygen::exposed_services::base_state::describe_base;
 use peppygen::exposed_services::robot_stop::stop;
 use peppygen::paired_topics::base::joint_setpoints;
 use peppylib::runtime::CancellationToken;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tracing::error;
 
 use crate::port::Port;
@@ -87,7 +87,7 @@ fn parts_stopped(stopped_base: bool) -> Vec<String> {
 /// ([`ask_loop`]): the stop waits within `timeout` for its place in the loop's
 /// one queue, which the wheels' measurements and the leader's setpoints share.
 fn stop_moves(
-    events: &mpsc::Sender<Event<Port>>,
+    events: &EventSender<Port>,
     reason: String,
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
@@ -109,7 +109,7 @@ fn stop_moves(
 pub async fn run_robot_stop(
     runner: Arc<NodeRunner>,
     token: CancellationToken,
-    events: mpsc::Sender<Event<Port>>,
+    events: EventSender<Port>,
     answer_timeout: Duration,
 ) {
     serving::serve("robot_stop", token.cancelled(), || {
