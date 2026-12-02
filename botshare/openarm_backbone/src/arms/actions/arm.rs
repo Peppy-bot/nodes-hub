@@ -289,11 +289,12 @@ pub async fn run_move_arm(
 
 /// Expose `check_arm_move`: validate its fields as `move_arm` does,
 /// give an error reply where `move_arm` refuses (a value it does not take,
-/// no fresh follower state, a streaming leader, the arm busy), then ask the
-/// coordinator, which asks the arm's planner for a plan from the held
-/// setpoint and moves nothing. The answer is whether a plan exists: the time
-/// the move would take, or the words of the `move_arm` failure. A coordinator
-/// that does not answer gives `attempt_failed`. Serves until `token` cancels.
+/// no fresh follower state, a streaming leader, the arm busy with a move or
+/// held by a goal of lift_motion), then ask the coordinator, which asks the
+/// arm's planner for a plan from the held setpoint and moves nothing. The
+/// answer is whether a plan exists: the time the move would take, or the
+/// words of the `move_arm` failure. A coordinator that does not answer gives
+/// `attempt_failed`. Serves until `token` cancels.
 pub async fn run_check_arm_move(
     runner: Arc<NodeRunner>,
     token: CancellationToken,

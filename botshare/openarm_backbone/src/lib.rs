@@ -15,9 +15,12 @@
 //! The base's control is base_control_core's and the arms' arm_control_core's.
 //! This crate holds the generated types of the node's contracts and the glue
 //! around them: the parameters (`config`), the robot it drives (`identity`),
-//! the base's port, handlers and listeners (`base`), each generated goal
+//! the base's port, handlers and listeners (`base`), the arms' (`arms`), the
+//! lift's (`lift`), the one send of those ports (`port`), each generated goal
 //! context behind the libraries' context traits (`generated`), the services
-//! (`services`), and the node's clock, startup and assembly.
+//! (`services`), the messages of the transforms it measures (`transforms`),
+//! the transforms of other publishers taken into the robot's tree (`follow`),
+//! and the node's clock, startup and assembly.
 //!
 //! The library crate exists so the harness tests boot the node in-process:
 //! [`setup`] is the node's whole entry point, and `src/main.rs` only hands it
