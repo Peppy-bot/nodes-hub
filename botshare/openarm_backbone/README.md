@@ -151,6 +151,18 @@ lift; a move_lift in its hold keeps its end. A loop that does not take and
 answer the stop in time gives an error reply with `attempt_failed` naming
 that loop, and the other loop's stop still runs.
 
+## A clock that steps back
+
+A runtime clock that reads earlier than at the last tick, as a restarted
+simulation's clock does, ends each loop's goals by its own rule, whether the
+arms' coordination loop runs on the host's time (`setup`, or `setup_with` and
+`ArmsTime::Host`) or on the node's clock (`setup_with` and
+`ArmsTime::NodeClock`): the arms' and grippers' moves admitted before it fail
+with `resource_unavailable` and `the arms' clock went back`, as
+openarm_backbone's README tells, a move_lift with `resource_unavailable` and
+`the clock went back: retry once it runs on`, and the base's goal with
+`resource_unavailable` and `the base's clock went back`.
+
 ## parts_within_footprint
 
 Each base_states, and each drive_states, carries whether the robot's parts
@@ -172,7 +184,7 @@ does not.
 | Module | Owns |
 |---|---|
 | `main.rs` | tracing, then the node runtime running `setup` |
-| `node.rs` | bringup: the parameters, the robot's tree, the limb names, the arms' bringup and the lift once the model is named, both loops once the robot is ready, task supervision; the first task to exit takes the node down |
+| `node.rs` | bringup: the parameters, the robot's tree, the limb names, the arms' bringup and the lift once the model is named, both loops once the robot is ready, task supervision; the first task to exit takes the node down; `setup` runs the arms' coordination loop on the host's time and `setup_with` on the time it is given (`ArmsTime`) |
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer, held to the arms, the body, the base and the lift this node drives |
 | `lift/mod.rs` | the lift this node runs: its name, its step |
 | `lift/admission.rs` | move_lift's admission, in lift_motion's order |
@@ -212,7 +224,11 @@ robot's initializer.
 # Build into the node stack:
 peppy node add /path/to/nodes-hub/botshare/openarm_backbone -sb
 
-# Unit and harness tests; the harness tests run the node on the wall clock,
-# each follower played by a mock that reports every 10 ms:
+# Unit and harness tests; the harness tests run the node on a clock the test
+# steps, the arms' coordination loop on that clock too, each follower played
+# by a mock that reports once a step. A test waits in counted steps for what
+# the node does on that clock, and steps at most one step a step of real
+# time for what the host times; control_core's ANSWER_BUDGET of real time
+# bounds each wait:
 cargo test
 ```

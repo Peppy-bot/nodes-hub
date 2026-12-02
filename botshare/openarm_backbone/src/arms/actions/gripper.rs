@@ -25,8 +25,8 @@ mod tests {
         service_gripper_move,
     };
     use arm_control_core::liveness::Readiness;
+    use arm_control_core::planner::{Admitted, StepBack};
     use arm_control_core::test_support::claimed_move_slot;
-    use control_core::move_slot::SlotRelease;
     use peppygen::fixtures::exposed_actions::limb_motion::move_gripper as fixture;
     use peppygen::fixtures::harness::{Config, Harness};
     use tokio::sync::mpsc;
@@ -83,7 +83,7 @@ mod tests {
     async fn send_left_gripper_goal(
         harness: &Harness,
         accepted: &mut mpsc::Receiver<move_gripper::GoalContext>,
-        claim: SlotRelease,
+        claim: Admitted,
     ) -> (fixture::GoalHandle, GripperGoal) {
         let request = move_gripper::GoalRequestData {
             gripper_name: "left_gripper".to_string(),
@@ -128,6 +128,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             FULLY_OPEN,
             Readiness::Stale,
+            StepBack::default(),
             start,
         )
         .await;
@@ -150,7 +151,7 @@ mod tests {
             "the failure releases the claim of its admission"
         );
 
-        let claim = move_slot.claim().expect("the handler admits the next goal");
+        let claim = Admitted::claim(&move_slot).expect("the handler admits the next goal");
         let (_next_goal, goal) = send_left_gripper_goal(&harness, &mut accepted, claim).await;
         queue.try_send(goal).expect("queue the goal");
         service_gripper_move(
@@ -160,6 +161,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             FULLY_OPEN,
             Readiness::Fresh,
+            StepBack::default(),
             start + Duration::from_millis(10),
         )
         .await;

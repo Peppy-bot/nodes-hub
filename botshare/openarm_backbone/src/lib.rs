@@ -24,7 +24,9 @@
 //!
 //! The library crate exists so the harness tests boot the node in-process:
 //! [`setup`] is the node's whole entry point, and `src/main.rs` only hands it
-//! to `NodeBuilder::run`.
+//! to `NodeBuilder::run`; [`setup_with`] starts the node with the arms'
+//! coordination loop on the time a test names ([`ArmsTime`]), as the harness
+//! tests start it on the clock they step.
 
 #![forbid(unsafe_code)]
 
@@ -46,4 +48,4 @@ mod startup;
 mod test_rig;
 mod transforms;
 
-pub use node::{NodeError, setup};
+pub use node::{ArmsTime, NodeError, setup, setup_with};

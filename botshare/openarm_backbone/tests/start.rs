@@ -2,15 +2,15 @@
 //! are not the platform's ends the node at start, naming the models it runs.
 
 mod helpers;
-use helpers::{MODEL, Rig};
+use helpers::{MODEL, Node};
 
 /// The node, told the robot's model `model` by its initializer: the refusal
 /// that ends it.
 async fn refusal_of(model: &str) -> String {
-    let (rig, _pairings) = Rig::boot_unnamed().await;
-    rig.identify_as(model).await;
-    let refusal = rig.ended_by().await;
-    rig.shutdown().await;
+    let (node, _pairings) = Node::boot().await;
+    node.identify_as(model).await;
+    let refusal = node.ended_by().await;
+    node.shutdown().await;
     refusal
 }
 

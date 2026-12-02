@@ -1,5 +1,5 @@
 //! The parameters of the robot the tests run, the one source of the harness
-//! rig's (`tests/helpers/mod.rs`) and of the unit tests' (`src/test_rig.rs`):
+//! rig's (`tests/helpers/rig.rs`) and of the unit tests' (`src/test_rig.rs`):
 //! the base's as botshare_backbone's tests give them, and the arms' as
 //! openarm_backbone's tests give them.
 
@@ -10,8 +10,8 @@ pub const MAX_LINEAR_SPEED_M_S: f64 = 0.5;
 const MAX_ANGULAR_SPEED_RAD_S: f64 = 1.5;
 /// The base's acceleration and deceleration limits, each pair apart, so a
 /// ramp up tells itself from a ramp down.
-const LINEAR_ACCELERATION_M_S2: f64 = 1.0;
-const LINEAR_DECELERATION_M_S2: f64 = 2.0;
+pub const LINEAR_ACCELERATION_M_S2: f64 = 1.0;
+pub const LINEAR_DECELERATION_M_S2: f64 = 2.0;
 const ANGULAR_ACCELERATION_RAD_S2: f64 = 3.0;
 const ANGULAR_DECELERATION_RAD_S2: f64 = 4.0;
 const LINEAR_DEADBAND_M_S: f64 = 0.005;
@@ -21,7 +21,7 @@ const ANGULAR_DEADBAND_RAD_S: f64 = 0.01;
 /// at, 0.1 m/s.
 const REST_LINEAR_M_S: f64 = 0.02;
 /// The limiter's rate: a step every 50 ms.
-const SMOOTHING_FREQUENCY_HZ: f64 = 20.0;
+pub const SMOOTHING_FREQUENCY_HZ: f64 = 20.0;
 /// Nav2's regulated pure pursuit's default `rotate_to_heading_min_angle`,
 /// as the launcher gives it.
 const ROTATE_TO_HEADING_MIN_ANGLE_RAD: f64 = 0.785;
@@ -36,9 +36,9 @@ const MIN_BACKWARD_SPEED_M_S: f64 = 0.02;
 /// the 15 Hz velocity-filter default).
 pub const CONTROL_RATE_HZ: u32 = 50;
 /// Declared follower rate of the arms and grippers: four of its periods make
-/// an 80 ms stale window, above the 10 ms state pumps even on a loaded
-/// machine.
-const FOLLOWER_STATE_RATE_HZ: u32 = 50;
+/// the 80 ms stale limit, four steps of the rig, whose followers report each
+/// step.
+pub const FOLLOWER_STATE_RATE_HZ: u32 = 50;
 /// The cutoff of the low-pass filter of the arms' and the lift's published
 /// velocities: the parameter's default.
 pub const VELOCITY_FILTER_CUTOFF_HZ: f64 = 15.0;
