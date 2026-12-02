@@ -21,7 +21,7 @@ use control_core::geometry::{Placed, Pose, Stamped, pose_arrays};
 use control_core::latched_log::LatchedLog;
 use control_core::node_clock::NodeClock;
 use control_core::robot_tree::{PlaceError, RobotTree};
-use control_core::sync::wait_for;
+use control_core::sync::{take_newest, wait_for};
 use control_core::{asking, receiving, serving};
 use frame_tree::{FrameName, LookupTime, Stamp, Transform};
 use motion_planning_core::{
@@ -1273,11 +1273,12 @@ impl<const N: usize, const D: usize, const K: usize> WaitingFrames<N, D, K> {
     /// Notes the frame that has arrived since the last one noted, if one has; `None` once
     /// the follower of the frames has ended.
     fn note_arrived(&mut self) -> Option<()> {
-        if self.frames.has_changed().ok()? {
-            let arrived = self.frames.borrow_and_update().clone();
-            if let Some(frame) = arrived {
-                self.arrive(frame);
-            }
+        if self.frames.has_changed().is_err() {
+            return None;
+        }
+        let (newest, arrived) = take_newest(&mut self.frames);
+        if arrived && let Some(frame) = newest {
+            self.arrive(frame);
         }
         Some(())
     }
