@@ -25,13 +25,12 @@ use arm_control_core::robot::ARMS;
 use arm_control_core::streams::GripperState;
 use arm_control_core::types::limb_names;
 use control_core::geometry::pose_arrays;
-use control_core::port::PortError;
+use control_core::port::{Messaging, PortError};
 use control_core::robot_tree::RobotTree;
 use frame_tree::{MovingMessage, Publisher as TreePublisher};
 use peppygen::NodeRunner;
 use peppygen::emitted_topics::collision_status::collision_status;
 use peppygen::emitted_topics::limb_state::limb_states;
-use peppygen::emitted_topics::transforms::transforms;
 use peppygen::paired_topics::{
     leader_left_arm, leader_left_arm_pose, leader_left_gripper, leader_right_arm,
     leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper, right_arm, right_gripper,
@@ -41,6 +40,10 @@ use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
 use tracing::error;
+
+use crate::transforms;
+
+control_core::messaging!(pub Peppy);
 
 /// A joint vector slot: `joint_setpoints` downstream and `joint_states`
 /// upstream share this schema.
@@ -74,11 +77,6 @@ type LimbStateBuild = fn(
     Vec<f64>,
 ) -> peppygen::Result<Payload>;
 
-/// The transforms of one measurement, each a record of a child frame placed
-/// in its parent frame, and when they all started.
-type TransformsBuild =
-    fn(SystemTime, Vec<transforms::MessageTransformsItem>, SystemTime) -> peppygen::Result<Payload>;
-
 /// One outbound slot: its declared publisher and that slot's generated
 /// `build_message`.
 pub(crate) struct Publisher<Build> {
@@ -100,11 +98,7 @@ impl<Build> Publisher<Build> {
 
     /// Publish `message`, or say why it was not built or not published.
     async fn publish(&self, message: peppygen::Result<Payload>) -> Result<(), PortError> {
-        let message = message.map_err(|e| PortError::Build(e.to_string()))?;
-        self.publisher
-            .publish(message)
-            .await
-            .map_err(|e| PortError::Publish(e.to_string()))
+        Peppy::send(&self.publisher, message).await
     }
 }
 
@@ -226,29 +220,6 @@ impl Publisher<LimbStateBuild> {
     }
 }
 
-impl Publisher<TransformsBuild> {
-    /// Publish `message`, the transforms of one measurement, under its
-    /// timestamp.
-    async fn send(&self, message: MovingMessage) -> Result<(), PortError> {
-        let records = message
-            .transforms
-            .into_iter()
-            .map(|t| transforms::MessageTransformsItem {
-                frame: t.frame,
-                child_frame: t.child_frame,
-                position: t.position,
-                orientation: t.orientation,
-            })
-            .collect();
-        self.publish((self.build)(
-            message.timestamp,
-            records,
-            message.start_timestamp,
-        ))
-        .await
-    }
-}
-
 /// Every publisher the coordination loop sends on, declared once at bringup.
 pub(crate) struct Port {
     /// The governed joint setpoints, one per paired arm.
@@ -268,7 +239,7 @@ pub(crate) struct Port {
     /// The whole-robot state snapshot, on its contract-backed topic.
     limb_states: Publisher<LimbStateBuild>,
     /// The transforms of the joints each snapshot measures, on transforms.
-    transforms: Publisher<TransformsBuild>,
+    transforms: TopicPublisher,
 }
 
 /// The coordination loop's outputs, each publisher declared on `runner`, each
@@ -364,12 +335,7 @@ pub async fn publishers(
             limb_states::build_message as LimbStateBuild,
         )
         .await?,
-        transforms: Publisher::declare(
-            "transforms",
-            transforms::declare_publisher(runner),
-            transforms::build_message as TransformsBuild,
-        )
-        .await?,
+        transforms: declare("transforms", transforms::declare_publisher(runner)).await?,
     };
     let measured_by = TreePublisher {
         core_node: processor.bound_core_node().to_owned(),
@@ -457,7 +423,7 @@ impl Outputs for Port {
     }
 
     async fn send_transforms(&self, message: MovingMessage) -> Result<(), PortError> {
-        self.transforms.send(message).await
+        Peppy::send(&self.transforms, transforms::payload(message)).await
     }
 }
 

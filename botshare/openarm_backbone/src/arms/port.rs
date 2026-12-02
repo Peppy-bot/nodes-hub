@@ -25,7 +25,7 @@ use arm_control_core::robot::ARMS;
 use arm_control_core::streams::GripperState;
 use arm_control_core::types::limb_names;
 use control_core::geometry::pose_arrays;
-use control_core::port::PortError;
+use control_core::port::{Messaging, PortError};
 use control_core::robot_tree::RobotTree;
 use frame_tree::{MovingMessage, Publisher as TreePublisher};
 use peppygen::NodeRunner;
@@ -41,7 +41,7 @@ use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
 use tracing::error;
 
-use crate::port::publish;
+use crate::port::Peppy;
 use crate::transforms;
 
 /// A joint vector slot: `joint_setpoints` downstream and `joint_states`
@@ -97,7 +97,7 @@ impl<Build> Publisher<Build> {
 
     /// Publish `message`, or say why it was not built or not published.
     async fn publish(&self, message: peppygen::Result<Payload>) -> Result<(), PortError> {
-        publish(&self.publisher, message).await
+        Peppy::send(&self.publisher, message).await
     }
 }
 
@@ -425,7 +425,7 @@ impl Outputs for Port {
     }
 
     async fn send_transforms(&self, message: MovingMessage) -> Result<(), PortError> {
-        publish(&self.transforms, transforms::payload(message)).await
+        Peppy::send(&self.transforms, transforms::payload(message)).await
     }
 }
 

@@ -39,6 +39,7 @@ mod startup;
 mod streams;
 #[cfg(test)]
 mod test_support;
+mod transforms;
 mod workspace;
 mod workspace_service;
 
