@@ -3987,6 +3987,77 @@ mod tests {
         assert_eq!(node.restarts.load(Ordering::SeqCst), 1);
     }
 
+    // An attach and a detach place the grasp link on the arm's base where the lift's newest
+    // measured position holds it: an object attached with the lift at its lowest and
+    // detached with the lift at its highest, the arm still, stands risen by the lift's rise.
+    #[test]
+    fn an_object_detached_after_the_lift_rose_stands_risen_with_it() {
+        let node = lifted(false, true);
+        let [lowest, .., highest] = SO101_LIFT_POSITIONS;
+        measure_at(&node, after(0), aside_on_the_lift(lowest));
+        let box_in_the_robot_frame = ApplyCollisionObjectsObjectsItem {
+            frame: Some(node.frame.to_string()),
+            ..cube("add", "box", BESIDE)
+        };
+        on_a_runtime(|| apply_objects(&node, &objects(vec![box_in_the_robot_frame])))
+            .map_err(refused)
+            .expect("added");
+        let attach = apply_attached_collision_object::RequestData {
+            object_id: "box".to_string(),
+            link_name: node.arms[SO101_ARM].grasp_link.to_string(),
+            touch_links: Vec::new(),
+            operation: "attach".to_string(),
+        };
+        on_a_runtime(|| apply_attachment(&node, &attach))
+            .map_err(refused)
+            .expect("attached");
+        measure_at(&node, after(100), aside_on_the_lift(highest));
+        let detach = apply_attached_collision_object::RequestData {
+            operation: "detach".to_string(),
+            ..attach
+        };
+        on_a_runtime(|| apply_attachment(&node, &detach))
+            .map_err(refused)
+            .expect("detached");
+        let standing = lock(&node.scene)
+            .scene
+            .standing_pose("box")
+            .expect("the detached box stands in the scene");
+        let risen = Vector3::from(BESIDE) + Vector3::z() * (highest - lowest);
+        assert!(
+            (standing.translation.vector - risen).norm() < 1e-12,
+            "the box stands at {}",
+            standing.translation.vector
+        );
+    }
+
+    // A Cartesian path that checks no collisions starts from the arm's base where the lift's
+    // newest measured position holds it.
+    #[test]
+    fn a_cartesian_path_starts_from_the_base_where_the_lift_stands() {
+        let node = lifted(false, true);
+        let [.., highest] = SO101_LIFT_POSITIONS;
+        measure_at(&node, after(0), aside_on_the_lift(highest));
+        let arm = &node.arms[SO101_ARM];
+        let base = arm.base_at(Some(highest));
+        let (position, orientation) =
+            pose_arrays(&arm.geometry.chain().root_ee_pose(&base, &SO101_ASIDE));
+        let goal = plan_cartesian_path::GoalRequestData {
+            arm_name: arm.name.clone(),
+            start_joint_positions: Vec::new(),
+            link_name: arm.grasp_link.to_string(),
+            frame: Some(node.frame.to_string()),
+            timestamp: None,
+            waypoints: vec![plan_cartesian_path::GoalWaypointsItem {
+                position: [position[0], position[1], position[2] - 0.01],
+                orientation,
+            }],
+            avoid_collisions: false,
+        };
+        let taken = on_a_runtime(|| admit_cartesian(&node, &goal)).expect("the goal is taken");
+        assert_eq!(taken.bases[SO101_ARM], base);
+    }
+
     /// The instant `ms` milliseconds after the epoch.
     fn after(ms: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_millis(ms)

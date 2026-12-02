@@ -157,7 +157,7 @@ async fn a_check_waits_for_the_lift() -> peppygen::Result<()> {
 // A plan of each arm made after the lift moved starts from the arm's base at the lift's new
 // position: with the lift measured at its lowest, then at its highest, each arm's plan from
 // Ready reports the grasp-point pose of each waypoint on the arm's base at the highest, and
-// that base stands above the lowest's by the lift's travel.
+// the model stands that base above the lowest's by the lift's travel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plan_after_the_lift_moved_starts_from_the_base_where_the_lift_stands()
 -> peppygen::Result<()> {
