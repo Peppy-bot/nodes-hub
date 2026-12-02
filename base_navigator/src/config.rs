@@ -138,16 +138,38 @@ pub struct ControllerSettings {
     pub controller_frequency_hz: PositiveFinite,
 }
 
-/// How a navigation follows its path: the controller, the path handler, the
-/// goal checker's path length tolerance, the progress checker and the
-/// failure tolerance (ns).
+/// How a goal follows its path: the controller, the path handler, the goal
+/// checker's path length tolerance, the progress checker and the failure
+/// tolerance (s).
 #[derive(Clone, Copy, Debug)]
 pub struct FollowSettings {
     pub controller: ControllerSettings,
     pub path_handler: PathHandlerParams,
     pub path_length_tolerance_m: NonNegativeFinite,
     pub progress: ProgressCheckerParams,
-    pub failure_tolerance_ns: i64,
+    pub failure_tolerance_s: NonNegativeFinite,
+}
+
+impl FollowSettings {
+    /// The pose spacing (m): the widest gap between two poses in a row that
+    /// a follow is sure to pass. Within the controller's shortest lookahead
+    /// the lookahead point from a pose lies on the next pose or past it, and
+    /// within the path length tolerance the goal checker reads the base's
+    /// position at the last gap.
+    pub fn pose_spacing_m(&self) -> f64 {
+        self.controller
+            .lookahead
+            .min_m()
+            .min(self.path_length_tolerance_m.get())
+    }
+}
+
+/// A navigate_through_poses: how near (m) the robot frame's origin a pose
+/// counts as passed, and the period (ns) of its plans while it follows.
+#[derive(Clone, Copy, Debug)]
+pub struct ThroughPosesSettings {
+    pub passed_radius_m: NonNegativeFinite,
+    pub replan_period_ns: i64,
 }
 
 /// The stop's settings but its time before a collision, which each
@@ -196,6 +218,7 @@ pub struct NavigatorConfig {
     pub planner: PlannerParams,
     pub replan_period_ns: i64,
     pub near_goal_distance_m: NonNegativeFinite,
+    pub through_poses: ThroughPosesSettings,
     /// The period (ns) of the controller's steps.
     pub step_ns: i64,
     pub follow: FollowSettings,
@@ -223,6 +246,10 @@ impl NavigatorConfig {
             });
         }
         let replan_rate = positive("replan_rate_hz", params.replan_rate_hz)?;
+        let through_poses_replan_rate = positive(
+            "through_poses.replan_rate_hz",
+            params.through_poses.replan_rate_hz,
+        )?;
         Ok(Self {
             planner: parse_planner(params)?,
             replan_period_ns: nanoseconds(1.0 / replan_rate.get()),
@@ -230,6 +257,13 @@ impl NavigatorConfig {
                 "near_goal_distance_m",
                 params.near_goal_distance_m,
             )?,
+            through_poses: ThroughPosesSettings {
+                passed_radius_m: non_negative(
+                    "through_poses.passed_radius_m",
+                    params.through_poses.passed_radius_m,
+                )?,
+                replan_period_ns: nanoseconds(1.0 / through_poses_replan_rate.get()),
+            },
             step_ns: nanoseconds(1.0 / controller_rate.get()),
             follow: FollowSettings {
                 controller: parse_controller(params, controller_rate)?,
@@ -255,10 +289,10 @@ impl NavigatorConfig {
                         params.movement_time_allowance_s,
                     )?,
                 },
-                failure_tolerance_ns: duration_ns(wait_parameter(
+                failure_tolerance_s: non_negative(
                     "failure_tolerance_s",
                     params.failure_tolerance_s,
-                )?),
+                )?,
             },
             stop: StopSettings {
                 time_before_collision_s: positive(
@@ -466,6 +500,21 @@ pub(crate) mod tests {
         assert_eq!(config.step_ns, 50_000_000);
         assert!(config.planner.search.allow_unknown);
         assert_eq!(config.approach_warning(), None);
+    }
+
+    // The pose spacing is the smaller of the controller's shortest lookahead
+    // and the path length tolerance, whichever that is.
+    #[test]
+    fn the_pose_spacing_is_the_smaller_of_the_shortest_lookahead_and_the_path_length_tolerance() {
+        let follow = config().follow;
+        assert_eq!(follow.controller.lookahead.min_m(), 0.3);
+        assert_eq!(follow.path_length_tolerance_m.get(), 1.0);
+        assert_eq!(follow.pose_spacing_m(), 0.3);
+        let shorter_tolerance = FollowSettings {
+            path_length_tolerance_m: NonNegativeFinite::parse(0.2).unwrap(),
+            ..follow
+        };
+        assert_eq!(shorter_tolerance.pose_spacing_m(), 0.2);
     }
 
     // A controller that slows on its approach from farther than half the

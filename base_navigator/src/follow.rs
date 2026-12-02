@@ -20,11 +20,12 @@ use peppygen::{NodeRunner, ProducerRef};
 /// base_state's robot frame, the root link of the robot's URDF.
 pub const ROBOT_FRAME: &str = "base_footprint";
 
-/// base_state's odometry frame, in which the grid of the floor is kept and every goal but
-/// a navigation whose target is in the map frame runs.
+/// base_state's odometry frame, in which the grid of the floor is kept and every goal and
+/// compute_path runs but one whose poses are in the map frame.
 pub const ODOMETRY_FRAME: &str = "odom";
 
-/// The frame of room_map's loaded map, in which a navigation whose target is in it runs.
+/// The frame of room_map's loaded map, in which a navigation, a follow_path and a
+/// compute_path whose poses are in it run.
 pub const MAP_FRAME: &str = "map";
 
 pub fn robot_frame() -> FrameName {

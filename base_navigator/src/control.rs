@@ -1,11 +1,14 @@
-//! The control loop: it owns the goal in flight and steps it on the node's
-//! clock, the simulation clock in a simulation, at whole multiples of the
-//! controller's period; a step the clock passed while the loop waited is
-//! skipped. Events, in arrival order: an accepted goal replaces the goal in
-//! flight, which ends cancelled by its caller's cancel when one came, and
-//! otherwise cancelled with its result where the robot frame stood at the
-//! timestamp of the newest drive_states when the new goal was accepted, and
-//! centers the grid on the base; a clear_grid empties the grid.
+//! The control loop: it owns the goal in flight, a navigate_to_pose, a
+//! navigate_through_poses, a follow_path, a spin, a drive_on_heading or a
+//! back_up, and steps it on the node's clock, the simulation clock in a
+//! simulation, at whole multiples of the controller's period; a step the clock
+//! passed while the loop waited is skipped. Events, in arrival order: an
+//! accepted goal replaces the goal in flight, which ends cancelled by its
+//! caller's cancel when one came, and otherwise cancelled with its result
+//! where the robot frame stood at the timestamp of the newest drive_states
+//! when the new goal was accepted, and centers the grid on the base; a
+//! clear_grid empties the grid. A compute_path moves no base and runs beside
+//! the goal in flight, on its own task ([`crate::compute`]).
 //!
 //! Each step gathers every ending of the goal in flight, from every
 //! drive_states that arrived since the goal's previous step, so a report that
@@ -19,19 +22,20 @@
 //! `resource_unavailable`; more than 0.5 s with no drive_states,
 //! `resource_unavailable`; a silent sensor, `resource_unavailable`;
 //! parts_within_footprint false, `attempt_failed`; the passing of the goal's
-//! timeout_s, `timeout`; a navigation in map that room_map's loaded map does
-//! not place, `not_localized` ([`RoomMap::place`]); the goal's completion at
-//! its end, its result where the newest drive_states placed the robot frame;
-//! every other failure, the grid's and the goal's own step's. A goal with no
-//! ending runs on: its feedback goes out, its command passes the stop and
-//! streams as the step's setpoint, and the plans it asks for start on the
-//! planner's task.
+//! timeout_s, `timeout`; a goal in map that room_map's loaded map does not
+//! place, `not_localized` ([`crate::room_map::RoomMap::place`]); the goal's
+//! completion at its end, its result where the newest drive_states placed the
+//! robot frame; every other failure, the grid's and the goal's own step's. A
+//! goal with no ending runs on: its feedback goes out, its command passes the
+//! stop and streams as the step's setpoint, and the plans it asks for start on
+//! the planner's task.
 //!
-//! A navigation in map steps where the newest map_poses of its odometry places
-//! map in odom: on the grid of the floor, which holds what the sensors see, the
-//! stop reading it too; its plans on its map's grid; and its feedback and its
-//! result in map, by the newest placement of its steps. A navigation in map
-//! that a step cannot place does not run its own step.
+//! A goal in map, a navigation or a follow_path whose poses are in map, steps
+//! where the newest map_poses of its odometry places map in odom: on the grid
+//! of the floor, which holds what the sensors see, the stop reading it too; a
+//! navigation's plans on its map's grid; and its feedback and its result in
+//! map, by the newest placement of its steps. A goal in map that a step cannot
+//! place does not run its own step.
 //!
 //! Each ending ends its goal at once. When a goal ends, completed, cancelled
 //! or failed, while at most 0.5 s have passed since the navigator's newest
@@ -45,8 +49,8 @@
 //! base while a goal runs or the burst streams, and stays where it stands once
 //! neither does.
 //!
-//! The loop reports each step it ran and each goal it took, and its planning
-//! each plan asked for and each plan's end, to a test rig's lockstep.
+//! The loop reports each step it ran and each goal it took, and its planner
+//! each plan asked of it and each plan's end, to a test rig's lockstep.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -59,10 +63,11 @@ use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::quaternion_of_yaw;
-use navigation_core::grid::CostGrid;
+use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
+use navigation_core::obstacles::ObstacleLayer;
 use peppygen::exposed_actions::base_navigation::{
-    back_up, drive_on_heading, navigate_to_pose, spin,
+    back_up, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose, spin,
 };
 use peppygen::paired_topics::base::drive_setpoints;
 use peppylib::TopicPublisher;
@@ -73,19 +78,21 @@ use crate::admission::{Admitted, Shared};
 use crate::base::Base;
 use crate::clock;
 use crate::drive::{
-    BasePose, Navigation, NavigationGoal, NavigationInputs, NavigationStep, RunFrame,
+    BasePose, FollowGoal, Navigation, NavigationGoal, NavigationInputs, Route, RouteFeedback,
+    RouteStep, RunFrame,
 };
 use crate::failure::{
     Ended, Failure, FailureKind, NavigationFailure, NavigationKind, of_navigation,
 };
 use crate::follow::{MAP_FRAME, ODOMETRY_FRAME};
-use crate::grid::{GridSlot, Rolling};
+use crate::following::PathFollow;
+use crate::grid::{GridSlot, Rolling, not_on_the_maps_grid, waits_for_describe_base};
 use crate::link::{DriveState, Received, Reports};
 use crate::lockstep::{Report, Reporter};
 use crate::moves::{Move, MoveFeedback, MoveInputs, MoveStep};
-use crate::planning::{MapLayers, PlanGrid, Planning};
+use crate::planning::{MapLayers, PlanGrid, PlanSource, Planning, Sent};
 use crate::recovery::{Direction, SpinRequest, StraightRequest};
-use crate::room_map::{MapPlacement, MapRun, RoomMap};
+use crate::room_map::{MapPlacement, MapRun};
 
 /// How long (ns) the release burst streams zero velocity at least:
 /// base_navigation's 0.25 s.
@@ -100,6 +107,16 @@ pub enum AcceptedGoal {
     Navigate {
         request: NavigationGoal,
         ctx: Box<navigate_to_pose::GoalContext>,
+        admitted: Admitted,
+    },
+    NavigateThroughPoses {
+        request: NavigationGoal,
+        ctx: Box<navigate_through_poses::GoalContext>,
+        admitted: Admitted,
+    },
+    FollowPath {
+        request: FollowGoal,
+        ctx: Box<follow_path::GoalContext>,
         admitted: Admitted,
     },
     Spin {
@@ -146,14 +163,12 @@ impl Located {
             timestamp: state.timestamp,
         }
     }
+}
 
-    /// The position and the orientation of the record of this pose.
-    fn arrays(self) -> ([f64; 3], [f64; 4]) {
-        (
-            [self.pose.x(), self.pose.y(), 0.0],
-            quaternion_of_yaw(self.pose.yaw()),
-        )
-    }
+/// The position and the orientation of the record of `pose`, on the floor
+/// plane.
+pub(crate) fn position_and_orientation(pose: PlanarPose) -> ([f64; 3], [f64; 4]) {
+    ([pose.x(), pose.y(), 0.0], quaternion_of_yaw(pose.yaw()))
 }
 
 /// The frame a goal's feedback and results give the robot frame's pose in:
@@ -567,12 +582,19 @@ enum MoveContext {
     BackUp(Box<back_up::GoalContext>),
 }
 
+/// The context of a goal that follows a path, by its action.
+enum RouteContext {
+    NavigateToPose(Box<navigate_to_pose::GoalContext>),
+    NavigateThroughPoses(Box<navigate_through_poses::GoalContext>),
+    FollowPath(Box<follow_path::GoalContext>),
+}
+
 /// What a goal in flight runs, with its action's context.
 enum Motion {
-    Navigation {
-        navigation: Box<Navigation>,
+    Route {
+        route: Route,
         frame: RunFrame,
-        ctx: Box<navigate_to_pose::GoalContext>,
+        ctx: RouteContext,
     },
     Move {
         motion: Move,
@@ -599,7 +621,7 @@ struct RunningGoal {
 macro_rules! pose_record {
     ($action:ident::$record:ident, $located:expr) => {{
         let located: Located = $located;
-        let (position, orientation) = located.arrays();
+        let (position, orientation) = position_and_orientation(located.pose);
         $action::$record {
             frame: located.frame.to_owned(),
             timestamp: located.timestamp,
@@ -674,31 +696,136 @@ impl MoveContext {
     }
 }
 
-/// End `ctx`, a navigation's context, on `finish`, the base having driven
-/// `driven_m`, after `action_time` (s).
-async fn end_navigation(
-    ctx: Box<navigate_to_pose::GoalContext>,
-    finish: Finish<NavigationKind>,
-    driven_m: f64,
-    action_time: f64,
-) -> peppygen::Result<()> {
-    let record = |located| pose_record!(navigate_to_pose::NavigateToPoseResultFinalPose, located);
-    match finish {
-        Finish::Completed(located) => ctx.complete(record(located), driven_m, action_time).await,
-        Finish::Cancelled(reason, located) => {
-            ctx.complete_cancelled(reason, record(located), driven_m, action_time)
+/// End `$ctx`, the context of a route's action, on `$finish`, with the final
+/// pose as `$action`'s `$final_pose` type, the base having driven `$driven_m`,
+/// after `$action_time` (s). Written once here because the three generated
+/// contexts carry distinct types with an identical surface.
+macro_rules! end_route {
+    ($ctx:expr, $finish:expr, $driven_m:expr, $action_time:expr, $action:ident::$final_pose:ident) => {
+        match $finish {
+            Finish::Completed(located) => {
+                $ctx.complete(
+                    pose_record!($action::$final_pose, located),
+                    $driven_m,
+                    $action_time,
+                )
                 .await
+            }
+            Finish::Cancelled(reason, located) => {
+                $ctx.complete_cancelled(
+                    reason,
+                    pose_record!($action::$final_pose, located),
+                    $driven_m,
+                    $action_time,
+                )
+                .await
+            }
+            Finish::Failed(failure) => $ctx.fail(failure.kind.into(), failure.message).await,
         }
-        Finish::Failed(failure) => ctx.fail(failure.kind.into(), failure.message).await,
+    };
+}
+
+impl RouteContext {
+    /// The name of the goal's action.
+    fn action(&self) -> &'static str {
+        match self {
+            Self::NavigateToPose(_) => "navigate_to_pose",
+            Self::NavigateThroughPoses(_) => "navigate_through_poses",
+            Self::FollowPath(_) => "follow_path",
+        }
+    }
+
+    fn cancel_reason(&self) -> Option<String> {
+        let cause = match self {
+            Self::NavigateToPose(ctx) => ctx.cancel_cause(),
+            Self::NavigateThroughPoses(ctx) => ctx.cancel_cause(),
+            Self::FollowPath(ctx) => ctx.cancel_cause(),
+        };
+        cause.map(|cause| cause.reason().to_string())
+    }
+
+    /// Publish `feedback`, the robot frame at `located`, on the action.
+    async fn publish_feedback(
+        &self,
+        located: Located,
+        feedback: RouteFeedback,
+    ) -> peppygen::Result<()> {
+        match (self, feedback) {
+            (Self::NavigateToPose(ctx), RouteFeedback::Navigation(feedback)) => {
+                ctx.publish_feedback(
+                    pose_record!(navigate_to_pose::NavigateToPoseFeedbackCurrentPose, located),
+                    feedback.distance_remaining_m,
+                    feedback.angle_remaining_rad,
+                    feedback.estimated_time_remaining_s,
+                    feedback.recoveries,
+                )
+                .await
+            }
+            (Self::NavigateThroughPoses(ctx), RouteFeedback::Navigation(feedback)) => {
+                ctx.publish_feedback(
+                    pose_record!(
+                        navigate_through_poses::NavigateThroughPosesFeedbackCurrentPose,
+                        located
+                    ),
+                    feedback.distance_remaining_m,
+                    feedback.angle_remaining_rad,
+                    feedback.estimated_time_remaining_s,
+                    feedback.recoveries,
+                    feedback.poses_remaining,
+                )
+                .await
+            }
+            (Self::FollowPath(ctx), RouteFeedback::Path(feedback)) => {
+                ctx.publish_feedback(
+                    pose_record!(follow_path::FollowPathFeedbackCurrentPose, located),
+                    feedback.distance_remaining_m,
+                    feedback.angle_remaining_rad,
+                    feedback.estimated_time_remaining_s,
+                )
+                .await
+            }
+            (_, feedback) => unreachable!("a route gives the feedback of its action: {feedback:?}"),
+        }
+    }
+
+    /// End the goal on `finish`, the base having driven `driven_m`, after
+    /// `action_time` (s).
+    async fn end(
+        self,
+        finish: Finish<NavigationKind>,
+        driven_m: f64,
+        action_time: f64,
+    ) -> peppygen::Result<()> {
+        match self {
+            Self::NavigateToPose(ctx) => end_route!(
+                ctx,
+                finish,
+                driven_m,
+                action_time,
+                navigate_to_pose::NavigateToPoseResultFinalPose
+            ),
+            Self::NavigateThroughPoses(ctx) => end_route!(
+                ctx,
+                finish,
+                driven_m,
+                action_time,
+                navigate_through_poses::NavigateThroughPosesResultFinalPose
+            ),
+            Self::FollowPath(ctx) => end_route!(
+                ctx,
+                finish,
+                driven_m,
+                action_time,
+                follow_path::FollowPathResultFinalPose
+            ),
+        }
     }
 }
 
 impl RunningGoal {
     fn cancel_reason(&self) -> Option<String> {
         match &self.motion {
-            Motion::Navigation { ctx, .. } => {
-                ctx.cancel_cause().map(|cause| cause.reason().to_string())
-            }
+            Motion::Route { ctx, .. } => ctx.cancel_reason(),
             Motion::Move { ctx, .. } => ctx.cancel_reason(),
         }
     }
@@ -709,17 +836,10 @@ impl RunningGoal {
         let action_time = self.accepted.elapsed().as_secs_f64();
         let results_in = self.results_in;
         match self.motion {
-            Motion::Navigation {
-                navigation, ctx, ..
-            } => {
-                let driven_m = navigation.driven_m();
-                log_end(end_navigation(
-                    ctx,
-                    finish.of_navigation().located_in(results_in),
-                    driven_m,
-                    action_time,
-                ))
-                .await;
+            Motion::Route { route, ctx, .. } => {
+                let driven_m = route.driven_m();
+                let finish = finish.of_navigation().located_in(results_in);
+                log_end(ctx.end(finish, driven_m, action_time)).await;
             }
             Motion::Move { ctx, .. } => log_end(ctx.end(finish, action_time)).await,
         }
@@ -750,12 +870,35 @@ struct StepGrid {
 /// Where the frame a navigation runs in stands at a step: odom, or map, where
 /// the newest map_poses of the navigation's odometry places it, with its map's
 /// newest grid.
-enum RunPlacement<'r> {
+pub(crate) enum RunPlacement<'r> {
     Odometry,
     Map {
         run: &'r MapRun,
         placed: MapPlacement,
     },
+}
+
+/// Where `frame`, the frame of a goal or a request whose odometry started at
+/// `odometry_start`, stands at `now_ns`; or, for one in map that room_map's
+/// loaded map does not place, its failure with not_localized.
+pub(crate) fn placement<'r>(
+    shared: &Shared,
+    frame: &'r RunFrame,
+    odometry_start: SystemTime,
+    now_ns: i64,
+) -> Result<RunPlacement<'r>, NavigationFailure> {
+    let RunFrame::Map(run) = frame else {
+        return Ok(RunPlacement::Odometry);
+    };
+    let source_timeout_ns = shared.config.stop.source_timeout_ns();
+    shared
+        .room
+        .as_ref()
+        .expect("a goal in map is admitted only while room_map is bound")
+        .map
+        .place(run, odometry_start, now_ns, source_timeout_ns)
+        .map(|placed| RunPlacement::Map { run, placed })
+        .map_err(|why| NavigationFailure::new(NavigationKind::NotLocalized, why))
 }
 
 impl RunPlacement<'_> {
@@ -772,7 +915,7 @@ impl RunPlacement<'_> {
 
     /// Where the robot frame stands, at `in_odom` in odom, for the
     /// navigation's step.
-    fn base_pose(&self, in_odom: PlanarPose) -> Result<BasePose, Failure> {
+    pub(crate) fn base_pose(&self, in_odom: PlanarPose) -> Result<BasePose, Failure> {
         match self {
             Self::Odometry => Ok(BasePose::in_odometry(in_odom)),
             Self::Map { placed, .. } => {
@@ -783,31 +926,51 @@ impl RunPlacement<'_> {
         }
     }
 
-    /// The grid a plan of the navigation runs on: `occupancy`, the grid of the
-    /// floor's, for a navigation in odom; for one in map, its map's layers,
-    /// the obstacles of `grid` projected onto the map's lattice, inflated by
-    /// `inflation`. Or why no grid is built.
-    fn plan_grid(
+    /// The grid a plan in the run's frame runs on, read from `source`: the
+    /// grid of the floor's occupancy for a plan in odom; for one in map, its
+    /// map's layers, the grid of the floor's obstacles projected onto the
+    /// map's lattice, inflated by `inflation`. Or why no grid is built.
+    pub(crate) fn plan_grid(
         &self,
-        occupancy: Arc<CostGrid>,
-        grid: &Mutex<GridSlot>,
+        source: &impl PlanSource,
         inflation: &Inflation,
     ) -> Result<PlanGrid, String> {
         let Self::Map { run, placed } = self else {
-            return Ok(PlanGrid::Floor(occupancy));
+            return Ok(PlanGrid::Floor(source.floor()?));
         };
         let lattice = run.plan_lattice(placed.grid.as_deref())?;
-        let obstacles = lock_ignoring_poison(grid)
-            .grid_mut()
-            .ok_or("the grid of the floor waits for describe_base")?
-            .obstacles_on(placed.map_from_odom, lattice.geometry)
-            .map_err(|e| format!("the grid of the floor's obstacles on the map's grid: {e}"))?;
+        let obstacles = source.obstacles_on(placed.map_from_odom, lattice.geometry)?;
         Ok(PlanGrid::Map(Box::new(MapLayers {
             lattice,
             map: placed.grid.clone(),
             obstacles,
             inflation: inflation.clone(),
         })))
+    }
+}
+
+/// What a navigation's plan reads of the grid of the floor at a step: the
+/// step's occupancy, and the grid itself under its lock.
+struct StepSource<'s> {
+    occupancy: Arc<CostGrid>,
+    grid: &'s Mutex<GridSlot>,
+}
+
+impl PlanSource for StepSource<'_> {
+    fn floor(&self) -> Result<Arc<CostGrid>, String> {
+        Ok(self.occupancy.clone())
+    }
+
+    fn obstacles_on(
+        &self,
+        map_from_odom: PlanarPose,
+        geometry: GridGeometry,
+    ) -> Result<ObstacleLayer, String> {
+        lock_ignoring_poison(self.grid)
+            .grid_mut()
+            .ok_or_else(|| waits_for_describe_base(Sent::Goal))?
+            .obstacles_on(map_from_odom, geometry)
+            .map_err(not_on_the_maps_grid)
     }
 }
 
@@ -860,6 +1023,8 @@ impl Navigator {
     async fn start(&mut self, goal: AcceptedGoal) {
         let admitted = match &goal {
             AcceptedGoal::Navigate { admitted, .. }
+            | AcceptedGoal::NavigateThroughPoses { admitted, .. }
+            | AcceptedGoal::FollowPath { admitted, .. }
             | AcceptedGoal::Spin { admitted, .. }
             | AcceptedGoal::DriveOnHeading { admitted, .. }
             | AcceptedGoal::BackUp { admitted, .. } => admitted.clone(),
@@ -880,21 +1045,34 @@ impl Navigator {
         let state = admitted.at.state;
         let start = state.pose;
         let (motion, results_in) = match goal {
-            AcceptedGoal::Navigate { request, ctx, .. } => {
-                let results_in = self
-                    .placement(&request.frame, state.odometry_start, now_ns)
-                    .map_or(ResultFrame::Odometry, |placement| placement.results_in());
-                let navigation = Motion::Navigation {
-                    navigation: Box::new(Navigation::new(
-                        request.request,
-                        admitted.base.clone(),
-                        self.shared.config.clone(),
-                        start,
-                    )),
+            AcceptedGoal::Navigate { request, ctx, .. } => self.navigation(
+                request,
+                RouteContext::NavigateToPose(ctx),
+                &admitted,
+                now_ns,
+            ),
+            AcceptedGoal::NavigateThroughPoses { request, ctx, .. } => self.navigation(
+                request,
+                RouteContext::NavigateThroughPoses(ctx),
+                &admitted,
+                now_ns,
+            ),
+            AcceptedGoal::FollowPath { request, ctx, .. } => {
+                let results_in = self.results_in(&request.frame, state.odometry_start, now_ns);
+                let follow = PathFollow::new(
+                    request.path,
+                    &request.follow,
+                    &self.shared.config.follow,
+                    &admitted.base.inflation,
+                    start,
+                    now_ns,
+                );
+                let route = Motion::Route {
+                    route: Route::Path(Box::new(follow)),
                     frame: request.frame,
-                    ctx,
+                    ctx: RouteContext::FollowPath(ctx),
                 };
-                (navigation, results_in)
+                (route, results_in)
             }
             AcceptedGoal::Spin { request, ctx, .. } => {
                 let spin = Motion::Move {
@@ -1037,34 +1215,37 @@ impl Navigator {
         (!silent.is_empty()).then(|| sensors.waits(&silent, source_timeout_s))
     }
 
-    /// The loaded map of the room_map link, which a navigation in map is
-    /// admitted on.
-    fn room_map(&self) -> &RoomMap {
-        &self
-            .shared
-            .room
-            .as_ref()
-            .expect("a navigation in map is admitted only while room_map is bound")
-            .map
+    /// The frame a goal's feedback and results give the robot frame's pose
+    /// in, for a goal that runs in `frame` and starts at `now_ns`.
+    fn results_in(&self, frame: &RunFrame, odometry_start: SystemTime, now_ns: i64) -> ResultFrame {
+        placement(&self.shared, frame, odometry_start, now_ns)
+            .map_or(ResultFrame::Odometry, |placement| placement.results_in())
     }
 
-    /// Where `frame`, the frame of a navigation whose odometry started at
-    /// `odometry_start`, stands at `now_ns`; or, for a navigation in map that
-    /// room_map's loaded map does not place, its failure with not_localized.
-    fn placement<'r>(
+    /// The motion of the navigation `request` that starts at `now_ns`, with
+    /// its action's context `ctx`, and the frame of its results.
+    fn navigation(
         &self,
-        frame: &'r RunFrame,
-        odometry_start: SystemTime,
+        request: NavigationGoal,
+        ctx: RouteContext,
+        admitted: &Admitted,
         now_ns: i64,
-    ) -> Result<RunPlacement<'r>, NavigationFailure> {
-        let RunFrame::Map(run) = frame else {
-            return Ok(RunPlacement::Odometry);
+    ) -> (Motion, ResultFrame) {
+        let state = admitted.at.state;
+        let results_in = self.results_in(&request.frame, state.odometry_start, now_ns);
+        let navigation = Navigation::new(
+            request.request,
+            admitted.base.clone(),
+            self.shared.config.clone(),
+            state.pose,
+            request.frame.name(),
+        );
+        let route = Motion::Route {
+            route: Route::Navigation(Box::new(navigation)),
+            frame: request.frame,
+            ctx,
         };
-        let source_timeout_ns = self.shared.config.stop.source_timeout_ns();
-        self.room_map()
-            .place(run, odometry_start, now_ns, source_timeout_ns)
-            .map(|placed| RunPlacement::Map { run, placed })
-            .map_err(|why| NavigationFailure::new(NavigationKind::NotLocalized, why))
+        (route, results_in)
     }
 
     /// The grid the goal in flight steps on, or the failure of a goal with
@@ -1074,7 +1255,7 @@ impl Navigator {
         let Some(grid) = slot.grid_mut() else {
             return Err(Failure::new(
                 FailureKind::ResourceUnavailable,
-                "the grid of the floor waits for describe_base",
+                waits_for_describe_base(Sent::Goal),
             ));
         };
         let occupancy = grid.occupancy().map_err(|e| {
@@ -1132,18 +1313,18 @@ impl Navigator {
         let footprint = base.padded_footprint.clone();
         let action_time = accepted.elapsed().as_secs_f64();
         let (motion, setpoint, results_in) = match motion {
-            Motion::Navigation {
-                mut navigation,
+            Motion::Route {
+                mut route,
                 frame,
                 ctx,
             } => {
-                let placement = match self.placement(&frame, odometry_start, now_ns) {
+                let placement = match placement(&self.shared, &frame, odometry_start, now_ns) {
                     Ok(placement) => placement,
                     Err(not_localized) => {
                         let ending = unplaced(shared, not_localized);
-                        let driven_m = navigation.driven_m();
+                        let driven_m = route.driven_m();
                         let finish = ending.finish.located_in(results_in);
-                        log_end(end_navigation(ctx, finish, driven_m, action_time)).await;
+                        log_end(ctx.end(finish, driven_m, action_time)).await;
                         return GoalStep::Ended;
                     }
                 };
@@ -1152,7 +1333,7 @@ impl Navigator {
                     .step_grid()
                     .and_then(|grid| Ok((grid, placement.base_pose(state.pose)?)))
                     .map(|(grid, base_pose)| {
-                        let step = navigation.step(NavigationInputs {
+                        let step = route.step(NavigationInputs {
                             now_ns,
                             base: base_pose,
                             velocity: state.velocity,
@@ -1163,13 +1344,13 @@ impl Navigator {
                         });
                         (step, grid.occupancy)
                     });
-                let ended = |(step, _): &(NavigationStep, Arc<CostGrid>)| step.ended.clone();
+                let ended = |(step, _): &(RouteStep, Arc<CostGrid>)| step.ended.clone();
                 let (step, occupancy) = match decide(shared, own, ended, located) {
                     Decided::RunsOn(own) => own,
                     Decided::Ends(ending) => {
-                        let driven_m = navigation.driven_m();
+                        let driven_m = route.driven_m();
                         let finish = ending.finish.located_in(results_in);
-                        log_end(end_navigation(ctx, finish, driven_m, action_time)).await;
+                        log_end(ctx.end(finish, driven_m, action_time)).await;
                         return GoalStep::Ended;
                     }
                 };
@@ -1177,36 +1358,26 @@ impl Navigator {
                     lock_ignoring_poison(&self.shared.grid).clear();
                 }
                 if let Some(request) = step.plan {
-                    let grid = placement.plan_grid(occupancy, &self.shared.grid, &base.inflation);
+                    let source = StepSource {
+                        occupancy,
+                        grid: &self.shared.grid,
+                    };
+                    let grid = placement.plan_grid(&source, &base.inflation);
                     match grid {
                         Ok(grid) => self.planning.start(request, grid, footprint.clone()),
                         Err(why) => self.planning.refuse(request, why),
                     }
                 }
-                let feedback = step.feedback;
                 let published = ctx
-                    .publish_feedback(
-                        pose_record!(
-                            navigate_to_pose::NavigateToPoseFeedbackCurrentPose,
-                            results_in.locate(located)
-                        ),
-                        feedback.distance_remaining_m,
-                        feedback.angle_remaining_rad,
-                        feedback.estimated_time_remaining_s,
-                        feedback.recoveries,
-                    )
+                    .publish_feedback(results_in.locate(located), step.feedback)
                     .await;
                 if let Err(e) = published {
-                    warn!("navigate_to_pose feedback: {e}");
+                    warn!("base_navigation {} feedback: {e}", ctx.action());
                 }
                 let setpoint = step
                     .command
                     .map(|command| self.stopped(command, state.pose, now_ns));
-                let motion = Motion::Navigation {
-                    navigation,
-                    frame,
-                    ctx,
-                };
+                let motion = Motion::Route { route, frame, ctx };
                 (motion, setpoint, results_in)
             }
             Motion::Move { mut motion, ctx } => {
@@ -1799,7 +1970,7 @@ mod tests {
             sensors: Arc::new(sensors_of(vec![camera_slot("front")])),
             room: None,
         };
-        let planning = Planning::new(Planner::default(), config.planner, Reporter::default());
+        let planning = Planning::new(Planner::default(), config.planner);
         Navigator {
             stream: streaming(),
             ..Navigator::new(shared, planning, Reporter::default())

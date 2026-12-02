@@ -1,7 +1,8 @@
 //! The lockstep: the seam through which a test rig steps in lock with the node. The node's
 //! listeners report each reading they took or dropped, the control loop reports each step it
-//! ran and each goal it took, its planning reports each plan asked for and each plan's end,
-//! and each accepted goal waits at a start gate until the rig lets it start
+//! ran and each goal it took, the planner reports each plan asked of it, the control loop's
+//! and a compute_path's, and each plan's end, and each accepted goal waits at a start gate
+//! until the rig lets it start
 //! ([`Lockstep::paired`]). The rig then publishes a step's inputs, waits until the node took
 //! each and until each plan asked for ended, ticks the clock, waits until the loop ran that
 //! step and, when the step streams a setpoint, until that setpoint arrived, and lets a goal
@@ -36,14 +37,15 @@ pub enum Report {
     Step { at_ns: i64, streams: bool },
     /// The control loop took an accepted goal from the start gate.
     GoalStarted,
-    /// The control loop asked for a plan.
+    /// A plan was asked of the planner: the control loop's, or a compute_path's.
     PlanAsked,
-    /// A plan the control loop asked for ended: the loop's next step takes its outcome,
-    /// unless a newer plan replaced it or the loop forgot it.
+    /// A plan asked of the planner ended, its outcome sent: the control loop's next step
+    /// takes the outcome of the loop's plan, unless a newer plan replaced it or the loop
+    /// forgot it.
     PlanEnded,
 }
 
-/// Where the node's listeners, its control loop and its plans send their reports: nowhere
+/// Where the node's listeners, its control loop and its planner send their reports: nowhere
 /// in a node that no rig steps.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Reporter(Option<mpsc::UnboundedSender<Report>>);

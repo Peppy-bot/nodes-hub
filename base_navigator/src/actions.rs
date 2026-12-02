@@ -1,4 +1,4 @@
-//! base_navigation's four actions: each goal is checked in the contract's
+//! base_navigation's six actions that move the base: each goal is checked in the contract's
 //! order against what the navigator knows when it arrives
 //! ([`Admission`]), refused with the kind of the earliest check it fails, or
 //! accepted and handed to the control loop, where it replaces the goal in
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use control_core::robot_tree;
 use control_core::sync::lock_ignoring_poison;
 use peppygen::exposed_actions::base_navigation::{
-    back_up, drive_on_heading, navigate_to_pose, spin,
+    back_up, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose, spin,
 };
 use peppygen::{NodeRunner, Result};
 use tokio::sync::mpsc;
@@ -24,7 +24,7 @@ use crate::lockstep::StartGate;
 /// Expose the action `$action` as `$fn_name`: check each goal with the
 /// admission's `$check`, and hand an accepted one to the control loop as
 /// `AcceptedGoal::$variant`, once it passed the start gate of a test rig's
-/// lockstep, when the node has one. Written once here because the four
+/// lockstep, when the node has one. Written once here because the six
 /// generated action modules carry distinct types with an identical surface.
 macro_rules! goal_runner {
     ($fn_name:ident, $action:ident, $check:ident, $variant:ident) => {
@@ -76,6 +76,13 @@ macro_rules! goal_runner {
 }
 
 goal_runner!(run_navigate_to_pose, navigate_to_pose, navigation, Navigate);
+goal_runner!(
+    run_navigate_through_poses,
+    navigate_through_poses,
+    through_poses,
+    NavigateThroughPoses
+);
+goal_runner!(run_follow_path, follow_path, follow_path, FollowPath);
 goal_runner!(run_spin, spin, spin, Spin);
 goal_runner!(
     run_drive_on_heading,

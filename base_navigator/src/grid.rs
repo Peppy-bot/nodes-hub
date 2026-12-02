@@ -20,7 +20,9 @@
 //! The slowing ([`LiveGrid::slowed`]) checks the padded footprint against each
 //! sensor's newest points and against the cost grid along its outline. A
 //! navigation in map plans on the obstacles projected onto its map's lattice
-//! ([`LiveGrid::obstacles_on`]), over the loaded map's occupied cells.
+//! ([`LiveGrid::obstacles_on`]), over the loaded map's occupied cells. A
+//! compute_path plans on a copy of what the grid holds on the square centered
+//! on the base ([`LiveGrid::seen_around`]), and the grid stays where it stands.
 //!
 //! [`GridSlot`] holds the grid between the tasks: none from each start of the
 //! odometry until describe_base's answer gives the footprint, then centered on
@@ -54,6 +56,7 @@ use occupancy_map::Bounds;
 use crate::base::Base;
 use crate::config::{GridSettings, NavigatorConfig};
 use crate::follow::odometry_frame;
+use crate::planning::{PlanSource, Sent};
 
 /// Why a describe_base answer gives no grid.
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +74,50 @@ pub enum OccupancyError {
     Placement(#[from] PlacementNotFinite),
     #[error(transparent)]
     Compose(#[from] ComposeError),
+}
+
+/// The occupancy of what `live` holds: its obstacles projected onto the grid
+/// of its columns in odom, inflated by `inflation`.
+fn occupancy_of(live: &LiveObstacles, inflation: &Inflation) -> Result<CostGrid, OccupancyError> {
+    let columns = live.columns();
+    let layer = live.project(PlanarPose::IDENTITY, columns)?;
+    Ok(compose(None, &layer, Some(inflation))?)
+}
+
+/// Why a goal or a request finds no grid of the floor before describe_base's
+/// answer gives the footprint, in words for the caller that `sent` it.
+pub fn waits_for_describe_base(sent: Sent) -> String {
+    format!("the grid of the floor waits for describe_base: send the {sent} again once it answers")
+}
+
+/// Why the grid of the floor gives no obstacles on a map's grid, for `cause`.
+pub fn not_on_the_maps_grid(cause: PlacementNotFinite) -> String {
+    format!("the grid of the floor's obstacles on the map's grid: {cause}")
+}
+
+/// What the grid of the floor holds on a square, in a copy: the grid a
+/// compute_path plans on.
+pub struct SeenAround {
+    live: LiveObstacles,
+    inflation: Inflation,
+}
+
+impl PlanSource for SeenAround {
+    fn floor(&self) -> Result<Arc<CostGrid>, String> {
+        occupancy_of(&self.live, &self.inflation)
+            .map(Arc::new)
+            .map_err(|e| format!("the grid of the floor: {e}"))
+    }
+
+    fn obstacles_on(
+        &self,
+        map_from_odom: PlanarPose,
+        geometry: GridGeometry,
+    ) -> Result<ObstacleLayer, String> {
+        self.live
+            .project(map_from_odom, geometry)
+            .map_err(not_on_the_maps_grid)
+    }
 }
 
 /// The square `grid.side_m` on a side around `center`, from `grid.min_z_m` up
@@ -147,6 +194,16 @@ impl LiveGrid {
         Ok(())
     }
 
+    /// What the grid holds on the square centered on `at`, in a copy, as
+    /// [`LiveGrid::center_on`] leaves the grid: the grid stays where it
+    /// stands.
+    pub fn seen_around(&self, at: [f64; 2]) -> Result<SeenAround, LiveObstaclesError> {
+        Ok(SeenAround {
+            live: self.live.recentered(bounds_around(&self.settings, at))?,
+            inflation: self.inflation.clone(),
+        })
+    }
+
     /// Insert the points of a depth frame of `source`, in the sensor's frame,
     /// the base at `base` in odom and the sensor at `sensor_on_base` in the
     /// robot frame at the frame's time, a point farther than `range` clearing
@@ -216,9 +273,7 @@ impl LiveGrid {
         if let Some(occupancy) = &self.occupancy {
             return Ok(occupancy.clone());
         }
-        let columns = self.live.columns();
-        let layer = self.live.project(PlanarPose::IDENTITY, columns)?;
-        let grid = Arc::new(compose(None, &layer, Some(&self.inflation))?);
+        let grid = Arc::new(occupancy_of(&self.live, &self.inflation)?);
         self.occupancy = Some(grid.clone());
         Ok(grid)
     }
@@ -363,6 +418,8 @@ impl GridSlot {
 pub(crate) mod tests {
     use super::*;
 
+    use std::f64::consts::FRAC_PI_2;
+
     use navigation_core::grid::LETHAL;
 
     use crate::base::tests::base;
@@ -478,5 +535,92 @@ pub(crate) mod tests {
         slot.rolling().stop();
         read_at(&mut slot, 3.0, &[]);
         assert!(covers(slot.grid_mut().expect("a grid"), [-0.4, 0.0]));
+    }
+
+    /// A grid that saw [`wall_ahead`] from the origin.
+    fn grid_with_a_wall() -> LiveGrid {
+        let mut grid = grid();
+        grid.insert_depth_frame(
+            0,
+            &wall_ahead(),
+            PlanarPose::IDENTITY,
+            sensor_on_base(),
+            range(),
+            0,
+        )
+        .expect("source 0");
+        grid
+    }
+
+    // The view of the grid around a point is a copy: the grid's own occupancy
+    // stays on the square it stood on.
+    #[test]
+    fn a_view_around_the_base_leaves_the_grid_where_it_stands() {
+        let mut grid = grid_with_a_wall();
+        let before = grid.occupancy().expect("an occupancy");
+        let view = grid.seen_around([1.0, 0.5]).expect("a view");
+        let around = view.floor().expect("the view's occupancy").geometry();
+        assert_ne!(around, before.geometry());
+        let after = grid.occupancy().expect("an occupancy");
+        assert_eq!(after, before);
+    }
+
+    // The view around a point holds, cell for cell, what the grid holds once
+    // a goal's acceptance centers it on that point.
+    #[test]
+    fn a_view_around_the_base_equals_the_grid_a_goals_acceptance_centers() {
+        let at = [1.0, 0.5];
+        let view = grid_with_a_wall().seen_around(at).expect("a view");
+        let mut centered = grid_with_a_wall();
+        centered.center_on(at).expect("a center");
+        assert_eq!(
+            view.floor().expect("the view's occupancy"),
+            centered.occupancy().expect("an occupancy")
+        );
+    }
+
+    // On a map's lattice, the view's obstacles are those of the grid centered
+    // on the same point.
+    #[test]
+    fn a_views_obstacles_on_a_maps_lattice_equal_the_centered_grids() {
+        let at = [1.0, 0.5];
+        let view = grid_with_a_wall().seen_around(at).expect("a view");
+        let mut centered = grid_with_a_wall();
+        centered.center_on(at).expect("a center");
+        let lattice =
+            GridGeometry::new(80, 60, PositiveFinite::parse(0.05).unwrap(), [-1.0, -1.5]).unwrap();
+        let map_from_odom = PlanarPose::new(0.2, -0.1, FRAC_PI_2).unwrap();
+        let on_the_lattice = view
+            .obstacles_on(map_from_odom, lattice)
+            .expect("the view's obstacles");
+        assert_eq!(
+            on_the_lattice,
+            centered
+                .obstacles_on(map_from_odom, lattice)
+                .expect("the grid's obstacles")
+        );
+        let layer = on_the_lattice.grid();
+        assert!(
+            layer
+                .geometry()
+                .cells()
+                .any(|cell| layer.cost(cell) == LETHAL),
+            "the lattice holds the wall"
+        );
+    }
+
+    // A view keeps the wall while its square holds the wall's place, and a
+    // view whose square lies past the wall holds no cell there.
+    #[test]
+    fn a_view_keeps_what_the_new_square_still_holds() {
+        let grid = grid_with_a_wall();
+        let wall_at = [1.0, 0.0];
+        let near = grid.seen_around([2.0, 0.0]).expect("a view");
+        let near = near.floor().expect("the view's occupancy");
+        let cell = near.geometry().cell_of(wall_at).expect("the wall's cell");
+        assert_eq!(near.cost(cell), LETHAL);
+        let far = grid.seen_around([4.0, 0.0]).expect("a view");
+        let far = far.floor().expect("the view's occupancy");
+        assert_eq!(far.geometry().cell_of(wall_at), None);
     }
 }

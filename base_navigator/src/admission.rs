@@ -1,45 +1,50 @@
 //! A goal of base_navigation checked in the contract's order, against what
 //! the navigator knows when it arrives. A goal with several causes gets the
-//! kind of the earliest check:
+//! kind of the earliest check, and a check that several of its poses fail
+//! names the first of them:
 //!
 //! 1. it waits up to the source timeout for describe_base's read of the newest
 //!    odometry start, the first drive_states included, and is refused with
 //!    `resource_unavailable` when the wait runs out or the answer describes a
 //!    base the navigator cannot drive, and with `precondition_failed` while
 //!    the answer names commanded odometry;
-//! 2. `rejected` for a value it does not take, each action's own;
-//! 3. a navigation whose target is in the map frame ([`map_admission`]):
-//!    `not_localized` while no node serves room_map to the navigator, and
-//!    while get_map_state gives no answer within the source timeout on the
-//!    node's clock, as base_navigation reads no node serving room_map as no
-//!    map loaded; `rejected` for a target outside the loaded map's extent, or
-//!    on a map with no extent yet; `not_localized` while no map is loaded or
-//!    the base is not localized in it; `precondition_failed` while room_map's
-//!    set_initial_pose waits; and `not_localized` when, within the source
-//!    timeout of get_map_state's answer on the node's clock, no map_poses of
-//!    the loaded map that reports the base localized, placed in the base's
-//!    odometry, arrives after get_map_state is asked, or no map_grids of the
-//!    loaded map arrives, as Nav2's planner plans on no static layer before
-//!    its first map. The navigation runs on the load of its map's newest grid.
-//!    Each `not_localized` names load_map, then set_initial_pose or
-//!    reinitialize_global_localization;
-//! 4. a navigation whose target is in another frame: placed in odom by the
-//!    robot's tree at its timestamp, and refused with the lookup's kind, then
-//!    `rejected` when the placed target is not planar or lies outside the grid
-//!    centered on the base;
+//! 2. `rejected` for a value it does not take, each action's own, a list of
+//!    no pose among them;
+//! 3. poses in the map frame, a navigate_to_pose's target being its one pose
+//!    ([`map_admission`]): `not_localized` while no node serves room_map to
+//!    the navigator, and while get_map_state gives no answer within the
+//!    source timeout on the node's clock, as base_navigation reads no node
+//!    serving room_map as no map loaded; `rejected` for a pose outside the
+//!    loaded map's extent, or on a map with no extent yet; `not_localized`
+//!    while no map is loaded or the base is not localized in it;
+//!    `precondition_failed` while room_map's set_initial_pose waits; and
+//!    `not_localized` when, within the source timeout of get_map_state's
+//!    answer on the node's clock, no map_poses of the loaded map that reports
+//!    the base localized, placed in the base's odometry, arrives after
+//!    get_map_state is asked, or no map_grids of the loaded map arrives, as
+//!    Nav2's planner plans on no static layer before its first map. The goal
+//!    runs on the load of its map's newest grid. Each `not_localized` names
+//!    load_map, then set_initial_pose or reinitialize_global_localization;
+//! 4. poses in another frame: each placed in odom by the robot's tree at the
+//!    goal's timestamp, and refused with the lookup's kind, then `rejected`
+//!    when a placed pose is not planar or lies outside the grid centered on
+//!    the base;
 //! 5. `resource_unavailable` while more than 0.5 s passed since the newest
 //!    drive_states arrived, while it reports base_silence, and while a sensor
 //!    the grid reads is silent, the refusal naming each that holds;
 //! 6. `precondition_failed` while the newest drive_states reports base_mode,
-//!    parts_within_footprint false, robot_stop or follower_goal.
+//!    parts_within_footprint false, robot_stop or follower_goal. A
+//!    compute_path moves no base and passes this check.
 //!
 //! base_navigation's `leader_streaming` holds while a leader that the
 //! navigator follows streams; this navigator follows no leader.
 
+use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use control_core::drive_link::FollowState;
-use control_core::geometry::{GeometryError, Pose, Stamped, target_off_the_floor};
+use control_core::geometry::{GeometryError, Pose, Stamped, pose_off_the_floor};
 use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
@@ -47,20 +52,24 @@ use control_core::robot_tree::{Placer, Unplaced};
 use control_core::sync::{lock_ignoring_poison, wait_for};
 use control_core::time::{seconds, wait_from_secs};
 use frame_tree::arithmetic::normalize_angle;
+use navigation_core::goals::Goals;
 use peppygen::exposed_actions::base_navigation::{
-    back_up, drive_on_heading, navigate_to_pose, spin,
+    back_up, compute_path, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose,
+    spin,
 };
 
 use crate::base::{Base, BaseReads, OdometrySource, fastest};
 use crate::clock;
 use crate::config::{NavigatorConfig, duration_ns};
-use crate::drive::{NavigationGoal, NavigationRequest, RunFrame};
+use crate::drive::{FollowGoal, NavigationGoal, NavigationRequest, RunFrame};
 use crate::failure::{
     Failure, FailureKind, NavigationFailure, NavigationKind, TargetFailure, of_navigation,
 };
 use crate::follow::{MAP_FRAME, odometry_frame};
+use crate::following::FollowRequest;
 use crate::grid::GridSlot;
 use crate::link::{Link, Received};
+use crate::planning::{Path, Sent};
 use crate::recovery::{Direction, SpinRequest, StraightRequest};
 use crate::room_map::{AdmittedMap, LoadedMap, MapRun, MapState, RoomLink};
 use crate::sensors::Sensors;
@@ -70,16 +79,19 @@ use crate::sensors::Sensors;
 const TO_LOCALIZE: &str =
     "call load_map, then set_initial_pose or reinitialize_global_localization";
 
-/// What a map-frame goal refused while room_map's set_initial_pose waits tells
-/// its caller.
-const SET_INITIAL_POSE_WAITS: &str =
-    "room_map's set_initial_pose waits for its scan: send the goal again once it answers";
+/// What a goal or a request in map refused while room_map's set_initial_pose
+/// waits tells the caller that `sent` it.
+fn set_initial_pose_waits(sent: Sent) -> String {
+    format!("room_map's set_initial_pose waits for its scan: send the {sent} again once it answers")
+}
 
-/// How long after a refusal for a hold that lasts on after its cause a goal
-/// is sent again, as base_navigation says: the hold ends more than 0.5 s
-/// after the navigator's newest setpoint, and the base reports following at
-/// its next drive_states, at most 0.1 s later.
-const AFTER_A_HOLD: &str = "send the goal again more than 0.6 s after this refusal";
+/// How long after a refusal for a hold that lasts on after its cause the
+/// caller sends again what it `sent`, as base_navigation says: the hold ends
+/// more than 0.5 s after the navigator's newest setpoint, and the base
+/// reports following at its next drive_states, at most 0.1 s later.
+fn after_a_hold(sent: Sent) -> String {
+    format!("send the {sent} again more than 0.6 s after this refusal")
+}
 
 /// A goal the checks admit: the base it drives, and the newest drive_states
 /// when it was accepted.
@@ -145,10 +157,86 @@ fn timeout(value: f64) -> Result<Option<i64>, Failure> {
     Ok((!wait.is_zero()).then(|| duration_ns(wait)))
 }
 
-/// The refusal of a target that, in `frame`, the frame it runs in, lies off
-/// the floor plane, naming the part, its value there, and what to send.
-fn off_the_floor(refusal: &GeometryError, frame: &str) -> Failure {
-    rejected(target_off_the_floor(refusal, frame))
+/// The refusal of the pose `name` that, in `frame`, the frame it runs in, lies
+/// off the floor plane, naming the part, its value there, and what to send.
+fn off_the_floor(name: PoseName, refusal: &GeometryError, frame: &str) -> Failure {
+    rejected(pose_off_the_floor(
+        &name.to_string(),
+        name.noun(),
+        refusal,
+        frame,
+    ))
+}
+
+/// How a refusal or a failure names the poses of a goal or a request:
+/// navigate_to_pose's one pose is the target, and a pose of a list goes by
+/// its place in `poses`, from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoseNames {
+    Target,
+    Poses,
+}
+
+impl PoseNames {
+    /// The name of the pose at `place`.
+    pub fn at(self, place: usize) -> PoseName {
+        match self {
+            Self::Target => PoseName::Target,
+            Self::Poses => PoseName::Pose(place),
+        }
+    }
+}
+
+/// The name of one pose of a goal or a request: navigate_to_pose's target, a
+/// pose of `poses` by its place, or a compute_path's `start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoseName {
+    Target,
+    Pose(usize),
+    Start,
+}
+
+impl PoseName {
+    /// What a message calls a pose of this kind when it says what to send.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Pose(_) => "pose",
+            Self::Start => "start",
+        }
+    }
+}
+
+impl fmt::Display for PoseName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Target => f.write_str("the target"),
+            Self::Pose(place) => write!(f, "poses[{place}]"),
+            Self::Start => f.write_str("start"),
+        }
+    }
+}
+
+/// A pose of a goal or a request as sent, with its name.
+struct NamedPose {
+    name: PoseName,
+    position: [f64; 3],
+    orientation: [f64; 4],
+}
+
+/// The poses `$poses` of a goal or a request as sent, named by their places.
+macro_rules! named_poses {
+    ($poses:expr) => {
+        $poses
+            .iter()
+            .enumerate()
+            .map(|(place, pose)| NamedPose {
+                name: PoseName::Pose(place),
+                position: pose.position,
+                orientation: pose.orientation,
+            })
+            .collect::<Vec<NamedPose>>()
+    };
 }
 
 /// The goal's `max_speed_m_s` held to describe_base's limits along x: none
@@ -180,10 +268,10 @@ fn navigation_speed(max_speed: Option<PositiveFinite>, base: &Base) -> PositiveF
     PositiveFinite::parse(speed).expect("a positive speed up to a positive forward limit")
 }
 
-/// `target` on the floor plane in `frame`, the frame it runs in, its heading
-/// in [-pi, pi]; refused when it lies off the floor plane.
-fn planar_target(target: Pose, frame: &str) -> Result<PlanarPose, Failure> {
-    let planar = target.planar().map_err(|e| off_the_floor(&e, frame))?;
+/// The pose `name` on the floor plane in `frame`, the frame it runs in, its
+/// heading in [-pi, pi]; refused when it lies off the floor plane.
+fn planar_pose(name: PoseName, pose: Pose, frame: &str) -> Result<PlanarPose, Failure> {
+    let planar = pose.planar().map_err(|e| off_the_floor(name, &e, frame))?;
     Ok(
         PlanarPose::new(planar.x(), planar.y(), normalize_angle(planar.yaw()))
             .expect("a finite heading wraps to a finite heading"),
@@ -194,33 +282,50 @@ fn not_localized(message: impl Into<String>) -> NavigationFailure {
     NavigationFailure::new(NavigationKind::NotLocalized, message)
 }
 
-/// The refusal of a map-frame goal while the room_map link is vacant.
-fn no_room_map() -> NavigationFailure {
+/// What a refusal of `poses` as a whole calls them when it says what to send:
+/// navigate_to_pose's target, or the poses of a list.
+fn noun_of_all(poses: &[(PoseName, PlanarPose)]) -> &'static str {
+    match poses.first() {
+        Some((PoseName::Target, _)) => "target",
+        Some((PoseName::Pose(_) | PoseName::Start, _)) | None => "poses",
+    }
+}
+
+/// The refusal of a map-frame goal or request, whose poses a message calls
+/// `noun`, while the room_map link is vacant.
+fn no_room_map(noun: &str) -> NavigationFailure {
     not_localized(format!(
         "no map is loaded: no node serves room_map to the navigator, its room_map link vacant: \
          launch the navigator with a room mapper bound to room_map, {TO_LOCALIZE}; or send the \
-         target in odom or the robot frame"
+         {noun} in odom or the robot frame"
     ))
 }
 
-/// The loaded map `map` a navigation to `target` in map runs on: refused with
-/// `rejected` while the map has no extent, its mapping having read no scan,
-/// and for a target outside its extent, a closed rectangle.
-fn on_the_map(target: PlanarPose, map: &LoadedMap) -> Result<AdmittedMap, NavigationFailure> {
+/// The loaded map `map` that `poses` in map run on: refused with `rejected`
+/// while the map has no extent, its mapping having read no scan, and for the
+/// first pose outside its extent, a closed rectangle.
+fn on_the_map(
+    poses: &[(PoseName, PlanarPose)],
+    map: &LoadedMap,
+) -> Result<AdmittedMap, NavigationFailure> {
     let name = &map.name;
     let Some(extent) = map.extent else {
+        let noun = noun_of_all(poses);
         return Err(of_navigation(rejected(format!(
             "the loaded map {name} has no extent yet: its mapping has read no scan: drive the \
-             base until get_map_state gives the map's extent, or send the target in odom or the \
+             base until get_map_state gives the map's extent, or send the {noun} in odom or the \
              robot frame"
         ))));
     };
-    let [x, y] = [target.x(), target.y()];
-    if !extent.contains([x, y]) {
+    let outside = poses
+        .iter()
+        .find(|(_, pose)| !extent.contains([pose.x(), pose.y()]));
+    if let Some((pose_name, pose)) = outside {
+        let ([x, y], noun) = ([pose.x(), pose.y()], pose_name.noun());
         let ([x_min, y_min], [x_max, y_max]) = (extent.min(), extent.max());
         return Err(of_navigation(rejected(format!(
-            "the target, at x {x} m, y {y} m in map, lies outside the loaded map {name}, from x \
-             {x_min} m to {x_max} m and y {y_min} m to {y_max} m: send a target inside it"
+            "{pose_name}, at x {x} m, y {y} m in map, lies outside the loaded map {name}, from x \
+             {x_min} m to {x_max} m and y {y_min} m to {y_max} m: send a {noun} inside it"
         ))));
     }
     Ok(AdmittedMap {
@@ -230,24 +335,25 @@ fn on_the_map(target: PlanarPose, map: &LoadedMap) -> Result<AdmittedMap, Naviga
     })
 }
 
-/// The checks of a navigation to `target` in map against get_map_state's
-/// `state`, in base_navigation's order: `rejected` for a target outside the
-/// loaded map ([`on_the_map`]); `not_localized` while no map is loaded or the
+/// The checks of `poses` in map against get_map_state's `state`, in
+/// base_navigation's order: `rejected` for a pose outside the loaded map
+/// ([`on_the_map`]); `not_localized` while no map is loaded or the
 /// base is not localized; `precondition_failed` while room_map's
 /// set_initial_pose waits. Each `not_localized` names load_map, then
 /// set_initial_pose or reinitialize_global_localization, and says, while a
-/// set_initial_pose waits, that it does.
+/// set_initial_pose waits, that it does, to the caller that `sent` the poses.
 pub fn map_admission(
-    target: PlanarPose,
+    poses: &[(PoseName, PlanarPose)],
     state: &MapState,
+    sent: Sent,
 ) -> Result<AdmittedMap, NavigationFailure> {
     let map = state
         .map
         .as_ref()
-        .map(|map| on_the_map(target, map))
+        .map(|map| on_the_map(poses, map))
         .transpose()?;
     let waits = if state.waiting {
-        format!("; {SET_INITIAL_POSE_WAITS}")
+        format!("; {}", set_initial_pose_waits(sent))
     } else {
         String::new()
     };
@@ -264,26 +370,80 @@ pub fn map_admission(
         )));
     }
     if state.waiting {
-        return Err(of_navigation(precondition_failed(SET_INITIAL_POSE_WAITS)));
+        return Err(of_navigation(precondition_failed(set_initial_pose_waits(
+            sent,
+        ))));
     }
     Ok(map)
 }
 
+/// What a goal that follows a path gives of its end, as sent.
+struct Ends {
+    position_tolerance_m: f64,
+    orientation_tolerance_rad: f64,
+    max_speed_m_s: f64,
+}
+
+/// A goal that follows a path, as the checks admit it: its poses in the frame
+/// they run in, that frame, the end of its follow, its speed cap, and the base
+/// and the drive_states it is admitted on.
+struct PathGoal {
+    poses: Vec<PlanarPose>,
+    frame: RunFrame,
+    follow: FollowRequest,
+    max_speed_m_s: Option<PositiveFinite>,
+    admitted: Admitted,
+}
+
+impl PathGoal {
+    /// The navigation through the goal's poses, named by `names`, that
+    /// plans again each `replan_period_ns`.
+    fn navigation(self, names: PoseNames, replan_period_ns: i64) -> (NavigationGoal, Admitted) {
+        let goal = NavigationGoal {
+            request: NavigationRequest {
+                goals: Goals::new(self.poses).expect("a goal of at least one pose"),
+                names,
+                follow: self.follow,
+                max_speed_m_s: self.max_speed_m_s,
+                replan_period_ns,
+            },
+            frame: self.frame,
+        };
+        (goal, self.admitted)
+    }
+}
+
+/// A compute_path the checks admit: its start, when the request gives one,
+/// and its poses, in the frame they run in, that frame, the base it plans
+/// for, and the newest drive_states when it was accepted.
+#[derive(Debug)]
+pub struct ComputeGoal {
+    pub start: Option<PlanarPose>,
+    pub goals: Goals,
+    pub frame: RunFrame,
+    pub base: Arc<Base>,
+    pub at: Received,
+}
+
 impl Admission {
-    /// Check 3: a navigation to `target` in map: the map it runs on, and the
-    /// load of that map it is admitted on. Its wait for a map_poses and a grid
+    /// Check 3: `poses` in map: the map they run on, and the load of that
+    /// map they are admitted on. Its wait for a map_poses and a grid
     /// runs up to the source timeout from get_map_state's answer, on the
     /// node's clock.
-    fn map_run(&self, target: PlanarPose) -> Result<MapRun, NavigationFailure> {
+    fn map_run(
+        &self,
+        poses: &[(PoseName, PlanarPose)],
+        sent: Sent,
+    ) -> Result<MapRun, NavigationFailure> {
         let Some(room) = &self.shared.room else {
-            return Err(no_room_map());
+            return Err(no_room_map(noun_of_all(poses)));
         };
         let clock = &self.shared.clock;
         let source_timeout_ns = self.shared.config.stop.source_timeout_ns();
         let (state, arrivals) = wait_for(room.state(clock, source_timeout_ns))
             .map_err(|why| not_localized(format!("{why}; then {TO_LOCALIZE}")))?;
         let answered_ns = clock::now_ns(clock);
-        let map = map_admission(target, &state)?;
+        let map = map_admission(poses, &state, sent)?;
         let deadline_ns = answered_ns.saturating_add(source_timeout_ns);
         let loaded_at = wait_for(room.map.admitted_load(
             &map.name,
@@ -303,15 +463,16 @@ impl Admission {
     }
 
     /// Check 1: describe_base's read for the newest start of the odometry,
-    /// and the newest drive_states.
-    fn base(&self) -> Result<(Arc<Base>, Received), Failure> {
+    /// and the newest drive_states, for the caller that `sent` a goal or a
+    /// request.
+    fn base(&self, sent: Sent) -> Result<(Arc<Base>, Received), Failure> {
         let mut reads = self.base_reads.clone();
         let base = wait_for(reads.newest(self.shared.config.stop.source_timeout_ns()))?;
         if base.odometry == OdometrySource::Commanded {
-            return Err(precondition_failed(
-                "describe_base names commanded odometry: a goal of base_navigation needs a base \
-                 that measures its motion",
-            ));
+            return Err(precondition_failed(format!(
+                "describe_base names commanded odometry: a {sent} of base_navigation needs a \
+                 base that measures its motion"
+            )));
         }
         let newest = lock_ignoring_poison(&self.shared.link)
             .newest()
@@ -322,6 +483,16 @@ impl Admission {
     /// Checks 5 and 6: drive_states, the sensors, and the holds, with the
     /// newest drive_states the goal is admitted at.
     fn follows(&self, base: Arc<Base>) -> Result<Admitted, Failure> {
+        let at = self.fresh(Sent::Goal)?;
+        Self::holds(&at)?;
+        Ok(Admitted { base, at })
+    }
+
+    /// Check 5: the newest drive_states, refused with `resource_unavailable`
+    /// while the base sends none, reports a silence of its motion sensing, or
+    /// a sensor sends no reading, in words for the caller that `sent` a goal
+    /// or a request.
+    fn fresh(&self, sent: Sent) -> Result<Received, Failure> {
         let now_ns = clock::now_ns(&self.shared.clock);
         let at = lock_ignoring_poison(&self.shared.link)
             .newest()
@@ -339,7 +510,8 @@ impl Admission {
             (state.follow == FollowState::BaseSilence).then(|| {
                 format!(
                     "drive_states reports follow_state base_silence, a silence of the base's \
-                     motion sensing that holds the base: {AFTER_A_HOLD}"
+                     motion sensing that holds the base: {}",
+                    after_a_hold(sent)
                 )
             }),
             (!silent.is_empty()).then(|| {
@@ -357,6 +529,14 @@ impl Admission {
         if !waits.is_empty() {
             return Err(resource_unavailable(waits.join("; ")));
         }
+        Ok(at)
+    }
+
+    /// Check 6: whether the base may move, by the drive_states `at`: refused
+    /// with `precondition_failed` under a hold of the base's mode, a limb
+    /// outside the footprint, a robot stop, or a goal of the base's node.
+    fn holds(at: &Received) -> Result<(), Failure> {
+        let state = at.state;
         if state.follow == FollowState::BaseMode {
             let mode = state.mode.as_str();
             return Err(precondition_failed(match state.mode.to_standing() {
@@ -366,7 +546,8 @@ impl Admission {
                 ),
                 None => format!(
                     "drive_states reports follow_state base_mode while the base's mode is \
-                     {mode}: {AFTER_A_HOLD}"
+                     {mode}: {}",
+                    after_a_hold(Sent::Goal)
                 ),
             }));
         }
@@ -380,17 +561,142 @@ impl Admission {
         match state.follow {
             FollowState::RobotStop => Err(precondition_failed(format!(
                 "drive_states reports follow_state robot_stop, a robot stop that holds the base: \
-                 {AFTER_A_HOLD}"
+                 {}",
+                after_a_hold(Sent::Goal)
             ))),
             FollowState::FollowerGoal => Err(precondition_failed(
                 "drive_states reports follow_state follower_goal, a goal of the base's node that \
                  holds the base: send the goal again once that goal ends",
             )),
-            FollowState::Following => Ok(Admitted { base, at }),
-            FollowState::BaseMode | FollowState::BaseSilence => {
-                unreachable!("base_mode and base_silence are refused before the limbs")
+            FollowState::Following => Ok(()),
+            FollowState::BaseMode => unreachable!("base_mode is refused before the limbs"),
+            FollowState::BaseSilence => {
+                unreachable!("check 5 refuses base_silence before check 6 runs")
             }
         }
+    }
+
+    /// The poses `poses`, parsed, in `frame` at `timestamp`: refused with
+    /// `rejected` for a list of none, and for the first that is no pose.
+    fn stamped(
+        &self,
+        frame: Option<&str>,
+        timestamp: Option<SystemTime>,
+        poses: &[NamedPose],
+    ) -> Result<Vec<(PoseName, Stamped<Pose>)>, Failure> {
+        if poses.is_empty() {
+            return Err(rejected("poses holds no pose: send at least one pose"));
+        }
+        let frame = self.placer.frame_of(frame);
+        poses
+            .iter()
+            .map(|named| {
+                Pose::parse(named.position, named.orientation)
+                    .and_then(|pose| Stamped::parse(frame, timestamp, pose))
+                    .map(|stamped| (named.name, stamped))
+                    .map_err(|e| rejected(format!("{}: {e}", named.name)))
+            })
+            .collect()
+    }
+
+    /// Checks 2 to 4 of `poses`, each check over the poses in their order,
+    /// and the frame they run in. Poses in map: each on the floor plane, each
+    /// inside the loaded map, and the map's run. Poses in another frame: each
+    /// placed in odom by the robot's tree, each on the floor plane, and each
+    /// inside the grid of the floor centered on the base at `base_at`. The
+    /// refusals speak to the caller that `sent` the poses.
+    fn placed(
+        &self,
+        poses: &[(PoseName, Stamped<Pose>)],
+        base_at: [f64; 2],
+        sent: Sent,
+    ) -> Result<(Vec<PlanarPose>, RunFrame), TargetFailure> {
+        let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
+        let in_map = poses
+            .first()
+            .is_some_and(|(_, stamped)| stamped.frame().as_str() == MAP_FRAME);
+        if in_map {
+            let planar: Vec<(PoseName, PlanarPose)> = poses
+                .iter()
+                .map(|(name, stamped)| {
+                    planar_pose(*name, *stamped.value(), MAP_FRAME).map(|pose| (*name, pose))
+                })
+                .collect::<Result<_, _>>()
+                .map_err(navigation)?;
+            let run = self.map_run(&planar, sent)?;
+            let poses = planar.into_iter().map(|(_, pose)| pose).collect();
+            return Ok((poses, RunFrame::Map(run)));
+        }
+        let odom = odometry_frame();
+        let placed: Vec<(PoseName, Pose)> = poses
+            .iter()
+            .map(|(name, stamped)| {
+                self.placer
+                    .place_in_now(stamped, &odom)
+                    .map(|placed| (*name, placed.value))
+                    .map_err(|e| Unplaced::of(name, &e))
+            })
+            .collect::<Result<_, _>>()?;
+        let planar: Vec<(PoseName, PlanarPose)> = placed
+            .into_iter()
+            .map(|(name, pose)| planar_pose(name, pose, odom.as_str()).map(|pose| (name, pose)))
+            .collect::<Result<_, _>>()
+            .map_err(navigation)?;
+        let grid = &self.shared.config.grid;
+        let half_side_m = grid.half_side_m();
+        let outside = planar
+            .iter()
+            .find(|(_, pose)| !grid.square_holds(base_at, [pose.x(), pose.y()]));
+        if let Some((name, pose)) = outside {
+            return Err(navigation(rejected(format!(
+                "{name}, placed in odom at x {} m, y {} m, lies outside the grid of the floor \
+                 centered on the base, {half_side_m} m from it along odom's x and y: send a \
+                 nearer {}",
+                pose.x(),
+                pose.y(),
+                name.noun()
+            ))));
+        }
+        let poses = planar.into_iter().map(|(_, pose)| pose).collect();
+        Ok((poses, RunFrame::Odometry))
+    }
+
+    /// The checks of a goal that follows a path, in base_navigation's order:
+    /// check 1, its poses and its values, checks 2 to 4 of its poses, then
+    /// checks 5 and 6. It gives the poses in the frame they run in, that
+    /// frame, the end of the follow, the goal's speed cap, and what the goal
+    /// is admitted on.
+    fn path_goal(
+        &self,
+        frame: Option<&str>,
+        timestamp: Option<SystemTime>,
+        poses: &[NamedPose],
+        ends: Ends,
+    ) -> Result<PathGoal, TargetFailure> {
+        let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
+        let (base, newest) = self.base(Sent::Goal).map_err(navigation)?;
+        let stamped = self.stamped(frame, timestamp, poses).map_err(navigation)?;
+        let position_tolerance_m =
+            positive("position_tolerance_m", ends.position_tolerance_m).map_err(navigation)?;
+        let orientation_tolerance_rad =
+            positive("orientation_tolerance_rad", ends.orientation_tolerance_rad)
+                .map_err(navigation)?;
+        let max_speed_m_s = max_speed(ends.max_speed_m_s, &base).map_err(navigation)?;
+        let follow = FollowRequest {
+            position_tolerance_m,
+            orientation_tolerance_rad,
+            speed_m_s: navigation_speed(max_speed_m_s, &base),
+        };
+        let base_at = [newest.state.pose.x(), newest.state.pose.y()];
+        let (poses, frame) = self.placed(&stamped, base_at, Sent::Goal)?;
+        let admitted = self.follows(base).map_err(navigation)?;
+        Ok(PathGoal {
+            poses,
+            frame,
+            follow,
+            max_speed_m_s,
+            admitted,
+        })
     }
 
     /// A navigate_to_pose goal, checked in base_navigation's order.
@@ -398,72 +704,102 @@ impl Admission {
         &self,
         data: &navigate_to_pose::GoalRequestData,
     ) -> Result<(NavigationGoal, Admitted), TargetFailure> {
-        let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
-        let (base, newest) = self.base().map_err(navigation)?;
         let target = &data.target;
-        let stamped = Pose::parse(target.position, target.orientation)
-            .and_then(|pose| {
-                Stamped::parse(
-                    self.placer.frame_of(target.frame.as_deref()),
-                    target.timestamp,
-                    pose,
-                )
-            })
-            .map_err(|e| navigation(rejected(format!("the target: {e}"))))?;
-        let position_tolerance_m =
-            positive("position_tolerance_m", data.position_tolerance_m).map_err(navigation)?;
-        let orientation_tolerance_rad =
-            positive("orientation_tolerance_rad", data.orientation_tolerance_rad)
-                .map_err(navigation)?;
-        let max_speed_m_s = max_speed(data.max_speed_m_s, &base).map_err(navigation)?;
-        let speed_m_s = navigation_speed(max_speed_m_s, &base);
-        let request = |target| NavigationRequest {
-            target,
-            position_tolerance_m,
-            orientation_tolerance_rad,
-            max_speed_m_s,
-            speed_m_s,
+        let poses = [NamedPose {
+            name: PoseName::Target,
+            position: target.position,
+            orientation: target.orientation,
+        }];
+        let ends = Ends {
+            position_tolerance_m: data.position_tolerance_m,
+            orientation_tolerance_rad: data.orientation_tolerance_rad,
+            max_speed_m_s: data.max_speed_m_s,
         };
-        if stamped.frame().as_str() == MAP_FRAME {
-            let target = planar_target(*stamped.value(), MAP_FRAME).map_err(navigation)?;
-            let run = self.map_run(target)?;
-            let admitted = self.follows(base).map_err(navigation)?;
-            let goal = NavigationGoal {
-                request: request(target),
-                frame: RunFrame::Map(run),
-            };
-            return Ok((goal, admitted));
-        }
-        let odom = odometry_frame();
-        let placed = self
-            .placer
-            .place_in_now(&stamped, &odom)
-            .map_err(|e| Unplaced::of("the target", &e))?
-            .value;
-        let target = planar_target(placed, odom.as_str()).map_err(navigation)?;
-        let grid = &self.shared.config.grid;
-        let half_side_m = grid.half_side_m();
+        let goal = self.path_goal(target.frame.as_deref(), target.timestamp, &poses, ends)?;
+        let replan_period_ns = self.shared.config.replan_period_ns;
+        Ok(goal.navigation(PoseNames::Target, replan_period_ns))
+    }
+
+    /// A navigate_through_poses goal, checked as a navigate_to_pose's is,
+    /// each of its poses as the target.
+    pub fn through_poses(
+        &self,
+        data: &navigate_through_poses::GoalRequestData,
+    ) -> Result<(NavigationGoal, Admitted), TargetFailure> {
+        let ends = Ends {
+            position_tolerance_m: data.position_tolerance_m,
+            orientation_tolerance_rad: data.orientation_tolerance_rad,
+            max_speed_m_s: data.max_speed_m_s,
+        };
+        let poses = named_poses!(data.poses);
+        let goal = self.path_goal(data.frame.as_deref(), data.timestamp, &poses, ends)?;
+        let replan_period_ns = self.shared.config.through_poses.replan_period_ns;
+        Ok(goal.navigation(PoseNames::Poses, replan_period_ns))
+    }
+
+    /// A follow_path goal, checked as a navigate_through_poses' is, its
+    /// poses the path.
+    pub fn follow_path(
+        &self,
+        data: &follow_path::GoalRequestData,
+    ) -> Result<(FollowGoal, Admitted), TargetFailure> {
+        let ends = Ends {
+            position_tolerance_m: data.position_tolerance_m,
+            orientation_tolerance_rad: data.orientation_tolerance_rad,
+            max_speed_m_s: data.max_speed_m_s,
+        };
+        let poses = named_poses!(data.poses);
+        let checked = self.path_goal(data.frame.as_deref(), data.timestamp, &poses, ends)?;
+        let goal = FollowGoal {
+            path: Path::new(checked.poses).expect("a goal of at least one pose"),
+            follow: checked.follow,
+            frame: checked.frame,
+        };
+        Ok((goal, checked.admitted))
+    }
+
+    /// A compute_path request, checked as a navigate_through_poses' is up to
+    /// check 5, its `start`, when given, as one more pose: the holds of the
+    /// base do not refuse it.
+    pub fn compute_path(
+        &self,
+        data: &compute_path::GoalRequestData,
+    ) -> Result<ComputeGoal, TargetFailure> {
+        let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
+        let (base, newest) = self.base(Sent::Request).map_err(navigation)?;
+        let start = data.start.as_ref().map(|start| NamedPose {
+            name: PoseName::Start,
+            position: start.position,
+            orientation: start.orientation,
+        });
+        let through = named_poses!(data.poses);
+        let stamped = self
+            .stamped(data.frame.as_deref(), data.timestamp, &through)
+            .map_err(navigation)?;
+        let stamped_start = start
+            .map(|start| self.stamped(data.frame.as_deref(), data.timestamp, &[start]))
+            .transpose()
+            .map_err(navigation)?
+            .unwrap_or_default();
+        let has_start = !stamped_start.is_empty();
+        let all: Vec<(PoseName, Stamped<Pose>)> =
+            stamped.into_iter().chain(stamped_start).collect();
         let base_at = [newest.state.pose.x(), newest.state.pose.y()];
-        if !grid.square_holds(base_at, [target.x(), target.y()]) {
-            return Err(navigation(rejected(format!(
-                "the target, placed in odom at x {} m, y {} m, lies outside the grid of the floor \
-                 centered on the base, {half_side_m} m from it along odom's x and y: send a \
-                 nearer target",
-                target.x(),
-                target.y()
-            ))));
-        }
-        let admitted = self.follows(base).map_err(navigation)?;
-        let goal = NavigationGoal {
-            request: request(target),
-            frame: RunFrame::Odometry,
-        };
-        Ok((goal, admitted))
+        let (mut poses, frame) = self.placed(&all, base_at, Sent::Request)?;
+        let start = has_start.then(|| poses.pop()).flatten();
+        let at = self.fresh(Sent::Request).map_err(navigation)?;
+        Ok(ComputeGoal {
+            start,
+            goals: Goals::new(poses).expect("a request of at least one pose"),
+            frame,
+            base,
+            at,
+        })
     }
 
     /// A spin goal, checked in base_navigation's order.
     pub fn spin(&self, data: &spin::GoalRequestData) -> Result<(SpinRequest, Admitted), Failure> {
-        let (base, _) = self.base()?;
+        let (base, _) = self.base(Sent::Goal)?;
         let angle_rad = finite("angle_rad", data.angle_rad)?;
         let timeout_ns = timeout(data.timeout_s)?;
         let (clockwise, counterclockwise) = base.angular.velocity_range();
@@ -494,7 +830,7 @@ impl Admission {
         speed_m_s: f64,
         timeout_s: f64,
     ) -> Result<(StraightRequest, Admitted), Failure> {
-        let (base, newest) = self.base()?;
+        let (base, newest) = self.base(Sent::Goal)?;
         let distance = positive("distance_m", distance_m)?;
         let speed = positive("speed_m_s", speed_m_s)?;
         let timeout_ns = timeout(timeout_s)?;
@@ -785,7 +1121,7 @@ mod tests {
         );
         if let Ok((goal, _)) = admitted {
             let expected = [1.0 + 0.5_f64.cos(), 2.0 + 0.5_f64.sin()];
-            let target = goal.request.target;
+            let target = goal.request.goals.last();
             assert!(
                 (target.x() - expected[0]).abs() < 1e-9 && (target.y() - expected[1]).abs() < 1e-9,
                 "the target 1 m ahead of the robot frame, in odom: {goal:?}"
@@ -825,7 +1161,7 @@ mod tests {
             },
             None,
         );
-        assert!(stop.ends_with(AFTER_A_HOLD), "{stop}");
+        assert!(stop.ends_with(&after_a_hold(Sent::Goal)), "{stop}");
         let silence = message(
             Causes {
                 hold: Hold::BaseSilence,
@@ -833,7 +1169,7 @@ mod tests {
             },
             None,
         );
-        assert!(silence.ends_with(AFTER_A_HOLD), "{silence}");
+        assert!(silence.ends_with(&after_a_hold(Sent::Goal)), "{silence}");
         let mode = message(
             Causes {
                 hold: Hold::BaseMode,
@@ -938,7 +1274,8 @@ mod tests {
             waiting: c.waiting,
             localized: c.localized,
         };
-        let admitted = map_admission(PlanarPose::new(x, y, 0.0).unwrap(), &state);
+        let target = [(PoseName::Target, PlanarPose::new(x, y, 0.0).unwrap())];
+        let admitted = map_admission(&target, &state, Sent::Goal);
         let refused = admitted
             .as_ref()
             .err()
@@ -952,7 +1289,7 @@ mod tests {
             (Some((K::NotLocalized, message)), _) => {
                 assert!(message.contains(TO_LOCALIZE), "{message}");
                 assert_eq!(
-                    message.contains(SET_INITIAL_POSE_WAITS),
+                    message.contains(&set_initial_pose_waits(Sent::Goal)),
                     c.waiting,
                     "{message}"
                 );
@@ -966,7 +1303,7 @@ mod tests {
                 assert!(message.contains(names), "{message}");
             }
             (Some((K::PreconditionFailed, message)), _) => {
-                assert_eq!(message, SET_INITIAL_POSE_WAITS);
+                assert_eq!(message, set_initial_pose_waits(Sent::Goal));
             }
             (None, Ok(map)) => assert_eq!(
                 map,
@@ -980,12 +1317,66 @@ mod tests {
         }
     }
 
+    // A check of poses in map runs over every pose: a list whose first pose lies
+    // inside the loaded map and a later one outside it is refused with
+    // rejected, naming the first pose outside it.
+    #[test]
+    fn a_later_pose_outside_the_loaded_map_is_rejected_naming_its_place() {
+        let state = MapState {
+            map: Some(LoadedMap {
+                name: "lab".to_string(),
+                cell_size_m: PositiveFinite::parse(0.05).unwrap(),
+                extent: Some(MapExtent::parse([-1.0, 2.0, -3.0, 0.5]).unwrap()),
+            }),
+            waiting: false,
+            localized: true,
+        };
+        let poses = [(0.5, -1.0), (2.5, 0.0), (-5.0, 5.0)]
+            .iter()
+            .enumerate()
+            .map(|(place, &(x, y))| (PoseName::Pose(place), PlanarPose::new(x, y, 0.0).unwrap()))
+            .collect::<Vec<_>>();
+        let refused = map_admission(&poses, &state, Sent::Goal).expect_err("a refusal");
+        assert_eq!(refused.kind, NavigationKind::Goal(FailureKind::Rejected));
+        assert_eq!(
+            refused.message,
+            "poses[1], at x 2.5 m, y 0 m in map, lies outside the loaded map lab, from x -1 m to \
+             2 m and y -3 m to 0.5 m: send a pose inside it"
+        );
+    }
+
+    // A refusal of poses in map that says to send them in another frame names
+    // navigate_to_pose's target, or a list's poses.
+    #[test]
+    fn a_refusal_to_send_poses_in_another_frame_names_the_target_or_the_poses() {
+        let no_extent = LoadedMap {
+            name: "lab".to_string(),
+            cell_size_m: PositiveFinite::parse(0.05).unwrap(),
+            extent: None,
+        };
+        let pose = PlanarPose::new(0.5, -1.0, 0.0).unwrap();
+        for (name, noun) in [(PoseName::Target, "target"), (PoseName::Pose(0), "poses")] {
+            let poses = [(name, pose)];
+            let what_to_send = format!("send the {noun} in odom or the robot frame");
+            let vacant = no_room_map(noun_of_all(&poses)).message;
+            assert!(vacant.ends_with(&what_to_send), "{vacant}");
+            let unmapped = on_the_map(&poses, &no_extent)
+                .expect_err("a refusal")
+                .message;
+            assert!(unmapped.ends_with(&what_to_send), "{unmapped}");
+        }
+    }
+
     // A target off the floor in the map frame is rejected before not_localized,
     // naming the part and what to send: a planar target in map or the robot
     // frame.
     #[test]
     fn a_map_target_off_the_floor_is_rejected_naming_the_part() {
-        let refusal = off_the_floor(&GeometryError::OffFloor { z: 0.2 }, MAP_FRAME);
+        let refusal = off_the_floor(
+            PoseName::Target,
+            &GeometryError::OffFloor { z: 0.2 },
+            MAP_FRAME,
+        );
         assert_eq!(refusal.kind, FailureKind::Rejected);
         assert_eq!(
             refusal.message,
@@ -1027,5 +1418,318 @@ mod tests {
         assert_eq!(timeout(0.0), Ok(None));
         assert_eq!(timeout(1.5), Ok(Some(1_500_000_000)));
         assert!(timeout(-1.0).is_err());
+    }
+
+    /// No cause: every check passes.
+    const NO_CAUSE: Causes = Causes {
+        no_read: false,
+        commanded: false,
+        rejected: false,
+        map: false,
+        silent_link: false,
+        silent_sensor: false,
+        parts_outside: false,
+        hold: Hold::None,
+    };
+
+    const LEVEL: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+
+    /// A navigate_through_poses through `poses`, each a position and an
+    /// orientation in the robot frame.
+    fn through(poses: &[([f64; 3], [f64; 4])]) -> navigate_through_poses::GoalRequestData {
+        navigate_through_poses::GoalRequestData {
+            frame: None,
+            timestamp: None,
+            poses: poses
+                .iter()
+                .map(
+                    |&(position, orientation)| navigate_through_poses::GoalPosesItem {
+                        position,
+                        orientation,
+                    },
+                )
+                .collect(),
+            position_tolerance_m: 0.1,
+            orientation_tolerance_rad: 0.2,
+            max_speed_m_s: 0.0,
+        }
+    }
+
+    /// A follow_path of `poses`, as [`through`] takes them.
+    fn path(poses: &[([f64; 3], [f64; 4])]) -> follow_path::GoalRequestData {
+        follow_path::GoalRequestData {
+            frame: None,
+            timestamp: None,
+            poses: poses
+                .iter()
+                .map(|&(position, orientation)| follow_path::GoalPosesItem {
+                    position,
+                    orientation,
+                })
+                .collect(),
+            position_tolerance_m: 0.1,
+            orientation_tolerance_rad: 0.2,
+            max_speed_m_s: 0.0,
+        }
+    }
+
+    /// A compute_path through `poses`, as [`through`] takes them, from `start`.
+    fn request(
+        poses: &[([f64; 3], [f64; 4])],
+        start: Option<([f64; 3], [f64; 4])>,
+    ) -> compute_path::GoalRequestData {
+        compute_path::GoalRequestData {
+            frame: None,
+            timestamp: None,
+            poses: poses
+                .iter()
+                .map(|&(position, orientation)| compute_path::GoalPosesItem {
+                    position,
+                    orientation,
+                })
+                .collect(),
+            start: start.map(|(position, orientation)| compute_path::GoalStart {
+                position,
+                orientation,
+            }),
+        }
+    }
+
+    /// The kind's name and the message of `refusal`.
+    fn refusal(refusal: TargetFailure) -> (navigate_to_pose::FailureKind, String) {
+        refusal.for_member(navigate_to_pose::FailureKind::parse)
+    }
+
+    // A navigate_through_poses of one pose is admitted as the navigation to
+    // that pose is, but for the name of its pose and its planning period.
+    #[test]
+    fn a_goal_of_one_pose_is_admitted_as_the_navigation_to_it() {
+        let admission = admission(NO_CAUSE);
+        let (to_pose, through_one) = runtime().block_on(async {
+            (
+                admission.navigation(&goal(None, 0.0)).expect("admitted").0,
+                admission
+                    .through_poses(&through(&[([1.0, 0.0, 0.0], LEVEL)]))
+                    .expect("admitted")
+                    .0,
+            )
+        });
+        assert_eq!(through_one.request.names, PoseNames::Poses);
+        assert_eq!(
+            through_one.request.replan_period_ns,
+            admission.shared.config.through_poses.replan_period_ns
+        );
+        let renamed = NavigationGoal {
+            request: NavigationRequest {
+                names: to_pose.request.names,
+                replan_period_ns: to_pose.request.replan_period_ns,
+                ..through_one.request
+            },
+            ..through_one
+        };
+        assert_eq!(renamed, to_pose);
+    }
+
+    // Each check runs over the poses in their order before the next check
+    // starts, so a refusal names the first pose that fails the earliest
+    // check: a pose that is no pose before one off the floor, and one off the
+    // floor before one outside the grid.
+    #[test]
+    fn a_refusal_names_the_first_pose_that_fails_the_earliest_check() {
+        let admission = admission(NO_CAUSE);
+        let near = ([1.0, 0.0, 0.0], LEVEL);
+        let far = ([9.0, 0.0, 0.0], LEVEL);
+        let raised = ([1.0, 0.0, 0.5], LEVEL);
+        let no_pose = ([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 2.0]);
+        let message = |poses: &[([f64; 3], [f64; 4])]| {
+            let refused = runtime()
+                .block_on(async { admission.through_poses(&through(poses)) })
+                .expect_err("a refusal");
+            let (kind, message) = refusal(refused);
+            assert_eq!(kind, navigate_to_pose::FailureKind::Rejected, "{message}");
+            message
+        };
+        let parsed_first = message(&[far, raised, no_pose]);
+        assert!(parsed_first.starts_with("poses[2]: "), "{parsed_first}");
+        let floor_before_grid = message(&[far, near, raised]);
+        assert!(
+            floor_before_grid.starts_with("poses[2]'s position, placed in odom, lies 0.5 m above"),
+            "{floor_before_grid}"
+        );
+        assert!(
+            floor_before_grid.contains("send a pose in odom or the robot frame"),
+            "{floor_before_grid}"
+        );
+        let outside = message(&[near, far]);
+        assert!(
+            outside.starts_with("poses[1], placed in odom at x ")
+                && outside.ends_with("send a nearer pose"),
+            "{outside}"
+        );
+    }
+
+    // A goal or a request with no pose is refused with rejected.
+    #[test]
+    fn a_list_of_no_pose_is_refused_rejected() {
+        let admission = admission(NO_CAUSE);
+        let refused = runtime().block_on(async {
+            [
+                admission.through_poses(&through(&[])).map(|_| ()),
+                admission.follow_path(&path(&[])).map(|_| ()),
+                admission.compute_path(&request(&[], None)).map(|_| ()),
+            ]
+        });
+        for admitted in refused {
+            assert_eq!(
+                refusal(admitted.expect_err("a refusal")),
+                (
+                    navigate_to_pose::FailureKind::Rejected,
+                    "poses holds no pose: send at least one pose".to_string()
+                )
+            );
+        }
+    }
+
+    // A follow_path is admitted with its poses as its path, placed in odom,
+    // and the end its goal gives.
+    #[test]
+    fn a_follow_path_is_admitted_with_its_poses_as_its_path() {
+        let admission = admission(NO_CAUSE);
+        let poses = [([0.5, 0.0, 0.0], LEVEL), ([1.0, 0.0, 0.0], LEVEL)];
+        let (goal, _) = runtime()
+            .block_on(async { admission.follow_path(&path(&poses)) })
+            .expect("admitted");
+        assert_eq!(goal.frame, RunFrame::Odometry);
+        let last = goal.path.poses()[1];
+        let expected = [1.0 + 0.5_f64.cos(), 2.0 + 0.5_f64.sin()];
+        assert!(
+            (last.x() - expected[0]).abs() < 1e-9 && (last.y() - expected[1]).abs() < 1e-9,
+            "the path's last pose 1 m ahead of the robot frame, in odom: {goal:?}"
+        );
+        assert_eq!(goal.path.poses().len(), 2);
+        assert_eq!(goal.follow.position_tolerance_m.get(), 0.1);
+    }
+
+    // A compute_path names its start in a refusal, and takes it out of the
+    // poses it plans through.
+    #[test]
+    fn a_compute_paths_start_is_named_and_kept_apart_from_its_poses() {
+        let admission = admission(NO_CAUSE);
+        let near = ([1.0, 0.0, 0.0], LEVEL);
+        let compute =
+            |start| runtime().block_on(async { admission.compute_path(&request(&[near], start)) });
+        let no_pose = compute(Some(([0.0; 3], [0.0, 0.0, 0.0, 2.0]))).expect_err("a refusal");
+        assert!(refusal(no_pose).1.starts_with("start: "));
+        let far = compute(Some(([9.0, 0.0, 0.0], LEVEL))).expect_err("a refusal");
+        let far = refusal(far).1;
+        assert!(
+            far.starts_with("start, placed in odom at x ") && far.ends_with("send a nearer start"),
+            "{far}"
+        );
+        let with_start = compute(Some(([0.5, 0.0, 0.0], LEVEL))).expect("admitted");
+        assert_eq!(with_start.goals.poses().len(), 1);
+        let start = with_start.start.expect("the request's start");
+        let expected = [1.0 + 0.5 * 0.5_f64.cos(), 2.0 + 0.5 * 0.5_f64.sin()];
+        assert!(
+            (start.x() - expected[0]).abs() < 1e-9 && (start.y() - expected[1]).abs() < 1e-9,
+            "the start 0.5 m ahead of the robot frame, in odom: {start:?}"
+        );
+        let without = compute(None).expect("admitted");
+        assert_eq!((without.start, without.goals.poses().len()), (None, 1));
+    }
+
+    // A hold that refuses a move does not refuse a compute_path, and a
+    // silence of the base or of a sensor refuses both.
+    #[test]
+    fn a_compute_path_is_admitted_under_each_hold_that_refuses_a_move() {
+        let near = [([1.0, 0.0, 0.0], LEVEL)];
+        let kinds = |causes: Causes| {
+            let admission = admission(causes);
+            runtime().block_on(async {
+                let moved = admission
+                    .through_poses(&through(&near))
+                    .err()
+                    .map(|refused| refusal(refused).0);
+                let computed = admission
+                    .compute_path(&request(&near, None))
+                    .err()
+                    .map(|refused| refusal(refused).0);
+                (moved, computed)
+            })
+        };
+        use navigate_to_pose::FailureKind as K;
+        let holds = [
+            Causes {
+                hold: Hold::BaseMode,
+                ..NO_CAUSE
+            },
+            Causes {
+                hold: Hold::RobotStop,
+                ..NO_CAUSE
+            },
+            Causes {
+                parts_outside: true,
+                ..NO_CAUSE
+            },
+        ];
+        for hold in holds {
+            assert_eq!(kinds(hold), (Some(K::PreconditionFailed), None), "{hold:?}");
+        }
+        let silences = [
+            Causes {
+                hold: Hold::BaseSilence,
+                ..NO_CAUSE
+            },
+            Causes {
+                silent_link: true,
+                ..NO_CAUSE
+            },
+            Causes {
+                silent_sensor: true,
+                ..NO_CAUSE
+            },
+        ];
+        for silence in silences {
+            assert_eq!(
+                kinds(silence),
+                (Some(K::ResourceUnavailable), Some(K::ResourceUnavailable)),
+                "{silence:?}"
+            );
+        }
+    }
+
+    // A refusal that says to send again names what its caller sent: a
+    // compute_path's says the request, where a goal's says the goal.
+    #[test]
+    fn a_compute_paths_refusals_name_the_request() {
+        let near = [([1.0, 0.0, 0.0], LEVEL)];
+        let refused = |causes: Causes| {
+            let admission = admission(causes);
+            let refusal = runtime()
+                .block_on(async { admission.compute_path(&request(&near, None)) })
+                .expect_err("a refusal");
+            refusal.for_member(navigate_to_pose::FailureKind::parse).1
+        };
+        let silence = refused(Causes {
+            hold: Hold::BaseSilence,
+            ..NO_CAUSE
+        });
+        assert!(
+            silence.ends_with("send the request again more than 0.6 s after this refusal"),
+            "{silence}"
+        );
+        let commanded = refused(Causes {
+            commanded: true,
+            ..NO_CAUSE
+        });
+        assert!(
+            commanded.contains("a request of base_navigation needs a base that measures"),
+            "{commanded}"
+        );
+        assert_eq!(
+            set_initial_pose_waits(Sent::Request),
+            "room_map's set_initial_pose waits for its scan: send the request again once it \
+             answers"
+        );
     }
 }

@@ -3,15 +3,15 @@
 //! the node's clock, then spawn the control loop, the drive_states listener,
 //! describe_base's reader, the sensors' descriptions, each sensor's intake, the
 //! depth listener and the scan listener, map_grids' and map_poses' listeners
-//! while the room_map link is bound, the four action handlers and clear_grid.
-//! Under a test rig's [`Lockstep`], the listeners and the control loop report
-//! to the rig and the action handlers hand each accepted goal to the control
-//! loop through its start gate; the node [`setup`] assembles has no lockstep.
-//! Every behavior lives in the sibling modules; this is only the assembly. The
-//! setup refuses slots that bind no sensor, and waits for no base, no sensor
-//! and no map: until they answer, a goal waits up to the source timeout and is
-//! refused, naming what it waits for. With the room_map link vacant, no map is
-//! loaded.
+//! while the room_map link is bound, the handlers of the six actions that move
+//! the base, compute_path's and clear_grid's. Under a test rig's [`Lockstep`],
+//! the listeners, the control loop and the planner report to the rig and the
+//! action handlers hand each accepted goal to the control loop through its
+//! start gate; the node [`setup`] assembles has no lockstep. Every behavior
+//! lives in the sibling modules; this is only the assembly. The setup refuses
+//! slots that bind no sensor, and waits for no base, no sensor and no map:
+//! until they answer, a goal waits up to the source timeout and is refused,
+//! naming what it waits for. With the room_map link vacant, no map is loaded.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,7 @@ use crate::actions;
 use crate::admission::{Admission, Shared};
 use crate::base::{self, BaseReads};
 use crate::clock;
+use crate::compute;
 use crate::config::{ConfigError, NavigatorConfig};
 use crate::control::{self, Navigator};
 use crate::follow::{follow_tree, robot_frame};
@@ -165,9 +166,10 @@ async fn assemble(
         sensors: sensors.clone(),
         room: room.clone(),
     };
+    let planner = planner.reporting_to(reporter.clone());
     let navigator = Navigator::new(
         shared.clone(),
-        Planning::new(planner, config.planner, reporter.clone()),
+        Planning::new(planner.clone(), config.planner),
         reporter.clone(),
     );
     let setpoints = drive_setpoints::declare_publisher(&runner).await?;
@@ -271,6 +273,23 @@ async fn assemble(
         admission.clone(),
         events_tx.clone(),
         starts.clone(),
+    ));
+    set.spawn(actions::run_navigate_through_poses(
+        runner.clone(),
+        admission.clone(),
+        events_tx.clone(),
+        starts.clone(),
+    ));
+    set.spawn(actions::run_follow_path(
+        runner.clone(),
+        admission.clone(),
+        events_tx.clone(),
+        starts.clone(),
+    ));
+    set.spawn(compute::run_compute_path(
+        runner.clone(),
+        admission.clone(),
+        planner,
     ));
     set.spawn(actions::run_spin(
         runner.clone(),

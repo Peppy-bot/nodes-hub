@@ -1,32 +1,46 @@
 //! The planner on a task of its own: a navigation asks for a plan from where
-//! the base stands to its goal, in the frame it runs in, the plan runs on a
-//! blocking thread on the grid as it stood at the ask, and the control loop
-//! takes the outcome at the first step after it finished. A navigation in odom
-//! plans on the grid of the floor's occupancy. A navigation in map plans as
-//! Nav2's global cost map composes its layers: the loaded map's newest grid as
-//! the static layer, padded with unknown cells out to the extent the goal was
-//! admitted against, the grid of the floor's obstacles projected onto it, and
-//! the inflation, composed on the blocking thread. A plan still running delays
-//! no step of the controller and the stop, and a step asks for no second plan
-//! while one runs.
+//! the base stands through its goals, in the frame it runs in, the plan runs
+//! on a blocking thread on the grid as it stood at the ask, and the control
+//! loop takes the outcome at the first step after it finished. A compute_path
+//! runs its plan through the same [`Planner`] and awaits it. A plan in odom
+//! runs on the grid of the floor's occupancy, a compute_path's on a copy of
+//! what that grid holds on the square centered on the base ([`PlanSource`]). A
+//! plan in map runs as Nav2's global cost map composes its layers: the loaded
+//! map's newest grid as the static layer, padded with unknown cells out to the
+//! extent its poses were admitted against, the grid of the floor's obstacles
+//! projected onto it, and the inflation, composed on the blocking thread. A
+//! plan still running delays no step of the controller and the stop, and a
+//! step asks for no second plan while one runs.
+//!
+//! The [`Planner`] reports each plan asked of it and each plan's end to the
+//! rig that steps the node ([`crate::lockstep`]).
+//!
+//! A plan the planner refuses fails a navigation and a compute_path with the
+//! kind of its refusal ([`Refusal::kind`]). It, and a plan that could not run,
+//! are told in the caller's words ([`refusal_message`], [`NoPlan::message`]):
+//! the pose by the name its request gives it, and what to send next.
 //!
 //! The [`Planner`] runs each plan at once, or, [`Planner::gated`], once its
 //! [`PlanGate`] lets it start, so a test holds a plan running across as many
 //! steps as it likes.
 
+use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use control_core::planar_pose::PlanarPose;
 use navigation_core::PaddedFootprint;
 use navigation_core::costmap::compose;
-use navigation_core::grid::CostGrid;
+use navigation_core::goals::Goals;
+use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
 use navigation_core::obstacles::ObstacleLayer;
-use navigation_core::planner::{PlanError, PlannerParams, plan};
+use navigation_core::planner::{LegError, PlanError, PlannerParams, plan_through};
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
+use crate::admission::{PoseName, PoseNames};
+use crate::failure::{FailureKind, NavigationKind};
+use crate::follow::MAP_FRAME;
 use crate::lockstep::{Report, Reporter};
 use crate::room_map::{MapGrid, PlanLattice};
 
@@ -67,6 +81,11 @@ impl Path {
             .sum()
     }
 
+    /// The length (m) of the whole path.
+    pub fn length(&self) -> f64 {
+        self.length_from(0)
+    }
+
     /// The length (m) of the path from the robot frame's origin at `pose`:
     /// the distance to the path's pose nearest it, then along the path from
     /// there.
@@ -74,38 +93,203 @@ impl Path {
         let nearest = self.nearest_index(pose);
         self.0[nearest].distance_to(pose) + self.length_from(nearest)
     }
+
+    /// The gap a follow steers in for a base at `pose`, in the path's frame:
+    /// from the pose nearest the base along the whole path, the first of
+    /// equally near poses, to the next, or the last two poses where the last
+    /// is the nearest. It gives the place of the gap's second pose and the two
+    /// poses' distance (m), and none on a path of one pose.
+    pub fn gap_at(&self, pose: PlanarPose) -> Option<(usize, f64)> {
+        let last = self.0.len().checked_sub(1).filter(|&last| last > 0)?;
+        let second = (self.nearest_index(pose) + 1).min(last);
+        Some((second, self.0[second - 1].distance_to(self.0[second])))
+    }
+}
+
+/// The contract's noun for what a caller sent: a goal of an action that moves
+/// the base, or a compute_path's request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Goal,
+    Request,
+}
+
+impl fmt::Display for Sent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Goal => "goal",
+            Self::Request => "request",
+        })
+    }
+}
+
+/// Why a plan gave neither a path nor a refusal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoPlan {
+    /// The plan's grid was not built, for the cause its builder gives: the
+    /// planner did not run.
+    Grid(String),
+    /// The planner's task ended with no outcome.
+    Lost,
+}
+
+impl NoPlan {
+    /// The failure's message for a caller that `sent` a goal or a request.
+    pub fn message(&self, sent: Sent) -> String {
+        match self {
+            Self::Grid(why) => why.clone(),
+            Self::Lost => format!("the planner's task ended with no plan: send the {sent} again"),
+        }
+    }
+}
+
+/// A plan the planner refused: its failure, the leg that failed among the
+/// goals the plan was asked through, the place of that leg's goal among the
+/// poses the caller sent, and the leg's start and goal in the frame the plan
+/// ran in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Refusal {
+    pub error: PlanError,
+    pub leg: usize,
+    pub place: usize,
+    pub from: PlanarPose,
+    pub to: PlanarPose,
+}
+
+impl Refusal {
+    /// The kind the refused plan fails with: `start_in_collision` for the
+    /// first leg's start in collision, `unreachable` for another pose in
+    /// collision, `no_path` for a leg that finds no path, and
+    /// `attempt_failed` for a pose off the grid the plan ran on.
+    pub fn kind(&self) -> NavigationKind {
+        match self.error {
+            PlanError::StartOccupied(_) if self.leg == 0 => NavigationKind::StartInCollision,
+            PlanError::StartOccupied(_) | PlanError::GoalOccupied(_) => NavigationKind::Unreachable,
+            PlanError::NoPath => NavigationKind::NoPath,
+            PlanError::StartOffGrid(_) | PlanError::GoalOffGrid(_) => {
+                FailureKind::AttemptFailed.into()
+            }
+        }
+    }
+}
+
+/// The message of `refusal` in the caller's words: the pose by the name
+/// `names` gives its place, the first leg's start by the name `start` gives
+/// it, a compute_path's `start`, or with none the base, its place in meters in
+/// `frame`, the frame the plan ran in, and what to send, to a caller that
+/// `sent` a goal or a request. `half_side_m` is how far the grid of the floor
+/// reaches from the base.
+pub fn refusal_message(
+    refusal: &Refusal,
+    names: PoseNames,
+    start: Option<PoseName>,
+    sent: Sent,
+    frame: &str,
+    half_side_m: f64,
+) -> String {
+    let to = names.at(refusal.place).to_string();
+    let from = match (refusal.leg, start) {
+        (0, None) => "the base".to_string(),
+        (0, Some(start)) => start.to_string(),
+        _ => names.at(refusal.place - 1).to_string(),
+    };
+    let from_the_base = refusal.leg == 0 && start.is_none();
+    let at = |pose: PlanarPose| format!("at x {} m, y {} m in {frame}", pose.x(), pose.y());
+    let in_map = frame == MAP_FRAME;
+    match refusal.error {
+        PlanError::GoalOccupied(_) => format!(
+            "{to}, {}, stands in collision with an obstacle: send {to} clear of every obstacle",
+            at(refusal.to)
+        ),
+        PlanError::StartOccupied(_) if from_the_base => format!(
+            "the base, {}, stands in collision with an obstacle: move the base clear of every \
+             obstacle, then send the {sent} again",
+            at(refusal.from)
+        ),
+        PlanError::StartOccupied(_) if refusal.leg == 0 => format!(
+            "start, {}, stands in collision with an obstacle: send a start clear of every \
+             obstacle, or leave start out to plan from the base",
+            at(refusal.from)
+        ),
+        PlanError::StartOccupied(_) => format!(
+            "{from}, {}, stands in collision with an obstacle: send {from} clear of every obstacle",
+            at(refusal.from)
+        ),
+        PlanError::NoPath if from_the_base => format!(
+            "no path joins the base to {to} around the obstacles: send {to} where the base can \
+             reach it"
+        ),
+        PlanError::NoPath => format!(
+            "no path joins {from} to {to} around the obstacles: send {to} where the base can \
+             reach it from {from}"
+        ),
+        PlanError::StartOffGrid(_) if from_the_base && in_map => format!(
+            "the base, {}, lies outside the grid the plan ran on: move the base inside the loaded \
+             map, then send the {sent} again",
+            at(refusal.from)
+        ),
+        PlanError::StartOffGrid(_) if from_the_base => format!(
+            "the base, {}, lies outside the grid the plan ran on: send the {sent} again",
+            at(refusal.from)
+        ),
+        PlanError::StartOffGrid(_) => {
+            off_grid(&from, at(refusal.from), names, sent, in_map, half_side_m)
+        }
+        PlanError::GoalOffGrid(_) => {
+            off_grid(&to, at(refusal.to), names, sent, in_map, half_side_m)
+        }
+    }
+}
+
+/// The message of a pose `name` that lies off the grid its plan ran on, `at`
+/// its place.
+fn off_grid(
+    name: &str,
+    at: String,
+    names: PoseNames,
+    sent: Sent,
+    in_map: bool,
+    half_side_m: f64,
+) -> String {
+    if in_map {
+        return format!(
+            "{name}, {at}, lies outside the grid the plan ran on: send {name} inside the loaded map"
+        );
+    }
+    let advice = match (sent, names) {
+        (Sent::Request, _) => "send poses within that reach of the base, or send them in map",
+        (Sent::Goal, PoseNames::Target) => {
+            "send a target that stays within that reach of the base as it drives, or send it in map"
+        }
+        (Sent::Goal, PoseNames::Poses) => {
+            "send poses that stay within that reach of the base as it drives, or send them in map"
+        }
+    };
+    format!(
+        "{name}, {at}, lies outside the grid of the floor, which reaches {half_side_m} m from the \
+         base: {advice}"
+    )
 }
 
 /// What a plan found.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Planned {
     Path(Path),
-    /// Why the planner found no path.
-    Refused(PlanError),
-    /// Why the plan's grid was not built: the planner did not run.
-    GridRefused(String),
-    /// The planner's task ended with no outcome.
-    Lost,
+    /// The planner found no path.
+    Refused(Refusal),
+    /// No plan ran to an outcome.
+    CouldNotRun(NoPlan),
 }
 
-impl From<Result<Vec<PlanarPose>, PlanError>> for Planned {
-    /// What the planner's outcome found: its path runs from the start's cell
-    /// to the goal, so it holds a pose.
-    fn from(outcome: Result<Vec<PlanarPose>, PlanError>) -> Self {
-        match outcome {
-            Ok(poses) => Self::Path(Path::new(poses).expect("the planner's path holds a pose")),
-            Err(refusal) => Self::Refused(refusal),
-        }
-    }
-}
-
-/// A navigation's ask for a plan: its number, and the start and the goal in
-/// the frame the navigation runs in.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A navigation's ask for a plan: its number, the start and the goals left in
+/// the frame the navigation runs in, and the place of the first of those
+/// goals among the poses the caller sent.
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlanRequest {
     pub id: u64,
     pub start: PlanarPose,
-    pub goal: PlanarPose,
+    pub goals: Goals,
+    pub first_place: usize,
 }
 
 /// The layers of a plan of a navigation in map: the lattice that holds the
@@ -132,6 +316,21 @@ impl MapLayers {
         compose(saved.as_ref(), &self.obstacles, Some(&self.inflation))
             .map_err(|e| format!("the plan's grid: {e}"))
     }
+}
+
+/// What a plan reads of the grid of the floor: its occupancy in odom, for a
+/// plan in odom, and its obstacles on a grid in map, for a plan in map.
+pub trait PlanSource {
+    /// The grid of the floor's occupancy, or why it gives none.
+    fn floor(&self) -> Result<Arc<CostGrid>, String>;
+
+    /// The obstacles the grid of the floor holds on a grid of `geometry` in
+    /// map, odom placed in map at `map_from_odom`, or why it gives none.
+    fn obstacles_on(
+        &self,
+        map_from_odom: PlanarPose,
+        geometry: GridGeometry,
+    ) -> Result<ObstacleLayer, String>;
 }
 
 /// The grid a plan runs on.
@@ -163,11 +362,64 @@ pub struct PlanDone {
     pub map_grid: Option<Arc<CostGrid>>,
 }
 
-/// What a plan's task hands the control loop: what the plan found, and the
-/// grid in map it ran on for a navigation in map.
-struct Outcome {
-    planned: Planned,
-    map_grid: Option<Arc<CostGrid>>,
+/// What a plan's task hands its caller: what the plan found, and the grid in
+/// map it ran on for a plan in map.
+pub(crate) struct Outcome {
+    pub planned: Planned,
+    pub map_grid: Option<Arc<CostGrid>>,
+}
+
+impl Outcome {
+    /// The outcome of a plan whose grid was not built for `why`.
+    fn grid_not_built(why: String) -> Self {
+        Self {
+            planned: Planned::CouldNotRun(NoPlan::Grid(why)),
+            map_grid: None,
+        }
+    }
+
+    /// The outcome of a plan whose task ended with no outcome.
+    pub(crate) fn lost() -> Self {
+        Self {
+            planned: Planned::CouldNotRun(NoPlan::Lost),
+            map_grid: None,
+        }
+    }
+}
+
+/// The plan from `start` through `goals` on `grid`, for a base of
+/// `footprint`: what it found, and for a plan in map the grid it ran on.
+/// `first_place` is the place of the first of `goals` among the poses the
+/// caller sent.
+pub(crate) fn planned(
+    grid: PlanGrid,
+    footprint: &PaddedFootprint,
+    start: PlanarPose,
+    goals: &Goals,
+    first_place: usize,
+    params: &PlannerParams,
+) -> Outcome {
+    let in_map = matches!(grid, PlanGrid::Map(_));
+    let costs = match grid.costs() {
+        Ok(costs) => costs,
+        Err(why) => return Outcome::grid_not_built(why),
+    };
+    let planned = match plan_through(&costs, footprint, start, goals, params) {
+        Ok(poses) => Planned::Path(Path::new(poses).expect("the planner's path holds a pose")),
+        Err(LegError { leg, error }) => Planned::Refused(Refusal {
+            error,
+            leg,
+            place: first_place + leg,
+            from: leg
+                .checked_sub(1)
+                .map_or(start, |before| goals.poses()[before]),
+            to: goals.poses()[leg],
+        }),
+    };
+    Outcome {
+        planned,
+        map_grid: in_map.then_some(costs),
+    }
 }
 
 /// The gate a gated planner waits at before each plan: each permit lets one
@@ -175,7 +427,7 @@ struct Outcome {
 #[derive(Clone, Debug)]
 pub struct PlanGate {
     permits: Arc<Semaphore>,
-    asked: Arc<AtomicUsize>,
+    asked: Arc<watch::Sender<usize>>,
 }
 
 impl PlanGate {
@@ -184,17 +436,33 @@ impl PlanGate {
         self.permits.add_permits(plans);
     }
 
-    /// How many plans were asked of the planner, each counted when the
-    /// control loop asks it.
+    /// How many plans were asked of the planner, each counted when its
+    /// caller asks it.
     pub fn asked(&self) -> usize {
-        self.asked.load(Ordering::SeqCst)
+        *self.asked.borrow()
+    }
+
+    /// Waits until `count` plans were asked of the planner.
+    pub async fn asked_reaches(&self, count: usize) {
+        self.asked
+            .subscribe()
+            .wait_for(|&asked| asked >= count)
+            .await
+            .expect("the gate holds the count's sender");
+    }
+
+    fn count_asked(&self) {
+        self.asked.send_modify(|asked| *asked += 1);
     }
 }
 
-/// How the node runs its plans: at once, or each once its gate lets it.
+/// How the node runs its plans: at once, or each once its gate lets it. It
+/// reports each plan asked of it, and each plan's end, to the rig that steps
+/// the node.
 #[derive(Clone, Debug, Default)]
 pub struct Planner {
     gate: Option<PlanGate>,
+    reporter: Reporter,
 }
 
 impl Planner {
@@ -203,14 +471,81 @@ impl Planner {
     pub fn gated() -> (Self, PlanGate) {
         let gate = PlanGate {
             permits: Arc::new(Semaphore::new(0)),
-            asked: Arc::default(),
+            asked: Arc::new(watch::Sender::new(0)),
         };
         (
             Self {
                 gate: Some(gate.clone()),
+                reporter: Reporter::default(),
             },
             gate,
         )
+    }
+
+    /// This planner, reporting to `reporter`.
+    pub(crate) fn reporting_to(self, reporter: Reporter) -> Self {
+        Self { reporter, ..self }
+    }
+
+    /// Counts a plan asked: on the gate of a gated planner, and to the rig
+    /// that steps the node.
+    fn count_asked(&self) {
+        if let Some(gate) = &self.gate {
+            gate.count_asked();
+        }
+        self.reporter.report(|| Report::PlanAsked);
+    }
+
+    /// Start the plan from `start` through `goals` for a base of
+    /// `footprint`, on the grid that `grid` builds: counted as asked at once,
+    /// then run on a task of its own, on a blocking thread once a gated
+    /// planner's gate lets it start. The receiver gives what the plan found,
+    /// and closes with nothing when the plan's task ended with no outcome.
+    /// The plan's end is reported once its outcome is sent.
+    pub(crate) fn start(
+        &self,
+        grid: impl FnOnce() -> Result<PlanGrid, String> + Send + 'static,
+        footprint: PaddedFootprint,
+        start: PlanarPose,
+        goals: Goals,
+        first_place: usize,
+        params: PlannerParams,
+    ) -> oneshot::Receiver<Outcome> {
+        self.count_asked();
+        let (sender, outcome) = oneshot::channel();
+        let gate = self.gate.clone();
+        let reporter = self.reporter.clone();
+        tokio::spawn(async move {
+            let let_start = match gate {
+                Some(gate) => gate
+                    .permits
+                    .acquire_owned()
+                    .await
+                    .map(OwnedSemaphorePermit::forget),
+                None => Ok(()),
+            };
+            if let_start.is_ok() {
+                let found = tokio::task::spawn_blocking(move || match grid() {
+                    Ok(grid) => planned(grid, &footprint, start, &goals, first_place, &params),
+                    Err(why) => Outcome::grid_not_built(why),
+                })
+                .await;
+                if let Ok(found) = found {
+                    let _ = sender.send(found);
+                }
+            }
+            reporter.report(|| Report::PlanEnded);
+        });
+        outcome
+    }
+
+    /// A plan asked and ended at once, its grid not built for `why`.
+    fn refused(&self, why: String) -> oneshot::Receiver<Outcome> {
+        self.count_asked();
+        let (sender, outcome) = oneshot::channel();
+        let _ = sender.send(Outcome::grid_not_built(why));
+        self.reporter.report(|| Report::PlanEnded);
+        outcome
     }
 }
 
@@ -220,64 +555,35 @@ struct Pending {
     outcome: oneshot::Receiver<Outcome>,
 }
 
-/// The control loop's planning: the planner, its settings, the plan running,
-/// and where it reports each plan asked for and each plan's end.
+/// The control loop's planning: the planner, its settings, and the plan
+/// running.
 pub struct Planning {
     planner: Planner,
     params: PlannerParams,
     pending: Option<Pending>,
-    reporter: Reporter,
 }
 
 impl Planning {
-    /// The planning of `planner` with `params`, reporting to `reporter`.
-    pub fn new(planner: Planner, params: PlannerParams, reporter: Reporter) -> Self {
+    /// The planning of `planner` with `params`.
+    pub fn new(planner: Planner, params: PlannerParams) -> Self {
         Self {
             planner,
             params,
             pending: None,
-            reporter,
         }
     }
 
     /// Start the plan of `request` on `grid` for a base of `footprint`, in
     /// place of a plan that still runs, whose outcome no step takes.
     pub fn start(&mut self, request: PlanRequest, grid: PlanGrid, footprint: PaddedFootprint) {
-        self.count_asked();
-        let (sender, outcome) = oneshot::channel();
-        let gate = self.planner.gate.clone();
-        let params = self.params;
-        let in_map = matches!(grid, PlanGrid::Map(_));
-        let reporter = self.reporter.clone();
-        tokio::spawn(async move {
-            if let Some(gate) = gate {
-                let Ok(permit) = gate.permits.acquire().await else {
-                    return;
-                };
-                permit.forget();
-            }
-            let outcome = tokio::task::spawn_blocking(move || match grid.costs() {
-                Ok(costs) => Outcome {
-                    planned: Planned::from(plan(
-                        &costs,
-                        &footprint,
-                        request.start,
-                        request.goal,
-                        &params,
-                    )),
-                    map_grid: in_map.then_some(costs),
-                },
-                Err(why) => Outcome {
-                    planned: Planned::GridRefused(why),
-                    map_grid: None,
-                },
-            })
-            .await;
-            if let Ok(outcome) = outcome {
-                let _ = sender.send(outcome);
-            }
-            reporter.report(|| Report::PlanEnded);
-        });
+        let outcome = self.planner.start(
+            move || Ok(grid),
+            footprint,
+            request.start,
+            request.goals,
+            request.first_place,
+            self.params,
+        );
         self.pending = Some(Pending {
             id: request.id,
             outcome,
@@ -287,16 +593,9 @@ impl Planning {
     /// Finish the plan of `request` at once, its grid not built for `why`, in
     /// place of a plan that still runs, whose outcome no step takes.
     pub fn refuse(&mut self, request: PlanRequest, why: String) {
-        self.count_asked();
-        let (sender, outcome) = oneshot::channel();
-        let _ = sender.send(Outcome {
-            planned: Planned::GridRefused(why),
-            map_grid: None,
-        });
-        self.reporter.report(|| Report::PlanEnded);
         self.pending = Some(Pending {
             id: request.id,
-            outcome,
+            outcome: self.planner.refused(why),
         });
     }
 
@@ -305,10 +604,7 @@ impl Planning {
         let pending = self.pending.as_mut()?;
         let Outcome { planned, map_grid } = match pending.outcome.try_recv() {
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Closed) => Outcome {
-                planned: Planned::Lost,
-                map_grid: None,
-            },
+            Err(TryRecvError::Closed) => Outcome::lost(),
             Ok(outcome) => outcome,
         };
         let id = pending.id;
@@ -318,15 +614,6 @@ impl Planning {
             planned,
             map_grid,
         })
-    }
-
-    /// Counts a plan asked: on the gate of a gated planner, and to the rig
-    /// that steps the node.
-    fn count_asked(&self) {
-        if let Some(gate) = &self.planner.gate {
-            gate.asked.fetch_add(1, Ordering::SeqCst);
-        }
-        self.reporter.report(|| Report::PlanAsked);
     }
 
     /// Forget the plan running: no step takes its outcome.
@@ -339,9 +626,12 @@ impl Planning {
 mod tests {
     use super::*;
 
+    use std::future::Future;
+    use std::task::{Context, Waker};
     use std::time::{Duration, SystemTime};
 
     use control_core::positive_finite::PositiveFinite;
+    use navigation_core::grid::{Cell, FREE, GridGeometry, LETHAL};
     use navigation_core::saved_grid::MapExtent;
     use peppygen::consumed_topics::room_map::map_grids;
 
@@ -379,7 +669,8 @@ mod tests {
         PlanRequest {
             id,
             start: PlanarPose::IDENTITY,
-            goal: PlanarPose::new(1.0, 0.0, 0.0).expect("a goal"),
+            goals: Goals::one(PlanarPose::new(1.0, 0.0, 0.0).expect("a goal")),
+            first_place: 0,
         }
     }
 
@@ -399,7 +690,8 @@ mod tests {
     async fn a_gated_plan_finishes_only_once_released() {
         let (planner, gate) = Planner::gated();
         let (lockstep, mut rig) = Lockstep::paired();
-        let mut planning = Planning::new(planner, config().planner, lockstep.reporter.clone());
+        let planner = planner.reporting_to(lockstep.reporter.clone());
+        let mut planning = Planning::new(planner, config().planner);
         let occupancy = grid().occupancy().expect("an occupancy");
         planning.start(
             request(7),
@@ -440,7 +732,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_new_plan_replaces_the_one_running() {
         let (planner, gate) = Planner::gated();
-        let mut planning = Planning::new(planner, config().planner, Reporter::default());
+        let mut planning = Planning::new(planner, config().planner);
         let occupancy = grid().occupancy().expect("an occupancy");
         planning.start(
             request(1),
@@ -517,11 +809,12 @@ mod tests {
             obstacles,
             inflation: base(1.0).inflation,
         };
-        let mut planning = Planning::new(Planner::default(), config().planner, Reporter::default());
+        let mut planning = Planning::new(Planner::default(), config().planner);
         let across = PlanRequest {
             id: 4,
             start: PlanarPose::new(0.5, 0.5, 0.0).unwrap(),
-            goal: PlanarPose::new(3.5, 0.5, 0.0).unwrap(),
+            goals: Goals::one(PlanarPose::new(3.5, 0.5, 0.0).unwrap()),
+            first_place: 0,
         };
         planning.start(
             across,
@@ -553,11 +846,8 @@ mod tests {
     #[test]
     fn a_plan_whose_grid_was_not_built_finishes_refused() {
         let (lockstep, mut rig) = Lockstep::paired();
-        let mut planning = Planning::new(
-            Planner::default(),
-            config().planner,
-            lockstep.reporter.clone(),
-        );
+        let planner = Planner::default().reporting_to(lockstep.reporter.clone());
+        let mut planning = Planning::new(planner, config().planner);
         planning.refuse(request(3), "the extent spans too many cells".to_string());
         assert_eq!(rig.try_next_report(), Some(Report::PlanAsked));
         assert_eq!(rig.try_next_report(), Some(Report::PlanEnded));
@@ -565,9 +855,292 @@ mod tests {
             planning.finished(),
             Some(PlanDone {
                 id: 3,
-                planned: Planned::GridRefused("the extent spans too many cells".to_string()),
+                planned: Planned::CouldNotRun(NoPlan::Grid(
+                    "the extent spans too many cells".to_string(),
+                )),
                 map_grid: None,
             })
         );
+    }
+
+    /// A free grid of 8 by 8 cells of 1 m from the origin, with `lethal` cells occupied.
+    fn cells(lethal: &[[f64; 2]]) -> CostGrid {
+        let geometry =
+            GridGeometry::new(8, 8, PositiveFinite::parse(1.0).unwrap(), [0.0; 2]).unwrap();
+        let occupied: Vec<Cell> = lethal
+            .iter()
+            .map(|&point| geometry.cell_of(point).expect("a point on the grid"))
+            .collect();
+        let costs = geometry
+            .cells()
+            .map(|cell| {
+                if occupied.contains(&cell) {
+                    LETHAL
+                } else {
+                    FREE
+                }
+            })
+            .collect();
+        CostGrid::from_costs(geometry, costs).expect("a cost a cell")
+    }
+
+    fn pose(x: f64, y: f64) -> PlanarPose {
+        PlanarPose::new(x, y, 0.0).unwrap()
+    }
+
+    // The gap a follow steers in runs from the path's pose nearest the base to
+    // the next: before a gap's middle that gap, after the middle of a gap
+    // that is not the last the next gap, and in the last gap the last two
+    // poses on both sides of its middle. A path of one pose has no gap.
+    #[test]
+    fn the_gap_at_a_base_runs_from_the_nearest_pose_to_the_next() {
+        let path = Path::new(vec![
+            pose(0.0, 0.0),
+            pose(1.0, 0.0),
+            pose(2.5, 0.0),
+            pose(3.0, 0.0),
+        ])
+        .expect("four poses");
+        assert_eq!(path.gap_at(pose(0.25, 0.0)), Some((1, 1.0)));
+        assert_eq!(path.gap_at(pose(0.75, 0.0)), Some((2, 1.5)));
+        assert_eq!(path.gap_at(pose(2.625, 0.0)), Some((3, 0.5)));
+        assert_eq!(path.gap_at(pose(2.875, 0.0)), Some((3, 0.5)));
+        assert_eq!(path.length(), 3.0);
+        let one = Path::new(vec![pose(1.0, 0.0)]).expect("one pose");
+        assert_eq!(one.gap_at(pose(0.0, 0.0)), None);
+    }
+
+    // A plan through goals that the planner refuses gives the leg that failed,
+    // the place of that leg's goal among the poses the caller sent, and the
+    // leg's start and goal: the plan's start for the first leg, and the goal
+    // before for a later one.
+    #[test]
+    fn a_refused_plan_gives_its_leg_its_place_and_its_poses() {
+        let (start, first, second) = (pose(0.5, 0.5), pose(3.5, 0.5), pose(6.5, 6.5));
+        let goals = Goals::new(vec![first, second]).expect("two goals");
+        let through = |lethal: &[[f64; 2]]| {
+            planned(
+                PlanGrid::Floor(Arc::new(cells(lethal))),
+                &base(1.0).padded_footprint,
+                start,
+                &goals,
+                2,
+                &config().planner,
+            )
+            .planned
+        };
+        let cell = |point: [f64; 2]| cells(&[]).geometry().cell_of(point).unwrap();
+        assert_eq!(
+            through(&[[6.5, 6.5]]),
+            Planned::Refused(Refusal {
+                error: PlanError::GoalOccupied(cell([6.5, 6.5])),
+                leg: 1,
+                place: 3,
+                from: first,
+                to: second,
+            })
+        );
+        assert_eq!(
+            through(&[[0.5, 0.5]]),
+            Planned::Refused(Refusal {
+                error: PlanError::StartOccupied(cell([0.5, 0.5])),
+                leg: 0,
+                place: 2,
+                from: start,
+                to: first,
+            })
+        );
+        assert!(matches!(through(&[]), Planned::Path(_)));
+    }
+
+    // A refused plan fails with start_in_collision for the first leg's start
+    // in collision, unreachable for another pose in collision, no_path for a
+    // leg that finds no path, and attempt_failed for a pose off the grid.
+    #[test]
+    fn a_refused_plan_fails_with_the_kind_of_its_refusal() {
+        let cell = cells(&[]).geometry().cell_of([0.5, 0.5]).unwrap();
+        let kind = |error, leg| {
+            Refusal {
+                error,
+                leg,
+                place: leg,
+                from: pose(0.0, 0.0),
+                to: pose(1.5, 2.0),
+            }
+            .kind()
+        };
+        let off_grid = NavigationKind::Goal(FailureKind::AttemptFailed);
+        assert_eq!(
+            kind(PlanError::StartOccupied(cell), 0),
+            NavigationKind::StartInCollision
+        );
+        assert_eq!(
+            kind(PlanError::StartOccupied(cell), 1),
+            NavigationKind::Unreachable
+        );
+        for leg in [0, 1] {
+            assert_eq!(
+                kind(PlanError::GoalOccupied(cell), leg),
+                NavigationKind::Unreachable
+            );
+            assert_eq!(kind(PlanError::NoPath, leg), NavigationKind::NoPath);
+            assert_eq!(kind(PlanError::StartOffGrid([0.0, 0.0]), leg), off_grid);
+            assert_eq!(kind(PlanError::GoalOffGrid([1.5, 2.0]), leg), off_grid);
+        }
+    }
+
+    // Each failure of a plan reaches the caller in its own words: the pose by
+    // its name, its place in meters in the frame the plan ran in, and what to
+    // send.
+    #[test]
+    fn a_refusals_message_names_the_pose_its_place_and_what_to_send() {
+        let cell = cells(&[]).geometry().cell_of([0.5, 0.5]).unwrap();
+        let refusal = |error, leg, place| Refusal {
+            error,
+            leg,
+            place,
+            from: pose(0.0, 0.0),
+            to: pose(1.5, 2.0),
+        };
+        let message = |refusal: Refusal, names, start, sent, frame| {
+            refusal_message(&refusal, names, start, sent, frame, 2.5)
+        };
+        use PoseNames::{Poses, Target};
+        use Sent::{Goal, Request};
+        // The first leg starts at the base, or at a compute_path's start.
+        const BASE: Option<PoseName> = None;
+        const START: Option<PoseName> = Some(PoseName::Start);
+        let occupied = refusal(PlanError::GoalOccupied(cell), 0, 2);
+        assert_eq!(
+            message(occupied, Poses, BASE, Goal, "map"),
+            "poses[2], at x 1.5 m, y 2 m in map, stands in collision with an obstacle: send \
+             poses[2] clear of every obstacle"
+        );
+        assert_eq!(
+            message(occupied, Target, BASE, Goal, "odom"),
+            "the target, at x 1.5 m, y 2 m in odom, stands in collision with an obstacle: send \
+             the target clear of every obstacle"
+        );
+        let start_occupied = refusal(PlanError::StartOccupied(cell), 0, 0);
+        assert_eq!(
+            message(start_occupied, Target, BASE, Goal, "odom"),
+            "the base, at x 0 m, y 0 m in odom, stands in collision with an obstacle: move the \
+             base clear of every obstacle, then send the goal again"
+        );
+        assert_eq!(
+            message(start_occupied, Poses, START, Request, "odom"),
+            "start, at x 0 m, y 0 m in odom, stands in collision with an obstacle: send a start \
+             clear of every obstacle, or leave start out to plan from the base"
+        );
+        // A later leg starts at the pose before its goal.
+        assert_eq!(
+            message(
+                refusal(PlanError::StartOccupied(cell), 1, 3),
+                Poses,
+                BASE,
+                Goal,
+                "odom"
+            ),
+            "poses[2], at x 0 m, y 0 m in odom, stands in collision with an obstacle: send \
+             poses[2] clear of every obstacle"
+        );
+        // The first leg of a plan asked after two poses were dropped starts at the base.
+        assert_eq!(
+            message(refusal(PlanError::NoPath, 0, 2), Poses, BASE, Goal, "odom"),
+            "no path joins the base to poses[2] around the obstacles: send poses[2] where the \
+             base can reach it"
+        );
+        assert_eq!(
+            message(refusal(PlanError::NoPath, 1, 3), Poses, BASE, Goal, "odom"),
+            "no path joins poses[2] to poses[3] around the obstacles: send poses[3] where the \
+             base can reach it from poses[2]"
+        );
+        assert_eq!(
+            message(
+                refusal(PlanError::NoPath, 0, 0),
+                Poses,
+                START,
+                Request,
+                "odom"
+            ),
+            "no path joins start to poses[0] around the obstacles: send poses[0] where the base \
+             can reach it from start"
+        );
+        let off_grid = refusal(PlanError::GoalOffGrid([1.5, 2.0]), 1, 1);
+        assert_eq!(
+            message(off_grid, Poses, BASE, Goal, "odom"),
+            "poses[1], at x 1.5 m, y 2 m in odom, lies outside the grid of the floor, which \
+             reaches 2.5 m from the base: send poses that stay within that reach of the base as \
+             it drives, or send them in map"
+        );
+        assert_eq!(
+            message(off_grid, Target, BASE, Goal, "odom"),
+            "the target, at x 1.5 m, y 2 m in odom, lies outside the grid of the floor, which \
+             reaches 2.5 m from the base: send a target that stays within that reach of the base \
+             as it drives, or send it in map"
+        );
+        assert_eq!(
+            message(off_grid, Poses, START, Request, "odom"),
+            "poses[1], at x 1.5 m, y 2 m in odom, lies outside the grid of the floor, which \
+             reaches 2.5 m from the base: send poses within that reach of the base, or send them \
+             in map"
+        );
+        assert_eq!(
+            message(off_grid, Poses, BASE, Goal, "map"),
+            "poses[1], at x 1.5 m, y 2 m in map, lies outside the grid the plan ran on: send \
+             poses[1] inside the loaded map"
+        );
+        let base_off_grid = refusal(PlanError::StartOffGrid([0.0, 0.0]), 0, 0);
+        assert_eq!(
+            message(base_off_grid, Poses, BASE, Request, "map"),
+            "the base, at x 0 m, y 0 m in map, lies outside the grid the plan ran on: move the \
+             base inside the loaded map, then send the request again"
+        );
+        assert_eq!(
+            message(base_off_grid, Poses, BASE, Goal, "odom"),
+            "the base, at x 0 m, y 0 m in odom, lies outside the grid the plan ran on: send the \
+             goal again"
+        );
+    }
+
+    // A plan that could not run gives its cause: the grid's own, or the lost
+    // task's with what to send.
+    #[test]
+    fn a_plan_that_could_not_run_gives_its_cause() {
+        assert_eq!(
+            NoPlan::Lost.message(Sent::Goal),
+            "the planner's task ended with no plan: send the goal again"
+        );
+        assert_eq!(
+            NoPlan::Lost.message(Sent::Request),
+            "the planner's task ended with no plan: send the request again"
+        );
+        let cause = "the grid of the floor waits for describe_base".to_string();
+        assert_eq!(NoPlan::Grid(cause.clone()).message(Sent::Goal), cause);
+    }
+
+    // The gate's count of plans asked can be awaited: the wait for two plans
+    // is pending after one, and ends at the second, with no plan let start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_gates_count_of_plans_asked_can_be_awaited() {
+        let (planner, gate) = Planner::gated();
+        let mut planning = Planning::new(planner, config().planner);
+        let occupancy = grid().occupancy().expect("an occupancy");
+        let start = |planning: &mut Planning, id| {
+            planning.start(
+                request(id),
+                PlanGrid::Floor(occupancy.clone()),
+                base(1.0).padded_footprint,
+            );
+        };
+        start(&mut planning, 1);
+        let two_asked = gate.asked_reaches(2);
+        tokio::pin!(two_asked);
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(two_asked.as_mut().poll(&mut context).is_pending());
+        start(&mut planning, 2);
+        two_asked.await;
+        assert_eq!(gate.asked(), 2);
+        assert_eq!(planning.finished(), None, "the gate holds both plans");
     }
 }
