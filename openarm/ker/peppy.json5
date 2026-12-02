@@ -17,8 +17,9 @@
         // which clamp the streamed joints. The node asks for it once its setup has
         // returned, until the robot's initializer answers, and reads the KER only
         // then. Its arms, in order, are the ones this node streams: left_arm with
-        // left_gripper and right_arm with right_gripper, seven joints each; a model
-        // of another shape ends the node naming the models of this one.
+        // left_gripper and right_arm with right_gripper, seven joints each, on a
+        // fixed body; a model of another shape ends the node naming the models of
+        // this one.
         { name: "robot_identity", tag: "v1", link_id: "robot_identity" },
       ],
       pairings: [
