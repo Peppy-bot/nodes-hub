@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use arm_control_core::failure::PathFailure;
 use arm_control_core::lift::{LiftContext, LiftGoal};
-use arm_control_core::planner::GoalEnd;
+use arm_control_core::planner::{GoalEnd, goal_end};
 use control_core::sync::lock_ignoring_poison;
 use peppygen::exposed_actions::lift_motion::move_lift;
 use peppygen::{NodeRunner, Result};
@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tracing::error;
 
 use crate::clock;
-use crate::generated::{Generated, goal_end};
+use crate::generated::Generated;
 use crate::lift::admission::{self, Admitted, LiftAdmission};
 
 impl LiftContext for Generated<move_lift::GoalContext> {

@@ -2,135 +2,15 @@
 //! gripper move admission ([`arm_control_core::actions::gripper`]): it gives
 //! the admission its generated request's fields, answers the admission's
 //! refusal in its member's failure kinds, and hands an admitted goal to the
-//! coordinator with its generated context, which the coordinator ends
-//! ([`MoveGripperContext`]).
+//! coordinator with its generated context, which the coordinator ends.
 
-use std::sync::{Arc, Mutex};
-
-use arm_control_core::actions::gripper::{
-    GripperGoalFields, GripperGoalRequest, gripper_goal_request,
-};
-use arm_control_core::actions::{GRIPPER_WORDS, admit_limb};
-use arm_control_core::failure::{Failure, FailureKind};
-use arm_control_core::gripper_move::{EffortCap, GripperGoal, GripperReply, MoveGripperContext};
-use arm_control_core::liveness::SharedReadiness;
-use arm_control_core::planner::GoalEnd;
-use arm_control_core::robot::ARMS;
-use arm_control_core::streams::LeaderActivity;
-use control_core::move_slot::MoveSlot;
-use control_core::sync::lock_ignoring_poison;
 use peppygen::exposed_actions::limb_motion::move_gripper;
-use peppygen::{NodeRunner, Result};
-use robot_description::PerArm;
-use tokio::sync::mpsc;
-use tracing::error;
 
-use crate::generated::{Generated, goal_end};
+use crate::generated::Generated;
 
-/// The fields of a `move_gripper` goal, as the admission takes them.
-fn gripper_goal_fields(d: &move_gripper::GoalRequestData) -> GripperGoalFields<'_> {
-    GripperGoalFields {
-        gripper_name: &d.gripper_name,
-        opening: d.opening,
-        max_effort: d.max_effort,
-        settle_timeout_s: d.settle_timeout_s,
-    }
-}
-
-impl MoveGripperContext for Generated<move_gripper::GoalContext> {
-    fn cancel_reason(&self) -> Option<String> {
-        self.0
-            .cancel_cause()
-            .map(|cause| cause.reason().to_string())
-    }
-
-    fn complete(&self, settled: bool, final_opening: f64, action_time_s: f64) -> GoalEnd<'_> {
-        goal_end(self.0.complete(settled, final_opening, action_time_s))
-    }
-
-    fn complete_cancelled(
-        &self,
-        reason: String,
-        settled: bool,
-        final_opening: f64,
-        action_time_s: f64,
-    ) -> GoalEnd<'_> {
-        goal_end(
-            self.0
-                .complete_cancelled(reason, settled, final_opening, action_time_s),
-        )
-    }
-
-    fn fail(&self, failure: Failure) -> GoalEnd<'_> {
-        let (kind, message) = failure.for_member(move_gripper::FailureKind::parse);
-        goal_end(self.0.fail(kind, message))
-    }
-}
-
-/// Expose `move_gripper`: validate + claim, then hand the goal to the
-/// coordinator with the release of its claim. The coordinator releases the
-/// move slot when the move ends.
-pub async fn run_move_gripper(
-    runner: Arc<NodeRunner>,
-    goal_txs: PerArm<mpsc::Sender<GripperGoal>, ARMS>,
-    move_slots: PerArm<MoveSlot, ARMS>,
-    readiness: PerArm<SharedReadiness, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
-) -> Result<()> {
-    let mut handle = move_gripper::ActionHandle::expose(&runner).await?;
-    loop {
-        let accepted_goal = Mutex::new(None);
-        let accepted = handle
-            .handle_goal_next_request(|req| {
-                let admitted = gripper_goal_request(&gripper_goal_fields(&req.data))
-                    .map_err(|reason| Failure::new(FailureKind::Rejected, reason))
-                    .and_then(|request| {
-                        let arm = request.arm;
-                        let move_slot = admit_limb(
-                            &readiness[arm],
-                            &activity[arm],
-                            &move_slots[arm],
-                            &GRIPPER_WORDS,
-                        )?;
-                        Ok((request, move_slot))
-                    });
-                Ok(match admitted {
-                    Ok(goal) => {
-                        *lock_ignoring_poison(&accepted_goal) = Some(goal);
-                        move_gripper::GoalDecision::accept()
-                    }
-                    Err(f) => {
-                        let (kind, message) = f.for_member(move_gripper::FailureKind::parse);
-                        move_gripper::GoalDecision::refuse(kind, message)
-                    }
-                })
-            })
-            .await?;
-        let Some(ctx) = accepted else { return Ok(()) };
-        let (
-            GripperGoalRequest {
-                arm,
-                opening,
-                max_effort,
-                settle_timeout,
-            },
-            move_slot,
-        ) = lock_ignoring_poison(&accepted_goal)
-            .take()
-            .expect("the decider keeps the goal it accepts");
-        let goal = GripperGoal {
-            opening,
-            effort: EffortCap::Named(max_effort),
-            settle_timeout,
-            travel_timeout: None,
-            reply: GripperReply::MoveGripper(Box::new(Generated(ctx))),
-            move_slot,
-        };
-        if goal_txs[arm].send(goal).await.is_err() {
-            error!("move_gripper: coordinator channel closed");
-            return Ok(());
-        }
-    }
+arm_control_core::gripper_move_handler! {
+    context: Generated,
+    move_gripper: move_gripper,
 }
 
 #[cfg(test)]
@@ -140,12 +20,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use arm_control_core::failure::stale_failure;
-    use arm_control_core::gripper_move::{CommandedOpening, MeasuredOpening, service_gripper_move};
+    use arm_control_core::gripper_move::{
+        CommandedOpening, EffortCap, GripperGoal, GripperReply, MeasuredOpening,
+        service_gripper_move,
+    };
     use arm_control_core::liveness::Readiness;
     use arm_control_core::test_support::claimed_move_slot;
     use control_core::move_slot::SlotRelease;
     use peppygen::fixtures::exposed_actions::limb_motion::move_gripper as fixture;
     use peppygen::fixtures::harness::{Config, Harness};
+    use tokio::sync::mpsc;
 
     use crate::test_rig::params;
 
