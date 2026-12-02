@@ -249,7 +249,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "base_control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f4badd0f634ebc04f4e137bb7e3934fa132af7c3"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#197d7e8f462622ae4e974461f3077e7080b108f8"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -459,7 +459,7 @@ dependencies = [
 [[package]]
 name = "chain_kinematics"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f4badd0f634ebc04f4e137bb7e3934fa132af7c3"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#197d7e8f462622ae4e974461f3077e7080b108f8"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -589,12 +589,13 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f4badd0f634ebc04f4e137bb7e3934fa132af7c3"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#197d7e8f462622ae4e974461f3077e7080b108f8"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1102,7 +1103,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f4badd0f634ebc04f4e137bb7e3934fa132af7c3"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#197d7e8f462622ae4e974461f3077e7080b108f8"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3593,7 +3594,7 @@ dependencies = [
 [[package]]
 name = "robot_description"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#f4badd0f634ebc04f4e137bb7e3934fa132af7c3"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#197d7e8f462622ae4e974461f3077e7080b108f8"
 dependencies = [
  "chain_kinematics",
  "frame_tree",

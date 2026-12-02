@@ -56,18 +56,18 @@ pub mod scene;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::f64::consts::PI;
-use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::ops::RangeBounds;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use base_navigator::{Lockstep, LockstepRig, PlanGate, Planner};
 use control_core::fault::Fault;
+use control_core::node_clock::wire_from_ns;
+use control_core::test_support::{ANSWER_BUDGET, ns, within};
 use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
-use frame_tree::Stamp;
 use frame_tree::arithmetic::{Quaternion, product, quaternion_of_yaw};
 use peppygen::FeedbackBound;
 use peppygen::consumed_services::base_state::describe_base::{
@@ -322,19 +322,15 @@ pub const DECK_INSIDE_HALF: [f64; 3] = [0.21, 0.19, 0.15];
 /// footprint, 0.01 m wider, holds within its band.
 pub const DECK_AT_OUTLINE_HALF: [f64; 3] = [0.22, 0.2, 0.15];
 
-/// How long a test waits for what the node answers once its time has come:
-/// a bound on a test that fails, never a pass condition.
-pub const ANSWER_BUDGET: Duration = Duration::from_secs(30);
-
 /// How many steps the rig takes while it waits on the node: for the node to
 /// know the base and every sensor, to log a message or to refuse a goal as a
-/// test expects, a bound on a test that fails, never a pass condition; for the
+/// test expects, a bound on a test that fails; for the
 /// node's answer of a goal, the steps after which the clock stands still until
 /// the node answers ([`World::answer_stepping`]).
 pub const READY_STEPS: usize = 100;
 
 /// How many steps a drive takes at most before a test calls it stuck: 60 s of
-/// the clock, a bound on a test that fails, never a pass condition.
+/// the clock, a bound on a test that fails.
 pub const DRIVE_STEPS: usize = 1200;
 
 /// How far (rad) the spin of [`Rig::fence`] turns.
@@ -361,24 +357,6 @@ pub fn source_timeout_named() -> String {
 /// The source timeout of [`params`] on the rig's clock (ns).
 pub fn source_timeout_ns() -> i64 {
     (params().source_timeout_s * 1e9).round() as i64
-}
-
-/// A time of the rig's clock (ns) as a wire time.
-pub fn wire(time_ns: i64) -> SystemTime {
-    Stamp::from_nanos(u64::try_from(time_ns).expect("a time of the rig's clock")).time()
-}
-
-/// A wire time as nanoseconds of the rig's clock.
-pub fn ns(time: SystemTime) -> i64 {
-    let stamp = Stamp::from_time(time).expect("a time a stamp holds");
-    i64::try_from(stamp.as_nanos()).expect("a time of the rig's clock")
-}
-
-/// `future`, which `what` names, within [`ANSWER_BUDGET`].
-pub async fn within<T>(what: impl Display, future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(ANSWER_BUDGET, future)
-        .await
-        .unwrap_or_else(|_| panic!("the rig waited {ANSWER_BUDGET:?} for {what}"))
 }
 
 /// The linear and angular limits of a base of `limits`, as describe_base
@@ -757,7 +735,7 @@ impl World {
             .backbone
             .transforms
             .publish(&transforms::transforms::Message {
-                timestamp: wire(report.stamp_ns),
+                timestamp: wire_from_ns(report.stamp_ns),
                 transforms: vec![
                     peppygen::consumed_topics::transforms::transforms::MessageTransformsItem {
                         frame: ODOMETRY_FRAME.to_string(),
@@ -766,7 +744,7 @@ impl World {
                         orientation,
                     },
                 ],
-                start_timestamp: wire(report.start_ns),
+                start_timestamp: wire_from_ns(report.start_ns),
             })
             .await
             .expect("the backbone publishes the odometry's transform");
@@ -788,8 +766,8 @@ impl World {
             .base
             .drive_states
             .publish(&base::drive_states::Message {
-                timestamp: wire(report.stamp_ns),
-                odometry_start_timestamp: wire(report.start_ns),
+                timestamp: wire_from_ns(report.stamp_ns),
+                odometry_start_timestamp: wire_from_ns(report.start_ns),
                 frame: ODOMETRY_FRAME.to_string(),
                 child_frame: ROBOT_FRAME.to_string(),
                 pose: MessagePose {
@@ -856,7 +834,7 @@ impl World {
                 .depth_stream
                 .publish(&depth_stream::Message {
                     header: MessageHeader {
-                        timestamp: wire(self.now_ns),
+                        timestamp: wire_from_ns(self.now_ns),
                         frame: mount.frame(),
                         capture_index: sent.try_into().expect("a capture index"),
                         align_mode: ALIGNED.to_string(),
@@ -907,7 +885,7 @@ impl World {
                 .scan_stream
                 .publish(&scan_stream::Message {
                     header: scan_stream::MessageHeader {
-                        timestamp: wire(first_ray_ns),
+                        timestamp: wire_from_ns(first_ray_ns),
                         frame: self.scan_frame.map_or_else(|| mount.frame(), str::to_owned),
                         capture_index: sent.try_into().expect("a capture index"),
                     },
@@ -943,7 +921,7 @@ impl World {
             let report = self.reports.pop_front().expect("a report waits");
             self.publish_report(&report).await;
             if let Some(room) = &self.room {
-                room.follow_report(wire(report.stamp_ns), report.truth)
+                room.follow_report(wire_from_ns(report.stamp_ns), report.truth)
                     .await;
                 self.lock.until_taken().await;
             }
@@ -1608,7 +1586,9 @@ impl Rig {
 
     /// Publish `map`'s grid on map_grids, stamped with the rig's time.
     pub async fn publish_grid(&self, map: &FakeMap) {
-        self.room().publish_grid(map, wire(self.world.now_ns)).await;
+        self.room()
+            .publish_grid(map, wire_from_ns(self.world.now_ns))
+            .await;
     }
 
     /// Step until the node logged a message that holds each of `parts`:
