@@ -361,6 +361,7 @@ base_control_core holds the base's control:
 | `rest` | base_state's rest over the last 0.2 s of base_states |
 | `move_control` | move_base's plan and its steering, pure |
 | `goal` | the base_motion goals parsed off the wire, and their placed values held to the floor plane and the base's limits; their admission and hand-over to the control loop, which the handlers run (`base_motion_handlers!`) |
+| `streams` | the wheels' measurements and the leader's setpoints handed to the control loop, which the listeners run (`base_listeners!`) |
 | `status` | what a goal is admitted on |
 | `failure` | the failure kinds of the goals, each named as the contracts name it |
 

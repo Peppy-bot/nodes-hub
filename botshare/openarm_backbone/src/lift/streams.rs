@@ -3,22 +3,19 @@
 //! part's joint_states ([`parse_joint_state`]), goes into the watch the
 //! coordination loop reads every tick. A measurement it does not parse is
 //! dropped, and the stream logs at most one dropped measurement per
-//! [`LOG_WINDOW`].
+//! [`LOG_WINDOW`](control_core::throttle::LOG_WINDOW) ([`DropLog`]).
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::time::Instant;
 
 use arm_control_core::lift::LiftState;
 use arm_control_core::streams::parse_joint_state;
 use control_core::receiving::receive;
-use control_core::throttle::{LOG_WINDOW, Throttle};
+use control_core::throttle::DropLog;
 use peppygen::NodeRunner;
 use peppygen::paired_topics::lift::joint_states;
 use tokio::sync::watch;
 use tracing::error;
-
-use crate::base::streams::warn_dropped;
 
 /// The lift's measurement of one message, or why it is dropped.
 fn lift_state(message: joint_states::Message) -> Result<LiftState, &'static str> {
@@ -44,7 +41,7 @@ pub async fn run_lift_state_listener(
         Ok(subscription) => subscription,
         Err(e) => return error!("lift joint_states subscribe: {e}"),
     };
-    let mut drop_log = Throttle::new(LOG_WINDOW);
+    let mut drop_log = DropLog::default();
     receive(
         "lift joint_states",
         runner.cancellation_token().cancelled(),
@@ -54,11 +51,9 @@ pub async fn run_lift_state_listener(
                 Ok(state) => {
                     latest.send_replace(Some(state));
                 }
-                Err(reason) => warn_dropped(
-                    &mut drop_log,
-                    Instant::now(),
-                    format_args!("lift joint_states: dropping a measurement of {reason}"),
-                ),
+                Err(reason) => drop_log.warn(format_args!(
+                    "lift joint_states: dropping a measurement of {reason}"
+                )),
             }
             ControlFlow::Continue(())
         },
