@@ -183,6 +183,18 @@ _REBUILD_THE_BUNDLE = (
 )
 
 
+def _slide_of(root, known: IsaacModel):
+    """The joint prim under `root` that is the slide of the lift of `known`. A
+    stage that lacks it is refused."""
+    joint = known.entry.lift.joint
+    slide = _joints_named(root, {joint}).get(joint)
+    if slide is None:
+        raise RuntimeError(
+            f"{known.stage} has no joint '{joint}', the slide of its lift. {_REBUILD_THE_BUNDLE}"
+        )
+    return slide
+
+
 def _same_limit(stage: float, described: float) -> bool:
     """Whether a stage's joint limit is the description's, within
     LIMIT_TOLERANCE: the same infinity on a joint that turns without end."""
@@ -631,11 +643,12 @@ class World:
     @staticmethod
     def _reference(robot: Robot, head_camera_pack: Optional[head_camera.Pack]) -> Robot:
         """Puts a model's stage under this robot's prim, at its placement,
-        holds the stage to the robot's description, and authors on it what
-        its model's entry asks for: the posture the robot starts in, each finger that mimics another bound to it, its
-        links out of gravity's reach, and the head camera on its pedestal.
-        Returns the robot with the rate loop of each wheel of its base and
-        the mass its lift carries, as its stage gives them.
+        holds the stage to the robot's description and its lift's slide to a
+        position drive, and authors on it what its model's entry asks for:
+        the posture the robot starts in, each finger that mimics another bound
+        to it, its links out of gravity's reach, and the head camera on its
+        pedestal. Returns the robot with the rate loop of each wheel of its
+        base and the mass its lift carries, as its stage gives them.
 
         The reference brings the model's own transform ops along, and these
         models orient by quaternion, which XformCommonAPI does not carry: it
@@ -651,6 +664,7 @@ class World:
 
         World.place(prim, robot.placement.position.position, robot.placement.orientation.xyzw)
         World._hold_to_description(prim, known)
+        World._hold_slide_to_a_position_drive(prim, known)
         World._start_in_posture(prim, known)
         World._couple_followers(prim, known)
         if known.gravity_compensation:
@@ -734,6 +748,30 @@ class World:
         return tuple(loops)
 
     @staticmethod
+    def _hold_slide_to_a_position_drive(root, known: IsaacModel) -> None:
+        """Refuses a stage that drives the slide of the robot's lift with no
+        position drive: a linear drive with a positive finite stiffness, which
+        the engine writes the slide's targets to (bridge_extension's
+        _drive_lift). A slide the stage lacks is refused; a robot without a
+        lift holds to nothing here."""
+        from pxr import UsdPhysics  # pylint: disable=C0415
+
+        lift = known.entry.lift
+        if lift is None:
+            return
+        slide = _slide_of(root, known)
+        stiffness = (
+            UsdPhysics.DriveAPI(slide, LINEAR).GetStiffnessAttr().Get()
+            if slide.HasAPI(UsdPhysics.DriveAPI, LINEAR)
+            else None
+        )
+        if stiffness is None or not math.isfinite(stiffness) or stiffness <= 0.0:
+            raise RuntimeError(
+                f"{known.stage} drives the slide '{lift.joint}' of its lift with no position drive: a "
+                f"slide's drive has a positive stiffness. {_REBUILD_THE_BUNDLE}"
+            )
+
+    @staticmethod
     def _carried_mass(root, known: IsaacModel) -> Optional[float]:
         """The mass the slide of the robot's lift carries (kg), as its stage
         gives each body's mass: the body the slide moves and every body that
@@ -745,11 +783,7 @@ class World:
         lift = known.entry.lift
         if lift is None:
             return None
-        slide = _joints_named(root, {lift.joint}).get(lift.joint)
-        if slide is None:
-            raise RuntimeError(
-                f"{known.stage} has no joint '{lift.joint}', the slide of its lift. {_REBUILD_THE_BUNDLE}"
-            )
+        slide = _slide_of(root, known)
         hangings = [
             (frozenset(joint.GetBody0Rel().GetTargets()), frozenset(joint.GetBody1Rel().GetTargets()))
             for joint in _joints_of(root)

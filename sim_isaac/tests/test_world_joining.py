@@ -3,7 +3,8 @@ model starts in, written to each joint's PhysX state and to the target of
 each joint's drive in the units USD keeps them in, each finger that mimics
 another bound to it, and gravity taken off the robot's own links and off
 nothing else on the stage; and what is read off its stage as it joins, each
-wheel's rate loop and the mass its lift's slide carries."""
+wheel's rate loop, the mass its lift's slide carries and the slide's position
+drive."""
 
 import math
 import sys
@@ -557,12 +558,16 @@ class TestAWheelsLoop:
             world.World._wheel_loops(root, model_known)
 
 
+# The stiffness of the lifting stage's slide drive (N/m).
+_SLIDE_STIFFNESS = 26000.0
+
+
 def _lifting_stage(masses: dict[str, float]):
-    """botshare's OpenArm-ready platform as the mass its lift carries reads
-    it: each body of `masses` a rigid body of that mass under the robot's
-    prim, the slide hanging the carriage from the robot frame, an arm link
-    and a finger hanging from the carriage joint by joint, and a wheel from
-    the robot frame."""
+    """botshare's OpenArm-ready platform as the mass its lift carries and the
+    drive of its slide read it: each body of `masses` a rigid body of that
+    mass under the robot's prim, the slide hanging the carriage from the
+    robot frame on a linear position drive, an arm link and a finger hanging
+    from the carriage joint by joint, and a wheel from the robot frame."""
     stage = Usd.Stage.CreateInMemory()
     root = stage.DefinePrim("/World/lima", "Xform")
     for body, mass in masses.items():
@@ -578,6 +583,8 @@ def _lifting_stage(masses: dict[str, float]):
         hung = kind.Define(stage, f"/World/lima/joints/{joint}")
         hung.CreateBody0Rel().SetTargets([f"/World/lima/{parent}"])
         hung.CreateBody1Rel().SetTargets([f"/World/lima/{child}"])
+    slide = UsdPhysics.DriveAPI.Apply(stage.GetPrimAtPath("/World/lima/joints/lift_joint"), "linear")
+    slide.CreateStiffnessAttr(_SLIDE_STIFFNESS)
     return stage, root, known("botshare_openarm_v2")
 
 
@@ -639,3 +646,41 @@ class TestTheLiftsLoad:
 
         with pytest.raises(RuntimeError, match=r"hangs no body from the slide 'lift_joint' of its lift"):
             world.World._carried_mass(root, model_known)
+
+
+class TestASlidesDrive:
+    def test_a_slide_on_a_position_drive_and_a_robot_with_no_lift_are_held(self):
+        world = world_module()
+        _lifting, root, model_known = _lifting_stage(_MASSES)
+        _rolling, base_root, base_known = _rolling_stage()
+
+        world.World._hold_slide_to_a_position_drive(root, model_known)
+        world.World._hold_slide_to_a_position_drive(base_root, base_known)
+
+    def test_a_slide_with_no_drive_is_refused(self):
+        world = world_module()
+        stage, root, model_known = _lifting_stage(_MASSES)
+        stage.GetPrimAtPath("/World/lima/joints/lift_joint").RemoveAPI(UsdPhysics.DriveAPI, "linear")
+
+        with pytest.raises(RuntimeError, match=r"drives the slide 'lift_joint' of its lift with no position drive"):
+            world.World._hold_slide_to_a_position_drive(root, model_known)
+
+    @pytest.mark.parametrize("stiffness", [0.0, -1.0, float("inf"), float("nan")])
+    def test_a_slide_whose_drive_has_no_positive_stiffness_is_refused(self, stiffness):
+        """A drive with no stiffness holds a velocity, and the slide's targets
+        are positions."""
+        world = world_module()
+        stage, root, model_known = _lifting_stage(_MASSES)
+        prim = stage.GetPrimAtPath("/World/lima/joints/lift_joint")
+        UsdPhysics.DriveAPI(prim, "linear").GetStiffnessAttr().Set(stiffness)
+
+        with pytest.raises(RuntimeError, match=r"drives the slide 'lift_joint' of its lift with no position drive"):
+            world.World._hold_slide_to_a_position_drive(root, model_known)
+
+    def test_a_stage_with_no_slide_is_refused(self):
+        world = world_module()
+        stage, root, model_known = _lifting_stage(_MASSES)
+        stage.RemovePrim("/World/lima/joints/lift_joint")
+
+        with pytest.raises(RuntimeError, match=r"has no joint 'lift_joint', the slide of its lift"):
+            world.World._hold_slide_to_a_position_drive(root, model_known)
