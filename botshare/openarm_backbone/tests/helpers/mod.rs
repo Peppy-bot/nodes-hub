@@ -64,6 +64,8 @@ macro_rules! follow {
         let record = received.clone();
         let rates = Arc::new(Mutex::new(Vec::new()));
         let record_rates = rates.clone();
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let record_reports = reports.clone();
         let silent = Arc::new(AtomicBool::new(false));
         let quiet = silent.clone();
         let reported_at = Arc::new(Mutex::new(None::<Vec<f64>>));
@@ -89,7 +91,12 @@ macro_rules! follow {
                             .expect("no panic while reporting")
                             .clone()
                             .unwrap_or_else(|| standing.clone());
-                        let state = $state(&reported, SystemTime::now());
+                        let timestamp = SystemTime::now();
+                        let state = $state(&reported, timestamp);
+                        record_reports.lock().expect("no panic while recording").push(Report {
+                            timestamp,
+                            positions: reported,
+                        });
                         if pair.$states.publish(&state).await.is_err() {
                             return;
                         }
@@ -112,6 +119,7 @@ macro_rules! follow {
             positions,
             received,
             rates,
+            reports,
             silent,
             reported_at,
         }
@@ -616,16 +624,25 @@ pub struct Leaders {
 /// A part played by a follower that publishes its state every
 /// [`STATE_PUMP_PERIOD`], stamped with the wall clock, the node's clock, and
 /// stands at each setpoint it takes: `positions` where it stands, `received`
-/// the positions of every setpoint it took, in order, and `rates` their
-/// velocities. A follower made silent publishes nothing until it reports
-/// again; one told where to report publishes that position from then on,
-/// wherever it stands.
+/// the positions of every setpoint it took, in order, `rates` their
+/// velocities, and `reports` every state it recorded before publishing it, in
+/// order. A follower made silent publishes nothing until it reports again;
+/// one told where to report publishes that position from then on, wherever it
+/// stands.
 pub struct Follower {
     pub positions: watch::Receiver<Vec<f64>>,
     received: Arc<Mutex<Vec<Vec<f64>>>>,
     rates: Arc<Mutex<Vec<Vec<f64>>>>,
+    reports: Arc<Mutex<Vec<Report>>>,
     silent: Arc<AtomicBool>,
     reported_at: Arc<Mutex<Option<Vec<f64>>>>,
+}
+
+/// A state a follower recorded before publishing it: the positions it
+/// reported, at its stamp.
+struct Report {
+    timestamp: SystemTime,
+    positions: Vec<f64>,
 }
 
 impl Follower {
@@ -641,6 +658,19 @@ impl Follower {
     /// [`Follower::received`].
     pub fn rates(&self) -> Vec<Vec<f64>> {
         self.rates.lock().expect("no panic while recording").clone()
+    }
+
+    /// The positions of the newest state the part recorded before publishing
+    /// it, stamped at or before `at`.
+    pub fn reported_as_of(&self, at: SystemTime) -> Vec<f64> {
+        self.reports
+            .lock()
+            .expect("no panic while recording")
+            .iter()
+            .rev()
+            .find(|report| report.timestamp <= at)
+            .map(|report| report.positions.clone())
+            .expect("the part recorded a state stamped by then")
     }
 
     /// Publish `positions` as the part's state from now on, wherever its

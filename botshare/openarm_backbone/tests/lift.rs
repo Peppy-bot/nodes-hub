@@ -1234,8 +1234,9 @@ const LEFT_HOLDING_START: [f64; 7] = [-1.194, -1.0875, 0.4326, 1.4778, 0.0378, 0
 /// between the measurement the arm's command is solved on and the one its
 /// pose is reported on.
 const HELD_POSE_TOLERANCE_M: f64 = 0.002;
-/// How far (m) a pose_states of parts at rest may stand from the grasp point
-/// the robot's model puts at their positions.
+/// How far (m) a pose_states with the lift at rest may stand from the grasp
+/// point the robot's model puts at the positions the arm and the lift
+/// reported as of its time.
 const AT_REST_TOLERANCE_M: f64 = 1e-6;
 
 /// The left arm's grasp pose in the robot frame at `joints`, the lift at
@@ -1291,16 +1292,25 @@ async fn pose_state_from(
     .expect("the node relays the arm's pose")
 }
 
-/// Assert that `state`, a pose_states of the left arm and the lift at rest,
-/// stands where the robot's model puts the grasp point of the positions of
-/// `arm`, the left arm's follower, and `lift`, the lift's.
+/// Assert that `state`, a pose_states of the left arm with the lift at rest,
+/// stands where the robot's model puts the grasp point of the positions that
+/// `arm`, the left arm's follower, and `lift`, the lift's, reported as of the
+/// state's time. The lift is at rest when its newest report stands at its
+/// newest setpoint.
 fn assert_at_the_models_grasp_point(
     state: &peppygen::mock::pairings::leader_left_arm_pose::pose_states::Message,
     arm: &helpers::Follower,
     lift: &helpers::Follower,
 ) {
-    let joints = arm.positions.borrow().clone();
-    let lift = lift.positions.borrow()[0];
+    let newest_report = lift.reported_as_of(std::time::SystemTime::now());
+    let newest_setpoint = lift.positions.borrow().clone();
+    assert_eq!(
+        newest_report, newest_setpoint,
+        "the lift's newest report stands off its newest setpoint: \
+         assert_at_the_models_grasp_point needs the lift at rest"
+    );
+    let joints = arm.reported_as_of(state.timestamp);
+    let lift = lift.reported_as_of(state.timestamp)[0];
     let (at, _) = left_grasp_pose(&joints, lift);
     assert!(
         distance(state.position, at) <= AT_REST_TOLERANCE_M,
@@ -1313,7 +1323,7 @@ fn assert_at_the_models_grasp_point(
 // to 0.350 m (criterion 16, lift_motion :9): pose_states stay on the held
 // point through the stroke, the arm's joints following the lift, and at both
 // ends pose_states stand where the robot's model puts the grasp point of the
-// arm's and the lift's positions.
+// positions the arm and the lift reported as of the pose_states' time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_grasp_point_stays_where_it_stands_while_the_lift_runs() {
     use peppygen::mock::pairings::leader_left_arm_pose;
@@ -1379,7 +1389,7 @@ async fn a_held_grasp_point_stays_where_it_stands_while_the_lift_runs() {
                 assert!(
                     off <= HELD_POSE_TOLERANCE_M,
                     "the grasp point stands {off} m off the held point with the lift at {} m",
-                    parts.lift.positions.borrow()[0]
+                    parts.lift.reported_as_of(state.timestamp)[0]
                 );
                 highest_seen = highest_seen.max(parts.lift.positions.borrow()[0]);
             }
