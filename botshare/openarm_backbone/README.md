@@ -189,7 +189,7 @@ does not.
 | `base/port.rs` | the base's loop's port: the generated publishers it publishes through, and the generated goal contexts it ends and gives feedback through |
 | `base/actions.rs` | the drive_base and move_base handlers |
 | `base/streams.rs` | the wheel and drive_link setpoint subscriptions |
-| `generated.rs` | the wrapper of a generated goal context behind the libraries' context traits, and the end it sends |
+| `generated.rs` | the wrapper of a generated goal context behind the libraries' context traits |
 | `transforms.rs` | the messages of transforms as the generated topic carries them |
 | `services.rs` | describe_base, describe_lift and the robot stop over both loops |
 | `failure.rs` | the tests that hold each generated member to the failure kinds of its goals and those of a placement |

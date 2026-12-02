@@ -11,13 +11,3 @@ pub mod gripper;
 pub mod path;
 pub mod postures;
 pub mod stop;
-
-use std::future::Future;
-
-use arm_control_core::planner::GoalEnd;
-
-/// The end a generated goal context sends, as arm_control_core's context
-/// traits give it: the error of the end, in words.
-fn goal_end<'a>(end: impl Future<Output = peppygen::Result<()>> + Send + 'a) -> GoalEnd<'a> {
-    Box::pin(async move { end.await.map_err(|e| e.to_string()) })
-}
