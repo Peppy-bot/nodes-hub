@@ -15,6 +15,8 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::time::Duration;
 
 use control_core::drive_link::FollowState;
+use control_core::node_clock::wire_from_ns;
+use control_core::test_support::{ANSWER_BUDGET, ns, within};
 use helpers::log::{keep_the_log, logged_with};
 use helpers::mock_base::{MockBase, ModeReport, Planar};
 use helpers::outcome;
@@ -3745,7 +3747,7 @@ async fn a_map_poses_of_the_odometry_before_a_restart_admits_no_goal_sent_after_
     assert!(drive.accepted, "{:?}", drive.refusal);
     rig.run_until_ended().await;
     until_at_rest(&mut rig, DRIVE_STEPS).await;
-    let before_the_restart = wire(rig.world.now_ns);
+    let before_the_restart = wire_from_ns(rig.world.now_ns);
     rig.answer_describe_base(measured());
     let restart_ns = rig.world.now_ns + STEP_NS;
     rig.world.base.start_odometry_over(restart_ns);

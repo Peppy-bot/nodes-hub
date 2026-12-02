@@ -17,6 +17,7 @@ navigation_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", pack
 occupancy_map = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "occupancy_map" }
 
 [dev-dependencies]
+control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core", features = ["testing"] }
 hegeltest = { version = "0.51", features = ["static-engine"] }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
 serde_json = "1"

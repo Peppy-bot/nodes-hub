@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use control_core::sync::lock_ignoring_poison;
+use control_core::test_support::ns;
 use frame_tree::arithmetic::quaternion_of_yaw;
 use peppygen::consumed_services::room_map::get_map_state;
 use peppygen::mock::deps::room_map::{self, map_grids, map_poses};
@@ -21,7 +22,6 @@ use tokio::task::JoinHandle;
 
 use super::lockstep::{Awaited, Reading, Stream};
 use super::mock_base::Planar;
-use super::ns;
 use super::scene::Box3;
 
 /// The map frame, as room_map names it.
