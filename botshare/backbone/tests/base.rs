@@ -752,7 +752,49 @@ async fn move_base_times_out_after_its_settle_timeout() {
     assert_eq!(failure.kind, move_base::FailureKind::Timeout);
     assert_eq!(
         failure.message,
-        "the base stands 1.000 m and 0.000 rad from the target at the end of its settle timeout"
+        "the base stands 1.000 m and 0.000 rad from the target at the end of its settle \
+         timeout, past settle_position_tolerance_m 0.020, and the base rests while move_base \
+         drives it at 0.500 m/s along x and 0.000 rad/s, so something holds it, such as an \
+         obstacle: clear its way and send the move again"
+    );
+    rig.shutdown().await;
+}
+
+/// How far the wheels of the held-base test carry the base before they are
+/// held (m): within its 0.1 m tolerance of the 1 m target.
+const HELD_AT_M: f64 = 0.95;
+
+// A 1 m drive to tolerances of 0.1 m and 0.1 rad whose wheels an obstacle
+// holds at the first step at which they have carried the base HELD_AT_M: the
+// drive runs on toward its end, so move_base never commands 0, and the move
+// fails with timeout, its message saying that the base rests within both
+// tolerances while move_base drives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_held_short_of_its_target_within_its_tolerances_times_out_saying_what_holds_it() {
+    let mut rig = Rig::start([0.0, 0.0]).await;
+    let request = move_base::GoalRequestData {
+        target: target(1.0, 0.0, 0.0),
+        duration_s: 0.0,
+        settle_position_tolerance_m: 0.1,
+        settle_orientation_tolerance_rad: 0.1,
+        settle_timeout_s: 1.0,
+    };
+    let goal = rig.send_move(&request).await;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    while rig.wheels[0] * WHEEL_RADIUS_M < HELD_AT_M {
+        rig.step_following().await;
+    }
+    let result = rig.follow_sticking_until_result(&goal, f64::INFINITY).await;
+    let move_base::ResultOutcome::Failed(failure) = result.outcome else {
+        panic!("a held move fails: {:?}", result.outcome);
+    };
+    assert_eq!(failure.kind, move_base::FailureKind::Timeout);
+    assert_eq!(
+        failure.message,
+        "the base stands 0.040 m and 0.000 rad from the target at the end of its settle \
+         timeout, within both tolerances, and the base rests while move_base drives it at 0.350 \
+         m/s along x and 0.000 rad/s, so something holds it, such as an obstacle: clear its way \
+         and send the move again"
     );
     rig.shutdown().await;
 }

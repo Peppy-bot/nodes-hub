@@ -59,6 +59,8 @@ use control_core::planar_pose::PlanarPose;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::normalize_angle;
 
+use crate::rest::Stillness;
+
 /// How far above its deadband a floored command stands, as a share of the
 /// deadband: past the rounding of the limiter's sums, which can land a
 /// command of exactly the deadband just below it. Each step's sum rounds by
@@ -607,6 +609,88 @@ impl MoveController {
         )
     }
 
+    /// Why the move has not completed by the end of its settle timeout, with
+    /// the robot frame at `pose`, the base commanded `command`, measured at
+    /// `measured` and standing as `stillness` says, and what to do: each
+    /// tolerance the base stands past, with its value, then by how the base
+    /// stands. A base that has not come to rest needs a longer
+    /// settle_timeout_s, or looser tolerances where it stands past them; one
+    /// held while move_base drives it, a clear way; one at the start or the
+    /// end of a leg, a longer settle_timeout_s; and one at rest, looser
+    /// tolerances. Each value to send is the least that takes
+    /// where the base stands ([`shown_finest`]). A base at rest within both
+    /// tolerances at the end of its settle has completed instead.
+    pub fn unsettled(
+        &self,
+        pose: PlanarPose,
+        command: PlanarTwist,
+        measured: PlanarTwist,
+        stillness: Stillness,
+    ) -> String {
+        let (distance, yaw) = self.remaining(pose);
+        let missed: Vec<(&str, f64, f64)> = [
+            (
+                "settle_position_tolerance_m",
+                self.tolerances.position,
+                distance,
+            ),
+            ("settle_orientation_tolerance_rad", self.tolerances.yaw, yaw),
+        ]
+        .into_iter()
+        .filter(|(_, tolerance, value)| value > tolerance)
+        .collect();
+        debug_assert!(
+            stillness != Stillness::AtRest || !missed.is_empty(),
+            "a move at rest within both tolerances at the end of its settle completes"
+        );
+        let bounds = if missed.is_empty() {
+            "within both tolerances".to_string()
+        } else {
+            missed
+                .iter()
+                .map(|(name, tolerance, _)| format!("past {name} {tolerance:.3}"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        };
+        let looser = missed
+            .iter()
+            .map(|(name, _, value)| format!("a {name} of at least {}", shown_finest(*value)))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let motion = match stillness {
+            Stillness::Moving if missed.is_empty() => format!(
+                "while the base has not come to rest, measuring {:.3} m/s along x and {:.3} \
+                 rad/s: send a longer settle_timeout_s",
+                measured.linear_x(),
+                measured.angular_z()
+            ),
+            Stillness::Moving => format!(
+                "while the base has not come to rest, measuring {:.3} m/s along x and {:.3} \
+                 rad/s: send a longer settle_timeout_s, or {looser}",
+                measured.linear_x(),
+                measured.angular_z()
+            ),
+            Stillness::Held => format!(
+                "and the base rests while move_base drives it at {:.3} m/s along x and {:.3} \
+                 rad/s, so something holds it, such as an obstacle: clear its way and send the \
+                 move again",
+                command.linear_x(),
+                command.angular_z()
+            ),
+            Stillness::BetweenLegs => format!(
+                "and the base rests at the start or the end of a leg of move_base, its command \
+                 {:.3} m/s along x and {:.3} rad/s: send a longer settle_timeout_s",
+                command.linear_x(),
+                command.angular_z()
+            ),
+            Stillness::AtRest => format!("with the base at rest: send {looser}"),
+        };
+        format!(
+            "the base stands {distance:.3} m and {yaw:.3} rad from the target at the end of its \
+             settle timeout, {bounds}, {motion}"
+        )
+    }
+
     /// Whether `pose` stands within both tolerances of the target.
     pub fn within_tolerances(&self, pose: PlanarPose) -> bool {
         let (distance, yaw) = self.remaining(pose);
@@ -726,8 +810,9 @@ impl MoveController {
     }
 
     /// The velocity to command at `pose`, base_state's limiter at `velocity`,
-    /// over a step of `dt` (s): zero once `pose` stands within both
-    /// tolerances, and on the axis of a leg that ended. A leg on one axis
+    /// over a step of `dt` (s): zero on arrival, `pose` within both
+    /// tolerances with no leg running on to its end ([`MoveController::next_leg`]),
+    /// and on the axis of a leg that ended. A leg on one axis
     /// starts once the limiter's velocity on the other has come to 0, the
     /// other brought down by its deceleration over each step meanwhile, so
     /// each leg runs on one axis through base_state's limiter, which scales

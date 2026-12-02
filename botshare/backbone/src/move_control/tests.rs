@@ -1331,3 +1331,62 @@ fn a_move_started_rolling_ahead_winds_the_roll_down_before_it_turns() {
         "{first:?}"
     );
 }
+
+// A move that has not completed by the end of its settle timeout names each
+// tolerance the base stands past with its value, then what to do by how the
+// base stands, each value to send the least that takes where the base stands,
+// rounded up.
+#[test]
+fn an_unsettled_move_names_the_bounds_it_misses_and_what_to_do() {
+    let controller = fastest_move_to(pose(2.0, 0.0, 0.0));
+    let still = PlanarTwist::ZERO;
+    let creeping = PlanarTwist::new(0.004, 0.0, 0.0).expect("a finite twist");
+    let driving = PlanarTwist::new(0.05, 0.0, 0.0).expect("a finite twist");
+    let ramping = PlanarTwist::new(0.001, 0.0, 0.0).expect("a finite twist");
+    assert_eq!(
+        controller.unsettled(pose(1.9636, 0.0, 0.0), still, still, Stillness::AtRest),
+        "the base stands 0.036 m and 0.000 rad from the target at the end of its settle timeout, \
+         past settle_position_tolerance_m 0.020, with the base at rest: send a \
+         settle_position_tolerance_m of at least 0.0364"
+    );
+    assert_eq!(
+        controller.unsettled(pose(1.95, 0.0, 0.05), still, still, Stillness::AtRest),
+        "the base stands 0.050 m and 0.050 rad from the target at the end of its settle timeout, \
+         past settle_position_tolerance_m 0.020 and past settle_orientation_tolerance_rad 0.030, \
+         with the base at rest: send a settle_position_tolerance_m of at least 0.05 and a \
+         settle_orientation_tolerance_rad of at least 0.05"
+    );
+    assert_eq!(
+        controller.unsettled(pose(1.95, 0.0, 0.0), still, creeping, Stillness::Moving),
+        "the base stands 0.050 m and 0.000 rad from the target at the end of its settle timeout, \
+         past settle_position_tolerance_m 0.020, while the base has not come to rest, measuring \
+         0.004 m/s along x and 0.000 rad/s: send a longer settle_timeout_s, or a \
+         settle_position_tolerance_m of at least 0.05"
+    );
+    assert_eq!(
+        controller.unsettled(pose(1.99, 0.0, 0.0), creeping, creeping, Stillness::Moving),
+        "the base stands 0.010 m and 0.000 rad from the target at the end of its settle timeout, \
+         within both tolerances, while the base has not come to rest, measuring 0.004 m/s along \
+         x and 0.000 rad/s: send a longer settle_timeout_s"
+    );
+    assert_eq!(
+        controller.unsettled(pose(1.964, 0.0, 0.0), driving, still, Stillness::Held),
+        "the base stands 0.036 m and 0.000 rad from the target at the end of its settle timeout, \
+         past settle_position_tolerance_m 0.020, and the base rests while move_base drives it at \
+         0.050 m/s along x and 0.000 rad/s, so something holds it, such as an obstacle: clear its \
+         way and send the move again"
+    );
+    assert_eq!(
+        controller.unsettled(pose(1.99, 0.0, 0.0), driving, still, Stillness::Held),
+        "the base stands 0.010 m and 0.000 rad from the target at the end of its settle timeout, \
+         within both tolerances, and the base rests while move_base drives it at 0.050 m/s along \
+         x and 0.000 rad/s, so something holds it, such as an obstacle: clear its way and send \
+         the move again"
+    );
+    assert_eq!(
+        controller.unsettled(pose(1.99, 0.0, 0.0), ramping, still, Stillness::BetweenLegs),
+        "the base stands 0.010 m and 0.000 rad from the target at the end of its settle timeout, \
+         within both tolerances, and the base rests at the start or the end of a leg of \
+         move_base, its command 0.001 m/s along x and 0.000 rad/s: send a longer settle_timeout_s"
+    );
+}

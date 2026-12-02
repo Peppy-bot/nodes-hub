@@ -49,7 +49,7 @@ use crate::follower::Follower;
 use crate::goal::{DriveRequest, MoveRequest};
 use crate::move_control::MoveController;
 use crate::reports::{PendingReports, StateReport};
-use crate::rest::RestWindow;
+use crate::rest::{RestWindow, Stillness};
 use crate::status::{Admitted, BaseStatus};
 use crate::transforms::{self, TransformsError};
 
@@ -452,15 +452,18 @@ impl RunningGoal {
         }
     }
 
-    /// After a step at `now_ns` that found the base moving, with the robot
-    /// frame at `pose` in the goal's frame and the base measured at
-    /// `measured`: the `timeout` of a goal past its settle. A move's settle
-    /// ends `settle_timeout_s` after its planned end while it runs; a
-    /// completed drive's, that long after its command came to 0.
+    /// After a step at `now_ns` at which the goal did not end, with the robot
+    /// frame at `pose` in the goal's frame, the base commanded `command`,
+    /// measured at `measured` and standing as `stillness` says: the
+    /// `timeout` of a goal past its settle. A move's settle ends
+    /// `settle_timeout_s` after its planned end while it runs; a completed
+    /// drive's, that long after its command came to 0.
     fn settle_failure(
         &self,
         pose: PlanarPose,
+        command: PlanarTwist,
         measured: PlanarTwist,
+        stillness: Stillness,
         now_ns: i64,
     ) -> Option<Failure> {
         let message = match &self.motion {
@@ -469,11 +472,7 @@ impl RunningGoal {
                 settle_end_ns,
                 ..
             } if self.ending.is_none() && now_ns >= *settle_end_ns => {
-                let (distance, yaw) = controller.remaining(pose);
-                format!(
-                    "the base stands {distance:.3} m and {yaw:.3} rad from the target \
-                     at the end of its settle timeout"
-                )
+                controller.unsettled(pose, command, measured, stillness)
             }
             GoalMotion::Drive {
                 settle_timeout_ns,
@@ -496,11 +495,12 @@ impl RunningGoal {
     }
 
     /// How the goal ends after the step at `now_ns`, with the robot frame at
-    /// `pose` in the goal's frame, or `None` while it runs on: its ending
-    /// once the base rests, and a move's completion once, at or after its
-    /// planned end, the base rests within both tolerances.
-    fn ready_ending(&self, pose: PlanarPose, now_ns: i64, at_rest: bool) -> Option<Ending> {
-        if !at_rest {
+    /// `pose` in the goal's frame and the base standing as `stillness` says,
+    /// or `None` while it runs on: its ending once the base is at rest, the
+    /// limiter commanding 0, and a move's completion once, at or after its
+    /// planned end, the base is at rest within both tolerances.
+    fn ready_ending(&self, pose: PlanarPose, now_ns: i64, stillness: Stillness) -> Option<Ending> {
+        if stillness != Stillness::AtRest {
             return None;
         }
         if let Some(ending) = &self.ending {
@@ -673,6 +673,10 @@ pub struct Base {
     slot: MoveSlot,
     /// The last step the loop ran, on the node's clock (ns).
     last_step_ns: Option<i64>,
+    /// The first step of the limiter's newest run of steps that each
+    /// executed a velocity other than 0, on the node's clock (ns): `None`
+    /// while it executes 0.
+    executing_since_ns: Option<i64>,
     /// The reports of the epoch's measurements that no publish has taken.
     pending: PendingReports,
     published: Option<Published>,
@@ -700,6 +704,7 @@ impl Base {
             goal: None,
             slot,
             last_step_ns: None,
+            executing_since_ns: None,
             pending: PendingReports::default(),
             published: None,
             rest: RestWindow::default(),
@@ -737,12 +742,16 @@ impl Base {
             .expect("the odometry takes finite updates alone")
     }
 
-    /// Whether the base rests at `now_ns`: the wheels report, the limiter
-    /// commands nothing and base_state's rest holds.
-    fn at_rest(&self, now_ns: i64) -> bool {
-        self.wheels_report_at(now_ns)
-            && self.limits.last_velocity() == PlanarTwist::ZERO
-            && self.rest.rests(self.config.rest.bounds())
+    /// How the base stands at `now_ns`: base_state's rest holds while the
+    /// wheels report and the rest window holds it, the limiter's command is
+    /// its last velocity, and it has executed a velocity other than 0 since
+    /// `executing_since_ns`.
+    fn stillness(&self, now_ns: i64) -> Stillness {
+        Stillness::of(
+            self.wheels_report_at(now_ns) && self.rest.rests(self.config.rest.bounds()),
+            self.limits.last_velocity(),
+            self.executing_since_ns.map(|since| now_ns - since),
+        )
     }
 
     /// Whether the wheels report, as of `now_ns`: base_state's motion sensing
@@ -875,6 +884,7 @@ impl Base {
         // base_state's limiter has it from the step at which the base's
         // drives stop the base by themselves.
         self.limits = self.config.limiter.start();
+        self.executing_since_ns = None;
         self.status.set_resting(false);
         let [left, right] = state.positions;
         self.odometry = self.config.odometry.clone();
@@ -1025,6 +1035,7 @@ impl Base {
         self.limits
             .take_setpoint(PlanarTwist::ZERO, expired_at(now_ns));
         self.last_step_ns = None;
+        self.executing_since_ns = None;
         self.follower.clock_went_back(now_ns);
         self.status.clock_went_back(now_ns);
         if let Some(epoch) = self
@@ -1067,6 +1078,12 @@ impl Base {
             self.limits.take_setpoint(setpoint, now_ns);
         }
         let output = self.limits.tick(now_ns);
+        self.executing_since_ns = match output {
+            Some(executed) if executed != PlanarTwist::ZERO => {
+                Some(self.executing_since_ns.unwrap_or(now_ns))
+            }
+            _ => None,
+        };
         let command = self.limits.last_velocity();
         if command == PlanarTwist::ZERO {
             self.status.set_resting(false);
@@ -1075,14 +1092,14 @@ impl Base {
             self.send_wheel_setpoint(velocity, reporting, now_ns).await;
         }
         self.publish_reports(now_ns).await;
-        let at_rest = self.at_rest(now_ns);
+        let stillness = self.stillness(now_ns);
         let measured = self.measured_velocity();
         let Some(goal) = &mut self.goal else { return };
         goal.note_command(command, now_ns);
         let pose = seen_from_start(pose, goal.start);
         // Completion is decided first: a base that rests within its
         // tolerances when its settle ends completes.
-        if let Some(ending) = goal.ready_ending(pose, now_ns, at_rest) {
+        if let Some(ending) = goal.ready_ending(pose, now_ns, stillness) {
             return self.end_goal_now(Outcome::Ending(ending)).await;
         }
         if let Some(ending) = goal.unsettled_cancel(now_ns) {
@@ -1095,7 +1112,7 @@ impl Base {
             );
             return self.end_goal_now(Outcome::Ending(ending)).await;
         }
-        if let Some(failure) = goal.settle_failure(pose, measured, now_ns) {
+        if let Some(failure) = goal.settle_failure(pose, command, measured, stillness, now_ns) {
             return self.fail_goal_now(failure, now_ns).await;
         }
         goal.publish_feedback(pose).await;

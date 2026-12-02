@@ -297,7 +297,13 @@ limiter's step for a turn, and the base may need a coarser tolerance to
 settle.
 The move completes once, at or after its planned end, the base rests within
 both tolerances, and fails with `timeout` at the settle timeout after the
-planned end, its message giving how far the base stands from the target.
+planned end. The message gives how far the base stands from the target, each
+tolerance it stands past, and what to do by how the base stands: a longer
+`settle_timeout_s`, or looser tolerances, for a base that has not come to
+rest; a clear way for one that rests while move_base has driven it through
+base_state's 0.2 s of rest, as an obstacle holds it; a longer
+`settle_timeout_s` for one at the start or the end of a leg; and looser
+tolerances for one at rest.
 
 Each result gives `final_pose`, the robot frame's pose in odom at the time of
 the newest wheel measurement when the goal ended. A goal that a robot stop or
