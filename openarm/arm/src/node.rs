@@ -834,8 +834,6 @@ mod tests {
         );
     }
 
-    /// A model this node drives no arm of is refused naming the models it drives,
-    /// whether robot_description bundles it or not.
     /// Each arm of each model this node drives stands its base: fixed on an
     /// OpenArm, and on the platform at the lift's lower limit, whose frame turns as
     /// the frame at the lift's upper limit does.
@@ -863,6 +861,8 @@ mod tests {
         }
     }
 
+    /// A model this node drives no arm of is refused naming the models it drives,
+    /// whether robot_description bundles it or not.
     #[test]
     fn an_undriven_model_is_refused_naming_the_driven_ones() {
         for model in ["so101", "openarm_v3"] {
