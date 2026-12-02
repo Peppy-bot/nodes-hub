@@ -18,6 +18,7 @@ use arm_control_core::robot::{self, ARMS};
 use arm_control_core::types::limb_names;
 use arm_control_core::upstream::UpstreamMode;
 use control_core::fault::Fault;
+use control_core::loop_time::LoopTime;
 use control_core::port::declared;
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::serving;
@@ -227,7 +228,12 @@ fn run(
         lift: _,
         meshes,
         ends,
-    } = bringup::bringup(driven, &launch, clock::now_ns, SystemTime::now())?;
+    } = bringup::bringup(
+        driven,
+        &launch,
+        LoopTime::host(clock::now_ns),
+        SystemTime::now(),
+    )?;
 
     // Where the robot can work, judged from its design on arm models of its
     // own (the planners own theirs), its ready posture and its perception
