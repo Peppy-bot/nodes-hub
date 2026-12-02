@@ -4,7 +4,8 @@
 //! time, the stops of a move before and once the lift moved, a move sent on
 //! the result of the last, the refusals between the lift's goals and the
 //! arms', the check before the lift moves and the guard while it moves, the
-//! arms on a lift whose sensing falls silent, a grasp point a leader holds
+//! arms on a lift whose sensing falls silent, the silence of a lift whose
+//! last state is stamped ahead of the clock, a grasp point a leader holds
 //! while the lift runs, and the governor at both ends of the lift.
 
 use peppygen::exposed_actions::lift_motion::move_lift::GoalRequestData;
@@ -1156,6 +1157,27 @@ async fn a_lift_falling_silent_at_its_command_leaves_an_arm_move_running() {
         "{:?}",
         result.outcome
     );
+    rig.shutdown().await;
+}
+
+// A lift whose follower's last state is stamped ahead of the runtime clock
+// is silent 0.5 s after that state arrives, as lift_state counts a
+// measurement, and refuses a move_lift for its silence. The stamp lies twice
+// the answer budget ahead, past every wait of the test, and so does the end
+// of the arm's goal, which refuses each move_lift until the lift is silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_silent_after_a_last_state_stamped_ahead_refuses_a_move_lift() {
+    let (rig, _wheels, parts) = reporting(0.1).await;
+    parts.left_arm.took(1).await;
+    let past_the_test = 2 * ANSWER_BUDGET;
+    let arm = send_arm(&rig, &left_arm_to_ready(past_the_test.as_secs_f64())).await;
+    assert!(arm.refusal.is_none(), "{:?}", arm.refusal);
+    parts.lift.fall_silent_after_a_state_stamped(past_the_test);
+    let by_the_lift = refusal_once(&rig, &c4_goal(), |refusal| {
+        refusal.kind == move_lift::FailureKind::ResourceUnavailable
+    })
+    .await;
+    assert_eq!(by_the_lift.message, LIFT_SILENT);
     rig.shutdown().await;
 }
 

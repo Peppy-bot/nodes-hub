@@ -101,7 +101,8 @@ The handler admits one goal at a time, in lift_motion's order
 3. a move from the lift's newest measurement that its max_velocity cannot run
    within 60 s: `rejected`, giving its time;
 4. `resource_unavailable`: the runtime clock gives no time, the lift's sensing
-   is silent, the base's sensing is silent;
+   is silent as the coordination loop judged it on its last tick, and so before
+   its first, the base's sensing is silent;
 5. `precondition_failed`: another move_lift runs; a goal of limb_motion or
    postures holds an arm, then a gripper, naming the limb; the goal holds each
    limb's slot from then, and a goal of a limb is refused "a goal of
