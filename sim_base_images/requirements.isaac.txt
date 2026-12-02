@@ -1,10 +1,10 @@
 pycapnp==2.2.4
 pyjson5==2.0.1
-sim_robot_core @ git+https://github.com/Peppy-bot/public-peppy-libs.git@9c6d6348fef874d64a6d1008cad064c93581ab69#subdirectory=sim_robot_core
+sim_robot_core @ git+https://github.com/Peppy-bot/public-peppy-libs.git@abfc56d43a1a12a71c09760af2cd2b42df147d21#subdirectory=sim_robot_core
 # The robots' descriptions sim_robot_core reads, from the same commit: a Rust
 # extension that pip builds from its source with the toolchain the image
 # installs for the build alone.
-robot_description_py @ git+https://github.com/Peppy-bot/public-peppy-libs.git@9c6d6348fef874d64a6d1008cad064c93581ab69#subdirectory=robot_description_py
+robot_description_py @ git+https://github.com/Peppy-bot/public-peppy-libs.git@abfc56d43a1a12a71c09760af2cd2b42df147d21#subdirectory=robot_description_py
 # The geometry types of the contracts and the rotation arithmetic the engine
 # places poses with, from the same commit.
-control_core_py @ git+https://github.com/Peppy-bot/public-peppy-libs.git@9c6d6348fef874d64a6d1008cad064c93581ab69#subdirectory=control_core_py
+control_core_py @ git+https://github.com/Peppy-bot/public-peppy-libs.git@abfc56d43a1a12a71c09760af2cd2b42df147d21#subdirectory=control_core_py

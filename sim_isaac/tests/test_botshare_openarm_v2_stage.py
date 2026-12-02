@@ -27,6 +27,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -299,8 +300,8 @@ def test_the_lift_slides_over_its_travel_on_the_servo_its_model_runs_it_with(sta
     maximum force, holding the slide at 0, and the slide's armature."""
     lift = description.lift
     joint_id = model.joint(lift).id
-    servo = position_servo(model, lift, joint_id)
     limit = description.limits[lift]
+    servo = position_servo(model, lift, joint_id, limit.effort)
     prim = stage.GetPrimAtPath(f"{builder.PATHS.joints}/{lift}")
     prismatic = UsdPhysics.PrismaticJoint(prim)
     assert prim.IsA(UsdPhysics.PrismaticJoint)
@@ -314,10 +315,9 @@ def test_the_lift_slides_over_its_travel_on_the_servo_its_model_runs_it_with(sta
     assert drive.GetTypeAttr().Get() == "force"
     assert drive.GetStiffnessAttr().Get() == pytest.approx(servo.kp)
     assert drive.GetDampingAttr().Get() == pytest.approx(servo.kv)
-    assert drive.GetMaxForceAttr().Get() == pytest.approx(servo.cap)
+    assert drive.GetMaxForceAttr().Get() == pytest.approx(limit.effort)
     assert drive.GetTargetPositionAttr().Get() == 0.0
     assert servo.kp > 0.0 and servo.kv > 0.0
-    assert servo.cap == pytest.approx(limit.effort)
     armature = model.dof_armature[int(model.jnt_dofadr[joint_id])]
     assert prim.GetAttribute("physxJoint:armature").Get() == pytest.approx(armature)
 
@@ -346,7 +346,7 @@ def test_each_arm_and_finger_joint_turns_over_its_limits_on_its_servo_or_follows
         assert prim.IsA(UsdPhysics.RevoluteJoint), joint
         stood = (revolute.GetLowerLimitAttr().Get(), revolute.GetUpperLimitAttr().Get())
         assert tuple(math.radians(value) for value in stood) == pytest.approx((limit.lower, limit.upper), abs=1e-6), joint
-        servo = position_servo(model, joint, joint_id)
+        servo = position_servo(model, joint, joint_id, limit.effort)
         if joint in description.followers:
             assert servo is None, joint
             assert not prim.HasAPI(UsdPhysics.DriveAPI, "angular"), joint
@@ -355,8 +355,7 @@ def test_each_arm_and_finger_joint_turns_over_its_limits_on_its_servo_or_follows
             assert drive.GetTypeAttr().Get() == "force", joint
             assert drive.GetStiffnessAttr().Get() == pytest.approx(math.radians(servo.kp)), joint
             assert drive.GetDampingAttr().Get() == pytest.approx(math.radians(servo.kv)), joint
-            assert drive.GetMaxForceAttr().Get() == pytest.approx(servo.cap), joint
-            assert servo.cap == pytest.approx(limit.effort), joint
+            assert drive.GetMaxForceAttr().Get() == pytest.approx(limit.effort), joint
         armature = model.dof_armature[int(model.jnt_dofadr[joint_id])]
         assert prim.GetAttribute("physxJoint:armature").Get() == pytest.approx(armature), joint
     assert sorted(description.followers) == ["openarm_left_finger_joint2", "openarm_right_finger_joint2"]
@@ -491,6 +490,10 @@ _JOINT_MJCF = """<mujoco><worldbody><body name="arm"><joint name="arm" {joint}/>
 <geom type="sphere" size="0.1"/></body></worldbody><actuator>{actuators}</actuator></mujoco>"""
 _HINGE = 'type="hinge" axis="0 1 0" range="-1 1"'
 _SERVO = '<position name="servo" joint="arm" kp="230" kv="2.7" forcerange="-40 40"/>'
+# The limits of the joint `arm`, its effort _SERVO's cap. robot_description_py's
+# JointLimits comes only from a description, so this stand-in carries the
+# fields the builder reads.
+_ARM_LIMITS = SimpleNamespace(lower=-1.0, upper=1.0, velocity=1.0, effort=40.0)
 
 
 @pytest.mark.parametrize(
@@ -585,7 +588,7 @@ def test_a_limb_joint_driven_otherwise_than_the_description_has_it_follow_is_ref
         lift="lift_joint",
         limbs=("arm",),
         followers=followers,
-        limits={},
+        limits={"arm": _ARM_LIMITS},
         child_links={},
         fixed={},
     )

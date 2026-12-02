@@ -142,7 +142,7 @@ mod tests {
 
     use arm_control_core::failure::stale_failure;
     use arm_control_core::gripper_move::{CommandedOpening, MeasuredOpening, service_gripper_move};
-    use arm_control_core::liveness::Admission;
+    use arm_control_core::liveness::Readiness;
     use arm_control_core::test_support::claimed_move_slot;
     use control_core::move_slot::SlotRelease;
     use peppygen::fixtures::exposed_actions::limb_motion::move_gripper as fixture;
@@ -245,7 +245,7 @@ mod tests {
             &move_slot,
             CommandedOpening::idle(1.0),
             FULLY_OPEN,
-            Admission::Stale,
+            Readiness::Stale,
             start,
         )
         .await;
@@ -277,7 +277,7 @@ mod tests {
             &move_slot,
             CommandedOpening::idle(1.0),
             FULLY_OPEN,
-            Admission::Live,
+            Readiness::Fresh,
             start + Duration::from_millis(10),
         )
         .await;
