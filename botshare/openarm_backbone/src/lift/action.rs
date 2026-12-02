@@ -4,17 +4,15 @@
 //! behind arm_control_core's lift context ([`LiftContext`]), which the run of
 //! the lift's goals ends.
 
-use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use arm_control_core::failure::PathFailure;
 use arm_control_core::lift::{LiftContext, LiftGoal};
 use arm_control_core::planner::{GoalEnd, goal_end};
-use control_core::serving::serve_goals;
+use control_core::serving::{hand_over, serve_goals};
 use peppygen::exposed_actions::lift_motion::move_lift;
 use peppygen::{NodeRunner, Result};
 use tokio::sync::mpsc;
-use tracing::error;
 
 use crate::clock;
 use crate::generated::Generated;
@@ -78,11 +76,12 @@ pub async fn run_move_lift(
                 ctx: Box::new(Generated(ctx)),
                 claims,
             };
-            if goals.send(goal).await.is_err() {
-                error!("move_lift: the coordination loop is not running");
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
+            hand_over(
+                &goals,
+                goal,
+                "move_lift: the coordination loop is not running",
+            )
+            .await
         },
     )
     .await
