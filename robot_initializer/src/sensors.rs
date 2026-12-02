@@ -99,8 +99,8 @@ fn kind_of(camera: &CameraFrame) -> &'static str {
 
 /// The name of the part that carries the sensor's link `link`, by the name its
 /// contract addresses it under (sensor_mounts): the arm whose chain carries it
-/// ([`RobotDescription::arm_carrying`]), else `lift` where the lift carries it,
-/// else [`NO_PART`].
+/// ([`RobotDescription::arm_carrying`]), else the lift's name, its SRDF group's,
+/// where the lift carries it, else [`NO_PART`].
 fn carrier_of<'a>(
     description: &'a RobotDescription,
     lift: Option<&'a Lift>,
@@ -214,6 +214,27 @@ mod tests {
                 .expect("no lift to refuse")
                 .sensors,
             "the cameras come first, as the model without lidars lists them"
+        );
+    }
+
+    // A description whose lift its library refuses refuses the sensors, naming
+    // why: botshare's platform with its lift's effort at 0.
+    #[test]
+    fn a_refused_lift_refuses_the_sensors() {
+        let model = robot_description::model("botshare_openarm_v2").expect("a bundled model");
+        let limit = r#"<limit effort="800.0" lower="0.0" upper="0.35" velocity="0.018" />"#;
+        assert_eq!(model.urdf().matches(limit).count(), 1, "the lift's limit");
+        let urdf = model
+            .urdf()
+            .replacen(limit, &limit.replacen("800.0", "0.0", 1), 1);
+        let description = RobotDescription::parse(&urdf, model.srdf()).expect("the URDF parses");
+        assert_eq!(
+            SensorMounts::of(&description)
+                .expect_err("a lift of no effort")
+                .to_string(),
+            "lift lift: its joint lift_joint has the limit lower 0, upper 0.35, velocity 0.018 \
+             and effort 0; a lift's limit is finite, its upper above its lower and its velocity \
+             and its effort above 0"
         );
     }
 

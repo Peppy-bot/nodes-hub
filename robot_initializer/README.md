@@ -155,9 +155,11 @@ the name of its `gpu_lidar` sensor, `lidar_2d`, and its frame, the link its
 sensor references. Each sensor names the part that carries it: the arm one of
 whose joints moves the sensor's link, else the lift (its group's name, `lift`
 on botshare's platform) where the lift's joint moves it, or `""` for a sensor
-that neither an arm's joint nor the lift moves. The answer carries no pose: a lookup in the robot's tree places each
-frame. A model with no camera and no lidar answers empty arrays. The answer is
-fixed when the node starts.
+that neither an arm's joint nor the lift moves. The answer carries no pose: a
+lookup in the robot's tree places each frame. A model with no camera and no
+lidar answers empty arrays. The answer is fixed when the node starts. A lift
+that `robot_description` refuses, such as one whose limit is not finite,
+refuses the node, naming the lift and the cause.
 
 ## Build
 
