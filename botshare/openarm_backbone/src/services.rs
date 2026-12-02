@@ -225,6 +225,54 @@ mod tests {
         );
     }
 
+    // A stop that neither loop is running to take fails naming both, the
+    // coordination loop first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_that_neither_loop_takes_fails_naming_both() {
+        let (base, _) = mpsc::channel(1);
+        let (coordinator, _) = mpsc::channel(1);
+        let loops = Loops { base, coordinator };
+        assert_eq!(
+            stop_moves(
+                &loops,
+                "the operator asked".to_string(),
+                Duration::from_secs(1)
+            ),
+            Err(format!(
+                "the {COORDINATOR} is not running; the {BASE_LOOP} is not running"
+            ))
+        );
+    }
+
+    // A stop that the coordination loop takes and answers and the base's loop is
+    // not running to take fails naming the base's loop, and the coordination
+    // loop runs its stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_that_the_bases_loop_does_not_take_fails_naming_it() {
+        let (base, _) = mpsc::channel(1);
+        let (coordinator, mut requests) = mpsc::channel(1);
+        let answering = tokio::spawn(async move {
+            let Some(CoordinatorRequest::Stop { reason, reply }) = requests.recv().await else {
+                panic!("the coordination loop takes the stop");
+            };
+            let _ = reply.send(vec!["lift".to_string()]);
+            reason
+        });
+        let loops = Loops { base, coordinator };
+        assert_eq!(
+            stop_moves(
+                &loops,
+                "the operator asked".to_string(),
+                Duration::from_secs(1)
+            ),
+            Err(format!("the {BASE_LOOP} is not running"))
+        );
+        assert_eq!(
+            answering.await.expect("the coordination loop runs"),
+            "the operator asked"
+        );
+    }
+
     // The parts both loops stopped, the base among them, sorted and each
     // once.
     #[test]
