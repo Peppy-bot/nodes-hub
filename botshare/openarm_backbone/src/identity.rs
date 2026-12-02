@@ -33,7 +33,6 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the initializer answers: the robot's model id and the digest of the
 /// description it serves.
-#[derive(Debug)]
 struct Answer {
     model: String,
     digest: String,

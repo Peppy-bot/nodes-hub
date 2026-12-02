@@ -45,10 +45,10 @@ pub const STATE_PUMP_PERIOD: Duration = Duration::from_millis(10);
 
 /// The period of the setpoints of the leader of drive_link: well inside
 /// drive_link's 0.5 s.
-pub const LEADER_PERIOD: Duration = Duration::from_millis(50);
+const LEADER_PERIOD: Duration = Duration::from_millis(50);
 
 /// The radius (m) of the platform's wheels, as its URDF gives them.
-pub const WHEEL_RADIUS_M: f64 = 0.1;
+const WHEEL_RADIUS_M: f64 = 0.1;
 
 /// Plays a part on its pair's mock `$pair`, which the follower holds for as
 /// long as it runs: from `$start`, it publishes `$state(positions,
@@ -213,7 +213,7 @@ impl Rig {
     }
 
     /// [`Rig::boot_unnamed`], the node's parameters `parameters`.
-    pub async fn boot_unnamed_with(parameters: peppygen::Parameters) -> (Self, PairingMocks) {
+    async fn boot_unnamed_with(parameters: peppygen::Parameters) -> (Self, PairingMocks) {
         let fault = Fault::default();
         let raised = fault.clone();
         let (harness, mocks) = Harness::start_with(
@@ -240,7 +240,7 @@ impl Rig {
 
     /// Answer the node's ask of robot_identity's `get_identity` as the
     /// initializer of a robot of `model` does.
-    pub async fn name_model(&self, model: &str) -> peppygen::Result<()> {
+    async fn name_model(&self, model: &str) -> peppygen::Result<()> {
         use robot_identity::get_identity::ResponseData;
         self.identity
             .get_identity
@@ -257,7 +257,7 @@ impl Rig {
     /// Answer the node's ask of robot_identity's `get_description` as the
     /// initializer of a robot of `model` built with this node's libraries
     /// does.
-    pub async fn serve_description(&self, model: &str) -> peppygen::Result<()> {
+    async fn serve_description(&self, model: &str) -> peppygen::Result<()> {
         use robot_identity::get_description::ResponseData;
         let bundled = robot_description::model(model).expect("a bundled model");
         self.identity
@@ -289,7 +289,7 @@ impl Rig {
     /// the grippers and the lift by followers that stand at each setpoint
     /// ([`Follower`]), each arm at Home, each gripper half open and the lift
     /// at `lift_at` (m) until their first setpoint.
-    pub async fn start_with_lift_at(lift_at: f64) -> (Self, Wheels, Parts) {
+    async fn start_with_lift_at(lift_at: f64) -> (Self, Wheels, Parts) {
         Self::start_with(params(), lift_at).await
     }
 
