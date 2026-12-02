@@ -4,12 +4,13 @@
 //! behind arm_control_core's lift context ([`LiftContext`]), which the run of
 //! the lift's goals ends.
 
-use std::sync::{Arc, Mutex};
+use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use arm_control_core::failure::PathFailure;
 use arm_control_core::lift::{LiftContext, LiftGoal};
 use arm_control_core::planner::{GoalEnd, goal_end};
-use control_core::sync::lock_ignoring_poison;
+use control_core::serving::serve_goals;
 use peppygen::exposed_actions::lift_motion::move_lift;
 use peppygen::{NodeRunner, Result};
 use tokio::sync::mpsc;
@@ -57,35 +58,32 @@ pub async fn run_move_lift(
     goals: mpsc::Sender<LiftGoal>,
 ) -> Result<()> {
     let mut handle = move_lift::ActionHandle::expose(&runner).await?;
-    loop {
-        let admitted = Mutex::new(None);
-        let accepted = handle
-            .handle_goal_next_request(|request| {
-                Ok(
-                    match admission::admit(&request.data, &admission, clock::now_ns()) {
-                        Ok(goal) => {
-                            *lock_ignoring_poison(&admitted) = Some(goal);
-                            move_lift::GoalDecision::accept()
-                        }
-                        Err(refusal) => {
-                            move_lift::GoalDecision::refuse(refusal.kind, refusal.message)
-                        }
-                    },
-                )
-            })
-            .await?;
-        let Some(ctx) = accepted else { return Ok(()) };
-        let Admitted { request, claims } = lock_ignoring_poison(&admitted)
-            .take()
-            .expect("the decider keeps the goal it accepts");
-        let goal = LiftGoal {
-            request,
-            ctx: Box::new(Generated(ctx)),
-            claims,
-        };
-        if goals.send(goal).await.is_err() {
-            error!("move_lift: the coordination loop is not running");
-            return Ok(());
-        }
-    }
+    serve_goals(
+        async move |accepted_goal| {
+            handle
+                .handle_goal_next_request(|request| {
+                    let admitted = admission::admit(&request.data, &admission, clock::now_ns())
+                        .map_err(|refusal| (refusal.kind, refusal.message));
+                    Ok(accepted_goal.decide(
+                        admitted,
+                        move_lift::GoalDecision::accept,
+                        move_lift::GoalDecision::refuse,
+                    ))
+                })
+                .await
+        },
+        async move |Admitted { request, claims }, ctx| {
+            let goal = LiftGoal {
+                request,
+                ctx: Box::new(Generated(ctx)),
+                claims,
+            };
+            if goals.send(goal).await.is_err() {
+                error!("move_lift: the coordination loop is not running");
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
 }
