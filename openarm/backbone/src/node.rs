@@ -18,6 +18,7 @@ use arm_control_core::robot::{self, ARMS};
 use arm_control_core::types::limb_names;
 use arm_control_core::upstream::UpstreamMode;
 use control_core::fault::Fault;
+use control_core::port::declared;
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::serving;
 use control_core::supervision::{end_at_first_exit, spawn_supervised};
@@ -40,6 +41,7 @@ use crate::identity;
 use crate::port;
 use crate::startup;
 use crate::streams;
+use crate::transforms;
 use crate::workspace::Workspace;
 use crate::workspace_service;
 
@@ -285,7 +287,9 @@ fn run(
         let coordinating = runner.clone();
         let stopping = token.clone();
         set.spawn(async move {
-            let publishers = port::publishers(&coordinating, stamping, tree).await?;
+            let transforms =
+                declared("transforms", transforms::declare_publisher(&coordinating)).await?;
+            let publishers = port::publishers(&coordinating, stamping, tree, transforms).await?;
             coordinator::run(
                 publishers,
                 governor,
