@@ -285,4 +285,4 @@ The engine tests run whole runs against a scripted host on a paused clock.
 The tests of `tests/` run the director over the wire, against a scripted
 fleet and a scripted arm: `serve.rs` its runs, and `validation.rs` the work
 cell, the gates of an unattended run on a physical robot and the trials.
-They need `PEPPY_ZENOHD_PATH` to name a `zenohd` binary.
+They need `PEPPY_HONEZD_PATH` to name a `honezd` binary.

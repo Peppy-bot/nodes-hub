@@ -9,7 +9,7 @@
 //! that starts mid-session.
 //!
 //! Each limb's stream runs its own publish task on its own interval, owning
-//! its pairing slot's publisher. Zenoh publish resolves synchronously, and
+//! its pairing slot's publisher. Honez publish resolves synchronously, and
 //! each task publishes on its own tick, so no limb's setpoint waits behind
 //! another's.
 
