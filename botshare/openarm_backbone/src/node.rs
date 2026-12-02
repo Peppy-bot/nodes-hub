@@ -26,6 +26,7 @@ use base_control_core::transforms::robot_frame as base_robot_frame;
 use control_core::fault::Fault;
 use control_core::footprint::{PartsWithinFootprint, StampedFlags};
 use control_core::move_slot::MoveSlot;
+use control_core::port::declared;
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::serving;
 use control_core::supervision::{end_at_first_exit, spawn_supervised};
@@ -148,7 +149,7 @@ async fn assemble(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) -> 
         info!("no governor_control producer bound; the launch-time band stands");
     }
     serve_limb_names(&runner);
-    let transforms = transforms::declare_publisher(&runner).await?;
+    let transforms = declared("transforms", transforms::declare_publisher(&runner)).await?;
     let publishers = NodePublishers {
         base: base::port::publishers(&runner, tree.clone(), transforms.clone()).await?,
         lift: lift::port::Port::declare(&runner).await?,
