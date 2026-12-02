@@ -10,7 +10,7 @@ use std::time::Duration;
 use arm_control_core::actions::COORDINATOR;
 use arm_control_core::coordinator::CoordinatorRequest;
 use base_control_core::config::{BaseConfig, MotionLimits};
-use base_control_core::control::Event;
+use base_control_core::control::{Event, EventSender};
 use base_control_core::transforms::ROBOT_FRAME;
 use control_core::asking::ask_loop;
 use control_core::serving;
@@ -134,7 +134,7 @@ fn parts_stopped(arms: Vec<String>, stopped_base: bool) -> Vec<String> {
 /// The loops a robot stop asks: the base's control loop and the arms'
 /// coordination loop, which runs the lift too.
 pub struct Loops {
-    pub base: mpsc::Sender<Event<Port>>,
+    pub base: EventSender<Port>,
     pub coordinator: mpsc::Sender<CoordinatorRequest>,
 }
 
