@@ -55,4 +55,19 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{model}: {error}"));
         }
     }
+
+    // botshare's platform carries the KER's arms, two of seven joints each with its
+    // gripper, on a lift: it is refused naming its body and the models the KER leads.
+    #[test]
+    fn a_model_of_the_kers_arms_on_a_lift_is_refused_naming_its_body() {
+        let refusal = LIMBS
+            .model("botshare_openarm_v2")
+            .expect_err("the KER leads arms on a fixed body")
+            .to_string();
+        assert_eq!(
+            refusal,
+            "model botshare_openarm_v2 stands on a lift on a differential base, and this node \
+             runs arms on a fixed body; the models it runs are \"openarm_v1\" and \"openarm_v2\""
+        );
+    }
 }

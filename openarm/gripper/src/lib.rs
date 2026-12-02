@@ -8,9 +8,9 @@
 //! toward the opening setpoint the backbone streams over the gripper_link
 //! pairing and reports the measured opening, grip effort, and effort ceiling
 //! back on the same pairing. It also publishes the motor's health and the
-//! operator alerts raised from it. The backbone (openarm_backbone) owns all
-//! motion, so this node carries no motion logic of its own; on shutdown it
-//! disables the motor.
+//! operator alerts raised from it. The robot's backbone owns all motion, so
+//! this node carries no motion logic of its own; on shutdown it disables the
+//! motor.
 
 #![forbid(unsafe_code)]
 

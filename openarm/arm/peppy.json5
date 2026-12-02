@@ -8,7 +8,7 @@
     tag: "v1",
     description: [
       "One arm of a real OpenArm robot, v1.0 or v2.0: it drives the seven joint motors of the arm over a CAN interface of its host. It needs the arm hardware on that CAN interface. A robot runs one instance per arm.",
-      "It follows the governed setpoints of openarm_backbone over a joint_link pairing and streams the measured joint states back. It runs the control loop of the hardware (gravity, Coriolis and friction feedforward, plus MIT control) and has no motion logic of its own: the backbone plans and governs every move. It also reports its readiness, the health of each motor, and alerts for a motor that runs hot, is overloaded or has a fault.",
+      "It follows the governed setpoints of the robot's backbone over a joint_link pairing and streams the measured joint states back. It runs the control loop of the hardware (gravity, Coriolis and friction feedforward, plus MIT control) and has no motion logic of its own: the backbone plans and governs every move. It also reports its readiness, the health of each motor, and alerts for a motor that runs hot, is overloaded or has a fault.",
     ],
     implements: [
       // Per-component readiness a real robot's robot_initializer aggregates.
