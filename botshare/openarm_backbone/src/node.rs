@@ -14,7 +14,7 @@ use arm_control_core::actions::postures::Limbs;
 use arm_control_core::bringup::{self, Bringup, BringupError, NodeEnds};
 use arm_control_core::config::{self as arm_config, ArmLaunch};
 use arm_control_core::coordinator::{self, PartsReadout};
-use arm_control_core::lift::{Lift, LiftGoal, LiftState};
+use arm_control_core::lift::{Lift, LiftGoal, LiftState, LiftStatus};
 use arm_control_core::robot::{self, ARMS, Posture};
 use arm_control_core::types::limb_names;
 use arm_control_core::upstream::UpstreamMode;
@@ -306,9 +306,11 @@ fn bring_up(
     let (lift_measured, measured) = watch::channel(None);
     let (lift_goals_tx, lift_goals) = mpsc::channel(1);
     let lift_slot = MoveSlot::default();
+    let lift_status = LiftStatus::default();
     let lift_admission = LiftAdmission {
         lift: lift_model.clone(),
         measured: measured.clone(),
+        lift_status: lift_status.clone(),
         lift_slot: lift_slot.clone(),
         arm_slots: arms.ends.move_slots.clone(),
         gripper_slots: arms.ends.gripper_move_slots.clone(),
@@ -320,6 +322,7 @@ fn bring_up(
         measured,
         lift_goals,
         lift_slot,
+        lift_status,
         Box::new(LiftRun::new(
             model.max_velocity,
             launch.arms.cycle_period.as_secs_f64(),

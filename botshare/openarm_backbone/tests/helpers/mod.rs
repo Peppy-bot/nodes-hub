@@ -70,6 +70,8 @@ macro_rules! follow {
         let quiet = silent.clone();
         let reported_at = Arc::new(Mutex::new(None::<Vec<f64>>));
         let reporting_at = reported_at.clone();
+        let last_ahead = Arc::new(Mutex::new(None::<Duration>));
+        let ending_ahead = last_ahead.clone();
         tokio::spawn(async move {
             let mut pair = pair;
             if !matches!(
@@ -91,7 +93,8 @@ macro_rules! follow {
                             .expect("no panic while reporting")
                             .clone()
                             .unwrap_or_else(|| standing.clone());
-                        let timestamp = SystemTime::now();
+                        let ahead = ending_ahead.lock().expect("no panic while reporting").take();
+                        let timestamp = SystemTime::now() + ahead.unwrap_or_default();
                         let state = $state(&reported, timestamp);
                         record_reports.lock().expect("no panic while recording").push(Report {
                             timestamp,
@@ -99,6 +102,9 @@ macro_rules! follow {
                         });
                         if pair.$states.publish(&state).await.is_err() {
                             return;
+                        }
+                        if ahead.is_some() {
+                            quiet.store(true, Ordering::SeqCst);
                         }
                     }
                     received = pair.$setpoints.next() => match received {
@@ -122,6 +128,7 @@ macro_rules! follow {
             reports,
             silent,
             reported_at,
+            last_ahead,
         }
     }};
 }
@@ -628,7 +635,8 @@ pub struct Leaders {
 /// velocities, and `reports` every state it recorded before publishing it, in
 /// order. A follower made silent publishes nothing until it reports again;
 /// one told where to report publishes that position from then on, wherever it
-/// stands.
+/// stands; one told to fall silent after a state stamped ahead publishes one
+/// more state, stamped that far ahead of the wall clock, and nothing after it.
 pub struct Follower {
     pub positions: watch::Receiver<Vec<f64>>,
     received: Arc<Mutex<Vec<Vec<f64>>>>,
@@ -636,6 +644,7 @@ pub struct Follower {
     reports: Arc<Mutex<Vec<Report>>>,
     silent: Arc<AtomicBool>,
     reported_at: Arc<Mutex<Option<Vec<f64>>>>,
+    last_ahead: Arc<Mutex<Option<Duration>>>,
 }
 
 /// A state a follower recorded before publishing it: the positions it
@@ -683,6 +692,12 @@ impl Follower {
     /// Stop publishing the part's state.
     pub fn fall_silent(&self) {
         self.silent.store(true, Ordering::SeqCst);
+    }
+
+    /// Publish one more state of the part, stamped `ahead` of the wall
+    /// clock, then stop publishing its state.
+    pub fn fall_silent_after_a_state_stamped(&self, ahead: Duration) {
+        *self.last_ahead.lock().expect("no panic while reporting") = Some(ahead);
     }
 
     /// Publish the part's state again.
