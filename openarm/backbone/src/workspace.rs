@@ -21,7 +21,7 @@ use camera_core::pinhole::{DepthModel, Pinhole, UnknownDepthModel};
 use robot_description::chain_kinematics::Tree;
 use robot_description::{ArmId, PerArm, RobotDescription};
 use srs_model::nalgebra::{Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
-use srs_model::{Arm, ArmAnglePolicy, BaseFrame, JointVec};
+use srs_model::{Arm, ArmAnglePolicy, BaseFrame};
 use workspace_core::design::{
     self, Positions, PositionsAnswer, PositionsReach, ReachMemo, SurfaceAnswer, SurfaceHeight,
     SurfaceReach, ViewCheck,
@@ -30,7 +30,7 @@ use workspace_core::reach::{self as rule, ArmSolver, Attempt, Solves, Unobstruct
 use workspace_core::surface_block::ArmBodies;
 use workspace_core::{Camera, CameraFacts, Depth, Limits, REACH_TOLERANCE, Reach};
 
-use arm_control_core::robot::{ARMS, arm_name};
+use arm_control_core::robot::{ARMS, Posture, arm_name};
 
 /// Why the design gives the workspace no one perception camera it can place.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -186,7 +186,7 @@ pub struct Workspace {
     arms: PerArm<Arm, ARMS>,
     /// Where each arm's base stands, the frame its root-frame reads take.
     bases: PerArm<BaseFrame, ARMS>,
-    ready: PerArm<JointVec, ARMS>,
+    ready: Posture,
     bodies: Mutex<ArmBodies>,
     perception_camera: Option<PerceptionCamera>,
     reach_memo: Mutex<ReachMemo>,
@@ -202,7 +202,7 @@ impl Workspace {
     pub fn new(
         arms: PerArm<Arm, ARMS>,
         bases: &PerArm<BaseFrame, ARMS>,
-        ready: &PerArm<JointVec, ARMS>,
+        ready: &Posture,
         bodies: ArmBodies,
         description: &'static RobotDescription,
     ) -> Result<Self, PerceptionCameraError> {
@@ -298,7 +298,7 @@ impl Workspace {
 struct DesignSolver<'w> {
     arms: &'w PerArm<Arm, ARMS>,
     bases: &'w PerArm<BaseFrame, ARMS>,
-    ready: &'w PerArm<JointVec, ARMS>,
+    ready: &'w Posture,
 }
 
 impl ArmSolver for DesignSolver<'_> {
