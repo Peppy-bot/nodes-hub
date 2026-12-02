@@ -345,7 +345,7 @@ The node holds its contracts' generated types and the glue around them:
 | `streams.rs` | the wheel and setpoint subscriptions |
 | `services.rs` | describe_base and the robot stop |
 | `failure.rs` | the tests that hold each generated member to the failure kinds of the goals and those of a placement |
-| `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds, and the wire times |
+| `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds |
 
 base_control_core holds the base's control:
 
