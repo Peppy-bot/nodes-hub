@@ -1,20 +1,19 @@
 //! The admission of a move_lift goal, in lift_motion's order ([`admit`]): the
 //! values it takes, the lift's limits and the time of the move, the lift's
-//! and the base's sensing, the goals of the arms and the grippers and the hold
-//! of the base, and the lift's own slot last, so robot_stop marks only a goal
+//! and the base's sensing, each as its loop judged it last ([`LiftStatus`],
+//! [`BaseStatus`]), the goals of the arms and the grippers and the hold of the
+//! base, and the lift's own slot last, so robot_stop marks only a goal
 //! admitted whole. An admitted goal carries every hold it took and the claim
 //! of the lift's slot, the claim last, so it frees last.
 
 use arm_control_core::actions::MoveSlots;
-use arm_control_core::lift::{LIFT_GOAL_RUNS, LiftRequest, LiftState};
+use arm_control_core::lift::{LIFT_GOAL_RUNS, LiftRequest, LiftState, LiftStatus};
 use arm_control_core::robot::{ARMS, arm_name, gripper_name};
 use arm_control_core::settle::Settle;
 use base_control_core::status::BaseStatus;
 use control_core::move_seconds::{MAX_MOVE_DURATION_S, MoveSeconds};
 use control_core::move_slot::{Busy, MoveSlot, SlotRelease};
-use control_core::node_clock::ns_from_wire;
 use control_core::positive_finite::PositiveFinite;
-use control_core::stream_window::fresh_at;
 use peppygen::exposed_actions::lift_motion::move_lift::{self, Failure, FailureKind};
 use robot_description::{ArmId, PerArm};
 use tokio::sync::watch;
@@ -33,13 +32,14 @@ const LIFT_SILENT: &str = "the lift's position sensing is silent: retry once lif
 /// The refusal while the base's sensing is silent.
 const BASE_SILENT: &str = "the base's motion sensing is silent: retry once base_states reports";
 
-/// What a move_lift goal's admission reads: the lift and its measurements,
-/// the lift's slot, the arms' and the grippers' slots, and the base's state
-/// and slot.
+/// What a move_lift goal's admission reads: the lift, its measurements and
+/// its status, which the coordination loop writes each tick, the lift's slot,
+/// the arms' and the grippers' slots, and the base's state and slot.
 #[derive(Clone)]
 pub struct LiftAdmission {
     pub lift: std::sync::Arc<LiftModel>,
     pub measured: watch::Receiver<Option<LiftState>>,
+    pub lift_status: LiftStatus,
     pub lift_slot: MoveSlot,
     pub arm_slots: MoveSlots,
     pub gripper_slots: MoveSlots,
@@ -89,10 +89,12 @@ fn hold_limbs(
 /// 2. a target up to [`LIMIT_MARGIN_M`] outside the lift's limits runs at the
 ///    nearer limit, and one farther out is `rejected`, naming it and both
 ///    limits;
-/// 3. a move from the lift's newest measurement that its max_velocity cannot
-///    run within 60 s is `rejected`, giving its time;
+/// 3. a move from the lift's newest measurement, fresh or not, that its
+///    max_velocity cannot run within 60 s is `rejected`, giving its time;
 /// 4. `resource_unavailable`: the runtime clock gives no time, the lift's
-///    sensing is silent, the base's sensing is silent;
+///    sensing is silent, as the coordination loop judged it on its last tick
+///    and so before its first ([`LiftStatus::reports`]), the base's sensing is
+///    silent ([`BaseStatus::reports`]);
 /// 5. `precondition_failed`: another goal of lift_motion runs, and a goal of
 ///    an arm, then of a gripper, holds its limb, naming the limb;
 /// 6. the base's hold ([`BaseStatus::hold`]): `leader_streaming` while the
@@ -139,10 +141,7 @@ pub fn admit(
     }
     let unavailable = |message: &str| refused(FailureKind::ResourceUnavailable, message);
     let now_ns = now_ns.map_err(|why| unavailable(&why))?;
-    let reports = newest
-        .and_then(|newest| ns_from_wire(newest.timestamp))
-        .is_some_and(|stamp_ns| fresh_at(stamp_ns, now_ns));
-    if !reports {
+    if !admission.lift_status.reports() {
         return Err(unavailable(LIFT_SILENT));
     }
     if !admission.base.reports() {
@@ -186,7 +185,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
-    use control_core::stream_window::SILENT_AFTER_NS;
+    use arm_control_core::test_support::lift_status;
     use robot_description::RobotDescription;
 
     use crate::test_rig::MODEL;
@@ -205,9 +204,13 @@ mod tests {
         Arc::new(LiftModel::of(lift).expect("the platform's lift runs"))
     }
 
-    /// The admission of a lift that measured `measured` at `stamp_ns`, on a
-    /// base whose sensing has not reported.
-    fn admission(measured: Option<(f64, i64)>) -> LiftAdmission {
+    /// A stamp 10 s ahead of [`NOW_NS`] (ns).
+    const AHEAD_NS: i64 = NOW_NS + 10_000_000_000;
+
+    /// The admission of a lift that measured `measured` at `stamp_ns` and
+    /// whose status the loop wrote `lift_reports`, on a base whose sensing has
+    /// not reported.
+    fn admission(measured: Option<(f64, i64)>, lift_reports: bool) -> LiftAdmission {
         let state = measured.map(|(position, stamp_ns)| LiftState {
             position,
             velocity: 0.0,
@@ -217,6 +220,7 @@ mod tests {
         LiftAdmission {
             lift: platform_lift(),
             measured: watch::channel(state).1,
+            lift_status: lift_status(lift_reports),
             lift_slot: MoveSlot::default(),
             arm_slots: PerArm::from_fn(|_| MoveSlot::default()),
             gripper_slots: PerArm::from_fn(|_| MoveSlot::default()),
@@ -249,7 +253,7 @@ mod tests {
     // A value the goal does not take is rejected, each by its field.
     #[test]
     fn a_value_the_goal_does_not_take_is_rejected() {
-        let reporting = admission(Some((0.1, NOW_NS)));
+        let reporting = admission(Some((0.1, NOW_NS)), true);
         for (data, field) in [
             (
                 move_lift::GoalRequestData {
@@ -285,7 +289,7 @@ mod tests {
     #[test]
     fn a_target_past_the_margin_is_rejected_naming_the_limits() {
         assert_eq!(
-            refusal(goal(0.352), &admission(Some((0.1, NOW_NS)))),
+            refusal(goal(0.352), &admission(Some((0.1, NOW_NS)), true)),
             (
                 FailureKind::Rejected,
                 "joint_position 0.352 m lies outside the lift's limits, 0 to 0.35 m".to_string()
@@ -295,10 +299,12 @@ mod tests {
 
     // The runtime clock with no time, the lift's silence and the base's are
     // each resource_unavailable, in that order, and a target within the
-    // margin passes the checks of values before them.
+    // margin passes the checks of values before them. The lift is silent as
+    // its status reads: with its newest measurement stamped 10 s ahead of the
+    // clock, and with none.
     #[test]
     fn the_clock_then_the_lifts_silence_then_the_bases_are_unavailable() {
-        let reporting = admission(Some((0.1, NOW_NS)));
+        let reporting = admission(Some((0.1, NOW_NS)), true);
         let no_time = admit(&goal(0.3505), &reporting, Err("no time".to_string()))
             .err()
             .expect("a clock of no time");
@@ -306,15 +312,15 @@ mod tests {
             (no_time.kind, no_time.message.as_str()),
             (FailureKind::ResourceUnavailable, "no time")
         );
-        let stale = admission(Some((0.1, NOW_NS - SILENT_AFTER_NS - 1)));
-        assert_eq!(
-            refusal(goal(0.2), &stale),
-            (FailureKind::ResourceUnavailable, LIFT_SILENT.to_string())
-        );
-        assert_eq!(
-            refusal(goal(0.2), &admission(None)),
-            (FailureKind::ResourceUnavailable, LIFT_SILENT.to_string())
-        );
+        for silent in [
+            admission(Some((0.1, AHEAD_NS)), false),
+            admission(None, false),
+        ] {
+            assert_eq!(
+                refusal(goal(0.2), &silent),
+                (FailureKind::ResourceUnavailable, LIFT_SILENT.to_string())
+            );
+        }
         assert_eq!(
             refusal(goal(0.3505), &reporting),
             (FailureKind::ResourceUnavailable, BASE_SILENT.to_string())
