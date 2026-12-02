@@ -33,7 +33,9 @@ def run_sweep(*arguments: str | Path) -> None:
 
 
 def prune_target_dirs(cache: Path, projects: list[str]) -> None:
-    """Remove the target dir of each project the checkout no longer holds.
+    """Remove the target dir of each project that is not in *projects*, the
+    Rust projects of this shard: a project the checkout no longer holds, or
+    one that another shard tests.
 
     Only the target dir of the project at the root is outside `target/`,
     because `target/` holds the target dirs of all the others.
@@ -59,7 +61,7 @@ def main() -> int:
     temporary = Path(os.environ["RUNNER_TEMP"])
     projects = (temporary / "rust-test-dirs.txt").read_text().splitlines()
     listing = temporary / "cargo-build-listing.jsonl"
-    prune_target_dirs(cache, (temporary / "all-rust-projects.txt").read_text().splitlines())
+    prune_target_dirs(cache, (temporary / "shard-rust-projects.txt").read_text().splitlines())
     failed = []
     for project in projects:
         image = derive_test_image(project, "peppybot/rust-cargo-base:latest")

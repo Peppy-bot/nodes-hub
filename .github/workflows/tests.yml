@@ -19,11 +19,11 @@ name: Tests
 # Every node depends on generated code (its gitignored `.peppy/libs`) that only
 # a running peppy daemon can produce, since `peppy node sync` calls the daemon's
 # node_generate service and resolves contracts through the daemon's repository
-# registry. So this job installs peppy, readies its bundled apptainer for
-# unprivileged use, boots a daemon of its own, generates the tested nodes'
-# interfaces, and runs each node's tests inside a container derived from its
-# `apptainer.def`. The runner image provides none of the nodes' build
-# dependencies.
+# registry. So each shard of the job `node-tests` installs peppy, readies
+# its bundled apptainer for unprivileged use, boots a daemon of its own,
+# generates the interfaces of the nodes it tests, and runs each node's tests
+# inside a container derived from its `apptainer.def`. The runner image
+# provides none of the nodes' build dependencies.
 #
 # peppy and the daemon's repository registry come from the shared hub-ci-peppy
 # action of the peppy repository, the one the CI of every hub installs peppy
@@ -35,16 +35,18 @@ name: Tests
 # name. The job summary names the hub commits that ran.
 #
 # Every job runs on a RunsOn runner: an EC2 instance of its own, booted from
-# the peppy-ubuntu24 image for the job and discarded after it, sized by the
-# job's runs-on label. Everything worth keeping between runs (test images,
-# cargo registries, per-crate target dirs, uv's downloads) lives on the test
-# job's sticky disk, which RunsOn snapshots after the job and restores for the
-# next run on the same branch, or from main's newest snapshot for a branch's
-# first run. The disk restores lazily (`lazy-init` in the job's label), so a
-# block comes from the snapshot when the job first reads it and no restore
-# pays for a provisioned initialization rate. A pull request's run reads
-# main's snapshot but never writes it; the push to main is what keeps it
-# current. A pull request from a fork runs on the same runners, so what holds
+# the peppy-ubuntu24 image for the job and discarded after it. The `runner=`
+# of its runs-on label names one of the runner classes of the RunsOn org
+# config (.github/runs-on.yml of Peppy-bot/.github-private), which gives its
+# size. Everything worth keeping between runs (test images, cargo
+# registries, per-crate target dirs, uv's downloads) lives on the sticky
+# disk of each shard of the node tests, which RunsOn snapshots after the job
+# and restores for the next run on the same branch, or from main's newest
+# snapshot for a branch's first run. The disk restores lazily (`lazy-init`
+# in the job's label), so a block comes from the snapshot when the job first
+# reads it and no restore pays for a provisioned initialization rate. A pull
+# request's run reads main's snapshot but never writes it; the push to main
+# is what keeps it current. A pull request from a fork runs on the same runners, so what holds
 # fork code is the repository's fork-PR approval gate.
 #
 # Each job runs on a RunsOn spot instance in attempts 1 and 2 of its run, and
@@ -75,7 +77,7 @@ jobs:
   # release build waits for nothing.
   wait-for-peppy:
     name: Wait for the peppy dev build
-    # The smallest RunsOn runner, 1 vCPU: the job only looks for the build.
+    # The smallest RunsOn runner class: the job only looks for the build.
     runs-on: runs-on=${{ github.run_id }}/runner=ci-small${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
     # The action stops its wait after 20 minutes.
     timeout-minutes: 25
@@ -182,63 +184,20 @@ jobs:
       - name: Discover and run Node test suites
         run: python3 .github/scripts/run-node-tests.py
 
-  discover-and-run:
-    name: All Rust and Python tests
-    needs: wait-for-peppy
-    # An instance with 8 physical cores and 16 to 64 GB, of one of 9 types:
-    # the 2xlarge of the AMD families c7a, m7a and r7a, where one vCPU is a
-    # full core, and the 4xlarge of the Intel families c6i, m6i, c7i, m7i,
-    # c8i and m8i, where two vCPU share a core. The nodes build and test one
-    # after the other, and a full run keeps fewer than 8 cores busy (a warm
-    # run uses 3 on average) and peaks near 7 GB. The root disk holds the
-    # run's uv environments (a full run writes near 27 GB there), and the
-    # sticky disk holds the caches named below (a cold full run fills about
-    # 77 GB of it).
-    #
-    # `family` holds one wildcard for each generation with its size, because
-    # a family name alone selects by vCPU count, and 8 vCPU of an Intel
-    # family are 4 cores. cpu and ram give the range that holds the 9 types;
-    # the 64 GB limit keeps out the Intel 4xlarge with 128 GB that the
-    # wildcards also match. The wildcards keep the label short: RunsOn gives
-    # no runner to a job whose label, with the run id and `/spot=false` in
-    # it, is longer than 255 characters.
-    #
-    # The job has 9 types to take a spot instance from because it is the
-    # longest of the workflow, and AWS can interrupt a spot instance for as
-    # long as it runs. AWS interrupts an instance to take back capacity from
-    # its pool, which is its type in its zone: 9 types in the three zones of
-    # the runners' VPC give 27 spot pools. `spot=pco` asks for the
-    # price-capacity-optimized allocation strategy in place of the
-    # capacity-optimized one of the org runner: among the pools with enough
-    # free capacity, each request gets the one with the lowest price, so the
-    # Intel types, which cost more for the same cores, serve only when the
-    # AMD pools are short. When no pool has an instance, RunsOn launches an
-    # on-demand one, of the type with the lowest price, c7a.2xlarge.
-    #
-    # The 8a generation of AMD is not in the label, as AWS interrupts its
-    # spot instances more often. From 2026-10-24 to 2026-11-11, it
-    # interrupted 13 of the 48 spot jobs of the test jobs of nodes-hub and
-    # private-nodes-hub on c8a and m8a (56 per 100 spot hours), and 26 of the
-    # 257 on c7a and m7a (23 per 100 spot hours). An interruption costs more
-    # than the work it stops: the job runs again from its start on an
-    # on-demand instance, and repeated interruptions open the spot circuit
-    # breaker.
-    #
-    # RunsOn keeps a sticky disk per architecture, so moving this job onto an
-    # arm runner starts from an empty cache rather than a wrong-arch one. The
-    # base images and the librealsense apt repository are published for both.
-    runs-on: runs-on=${{ github.run_id }}/runner=ci-8core/volume=60gb:gp3:500mbs:6000iops/sticky=node-tests:200gb:lazy-init${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
-    # A cold run compiles nine crates' full dependency trees and resolves
-    # lerobot's, torch included. The sticky disk keeps warm runs far under
-    # this, but a run that starts from an empty disk is legitimately slow.
-    # So is the first run after a base image moves: each test image names its
-    # base image by digest, so that run builds all of them again. On
-    # 2026-11-10 that run built 19 test images in 42 minutes on top of a
-    # 93-minute warm run; one image took 23 of those minutes, as its packages
-    # came from a slow archive.ubuntu.com host.
-    timeout-minutes: 180
+  # Decides what the node tests of this run test, and splits it into the
+  # shards of the job `node-tests` (see .github/scripts/shard_plan.py). The
+  # job summary names what the run tests, what it leaves out, and the shard
+  # of each project.
+  plan-node-tests:
+    name: Plan the Rust and Python test shards
+    # The smallest RunsOn runner: the job walks the checkout and runs the
+    # tests of the CI scripts, which build nothing.
+    runs-on: runs-on=${{ github.run_id }}/runner=ci-small${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
+    timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      shards: ${{ steps.discover.outputs.shards }}
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -247,6 +206,77 @@ jobs:
           # Full history: discovery diffs a pull request against its base to
           # decide which projects' suites to run, and a shallow checkout holds
           # neither the base commit nor the merge base with it.
+          fetch-depth: 0
+          # Nothing here pushes, so the job has no use for a writable
+          # credential sitting in .git/config for every later step to inherit.
+          persist-credentials: false
+
+      # Discovery decides what the node tests run, so its own suite runs
+      # first: a selection bug is the one kind that goes unnoticed, because it
+      # reports success over the suites it never selected. The same step holds
+      # every recipe to the rules of test_recipes.py, before a build of one.
+      - name: Run the tests of the CI scripts and the rules of the recipes
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      - name: Discover the tests this change reaches and plan their shards
+        id: discover
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 .github/scripts/discover-tests.py
+
+  # Each shard of the plan is a job of its own. The nodes build and test one
+  # after the other, so a shard keeps few of its 8 cores busy (a warm full
+  # run used 3 on average) and its time is the time of its units. The shards
+  # run at the same time, and when AWS interrupts the spot instance of one
+  # shard, the next attempt runs that shard again, not all of them. A shard
+  # runs only when the plan gives it a project to test, so a run that tests
+  # nothing has no shard and `test` sees this job as skipped.
+  node-tests:
+    name: Rust and Python tests, shard ${{ matrix.shard }}
+    needs: [wait-for-peppy, plan-node-tests]
+    if: needs.plan-node-tests.outputs.shards != '[]'
+    strategy:
+      # A failed shard stops no other one, so a run names every failing
+      # project.
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan-node-tests.outputs.shards) }}
+    # The runner class ci-8core of the RunsOn org config
+    # (.github/runs-on.yml of Peppy-bot/.github-private). A full run peaked
+    # near 7 GB of memory. The root disk holds the shard's uv environments: a
+    # full run of all the projects on one runner wrote near 27 GB there.
+    #
+    # Each shard has a sticky disk of its own, `node-tests-<shard>`. RunsOn
+    # keeps the snapshot of the job that completes last of the jobs that use
+    # one name, so shards that share one disk would each keep the caches of
+    # one shard only. shard_plan.py puts a project in the same shard for each
+    # run, so the disk of a shard holds the caches of its projects. On
+    # 2026-12-02 the one disk of all the projects held 144 GB, of which 107 GB
+    # were cargo target dirs; a disk of 100 GB holds the caches of a quarter
+    # of the projects with space to spare.
+    #
+    # RunsOn keeps a sticky disk per architecture, so moving this job onto an
+    # arm runner starts from an empty cache rather than a wrong-arch one. The
+    # base images and the librealsense apt repository are published for both.
+    runs-on: runs-on=${{ github.run_id }}/runner=ci-8core/volume=60gb:gp3:500mbs:6000iops/sticky=node-tests-${{ matrix.shard }}:100gb:lazy-init${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
+    # A warm shard runs about 25 minutes. A shard that starts from an empty
+    # disk is legitimately slow: it compiles the full dependency trees of its
+    # crates, and lerobot's, torch included, when lerobot_recorder is in it.
+    # So is the first run after a base image moves: each test image names its
+    # base image by digest, so that run builds the images of the shard again.
+    # On 2026-11-10 that run built 19 test images in 42 minutes for all the
+    # projects; one image took 23 of those minutes, as its packages came from
+    # a slow archive.ubuntu.com host.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Full history: the shard diffs a pull request against its base as
+          # the plan did, to run the same suites.
           fetch-depth: 0
           # Nothing here pushes, so the job has no use for a writable
           # credential sitting in .git/config for every later step to inherit.
@@ -304,17 +334,10 @@ jobs:
             echo "No Docker Hub credentials in scope; pulls stay anonymous and count against this runner's address."
           fi
 
-      # Discovery decides what the rest of this job runs, so its own suite runs
-      # first: a selection bug is the one kind that goes unnoticed, because it
-      # reports success over the suites it never selected. The same step holds
-      # every recipe to the rules of test_recipes.py, before a build of one.
-      - name: Run the tests of the CI scripts and the rules of the recipes
-        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
-
-      - name: Discover the tests this change reaches
-        id: discover
+      - name: Write the lists of the tests of this shard
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          TEST_SHARD: ${{ matrix.shard }}
         run: python3 .github/scripts/discover-tests.py
 
       # The action unpacks the whole peppy release archive into
@@ -323,25 +346,20 @@ jobs:
       # the registry the daemon reads.
       - name: Install peppy and register the hub repositories
         id: peppy
-        if: steps.discover.outputs.any == 'true'
         uses: Peppy-bot/peppy/.github/actions/hub-ci-peppy@dev
 
       - name: Ready the bundled apptainer for unprivileged use
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/setup-apptainer.py
 
       - name: Start an isolated peppy daemon
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/start-peppy-daemon.py
 
       - name: Generate the tested nodes' interface code
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/sync-test-nodes.py
 
       # A lockfile that does not resolve is named with the peppy version that
       # generated the interfaces it was checked against.
       - name: Prove the committed lockfiles resolve against the generated interfaces
-        if: steps.discover.outputs.any == 'true'
         env:
           PEPPY_INSTALLED: ${{ steps.peppy.outputs.peppy-version }}
         run: python3 .github/scripts/check-lockfiles.py
@@ -349,15 +367,12 @@ jobs:
       # The action exports the path of the script that run-rust-tests.py
       # sweeps the target dirs with.
       - name: Get the cargo target sweep
-        if: steps.discover.outputs.any == 'true'
         uses: Peppy-bot/peppy/.github/actions/cargo-target-sweep@dev
 
       - name: Run the selected Rust tests in their build containers
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/run-rust-tests.py
 
       - name: Run the selected Python tests in their build containers
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/run-python-tests.py
 
       - name: Prove CI tested the committed manifests and lockfiles
@@ -403,7 +418,7 @@ jobs:
   # when every job above succeeded or was skipped, so a red job blocks the
   # merge whichever job it ran in.
   test:
-    needs: [wait-for-peppy, check-index, python-syntax, javascript-typescript, discover-and-run, lockfile]
+    needs: [wait-for-peppy, check-index, python-syntax, javascript-typescript, plan-node-tests, node-tests, lockfile]
     # Runs whatever happened above: on the default condition a failed or
     # cancelled job would leave this check unreported instead of red.
     if: always()
