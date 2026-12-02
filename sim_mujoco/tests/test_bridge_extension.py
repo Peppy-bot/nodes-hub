@@ -1038,6 +1038,12 @@ class TestALift:
         with pytest.raises(RuntimeError, match="no actuator drives it; drive the lift with one <position>"):
             _lifted(xml=_lifted_xml(servo=False))
 
+    def test_a_lift_whose_servo_is_capped_off_its_effort_is_refused_naming_the_cap_to_give(self):
+        """The lift's effort is 800 N; its servo capped at 500 N is refused."""
+        capped_off = _lifted_xml().replace('forcerange="-800 800"', 'forcerange="-500 500"')
+        with pytest.raises(RuntimeError, match='effort is 800; give it forcerange="-800 800"'):
+            _lifted(xml=capped_off)
+
 
 class TestTheRecordsOnObjectState:
     """Each telemetry tick captures one record per standing robot, under the
