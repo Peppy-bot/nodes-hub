@@ -847,11 +847,24 @@ _CARRIED_KG = 2.5
 _LIFT_KP = 1000.0
 _LIFT_KV = 2.0 * math.sqrt(_LIFT_KP * _CARRIED_KG)
 _LIFT_TRACKING_M = 0.001
+# The gains of a servo whose kv / kp, 1e12 s, carries the feedforward of the
+# lift's top speed to a control of 1.8e10, past MAX_VALUE.
+_OVERFED_KP = 1e-3
+_OVERFED_KV = 1e9
 
 
-def _lifted_xml(joint_type: str = "slide", servo: bool = True) -> str:
+def _lifted_xml(
+    joint_type: str = "slide",
+    servo: bool = True,
+    kp: float = _LIFT_KP,
+    kv: float = _LIFT_KV,
+    start_m: float = 0.0,
+) -> str:
+    """The lift's MJCF: its slide of `joint_type`, standing at `start_m` as
+    the scene composes (its `ref`), on a servo of `kp` and `kv` when
+    `servo`."""
     actuator = (
-        f'<position name="lift_joint" joint="lift_joint" kp="{_LIFT_KP}" kv="{_LIFT_KV}" '
+        f'<position name="lift_joint" joint="lift_joint" kp="{kp}" kv="{kv}" '
         f'forcelimited="true" forcerange="-800 800" ctrlrange="0 {_LIFT_TRAVEL_M}"/>'
         if servo
         else ""
@@ -863,7 +876,7 @@ def _lifted_xml(joint_type: str = "slide", servo: bool = True) -> str:
     <body name="column" pos="0 0 0.1">
       <geom type="box" size="0.1 0.1 0.1" mass="10"/>
       <body name="carriage" pos="0 0 0.2">
-        <joint name="lift_joint" type="{joint_type}" axis="0 0 1" range="0 {_LIFT_TRAVEL_M}"/>
+        <joint name="lift_joint" type="{joint_type}" axis="0 0 1" range="0 {_LIFT_TRAVEL_M}" ref="{start_m}"/>
         <geom type="box" size="0.05 0.05 0.05" mass="2"/>
         <body name="tool" pos="0 0 0.1">
           <geom type="sphere" size="0.02" mass="0.5"/>
@@ -904,12 +917,15 @@ class TestALift:
         assert _slide_force(model, data) == pytest.approx(_CARRIED_KG * -model.opt.gravity[2])
 
     def test_a_lift_no_setpoint_reached_holds_its_servo_where_the_slide_stands(self):
-        model, data, _, bridge = _lifted()
+        """The slide stands at 0.1 m as the scene composes, away from the 0 a
+        control starts at."""
+        model, data, _, bridge = _lifted(xml=_lifted_xml(start_m=0.1))
         start = _qpos(model, data, "lift_joint")
 
         for _ in range(10):
             bridge.step()
 
+        assert start == pytest.approx(0.1)
         assert _ctrl(model, data, "lift_joint") == pytest.approx(start)
 
     def test_the_carriage_stands_at_its_setpoint_as_its_servo_carries_none_of_its_weight(self):
@@ -976,6 +992,31 @@ class TestALift:
 
         assert max(lags) <= _LIFT_TRACKING_M
         assert _qpos(model, data, "lift_joint") == pytest.approx(_LIFT_TRAVEL_M, abs=_LIFT_TRACKING_M)
+
+    def test_a_control_past_what_mujoco_holds_is_dropped_and_the_lift_named_once(self, caplog):
+        """A servo whose kv / kp carries the feedforward of the lift's top
+        speed past MAX_VALUE: the setpoint is dropped, as an arm's is, and the
+        slide holds the control before it; the log names the lift once, and
+        anew once a setpoint of it fitted."""
+        io = FakeIO()
+        model, data, _, bridge = _lifted(io, xml=_lifted_xml(kp=_OVERFED_KP, kv=_OVERFED_KV))
+        held = _ctrl(model, data, "lift_joint")
+        beyond = JointSetpoint((_LIFT_TRAVEL_M,), (_LIFT_TOP_SPEED_M_S,))
+        controls = []
+        with caplog.at_level(logging.WARNING, logger="bridge_extension"):
+            for setpoint in (beyond, beyond, JointSetpoint((_LIFT_TRAVEL_M,), ()), beyond):
+                io.setpoints.lifts[(ROBOT, "lift")] = setpoint
+                bridge.step()
+                controls.append(_ctrl(model, data, "lift_joint"))
+
+        reach = _LIFT_TOP_SPEED_M_S * model.opt.timestep
+        assert controls == pytest.approx([held, held, held + reach, held + reach])
+        dropped = [record.getMessage() for record in caplog.records if "dropping" in record.getMessage()]
+        assert len(dropped) == 2, "the lift is named once, and anew after a setpoint of it fits"
+        assert dropped[0].startswith(
+            f"dropping the setpoints for '{ROBOT}' lift until one fits: with the feedforward of its "
+            "velocities it asks a control of 1.8"
+        )
 
     def test_the_slides_position_and_velocity_go_back_on_the_state_rate(self, clock):
         io = FakeIO()
