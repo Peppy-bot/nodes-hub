@@ -5,6 +5,7 @@
 //! admitted whole. An admitted goal carries every hold it took and the claim
 //! of the lift's slot, the claim last, so it frees last.
 
+use arm_control_core::actions::MoveSlots;
 use arm_control_core::lift::{LIFT_GOAL_RUNS, LiftRequest, LiftState};
 use arm_control_core::robot::{ARMS, arm_name, gripper_name};
 use arm_control_core::settle::Settle;
@@ -40,8 +41,8 @@ pub struct LiftAdmission {
     pub lift: std::sync::Arc<LiftModel>,
     pub measured: watch::Receiver<Option<LiftState>>,
     pub lift_slot: MoveSlot,
-    pub arm_slots: PerArm<MoveSlot, ARMS>,
-    pub gripper_slots: PerArm<MoveSlot, ARMS>,
+    pub arm_slots: MoveSlots,
+    pub gripper_slots: MoveSlots,
     pub base: BaseStatus,
     pub base_slot: MoveSlot,
 }
@@ -69,7 +70,7 @@ fn limb_busy(limb: &str, busy: Busy) -> Failure {
 /// Hold the slot of the limb on each arm, `slots` the arms' or the grippers',
 /// `name` the limb's name, in arm order, each by [`LIFT_GOAL_RUNS`].
 fn hold_limbs(
-    slots: &PerArm<MoveSlot, ARMS>,
+    slots: &MoveSlots,
     name: fn(ArmId) -> &'static str,
 ) -> Result<Vec<SlotRelease>, Failure> {
     PerArm::<(), ARMS>::ids()
