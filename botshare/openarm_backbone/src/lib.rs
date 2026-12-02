@@ -16,7 +16,7 @@
 //! This crate holds the generated types of the node's contracts and the glue
 //! around them: the parameters (`config`), the robot it drives (`identity`),
 //! the base's port, handlers and listeners (`base`), the arms' (`arms`), the
-//! lift's (`lift`), the one send of those ports (`port`), each generated goal
+//! lift's (`lift`), the messaging of those ports (`port`), each generated goal
 //! context behind the libraries' context traits (`generated`), the services
 //! (`services`), the messages of the transforms it measures (`transforms`),
 //! the transforms of other publishers taken into the robot's tree (`follow`),

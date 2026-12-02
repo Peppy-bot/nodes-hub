@@ -6,13 +6,13 @@
 use std::time::SystemTime;
 
 use arm_control_core::lift::LiftOutputs;
-use control_core::port::PortError;
+use control_core::port::{Messaging, PortError};
 use peppygen::NodeRunner;
 use peppygen::emitted_topics::lift_state::lift_states;
 use peppygen::paired_topics::lift::joint_setpoints;
 use peppylib::TopicPublisher;
 
-use crate::port::publish;
+use crate::port::Peppy;
 
 /// The publishers of the lift's command and of its state.
 pub struct Port {
@@ -38,7 +38,7 @@ impl LiftOutputs for Port {
         velocity: f64,
     ) -> Result<(), PortError> {
         let message = joint_setpoints::build_message(timestamp, [position], [velocity], Vec::new());
-        publish(&self.setpoints, message).await
+        Peppy::send(&self.setpoints, message).await
     }
 
     async fn send_lift_states(
@@ -48,6 +48,6 @@ impl LiftOutputs for Port {
         velocity: f64,
     ) -> Result<(), PortError> {
         let message = lift_states::build_message(timestamp, position, velocity);
-        publish(&self.states, message).await
+        Peppy::send(&self.states, message).await
     }
 }

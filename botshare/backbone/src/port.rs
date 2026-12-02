@@ -14,7 +14,7 @@ use base_control_core::port::{
     BasePort, BaseState, DriveState, GoalContext, GoalEnd, MoveFeedback,
 };
 use control_core::odometry::WheelSetpoint;
-use control_core::port::PortError;
+use control_core::port::{Messaging, PortError};
 use control_core::robot_tree::RobotTree;
 use frame_tree::{MovingMessage, Publisher as TreePublisher};
 use peppygen::emitted_topics::base_state::base_states;
@@ -22,10 +22,12 @@ use peppygen::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::paired_topics::base::joint_setpoints;
 use peppygen::paired_topics::leader_base::drive_states;
 use peppygen::{NodeRunner, Result};
-use peppylib::{Payload, TopicPublisher};
+use peppylib::TopicPublisher;
 
 use crate::generated::Generated;
 use crate::transforms;
+
+control_core::messaging!(pub Peppy);
 
 /// The publishers of the topics the control loop publishes on.
 pub struct Port {
@@ -53,19 +55,6 @@ pub async fn publishers(runner: &NodeRunner, tree: Arc<RobotTree>) -> Result<Pub
     Ok(Publishers::new(port, tree, measured_by))
 }
 
-/// Publish `message` on `publisher`, or say why it was not built or not
-/// published.
-async fn publish(
-    publisher: &TopicPublisher,
-    message: Result<Payload>,
-) -> std::result::Result<(), PortError> {
-    let message = message.map_err(|e| PortError::Build(e.to_string()))?;
-    publisher
-        .publish(message)
-        .await
-        .map_err(|e| PortError::Publish(e.to_string()))
-}
-
 impl BasePort for Port {
     type DriveContext = Generated<drive_base::GoalContext>;
     type MoveContext = Generated<move_base::GoalContext>;
@@ -81,7 +70,7 @@ impl BasePort for Port {
             setpoint.rates,
             Vec::new(),
         );
-        publish(&self.wheels, message).await
+        Peppy::send(&self.wheels, message).await
     }
 
     async fn send_base_state(&self, state: BaseState) -> std::result::Result<(), PortError> {
@@ -101,7 +90,7 @@ impl BasePort for Port {
             state.mode.as_str().to_owned(),
             state.parts_within_footprint,
         );
-        publish(&self.base_states, message).await
+        Peppy::send(&self.base_states, message).await
     }
 
     async fn send_drive_state(&self, drive: DriveState) -> std::result::Result<(), PortError> {
@@ -143,11 +132,11 @@ impl BasePort for Port {
             },
             follow_state.as_str().to_owned(),
         );
-        publish(&self.drive_states, message).await
+        Peppy::send(&self.drive_states, message).await
     }
 
     async fn send_transforms(&self, message: MovingMessage) -> std::result::Result<(), PortError> {
-        publish(&self.transforms, transforms::payload(message)).await
+        Peppy::send(&self.transforms, transforms::payload(message)).await
     }
 }
 

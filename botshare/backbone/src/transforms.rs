@@ -2,30 +2,8 @@
 //! them: base_control_core's messages of the base's transforms
 //! ([`base_control_core::transforms`]), each a payload of transforms.
 
-use frame_tree::MovingMessage;
-use peppygen::NodeRunner;
 use peppygen::emitted_topics::transforms::transforms;
-use peppylib::{Payload, TopicPublisher};
 
-pub async fn declare_publisher(runner: &NodeRunner) -> peppygen::Result<TopicPublisher> {
-    transforms::declare_publisher(runner).await
-}
+pub use transforms::declare_publisher;
 
-/// `message` as the transforms topic carries it.
-pub fn payload(message: MovingMessage) -> peppygen::Result<Payload> {
-    let MovingMessage {
-        timestamp,
-        transforms: records,
-        start_timestamp,
-    } = message;
-    let records = records
-        .into_iter()
-        .map(|t| transforms::MessageTransformsItem {
-            frame: t.frame,
-            child_frame: t.child_frame,
-            position: t.position,
-            orientation: t.orientation,
-        })
-        .collect();
-    transforms::build_message(timestamp, records, start_timestamp)
-}
+control_core::transforms_payload!(transforms);

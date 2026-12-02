@@ -140,7 +140,7 @@ dependencies = [
 [[package]]
 name = "arm_control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#abfc56d43a1a12a71c09760af2cd2b42df147d21"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#494c1e280e9ca081f843b9533d2e1d817423c2f2"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -265,7 +265,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "base_control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#abfc56d43a1a12a71c09760af2cd2b42df147d21"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#494c1e280e9ca081f843b9533d2e1d817423c2f2"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -506,7 +506,7 @@ dependencies = [
 [[package]]
 name = "chain_kinematics"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#abfc56d43a1a12a71c09760af2cd2b42df147d21"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#494c1e280e9ca081f843b9533d2e1d817423c2f2"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -598,7 +598,7 @@ dependencies = [
 [[package]]
 name = "collision_geometry"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#abfc56d43a1a12a71c09760af2cd2b42df147d21"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#494c1e280e9ca081f843b9533d2e1d817423c2f2"
 dependencies = [
  "chain_kinematics",
  "nalgebra",
@@ -659,7 +659,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#abfc56d43a1a12a71c09760af2cd2b42df147d21"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#494c1e280e9ca081f843b9533d2e1d817423c2f2"
 dependencies = [
  "frame_tree",
  "nalgebra",
@@ -1173,7 +1173,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#abfc56d43a1a12a71c09760af2cd2b42df147d21"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#494c1e280e9ca081f843b9533d2e1d817423c2f2"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -3710,7 +3710,7 @@ dependencies = [
 [[package]]
 name = "robot_description"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#abfc56d43a1a12a71c09760af2cd2b42df147d21"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#494c1e280e9ca081f843b9533d2e1d817423c2f2"
 dependencies = [
  "chain_kinematics",
  "frame_tree",
@@ -4004,7 +4004,7 @@ dependencies = [
 [[package]]
 name = "self_collision_model"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#abfc56d43a1a12a71c09760af2cd2b42df147d21"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#494c1e280e9ca081f843b9533d2e1d817423c2f2"
 dependencies = [
  "chain_kinematics",
  "collision_geometry",
@@ -4351,7 +4351,7 @@ dependencies = [
 [[package]]
 name = "srs_model"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#abfc56d43a1a12a71c09760af2cd2b42df147d21"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#494c1e280e9ca081f843b9533d2e1d817423c2f2"
 dependencies = [
  "chain_kinematics",
  "nalgebra",
