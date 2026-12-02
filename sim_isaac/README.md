@@ -167,13 +167,13 @@ position mode on the linear drive its stage authors: the stiffness, the
 damping and the maximum force of the position servo its MuJoCo model runs the
 slide with, which the engine keeps as authored. Each step the engine moves the
 drive's target toward the latest setpoint's position, held within the slide's
-travel, by at most the lift's top speed times the engine time since the step
-before, from the target of the step before, or from where the slide stands on
-the first step after the robot's views are taken
-(`sim_robot_core.setpoints.lift_command`), and writes the setpoint's velocity
-as the drive's target velocity. A lift no setpoint reached holds where its
-drive stands. Its `joint_states` carry the slide's measured position and
-velocity back on the state rate, with no efforts.
+travel, from the target of the step before by at most the lift's top speed
+times the engine time since that step; the first step after the robot's views
+are taken sets the target where the slide stands, whatever engine time taking
+them spanned (`sim_robot_core.setpoints.lift_command`). The engine writes the
+setpoint's velocity as the drive's target velocity. A lift no setpoint reached
+holds where its drive stands. Its `joint_states` carry the slide's measured
+position and velocity back on the state rate, with no efforts.
 
 The slide carries the weight of what it lifts as a joint effort, written each
 step: the mass of the body the slide moves and of every body that hangs from
@@ -182,8 +182,12 @@ stands, under the gravity the stage's physics scene authors, down -z of
 `world`, taken along the slide's axis as the robot's root stands tilted. The
 drive then carries none of that weight, and the reaction stands on the body
 the slide hangs from, which the wheels carry. A slide the stage lacks, one
-that moves no body, or a carried body whose mass is no positive number, is
-refused as the robot stands, naming the slide or the bodies.
+that moves no body, one its stage drives with no position drive (a linear
+drive with a positive stiffness), or a carried body whose mass is no positive
+number, is refused as the robot stands, naming the slide or the bodies. An
+entry that compensates the gravity of a robot with a lift is refused at
+`attach`, naming `gravity_compensation`: the slide holds what it carries
+against the stage's gravity.
 
 ## Models
 
@@ -211,7 +215,7 @@ parsed strictly at node setup by `engine/isaac_models.py`:
 | `link_prims` | URDF link name to the prim that is that link, where they differ |
 | `arm_gains` | `kp` and `kd`, one per joint of an arm, applied to every arm. An OpenArm's `kp` and `kd` are the real arm's, the defaults of `openarm/arm/peppy.json5`, which the MuJoCo node and Waldo run too, and `tests/test_isaac_models.py` holds them equal. Each drive is capped at the effort limit the description gives its joint |
 | `gripper_gains` | `kp` and `kd`, one per finger of a gripper that moves of its own, applied to every gripper, each drive capped as an arm's is. A finger the description gives a mimic has no drive: it follows the finger it mimics |
-| `gravity_compensation` | Whether gravity is taken off the robot's own links |
+| `gravity_compensation` | Whether gravity is taken off the robot's own links; `false` on a robot with a lift |
 | `head_camera` | Whether the robot draws the OpenArm v2 head camera pack |
 
 The engine's entries and `sim_robot_core`'s camera renders and lidar sweeps
@@ -222,10 +226,11 @@ What depends on the robot's description is checked at `attach`, which refuses
 with `rejected` gains whose length is not the number of joints of each arm or
 of fingers that move of their own of each gripper of the description, an
 effort limit of the description that is not positive on a joint whose drive it
-caps, a camera the description has and no render names, or the reverse, and a
-lidar the description has and no sweep names, or the reverse. A model with no
-entry is refused at `attach`
-naming the models the engine stands, and none falls back to another's entry.
+caps, a camera the description has and no render names, or the reverse, a
+lidar the description has and no sweep names, or the reverse, and gravity
+compensation on a robot with a lift. A model with no entry is refused at
+`attach` naming the models the engine stands, and none falls back to
+another's entry.
 
 Everything downstream of `attach` takes the robot's own model:
 

@@ -326,6 +326,27 @@ class TestGains:
             stood("bare", bare, parse("bare", engine), {}, {}, "base_link")
 
 
+class TestGravityCompensation:
+    def test_a_robot_with_a_lift_is_refused_its_gravity_compensated(self):
+        """Its slide holds the weight it carries as a joint effort against
+        the stage's gravity."""
+        engine = {"stage": "platform.usd", "articulation_root": ".", "gravity_compensation": True}
+        with pytest.raises(
+            ModelEntryError,
+            match=r"models/botshare_openarm_v2\.json5: gravity_compensation is true, and the robot's lift "
+            r"'lift' holds the weight its slide carries as a joint effort against the stage's gravity: set "
+            r"gravity_compensation to false",
+        ):
+            stood(
+                "botshare_openarm_v2",
+                _entry("botshare_openarm_v2"),
+                parse("botshare_openarm_v2", engine),
+                {},
+                {},
+                "base_footprint",
+            )
+
+
 class TestDriveParams:
     def test_the_gains_of_one_arm_are_applied_to_every_arm(self):
         known = _world.known("openarm_v2")

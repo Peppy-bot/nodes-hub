@@ -63,7 +63,8 @@ def _held_weight(carried_kg: float, root_orientation) -> float:
     """The joint effort (N) that holds `carried_kg` on the slide of a lift
     against the stage's gravity, GRAVITY_M_S2 down -z of world: the weight of
     the carried mass along the slide's axis, as the robot's root link stands
-    turned to `root_orientation` (x, y, z, w) in world."""
+    turned to `root_orientation` (x, y, z, w) in world. A robot with a lift
+    stands with gravity on every link (isaac_models.stood)."""
     return carried_kg * GRAVITY_M_S2 * rotate(root_orientation, _LIFT_AXIS)[2]
 
 
@@ -530,12 +531,13 @@ class IsaacBridgeExtension:
         """Holds the weight the robot's lift carries on its slide as a joint
         effort (_held_weight), and runs the slide's drive on the command the
         lift's latest setpoint gives for this step: the target moved toward
-        the setpoint by at most the lift's top speed over the `elapsed_s`
-        since the last step, from the last command, or from where the slide
-        stands on the first step of these views, with the setpoint's velocity
-        as the drive's target velocity (sim_robot_core.setpoints.lift_command).
-        A lift no setpoint reached holds where its drive stands; a step whose
-        target is not written keeps the command before it."""
+        the setpoint from the last command by at most the lift's top speed
+        over the `elapsed_s` since the last step, and set where the slide
+        stands on the first command of these views, whatever time taking them
+        spanned, with the setpoint's velocity as the drive's target velocity
+        (sim_robot_core.setpoints.lift_command). A lift no setpoint reached
+        holds where its drive stands; a step whose target is not written keeps
+        the command before it."""
         lift = limbs.entry.lift
         states = limbs.articulation.get_joint_states()
         root = limbs.articulation.get_root_state()
@@ -547,8 +549,9 @@ class IsaacBridgeExtension:
         if setpoint is None:
             return
         positions, _ = states
+        step_s = 0.0 if limbs.lift_command is None else elapsed_s
         command = lift_command(
-            lift, setpoint, elapsed_s, limbs.lift_command, positions[limbs.joint_index[lift.joint]]
+            lift, setpoint, step_s, limbs.lift_command, positions[limbs.joint_index[lift.joint]]
         )
         if limbs.lift_actuator.write_targets({lift.joint: command.target}, {lift.joint: command.velocity}):
             limbs.lift_command = command

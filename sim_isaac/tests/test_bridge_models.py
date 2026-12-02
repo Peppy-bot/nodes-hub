@@ -755,6 +755,10 @@ _SLIDE = "lift_joint"
 # The platform's root as it stands upright and still in world: position,
 # orientation (x, y, z, w), linear and angular velocity.
 _UPRIGHT = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+# The updates a rebind plays the timeline through with no step of the bridge
+# between them (SimLauncher.rebind): _STAGE_SETTLE_STEPS once it plays, and
+# at most as many more while resolve reads the views.
+_REBIND_STEPS = 60
 
 
 @pytest.fixture(name="lifting")
@@ -847,17 +851,22 @@ class TestDrivingALift:
 
     def test_views_taken_again_start_the_target_where_the_slide_stands(self, engine, lifting):
         """A stopping timeline sets the slide back on its stage, and the views
-        are taken again after it."""
+        are taken again after it, the engine's clock running on through the
+        _REBIND_STEPS updates that take them: the first target after them is
+        where the slide stands, and each step after moves it on by the lift's
+        top speed over that step."""
         speed = lifting._limbs["lima"].entry.lift.max_velocity
         lifting._io.setpoints.lift.return_value = JointSetpoint(positions=(0.35,), velocities=())
         _lift_step_at(lifting, 0.0, slide=0.2)
         _lift_step_at(lifting, _STEP_S, slide=0.2)
 
         lifting.unbind()
+        lifting.hold_through_stop()
         lifting.bind()
-        _lift_step_at(lifting, 2 * _STEP_S, slide=0.0)
+        _lift_step_at(lifting, (1 + _REBIND_STEPS) * _STEP_S, slide=0.0)
+        _lift_step_at(lifting, (2 + _REBIND_STEPS) * _STEP_S, slide=0.0)
 
-        assert _slide_targets(engine)[-1] == (pytest.approx(speed * _STEP_S), 0.0)
+        assert _slide_targets(engine)[-2:] == [(0.0, 0.0), (pytest.approx(speed * _STEP_S), 0.0)]
 
     def test_a_step_whose_target_is_not_written_keeps_the_command_before_it(self, engine, lifting):
         speed = lifting._limbs["lima"].entry.lift.max_velocity

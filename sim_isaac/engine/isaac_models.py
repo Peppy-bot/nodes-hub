@@ -303,6 +303,20 @@ def _effort_limits_fit(model: str, joints: list[str], gains: Optional[DriveGains
             )
 
 
+def _compensation_fits(model: str, entry: ModelEntry, compensated: bool) -> None:
+    """Refuses gravity compensation on a robot with a lift: the compensation
+    takes gravity off every rigid body under the robot's prim, the bodies the
+    lift's slide carries among them, and the slide holds the weight they
+    carry as a joint effort against the stage's gravity (bridge_extension's
+    _held_weight)."""
+    if compensated and entry.lift is not None:
+        raise _fail(
+            model,
+            f"gravity_compensation is true, and the robot's lift '{entry.lift.name}' holds the weight its "
+            "slide carries as a joint effort against the stage's gravity: set gravity_compensation to false",
+        )
+
+
 def stood(
     model: str,
     entry: ModelEntry,
@@ -317,7 +331,8 @@ def stood(
     effort limit the robot's description gives each of its joints, cap their
     drives, `position_limits`, the position limits it gives each, are what
     the stage's joints hold, and `root_link`, the description's root link, is
-    its robot frame."""
+    its robot frame. An entry that compensates the gravity of a robot with a
+    lift is refused."""
     _gains_fit(model, "arm_gains", entry.arm_joint_counts(), "arms", "joints", fields["arm_gains"])
     _gains_fit(
         model,
@@ -330,6 +345,7 @@ def stood(
     driven_fingers = [joint for gripper in entry.grippers for joint in gripper.driven_joints()]
     _effort_limits_fit(model, entry.arm_joints(), fields["arm_gains"], effort_limits)
     _effort_limits_fit(model, driven_fingers, fields["gripper_gains"], effort_limits)
+    _compensation_fits(model, entry, fields["gravity_compensation"])
     return IsaacModel(
         entry=entry,
         root_link=root_link,
