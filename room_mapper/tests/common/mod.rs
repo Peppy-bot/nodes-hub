@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::f64::consts::PI;
+use std::sync::{LazyLock, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use control_core::fault::Fault;
@@ -324,7 +325,7 @@ impl Rig {
         carried_by: &str,
         answers: usize,
     ) -> Rig {
-        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        capture_logs();
         let maps = maps_directory(label);
         let (harness, mocks, fault) =
             boot(&maps, odometry_source, carried_by, answers, as_given).await;
@@ -626,4 +627,70 @@ pub async fn first_after<T>(
             return message;
         }
     }
+}
+
+/// How long a test waits for a line the node logs.
+const LOGGING: Duration = Duration::from_secs(10);
+
+/// Every line logged in this test binary, as an operator reads it (a copy of
+/// robot_initializer's tests/common capture).
+static LOGGED: LazyLock<tokio::sync::watch::Sender<Vec<String>>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(Vec::new()));
+
+/// One logged line on its way to [`LOGGED`]: the formatter writes an event
+/// whole, then drops the line.
+#[derive(Default)]
+struct Line(Vec<u8>);
+
+impl std::io::Write for Line {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        let line = String::from_utf8_lossy(&self.0).trim_end().to_owned();
+        LOGGED.send_modify(|lines| lines.push(line));
+    }
+}
+
+/// Captures every line logged in this test binary from now on, for
+/// [`logged`]. Every test of the binary logs here, so a test finds its own
+/// lines by a text that only it makes the node log.
+fn capture_logs() {
+    static CAPTURING: Once = Once::new();
+    CAPTURING.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Line::default)
+            .init();
+    });
+}
+
+/// How many lines logged so far hold every one of `texts`.
+pub fn lines_holding(texts: &[&str]) -> usize {
+    LOGGED
+        .borrow()
+        .iter()
+        .filter(|line| texts.iter().all(|text| line.contains(text)))
+        .count()
+}
+
+/// Waits until a line that holds `text` is logged, failing the test after
+/// [`LOGGING`].
+pub async fn logged(text: &str) {
+    let mut lines = LOGGED.subscribe();
+    tokio::time::timeout(
+        LOGGING,
+        lines.wait_for(|lines| lines.iter().any(|line| line.contains(text))),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the node logs {text:?} within {LOGGING:?}"))
+    .expect("the log stays open for as long as the test binary runs");
 }

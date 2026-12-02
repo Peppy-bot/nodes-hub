@@ -388,7 +388,15 @@ async fn start_mapping_gives_the_reason_of_a_describe_base_answer_the_node_refus
     );
     assert_eq!(kind, "ResourceUnavailable", "{message}");
     assert!(
-        message.contains("describe_base names the odometry source \"wheels\""),
+        message.contains(
+            "describe_base names the odometry source \"wheels\", which base_state does not: run \
+             a base whose describe_base names \"measured\" or \"commanded\""
+        ),
         "{message}"
     );
+    // The node says once, when it stores the refusal, that it takes no scan.
+    let warning =
+        "refuses describe_base's answer: describe_base names the odometry source \"wheels\"";
+    common::logged(warning).await;
+    assert_eq!(common::lines_holding(&[warning, "takes no scan"]), 1);
 }

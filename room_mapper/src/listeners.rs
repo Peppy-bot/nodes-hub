@@ -114,13 +114,23 @@ async fn read_facts(
         Ok(facts) => FactsRead::Read(facts),
         Err(why) => FactsRead::Refused(why),
     };
-    inputs.facts.send_if_modified(|current| {
+    let refused = match &read {
+        FactsRead::Refused(why) => Some(why.clone()),
+        _ => None,
+    };
+    let stored = inputs.facts.send_if_modified(|current| {
         let ours = reading(current);
         if ours {
             *current = read;
         }
         ours
     });
+    if stored && let Some(why) = refused {
+        warn!(
+            "the room mapper takes no scan until the base's odometry starts over, since it \
+             refuses describe_base's answer: {why}"
+        );
+    }
     inputs.changed.notify_one();
 }
 
@@ -134,7 +144,8 @@ fn facts_of(
         "commanded" => true,
         other => {
             return Err(format!(
-                "describe_base names the odometry source {other:?}, which base_state does not"
+                "describe_base names the odometry source {other:?}, which base_state does not: \
+                 run a base whose describe_base names \"measured\" or \"commanded\""
             ));
         }
     };
