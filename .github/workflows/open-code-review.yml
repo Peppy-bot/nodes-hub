@@ -56,7 +56,7 @@ jobs:
           || format('open-code-review-noop-{0}', github.run_id)
         }}
       cancel-in-progress: true
-    runs-on: runs-on=${{ github.run_id }}/runner=peppy-ci-ubuntu-24.04-x86_64/image=peppy-ubuntu24/cpu=2/ram=4+8/family=c8a+c7a+m8a+m7a${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}
+    runs-on: runs-on=${{ github.run_id }}/runner=ci-small${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}
     # Above the sum of the time limits of the steps of the action: a step at its limit fails, and the post job still
     # posts the cause and sets the status. A job at its limit is cancelled: the post job then sets a failed status alone.
     timeout-minutes: 120
