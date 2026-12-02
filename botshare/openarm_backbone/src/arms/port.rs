@@ -78,7 +78,7 @@ type LimbStateBuild = fn(
 
 /// One outbound slot: its declared publisher and that slot's generated
 /// `build_message`.
-pub struct Publisher<Build> {
+pub(crate) struct Publisher<Build> {
     publisher: TopicPublisher,
     build: Build,
 }
@@ -220,7 +220,7 @@ impl Publisher<LimbStateBuild> {
 }
 
 /// Every publisher the coordination loop sends on, declared once at bringup.
-pub struct Port {
+pub(crate) struct Port {
     /// The governed joint setpoints, one per paired arm.
     arm_setpoints: PerArm<Publisher<JointBuild>, ARMS>,
     /// The governed gripper opening fractions, one per paired gripper.
