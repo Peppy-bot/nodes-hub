@@ -15,7 +15,7 @@ use arm_control_core::bringup::{self, Bringup, BringupError, NodeEnds};
 use arm_control_core::config::{self as arm_config, ArmLaunch};
 use arm_control_core::coordinator::{self, PartsReadout};
 use arm_control_core::lift::{Lift, LiftGoal, LiftState};
-use arm_control_core::robot::{self, ARMS};
+use arm_control_core::robot::{self, ARMS, Posture};
 use arm_control_core::types::limb_names;
 use arm_control_core::upstream::UpstreamMode;
 use base_control_core::config::{self as base_config, BaseConfig, BaseParameters};
@@ -34,8 +34,8 @@ use peppygen::consumed_topics::collision_ctrl::governor_control;
 use peppygen::exposed_services::limb_state::get_limb_names;
 use peppygen::{NodeRunner, Parameters, Result};
 use peppylib::TopicPublisher;
-use robot_description::{Driven, OtherDescription, PerArm, states};
-use srs_model::{ARM_DOF, JointVec};
+use robot_description::{Driven, OtherDescription, states};
+use srs_model::ARM_DOF;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::info;
@@ -236,8 +236,8 @@ struct Robot {
     parts: StampedFlags,
     arms: Bringup,
     robot_frame: &'static str,
-    ready: PerArm<JointVec, ARMS>,
-    home: PerArm<JointVec, ARMS>,
+    ready: Posture,
+    home: Posture,
     lift: Lift<lift::port::Port>,
     lift_measured: watch::Sender<Option<LiftState>>,
     lift_admission: LiftAdmission,
