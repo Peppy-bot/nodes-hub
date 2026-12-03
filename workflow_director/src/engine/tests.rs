@@ -18,8 +18,8 @@ use super::host::{CallEnd, Host};
 use super::plan::{MonitorPlan, Plan, Target, Watch};
 use super::{Phase, ResultBase, ResumeRefusal, RunCommand, drive};
 use crate::testing::{
-    Answer, FOUND_AT, LINKS, ScriptedHost, found, home, name, one_arm, plan, rest, validation,
-    with_beta,
+    Answer, FOUND_AT, LINKS, ScriptedHost, found, home, name, one_arm, plan, rest, stage,
+    validation, with_beta,
 };
 
 /// The refusal of a resume that a check of it refused.
@@ -869,10 +869,10 @@ async fn a_lane_waits_for_the_signal_of_another() {
         "contracts": { "arm": "test_arm:v1" },
         "roles": { "alpha": {}, "beta": {} },
         "success": "true",
-        "actions": {
+        "stages": [stage(json!({
             "alpha": { "tree": { "id": "first", "sequence": [rest("rest"), { "id": "tell", "signal": "rested" }] } },
             "beta": { "tree": { "id": "second", "sequence": [{ "id": "hear", "wait_for": ["rested"], "timeout_s": 30 }, rest("rest")] } },
-        },
+        }))],
     });
     let plan = plan(&value, Attendance::Attended);
     let host =
@@ -902,7 +902,7 @@ fn lanes(lanes: &[(&str, Json)]) -> Json {
         "contracts": { "arm": "test_arm:v1" },
         "roles": roles,
         "success": "true",
-        "actions": actions,
+        "stages": [stage(Json::Object(actions))],
     })
 }
 
@@ -992,7 +992,7 @@ async fn a_lane_that_waits_only_on_suspended_lanes_suspends_with_them_and_resume
     // state. The resume at 30 s runs alpha's rest again, 2 s this time, and
     // beta hears it at 32 s.
     let mut value = lanes(&[("alpha", tells_after_a_rest()), ("beta", hears_within(20))]);
-    value["actions"]["beta"]["safe_state"] = home();
+    value["safe_state"]["beta"] = home();
     let plan = plan(&value, Attendance::Attended);
     let at_home = json!({ "at_home": true });
     let host = ScriptedHost::new().answer(
@@ -1326,7 +1326,7 @@ async fn the_assumptions_that_wait_are_sent_again_after_each_confirmation() {
 }
 
 /// An unattended run has no person to confirm an assumption without a
-/// check: it starts only when its run document confirms each one, and
+/// check: it starts only when its `confirmed` names each one, and
 /// refuses the first one it does not confirm, naming it, before the
 /// initialization.
 #[tokio::test(start_paused = true)]
@@ -1343,7 +1343,7 @@ async fn an_unattended_run_refuses_an_assumption_without_a_check_it_does_not_con
     assert_eq!(refusal.assumption, Some(name("clear")));
     assert_eq!(
         refusal.message,
-        "the assumption `clear` has no check and the run document does not confirm it, and no person confirms an assumption of an unattended run: The table is clear"
+        "the assumption `clear` has no check and `confirmed` does not name it, and no person confirms an assumption of an unattended run: The table is clear"
     );
     assert!(
         !phases
@@ -3229,4 +3229,230 @@ fn the_judgement_of_the_checks_names_a_wrong_check_first_then_a_false_one() {
     );
     assert_eq!(ChecksJudged::Starts.outcome(), "starts");
     assert_eq!(ChecksJudged::NotReady.outcome(), "not_ready");
+}
+
+/// A workflow on test_arm:v1 of the stages `stages`, each the lanes of one
+/// stage: a role and its tree. The stage at the index `n` has the id
+/// `stage_<n>`.
+fn staged(stages: &[&[(&str, Json)]]) -> Json {
+    let roles: serde_json::Map<String, Json> = stages
+        .iter()
+        .flat_map(|lanes| lanes.iter())
+        .map(|(role, _)| ((*role).to_owned(), json!({})))
+        .collect();
+    let stages: Vec<Json> = stages
+        .iter()
+        .enumerate()
+        .map(|(index, lanes)| {
+            let actions: serde_json::Map<String, Json> = lanes
+                .iter()
+                .map(|(role, tree)| ((*role).to_owned(), json!({ "tree": tree })))
+                .collect();
+            json!({ "id": format!("stage_{index}"), "label": format!("Do part {index}"), "actions": actions })
+        })
+        .collect();
+    json!({
+        "workflow_schema": "workflow/v1",
+        "manifest": { "name": "relay", "revision": 1 },
+        "task": { "objective": "The arms rest in turns" },
+        "contracts": { "arm": "test_arm:v1" },
+        "roles": roles,
+        "success": "true",
+        "stages": stages,
+    })
+}
+
+/// The role of each lane that ended, in the order of the events.
+fn lanes_ended(host: &ScriptedHost) -> Vec<String> {
+    host.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind == EventKind::LaneEnds)
+        .map(|event| event.role.clone())
+        .collect()
+}
+
+/// The stages of a run go in their order: a stage starts once each lane of
+/// the stage before it has completed, a role runs one lane in each stage it
+/// takes part in, and each lane ends with its own event.
+#[tokio::test(start_paused = true)]
+async fn the_stages_of_a_run_go_in_their_order_each_once_the_stage_before_it_completed() {
+    // Each rest takes 2 s. In the first stage alpha rests once and beta
+    // twice, so the stage ends at 4 s; alpha rests in the second stage then.
+    let beta = json!({ "id": "both", "sequence": [rest("one"), rest("two")] });
+    let value = staged(&[
+        &[("alpha", rest("first")), ("beta", beta)],
+        &[("alpha", rest("second"))],
+    ]);
+    let plan = plan(&value, Attendance::Unattended);
+    let host =
+        ScriptedHost::new().answer("home", vec![Answer::after(2, json!({ "at_home": true }))]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    let sent: Vec<(String, f64)> = host
+        .calls_of("home")
+        .into_iter()
+        .map(|sent| (sent.role, sent.at_s))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("alpha".to_owned(), 0.0),
+            ("beta".to_owned(), 0.0),
+            ("beta".to_owned(), 2.0),
+            ("alpha".to_owned(), 4.0),
+        ]
+    );
+    assert_eq!(lanes_ended(&host), ["alpha", "beta", "alpha"]);
+    assert_eq!(count_of(&host, EventKind::ActionsStart), 1);
+    assert!(
+        result
+            .lanes
+            .iter()
+            .all(|lane| lane.state == LaneState::Completed),
+        "{:#?}",
+        result.lanes
+    );
+}
+
+/// A stage starts with no signal of the stage before it: a wait of the
+/// second stage hears the signal that a lane of the second stage emits, and
+/// not the one of the same name that the first stage emitted.
+#[tokio::test(start_paused = true)]
+async fn a_stage_starts_with_no_signal_of_the_stage_before_it() {
+    // In the first stage alpha tells at once and beta hears it. In the
+    // second stage alpha tells after its 2 s rest, and beta rests once it
+    // hears that.
+    let hears = |id: &str| json!({ "id": id, "wait_for": ["ready"], "timeout_s": 30 });
+    let value = staged(&[
+        &[
+            ("alpha", json!({ "id": "tell", "signal": "ready" })),
+            ("beta", hears("hear")),
+        ],
+        &[
+            (
+                "alpha",
+                json!({ "id": "later", "sequence": [rest("rest"), { "id": "tell_again", "signal": "ready" }] }),
+            ),
+            (
+                "beta",
+                json!({ "id": "then", "sequence": [hears("hear_again"), rest("after")] }),
+            ),
+        ],
+    ]);
+    let plan = plan(&value, Attendance::Unattended);
+    let host =
+        ScriptedHost::new().answer("home", vec![Answer::after(2, json!({ "at_home": true }))]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    let sent: Vec<(String, f64)> = host
+        .calls_of("home")
+        .into_iter()
+        .map(|sent| (sent.role, sent.at_s))
+        .collect();
+    assert_eq!(
+        sent,
+        [("alpha".to_owned(), 0.0), ("beta".to_owned(), 2.0)],
+        "beta rests once alpha told it in the second stage"
+    );
+}
+
+/// A lane that fails ends the run at its stage: the safe state of its role,
+/// which the workflow gives once for every stage, runs, and no later stage
+/// starts.
+#[tokio::test(start_paused = true)]
+async fn a_lane_that_fails_in_a_stage_runs_the_safe_state_of_its_role_and_no_later_stage() {
+    let mut value = staged(&[
+        &[("alpha", rest("first"))],
+        &[("alpha", rest("second"))],
+        &[("alpha", rest("third"))],
+    ]);
+    value["safe_state"] = json!({ "alpha": home() });
+    let plan = plan(&value, Attendance::Unattended);
+    let at_home = json!({ "at_home": true });
+    let host = ScriptedHost::new().answer(
+        "home",
+        vec![
+            Answer::now(at_home.clone()),
+            Answer::failing("unreachable"),
+            Answer::now(at_home),
+        ],
+    );
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    let failed = result.failed.as_ref().expect("a failed step");
+    assert_eq!(
+        (failed.step.as_str(), failed.failure_kind.as_str()),
+        ("alpha.second", "unreachable")
+    );
+    // The rests of the first two stages ask for 1 s, and the safe state for 2 s.
+    assert_eq!(
+        durations_of_home(&host),
+        [(json!(1), false), (json!(1), false), (json!(2), false)]
+    );
+    assert_eq!(lanes_ended(&host), ["alpha", "alpha"]);
+}
+
+/// A step with `retry` calls again after a failure of the kind
+/// `attempt_failed`, `not_found` or `timeout`, within its bound.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_fails_with_a_kind_that_passes_goes_again_while_its_retries_last() {
+    for kind in ["attempt_failed", "not_found", "timeout"] {
+        let mut look = rest("look");
+        look["retry"] = json!(2);
+        let plan = plan(&staged(&[&[("alpha", look)]]), Attendance::Unattended);
+        let host = ScriptedHost::new().answer(
+            "home",
+            vec![
+                Answer::failing(kind),
+                Answer::failing(kind),
+                Answer::now(json!({ "at_home": true })),
+            ],
+        );
+        let (result, _) = run(&plan, &host, Vec::new()).await;
+        assert_eq!(result.ending, Ending::Completed, "{kind}: {result:#?}");
+        assert_eq!(host.calls_of("home").len(), 3, "{kind}");
+    }
+}
+
+/// The retries of a step last only as long as its bound: a call that fails
+/// again and again is sent again until the bound of its step passes, and the
+/// step then fails with `timeout`.
+#[tokio::test(start_paused = true)]
+async fn the_retries_of_a_step_end_at_its_bound() {
+    // Each call fails `not_found` after 2 s, and the step has 5 s: the
+    // calls go at 0 s, 2 s and 4 s, and the bound passes during the third.
+    let mut look = rest("look");
+    look["retry"] = json!(10);
+    look["timeout_s"] = json!(5);
+    let plan = plan(&staged(&[&[("alpha", look)]]), Attendance::Unattended);
+    let not_found = Answer {
+        after: Duration::from_secs(2),
+        ..Answer::failing("not_found")
+    };
+    let host = ScriptedHost::new().answer("home", vec![not_found]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    let failed = result.failed.as_ref().expect("a failed step");
+    assert_eq!(
+        (failed.step.as_str(), failed.failure_kind.as_str()),
+        ("alpha.look", "timeout")
+    );
+    let sent: Vec<f64> = host.calls_of("home").iter().map(|sent| sent.at_s).collect();
+    assert_eq!(sent, [0.0, 2.0, 4.0]);
+}
+
+/// A step with no `retry` calls once: a failure of a kind that passes ends
+/// it.
+#[tokio::test(start_paused = true)]
+async fn a_step_with_no_retry_calls_once() {
+    let plan = plan(
+        &staged(&[&[("alpha", rest("look"))]]),
+        Attendance::Unattended,
+    );
+    let host = ScriptedHost::new().answer("home", vec![Answer::failing("not_found")]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    assert_eq!(host.calls_of("home").len(), 1);
 }

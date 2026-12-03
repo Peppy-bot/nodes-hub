@@ -22,17 +22,19 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use workflow_documents::result::{Ending, RUN_SUSPENDED, RunRefusal, RunResult};
 use workflow_documents::{
-    EventKind, KnownLocation, Name, RobotName, TrialDocument, Workflow, run_lease_name,
+    EventKind, KnownLocation, Name, RobotName, RunArguments, Workflow, run_lease_name,
 };
 
 use crate::Snapshot;
 use crate::checker;
-use crate::director::{Caller, Director, RunRequest, RunView, TeachHold, parses};
+use crate::director::{Caller, Director, RunRequest, RunView, Source, TeachHold, parses};
 use crate::engine::failure::{PRECONDITION_FAILED, REJECTED};
 use crate::engine::host::Event;
 use crate::engine::{ChecksJudged, Phase, ResumeRefusal, RunCommand, status_of};
 use crate::fleet::{self, Robot};
-use crate::trial::{EndingJudged, Next, TrialCommand, TrialRecord, TrialStep, trial_number};
+use crate::trial::{
+    EndingJudged, Next, TrialCommand, TrialRecord, TrialStep, settings_of, trial_number,
+};
 
 /// How often a goal that follows a run gives its progress, in wall time.
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
@@ -404,19 +406,21 @@ fn answer_runs(
     ))
 }
 
-/// A trial as `runs` lists it.
+/// A trial as `runs` lists it: one whose bundle did not open names no
+/// workflow.
 fn trial_item(record: &TrialRecord) -> runs::ResponseTrialsItem {
-    let document = &record.document;
+    let settings = &record.settings;
+    let workflow = record.workflow.as_ref();
     runs::ResponseTrialsItem {
         trial: record.trial.clone(),
-        name: document.manifest.name.to_string(),
-        revision: document.manifest.revision.get(),
-        workflow: document.workflow.name.to_string(),
-        workflow_revision: document.workflow.revision.get(),
+        name: settings.manifest.name.to_string(),
+        revision: settings.manifest.revision.get(),
+        workflow: workflow.map(|w| w.name.to_string()).unwrap_or_default(),
+        workflow_revision: workflow.map_or(0, |w| w.revision.get()),
         state: record.state.name().to_owned(),
         started_by: record.started_by.clone(),
         runs_counted: record.measures.runs,
-        runs: document.runs,
+        runs: settings.runs,
     }
 }
 
@@ -831,7 +835,7 @@ async fn end_goal<G: RunGoal>(goal: &G, run: &str, event: &Event, how: &Follow) 
         EventKind::RunSuspends if matches!(how, Follow::ToSuspension { .. }) => {
             goal.failed(
                 RUN_SUSPENDED,
-                format!("the run `{run}` is suspended: resume or abort it"),
+                format!("the run `{run}` is suspended; {}", event.message),
             )
             .await;
             true
@@ -870,34 +874,14 @@ async fn serve_run(director: Arc<Director>) -> peppygen::Result<()> {
                     continue;
                 }
             };
-            let data = goal.request().data.clone();
             let caller = RunGoal::sender(&goal);
-            let request = RunRequest {
-                workflow: data.workflow,
-                bundle: data.bundle.map(|files| {
-                    files
-                        .into_iter()
-                        .map(|f| workflow_documents::BundleFile {
-                            path: f.path,
-                            content: f.content,
-                        })
-                        .collect()
-                }),
-                run_document: data.run_document,
-                roles: data.roles,
-                work_cell: data.work_cell,
-                trial: None,
-                started_by: data
-                    .started_by
-                    .unwrap_or_else(|| format!("{}@{}", caller.instance, caller.core_node)),
-                caller_data: data.caller_data,
-            };
+            let request = run_request(goal.request().data.clone(), &caller);
             let director = Arc::clone(&director);
             tokio::spawn(async move {
                 // The goal subscribes before the run starts, so it sees the
                 // first event of the run.
                 let events = director.events.subscribe();
-                match director.start(request, caller) {
+                match request.and_then(|request| director.start(request, caller)) {
                     Ok((run, phase)) => {
                         let commands = director.view_of(&run).and_then(|view| view.commands);
                         let how = Follow::ToSuspension { commands };
@@ -911,26 +895,66 @@ async fn serve_run(director: Arc<Director>) -> peppygen::Result<()> {
     Ok(())
 }
 
-/// Refuses a malformed `run` request with `rejected`: the shape of its
-/// fields, and text that does not parse as JSON5.
+/// The argument `incidents` of a request of the member `$member`, as the
+/// library reads it, by the function `$function`.
+macro_rules! incident_arguments {
+    ($function:ident, $member:ident) => {
+        fn $function(incidents: &$member::GoalIncidents) -> workflow_documents::IncidentArguments {
+            workflow_documents::IncidentArguments {
+                monitor: incidents.monitor.as_ref().map(|monitor| {
+                    workflow_documents::MonitorArguments {
+                        contract: monitor.contract.clone(),
+                        member: monitor.member.clone(),
+                        stack_instance: monitor.stack_instance.clone(),
+                    }
+                }),
+                continue_on_severity: incidents.continue_on_severity.clone(),
+            }
+        }
+    };
+}
+pub(crate) use incident_arguments;
+
+incident_arguments!(run_incidents, run);
+
+/// The settings of a `run` request, as the library reads them.
+fn run_arguments(data: &run::GoalRequestData) -> RunArguments {
+    RunArguments {
+        roles: data.roles.clone(),
+        attendance: data.attendance.clone(),
+        versions: data.versions.clone(),
+        confirmed: data.confirmed.clone(),
+        incidents: data.incidents.as_ref().map(run_incidents),
+        work_cell: data.work_cell.clone(),
+        watch: data.watch.clone(),
+    }
+}
+
+/// The request of the run of a `run` goal of `caller`, which starts the run
+/// when the goal names no starter.
+fn run_request(data: run::GoalRequestData, caller: &Caller) -> Result<RunRequest, String> {
+    Ok(RunRequest {
+        settings: run_arguments(&data),
+        source: Source::of(data.workflow, data.bundle)?,
+        started_by: data
+            .started_by
+            .unwrap_or_else(|| format!("{}@{}", caller.instance, caller.core_node)),
+        caller_data: data.caller_data,
+        trial: None,
+    })
+}
+
+/// Refuses a malformed `run` request with `rejected`: one that gives neither
+/// or both of a workflow and a bundle, and text that does not parse as
+/// JSON5.
 fn decide_run(request: &run::GoalRequest) -> peppygen::Result<run::GoalDecision> {
     let data = &request.data;
-    let request = RunRequest {
-        workflow: data.workflow.clone(),
-        bundle: data.bundle.as_ref().map(|_| Vec::new()),
-        run_document: data.run_document.clone(),
-        roles: data.roles.clone(),
-        work_cell: data.work_cell.clone(),
-        started_by: String::new(),
-        caller_data: None,
-        trial: None,
-    };
-    let shape = request.shape().err();
+    let source = Source::of(data.workflow.as_deref(), data.bundle.as_deref()).err();
     let texts = [
         ("workflow", &data.workflow),
-        ("run_document", &data.run_document),
         ("roles", &data.roles),
         ("work_cell", &data.work_cell),
+        ("watch", &data.watch),
         ("caller_data", &data.caller_data),
     ];
     let unparsed = texts.iter().find_map(|(field, text)| {
@@ -938,7 +962,7 @@ fn decide_run(request: &run::GoalRequest) -> peppygen::Result<run::GoalDecision>
             .and_then(|text| parses(text).err())
             .map(|reason| format!("{field}: {reason}"))
     });
-    Ok(match shape.or(unparsed) {
+    Ok(match source.or(unparsed) {
         Some(message) => run::GoalDecision::refuse(run::FailureKind::Rejected, message),
         None => run::GoalDecision::accept(),
     })
@@ -1264,12 +1288,12 @@ async fn serve_locations(director: Arc<Director>) -> peppygen::Result<()> {
     Ok(())
 }
 
-/// Admits a `trial` goal whose trial document parses.
+/// Admits a `trial` goal whose settings parse.
 fn decide_trial(request: &trial::GoalRequest) -> trial::GoalDecision {
-    match TrialDocument::parse(&request.data.trial) {
+    match settings_of(&request.data) {
         Ok(_) => trial::GoalDecision::accept(),
         Err(refusals) => {
-            trial::GoalDecision::refuse(trial::FailureKind::Rejected, format!("trial: {refusals}"))
+            trial::GoalDecision::refuse(trial::FailureKind::Rejected, refusals.to_string())
         }
     }
 }

@@ -1,6 +1,6 @@
 //! The state that the lanes of one run share: the state of each lane, the
-//! pending events of each signal, the observations read at the current
-//! instant, the counts of the loops and the incidents, with a version that
+//! pending events of each signal of the stage that runs, the observations
+//! read at the current instant, the counts of the loops and the incidents, with a version that
 //! each change advances so a waiter sees every change.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,7 +22,9 @@ pub(crate) struct Shared {
 #[derive(Default)]
 pub(crate) struct State {
     pub lanes: BTreeMap<Name, LaneStatus>,
+    /// The pending events of each signal of the stage that runs.
     pub pending: BTreeMap<Name, u32>,
+    /// The lanes of the stage that runs that can emit each of its signals.
     pub emitters: BTreeMap<Name, BTreeSet<Name>>,
     /// The instant of the reads of `reads`.
     pub read_at: Option<u64>,
@@ -67,14 +69,20 @@ impl State {
 }
 
 impl Shared {
-    pub fn new(emitters: BTreeMap<Name, BTreeSet<Name>>) -> Shared {
+    pub fn new() -> Shared {
         Shared {
-            state: Mutex::new(State {
-                emitters,
-                ..State::default()
-            }),
+            state: Mutex::new(State::default()),
             version: watch::Sender::new(0),
         }
+    }
+
+    /// Starts a stage: its lanes emit the signals of `emitters`, and no
+    /// event of a signal of the stage before it is left.
+    pub fn start_stage(&self, emitters: BTreeMap<Name, BTreeSet<Name>>) {
+        self.change(|s| {
+            s.pending.clear();
+            s.emitters = emitters;
+        });
     }
 
     /// Reads the state.

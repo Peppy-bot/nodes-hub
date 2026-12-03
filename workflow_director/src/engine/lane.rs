@@ -1393,14 +1393,7 @@ impl<'a, H: Host> Lane<'a, H> {
     /// end or the loss of the caller of the run cancels the call it meets
     /// and sends no more. Its arguments are literals, so it reads no scope.
     pub(crate) async fn safe_state(&self) -> Vec<SafeStateResult> {
-        let calls: &[SafeCall] = self
-            .ctx
-            .plan
-            .workflow
-            .lanes
-            .get(&self.role)
-            .map(|lane| lane.safe_state.as_slice())
-            .unwrap_or_default();
+        let calls: &[SafeCall] = self.ctx.plan.workflow.safe_state_of(&self.role);
         let literals = Scope::new();
         let mut results = Vec::new();
         for call in calls {

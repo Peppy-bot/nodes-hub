@@ -1,6 +1,6 @@
 //! The engine of one run: the checks of its assumptions, its confirmations,
-//! the initialization of each role and the lanes, on the run clock of its
-//! host. It decides each step from the workflow and from the results and
+//! the initialization of each role and the stages in their order, each with
+//! one lane for each of its roles, on the run clock of its host. It decides each step from the workflow and from the results and
 //! observations of its calls, with no language model; the host carries out
 //! every call and read, so a run replays against a journal as it ran.
 
@@ -27,7 +27,7 @@ use workflow_documents::result::{
 };
 use workflow_documents::run::Attendance;
 use workflow_documents::work_cell::Uncovered;
-use workflow_documents::workflow::StepKind;
+use workflow_documents::workflow::{Stage, Step, StepKind};
 use workflow_documents::{EventKind, Located, Name, uncovered_watch};
 
 use failure::{
@@ -664,10 +664,11 @@ enum Reading {
     Theirs(watch::Receiver<Option<Result<Json, Failure>>>),
 }
 
-/// The emitters of each signal: the lanes that hold a `signal` step for it.
-fn emitters(plan: &Plan) -> BTreeMap<Name, BTreeSet<Name>> {
+/// The emitters of each signal of `stage`: the lanes that hold a `signal`
+/// step for it.
+fn emitters(stage: &Stage) -> BTreeMap<Name, BTreeSet<Name>> {
     let mut emitters: BTreeMap<Name, BTreeSet<Name>> = BTreeMap::new();
-    for (role, lane) in &plan.workflow.lanes {
+    for (role, lane) in &stage.lanes {
         lane.tree.visit(&mut |step| {
             if let StepKind::Signal(signal) = &step.kind {
                 emitters
@@ -722,7 +723,7 @@ async fn run_to_its_end<H: Host>(
         plan,
         host,
         started,
-        shared: Shared::new(emitters(plan)),
+        shared: Shared::new(),
         stop: watch::Sender::new(None),
         cut_off: watch::Sender::new(None),
         faults: plan
@@ -770,8 +771,15 @@ async fn run_to_its_end<H: Host>(
         String::new(),
         Json::Null,
     );
-    let init_roles: Vec<Name> = plan.workflow.initialization.keys().cloned().collect();
-    let init = lanes(&ctx, &init_roles, true, &mut commands, phase).await;
+    let init_trees: Vec<(&Name, &Step)> = plan.workflow.initialization.iter().collect();
+    let init = lanes(
+        &ctx,
+        &init_trees,
+        Part::Initialization,
+        &mut commands,
+        phase,
+    )
+    .await;
     let init_failed = init.values().any(|end| *end != StepEnd::Done);
     let stopped = *ctx.stop.borrow();
     if let Some(stop) = stopped {
@@ -782,16 +790,15 @@ async fn run_to_its_end<H: Host>(
         return finish(&ctx, base, Ending::Failed, None, outcome, started).await;
     }
     ctx.run_event(EventKind::ActionsStart, "", String::new(), Json::Null);
-    let roles: Vec<Name> = plan.workflow.lanes.keys().cloned().collect();
-    let ends = lanes(&ctx, &roles, false, &mut commands, phase).await;
+    let ends = stages(&ctx, &mut commands, phase).await;
     mark_ending(phase);
     let stopped = *ctx.stop.borrow();
     if let Some(stop) = stopped {
         return finish(&ctx, base, ending_of(stop), None, outcome, started).await;
     }
     outcome.failed = first_failure(&ends);
-    // `success` is read once every lane completed, `minimum` once
-    // `success` does not hold; a command that stops the run goes first.
+    // `success` is read once every lane of every stage completed, `minimum`
+    // once `success` does not hold; a command that stops the run goes first.
     if ends.values().all(|end| *end == StepEnd::Done) {
         let success = &plan.workflow.success;
         match checked(&ctx, &mut commands, "`success`", success).await {
@@ -937,7 +944,7 @@ pub fn outside_the_envelope(uncovered: &[&Uncovered]) -> String {
 /// refuses the run and names the assumption, but in a run of a trial, whose
 /// checks the operator judges. A check that gives no value refuses the run.
 /// An unattended run then refuses the first assumption without a check that
-/// its run document does not confirm, naming it: no person confirms it.
+/// its `confirmed` does not name, naming it: no person confirms it.
 async fn assumptions<H: Host>(ctx: &RunCtx<'_, H>, outcome: &mut Outcome) -> Option<RunRefusal> {
     if let Some(refusal) = checked_assumptions(ctx, outcome).await {
         return Some(refusal);
@@ -965,7 +972,7 @@ fn unconfirmed(plan: &Plan, outcome: &mut Outcome) -> Option<RunRefusal> {
     });
     Some(RunRefusal {
         message: format!(
-            "the assumption `{name}` has no check and the run document does not confirm it, and no person confirms an assumption of an unattended run: {}",
+            "the assumption `{name}` has no check and `confirmed` does not name it, and no person confirms an assumption of an unattended run: {}",
             assumption.says
         ),
         cause: RefusalCause::Assumption,
@@ -1102,7 +1109,7 @@ async fn judgement<H: Host>(
 }
 
 /// Waits for a confirmation of each assumption without a check that the
-/// run document does not confirm; a stop ends the wait.
+/// `confirmed` of the run does not name; a stop ends the wait.
 async fn confirmations<H: Host>(
     ctx: &RunCtx<'_, H>,
     outcome: &mut Outcome,
@@ -1209,31 +1216,69 @@ fn before_the_lanes<H: Host>(ctx: &RunCtx<'_, H>, command: RunCommand) -> Option
     }
 }
 
-/// The lanes of `roles` at once (the initialization trees, or the lanes of
-/// the actions), with the commands of the run between them: a suspension
-/// of the run once no lane runs and one is suspended, and a resume after
-/// its checks.
-async fn lanes<H: Host>(
+/// The part of a run that a set of trees is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Initialization,
+    /// A stage, whose trees are lanes: each one ends with the event of its
+    /// end.
+    Stage,
+}
+
+/// The stages of the workflow in their order, each one once every lane of
+/// the stage before it completed, up to the first stage that a lane does not
+/// complete or that a stop of the run ends. Each stage starts with no named
+/// result and no signal. Gives the end of the last lane that each role ran.
+async fn stages<H: Host>(
     ctx: &RunCtx<'_, H>,
-    roles: &[Name],
-    initialization: bool,
     commands: &mut mpsc::UnboundedReceiver<RunCommand>,
     phase: &watch::Sender<Phase>,
 ) -> BTreeMap<Name, StepEnd> {
+    let mut ends = BTreeMap::new();
+    for stage in &ctx.plan.workflow.stages {
+        ctx.shared.start_stage(emitters(stage));
+        let trees: Vec<(&Name, &Step)> = stage
+            .lanes
+            .iter()
+            .map(|(role, lane)| (role, &lane.tree))
+            .collect();
+        let stage_ends = lanes(ctx, &trees, Part::Stage, commands, phase).await;
+        let completed = stage_ends.values().all(|end| *end == StepEnd::Done);
+        ends.extend(stage_ends);
+        if !completed || ctx.stop.borrow().is_some() {
+            break;
+        }
+    }
+    ends
+}
+
+/// The trees of `trees` at once, each for its role (the initialization
+/// trees, or the lanes of one stage), with the commands of the run between
+/// them: a suspension of the run once no lane runs and one is suspended, and
+/// a resume after its checks. Each tree starts with no named result.
+async fn lanes<H: Host>(
+    ctx: &RunCtx<'_, H>,
+    trees: &[(&Name, &Step)],
+    part: Part,
+    commands: &mut mpsc::UnboundedReceiver<RunCommand>,
+    phase: &watch::Sender<Phase>,
+) -> BTreeMap<Name, StepEnd> {
+    let roles: Vec<Name> = trees.iter().map(|(role, _)| (*role).clone()).collect();
+    let roles = roles.as_slice();
     let mut parks = BTreeMap::new();
-    let lanes: Vec<(Lane<'_, H>, mpsc::UnboundedReceiver<ParkCommand>)> = roles
+    let lanes: Vec<(Lane<'_, H>, &Step, mpsc::UnboundedReceiver<ParkCommand>)> = trees
         .iter()
-        .map(|role| {
+        .map(|(role, tree)| {
             let (park_tx, park_rx) = mpsc::unbounded_channel();
-            parks.insert(role.clone(), park_tx);
+            parks.insert((*role).clone(), park_tx);
             let lane = Lane {
                 ctx,
-                role: role.clone(),
-                robot: ctx.plan.roles[role].robot.clone(),
+                role: (*role).clone(),
+                robot: ctx.plan.roles[*role].robot.clone(),
                 clock: LaneClock::new(),
                 hold: Hold::new(),
             };
-            (lane, park_rx)
+            (lane, *tree, park_rx)
         })
         .collect();
     for role in roles {
@@ -1242,17 +1287,13 @@ async fn lanes<H: Host>(
     // Made before any lane runs, since a lane can reach its suspension in
     // its first poll.
     let mut changes = ctx.shared.changes();
-    let runs = lanes.into_iter().map(|(lane, park)| async move {
+    let runs = lanes.into_iter().map(|(lane, tree, park)| async move {
         let mut scope = Scope::new();
-        let tree = match initialization {
-            true => &ctx.plan.workflow.initialization[&lane.role],
-            false => &ctx.plan.workflow.lanes[&lane.role].tree,
-        };
         let end = tokio::select! {
             end = lane.run_tree(tree, &mut scope) => end,
             never = lane.serve_suspensions(park) => match never {},
         };
-        if !initialization {
+        if part == Part::Stage {
             lane.ended(&end);
         }
         (lane.role.clone(), end)

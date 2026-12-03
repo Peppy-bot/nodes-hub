@@ -133,16 +133,6 @@ pub fn holds_framed_records(field: &Field) -> bool {
     }
 }
 
-/// Whether a value of `field` is a point, a pose or a twist, or a list of
-/// them: a record that names its frame or holds a plain field.
-pub fn is_geometry(field: &Field) -> bool {
-    match &field.kind {
-        FieldKind::Object(record) => names_its_frame(record) || holds_plain_fields(record),
-        FieldKind::List(item) => is_geometry(item),
-        _ => false,
-    }
-}
-
 /// The frame of each record that names its frame in `value`, a literal of
 /// `field`. A record that leaves its frame out names none: it lies in the
 /// frame of the robot of its call, its robot frame or world in a simulation,
@@ -711,8 +701,6 @@ mod tests {
         assert!(!in_the_records_frame("item_point", &found.0["item_point"]));
         assert!(!in_the_records_frame("item_id", &found.0["item_id"]));
         assert!(holds_framed_records(&found.0["item_point"]));
-        assert!(is_geometry(objects) && is_geometry(&found.0["item_point"]));
-        assert!(!is_geometry(&found.0["item_id"]));
     }
 
     /// A field is a plain field by its shape and its name: a `position` that
@@ -731,8 +719,6 @@ mod tests {
         assert!(!in_the_records_frame("item_id", &position));
         let text = field(FieldKind::String);
         assert!(!in_the_records_frame(POSITION, &text));
-        let named = Format(BTreeMap::from([(POSITION.to_owned(), text)]));
-        assert!(!is_geometry(&field(FieldKind::Object(named))));
         let framed_pose = found.0["item_point"].clone();
         assert!(!in_the_records_frame("pose", &framed_pose));
         let odometry = output("odometry");

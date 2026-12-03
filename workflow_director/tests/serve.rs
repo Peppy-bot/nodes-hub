@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 mod common;
 use common::{
     ARM_INSTANCE, ARM_PIN, FOUND_AT, GRAB_REPORTS, Home, LATE_REPORT, Lease, ROBOT, ROBOT_FRAME,
-    Rig, SETTLE, WIRE, feedback_messages_of, feedback_of, grab_report, home_workflow,
-    listed_robots, on_alpha,
+    Rig, SETTLE, WIRE, director_instance, feedback_messages_of, feedback_of, grab_report,
+    home_workflow, listed_robots, on_alpha, run_request,
 };
 
 /// The goal of a run of `home_workflow` on `alpha`, once the director lists `alpha`.
@@ -26,7 +26,7 @@ async fn run_home(rig: &Rig) -> peppygen::Result<run::GoalHandle> {
 fn go_to_workflow() -> String {
     let mut workflow: Value = serde_json::from_str(&home_workflow()).expect("the workflow is JSON");
     workflow["locations"] = json!(["bin"]);
-    workflow["actions"]["arm"]["tree"] = json!({ "id": "go", "timeout_s": 5, "call": { "member": "arm.go_to", "args": { "place": { "$location": "bin" } } } });
+    workflow["stages"][0]["actions"]["arm"]["tree"] = json!({ "id": "go", "timeout_s": 5, "call": { "member": "arm.go_to", "args": { "place": { "$location": "bin" } } } });
     workflow.to_string()
 }
 
@@ -84,7 +84,7 @@ fn look_then(after_the_look: &[Value]) -> String {
     let sequence: Vec<Value> = std::iter::once(look)
         .chain(after_the_look.iter().cloned())
         .collect();
-    workflow["actions"]["arm"]["tree"] = json!({ "id": "pick", "sequence": sequence });
+    workflow["stages"][0]["actions"]["arm"]["tree"] = json!({ "id": "pick", "sequence": sequence });
     workflow.to_string()
 }
 
@@ -148,23 +148,24 @@ async fn feedback_until_the_report(
 async fn run_on_alpha(rig: &Rig, workflow: String) -> peppygen::Result<run::GoalHandle> {
     listed_robots(rig).await?;
     let request = run::GoalRequestData {
-        workflow: Some(workflow),
-        bundle: None,
-        run_document: None,
         roles: Some(on_alpha()),
-        work_cell: None,
-        started_by: Some("tests".to_owned()),
-        caller_data: None,
+        ..run_request(workflow)
     };
     let goal = run::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, WIRE).await?;
     assert!(goal.accepted, "{:?}", goal.refusal);
     Ok(goal)
 }
 
-/// Reads the feedback of the run `goal` up to its `to_confirm`.
-async fn until_it_waits_for_its_confirmation(goal: &mut run::GoalHandle) -> peppygen::Result<()> {
-    while goal.on_next_feedback().await?.event != "to_confirm" {}
-    Ok(())
+/// Reads the feedback of the run `goal` up to its `to_confirm`, which it gives.
+async fn until_it_waits_for_its_confirmation(
+    goal: &mut run::GoalHandle,
+) -> peppygen::Result<run::Feedback> {
+    loop {
+        let feedback = goal.on_next_feedback().await?;
+        if feedback.event == "to_confirm" {
+            return Ok(feedback);
+        }
+    }
 }
 
 /// The failure kind that `confirm` gives for `assumption` of `run`, or `None` when the director admits it.
@@ -223,13 +224,28 @@ async fn the_robots_are_the_robots_of_the_listing_with_the_allowed_contracts_and
 }
 
 /// A run takes the lease of its robot under its name, asks the fleet before the move, moves the robot, gives the
-/// lease back, then sends `run_ends`, and only then completes its goal.
+/// lease back, then sends `run_ends`, and only then completes its goal. The details of its `run_starts` are its
+/// settings as a plain record: the workflow, the roles with the robots they bind, and the settings that the request
+/// left out at their defaults.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_takes_its_lease_moves_after_the_move_check_and_gives_the_lease_back_before_it_ends()
 -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
     let mut goal = run_home(&rig).await?;
-    let events = feedback_of(&mut goal).await;
+    let feedback = feedback_messages_of(&mut goal).await;
+    let starts = feedback.first().expect("the run gives its start");
+    assert_eq!(starts.event, "run_starts");
+    let settings: Value = serde_json::from_str(&starts.details).expect("the settings are JSON");
+    assert_eq!(
+        settings,
+        json!({
+            "workflow": { "name": "go_home", "revision": 1 },
+            "roles": { "arm": ROBOT },
+            "attendance": "attended",
+            "versions": "refuse",
+        })
+    );
+    let events: Vec<String> = feedback.into_iter().map(|event| event.event).collect();
     let ended = goal.get_result(WIRE).await?;
     let run::ResultOutcome::Completed(result) = ended.outcome else {
         panic!("{:?}", ended.outcome)
@@ -352,6 +368,14 @@ async fn a_stopped_step_suspends_the_run_and_a_resume_closes_the_lease_and_runs_
         panic!("{:?}", ended.outcome)
     };
     assert_eq!(failure.kind.to_string(), "run_suspended");
+    let director = director_instance(&rig);
+    assert_eq!(
+        failure.message,
+        format!(
+            "the run `r1` is suspended; to resume: `peppy node call {director} resume --set run=r1`; to abort: `peppy node call {director} abort --set run=r1`"
+        ),
+        "the goal names the commands that resume and abort its run"
+    );
     for event in ["incident", "lane_suspends", "run_suspends"] {
         assert!(
             events.iter().any(|seen| seen == event),
@@ -448,19 +472,14 @@ async fn a_run_on_a_robot_that_another_client_leases_is_refused_naming_the_holde
 }
 
 /// A workflow that reads as JSON5 but breaks its schema starts a run, which its check refuses: the run's first
-/// event is run_starts, with no run document, and its end is run_refused, with a run result that names no workflow.
+/// event is run_starts, with no settings, and its end is run_refused, with a run result that names no workflow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_whose_workflow_breaks_its_schema_starts_and_is_refused() -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
     listed_robots(&rig).await?;
     let request = run::GoalRequestData {
-        workflow: Some("{ workflow_schema: \"workflow/v1\" }".to_owned()),
-        bundle: None,
-        run_document: None,
         roles: Some(on_alpha()),
-        work_cell: None,
-        started_by: Some("tests".to_owned()),
-        caller_data: None,
+        ..run_request("{ workflow_schema: \"workflow/v1\" }".to_owned())
     };
     let mut goal = run::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, WIRE).await?;
     assert!(goal.accepted, "{:?}", goal.refusal);
@@ -617,12 +636,20 @@ async fn the_end_of_the_lease_goal_shuts_the_director_down_with_a_fault() -> pep
 
 /// `confirm` admits the confirmation of an assumption that the run waits for, after which the run goes on. It refuses
 /// an unknown run and an assumption that the workflow does not have with `rejected`, and a confirmation that the run
-/// does not wait for with `precondition_failed`.
+/// does not wait for with `precondition_failed`. The message of `to_confirm` gives the command that confirms the
+/// assumption, with the instance of the director and the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_confirm_admits_only_an_assumption_that_the_run_waits_for() -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
     let mut goal = run_on_alpha(&rig, home_workflow_to_confirm()).await?;
-    until_it_waits_for_its_confirmation(&mut goal).await?;
+    let to_confirm = until_it_waits_for_its_confirmation(&mut goal).await?;
+    assert_eq!(
+        to_confirm.message,
+        format!(
+            "to confirm `clear`: `peppy node call {} confirm --set run=r1 --set assumption=clear`",
+            director_instance(&rig)
+        )
+    );
     let rejected = Some("rejected".to_owned());
     assert_eq!(kind_of_confirm(&rig, "r9", "clear").await, rejected);
     assert_eq!(kind_of_confirm(&rig, "r1", "dry").await, rejected);
@@ -918,7 +945,7 @@ async fn a_service_call_answered_by_an_error_reply_fails_its_step_with_its_kind(
     ));
     rig.arm.finds.add_permits(1);
     let mut workflow: Value = serde_json::from_str(&home_workflow()).expect("the workflow is JSON");
-    workflow["actions"]["arm"]["tree"] = json!({ "id": "look", "timeout_s": 5, "call": { "member": "arm.find", "args": { "description": "block" } } });
+    workflow["stages"][0]["actions"]["arm"]["tree"] = json!({ "id": "look", "timeout_s": 5, "call": { "member": "arm.find", "args": { "description": "block" } } });
     let mut goal = run_on_alpha(&rig, workflow.to_string()).await?;
     let mut step_kind = None;
     let mut suspension = None;
@@ -986,8 +1013,8 @@ async fn a_wait_on_a_topic_wakes_at_its_first_message() -> peppygen::Result<()> 
     let mut workflow: Value = serde_json::from_str(&home_workflow()).expect("the workflow is JSON");
     workflow["observations"] =
         json!({ "state": { "topic": "arm.state", "role": "arm", "max_age_s": 600 } });
-    let home = workflow["actions"]["arm"]["tree"].clone();
-    workflow["actions"]["arm"]["tree"] = json!({ "id": "go", "sequence": [
+    let home = workflow["stages"][0]["actions"]["arm"]["tree"].clone();
+    workflow["stages"][0]["actions"]["arm"]["tree"] = json!({ "id": "go", "sequence": [
         { "id": "idle", "timeout_s": 10, "wait_until": "!state.busy" },
         home,
     ] });

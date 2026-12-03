@@ -1,6 +1,6 @@
-//! The trials of the director: a trial (`trial/v1`) runs a bundle on the
-//! physical robots of one stack, a person preparing and judging each run,
-//! and signs off the bundle when the runs that count meet its thresholds.
+//! The trials of the director: a trial runs a bundle on the physical robots
+//! of one stack, a person preparing and judging each run, and signs off the
+//! bundle when the runs that count meet its thresholds.
 //!
 //! A trial takes the lease of each of its robots for its whole life, under
 //! the name `trial <id>`, and opens them while the operator prepares the work
@@ -20,17 +20,18 @@ use peppygen::exposed_actions::director::trial as trial_goal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use tokio::sync::{mpsc, oneshot, watch};
-use workflow_documents::bundle::{Bundle, BundleFile};
+use workflow_documents::bundle::Bundle;
 use workflow_documents::result::{Difference, Ending, RefusalCause, RunResult};
-use workflow_documents::run::Attendance;
+use workflow_documents::run::{Attendance, WorkflowRef};
 use workflow_documents::sign_off::Unmet;
 use workflow_documents::{
-    Measures, Name, RobotName, Sha256, Thresholds, Trial, TrialDocument, Workflow,
+    Measures, Name, Refusals, RobotName, Sha256, Thresholds, Trial, TrialArguments, TrialConfig,
+    Workflow,
 };
 
 use crate::checker::{self, RunChoices};
 use crate::director::{
-    Caller, Director, HALTED, LeaseFollower, LeaseStop, RunRequest, differences, digest_of,
+    Caller, Director, HALTED, LeaseFollower, LeaseStop, RunRequest, Source, differences, digest_of,
     run_nodes, trial_lease_name, versions,
 };
 use crate::engine::plan::Watch;
@@ -167,15 +168,18 @@ pub enum AfterRun {
 }
 
 /// The record of a trial, which stays on the disk of the director: its
-/// document, its bundle, who started it, where it stands, why it ended,
-/// the core node of its stack, its runs, the measures over the runs that
-/// count, and its sign-off record when it signed off.
+/// settings, its bundle and the workflow of that bundle, who started it,
+/// where it stands, why it ended, the core node of its stack, its runs, the
+/// measures over the runs that count, and its sign-off record when it signed
+/// off.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrialRecord {
     pub trial: String,
-    pub document: TrialDocument,
+    pub settings: TrialConfig,
     /// The digest of the bundle, once it opened.
     pub bundle: Option<Sha256>,
+    /// The workflow of the bundle, once it opened.
+    pub workflow: Option<WorkflowRef>,
     pub started_by: String,
     pub state: TrialState,
     pub step: TrialStep,
@@ -188,11 +192,12 @@ pub struct TrialRecord {
 }
 
 impl TrialRecord {
-    pub fn new(trial: &str, document: TrialDocument, started_by: String) -> TrialRecord {
+    pub fn new(trial: &str, settings: TrialConfig, started_by: String) -> TrialRecord {
         TrialRecord {
             trial: trial.to_owned(),
-            document,
+            settings,
             bundle: None,
+            workflow: None,
             started_by,
             state: TrialState::Running,
             step: TrialStep::Starting,
@@ -350,7 +355,7 @@ impl TrialRecord {
     /// judgement.
     fn next(&mut self, thresholds: &Thresholds) -> Next {
         let measures = &self.measures;
-        let remaining = self.document.runs.saturating_sub(measures.runs);
+        let remaining = self.settings.runs.saturating_sub(measures.runs);
         let unmet = thresholds.unmet_by(measures);
         let next = if remaining == 0 {
             match unmet.is_empty() {
@@ -482,7 +487,7 @@ pub fn robots_of_trials(
             let robots: Vec<RobotName> = entry
                 .record
                 .borrow()
-                .document
+                .settings
                 .roles
                 .values()
                 .cloned()
@@ -553,10 +558,11 @@ impl Trials {
     }
 }
 
-/// A trial admitted to its runs: its bundle, its workflow, the sign-off it
-/// makes when it signs off, and the robots whose leases it holds.
+/// A trial admitted to its runs: the archive of its bundle, its workflow,
+/// the sign-off it makes when it signs off, and the robots whose leases it
+/// holds.
 struct Admitted {
-    files: Vec<BundleFile>,
+    archive: Vec<u8>,
     trial: Trial,
     workflow: Arc<Workflow>,
     thresholds: Thresholds,
@@ -580,6 +586,21 @@ impl TrialEnd {
             sign_off: None,
         }
     }
+}
+
+crate::serve::incident_arguments!(incident_arguments, trial_goal);
+
+/// The settings of the trial of a `trial` request. Refuses a setting that
+/// does not parse, naming its argument.
+pub fn settings_of(data: &trial_goal::GoalRequestData) -> Result<TrialConfig, Refusals> {
+    TrialConfig::of_arguments(&TrialArguments {
+        name: data.name.clone(),
+        revision: data.revision,
+        roles: data.roles.clone(),
+        runs: data.runs,
+        work_cell: data.work_cell.clone(),
+        incidents: data.incidents.as_ref().map(incident_arguments),
+    })
 }
 
 impl Director {
@@ -607,13 +628,12 @@ impl Director {
         }
     }
 
-    /// The report of a trial: its record, the trial document and whether
-    /// it signs off; once the trial ended, with the journal of each of its
+    /// The report of a trial: its record, with its settings, and whether it
+    /// signs off; once the trial ended, with the journal of each of its
     /// runs. The report of a running trial leaves the journals out, which
     /// `journal` gives, so a poll of its status reads no journal.
     pub fn trial_report(&self, record: &TrialRecord) -> Json {
         let mut report = json!(record);
-        report["document"] = record.document.document().tree().clone();
         report["signs_off"] = json!(record.state == TrialState::SignedOff);
         if record.state == TrialState::Running {
             return report;
@@ -653,14 +673,11 @@ impl Director {
     /// end.
     pub async fn run_trial(self: Arc<Self>, goal: trial_goal::GoalContext) {
         let data = goal.request().data.clone();
-        let document = match TrialDocument::parse(&data.trial) {
-            Ok(document) => document,
+        let settings = match settings_of(&data) {
+            Ok(settings) => settings,
             Err(refusals) => {
                 let _ = goal
-                    .fail(
-                        trial_goal::FailureKind::Rejected,
-                        format!("trial: {refusals}"),
-                    )
+                    .fail(trial_goal::FailureKind::Rejected, refusals.to_string())
                     .await;
                 return;
             }
@@ -684,7 +701,7 @@ impl Director {
             .unwrap_or_else(|| format!("{}@{}", sender.instance_id, sender.core_node));
         let record = Arc::new(watch::Sender::new(TrialRecord::new(
             &trial,
-            document.clone(),
+            settings.clone(),
             started_by,
         )));
         self.trials
@@ -699,16 +716,8 @@ impl Director {
                 },
             );
         self.keep_trial(&record.borrow());
-        let tree = document.document().tree().clone();
-        feedback(&goal, &trial, "trial_starts", "", String::new(), tree).await;
-        let files: Vec<BundleFile> = data
-            .bundle
-            .into_iter()
-            .map(|file| BundleFile {
-                path: file.path,
-                content: file.content,
-            })
-            .collect();
+        let details = json!(settings);
+        feedback(&goal, &trial, "trial_starts", "", String::new(), details).await;
         // The follower subscribes before the takes, so it sees the end of
         // each lease the trial takes, and runs on its own, so no end is lost
         // while the trial does something else.
@@ -716,7 +725,7 @@ impl Director {
             events: self.leases.events(),
             snapshots: self.snapshots.clone(),
             runner: Arc::clone(&self.runner),
-            robots: document
+            robots: settings
                 .roles
                 .values()
                 .map(|robot| robot.to_string())
@@ -730,7 +739,7 @@ impl Director {
                 }
             }
         });
-        let end = match self.admit(&trial, document, files, &record).await {
+        let end = match self.admit(&trial, settings, data.bundle, &record).await {
             Err(message) => TrialEnd::new(TrialState::Refused, message),
             Ok(admitted) => {
                 let (commands_tx, commands) = mpsc::unbounded_channel();
@@ -806,8 +815,9 @@ impl Director {
     }
 
     /// The checks of a trial before its first run, then the takes of its
-    /// leases: the stack is not halted, the bundle opens and has an
-    /// envelope, the work cell is inside it, each assumption has a check,
+    /// leases: the stack is not halted, the archive of the bundle opens, the
+    /// bundle has an envelope, the work cell is inside it, each assumption
+    /// has a check,
     /// each bound robot is physical, the workflow holds for the robots, and
     /// the stack matches the lock of the bundle with no version policy.
     /// Each refusal names its causes. Once the leases are taken, the trial
@@ -815,8 +825,8 @@ impl Director {
     async fn admit(
         &self,
         trial: &str,
-        document: TrialDocument,
-        files: Vec<BundleFile>,
+        settings: TrialConfig,
+        archive: Vec<u8>,
         record: &watch::Sender<TrialRecord>,
     ) -> Result<Admitted, String> {
         let fleet = crate::fleet::read_fleet(&self.runner)
@@ -825,18 +835,24 @@ impl Director {
         if fleet.halted {
             return Err(HALTED.to_owned());
         }
-        let bundle = Bundle::open(files.clone())
+        let bundle = Bundle::open_archive(&archive)
             .map_err(|refusals| format!("the bundle does not open: {refusals}"))?;
         let digest = digest_of(&bundle);
         record.send_modify(|record| {
             record.bundle = Some(digest.clone());
+            record.workflow = Some(WorkflowRef {
+                name: bundle.workflow.manifest.name.clone(),
+                revision: bundle.workflow.manifest.revision,
+            });
             record.core_node = fleet.core_node.clone();
         });
-        let (fits, mut causes) = match Trial::new(&bundle, document.clone()) {
+        let binding: BTreeMap<Name, RobotName> = settings.roles.clone();
+        let incidents = settings.incidents.clone();
+        let (fits, mut causes) = match Trial::new(&bundle, settings) {
             Ok(fits) => (Some(fits), Vec::new()),
             Err(refusals) => (None, refusals.iter().map(ToString::to_string).collect()),
         };
-        for (role, robot) in &document.roles {
+        for (role, robot) in &binding {
             match fleet.robots.get(robot.as_str()) {
                 None => causes.push(format!("roles.{role}: the fleet lists no robot `{robot}`")),
                 Some(listed) if !listed.is_physical() => causes.push(format!(
@@ -856,17 +872,16 @@ impl Director {
         };
         let snapshot = self.snapshot_of_listing(fleet).await;
         let workflow = Arc::new(bundle.workflow.clone());
-        let run_document = trial_of_bundle.run_document();
+        let run_settings = trial_of_bundle.run_config();
         let choices = RunChoices {
             attendance: Attendance::Unattended,
             confirmed: BTreeSet::new(),
-            incidents: &run_document.incidents,
+            incidents: &incidents,
             poll: self.config.poll,
             cancel_timeout: self.config.cancel_timeout,
-            watch: Watch::of(&run_document, Some(&validation)),
+            watch: Watch::of(&run_settings, Some(&validation)),
             of_a_trial: true,
         };
-        let binding: BTreeMap<Name, RobotName> = document.roles.clone();
         let plan = checker::plan(
             Arc::clone(&workflow),
             &snapshot,
@@ -892,13 +907,7 @@ impl Director {
                 found.join("; ")
             ));
         }
-        let sign_off = SignOff::of_run(
-            digest.clone(),
-            &snapshot,
-            &binding,
-            &stack,
-            &document.incidents,
-        );
+        let sign_off = SignOff::of_run(digest.clone(), &snapshot, &binding, &stack, &incidents);
         self.hold_robots(trial, &binding)?;
         let mut taken: Vec<RobotName> = Vec::new();
         for robot in binding.values() {
@@ -926,7 +935,7 @@ impl Director {
             );
         }
         Ok(Admitted {
-            files,
+            archive,
             trial: trial_of_bundle,
             workflow,
             thresholds: validation.thresholds,
@@ -1015,11 +1024,8 @@ impl Director {
             closed.push(robot);
         }
         let request = RunRequest {
-            workflow: None,
-            bundle: Some(admitted.files.clone()),
-            run_document: Some(admitted.trial.run_document().document().to_json5()),
-            roles: None,
-            work_cell: None,
+            source: Source::Archive(admitted.archive.clone()),
+            settings: admitted.trial.run_config().arguments(),
             started_by: trial.to_owned(),
             caller_data: None,
             trial: Some(trial.to_owned()),
@@ -1239,16 +1245,17 @@ mod tests {
     use super::*;
     use crate::testing::name;
 
-    /// A trial of `runs` runs of `tape_packing_cycle` on `arm_left`.
-    fn document(runs: u32) -> TrialDocument {
-        let text = json!({
-            "workflow_schema": "trial/v1",
-            "manifest": { "name": "line_coordinator", "revision": 1 },
-            "workflow": { "name": "tape_packing_cycle", "revision": 3 },
-            "roles": { "so101_a": "arm_left" },
-            "runs": runs,
-        });
-        TrialDocument::parse(&text.to_string()).unwrap()
+    /// The settings of a trial of `runs` runs on `arm_left`.
+    fn settings(runs: u32) -> TrialConfig {
+        TrialConfig::of_arguments(&TrialArguments {
+            name: "line_coordinator".to_owned(),
+            revision: 1,
+            roles: r#"{ so101_a: "arm_left" }"#.to_owned(),
+            runs,
+            work_cell: None,
+            incidents: None,
+        })
+        .unwrap()
     }
 
     /// Thresholds that a run of each that counts meets: every run
@@ -1274,7 +1281,7 @@ mod tests {
 
     /// A record of a trial of `runs` runs that waits for its first run.
     fn trial(runs: u32) -> TrialRecord {
-        let mut record = TrialRecord::new("t1", document(runs), "tests".to_owned());
+        let mut record = TrialRecord::new("t1", settings(runs), "tests".to_owned());
         record.step = TrialStep::Prepares { number: 1 };
         record
     }
@@ -1646,7 +1653,7 @@ mod tests {
         assert!(kept.is_empty());
         let id = store.next_trial().unwrap();
         assert_eq!(id, "t1");
-        let mut record = TrialRecord::new(&id, document(3), "tests".to_owned());
+        let mut record = TrialRecord::new(&id, settings(3), "tests".to_owned());
         store.keep(&record).unwrap();
         record.trial = "t5".to_owned();
         record.state = TrialState::SignedOff;
