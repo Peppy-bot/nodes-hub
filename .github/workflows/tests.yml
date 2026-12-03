@@ -341,7 +341,7 @@ jobs:
         run: python3 .github/scripts/discover-tests.py
 
       # The action unpacks the whole peppy release archive into
-      # RUNNER_TEMP/peppy-dist, whose bundled zenohd and apptainer the steps
+      # RUNNER_TEMP/peppy-dist, whose bundled honezd and apptainer the steps
       # below use, puts its bin on PATH, and exports the PEPPY_HOME holding
       # the registry the daemon reads.
       - name: Install peppy and register the hub repositories

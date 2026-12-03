@@ -1,39 +1,49 @@
-# Reviews each pull request with the open-code-review actions of peppy; the App peppy-open-code-review posts the review and sets the status open-code-review that main requires.
-# A box at the end of the summary comment applies the open suggestions of the review in one commit, as the App.
+# Starts the review of each pull request with the open-code-review actions of peppy: the workflow OpenCodeReview set of
+# peppy-superproject reviews the set of the pull request (a pull request that is in no set is a set of one) and sends
+# the round to the review service (https://review.peppy.bot), which holds the findings. The service writes one comment
+# with the link and the counts on the pull request and sets the status open-code-review that main requires, as the App
+# peppy-open-code-review. The App also approves a pull request of a repository of a set when no finding of its set is
+# open.
 name: OpenCodeReview
-# The merge-set bot reads the pull request of a run from its name. The quotes keep YAML from reading ` #` as a comment.
+# The quotes keep YAML from reading ` #` as a comment.
 run-name: "OpenCodeReview of #${{ github.event.pull_request.number || github.event.issue.number }}"
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, ready_for_review, edited, closed, converted_to_draft]
   issue_comment:
-    types: [created, edited]
+    types: [created]
 
 permissions: {}
 
 jobs:
   # Whether the event starts a review. The condition takes the events of a review with no runner: a draft, a bot and an
-  # edit of the title or the body start none, a change of the base branch starts one, as the status is one of the
-  # commit, and an edit of a comment starts none. The action then reads the permission of the author of the pull
-  # request (for each push of it, a push of another user or of a bot too) or of the comment; its action.yml tells why.
+  # edit of the title or the body start none, and a change of the base branch starts one, as the status is one of the
+  # commit. A pull request that closes without a merge, becomes a draft or moves to another base branch leaves its set,
+  # whose rest then gets a review. The action reads the permission of the author of the pull request (for each push of
+  # it, a push of another user or of a bot too) or of the comment; its action.yml tells why. The job holds no secret, as
+  # each event that its condition takes starts it, a pull request from a fork too.
   author:
     if: >-
       (
         github.event_name == 'pull_request_target'
         && (github.event.action != 'edited' || github.event.changes.base)
-        && !github.event.pull_request.draft
         && github.event.pull_request.user.type != 'Bot'
+        && (
+          github.event.action == 'converted_to_draft'
+          || (github.event.action == 'closed' && !github.event.pull_request.merged)
+          || (github.event.action != 'closed' && !github.event.pull_request.draft)
+        )
       )
       || (
         github.event_name == 'issue_comment'
-        && github.event.action == 'created'
         && github.event.issue.pull_request
         && github.event.issue.state == 'open'
         && github.event.comment.user.type != 'Bot'
         && startsWith(github.event.comment.body, '/open-code-review')
       )
     runs-on: ubuntu-slim
+    # Above the limit of the step of the action.
     timeout-minutes: 5
     permissions:
       contents: read
@@ -43,104 +53,20 @@ jobs:
       - id: author
         uses: Peppy-bot/peppy/.github/actions/open-code-review/author@dev
 
-  review:
+  # The start of the review of the set, for an event that starts a review alone: it sends the event of the review with
+  # a token of the App that writes the contents of peppy-superproject alone. Only this job holds the key of the App.
+  start:
     needs: author
     if: needs.author.outputs.review == 'true'
-    # The review job that enters the group last cancels the one in progress, and a review reads the head as it is when
-    # it starts. The group repeats the condition of the job, so that an event that starts no review cancels nothing.
-    concurrency:
-      group: >-
-        ${{
-          needs.author.outputs.review == 'true'
-          && format('open-code-review-{0}', github.event.pull_request.number || github.event.issue.number)
-          || format('open-code-review-noop-{0}', github.run_id)
-        }}
-      cancel-in-progress: true
-    runs-on: runs-on=${{ github.run_id }}/runner=ci-small${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}
-    # Above the sum of the time limits of the steps of the action: a step at its limit fails, and the post job still
-    # posts the cause and sets the status. A job at its limit is cancelled: the post job then sets a failed status alone.
-    timeout-minutes: 120
-    # The job writes nothing. It reads the statuses: a push keeps a review only when the App set success on the head of
-    # that review.
-    permissions:
-      contents: read
-      pull-requests: read
-      statuses: read
-    outputs:
-      artifact-id: ${{ steps.review.outputs.artifact-id }}
-    steps:
-      - id: review
-        uses: Peppy-bot/peppy/.github/actions/open-code-review@dev
-        with:
-          claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-
-  # The post of the review and its status on the head that it read, also when the review job failed or was cancelled.
-  # Only this job holds the key of the App, from the environment open-code-review that only main reaches, and it runs no
-  # Claude run. The post job that enters the group last waits for the one in progress and takes the place of one that
-  # waits, so the posts of a pull request go out in the order of their reviews. The group repeats the condition of the
-  # job, so that a run with no review takes the place of no post job that waits. After a post, the job writes the box
-  # of the open suggestions at the end of the summary comment.
-  post:
-    needs: review
-    if: always() && needs.review.result != 'skipped'
-    concurrency:
-      group: >-
-        ${{
-          needs.review.result != 'skipped'
-          && format('open-code-review-post-{0}', github.event.pull_request.number || github.event.issue.number)
-          || format('open-code-review-post-noop-{0}', github.run_id)
-        }}
-      cancel-in-progress: false
     runs-on: ubuntu-slim
-    # Below the 15 minutes of ubuntu-slim by the time of the steps that run after a cancellation, so that a post that
-    # does not end still sets the status.
-    timeout-minutes: 11
+    # Above the limit of the step of the action and the call of its token step.
+    timeout-minutes: 8
     environment:
       name: open-code-review
       deployment: false
     permissions: {}
     steps:
-      - uses: Peppy-bot/peppy/.github/actions/open-code-review/post@dev
-        with:
-          review-result: ${{ needs.review.result }}
-          artifact-id: ${{ needs.review.outputs.artifact-id }}
-          client-id: ${{ secrets.OPEN_CODE_REVIEW_CLIENT_ID }}
-          private-key: ${{ secrets.OPEN_CODE_REVIEW_PRIVATE_KEY }}
-
-  # The commit of the open suggestions, for an edit by a user of a comment of the App that leaves its box ticked: the
-  # action acts only for an edit that ticked it, from a user with write access. It reads the files through the API and
-  # runs no code of the pull request. One commit at a time for each pull request. The group repeats the condition.
-  apply:
-    if: >-
-      github.event_name == 'issue_comment'
-      && github.event.action == 'edited'
-      && github.event.issue.pull_request
-      && github.event.issue.state == 'open'
-      && github.event.sender.type != 'Bot'
-      && github.event.comment.user.login == 'peppy-open-code-review[bot]'
-      && contains(github.event.comment.body, '[x] <!-- ocr-apply -->')
-    concurrency:
-      group: >-
-        ${{
-          github.event_name == 'issue_comment'
-          && github.event.action == 'edited'
-          && github.event.issue.pull_request
-          && github.event.issue.state == 'open'
-          && github.event.sender.type != 'Bot'
-          && github.event.comment.user.login == 'peppy-open-code-review[bot]'
-          && contains(github.event.comment.body, '[x] <!-- ocr-apply -->')
-          && format('open-code-review-apply-{0}', github.event.issue.number)
-          || format('open-code-review-apply-noop-{0}', github.run_id)
-        }}
-      cancel-in-progress: false
-    runs-on: ubuntu-slim
-    timeout-minutes: 10
-    environment:
-      name: open-code-review
-      deployment: false
-    permissions: {}
-    steps:
-      - uses: Peppy-bot/peppy/.github/actions/open-code-review/apply@dev
+      - uses: Peppy-bot/peppy/.github/actions/open-code-review/start@dev
         with:
           client-id: ${{ secrets.OPEN_CODE_REVIEW_CLIENT_ID }}
           private-key: ${{ secrets.OPEN_CODE_REVIEW_PRIVATE_KEY }}

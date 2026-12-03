@@ -42,7 +42,7 @@ def main() -> int:
                 "UV_PYTHON_INSTALL_DIR": "/uv/python",
                 "UV_PROJECT_ENVIRONMENT": environment,
                 "CARGO_HOME": CARGO_HOME,
-                "PEPPY_ZENOHD_PATH": "/peppy-dist/bin/zenohd",
+                "PEPPY_HONEZD_PATH": "/peppy-dist/bin/honezd",
             },
         )
         with log_group(f"pytest: {project}"):

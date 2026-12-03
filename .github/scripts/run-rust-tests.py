@@ -80,7 +80,7 @@ def main() -> int:
                 "RUSTUP_HOME": "/root/.rustup",
                 "CARGO_TARGET_DIR": "/target",
                 "CARGO_INCREMENTAL": "0",
-                "PEPPY_ZENOHD_PATH": "/peppy-dist/bin/zenohd",
+                "PEPPY_HONEZD_PATH": "/peppy-dist/bin/honezd",
                 "CARGO_TERM_COLOR": "always",
             },
         )

@@ -323,9 +323,9 @@ peers and fake hardware.
 
 ```sh
 cd <node> && peppy node sync
-PEPPY_ZENOHD_PATH=~/.peppy/bin/zenohd uv run pytest
+PEPPY_HONEZD_PATH=~/.peppy/bin/honezd uv run pytest
 ```
 
-The harness spins an ephemeral zenoh router per test, so no daemon or stack
-is needed; `PEPPY_ZENOHD_PATH` names the router binary shipped beside the
+The harness spins an ephemeral honez router per test, so no daemon or stack
+is needed; `PEPPY_HONEZD_PATH` names the router binary shipped beside the
 `peppy` CLI.
