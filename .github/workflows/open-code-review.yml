@@ -19,11 +19,10 @@ permissions: {}
 jobs:
   # Whether the event starts a review. The condition takes the events of a review with no runner: a draft, a bot and an
   # edit of the title or the body start none, and a change of the base branch starts one, as the status is one of the
-  # commit. A pull request that closes without a merge, becomes a draft or moves
-  # to another base branch leaves its set, whose rest then gets a review. The action reads the permission of the author
-  # of the pull request (for each push of it, a push of another user or of a bot too) or of the comment; its action.yml
-  # tells why. The job holds no secret, as each event that its condition takes starts it, a pull request from a fork
-  # too.
+  # commit. A pull request that closes without a merge, becomes a draft or moves to another base branch leaves its set,
+  # whose rest then gets a review. The action reads the permission of the author of the pull request (for each push of
+  # it, a push of another user or of a bot too) or of the comment; its action.yml tells why. The job holds no secret, as
+  # each event that its condition takes starts it, a pull request from a fork too.
   author:
     if: >-
       (
