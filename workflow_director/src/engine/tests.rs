@@ -2305,8 +2305,13 @@ async fn a_loop_goes_to_the_location_a_table_gives_each_kind_it_finds() {
 
 /// An alert of the gripper of `alpha`, as the watch of its alerts gives it.
 fn hot_gripper() -> RunCommand {
+    hot_gripper_of("alpha")
+}
+
+/// The alert of severity 2 of the left gripper of the robot of `role`.
+fn hot_gripper_of(role: &str) -> RunCommand {
     RunCommand::Fault {
-        role: name("alpha"),
+        role: name(role),
         failure: Failure::new("alert", "the left gripper is hot").because(Cause::Alert(
             AlertCause {
                 source: "gripper_left".to_owned(),
@@ -3392,6 +3397,114 @@ async fn a_lane_that_fails_in_a_stage_runs_the_safe_state_of_its_role_and_no_lat
         [(json!(1), false), (json!(1), false), (json!(2), false)]
     );
     assert_eq!(lanes_ended(&host), ["alpha", "alpha"]);
+}
+
+/// A role waits, at no step, until the first stage that has its lane: the
+/// result of a run that ends before that stage gives the lane of the role as
+/// waiting, also when the role ran an initialization.
+#[tokio::test(start_paused = true)]
+async fn a_role_waits_at_no_step_until_the_first_stage_that_has_its_lane() {
+    let mut value = staged(&[&[("alpha", rest("first"))], &[("beta", rest("second"))]]);
+    value["initialization"] = json!({ "beta": rest("warm") });
+    let plan = plan(&value, Attendance::Unattended);
+    // The initialization of beta is at home, then the rest of alpha fails.
+    let host = ScriptedHost::new().answer(
+        "home",
+        vec![
+            Answer::now(json!({ "at_home": true })),
+            Answer::failing("unreachable"),
+        ],
+    );
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    let lanes: Vec<(&str, LaneState, Option<&str>)> = result
+        .lanes
+        .iter()
+        .map(|lane| (lane.role.as_str(), lane.state, lane.step.as_deref()))
+        .collect();
+    assert_eq!(
+        lanes,
+        [
+            ("alpha", LaneState::Failed, Some("alpha.first")),
+            ("beta", LaneState::Waiting, None),
+        ]
+    );
+}
+
+/// A stop of the clock fails the steps that run. For a role with no lane in
+/// the stage that runs it is an incident at once, and the lane of that role
+/// in a later stage does not meet it.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_clock_is_no_fault_of_the_later_lane_of_a_role_with_no_lane_in_the_stage() {
+    // Alpha rests for 10 s in the first stage, and the clock stops at 2 s.
+    // The resume at 20 s runs the rest again, then beta rests in the second
+    // stage. The abort at 200 s ends a run that a second suspension holds.
+    let value = staged(&[&[("alpha", rest("first"))], &[("beta", rest("second"))]]);
+    let plan = plan(&value, Attendance::Attended);
+    let at_home = json!({ "at_home": true });
+    let host = ScriptedHost::new().answer(
+        "home",
+        vec![
+            Answer::after(10, at_home.clone()),
+            Answer::now(at_home.clone()),
+            Answer::now(at_home),
+        ],
+    );
+    let (reply, resumed) = oneshot::channel();
+    let commands = vec![
+        (2, clock_stopped("alpha")),
+        (2, clock_stopped("beta")),
+        (20, RunCommand::Resume { reply }),
+        (200, RunCommand::Abort),
+    ];
+    let (result, _) = run(&plan, &host, commands).await;
+    assert_eq!(resumed.await.unwrap(), Ok(()));
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    assert_eq!(
+        count_of(&host, EventKind::LaneSuspends),
+        1,
+        "the lane of beta does not suspend"
+    );
+    let mut incidents: Vec<(String, &str, &str)> = result
+        .incidents
+        .iter()
+        .map(|incident| {
+            (
+                incident.lane.to_string(),
+                incident.step.as_str(),
+                incident.failure_kind.as_str(),
+            )
+        })
+        .collect();
+    incidents.sort();
+    assert_eq!(
+        incidents,
+        [
+            ("alpha".to_owned(), "alpha.first", "clock_stopped"),
+            ("beta".to_owned(), "", "clock_stopped"),
+        ]
+    );
+}
+
+/// An alert of a robot waits for the lane of its role: when the role has no
+/// lane in the stage that runs, its lane of a later stage meets the alert at
+/// its first step.
+#[tokio::test(start_paused = true)]
+async fn an_alert_of_a_role_with_no_lane_in_the_stage_fails_its_lane_of_a_later_stage() {
+    // Alpha rests for 2 s in the first stage, and the alert of the robot of
+    // beta comes at 1 s.
+    let value = staged(&[&[("alpha", rest("first"))], &[("beta", rest("second"))]]);
+    let plan = plan(&value, Attendance::Unattended);
+    let host =
+        ScriptedHost::new().answer("home", vec![Answer::after(2, json!({ "at_home": true }))]);
+    let (result, _) = run(&plan, &host, vec![(1, hot_gripper_of("beta"))]).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    let failed = result.failed.as_ref().expect("a failed step");
+    assert_eq!(
+        (failed.step.as_str(), failed.failure_kind.as_str()),
+        ("beta.second", "alert")
+    );
+    assert_eq!(lanes_ended(&host), ["alpha", "beta"]);
 }
 
 /// A step with `retry` calls again after a failure of the kind

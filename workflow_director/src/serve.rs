@@ -32,6 +32,7 @@ use crate::engine::failure::{PRECONDITION_FAILED, REJECTED};
 use crate::engine::host::Event;
 use crate::engine::{ChecksJudged, Phase, ResumeRefusal, RunCommand, status_of};
 use crate::fleet::{self, Robot};
+use crate::hints;
 use crate::trial::{
     EndingJudged, Next, TrialCommand, TrialRecord, TrialStep, settings_of, trial_number,
 };
@@ -1046,7 +1047,7 @@ async fn serve_resume(director: Arc<Director>) -> peppygen::Result<()> {
                         );
                     }
                 }
-                let (kind, message) = refused_resume(&run, &refusal);
+                let (kind, message) = refused_resume(&director.me().instance, &run, &refusal);
                 goal.failed(kind, message).await;
             });
         }
@@ -1061,8 +1062,10 @@ fn pruned(run: &str) -> String {
 }
 
 /// The kind and the message that end a resume goal whose resume `refusal`
-/// refused.
-fn refused_resume(run: &str, refusal: &ResumeRefusal) -> (&'static str, String) {
+/// refused, for a director that runs as `instance`. A refused check leaves
+/// the run suspended, so its message names the commands that resume and
+/// abort the run after the cause.
+fn refused_resume(instance: &str, run: &str, refusal: &ResumeRefusal) -> (&'static str, String) {
     match refusal {
         ResumeRefusal::NotSuspended => (
             PRECONDITION_FAILED,
@@ -1071,8 +1074,10 @@ fn refused_resume(run: &str, refusal: &ResumeRefusal) -> (&'static str, String) 
         ResumeRefusal::Check(refusal) => (
             RUN_SUSPENDED,
             format!(
-                "the resume of `{run}` was refused at {}: {}",
-                refusal.at, refusal.message
+                "the resume of `{run}` was refused at {}: {}; {}",
+                refusal.at,
+                refusal.message,
+                hints::resume_or_abort(instance, run)
             ),
         ),
     }
@@ -1565,10 +1570,11 @@ mod tests {
     }
 
     /// A resume whose run is not suspended when its engine reads it fails `precondition_failed`, as the decider
-    /// refuses it; a resume whose check refused it fails `run_suspended`, naming where.
+    /// refuses it; a resume whose check refused it fails `run_suspended`, naming where, then the commands that
+    /// resume and abort the run.
     #[test]
     fn a_resume_of_a_run_that_is_not_suspended_fails_precondition_failed() {
-        let (kind, message) = refused_resume("r1", &ResumeRefusal::NotSuspended);
+        let (kind, message) = refused_resume("director_inst", "r1", &ResumeRefusal::NotSuspended);
         assert_eq!(kind, "precondition_failed");
         assert_eq!(
             message,
@@ -1578,11 +1584,13 @@ mod tests {
             at: "assumptions.in_reach".to_owned(),
             message: "the reach check is false".to_owned(),
         });
-        let (kind, message) = refused_resume("r1", &check);
+        let (kind, message) = refused_resume("director_inst", "r1", &check);
         assert_eq!(kind, "run_suspended");
         assert_eq!(
             message,
-            "the resume of `r1` was refused at assumptions.in_reach: the reach check is false"
+            "the resume of `r1` was refused at assumptions.in_reach: the reach check is false; to resume: `peppy \
+             node call director_inst resume --set run=r1`; to abort: `peppy node call director_inst abort --set \
+             run=r1`"
         );
     }
 

@@ -569,8 +569,9 @@ async fn a_director_that_starts_again_keeps_the_runs_of_its_journals() -> peppyg
     rig.harness.shutdown().await
 }
 
-/// A resume that the director refuses, here as the lease of the robot does not close, fails `run_suspended`: its
-/// caller reads the suspension that names the refusal as its last progress, and the run stays suspended with it.
+/// A resume that the director refuses, here as the lease of the robot does not close, fails `run_suspended` with a
+/// message that ends with the commands that resume and abort the run: its caller reads the suspension that names the
+/// refusal as its last progress, and the run stays suspended with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_resume_gives_its_caller_the_suspension_that_names_the_refusal()
 -> peppygen::Result<()> {
@@ -597,6 +598,18 @@ async fn a_refused_resume_gives_its_caller_the_suspension_that_names_the_refusal
         panic!("{:?}", ended.outcome)
     };
     assert_eq!(failure.kind.to_string(), "run_suspended");
+    let director = director_instance(&rig);
+    let commands = format!(
+        "; to resume: `peppy node call {director} resume --set run=r1`; to abort: `peppy node call {director} abort --set run=r1`"
+    );
+    assert!(
+        failure
+            .message
+            .starts_with("the resume of `r1` was refused at ")
+            && failure.message.ends_with(&commands),
+        "{}",
+        failure.message
+    );
     let last = feedback.last().expect("the caller reads the suspension");
     assert_eq!(last.event, "run_suspends");
     assert!(last.details.contains("did not close"), "{}", last.details);

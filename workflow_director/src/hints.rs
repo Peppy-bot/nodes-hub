@@ -27,9 +27,18 @@ pub fn with_commands(mut event: Event, instance: &str, run: &str) -> Event {
 }
 
 /// How to confirm each assumption that the `to_confirm` event `event` of
-/// `run` waits for.
+/// `run` waits for. Details that do not read as the assumptions that wait
+/// give no command, and a warning in the log.
 fn confirmations(instance: &str, run: &str, event: &Event) -> String {
-    let waiting: Vec<ToConfirm> = serde_json::from_value(event.details.clone()).unwrap_or_default();
+    let waiting: Vec<ToConfirm> = match serde_json::from_value(event.details.clone()) {
+        Ok(waiting) => waiting,
+        Err(error) => {
+            tracing::warn!(
+                "the details of the to_confirm event of {run} did not read, so its message names no command: {error}"
+            );
+            return String::new();
+        }
+    };
     let commands: Vec<String> = waiting
         .iter()
         .map(|waits| {

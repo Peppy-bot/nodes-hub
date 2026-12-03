@@ -294,6 +294,31 @@ impl<H: Host> RunCtx<'_, H> {
         })
     }
 
+    /// True while the lane of `role` runs: it waits, it runs a step or it is
+    /// suspended.
+    fn lane_runs(&self, role: &Name) -> bool {
+        self.shared.read(|s| {
+            s.lanes.get(role).is_some_and(|lane| {
+                matches!(
+                    lane.state,
+                    LaneState::Waiting | LaneState::Running | LaneState::Suspended
+                )
+            })
+        })
+    }
+
+    /// Records `failure`, a fault of `role` that no branch of its lane
+    /// meets, as an incident of that lane at its last step.
+    fn incident_of_a_fault_that_no_lane_meets(&self, role: &Name, failure: &Failure) {
+        let step = self.shared.read(|s| {
+            s.lanes
+                .get(role)
+                .and_then(|lane| lane.step.clone())
+                .unwrap_or_default()
+        });
+        self.record_incident(role, step, failure, &[]);
+    }
+
     /// Takes the fault of `role` that no branch of its lane met yet.
     pub fn take_fault(&self, role: &Name) -> Option<Failure> {
         let fault = self.faults.get(role)?;
@@ -1228,12 +1253,16 @@ enum Part {
 /// The stages of the workflow in their order, each one once every lane of
 /// the stage before it completed, up to the first stage that a lane does not
 /// complete or that a stop of the run ends. Each stage starts with no named
-/// result and no signal. Gives the end of the last lane that each role ran.
+/// result and no signal. A role waits, at no step, until the first stage that
+/// has its lane. Gives the end of the last lane that each role ran.
 async fn stages<H: Host>(
     ctx: &RunCtx<'_, H>,
     commands: &mut mpsc::UnboundedReceiver<RunCommand>,
     phase: &watch::Sender<Phase>,
 ) -> BTreeMap<Name, StepEnd> {
+    for role in ctx.plan.roles.keys() {
+        ctx.shared.set_lane(role, LaneState::Waiting, None, None);
+    }
     let mut ends = BTreeMap::new();
     for stage in &ctx.plan.workflow.stages {
         ctx.shared.start_stage(emitters(stage));
@@ -1427,6 +1456,16 @@ async fn command_while_running<'a, H: Host>(
             *resuming = None;
             ctx.stop_run(Stop::of_halt(halted), &reason);
         }
+        // A stopped clock fails the steps that run. For a role with no lane
+        // that runs, since its lane ended or the trees that run have none for
+        // it, the stop is an incident at once, and no later lane meets it:
+        // the clock watch gives a fault again at each new stop.
+        RunCommand::Fault { role, failure }
+            if failure.kind == DirectorKind::ClockStopped.name()
+                && !(parks.contains_key(&role) && ctx.lane_runs(&role)) =>
+        {
+            ctx.incident_of_a_fault_that_no_lane_meets(&role, &failure);
+        }
         RunCommand::Fault { role, failure } => ctx.fault(&role, failure),
         RunCommand::Alerts {
             role,
@@ -1565,13 +1604,7 @@ async fn finish<H: Host>(
     // A fault that came once its lane ended is an incident of that lane.
     for role in ctx.plan.roles.keys() {
         if let Some(failure) = ctx.take_fault(role) {
-            let step = ctx.shared.read(|s| {
-                s.lanes
-                    .get(role)
-                    .and_then(|lane| lane.step.clone())
-                    .unwrap_or_default()
-            });
-            ctx.record_incident(role, step, &failure, &[]);
+            ctx.incident_of_a_fault_that_no_lane_meets(role, &failure);
         }
     }
     let (lanes, loops, incidents, observations) = ctx.shared.read(|s| {
