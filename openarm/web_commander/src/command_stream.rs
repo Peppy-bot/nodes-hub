@@ -11,7 +11,7 @@
 //! The owner is the sole writer of state and the sole jog integrator; these tasks only
 //! forward the latest frame. Each limb's stream runs its own publish task on its own
 //! interval, owning its pairing slot's publisher and a clone of the frame receiver.
-//! Zenoh publish resolves synchronously, and each task publishes on its own tick, so
+//! Honez publish resolves synchronously, and each task publishes on its own tick, so
 //! no limb's setpoint waits behind another's.
 
 use std::sync::Arc;

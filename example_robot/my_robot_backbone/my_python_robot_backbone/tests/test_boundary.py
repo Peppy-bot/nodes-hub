@@ -1,5 +1,5 @@
 """Wire-level boundary tests: the backbone's real `setup` booted through the
-generated harness against an ephemeral, per-test Zenoh router.
+generated harness against an ephemeral, per-test Honez router.
 
 The harness starts a mock arm on each dependency slot (`left_robot_arm`,
 `right_robot_arm`), on the real action engine. A fixture caller sends

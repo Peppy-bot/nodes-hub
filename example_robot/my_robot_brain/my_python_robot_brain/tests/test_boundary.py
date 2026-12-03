@@ -1,5 +1,5 @@
 """Wire-level boundary tests: the brain's real `setup` booted through the
-generated harness against an ephemeral, per-test Zenoh router.
+generated harness against an ephemeral, per-test Honez router.
 
 The harness starts one mock per dependency slot: the `camera` contract link
 (video_stream topic + video_stream_info service) and the `robot_controller`

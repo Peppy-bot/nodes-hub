@@ -1,5 +1,5 @@
 """Wire-level boundary tests: the node's real `setup` booted through the
-generated harness against an ephemeral, per-test Zenoh router.
+generated harness against an ephemeral, per-test Honez router.
 
 The harness observes the emitted `camera/video_stream` topic and polls the
 exposed `camera/*` services from a fresh caller identity, the same path a
