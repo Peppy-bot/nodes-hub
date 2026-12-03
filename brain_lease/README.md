@@ -34,12 +34,17 @@ address that is not a loopback address stops the node at its start.
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /hold` | `{"robot", "name"}` | 200 with the lease (`robot`, `name`, `open`, `holder`). 409 with `kind` `leased` when another client holds the lease (the message names the holder and its lease name), `halted` during a halt, or `held_by_another_task` when this node holds the lease for another name. 503 while the node has no `lease` goal or the daemon is silent. |
+| `POST /hold` | `{"robot", "name", "ttl_s"?}` | 200 with the lease (`robot`, `name`, `open`, `holder`, `expires_unix`). 409 with `kind` `leased` when another client holds the lease (the message names the holder and its lease name), `halted` during a halt, or `held_by_another_task` when this node holds the lease for another name. 503 while the node has no `lease` goal or the daemon is silent. |
+| `POST /renew` | `{"robot", "name", "ttl_s"?}` | 200 with the lease, whose time to live starts again. 410 when the node holds no lease of the robot, with how its last lease ended: a renewal never takes a lease again. 409 when the lease held has another name. |
 | `POST /release` | `{"robot", "name"?}` | 200 with `released` true, or false with the reason (how the last lease of the robot ended). 409 when `name` is not the name of the lease held. |
 | `GET /status` | | The holder, the state of the `lease` goal, the leases held, how the last lease of each robot ended, and the fleet listing (the halt and every lease). |
 | `GET /health` | | 200 while the node answers. |
 
-A hold under the name of the lease held answers that lease again. A token in
+A hold under the name of the lease held answers that lease again. A hold with
+`ttl_s` gives the lease a time to live: the client renews it with `POST /renew`
+before that time passes, and the node releases a lease whose client stopped
+renewing it, so that a client that dies before its release does not keep the
+robot. A token in
 `token_file`, or else in `BRAIN_LEASE_TOKEN` in the environment of the node,
 makes every route but `/health` need `Authorization: Bearer <token>`.
 

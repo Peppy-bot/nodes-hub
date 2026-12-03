@@ -21,6 +21,8 @@ from brain_lease.fleet import PeppyFleetPort, Timing, hold_lease_goal, log
 from brain_lease.keeper import LeaseKeeper
 
 TOKEN_ENV = "BRAIN_LEASE_TOKEN"
+# How often the node looks for a lease whose time to live passed (s).
+EXPIRY_PERIOD_S = 0.5
 
 
 def read_token(token_file: str) -> str | None:
@@ -68,8 +70,17 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     return [
         asyncio.create_task(
             hold_lease_goal(node_runner, keeper, lease_module=fleet_lease, timing=timing, token=token_cancel)
-        )
+        ),
+        asyncio.create_task(expire_leases(keeper, token_cancel)),
     ]
+
+
+async def expire_leases(keeper: LeaseKeeper, token) -> None:
+    """Release each lease whose client stopped renewing it, until shutdown."""
+    while not token.is_cancelled():
+        for robot in await keeper.expire_due():
+            log(f"the lease of robot `{robot}` expired: {keeper.endings[robot].cause}")
+        await asyncio.sleep(EXPIRY_PERIOD_S)
 
 
 def main() -> None:

@@ -32,6 +32,21 @@ async def test_hold_then_release_over_http():
         await client.close()
 
 
+async def test_renew_answers_the_lease_and_410_once_it_ended():
+    daemon = FakeDaemon()
+    client = await client_of(daemon)
+    try:
+        await client.post("/hold", json={"robot": "alpha", "name": "t1", "ttl_s": 10})
+        response = await client.post("/renew", json={"robot": "alpha", "name": "t1"})
+        assert response.status == 200 and (await response.json())["ttl_s"] == 10.0
+        await client.post("/release", json={"robot": "alpha", "name": "t1"})
+        response = await client.post("/renew", json={"robot": "alpha", "name": "t1"})
+        assert response.status == 410
+        assert (await response.json())["message"] == "the lease of robot `alpha` is not held: released by t1"
+    finally:
+        await client.close()
+
+
 async def test_a_lease_of_another_client_gives_409_leased():
     daemon = FakeDaemon()
     daemon.leases["alpha"] = [OTHER, "run 7", True]

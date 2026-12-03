@@ -203,3 +203,82 @@ async def test_status_reports_the_holder_the_leases_and_the_fleet():
     daemon.silent = True
     status = await keeper.status()
     assert "fleet" not in status and "timeout" in status["fleet_error"]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def keeper_with_clock(daemon: FakeDaemon) -> tuple[LeaseKeeper, Clock]:
+    clock = Clock()
+    keeper = LeaseKeeper(daemon.port(), instance=ME, core_node="cn-test", clock=clock)
+    keeper.goal_started()
+    return keeper, clock
+
+
+async def test_a_lease_with_a_time_to_live_ends_when_no_renewal_comes():
+    daemon = FakeDaemon()
+    keeper, clock = keeper_with_clock(daemon)
+    lease = await keeper.hold("alpha", "t1", ttl_s=10)
+    assert lease.expires_unix == 1010.0
+    clock.now = 1009.9
+    assert await keeper.expire_due() == []
+    clock.now = 1010.0
+    assert await keeper.expire_due() == ["alpha"]
+    assert daemon.leases == {}
+    assert keeper.endings["alpha"].cause == "t1 did not renew it within 10 s, so the node released it"
+
+
+async def test_a_renewal_starts_the_time_to_live_again():
+    daemon = FakeDaemon()
+    keeper, clock = keeper_with_clock(daemon)
+    await keeper.hold("alpha", "t1", ttl_s=10)
+    clock.now = 1008.0
+    renewed = await keeper.renew("alpha", "t1")
+    assert renewed.expires_unix == 1018.0 and renewed.ttl_s == 10.0
+    clock.now = 1015.0
+    assert await keeper.expire_due() == []
+    assert daemon.leases["alpha"][0] == ME
+
+
+async def test_a_lease_without_a_time_to_live_never_expires():
+    daemon = FakeDaemon()
+    keeper, clock = keeper_with_clock(daemon)
+    await keeper.hold("alpha", "t1")
+    clock.now = 1e9
+    assert await keeper.expire_due() == []
+
+
+async def test_a_renewal_of_a_lease_that_ended_says_how_and_takes_nothing():
+    daemon = FakeDaemon()
+    keeper, _ = keeper_with_clock(daemon)
+    await keeper.hold("alpha", "t1", ttl_s=10)
+    daemon.halt("the operator")
+    keeper.lease_ended("alpha", "the stack is halted (by the operator)")
+    daemon.halted_by = None
+    calls = len(daemon.calls)
+    with pytest.raises(HoldError) as refused:
+        await keeper.renew("alpha", "t1")
+    assert refused.value.status == 410 and "halted" in refused.value.message
+    assert len(daemon.calls) == calls
+
+
+async def test_a_renewal_under_another_name_is_refused():
+    daemon = FakeDaemon()
+    keeper, _ = keeper_with_clock(daemon)
+    await keeper.hold("alpha", "t1", ttl_s=10)
+    with pytest.raises(HoldError) as refused:
+        await keeper.renew("alpha", "t2")
+    assert refused.value.status == 409
+
+
+@pytest.mark.parametrize("ttl_s", [0, -1, 3601, "10", True])
+async def test_a_bad_time_to_live_is_a_bad_request(ttl_s):
+    keeper, _ = keeper_with_clock(FakeDaemon())
+    with pytest.raises(HoldError) as refused:
+        await keeper.hold("alpha", "t1", ttl_s=ttl_s)
+    assert refused.value.status == 400

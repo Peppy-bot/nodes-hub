@@ -9,7 +9,10 @@ a fake port and no messaging.
 A hold takes the lease of a robot under the name of a task and opens it: the
 moves of the robots' MCP endpoint on that robot then pass the move check of
 the daemon, and every client that takes a lease of its own is refused with
-`leased`. A hold under the name of the lease that the node holds already
+`leased`. A hold may give a time to live: the client then renews the lease
+before that time passes, and the node releases a lease whose client stopped
+renewing it, so that a client that dies without its release does not keep the
+robot. A hold under the name of the lease that the node holds already
 answers that lease again. A hold under another name is refused: one task at a
 time holds a robot through this node. A release names the robot, and may name
 the lease: a release that names another lease than the one held is refused, so
@@ -28,6 +31,7 @@ from typing import Protocol
 # A robot name as the stack gives it: the name of a copy.
 ROBOT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
 MAX_LEASE_NAME = 200
+MAX_TTL_S = 3600.0
 
 
 class Refused(Exception):
@@ -81,9 +85,20 @@ class HeldLease:
     name: str
     open: bool
     since_unix: float
+    # The time to live of the lease without a renewal, None for a lease that
+    # lasts until its release.
+    ttl_s: float | None = None
+    expires_unix: float | None = None
 
     def to_dict(self) -> dict:
-        return {"robot": self.robot, "name": self.name, "open": self.open, "since_unix": round(self.since_unix, 3)}
+        return {
+            "robot": self.robot,
+            "name": self.name,
+            "open": self.open,
+            "since_unix": round(self.since_unix, 3),
+            "ttl_s": self.ttl_s,
+            "expires_unix": None if self.expires_unix is None else round(self.expires_unix, 3),
+        }
 
 
 @dataclass
@@ -147,9 +162,10 @@ class LeaseKeeper:
 
     # --- hold and release ----------------------------------------------------
 
-    async def hold(self, robot: str, name: str) -> HeldLease:
-        """Take the lease of `robot` under `name` and open it."""
-        robot, name = parse_robot(robot), parse_lease_name(name)
+    async def hold(self, robot: str, name: str, ttl_s: object = None) -> HeldLease:
+        """Take the lease of `robot` under `name` and open it; with `ttl_s`,
+        the lease ends unless a renewal comes within `ttl_s`."""
+        robot, name, ttl_s = parse_robot(robot), parse_lease_name(name), parse_ttl(ttl_s)
         async with self._lock:
             if self.goal != GOAL_HOLDING:
                 raise HoldError(503, "not_ready", self._goal_text())
@@ -170,10 +186,47 @@ class LeaseKeeper:
                 try:
                     await self._call(self.port.open(robot), f"the open of the lease of robot `{robot}`")
                 except HoldError:
-                    await self._release_quietly(robot)
+                    await self._release_quietly(robot, "its open was refused")
                     raise
                 current.open = True
+            self._extend(current, ttl_s)
             return current
+
+    async def renew(self, robot: str, name: str, ttl_s: object = None) -> HeldLease:
+        """Renew the lease of `robot` held under `name`: its time to live
+        starts again. A lease that ended is not taken again: 410 with how it
+        ended."""
+        robot, name, ttl_s = parse_robot(robot), parse_lease_name(name), parse_ttl(ttl_s)
+        async with self._lock:
+            current = self.held.get(robot)
+            if current is None:
+                ending = self.endings.get(robot)
+                reason = ending.cause if ending else "this node holds no lease of the robot"
+                raise HoldError(410, "not_held", f"the lease of robot `{robot}` is not held: {reason}")
+            if current.name != name:
+                raise HoldError(
+                    409,
+                    "held_by_another_task",
+                    f"this node holds the lease of robot `{robot}` for `{current.name}`, not for `{name}`",
+                )
+            self._extend(current, ttl_s if ttl_s is not None else current.ttl_s)
+            return current
+
+    async def expire_due(self) -> list[str]:
+        """Release each lease whose time to live passed with no renewal: the
+        robots released."""
+        async with self._lock:
+            now = self.clock()
+            due = [lease for lease in self.held.values() if lease.expires_unix is not None and lease.expires_unix <= now]
+            for lease in due:
+                await self._release_quietly(
+                    lease.robot, f"{lease.name} did not renew it within {lease.ttl_s:g} s, so the node released it"
+                )
+            return [lease.robot for lease in due]
+
+    def _extend(self, lease: HeldLease, ttl_s: float | None) -> None:
+        lease.ttl_s = ttl_s
+        lease.expires_unix = None if ttl_s is None else self.clock() + ttl_s
 
     async def release(self, robot: str, name: str | None) -> dict:
         """Release the lease of `robot`; with `name`, only the lease of that
@@ -209,15 +262,15 @@ class LeaseKeeper:
         stops."""
         async with self._lock:
             for robot in list(self.held):
-                await self._release_quietly(robot)
+                await self._release_quietly(robot, "the node stopped")
 
-    async def _release_quietly(self, robot: str) -> None:
+    async def _release_quietly(self, robot: str, cause: str) -> None:
         try:
             await self.port.release(robot)
         except (Refused, Unanswered):
             pass
         if robot in self.held:
-            self._ended(robot, "released by the node")
+            self._ended(robot, cause)
 
     async def _call(self, call, what: str) -> None:
         try:
@@ -260,6 +313,14 @@ def parse_robot(robot: object) -> str:
     if not isinstance(robot, str) or not ROBOT_NAME.match(robot):
         raise HoldError(400, "bad_request", "robot must be a robot name: 1 to 63 letters, digits, '_' or '-'")
     return robot
+
+
+def parse_ttl(ttl_s: object) -> float | None:
+    if ttl_s is None:
+        return None
+    if isinstance(ttl_s, bool) or not isinstance(ttl_s, (int, float)) or not 0 < ttl_s <= MAX_TTL_S:
+        raise HoldError(400, "bad_request", f"ttl_s must be a number of seconds in (0, {MAX_TTL_S:g}]")
+    return float(ttl_s)
 
 
 def parse_lease_name(name: object) -> str:

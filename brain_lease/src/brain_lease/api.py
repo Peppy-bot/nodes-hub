@@ -1,10 +1,16 @@
 """The HTTP API of the node, on a loopback address.
 
-- `POST /hold` `{"robot", "name"}`: take the lease of the robot under the name
-  and open it. 200 with the lease; 409 when another client holds the lease
-  (`kind` `leased`, the message names the holder and its lease name), during
-  a halt (`kind` `halted`), or when this node holds the lease for another
-  name; 503 while the node has no running lease goal or the daemon is silent.
+- `POST /hold` `{"robot", "name", "ttl_s"?}`: take the lease of the robot
+  under the name and open it; with `ttl_s`, the node releases the lease when
+  no renewal comes within `ttl_s` seconds. 200 with the lease; 409 when
+  another client holds the lease (`kind` `leased`, the message names the
+  holder and its lease name), during a halt (`kind` `halted`), or when this
+  node holds the lease for another name; 503 while the node has no running
+  lease goal or the daemon is silent.
+- `POST /renew` `{"robot", "name", "ttl_s"?}`: the time to live of the lease
+  held under the name starts again. 200 with the lease; 410 when the node
+  holds no lease of the robot, with how its last lease ended; 409 when the
+  lease held has another name.
 - `POST /release` `{"robot", "name"?}`: release the lease of the robot. 200
   with `released` true, or false and the reason when the node holds no lease
   of the robot (with how its last lease ended); 409 when `name` is not the
@@ -60,10 +66,18 @@ def build_app(keeper: LeaseKeeper, token: str | None) -> web.Application:
     async def hold(request: web.Request) -> web.Response:
         try:
             body = await body_of(request)
-            lease = await keeper.hold(body.get("robot"), body.get("name"))
+            lease = await keeper.hold(body.get("robot"), body.get("name"), body.get("ttl_s"))
         except HoldError as error:
             return failed(error)
         return web.json_response({**lease.to_dict(), "holder": keeper.instance, "holder_core_node": keeper.core_node})
+
+    async def renew(request: web.Request) -> web.Response:
+        try:
+            body = await body_of(request)
+            lease = await keeper.renew(body.get("robot"), body.get("name"), body.get("ttl_s"))
+        except HoldError as error:
+            return failed(error)
+        return web.json_response(lease.to_dict())
 
     async def release(request: web.Request) -> web.Response:
         try:
@@ -83,6 +97,7 @@ def build_app(keeper: LeaseKeeper, token: str | None) -> web.Application:
     app.add_routes(
         [
             web.post("/hold", hold),
+            web.post("/renew", renew),
             web.post("/release", release),
             web.get("/status", status),
             web.get("/health", health),
