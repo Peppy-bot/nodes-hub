@@ -149,6 +149,10 @@ first step. A stop of the simulation clock is an incident of each lane that
 runs. For a role whose lane ended, or that has no lane in the stage that
 runs, the stop is an incident with no effect on a later lane of the role.
 
+`suspend` suspends each lane that runs at its next wait or call, or at once
+in one. When each lane of the stage ends before a wait or a call, the lanes
+of the next stage suspend at their first one.
+
 The incident of a step whose `done_when` is false holds the result of its
 call, of its last attempt for a step with `retry`, so that a reader knows the
 cause of the failure: the result when its JSON text is 8 KiB or less, else

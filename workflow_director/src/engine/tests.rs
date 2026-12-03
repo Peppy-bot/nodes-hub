@@ -3507,6 +3507,141 @@ async fn an_alert_of_a_role_with_no_lane_in_the_stage_fails_its_lane_of_a_later_
     assert_eq!(lanes_ended(&host), ["alpha", "beta"]);
 }
 
+/// A workflow of two stages of alpha. The lane of the first stage reads
+/// `target`, which finds no block, for its `if`, and ends there, at no wait
+/// and no call. The lane of the second stage is the rest `second`.
+fn a_read_then_a_rest() -> Json {
+    let maybe = json!({ "id": "maybe", "if": "target.found", "then": rest("never") });
+    let mut value = staged(&[&[("alpha", maybe)], &[("alpha", rest("second"))]]);
+    value["observations"] = json!({
+        "target": { "member": "arm.find", "role": "alpha", "args": { "description": "block" } },
+    });
+    value
+}
+
+/// The answer of a `find` that finds no block.
+fn no_block() -> Json {
+    let mut absent = found();
+    absent["found"] = json!(false);
+    absent
+}
+
+/// The lanes of each suspension of the run, each with its step.
+fn suspended_lanes(phases: &[Phase]) -> Vec<Vec<(String, String)>> {
+    phases
+        .iter()
+        .filter_map(|phase| match phase {
+            Phase::Suspended(suspension) => Some(
+                suspension
+                    .lanes
+                    .iter()
+                    .map(|lane| (lane.role.to_string(), lane.step.clone()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A lane can end in the poll that resumes it, before the commands of the
+/// run read the change of its state. The run is then running, not suspended,
+/// while the next stage runs.
+#[tokio::test(start_paused = true)]
+async fn a_run_whose_stage_ends_at_its_resume_is_running_in_the_next_stage() {
+    // The lane of the first stage reads `target` up to 5 s. The alert of its
+    // robot comes at 2 s, so the lane suspends at its end, and the resume at
+    // 20 s ends it at once. Alpha then rests for 2 s in the second stage.
+    let plan = plan(&a_read_then_a_rest(), Attendance::Attended);
+    let host = ScriptedHost::new()
+        .answer("find", vec![Answer::after(5, no_block())])
+        .answer("home", vec![Answer::after(2, json!({ "at_home": true }))]);
+    let (reply, resumed) = oneshot::channel();
+    let commands = vec![
+        (2, hot_gripper_of("alpha")),
+        (20, RunCommand::Resume { reply }),
+    ];
+    let (result, phases) = run(&plan, &host, commands).await;
+    assert_eq!(resumed.await.unwrap(), Ok(()));
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    assert_eq!(
+        suspended_lanes(&phases),
+        [[("alpha".to_owned(), "alpha.maybe".to_owned())]]
+    );
+    let after_the_suspension = phases
+        .iter()
+        .skip_while(|phase| !matches!(phase, Phase::Suspended(_)))
+        .nth(1);
+    assert!(
+        matches!(after_the_suspension, Some(Phase::Running)),
+        "the second stage runs in a run that is running: {phases:?}"
+    );
+    let rests = host.calls_of("home");
+    assert_eq!(rests.len(), 1, "{rests:?}");
+    assert!(rests[0].at_s >= 20.0, "{rests:?}");
+}
+
+/// A suspension asked while the lanes of a stage are at no wait and no call,
+/// and that they end without, holds the next stage: its lane parks at its
+/// first step, and runs it after the resume.
+#[tokio::test(start_paused = true)]
+async fn a_suspension_that_the_lanes_of_a_stage_did_not_serve_parks_the_lanes_of_the_next_stage() {
+    // The lane of the first stage reads `target` up to 5 s and ends there.
+    // The run asks it to suspend at 2 s.
+    let plan = plan(&a_read_then_a_rest(), Attendance::Attended);
+    let host = ScriptedHost::new()
+        .answer("find", vec![Answer::after(5, no_block())])
+        .answer("home", vec![Answer::now(json!({ "at_home": true }))]);
+    let (reply, resumed) = oneshot::channel();
+    let commands = vec![(2, RunCommand::Suspend), (60, RunCommand::Resume { reply })];
+    let (result, phases) = run(&plan, &host, commands).await;
+    assert_eq!(resumed.await.unwrap(), Ok(()));
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    assert_eq!(
+        suspended_lanes(&phases),
+        [[("alpha".to_owned(), "alpha.second".to_owned())]]
+    );
+    assert_eq!(lanes_ended(&host), ["alpha", "alpha"]);
+    let rests = host.calls_of("home");
+    assert_eq!(rests.len(), 1, "{rests:?}");
+    assert!(
+        rests[0].at_s >= 60.0,
+        "the rest waits for the resume: {rests:?}"
+    );
+}
+
+/// A suspension that a run served is not owed again: after the resume, the
+/// lanes of the next stage run with no new suspension.
+#[tokio::test(start_paused = true)]
+async fn a_suspension_that_a_stage_served_does_not_park_the_lanes_of_the_next_stage() {
+    // Alpha rests for 10 s in the first stage, and the run asks it to
+    // suspend at 2 s. The resume at 20 s runs the rest again, then alpha
+    // rests in the second stage.
+    let value = staged(&[&[("alpha", rest("first"))], &[("alpha", rest("second"))]]);
+    let plan = plan(&value, Attendance::Attended);
+    let at_home = json!({ "at_home": true });
+    let host = ScriptedHost::new().answer(
+        "home",
+        vec![
+            Answer::after(10, at_home.clone()),
+            Answer::now(at_home.clone()),
+            Answer::now(at_home),
+        ],
+    );
+    let (reply, resumed) = oneshot::channel();
+    let commands = vec![
+        (2, RunCommand::Suspend),
+        (20, RunCommand::Resume { reply }),
+        (200, RunCommand::Abort),
+    ];
+    let (result, phases) = run(&plan, &host, commands).await;
+    assert_eq!(resumed.await.unwrap(), Ok(()));
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    assert_eq!(
+        suspended_lanes(&phases),
+        [[("alpha".to_owned(), "alpha.first".to_owned())]]
+    );
+}
+
 /// A step with `retry` calls again after a failure of the kind
 /// `attempt_failed`, `not_found` or `timeout`, within its bound.
 #[tokio::test(start_paused = true)]

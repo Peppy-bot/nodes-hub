@@ -14,6 +14,7 @@ mod state;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -233,6 +234,10 @@ pub(crate) struct RunCtx<'a, H: Host> {
     /// The fault of each role (an alert, a stopped clock) that no branch
     /// of its lane met yet.
     pub faults: BTreeMap<Name, watch::Sender<Option<Failure>>>,
+    /// True from a suspension asked of a run that is not suspended until the
+    /// run suspends: the lanes that ran then can end at no wait and no call,
+    /// and the lanes that start after them owe the suspension.
+    suspension_owed: AtomicBool,
 }
 
 impl<H: Host> RunCtx<'_, H> {
@@ -292,6 +297,20 @@ impl<H: Host> RunCtx<'_, H> {
                 .get(role)
                 .and_then(|by_source| by_source.values().flatten().next().cloned())
         })
+    }
+
+    /// Keeps a suspension asked of the run until the run suspends.
+    fn owe_a_suspension(&self) {
+        self.suspension_owed.store(true, Ordering::Relaxed);
+    }
+
+    /// The run suspended, so it owes no suspension.
+    fn suspension_served(&self) {
+        self.suspension_owed.store(false, Ordering::Relaxed);
+    }
+
+    fn owes_a_suspension(&self) -> bool {
+        self.suspension_owed.load(Ordering::Relaxed)
     }
 
     /// True while the lane of `role` runs: it waits, it runs a step or it is
@@ -756,6 +775,7 @@ async fn run_to_its_end<H: Host>(
             .keys()
             .map(|role| (role.clone(), watch::Sender::new(None)))
             .collect(),
+        suspension_owed: AtomicBool::new(false),
     };
     let started = (host.now(), host.wall_now());
     let mut outcome = Outcome::default();
@@ -1284,7 +1304,9 @@ async fn stages<H: Host>(
 /// The trees of `trees` at once, each for its role (the initialization
 /// trees, or the lanes of one stage), with the commands of the run between
 /// them: a suspension of the run once no lane runs and one is suspended, and
-/// a resume after its checks. Each tree starts with no named result.
+/// a resume after its checks. Each tree starts with no named result, and
+/// with the suspension that the run owes: it parks at its first wait or call.
+/// A run whose trees ended with no stop is not suspended.
 async fn lanes<H: Host>(
     ctx: &RunCtx<'_, H>,
     trees: &[(&Name, &Step)],
@@ -1300,12 +1322,16 @@ async fn lanes<H: Host>(
         .map(|(role, tree)| {
             let (park_tx, park_rx) = mpsc::unbounded_channel();
             parks.insert((*role).clone(), park_tx);
+            let hold = Hold::new();
+            if ctx.owes_a_suspension() {
+                hold.request();
+            }
             let lane = Lane {
                 ctx,
                 role: (*role).clone(),
                 robot: ctx.plan.roles[*role].robot.clone(),
                 clock: LaneClock::new(),
-                hold: Hold::new(),
+                hold,
             };
             (lane, *tree, park_rx)
         })
@@ -1318,9 +1344,11 @@ async fn lanes<H: Host>(
     let mut changes = ctx.shared.changes();
     let runs = lanes.into_iter().map(|(lane, tree, park)| async move {
         let mut scope = Scope::new();
+        // A command of the run goes before the next step of the lane.
         let end = tokio::select! {
-            end = lane.run_tree(tree, &mut scope) => end,
+            biased;
             never = lane.serve_suspensions(park) => match never {},
+            end = lane.run_tree(tree, &mut scope) => end,
         };
         if part == Part::Stage {
             lane.ended(&end);
@@ -1358,6 +1386,7 @@ async fn lanes<H: Host>(
                         suspended = now_suspended;
                         match suspended {
                             true => {
+                                ctx.suspension_served();
                                 let suspension = suspension(ctx, roles, None);
                                 ctx.run_event(EventKind::RunSuspends, RUN_SUSPENDED, String::new(), json!(suspension));
                                 phase.send_replace(Phase::Suspended(suspension));
@@ -1372,11 +1401,19 @@ async fn lanes<H: Host>(
         }
     };
     // A command goes before the next step of a lane.
-    tokio::select! {
+    let ends = tokio::select! {
         biased;
         _ = control => unreachable!("the commands of a run never end"),
         ends = futures::future::join_all(runs) => ends.into_iter().collect(),
+    };
+    // A lane can end in the poll that resumes it, before the commands read
+    // the change of its state. A run that a stop ended keeps its phase up to
+    // its ending.
+    let resumed = ctx.stop.borrow().is_none() && matches!(*phase.borrow(), Phase::Suspended(_));
+    if resumed {
+        phase.send_replace(Phase::Running);
     }
+    ends
 }
 
 /// A run is suspended when one of its lanes is suspended and none runs.
@@ -1433,6 +1470,9 @@ async fn command_while_running<'a, H: Host>(
     match command {
         RunCommand::Confirm { .. } | RunCommand::JudgeChecks { .. } => {}
         RunCommand::Suspend => {
+            if !suspended {
+                ctx.owe_a_suspension();
+            }
             for park in parks.values() {
                 let _ = park.send(ParkCommand::Suspend);
             }
