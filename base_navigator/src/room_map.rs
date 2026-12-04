@@ -266,8 +266,13 @@ impl MapRun {
             |axis: usize, point: f64| snapped((point - origin[axis]) / cell).floor() as i64;
         let first = [0, 1].map(|axis| cell_of(axis, extent.min()[axis]).min(0));
         let last = [0, 1].map(|axis| cell_of(axis, extent.max()[axis]).max(held[axis] - 1));
-        let size = [0, 1].map(|axis| u32::try_from(last[axis] - first[axis] + 1));
-        let [Ok(size_x), Ok(size_y)] = size else {
+        let size = [0, 1].map(|axis| {
+            last[axis]
+                .checked_sub(first[axis])
+                .and_then(|span| span.checked_add(1))
+                .and_then(|cells| u32::try_from(cells).ok())
+        });
+        let [Some(size_x), Some(size_y)] = size else {
             return Err(format!(
                 "the extent {extent:?} and the map's grid span more cells of {cell} m than a grid \
                  holds"
@@ -1296,6 +1301,20 @@ mod tests {
             (7, 4),
             "the extent alone, its far edges in the last cells"
         );
+    }
+
+    // An extent whose edges lie past the range of a cell's index spans more cells than a
+    // grid holds, its span counted without overflow.
+    #[test]
+    fn an_extent_past_the_range_of_a_cells_index_is_refused() {
+        let far = MapRun {
+            map: admitted("lab", [-1e300, 1e300, -1e300, 1e300]),
+            loaded_at: at(3),
+        };
+        let error = far
+            .plan_lattice(None)
+            .expect_err("no grid holds the extent");
+        assert!(error.contains("than a grid holds"), "{error}");
     }
 
     // get_map_state's answer is refused for a cell's side that is not positive and for
