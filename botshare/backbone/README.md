@@ -388,10 +388,24 @@ initializer.
 # Build into the node stack:
 peppy node add /path/to/nodes-hub/botshare/backbone -sb
 
-# A base over MCP in Waldo:
-peppy stack launch simulation_mcp --join botshare_sim:india
-
 # Unit and harness tests; the harness tests run the node on a simulated clock
 # the test ticks:
 cargo test
+```
+
+A launcher runs a botshare base alone with a fragment of its own: the
+initializer with the model `botshare_base`, this node and a transform server
+whose `transforms` link names both, as launchers-hub's
+`botshare/fragments/botshare_openarm_sim.json5` deploys the platform's base. The
+node takes the parameters above from the launcher, and that fragment gives
+botshare's values for them, each with its source. Its links:
+
+```json5
+links: {
+  robot_init: "init_inst",
+  robot_identity: "init_inst",
+  other_transforms: ["init_inst"],
+  base: "simulation_inst/bases",
+  leader_base: { vacant: "no leader drives the base" },
+},
 ```

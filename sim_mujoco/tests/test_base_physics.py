@@ -34,7 +34,7 @@ from world import World  # noqa: E402  pylint: disable=C0413
 MODEL = "botshare_base"
 ROBOT = "india"
 # The base node's limiter rate in the simulation launchers (launchers-hub
-# botshare/fragments/botshare_sim.json5, smoothing_frequency_hz):
+# botshare/fragments/botshare_openarm_sim.json5, smoothing_frequency_hz):
 # one wheel setpoint each step of it.
 LIMITER_RATE_HZ = 20
 # The base's rest velocity in the same launchers (linear_limits.rest_velocity,
