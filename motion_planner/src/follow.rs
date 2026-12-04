@@ -1,6 +1,7 @@
 //! The followers of the transforms link: every message of transforms and of
 //! static_transforms that a publisher bound to it sends, taken into the robot's tree under
-//! the publisher that sent it, by control_core's followers.
+//! the publisher that sent it, by control_core's followers, and the start of the odometry
+//! each message of transforms carries noted.
 
 use std::sync::Arc;
 
@@ -9,12 +10,15 @@ use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
 use peppygen::consumed_topics::transforms::{static_transforms, transforms};
 use peppygen::{NodeRunner, ProducerRef};
 
+use crate::floor::{OdometryStarts, note_start};
+
 /// Subscribes to both topics of the transforms link, then takes each message into `tree`
-/// on a task of its own until the node stops. A subscription that fails is the node's
-/// startup error.
+/// on a task of its own until the node stops, noting on `starts` the start of the odometry
+/// each message of transforms carries. A subscription that fails is the node's startup error.
 pub(crate) async fn follow_tree(
     runner: &Arc<NodeRunner>,
     tree: Arc<RobotTree>,
+    starts: OdometryStarts,
 ) -> peppygen::Result<()> {
     let mut moving = transforms::subscribe(runner).await?;
     let mut fixed = static_transforms::subscribe(runner).await?;
@@ -25,10 +29,11 @@ pub(crate) async fn follow_tree(
         async move { moving_stopped.cancelled().await },
         async move || {
             let received = moving.next().await?;
-            Ok::<_, peppygen::Error>(
-                received
-                    .map(|(producer, message)| (publisher_of(producer), moving_message(message))),
-            )
+            Ok::<_, peppygen::Error>(received.map(|(producer, message)| {
+                let message = moving_message(message);
+                note_start(&starts, &message);
+                (publisher_of(producer), message)
+            }))
         },
     ));
     tokio::spawn(follow_static(
