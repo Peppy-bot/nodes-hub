@@ -3691,6 +3691,41 @@ async fn the_retries_of_a_step_end_at_its_bound() {
     assert_eq!(sent, [0.0, 2.0, 4.0]);
 }
 
+/// In a pass of a loop, the failure of a step goes to the step around it,
+/// which runs again with its `retry` when the failure is retryable. The bound
+/// of a step ends its attempts for the steps around it also: a step with
+/// `retry` does not run again a step whose bound passed, and it runs again a
+/// step whose call the skill fails with `timeout`.
+#[tokio::test(start_paused = true)]
+async fn a_step_with_retry_does_not_run_again_a_step_whose_bound_passed() {
+    let mut look = rest("look");
+    look["timeout_s"] = json!(5);
+    let twice = json!({ "id": "twice", "retry": 2, "sequence": [look] });
+    let once = json!({ "id": "once", "timeout_s": 60, "repeat_until": "false", "max_iterations": 1, "body": twice });
+    let plan = plan(&staged(&[&[("alpha", once)]]), Attendance::Unattended);
+
+    // The call never ends, so the bound of `look` passes at 5 s and the
+    // pass fails.
+    let host = ScriptedHost::new().answer("home", vec![Answer::hangs()]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    let sent: Vec<f64> = host.calls_of("home").iter().map(|sent| sent.at_s).collect();
+    assert_eq!(sent, [0.0], "{result:#?}");
+    assert_eq!((result.loops[0].passes, result.loops[0].failed), (1, 1));
+
+    // The skill fails the first call with `timeout`: `twice` runs again, and
+    // the pass completes.
+    let host = ScriptedHost::new().answer(
+        "home",
+        vec![
+            Answer::failing("timeout"),
+            Answer::now(json!({ "at_home": true })),
+        ],
+    );
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(host.calls_of("home").len(), 2, "{result:#?}");
+    assert_eq!((result.loops[0].passes, result.loops[0].failed), (1, 0));
+}
+
 /// A step with no `retry` calls once: a failure of a kind that passes ends
 /// it.
 #[tokio::test(start_paused = true)]

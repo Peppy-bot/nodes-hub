@@ -129,7 +129,10 @@ later stage starts.
 
 A call whose failure has the kind `attempt_failed`, `timeout`, `unverified`,
 `provider_failed` or `not_found` goes again while the `retry` of its step
-lasts, inside the `timeout_s` of the step.
+lasts, inside the `timeout_s` of the step. In a pass of a loop, such a
+failure also runs again a step around the call that has a `retry`. A step
+whose `timeout_s` passed fails with `timeout` and no `retry` runs it again,
+neither its own nor that of a step around it.
 
 The calls go through the codec API of peppy, so a workflow can name contracts
 this node was not built with. Before each call of a member with the mark
