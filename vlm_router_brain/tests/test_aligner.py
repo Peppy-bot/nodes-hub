@@ -6,7 +6,7 @@ import asyncio
 import math
 from collections import deque
 from types import SimpleNamespace
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import pytest
 from conftest import limb_states_message, rgb_frame
@@ -108,35 +108,60 @@ class FakeChest:
         return SimpleNamespace(color=_taken_at(rgb_frame(), CHEST_TAKEN_S))
 
 
+class NoPlan(NamedTuple):
+    """The backbone has no plan for one point of a move, "pre", "point" or
+    "lift", for `reason`."""
+
+    point: str
+    reason: str
+
+
+# The points of a move in the order the aligner checks them; a drop checks
+# its pre point alone.
+CHECKED_POINTS = ("pre", "point", "lift")
+# The steps of a grab's alignment: each checks and sends one move at most.
+GRAB_STEPS = 5
+
+
 class FakeMoves:
-    """Records every check and move. A check plans unless the test queued
-    a refusal for that point's name; a move lands on its target unless the
-    test queued a result."""
+    """Records every check and move, and the result each move ended with.
+    Each move the aligner checks takes the next of `refusals` at its first
+    check: a `NoPlan`, which refuses the check of the point it names, or
+    None, which plans every point; an empty queue plans every point. Each move the
+    aligner sends takes the next of `results`: the result it ends with, or
+    None, which lands it on its target; an empty queue lands every move."""
 
     def __init__(self) -> None:
         self.checks: list[tuple] = []
         self.moves: list[tuple] = []
-        self.refusals: dict[str, str] = {}
+        self.ended: list[MoveResult] = []
+        self.refusals: deque = deque()
         self.results: deque = deque()
+        self._no_plan: Optional[NoPlan] = None
+        # How many points of the move under check the aligner has checked.
+        self._checked = 0
 
     async def refusal_for(self, arm, points, orientation, cancel):
         assert arm == "left_arm" and len(points) == 1
         self.checks.append((points[0], orientation))
-        return self.refusals.get(_which(points[0]), "")
+        if self._checked == 0:
+            self._no_plan = self.refusals.popleft() if self.refusals else None
+        which = CHECKED_POINTS[self._checked]
+        self._checked += 1
+        if self._no_plan is None or self._no_plan.point != which:
+            return ""
+        self._checked = 0
+        return self._no_plan.reason
 
     async def move_to(self, arm, point, orientation):
         assert arm == "left_arm"
+        self._checked = 0
         self.moves.append((point, orientation))
-        return self.results.popleft() if self.results else MoveResult(MoveEnd.COMPLETED, final_position=point, final_orientation=orientation)
-
-
-def _which(point) -> str:
-    """Which of the three points a check is about, by its height."""
-    if abs(point[2] - PRE[2]) < 1e-9:
-        return "pre"
-    if abs(point[2] - POINT[2]) < 1e-9:
-        return "point"
-    return "lift"
+        result = self.results.popleft() if self.results else None
+        if result is None:
+            result = MoveResult(MoveEnd.COMPLETED, final_position=point, final_orientation=orientation)
+        self.ended.append(result)
+        return result
 
 
 # Each (frame, time) of a picture the fake robot was asked to place.
@@ -245,7 +270,7 @@ async def test_a_step_that_ends_over_10_cm_from_the_item_moves_nothing():
 async def test_a_point_the_backbone_has_no_plan_for_moves_nothing_and_is_named():
     a, model = aligner('{"action": "move", "dx": 1, "dy": 0, "roll_deg": 0}', '{"action": "ready"}')
     moves = FakeMoves()
-    moves.refusals["point"] = "no joint solution"
+    moves.refusals.append(NoPlan("point", "no joint solution"))
     end = await a.align(request(), moves, CancelToken(), QUIET)
     assert len(moves.checks) == 2 and moves.moves == []
     (line,) = model.turns[1].history
@@ -368,58 +393,82 @@ async def test_a_cancel_during_the_models_call_raises_cancelled():
         await running
 
 
-# The property: whatever the model answers and the backbone does, every move
-# the aligner sends keeps the limits, and the alignment ends one of the
-# four ways within five steps.
+# The property: wherever within 10 cm of the item the gripper starts,
+# whatever the model answers and whatever the backbone answers to each check
+# and each move, every move the aligner sends keeps the limits, and the
+# alignment ends one of the four ways within five steps, an aligned one at
+# the point of the last move that completed, or at its start.
 
-moves_st = st.builds(
-    lambda dx, dy, roll: f'{{"action": "move", "dx": {dx}, "dy": {dy}, "roll_deg": {roll}}}',
-    st.floats(-5, 5, allow_nan=False), st.floats(-5, 5, allow_nan=False), st.floats(-180, 180, allow_nan=False),
-)
-answers_st = st.lists(
-    st.one_of(moves_st, st.just('{"action": "ready"}'), st.just('{"action": "give_up"}'), st.just("junk"), st.just('{"action": "move"}')),
-    min_size=0, max_size=8,
-)
-refusals_st = st.dictionaries(st.sampled_from(["pre", "point", "lift"]), st.just("no plan"), max_size=3)
+def _move_answer(length_cm: float, bearing_rad: float, roll_deg: float) -> str:
+    """The model's answer of a step `length_cm` long toward `bearing_rad`,
+    turning `roll_deg`."""
+    dx, dy = length_cm * math.cos(bearing_rad), length_cm * math.sin(bearing_rad)
+    return f'{{"action": "move", "dx": {dx}, "dy": {dy}, "roll_deg": {roll_deg}}}'
+
+
+def _start(margin_m: float, bearing_rad: float) -> tuple:
+    """Where the gripper starts: `margin_m` inside the 10 cm limit, toward
+    `bearing_rad` from the item's seen centre."""
+    distance_m = 0.10 - margin_m
+    return (SEEN[0] + distance_m * math.cos(bearing_rad), SEEN[1] + distance_m * math.sin(bearing_rad), PRE[2])
+
+
+def _refusals(refused: dict[int, NoPlan]) -> list[Optional[NoPlan]]:
+    """The backbone's answer to the checks of each move a grab's alignment
+    can check: the `NoPlan` `refused` names for that move, None for the
+    others."""
+    return [refused.get(move) for move in range(GRAB_STEPS)]
+
+
+# A step up to twice the 3 cm limit long and a turn up to twice the 90 degree
+# limit: answers on both sides of each limit.
+moves_st = st.builds(_move_answer, st.floats(0, 6), st.floats(-math.pi, math.pi), st.floats(-180, 180))
+other_answers_st = st.sampled_from(['{"action": "ready"}', '{"action": "give_up"}', "junk", '{"action": "move"}'])
+answers_st = st.lists(st.one_of(moves_st, other_answers_st), max_size=8)
+starts_st = st.builds(_start, st.floats(0, 0.10), st.floats(-math.pi, math.pi))
+# The backbone refuses at most two of the moves the aligner checks, each at
+# one of its points.
+refusals_st = st.dictionaries(
+    st.integers(0, GRAB_STEPS - 1), st.builds(NoPlan, st.sampled_from(CHECKED_POINTS), st.just("no plan")), max_size=2
+).map(_refusals)
 results_st = st.lists(
     st.one_of(
-        st.just(None),
-        st.just(MoveResult(MoveEnd.FAILED, "did not settle", "timeout")),
-        st.just(MoveResult(MoveEnd.CANCELLED, "stopped")),
+        st.none(),
+        st.sampled_from([MoveResult(MoveEnd.FAILED, "did not settle", "timeout"), MoveResult(MoveEnd.CANCELLED, "stopped")]),
     ),
     max_size=8,
 )
 
 
-@settings(max_examples=200, deadline=None)
-@given(answers=answers_st, refusals=refusals_st, results=results_st)
-def test_every_move_keeps_the_limits_and_the_alignment_ends_within_five_steps(answers, refusals, results):
+@settings(max_examples=1000, deadline=None)
+@given(start=starts_st, answers=answers_st, refusals=refusals_st, results=results_st)
+def test_every_move_keeps_the_limits_and_the_alignment_ends_within_five_steps(start, answers, refusals, results):
     async def run():
         # The scripted answers end with a ready, so the loop always ends.
         a, model = aligner(*answers, '{"action": "ready"}')
         moves = FakeMoves()
-        moves.refusals = refusals
-        queued = [r for r in results if r is not None]
-        moves.results.extend(queued)
-        end = await a.align(request(), moves, CancelToken(), QUIET)
-        assert len(model.turns) <= 5
-        previous, previous_q = PRE, DOWN_0
-        for index, (point, q) in enumerate(moves.moves):
+        moves.refusals.extend(refusals)
+        moves.results.extend(results)
+        started = AlignRequest(cube(), LEFT, start, (start[0], start[1], POINT[2]), DOWN_0, LIFT_M)
+        end = await a.align(started, moves, CancelToken(), QUIET)
+        assert len(model.turns) <= GRAB_STEPS
+        previous, previous_q = start, DOWN_0
+        for (point, q), result in zip(moves.moves, moves.ended, strict=True):
             assert point[2] == pytest.approx(PRE[2])
             assert math.hypot(point[0] - previous[0], point[1] - previous[1]) <= 0.03 + 1e-9
             assert math.hypot(point[0] - SEEN[0], point[1] - SEEN[1]) <= 0.10 + 1e-9
             turn = UnitQuaternion(q).compose(UnitQuaternion(previous_q).inverse()).yaw()
             assert abs(math.degrees(turn)) <= 90 + 1e-6
             assert approach(q) == pytest.approx((0.0, 0.0, -1.0))
-            # A move that takes a queued result fails or is stopped, and the
-            # aligner keeps its points and orientation: each step and turn is
-            # measured from the last move that completed.
-            if index >= len(queued):
+            # The aligner keeps its points and orientation after a move that
+            # fails or is stopped: each step and turn is measured from the
+            # last move that completed.
+            if result.completed:
                 previous, previous_q = point, q
         assert isinstance(end, (Aligned, GaveUp, OutOfSteps, Stopped))
         if isinstance(end, Aligned):
-            assert end.point[2] == pytest.approx(POINT[2]) and end.lift == lifted(end.point, LIFT_M)
-            assert (end.pre[0], end.pre[1]) == (end.point[0], end.point[1])
+            assert (end.pre, end.orientation) == (previous, previous_q)
+            assert end.point == (previous[0], previous[1], POINT[2]) and end.lift == lifted(end.point, LIFT_M)
 
     asyncio.run(run())
 
@@ -634,7 +683,7 @@ async def test_each_step_reports_its_question_before_it_looks_and_each_correctio
 
 async def test_a_correction_the_backbone_has_no_plan_for_reports_no_move():
     a, moves, published = published_alignment('{"action": "move", "dx": 1, "dy": 0, "roll_deg": 0}', '{"action": "ready"}')
-    moves.refusals["point"] = "no joint solution"
+    moves.refusals.append(NoPlan("point", "no joint solution"))
     await a.align(request(), moves, CancelToken(), GrabReports(published, "cube"))
     assert [stage for stage, *_ in published.seen] == ["align_look", "align_look"]
 
