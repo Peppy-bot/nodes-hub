@@ -155,10 +155,17 @@ fn facts_of(
         .iter()
         .map(|point| [point.position[0], point.position[1]])
         .collect();
-    let footprint = Footprint::parse(&points)
-        .map_err(|e| format!("describe_base's footprint is no outline: {e}"))?;
+    let footprint = Footprint::parse(&points).map_err(|e| {
+        format!(
+            "describe_base's footprint is no outline: {e}; run a base whose describe_base \
+             answers its footprint as an outline"
+        )
+    })?;
     let footprint = PaddedFootprint::new(&footprint, padding).map_err(|e| {
-        format!("footprint_padding_m pads describe_base's footprint to no outline: {e}")
+        format!(
+            "footprint_padding_m pads describe_base's footprint to no outline: {e}; set the room \
+             mapper's footprint_padding_m in its launcher below that"
+        )
     })?;
     Ok(BaseFacts {
         commanded,
@@ -326,6 +333,72 @@ fn lidar_check(answer: &DescribedSensors, lidar: &str, frame: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// describe_base's answer of a measured base whose footprint has `points`.
+    fn described(points: &[[f64; 2]]) -> describe_base::ResponseData {
+        describe_base::ResponseData {
+            base_name: "base".into(),
+            odometry_source: "measured".into(),
+            linear_limits: describe_base::ResponseDataLinearLimits {
+                min_velocity: [-0.5, 0.0],
+                max_velocity: [0.5, 0.0],
+                max_acceleration: [1.0, 0.0],
+                max_deceleration: [1.0, 0.0],
+                deadband: [0.02, 0.0],
+                rest_velocity: [0.002, 0.0],
+            },
+            angular_limits: describe_base::ResponseDataAngularLimits {
+                min_rate: -1.5,
+                max_rate: 1.5,
+                max_acceleration: 3.0,
+                max_deceleration: 3.0,
+                deadband: 0.04,
+                rest_rate: 0.004,
+            },
+            footprint: describe_base::ResponseDataFootprint {
+                frame: "base_footprint".into(),
+                timestamp: None,
+                points: points
+                    .iter()
+                    .map(|[x, y]| describe_base::ResponseDataFootprintPointsItem {
+                        position: [*x, *y, 0.0],
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    fn padding(padding_m: f64) -> NonNegativeFinite {
+        NonNegativeFinite::parse(padding_m).expect("a padding")
+    }
+
+    // A footprint that is no outline is refused saying which base to run, and a padding
+    // that pads the footprint to no outline saying which parameter to lower.
+    #[test]
+    fn a_footprint_or_a_padding_that_makes_no_outline_is_refused_with_what_to_change() {
+        let refusal = facts_of(&described(&[[0.2, 0.1], [-0.2, 0.1]]), padding(0.01))
+            .expect_err("two points");
+        assert!(
+            refusal.starts_with("describe_base's footprint is no outline: ")
+                && refusal.ends_with(
+                    "; run a base whose describe_base answers its footprint as an outline"
+                ),
+            "{refusal}"
+        );
+        // navigation_core's outline whose point 0 a padding of 0.01 m moves across the edge
+        // from point 1 to point 2.
+        let narrow = [[-0.06, 0.23], [0.06, 0.33], [-0.33, 0.03], [0.42, -0.28]];
+        let refusal = facts_of(&described(&narrow), padding(0.01)).expect_err("crossing");
+        assert!(
+            refusal
+                .starts_with("footprint_padding_m pads describe_base's footprint to no outline: ")
+                && refusal.ends_with(
+                    "; set the room mapper's footprint_padding_m in its launcher below that"
+                ),
+            "{refusal}"
+        );
+        assert!(facts_of(&described(&narrow), padding(0.0)).is_ok());
+    }
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
