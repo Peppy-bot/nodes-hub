@@ -393,12 +393,8 @@ peppy node add /path/to/nodes-hub/botshare/backbone -sb
 cargo test
 ```
 
-A launcher runs a botshare base alone with a fragment of its own: the
-initializer with the model `botshare_base`, this node and a transform server
-whose `transforms` link names both, as launchers-hub's
-`botshare/fragments/botshare_openarm_sim.json5` deploys the platform's base. The
-node takes the parameters above from the launcher, and that fragment gives
-botshare's values for them, each with its source. Its links:
+The links of `peppy.json5`, bound to the robot's initializer `init_inst` and
+to the `bases` slot of a simulation `simulation_inst`, with no leader:
 
 ```json5
 links: {
