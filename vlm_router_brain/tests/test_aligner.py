@@ -399,18 +399,23 @@ def test_every_move_keeps_the_limits_and_the_alignment_ends_within_five_steps(an
         a, model = aligner(*answers, '{"action": "ready"}')
         moves = FakeMoves()
         moves.refusals = refusals
-        moves.results.extend(r for r in results if r is not None)
+        queued = [r for r in results if r is not None]
+        moves.results.extend(queued)
         end = await a.align(request(), moves, CancelToken(), QUIET)
         assert len(model.turns) <= 5
         previous, previous_q = PRE, DOWN_0
-        for point, q in moves.moves:
+        for index, (point, q) in enumerate(moves.moves):
             assert point[2] == pytest.approx(PRE[2])
             assert math.hypot(point[0] - previous[0], point[1] - previous[1]) <= 0.03 + 1e-9
             assert math.hypot(point[0] - SEEN[0], point[1] - SEEN[1]) <= 0.10 + 1e-9
-            turn = abs(((jaw_line_deg(q) - jaw_line_deg(previous_q) + 90) % 180) - 90)
-            assert turn <= 90 + 1e-6
+            turn = UnitQuaternion(q).compose(UnitQuaternion(previous_q).inverse()).yaw()
+            assert abs(math.degrees(turn)) <= 90 + 1e-6
             assert approach(q) == pytest.approx((0.0, 0.0, -1.0))
-            previous, previous_q = point, q
+            # A move that takes a queued result fails or is stopped, and the
+            # aligner keeps its points and orientation: each step and turn is
+            # measured from the last move that completed.
+            if index >= len(queued):
+                previous, previous_q = point, q
         assert isinstance(end, (Aligned, GaveUp, OutOfSteps, Stopped))
         if isinstance(end, Aligned):
             assert end.point[2] == pytest.approx(POINT[2]) and end.lift == lifted(end.point, LIFT_M)
