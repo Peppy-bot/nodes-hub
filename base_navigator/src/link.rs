@@ -29,7 +29,6 @@ use peppygen::paired_topics::base::drive_states;
 use tokio::sync::watch;
 use tracing::{error, info};
 
-use crate::clock;
 use crate::follow::{ODOMETRY_FRAME, ROBOT_FRAME};
 use crate::grid::GridSlot;
 use crate::lockstep::{Report, Reporter};
@@ -278,7 +277,7 @@ pub async fn run_listener(
         runner.cancellation_token().cancelled(),
         async move || subscription.next().await,
         async move |(_peer, message): (peppygen::PeerInfo, drive_states::Message)| {
-            let arrived_ns = clock::now_ns(&clock);
+            let arrived_ns = clock.now_signed_ns();
             let state = match parse(&message) {
                 Ok(state) => state,
                 Err(reason) => {

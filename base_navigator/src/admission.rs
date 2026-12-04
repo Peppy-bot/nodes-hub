@@ -52,7 +52,6 @@ use peppygen::exposed_actions::base_navigation::{
 };
 
 use crate::base::{Base, BaseReads, OdometrySource, fastest};
-use crate::clock;
 use crate::config::{NavigatorConfig, duration_ns};
 use crate::drive::{NavigationGoal, NavigationRequest, RunFrame};
 use crate::failure::{
@@ -282,7 +281,7 @@ impl Admission {
         let source_timeout_ns = self.shared.config.stop.source_timeout_ns();
         let (state, arrivals) = wait_for(room.state(clock, source_timeout_ns))
             .map_err(|why| not_localized(format!("{why}; then {TO_LOCALIZE}")))?;
-        let answered_ns = clock::now_ns(clock);
+        let answered_ns = clock.now_signed_ns();
         let map = map_admission(target, &state)?;
         let deadline_ns = answered_ns.saturating_add(source_timeout_ns);
         let loaded_at = wait_for(room.map.admitted_load(
@@ -322,7 +321,7 @@ impl Admission {
     /// Checks 5 and 6: drive_states, the sensors, and the holds, with the
     /// newest drive_states the goal is admitted at.
     fn follows(&self, base: Arc<Base>) -> Result<Admitted, Failure> {
-        let now_ns = clock::now_ns(&self.shared.clock);
+        let now_ns = self.shared.clock.now_signed_ns();
         let at = lock_ignoring_poison(&self.shared.link)
             .newest()
             .expect("describe_base is read once drive_states arrived");
