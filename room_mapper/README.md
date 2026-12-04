@@ -70,6 +70,21 @@ frame is the odometry frame where mapping started. Maps are saved by name in
   in, carries the target from its timestamp, or from the call, by that odometry, and starts
   slam_toolbox's localization at the match within the search. A second call waits for the
   first to answer.
+- The deviations of `set_initial_pose`'s match and of each update of the localization are
+  those of the scan's match against the loaded map's own scans near its pose
+  (`mapping_core`'s `Localization`), and the base is localized while they lie within
+  `matching_limits`. slam_toolbox publishes the covariance of karto's sequential match
+  against its running buffer, which after a start holds the map's scan nearest the start
+  alone (lib/karto_sdk/src/Mapper.cpp:2820-2829).
+- In a room where a pose within `set_initial_pose`'s search, turned or moved from the robot
+  frame's, fits much of the scan within `matching_limits`, the call answers with that pose,
+  as slam_toolbox's matcher takes such a match; `mapping_core`'s tests pin one such
+  L-shaped room.
+- A base moved where no odometry follows it keeps its estimate where the odometry carries it,
+  and stays localized while the deviations lie within `matching_limits`, as `room_map` states.
+  In `ros_reference`'s spliced drives of the L-shaped room, the base 2.2 to 3.3 m from its
+  estimate, the mean deviation after the splice is 0.19 m in one scenario, within the
+  launcher's `matching_limits`, and 0.49 m and 0.74 m in the two others.
 - `reinitialize_global_localization` runs AMCL's global localization on the node's one
   drand48 stream, seeded once with `amcl.random_seed`, as AMCL's node seeds its stream; the
   search hands the pose to the localization once its deviations lie within the search
