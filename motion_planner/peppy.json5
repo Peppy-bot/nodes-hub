@@ -1,8 +1,9 @@
 // motion_planner: plans joint paths for the arms, one or together, of the robot its
 // initializer's robot_identity names, around what the robot's depth camera sees and the
 // objects of its planning scene. It keeps a voxel map of the camera's depth
-// frames in the robot frame, the robot and the scene's objects cut out of each
-// frame where they stood, and plans with OMPL, keeping a clearance from the
+// frames fixed to the floor, in the robot frame, or in odom on a robot with a
+// mobile base, the robot and the scene's objects cut out of each frame where
+// they stood, and plans with OMPL, keeping a clearance from the
 // map, the objects and the robot's own body, every other joint held where it
 // stands, the lift that carries the arms on a robot that has one among them,
 // and the objects attached to a planned arm's grasp link carried with it. It
@@ -46,9 +47,14 @@
         { name: "lift_state", tag: "v1", link_id: "lift_state", cardinality: "zero_or_one" },
         // The robot's tree of frames, bound to every publisher of the tree:
         // it places each goal, request and object at its timestamp, and each
-        // depth frame by the frame its header names at its time. Vacant, the
-        // tree is empty and takes the robot frame alone: a value in any other
-        // frame is refused with unknown_frame at once.
+        // depth frame by the frame its header names at its time. On a robot
+        // with a mobile base, whose robot frame is base_footprint, the map and
+        // the objects stand in odom, goals and requests are placed through it,
+        // and the map empties and the objects no link carries drop when odom
+        // to base_footprint starts over. Vacant, the tree is empty and takes
+        // the robot frame alone: a value in any other frame is refused with
+        // unknown_frame at once, and the map and the objects stand in the
+        // robot frame.
         { name: "transforms", tag: "v1", link_id: "transforms", cardinality: "zero_or_more" },
         // The depth camera: its depth frames (camera) and its geometry
         // (geometry). With camera and geometry bound, the map reads the camera,
@@ -127,7 +133,11 @@
       // voxel_size_m: above 0.
       voxel_size_m: "f64",
       // The box of the robot frame the map holds (m): its lowest and its
-      // highest corner, each minimum below its maximum.
+      // highest corner, each minimum below its maximum. On a robot with a
+      // mobile base the map holds a square along odom's axes centered on the
+      // robot frame where it stood at the last depth frame, its half side the
+      // box's farthest horizontal corner from the robot frame's origin, so it
+      // holds the box at every heading, over the box's heights.
       map_min_x_m: "f64",
       map_min_y_m: "f64",
       map_min_z_m: "f64",

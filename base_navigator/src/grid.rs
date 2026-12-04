@@ -76,15 +76,11 @@ pub enum OccupancyError {
 /// The square `grid.side_m` on a side around `center`, from `grid.min_z_m` up
 /// to the obstacle band's top.
 pub fn bounds_around(grid: &GridSettings, center: [f64; 2]) -> Bounds {
-    let half = grid.half_side_m();
-    Bounds {
-        min: [center[0] - half, center[1] - half, grid.min_z_m],
-        max: [
-            center[0] + half,
-            center[1] + half,
-            grid.heights.max_obstacle_height_m(),
-        ],
-    }
+    Bounds::square_around(
+        center,
+        grid.half_side_m(),
+        [grid.min_z_m, grid.heights.max_obstacle_height_m()],
+    )
 }
 
 /// The grid around one center, the stop beside it, and the occupancy of the
