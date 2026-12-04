@@ -54,7 +54,7 @@ use std::time::{Instant, SystemTime};
 use control_core::drive_link::{FollowState, LEADER_STREAM};
 use control_core::node_clock::wire_from_ns;
 use control_core::planar_pose::PlanarPose;
-use control_core::robot_tree;
+use control_core::robot_tree::{self, MAP_FRAME, ODOMETRY_FRAME};
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
 use control_core::twist::PlanarTwist;
@@ -77,7 +77,6 @@ use crate::drive::{
 use crate::failure::{
     Ended, Failure, FailureKind, NavigationFailure, NavigationKind, of_navigation,
 };
-use crate::follow::{MAP_FRAME, ODOMETRY_FRAME};
 use crate::grid::{GridSlot, Rolling};
 use crate::link::{DriveState, Received, Reports};
 use crate::lockstep::{Report, Reporter};

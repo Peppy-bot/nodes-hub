@@ -61,7 +61,7 @@ use tracing::{error, info};
 use crate::clock::node_clock;
 use crate::config::Config;
 use crate::fingers::{FingerFault, riders_of_the_arms, with_held_objects};
-use crate::floor::{Floor, OdometryStarts};
+use crate::floor::{Floor, OdometryStarts, note_start};
 use crate::follow::follow_tree;
 use crate::history::{ArmJoints, History, Lagging, Measured, Stream};
 use crate::intake::robot_mask;
@@ -1265,7 +1265,10 @@ async fn robot_tree(runner: &Arc<NodeRunner>, config: &Config, fault: Fault) -> 
     let starts = OdometryStarts::new(None);
     let odometry = starts.subscribe();
     if tree_bound(runner) {
-        follow_tree(runner, tree.clone(), starts).await?;
+        follow_tree(runner, tree.clone(), move |message| {
+            note_start(&starts, message)
+        })
+        .await?;
     }
     Ok(Followed {
         tree,

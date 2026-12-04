@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use control_core::geometry::Pose;
+use control_core::robot_tree::MAP_FRAME;
 use control_core::sync::{lock_ignoring_poison, wait_for};
 use mapping_core::{InitialPose, MapPose};
 use tokio::sync::mpsc;
@@ -19,9 +20,6 @@ use crate::rooms::state::{MapGrid, MapState, OdometryNow, Refusal, RoomState, Sa
 /// How long (ns) after the newest base_states arrived the base still counts as heard,
 /// as room_map's members name it: 0.5 s.
 const BASE_HEARD_NS: u64 = 500_000_000;
-
-/// The frame of every pose of room_map.
-pub const MAP_FRAME: &str = "map";
 
 /// A set_initial_pose's target as its request gives it.
 #[derive(Clone, Debug)]

@@ -12,6 +12,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use control_core::robot_tree::MAP_FRAME;
 use control_core::sync::lock_ignoring_poison;
 use control_core::test_support::ns;
 use frame_tree::arithmetic::quaternion_of_yaw;
@@ -23,9 +24,6 @@ use tokio::task::JoinHandle;
 use super::lockstep::{Awaited, Reading, Stream};
 use super::mock_base::Planar;
 use super::scene::Box3;
-
-/// The map frame, as room_map names it.
-pub const MAP_FRAME: &str = "map";
 
 /// How long the answering task waits for the node's next get_map_state: a
 /// bound no test reaches.

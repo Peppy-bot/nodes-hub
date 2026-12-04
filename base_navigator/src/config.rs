@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
+use control_core::robot_tree::odometry_frame;
 use control_core::time::{
     SecondsParameterError, duration_parameter, nanoseconds, seconds, wait_parameter,
 };
@@ -23,7 +24,6 @@ use navigation_core::progress_checker::ProgressCheckerParams;
 use occupancy_map::{MapError, VoxelMap};
 use peppygen::Parameters;
 
-use crate::follow::odometry_frame;
 use crate::grid::bounds_around;
 use crate::recovery::Stepping;
 

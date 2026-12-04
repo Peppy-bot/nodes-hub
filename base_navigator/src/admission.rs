@@ -43,7 +43,7 @@ use control_core::geometry::{GeometryError, Pose, Stamped, target_off_the_floor}
 use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
-use control_core::robot_tree::{Placer, Unplaced};
+use control_core::robot_tree::{MAP_FRAME, Placer, Unplaced, odometry_frame};
 use control_core::sync::{lock_ignoring_poison, wait_for};
 use control_core::time::{seconds, wait_from_secs};
 use frame_tree::arithmetic::normalize_angle;
@@ -57,7 +57,6 @@ use crate::drive::{NavigationGoal, NavigationRequest, RunFrame};
 use crate::failure::{
     Failure, FailureKind, NavigationFailure, NavigationKind, TargetFailure, of_navigation,
 };
-use crate::follow::{MAP_FRAME, odometry_frame};
 use crate::grid::GridSlot;
 use crate::link::{Link, Received};
 use crate::recovery::{Direction, SpinRequest, StraightRequest};
@@ -565,7 +564,7 @@ mod tests {
 
     use std::time::{Duration, SystemTime};
 
-    use control_core::robot_tree::RobotTree;
+    use control_core::robot_tree::{MOBILE_ROBOT_FRAME, RobotTree, mobile_robot_frame};
     use frame_tree::arithmetic::quaternion_of_yaw;
     use frame_tree::{MovingMessage, Publisher, TransformRecord};
     use hegel::TestCase;
@@ -576,7 +575,6 @@ mod tests {
     use crate::base::BaseRead;
     use crate::base::tests::answer;
     use crate::config::tests::config;
-    use crate::follow::{ROBOT_FRAME, robot_frame};
     use crate::grid::tests::grid;
     use crate::link::Mode;
     use crate::link::tests::state;
@@ -641,7 +639,7 @@ mod tests {
                 timestamp: stamp,
                 transforms: vec![TransformRecord::new(
                     "odom",
-                    ROBOT_FRAME,
+                    MOBILE_ROBOT_FRAME,
                     [1.0, 2.0, 0.0],
                     quaternion_of_yaw(0.5),
                 )],
@@ -649,7 +647,11 @@ mod tests {
             },
         )
         .expect("odom to the robot frame");
-        Arc::new(Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO))
+        Arc::new(Placer::new(
+            Arc::new(tree),
+            mobile_robot_frame(),
+            Duration::ZERO,
+        ))
     }
 
     fn admission(c: Causes) -> Admission {
