@@ -27,29 +27,32 @@ from peppygen.fixtures.exposed_services.brain_model import get_model as get_mode
 from peppygen.fixtures.exposed_services.brain_model import list_models as list_models_fx
 from peppygen.fixtures.exposed_services.item_manipulation import get_state as get_state_fx
 from wire import (
-    ATTEMPTS,
     CAMERAS,
-    ROBOT_FRAME,
-    UNREAD_TARGET,
-    WAIT,
-    accepted_grip,
     answer_the_camera,
     failure_of,
     feedback_of,
+    once_the_brain_sees,
+    params,
+    publish_wrist_until,
+)
+
+from brain_wire_testing import (
+    ROBOT_FRAME,
+    WAIT,
+    accepted_grip,
     grab_by_pose,
     land_move,
     limbs_of,
     once_the_brain_has_limbs,
-    once_the_brain_sees,
-    params,
+    once_the_brain_knows_the_robot,
     plan,
     publish_a_capture,
     publish_limbs,
     publish_limbs_until,
-    publish_wrist_until,
     refusal_of,
     result_of,
     stop_grip_at,
+    unread_target,
 )
 
 from vlm_router_brain.__main__ import setup
@@ -240,6 +243,7 @@ async def test_manipulation_switches_to_none_which_refuses_every_grab_to_a_catal
         assert (kept.role, kept.model) == ("manipulation", "none")
         unknown = await refusal_of(switch_fx, h, switch("arm", "none"))
         assert unknown == switch_fx.Failure("rejected", "this brain runs no model for the role 'arm'")
+        await once_the_brain_knows_the_robot(h)
         # item_manipulation reports in its result.
         grabbed = await result_of(
             grab_fx, h,
@@ -310,7 +314,7 @@ async def test_identify_then_a_scripted_grab_holds_the_item():
         await once_the_brain_has_limbs(h)
         plan(h, True, True, True)
         grab = await grab_fx.send_goal(
-            h, grab_action.GoalRequestData(gripper_name="", item_id=found.item_id, target=UNREAD_TARGET, max_effort=15.0),
+            h, grab_action.GoalRequestData(gripper_name="", item_id=found.item_id, target=unread_target(), max_effort=15.0),
             5.0,
         )
         assert grab.accepted, grab.refusal
@@ -350,16 +354,9 @@ async def test_identify_then_a_scripted_grab_holds_the_item():
 async def test_a_grab_target_is_placed_through_transform_lookup_and_one_the_tree_does_not_hold_is_refused_with_unknown_frame():
     async with harness.start(partial(setup, provider=FakeProvider()), parameters=params(), motion_planning_vacant=True) as h:
         answer_the_camera(h)
-        # The brain places a target once it knows the robot frame, which
-        # describe_sensors names after its goal loops are up; a goal before
-        # that is accepted, and its result says why it was not placed.
-        for _ in range(ATTEMPTS):
-            goal = await grab_fx.send_goal(h, grab_by_pose([0.5, 0.1, 0.75], frame="odom", timestamp=2.5), 5.0)
-            if not goal.accepted:
-                break
-            early = (await goal.get_result(WAIT)).data
-            assert (early.success, early.message) == (False, "the robot's sensors have not been described yet")
-        assert goal.refusal == grab_fx.Failure("unknown_frame", "the target: no transform names odom")
+        await once_the_brain_knows_the_robot(h)
+        refusal = await refusal_of(grab_fx, h, grab_by_pose([0.5, 0.1, 0.75], frame="odom", timestamp=2.5))
+        assert refusal == grab_fx.Failure("unknown_frame", "the target: no transform names odom")
         # Where odom stood at the target's time, in the robot frame at the
         # latest time.
         request = h.mocks.deps.transform_lookup.lookup_transform.captured()[-1]
@@ -372,20 +369,13 @@ async def test_a_grab_target_with_no_frame_is_placed_from_the_robot_frame_throug
     async with harness.start(partial(setup, provider=FakeProvider()), parameters=params(), motion_planning_vacant=True) as h:
         answer_the_camera(h)
         await once_the_brain_has_limbs(h)
-        lookups = h.mocks.deps.transform_lookup.lookup_transform
-        # The brain places a target once it knows the robot frame; a goal
-        # before that is accepted, and its result says why it was not placed.
-        for _ in range(ATTEMPTS):
-            grab = await grab_fx.send_goal(h, grab_by_pose([0.5, 0.1, 0.75], frame=None, timestamp=2.5), 5.0)
-            assert grab.accepted, grab.refusal
-            placed = [request for request in lookups.captured() if request.source_timestamp == 2.5]
-            if placed:
-                break
-            early = (await grab.get_result(WAIT)).data
-            assert (early.success, early.message) == (False, "the robot's sensors have not been described yet")
+        await once_the_brain_knows_the_robot(h)
+        grab = await grab_fx.send_goal(h, grab_by_pose([0.5, 0.1, 0.75], frame=None, timestamp=2.5), 5.0)
+        assert grab.accepted, grab.refusal
         # Where the robot frame stood at the target's time, in the robot
         # frame at the latest time.
-        [request] = placed
+        lookups = h.mocks.deps.transform_lookup.lookup_transform
+        [request] = [request for request in lookups.captured() if request.source_timestamp == 2.5]
         assert (request.target_frame, request.source_frame, request.target_timestamp) == (ROBOT_FRAME, ROBOT_FRAME, None)
         _, opening = await accepted_grip(h)
         stop = await abort_fx.send_goal(h, abort_action.GoalRequestData(reason="operator"), 5.0)
@@ -402,6 +392,7 @@ async def test_a_gripper_that_closes_on_nothing_retreats_fails_the_grab_and_hold
     async with harness.start(partial(setup, provider=FakeProvider()), parameters=params(), motion_planning_vacant=True) as h:
         answer_the_camera(h)
         await once_the_brain_has_limbs(h)
+        await once_the_brain_knows_the_robot(h)
         plan(h, True, True, True)
         grab = await grab_fx.send_goal(h, grab_by_pose([0.5, 0.1, 0.75]), 5.0)
         assert grab.accepted, grab.refusal
@@ -425,6 +416,7 @@ async def test_a_grab_during_a_grab_is_refused_and_abort_ends_the_first():
     async with harness.start(partial(setup, provider=FakeProvider()), parameters=params(), motion_planning_vacant=True) as h:
         answer_the_camera(h)
         await once_the_brain_has_limbs(h)
+        await once_the_brain_knows_the_robot(h)
         first = await grab_fx.send_goal(h, grab_by_pose([0.5, 0.1, 0.75]), 5.0)
         assert first.accepted, first.refusal
         # The first grab opens the gripper before its checks; the backbone
@@ -472,7 +464,7 @@ async def test_identify_then_an_aligned_grab_moves_turns_and_holds_the_item(capl
         plan(h, True, True, True)
         with records_of(caplog, "brain_core.manipulators.scripted.manipulator") as log:
             grab = await grab_fx.send_goal(
-                h, grab_action.GoalRequestData(gripper_name="", item_id=found.item_id, target=UNREAD_TARGET, max_effort=15.0),
+                h, grab_action.GoalRequestData(gripper_name="", item_id=found.item_id, target=unread_target(), max_effort=15.0),
                 5.0,
             )
             assert grab.accepted, grab.reason
@@ -576,7 +568,7 @@ async def test_with_the_planner_bound_a_scripted_grab_plans_its_transit_and_the_
         planner.set_allowed_collision.enqueue_response()
         planner.apply_attached_collision_object.enqueue_response()
         grab = await grab_fx.send_goal(
-            h, grab_action.GoalRequestData(gripper_name="", item_id=found.item_id, target=UNREAD_TARGET, max_effort=15.0),
+            h, grab_action.GoalRequestData(gripper_name="", item_id=found.item_id, target=unread_target(), max_effort=15.0),
             5.0,
         )
         assert grab.accepted, grab.refusal

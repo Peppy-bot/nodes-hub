@@ -40,7 +40,7 @@ ai_brain_vla = "ai_brain_vla.__main__:main"
 packages = ["src/ai_brain_vla"]
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=0.25"]
+dev = ["pytest>=8", "pytest-asyncio>=0.25", "brain_wire_testing"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -49,6 +49,8 @@ testpaths = ["tests"]
 [tool.uv.sources]
 peppygen = { path = ".peppy/libs/peppygen" }
 peppylib = { path = ".peppy/libs/peppylib" }
-# brain_core lives in the public-peppy-libs repository, pinned to one commit
-# of it: the node image holds the node's own directory alone.
-brain_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brain_core", rev = "d0aca04c08635edc6b51ac0bcbd8ddd15ac6edea" }
+# brain_core, and brain_wire_testing for the tests, live in the
+# public-peppy-libs repository, pinned to one commit of it: the node image
+# holds the node's own directory alone.
+brain_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brain_core", rev = "419ad07356a0efd9c38e40008f159ca1123a6ad7" }
+brain_wire_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brain_wire_testing", rev = "419ad07356a0efd9c38e40008f159ca1123a6ad7" }
