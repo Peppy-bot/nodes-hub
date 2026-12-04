@@ -1,16 +1,17 @@
 //! The lift that carries the arms, as this backbone runs it: robot_description's
 //! lift of the robot's model ([`LiftModel`]), whose part name is the link id of
 //! the lift's pairing slot ([`LIFT_NAME`]) and whose step is the least spacing
-//! between its named states; the admission of its goals (`admission`) and
-//! their handler (`action`), the run of its goals in arm_control_core's
-//! coordination loop (`run`), its sends (`port`) and its measured state
-//! (`streams`).
+//! between its named states; and arm_control_core's handler of its goals
+//! (`action`), its sends (`port`) and its measured state (`streams`), each
+//! expanded over the generated crate, with the base the lift stands on, as a
+//! goal of the lift reads it and holds it (`base`).
 
 pub mod action;
-pub mod admission;
+pub mod base;
 pub mod port;
-pub mod run;
 pub mod streams;
+
+use std::sync::Arc;
 
 use peppygen::paired_topics::lift::joint_setpoints;
 use robot_description::Lift;
@@ -41,7 +42,7 @@ pub enum LiftModelError {
 /// step.
 #[derive(Debug)]
 pub struct LiftModel {
-    lift: Lift,
+    lift: Arc<Lift>,
     step_length: f64,
 }
 
@@ -55,11 +56,15 @@ impl LiftModel {
         let step_length = lift
             .step_length()
             .ok_or(LiftModelError::FewerThanTwoStates)?;
-        Ok(Self { lift, step_length })
+        Ok(Self {
+            lift: Arc::new(lift),
+            step_length,
+        })
     }
 
-    /// The lift, as the robot's model gives it.
-    pub fn lift(&self) -> &Lift {
+    /// The lift, as the robot's model gives it, which the admission of its
+    /// goals shares.
+    pub fn lift(&self) -> &Arc<Lift> {
         &self.lift
     }
 

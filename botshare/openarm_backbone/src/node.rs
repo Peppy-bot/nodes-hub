@@ -10,10 +10,12 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use arm_control_core::actions::lift::LiftAdmission;
 use arm_control_core::actions::postures::Limbs;
 use arm_control_core::bringup::{self, Bringup, BringupError, NodeEnds};
 use arm_control_core::config::{self as arm_config, ArmLaunch};
 use arm_control_core::coordinator::{self, PartsReadout};
+use arm_control_core::lift::run::LiftRun;
 use arm_control_core::lift::{Lift, LiftGoal, LiftState, LiftStatus};
 use arm_control_core::robot::{self, ARMS, Posture};
 use arm_control_core::types::limb_names;
@@ -48,8 +50,8 @@ use crate::clock;
 use crate::config::{arm_params, base_params};
 use crate::follow::follow_tree;
 use crate::identity::{self, Identified};
-use crate::lift::admission::LiftAdmission;
-use crate::lift::{self, LiftModelError, run::LiftRun};
+use crate::lift::base::BaseUnderLift;
+use crate::lift::{self, LiftModelError};
 use crate::services;
 use crate::startup;
 use crate::transforms;
@@ -192,7 +194,7 @@ async fn assemble(
     let transforms = declared("transforms", transforms::declare_publisher(&runner)).await?;
     let publishers = NodePublishers {
         base: base::port::publishers(&runner, tree.clone(), transforms.clone()).await?,
-        lift: lift::port::Port::declare(&runner).await?,
+        lift: lift::port::publishers(&runner).await?,
         transforms,
     };
     let token = runner.cancellation_token().clone();
@@ -290,7 +292,7 @@ struct Robot {
     home: Posture,
     lift: Lift<lift::port::Port>,
     lift_measured: watch::Sender<Option<LiftState>>,
-    lift_admission: LiftAdmission,
+    lift_admission: LiftAdmission<BaseUnderLift>,
     lift_goals: mpsc::Sender<LiftGoal>,
     arms_transforms: TopicPublisher,
 }
@@ -354,19 +356,22 @@ fn bring_up(
     });
     let status = BaseStatus::default();
     let base_slot = MoveSlot::default();
+    let under_lift = BaseUnderLift {
+        status: status.clone(),
+        slot: base_slot.clone(),
+    };
     let (lift_measured, measured) = watch::channel(None);
     let (lift_goals_tx, lift_goals) = mpsc::channel(1);
     let lift_slot = MoveSlot::default();
     let lift_status = LiftStatus::default();
     let lift_admission = LiftAdmission {
-        lift: lift_model.clone(),
+        lift: model.clone(),
         measured: measured.clone(),
         lift_status: lift_status.clone(),
         lift_slot: lift_slot.clone(),
         arm_slots: arms.ends.move_slots.clone(),
         gripper_slots: arms.ends.gripper_move_slots.clone(),
-        base: status.clone(),
-        base_slot: base_slot.clone(),
+        base: under_lift.clone(),
     };
     let lift = Lift::new(
         model,
@@ -377,7 +382,7 @@ fn bring_up(
         Box::new(LiftRun::new(
             model.max_velocity,
             launch.arms.cycle_period.as_secs_f64(),
-            status.clone(),
+            under_lift,
         )),
         publishers.lift,
     );
