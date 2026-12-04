@@ -5,15 +5,9 @@
 
 use std::time::SystemTime;
 
+use control_core::robot_tree::{MOBILE_ROBOT_FRAME, ODOMETRY_FRAME, odometry_frame};
 use frame_tree::{FrameName, MovingMessage};
 use tokio::sync::watch;
-
-/// base_state's odometry frame, as transforms names it.
-const ODOMETRY_FRAME: &str = "odom";
-
-/// The robot frame of a robot with a mobile base, the root link of its URDF, which base_state
-/// places in odom.
-const MOBILE_ROBOT_FRAME: &str = "base_footprint";
 
 /// Where the node holds the voxel map and the objects no link carries.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,9 +25,7 @@ impl Floor {
     /// when `tree_bound`.
     pub fn of(robot: &FrameName, tree_bound: bool) -> Self {
         if tree_bound && robot.as_str() == MOBILE_ROBOT_FRAME {
-            return Floor::Odometry(
-                FrameName::parse(ODOMETRY_FRAME).expect("odom is a frame name"),
-            );
+            return Floor::Odometry(odometry_frame());
         }
         Floor::Robot
     }

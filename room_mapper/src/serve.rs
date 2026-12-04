@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use control_core::robot_tree::MAP_FRAME;
 use control_core::serving;
 use mapping_core::MapPose;
 use peppygen::NodeRunner;
@@ -12,7 +13,7 @@ use peppygen::exposed_services::room_map::{
 };
 
 use crate::messages::{extent_of, ns_of, orientation_of, position_of, time_of};
-use crate::rooms::members::{MAP_FRAME, Members, TargetRequest};
+use crate::rooms::members::{Members, TargetRequest};
 use crate::rooms::state::{Refusal, SavedMap};
 
 /// The error reply of `refusal`, in the failure kinds of the member `$member`.

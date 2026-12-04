@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use camera_core::laser_scan::{LaserScan, Sweep};
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
+use control_core::robot_tree::odometry_frame;
 use control_core::twist::PlanarTwist;
 use frame_tree::Transform;
 use navigation_core::costmap::{ComposeError, compose};
@@ -53,7 +54,6 @@ use occupancy_map::Bounds;
 
 use crate::base::Base;
 use crate::config::{GridSettings, NavigatorConfig};
-use crate::follow::odometry_frame;
 
 /// Why a describe_base answer gives no grid.
 #[derive(Debug, thiserror::Error)]

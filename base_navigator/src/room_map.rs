@@ -45,7 +45,7 @@ use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
 use control_core::receiving::receive;
-use control_core::robot_tree::RobotTree;
+use control_core::robot_tree::{MAP_FRAME, RobotTree};
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
 use frame_tree::Stamp;
@@ -58,7 +58,7 @@ use tokio::sync::watch;
 use tracing::{error, info};
 
 use crate::base::ANSWER_TIMEOUT;
-use crate::follow::{MAP_FRAME, robot_in_odom};
+use crate::follow::robot_in_odom;
 use crate::link::Link;
 use crate::lockstep::{Report, Reporter};
 
@@ -847,8 +847,8 @@ mod tests {
     use navigation_core::grid::{FREE, LETHAL, UNKNOWN};
 
     use control_core::drive_link::FollowState;
+    use control_core::robot_tree::{MOBILE_ROBOT_FRAME, ODOMETRY_FRAME};
 
-    use crate::follow::{ODOMETRY_FRAME, ROBOT_FRAME};
     use crate::link::tests::state;
 
     const NOW_NS: i64 = 10_000_000_000;
@@ -1007,7 +1007,7 @@ mod tests {
                 timestamp: at(20),
                 transforms: vec![TransformRecord::new(
                     ODOMETRY_FRAME,
-                    ROBOT_FRAME,
+                    MOBILE_ROBOT_FRAME,
                     [1.0, 0.0, 0.0],
                     quaternion_of_yaw(0.0),
                 )],

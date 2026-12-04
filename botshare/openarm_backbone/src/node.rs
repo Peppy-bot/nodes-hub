@@ -24,14 +24,13 @@ use base_control_core::config::{self as base_config, BaseConfig, BaseParameters}
 use base_control_core::control::{self, Base, Publishers};
 use base_control_core::model::ModelError as BaseModelError;
 use base_control_core::status::BaseStatus;
-use base_control_core::transforms::robot_frame as base_robot_frame;
 use control_core::fault::Fault;
 use control_core::footprint::{PartsWithinFootprint, StampedFlags};
 use control_core::loop_time::LoopTime;
 use control_core::move_slot::MoveSlot;
 use control_core::node_clock::NodeClock;
 use control_core::port::declared;
-use control_core::robot_tree::{Placer, RobotTree};
+use control_core::robot_tree::{Placer, RobotTree, mobile_robot_frame};
 use control_core::serving;
 use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use peppygen::consumed_topics::collision_ctrl::governor_control;
@@ -342,7 +341,7 @@ fn bring_up(
     let robot_frame = description.root_link();
     let placer = Arc::new(Placer::new(
         tree.clone(),
-        base_robot_frame(),
+        mobile_robot_frame(),
         launch.base.lookup_timeout,
     ));
     let mut arms = bringup::bringup(driven, &launch.arms, loop_time, SystemTime::now())?;
