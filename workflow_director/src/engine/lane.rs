@@ -355,6 +355,19 @@ impl<'a, H: Host> Lane<'a, H> {
         }
     }
 
+    /// Marks the initialization of the role completed, at its last step and
+    /// with no event. The tree runs no more: the run can be suspended while
+    /// the initialization of another role is, and a fault of the role is one
+    /// that no branch of the tree meets.
+    pub fn initialization_completed(&self) {
+        self.ctx.shared.set_lane(
+            &self.role,
+            LaneState::Completed,
+            Some(self.last_step()),
+            None,
+        );
+    }
+
     /// Marks the lane ended, with the event of its end.
     pub fn ended(&self, end: &StepEnd) {
         let state = match end {

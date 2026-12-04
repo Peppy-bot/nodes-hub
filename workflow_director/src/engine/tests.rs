@@ -3837,6 +3837,87 @@ async fn a_stopped_clock_is_no_fault_of_the_later_lane_of_a_role_with_no_lane_in
     );
 }
 
+/// A run is suspended while the initialization of one role is, also once the
+/// initialization of another role completed: a resume runs the failed step
+/// again and the run goes on to its stage.
+#[tokio::test(start_paused = true)]
+async fn a_run_suspends_at_an_initialization_once_that_of_another_role_completed() {
+    let mut value = staged(&[&[("alpha", rest("first")), ("beta", rest("second"))]]);
+    value["initialization"] = json!({ "alpha": look("warm"), "beta": rest("ready") });
+    let plan = plan(&value, Attendance::Attended);
+    // The initialization of beta ends at once. The look of alpha fails after
+    // 2 s, and the resume at 20 s runs it again.
+    let fails_after_2_s = Answer {
+        after: Duration::from_secs(2),
+        ..Answer::failing("unreachable")
+    };
+    let host = ScriptedHost::new()
+        .answer("find", vec![fails_after_2_s, Answer::now(found())])
+        .answer("home", vec![Answer::now(json!({ "at_home": true }))]);
+    let (reply, resumed) = oneshot::channel();
+    let commands = vec![(20, RunCommand::Resume { reply }), (200, RunCommand::Abort)];
+    let (result, _) = run(&plan, &host, commands).await;
+    assert_eq!(resumed.await.unwrap(), Ok(()));
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    assert_eq!(count_of(&host, EventKind::RunSuspends), 1);
+    assert_eq!(host.calls_of("find").len(), 2, "the failed look runs again");
+}
+
+/// An initialization that completed is a tree that ended: a stop of the
+/// clock while the initialization of another role runs is an incident of the
+/// role at once, at the last step of its initialization, and its lane of the
+/// first stage does not meet it.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_clock_is_no_fault_of_the_lane_of_a_role_whose_initialization_completed() {
+    // The initialization of beta ends at once and that of alpha takes 10 s.
+    // The clock stops at 2 s, and the resume at 20 s runs the look of alpha
+    // again. Then each role rests in the stage. The abort at 200 s ends a
+    // run that a second suspension holds.
+    let mut value = staged(&[&[("alpha", rest("first")), ("beta", rest("second"))]]);
+    value["initialization"] = json!({ "alpha": look("warm"), "beta": rest("ready") });
+    let plan = plan(&value, Attendance::Attended);
+    let host = ScriptedHost::new()
+        .answer(
+            "find",
+            vec![Answer::after(10, found()), Answer::now(found())],
+        )
+        .answer("home", vec![Answer::now(json!({ "at_home": true }))]);
+    let (reply, resumed) = oneshot::channel();
+    let commands = vec![
+        (2, clock_stopped("alpha")),
+        (2, clock_stopped("beta")),
+        (20, RunCommand::Resume { reply }),
+        (200, RunCommand::Abort),
+    ];
+    let (result, _) = run(&plan, &host, commands).await;
+    assert_eq!(resumed.await.unwrap(), Ok(()));
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    assert_eq!(
+        count_of(&host, EventKind::LaneSuspends),
+        1,
+        "the lane of beta does not suspend"
+    );
+    let mut incidents: Vec<(String, &str, &str)> = result
+        .incidents
+        .iter()
+        .map(|incident| {
+            (
+                incident.lane.to_string(),
+                incident.step.as_str(),
+                incident.failure_kind.as_str(),
+            )
+        })
+        .collect();
+    incidents.sort();
+    assert_eq!(
+        incidents,
+        [
+            ("alpha".to_owned(), "alpha.warm", "clock_stopped"),
+            ("beta".to_owned(), "beta.ready", "clock_stopped"),
+        ]
+    );
+}
+
 /// An alert of a robot waits for the lane of its role: when the role has no
 /// lane in the stage that runs, its lane of a later stage meets the alert at
 /// its first step.

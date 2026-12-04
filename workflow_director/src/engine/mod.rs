@@ -1355,8 +1355,10 @@ async fn lanes<H: Host>(
             never = lane.serve_suspensions(park) => match never {},
             end = lane.run_tree(tree, &mut scope) => end,
         };
-        if part == Part::Stage {
-            lane.ended(&end);
+        match part {
+            Part::Stage => lane.ended(&end),
+            Part::Initialization if end == StepEnd::Done => lane.initialization_completed(),
+            Part::Initialization => {}
         }
         (lane.role.clone(), end)
     });
@@ -1531,10 +1533,11 @@ async fn command_while_running<'a, H: Host>(
             *resuming = None;
             ctx.stop_run(Stop::of_halt(halted), &reason);
         }
-        // A stopped clock fails the steps that run. For a role with no lane
-        // that runs, since its lane ended or the trees that run have none for
-        // it, the stop is an incident at once, and no later lane meets it:
-        // the clock watch gives a fault again at each new stop.
+        // A stopped clock fails the steps that run. For a role with no tree
+        // that runs, since its lane ended, its initialization completed or
+        // the trees that run have none for it, the stop is an incident at
+        // once, and no later lane meets it: the clock watch gives a fault
+        // again at each new stop.
         RunCommand::Fault { role, failure }
             if failure.kind == DirectorKind::ClockStopped.name()
                 && !(parks.contains_key(&role) && ctx.lane_runs(&role)) =>
