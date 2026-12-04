@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 
 use control_core::node_clock::wire_from_ns;
-use control_core::test_support::{ns, within};
+use node_test_support::{ns, within};
 use peppygen::fixtures::emitted_topics::base_state::base_states;
 use peppygen::fixtures::emitted_topics::collision_status::collision_status;
 use peppygen::fixtures::emitted_topics::lift_state::lift_states;

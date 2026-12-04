@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use arm_control_core::liveness::stale_limit;
-use control_core::test_support::within;
+use node_test_support::within;
 use peppygen::fixtures::exposed_actions::limb_motion::move_arm_joints;
 use peppygen::fixtures::exposed_actions::postures::move_to_ready;
 use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;

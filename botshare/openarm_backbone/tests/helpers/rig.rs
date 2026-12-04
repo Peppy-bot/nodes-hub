@@ -46,7 +46,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::time::Duration;
 
-use control_core::test_support::{ANSWER_BUDGET, within};
+use node_test_support::{ANSWER_BUDGET, within};
 use peppygen::fixtures::exposed_services::robot_stop::stop;
 use peppygen::fixtures::harness::Harness;
 use peppygen::mock::pairings::leader_left_arm_pose::pose_states;

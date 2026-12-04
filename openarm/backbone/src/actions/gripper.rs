@@ -26,7 +26,7 @@ mod tests {
     };
     use arm_control_core::liveness::Readiness;
     use arm_control_core::planner::{Admitted, StepBack};
-    use arm_control_core::test_support::claimed_move_slot;
+    use control_core::move_slot::MoveSlot;
     use peppygen::fixtures::exposed_actions::limb_motion::move_gripper as fixture;
     use peppygen::fixtures::harness::{Config, Harness};
     use tokio::sync::mpsc;
@@ -115,7 +115,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_queued_goal_failed_on_a_stale_follower_frees_the_arm_for_the_next_goal() {
         let (harness, mut accepted) = accepting_gripper_goals().await;
-        let (move_slot, claim) = claimed_move_slot();
+        let move_slot = MoveSlot::default();
+        let claim = Admitted::claim(&move_slot).expect("a new slot is free");
         let (queue, mut goals) = mpsc::channel(1);
         let mut mv = None;
         let start = Instant::now();

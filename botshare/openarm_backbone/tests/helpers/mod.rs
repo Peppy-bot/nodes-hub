@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use botshare_openarm_backbone::ArmsTime;
 use control_core::fault::Fault;
-use control_core::test_support::{ANSWER_BUDGET, within};
+use node_test_support::{ANSWER_BUDGET, within};
 use peppygen::fixtures::harness::{Config, Harness, Mocks, PairingMocks};
 use peppygen::mock::deps::robot_identity;
 use peppylib::testing::HarnessClock;

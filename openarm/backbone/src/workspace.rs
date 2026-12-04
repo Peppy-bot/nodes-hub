@@ -364,9 +364,8 @@ mod tests {
 
     use robot_description::states;
 
-    use arm_control_core::test_support::{
-        LEFT, RIGHT, V1, V2, bundled_arm, description, fixed_base, postures,
-    };
+    use arm_control_core::robot::postures_of;
+    use arm_fixtures::{LEFT, RIGHT, V1, V2, bundled_arm, description, driven, fixed_base};
 
     use crate::test_support::arm_bodies;
 
@@ -445,7 +444,7 @@ mod tests {
         model.solve_ik(
             &fixed_base(model).base_pose(pose),
             ArmAnglePolicy::FromSeed,
-            &postures(V2, states::READY)[arm],
+            &postures_of(driven(V2), states::READY).expect("each arm's posture")[arm],
         )
     }
 
@@ -466,7 +465,7 @@ mod tests {
         Workspace::new(
             arms,
             &bases,
-            &postures(model, states::READY),
+            &postures_of(driven(model), states::READY).expect("each arm's posture"),
             arm_bodies(model),
             description(model),
         )
@@ -721,7 +720,7 @@ mod tests {
         let workspace = Workspace::new(
             arms,
             &bases,
-            &postures(V2, states::READY),
+            &postures_of(driven(V2), states::READY).expect("each arm's posture"),
             arm_bodies(V2),
             description(V2),
         )
