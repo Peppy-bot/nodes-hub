@@ -71,9 +71,10 @@ const BASE_MOVES: &str = "the base moves: wait until base_states reports it stan
 const LIFT_GOAL_RUNS: &str =
     "a goal of lift_motion runs on the lift: wait for it to end, then retry";
 
-/// C4's goal: to 0.200 m as fast as the lift moves, settled within 1 mm,
-/// lift_motion's margin, by the move's own time past its planned end.
-fn c4_goal() -> GoalRequestData {
+/// The goal of the ticket's criterion 4: to 0.200 m as fast as the lift moves,
+/// settled within 1 mm, lift_motion's margin, by the move's own time past its
+/// planned end.
+fn fastest_goal() -> GoalRequestData {
     GoalRequestData {
         joint_position: 0.200,
         duration_s: 0.0,
@@ -82,12 +83,12 @@ fn c4_goal() -> GoalRequestData {
     }
 }
 
-/// C4's target over [`OUTLASTS_THE_TEST_S`]: a move that runs through two
+/// [`fastest_goal`]'s target over [`OUTLASTS_THE_TEST_S`]: a move that runs through two
 /// waits at the host's pace.
 fn running_goal() -> GoalRequestData {
     GoalRequestData {
         duration_s: OUTLASTS_THE_TEST_S,
-        ..c4_goal()
+        ..fastest_goal()
     }
 }
 
@@ -100,13 +101,13 @@ async fn refusal_of(rig: &Rig, goal: &GoalRequestData) -> move_lift::Failure {
         .expect("the node refuses the goal")
 }
 
-/// The refusal of [`c4_goal`], which the node refuses, when `picks` picks
+/// The refusal of [`fastest_goal`], which the node refuses, when `picks` picks
 /// it.
 async fn c4_refusal_where(
     rig: &Rig,
     picks: impl FnOnce(&move_lift::Failure) -> bool,
 ) -> Option<move_lift::Failure> {
-    Some(refusal_of(rig, &c4_goal()).await).filter(picks)
+    Some(refusal_of(rig, &fastest_goal()).await).filter(picks)
 }
 
 /// The node with the lift at `lift_at` (m), once base_states report the
@@ -267,7 +268,7 @@ async fn a_move_lift_before_the_loops_first_tick_is_refused_for_the_lifts_silenc
     let mut rig = Rig::boot(helpers::params(), 0.1).await;
     rig.world.right_arm.fall_silent();
     rig.step().await;
-    let before_the_lift_reports = refusal_of(&rig, &c4_goal()).await;
+    let before_the_lift_reports = refusal_of(&rig, &fastest_goal()).await;
     for _ in 0..LIFT_REPORTS {
         rig.step().await;
     }
@@ -275,7 +276,7 @@ async fn a_move_lift_before_the_loops_first_tick_is_refused_for_the_lifts_silenc
     // once the lift's listener has taken one of the lift's two states, which
     // nothing the node sends before the loop's first tick acknowledges: the
     // test assumes the listener takes a state within the two steps.
-    let while_the_lift_reports = refusal_of(&rig, &c4_goal()).await;
+    let while_the_lift_reports = refusal_of(&rig, &fastest_goal()).await;
     for refusal in [before_the_lift_reports, while_the_lift_reports] {
         assert_eq!(
             (refusal.kind, refusal.message.as_str()),
@@ -297,7 +298,7 @@ async fn targets_past_the_margin_and_durations_past_60_s_are_rejected() {
         .node
         .send_lift(&GoalRequestData {
             joint_position: UPPER_M + 0.002,
-            ..c4_goal()
+            ..fastest_goal()
         })
         .await;
     let refusal = over.refusal.expect("a target past the margin");
@@ -311,7 +312,7 @@ async fn targets_past_the_margin_and_durations_past_60_s_are_rejected() {
         .node
         .send_lift(&GoalRequestData {
             duration_s: 61.0,
-            ..c4_goal()
+            ..fastest_goal()
         })
         .await;
     assert_eq!(
@@ -322,7 +323,7 @@ async fn targets_past_the_margin_and_durations_past_60_s_are_rejected() {
         .node
         .send_lift(&GoalRequestData {
             joint_position: UPPER_M + 0.0005,
-            ..c4_goal()
+            ..fastest_goal()
         })
         .await;
     assert!(within.refusal.is_none(), "{:?}", within.refusal);
@@ -345,7 +346,7 @@ async fn targets_past_the_margin_and_durations_past_60_s_are_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_lift_to_0_2_completes_and_reports_the_lift_at_the_limbs_times() {
     let mut rig = standing_at(0.0).await;
-    let outcome = lift_outcome(&mut rig, &c4_goal()).await;
+    let outcome = lift_outcome(&mut rig, &fastest_goal()).await;
     let move_lift::ResultOutcome::Completed(data) = outcome else {
         panic!("the move completes: {outcome:?}");
     };
@@ -414,7 +415,7 @@ async fn a_stop_before_the_lift_moved_cancels_the_move_and_the_next_runs() {
         .send_lift(&GoalRequestData {
             joint_position: from,
             duration_s: OUTLASTS_THE_TEST_S,
-            ..c4_goal()
+            ..fastest_goal()
         })
         .await;
     assert!(goal.refusal.is_none(), "{:?}", goal.refusal);
@@ -435,7 +436,7 @@ async fn a_stop_before_the_lift_moved_cancels_the_move_and_the_next_runs() {
         &mut rig,
         &GoalRequestData {
             joint_position: 0.1009,
-            ..c4_goal()
+            ..fastest_goal()
         },
     )
     .await;
@@ -505,7 +506,7 @@ async fn the_lifts_goals_and_the_arms_and_the_bases_refuse_each_other() {
     rig.cancelled_within(LIFT_CANCEL_STEPS, &lifting.goal).await;
 
     let arm = start_left_arm_move(&mut rig, &left_arm_to_ready(OUTLASTS_THE_TEST_S)).await;
-    let refused = rig.node.send_lift(&c4_goal()).await;
+    let refused = rig.node.send_lift(&fastest_goal()).await;
     let refusal = refused.refusal.expect("a move_lift during an arm goal");
     assert_eq!(refusal.kind, move_lift::FailureKind::PreconditionFailed);
     assert!(
@@ -522,7 +523,7 @@ async fn the_lifts_goals_and_the_arms_and_the_bases_refuse_each_other() {
         .await;
     assert!(drive.refusal.is_none(), "{:?}", drive.refusal);
     turning(&mut rig).await;
-    let refused = rig.node.send_lift(&c4_goal()).await;
+    let refused = rig.node.send_lift(&fastest_goal()).await;
     assert_eq!(
         refused.refusal.expect("a move_lift during a drive").kind,
         move_lift::FailureKind::PreconditionFailed
@@ -682,7 +683,7 @@ fn lift_silent_from_ns(world: &World) -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lift_falling_silent_mid_move_fails_it_and_keeps_its_command() {
     let mut rig = standing_at(0.1).await;
-    let lifting = start_lift_move(&mut rig, &c4_goal()).await;
+    let lifting = start_lift_move(&mut rig, &fastest_goal()).await;
     rig.world.lift.fall_silent();
     let failed_ns = lift_silent_from_ns(&rig.world);
     let steps = rig.world.steps_to(failed_ns);
@@ -798,7 +799,7 @@ async fn goals_sent_on_a_result_find_their_slots_free() {
         &mut rig,
         &GoalRequestData {
             joint_position: 0.1009,
-            ..c4_goal()
+            ..fastest_goal()
         },
     )
     .await;
@@ -852,7 +853,7 @@ async fn a_move_lift_and_the_leader_of_the_base_refuse_each_other() {
         base_mode_is("standing"),
     )
     .await;
-    let refusal = refusal_of(&rig, &c4_goal()).await;
+    let refusal = refusal_of(&rig, &fastest_goal()).await;
     assert_eq!(refusal.kind, move_lift::FailureKind::LeaderStreaming);
     rig.world.lead_the_base(None);
     let last_setpoint_ns = rig.world.now_ns();
@@ -929,7 +930,7 @@ async fn the_lifts_goals_and_the_postures_and_the_grippers_refuse_each_other() {
     rig.cancelled_within(LIFT_CANCEL_STEPS, &lifting.goal).await;
 
     let gripping = start_left_gripper_move(&mut rig).await;
-    let refused = rig.node.send_lift(&c4_goal()).await;
+    let refused = rig.node.send_lift(&fastest_goal()).await;
     let refusal = refused.refusal.expect("a move_lift during a gripper goal");
     assert_eq!(refusal.kind, move_lift::FailureKind::PreconditionFailed);
     assert!(
@@ -942,7 +943,7 @@ async fn the_lifts_goals_and_the_postures_and_the_grippers_refuse_each_other() {
 
     let posture = rig.node.send_to_ready(&to_ready(OUTLASTS_THE_TEST_S)).await;
     assert!(posture.refusal.is_none(), "{:?}", posture.refusal);
-    let refused = rig.node.send_lift(&c4_goal()).await;
+    let refused = rig.node.send_lift(&fastest_goal()).await;
     let refusal = refused.refusal.expect("a move_lift during a posture");
     assert_eq!(refusal.kind, move_lift::FailureKind::PreconditionFailed);
     assert!(
@@ -960,7 +961,7 @@ async fn the_lifts_goals_and_the_postures_and_the_grippers_refuse_each_other() {
 // an arm, the lift's silence before the base's, a target past the margin
 // before the lift's silence, and a value the goal does not take before a
 // target past the margin. The lift falls silent at its command, so the arm's
-// goal runs through the silences (D11), and it runs OUTLASTS_THE_TEST_S
+// goal runs through the silences, and it runs OUTLASTS_THE_TEST_S
 // through the wait at the host's pace for its start. No move of this lift
 // takes over 60 s, 0.350 m at 0.018 m/s taking 19.4 s, so that refusal holds
 // alone.
@@ -968,7 +969,7 @@ async fn the_lifts_goals_and_the_postures_and_the_grippers_refuse_each_other() {
 async fn of_two_refusals_of_the_values_and_the_silences_the_earlier_refuses() {
     let mut rig = standing_at(0.1).await;
     let arm = start_left_arm_move(&mut rig, &left_arm_to_ready(OUTLASTS_THE_TEST_S)).await;
-    let by_the_arm = refusal_of(&rig, &c4_goal()).await;
+    let by_the_arm = refusal_of(&rig, &fastest_goal()).await;
     assert!(
         by_the_arm.message.starts_with("left_arm: "),
         "{}",
@@ -1013,7 +1014,7 @@ async fn of_two_refusals_of_the_values_and_the_silences_the_earlier_refuses() {
 
     let past_the_margin = GoalRequestData {
         joint_position: UPPER_M + 0.002,
-        ..c4_goal()
+        ..fastest_goal()
     };
     let by_the_target = refusal_of(&rig, &past_the_margin).await;
     assert_eq!(by_the_target.kind, move_lift::FailureKind::Rejected);
@@ -1063,7 +1064,7 @@ async fn of_two_refusals_of_the_limbs_and_the_base_the_earlier_refuses() {
     assert!(drive.refusal.is_none(), "{:?}", drive.refusal);
     rig.pace_until("base_states report the base moving", base_mode_is("moving"))
         .await;
-    let by_the_motion = refusal_of(&rig, &c4_goal()).await;
+    let by_the_motion = refusal_of(&rig, &fastest_goal()).await;
     assert_eq!(
         (by_the_motion.kind, by_the_motion.message.as_str()),
         (move_lift::FailureKind::PreconditionFailed, BASE_MOVES)
@@ -1079,11 +1080,11 @@ async fn of_two_refusals_of_the_limbs_and_the_base_the_earlier_refuses() {
     leader_reads(&mut rig, "following").await;
     rig.pace_until("base_states report the base moving", base_mode_is("moving"))
         .await;
-    let by_the_leader = refusal_of(&rig, &c4_goal()).await;
+    let by_the_leader = refusal_of(&rig, &fastest_goal()).await;
     assert_eq!(by_the_leader.kind, move_lift::FailureKind::LeaderStreaming);
 
     let gripping = start_left_gripper_move(&mut rig).await;
-    let by_the_gripper = refusal_of(&rig, &c4_goal()).await;
+    let by_the_gripper = refusal_of(&rig, &fastest_goal()).await;
     assert_eq!(
         by_the_gripper.kind,
         move_lift::FailureKind::PreconditionFailed
@@ -1095,7 +1096,7 @@ async fn of_two_refusals_of_the_limbs_and_the_base_the_earlier_refuses() {
     );
 
     let arm = start_left_arm_move(&mut rig, &left_arm_to_ready(OUTLASTS_THE_TEST_S)).await;
-    let by_the_arm = refusal_of(&rig, &c4_goal()).await;
+    let by_the_arm = refusal_of(&rig, &fastest_goal()).await;
     assert_eq!(by_the_arm.kind, move_lift::FailureKind::PreconditionFailed);
     assert!(
         by_the_arm.message.starts_with("left_arm: "),
@@ -1143,7 +1144,7 @@ async fn a_stop_once_the_lift_moved_holds_it_where_it_measures() {
         &mut rig,
         &GoalRequestData {
             settle_timeout_s: OUTLASTS_THE_TEST_S,
-            ..c4_goal()
+            ..fastest_goal()
         },
     )
     .await;
@@ -1210,7 +1211,7 @@ async fn a_stop_once_the_lift_moved_holds_it_where_it_measures() {
 }
 
 // The lift's sensing falling silent with the lift at its command leaves a
-// move of an arm running to its end (limb_motion :17, D11): the lift stands
+// move of an arm running to its end (limb_motion :17): the lift stands
 // where the loop commands it, so the arm's frame holds. The loop finds the
 // lift silent on its first tick past lift_state's 0.5 s from the lift's last
 // state, early in the arm's move of 5 s, which then stands short of its
@@ -1288,7 +1289,7 @@ const ARM_LAG_RAD: f64 = 0.01;
 // The lift's sensing falling silent with the lift the governor's stop
 // distance or farther from its command fails a move of an arm attempt_failed
 // naming the lift's silence, and the arm holds at the joints it measured
-// (limb_motion :14, :17, D11): the arm's follower reports joints a lag
+// (limb_motion :14, :17): the arm's follower reports joints a lag
 // behind its command, the loop fails the move on its first tick past
 // lift_state's 0.5 s from the lift's last state, and from the tick after it,
 // the lift reporting again, each setpoint of the arm stands at the joints
