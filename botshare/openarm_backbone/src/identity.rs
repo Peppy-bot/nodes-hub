@@ -12,12 +12,12 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use arm_control_core::robot::{ARMS, LIMB_NAMES};
+use arm_control_core::robot::ARMS;
 use base_control_core::config::{BaseConfig, BaseParameters};
 use control_core::asking;
 use peppygen::NodeRunner;
 use peppygen::consumed_services::robot_identity::{get_description, get_identity};
-use robot_description::{Body, Driven, NodeArms};
+use robot_description::{Body, Driven, NodeArms, TWO_ARM_LIMBS};
 use srs_model::ARM_DOF;
 
 use crate::lift::LiftModel;
@@ -25,7 +25,8 @@ use crate::node::NodeError;
 
 /// This backbone's arms, arm_control_core's on a lift on a differential base, as
 /// botshare's platform carries them.
-const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(LIMB_NAMES, &[Body::LiftOnDifferentialBase]);
+const LIMBS: NodeArms<ARM_DOF, ARMS> =
+    NodeArms::new(TWO_ARM_LIMBS, &[Body::LiftOnDifferentialBase]);
 
 /// How long the initializer may take to answer each question: the description carries
 /// the collision meshes.
