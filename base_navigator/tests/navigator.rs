@@ -17,13 +17,13 @@ use std::time::Duration;
 use control_core::drive_link::FollowState;
 use control_core::node_clock::wire_from_ns;
 use control_core::robot_tree::MAP_FRAME;
-use control_core::test_support::{ANSWER_BUDGET, ns, within};
 use helpers::log::{keep_the_log, logged_with};
 use helpers::mock_base::{MockBase, ModeReport, Planar};
 use helpers::outcome;
 use helpers::room_map::{FakeMap, RoomState};
 use helpers::scene::{Box3, DepthLens, Scene, pit};
 use helpers::*;
+use node_test_support::{ANSWER_BUDGET, ns, within};
 use peppygen::consumed_services::room_map::get_map_state;
 use peppygen::exposed_actions::base_navigation::navigate_to_pose::GoalTarget;
 use peppygen::fixtures::exposed_actions::base_navigation::{

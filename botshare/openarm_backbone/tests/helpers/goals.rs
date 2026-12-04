@@ -11,7 +11,7 @@
 use std::time::{Duration, Instant};
 
 use control_core::path_timing::JointTrajectory;
-use control_core::test_support::ANSWER_BUDGET;
+use node_test_support::ANSWER_BUDGET;
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_actions::limb_motion::move_arm_joints;
 use peppygen::fixtures::exposed_actions::{base_motion, lift_motion, limb_motion, postures};

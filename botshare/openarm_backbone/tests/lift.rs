@@ -10,7 +10,7 @@
 //! leader holds while the lift runs, and the governor at both ends of the
 //! lift.
 
-use control_core::test_support::{ANSWER_BUDGET, ns};
+use node_test_support::{ANSWER_BUDGET, ns};
 use peppygen::exposed_actions::lift_motion::move_lift::GoalRequestData;
 use peppygen::fixtures::emitted_topics::collision_status::collision_status;
 use peppygen::fixtures::emitted_topics::lift_state::lift_states;

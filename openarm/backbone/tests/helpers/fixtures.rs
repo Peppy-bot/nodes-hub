@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use arm_control_core::test_support::fixed_base;
+use arm_fixtures::fixed_base;
 use control_core::geometry::Pose;
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use robot_description::{RobotDescription, states};

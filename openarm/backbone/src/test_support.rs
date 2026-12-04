@@ -1,8 +1,8 @@
-//! What this node's unit tests share beside arm_control_core's test support:
+//! What this node's unit tests share beside arm_fixtures' robots:
 //! the arm bodies of a bundled model, and the node's parameter set the tests
 //! that boot a harness start it with.
 
-use arm_control_core::test_support::{description, driven};
+use arm_fixtures::{description, driven};
 use workspace_core::surface_block::ArmBodies;
 
 #[path = "../tests/helpers/params.rs"]

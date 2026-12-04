@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use arm_control_core::test_support::fixed_base;
+use arm_fixtures::fixed_base;
 use hegel::TestCase;
 use hegel::generators as gs;
 use robot_description::states;

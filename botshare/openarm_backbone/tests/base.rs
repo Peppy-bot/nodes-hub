@@ -3,7 +3,7 @@
 //! the base. base_control_core's own suite and botshare_backbone's prove the
 //! base's control; these prove the node runs it on the platform.
 
-use control_core::test_support::ANSWER_BUDGET;
+use node_test_support::ANSWER_BUDGET;
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::base_state::describe_base;
 
