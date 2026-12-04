@@ -1,17 +1,26 @@
-# A change to CI (the workflows and their actions), to the agent files
-# (.claude/, .mcp.json, AGENTS.md, CLAUDE.md and CLAUDE.local.md, at any depth),
-# or to the rules of OpenCodeReview (.opencodereview/) needs the review of an
-# owner. These files run CI and the review of each later pull request, and give
-# the rules and the tools of the agents and of the review, so only a person
-# approves a change of them. The App `peppy-open-code-review` approves a pull
-# request of a set when no finding of the set is open, but its approval does not
-# count for a file with an owner. The pattern .claude takes a symbolic link of
-# that name, which .claude/ does not.
+# A change to CI (the workflows and their actions), to the agent settings
+# (.claude/ and .mcp.json, at any depth) or to the rules of OpenCodeReview
+# (.opencodereview/) needs the review of an owner. The workflows run with the
+# secrets of the repository. .claude/ holds the hooks and the permissions of
+# the agents, and .mcp.json starts processes, on the machine of each
+# developer. .opencodereview/ gives the rules of each later review.
+#
+# The App `peppy-open-code-review` approves a pull request of a set when no
+# finding of the set is open, and the author controls that approval: a user
+# with write access can mark each finding "Will not fix". The approval of the
+# App does not count for a file with an owner, so a person approves each
+# change of these files.
+#
+# The agent text files (AGENTS.md, CLAUDE.md and CLAUDE.local.md) have no
+# owner, so the approval of the App is sufficient for them: they give rules to
+# the agents, and no workflow of this repository runs an agent that reads
+# them. A workflow that runs Claude runs it in its safe mode, which loads no
+# CLAUDE.md.
+#
+# The pattern .claude takes a symbolic link of that name, which .claude/ does
+# not.
 /.github/ @Peppy-bot/peppy-super-admin
 .claude/ @Peppy-bot/peppy-super-admin
 .claude @Peppy-bot/peppy-super-admin
 .mcp.json @Peppy-bot/peppy-super-admin
-AGENTS.md @Peppy-bot/peppy-super-admin
-CLAUDE.md @Peppy-bot/peppy-super-admin
-CLAUDE.local.md @Peppy-bot/peppy-super-admin
 /.opencodereview/ @Peppy-bot/peppy-super-admin
