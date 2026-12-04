@@ -1630,8 +1630,13 @@ impl<'a, H: Host> Lane<'a, H> {
 }
 
 /// The failure of the step or the safe-state call `id`, whose bound passed.
+/// The bound ends the attempts of its step: no enclosing step retries it,
+/// though a `timeout` that a skill gives is retryable.
 fn timed_out(id: &impl Display) -> StepEnd {
-    StepEnd::Failed(Failure::new(TIMEOUT, format!("the bound of `{id}` passed")))
+    StepEnd::Failed(Failure {
+        class: Class::Pass { retryable: false },
+        ..Failure::new(TIMEOUT, format!("the bound of `{id}` passed"))
+    })
 }
 
 /// The first poll tick after `now` of the ticks at `start + k * poll`, so the
