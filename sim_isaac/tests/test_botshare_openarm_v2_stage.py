@@ -7,7 +7,7 @@ the joints away from zero, walked through the joints' frames), to the model
 (the mount's mass properties, every geom at its place, each wheel's rate
 loop, the lift's servo and each arm and finger servo as its drive, the
 fingers whose contacts the model excludes, the contact of the tires and the
-casters, and the colour each drawn geom takes), to what the engine reads off
+casters, and the color each drawn geom takes), to what the engine reads off
 it (the stage the engine holds to the description, each wheel's loop, the
 lidar's mount and each camera's link), and to the bundle the base image
 bakes.
@@ -39,7 +39,7 @@ from _stages import (
     bodies_of,
     check_each_body_weighs_the_links_its_fixed_joints_join,
     check_each_wheel_carries_the_rate_loop_its_model_runs_it_with,
-    check_every_body_draws_in_its_model_colours_and_hides_its_collisions,
+    check_every_body_draws_in_its_model_colors_and_hides_its_collisions,
     check_every_geom_stands_where_the_model_places_it,
     check_every_link_stands_where_the_description_places_it,
     check_the_engine_runs_the_loop_the_stage_carries,
@@ -480,8 +480,8 @@ def test_the_tires_grip_as_the_model_gives_and_the_casters_slide(stage, model, d
     )
 
 
-def test_every_body_draws_in_its_model_colours_and_hides_its_collisions(stage, model):
-    check_every_body_draws_in_its_model_colours_and_hides_its_collisions(stage, ROBOT, model)
+def test_every_body_draws_in_its_model_colors_and_hides_its_collisions(stage, model):
+    check_every_body_draws_in_its_model_colors_and_hides_its_collisions(stage, ROBOT, model)
 
 
 # A joint on the body `arm` of the attributes `joint` a test gives it,
@@ -516,8 +516,8 @@ def test_a_joint_whose_axis_is_no_axis_of_its_body_is_refused():
         mujoco_usd.joint_axis(model, model.joint("arm").id)
 
 
-def test_a_drawn_shape_takes_a_material_of_its_colour_and_a_geom_its_own(tmp_path):
-    """Each colour of the drawn shapes names a material of its own, in the
+def test_a_drawn_shape_takes_a_material_of_its_color_and_a_geom_its_own(tmp_path):
+    """Each color of the drawn shapes names a material of its own, in the
     MJCF's order, and a geom that names a material of the MJCF keeps it."""
     drawn = "".join(
         f'<geom type="box" size="0.1 0.1 0.1" group="{mujoco_usd.VISUAL_GROUP}" rgba="{rgba}"/>'

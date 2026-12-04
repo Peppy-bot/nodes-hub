@@ -26,7 +26,7 @@ from the compiled model as the botshare base's is (scripts/mujoco_usd.py,
   stand under the link they hang from, on the body that carries that link;
 - each drawn geom is a mesh or a shape in the MJCF's material where the geom
   names one, the arms' and the fingers', else in a material named after its
-  mesh, of its colour, or for a shape named after its colour; each collision
+  mesh, of its color, or for a shape named after its color; each collision
   geom a hidden collider, a caster's frictionless and a tire's of the
   friction the MJCF gives it;
 - each wheel's hinge is a revolute joint without limits with the wheel's
@@ -65,7 +65,7 @@ command that stages it.
 The output directory holds the bundle: the stage, the license, the licensing
 policy and the notice of each of botshare's two repositories, the license of
 each of Enactic's two, the provenance of the base's meshes, which gives their
-licences, MODIFICATIONS.md, which says how the stage changes the meshes, by
+licenses, MODIFICATIONS.md, which says how the stage changes the meshes, by
 whom and on `--date`, and a manifest of what built it (the release and the
 tree the model came from, the digest of this script and of mujoco_usd.py,
 the digest robot_description_py gives the platform's model, the date, and
@@ -124,7 +124,7 @@ LICENSE_FILES = {
 # What the bundle carries beside the stage, each by its path in the model's
 # tree: each license file as `<repository>-<name>`, from the tree's
 # license/<repository>/, and the provenance of the base's meshes, whose
-# licence block gives CERN-OHL-P-2.0 for the chassis meshes derived from the
+# license block gives CERN-OHL-P-2.0 for the chassis meshes derived from the
 # hardware's CAD and MIT for the generated envelopes.
 NOTICES = {
     **{
@@ -145,7 +145,7 @@ BUNDLE = Bundle(
         "assets/ as the platform's MJCF in Waldo's catalogue does: the triangles of each a USD mesh under the "
         "prim of the body that carries it, each body no joint moves fused into the body it hangs from, at its "
         "place with every joint at zero, a drawn mesh in the material the MJCF draws it in or in one named "
-        "after the mesh, of its MJCF colour. The bodies, their inertials and colliders, the wheels' joints and "
+        "after the mesh, of its MJCF color. The bodies, their inertials and colliders, the wheels' joints and "
         "rate loops, the lift's slide and its servo, and the arms' and fingers' joints and servos come from "
         "that MJCF."
     ),

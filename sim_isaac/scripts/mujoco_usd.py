@@ -418,28 +418,28 @@ def compile_rolling(release: Path, robot_id: str) -> mujoco.MjModel:
     the world, each body no joint moves fused into the body it hangs from,
     its mass and inertia combined with that body's and its geoms and sites
     moved onto it, and each drawn geom in a material: the MJCF's own where
-    the geom names one, else one named after its mesh, of its MJCF colour,
+    the geom names one, else one named after its mesh, of its MJCF color,
     and for a drawn shape that is no mesh one named `colour_<n>`, the n-th
-    colour from 0 of such shapes in the MJCF's order. A mesh drawn in two
-    colours is refused."""
+    color from 0 of such shapes in the MJCF's order. A mesh drawn in two
+    colors is refused."""
     entry = catalogue_entry(release, robot_id)
     spec = mujoco.MjSpec.from_file(str(release / robot_id / entry["wrapper"]))
-    colours: dict[str, tuple[float, ...]] = {}
+    colors: dict[str, tuple[float, ...]] = {}
     shapes: dict[tuple[float, ...], str] = {}
     for geom in spec.geoms:
         if geom.group != VISUAL_GROUP or geom.material:
             continue
-        colour = tuple(float(value) for value in geom.rgba)
+        color = tuple(float(value) for value in geom.rgba)
         if not geom.meshname:
-            geom.material = shapes.setdefault(colour, f"colour_{len(shapes)}")
+            geom.material = shapes.setdefault(color, f"colour_{len(shapes)}")
             continue
-        if colours.setdefault(geom.meshname, colour) != colour:
+        if colors.setdefault(geom.meshname, color) != color:
             raise ValueError(f"the MJCF draws the mesh '{geom.meshname}' in two colours")
         geom.material = geom.meshname
-    for mesh, colour in colours.items():
-        spec.add_material(name=mesh, rgba=list(colour))
-    for colour, name in shapes.items():
-        spec.add_material(name=name, rgba=list(colour))
+    for mesh, color in colors.items():
+        spec.add_material(name=mesh, rgba=list(color))
+    for color, name in shapes.items():
+        spec.add_material(name=name, rgba=list(color))
     spec.compiler.fusestatic = True
     spec.body(entry["mount"]["body"]).add_freejoint()
     return spec.compile()
@@ -714,7 +714,7 @@ def define_articulation_root(robot) -> None:
 
 
 def open_stage(output: Path, filename: str, paths: StagePaths):
-    """A new stage `filename` in the directory `output`, z up in metres and
+    """A new stage `filename` in the directory `output`, z up in meters and
     kilograms, its default prim the robot's prim, with the scopes of its
     drawn materials, its physics materials and its joints. Returns its path,
     the stage and the robot's prim."""

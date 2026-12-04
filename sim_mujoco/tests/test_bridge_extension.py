@@ -969,10 +969,10 @@ class TestALift:
             target + _LIFT_KV / _LIFT_KP * _LIFT_TOP_SPEED_M_S
         )
 
-    def test_the_carriage_tracks_a_stroke_within_a_millimetre_and_stands_at_its_end(self):
+    def test_the_carriage_tracks_a_stroke_within_a_millimeter_and_stands_at_its_end(self):
         """A leader streams the stroke at the lift's top speed, its velocity
         with it, and then the end at rest: the carriage follows the slewed
-        target within a millimetre at every step, and stands at the end."""
+        target within a millimeter at every step, and stands at the end."""
         io = FakeIO()
         model, data, _, bridge = _lifted(io)
         timestep = float(model.opt.timestep)
