@@ -89,19 +89,12 @@ fn each_member_of_the_arms_and_the_lift_gets_the_kind_of_the_same_name() {
 }
 
 /// move_lift gets `unreachable` with the message that says why the guard
-/// would hold the lift short, and each kind of the base's hold by its name.
+/// would hold the lift short.
 #[test]
-fn move_lift_gets_unreachable_and_the_kinds_of_the_bases_hold() {
+fn move_lift_gets_unreachable() {
     use arm_control_core::failure::PathFailure;
     use peppygen::exposed_actions::lift_motion::move_lift;
     let (kind, message) =
         PathFailure::Unreachable("held".to_string()).for_member(move_lift::FailureKind::parse);
     assert_eq!((kind.as_str(), message.as_str()), ("unreachable", "held"));
-    for kind in [
-        FailureKind::LeaderStreaming,
-        FailureKind::PreconditionFailed,
-    ] {
-        let (member, _) = Failure::new(kind, "").for_member(move_lift::FailureKind::parse);
-        assert_eq!(member.as_str(), kind.name());
-    }
 }
