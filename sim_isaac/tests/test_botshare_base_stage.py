@@ -35,7 +35,7 @@ from _stages import (
     bodies_of,
     check_each_body_weighs_the_links_its_fixed_joints_join,
     check_each_wheel_carries_the_rate_loop_its_model_runs_it_with,
-    check_every_body_draws_in_its_model_colours_and_hides_its_collisions,
+    check_every_body_draws_in_its_model_colors_and_hides_its_collisions,
     check_every_geom_stands_where_the_model_places_it,
     check_every_link_stands_where_the_description_places_it,
     check_the_engine_runs_the_loop_the_stage_carries,
@@ -469,4 +469,4 @@ def test_each_tire_friction_names_a_material_of_its_own():
 
 
 def test_every_body_draws_its_meshes_in_their_model_colors_and_hides_its_collisions(stage, model):
-    check_every_body_draws_in_its_model_colours_and_hides_its_collisions(stage, ROBOT, model)
+    check_every_body_draws_in_its_model_colors_and_hides_its_collisions(stage, ROBOT, model)

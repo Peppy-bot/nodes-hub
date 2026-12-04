@@ -325,7 +325,7 @@ class TestTheBotshareBase:
 
 
 # The lift's tracking bound: a critically damped servo lags a ramp at the
-# lift's top speed by a millimetre without its velocity fed forward, and the
+# lift's top speed by a millimeter without its velocity fed forward, and the
 # servo writes that feedforward.
 LIFT_TRACKING_M = 0.001
 # How long the carriage stands at each end of the stroke once the stream

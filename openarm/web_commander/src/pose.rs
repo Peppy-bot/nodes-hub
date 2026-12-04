@@ -479,8 +479,7 @@ fn workspace_aabb(arm: &mut Arm, base: &BaseFrame) -> [[f64; 2]; 3] {
 
 /// Push `q` along the joints that move robot-frame axis `axis` in `sign`'s direction,
 /// clamped into `limits`, the arm's base at `base`, and return the extreme reached.
-/// Backtracks the step whenever it overshoots, so it converges rather than oscillating
-/// at a bound.
+/// Halves the step whenever it overshoots, so the walk converges.
 fn ascend(
     arm: &mut Arm,
     base: &BaseFrame,
@@ -643,7 +642,7 @@ mod tests {
                 placed
                     .solve_ik(LEFT, [p[0] + 2.0, p[1], p[2]], rotation, &q)
                     .is_none(),
-                "two metres out of reach has no solution"
+                "two meters out of reach has no solution"
             );
         }
     }

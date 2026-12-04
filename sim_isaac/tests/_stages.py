@@ -4,7 +4,7 @@ scripts/mujoco_usd.py writes from a MuJoCo model of Waldo's catalogue
 place of every geom on the body it is fused into, the place of every link of
 the URDF, the wheels' joints and rate loops as the model gives them and as
 the engine reads them back, the contact of the tires and the casters, the
-colour each drawn geom takes and the lidar's mount; and a release of a model
+color each drawn geom takes and the lidar's mount; and a release of a model
 a test writes itself."""
 
 from __future__ import annotations
@@ -67,30 +67,30 @@ def urdf_mass_of(urdf: ET.Element, link: str) -> float:
     return 0.0 if mass is None else float(mass.get("value"))
 
 
-def _inertia_about(mass: float, centre: np.ndarray, axes: np.ndarray, principal, point: np.ndarray) -> np.ndarray:
-    """The inertia tensor about `point` of a body of `mass` at `centre`
+def _inertia_about(mass: float, center: np.ndarray, axes: np.ndarray, principal, point: np.ndarray) -> np.ndarray:
+    """The inertia tensor about `point` of a body of `mass` at `center`
     whose principal moments `principal` lie along the columns of `axes`."""
-    offset = centre - point
+    offset = center - point
     return axes @ np.diag(principal) @ axes.T + mass * (offset @ offset * np.eye(3) - np.outer(offset, offset))
 
 
 def combined_in(model, data, frame: int, bodies: list[int]) -> tuple[np.ndarray, np.ndarray]:
-    """The centre of mass of `bodies` of `model` and their inertia tensor
+    """The center of mass of `bodies` of `model` and their inertia tensor
     about it, in the frame of the body `frame`."""
     to_frame = data.xmat[frame].reshape(3, 3).T
     masses = [float(model.body_mass[body]) for body in bodies]
-    centres = [to_frame @ (data.xipos[body] - data.xpos[frame]) for body in bodies]
+    centers = [to_frame @ (data.xipos[body] - data.xpos[frame]) for body in bodies]
     axes = [to_frame @ data.ximat[body].reshape(3, 3) for body in bodies]
-    centre = sum(m * c for m, c in zip(masses, centres, strict=True)) / sum(masses)
+    center = sum(m * c for m, c in zip(masses, centers, strict=True)) / sum(masses)
     inertia = sum(
-        _inertia_about(m, c, a, model.body_inertia[body], centre)
-        for body, m, c, a in zip(bodies, masses, centres, axes, strict=True)
+        _inertia_about(m, c, a, model.body_inertia[body], center)
+        for body, m, c, a in zip(bodies, masses, centers, axes, strict=True)
     )
-    return centre, inertia
+    return center, inertia
 
 
 def stood_mass_properties(prim) -> tuple[float, np.ndarray, np.ndarray]:
-    """The mass, the centre of mass and the inertia tensor about it that a
+    """The mass, the center of mass and the inertia tensor about it that a
     body's MassAPI gives, in the body's frame."""
     api = UsdPhysics.MassAPI(prim)
     axes = api.GetPrincipalAxesAttr().Get()
@@ -181,17 +181,17 @@ def check_the_mount_carries_its_body_and_lidar_link_combined_about_its_frame(
 ) -> None:
     """lidar_link, the body of its own the MJCF gives the lidar's housing,
     welded to the mount, is part of the mount on the stage, the root link's
-    body: their masses added, at their joint centre of mass, their inertias
+    body: their masses added, at their joint center of mass, their inertias
     moved to it. `unfused` is the MJCF compiled with each of its bodies a
     body of its own, and `data` its data with every joint at zero."""
     mount_id, lidar_id = unfused.body(mount).id, unfused.body("lidar_link").id
     assert (unfused.body_parentid[lidar_id], unfused.body_jntnum[lidar_id]) == (mount_id, 0)
-    centre, inertia = combined_in(unfused, data, mount_id, [mount_id, lidar_id])
+    center, inertia = combined_in(unfused, data, mount_id, [mount_id, lidar_id])
 
-    stood_mass, stood_centre, stood_inertia = stood_mass_properties(stage.GetPrimAtPath(f"{robot}/{root_link}"))
+    stood_mass, stood_center, stood_inertia = stood_mass_properties(stage.GetPrimAtPath(f"{robot}/{root_link}"))
 
     assert stood_mass == pytest.approx(unfused.body_mass[mount_id] + unfused.body_mass[lidar_id], rel=1e-6)
-    assert stood_centre == pytest.approx(centre, abs=1e-6)
+    assert stood_center == pytest.approx(center, abs=1e-6)
     assert stood_inertia == pytest.approx(inertia, abs=1e-6)
 
 
@@ -354,9 +354,9 @@ def check_the_tires_grip_as_the_model_gives_and_the_casters_slide(
     assert caster.GetAttribute("physxMaterial:frictionCombineMode").Get() == "min"
 
 
-def check_every_body_draws_in_its_model_colours_and_hides_its_collisions(stage, robot: str, model) -> None:
+def check_every_body_draws_in_its_model_colors_and_hides_its_collisions(stage, robot: str, model) -> None:
     """Each body draws something, each drawn geom in the material of the
-    model's name, of its colour, and each body's colliders hide as guides."""
+    model's name, of its color, and each body's colliders hide as guides."""
     colors = {model.material(i).name: tuple(float(v) for v in model.mat_rgba[i][:3]) for i in range(model.nmat)}
     for body in bodies_of(stage, robot):
         drawn = stage.GetPrimAtPath(f"{robot}/{body}/visuals").GetChildren()
