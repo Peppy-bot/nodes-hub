@@ -14,7 +14,7 @@ pub const ANGULAR_ACCELERATION_RAD_S2: f64 = 3.0;
 pub const ANGULAR_DECELERATION_RAD_S2: f64 = 4.0;
 pub const LINEAR_DEADBAND_M_S: f64 = 0.005;
 pub const ANGULAR_DEADBAND_RAD_S: f64 = 0.01;
-/// The rest velocity: botshare_sim's, botshare's measured odometry noise
+/// The rest velocity: botshare_openarm_sim's, botshare's measured odometry noise
 /// floor (trans_stopped_velocity), below the slowest speed the tests drive
 /// at, 0.1 m/s.
 pub const REST_LINEAR_M_S: f64 = 0.02;
