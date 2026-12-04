@@ -3,7 +3,7 @@
 //! drives this node only when its arms are these, on a fixed body, so every
 //! per-arm table of this crate, held in place order, meets the arm it names.
 
-use robot_description::{Body, NodeArms};
+use robot_description::{Body, NodeArms, TWO_ARM_LIMBS};
 
 /// The arms the KER leads, one per half.
 pub const ARMS: usize = 2;
@@ -14,10 +14,7 @@ pub const ARM_DOF: usize = 7;
 /// The arms the KER leads, in place order, each by the link ids of the
 /// joint_link and gripper_link pairing slots this node streams that arm and its
 /// gripper on.
-pub const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(
-    [("left_arm", "left_gripper"), ("right_arm", "right_gripper")],
-    &[Body::Fixed],
-);
+pub const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(TWO_ARM_LIMBS, &[Body::Fixed]);
 
 /// The arms this crate's tests name.
 #[cfg(test)]
