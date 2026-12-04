@@ -11,12 +11,11 @@ use base_control_core::config::{BaseConfig, BaseParameters, ConfigError};
 use base_control_core::control::{self, Base, Publishers};
 use base_control_core::model::ModelError;
 use base_control_core::status::BaseStatus;
-use base_control_core::transforms::robot_frame;
 use control_core::fault::Fault;
 use control_core::footprint::PartsWithinFootprint;
 use control_core::move_slot::MoveSlot;
 use control_core::port::declared;
-use control_core::robot_tree::{Placer, RobotTree};
+use control_core::robot_tree::{Placer, RobotTree, mobile_robot_frame};
 use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use peppygen::{NodeRunner, Parameters, Result};
 use robot_description::OtherDescription;
@@ -132,7 +131,7 @@ async fn run_once_identified(
     );
     let placer = Arc::new(Placer::new(
         tree.clone(),
-        robot_frame(),
+        mobile_robot_frame(),
         parameters.lookup_timeout,
     ));
     // What the base is, answered for the life of the node from its parameters and its

@@ -65,6 +65,7 @@ use std::time::SystemTime;
 use base_navigator::{Lockstep, LockstepRig, PlanGate, Planner};
 use control_core::fault::Fault;
 use control_core::node_clock::wire_from_ns;
+use control_core::robot_tree::MAP_FRAME;
 use control_core::test_support::{ANSWER_BUDGET, ns, within};
 use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
@@ -95,7 +96,7 @@ use self::lockstep::{Awaited, NodeLock, Reading, Stream};
 use self::log::logged_with;
 use control_core::drive_link::FollowState;
 use mock_base::{Limits, MockBase, Planar};
-use room_map::{FakeMap, FakeRoomMap, MAP_FRAME, RoomState};
+use room_map::{FakeMap, FakeRoomMap, RoomState};
 use scene::{DepthLens, LidarLens, Pose3, Scene, TurnedBox};
 
 /// One step of the node's controller and of the rig (ns): 20 Hz.

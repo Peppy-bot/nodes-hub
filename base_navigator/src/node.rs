@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use control_core::fault::Fault;
-use control_core::robot_tree::{Placer, RobotTree};
+use control_core::robot_tree::{Placer, RobotTree, mobile_robot_frame};
 use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use peppygen::consumed_services::room_map::get_map_state;
 use peppygen::paired_topics::base::drive_setpoints;
@@ -32,7 +32,7 @@ use crate::base::{self, BaseReads};
 use crate::clock;
 use crate::config::{ConfigError, NavigatorConfig};
 use crate::control::{self, Navigator};
-use crate::follow::{follow_tree, robot_frame};
+use crate::follow::follow_tree;
 use crate::grid::GridSlot;
 use crate::intake::{self, Intake};
 use crate::link::{self, Link};
@@ -131,7 +131,7 @@ async fn assemble(
     follow_tree(&runner, tree.clone()).await?;
     let placer = Arc::new(Placer::new(
         tree.clone(),
-        robot_frame(),
+        mobile_robot_frame(),
         config.lookup_timeout,
     ));
     let link = Arc::new(Mutex::new(Link::default()));

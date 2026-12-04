@@ -347,10 +347,10 @@ mod tests {
 
     use crate::base::tests::base;
     use crate::config::tests::config;
-    use crate::follow::MAP_FRAME;
     use crate::grid::tests::grid;
     use crate::lockstep::Lockstep;
     use crate::room_map::{AdmittedMap, LoadedGrid, MapRun};
+    use control_core::robot_tree::MAP_FRAME;
 
     // A path holds at least one pose.
     #[test]

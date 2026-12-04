@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use base_control_core::config::{BaseConfig, MotionLimits};
 use base_control_core::control::{Event, EventSender};
-use base_control_core::transforms::ROBOT_FRAME;
 use control_core::asking::ask_loop;
+use control_core::robot_tree::MOBILE_ROBOT_FRAME;
 use control_core::serving;
 use control_core::sync::wait_for;
 use peppygen::NodeRunner;
@@ -51,7 +51,7 @@ fn base_description(config: &BaseConfig) -> describe_base::Response {
             rest_rate: angular.rest_rate,
         },
         describe_base::ResponseFootprint {
-            frame: ROBOT_FRAME.to_owned(),
+            frame: MOBILE_ROBOT_FRAME.to_owned(),
             timestamp: None,
             points: config
                 .footprint

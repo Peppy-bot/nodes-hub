@@ -17,6 +17,7 @@ use control_core::footprint::{Footprint, FootprintError};
 use control_core::limiter::{AxisLimits, AxisLimitsParams, LimiterError};
 use control_core::node_clock::NodeClock;
 use control_core::non_negative_finite::NonNegativeFinite;
+use control_core::robot_tree::MOBILE_ROBOT_FRAME;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
 use navigation_core::inflation::{Inflation, InflationBelowInscribed};
@@ -28,7 +29,6 @@ use tracing::{error, info};
 
 use crate::config::{NavigatorConfig, StopSettings};
 use crate::failure::{Failure, FailureKind};
-use crate::follow::ROBOT_FRAME;
 use crate::grid::{GridSlot, LiveGrid};
 
 /// How long one ask waits for its answer on the wall clock: describe_base's and a depth
@@ -88,7 +88,8 @@ pub enum BaseError {
     CannotDrive(f64),
 
     #[error(
-        "describe_base answers a footprint in {0:?}, where base_state gives it in {ROBOT_FRAME:?}"
+        "describe_base answers a footprint in {0:?}, where base_state gives it in \
+         {MOBILE_ROBOT_FRAME:?}"
     )]
     FootprintFrame(String),
 
@@ -183,7 +184,7 @@ impl Base {
             return Err(BaseError::CannotDrive(forward));
         }
         let footprint = &answer.footprint;
-        if footprint.frame != ROBOT_FRAME {
+        if footprint.frame != MOBILE_ROBOT_FRAME {
             return Err(BaseError::FootprintFrame(footprint.frame.clone()));
         }
         let points: Vec<[f64; 2]> = footprint
@@ -442,7 +443,7 @@ pub(crate) mod tests {
                 rest_rate: 0.01,
             },
             footprint: ResponseDataFootprint {
-                frame: ROBOT_FRAME.to_string(),
+                frame: MOBILE_ROBOT_FRAME.to_string(),
                 timestamp: None,
                 points: [[0.22, -0.2], [0.22, 0.2], [-0.22, 0.2], [-0.22, -0.2]]
                     .iter()

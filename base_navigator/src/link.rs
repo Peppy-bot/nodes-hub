@@ -21,6 +21,7 @@ use control_core::latched_log::LatchedLog;
 use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::receiving::receive;
+use control_core::robot_tree::{MOBILE_ROBOT_FRAME, ODOMETRY_FRAME};
 use control_core::stream_window::StreamWindow;
 use control_core::sync::lock_ignoring_poison;
 use control_core::twist::PlanarTwist;
@@ -29,7 +30,6 @@ use peppygen::paired_topics::base::drive_states;
 use tokio::sync::watch;
 use tracing::{error, info};
 
-use crate::follow::{ODOMETRY_FRAME, ROBOT_FRAME};
 use crate::grid::GridSlot;
 use crate::lockstep::{Report, Reporter};
 
@@ -226,9 +226,9 @@ impl Link {
 /// One drive_states as the navigator takes it, or why it does not: its pose
 /// of the robot frame in odom and its twist on the floor plane.
 fn parse(message: &drive_states::Message) -> Result<DriveState, String> {
-    if message.frame != ODOMETRY_FRAME || message.child_frame != ROBOT_FRAME {
+    if message.frame != ODOMETRY_FRAME || message.child_frame != MOBILE_ROBOT_FRAME {
         return Err(format!(
-            "the pose of {:?} in {:?}, where drive_link gives {ROBOT_FRAME:?} in \
+            "the pose of {:?} in {:?}, where drive_link gives {MOBILE_ROBOT_FRAME:?} in \
              {ODOMETRY_FRAME:?}",
             message.child_frame, message.frame
         ));
