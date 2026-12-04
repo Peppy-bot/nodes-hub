@@ -30,17 +30,18 @@ node does not take stops it at its start, the error naming the parameter.
 
 ## The lidar and the odometry
 
-The node maps with one 2-D lidar fixed to the base, as slam_toolbox and AMCL read a
-laser's pose once. The lidar's name is the id that the node's copy wrote for the instance
-its `lidar` link binds, or that instance's id outside a copy; an instance id that names no
-lidar of the node's copy fails the node's start. At the first scan of a frame,
-`describe_sensors` must name the lidar a `lidar_2d` sensor whose `carried_by` is empty, of
-that frame, or the node stops naming the lidar; then `lookup_transform` places the frame
-in `base_footprint`, asked again at each scan until it answers. Until it answers, the node
-takes no scan, logs each failed lookup with its failure kind, and the members that need
-scans answer `resource_unavailable` naming that failure. A scan or a `base_states` counts
-as arrived no earlier than its timestamp, as a simulation's clock reaches the node on a
-topic of its own, behind the messages stamped on it.
+The node maps and localizes with one 2-D lidar of `lidar_2d` fixed to the base, and stops at
+its first scan from a lidar that a part carries, naming that lidar, while slam_toolbox and
+AMCL read a laser's pose once and go on. The lidar's name is the id that the node's copy
+wrote for the instance its `lidar` link binds, or that instance's id outside a copy; an
+instance id that names no lidar of the node's copy fails the node's start. At the first scan
+of a frame, `describe_sensors` must name the lidar a `lidar_2d` sensor whose `carried_by` is
+empty, of that frame, or the node stops naming the lidar; then `lookup_transform` places the
+frame in `base_footprint`, asked again at each scan until it answers. Until it answers, the
+node takes no scan, logs each failed lookup with its failure kind, and the members that need
+scans answer `resource_unavailable` naming that failure. A scan or a `base_states` counts as
+arrived no earlier than its timestamp, as a simulation's clock reaches the node on a topic
+of its own, behind the messages stamped on it.
 
 The node keeps `base_states` for the current odometry start and the one before it, back
 10 s from the newest, tf2's default cache time. It takes a scan once two measurements of
