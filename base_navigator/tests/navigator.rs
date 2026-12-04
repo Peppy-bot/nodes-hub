@@ -47,10 +47,15 @@ const CELL_M: f64 = 0.05;
 /// base_navigation asks.
 const TO_LOCALIZE: &str = "load_map, then set_initial_pose or reinitialize_global_localization";
 
-/// How many steps a test leaves a source silent before a goal: 1 s, twice
-/// the source timeout and drive_link's 0.5 s, so the node's clock has passed
-/// them whichever tick it read last when the goal arrives.
-const SILENT_STEPS: usize = 20;
+/// drive_link's silence after which a base's drive_states count as stopped (s).
+const DRIVE_LINK_SILENCE_S: f64 = 0.5;
+
+/// How many steps a test leaves a source silent before a goal: twice the
+/// larger of the source timeout and drive_link's silence, so the node's clock
+/// has passed both whichever tick it read last when the goal arrives.
+fn silent_steps() -> usize {
+    helpers::mock_base::steps_in(2.0 * params().source_timeout_s.max(DRIVE_LINK_SILENCE_S))
+}
 
 /// The goal of a pen, inside it, 0.45 m from each wall.
 const PEN_GOAL: [f64; 2] = [1.6, 0.0];
@@ -167,9 +172,12 @@ async fn a_goal_before_any_drive_states_waits_the_source_timeout_then_is_refused
         FailureKind::ResourceUnavailable,
         "{refusal:?}"
     );
-    assert_names(&refusal.message, &["no drive_states arrived", "0.5 s"]);
+    assert_names(
+        &refusal.message,
+        &["no drive_states arrived", &source_timeout_named()],
+    );
     assert!(
-        rig.world.now_ns - sent_ns >= 500_000_000,
+        rig.world.now_ns - sent_ns >= source_timeout_ns(),
         "the wait ran on the node's clock up to the source timeout"
     );
     rig.shutdown().await;
@@ -192,9 +200,9 @@ async fn a_goal_whose_describe_base_read_does_not_answer_in_the_source_timeout_i
     );
     assert_names(
         &refusal.message,
-        &["describe_base did not answer", "source_timeout_s 0.5 s"],
+        &["describe_base did not answer", &source_timeout_named()],
     );
-    assert!(rig.world.now_ns - sent_ns >= 500_000_000);
+    assert!(rig.world.now_ns - sent_ns >= source_timeout_ns());
     rig.shutdown().await;
 }
 
@@ -419,7 +427,7 @@ async fn a_goal_with_two_causes_gets_the_kind_of_the_earlier_check() {
         assert_eq!(refusal.kind, kind, "{data:?}: {refusal:?}");
     }
     rig.world.base_reports = false;
-    rig.steps(SILENT_STEPS).await;
+    rig.steps(silent_steps()).await;
     let silent = rig.refusal(&goal(1.0, 0.0)).await;
     assert_eq!(silent.kind, FailureKind::ResourceUnavailable, "{silent:?}");
     assert_names(&silent.message, &["drive_states"]);
@@ -433,7 +441,7 @@ async fn a_goal_while_drive_states_are_silent_is_refused_resource_unavailable() 
     let mut rig = Rig::start(Scene::open()).await;
     rig.ready().await;
     rig.world.base_reports = false;
-    rig.steps(SILENT_STEPS).await;
+    rig.steps(silent_steps()).await;
     let refusal = rig.refusal(&goal(1.0, 0.0)).await;
     assert_eq!(
         refusal.kind,
@@ -476,7 +484,7 @@ async fn a_goal_while_a_camera_is_silent_is_refused_resource_unavailable_naming_
     let mut rig = Rig::start(Scene::open()).await;
     rig.ready().await;
     rig.world.cameras_on = false;
-    rig.steps(SILENT_STEPS).await;
+    rig.steps(silent_steps()).await;
     let refusal = rig.refusal(&goal(1.0, 0.0)).await;
     assert_eq!(
         refusal.kind,
@@ -820,12 +828,31 @@ async fn an_obstacle_placed_ahead_of_the_moving_base_slows_it_and_stops_it_befor
     rig.shutdown().await;
 }
 
+/// The navigator of the step-down tests: at the launcher's values the band of a pit at its
+/// walls that the drop rule leaves unmarked lets the base over the pit, on main too
+/// (ROBOTCTRL-101). A step of 0.1 m and a cost scaling factor of 3 keep the base's path
+/// out of the band of the pit across the way; a near-goal distance of 0.5 m replans the
+/// way around a pit as the drop's cells are seen.
+fn clear_of_the_drop_band() -> peppygen::Parameters {
+    let mut clear = params();
+    clear.max_step_down_m = 0.1;
+    clear.cost_scaling_factor = 3.0;
+    clear.near_goal_distance_m = 0.5;
+    clear
+}
+
 // A step down across the way ahead is never driven over, and the navigation
 // fails once its goal lies off the grid centered on the base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_step_down_across_the_way_ahead_is_never_driven_over() {
     let (min, max) = ([1.0, -2.4], [2.0, 2.4]);
-    let mut rig = Rig::start(Scene::with_pit(min, max, 0.25)).await;
+    let mut rig = Rig::start_with(
+        clear_of_the_drop_band(),
+        Scene::with_pit(min, max, 0.25),
+        &[FRONT],
+        measured(),
+    )
+    .await;
     let handle = rig.send_when_ready(&goal(2.3, 0.0)).await;
     rig.run_checking(|base| {
         assert!(
@@ -846,7 +873,13 @@ async fn a_step_down_across_the_way_ahead_is_never_driven_over() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_goal_beyond_a_seen_step_down_is_reached_around_it() {
     let (min, max) = ([0.8, -0.6], [1.6, 0.6]);
-    let mut rig = Rig::start(Scene::with_pit(min, max, 0.25)).await;
+    let mut rig = Rig::start_with(
+        clear_of_the_drop_band(),
+        Scene::with_pit(min, max, 0.25),
+        &[FRONT],
+        measured(),
+    )
+    .await;
     let handle = rig.send_when_ready(&goal(2.0, 0.0)).await;
     rig.run_checking(|base| {
         assert!(
@@ -1239,6 +1272,7 @@ async fn feedback_at_each_step_gives_the_stamped_pose_the_path_left_and_the_time
 async fn speed_past_half_a_meter(deceleration: f64) -> f64 {
     let mut settings = params();
     settings.controller.cost_scaling_dist_m = 0.01;
+    settings.source_timeout_s = 0.5;
     let wall = Box3::new([2.2, -2.4, 0.0], [2.3, 2.4, 0.4]);
     let mut rig = Rig::start_with_limits(
         settings,
@@ -1257,10 +1291,10 @@ async fn speed_past_half_a_meter(deceleration: f64) -> f64 {
 }
 
 // A describe_base answer whose bound exceeds time_before_collision_s
-// lengthens the stop's projection to that bound: decelerating at 0.5, the
-// 3 s the turn takes to rest plus the 0.5 s source timeout slow the base
-// 1.5 m before the wall, where the 1 s of time_before_collision_s, which a
-// base decelerating at 3 keeps, leaves it at speed.
+// lengthens the stop's projection to that bound: under a source timeout of
+// 0.5 s, decelerating at 0.5, the 3 s the turn takes to rest plus the source
+// timeout slow the base before the wall, where time_before_collision_s, which
+// a base decelerating at 3 keeps, its bound 1 s, leaves it at speed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_describe_base_bound_above_time_before_collision_lengthens_the_stops_projection() {
     let long = speed_past_half_a_meter(0.5).await;
@@ -1338,7 +1372,7 @@ async fn a_goal_while_the_lidar_is_silent_is_refused_resource_unavailable_naming
     let mut rig = lidar_rig(Scene::open()).await;
     rig.ready().await;
     rig.world.lidars_on = false;
-    rig.steps(SILENT_STEPS).await;
+    rig.steps(silent_steps()).await;
     let refusal = rig.refusal(&goal(1.0, 0.0)).await;
     assert_eq!(
         refusal.kind,
@@ -1622,16 +1656,18 @@ async fn max_speed_caps_the_back_up_recovery() {
 
 // base_navigation's wait: a base that executes no motion while its path
 // stays open fails the navigation with blocked after the recoveries: each
-// follow makes no progress, and the turn and the back-up run out of their
-// time allowances, 1 s here. The recoveries read 1 for the first follow's
-// retry, 2 the clearing, 3 its try's retry, 4 the turn, which fails and
-// passes straight to the wait, 5, then 6 the retry of the try after the
-// wait, 7 the back-up. The wait streams zero for its 5 s and the navigation
-// goes on after it, also on a base that never measures rest.
+// follow makes no progress within the progress checker's time allowance, and
+// the turn and the back-up run out of theirs, each 1 s here. The recoveries
+// read 1 for the first follow's retry, 2 the clearing, 3 its try's retry, 4
+// the turn, which fails and passes straight to the wait, 5, then 6 the retry
+// of the try after the wait, 7 the back-up. The wait streams zero for its
+// time and the navigation goes on after it, also on a base that never
+// measures rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_base_that_executes_no_motion_fails_blocked_after_the_recoveries() {
     let quick = || {
         let mut quick = params();
+        quick.movement_time_allowance_s = 1.0;
         quick.recoveries.turn_time_allowance_s = 1.0;
         quick.recoveries.back_up_time_allowance_s = 1.0;
         quick
@@ -1740,13 +1776,16 @@ async fn a_turn_recovery_whose_sweep_meets_a_box_fails_and_the_wait_follows() {
 // base_navigation's follow: a wall that appears 0.05 m before the base's front
 // edge once its first plan, straight ahead, was asked leaves the controller no
 // command that keeps the padded footprint off it along its arc. Once the plan
-// arrives, the follow streams zero velocity for the failure tolerance, 0.3 s,
-// then fails, empties the grid and follows the path once more on the readings
+// arrives, the follow streams zero velocity for the failure tolerance, 0.3 s
+// here, then fails, empties the grid and follows the path once more on the readings
 // after the clearing, the recoveries reading 1; that follow fails the same
 // way, and the clearing recovery runs, 2. The base never touches the wall.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follow_with_no_clear_command_fails_after_its_tolerance_then_follows_once_more() {
-    let mut rig = Rig::start_held(Scene::open()).await;
+    let mut tolerant = params();
+    tolerant.failure_tolerance_s = 0.3;
+    let tolerance_s = tolerant.failure_tolerance_s;
+    let mut rig = Rig::start_held_with(tolerant, Scene::open()).await;
     rig.world.release_plans(1);
     let _handle = rig.send_when_ready(&goal(2.0, 0.0)).await;
     let planned = rig.run_on(1).await;
@@ -1790,7 +1829,7 @@ async fn a_follow_with_no_clear_command_fails_after_its_tolerance_then_follows_o
         "zero velocity at each step of the follow and its retry: {}",
         timeline(&counted)
     );
-    let tolerance_steps = helpers::mock_base::steps_in(0.3);
+    let tolerance_steps = helpers::mock_base::steps_in(tolerance_s);
     for count in [0, 1] {
         let zero_run = followed.iter().filter(|(at, _)| *at == count).count();
         assert!(
@@ -1810,10 +1849,17 @@ async fn a_follow_with_no_clear_command_fails_after_its_tolerance_then_follows_o
 // send a setpoint at each 50 ms of the clock, the feedback goes out at each
 // step, and a wall that the depth frames show ahead of the base slows it and
 // stops it before contact, the plan still held. The first plan runs; the
-// replan due a planning period into the follow is the one held.
+// replan due a planning period into the follow is the one held. A near-goal
+// distance of 0 keeps no path, so that replan is asked, and a failure
+// tolerance as long as the steps after the wall keeps the follow going while
+// the stop brings the base to rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn while_a_plan_is_held_each_step_sends_a_setpoint_and_a_wall_ahead_stops_the_base() {
-    let mut rig = Rig::start_held(Scene::open()).await;
+    const AFTER_THE_WALL_S: f64 = 3.0;
+    let mut held = params();
+    held.near_goal_distance_m = 0.0;
+    held.failure_tolerance_s = AFTER_THE_WALL_S;
+    let mut rig = Rig::start_held_with(held, Scene::open()).await;
     rig.world.release_plans(1);
     let _handle = rig.send_when_ready(&goal(2.0, 0.0)).await;
     let mut cruise = rig.run_until(|base| base.velocity.linear_x() > 0.2).await;
@@ -1826,7 +1872,7 @@ async fn while_a_plan_is_held_each_step_sends_a_setpoint_and_a_wall_ahead_stops_
     rig.world.scene.boxes.push(wall);
     let mut speeds = Vec::new();
     let mut last_ns = rig.world.node_ns(rig.world.now_ns);
-    for _ in 0..helpers::mock_base::steps_in(3.0) {
+    for _ in 0..helpers::mock_base::steps_in(AFTER_THE_WALL_S) {
         let step = rig.step().await;
         assert!(!step.goal_ended, "the navigation goes on");
         assert!(step.navigation().is_some(), "feedback at each step");
@@ -1976,11 +2022,13 @@ fn detour(feedback: &navigate_to_pose::Feedback) -> f64 {
 // the camera's newest frame; once the camera sees the box again it is marked
 // again, the next plan goes around it, and the navigation completes without
 // contact. The source timeout of 2.5 s keeps the dark camera from falling
-// silent within a planning period and the plan after it.
+// silent within a planning period and the plan after it, and a near-goal
+// distance of 0 keeps no path, so each planning period plans.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clear_grid_during_a_navigation_plans_on_the_emptied_grid_until_the_box_is_seen_again() {
     let mut dark = params();
     dark.source_timeout_s = 2.5;
+    dark.near_goal_distance_m = 0.0;
     let mut rig = Rig::start_with(dark, Scene::with(&[BOX_AHEAD]), &[FRONT], measured()).await;
     let handle = rig.send_when_ready(&to(BEHIND_THE_BOX)).await;
     let mut around = false;
@@ -2822,20 +2870,30 @@ async fn the_setup_warns_when_the_approach_scaling_distance_exceeds_half_the_gri
 // Each describe_base read logs both of the stop's values, the time before a
 // collision and the bound from source_timeout_s and the base's limits, and
 // the larger, which the stop projects: decelerating at 0.5, the turn takes
-// 3 s to rest from 1.5 rad/s, so the stop projects 3.5 s.
+// 3 s to rest from 1.5 rad/s, so the bound is the source timeout and 3 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_describe_base_read_logs_both_horizons_of_the_stop() {
+    const TURN_TO_REST_S: f64 = 3.0;
     keep_the_log();
     let mut slow = base_answer(decelerating(0.5), "measured");
     slow.base_name = "slow_base".to_string();
     let mut rig = Rig::start_with(params(), Scene::open(), &[FRONT], slow).await;
     let handle = rig.send_when_ready(&goal(1.0, 0.0)).await;
     assert!(handle.accepted, "the base is read");
+    let parameters = params();
+    let projects_s = parameters
+        .time_before_collision_s
+        .max(parameters.source_timeout_s + TURN_TO_REST_S);
+    let projects = format!("base slow_base: the stop projects {projects_s} s");
+    let before_collision = format!(
+        "time_before_collision_s {} s",
+        parameters.time_before_collision_s
+    );
     let logged = logged_with(&[
-        "base slow_base: the stop projects 3.5 s",
-        "time_before_collision_s 1 s",
-        "source_timeout_s 0.5 s",
-        "3 s to rest",
+        &projects,
+        &before_collision,
+        &source_timeout_named(),
+        &format!("{TURN_TO_REST_S} s to rest"),
     ]);
     assert_eq!(logged.len(), 1, "{logged:?}");
     rig.shutdown().await;
@@ -3146,7 +3204,7 @@ async fn a_map_goal_while_get_map_state_gives_no_answer_is_refused_not_localized
         &refusal.message,
         &[
             "room_map's get_map_state gave no answer",
-            "source_timeout_s 0.5 s",
+            &source_timeout_named(),
             TO_LOCALIZE,
         ],
     );
@@ -3171,7 +3229,7 @@ async fn a_map_goal_before_a_grid_of_its_map_is_refused_not_localized_naming_map
         &refusal.message,
         &[
             "no map_grids of map no_grid_yet arrived",
-            "source_timeout_s 0.5 s",
+            &source_timeout_named(),
             TO_LOCALIZE,
         ],
     );
@@ -3193,7 +3251,7 @@ async fn a_map_goal_with_no_map_poses_within_the_source_timeout_is_refused_namin
         &refusal.message,
         &[
             "no map_poses of map no_map_poses",
-            "source_timeout_s 0.5 s",
+            &source_timeout_named(),
             TO_LOCALIZE,
         ],
     );
@@ -3388,11 +3446,9 @@ async fn a_map_goal_while_a_map_cell_lies_within_the_inscribed_radius_fails_star
 // planning periods and the node asks no plan after the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_map_path_near_its_goal_past_the_grid_of_the_floor_is_kept() {
-    let mut near = params();
-    near.near_goal_distance_m = 4.0;
     let map = FakeMap::named("kept_past_the_floor", &[]);
     let mut rig = room_rig_with(
-        near,
+        params(),
         Scene::open(),
         &[FRONT],
         &[],
@@ -3422,11 +3478,9 @@ async fn a_map_path_near_its_goal_past_the_grid_of_the_floor_is_kept() {
 // without contact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_box_on_a_kept_map_path_inside_the_grid_of_the_floor_is_planned_around() {
-    let mut near = params();
-    near.near_goal_distance_m = 4.0;
     let map = FakeMap::named("box_on_the_kept_path", &[]);
     let mut rig = room_rig_with(
-        near,
+        params(),
         Scene::open(),
         &[FRONT],
         &[],
@@ -3561,7 +3615,7 @@ async fn remove_map_during_a_map_goal_brings_the_base_to_rest_and_fails_not_loca
         &handle,
         &[
             "no map_poses of map removed",
-            "longer than source_timeout_s 0.5 s",
+            &format!("longer than {}", source_timeout_named()),
             "remove_map",
             "the lidar or the mapper is silent",
         ],

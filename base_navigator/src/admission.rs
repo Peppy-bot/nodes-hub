@@ -689,7 +689,7 @@ mod tests {
         let (_, reads) = watch::channel(read);
         let mut live = grid();
         let reading_ns = if c.silent_sensor {
-            NOW_NS - 500_000_001
+            NOW_NS - config().stop.source_timeout_ns() - 1
         } else {
             NOW_NS
         };

@@ -954,9 +954,19 @@ mod tests {
     use navigation_core::planner::plan;
 
     use crate::base::tests::base;
-    use crate::config::tests::config;
+    use crate::config::tests::parameters;
 
     const STEP_NS: i64 = 50_000_000;
+
+    /// The navigator of these tests: the tests' parameters with a near-goal distance of
+    /// 0.5 m, short of [`goal`], so each planning period plans, and a failure tolerance of
+    /// 0.3 s, so a follow streams zero velocity for some steps before it fails.
+    fn config() -> NavigatorConfig {
+        let mut tries = parameters();
+        tries.near_goal_distance_m = 0.5;
+        tries.failure_tolerance_s = 0.3;
+        NavigatorConfig::parse(&tries).expect("the tests' parameters")
+    }
 
     /// The goal of every navigation here, 1.5 m ahead of the start.
     fn goal() -> PlanarPose {

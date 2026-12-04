@@ -353,6 +353,16 @@ pub fn params() -> peppygen::Parameters {
         .expect("tests/parameters.json gives every parameter")
 }
 
+/// The source timeout of [`params`], as the node's messages name it.
+pub fn source_timeout_named() -> String {
+    format!("source_timeout_s {} s", params().source_timeout_s)
+}
+
+/// The source timeout of [`params`] on the rig's clock (ns).
+pub fn source_timeout_ns() -> i64 {
+    (params().source_timeout_s * 1e9).round() as i64
+}
+
 /// A time of the rig's clock (ns) as a wire time.
 pub fn wire(time_ns: i64) -> SystemTime {
     Stamp::from_nanos(u64::try_from(time_ns).expect("a time of the rig's clock")).time()
@@ -1526,7 +1536,12 @@ impl Rig {
     /// [`Rig::start`] with the plans held: no plan starts until the test
     /// releases it.
     pub async fn start_held(scene: Scene) -> Self {
-        let mut rig = Self::booted_with(params(), scene, &[FRONT], &[], 0, Plans::Held).await;
+        Self::start_held_with(params(), scene).await
+    }
+
+    /// [`Rig::start_held`] on the navigator `params`.
+    pub async fn start_held_with(params: peppygen::Parameters, scene: Scene) -> Self {
+        let mut rig = Self::booted_with(params, scene, &[FRONT], &[], 0, Plans::Held).await;
         rig.first_step(measured()).await;
         rig
     }

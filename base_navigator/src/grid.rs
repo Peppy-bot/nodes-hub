@@ -434,8 +434,9 @@ pub(crate) mod tests {
         assert_eq!(grid.silent_sensors(0), [0]);
         grid.insert_depth_frame(0, &[], PlanarPose::IDENTITY, sensor_on_base(), range(), 0)
             .expect("source 0");
-        assert!(grid.silent_sensors(500_000_000).is_empty());
-        assert_eq!(grid.silent_sensors(500_000_001), [0]);
+        let timeout_ns = config().stop.source_timeout_ns();
+        assert!(grid.silent_sensors(timeout_ns).is_empty());
+        assert_eq!(grid.silent_sensors(timeout_ns + 1), [0]);
     }
 
     /// Whether the occupancy of `grid` holds a cell at `point` in odom.

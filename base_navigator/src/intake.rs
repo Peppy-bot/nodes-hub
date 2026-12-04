@@ -661,13 +661,14 @@ mod tests {
         f64::from(RAY_TIME_S) * (RAYS - 1) as f64
     }
 
-    /// The intake of a lidar 0.32 m above the robot frame's origin, heading along it, while
-    /// the base turns [`SWEEP_TURN_RAD`] in place over one sweep.
+    /// The intake of a lidar 0.222 m above the robot frame's origin, as the botshare
+    /// base's lidar_frame stands, heading along it, while the base turns
+    /// [`SWEEP_TURN_RAD`] in place over one sweep.
     fn lidar_intake() -> Intake {
         let mount = TransformRecord::new(
             ROBOT_FRAME,
             LIDAR_FRAME,
-            [0.0, 0.0, 0.32],
+            [0.0, 0.0, 0.222],
             [0.0, 0.0, 0.0, 1.0],
         );
         let odometry = [

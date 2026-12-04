@@ -45,7 +45,7 @@
     "loop_match_minimum_chain_size": 3
   },
   "matching_limits": {
-    "position_std_m": 0.1,
+    "position_std_m": 0.2,
     "orientation_std_rad": 0.1
   },
   "search_limits": {
