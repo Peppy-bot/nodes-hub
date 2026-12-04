@@ -1,8 +1,9 @@
 //! The planning scene's members on the wire: the requests of apply_collision_objects and
 //! apply_attached_collision_object in the terms of motion_planning_core, whose
-//! `PlanningScene` decides every rule of them, each object placed in the root of its frame's
-//! chain, the robot frame's for an object that names no frame, at its timestamp and in the
-//! robot frame at the latest time, and the scene as get_planning_scene answers it.
+//! `PlanningScene` decides every rule of them, each object placed on the floor, in the frame
+//! that holds it still across a move of the robot, at its timestamp, the robot frame's for an
+//! object that names no frame, and in the map's frame at the latest time, and the scene as
+//! get_planning_scene answers it.
 
 use std::time::SystemTime;
 
@@ -42,17 +43,17 @@ pub enum ObjectRead {
     },
 }
 
-/// An entry of apply_collision_objects as the scene applies it, its object in the robot
-/// frame, and, for an add or a move, where it places the object in the root of its frame's
-/// chain, the frame that holds still across a move of the robot.
+/// An entry of apply_collision_objects as the scene applies it, its object in the map's
+/// frame, and, for an add or a move, where it places the object on the floor, in the frame
+/// that holds it still across a move of the robot.
 pub struct ObjectEntry {
     pub request: ObjectRequest,
-    pub in_root: Option<Stamped<Pose>>,
+    pub on_floor: Option<Stamped<Pose>>,
 }
 
 /// What places an object's pose of apply_collision_objects, in the frame it names at its
-/// timestamp: in the root of that frame's chain, stamped there at the latest time, and in the
-/// robot frame; the planner's tree.
+/// timestamp: on the floor, stamped there at the latest time, and in the map's frame; the
+/// planner's tree.
 pub type ObjectPlacer<'p> =
     dyn Fn(&Stamped<Pose>) -> Result<(Stamped<Pose>, Pose), PlaceError> + 'p;
 
@@ -91,16 +92,16 @@ pub fn read_objects(
         .map_err(RequestError::Rejected)
 }
 
-/// The entries `read`, in order, each pose of an add or a move placed by `place` in the root of
-/// its frame's chain at its timestamp and in the robot frame; or the failure of the first
-/// placement `place` cannot make, naming its object.
+/// The entries `read`, in order, each pose of an add or a move placed by `place` on the floor
+/// at its timestamp and in the map's frame; or the failure of the first placement `place`
+/// cannot make, naming its object.
 pub fn place_objects(
     read: Vec<ObjectRead>,
     place: &ObjectPlacer,
 ) -> Result<Vec<ObjectEntry>, UnplacedObjects> {
     let placed = |id: &str, pose: &Stamped<Pose>| {
         place(pose)
-            .map(|(in_root, in_robot)| (in_root, Isometry3::from(in_robot)))
+            .map(|(on_floor, in_map)| (on_floor, Isometry3::from(in_map)))
             .map_err(|error| UnplacedObjects {
                 ids: vec![id.to_string()],
                 error: Box::new(error),
@@ -110,22 +111,22 @@ pub fn place_objects(
         .map(|read| {
             Ok(match read {
                 ObjectRead::Add { id, pose, shapes } => {
-                    let (in_root, pose) = placed(&id, &pose)?;
+                    let (on_floor, pose) = placed(&id, &pose)?;
                     ObjectEntry {
                         request: ObjectRequest::Add { id, pose, shapes },
-                        in_root: Some(in_root),
+                        on_floor: Some(on_floor),
                     }
                 }
                 ObjectRead::Move { id, pose } => {
-                    let (in_root, pose) = placed(&id, &pose)?;
+                    let (on_floor, pose) = placed(&id, &pose)?;
                     ObjectEntry {
                         request: ObjectRequest::Move { id, pose },
-                        in_root: Some(in_root),
+                        on_floor: Some(on_floor),
                     }
                 }
                 ObjectRead::Remove { id } => ObjectEntry {
                     request: ObjectRequest::Remove { id },
-                    in_root: None,
+                    on_floor: None,
                 },
             })
         })
