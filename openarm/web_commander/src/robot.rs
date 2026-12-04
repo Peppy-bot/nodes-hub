@@ -4,7 +4,7 @@
 //! on a differential base. A robot that stands on a
 //! mobile base also gets the panel's drive controls ([`drives_a_base`]).
 
-use robot_description::{Body, NoDifferentialBase, NodeArms, RobotDescription};
+use robot_description::{Body, NoDifferentialBase, NodeArms, RobotDescription, TWO_ARM_LIMBS};
 use srs_model::ARM_DOF;
 
 /// The arms this node drives.
@@ -12,10 +12,8 @@ pub const ARMS: usize = 2;
 
 /// This node's arms, in place order, each by the link ids of the pairing slots this node
 /// serves the arm and its gripper on: the names the wire carries.
-pub const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(
-    [("left_arm", "left_gripper"), ("right_arm", "right_gripper")],
-    &[Body::Fixed, Body::LiftOnDifferentialBase],
-);
+pub const LIMBS: NodeArms<ARM_DOF, ARMS> =
+    NodeArms::new(TWO_ARM_LIMBS, &[Body::Fixed, Body::LiftOnDifferentialBase]);
 
 /// Whether the robot of `description` stands on a mobile base the panel drives: a
 /// differential base, whose wheels are the two continuous joints that no group of its

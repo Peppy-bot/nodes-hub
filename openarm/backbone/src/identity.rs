@@ -11,18 +11,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arm_control_core::robot::{ARMS, LIMB_NAMES};
+use arm_control_core::robot::ARMS;
 use control_core::asking;
 use peppygen::NodeRunner;
 use peppygen::consumed_services::robot_identity::{get_description, get_identity};
-use robot_description::{Body, Driven, NodeArms};
+use robot_description::{Body, Driven, NodeArms, TWO_ARM_LIMBS};
 use srs_model::ARM_DOF;
 
 use crate::node::NodeError;
 
 /// This backbone's arms, arm_control_core's on a fixed body, as an OpenArm's stand on
 /// its table.
-const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(LIMB_NAMES, &[Body::Fixed]);
+const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(TWO_ARM_LIMBS, &[Body::Fixed]);
 
 /// How long the initializer may take to answer each question: the description carries
 /// the collision meshes.
