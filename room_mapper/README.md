@@ -65,7 +65,9 @@ frame is the odometry frame where mapping started. Maps are saved by name in
 - A call takes the scans that arrive at the node after it, as slam_toolbox and AMCL take
   the next scan they receive.
 - Mapping runs slam_toolbox's synchronous mapping on each scan after `start_mapping`; the
-  base is localized while it runs.
+  base is localized while it runs. `remove_map` of the map being built ends mapping and
+  discards that map, leaving no map loaded, as slam_toolbox's reset discards the map it
+  builds (slam_toolbox 2.10.0 src/slam_toolbox_common.cpp:1380-1400).
 - `set_initial_pose` waits for the first scan after the call in the odometry it was called
   in, carries the target from its timestamp, or from the call, by that odometry, and starts
   slam_toolbox's localization at the match within the search. A second call waits for the
@@ -126,16 +128,17 @@ peppy node build
 
 `cargo test` runs the unit tests and the harness tests: `tests/room_map.rs` (a map built
 while a mock base drives a drawn room, saved, listed and loaded; `start_mapping`'s
-refusals; commanded odometry; start_mapping before the lidar's place is known; a new
-map's grid with no cell until its first scan; each grid's `map_load_timestamp` across
-loads, a mapping and a `remove_map`; a lidar that a part carries; `describe_base` asked
-again until it answers), `tests/refusals.rs` (each member's refusals: no map, targets no
-member takes, a waiting set_initial_pose, mapping running, commanded odometry, a silent
-base, a `describe_base` that does not answer after the odometry starts over, and a
-`describe_base` answer the node refuses) and `tests/localization.rs` (`set_initial_pose`'s
-match and refusals, a second call, no scan within the source timeout, `get_map_state`'s
-flags, `map` to `odom` across an odometry that starts over, and a node whose timeouts lie
-past its clock's range), on the rig of `tests/common`.
+refusals; commanded odometry; start_mapping before the lidar's place is known; a new map's
+grid with no cell until its first scan; each grid's `map_load_timestamp` across loads, a
+mapping and a `remove_map`; a mapping that `remove_map` ends; a lidar that a part carries;
+`describe_base` asked again until it answers), `tests/refusals.rs` (each member's
+refusals: no map, targets no member takes, a waiting set_initial_pose, mapping running,
+commanded odometry, a silent base, a `describe_base` that does not answer after the
+odometry starts over, and a `describe_base` answer the node refuses) and
+`tests/localization.rs` (`set_initial_pose`'s match and refusals, a second call, no scan
+within the source timeout, `get_map_state`'s flags, `map` to `odom` across an odometry
+that starts over, and a node whose timeouts lie past its clock's range), on the rig of
+`tests/common`.
 
 `tests/recorded_drives.rs` runs on a developer's machine alone (`cargo test -- --ignored`):
 it replays a lidar recording of Waldo's from ros_reference's recording cache through the

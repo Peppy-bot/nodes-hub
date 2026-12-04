@@ -1,14 +1,15 @@
 //! room_map:v1's maps over the wire, on the rig of `common`: a map built while the base
 //! drives is saved, listed and loaded; the saved maps list by name, and removing the loaded
-//! map unloads it; map_grids carries the loaded map's grid; a ray that ends on the base's
-//! own body marks nothing; start_mapping refuses in room_map's order; a base whose odometry
-//! is commanded is refused; start_mapping is refused until the lidar's place on the base is
-//! known; a new map's grid has no cell until its first scan; map_grids carries when its map
-//! was loaded; a lidar that a part carries stops the node; and describe_base is asked again
-//! until it answers.
+//! map unloads it; removing the map being built ends its mapping and discards it; map_grids
+//! carries the loaded map's grid; a ray that ends on the base's own body marks nothing;
+//! start_mapping refuses in room_map's order; a base whose odometry is commanded is
+//! refused; start_mapping is refused until the lidar's place on the base is known; a new
+//! map's grid has no cell until its first scan; map_grids carries when its map was loaded;
+//! a lidar that a part carries stops the node; and describe_base is asked again until it
+//! answers.
 
 use peppygen::consumed_services::transform_lookup::lookup_transform;
-use peppygen::fixtures::emitted_topics::room_map::map_grids;
+use peppygen::fixtures::emitted_topics::room_map::{map_grids, map_poses};
 use peppygen::fixtures::exposed_services::room_map::{
     finish_mapping, get_map_state, list_maps, load_map, remove_map, start_mapping,
 };
@@ -206,6 +207,60 @@ async fn the_saved_maps_list_by_name_and_removing_the_loaded_map_unloads_it() {
         remove_map::FailureKind::Rejected
     );
     assert_eq!(listed(&rig).await, ["attic", "zoo"]);
+}
+
+// remove_map of the map being built ends its mapping and discards the map, as slam_toolbox's
+// reset discards the map it builds (slam_toolbox 2.10.0 src/slam_toolbox_common.cpp:1380-1400):
+// no map is loaded, no saved map has its name, the first map_poses after it is of the next
+// mapping, whichever mapping takes the scan after the removal, and a mapping of the removed
+// map's name starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_the_map_being_built_ends_its_mapping_and_discards_it() {
+    let mut rig = Rig::mapped_and_loaded("remove_building").await;
+    rig.start_mapping("kitchen").await.expect("mapping starts");
+    rig.scan().await;
+    rig.wait_for_scans(1).await;
+    let remove = |name: &str| remove_map::RequestData {
+        map_name: name.into(),
+    };
+    remove_map::poll(&rig.harness, &remove("kitchen"), WIRE)
+        .await
+        .expect("the map being built is removed");
+    let removed = at(rig.now_s.get());
+    let state = get_map_state::poll(&rig.harness, WIRE)
+        .await
+        .expect("a state");
+    assert!(
+        state.map.is_none() && !state.mapping && !state.localized,
+        "{state:?}"
+    );
+    assert_eq!(listed(&rig).await, ["lab"]);
+    rig.scan().await;
+    rig.start_mapping("pantry")
+        .await
+        .expect("a new mapping starts");
+    rig.scan().await;
+    let first = first_after(
+        async || {
+            rig.harness
+                .emitted
+                .room_map_map_poses
+                .next()
+                .await
+                .ok()
+                .flatten()
+        },
+        |pose: &map_poses::Message| pose.timestamp,
+        removed,
+    )
+    .await;
+    assert_eq!(first.map_name, "pantry", "{first:?}");
+    remove_map::poll(&rig.harness, &remove("pantry"), WIRE)
+        .await
+        .expect("the next map being built is removed");
+    rig.start_mapping("kitchen")
+        .await
+        .expect("a mapping of the removed map's name starts");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

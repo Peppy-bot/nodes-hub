@@ -91,7 +91,10 @@ async fn with_no_map_loaded_the_members_that_need_one_are_refused() {
         finish_mapping::poll(&rig.harness, WIRE).await
     );
     assert_eq!(kind, "AttemptFailed", "{message}");
-    assert!(message.contains("holds no scan"), "{message}");
+    assert!(
+        message.contains("holds no scan") && message.contains("remove_map of its name ends it"),
+        "{message}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -224,7 +227,10 @@ async fn while_mapping_runs_the_members_of_a_saved_map_are_refused() {
     ];
     for (kind, message) in refusals {
         assert_eq!(kind, "PreconditionFailed", "{message}");
-        assert!(message.contains("mapping runs"), "{message}");
+        assert!(
+            message.contains("mapping runs") && message.contains("with remove_map"),
+            "{message}"
+        );
     }
 }
 

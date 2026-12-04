@@ -37,6 +37,10 @@ pub enum Refusal {
     Extrapolation(String),
 }
 
+/// The end of each failure of finish_mapping: mapping goes on, and how to end it.
+const MAPPING_GOES_ON: &str =
+    "mapping goes on, and remove_map of its name ends it and discards its map";
+
 /// The loaded map, with when it was loaded (ns, wall clock), map_grids' map_load_timestamp.
 enum Loaded {
     None,
@@ -337,7 +341,9 @@ impl RoomState {
     pub fn refuse_mapping(&self) -> Result<(), Refusal> {
         match self.loaded {
             Loaded::Building { .. } => Err(Refusal::PreconditionFailed(
-                "mapping runs: finish it with finish_mapping first".to_string(),
+                "mapping runs: finish it with finish_mapping, or end it and discard its map \
+                 with remove_map"
+                    .to_string(),
             )),
             _ => Ok(()),
         }
@@ -434,21 +440,20 @@ impl RoomState {
             .finish(*mapping_start_unix_ns, self.settings.localization)
             .map_err(|e| {
                 Refusal::AttemptFailed(match e {
-                    FinishError::Grid(error) => format!("{error}; mapping goes on"),
-                    FinishError::Localization { error, .. } => {
-                        format!("the map's localization does not start ({error}); mapping goes on")
-                    }
+                    FinishError::Grid(error) => format!("{error}; {MAPPING_GOES_ON}"),
+                    FinishError::Localization { error, .. } => format!(
+                        "the map's localization does not start ({error}); {MAPPING_GOES_ON}"
+                    ),
                 })
             })?;
         let Some((map, localization)) = finished else {
-            return Err(Refusal::AttemptFailed(
+            return Err(Refusal::AttemptFailed(format!(
                 "the map holds no scan: drive the base so its lidar sees the room, then \
-                 finish; mapping goes on"
-                    .to_string(),
-            ));
+                 finish; {MAPPING_GOES_ON}"
+            )));
         };
         self.store.save(name, &map).map_err(|e| {
-            Refusal::AttemptFailed(format!("the map was not saved ({e}); mapping goes on"))
+            Refusal::AttemptFailed(format!("the map was not saved ({e}); {MAPPING_GOES_ON}"))
         })?;
         let (name, load_unix_ns) = (name.clone(), *load_unix_ns);
         let object = object_of(&name, &map.summary());
@@ -479,8 +484,16 @@ impl RoomState {
     }
 
     /// remove_map, its name parsed. Removing the loaded map unloads it: no map is loaded,
-    /// no estimate stays, and a search ends.
+    /// no estimate stays, and a search ends. Removing the map being built ends mapping and
+    /// discards that map, as slam_toolbox's reset discards the map it builds (slam_toolbox
+    /// 2.10.0 src/slam_toolbox_common.cpp:1380-1400); a saved map of its name stays.
     pub fn remove_map(&mut self, name: &MapName) -> Result<(), Refusal> {
+        if matches!(&self.loaded, Loaded::Building { name: building, .. } if building == name) {
+            self.loaded = Loaded::None;
+            self.forget_estimate();
+            info!("remove_map: mapping of map {name} ended and its map discarded");
+            return Ok(());
+        }
         self.refuse_unsaved_name(name)?;
         let loaded =
             self.loaded_name() == Some(name) && matches!(self.loaded, Loaded::Saved { .. });
