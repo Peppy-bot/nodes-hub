@@ -58,7 +58,6 @@ use tokio::sync::watch;
 use tracing::{error, info};
 
 use crate::base::ANSWER_TIMEOUT;
-use crate::clock;
 use crate::follow::{MAP_FRAME, robot_in_odom};
 use crate::link::Link;
 use crate::lockstep::{Report, Reporter};
@@ -576,7 +575,7 @@ impl RoomMap {
             let Err(waits) = admitted else {
                 return admitted;
             };
-            if clock::now_ns(clock) >= deadline_ns {
+            if clock.now_signed_ns() >= deadline_ns {
                 return Err(waits);
             }
             let deadline = u64::try_from(deadline_ns).unwrap_or(u64::MAX);
@@ -719,7 +718,7 @@ impl RoomLink {
         timeout_ns: i64,
     ) -> Result<(MapState, u64), String> {
         let deadline =
-            u64::try_from(clock::now_ns(clock).saturating_add(timeout_ns)).unwrap_or(u64::MAX);
+            u64::try_from(clock.now_signed_ns().saturating_add(timeout_ns)).unwrap_or(u64::MAX);
         let arrivals = self.map.arrivals();
         let asked = get_map_state::poll(&self.runner, &self.producer, ANSWER_TIMEOUT);
         let answer = tokio::select! {
@@ -821,7 +820,7 @@ impl PoseFollower {
             runner.cancellation_token().cancelled(),
             async move || subscription.next().await,
             async move |(_producer, message): (ProducerRef, map_poses::Message)| {
-                let arrived_ns = clock::now_ns(&self.clock);
+                let arrived_ns = self.clock.now_signed_ns();
                 let arrival = self.room.arrived();
                 let placed = self.place(&message, arrived_ns, arrival).await;
                 match &placed {

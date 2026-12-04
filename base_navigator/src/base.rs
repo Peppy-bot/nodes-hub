@@ -26,7 +26,6 @@ use peppygen::consumed_services::base_state::describe_base;
 use tokio::sync::watch;
 use tracing::{error, info};
 
-use crate::clock;
 use crate::config::{NavigatorConfig, StopSettings};
 use crate::failure::{Failure, FailureKind};
 use crate::follow::ROBOT_FRAME;
@@ -256,7 +255,7 @@ impl BaseReads {
     /// node's clock; refused with `resource_unavailable` when the wait runs
     /// out and when the answer describes a base the navigator cannot drive.
     pub async fn newest(&mut self, timeout_ns: i64) -> Result<Arc<Base>, Failure> {
-        let deadline_ns = clock::now_ns(&self.clock).saturating_add(timeout_ns);
+        let deadline_ns = self.clock.now_signed_ns().saturating_add(timeout_ns);
         loop {
             let start = *self.starts.borrow_and_update();
             let read = self.reads.borrow_and_update().clone();
@@ -268,7 +267,7 @@ impl BaseReads {
                     ))
                 });
             }
-            if clock::now_ns(&self.clock) >= deadline_ns {
+            if self.clock.now_signed_ns() >= deadline_ns {
                 return Err(unavailable(unanswered(start.is_some(), timeout_ns)));
             }
             let deadline = u64::try_from(deadline_ns).unwrap_or(u64::MAX);

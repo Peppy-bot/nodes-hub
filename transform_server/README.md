@@ -77,8 +77,6 @@ cargo test
 ```
 
 - `src/lib.rs`: a `cache_window_s` the node refuses, naming it.
-- `src/clock.rs`: the end of a simulation clock's ticks, which raises the node's fault
-  and stops it.
 - `src/lookup.rs`: the checks of a request, the failure kind of each failure of a
   lookup, the record and the time of an answer, and on a simulation clock ticked by
   hand, a wait that fails once the clock passes its deadline and one a node that stops

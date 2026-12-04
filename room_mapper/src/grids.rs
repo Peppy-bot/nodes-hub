@@ -57,7 +57,7 @@ pub async fn run(
             ),
             None => (None, 0, 0, Vec::new()),
         };
-        let timestamp = time_of(i64::try_from(inputs.clock.now_ns()).unwrap_or(i64::MAX));
+        let timestamp = time_of(inputs.clock.now_signed_ns());
         let message = map_grids::build_message(
             MAP_FRAME.to_string(),
             timestamp,
