@@ -24,7 +24,7 @@ use workflow_documents::expression::{Expression, Type, Value};
 use workflow_documents::result::{
     AssumptionKind, AssumptionOutcome, CheckToJudge, Duration, Ending, FailedStep, IncidentRecord,
     IncidentResult, LaneOutcome, LaneState, RUN_SUSPENDED, RefusalCause, RunRefusal, RunResult,
-    RunState, RunStatus, SafeStateOutcome, SafeStateResult, SuspendedLane, Suspension, ToConfirm,
+    RunState, RunStatus, SafeStateResult, SuspendedLane, Suspension, ToConfirm,
 };
 use workflow_documents::run::Attendance;
 use workflow_documents::work_cell::Uncovered;
@@ -348,8 +348,8 @@ impl<H: Host> RunCtx<'_, H> {
         taken
     }
 
-    /// Records the incident of `role` at `step`, with the safe state that its
-    /// lane ran for it.
+    /// Records the incident of `role` at `step`, with the safe state that the
+    /// role ran for it.
     pub fn record_incident(
         &self,
         role: &Name,
@@ -1431,9 +1431,9 @@ async fn lanes<H: Host>(
 /// of `later` runs its safe state, all at once, unless its own tree is one of
 /// those that did not complete, whose lane ran its safe state by its own
 /// rule. A halt, a lease end or the loss of the caller of the run cancels the
-/// calls it meets and sends no more. These calls are no part of an incident:
-/// the journal of the run holds each one, and the log names each one that
-/// did not complete.
+/// calls it meets and sends no more. A call that fails is an incident of its
+/// role ([`Lane::safe_state_while_it_waits`]), and the journal of the run
+/// holds each call.
 async fn safe_states_of_the_roles_that_wait<H: Host>(
     ctx: &RunCtx<'_, H>,
     later: &BTreeSet<&Name>,
@@ -1448,16 +1448,7 @@ async fn safe_states_of_the_roles_that_wait<H: Host>(
         .filter(|role| ends.get(**role).is_none_or(|end| *end == StepEnd::Done))
         .map(|role| Lane::new(ctx, role))
         .collect();
-    let results = futures::future::join_all(waiting.iter().map(Lane::safe_state)).await;
-    let not_completed = results
-        .iter()
-        .flatten()
-        .filter(|result| result.outcome != SafeStateOutcome::Completed);
-    for SafeStateResult { step, outcome } in not_completed {
-        tracing::warn!(
-            "the safe state call `{step}` of a role that waits did not complete: {outcome:?}"
-        );
-    }
+    futures::future::join_all(waiting.iter().map(Lane::safe_state_while_it_waits)).await;
 }
 
 /// A run is suspended when one of its lanes is suspended and none runs.

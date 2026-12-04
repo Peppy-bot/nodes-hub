@@ -1400,14 +1400,36 @@ impl<'a, H: Host> Lane<'a, H> {
         }
     }
 
+    /// Runs the safe state of the lane and gives the end of each call it
+    /// sent ([`Lane::safe_state_calls`]).
+    pub(crate) async fn safe_state(&self) -> Vec<SafeStateResult> {
+        self.safe_state_calls().await.0
+    }
+
+    /// Runs the safe state of a role that waits for a stage that does not
+    /// start. No incident of a lane holds these calls, so a call that fails
+    /// is an incident of the role at that call, with the end of each call of
+    /// the safe state. A call that a stop of the run cancels is no incident.
+    pub(crate) async fn safe_state_while_it_waits(&self) {
+        let (results, failed) = self.safe_state_calls().await;
+        let Some((step, failure)) = failed else {
+            return;
+        };
+        self.ctx
+            .record_incident(&self.role, step, &failure, &results);
+    }
+
     /// Runs the calls of the lane's safe state in order, each within its own
     /// bound on the run clock, up to the first that fails. A halt, a lease
     /// end or the loss of the caller of the run cancels the call it meets
     /// and sends no more. Its arguments are literals, so it reads no scope.
-    pub(crate) async fn safe_state(&self) -> Vec<SafeStateResult> {
+    /// Gives the end of each call it sent and, when a call failed, the name
+    /// of that call and its failure.
+    async fn safe_state_calls(&self) -> (Vec<SafeStateResult>, Option<(String, Failure)>) {
         let calls: &[SafeCall] = self.ctx.plan.workflow.safe_state_of(&self.role);
         let literals = Scope::new();
         let mut results = Vec::new();
+        let mut failed = None;
         for call in calls {
             if self.ctx.is_cut_off() {
                 break;
@@ -1439,6 +1461,7 @@ impl<'a, H: Host> Lane<'a, H> {
                     Err(after_settle(interrupted, settled))
                 }
             };
+            let step = self.named(&call.id);
             let outcome = match &end {
                 Ok(_) => SafeStateOutcome::Completed,
                 Err(StepEnd::Failed(f)) => SafeStateOutcome::Failed {
@@ -1447,14 +1470,19 @@ impl<'a, H: Host> Lane<'a, H> {
                 Err(_) => SafeStateOutcome::Stopped,
             };
             results.push(SafeStateResult {
-                step: self.named(&call.id),
+                step: step.clone(),
                 outcome,
             });
-            if end.is_err() {
-                break;
+            match end {
+                Ok(_) => {}
+                Err(StepEnd::Failed(failure)) => {
+                    failed = Some((step, failure));
+                    break;
+                }
+                Err(_) => break,
             }
         }
-        results
+        (results, failed)
     }
 
     /// Parks the branch at `step` in the suspension of the lane until the

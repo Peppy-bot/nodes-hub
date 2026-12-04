@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use workflow_documents::EventKind;
 use workflow_documents::result::{
     AlertCause, Anomaly, Ending, IncidentRecord, IncidentResult, LaneState, RunResult, RunState,
-    SafeStateOutcome,
+    SafeStateOutcome, SafeStateResult,
 };
 use workflow_documents::run::{Attendance, Severity};
 
@@ -3489,7 +3489,7 @@ async fn a_run_that_fails_runs_the_safe_state_of_each_role_that_waits_for_a_late
     assert_eq!(
         incidents,
         ["alpha.look"],
-        "a role that waits has no incident"
+        "a safe state that completes is no incident"
     );
     let lanes: Vec<(&str, LaneState)> = result
         .lanes
@@ -3505,6 +3505,85 @@ async fn a_run_that_fails_runs_the_safe_state_of_each_role_that_waits_for_a_late
             ("gamma", LaneState::Waiting),
         ]
     );
+}
+
+/// A safe state call of a role that waits, which fails, is an incident of
+/// the role at that call, with the end of each call of that safe state: a
+/// call that fails with the kind that the skill gives, and a call whose
+/// bound passes. The failed step of the run stays that of the failed lane.
+#[tokio::test(start_paused = true)]
+async fn a_failed_safe_state_call_of_a_role_that_waits_is_an_incident_of_the_role() {
+    // The look of alpha fails at once. The first three calls of `home` (the
+    // safe state of alpha and the two rests) complete at once. Then the safe
+    // state call of beta fails, and that of gamma hangs up to its bound of
+    // 10 s.
+    let plan = plan(&a_look_beside_rests_then_rests(), Attendance::Unattended);
+    let at_home = json!({ "at_home": true });
+    let host = ScriptedHost::new()
+        .answer("find", vec![Answer::failing("unreachable")])
+        .answer(
+            "home",
+            vec![
+                Answer::now(at_home.clone()),
+                Answer::now(at_home.clone()),
+                Answer::now(at_home),
+                Answer::failing("joint_fault"),
+                Answer::hangs(),
+            ],
+        );
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    assert_eq!(
+        safe_states_of(&host),
+        [
+            sent_at("alpha", 0.0),
+            sent_at("beta", 0.0),
+            cancelled_at("gamma", 0.0)
+        ]
+    );
+    let incidents: Vec<(&str, &str, &str, &[SafeStateResult])> = result
+        .incidents
+        .iter()
+        .map(|incident| {
+            (
+                incident.lane.as_str(),
+                incident.step.as_str(),
+                incident.failure_kind.as_str(),
+                incident.safe_state.as_slice(),
+            )
+        })
+        .collect();
+    let failed = |step: &str, failure_kind: &str| SafeStateResult {
+        step: step.to_owned(),
+        outcome: SafeStateOutcome::Failed {
+            failure_kind: failure_kind.to_owned(),
+        },
+    };
+    let completed = SafeStateResult {
+        step: "alpha.home".to_owned(),
+        outcome: SafeStateOutcome::Completed,
+    };
+    assert_eq!(
+        incidents,
+        [
+            ("alpha", "alpha.look", "unreachable", &[completed][..]),
+            (
+                "beta",
+                "beta.home",
+                "joint_fault",
+                &[failed("beta.home", "joint_fault")][..]
+            ),
+            (
+                "gamma",
+                "gamma.home",
+                "timeout",
+                &[failed("gamma.home", "timeout")][..]
+            ),
+        ]
+    );
+    assert_eq!(count_of(&host, EventKind::Incident), 3);
+    let failed = result.failed.as_ref().expect("a failed step");
+    assert_eq!(failed.step, "alpha.look");
 }
 
 /// An abort brings each role that waits for a later stage to its safe state
@@ -3597,6 +3676,16 @@ async fn a_halt_cancels_the_safe_state_of_each_role_that_waits_for_a_later_stage
             cancelled_at("beta", 1.0),
             cancelled_at("gamma", 1.0)
         ]
+    );
+    let incidents: Vec<&str> = result
+        .incidents
+        .iter()
+        .map(|incident| incident.step.as_str())
+        .collect();
+    assert_eq!(
+        incidents,
+        ["alpha.look"],
+        "a safe state call that the halt cancels is no incident"
     );
 }
 

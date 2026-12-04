@@ -136,8 +136,11 @@ is the same for a run that ends at its initialization, for each role that has
 a lane in a stage. A halt, the end of a lease and the loss of the caller of
 the run cancel these calls and send no more of them, as for the `safe_state`
 of a lane. The run is `running` while these calls run, also after an abort of
-a suspended run. The journal of the run holds each of these calls, and no
-incident holds them.
+a suspended run. A call of these that fails is an incident of its role at
+that call, with the end of each call of that `safe_state`: the `incident`
+event and the run result give it. A call that completes, and a call that a
+stop of the run cancels, is no incident. The journal of the run holds each of
+these calls.
 
 A call whose failure has the kind `attempt_failed`, `timeout`, `unverified`,
 `provider_failed` or `not_found` goes again while the `retry` of its step
