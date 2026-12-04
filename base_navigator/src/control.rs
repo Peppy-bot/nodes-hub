@@ -71,7 +71,6 @@ use tracing::{error, info, warn};
 
 use crate::admission::{Admitted, Shared};
 use crate::base::Base;
-use crate::clock;
 use crate::drive::{
     BasePose, Navigation, NavigationGoal, NavigationInputs, NavigationStep, RunFrame,
 };
@@ -870,7 +869,7 @@ impl Navigator {
             | AcceptedGoal::DriveOnHeading { admitted, .. }
             | AcceptedGoal::BackUp { admitted, .. } => admitted.clone(),
         };
-        let now_ns = clock::now_ns(&self.shared.clock);
+        let now_ns = self.shared.clock.now_signed_ns();
         let newest = lock_ignoring_poison(&self.shared.link)
             .newest()
             .expect("a goal is admitted once drive_states arrived");
@@ -987,7 +986,7 @@ impl Navigator {
     /// Run the latest step due on the node's clock, if it has not run: the
     /// setpoint it streams, if any, and the step's time.
     pub async fn advance(&mut self) -> Option<(PlanarTwist, i64)> {
-        let now_ns = clock::now_ns(&self.shared.clock);
+        let now_ns = self.shared.clock.now_signed_ns();
         let period = self.shared.config.step_ns;
         let due = now_ns.div_euclid(period) * period;
         if let Some(last_ns) = self.last_step_ns {
@@ -1284,7 +1283,7 @@ pub async fn run(
 ) {
     let mut cancelled = std::pin::pin!(cancelled);
     loop {
-        let now_ns = clock::now_ns(&navigator.shared.clock);
+        let now_ns = navigator.shared.clock.now_signed_ns();
         let due_ns = u64::try_from(navigator.next_step_ns(now_ns)).unwrap_or(0);
         let clock = navigator.shared.clock.clone();
         tokio::select! {

@@ -46,7 +46,6 @@ use tokio::sync::watch;
 use tracing::error;
 
 use crate::cameras::Camera;
-use crate::clock;
 use crate::follow::{robot_frame, robot_in_odom, unplaced};
 use crate::grid::{GridSlot, LiveGrid};
 use crate::lockstep::{Report, Reporter};
@@ -83,7 +82,7 @@ async fn hand_out<M, E: Display>(
                 .and_then(|source| newest.get(&source));
             if let Some(sender) = sender {
                 sender.send_replace(Some(Arrived {
-                    arrived_ns: clock::now_ns(&clock),
+                    arrived_ns: clock.now_signed_ns(),
                     reading: Arc::new(reading),
                 }));
             }
