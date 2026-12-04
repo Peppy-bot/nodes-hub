@@ -68,10 +68,10 @@ measurement as it waits for each limb's, and from then reads the lift once a
 tick: every arm stands on the frame of that position, and every governor
 query of the tick takes it as the position of the arms' mount. The loop
 commands the lift once a tick while it reports, where the run of its goals
-wants it (`lift/run.rs`), each command judged by the governor with the arms
-where the tick governed them, and stamped on the runtime clock; with no goal
-the command holds where a completed goal left it, its target, or where
-another goal's end left it. Each limb_states carries the lift's
+wants it (arm_control_core's `lift::run`), each command judged by the
+governor with the arms where the tick governed them, and stamped on the
+runtime clock; with no goal the command holds where a completed goal left it,
+its target, or where another goal's end left it. Each limb_states carries the lift's
 newest measurement at or before its time, its grasp points and its
 transforms stand on that position, the transforms carry `lift_joint`, and a
 lift_states of that measurement goes out at the same timestamp. While the
@@ -91,7 +91,7 @@ m on the platform.
 ### move_lift
 
 The handler admits one goal at a time, in lift_motion's order
-(`lift/admission.rs`):
+(arm_control_core's `actions::lift`):
 
 1. `rejected`: a duration_s or a settle_timeout_s outside 0 to 60 s, a
    settle_tolerance_m that is not positive, a joint_position that is not
@@ -187,10 +187,9 @@ does not.
 | `node.rs` | bringup: the parameters, the robot's tree, the limb names, the arms' bringup and the lift once the model is named, both loops once the robot is ready, task supervision; the first task to exit takes the node down; `setup` runs the arms' coordination loop on the host's time and `setup_with` on the time it is given (`ArmsTime`) |
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer, held to the arms, the body, the base and the lift this node drives |
 | `lift/mod.rs` | the lift this node runs: its name, its step |
-| `lift/admission.rs` | move_lift's admission, in lift_motion's order |
 | `lift/action.rs` | the move_lift handler and its generated context |
-| `lift/run.rs` | the run of the lift's goals in the coordination loop: the check, the plan and its chase, the ends and the hold after them |
-| `lift/port.rs` | the lift's sends: its joint_setpoints and lift_states |
+| `lift/base.rs` | the base the lift stands on, as a goal of the lift reads it and holds it: the base's status and its slot |
+| `lift/port.rs` | the lift's port: the generated publishers of its joint_setpoints and lift_states |
 | `lift/streams.rs` | the lift's joint_states subscription |
 | `arms/port.rs` | the coordination loop's port: the generated publishers it publishes through |
 | `arms/actions/` | the limb_motion and postures handlers and the plan check |
