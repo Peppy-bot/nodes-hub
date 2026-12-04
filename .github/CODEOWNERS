@@ -12,10 +12,16 @@
 # change of these files.
 #
 # The agent text files (AGENTS.md, CLAUDE.md and CLAUDE.local.md) have no
-# owner, so the approval of the App is sufficient for them: they give rules to
-# the agents, and no workflow of this repository runs an agent that reads
-# them. A workflow that runs Claude runs it in its safe mode, which loads no
-# CLAUDE.md.
+# owner, so the approval of the App is sufficient for them. The review does
+# not read them: OCR excludes each Markdown file. No workflow of this
+# repository runs an agent that reads them: a workflow that runs Claude runs
+# it in its safe mode, which loads no agent text file. The agent sessions of
+# the developers follow them and run the commands that they give, also the
+# sessions of scripts/claude-sandbox.sh of peppy-superproject, which run with
+# no permission prompt and with the GitHub token of the developer. So these
+# files have the trust of the code: a change of a build script, of a test, or
+# of a script that an agent text file tells a session to run also merges with
+# the approval of the App alone.
 #
 # The pattern .claude takes a symbolic link of that name, which .claude/ does
 # not.
