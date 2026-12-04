@@ -75,8 +75,11 @@ async fn with_no_map_loaded_the_members_that_need_one_are_refused() {
     assert_eq!(kind, "PreconditionFailed", "{message}");
     // A map started and finished before its first scan holds no scan. Before that scan it
     // covers no point, so a pose in it lies outside the loaded map: rejected, before the
-    // precondition of the mapping that runs.
-    rig.start_mapping("empty").await.expect("mapping starts");
+    // precondition of the mapping that runs. The mapping reads none of the scans that
+    // made the lidar heard.
+    rig.start_mapping_unread("empty")
+        .await
+        .expect("mapping starts");
     let (kind, message) = refused!(
         set_initial_pose,
         rig.set_initial_pose(&rig.target("map", 0.0, 0.3)).await

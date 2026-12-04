@@ -59,6 +59,12 @@ pub const DRAWN_FAN: Fan = Fan {
 };
 /// The scans of a loop around the box: 9, 5, 9 and 5 steps of at most 0.6 m.
 pub const LOOP_SCANS: u32 = 28;
+/// When the rig's clock starts (s).
+const CLOCK_START_S: f64 = 1.0;
+/// A time (s) halfway to the start of the rig's clock: no base_states of any odometry
+/// encloses a scan stamped then, so the node drops it unread, while its arrival still
+/// tells the node that the lidar is heard.
+const BEFORE_THE_CLOCK_S: f64 = CLOCK_START_S / 2.0;
 
 pub fn at(seconds: f64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs_f64(seconds)
@@ -333,7 +339,7 @@ impl Rig {
             harness,
             mocks,
             maps,
-            now_s: Cell::new(1.0),
+            now_s: Cell::new(CLOCK_START_S),
             odometry_start_s: Cell::new(1_000.0),
             pose: Cell::new([-2.0, -1.0, 0.0]),
             own_body: Cell::new(None),
@@ -461,8 +467,16 @@ impl Rig {
         self.measure_base().await;
         self.tick(0.05).await;
         self.measure_base().await;
+        self.publish_scan(self.now_s.get() - 0.025, &DRAWN_FAN, self.drawn_ranges())
+            .await;
+        self.tick(0.05).await;
+    }
+
+    /// The ranges of the room's walls from where the base stands, a ray on the base's own
+    /// body at 0.2 m.
+    fn drawn_ranges(&self) -> Vec<f32> {
         let [x, y, yaw] = self.pose.get();
-        let ranges = (0..RAYS)
+        (0..RAYS)
             .map(|ray| {
                 let bearing = -PI + ray as f64 * f64::from(DRAWN_FAN.angle_increment_rad);
                 let on_the_body = self
@@ -475,21 +489,43 @@ impl Rig {
                     range_from([x, y], yaw + bearing)
                 }
             })
-            .collect();
-        self.publish_scan(self.now_s.get() - 0.025, &DRAWN_FAN, ranges)
-            .await;
-        self.tick(0.05).await;
+            .collect()
     }
 
     /// Scans until the lidar's place on the base is known and the base is heard, so
     /// start_mapping takes a map; then that start_mapping's answer.
     pub async fn start_mapping(&self, name: &str) -> Result<(), start_mapping::Failure> {
+        self.start_mapping_hearing(name, async || {
+            self.scan().await;
+            self.measure_base().await;
+        })
+        .await
+    }
+
+    /// start_mapping's answer once scans stamped [`BEFORE_THE_CLOCK_S`] make the lidar heard
+    /// and placed: no mapping reads them, so the map the call starts has read no scan,
+    /// whatever order the node takes those scans and the call in.
+    pub async fn start_mapping_unread(&self, name: &str) -> Result<(), start_mapping::Failure> {
+        self.start_mapping_hearing(name, async || {
+            self.publish_scan(BEFORE_THE_CLOCK_S, &DRAWN_FAN, self.drawn_ranges())
+                .await;
+            self.measure_base().await;
+        })
+        .await
+    }
+
+    /// start_mapping's answer, `hear` run before each call until the lidar's place on the
+    /// base is known and the base is heard.
+    async fn start_mapping_hearing(
+        &self,
+        name: &str,
+        hear: impl AsyncFn(),
+    ) -> Result<(), start_mapping::Failure> {
         let request = start_mapping::RequestData {
             map_name: name.into(),
         };
         for _ in 0..50 {
-            self.scan().await;
-            self.measure_base().await;
+            hear().await;
             match start_mapping::poll(&self.harness, &request, WIRE).await {
                 Err(error) => {
                     let failure = start_mapping::Failure::of(&error).expect("an error reply");
