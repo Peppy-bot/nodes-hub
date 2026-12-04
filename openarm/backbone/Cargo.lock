@@ -3142,6 +3142,7 @@ dependencies = [
  "libc",
  "peppy-config-model",
  "pmi",
+ "rustix",
  "schemars 1.2.3",
  "serde",
  "serde_json",
