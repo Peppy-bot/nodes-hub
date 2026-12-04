@@ -606,9 +606,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#7549d9086de9359b7d1a3515f126290c3a6e6c16"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -965,7 +974,7 @@ dependencies = [
 [[package]]
 name = "documents_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#7549d9086de9359b7d1a3515f126290c3a6e6c16"
 dependencies = [
  "json5 1.3.7",
  "serde",
@@ -1165,7 +1174,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#7549d9086de9359b7d1a3515f126290c3a6e6c16"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -1865,7 +1874,7 @@ dependencies = [
  "honez-protocol",
  "honez-result",
  "honez-runtime",
- "nix",
+ "nix 0.29.0",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2772,6 +2781,18 @@ name = "nix"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -4868,6 +4889,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "typeid"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5416,15 +5443,17 @@ dependencies = [
 [[package]]
 name = "workflow_documents"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#7549d9086de9359b7d1a3515f126290c3a6e6c16"
 dependencies = [
  "cel",
  "documents_core",
  "frame_tree",
+ "json5 1.3.7",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]
@@ -5536,6 +5565,20 @@ name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
@@ -5568,6 +5611,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "zip"
+version = "9.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+dependencies = [
+ "constant_time_eq",
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.3",
+ "indexmap 2.14.2",
+ "libc",
+ "memchr",
+ "nix 0.32.0",
+ "typed-path",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
-//! The checker against synthetic contracts: the rules that read the
-//! contracts of a workflow, and the binding of its roles to robots.
+//! The checker against synthetic contracts and the contracts of the brain
+//! skills of the hub: the rules that read the contracts of a workflow, and
+//! the binding of its roles to robots.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,10 +14,10 @@ use super::{RunChoices, check, plan};
 use crate::contract::ContractShape;
 use crate::contract::tests::TEST_ARM;
 use crate::engine::plan::{BoundArg, BoundCall, CallSite, Plan, Watch};
-use crate::fleet::{Instance, Robot, Snapshot};
+use crate::fleet::{Instance, Robot, RobotContract, Snapshot};
 use crate::frames::{Crossing, FrameOfValues, Placed, Stamp};
 use crate::testing::{
-    ARM_PIN, LINKS, allowed, name, one_arm, robot, robot_name, snapshot, with_beta, workflow,
+    ARM_PIN, LINKS, allowed, name, one_arm, robot, robot_name, snapshot, stage, with_beta, workflow,
 };
 
 fn grab_tree(item_id: Json) -> Json {
@@ -136,7 +137,8 @@ fn literal_pose(frame: &str) -> Json {
 /// The picker with the target of its grab given as `target`.
 fn grabbing_at(target: Json) -> Json {
     let mut value = picker();
-    value["actions"]["alpha"]["tree"]["sequence"][1]["call"]["args"]["target"] = target;
+    value["stages"][0]["actions"]["alpha"]["tree"]["sequence"][1]["call"]["args"]["target"] =
+        target;
     value
 }
 
@@ -213,13 +215,13 @@ fn a_pose_given_as_a_parameter_is_a_literal() {
     let fleet = snapshot(vec![robot("alpha")]);
     let by_param = |spot: Json| {
         let mut value = picker();
-        let tree = value["actions"]["alpha"]["tree"].clone();
-        value["actions"] = json!({ "pickers": {
+        let tree = value["stages"][0]["actions"]["alpha"]["tree"].clone();
+        value["stages"][0]["actions"] = json!({ "pickers": {
             "roles": ["alpha"],
             "params": { "alpha": { "spot": spot } },
             "tree": tree,
         } });
-        value["actions"]["pickers"]["tree"]["sequence"][1]["call"]["args"]["target"] =
+        value["stages"][0]["actions"]["pickers"]["tree"]["sequence"][1]["call"]["args"]["target"] =
             json!({ "$param": "spot" });
         value
     };
@@ -254,7 +256,7 @@ fn a_pose_takes_no_part_by_ref_or_by_table() {
     by_table["tables"] = json!({ "spots": {
         "block": [0.3, 0.0, 0.1], "cup": [0.3, 0.1, 0.1], "unknown": [0.3, 0.2, 0.1],
     } });
-    by_table["actions"]["alpha"]["tree"]["sequence"][1]["call"]["args"]["target"]["position"] =
+    by_table["stages"][0]["actions"]["alpha"]["tree"]["sequence"][1]["call"]["args"]["target"]["position"] =
         json!({ "$table": "spots", "key": { "$ref": "seen.kind" } });
     refuses(
         &errors(&by_table, &fleet, None),
@@ -344,7 +346,7 @@ fn a_location_table_holds_locations_alone_and_goes_to_a_marked_field_alone() {
         "tables.places.block: a row is a bool, a number, a string or a list of them, or `{ $location: \"<name>\" }` in a table whose every row is one",
     );
     let mut unmarked = sorting(places(), by_kind.clone());
-    unmarked["actions"]["alpha"]["tree"]["sequence"][1]["body"]["sequence"][1]["call"] =
+    unmarked["stages"][0]["actions"]["alpha"]["tree"]["sequence"][1]["body"]["sequence"][1]["call"] =
         json!({ "member": "arm.find", "args": { "description": by_kind.clone() } });
     refuses(
         &errors(&unmarked, &fleet, Some(&alpha())),
@@ -377,7 +379,7 @@ fn the_signal_a_wait_for_heard_is_an_enum_of_its_signals() {
             "contracts": { "arm": "test_arm:v1" },
             "roles": { "alpha": {}, "beta": {} },
             "success": "true",
-            "actions": {
+            "stages": [stage(json!({
                 "alpha": { "tree": { "id": "first", "sequence": [
                     { "id": "hear", "wait_for": ["left", "right"], "as": "heard", "timeout_s": 5 },
                     { "id": "which", "if": format!("heard.signal == '{literal}'"), "then":
@@ -387,7 +389,7 @@ fn the_signal_a_wait_for_heard_is_an_enum_of_its_signals() {
                     { "id": "go_left", "signal": "left" },
                     { "id": "go_right", "signal": "right" },
                 ] } },
-            },
+            }))],
         })
     };
     assert_eq!(errors(&heard("right"), &fleet, None), Vec::<String>::new());
@@ -521,185 +523,97 @@ fn a_record_of_another_role_that_holds_a_point_is_given_field_by_field() {
     assert_eq!(point.crossing, alpha_to_beta());
 }
 
+/// The contracts of the skills of a robot brain, as the hub gives them.
+const ITEM_PERCEPTION: &str = include_str!("../../tests/fixtures/item_perception.json5");
+const ITEM_MANIPULATION: &str = include_str!("../../tests/fixtures/item_manipulation.json5");
+
+/// A workflow of the skills of a robot brain alone holds for a director that
+/// allows only `item_perception:v1` and `item_manipulation:v1`: a lane finds
+/// an item and grabs it by its identifier, with no contract of a limb, no
+/// assumption on the reach of the item and no check of it.
 #[test]
-fn a_lane_that_reaches_for_an_item_needs_a_reach_assumption() {
-    let mut value = picker();
-    value.as_object_mut().unwrap().remove("assumptions");
-    refuses(
-        &errors(&value, &snapshot(vec![robot("alpha")]), None),
-        "alpha.grab: `arm.grab` reaches for an item",
-    );
-}
-
-/// The error of a grab that no reach assumption and no reach check covers.
-const UNCHECKED_GRAB: &str = "alpha.grab: `arm.grab` reaches for an item; give the workflow a `kind: \"reach\"` assumption whose check reads an observation of `alpha`, or put a reach check before it on every path";
-
-/// The lane of `picker` with `checks` between the find and the grab.
-fn picker_checking(checks: &[Json]) -> Json {
-    let mut value = picker();
-    value.as_object_mut().unwrap().remove("assumptions");
-    let steps = value["actions"]["alpha"]["tree"]["sequence"]
-        .as_array_mut()
-        .unwrap();
-    for (at, check) in checks.iter().enumerate() {
-        steps.insert(1 + at, check.clone());
-    }
-    value
-}
-
-/// The find of a second item, a cup, as `other`.
-fn find_other() -> Json {
-    json!({ "id": "look_other", "timeout_s": 5, "call": { "member": "arm.find", "args": { "description": "cup" }, "as": "other" } })
-}
-
-/// A call of `arm.check_reach` on the point of `of`, as `reach`, which
-/// ends when `done_when` holds.
-fn reach_check(of: &str, done_when: Option<&str>) -> Json {
-    let mut call = json!({
-        "member": "arm.check_reach", "args": { "points": [{ "$ref": format!("{of}.item_point") }] }, "as": "reach",
-    });
-    if let Some(done_when) = done_when {
-        call["done_when"] = json!(done_when);
-    }
-    json!({ "id": "reach", "timeout_s": 5, "call": call })
-}
-
-/// A reach check of the point of the item that the grab reaches, named
-/// before the grab, whose `done_when` is the field with the mark
-/// `checks_reach` of its result, alone or as a term of `&&`.
-#[test]
-fn a_lane_that_checks_the_reach_of_the_item_before_it_reaches_needs_no_reach_assumption() {
-    for done_when in [
-        "reach.reachable",
-        "reach.reachable && reach.margin > 0.01",
-        "seen.found && (reach.margin > 0.01 && reach.reachable)",
-    ] {
-        let checked = picker_checking(&[reach_check("seen", Some(done_when))]);
-        assert_eq!(
-            errors(&checked, &snapshot(vec![robot("alpha")]), Some(&alpha())),
-            Vec::<String>::new(),
-            "{done_when}"
-        );
-    }
-}
-
-/// A check counts only from a member whose result has a field with the mark
-/// `checks_reach`, with a `done_when` that is false whenever that field is
-/// false, named before the reaching call on every path.
-#[test]
-fn a_reach_check_counts_only_when_it_gates_the_reach_on_every_path() {
-    let unmarked = picker_checking(&[json!({ "id": "reach", "timeout_s": 5, "call": {
-        "member": "arm.find", "args": { "description": "block" }, "as": "reach", "done_when": "reach.found",
-    } })]);
-    let in_one_branch = picker_checking(&[json!({
-        "id": "maybe", "if": "seen.found", "then": reach_check("seen", Some("reach.reachable")),
-    })]);
-    let mut after = picker();
-    after.as_object_mut().unwrap().remove("assumptions");
-    after["actions"]["alpha"]["tree"]["sequence"]
-        .as_array_mut()
-        .unwrap()
-        .push(reach_check("seen", Some("reach.reachable")));
-    let mut cases = vec![
-        ("an unmarked member", unmarked),
-        (
-            "no done_when",
-            picker_checking(&[reach_check("seen", None)]),
-        ),
-        ("in one branch", in_one_branch),
-        ("after the grab", after),
+fn a_workflow_of_the_brain_skills_alone_holds_with_only_their_contracts_allowed() {
+    let pins = [
+        ("item_perception", "5".repeat(64), ITEM_PERCEPTION),
+        ("item_manipulation", "6".repeat(64), ITEM_MANIPULATION),
     ];
-    for done_when in [
-        "seen.found",
-        "reach.margin > 0.01",
-        "!reach.reachable",
-        "reach.reachable || seen.found",
-        "reach.reachable == true",
-    ] {
-        cases.push((
-            done_when,
-            picker_checking(&[reach_check("seen", Some(done_when))]),
-        ));
+    let mut brain = robot("alpha");
+    brain.contracts = pins
+        .iter()
+        .map(|(contract, pin, _)| RobotContract {
+            name: (*contract).to_owned(),
+            tag: "v1".to_owned(),
+            sha256: pin.clone(),
+            instances: vec!["brain".to_owned()],
+        })
+        .collect();
+    let mut fleet = snapshot(vec![brain]);
+    for (_, pin, document) in &pins {
+        let shape = ContractShape::parse(document, pin).unwrap();
+        fleet.contracts.insert(pin.clone(), Arc::new(shape));
     }
-    for (case, value) in cases {
-        let found = errors(&value, &snapshot(vec![robot("alpha")]), Some(&alpha()));
-        assert!(
-            found.iter().any(|error| error.contains(UNCHECKED_GRAB)),
-            "{case}: {found:#?}"
-        );
-    }
-}
-
-/// A reach check counts only for the item whose point it reads: a check
-/// of another item before the grab leaves the grab unchecked, and the error
-/// names the source of the item that the grab reaches.
-#[test]
-fn a_reach_check_covers_only_the_item_whose_position_it_reads() {
-    let fleet = snapshot(vec![robot("alpha")]);
-    let of_another =
-        picker_checking(&[find_other(), reach_check("other", Some("reach.reachable"))]);
-    let found = errors(&of_another, &fleet, Some(&alpha()));
-    assert_eq!(
-        found,
-        [
-            "alpha.grab: `arm.grab` reaches for an item of `seen`, and no reach check before it on every path reads a position of it; give a reach check the position of each item that the call reaches, read from the same result or observation"
-        ],
-    );
-
-    let mut both = picker_checking(&[find_other(), reach_check("other", Some("reach.reachable"))]);
-    let mut second = reach_check("seen", Some("near.reachable"));
-    second["id"] = json!("near");
-    second["call"]["as"] = json!("near");
-    both["actions"]["alpha"]["tree"]["sequence"]
-        .as_array_mut()
-        .unwrap()
-        .insert(3, second);
-    assert_eq!(errors(&both, &fleet, Some(&alpha())), Vec::<String>::new());
-}
-
-/// A loop element takes the source of the list of its loop: a grab of each
-/// item of a scan is checked by a reach check of the points of that scan,
-/// and not by a check of another item.
-#[test]
-fn a_loop_element_is_checked_by_a_reach_check_of_the_list_of_its_loop() {
-    let fleet = snapshot(vec![robot("alpha")]);
-    let each_scanned = |checked: Json| {
-        let tree = json!({ "id": "pick", "sequence": [
-            { "id": "scan", "timeout_s": 5, "call": { "member": "eyes.scan", "args": { "description": "blocks" }, "as": "scanned" } },
-            { "id": "look", "timeout_s": 5, "call": { "member": "arm.find", "args": { "description": "block" }, "as": "seen" } },
-            { "id": "reach", "timeout_s": 5, "call": {
-                "member": "arm.check_reach", "args": { "points": checked }, "as": "reach", "done_when": "reach.reachable",
-            } },
-            { "id": "each", "for_each": { "list": "scanned.points", "as": "point" }, "max_items": 5, "body": {
-                "id": "grab", "timeout_s": 30, "call": {
-                    "member": "arm.grab",
-                    "args": { "item_id": { "$ref": "scanned.item_ids[0]" }, "target": { "$ref": "point" }, "speed": 1 },
-                },
-            } },
-        ] });
-        let mut value = one_arm("alpha", tree, json!([]));
-        value.as_object_mut().unwrap().remove("assumptions");
-        value
+    let allowed =
+        crate::config::AllowedContracts::parse("item_perception:v1, item_manipulation:v1").unwrap();
+    let value = json!({
+        "workflow_schema": "workflow/v1",
+        "manifest": { "name": "pick_the_block", "revision": 1 },
+        "task": { "objective": "Pick the red block up" },
+        "contracts": { "eyes": "item_perception:v1", "hands": "item_manipulation:v1" },
+        "roles": { "alpha": {} },
+        "success": "true",
+        "stages": [{
+            "id": "pick",
+            "label": "Pick the red block up",
+            "actions": { "alpha": { "tree": { "id": "find_and_grab", "sequence": [
+                { "id": "look", "timeout_s": 30, "retry": 2, "call": {
+                    "member": "eyes.identify_item",
+                    "args": { "description": "the red block", "timeout_s": 0 },
+                    "as": "seen",
+                } },
+                { "id": "grab", "timeout_s": 60, "retry": 1, "call": {
+                    "member": "hands.grab_item",
+                    "args": {
+                        "gripper_name": "",
+                        "item_id": { "$ref": "seen.item_id" },
+                        "target": { "position": [0.0, 0.0, 0.0] },
+                        "max_effort": 0,
+                    },
+                    "as": "held", "done_when": "held.success",
+                } },
+            ] } } },
+        }],
+    });
+    let workflow = workflow(&value);
+    let found = |binding: Option<&BTreeMap<Name, RobotName>>| -> Vec<String> {
+        check(&workflow, &fleet, &allowed, binding)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     };
-    assert_eq!(
-        errors(
-            &each_scanned(json!({ "$ref": "scanned.points" })),
-            &fleet,
-            Some(&alpha())
-        ),
-        Vec::<String>::new()
+    assert_eq!(found(None), Vec::<String>::new());
+    assert_eq!(found(Some(&alpha())), Vec::<String>::new());
+    let planned = plan(
+        Arc::new(workflow.clone()),
+        &fleet,
+        &allowed,
+        &alpha(),
+        choices(Attendance::Attended),
     );
-    refuses(
-        &errors(
-            &each_scanned(json!([{ "$ref": "seen.item_point" }])),
-            &fleet,
-            Some(&alpha()),
-        ),
-        "alpha.grab: `arm.grab` reaches for an item of `scanned`, and no reach check before it",
-    );
+    assert!(planned.is_ok(), "{:#?}", planned.err());
 }
 
-/// The picker of scanned items whose reach check gives `args` to check_positions, a request that names its
+/// A lane reaches for an item with no assumption on the reach of the item and
+/// no check of it before the call.
+#[test]
+fn a_lane_reaches_for_an_item_with_no_reach_assumption_and_no_reach_check() {
+    let mut value = picker();
+    value.as_object_mut().unwrap().remove("assumptions");
+    let fleet = snapshot(vec![robot("alpha")]);
+    assert_eq!(errors(&value, &fleet, None), Vec::<String>::new());
+    assert_eq!(errors(&value, &fleet, Some(&alpha())), Vec::<String>::new());
+}
+
+/// The picker of scanned items whose check of positions gives `args` to check_positions, a request that names its
 /// frame at its level, and whose grab takes the first item and point of the scan `scanned`. A second scan, `again`,
 /// gives values of another record.
 fn checking_positions(args: Json) -> Json {
@@ -715,9 +629,7 @@ fn checking_positions(args: Json) -> Json {
             "args": { "item_id": { "$ref": "scanned.item_ids[0]" }, "target": { "$ref": "scanned.points[0]" }, "speed": 1 },
         } },
     ] });
-    let mut value = one_arm("alpha", tree, json!([]));
-    value.as_object_mut().unwrap().remove("assumptions");
-    value
+    one_arm("alpha", tree, json!([]))
 }
 
 fn path(text: &str) -> workflow_documents::expression::RefPath {
@@ -725,8 +637,7 @@ fn path(text: &str) -> workflow_documents::expression::RefPath {
 }
 
 /// A request that names its frame at its level takes its points by `$ref` alone: the record they come from gives
-/// the request its frame and its timestamp, each point goes with the fields the request takes, and the call checks
-/// the reach of the grab of an item of that record.
+/// the request its frame and its timestamp, and each point goes with the fields the request takes.
 #[test]
 fn a_request_in_one_frame_takes_the_frame_and_the_time_of_the_record_of_its_values() {
     let fleet = snapshot(vec![robot("alpha")]);
@@ -766,14 +677,6 @@ fn a_request_in_one_frame_takes_the_frame_and_the_time_of_the_record_of_its_valu
     assert_eq!(
         errors(&by_item, &fleet, Some(&alpha())),
         Vec::<String>::new()
-    );
-    refuses(
-        &errors(
-            &checking_positions(json!({ "points": { "$ref": "again.points" } })),
-            &fleet,
-            Some(&alpha()),
-        ),
-        "alpha.grab: `arm.grab` reaches for an item of `scanned`, and no reach check before it",
     );
 }
 
@@ -818,7 +721,7 @@ fn a_request_in_one_frame_refuses_values_of_two_records_and_a_frame_beside_its_v
         "alpha.near: `$ref: seen.item_point` is object, and `points` takes list of object: give `points` a `$ref` to a list of points",
     );
     let mut located = checking_positions(json!({ "points": { "$ref": "located.item_points" } }));
-    located["actions"]["alpha"]["tree"]["sequence"]
+    located["stages"][0]["actions"]["alpha"]["tree"]["sequence"]
         .as_array_mut()
         .unwrap()
         .insert(
@@ -831,8 +734,8 @@ fn a_request_in_one_frame_refuses_values_of_two_records_and_a_frame_beside_its_v
     );
 }
 
-/// The picker whose reach check gives `args` to check_positions, a request that names its frame at its level, and
-/// whose grab takes the item that its look found, as an identify, a check and a grab go.
+/// The picker whose check of positions gives `args` to check_positions, a request that names its frame at its level,
+/// and whose grab takes the item that its look found, as an identify, a check and a grab go.
 fn identifying(args: Json) -> Json {
     let tree = json!({ "id": "pick", "sequence": [
         { "id": "look", "timeout_s": 5, "call": { "member": "arm.find", "args": { "description": "block" }, "as": "seen" } },
@@ -844,14 +747,12 @@ fn identifying(args: Json) -> Json {
             "args": { "item_id": { "$ref": "seen.item_id" }, "target": { "$ref": "seen.item_point" }, "speed": 1 },
         } },
     ] });
-    let mut value = one_arm("alpha", tree, json!([]));
-    value.as_object_mut().unwrap().remove("assumptions");
-    value
+    one_arm("alpha", tree, json!([]))
 }
 
 /// A request in one frame takes a point that names its own frame and time by `$ref` in its list: the point goes
-/// with its position, the request takes its frame and its timestamp, and the check counts as the reach check of the
-/// grab of the item that the look found. A frame given beside it is refused unless it is the point's own.
+/// with its position, and the request takes its frame and its timestamp. A frame given beside it is refused unless
+/// it is the point's own.
 #[test]
 fn a_request_in_one_frame_takes_the_frame_and_the_time_of_a_stamped_value() {
     let fleet = snapshot(vec![robot("alpha")]);
@@ -896,35 +797,6 @@ fn a_request_in_one_frame_takes_the_frame_and_the_time_of_a_stamped_value() {
             Some(&alpha()),
         ),
         "alpha.near: remove `frame`: the values of the record come by `$ref` from a record that gives `seen.item_point.frame`, which the record takes with them",
-    );
-}
-
-/// A reach check counts only when every pin that the role reads gives the
-/// field of the verdict: before a binding, the role reads each pin of the
-/// fleet, and a pin of the arm whose check gives no verdict leaves the grab
-/// unchecked. Bound to the robot whose pin gives it, the check counts.
-#[test]
-fn a_reach_check_counts_only_when_every_pin_gives_its_verdict() {
-    const UNMARKED_ARM_PIN: &str =
-        "4444444444444444444444444444444444444444444444444444444444444444";
-    let unmarked = TEST_ARM.replace(
-        r#"$type: "bool", $marks: ["checks_reach"]"#,
-        r#"$type: "bool""#,
-    );
-    assert_ne!(unmarked, TEST_ARM);
-    let mut beta = robot("beta");
-    beta.contracts[0].sha256 = UNMARKED_ARM_PIN.to_owned();
-    let mut fleet = snapshot(vec![robot("alpha"), beta]);
-    fleet.contracts.insert(
-        UNMARKED_ARM_PIN.to_owned(),
-        Arc::new(ContractShape::parse(&unmarked, UNMARKED_ARM_PIN).unwrap()),
-    );
-    let checked = picker_checking(&[reach_check("seen", Some("reach.reachable"))]);
-
-    refuses(&errors(&checked, &fleet, None), UNCHECKED_GRAB);
-    assert_eq!(
-        errors(&checked, &fleet, Some(&alpha())),
-        Vec::<String>::new()
     );
 }
 
@@ -1109,8 +981,10 @@ fn a_location_goes_only_to_a_field_that_takes_its_name() {
 fn a_check_that_binds_one_robot_to_two_roles_refuses_the_second() {
     let mut value = picker();
     value["roles"] = json!({ "left": {}, "right": {} });
-    let tree = value["actions"]["alpha"]["tree"].clone();
-    value["actions"] = json!({ "left": { "tree": tree.clone() }, "right": { "tree": tree } });
+    value["safe_state"] = json!({});
+    let tree = value["stages"][0]["actions"]["alpha"]["tree"].clone();
+    value["stages"][0]["actions"] =
+        json!({ "left": { "tree": tree.clone() }, "right": { "tree": tree } });
     value["observations"]["target"]["role"] = json!("left");
     let binding = BTreeMap::from([
         (name("left"), robot_name("alpha")),
@@ -1181,7 +1055,7 @@ fn grabbing_after(before: &[Json], target: Json) -> Json {
     let mut value = grabbing_at(target);
     value["observations"]["arms"] =
         json!({ "topic": "arm.limb_states", "role": "alpha", "max_age_s": 5 });
-    let steps = value["actions"]["alpha"]["tree"]["sequence"]
+    let steps = value["stages"][0]["actions"]["alpha"]["tree"]["sequence"]
         .as_array_mut()
         .unwrap();
     for (at, step) in before.iter().enumerate() {
@@ -1559,7 +1433,7 @@ fn an_unknown_argument_is_refused_naming_the_arguments_of_the_member() {
         "alpha.move: `arm.move_arm` has no argument `position`: its arguments are `arm_name`, `contact_gap_m`, `duration_s`, `settle_orientation_tolerance_rad`, `settle_position_tolerance_m`, `settle_timeout_s`, `target` (a pose with frame and timestamp)",
     );
     let mut reaching = picker();
-    reaching["actions"]["alpha"]["tree"]["sequence"][0] = json!({ "id": "look", "timeout_s": 5, "call": {
+    reaching["stages"][0]["actions"]["alpha"]["tree"]["sequence"][0] = json!({ "id": "look", "timeout_s": 5, "call": {
         "member": "arm.check_reach", "args": { "positions": [] }, "as": "seen",
     } });
     refuses(

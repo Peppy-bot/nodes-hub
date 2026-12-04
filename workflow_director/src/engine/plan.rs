@@ -12,7 +12,7 @@ use workflow_documents::expression::{Expression, PathStep, RefPath, Type};
 
 use super::failure::{PRECONDITION_FAILED, REJECTED};
 use crate::frames::{BETWEEN_ROBOTS_IN_WORLD, FrameOfValues, Placed};
-use workflow_documents::run::{Attendance, RunDocument, Severity};
+use workflow_documents::run::{Attendance, RunConfig, Severity};
 use workflow_documents::work_cell::ParameterKind;
 use workflow_documents::{Bound, Name, RobotName, StepId, Validation, Workflow};
 
@@ -162,10 +162,10 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// The watch parameters of `document` and those of the validation of
-    /// its bundle.
-    pub fn of(document: &RunDocument, validation: Option<&Validation>) -> Watch {
-        let of_the_run = document
+    /// The watch parameters of the settings of a run and those of the
+    /// validation of its bundle.
+    pub fn of(config: &RunConfig, validation: Option<&Validation>) -> Watch {
+        let of_the_run = config
             .watch
             .iter()
             .map(|(name, watch)| (name.clone(), watch.observation.clone()));

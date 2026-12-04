@@ -123,13 +123,15 @@ impl<H: Host> Interrupt for StepWait<'_, '_, H> {
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Where a step runs: the pass of the loop it runs in, if any; what the
-/// items of the enclosing `for_each` steps add to its name, `#<index>` for
-/// each; the invariants of the steps that enclose it, the earliest of their
-/// deadlines in lane time, and the token that cancels it.
+/// Where a step runs: the pass of the loop it runs in, if any; whether a
+/// step that encloses it has a `retry`; what the items of the enclosing
+/// `for_each` steps add to its name, `#<index>` for each; the invariants of
+/// the steps that enclose it, the earliest of their deadlines in lane time,
+/// and the token that cancels it.
 #[derive(Clone)]
 struct Within<'s> {
     pass: Option<Pass>,
+    retried: bool,
     items: String,
     guards: Vec<&'s Expression>,
     deadline: Option<u64>,
@@ -140,6 +142,19 @@ struct Within<'s> {
 #[derive(Clone, Default)]
 struct Pass {
     fell_back: Arc<AtomicBool>,
+}
+
+impl Within<'_> {
+    /// Whether a step here passes its `failure` on to the step around it,
+    /// in place of an incident at the step: in a pass of a loop, each
+    /// failure that passes, which the loop counts; under a step with
+    /// `retry`, a retryable failure, for which that step runs again.
+    fn passes_on(&self, failure: &Failure) -> bool {
+        match failure.class {
+            Class::Lane => false,
+            Class::Pass { retryable } => self.pass.is_some() || (retryable && self.retried),
+        }
+    }
 }
 
 impl Pass {
@@ -211,6 +226,18 @@ impl<'l, 'a, H: Host> StepReports<'l, 'a, H> {
 }
 
 impl<'a, H: Host> Lane<'a, H> {
+    /// The lane of `role` at the start of its lane time, with no suspension
+    /// asked.
+    pub fn new(ctx: &'a RunCtx<'a, H>, role: &Name) -> Self {
+        Lane {
+            ctx,
+            role: role.clone(),
+            robot: ctx.plan.roles[role].robot.clone(),
+            clock: LaneClock::new(),
+            hold: Hold::new(),
+        }
+    }
+
     fn named(&self, id: &impl Display) -> String {
         format!("{}.{id}", self.role)
     }
@@ -282,6 +309,7 @@ impl<'a, H: Host> Lane<'a, H> {
         );
         let within = Within {
             pass: None,
+            retried: false,
             items: String::new(),
             guards: Vec::new(),
             deadline: None,
@@ -327,6 +355,19 @@ impl<'a, H: Host> Lane<'a, H> {
         }
     }
 
+    /// Marks the initialization of the role completed, at its last step and
+    /// with no event. The tree runs no more: the run can be suspended while
+    /// the initialization of another role is, and a fault of the role is one
+    /// that no branch of the tree meets.
+    pub fn initialization_completed(&self) {
+        self.ctx.shared.set_lane(
+            &self.role,
+            LaneState::Completed,
+            Some(self.last_step()),
+            None,
+        );
+    }
+
     /// Marks the lane ended, with the event of its end.
     pub fn ended(&self, end: &StepEnd) {
         let state = match end {
@@ -354,7 +395,10 @@ impl<'a, H: Host> Lane<'a, H> {
     /// Runs a step, and meets an incident at the step where it happens: an
     /// attended run suspends the lane, parks the branch here and runs the
     /// step again from its first attempt at the resume; an unattended run
-    /// fails the lane. A wait goes on at the resume with the time it had
+    /// fails the lane. A failure that the step passes on to the step around
+    /// it is no incident here: see [`Within::passes_on`]. So the incident of
+    /// a failure that used up the retries of a step is at that step, and a
+    /// resume runs the whole of it again. A wait goes on at the resume with the time it had
     /// left, since the lane time counts nothing while the lane is suspended.
     fn run_step<'s>(
         &'s self,
@@ -372,9 +416,7 @@ impl<'a, H: Host> Lane<'a, H> {
                 };
                 let end = self.attempts(step, scope, within.clone(), started).await;
                 let failure = match end {
-                    StepEnd::Failed(f) if f.class != Class::Lane && within.pass.is_some() => {
-                        return StepEnd::Failed(f);
-                    }
+                    StepEnd::Failed(f) if within.passes_on(&f) => return StepEnd::Failed(f),
                     StepEnd::Failed(f) => Some(f),
                     StepEnd::Suspend => None,
                     other => return other,
@@ -432,6 +474,7 @@ impl<'a, H: Host> Lane<'a, H> {
         let cancel = within.cancel.child_token();
         let inner = Within {
             pass: within.pass.clone(),
+            retried: within.retried || step.retry > 0,
             items: within.items.clone(),
             guards,
             deadline: [within.deadline, own].into_iter().flatten().min(),
@@ -1388,21 +1431,36 @@ impl<'a, H: Host> Lane<'a, H> {
         }
     }
 
+    /// Runs the safe state of the lane and gives the end of each call it
+    /// sent ([`Lane::safe_state_calls`]).
+    pub(crate) async fn safe_state(&self) -> Vec<SafeStateResult> {
+        self.safe_state_calls().await.0
+    }
+
+    /// Runs the safe state of a role that waits for a stage that does not
+    /// start. No incident of a lane holds these calls, so a call that fails
+    /// is an incident of the role at that call, with the end of each call of
+    /// the safe state. A call that a stop of the run cancels is no incident.
+    pub(crate) async fn safe_state_while_it_waits(&self) {
+        let (results, failed) = self.safe_state_calls().await;
+        let Some((step, failure)) = failed else {
+            return;
+        };
+        self.ctx
+            .record_incident(&self.role, step, &failure, &results);
+    }
+
     /// Runs the calls of the lane's safe state in order, each within its own
     /// bound on the run clock, up to the first that fails. A halt, a lease
     /// end or the loss of the caller of the run cancels the call it meets
     /// and sends no more. Its arguments are literals, so it reads no scope.
-    pub(crate) async fn safe_state(&self) -> Vec<SafeStateResult> {
-        let calls: &[SafeCall] = self
-            .ctx
-            .plan
-            .workflow
-            .lanes
-            .get(&self.role)
-            .map(|lane| lane.safe_state.as_slice())
-            .unwrap_or_default();
+    /// Gives the end of each call it sent and, when a call failed, the name
+    /// of that call and its failure.
+    async fn safe_state_calls(&self) -> (Vec<SafeStateResult>, Option<(String, Failure)>) {
+        let calls: &[SafeCall] = self.ctx.plan.workflow.safe_state_of(&self.role);
         let literals = Scope::new();
         let mut results = Vec::new();
+        let mut failed = None;
         for call in calls {
             if self.ctx.is_cut_off() {
                 break;
@@ -1434,6 +1492,7 @@ impl<'a, H: Host> Lane<'a, H> {
                     Err(after_settle(interrupted, settled))
                 }
             };
+            let step = self.named(&call.id);
             let outcome = match &end {
                 Ok(_) => SafeStateOutcome::Completed,
                 Err(StepEnd::Failed(f)) => SafeStateOutcome::Failed {
@@ -1442,14 +1501,19 @@ impl<'a, H: Host> Lane<'a, H> {
                 Err(_) => SafeStateOutcome::Stopped,
             };
             results.push(SafeStateResult {
-                step: self.named(&call.id),
+                step: step.clone(),
                 outcome,
             });
-            if end.is_err() {
-                break;
+            match end {
+                Ok(_) => {}
+                Err(StepEnd::Failed(failure)) => {
+                    failed = Some((step, failure));
+                    break;
+                }
+                Err(_) => break,
             }
         }
-        results
+        (results, failed)
     }
 
     /// Parks the branch at `step` in the suspension of the lane until the
@@ -1637,8 +1701,13 @@ impl<'a, H: Host> Lane<'a, H> {
 }
 
 /// The failure of the step or the safe-state call `id`, whose bound passed.
+/// The bound ends the attempts of its step: no enclosing step retries it,
+/// though a `timeout` that a skill gives is retryable.
 fn timed_out(id: &impl Display) -> StepEnd {
-    StepEnd::Failed(Failure::new(TIMEOUT, format!("the bound of `{id}` passed")))
+    StepEnd::Failed(Failure {
+        class: Class::Pass { retryable: false },
+        ..Failure::new(TIMEOUT, format!("the bound of `{id}` passed"))
+    })
 }
 
 /// The first poll tick after `now` of the ticks at `start + k * poll`, so the

@@ -247,8 +247,8 @@ pub fn plan_on(workflow: &Json, attendance: Attendance, snapshot: &Snapshot) -> 
         .unwrap_or_else(|errors| panic!("the workflow does not hold: {errors:#?}"))
 }
 
-/// A workflow of one role named after its robot, with the reach
-/// assumption a lane that grabs needs.
+/// A workflow of one role named after its robot, with one stage and an
+/// assumption on the reach of the block.
 pub fn one_arm(role: &str, tree: Json, safe_state: Json) -> Json {
     json!({
         "workflow_schema": "workflow/v1",
@@ -263,8 +263,15 @@ pub fn one_arm(role: &str, tree: Json, safe_state: Json) -> Json {
             "in_reach": { "kind": "reach", "says": "The block is in reach", "check": "target.found" },
         },
         "success": "true",
-        "actions": { role: { "tree": tree, "safe_state": safe_state } },
+        "safe_state": { role: safe_state },
+        "stages": [stage(json!({ role: { "tree": tree } }))],
     })
+}
+
+/// The stage `work` with the lanes `actions`, the one stage of a workflow
+/// of the tests.
+pub fn stage(actions: Json) -> Json {
+    json!({ "id": "work", "label": "Do the work", "actions": actions })
 }
 
 /// The step `id`: a rest of the arm at home for 1 s, within 10 s.
@@ -281,7 +288,7 @@ pub fn home() -> Json {
 /// `beta`.
 pub fn with_beta(mut value: Json, beta_tree: Json) -> Json {
     value["roles"]["beta"] = json!({});
-    value["actions"]["beta"] = json!({ "tree": beta_tree, "safe_state": [] });
+    value["stages"][0]["actions"]["beta"] = json!({ "tree": beta_tree });
     value
 }
 

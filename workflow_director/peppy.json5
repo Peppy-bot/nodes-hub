@@ -4,9 +4,9 @@
     name: "workflow_director",
     tag: "v1",
     description: [
-      "The workflow director: it checks workflows (workflow/v1) against the contracts of the fleet listing and runs them (run/v1) on the robots of the stack, under robot leases. It opens no device and needs no simulation.",
+      "The workflow director: it checks workflows (workflow/v1) against the contracts of the fleet listing and runs them on the robots of the stack, stage by stage, under robot leases. It opens no device and needs no simulation.",
       "It calls the members that a workflow names through the codec API of peppy, so a workflow can name contracts this node was not built with, and finds the robots in the fleet listing, with no launcher link to a robot. It keeps the journal of each run, the record and the report of each trial, and the sign-off records on the disk of its machine, in the directory that journal_root names.",
-      "An unattended run that binds a physical robot runs only on versions refuse, inside the envelope of a bundle of a signed-off sweep, with a sign-off record that matches it. A trial (trial/v1) holds the leases of its physical robots, runs the bundle once for each run that a person prepares and judges, and keeps a sign-off record when its runs meet the thresholds of the bundle.",
+      "An unattended run that binds a physical robot runs only on versions refuse, inside the envelope of a bundle of a signed-off sweep, with a sign-off record that matches it. A trial holds the leases of its physical robots, runs the bundle once for each run that a person prepares and judges, and keeps a sign-off record when its runs meet the thresholds of the bundle.",
     ],
     implements: [
       { name: "workflow_director", tag: "v1", link_id: "director" },

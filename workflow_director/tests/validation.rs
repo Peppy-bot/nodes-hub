@@ -3,7 +3,6 @@
 //! the trials that sign off a bundle.
 
 use peppygen::DEFAULT_FEEDBACK_BOUND;
-use peppygen::exposed_actions::director::run::GoalBundleItem;
 use peppygen::fixtures::exposed_actions::director::{next_run, run, trial};
 use peppygen::fixtures::exposed_services::director::{
     forget_robot, judge_checks, judge_ending, runs, status, suspend,
@@ -13,7 +12,9 @@ use workflow_documents::lock::{Lock, LockedNode};
 use workflow_documents::{Bundle, NameTag, Sha256, Validation, Workflow};
 
 mod common;
-use common::{ARM_PIN, Home, ROBOT, Rig, WIRE, home_workflow, listed_robots, on_alpha};
+use common::{
+    ARM_PIN, Home, ROBOT, Rig, WIRE, home_workflow, listed_robots, on_alpha, run_request,
+};
 
 /// The node of the arm, its sha256 and its commit, as the scripted listing gives them.
 const ARM_NODE: (&str, &str, &str) = (
@@ -59,64 +60,53 @@ fn belt_speed_tested() -> Validation {
     .unwrap()
 }
 
-/// The files of the bundle of `home_workflow` with `lock`, signed off with `validation` when it gives one.
-fn bundle_of_home(lock: Lock, validation: Option<Validation>) -> Vec<GoalBundleItem> {
+/// The `.workflow` archive of the bundle of `home_workflow` with `lock`, signed off with `validation` when it gives
+/// one.
+fn bundle_of_home(lock: Lock, validation: Option<Validation>) -> Vec<u8> {
     bundle_of(&home_workflow(), lock, validation)
 }
 
-/// The files of the bundle of the workflow `text` with `lock`, signed off with `validation` when it gives one.
-fn bundle_of(text: &str, lock: Lock, validation: Option<Validation>) -> Vec<GoalBundleItem> {
+/// The `.workflow` archive of the bundle of the workflow `text` with `lock`, signed off with `validation` when it
+/// gives one.
+fn bundle_of(text: &str, lock: Lock, validation: Option<Validation>) -> Vec<u8> {
     let workflow = Workflow::parse(text).unwrap();
     let files = match validation {
         Some(validation) => Bundle::write_signed_off(&workflow, Vec::new(), lock, validation),
         None => Bundle::write(&workflow, Vec::new(), lock),
     };
-    files
+    Bundle::write_archive(&files.unwrap()).unwrap()
+}
+
+/// The digest of the bundle of the archive `archive`.
+fn digest_of(archive: &[u8]) -> String {
+    Bundle::open_archive(archive)
         .unwrap()
-        .into_iter()
-        .map(|file| GoalBundleItem {
-            path: file.path,
-            content: file.content,
-        })
-        .collect()
+        .document
+        .digest()
+        .to_string()
 }
 
-/// The digest of the bundle of `files`.
-fn digest_of(files: &[GoalBundleItem]) -> String {
-    let files = files
-        .iter()
-        .map(|file| workflow_documents::BundleFile {
-            path: file.path.clone(),
-            content: file.content.clone(),
-        })
-        .collect();
-    Bundle::open(files).unwrap().document.digest().to_string()
+/// The request of an unattended run of `home_workflow` that binds `arm` as `roles` says, with the work cell block
+/// `work_cell`.
+fn unattended(roles: Value, work_cell: Value) -> run::GoalRequestData {
+    run::GoalRequestData {
+        roles: Some(roles.to_string()),
+        attendance: Some("unattended".to_owned()),
+        work_cell: Some(work_cell.to_string()),
+        ..home_request()
+    }
 }
 
-/// The run document of an unattended run of `home_workflow` that binds `arm` as `roles` says, with the work cell
-/// block `work_cell`.
-fn unattended(roles: Value, work_cell: Value) -> String {
-    json!({
-        "workflow_schema": "run/v1",
-        "workflow": { "name": "go_home", "revision": 1 },
-        "roles": roles,
-        "attendance": "unattended",
-        "work_cell": work_cell,
-    })
-    .to_string()
-}
-
-/// The run result of a run of the bundle `bundle` by the run document `document`, and the events of its feedback.
+/// The run result of a run of the bundle `bundle` with the settings of `settings`, and the events of its feedback.
 async fn run_bundle(
     rig: &Rig,
-    bundle: Vec<GoalBundleItem>,
-    document: String,
+    bundle: Vec<u8>,
+    settings: run::GoalRequestData,
 ) -> peppygen::Result<(Value, Vec<run::Feedback>)> {
     let request = run::GoalRequestData {
         workflow: None,
         bundle: Some(bundle),
-        run_document: Some(document),
-        ..home_request()
+        ..settings
     };
     let goal = run::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, WIRE).await?;
     assert!(goal.accepted, "{:?}", goal.refusal);
@@ -132,17 +122,9 @@ fn refusal_of(result: &Value) -> String {
         .to_owned()
 }
 
-/// A `run` request of `home_workflow` with no binding, which a test completes.
+/// A `run` request of `home_workflow` with no setting, which a test completes.
 fn home_request() -> run::GoalRequestData {
-    run::GoalRequestData {
-        workflow: Some(home_workflow()),
-        bundle: None,
-        run_document: None,
-        roles: None,
-        work_cell: None,
-        started_by: Some("tests".to_owned()),
-        caller_data: None,
-    }
+    run_request(home_workflow())
 }
 
 /// The run result of the goal `goal` once its run ended, with the events of its feedback.
@@ -166,11 +148,10 @@ async fn ended(mut goal: run::GoalHandle) -> peppygen::Result<(Value, Vec<run::F
     Ok((serde_json::from_str(&text).expect("a run result"), feedback))
 }
 
-/// A run made from roles takes its work cell block: the run result gives it, and the event `uncovered` and the run
+/// A run takes its work cell block as an argument: the run result gives it, and the event `uncovered` and the run
 /// result name each of its values, which no envelope covers with no bundle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_run_made_from_roles_gives_its_work_cell_and_names_each_value_no_test_covered()
--> peppygen::Result<()> {
+async fn a_run_gives_its_work_cell_and_names_each_value_no_test_covered() -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
     listed_robots(&rig).await?;
     let request = run::GoalRequestData {
@@ -198,42 +179,123 @@ async fn a_run_made_from_roles_gives_its_work_cell_and_names_each_value_no_test_
     rig.harness.shutdown().await
 }
 
-/// A run document gives its own work cell block: a request that gives one with roles or with `work_cell`, or a
-/// work cell block that does not parse, is refused with `rejected` and starts no run.
+/// A request that gives both a workflow and a bundle, or neither, or a setting whose JSON5 text does not parse, is
+/// refused with `rejected`, naming the argument, and starts no run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_run_document_with_roles_or_a_work_cell_is_rejected() -> peppygen::Result<()> {
+async fn a_request_with_no_one_source_or_a_text_that_does_not_parse_is_rejected()
+-> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
     listed_robots(&rig).await?;
-    let document = json!({
-        "workflow_schema": "run/v1",
-        "workflow": { "name": "go_home", "revision": 1 },
-        "roles": { "arm": "alpha" },
-        "attendance": "attended",
-    })
-    .to_string();
+    let half = || Some("{ belt_speed_mps: ".to_owned());
     let requests = [
-        run::GoalRequestData {
-            run_document: Some(document.clone()),
-            roles: Some(on_alpha()),
-            ..home_request()
-        },
-        run::GoalRequestData {
-            run_document: Some(document),
-            work_cell: Some("{ belt_speed_mps: 0.2 }".to_owned()),
-            ..home_request()
-        },
-        run::GoalRequestData {
-            roles: Some(on_alpha()),
-            work_cell: Some("{ belt_speed_mps: ".to_owned()),
-            ..home_request()
-        },
+        (
+            "give a workflow or a bundle, not both",
+            run::GoalRequestData {
+                bundle: Some(bundle_of_home(lock_at(ARM_NODE.2), None)),
+                ..home_request()
+            },
+        ),
+        (
+            "give a workflow or a bundle",
+            run::GoalRequestData {
+                workflow: None,
+                ..home_request()
+            },
+        ),
+        (
+            "roles: ",
+            run::GoalRequestData {
+                roles: half(),
+                ..home_request()
+            },
+        ),
+        (
+            "work_cell: ",
+            run::GoalRequestData {
+                work_cell: half(),
+                ..home_request()
+            },
+        ),
+        (
+            "watch: ",
+            run::GoalRequestData {
+                watch: half(),
+                ..home_request()
+            },
+        ),
     ];
-    for request in requests {
+    for (names, request) in requests {
         let goal = run::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, WIRE).await?;
-        assert!(!goal.accepted, "{request:?}");
+        assert!(!goal.accepted, "{names}");
         let refusal = goal.refusal.expect("a refusal");
         assert_eq!(refusal.kind.to_string(), "rejected", "{refusal:?}");
+        assert!(refusal.message.starts_with(names), "{refusal:?}");
     }
+    let listed = runs::poll(&rig.harness, WIRE).await?;
+    assert!(listed.runs.is_empty(), "{:?}", listed.runs);
+    rig.harness.shutdown().await
+}
+
+/// The refusal message of the run that `request` starts, and the place of each of its errors.
+async fn refusal_and_places_of(
+    rig: &Rig,
+    request: run::GoalRequestData,
+) -> peppygen::Result<(String, Vec<String>)> {
+    let goal = run::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, WIRE).await?;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    let (result, _) = ended(goal).await?;
+    let places = result["refusal"]["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|error| error["at"].as_str().map(str::to_owned))
+        .collect();
+    Ok((refusal_of(&result), places))
+}
+
+/// A setting that does not read as its type, or that does not fit the workflow, ends the run with `run_refused`,
+/// naming its argument; so does a bundle whose bytes are no `.workflow` archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_setting_that_does_not_fit_or_bytes_that_are_no_archive_refuse_the_run()
+-> peppygen::Result<()> {
+    let rig = Rig::start(Home::AtOnce).await?;
+    listed_robots(&rig).await?;
+    let misfits = [
+        (
+            run::GoalRequestData {
+                roles: Some(json!({ "arm": 3 }).to_string()),
+                ..home_request()
+            },
+            "roles",
+        ),
+        (
+            run::GoalRequestData {
+                roles: Some(json!({ "cart": ROBOT }).to_string()),
+                ..home_request()
+            },
+            "roles.cart",
+        ),
+        (
+            run::GoalRequestData {
+                confirmed: Some(vec!["belt_runs".to_owned()]),
+                ..home_request()
+            },
+            "confirmed",
+        ),
+    ];
+    for (request, place) in misfits {
+        let (message, places) = refusal_and_places_of(&rig, request).await?;
+        assert_eq!(message, "the settings of the run do not fit the workflow");
+        assert_eq!(places, [place]);
+    }
+    let no_archive = run::GoalRequestData {
+        workflow: None,
+        bundle: Some(b"no archive".to_vec()),
+        ..home_request()
+    };
+    let (message, places) = refusal_and_places_of(&rig, no_archive).await?;
+    assert_eq!(message, "the bundle does not open");
+    assert_eq!(places.len(), 1, "{places:?}");
     rig.harness.shutdown().await
 }
 
@@ -248,10 +310,7 @@ async fn an_unattended_run_on_a_physical_robot_is_refused_naming_each_cause() ->
     listed_robots(&rig).await?;
     let inside = json!({ "belt_speed_mps": 0.2 });
     let signed_off = bundle_of_home(lock_at(ARM_NODE.2), Some(belt_speed_tested()));
-    let request = run::GoalRequestData {
-        run_document: Some(unattended(json!({ "arm": ROBOT }), inside.clone())),
-        ..home_request()
-    };
+    let request = unattended(json!({ "arm": ROBOT }), inside.clone());
     let goal = run::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, WIRE).await?;
     let (no_bundle, _) = ended(goal).await?;
     assert!(
@@ -288,12 +347,13 @@ async fn an_unattended_run_on_a_physical_robot_is_refused_naming_each_cause() ->
             .ends_with("`belt_speed_mps` is 0.3, outside the tested range [0.05, 0.25]"),
         "{outside}"
     );
-    let mut warned: Value =
-        serde_json::from_str(&unattended(json!({ "arm": ROBOT }), inside.clone())).unwrap();
-    warned["versions"] = json!("warn");
-    let (warn, _) = run_bundle(&rig, signed_off.clone(), warned.to_string()).await?;
+    let warned = run::GoalRequestData {
+        versions: Some("warn".to_owned()),
+        ..unattended(json!({ "arm": ROBOT }), inside.clone())
+    };
+    let (warn, _) = run_bundle(&rig, signed_off.clone(), warned).await?;
     assert!(
-        refusal_of(&warn).contains("give its run document `versions: \"refuse\"`"),
+        refusal_of(&warn).contains("give `versions: \"refuse\"`"),
         "{warn}"
     );
     let (differs, _) = run_bundle(
@@ -363,8 +423,8 @@ async fn a_sign_off_record_admits_an_unattended_run_until_forget_robot_removes_i
     let rig = Rig::start_on(Home::AtOnce, &[], journals).await?;
     rig.fleet.state.send_modify(|state| state.physical = true);
     listed_robots(&rig).await?;
-    let document = || unattended(json!({ "arm": "auto" }), json!({ "belt_speed_mps": 0.2 }));
-    let (admitted, _) = run_bundle(&rig, bundle.clone(), document()).await?;
+    let settings = || unattended(json!({ "arm": "auto" }), json!({ "belt_speed_mps": 0.2 }));
+    let (admitted, _) = run_bundle(&rig, bundle.clone(), settings()).await?;
     assert_eq!(admitted["ending"], "completed", "{admitted}");
     assert_eq!(admitted["lanes"][0]["robot"], ROBOT);
     let request = forget_robot::RequestData {
@@ -382,7 +442,7 @@ async fn a_sign_off_record_admits_an_unattended_run_until_forget_robot_removes_i
             .removed,
         0
     );
-    let (refused, _) = run_bundle(&rig, bundle, document()).await?;
+    let (refused, _) = run_bundle(&rig, bundle, settings()).await?;
     assert_eq!(refusal_of(&refused), "the roles do not bind");
     let why = refused["refusal"]["errors"][0]["message"]
         .as_str()
@@ -403,38 +463,24 @@ fn home_checking(check: &str) -> String {
     workflow.to_string()
 }
 
-/// The trial document of `runs` runs of `home_workflow` on `alpha`, in a work cell whose belt runs at 0.2 m/s.
-fn trial_of_home(runs: u32) -> String {
-    json!({
-        "workflow_schema": "trial/v1",
-        "manifest": { "name": "home_line", "revision": 1 },
-        "workflow": { "name": "go_home", "revision": 1 },
-        "roles": { "arm": ROBOT },
-        "work_cell": { "belt_speed_mps": 0.2 },
-        "runs": runs,
-    })
-    .to_string()
+/// The request of the trial `home_line` of `runs` runs of the bundle `bundle` on `alpha`, in a work cell whose belt
+/// runs at 0.2 m/s.
+fn trial_of_home(runs: u32, bundle: Vec<u8>) -> trial::GoalRequestData {
+    trial::GoalRequestData {
+        name: "home_line".to_owned(),
+        revision: 1,
+        roles: json!({ "arm": ROBOT }).to_string(),
+        runs,
+        work_cell: Some(json!({ "belt_speed_mps": 0.2 }).to_string()),
+        incidents: None,
+        bundle,
+        started_by: Some("tests".to_owned()),
+    }
 }
 
 /// The goal of a trial of `runs` runs of the bundle `bundle`, which `trial_ends` and its result end.
-async fn start_trial(
-    rig: &Rig,
-    runs: u32,
-    bundle: Vec<GoalBundleItem>,
-) -> peppygen::Result<trial::GoalHandle> {
-    let request = trial::GoalRequestData {
-        trial: trial_of_home(runs),
-        bundle: bundle
-            .into_iter()
-            .map(
-                |file| peppygen::exposed_actions::director::trial::GoalBundleItem {
-                    path: file.path,
-                    content: file.content,
-                },
-            )
-            .collect(),
-        started_by: Some("tests".to_owned()),
-    };
+async fn start_trial(rig: &Rig, runs: u32, bundle: Vec<u8>) -> peppygen::Result<trial::GoalHandle> {
+    let request = trial_of_home(runs, bundle);
     let goal = trial::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, WIRE).await?;
     assert!(goal.accepted, "{:?}", goal.refusal);
     Ok(goal)
@@ -538,6 +584,11 @@ async fn a_trial_whose_runs_meet_the_thresholds_signs_off_its_bundle() -> peppyg
         (starts.event.as_str(), starts.trial.as_str()),
         ("trial_starts", "t1")
     );
+    let settings: Value = serde_json::from_str(&starts.details).unwrap();
+    assert_eq!(settings.get("workflow_schema"), None, "{settings}");
+    assert_eq!(settings["manifest"]["name"], "home_line");
+    assert_eq!(settings["roles"]["arm"], ROBOT);
+    assert_eq!(settings["runs"], 1);
     let prepares = until_trial(&mut goal, "prepares").await?;
     assert_eq!(
         serde_json::from_str::<Value>(&prepares.details).unwrap()["number"],
@@ -624,8 +675,8 @@ async fn a_trial_whose_runs_meet_the_thresholds_signs_off_its_bundle() -> peppyg
         "a run of a trial takes no lease"
     );
 
-    let document = unattended(json!({ "arm": ROBOT }), json!({ "belt_speed_mps": 0.2 }));
-    let (admitted, _) = run_bundle(&rig, bundle, document).await?;
+    let settings = unattended(json!({ "arm": ROBOT }), json!({ "belt_speed_mps": 0.2 }));
+    let (admitted, _) = run_bundle(&rig, bundle, settings).await?;
     assert_eq!(admitted["ending"], "completed", "{admitted}");
     let listed = runs::poll(&rig.harness, WIRE).await?;
     let trials: Vec<(&str, &str, u32)> = listed
@@ -708,11 +759,7 @@ async fn a_trial_is_refused_naming_each_cause() -> peppygen::Result<()> {
 
 /// Runs the trial `trial` of one run of `bundle` to its sign-off: the operator judges that its run starts and that
 /// its task is done. Gives the report.
-async fn sign_off_in_one_run(
-    rig: &Rig,
-    trial: &str,
-    bundle: Vec<GoalBundleItem>,
-) -> peppygen::Result<Value> {
+async fn sign_off_in_one_run(rig: &Rig, trial: &str, bundle: Vec<u8>) -> peppygen::Result<Value> {
     let mut goal = start_trial(rig, 1, bundle).await?;
     until_trial(&mut goal, "prepares").await?;
     let (mut run_goal, _) = next_run_judging(rig, trial).await?;
@@ -775,8 +822,8 @@ async fn a_trial_that_ends_early_signs_off_nothing_and_leaves_no_record() -> pep
     );
     assert_eq!(report["signs_off"], false);
     assert!(report["sign_off"].is_null(), "{report}");
-    let document = unattended(json!({ "arm": ROBOT }), json!({ "belt_speed_mps": 0.2 }));
-    let (refused, _) = run_bundle(&rig, bundle, document).await?;
+    let settings = unattended(json!({ "arm": ROBOT }), json!({ "belt_speed_mps": 0.2 }));
+    let (refused, _) = run_bundle(&rig, bundle, settings).await?;
     assert!(
         refusal_of(&refused).starts_with("no trial signed off the bundle"),
         "{refused}"
