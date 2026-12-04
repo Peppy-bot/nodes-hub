@@ -5,9 +5,12 @@
 //! linear_limits' rest_velocity along x, 0 along y, and angular_limits'
 //! rest_rate for the turn, the bound included. The window holds the base_states
 //! of one odometry epoch, in the order of their timestamps; the control loop
-//! judges the silence.
+//! judges the silence. [`Stillness`] reads the rest beside base_state's
+//! limiter: what it commands and what it executes.
 
 use std::collections::VecDeque;
+
+use control_core::twist::PlanarTwist;
 
 /// How far back from the newest base_states the rest looks (ns): base_state's
 /// 0.2 s.
@@ -50,6 +53,44 @@ impl RestWindow {
     /// Forget every base_states: the odometry started over.
     pub fn clear(&mut self) {
         self.velocities.clear();
+    }
+}
+
+/// How the base stands at a step of the control loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stillness {
+    /// base_state's rest does not hold, silent wheels included.
+    Moving,
+    /// base_state's rest holds while base_state's limiter has executed a
+    /// velocity other than 0 through the whole of [`REST_WINDOW_NS`]: the
+    /// command does not move the base, as when an obstacle holds it.
+    Held,
+    /// base_state's rest holds while the limiter commands a velocity it has
+    /// not executed through the whole of [`REST_WINDOW_NS`]: a command within
+    /// the deadband, coming down to 0 at the end of a leg or ramping up at the
+    /// start of one, or one past the deadband for less than the window, at
+    /// the start of a leg.
+    BetweenLegs,
+    /// base_state's rest holds and the limiter commands 0.
+    AtRest,
+}
+
+impl Stillness {
+    /// The stillness of a base whose rest holds when `rests`, the limiter
+    /// commanding `command` and having executed a velocity other than 0, its
+    /// command past the deadband, for `executing_ns` without a break (`None`
+    /// while it executes 0).
+    pub fn of(rests: bool, command: PlanarTwist, executing_ns: Option<i64>) -> Self {
+        if !rests {
+            return Self::Moving;
+        }
+        if command == PlanarTwist::ZERO {
+            return Self::AtRest;
+        }
+        if executing_ns.is_some_and(|ns| ns >= REST_WINDOW_NS) {
+            return Self::Held;
+        }
+        Self::BetweenLegs
     }
 }
 
@@ -96,5 +137,21 @@ mod tests {
         window.note(ms(0), [0.0; 3]);
         window.clear();
         assert!(!window.rests(REST));
+    }
+
+    #[test]
+    fn a_resting_base_is_held_once_the_limiter_has_driven_it_through_the_rest_window() {
+        let zero = PlanarTwist::ZERO;
+        let driving = PlanarTwist::new(0.05, 0.0, 0.0).expect("a finite twist");
+        let window = Some(REST_WINDOW_NS);
+        assert_eq!(Stillness::of(false, driving, window), Stillness::Moving);
+        assert_eq!(Stillness::of(false, zero, None), Stillness::Moving);
+        assert_eq!(Stillness::of(true, driving, window), Stillness::Held);
+        assert_eq!(
+            Stillness::of(true, driving, Some(REST_WINDOW_NS - 1)),
+            Stillness::BetweenLegs
+        );
+        assert_eq!(Stillness::of(true, driving, None), Stillness::BetweenLegs);
+        assert_eq!(Stillness::of(true, zero, None), Stillness::AtRest);
     }
 }

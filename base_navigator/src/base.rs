@@ -32,9 +32,10 @@ use crate::failure::{Failure, FailureKind};
 use crate::follow::ROBOT_FRAME;
 use crate::grid::{GridSlot, LiveGrid};
 
-/// How long one describe_base call waits for its answer; a call that runs out
-/// is asked again.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one ask waits for its answer on the wall clock: describe_base's and a depth
+/// camera's geometry and stream info, each asked again when it runs out, and
+/// get_map_state's, which the source timeout on the node's clock also bounds.
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where the base's odometry comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,6 +415,8 @@ pub(crate) mod tests {
         ResponseDataLinearLimits,
     };
 
+    use control_core::positive_finite::PositiveFinite;
+
     use crate::config::tests::config;
 
     /// describe_base's answer for a differential base of 0.5 m/s forward and
@@ -467,15 +470,27 @@ pub(crate) mod tests {
         assert!((base.padded_footprint.inscribed_radius_m() - 0.21).abs() < 1e-9);
     }
 
-    // The stop projects the larger of time_before_collision_s, 1 s, and the
-    // sum of source_timeout_s, 0.5 s, and the longer time to stop: 1.5 / 1 +
-    // 0.5 = 2 s, and 1.5 / 6 + 0.5 = 0.75 s.
+    // The stop projects the larger of time_before_collision_s and the sum of
+    // source_timeout_s and the longer time to stop, the turn's 1.5 rad/s at the
+    // base's deceleration: decelerating at 1, the sum lengthens the stop; at 6,
+    // under a source timeout of 0.5 s, the sum, 1.5 / 6 + 0.5 = 0.75 s, lies
+    // below time_before_collision_s, which the stop projects.
     #[test]
     fn a_limits_horizon_above_time_before_collision_lengthens_the_stop() {
         let stop = config().stop;
-        assert_eq!(base(1.0).stop_horizon_s(&stop), 2.0);
-        assert_eq!(base(6.0).limits_horizon_s(&stop), 0.75);
-        assert_eq!(base(6.0).stop_horizon_s(&stop), 1.0);
+        assert_eq!(
+            base(1.0).stop_horizon_s(&stop),
+            stop.source_timeout_s.get() + 1.5
+        );
+        let short = StopSettings {
+            source_timeout_s: PositiveFinite::parse(0.5).expect("positive"),
+            ..stop
+        };
+        assert_eq!(base(6.0).limits_horizon_s(&short), 0.75);
+        assert_eq!(
+            base(6.0).stop_horizon_s(&short),
+            short.time_before_collision_s.get()
+        );
     }
 
     #[test]
