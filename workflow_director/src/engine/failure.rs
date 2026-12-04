@@ -177,6 +177,7 @@ mod tests {
         assert_eq!(class_of("unverified"), Class::Pass { retryable: true });
         assert_eq!(class_of("timeout"), Class::Pass { retryable: true });
         assert_eq!(class_of("not_found"), Class::Pass { retryable: true });
+        assert_eq!(class_of("provider_failed"), Class::Pass { retryable: true });
         assert_eq!(class_of("unreachable"), Class::Pass { retryable: false });
         assert_eq!(class_of("bound_reached"), Class::Pass { retryable: false });
         assert_eq!(class_of("precondition_failed"), Class::Lane);

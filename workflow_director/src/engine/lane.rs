@@ -123,13 +123,15 @@ impl<H: Host> Interrupt for StepWait<'_, '_, H> {
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Where a step runs: the pass of the loop it runs in, if any; what the
-/// items of the enclosing `for_each` steps add to its name, `#<index>` for
-/// each; the invariants of the steps that enclose it, the earliest of their
-/// deadlines in lane time, and the token that cancels it.
+/// Where a step runs: the pass of the loop it runs in, if any; whether a
+/// step that encloses it has a `retry`; what the items of the enclosing
+/// `for_each` steps add to its name, `#<index>` for each; the invariants of
+/// the steps that enclose it, the earliest of their deadlines in lane time,
+/// and the token that cancels it.
 #[derive(Clone)]
 struct Within<'s> {
     pass: Option<Pass>,
+    retried: bool,
     items: String,
     guards: Vec<&'s Expression>,
     deadline: Option<u64>,
@@ -140,6 +142,19 @@ struct Within<'s> {
 #[derive(Clone, Default)]
 struct Pass {
     fell_back: Arc<AtomicBool>,
+}
+
+impl Within<'_> {
+    /// Whether a step here passes its `failure` on to the step around it,
+    /// in place of an incident at the step: in a pass of a loop, each
+    /// failure that passes, which the loop counts; under a step with
+    /// `retry`, a retryable failure, for which that step runs again.
+    fn passes_on(&self, failure: &Failure) -> bool {
+        match failure.class {
+            Class::Lane => false,
+            Class::Pass { retryable } => self.pass.is_some() || (retryable && self.retried),
+        }
+    }
 }
 
 impl Pass {
@@ -294,6 +309,7 @@ impl<'a, H: Host> Lane<'a, H> {
         );
         let within = Within {
             pass: None,
+            retried: false,
             items: String::new(),
             guards: Vec::new(),
             deadline: None,
@@ -366,7 +382,10 @@ impl<'a, H: Host> Lane<'a, H> {
     /// Runs a step, and meets an incident at the step where it happens: an
     /// attended run suspends the lane, parks the branch here and runs the
     /// step again from its first attempt at the resume; an unattended run
-    /// fails the lane. A wait goes on at the resume with the time it had
+    /// fails the lane. A failure that the step passes on to the step around
+    /// it is no incident here: see [`Within::passes_on`]. So the incident of
+    /// a failure that used up the retries of a step is at that step, and a
+    /// resume runs the whole of it again. A wait goes on at the resume with the time it had
     /// left, since the lane time counts nothing while the lane is suspended.
     fn run_step<'s>(
         &'s self,
@@ -384,9 +403,7 @@ impl<'a, H: Host> Lane<'a, H> {
                 };
                 let end = self.attempts(step, scope, within.clone(), started).await;
                 let failure = match end {
-                    StepEnd::Failed(f) if f.class != Class::Lane && within.pass.is_some() => {
-                        return StepEnd::Failed(f);
-                    }
+                    StepEnd::Failed(f) if within.passes_on(&f) => return StepEnd::Failed(f),
                     StepEnd::Failed(f) => Some(f),
                     StepEnd::Suspend => None,
                     other => return other,
@@ -444,6 +461,7 @@ impl<'a, H: Host> Lane<'a, H> {
         let cancel = within.cancel.child_token();
         let inner = Within {
             pass: within.pass.clone(),
+            retried: within.retried || step.retry > 0,
             items: within.items.clone(),
             guards,
             deadline: [within.deadline, own].into_iter().flatten().min(),

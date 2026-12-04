@@ -4077,6 +4077,177 @@ async fn a_step_with_retry_does_not_run_again_a_step_whose_bound_passed() {
     assert_eq!((result.loops[0].passes, result.loops[0].failed), (1, 0));
 }
 
+/// The place `find` gives for the block after a failed grab pushed it.
+const PUSHED_TO: [f64; 3] = [0.35, 0.05, 0.1];
+
+/// The answer of `find` for the block at [`PUSHED_TO`].
+fn found_where_it_was_pushed() -> Json {
+    let mut seen = found();
+    seen["item_point"]["position"] = json!(PUSHED_TO);
+    seen
+}
+
+/// The lane of `alpha` looks for the block, then grabs it, in the sequence
+/// `pick` with `retry`. The reach assumption of the workflow reads `find`
+/// before the lane starts, so the first answer of `find` is for it.
+fn a_pick_with_retry(retry: u32, attendance: Attendance) -> Plan {
+    let mut pick = find_then_grab(grab(0, "grabbed.success"));
+    pick["retry"] = json!(retry);
+    plan(&one_arm("alpha", pick, home()), attendance)
+}
+
+/// The position each grab of `host` went to, in the order of the calls.
+fn grab_positions(host: &ScriptedHost) -> Vec<Json> {
+    host.calls_of("grab")
+        .iter()
+        .map(|sent| sent.request["target"]["position"].clone())
+        .collect()
+}
+
+fn grabbed() -> Answer {
+    Answer::now(json!({ "success": true, "item_id": "b1" }))
+}
+
+/// A `sequence` with `retry` runs again from its first step after a
+/// retryable failure of one of its steps, and each `as` of it takes the
+/// result of the new attempt: the grab that goes again goes to the place
+/// that the new look gives, not to the place of the look before the failure.
+#[tokio::test(start_paused = true)]
+async fn a_sequence_with_retry_runs_again_from_its_first_step_with_the_result_of_the_new_look() {
+    for kind in ["attempt_failed", "not_found", "timeout"] {
+        let plan = a_pick_with_retry(1, Attendance::Unattended);
+        let host = arm()
+            .answer(
+                "find",
+                vec![
+                    Answer::now(found()),
+                    Answer::now(found()),
+                    Answer::now(found_where_it_was_pushed()),
+                ],
+            )
+            .answer("grab", vec![Answer::failing(kind), grabbed()]);
+        let (result, _) = run(&plan, &host, Vec::new()).await;
+        assert_eq!(result.ending, Ending::Completed, "{kind}: {result:#?}");
+        assert_eq!(
+            host.members(),
+            ["find", "find", "grab", "find", "grab"],
+            "{kind}: the sequence runs again from its look"
+        );
+        assert_eq!(
+            grab_positions(&host),
+            [json!([0.3, 0.0, 0.1]), json!(PUSHED_TO)],
+            "{kind}: the second grab takes the point of the second look"
+        );
+        assert!(result.incidents.is_empty(), "{kind}: {result:#?}");
+    }
+}
+
+/// A retryable failure of the first step of a `sequence` with `retry` runs
+/// the sequence again also: a look that finds nothing goes again, and the
+/// grab takes the point of the look that found the block.
+#[tokio::test(start_paused = true)]
+async fn a_sequence_with_retry_runs_again_after_a_failure_of_its_first_step() {
+    let plan = a_pick_with_retry(1, Attendance::Unattended);
+    let host = arm()
+        .answer(
+            "find",
+            vec![
+                Answer::now(found()),
+                Answer::failing("not_found"),
+                Answer::now(found_where_it_was_pushed()),
+            ],
+        )
+        .answer("grab", vec![grabbed()]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    assert_eq!(host.members(), ["find", "find", "find", "grab"]);
+    assert_eq!(grab_positions(&host), [json!(PUSHED_TO)]);
+}
+
+/// When the retries of a `sequence` are used up, the incident is at the
+/// sequence, not at the step of it that failed last: an unattended run fails
+/// there, and the resume of an attended run runs the sequence again from its
+/// first step, so the grab after the resume takes the point of a new look.
+#[tokio::test(start_paused = true)]
+async fn a_sequence_whose_retries_are_used_up_is_an_incident_at_the_sequence() {
+    let looks = vec![
+        Answer::now(found()),
+        Answer::now(found()),
+        Answer::now(found()),
+        Answer::now(found_where_it_was_pushed()),
+    ];
+
+    let plan = a_pick_with_retry(1, Attendance::Unattended);
+    let host = arm()
+        .answer("find", looks.clone())
+        .answer("grab", vec![Answer::failing("attempt_failed")]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    let failed = result.failed.as_ref().expect("a failed step");
+    assert_eq!(
+        (failed.step.as_str(), failed.failure_kind.as_str()),
+        ("alpha.pick", "attempt_failed")
+    );
+    assert_eq!(
+        host.members(),
+        ["find", "find", "grab", "find", "grab", "home"]
+    );
+
+    let plan = a_pick_with_retry(1, Attendance::Attended);
+    let host = arm().answer("find", looks).answer(
+        "grab",
+        vec![
+            Answer::failing("attempt_failed"),
+            Answer::failing("attempt_failed"),
+            grabbed(),
+        ],
+    );
+    let (reply, resumed) = oneshot::channel();
+    let (result, _) = run(&plan, &host, vec![(60, RunCommand::Resume { reply })]).await;
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    assert_eq!(resumed.await.unwrap(), Ok(()));
+    let steps: Vec<&str> = result
+        .incidents
+        .iter()
+        .map(|incident| incident.step.as_str())
+        .collect();
+    assert_eq!(steps, ["alpha.pick"]);
+    assert_eq!(
+        grab_positions(&host),
+        [
+            json!([0.3, 0.0, 0.1]),
+            json!([0.3, 0.0, 0.1]),
+            json!(PUSHED_TO)
+        ],
+        "the grab after the resume takes the point of the look after the resume"
+    );
+}
+
+/// A failure that is not retryable does not run a `sequence` with `retry`
+/// again, and the incident is at the step that failed: a kind that passes
+/// with no retry, a kind that no table names, and the passed bound of the
+/// step.
+#[tokio::test(start_paused = true)]
+async fn a_sequence_with_retry_does_not_run_again_after_a_failure_that_is_not_retryable() {
+    let ends = [
+        (Answer::failing("unreachable"), "unreachable"),
+        (Answer::failing("start_in_collision"), "start_in_collision"),
+        (Answer::hangs(), "timeout"),
+    ];
+    for (end, kind) in ends {
+        let plan = a_pick_with_retry(3, Attendance::Unattended);
+        let host = arm().answer("grab", vec![end]);
+        let (result, _) = run(&plan, &host, Vec::new()).await;
+        assert_eq!(result.ending, Ending::Failed, "{kind}: {result:#?}");
+        let failed = result.failed.as_ref().expect("a failed step");
+        assert_eq!(
+            (failed.step.as_str(), failed.failure_kind.as_str()),
+            ("alpha.grab", kind)
+        );
+        assert_eq!(host.calls_of("grab").len(), 1, "{kind}");
+    }
+}
+
 /// A step with no `retry` calls once: a failure of a kind that passes ends
 /// it.
 #[tokio::test(start_paused = true)]
