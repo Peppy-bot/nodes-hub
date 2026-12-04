@@ -265,6 +265,7 @@ dependencies = [
  "frame_tree",
  "hegeltest",
  "navigation_core",
+ "node_test_support",
  "occupancy_map",
  "peppygen",
  "peppylib",
@@ -420,7 +421,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "camera_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#208dd450dbb26f8450f75e17bb428d3b91b2153d"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#218471505b78d7682e40ff9792ebf45db98efbc8"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -492,7 +493,7 @@ dependencies = [
 [[package]]
 name = "chain_kinematics"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#208dd450dbb26f8450f75e17bb428d3b91b2153d"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#218471505b78d7682e40ff9792ebf45db98efbc8"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -584,7 +585,7 @@ dependencies = [
 [[package]]
 name = "collision_geometry"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#208dd450dbb26f8450f75e17bb428d3b91b2153d"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#218471505b78d7682e40ff9792ebf45db98efbc8"
 dependencies = [
  "chain_kinematics",
  "nalgebra",
@@ -645,13 +646,12 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#208dd450dbb26f8450f75e17bb428d3b91b2153d"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#218471505b78d7682e40ff9792ebf45db98efbc8"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1149,7 +1149,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#208dd450dbb26f8450f75e17bb428d3b91b2153d"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#218471505b78d7682e40ff9792ebf45db98efbc8"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2708,7 +2708,7 @@ dependencies = [
 [[package]]
 name = "libstdcxx_heap"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#208dd450dbb26f8450f75e17bb428d3b91b2153d"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#218471505b78d7682e40ff9792ebf45db98efbc8"
 
 [[package]]
 name = "linux-raw-sys"
@@ -2871,7 +2871,7 @@ dependencies = [
 [[package]]
 name = "navigation_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#208dd450dbb26f8450f75e17bb428d3b91b2153d"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#218471505b78d7682e40ff9792ebf45db98efbc8"
 dependencies = [
  "camera_core",
  "control_core",
@@ -2898,6 +2898,17 @@ name = "no-std-net"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43794a0ace135be66a25d3ae77d41b91615fb68ae937f904090203e81f755b65"
+
+[[package]]
+name = "node_test_support"
+version = "0.1.0"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#218471505b78d7682e40ff9792ebf45db98efbc8"
+dependencies = [
+ "control_core",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "nom"
@@ -3056,7 +3067,7 @@ dependencies = [
 [[package]]
 name = "occupancy_map"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#208dd450dbb26f8450f75e17bb428d3b91b2153d"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#218471505b78d7682e40ff9792ebf45db98efbc8"
 dependencies = [
  "camera_core",
  "collision_geometry",

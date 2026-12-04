@@ -66,10 +66,10 @@ use base_navigator::{Lockstep, LockstepRig, PlanGate, Planner};
 use control_core::fault::Fault;
 use control_core::node_clock::wire_from_ns;
 use control_core::robot_tree::MAP_FRAME;
-use control_core::test_support::{ANSWER_BUDGET, ns, within};
 use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::{Quaternion, product, quaternion_of_yaw};
+use node_test_support::{ANSWER_BUDGET, ns, within};
 use peppygen::FeedbackBound;
 use peppygen::consumed_services::base_state::describe_base::{
     ResponseDataAngularLimits, ResponseDataFootprint, ResponseDataFootprintPointsItem,

@@ -5,7 +5,7 @@
 use std::time::SystemTime;
 
 use control_core::node_clock::wire_from_ns;
-use control_core::test_support::{ANSWER_BUDGET, ns, within};
+use node_test_support::{ANSWER_BUDGET, ns, within};
 use peppygen::mock::pairings::{base, left_arm, left_gripper, lift, right_arm, right_gripper};
 
 use super::ready_now;
