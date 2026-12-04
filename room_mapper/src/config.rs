@@ -91,6 +91,9 @@ impl Settings {
                     loop_match_minimum_chain_size: params
                         .localization
                         .loop_match_minimum_chain_size,
+                    check_min_dist_and_heading_precisely: params
+                        .localization
+                        .check_min_dist_and_heading_precisely,
                     ..mapping
                 },
             )?,
@@ -276,6 +279,28 @@ mod tests {
                 .expect_err("a refusal")
                 .to_string();
             assert!(refusal.contains(name), "{name}: {refusal}");
+        }
+    }
+
+    #[test]
+    fn the_localization_takes_its_own_travel_check() {
+        for (mapping, localization) in [(false, true), (true, false)] {
+            let settings = Settings::parse(&parameters_with(|p| {
+                p.mapping.check_min_dist_and_heading_precisely = mapping;
+                p.localization.check_min_dist_and_heading_precisely = localization;
+            }))
+            .expect("the test parameters parse");
+            assert_eq!(
+                settings.mapping.check_min_dist_and_heading_precisely,
+                mapping
+            );
+            assert_eq!(
+                settings
+                    .localization
+                    .slam_toolbox
+                    .check_min_dist_and_heading_precisely,
+                localization
+            );
         }
     }
 }

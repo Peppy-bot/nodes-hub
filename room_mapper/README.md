@@ -22,11 +22,13 @@ Its links:
 
 `peppy.json5` gives each parameter with its meaning. None has a default; the launcher's
 fragment gives each value with its derivation. `mapping`, `localization` and `amcl` take
-slam_toolbox's and AMCL's parameters by their own names; `matching_limits` and
-`search_limits` are `room_map`'s limits; `footprint_padding_m` pads `describe_base`'s
-footprint for the rays the node leaves out; `source_timeout_s` is `room_map`'s source
-timeout; `maps_directory` is bound into the container at its own path. A parameter the
-node does not take stops it at its start, the error naming the parameter.
+slam_toolbox's and AMCL's parameters by their own names, `localization` the running buffer,
+loop chains and travel check that slam_toolbox's localization mode takes in place of
+mapping's; `matching_limits` and `search_limits` are `room_map`'s limits;
+`footprint_padding_m` pads `describe_base`'s footprint for the rays the node leaves out;
+`source_timeout_s` is `room_map`'s source timeout; `maps_directory` is bound into the
+container at its own path. A parameter the node does not take stops it at its start, the
+error naming the parameter.
 
 ## The lidar and the odometry
 

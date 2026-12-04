@@ -124,10 +124,11 @@
         occupancy_threshold: "f64",
       },
       // slam_toolbox's localization mode: mapping's parameters with its own
-      // running buffer and loop chains.
+      // running buffer, loop chains and travel check.
       localization: {
         scan_buffer_size: "u32",
         loop_match_minimum_chain_size: "u32",
+        check_min_dist_and_heading_precisely: "bool",
       },
       // room_map's limits: the base is localized while its estimate's
       // standard deviations (m, rad) lie within the search's limits while a

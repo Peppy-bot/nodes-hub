@@ -42,7 +42,8 @@
   },
   "localization": {
     "scan_buffer_size": 3,
-    "loop_match_minimum_chain_size": 3
+    "loop_match_minimum_chain_size": 3,
+    "check_min_dist_and_heading_precisely": true
   },
   "matching_limits": {
     "position_std_m": 0.2,
