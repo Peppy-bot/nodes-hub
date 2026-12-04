@@ -179,8 +179,11 @@ async fn a_scene_in_another_frame_than_the_robot_frame_is_dropped_and_logged() -
             .map_err(|e| e.to_string())?;
     }
     canvas
-        .wait_until(TIMEOUT, "the free lime", |drawn| {
+        .wait_until(TIMEOUT, "the free lime and its change", |drawn| {
             drew_at(drawn, "world/scene/shells/brain/lime_1/shell_0_sphere")
+                && drawn.iter().any(
+                    |call| matches!(call, Drawn::LogLine { line, .. } if line == "added brain/lime_1"),
+                )
         })
         .await?;
     logged(&[
