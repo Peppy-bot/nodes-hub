@@ -70,11 +70,20 @@ wheels = [
 [[package]]
 name = "brain-core"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_core&rev=d0aca04c08635edc6b51ac0bcbd8ddd15ac6edea#d0aca04c08635edc6b51ac0bcbd8ddd15ac6edea" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_core&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7#419ad07356a0efd9c38e40008f159ca1123a6ad7" }
 dependencies = [
     { name = "control-core-py" },
     { name = "numpy" },
     { name = "pillow" },
+]
+
+[[package]]
+name = "brain-wire-testing"
+version = "0.1.0"
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_wire_testing&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7#419ad07356a0efd9c38e40008f159ca1123a6ad7" }
+dependencies = [
+    { name = "brain-core" },
+    { name = "numpy" },
 ]
 
 [[package]]
@@ -197,7 +206,7 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py&rev=d0aca04c08635edc6b51ac0bcbd8ddd15ac6edea#d0aca04c08635edc6b51ac0bcbd8ddd15ac6edea" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7#419ad07356a0efd9c38e40008f159ca1123a6ad7" }
 
 [[package]]
 name = "cryptography"
@@ -1119,6 +1128,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "brain-wire-testing" },
     { name = "hypothesis" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1127,7 +1137,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "any-llm-sdk", extras = ["openrouter", "gemini"], specifier = "==1.41.0" },
-    { name = "brain-core", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_core&rev=d0aca04c08635edc6b51ac0bcbd8ddd15ac6edea" },
+    { name = "brain-core", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_core&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7" },
     { name = "control-core-py" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "peppygen", directory = ".peppy/libs/peppygen" },
@@ -1138,6 +1148,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "brain-wire-testing", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_wire_testing&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7" },
     { name = "hypothesis", specifier = ">=6.100" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-asyncio", specifier = ">=0.25" },
