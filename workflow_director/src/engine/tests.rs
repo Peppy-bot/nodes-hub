@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use workflow_documents::EventKind;
 use workflow_documents::result::{
-    AlertCause, Anomaly, Ending, IncidentRecord, IncidentResult, LaneState, RunResult,
+    AlertCause, Anomaly, Ending, IncidentRecord, IncidentResult, LaneState, RunResult, RunState,
     SafeStateOutcome,
 };
 use workflow_documents::run::{Attendance, Severity};
@@ -3397,6 +3397,268 @@ async fn a_lane_that_fails_in_a_stage_runs_the_safe_state_of_its_role_and_no_lat
         [(json!(1), false), (json!(1), false), (json!(2), false)]
     );
     assert_eq!(lanes_ended(&host), ["alpha", "alpha"]);
+}
+
+/// The step `id`: a look for the block, within 30 s. Its answers are those
+/// of `find`, so a test fails or holds it apart from the rests and the safe
+/// states, which call `home`.
+fn look(id: &str) -> Json {
+    json!({ "id": id, "timeout_s": 30, "call": { "member": "arm.find", "args": { "description": "block" } } })
+}
+
+/// A workflow of two stages with the safe state `home()` of each role. In
+/// the first stage alpha looks, and beta and delta rest. In the second stage
+/// alpha, beta and gamma rest. So in a run that ends at its first stage,
+/// alpha, beta and gamma have a lane in a stage that does not start, and
+/// delta has none.
+fn a_look_beside_rests_then_rests() -> Json {
+    let mut value = staged(&[
+        &[
+            ("alpha", look("look")),
+            ("beta", rest("first")),
+            ("delta", rest("only")),
+        ],
+        &[
+            ("alpha", rest("after")),
+            ("beta", rest("second")),
+            ("gamma", rest("third")),
+        ],
+    ]);
+    value["safe_state"] =
+        json!({ "alpha": home(), "beta": home(), "gamma": home(), "delta": home() });
+    value
+}
+
+/// Each call of `home` that asks for `duration_s`, in the order of the
+/// calls: its role, its time and whether it was cancelled. A rest asks for
+/// 1 s, and the safe state `home()` for 2 s.
+fn homes_of(host: &ScriptedHost, duration_s: u64) -> Vec<(String, f64, bool)> {
+    host.calls_of("home")
+        .into_iter()
+        .filter(|sent| sent.request["duration_s"] == json!(duration_s))
+        .map(|sent| (sent.role, sent.at_s, sent.cancelled))
+        .collect()
+}
+
+/// The calls of the safe states of a run ([`homes_of`]).
+fn safe_states_of(host: &ScriptedHost) -> Vec<(String, f64, bool)> {
+    homes_of(host, 2)
+}
+
+fn sent_at(role: &str, at_s: f64) -> (String, f64, bool) {
+    (role.to_owned(), at_s, false)
+}
+
+fn cancelled_at(role: &str, at_s: f64) -> (String, f64, bool) {
+    (role.to_owned(), at_s, true)
+}
+
+/// A run that fails at a stage brings each role that waits for a later stage
+/// to its safe state, once the lanes of the stage ended: a role whose lane
+/// of the stage completed, and a role with no lane in the stage. The role of
+/// the failed lane runs its safe state once, when its lane fails, and a role
+/// with no lane in a later stage runs none.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_fails_runs_the_safe_state_of_each_role_that_waits_for_a_later_stage() {
+    // The look of alpha fails at once, and each call of `home` takes 3 s: the
+    // lanes of the first stage end at 3 s.
+    let plan = plan(&a_look_beside_rests_then_rests(), Attendance::Unattended);
+    let host = ScriptedHost::new()
+        .answer("find", vec![Answer::failing("unreachable")])
+        .answer("home", vec![Answer::after(3, json!({ "at_home": true }))]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    assert_eq!(
+        safe_states_of(&host),
+        [
+            sent_at("alpha", 0.0),
+            sent_at("beta", 3.0),
+            sent_at("gamma", 3.0)
+        ]
+    );
+    assert_eq!(
+        homes_of(&host, 1),
+        [sent_at("beta", 0.0), sent_at("delta", 0.0)],
+        "the second stage does not start"
+    );
+    let incidents: Vec<&str> = result
+        .incidents
+        .iter()
+        .map(|incident| incident.step.as_str())
+        .collect();
+    assert_eq!(
+        incidents,
+        ["alpha.look"],
+        "a role that waits has no incident"
+    );
+    let lanes: Vec<(&str, LaneState)> = result
+        .lanes
+        .iter()
+        .map(|lane| (lane.role.as_str(), lane.state))
+        .collect();
+    assert_eq!(
+        lanes,
+        [
+            ("alpha", LaneState::Failed),
+            ("beta", LaneState::Completed),
+            ("delta", LaneState::Completed),
+            ("gamma", LaneState::Waiting),
+        ]
+    );
+}
+
+/// An abort brings each role that waits for a later stage to its safe state
+/// too, once the lanes that ran have run theirs.
+#[tokio::test(start_paused = true)]
+async fn an_abort_runs_the_safe_state_of_each_role_that_waits_for_a_later_stage() {
+    // The look of alpha hangs, and each call of `home` takes 1 s. The abort
+    // at 5 s cancels the look: alpha runs its safe state, which ends at 6 s.
+    let plan = plan(&a_look_beside_rests_then_rests(), Attendance::Unattended);
+    let host = ScriptedHost::new()
+        .answer("find", vec![Answer::hangs()])
+        .answer("home", vec![Answer::after(1, json!({ "at_home": true }))]);
+    let (result, _) = run(&plan, &host, vec![(5, RunCommand::Abort)]).await;
+    assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
+    assert_eq!(
+        safe_states_of(&host),
+        [
+            sent_at("alpha", 5.0),
+            sent_at("beta", 6.0),
+            sent_at("gamma", 6.0)
+        ]
+    );
+}
+
+/// An abort of a suspended run runs no safe state of the suspended lane,
+/// which ran it when it suspended, and brings each role that waits for a
+/// later stage to its safe state.
+#[tokio::test(start_paused = true)]
+async fn an_abort_of_a_suspended_run_runs_the_safe_state_of_each_role_that_waits() {
+    // The look of alpha fails at once: its lane runs its safe state and
+    // suspends. The abort comes at 60 s.
+    let plan = plan(&a_look_beside_rests_then_rests(), Attendance::Attended);
+    let host = ScriptedHost::new()
+        .answer("find", vec![Answer::failing("unreachable")])
+        .answer("home", vec![Answer::after(1, json!({ "at_home": true }))]);
+    let (result, phases) = run(&plan, &host, vec![(60, RunCommand::Abort)]).await;
+    assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
+    assert_eq!(
+        safe_states_of(&host),
+        [
+            sent_at("alpha", 0.0),
+            sent_at("beta", 60.0),
+            sent_at("gamma", 60.0)
+        ]
+    );
+    // The run is suspended up to the abort, and runs while the roles that
+    // wait run their safe state.
+    let states: Vec<RunState> = phases
+        .iter()
+        .map(Phase::state)
+        .skip_while(|state| *state != RunState::Suspended)
+        .collect();
+    assert_eq!(
+        states,
+        [RunState::Suspended, RunState::Running, RunState::Ending]
+    );
+}
+
+/// A halt cancels the safe state call of each role that waits, as it does
+/// the one of a lane.
+#[tokio::test(start_paused = true)]
+async fn a_halt_cancels_the_safe_state_of_each_role_that_waits_for_a_later_stage() {
+    // The look of alpha fails at once. The first three calls of `home` (the
+    // safe state of alpha and the two rests) take 1 s, and each later one
+    // takes 10 s: the safe states of beta and gamma start at 1 s, and the
+    // halt comes at 3 s.
+    let plan = plan(&a_look_beside_rests_then_rests(), Attendance::Unattended);
+    let at_home = json!({ "at_home": true });
+    let host = ScriptedHost::new()
+        .answer("find", vec![Answer::failing("unreachable")])
+        .answer(
+            "home",
+            vec![
+                Answer::after(1, at_home.clone()),
+                Answer::after(1, at_home.clone()),
+                Answer::after(1, at_home.clone()),
+                Answer::after(10, at_home),
+            ],
+        );
+    let halt = RunCommand::Stop {
+        halted: true,
+        reason: "the stack is halted".to_owned(),
+    };
+    let (result, _) = run(&plan, &host, vec![(3, halt)]).await;
+    assert_eq!(result.ending, Ending::Halted, "{result:#?}");
+    assert_eq!(
+        safe_states_of(&host),
+        [
+            sent_at("alpha", 0.0),
+            cancelled_at("beta", 1.0),
+            cancelled_at("gamma", 1.0)
+        ]
+    );
+}
+
+/// A halt that ends the lanes of a stage sends no safe state call: not for a
+/// lane, and not for a role that waits for a later stage.
+#[tokio::test(start_paused = true)]
+async fn a_halted_run_sends_no_safe_state_of_a_role_that_waits_for_a_later_stage() {
+    // The look of alpha hangs, and the halt comes at 3 s.
+    let plan = plan(&a_look_beside_rests_then_rests(), Attendance::Unattended);
+    let host = ScriptedHost::new()
+        .answer("find", vec![Answer::hangs()])
+        .answer("home", vec![Answer::after(1, json!({ "at_home": true }))]);
+    let halt = RunCommand::Stop {
+        halted: true,
+        reason: "the stack is halted".to_owned(),
+    };
+    let (result, _) = run(&plan, &host, vec![(3, halt)]).await;
+    assert_eq!(result.ending, Ending::Halted, "{result:#?}");
+    assert_eq!(safe_states_of(&host), []);
+}
+
+/// A run whose stages all complete runs no safe state.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_completes_runs_no_safe_state() {
+    let plan = plan(&a_look_beside_rests_then_rests(), Attendance::Unattended);
+    let host = arm();
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    assert_eq!(safe_states_of(&host), []);
+    assert_eq!(homes_of(&host, 1).len(), 5);
+}
+
+/// A run that fails at its initialization brings each role that has a lane
+/// in a stage to its safe state: a role with no initialization, and a role
+/// whose initialization completed. The role whose initialization failed runs
+/// its safe state once.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_fails_at_its_initialization_runs_the_safe_state_of_each_role_with_a_lane() {
+    // The look of alpha fails at once, and each call of `home` takes 3 s: the
+    // initialization of beta ends at 3 s.
+    let mut value = a_look_beside_rests_then_rests();
+    value["initialization"] = json!({ "alpha": look("warm"), "beta": rest("ready") });
+    let plan = plan(&value, Attendance::Unattended);
+    let host = ScriptedHost::new()
+        .answer("find", vec![Answer::failing("unreachable")])
+        .answer("home", vec![Answer::after(3, json!({ "at_home": true }))]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    assert_eq!(
+        safe_states_of(&host),
+        [
+            sent_at("alpha", 0.0),
+            sent_at("beta", 3.0),
+            sent_at("delta", 3.0),
+            sent_at("gamma", 3.0),
+        ]
+    );
+    assert_eq!(
+        homes_of(&host, 1),
+        [sent_at("beta", 0.0)],
+        "no stage starts"
+    );
 }
 
 /// A role waits, at no step, until the first stage that has its lane: the

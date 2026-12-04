@@ -127,6 +127,18 @@ stage. The run evaluates `success` and `minimum` after the last stage. A lane
 that fails runs the `safe_state` that the workflow gives its role, and no
 later stage starts.
 
+A run that fails or is aborted before its last stage starts leaves roles that
+wait for a later stage. Once the lanes of the stage have ended, the director
+runs the `safe_state` of each role that has a lane in a later stage, all at
+once. It runs none for a role whose lane of the stage did not complete: that
+lane ran the `safe_state` when it failed, suspended or was aborted. The rule
+is the same for a run that ends at its initialization, for each role that has
+a lane in a stage. A halt, the end of a lease and the loss of the caller of
+the run cancel these calls and send no more of them, as for the `safe_state`
+of a lane. The run is `running` while these calls run, also after an abort of
+a suspended run. The journal of the run holds each of these calls, and no
+incident holds them.
+
 A call whose failure has the kind `attempt_failed`, `timeout`, `unverified`,
 `provider_failed` or `not_found` goes again while the `retry` of its step
 lasts, inside the `timeout_s` of the step. In a pass of a loop, such a

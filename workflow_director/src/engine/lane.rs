@@ -211,6 +211,18 @@ impl<'l, 'a, H: Host> StepReports<'l, 'a, H> {
 }
 
 impl<'a, H: Host> Lane<'a, H> {
+    /// The lane of `role` at the start of its lane time, with no suspension
+    /// asked.
+    pub fn new(ctx: &'a RunCtx<'a, H>, role: &Name) -> Self {
+        Lane {
+            ctx,
+            role: role.clone(),
+            robot: ctx.plan.roles[role].robot.clone(),
+            clock: LaneClock::new(),
+            hold: Hold::new(),
+        }
+    }
+
     fn named(&self, id: &impl Display) -> String {
         format!("{}.{id}", self.role)
     }

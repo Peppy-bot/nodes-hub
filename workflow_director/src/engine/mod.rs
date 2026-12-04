@@ -24,7 +24,7 @@ use workflow_documents::expression::{Expression, Type, Value};
 use workflow_documents::result::{
     AssumptionKind, AssumptionOutcome, CheckToJudge, Duration, Ending, FailedStep, IncidentRecord,
     IncidentResult, LaneOutcome, LaneState, RUN_SUSPENDED, RefusalCause, RunRefusal, RunResult,
-    RunState, RunStatus, SafeStateResult, SuspendedLane, Suspension, ToConfirm,
+    RunState, RunStatus, SafeStateOutcome, SafeStateResult, SuspendedLane, Suspension, ToConfirm,
 };
 use workflow_documents::run::Attendance;
 use workflow_documents::work_cell::Uncovered;
@@ -35,12 +35,11 @@ use failure::{
     Cause, DirectorKind, Failure, LEADER_STREAMING, PRECONDITION_FAILED, RESOURCE_UNAVAILABLE,
     TIMEOUT,
 };
-use hold::Hold;
 use host::{CallEnd, Event, Host, Join, Joining};
 pub(crate) use lane::Stop;
 use lane::{Lane, ParkCommand, Scope, StepEnd};
 use plan::{ObservationRead, Plan, request};
-use state::{LaneClock, Shared};
+use state::Shared;
 
 /// The bound of each check outside a step, on the run clock: the check of
 /// an assumption, each check of a resume, `success` and `minimum`.
@@ -820,6 +819,7 @@ async fn run_to_its_end<H: Host>(
     let init = lanes(
         &ctx,
         &init_trees,
+        &roles_with_a_lane(&plan.workflow.stages),
         Part::Initialization,
         &mut commands,
         phase,
@@ -1270,6 +1270,11 @@ enum Part {
     Stage,
 }
 
+/// The roles that have a lane in one of `stages`.
+fn roles_with_a_lane(stages: &[Stage]) -> BTreeSet<&Name> {
+    stages.iter().flat_map(|stage| stage.lanes.keys()).collect()
+}
+
 /// The stages of the workflow in their order, each one once every lane of
 /// the stage before it completed, up to the first stage that a lane does not
 /// complete or that a stop of the run ends. Each stage starts with no named
@@ -1283,15 +1288,17 @@ async fn stages<H: Host>(
     for role in ctx.plan.roles.keys() {
         ctx.shared.set_lane(role, LaneState::Waiting, None, None);
     }
+    let stages = &ctx.plan.workflow.stages;
     let mut ends = BTreeMap::new();
-    for stage in &ctx.plan.workflow.stages {
+    for (index, stage) in stages.iter().enumerate() {
         ctx.shared.start_stage(emitters(stage));
         let trees: Vec<(&Name, &Step)> = stage
             .lanes
             .iter()
             .map(|(role, lane)| (role, &lane.tree))
             .collect();
-        let stage_ends = lanes(ctx, &trees, Part::Stage, commands, phase).await;
+        let later = roles_with_a_lane(&stages[index + 1..]);
+        let stage_ends = lanes(ctx, &trees, &later, Part::Stage, commands, phase).await;
         let completed = stage_ends.values().all(|end| *end == StepEnd::Done);
         ends.extend(stage_ends);
         if !completed || ctx.stop.borrow().is_some() {
@@ -1306,10 +1313,15 @@ async fn stages<H: Host>(
 /// them: a suspension of the run once no lane runs and one is suspended, and
 /// a resume after its checks. Each tree starts with no named result, and
 /// with the suspension that the run owes: it parks at its first wait or call.
-/// A run whose trees ended with no stop is not suspended.
+/// A run whose trees ended with no stop is not suspended. `later` holds the
+/// roles that have a lane in a stage after these trees: a run that ends at
+/// these trees brings each of them that waits to its safe state
+/// ([`safe_states_of_the_roles_that_wait`]), with the commands of the run
+/// beside it.
 async fn lanes<H: Host>(
     ctx: &RunCtx<'_, H>,
     trees: &[(&Name, &Step)],
+    later: &BTreeSet<&Name>,
     part: Part,
     commands: &mut mpsc::UnboundedReceiver<RunCommand>,
     phase: &watch::Sender<Phase>,
@@ -1322,17 +1334,10 @@ async fn lanes<H: Host>(
         .map(|(role, tree)| {
             let (park_tx, park_rx) = mpsc::unbounded_channel();
             parks.insert((*role).clone(), park_tx);
-            let hold = Hold::new();
+            let lane = Lane::new(ctx, role);
             if ctx.owes_a_suspension() {
-                hold.request();
+                lane.hold.request();
             }
-            let lane = Lane {
-                ctx,
-                role: (*role).clone(),
-                robot: ctx.plan.roles[*role].robot.clone(),
-                clock: LaneClock::new(),
-                hold,
-            };
             (lane, *tree, park_rx)
         })
         .collect();
@@ -1400,20 +1405,59 @@ async fn lanes<H: Host>(
             }
         }
     };
+    let ended = async {
+        let ends = futures::future::join_all(runs).await.into_iter().collect();
+        safe_states_of_the_roles_that_wait(ctx, later, &ends).await;
+        ends
+    };
     // A command goes before the next step of a lane.
     let ends = tokio::select! {
         biased;
         _ = control => unreachable!("the commands of a run never end"),
-        ends = futures::future::join_all(runs) => ends.into_iter().collect(),
+        ends = ended => ends,
     };
     // A lane can end in the poll that resumes it, before the commands read
-    // the change of its state. A run that a stop ended keeps its phase up to
-    // its ending.
+    // the change of its state. The phase of a run that a stop ended is
+    // `Ending` next.
     let resumed = ctx.stop.borrow().is_none() && matches!(*phase.borrow(), Phase::Suspended(_));
     if resumed {
         phase.send_replace(Phase::Running);
     }
     ends
+}
+
+/// The safe state of each role that waits for a stage that does not start:
+/// when a lane of `ends` did not complete or a stop ends the run, each role
+/// of `later` runs its safe state, all at once, unless its own tree is one of
+/// those that did not complete, whose lane ran its safe state by its own
+/// rule. A halt, a lease end or the loss of the caller of the run cancels the
+/// calls it meets and sends no more. These calls are no part of an incident:
+/// the journal of the run holds each one, and the log names each one that
+/// did not complete.
+async fn safe_states_of_the_roles_that_wait<H: Host>(
+    ctx: &RunCtx<'_, H>,
+    later: &BTreeSet<&Name>,
+    ends: &BTreeMap<Name, StepEnd>,
+) {
+    let run_ends = ctx.stop.borrow().is_some() || ends.values().any(|end| *end != StepEnd::Done);
+    if !run_ends {
+        return;
+    }
+    let waiting: Vec<Lane<'_, H>> = later
+        .iter()
+        .filter(|role| ends.get(**role).is_none_or(|end| *end == StepEnd::Done))
+        .map(|role| Lane::new(ctx, role))
+        .collect();
+    let results = futures::future::join_all(waiting.iter().map(Lane::safe_state)).await;
+    let not_completed = results
+        .iter()
+        .flatten()
+        .filter(|result| result.outcome != SafeStateOutcome::Completed);
+    for SafeStateResult { step, outcome } in not_completed {
+        tracing::warn!(
+            "the safe state call `{step}` of a role that waits did not complete: {outcome:?}"
+        );
+    }
 }
 
 /// A run is suspended when one of its lanes is suspended and none runs.
