@@ -4612,6 +4612,120 @@ async fn an_alert_that_comes_during_the_reset_refuses_the_moves() {
     assert_eq!(host.members(), ["home", "home", "get_state"]);
 }
 
+/// A host with a reset whose `move_to_ready` answers after 5 s, so that a
+/// command meets it, and each `home` answers `homes`.
+fn with_a_slow_move(homes: Vec<Answer>) -> ScriptedHost {
+    with_a_reset(homes).answer("move_to_ready", vec![Answer::after(5, json!({}))])
+}
+
+/// An alert of severity 2 that comes during a move of the reset before the
+/// start stage cancels the move and refuses the run, with no forget; the
+/// fault, which no lane met, is an incident of the run.
+#[tokio::test(start_paused = true)]
+async fn a_fault_during_a_move_of_the_reset_cancels_it_and_refuses_the_run() {
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, Some("stage_1"));
+    let host = with_a_slow_move(vec![at_home()]);
+    let (result, _) = run(&plan, &host, vec![(1, hot_gripper())]).await;
+    assert_eq!(result.ending, Ending::Refused, "{result:#?}");
+    let refusal = result.refusal.expect("a refusal");
+    assert_eq!(refusal.cause, RefusalCause::Reset);
+    assert_eq!(
+        refusal.errors[0].message,
+        "a fault of `alpha` stops the reset of the robots, alert: the left gripper is hot; run again once it clears"
+    );
+    assert_eq!(host.members(), ["get_state", "move_to_ready"]);
+    assert!(
+        host.calls_of("move_to_ready")[0].cancelled,
+        "the move stops"
+    );
+    assert_eq!(result.incidents.len(), 1, "{:#?}", result.incidents);
+}
+
+/// A stop of the simulation clock during a move of the reset of a jump
+/// cancels the move and refuses the jump: the run stays suspended.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_clock_during_the_reset_of_a_jump_refuses_it() {
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, None);
+    let host = with_a_slow_move(vec![Answer::failing("unreachable"), at_home()]);
+    let (jump, jumped) = jump_to("stage_1");
+    let commands = vec![
+        (60, jump),
+        (61, clock_stopped("alpha")),
+        (120, RunCommand::Abort),
+    ];
+    let (result, _) = run(&plan, &host, commands).await;
+    let Err(JumpRefusal::Check(refusal)) = jumped.await.unwrap() else {
+        panic!("the jump is refused");
+    };
+    assert_eq!(refusal.at, "alpha");
+    assert_eq!(
+        refusal.message,
+        "a fault of `alpha` stops the reset of the robots, clock_stopped: the simulation clock gave no tick for 10 s of wall time; jump once it clears"
+    );
+    assert_eq!(
+        host.members(),
+        ["home", "home", "get_state", "move_to_ready"]
+    );
+    assert!(
+        host.calls_of("move_to_ready")[0].cancelled,
+        "the move stops"
+    );
+    assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
+}
+
+/// An alert that stands once the moves of the reset ended refuses the
+/// forget after them.
+#[tokio::test(start_paused = true)]
+async fn an_alert_that_stands_after_the_moves_refuses_the_forget() {
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, Some("stage_1"));
+    let host = with_a_slow_move(vec![at_home()]);
+    let alerts = standing_on_alpha(&["gripper_left (overheat)"]);
+    let (result, _) = run(&plan, &host, vec![(1, alerts)]).await;
+    assert_eq!(result.ending, Ending::Refused, "{result:#?}");
+    let refusal = result.refusal.expect("a refusal");
+    assert_eq!(
+        refusal.errors[0].message,
+        "an alert of severity 2 or 3 stands on `alpha`: gripper_left (overheat); run again once it clears"
+    );
+    assert_eq!(host.members(), ["get_state", "move_to_ready"]);
+    assert!(
+        !host.calls_of("move_to_ready")[0].cancelled,
+        "the move ends"
+    );
+}
+
+/// The run runs while it resets its robots before its start stage. A
+/// suspend then lets the reset go on, and the lane of the start stage
+/// suspends before its first call.
+#[tokio::test(start_paused = true)]
+async fn a_suspend_during_the_reset_before_the_start_stage_suspends_the_run_at_its_first_call() {
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, Some("stage_1"));
+    let host = with_a_slow_move(vec![at_home()]);
+    let commands = vec![(1, RunCommand::Suspend), (60, RunCommand::Abort)];
+    let (result, phases) = run(&plan, &host, commands).await;
+    assert!(
+        matches!(phases.first(), Some(Phase::Running)),
+        "the run runs during the reset: {phases:#?}"
+    );
+    assert!(
+        phases
+            .iter()
+            .any(|phase| matches!(phase, Phase::Suspended(_))),
+        "{phases:#?}"
+    );
+    assert_eq!(
+        host.members(),
+        ["get_state", "move_to_ready", "forget", "home"]
+    );
+    assert!(homes_of(&host, 1).is_empty(), "no rest runs");
+    assert_eq!(
+        safe_states_of(&host).len(),
+        1,
+        "the suspension runs the safe state"
+    );
+    assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
+}
+
 /// A stop that the run has when its reset refuses ends the run as the stop
 /// says. The abort comes with the last confirmation, so it waits in the
 /// commands until the reset, which refuses at once on a contract whose

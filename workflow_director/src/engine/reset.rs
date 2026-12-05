@@ -2,16 +2,20 @@
 //! starts at or jumps to, in three steps, each through the host as every
 //! call of a run: get_state of each instance of item_manipulation:v1, and a
 //! refusal that names each robot and gripper that holds an item, before any
-//! other call; a refusal while an alert of severity 2 or 3 stands on a bound
-//! robot, before any move; move_to_ready of each instance of postures:v1 with
+//! other call; move_to_ready of each instance of postures:v1 with
 //! `duration_s` 0, after the move check, so that the arms clear the cameras
 //! before the first perception of the stage; and forget of each instance of
-//! brain_model:v1, so that the stage perceives the scene again. A stop of the
-//! run cancels the call it meets, which settles before the reset ends.
+//! brain_model:v1, so that the stage perceives the scene again. An alert of
+//! severity 2 or 3 that stands on a bound robot refuses each move and each
+//! forget. A fault of a bound robot that comes during the reset (an alert of
+//! severity 2 or 3, or a stop of the simulation clock) refuses the reset, as
+//! it fails a step of a lane, and a stop of the run ends it: each cancels the
+//! call it meets, which settles before the reset ends.
 
 use serde_json::{Value as Json, json};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use workflow_documents::Located;
+use workflow_documents::{Located, Name};
 
 use super::RunCtx;
 use super::failure::{DirectorKind, Failure, RESOURCE_UNAVAILABLE, TIMEOUT};
@@ -29,23 +33,26 @@ const MOVE_BOUND_NS: u64 = 125_000_000_000;
 /// Why a reset did not complete.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ResetEnd {
-    /// A gripper holds an item, a call of the reset failed, or a call has
-    /// no target: the message names the robot and the cause.
+    /// A gripper holds an item, an alert stands, a fault came, a call of the
+    /// reset failed, or a call has no target: the message names the robot
+    /// and the cause.
     Refused(Located),
     /// A stop of the run ended the reset.
     Stopped(Stop),
 }
 
 /// Resets the bound robots of the run, as the module says. The refusal of
-/// an alert tells the person to do `again` once it clears.
+/// an alert or a fault tells the person to do `again` once it clears.
 pub(crate) async fn reset<H: Host>(ctx: &RunCtx<'_, H>, again: &str) -> Result<(), ResetEnd> {
     let calls = &ctx.plan.reset;
     if let Some(unresolved) = calls.unresolved.first() {
         return Err(ResetEnd::Refused(unresolved.clone()));
     }
+    let mut faults = Faults::from_now(ctx);
     let mut held = Vec::new();
     for target in &calls.get_state {
-        let state = reset_call(ctx, target, json!({}), SERVICE_BOUND_NS).await?;
+        let state =
+            reset_call(ctx, target, json!({}), SERVICE_BOUND_NS, &mut faults, again).await?;
         if let Some(holds) = holds_an_item(ctx, target, &state) {
             held.push(holds);
         }
@@ -60,18 +67,107 @@ pub(crate) async fn reset<H: Host>(ctx: &RunCtx<'_, H>, again: &str) -> Result<(
             ),
         }));
     }
-    // An alert that came since the run or the jump read the alerts refuses
-    // the moves, as it refuses a jump.
-    if let Some(refusal) = super::alert_refusal(ctx, ctx.plan.roles.keys(), again) {
-        return Err(ResetEnd::Refused(refusal));
-    }
     for target in &calls.move_to_ready {
-        reset_call(ctx, target, json!({ "duration_s": 0.0 }), MOVE_BOUND_NS).await?;
+        no_standing_alert(ctx, again)?;
+        let request = json!({ "duration_s": 0.0 });
+        reset_call(ctx, target, request, MOVE_BOUND_NS, &mut faults, again).await?;
     }
     for target in &calls.forget {
-        reset_call(ctx, target, json!({}), SERVICE_BOUND_NS).await?;
+        no_standing_alert(ctx, again)?;
+        reset_call(ctx, target, json!({}), SERVICE_BOUND_NS, &mut faults, again).await?;
     }
     Ok(())
+}
+
+/// The refusal of the next call of the reset while an alert of severity 2
+/// or 3 stands on a bound robot: one that came since the run or the jump
+/// read the alerts, or during a call of the reset.
+fn no_standing_alert<H: Host>(ctx: &RunCtx<'_, H>, again: &str) -> Result<(), ResetEnd> {
+    match super::alert_refusal(ctx, ctx.plan.roles.keys(), again) {
+        Some(refusal) => Err(ResetEnd::Refused(refusal)),
+        None => Ok(()),
+    }
+}
+
+/// The faults of the bound robots that come during a reset: an alert of
+/// severity 2 or 3, or a stop of the simulation clock. The reset reads them
+/// and leaves them to the lanes of their roles, as it found them.
+struct Faults(Vec<(Name, watch::Receiver<Option<Failure>>)>);
+
+impl Faults {
+    /// The faults that come from now on.
+    fn from_now<H: Host>(ctx: &RunCtx<'_, H>) -> Faults {
+        Faults(
+            ctx.faults
+                .iter()
+                .map(|(role, fault)| (role.clone(), fault.subscribe()))
+                .collect(),
+        )
+    }
+
+    /// The first fault, with its role, that came since the last read.
+    fn came(&mut self) -> Option<(Name, Failure)> {
+        self.0.iter_mut().find_map(|(role, fault)| {
+            if !fault.has_changed().unwrap_or(false) {
+                return None;
+            }
+            let failure = fault.borrow_and_update().clone()?;
+            Some((role.clone(), failure))
+        })
+    }
+
+    /// The next fault that comes, with its role.
+    async fn next(&mut self) -> (Name, Failure) {
+        loop {
+            if let Some(fault) = self.came() {
+                return fault;
+            }
+            if self.0.is_empty() {
+                return std::future::pending().await;
+            }
+            let changes = self
+                .0
+                .iter_mut()
+                .map(|(_, fault)| Box::pin(fault.changed()));
+            let (changed, index, others) = futures::future::select_all(changes).await;
+            drop(others);
+            // The faults of a run close with the run alone.
+            if changed.is_err() {
+                return std::future::pending().await;
+            }
+            let (role, fault) = &self.0[index];
+            if let Some(failure) = fault.borrow().clone() {
+                return (role.clone(), failure);
+            }
+        }
+    }
+}
+
+/// The refusal of a reset that a fault of `role` ended.
+fn fault_refusal<H: Host>(
+    ctx: &RunCtx<'_, H>,
+    role: &Name,
+    failure: &Failure,
+    again: &str,
+) -> ResetEnd {
+    let robot = &ctx.plan.roles[role].robot;
+    ResetEnd::Refused(Located {
+        at: role.to_string(),
+        message: format!(
+            "a fault of `{robot}` stops the reset of the robots, {}: {}; {again} once it clears",
+            failure.kind, failure.message
+        ),
+    })
+}
+
+/// What ended a call of the reset before its answer.
+enum Interruption {
+    /// Its bound on the run clock.
+    Bound,
+    /// A stop of the run.
+    Stop(Stop),
+    /// A fault of a bound robot, with its role.
+    Fault(Name, Failure),
 }
 
 /// The refusal of the robot of `target` whose get_state `state` says that a
@@ -111,17 +207,23 @@ fn holds_an_item<H: Host>(ctx: &RunCtx<'_, H>, target: &Target, state: &Json) ->
 }
 
 /// One call of the reset, within `bound_ns` on the run clock: its answer,
-/// or the end of the reset that the call gives. A goal that its bound or a
-/// stop of the run ends is cancelled, and settles first; a call of a
-/// service is dropped.
+/// or the end of the reset that the call gives. A goal that its bound, a
+/// stop of the run or a fault of `faults` ends is cancelled, and settles
+/// first; a call of a service is dropped. A fault that came before the call
+/// refuses it.
 async fn reset_call<H: Host>(
     ctx: &RunCtx<'_, H>,
     target: &Target,
     request: Json,
     bound_ns: u64,
+    faults: &mut Faults,
+    again: &str,
 ) -> Result<Json, ResetEnd> {
     if let Some(stop) = *ctx.stop.borrow() {
         return Err(ResetEnd::Stopped(stop));
+    }
+    if let Some((role, failure)) = faults.came() {
+        return Err(fault_refusal(ctx, &role, &failure, again));
     }
     let cancel = CancellationToken::new();
     let deadline = ctx.host.now() + bound_ns;
@@ -129,16 +231,21 @@ async fn reset_call<H: Host>(
     tokio::pin!(call);
     let interrupted = tokio::select! {
         end = &mut call => return answer_of(ctx, target, end),
-        () = ctx.host.until(deadline) => None,
-        stop = ctx.until_stopped() => Some(stop),
+        () = ctx.host.until(deadline) => Interruption::Bound,
+        stop = ctx.until_stopped() => Interruption::Stop(stop),
+        (role, failure) = faults.next() => Interruption::Fault(role, failure),
     };
     cancel.cancel();
     let settled = match target.kind {
         MemberKind::Action => Some((&mut call).await),
         MemberKind::Service => None,
     };
-    if let Some(stop) = interrupted {
-        return Err(ResetEnd::Stopped(stop));
+    match interrupted {
+        Interruption::Stop(stop) => return Err(ResetEnd::Stopped(stop)),
+        Interruption::Fault(role, failure) => {
+            return Err(fault_refusal(ctx, &role, &failure, again));
+        }
+        Interruption::Bound => {}
     }
     match settled {
         Some(CallEnd::Unknown) => answer_of(ctx, target, CallEnd::Unknown),

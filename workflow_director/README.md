@@ -136,22 +136,26 @@ the confirmations, and before the initialization, the director resets each
 bound robot through the contracts of the robot, which need not be allowed
 contracts, as each call of a run: get_state of each instance of
 `item_manipulation:v1`; when a gripper holds an item, the reset stops there,
-and the refusal names the robot and each such gripper. While an alert of
-severity 2 or 3 stands on a bound robot, the reset stops before any move,
-and the refusal names the alert. Then `move_to_ready` of each instance of
-`postures:v1` with `duration_s` 0, after `fleet.check_move`, and `forget` of
-each instance of `brain_model:v1`. A robot without one of these contracts
-skips that call. A held item, a standing alert, a call that fails or does
-not answer within its bound (10 s for a service, 125 s for `move_to_ready`),
-and a contract of the reset whose document did not read refuse the run
-(`run_refused`, cause `reset`); a halt ends it `halted` and an abort
-`aborted`. The run then runs the initialization of each role, also of a role
-with no lane from `start_stage` on, so that a jump back finds each role
-initialized, gives `stage_skipped` for each stage before `start_stage`, and
-runs the stages from `start_stage`. An unattended run on a physical robot
-with a `start_stage` is refused, as is each run of a trial with one: no
-person watches the reset. A run with no `start_stage`, or an empty one,
-resets no robot.
+and the refusal names the robot and each such gripper. Then `move_to_ready`
+of each instance of `postures:v1` with `duration_s` 0, after
+`fleet.check_move`, and `forget` of each instance of `brain_model:v1`. A
+robot without one of these contracts skips that call. An alert of severity 2
+or 3 that stands on a bound robot refuses each `move_to_ready` and each
+`forget`, and a fault that comes during the reset (such an alert, or a stop
+of the simulation clock) cancels the call that runs and refuses the reset,
+as it fails a step of a lane. The run is `running` during the reset, so the
+watch of the clock reports its stops, and a suspend lets the reset go on and
+suspends the run at its first wait or call. A held item, an alert, a fault,
+a call that fails or does not answer within its bound (10 s for a service,
+125 s for `move_to_ready`), and a contract of the reset whose document did
+not read refuse the run (`run_refused`, cause `reset`); a halt ends it
+`halted` and an abort `aborted`. The run then runs the initialization of
+each role, also of a role with no lane from `start_stage` on, so that a jump
+back finds each role initialized, gives `stage_skipped` for each stage
+before `start_stage`, and runs the stages from `start_stage`. An unattended
+run on a physical robot with a `start_stage` is refused, as is each run of a
+trial with one: no person watches the reset. A run with no `start_stage`, or
+an empty one, resets no robot.
 
 `jump_to_stage` takes a suspended run to a stage: an earlier stage, its
 stage or a later stage. It closes the open lease of each robot of the

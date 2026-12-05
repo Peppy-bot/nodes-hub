@@ -856,7 +856,9 @@ async fn run_to_its_end<H: Host>(
         return finish(&ctx, base, ending_of(stop), None, outcome, started).await;
     }
     if let Some(start) = plan.start_stage {
-        phase.send_replace(Phase::Preparing);
+        // The robots move: the run runs, as during the reset of a jump, and
+        // the watch of the clock reports its stops.
+        phase.send_replace(Phase::Running);
         match reset_before_the_start(&ctx, &mut commands).await {
             Ok(()) => {}
             Err(ResetEnd::Stopped(stop)) => {
@@ -965,9 +967,10 @@ fn failed_success(read: Result<bool, Failure>) -> FailedStep {
 }
 
 /// Resets the robots of the run before its start stage, with the commands
-/// of the run beside the reset and before each of its steps: an alert that
-/// stands refuses the moves, and an abort, a halt, the end of the leases
-/// and the loss of the caller stop the run, and end the reset once the call
+/// of the run beside the reset and before each of its steps: an alert or a
+/// fault refuses the reset, a suspend lets it go on and suspends the run at
+/// its first wait or call, and an abort, a halt, the end of the leases and
+/// the loss of the caller stop the run, and end the reset once the call
 /// that it sends settled.
 async fn reset_before_the_start<H: Host>(
     ctx: &RunCtx<'_, H>,
@@ -985,6 +988,10 @@ async fn reset_before_the_start<H: Host>(
                     None => {
                         caller_gone = true;
                         Some(Stop::Interrupted)
+                    }
+                    Some(RunCommand::Suspend) => {
+                        ctx.owe_a_suspension();
+                        None
                     }
                     Some(command) => before_the_lanes(ctx, command),
                 };
