@@ -231,7 +231,9 @@ struct Map {
     stamp: Option<SystemTime>,
     waiting: Waiting,
     cleared_at: Option<SystemTime>,
-    /// None on a fixed robot and before the odometry's first start.
+    /// None on a fixed robot, and on a mobile base until the map takes a start: the first the
+    /// odometry gives (`empty_on_a_new_start`), or the start of the first frame or object it
+    /// admits (`Map::stands_in`).
     odometry_start: Option<SystemTime>,
 }
 
@@ -273,19 +275,23 @@ impl Map {
     /// Empties the map at the odometry's new start `start`, its voxels standing in odom as the
     /// start before placed them: it waits on its next frame, naming the start, unless a
     /// lasting fault holds it.
-    fn start_over(&mut self, start: SystemTime) {
+    fn start_over(&mut self, start: Stamp) {
         self.voxels.clear();
         self.stamp = None;
         self.wait_on(Waiting::Passing(format!(
-            "the odometry started over at {start:?}, and no depth frame has reached the map since"
+            "the odometry started over at {start}, and no depth frame has reached the map since"
         )));
     }
 
     /// Whether a frame or an object placed while `start` was the newest start of the odometry
-    /// stands in the start the map holds: that start, or any start while the map holds none,
-    /// since the odometry's first start empties nothing (`empty_on_a_new_start`).
-    fn stands_in(&self, start: Option<SystemTime>) -> bool {
-        self.odometry_start.is_none() || self.odometry_start == start
+    /// stands in the start the map holds. While the map holds none, it takes `start` as its
+    /// own, so a later start other than `start` empties what it admits
+    /// (`empty_on_a_new_start`).
+    fn stands_in(&mut self, start: Option<SystemTime>) -> bool {
+        let Some(start) = start else {
+            return self.odometry_start.is_none();
+        };
+        *self.odometry_start.get_or_insert(start) == start
     }
 
     /// Rolls the map toward a robot frame standing at `center` in odom, by whole voxels of
@@ -1324,14 +1330,14 @@ async fn follow_odometry<const N: usize, const D: usize, const K: usize>(node: A
     }
 }
 
-/// Takes `start`, the newest start of the odometry, into `node`: the first start empties
-/// nothing, and a start other than the one the map's voxels stand in empties the map, as
-/// `clear_occupancy_map` does, the map then waiting on its next frame naming the start
-/// (`Map::start_over`), and drops the objects no link carries, as a remove of each does, since
-/// odom then stands elsewhere on the floor; the objects attached to a link stay. The node logs
-/// it once at info, naming the start and the dropped objects to apply again, and, on a robot
-/// whose camera the map reads, that the next depth frame fills the map again from the new
-/// start.
+/// Takes `start`, the newest start of the odometry, into `node`: a start that reaches a map
+/// holding none empties nothing, and a start other than the one the map's voxels stand in
+/// empties the map, as `clear_occupancy_map` does, the map then waiting on its next frame
+/// naming the start (`Map::start_over`), and drops the objects no link carries, as a remove of
+/// each does, since odom then stands elsewhere on the floor; the objects attached to a link
+/// stay. The node logs it once at info, naming the start as the robot's tree names a time and
+/// the dropped objects to apply again, and, on a robot whose camera the map reads, that the
+/// next depth frame fills the map again from the new start.
 fn empty_on_a_new_start<const N: usize, const D: usize, const K: usize>(
     node: &Node<N, D, K>,
     start: Option<SystemTime>,
@@ -1339,6 +1345,7 @@ fn empty_on_a_new_start<const N: usize, const D: usize, const K: usize>(
     let Some(start) = start else {
         return;
     };
+    let named = Stamp::from_time(start).expect("a start the robot's tree holds fits a stamp");
     let (dropped, fills_again) = {
         let (mut held, mut map) = node.scene_and_map();
         let Some(before) = map.odometry_start.replace(start) else {
@@ -1347,7 +1354,7 @@ fn empty_on_a_new_start<const N: usize, const D: usize, const K: usize>(
         if before == start {
             return;
         }
-        map.start_over(start);
+        map.start_over(named);
         let fills_again = node.camera_linked && !matches!(map.waiting, Waiting::Lasting(_));
         let ids: Vec<String> = held.on_floor.keys().cloned().collect();
         let removes: Vec<ObjectRequest> = ids
@@ -1373,7 +1380,7 @@ fn empty_on_a_new_start<const N: usize, const D: usize, const K: usize>(
             quoted(ids)
         ),
     };
-    info!("the odometry started over at {start:?}: the occupancy map is emptied{refill}{objects}");
+    info!("the odometry started over at {named}: the occupancy map is emptied{refill}{objects}");
 }
 
 /// A depth frame placed in the map's frame at its stamp: where the robot's tree places the
@@ -2415,7 +2422,10 @@ fn apply_objects<const N: usize, const D: usize, const K: usize>(
     tokio::task::block_in_place(|| {
         let (mut held, mut map) = node.scene_and_map();
         if !map.stands_in(odometry_start) {
-            return Err(started_over_while_placing("apply them again"));
+            return Err(started_over_while_placing(
+                "the objects were placed",
+                "apply them again",
+            ));
         }
         held.scene
             .apply_collision_objects(&requests, &mut map.voxels)
@@ -2489,7 +2499,7 @@ fn apply_attachment<const N: usize, const D: usize, const K: usize>(
     let measured = node.latest();
     let (mut held, mut map) = node.scene_and_map();
     if matches!(attachment, AttachRequest::Detach { .. }) && !map.stands_in(odometry_start) {
-        return Err(started_over_while_placing("detach it again").into());
+        return Err(started_over_while_placing("the object was placed", "detach it again").into());
     }
     if let Some(placed) = &placed {
         placed.move_into(&mut held);
@@ -2531,11 +2541,10 @@ fn apply_attachment<const N: usize, const D: usize, const K: usize>(
 
 /// The refusal of a request whose objects the planner placed while the newest start of the
 /// odometry was another than the one the map and the objects no link carries stand in: odom
-/// stands elsewhere on the floor in each. `again` says what to send again.
-fn started_over_while_placing(again: &str) -> Refusal {
-    Refusal::PreconditionFailed(format!(
-        "the odometry started over while the objects were placed: {again}"
-    ))
+/// stands elsewhere on the floor in each. `placed` names what was placed, and `again` says
+/// what to send again.
+fn started_over_while_placing(placed: &str, again: &str) -> Refusal {
+    Refusal::PreconditionFailed(format!("the odometry started over while {placed}: {again}"))
 }
 
 /// Serves set_allowed_collision: a call blocks its handler's thread in place while it waits
@@ -6053,9 +6062,9 @@ mod tests {
         assert_eq!(
             framed(&node, &lock(&node.map)),
             Err(Refusal::PreconditionFailed(format!(
-                "{NO_DEPTH_FRAME}: the odometry started over at {:?}, and no depth frame has \
+                "{NO_DEPTH_FRAME}: the odometry started over at {}, and no depth frame has \
                  reached the map since",
-                after(2)
+                Stamp::from_time(after(2)).expect("a stamp")
             )))
         );
         let node = Arc::new(node);
@@ -6076,6 +6085,52 @@ mod tests {
             on_a_runtime(|| intake.take(&seeing(ms), &placed_in(second, ms)));
         }
         assert!(occupied_at(&node, BESIDE), "frames placed in the new start");
+    }
+
+    // On a robot with a mobile base whose map holds no start of the odometry yet, the map takes
+    // the start of the first frame it admits, and an object applied then stands in it: a new
+    // start, the first that the follower of the starts reads, empties the map and drops the
+    // object.
+    #[test]
+    fn a_map_holding_no_start_takes_the_start_of_what_it_admits() {
+        let (node, starts) = started_on_a_mobile_base(&no_wait(), true);
+        measure(&node, 1_000, 1_200);
+        let robot = node.frame.to_string();
+        place_in_tree(
+            &node,
+            "base",
+            ("odom", &robot),
+            after(1_000),
+            FloorPose::ORIGIN,
+            after(1),
+        );
+        starts.send_replace(Some(after(1)));
+        let node = Arc::new(node);
+        let mut intake = intake(node.clone());
+        let placed = PlacedFrame {
+            color_in_map: above(BESIDE),
+            robot_in_map: Isometry3::identity(),
+            stamp: Stamp::from_time(after(1_100)).expect("a stamp"),
+            odometry_start: node.odometry_start(),
+        };
+        on_a_runtime(|| intake.take(&frame_seeing(after(1_100), 300), &placed));
+        assert!(occupied_at(&node, BESIDE), "the first frame");
+        let away = [BESIDE[0], -BESIDE[1], BESIDE[2]];
+        applied(
+            &node,
+            &objects(vec![ApplyCollisionObjectsObjectsItem {
+                frame: Some(robot),
+                ..cube("add", "box", away)
+            }]),
+        )
+        .expect("added");
+        starts.send_replace(Some(after(2)));
+        empty_on_a_new_start(&node, node.odometry_start());
+        assert!(!occupied_at(&node, BESIDE), "a new start empties the map");
+        let scene = on_a_runtime(|| planning_scene(&node))
+            .map_err(refused)
+            .expect("the scene");
+        assert!(scene.objects.is_empty(), "{:?}", scene.objects);
     }
 
     // On a robot with a mobile base the map holds a square of odom about the robot frame, which
@@ -6338,17 +6393,16 @@ mod tests {
             operation: "detach".to_string(),
             ..attach_to_the_left_hand("cup")
         };
-        let started_over = |again: &str| {
-            Err(Refusal::PreconditionFailed(format!(
-                "the odometry started over while the objects were placed: {again}"
-            )))
-        };
+        let refusal = |message: &str| Err(Refusal::PreconditionFailed(message.to_string()));
         starts.send_replace(Some(after(2)));
         assert_eq!(
             applied(&node, &in_robot("box", BESIDE)).map_err(refused),
-            started_over("apply them again")
+            refusal("the odometry started over while the objects were placed: apply them again")
         );
-        assert_eq!(attached(&node, &detach), started_over("detach it again"));
+        assert_eq!(
+            attached(&node, &detach),
+            refusal("the odometry started over while the object was placed: detach it again")
+        );
         empty_on_a_new_start(&node, node.odometry_start());
         applied(&node, &in_robot("box", BESIDE)).expect("added in the new start");
         attached(&node, &detach).expect("detached in the new start");

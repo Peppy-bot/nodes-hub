@@ -16,7 +16,7 @@ use peppygen::paired_topics::{
 
 use crate::transforms;
 
-control_core::messaging!(pub Peppy);
+control_core::messaging!(Peppy);
 
 arm_control_core::arm_port! {
     messaging: Peppy,
