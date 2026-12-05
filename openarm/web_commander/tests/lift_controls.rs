@@ -216,11 +216,12 @@ async fn the_lift_places_the_arms_and_a_held_step_goes_one_goal_at_a_time() -> p
     })
     .await;
 
-    // A step the lift refuses shows why, and sends nothing more while held.
+    // A step the lift refuses for another leader's stream shows why, and sends nothing
+    // more while held.
     ws.send_text(&lift_control(1.0, &change))
         .await
         .expect("send drive_controls");
-    let why = "a leader of drive_link drives the base";
+    let why = "another leader of drive_link drives the base";
     lift_motion
         .move_lift
         .next_goal(WAIT)

@@ -17,6 +17,11 @@ use control_core::twist::PlanarTwist;
 use peppylib::messaging::PeerInfo;
 use serde::{Serialize, Serializer};
 
+use crate::drive_stream::CLOCK_POLL;
+
+/// One step of the drive task's loop, which steps the driver (ns): its clock poll.
+const LOOP_STEP_NS: i64 = CLOCK_POLL.as_nanos() as i64;
+
 /// How many times the pair of the base changed, counted from 0 before any pair.
 pub type Change = u64;
 
@@ -330,10 +335,16 @@ impl Driver {
         self.steps.step(held, &view)
     }
 
-    /// What the drive controls know at `now_ns` of the lift they step.
+    /// What the drive controls know at `now_ns` of the lift they step, with drive_link's
+    /// window of their own stream to the base and one step of the drive task's loop.
     fn lift_view(&self, now_ns: i64) -> LiftView {
         self.lift.as_ref().map_or(LiftView::NoLift, |lift| {
-            LiftView::of(&lift.description, lift.report.as_ref(), now_ns)
+            LiftView::of(
+                &lift.description,
+                lift.report.as_ref(),
+                self.stream.window_ends_ns(LOOP_STEP_NS),
+                now_ns,
+            )
         })
     }
 
@@ -373,8 +384,6 @@ mod tests {
     use super::*;
 
     const MS: i64 = 1_000_000;
-    /// How often the drive task steps the driver: its clock poll.
-    const POLL_MS: i64 = 10;
     /// How often the page reports a control out of rest.
     const REPORT_MS: i64 = 50;
     const ZERO: [f64; 3] = [0.0; 3];
@@ -551,7 +560,7 @@ mod tests {
             let until_ns = self.now_ns + ms * MS;
             let mut sent = Vec::new();
             while self.now_ns < until_ns {
-                self.now_ns += POLL_MS * MS;
+                self.now_ns += LOOP_STEP_NS;
                 let report_due = self
                     .last_report_ns
                     .is_some_and(|last_ns| self.now_ns - last_ns >= REPORT_MS * MS);
@@ -706,7 +715,7 @@ mod tests {
             let until_ns = rig.now_ns + ms * MS;
             let mut sent = Vec::new();
             while rig.now_ns < until_ns {
-                rig.now_ns += POLL_MS * MS;
+                rig.now_ns += LOOP_STEP_NS;
                 rig.hold(1.0, 0.0, 0.0);
                 sent.extend(
                     rig.driver
@@ -742,7 +751,7 @@ mod tests {
         rig.hold(1.0, 0.0, 0.0);
         rig.run(100);
         rig.driver.follow_pair(None);
-        assert_eq!(rig.driver.step(rig.now_ns + POLL_MS * MS).setpoints, []);
+        assert_eq!(rig.driver.step(rig.now_ns + LOOP_STEP_NS).setpoints, []);
         let status = rig.status();
         assert_eq!(
             (status.change, status.line, status.sideways),
@@ -926,33 +935,99 @@ mod tests {
         }
     }
 
+    // A refusal for another leader's stream or for the base moving stops the held step.
     #[test]
     fn a_refused_step_is_told_to_the_panel_and_sends_nothing_until_released() {
-        let mut rig = Rig::lifted(by_named_states(), 0.375);
-        rig.hold_lift(0.0, -1.0);
-        rig.run(10);
-        assert_eq!(rig.take_lift_orders(), [to_named_state(0.1875)]);
-        let why = "precondition_failed: the base moves";
-        assert_eq!(rig.driver.lift_answered(Err(why.into())), None);
-        rig.run(200);
-        assert_eq!(rig.take_lift_orders(), []);
-        let (line, target, told_why) = rig.lift_line();
-        assert_eq!(line.as_ref().map(LiftLine::as_str), Some("refused"));
-        assert_eq!((target, told_why.as_deref()), (None, Some(why)));
+        for why in [
+            "leader_streaming: another leader of drive_link drives the base",
+            "precondition_failed: the base moves",
+        ] {
+            let mut rig = Rig::lifted(by_named_states(), 0.375);
+            rig.hold_lift(0.0, -1.0);
+            rig.run(10);
+            assert_eq!(rig.take_lift_orders(), [to_named_state(0.1875)]);
+            assert_eq!(rig.driver.lift_answered(Err(why.into())), None);
+            rig.run(200);
+            assert_eq!(rig.take_lift_orders(), [], "{why}");
+            let (line, target, told_why) = rig.lift_line();
+            assert_eq!(line.as_ref().map(LiftLine::as_str), Some("refused"));
+            assert_eq!((target, told_why.as_deref()), (None, Some(why)));
+            rig.release();
+            rig.run(10);
+            assert_eq!(
+                rig.lift_line().2.as_deref(),
+                Some(why),
+                "until the next press"
+            );
+            rig.hold_lift(0.0, -1.0);
+            rig.run(10);
+            assert_eq!(
+                rig.take_lift_orders(),
+                [to_named_state(0.1875)],
+                "again at a press"
+            );
+        }
+    }
+
+    // A step pressed during the release burst after the controls drove the base waits
+    // through drive_link's window after the burst's last zero, through which the base
+    // refuses a move_lift, and one poll more, and its goal goes at the poll after, the step
+    // still held.
+    #[test]
+    fn a_step_pressed_after_a_drive_waits_out_drive_links_window_then_goes_while_held() {
+        let mut rig = Rig::lifted(by_step_length(), 0.125);
+        rig.hold(1.0, 0.0, 0.0);
+        rig.run(300);
         rig.release();
-        rig.run(10);
-        assert_eq!(
-            rig.lift_line().2.as_deref(),
-            Some(why),
-            "until the next press"
-        );
-        rig.hold_lift(0.0, -1.0);
-        rig.run(10);
+        let mut burst = rig.run(100);
+        rig.hold_lift(0.0, 1.0);
+        burst.extend(rig.run(670));
+        assert_burst(&burst);
+        assert_eq!(times(&burst).last(), Some(&560));
         assert_eq!(
             rig.take_lift_orders(),
-            [to_named_state(0.1875)],
-            "again at a press"
+            [],
+            "through 0.5 s and one poll after the last zero"
         );
+        assert_eq!(rig.lift_line(), (Some(LiftLine::Waiting), None, None));
+        rig.run(10);
+        assert_eq!(rig.take_lift_orders(), [goal_to(0.25, 0.0625, 2.0)]);
+    }
+
+    // A step held while the controls drive the base, pressed in the poll the drive starts,
+    // waits while they drive and through drive_link's window and one poll after the drive's
+    // release burst, then goes while still held.
+    #[test]
+    fn a_step_held_while_the_controls_drive_waits_until_the_drive_has_passed_its_window() {
+        let mut rig = Rig::lifted(by_step_length(), 0.125);
+        rig.lift = LiftDeflection::parse(1.0).unwrap();
+        rig.hold(1.0, 0.0, 0.0);
+        let driven = rig.run(1_000);
+        assert_eq!(axes(&driven), vec![[0.5, 0.0, 0.0]; 20]);
+        assert_eq!(rig.take_lift_orders(), []);
+        assert_eq!(rig.lift_line().0, Some(LiftLine::Waiting));
+        rig.hold_lift(0.0, 1.0);
+        let burst = rig.run(770);
+        assert_burst(&burst);
+        assert_eq!(times(&burst).last(), Some(&1_260));
+        assert_eq!(rig.take_lift_orders(), []);
+        rig.run(10);
+        assert_eq!(rig.take_lift_orders(), [goal_to(0.25, 0.0625, 2.0)]);
+    }
+
+    // A step released while it waits sends nothing, then or once the window passes.
+    #[test]
+    fn a_step_released_while_it_waits_sends_nothing() {
+        let mut rig = Rig::lifted(by_step_length(), 0.125);
+        rig.hold(1.0, 0.0, 0.0);
+        rig.run(300);
+        rig.hold_lift(0.0, 1.0);
+        rig.run(100);
+        assert_eq!(rig.lift_line().0, Some(LiftLine::Waiting));
+        rig.release();
+        rig.run(1_000);
+        assert_eq!(rig.take_lift_orders(), []);
+        assert_eq!(rig.lift_line(), (None, None, None));
     }
 
     #[test]
