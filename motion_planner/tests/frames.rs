@@ -6,8 +6,10 @@
 //! with the lookup's failure kind before anything is planned; an object given in odom stays
 //! where odom holds it as the base drives, and a depth frame cuts it out where it stood at the
 //! frame's stamp; a goal of one arm in the other arm's grasp link is held against that link
-//! where the plan leaves it; and a path orientation of an arm the plan leaves standing, in the
-//! moving arm's grasp link, is held at each waypoint against where that link stands.
+//! where the plan leaves it; a path orientation of an arm the plan leaves standing, in the
+//! moving arm's grasp link, is held at each waypoint against where that link stands; and on a
+//! robot with a mobile base, a new start of `odom` to its robot frame drops the objects no link
+//! carries and empties the map until the next depth frame.
 
 mod common;
 
@@ -15,6 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use chain_kinematics::nalgebra::{Isometry3, Vector3};
 use control_core::geometry::pose_arrays;
+use control_core::robot_tree::MOBILE_ROBOT_FRAME;
 use peppygen::exposed_actions::motion_planning::plan_cartesian_path::GoalWaypointsItem;
 use peppygen::exposed_actions::motion_planning::plan_joint_path::{
     GoalArmsItem, GoalGoalJointConstraintsItem, GoalGoalPositionConstraintsItem,
@@ -28,16 +31,19 @@ use peppygen::fixtures::exposed_actions::motion_planning::plan_joint_path::{
     FailureKind, GoalRequestData, ResultData,
 };
 use peppygen::fixtures::exposed_services::motion_planning::{
-    apply_collision_objects, get_planning_scene,
+    apply_attached_collision_object, apply_collision_objects, get_planning_scene,
 };
 use peppygen::fixtures::harness::{Harness, Mocks};
 use robot_description::ArmId;
 
+use common::mobile_base::on_a_mobile_base;
 use common::{
-    ARM_DOF, Ended, LEFT, OPENARM_V2, PLANNING_TIME_S, RIGHT, TIMEOUT, arms, at_ms, check,
-    left_elbow, left_path, left_ready, looking_at, move_frame, next_map_where, over_the_table,
-    parameters, plan, plan_to, publish_arms, render, right_ready, robot_frame, start_with_camera,
-    start_without_camera, start_without_the_rig, table_across, take_frame, under_the_table,
+    ARM_DOF, Ended, LEFT, OPENARM_V2, PLANNING_TIME_S, RIGHT, TIMEOUT, arms, at_ms,
+    bundled_description, check, left_elbow, left_path, left_ready, looking_at, move_frame,
+    move_frame_since, next_map_where, over_the_table, parameters, plan, plan_to, publish_arms,
+    refused_naming, render, right_ready, robot_frame, start_described_with_camera,
+    start_with_camera, start_without_camera, start_without_the_rig, table_across, take_frame,
+    tree_start, under_the_table,
 };
 
 /// The frame that holds still while the robot's base moves.
@@ -569,5 +575,91 @@ async fn a_standing_hands_orientation_is_held_in_the_moving_hands_frame() -> pep
         at_the_end >= swing / 2.0,
         "the left hand's swing turns the frame the right hand is held in: {at_the_end} of {swing}"
     );
+    harness.shutdown().await
+}
+
+/// Publishes `MOBILE_ROBOT_FRAME` at `ODOM`'s origin measured at `at`, its odometry started at
+/// `start`, and the arms at Ready measured at `at`.
+async fn standing_since(mocks: &Mocks, at: SystemTime, start: SystemTime) -> peppygen::Result<()> {
+    move_frame_since(
+        mocks,
+        at,
+        (ODOM, MOBILE_ROBOT_FRAME),
+        &Isometry3::identity(),
+        start,
+    )
+    .await?;
+    publish_arms(mocks, at, &arms(left_ready(), right_ready())).await
+}
+
+/// The ids of the attached objects get_planning_scene answers once it answers no object no link
+/// carries. The timeout only bounds a test that fails.
+async fn attached_once_the_free_objects_drop(harness: &Harness) -> Vec<String> {
+    for _ in 0..TIMEOUT.as_secs() {
+        let scene = get_planning_scene::poll(harness, TIMEOUT)
+            .await
+            .expect("the scene");
+        if scene.objects.is_empty() {
+            return scene
+                .attached_objects
+                .into_iter()
+                .map(|object| object.id)
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("the objects no link carries never dropped");
+}
+
+// On a robot with a mobile base, a new start of `odom` to its robot frame on the transforms link
+// starts its world over: the planning scene drops the object no link carries and keeps the one
+// the hand holds, a check is refused naming the start-over and the new start, and the next depth
+// frame, placed in the new start, fills the map again, which a check's map stamp shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_start_of_the_odometry_drops_the_free_objects_and_waits_for_a_frame()
+-> peppygen::Result<()> {
+    let camera = looking_at(Vector3::new(0.6, 0.0, 1.2), Vector3::new(0.3, 0.0, 0.3));
+    let (harness, mocks) = start_described_with_camera(
+        bundled_description("openarm_v2", on_a_mobile_base),
+        MOBILE_ROBOT_FRAME,
+        &camera,
+    )
+    .await?;
+    let restart = tree_start() + Duration::from_secs(1);
+    let seen = render(&camera, None, &[]);
+    standing_since(&mocks, at_ms(0), tree_start()).await?;
+    take_frame(&harness, &mocks, at_ms(0), &seen, left_ready()).await?;
+    let hand: [f64; 3] = grasp(LEFT, &left_ready()).translation.vector.into();
+    let in_robot = (MOBILE_ROBOT_FRAME, None);
+    let objects = apply_collision_objects::RequestData {
+        objects: vec![
+            box_in("add", "box", in_robot, [1.0, 0.0, 0.3], [0.1; 3]),
+            box_in("add", "cup", in_robot, hand, [0.02; 3]),
+        ],
+    };
+    apply_collision_objects::poll(&harness, &objects, TIMEOUT)
+        .await
+        .expect("both objects are added");
+    let attach = apply_attached_collision_object::RequestData {
+        object_id: "cup".to_string(),
+        link_name: OPENARM_V2.arms[LEFT].grasp_link.clone(),
+        touch_links: Vec::new(),
+        operation: "attach".to_string(),
+    };
+    apply_attached_collision_object::poll(&harness, &attach, TIMEOUT)
+        .await
+        .expect("the hand holds the cup");
+
+    standing_since(&mocks, at_ms(500), restart).await?;
+    assert_eq!(attached_once_the_free_objects_drop(&harness).await, ["cup"]);
+    let refused = refused_naming(&harness, "the odometry started over").await;
+    assert!(
+        refused
+            .message
+            .contains(&format!("the odometry started over at {restart:?}")),
+        "{refused}"
+    );
+    standing_since(&mocks, at_ms(600), restart).await?;
+    take_frame(&harness, &mocks, at_ms(600), &seen, left_ready()).await?;
     harness.shutdown().await
 }

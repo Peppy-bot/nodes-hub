@@ -145,10 +145,17 @@ pub const LIMITS: Limits = Limits {
 /// origin, counterclockwise seen from above.
 pub const FOOTPRINT: [[f64; 2]; 4] = [[0.22, -0.2], [0.22, 0.2], [-0.22, 0.2], [-0.22, -0.2]];
 
-/// The half of the grid's side in tests/parameters.json (m): a goal's end lies
-/// within this of the base along odom's x and y.
+/// The half of the grid's side in tests/parameters.json (m): how far the
+/// grid's square reaches from its center along odom's x and y.
 pub fn grid_half_side_m() -> f64 {
     params().grid.side_m / 2.0
+}
+
+/// The grid's reach of the base in tests/parameters.json (m): half its side
+/// less one voxel. A goal's end lies within this of the base along odom's x
+/// and y.
+pub fn grid_reach_m() -> f64 {
+    grid_half_side_m() - params().grid.voxel_size_m
 }
 
 /// The lens of the tests' cameras: 120 x 90 pixels, a 90 degree horizontal

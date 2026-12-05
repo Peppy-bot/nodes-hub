@@ -135,23 +135,34 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   with `transforms` bound, it is `odom`, as MoveIt holds its octomap in its planning frame,
   the root of its robot model (moveit2 2.15.2, planning_scene_monitor.cpp:1326), and places a
   mobile base there by the tree at the latest time (current_state_monitor.cpp:431-440). The
-  map then covers a square along `odom`'s axes centered on where the robot frame stood at
-  the stamp of the last frame it took, its half side the farthest horizontal corner of that
-  box from the robot frame's origin, so it holds the box at every heading, over the box's
-  heights. The square keeps its size and moves with the robot, keeping the voxels both its
-  places hold, as Nav2's local costmap rolls in `odom` (Nav2 1.5.2, nav2_costmap_2d
-  layered_costmap.cpp:144-148): a turn in place keeps the map. Each plan, check and
-  `occupancy_map` message places the map
+  map then covers a square along `odom`'s axes about the robot frame, its half side the
+  farthest horizontal corner of that box from the robot frame's origin and one voxel more,
+  over the box's heights. The square keeps its size and rolls with the robot by whole voxels
+  toward where the robot frame stood at the stamp of each frame it takes, keeping the voxels
+  both its places hold, as Nav2's local costmap rolls in `odom` and moves its origin by whole
+  cells (Nav2 1.5.2, nav2_costmap_2d layered_costmap.cpp:144-148, costmap_2d.cpp:353-361):
+  its center stays within a voxel of the robot frame, so it holds the box at every heading, a
+  turn in place keeps the map, and a move of less than a voxel copies nothing. A frame taken
+  where the square reaches farther from `odom`'s origin than the voxel tree, 32768 voxels of
+  `voxel_size_m` on each side of it, is skipped, the reason naming the robot frame's distance
+  from that origin and `voxel_size_m`. Each plan, check and `occupancy_map` message places the map
   in the robot frame where the robot's tree places the robot frame in `odom` at the latest
   time; on a robot with a mobile base whose tree places no robot frame in `odom`, a plan, a
   check and `get_planning_scene` are refused with the lookup's failure kind, and
   `occupancy_map` publishes nothing.
+- On a robot with a mobile base whose launcher leaves `transforms` vacant, the node logs at
+  error, and every plan, Cartesian path and check is refused with `precondition_failed`, the
+  message naming the slot to bind, as a vacant `lift_state` refuses them: the robot frame,
+  where the node then holds the map and the objects, moves with the base.
 - On a robot with a mobile base the map empties when `odom` to `base_footprint` starts over,
-  a new `start_timestamp` of the `transforms` message that carries it: the map then waits on
-  its next frame, as after `clear_occupancy_map`, and a frame placed in `odom` before the
-  start-over marks nothing. The planning scene drops its objects no link carries then
-  (The planning scene), and the node logs both once at info, naming the objects to apply
-  again.
+  a new `start_timestamp` of that transform as the robot's tree takes it: a message the tree
+  refuses, or one of another publisher whose start the tree holds beside the first, starts
+  nothing over. The map then waits on its next frame, as after `clear_occupancy_map`, a plan
+  or a check refused meanwhile naming the start-over and the new start, and a frame placed in
+  `odom` before the start-over marks nothing. The planning scene drops its objects no link
+  carries then (The planning scene), and the node logs both once at info, naming the new
+  start, the objects to apply again and, where the map reads a camera, that the next depth
+  frame fills the map again.
 - The node holds the robot's tree from the `transforms` and `static_transforms` of every
   publisher bound to its `transforms` slot, each moving transform's stamps within
   `cache_window_s`, and places each depth frame by the frame its header names, the
@@ -544,7 +555,9 @@ serves its four members on the scene as it stands:
   `odom` to `base_footprint` starts over the node drops every object no link carries, as a
   "remove" of each does, its allowed pairs with it, since `odom` then stands elsewhere on
   the floor: `get_planning_scene` answers none of them until a caller applies them again, and
-  each object attached to a grasp link stays.
+  each object attached to a grasp link stays. An apply, and a detach, whose objects were
+  placed in `odom` of the start before is refused with `precondition_failed`, the message
+  saying to send it again.
 - `apply_attached_collision_object` attaches an object to an arm's grasp link where both
   stand, the link where the arms' last measured joint positions put it, with touch links
   it may touch besides that link; a detach, which reads the id alone, leaves the object
@@ -564,7 +577,7 @@ serves its four members on the scene as it stands:
 | Refusal | When |
 |---|---|
 | `rejected` | An object's id is empty, or names a link or `"occupancy_map"`; an add has no shape, its shapes left out or empty, or a shape that cannot be built, an open mesh among them; an add or a move has no position or orientation, a pose whose position is not finite or whose orientation has a squared norm 0.01 or more from 1, an empty frame, or a pose the tree places past the finite numbers; "move" or "remove" names an unknown object; the tree places an object the scene holds past the finite numbers for an attach or for `get_planning_scene`; an operation names an attached object; an operation is none of the member's; an attach names an object the scene does not hold, a link that is no arm's grasp link, a touch link that is no link of the robot, an object's id among them, or an attached object; a detach names an object the scene does not hold or one no link carries; `set_allowed_collision`'s `name` is no object of the scene, or `other_names` holds a name that is no link, no object and not `"occupancy_map"`, or the object itself. The message names what to send, and the call changes nothing. |
-| `precondition_failed` | An attach before the arms' joint positions are measured. |
+| `precondition_failed` | An attach before the arms' joint positions are measured; on a robot with a mobile base, an apply or a detach whose objects were placed before `odom` to `base_footprint` started over, the message saying to send it again. |
 | `unknown_frame`, `no_chain`, `extrapolation`, `broken_tree` | The robot's tree cannot place an object of `apply_collision_objects` at its timestamp, a held object in the robot frame for an attach or for `get_planning_scene`, or a detached object on the floor; the message names the objects by their ids, then the cause. On a robot with a mobile base, the tree places no robot frame in `odom` at the latest time for an attach, a detach or `get_planning_scene`. |
 
 Where the scene departs from MoveIt, each a choice a caller sees, against moveit2 2.15.2
@@ -617,9 +630,16 @@ sampling, which departs too, is in "The robot".
   `clear_octomap` (planning_scene_monitor.cpp:718-735,
   clear_octomap_service_capability.cpp:62-71) and takes a saved tree at its `load_map`
   service (occupancy_map_monitor.cpp:307-317). Here the map covers the box of its parameters
-  about the robot frame, which it follows on a robot with a mobile base, and it empties too
-  when `odom` to `base_footprint` starts over, its voxels standing where the odometry
-  before placed them.
+  on a fixed robot, and on a robot with a mobile base the square about the robot frame that
+  holds that box at every heading, rolling with the robot as Nav2's local costmap rolls
+  (The map). It empties too when `odom` to `base_footprint` starts over, its voxels standing
+  where the odometry before placed them.
+- The objects at a start-over: when `odom` to `base_footprint` starts over the planning
+  scene drops its objects no link carries, which stood in `odom` as the start before placed
+  them, and a caller applies them again. MoveIt places a world object in its planning frame
+  once, at its add, and keeps it there across a restart of the odometry too (moveit2 2.15.2,
+  planning_scene.cpp:1911-1920), and Nav2's costmap keeps its cells as its window rolls
+  (navigation2 1.5.2, costmap_2d.cpp:350-395), a restart of the odometry among its moves.
 
 - Path orientations: MoveIt projects onto one orientation path constraint, and with two or more
   plans in pose space through inverse kinematics; on a group of two arms its Jacobian is refused
@@ -701,7 +721,7 @@ sampling, which departs too, is in "The robot".
 |---|---|
 | `rejected` | The request names no arm, an arm twice, an arm, joint or link the named arms do not have, a name twice in one list of constraints, or a number outside its range; a record names an empty frame, or an orientation whose squared norm lies 0.01 or more from 1, or the tree places it past the finite numbers; an arm's constraints mix joint and pose constraints, or its position and orientation constraints name more than one of its links; or a check's arms hold different numbers of waypoints. The message names what to send. |
 | `unknown_frame`, `no_chain`, `extrapolation`, `broken_tree` | The robot's tree cannot place a constraint or a waypoint at its timestamp, or an object of the planning scene in the robot frame; the message names the cause, after the objects by their ids for objects of the planning scene. |
-| `precondition_failed` | The camera is linked and the map has taken in no depth frame since the node started or the map was cleared, the message naming what the map waits on; or no joint positions have been measured; or a plan's start lies outside a joint limit by more than `start_tolerance_rad`, the message naming the joint. |
+| `precondition_failed` | The camera is linked and the map has taken in no depth frame since the node started, the map was cleared or the odometry started over, the message naming what the map waits on; or no joint positions have been measured; or a plan's start lies outside a joint limit by more than `start_tolerance_rad`, the message naming the joint; or, on a robot with a mobile base, `transforms` is vacant, the message naming the slot to bind. |
 | `start_in_collision` | A plan's start touches the map, an object of the planning scene or the robot's own body, or stands nearer than `min_clearance_m` to the map or an object no arm holds; the message names the pair, how far apart it stands, and what to do. |
 | `unreachable` | No configuration meets the goal before the goal sampling ends (once the samples since the last goal found reach 1000 less the goals found so far, as MoveIt's `max_goal_sampling_attempts` bounds the samples its sampling function makes before it returns a goal, counting from the goals OMPL has taken) or within the time allowed, the message naming in a plan of both arms the first arm that met its goal in no sample; or every configuration, or state of both arms, that the goal sampling tried comes nearer than the plan's clearance, which the message names with the pair that the one falling short least falls short against: two links, a link or a carried object and the map or an object, a carried object and a link, or two objects the two arms carry. The message says so when the deadline ended the sampling, and that more time may find a goal. |
 | `no_path` | The planner finds no path within the time and the iterations allowed, or the start rule leaves no motion from the start; a planned waypoint falls short of the plan's clearance, or a corner's rounding does however near it the added waypoints lie; the planned path fails its check, simplified and as planned; the time allowed ends before the plan answers; or a start or a goal breaks a path orientation, or no configuration that meets the goal keeps them. The message names the plan's clearance where it falls short, and the link where a path orientation breaks. |

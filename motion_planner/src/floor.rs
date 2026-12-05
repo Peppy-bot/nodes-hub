@@ -1,58 +1,53 @@
 //! Where the node holds the voxel map and the objects no link carries, fixed to the floor: the
 //! map in the robot frame and each object in the root of its frame's chain on a fixed robot,
-//! and both in odom on a robot with a mobile base, whose odometry's starts the transforms link
-//! carries.
+//! and both in odom on a robot with a mobile base, until its odometry starts over.
 
-use std::time::SystemTime;
-
-use control_core::robot_tree::{MOBILE_ROBOT_FRAME, ODOMETRY_FRAME, odometry_frame};
-use frame_tree::{FrameName, MovingMessage};
-use tokio::sync::watch;
+use control_core::robot_tree::{MOBILE_ROBOT_FRAME, odometry_frame};
+use frame_tree::FrameName;
 
 /// Where the node holds the voxel map and the objects no link carries.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Floor {
-    /// A fixed robot, or one whose launcher leaves transforms vacant: the map in the robot
-    /// frame, and each object in the root of its frame's chain.
+    /// A fixed robot: the map in the robot frame, and each object in the root of its frame's
+    /// chain.
     Robot,
     /// A robot with a mobile base, its robot frame base_footprint, with transforms bound: the
-    /// map and each object in odom, the frame it holds.
-    Odometry(FrameName),
+    /// map and each object in odom.
+    Odometry,
+    /// A robot with a mobile base whose launcher leaves transforms vacant: the map and each
+    /// object in the robot frame, as on a fixed robot, and every plan and check refused for
+    /// the reason given.
+    Vacant(String),
 }
 
 impl Floor {
     /// The floor of a robot whose robot frame is `robot`, with a publisher of its tree bound
     /// when `tree_bound`.
     pub fn of(robot: &FrameName, tree_bound: bool) -> Self {
-        if tree_bound && robot.as_str() == MOBILE_ROBOT_FRAME {
-            return Floor::Odometry(odometry_frame());
+        match (robot.as_str() == MOBILE_ROBOT_FRAME, tree_bound) {
+            (false, _) => Floor::Robot,
+            (true, true) => Floor::Odometry,
+            (true, false) => Floor::Vacant(format!(
+                "the robot frame is {MOBILE_ROBOT_FRAME}, a mobile base's, and the launcher \
+                 leaves the planner's transforms vacant; bind transforms"
+            )),
         }
-        Floor::Robot
     }
-}
 
-/// The starts of the odometry as the transforms link carries them: the start_timestamp of the
-/// newest message that carries odom to base_footprint, none before the first. A new value means
-/// the odometry started over, as transforms' "Starting over" says.
-pub type OdometryStarts = watch::Sender<Option<SystemTime>>;
-
-/// Notes on `starts` the start of `message` when it carries odom to base_footprint.
-pub fn note_start(starts: &OdometryStarts, message: &MovingMessage) {
-    let carries_the_odometry = message
-        .transforms
-        .iter()
-        .any(|record| record.frame == ODOMETRY_FRAME && record.child_frame == MOBILE_ROBOT_FRAME);
-    if carries_the_odometry {
-        let start = message.start_timestamp;
-        starts.send_if_modified(|held| held.replace(start) != Some(start));
+    /// The frame the map holds its voxels in on this floor, for a robot whose robot frame is
+    /// `robot`: odom on a robot with a mobile base whose transforms are bound, the robot frame
+    /// otherwise.
+    pub fn map_frame(&self, robot: &FrameName) -> FrameName {
+        match self {
+            Floor::Odometry => odometry_frame(),
+            Floor::Robot | Floor::Vacant(_) => robot.clone(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use frame_tree::TransformRecord;
+    use control_core::robot_tree::mobile_robot_frame;
 
     use super::*;
 
@@ -61,47 +56,21 @@ mod tests {
     }
 
     // A robot whose robot frame is base_footprint holds its floor in odom while a publisher of
-    // its tree is bound; any other robot, and one with transforms vacant, in the robot frame.
+    // its tree is bound, and with transforms vacant holds it in the robot frame and names the
+    // slot to bind; any other robot holds it in the robot frame.
     #[test]
     fn a_robot_on_a_mobile_base_holds_its_floor_in_odom() {
-        assert_eq!(
-            Floor::of(&frame("base_footprint"), true),
-            Floor::Odometry(frame("odom"))
-        );
-        assert_eq!(Floor::of(&frame("base_footprint"), false), Floor::Robot);
-        assert_eq!(Floor::of(&frame("base_link"), true), Floor::Robot);
-    }
-
-    /// A message of transforms at its start `start_s`, of the transform `frame` to `child`.
-    fn message(frame: &str, child: &str, start_s: u64) -> MovingMessage {
-        MovingMessage {
-            timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
-            transforms: vec![TransformRecord {
-                frame: frame.to_string(),
-                child_frame: child.to_string(),
-                position: [0.0; 3],
-                orientation: [0.0, 0.0, 0.0, 1.0],
-            }],
-            start_timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(start_s),
-        }
-    }
-
-    // The starts change at the first message of odom to base_footprint and at each new start
-    // of it, and with no other message: a repeated start, or another transform's start.
-    #[test]
-    fn the_starts_change_at_each_new_start_of_the_odometry() {
-        let starts = OdometryStarts::new(None);
-        let mut seen = starts.subscribe();
-        let at = |s: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
-        note_start(&starts, &message("odom", "base_footprint", 1));
-        assert!(seen.has_changed().expect("a sender"));
-        assert_eq!(*seen.borrow_and_update(), at(1));
-        note_start(&starts, &message("odom", "base_footprint", 1));
-        note_start(&starts, &message("base_footprint", "lift_link", 2));
-        note_start(&starts, &message("map", "odom", 3));
-        assert!(!seen.has_changed().expect("a sender"));
-        note_start(&starts, &message("odom", "base_footprint", 4));
-        assert!(seen.has_changed().expect("a sender"));
-        assert_eq!(*seen.borrow_and_update(), at(4));
+        let base = mobile_robot_frame();
+        assert_eq!(Floor::of(&base, true), Floor::Odometry);
+        assert_eq!(Floor::Odometry.map_frame(&base), frame("odom"));
+        let Floor::Vacant(reason) = Floor::of(&base, false) else {
+            panic!("a mobile base with transforms vacant");
+        };
+        assert!(reason.ends_with("bind transforms"), "{reason}");
+        assert_eq!(Floor::Vacant(reason).map_frame(&base), base);
+        let fixed = frame("base_link");
+        assert_eq!(Floor::of(&fixed, true), Floor::Robot);
+        assert_eq!(Floor::of(&fixed, false), Floor::Robot);
+        assert_eq!(Floor::Robot.map_frame(&fixed), fixed);
     }
 }
