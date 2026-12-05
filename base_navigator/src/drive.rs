@@ -1187,16 +1187,55 @@ mod tests {
         }
     }
 
-    // A pen around the goal runs the plan's retry with its clearing, then
-    // the recoveries in order, the clearing, the turn, the wait, the
-    // back-up, each once, with no command backward before the back-up, and
-    // fails with no_path once the back-up ends.
+    /// What a step of a navigation starts: a plan, or one of the recoveries.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Started {
+        Plan,
+        Recovery(Recovery),
+    }
+
+    /// The recovery that `taken` started, read from the phase it left
+    /// `navigation` in, for a recovery that runs past the step that starts it:
+    /// none when the step held the recoveries count at `before`, and none for a
+    /// plan's retry, whose clearing raises the count too. A step holds the
+    /// count or raises it by one.
+    fn recovery_started(
+        navigation: &Navigation,
+        taken: &NavigationStep,
+        before: u32,
+    ) -> Option<Recovery> {
+        let after = taken.feedback.recoveries;
+        match after.checked_sub(before) {
+            Some(0) => return None,
+            Some(1) => {}
+            _ => panic!(
+                "a step moved the recoveries count from {before} to {after}: a step holds it or raises it by one: {taken:?}"
+            ),
+        }
+        match (&navigation.phase, taken.clear_grid) {
+            (Phase::Planning { retry: true, .. }, true) => None,
+            (Phase::Planning { .. } | Phase::FollowAfterClearing(_), true) => Some(Recovery::Clear),
+            (Phase::Turning(_), false) => Some(Recovery::Turn),
+            (Phase::Waiting { .. }, false) => Some(Recovery::Wait),
+            (Phase::BackingUp(_), false) => Some(Recovery::BackUp),
+            _ => panic!("a step raised the recoveries count in no recovery's phase: {taken:?}"),
+        }
+    }
+
+    // In a pen around the goal, each try plans and retries its plan, both
+    // finding no path, and the next recovery runs: the clearing, the turn, the
+    // wait and the back-up, in order, each once. The turn, which the base at
+    // rest never completes, fails and passes straight to the wait, with no try
+    // between. The base is commanded backward in the back-up alone, and the
+    // navigation fails with no_path once the back-up ends.
     #[test]
     fn the_recoveries_run_in_order_then_the_navigation_fails_no_path() {
+        use Started::Plan;
         let mut navigation = navigation();
         let pen = penned();
         let mut pending = None;
-        let mut clearings = 0;
+        let mut started = Vec::new();
+        let mut recoveries = 0;
         let mut backward_from = None;
         let mut now_ns = 0;
         let mut read_since_clearing = true;
@@ -1209,8 +1248,13 @@ mod tests {
                 read_since_clearing,
             );
             read_since_clearing = !taken.clear_grid;
-            clearings += u32::from(taken.clear_grid);
-            pending = taken.plan.map(|request| planned(request, &pen));
+            started
+                .extend(recovery_started(&navigation, &taken, recoveries).map(Started::Recovery));
+            recoveries = taken.feedback.recoveries;
+            if let Some(request) = taken.plan {
+                started.push(Plan);
+                pending = Some(planned(request, &pen));
+            }
             if taken.command.is_some_and(|c| c.linear_x() < 0.0) {
                 backward_from.get_or_insert(taken.feedback.recoveries);
             }
@@ -1220,13 +1264,27 @@ mod tests {
             now_ns += STEP_NS;
             assert!(now_ns < 60_000_000_000, "the navigation ends");
         };
+        assert_eq!(
+            started,
+            [
+                Plan,
+                Plan,
+                Started::Recovery(Recovery::Clear),
+                Plan,
+                Plan,
+                Started::Recovery(Recovery::Turn),
+                Started::Recovery(Recovery::Wait),
+                Plan,
+                Plan,
+                Started::Recovery(Recovery::BackUp),
+            ],
+            "the recoveries in order, each once, each after a try's plan and its retry but the wait, straight after the turn"
+        );
         assert!(
             matches!(&ended.0, Ended::Failed(f) if f.kind == NavigationKind::NoPath),
             "{ended:?}"
         );
         assert_eq!(backward_from, Some(ended.1), "backward only in the back-up");
-        // Each plan's retry clears once, and the clearing recovery once.
-        assert!(clearings >= 2, "{clearings}");
     }
 
     // A plan that finds no path empties the grid and plans once more on the
