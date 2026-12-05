@@ -1,19 +1,24 @@
 //! The engine of one run: the checks of its assumptions, its confirmations,
-//! the initialization of each role and the stages in their order, each with
-//! one lane for each of its roles, on the run clock of its host. It decides each step from the workflow and from the results and
-//! observations of its calls, with no language model; the host carries out
-//! every call and read, so a run replays against a journal as it ran.
+//! the reset of its robots before a start stage, the initialization of each
+//! role and the stages in their order from the start stage, each with one
+//! lane for each of its roles, on the run clock of its host, and the jumps
+//! of a suspended run to another stage. It decides each step from the
+//! workflow and from the results and observations of its calls, with no
+//! language model; the host carries out every call and read, so a run
+//! replays against a journal as it ran.
 
 pub mod failure;
 mod hold;
 pub mod host;
 mod lane;
 pub mod plan;
+mod reset;
 mod state;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -29,7 +34,7 @@ use workflow_documents::result::{
 use workflow_documents::run::Attendance;
 use workflow_documents::work_cell::Uncovered;
 use workflow_documents::workflow::{Stage, Step, StepKind};
-use workflow_documents::{EventKind, Located, Name, uncovered_watch};
+use workflow_documents::{EventKind, Located, Name, RobotName, StageDetails, uncovered_watch};
 
 use failure::{
     Cause, DirectorKind, Failure, LEADER_STREAMING, PRECONDITION_FAILED, RESOURCE_UNAVAILABLE,
@@ -39,6 +44,7 @@ use host::{CallEnd, Event, Host, Join, Joining};
 pub(crate) use lane::Stop;
 use lane::{Lane, ParkCommand, Scope, StepEnd};
 use plan::{ObservationRead, Plan, request};
+use reset::ResetEnd;
 use state::Shared;
 
 /// The bound of each check outside a step, on the run clock: the check of
@@ -62,6 +68,12 @@ pub enum RunCommand {
     /// Resumes a suspended run, after its checks.
     Resume {
         reply: oneshot::Sender<Result<(), ResumeRefusal>>,
+    },
+    /// Takes a suspended run to the stage `stage`, after its checks and the
+    /// reset of its robots.
+    JumpToStage {
+        stage: Name,
+        reply: oneshot::Sender<Result<(), JumpRefusal>>,
     },
     Abort,
     /// A halt or the end of the run's leases: every goal is cancelled and no
@@ -134,8 +146,20 @@ impl ChecksJudged {
 pub enum ResumeRefusal {
     /// The run is not suspended.
     NotSuspended,
+    /// A jump of the run to a stage runs.
+    Jumping,
     /// A check of the resume refused it, at its place; the run stays
     /// suspended.
+    Check(Located),
+}
+
+/// Why a run did not jump to a stage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JumpRefusal {
+    /// The state of the run does not admit a jump; the message says why.
+    Precondition(String),
+    /// A check of the jump or the reset of its robots refused it, at its
+    /// place; the run stays suspended.
     Check(Located),
 }
 
@@ -256,6 +280,19 @@ impl<H: Host> RunCtx<'_, H> {
             failure_kind: failure_kind.to_owned(),
             message,
             details,
+        });
+    }
+
+    /// The event `kind` of `stage`: its id as the step, its label as the
+    /// message and both as the details.
+    fn stage_event(&self, kind: EventKind, stage: &Stage, failure_kind: &str) {
+        self.host.event(Event {
+            role: String::new(),
+            kind,
+            step: stage.id.to_string(),
+            failure_kind: failure_kind.to_owned(),
+            message: stage.label.to_string(),
+            details: json!(StageDetails::of(stage)),
         });
     }
 
@@ -390,6 +427,16 @@ impl<H: Host> RunCtx<'_, H> {
             failure.message.clone(),
             serde_json::to_value(&record).unwrap_or(Json::Null),
         );
+    }
+
+    /// The stop of the run, once it comes.
+    pub async fn until_stopped(&self) -> Stop {
+        let mut stop = self.stop.subscribe();
+        stop.wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|stop| *stop)
+            .unwrap_or(Stop::Interrupted)
     }
 
     /// Whether a stop cut the run off: it sends nothing more.
@@ -808,6 +855,29 @@ async fn run_to_its_end<H: Host>(
     if let Some(stop) = confirmations(&ctx, &mut outcome, &mut commands, phase).await {
         return finish(&ctx, base, ending_of(stop), None, outcome, started).await;
     }
+    if let Some(start) = plan.start_stage {
+        phase.send_replace(Phase::Preparing);
+        match reset_before_the_start(&ctx, &mut commands).await {
+            Ok(()) => {}
+            Err(ResetEnd::Stopped(stop)) => {
+                return finish(&ctx, base, ending_of(stop), None, outcome, started).await;
+            }
+            Err(ResetEnd::Refused(refusal)) => {
+                let refusal = RunRefusal {
+                    message: format!(
+                        "the reset of the robots before the stage `{}` did not complete",
+                        plan.workflow.stages[start].id
+                    ),
+                    cause: RefusalCause::Reset,
+                    errors: vec![refusal],
+                    assumption: None,
+                    says: None,
+                };
+                return finish(&ctx, base, Ending::Refused, Some(refusal), outcome, started).await;
+            }
+        }
+    }
+    let start = plan.start_stage.unwrap_or_default();
     phase.send_replace(Phase::Running);
     ctx.run_event(
         EventKind::InitializationStarts,
@@ -819,12 +889,13 @@ async fn run_to_its_end<H: Host>(
     let init = lanes(
         &ctx,
         &init_trees,
-        &roles_with_a_lane(&plan.workflow.stages),
+        &roles_with_a_lane(&plan.workflow.stages[start..]),
         Part::Initialization,
         &mut commands,
         phase,
     )
-    .await;
+    .await
+    .ends;
     let init_failed = init.values().any(|end| *end != StepEnd::Done);
     let stopped = *ctx.stop.borrow();
     if let Some(stop) = stopped {
@@ -835,7 +906,7 @@ async fn run_to_its_end<H: Host>(
         return finish(&ctx, base, Ending::Failed, None, outcome, started).await;
     }
     ctx.run_event(EventKind::ActionsStart, "", String::new(), Json::Null);
-    let ends = stages(&ctx, &mut commands, phase).await;
+    let ends = stages(&ctx, &mut commands, phase, start).await;
     mark_ending(phase);
     let stopped = *ctx.stop.borrow();
     if let Some(stop) = stopped {
@@ -890,6 +961,38 @@ fn failed_success(read: Result<bool, Failure>) -> FailedStep {
         step: "success".to_owned(),
         failure_kind: failure.kind,
         message: failure.message,
+    }
+}
+
+/// Resets the robots of the run before its start stage, with the commands
+/// of the run beside the reset: an abort, a halt, the end of the leases and
+/// the loss of the caller stop the run, and end the reset once the call
+/// that it sends settled.
+async fn reset_before_the_start<H: Host>(
+    ctx: &RunCtx<'_, H>,
+    commands: &mut mpsc::UnboundedReceiver<RunCommand>,
+) -> Result<(), ResetEnd> {
+    let reset = reset::reset(ctx);
+    tokio::pin!(reset);
+    // A closed channel answers at once and for good: the run stops once.
+    let mut caller_gone = false;
+    loop {
+        tokio::select! {
+            biased;
+            end = &mut reset => return end,
+            command = commands.recv(), if !caller_gone => {
+                let stop = match command {
+                    None => {
+                        caller_gone = true;
+                        Some(Stop::Interrupted)
+                    }
+                    Some(command) => before_the_lanes(ctx, command),
+                };
+                if let Some(stop) = stop {
+                    ctx.stop_run(stop, "the run stops while it resets its robots");
+                }
+            }
+        }
     }
 }
 
@@ -1234,14 +1337,18 @@ async fn stopped_while_checking<H: Host>(
 }
 
 /// A command of a run whose lanes do not run: a confirmation and a
-/// suspension change nothing, a resume is refused, a fault waits for the
-/// first branch of its lane, and an abort or a stop gives the stop of the
-/// run.
+/// suspension change nothing, a resume and a jump are refused, a fault waits
+/// for the first branch of its lane, and an abort or a stop gives the stop
+/// of the run.
 fn before_the_lanes<H: Host>(ctx: &RunCtx<'_, H>, command: RunCommand) -> Option<Stop> {
     match command {
         RunCommand::Confirm { .. } | RunCommand::Suspend | RunCommand::JudgeChecks { .. } => None,
         RunCommand::Resume { reply } => {
             let _ = reply.send(Err(ResumeRefusal::NotSuspended));
+            None
+        }
+        RunCommand::JumpToStage { reply, .. } => {
+            let _ = reply.send(Err(JumpRefusal::Precondition(NOT_SUSPENDED.to_owned())));
             None
         }
         RunCommand::Abort => Some(Stop::Aborted),
@@ -1261,6 +1368,9 @@ fn before_the_lanes<H: Host>(ctx: &RunCtx<'_, H>, command: RunCommand) -> Option
     }
 }
 
+/// Why a run that is not suspended does not jump.
+const NOT_SUSPENDED: &str = "only a suspended run jumps to a stage";
+
 /// The part of a run that a set of trees is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -1275,49 +1385,86 @@ fn roles_with_a_lane(stages: &[Stage]) -> BTreeSet<&Name> {
     stages.iter().flat_map(|stage| stage.lanes.keys()).collect()
 }
 
-/// The stages of the workflow in their order, each one once every lane of
-/// the stage before it completed, up to the first stage that a lane does not
-/// complete or that a stop of the run ends. Each stage starts with no named
-/// result and no signal. A role waits, at no step, until the first stage that
-/// has its lane. Gives the end of the last lane that each role ran.
+/// The stages of the workflow in their order from the stage `start`, each
+/// one once every lane of the stage before it completed, up to the first
+/// stage that a lane does not complete or that a stop of the run ends; a
+/// jump of the run goes on at the stage it names. Each stage starts with no
+/// named result and no signal, and gives `stage_starts` and `stage_ends`;
+/// each stage before `start`, and each stage that a jump to a later stage
+/// passes, gives `stage_skipped`. A role waits, at no step, until the first
+/// stage that has its lane. Gives the end of the last lane that each role
+/// ran.
 async fn stages<H: Host>(
     ctx: &RunCtx<'_, H>,
     commands: &mut mpsc::UnboundedReceiver<RunCommand>,
     phase: &watch::Sender<Phase>,
+    start: usize,
 ) -> BTreeMap<Name, StepEnd> {
     for role in ctx.plan.roles.keys() {
         ctx.shared.set_lane(role, LaneState::Waiting, None, None);
     }
     let stages = &ctx.plan.workflow.stages;
+    for skipped in &stages[..start] {
+        ctx.stage_event(EventKind::StageSkipped, skipped, "");
+    }
     let mut ends = BTreeMap::new();
-    for (index, stage) in stages.iter().enumerate() {
+    let mut index = start;
+    while let Some(stage) = stages.get(index) {
         ctx.shared.start_stage(emitters(stage));
+        ctx.stage_event(EventKind::StageStarts, stage, "");
         let trees: Vec<(&Name, &Step)> = stage
             .lanes
             .iter()
             .map(|(role, lane)| (role, &lane.tree))
             .collect();
         let later = roles_with_a_lane(&stages[index + 1..]);
-        let stage_ends = lanes(ctx, &trees, &later, Part::Stage, commands, phase).await;
-        let completed = stage_ends.values().all(|end| *end == StepEnd::Done);
-        ends.extend(stage_ends);
-        if !completed || ctx.stop.borrow().is_some() {
+        let ended = lanes(ctx, &trees, &later, Part::Stage, commands, phase).await;
+        if let Some(target) = ended.jump {
+            ctx.stage_event(EventKind::StageEnds, stage, RUN_SUSPENDED);
+            for skipped in stages.get(index + 1..target).unwrap_or_default() {
+                ctx.stage_event(EventKind::StageSkipped, skipped, "");
+            }
+            index = target;
+            continue;
+        }
+        let stopped = *ctx.stop.borrow();
+        let completed = ended.ends.values().all(|end| *end == StepEnd::Done);
+        let failure_kind = match (first_failure(&ended.ends), stopped) {
+            (Some(failed), _) => failed.failure_kind,
+            (None, Some(stop)) => ending_of(stop)
+                .failure_kind()
+                .unwrap_or_default()
+                .to_owned(),
+            (None, None) => String::new(),
+        };
+        ctx.stage_event(EventKind::StageEnds, stage, &failure_kind);
+        ends.extend(ended.ends);
+        if !completed || stopped.is_some() {
             break;
         }
+        index += 1;
     }
     ends
 }
 
+/// How the trees of a part of a run ended: the end of each tree, and the
+/// stage that a jump of the run goes to when a jump left them.
+struct LanesEnd {
+    ends: BTreeMap<Name, StepEnd>,
+    jump: Option<usize>,
+}
+
 /// The trees of `trees` at once, each for its role (the initialization
 /// trees, or the lanes of one stage), with the commands of the run between
-/// them: a suspension of the run once no lane runs and one is suspended, and
-/// a resume after its checks. Each tree starts with no named result, and
-/// with the suspension that the run owes: it parks at its first wait or call.
-/// A run whose trees ended with no stop is not suspended. `later` holds the
-/// roles that have a lane in a stage after these trees: a run that ends at
-/// these trees brings each of them that waits to its safe state
-/// ([`safe_states_of_the_roles_that_wait`]), with the commands of the run
-/// beside it.
+/// them: a suspension of the run once no lane runs and one is suspended, a
+/// resume after its checks, and a jump to a stage after its checks and the
+/// reset of the robots, which leaves the parked trees. Each tree starts with
+/// no named result, and with the suspension that the run owes: it parks at
+/// its first wait or call. A run whose trees ended with no stop is not
+/// suspended. `later` holds the roles that have a lane in a stage after
+/// these trees: a run that ends at these trees brings each of them that
+/// waits to its safe state ([`safe_states_of_the_roles_that_wait`]), with
+/// the commands of the run beside it; a jump brings none.
 async fn lanes<H: Host>(
     ctx: &RunCtx<'_, H>,
     trees: &[(&Name, &Step)],
@@ -1325,7 +1472,7 @@ async fn lanes<H: Host>(
     part: Part,
     commands: &mut mpsc::UnboundedReceiver<RunCommand>,
     phase: &watch::Sender<Phase>,
-) -> BTreeMap<Name, StepEnd> {
+) -> LanesEnd {
     let roles: Vec<Name> = trees.iter().map(|(role, _)| (*role).clone()).collect();
     let roles = roles.as_slice();
     let mut parks = BTreeMap::new();
@@ -1356,18 +1503,25 @@ async fn lanes<H: Host>(
             end = lane.run_tree(tree, &mut scope) => end,
         };
         match part {
+            Part::Stage if end == StepEnd::Left => lane.left(),
             Part::Stage => lane.ended(&end),
             Part::Initialization if end == StepEnd::Done => lane.initialization_completed(),
             Part::Initialization => {}
         }
         (lane.role.clone(), end)
     });
+    // The stage that a jump goes to, once its reset completed, and whether
+    // a jump runs: the trees that a stop ended wait for the end of the
+    // reset call in flight.
+    let jumped: OnceLock<usize> = OnceLock::new();
+    let jump_runs = watch::Sender::new(false);
     // The commands run beside the lanes and beside the checks of a resume.
     let control = async {
         let mut suspended = false;
         // A closed channel answers at once and for good: the run stops once.
         let mut caller_gone = false;
         let mut resuming: Option<Resuming<'_>> = None;
+        let mut jumping: Option<Jumping<'_>> = None;
         loop {
             tokio::select! {
                 command = commands.recv(), if !caller_gone => match command {
@@ -1376,8 +1530,18 @@ async fn lanes<H: Host>(
                         ctx.stop_run(Stop::Interrupted, "the caller of the run is gone");
                     }
                     Some(command) => {
-                        command_while_running(ctx, command, &parks, suspended, phase, &mut resuming)
-                            .await
+                        let running = Running {
+                            parks: &parks,
+                            part,
+                            suspended,
+                            phase,
+                        };
+                        command_while_running(ctx, command, &running, &mut resuming, &mut jumping);
+                        jump_runs.send_if_modified(|runs| {
+                            let changed = *runs != jumping.is_some();
+                            *runs = jumping.is_some();
+                            changed
+                        });
                     }
                 },
                 answer = async { resuming.as_mut().expect("a resume runs").checks.as_mut().await },
@@ -1386,6 +1550,23 @@ async fn lanes<H: Host>(
                     for reply in resuming.take().map(|r| r.replies).unwrap_or_default() {
                         let _ = reply.send(answer.clone());
                     }
+                }
+                jump = async { jumping.as_mut().expect("a jump runs").work.as_mut().await },
+                    if jumping.is_some() =>
+                {
+                    let reply = jumping.take().expect("a jump runs").reply;
+                    match jump {
+                        Jumped::Goes(stage) => {
+                            let _ = jumped.set(stage);
+                            let _ = reply.send(Ok(()));
+                        }
+                        Jumped::Refused(refusal) => {
+                            let _ = reply.send(Err(refusal));
+                        }
+                        // The run ends: its caller follows it to its end.
+                        Jumped::Stopped => {}
+                    }
+                    jump_runs.send_replace(false);
                 }
                 _ = changes.changed() => {
                     let now_suspended = run_is_suspended(ctx, roles);
@@ -1409,7 +1590,10 @@ async fn lanes<H: Host>(
     };
     let ended = async {
         let ends = futures::future::join_all(runs).await.into_iter().collect();
-        safe_states_of_the_roles_that_wait(ctx, later, &ends).await;
+        let _ = jump_runs.subscribe().wait_for(|runs| !runs).await;
+        if jumped.get().is_none() {
+            safe_states_of_the_roles_that_wait(ctx, later, &ends).await;
+        }
         ends
     };
     // A command goes before the next step of a lane.
@@ -1425,7 +1609,10 @@ async fn lanes<H: Host>(
     if resumed {
         phase.send_replace(Phase::Running);
     }
-    ends
+    LanesEnd {
+        ends,
+        jump: jumped.get().copied(),
+    }
 }
 
 /// The safe state of each role that waits for a stage that does not start:
@@ -1492,18 +1679,50 @@ struct Resuming<'a> {
     replies: Vec<oneshot::Sender<Result<(), ResumeRefusal>>>,
 }
 
+/// A jump whose checks and reset run, and the caller that waits for its
+/// answer.
+struct Jumping<'a> {
+    work: Pin<Box<dyn Future<Output = Jumped> + Send + 'a>>,
+    reply: oneshot::Sender<Result<(), JumpRefusal>>,
+}
+
+/// How the work of a jump ended.
+enum Jumped {
+    /// The parked lanes left their stage, and the run goes to this stage.
+    Goes(usize),
+    Refused(JumpRefusal),
+    /// A stop of the run ended the reset.
+    Stopped,
+}
+
+/// The lanes that run, as the commands of the run meet them.
+#[derive(Clone, Copy)]
+struct Running<'r> {
+    parks: &'r BTreeMap<Name, mpsc::UnboundedSender<ParkCommand>>,
+    part: Part,
+    suspended: bool,
+    phase: &'r watch::Sender<Phase>,
+}
+
 /// A command of a run whose lanes run. A resume starts the checks of the
 /// parked lanes, and a resume that comes while they run takes the answer of
-/// the first; an abort or a stop ends the checks, and their callers read
-/// the end of the run.
-async fn command_while_running<'a, H: Host>(
+/// the first; a jump starts its checks and its reset, one at a time and not
+/// beside a resume; an abort or a stop ends the checks of a resume, whose
+/// callers read the end of the run, and ends the reset of a jump once its
+/// call settled.
+fn command_while_running<'a, H: Host>(
     ctx: &'a RunCtx<'_, H>,
     command: RunCommand,
-    parks: &'a BTreeMap<Name, mpsc::UnboundedSender<ParkCommand>>,
-    suspended: bool,
-    phase: &'a watch::Sender<Phase>,
+    running: &Running<'a>,
     resuming: &mut Option<Resuming<'a>>,
+    jumping: &mut Option<Jumping<'a>>,
 ) {
+    let Running {
+        parks,
+        part,
+        suspended,
+        phase,
+    } = *running;
     match command {
         RunCommand::Confirm { .. } | RunCommand::JudgeChecks { .. } => {}
         RunCommand::Suspend => {
@@ -1514,6 +1733,9 @@ async fn command_while_running<'a, H: Host>(
                 let _ = park.send(ParkCommand::Suspend);
             }
         }
+        RunCommand::Resume { reply } if jumping.is_some() => {
+            let _ = reply.send(Err(ResumeRefusal::Jumping));
+        }
         RunCommand::Resume { reply } => match resuming {
             Some(running) => running.replies.push(reply),
             None => {
@@ -1523,6 +1745,24 @@ async fn command_while_running<'a, H: Host>(
                 });
             }
         },
+        RunCommand::JumpToStage { stage, reply } => {
+            let target = match (&jumping, &resuming) {
+                (Some(_), _) => Err("another jump of the run to a stage runs".to_owned()),
+                (None, Some(_)) => Err("a resume of the run runs".to_owned()),
+                (None, None) => jump_target(ctx, part, suspended, &stage),
+            };
+            match target {
+                Ok(target) => {
+                    *jumping = Some(Jumping {
+                        work: Box::pin(jump(ctx, parks, target, phase)),
+                        reply,
+                    });
+                }
+                Err(message) => {
+                    let _ = reply.send(Err(JumpRefusal::Precondition(message)));
+                }
+            }
+        }
         RunCommand::Abort => {
             *resuming = None;
             // Each suspended lane closes its own open lease as it leaves its
@@ -1553,6 +1793,38 @@ async fn command_while_running<'a, H: Host>(
     }
 }
 
+/// The place of `stage`, the stage that a jump of the run goes to, or why
+/// the run does not jump: only an attended run that is no run of a trial
+/// jumps, from a suspension in a stage.
+fn jump_target<H: Host>(
+    ctx: &RunCtx<'_, H>,
+    part: Part,
+    suspended: bool,
+    stage: &Name,
+) -> Result<usize, String> {
+    if ctx.plan.of_a_trial {
+        return Err(
+            "a run of a trial runs its stages in their order, and does not jump".to_owned(),
+        );
+    }
+    if ctx.plan.attendance == Attendance::Unattended {
+        return Err(
+            "an unattended run does not jump: a person watches the reset of the robots before a jump"
+                .to_owned(),
+        );
+    }
+    if !suspended {
+        return Err(NOT_SUSPENDED.to_owned());
+    }
+    if part == Part::Initialization {
+        return Err("the run is suspended in its initialization, and jumps only from a stage: resume it, or abort it and run it again with start_stage".to_owned());
+    }
+    ctx.plan
+        .workflow
+        .stage_index(stage.as_str())
+        .ok_or_else(|| format!("the workflow has no stage `{stage}`"))
+}
+
 /// The roles of the suspended lanes, whose leases stand open.
 fn parked_roles<H: Host>(
     ctx: &RunCtx<'_, H>,
@@ -1565,6 +1837,70 @@ fn parked_roles<H: Host>(
             .cloned()
             .collect()
     })
+}
+
+/// Closes the open lease of the robot of each role of `parked`, up to the
+/// first that does not close: gives the robots whose lease closed, and the
+/// refusal of the lease that did not.
+async fn close_the_parked_leases<'p, H: Host>(
+    ctx: &'p RunCtx<'_, H>,
+    parked: &[Name],
+) -> (Vec<&'p RobotName>, Option<Located>) {
+    let mut closed = Vec::new();
+    for role in parked {
+        let robot = &ctx.plan.roles[role].robot;
+        if let Err(error) = ctx.host.set_lease_open(robot, false).await {
+            let refusal = Located {
+                at: role.to_string(),
+                message: format!("the lease of `{robot}` did not close: {error}"),
+            };
+            return (closed, Some(refusal));
+        }
+        closed.push(robot);
+    }
+    (closed, None)
+}
+
+/// The refusal of a resume or a jump (`what`) while an alert of severity 2
+/// or 3 stands on the robot of one of `roles`.
+fn alert_refusal<'r, H: Host>(
+    ctx: &RunCtx<'_, H>,
+    roles: impl IntoIterator<Item = &'r Name>,
+    what: &str,
+) -> Option<Located> {
+    roles.into_iter().find_map(|role| {
+        let alert = ctx.standing_alert(role)?;
+        let robot = &ctx.plan.roles[role].robot;
+        Some(Located {
+            at: role.to_string(),
+            message: format!(
+                "an alert of severity 2 or 3 stands on `{robot}`: {alert}; {what} once it clears"
+            ),
+        })
+    })
+}
+
+/// Keeps the run suspended after a refused resume or jump: it opens the
+/// leases of `closed` again, then gives the suspension with `refusal`.
+async fn stay_suspended<H: Host>(
+    ctx: &RunCtx<'_, H>,
+    parks: &BTreeMap<Name, mpsc::UnboundedSender<ParkCommand>>,
+    closed: Vec<&RobotName>,
+    refusal: &Located,
+    phase: &watch::Sender<Phase>,
+) {
+    for robot in closed {
+        let _ = ctx.host.set_lease_open(robot, true).await;
+    }
+    let roles: Vec<Name> = parks.keys().cloned().collect();
+    let suspension = suspension(ctx, &roles, Some(refusal.clone()));
+    ctx.run_event(
+        EventKind::RunSuspends,
+        RUN_SUSPENDED,
+        refusal.message.clone(),
+        json!(suspension),
+    );
+    phase.send_replace(Phase::Suspended(suspension));
 }
 
 /// Resumes the suspended lanes: it closes the open lease of each of their
@@ -1580,30 +1916,10 @@ async fn resume<H: Host>(
         return Err(ResumeRefusal::NotSuspended);
     }
     let parked = parked_roles(ctx, parks);
-    let mut closed = Vec::new();
+    let (closed, not_closed) = close_the_parked_leases(ctx, &parked).await;
     let refused = 'checks: {
-        for role in &parked {
-            let robot = &ctx.plan.roles[role].robot;
-            match ctx.host.set_lease_open(robot, false).await {
-                Ok(()) => closed.push(robot),
-                Err(error) => {
-                    break 'checks Some(Located {
-                        at: role.to_string(),
-                        message: format!("the lease of `{robot}` did not close: {error}"),
-                    });
-                }
-            }
-        }
-        for role in &parked {
-            if let Some(alert) = ctx.standing_alert(role) {
-                let robot = &ctx.plan.roles[role].robot;
-                break 'checks Some(Located {
-                    at: role.to_string(),
-                    message: format!(
-                        "an alert of severity 2 or 3 stands on `{robot}`: {alert}; resume once it clears"
-                    ),
-                });
-            }
+        if let Some(refusal) = not_closed.or_else(|| alert_refusal(ctx, &parked, "resume")) {
+            break 'checks Some(refusal);
         }
         for role in &parked {
             let (reply, answer) = oneshot::channel();
@@ -1651,24 +1967,45 @@ async fn resume<H: Host>(
         None
     };
     if let Some(refusal) = refused {
-        for robot in closed {
-            let _ = ctx.host.set_lease_open(robot, true).await;
-        }
-        let roles: Vec<Name> = parks.keys().cloned().collect();
-        let suspension = suspension(ctx, &roles, Some(refusal.clone()));
-        ctx.run_event(
-            EventKind::RunSuspends,
-            RUN_SUSPENDED,
-            refusal.message.clone(),
-            json!(suspension),
-        );
-        phase.send_replace(Phase::Suspended(suspension));
+        stay_suspended(ctx, parks, closed, &refusal, phase).await;
         return Err(ResumeRefusal::Check(refusal));
     }
     for role in &parked {
         let _ = parks[role].send(ParkCommand::Go);
     }
     Ok(())
+}
+
+/// Takes the suspended run to the stage `stage`: it closes the open lease of
+/// each robot of the suspended lanes, refuses while an alert of severity 2
+/// or 3 stands on a bound robot, resets the bound robots ([`reset::reset`]),
+/// and then the suspended lanes leave their stage with no second safe
+/// state. A refused jump opens the leases again, and the run stays
+/// suspended; a stop of the run during the reset ends the jump.
+async fn jump<H: Host>(
+    ctx: &RunCtx<'_, H>,
+    parks: &BTreeMap<Name, mpsc::UnboundedSender<ParkCommand>>,
+    stage: usize,
+    phase: &watch::Sender<Phase>,
+) -> Jumped {
+    let parked = parked_roles(ctx, parks);
+    let (closed, not_closed) = close_the_parked_leases(ctx, &parked).await;
+    let refused = match not_closed.or_else(|| alert_refusal(ctx, ctx.plan.roles.keys(), "jump")) {
+        Some(refusal) => Some(refusal),
+        None => match reset::reset(ctx).await {
+            Ok(()) => None,
+            Err(ResetEnd::Refused(refusal)) => Some(refusal),
+            Err(ResetEnd::Stopped(_)) => return Jumped::Stopped,
+        },
+    };
+    if let Some(refusal) = refused {
+        stay_suspended(ctx, parks, closed, &refusal, phase).await;
+        return Jumped::Refused(JumpRefusal::Check(refusal));
+    }
+    for role in &parked {
+        let _ = parks[role].send(ParkCommand::Leave);
+    }
+    Jumped::Goes(stage)
 }
 
 async fn finish<H: Host>(

@@ -1,0 +1,60 @@
+{
+  peppy_schema: "contract/v1",
+  manifest: {
+    name: "brain_model",
+    tag: "v1",
+    description: [
+      "Which model a brain runs for each of its roles, the models it can run, the way to change one while the brain runs, and the way to make the brain forget the world it knew.",
+      "A role is a part of the brain's work that a model does: \"perception\" finds and names items (item_perception), \"manipulation\" moves them (item_manipulation). A brain lists every role it has, and that set is fixed for the brain's life. A role's model may be \"none\": the brain then refuses that role's goals with `precondition_failed`, and the message names the missing model.",
+      "Model names are the brain's own names for the models it can run, the same in every member of this contract. They are opaque: callers compare them and pass them back, and read nothing into their text.",
+      "Each role has one active model. A goal uses the model of its own role alone: scan_items and identify_item the perception model, grab_item, drop_item and place_item the manipulation model. A switch never changes the model of a goal that runs.",
+    ],
+  },
+  interfaces: {
+    actions: [
+      {
+        name: "switch_model",
+        description: "Make model the active model of role while the brain runs. The action gives no feedback. The result gives the role and the model now active for it. The switch is refused with `rejected` when the brain runs no model for the role, and when the model is not one list_models gives for the role. It is refused with `precondition_failed` while a goal of that role runs (scan_items or identify_item for perception; grab_item, drop_item or place_item for manipulation; the message names it), and while another switch_model for the role runs; a switch that meets such a goal or switch only once it started fails with `precondition_failed`. It fails with `resource_unavailable` when the brain cannot reach the model, and with `attempt_failed` when the model cannot serve the role. A refused, failed or cancelled switch leaves the role with the model it had. A cancelled switch gives the reason of the cancel, and its role and model are empty.",
+        goal_service: {
+          request_message_format: {
+            role: { $type: "string", $description: "The role whose model changes, as get_model names it." },
+            model: { $type: "string", $description: "The model to make active for that role, one of the names list_models gives for that role." },
+          },
+        },
+        result_service: {
+          response_message_format: {
+            role: { $type: "string", $description: "The role, as the goal named it." },
+            model: { $type: "string", $description: "The model now active for the role." },
+            action_time: { $type: "f64", $description: "Wall-clock duration of the action (s)." },
+          },
+        },
+      },
+    ],
+    services: [
+      {
+        name: "get_model",
+        description: "Give the active model of each role the brain has, and why a role cannot serve a goal yet while the brain starts it.",
+        response_message_format: {
+          roles: { $type: "array", $items: "string", $description: "One entry per role, in a stable order. models and starting are index aligned with this array." },
+          models: { $type: "array", $items: "string", $description: "The active model of that role." },
+          starting: { $type: "array", $items: "string", $description: "Why that role cannot serve a goal yet while the brain starts it, such as a model that still loads or a camera that has sent no frame yet; empty once the role can serve a goal. Empty too for a role that does not become able to serve one: its model is \"none\", its model could not load, or a slot that it reads is vacant. The goals of such a role are refused as the contract of the role says." },
+        },
+      },
+      {
+        name: "list_models",
+        description: "Give every model switch_model accepts, per role.",
+        response_message_format: {
+          roles: { $type: "array", $items: "string", $description: "One entry per model a role accepts, grouped by role in get_model's order: a role repeats once per model. models is index aligned with this array." },
+          models: { $type: "array", $items: "string", $description: "A model that role accepts, its active model among them." },
+        },
+      },
+      {
+        name: "forget",
+        description: "Make the brain forget what it knows of the world around the robot: every item that it remembers, and the item that each of its grippers holds. The robot does not move. After the call, no gripper holds an item, and the brain refuses each item_id that it gave before as one it no longer recognises: the next look that sees an item gives it a new item_id. Call it when that world changed while the brain did not look, such as a scene built again: else the brain sends a gripper to an item that is gone, and keeps a gripper whose item is gone from a grab. A goal that runs during the call ends as it would have, and its result changes what the brain knows as each result does: a grab that succeeds after the call holds its item.",
+        response_message_format: {
+          item_ids: { $type: "array", $items: "string", $marks: ["item_id"], $description: "Each item_id that the brain forgot, the held ones among them. Empty when the brain knew no item." },
+        },
+      },
+    ],
+  },
+}

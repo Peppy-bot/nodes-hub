@@ -301,7 +301,7 @@ async fn a_setting_that_does_not_fit_or_bytes_that_are_no_archive_refuse_the_run
 
 /// The director refuses an unattended run on a physical robot, before it takes a lease, and names the cause: no
 /// bundle, a bundle with no envelope, a work cell value missing or outside the envelope, `versions: "warn"`, a
-/// difference from the lock, and no sign-off record of a trial of the bundle.
+/// `start_stage`, a difference from the lock, and no sign-off record of a trial of the bundle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unattended_run_on_a_physical_robot_is_refused_naming_each_cause() -> peppygen::Result<()>
 {
@@ -355,6 +355,17 @@ async fn an_unattended_run_on_a_physical_robot_is_refused_naming_each_cause() ->
     assert!(
         refusal_of(&warn).contains("give `versions: \"refuse\"`"),
         "{warn}"
+    );
+    let at_its_stage = run::GoalRequestData {
+        start_stage: Some("home".to_owned()),
+        ..unattended(json!({ "arm": ROBOT }), inside.clone())
+    };
+    let (start_stage, _) = run_bundle(&rig, signed_off.clone(), at_its_stage).await?;
+    assert!(
+        refusal_of(&start_stage).starts_with(
+            "an unattended run on a physical robot, and each run of a trial, starts at the first stage"
+        ),
+        "{start_stage}"
     );
     let (differs, _) = run_bundle(
         &rig,

@@ -51,6 +51,7 @@
       exposes: [
         { link_id: "director", name: "run" },
         { link_id: "director", name: "resume" },
+        { link_id: "director", name: "jump_to_stage" },
         { link_id: "director", name: "abort" },
         { link_id: "director", name: "locations" },
         { link_id: "director", name: "trial" },

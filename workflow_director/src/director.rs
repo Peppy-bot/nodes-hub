@@ -320,15 +320,17 @@ impl Director {
         })
     }
 
-    /// Gives an event of `run`: to its goals, `run_events` and its journal,
-    /// with the commands of its next steps in its message ([`hints`]).
-    pub fn event(&self, run: &str, event: Event) {
+    /// Gives an event of `run` at `run_ns` on its run clock: to its goals,
+    /// `run_events` and its journal, with the commands of its next steps in
+    /// its message ([`hints`]). An event before the run clock of the run
+    /// starts comes at 0.
+    pub fn event(&self, run: &str, run_ns: u64, event: Event) {
         let event = hints::with_commands(event, &self.me().instance, run);
-        self.journal(run, 0, journal::EVENT, json!(event));
+        self.journal(run, run_ns, journal::EVENT, json!(event));
         let _ = self.events.send((run.to_owned(), event));
     }
 
-    fn run_event(&self, run: &str, kind: EventKind, details: Json) {
+    fn run_event(&self, run: &str, run_ns: u64, kind: EventKind, details: Json) {
         let failure_kind = match (
             kind,
             details
@@ -346,7 +348,7 @@ impl Director {
             message: String::new(),
             details,
         };
-        self.event(run, event);
+        self.event(run, run_ns, event);
     }
 
     /// Brings back the runs of the journals: each ended run as it ended, and
@@ -375,7 +377,9 @@ impl Director {
                 Some(result) => result,
                 None => {
                     let result = interrupted_result(workflow.as_deref(), &records);
-                    self.record_end(&run, &result, &watch::Sender::new(Phase::Preparing));
+                    let last_ns = records.iter().map(|r| r.run_ns).max().unwrap_or_default();
+                    let phase = watch::Sender::new(Phase::Preparing);
+                    self.record_end(&run, last_ns, &result, &phase);
                     result
                 }
             };
@@ -474,7 +478,7 @@ impl Director {
         let prepared = match self.prepare(run, &request, &caller).await {
             Ok(prepared) => prepared,
             Err(refused) => {
-                self.end(run, &refused, phase).await;
+                self.end(run, 0, &refused, phase).await;
                 return *refused;
             }
         };
@@ -488,7 +492,9 @@ impl Director {
         } = prepared;
         let refuse = |message: String| refused_result(base.result.clone(), &message, started);
         if let Err(message) = self.skills_know_the_locations(run, &plan, &snapshot).await {
-            return self.end_released(run, refuse(message), &taken, phase).await;
+            return self
+                .end_released(run, 0, refuse(message), &taken, phase)
+                .await;
         }
         let run_clock = match &self.clock {
             ClockSource::Simulation {
@@ -496,7 +502,9 @@ impl Director {
                 domain,
             } if reads_the_clock(domain, &plan, &snapshot.fleet) => {
                 if let Err(message) = clock::first_tick(simulation).await {
-                    return self.end_released(run, refuse(message), &taken, phase).await;
+                    return self
+                        .end_released(run, 0, refuse(message), &taken, phase)
+                        .await;
                 }
                 simulation.clone()
             }
@@ -508,12 +516,15 @@ impl Director {
             Box::new(move |body: Json| director.journal(&run, 0, journal::ALERT, body))
                 as alerts::Note
         };
-        let alerts = match alerts::watch(&self.runner, &snapshot, &plan, commands_tx.clone(), note)
-            .await
-        {
-            Ok(alerts) => alerts,
-            Err(message) => return self.end_released(run, refuse(message), &taken, phase).await,
-        };
+        let alerts =
+            match alerts::watch(&self.runner, &snapshot, &plan, commands_tx.clone(), note).await {
+                Ok(alerts) => alerts,
+                Err(message) => {
+                    return self
+                        .end_released(run, 0, refuse(message), &taken, phase)
+                        .await;
+                }
+            };
         let stops = run_clock.ticks().map(|ticks| {
             let roles = plan.roles.keys().cloned().collect();
             tokio::spawn(clock::watch_for_stops(
@@ -523,7 +534,7 @@ impl Director {
                 commands_tx.clone(),
             ))
         });
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<Event>();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<(u64, Event)>();
         let live = LiveHost::new(
             Arc::clone(&self.runner),
             &plan,
@@ -535,7 +546,11 @@ impl Director {
         .await;
         let live = match live {
             Ok(live) => live,
-            Err(message) => return self.end_released(run, refuse(message), &taken, phase).await,
+            Err(message) => {
+                return self
+                    .end_released(run, 0, refuse(message), &taken, phase)
+                    .await;
+            }
         };
         let host = Recorded::new(live, &self.journals, run);
         planned.run_ns = host.now();
@@ -562,8 +577,8 @@ impl Director {
             std::future::pending::<()>().await
         };
         let events = async {
-            while let Some(event) = events_rx.recv().await {
-                self.event(run, event);
+            while let Some((run_ns, event)) = events_rx.recv().await {
+                self.event(run, run_ns, event);
             }
             std::future::pending::<()>().await
         };
@@ -575,17 +590,21 @@ impl Director {
         stopper.abort();
         stops.iter().for_each(tokio::task::JoinHandle::abort);
         drop(alerts);
+        let ended_ns = host.now();
         drop(host);
-        while let Ok(event) = events_rx.try_recv() {
-            self.event(run, event);
+        while let Ok((run_ns, event)) = events_rx.try_recv() {
+            self.event(run, run_ns, event);
         }
-        self.end_released(run, result, &taken, phase).await
+        self.end_released(run, ended_ns, result, &taken, phase)
+            .await
     }
 
-    /// Ends a run that holds leases: each lease goes back first.
+    /// Ends a run that holds leases at `run_ns` on its run clock: each lease
+    /// goes back first.
     async fn end_released(
         &self,
         run: &str,
+        run_ns: u64,
         result: RunResult,
         taken: &[RobotName],
         phase: &watch::Sender<Phase>,
@@ -593,7 +612,7 @@ impl Director {
         for robot in taken {
             self.leases.release(robot.as_str()).await;
         }
-        self.end(run, &result, phase).await;
+        self.end(run, run_ns, &result, phase).await;
         result
     }
 
@@ -778,26 +797,27 @@ impl Director {
         lists
     }
 
-    /// The end of a run: its record, its phase `Ended`, its event, then the
-    /// pruning of the journals.
-    async fn end(&self, run: &str, result: &RunResult, phase: &watch::Sender<Phase>) {
-        self.record_end(run, result, phase);
+    /// The end of a run at `run_ns` on its run clock: its record, its phase
+    /// `Ended`, its event, then the pruning of the journals.
+    async fn end(&self, run: &str, run_ns: u64, result: &RunResult, phase: &watch::Sender<Phase>) {
+        self.record_end(run, run_ns, result, phase);
         self.prune_journals();
     }
 
-    /// The record of the end of a run, its phase `Ended` on `phase` with no
-    /// more commands, then the event of its end. A follower that ends its
-    /// goal at `run_ends` finds the run ended in the registry.
-    fn record_end(&self, run: &str, result: &RunResult, phase: &watch::Sender<Phase>) {
+    /// The record of the end of a run at `run_ns` on its run clock (0 for a
+    /// run that ended before its run clock started), its phase `Ended` on
+    /// `phase` with no more commands, then the event of its end. A follower
+    /// that ends its goal at `run_ends` finds the run ended in the registry.
+    fn record_end(&self, run: &str, run_ns: u64, result: &RunResult, phase: &watch::Sender<Phase>) {
         self.journal(
             run,
-            0,
+            run_ns,
             journal::END,
             json!({ "ending": result.ending, "result": result }),
         );
         self.update(run, |entry| entry.commands = None);
         phase.send_replace(Phase::Ended(Box::new(result.clone())));
-        self.run_event(run, EventKind::RunEnds, json!(result));
+        self.run_event(run, run_ns, EventKind::RunEnds, json!(result));
     }
 
     /// Removes the journals of ended runs past the bounds, and their runs
@@ -904,7 +924,7 @@ impl Director {
         let details = parsed
             .as_ref()
             .map_or(Json::Null, |parsed| json!(parsed.settings));
-        self.run_event(run, EventKind::RunStarts, details);
+        self.run_event(run, 0, EventKind::RunStarts, details);
         let ParsedRun {
             workflow,
             bundle,
@@ -959,6 +979,7 @@ impl Director {
             cancel_timeout: self.config.cancel_timeout,
             watch: Watch::of(&settings, validation),
             of_a_trial: request.trial.is_some(),
+            start_stage: settings.start_stage.clone(),
         };
         let plan = checker::plan(
             Arc::clone(&workflow),
@@ -985,12 +1006,15 @@ impl Director {
                 Vec::new(),
             ));
         }
+        if settings.start_stage.is_some() && (gated || request.trial.is_some()) {
+            return Err(refuse(base, START_STAGE_UNATTENDED.to_owned(), Vec::new()));
+        }
         if let Some(bundle) = &bundle {
             let (differences, unlocked) =
                 differences(&bundle.document.lock, &base.versions, &nodes);
             base.unlocked_nodes = unlocked;
             if !differences.is_empty() {
-                self.run_event(run, EventKind::Differences, json!(differences));
+                self.run_event(run, 0, EventKind::Differences, json!(differences));
             }
             match under_the_policy(settings.versions, differences) {
                 Ok(differences) => base.differences = differences,
@@ -1004,7 +1028,7 @@ impl Director {
         base.uncovered = uncovered_work_cell(validation, &settings.work_cell);
         if gated && let Some(message) = work_cell_unfit(bundle.as_ref(), &base.uncovered) {
             if !base.uncovered.is_empty() {
-                self.run_event(run, EventKind::Uncovered, json!(base.uncovered));
+                self.run_event(run, 0, EventKind::Uncovered, json!(base.uncovered));
             }
             return Err(refuse(base, message, Vec::new()));
         }
@@ -1298,6 +1322,11 @@ pub fn digest_of(bundle: &Bundle) -> Sha256 {
     Sha256::parse(&bundle.document.digest().to_string())
         .expect("a digest is 64 lowercase hex digits")
 }
+
+/// What a run with a start stage that is unattended on a physical robot, or
+/// a run of a trial, is refused with: no person watches the reset of its
+/// robots.
+const START_STAGE_UNATTENDED: &str = "an unattended run on a physical robot, and each run of a trial, starts at the first stage, since no person watches the reset of the robots before a start stage: give no start_stage, or attend the run";
 
 /// Why the work cell of an unattended run on a physical robot does not fit
 /// its bundle, given the values `uncovered` that no test covered: the run

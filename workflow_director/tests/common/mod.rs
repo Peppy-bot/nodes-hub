@@ -1119,6 +1119,7 @@ pub fn run_request(workflow: String) -> run::GoalRequestData {
         incidents: None,
         work_cell: None,
         watch: None,
+        start_stage: None,
         started_by: Some("tests".to_owned()),
         caller_data: None,
     }
