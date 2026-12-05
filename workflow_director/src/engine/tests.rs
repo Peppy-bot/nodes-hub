@@ -4708,6 +4708,33 @@ async fn a_stopped_clock_while_a_jump_closes_the_leases_refuses_its_reset() {
     assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
 }
 
+/// A stop of the clock that refused a jump is an incident of the run, and
+/// leaves no fault to the parked lane: the resume once the clock runs again
+/// runs the run to its end.
+#[tokio::test(start_paused = true)]
+async fn a_clock_stop_that_refused_a_jump_leaves_no_fault_to_the_resume() {
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, None);
+    let host = with_a_slow_move(vec![Answer::failing("unreachable"), at_home()]);
+    let (jump, jumped) = jump_to("stage_1");
+    let (reply, resumed) = oneshot::channel();
+    let commands = vec![
+        (60, jump),
+        (61, clock_stopped("alpha")),
+        (90, RunCommand::Resume { reply }),
+        (300, RunCommand::Abort),
+    ];
+    let (result, _) = run(&plan, &host, commands).await;
+    assert!(matches!(jumped.await.unwrap(), Err(JumpRefusal::Check(_))));
+    assert_eq!(resumed.await.unwrap(), Ok(()));
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
+    let kinds: Vec<&str> = result
+        .incidents
+        .iter()
+        .map(|incident| incident.failure_kind.as_str())
+        .collect();
+    assert_eq!(kinds, ["unreachable", "clock_stopped"]);
+}
+
 /// An alert that stands once the moves of the reset ended refuses the
 /// forget after them.
 #[tokio::test(start_paused = true)]

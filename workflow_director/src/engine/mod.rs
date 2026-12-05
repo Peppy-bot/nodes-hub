@@ -2047,6 +2047,7 @@ async fn jump<H: Host>(
         return Jumped::Stopped;
     }
     if let Some(refusal) = refused {
+        clock_stops_are_incidents(ctx, &parked);
         stay_suspended(ctx, parks, closed, &refusal, phase).await;
         return Jumped::Refused(JumpRefusal::Check(refusal));
     }
@@ -2054,6 +2055,22 @@ async fn jump<H: Host>(
         let _ = parks[role].send(ParkCommand::Leave);
     }
     Jumped::Goes(stage)
+}
+
+/// Takes the clock stop that came for each role of `parked` during a jump
+/// that the run refused, and records it as an incident of the role. The
+/// watch of the clock reports a stop that still stands again once the run
+/// runs, so a later resume or jump meets no stop that the clock ended.
+fn clock_stops_are_incidents<H: Host>(ctx: &RunCtx<'_, H>, parked: &[Name]) {
+    for role in parked {
+        let clock_stopped = ctx.faults[role]
+            .borrow()
+            .as_ref()
+            .is_some_and(|failure| failure.kind == DirectorKind::ClockStopped.name());
+        if clock_stopped && let Some(failure) = ctx.take_fault(role) {
+            ctx.incident_of_a_fault_that_no_lane_meets(role, &failure);
+        }
+    }
 }
 
 async fn finish<H: Host>(

@@ -222,6 +222,8 @@ of another role runs, or that has no lane in the stage that runs, the stop
 is an incident with no effect on a later lane of the role. A stop that still
 stands once the run suspended and runs again, at a resume or a jump, is an
 incident of each lane that runs again, and refuses the reset of the jump.
+The stop that refuses a jump is an incident of the run, and the parked lanes
+do not meet it later.
 
 `suspend` suspends each lane that runs at its next wait or call, or at once
 in one. When each lane of the stage ends before a wait or a call, the lanes
