@@ -85,12 +85,7 @@ enum LiftEvent {
     Ended(StepEnd),
 }
 
-/// The node's clock now (ns since the Unix epoch), `None` while it has given no time.
-fn node_clock_ns() -> Option<i64> {
-    peppygen::clock::now_ns()
-        .ok()
-        .and_then(|ns| i64::try_from(ns).ok())
-}
+control_core::runtime_now_ns!();
 
 /// The velocity ranges of the limits a drive_states gives, `linear` and `angular`.
 fn velocity_ranges(linear: &MessageLinearLimits, angular: &MessageAngularLimits) -> VelocityRanges {
@@ -161,7 +156,7 @@ pub async fn run(
                 let Some(event) = event else {
                     return;
                 };
-                let now_ns = timeline.at(node_clock_ns());
+                let now_ns = timeline.at(now_ns().ok());
                 match event {
                     DriveEvent::Page(event) => driver.page(event, now_ns),
                     DriveEvent::LiftMeasured(position) => {
@@ -179,7 +174,7 @@ pub async fn run(
                 let Some((pair, message)) = received else {
                     return;
                 };
-                let Some(now_ns) = timeline.at(node_clock_ns()) else {
+                let Some(now_ns) = timeline.at(now_ns().ok()) else {
                     continue;
                 };
                 let ranges = velocity_ranges(&message.linear_limits, &message.angular_limits);
@@ -213,7 +208,7 @@ pub async fn run(
                 }
             }
             _ = tick.tick() => {
-                let Some(now_ns) = timeline.at(node_clock_ns()) else {
+                let Some(now_ns) = timeline.at(now_ns().ok()) else {
                     continue;
                 };
                 match drive_setpoints::paired(&runner) {

@@ -7,7 +7,7 @@
 //! and faults the same way: mid-grasp, dropping whatever it held.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::latched_log::LatchedLog;
 use control_core::motor_health::{
@@ -25,12 +25,7 @@ use tracing::error;
 
 use crate::hardware::Gripper;
 
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-pub(crate) fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
+control_core::clock_now!();
 
 /// One round's health report, the instantaneous effort fractions it was
 /// judged from (against the continuous rating and against the peak), and the

@@ -131,7 +131,11 @@ pub fn spawn_capture_loop(
     std::thread::spawn(move || {
         // The camera is dropped at the end of this closure either way, so by the
         // time `done_tx` fires the device is closed.
-        if let Some(camera) = open_camera(CameraDevice::new(clock_now), &config, open_tx) {
+        if let Some(camera) = open_camera(
+            CameraDevice::new(|| clock_now().map_err(Error::Other)),
+            &config,
+            open_tx,
+        ) {
             // Armed only once the camera is streaming. Arming it any earlier
             // would race the open report: setup selects over its own future and
             // the cancellation token, so a cancel landing alongside the failure
