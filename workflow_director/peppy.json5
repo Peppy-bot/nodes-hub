@@ -51,6 +51,7 @@
       exposes: [
         { link_id: "director", name: "run" },
         { link_id: "director", name: "resume" },
+        { link_id: "director", name: "jump_to_stage" },
         { link_id: "director", name: "abort" },
         { link_id: "director", name: "locations" },
         { link_id: "director", name: "trial" },
@@ -81,7 +82,10 @@
     parameters: {
       // The contracts that runs may command and observe, as `name:tag`
       // items separated by commas, such as "postures:v1, limb_motion:v1".
-      // An empty text lets no run start.
+      // An empty text lets no run start. A run also calls locations:v1 and
+      // the calls of the reset of the robots before a start stage or a jump
+      // (item_manipulation:v1, postures:v1 and brain_model:v1), whatever
+      // this list holds.
       allowed_contracts: "string",
       // The poll interval (s) of each step without a poll_s of its own.
       poll_s: "f64",

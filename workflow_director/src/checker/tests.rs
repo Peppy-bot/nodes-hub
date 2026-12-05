@@ -17,7 +17,8 @@ use crate::engine::plan::{BoundArg, BoundCall, CallSite, Plan, Watch};
 use crate::fleet::{Instance, Robot, RobotContract, Snapshot};
 use crate::frames::{Crossing, FrameOfValues, Placed, Stamp};
 use crate::testing::{
-    ARM_PIN, LINKS, allowed, name, one_arm, robot, robot_name, snapshot, stage, with_beta, workflow,
+    ARM_PIN, LINKS, allowed, name, one_arm, plan_starting_at, rest, robot, robot_name,
+    robot_with_a_reset, snapshot, stage, with_beta, workflow,
 };
 
 fn grab_tree(item_id: Json) -> Json {
@@ -52,6 +53,7 @@ fn choices(attendance: Attendance) -> RunChoices<'static> {
         cancel_timeout: Duration::from_secs(10),
         watch: Watch::default(),
         of_a_trial: false,
+        start_stage: None,
     }
 }
 
@@ -1439,5 +1441,62 @@ fn an_unknown_argument_is_refused_naming_the_arguments_of_the_member() {
     refuses(
         &errors(&reaching, &fleet, Some(&alpha())),
         "`arm.check_reach` has no argument `positions`: its arguments are `points` (a list of points each with frame and timestamp)",
+    );
+}
+
+/// The plan of a run resets each bound robot through the contracts of the reset that the robot has, which need not
+/// be allowed: get_state, move_to_ready with the move check, and forget, each on the instance that serves it. A robot
+/// without them has no call of the reset, and a contract whose document did not read leaves its call unresolved.
+#[test]
+fn the_reset_calls_each_contract_of_the_reset_that_a_bound_robot_has() {
+    let value = with_beta(one_arm("alpha", rest("rest"), json!([])), rest("rest"));
+    let mut fleet = snapshot(vec![robot_with_a_reset("alpha"), robot("beta")]);
+    let planned = plan_starting_at(&value, Attendance::Attended, &fleet, Some(name("work")));
+    assert_eq!(planned.start_stage, Some(0));
+    let calls = |targets: &[crate::engine::plan::Target]| -> Vec<(String, String, String, bool)> {
+        targets
+            .iter()
+            .map(|target| {
+                (
+                    target.role.to_string(),
+                    format!("{}.{}", target.contract, target.member),
+                    target.producer.instance.clone(),
+                    target.moves_robot,
+                )
+            })
+            .collect()
+    };
+    let call = |contract_member: &str, moves_robot| {
+        vec![(
+            "alpha".to_owned(),
+            contract_member.to_owned(),
+            "alpha_brain".to_owned(),
+            moves_robot,
+        )]
+    };
+    let reset = &planned.reset;
+    assert_eq!(
+        calls(&reset.get_state),
+        call("item_manipulation:v1.get_state", false)
+    );
+    assert_eq!(
+        calls(&reset.move_to_ready),
+        call("postures:v1.move_to_ready", true)
+    );
+    assert_eq!(calls(&reset.forget), call("brain_model:v1.forget", false));
+    assert!(reset.unresolved.is_empty(), "{:?}", reset.unresolved);
+
+    fleet
+        .contracts
+        .retain(|_, shape| shape.name_tag() != "postures:v1");
+    let planned = plan_starting_at(&value, Attendance::Attended, &fleet, None);
+    assert_eq!(planned.start_stage, None);
+    assert!(planned.reset.move_to_ready.is_empty());
+    assert_eq!(
+        planned.reset.unresolved,
+        [workflow_documents::Located {
+            at: "alpha".to_owned(),
+            message: "the document of `postures:v1` of `alpha` did not read, so the reset cannot call `move_to_ready` on `brain`".to_owned(),
+        }]
     );
 }

@@ -14,7 +14,7 @@ use super::failure::{PRECONDITION_FAILED, REJECTED};
 use crate::frames::{BETWEEN_ROBOTS_IN_WORLD, FrameOfValues, Placed};
 use workflow_documents::run::{Attendance, RunConfig, Severity};
 use workflow_documents::work_cell::ParameterKind;
-use workflow_documents::{Bound, Name, RobotName, StepId, Validation, Workflow};
+use workflow_documents::{Bound, Located, Name, RobotName, StepId, Validation, Workflow};
 
 /// The node instance that serves a call or an observation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -183,6 +183,35 @@ impl Watch {
     }
 }
 
+/// The calls of the reset of the bound robots before the stage that a run
+/// starts at or jumps to, each on the instances of a contract of a robot,
+/// which need not be an allowed contract: get_state of each instance of
+/// item_manipulation:v1, then move_to_ready of each instance of
+/// postures:v1, then forget of each instance of brain_model:v1, each in the
+/// order of the roles. A robot without one of these contracts has no call
+/// of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResetCalls {
+    pub get_state: Vec<Target>,
+    pub move_to_ready: Vec<Target>,
+    pub forget: Vec<Target>,
+    /// Each call of the reset that has no target: an instance of a contract
+    /// of the reset whose document the plan does not hold, or whose
+    /// document has no such member. The reset refuses to start while one
+    /// is left, naming it.
+    pub unresolved: Vec<Located>,
+}
+
+impl ResetCalls {
+    /// The target of each call of the reset.
+    pub fn targets(&self) -> impl Iterator<Item = &Target> {
+        self.get_state
+            .iter()
+            .chain(&self.move_to_ready)
+            .chain(&self.forget)
+    }
+}
+
 /// A call step of a role.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CallSite {
@@ -219,6 +248,12 @@ pub struct Plan {
     /// The roles whose literal records the checker held against the links
     /// of their robots, which the URDF of robot_identity:v1 gives.
     pub reads_links: BTreeSet<Name>,
+    /// The place, in the order of the stages, of the stage that the run
+    /// starts at after a reset of its robots; none for a run that starts at
+    /// the first stage with no reset.
+    pub start_stage: Option<usize>,
+    /// The calls of the reset before a start stage and before a jump.
+    pub reset: ResetCalls,
 }
 
 impl Plan {

@@ -70,6 +70,9 @@ pub(crate) enum StepEnd {
     /// that passed, an invariant that broke.
     Cancelled,
     Stopped(Stop),
+    /// A jump of the run to a stage left the parked branch: its lane ends
+    /// with no step end, no second safe state and no lane end.
+    Left,
 }
 
 /// What the run tells a lane about its suspension.
@@ -80,6 +83,8 @@ pub(crate) enum ParkCommand {
     /// of each enclosing step.
     Check(oneshot::Sender<Result<(), Located>>),
     Go,
+    /// Leave the stage: the run jumps to a stage.
+    Leave,
 }
 
 /// The local values of a lane: the results named so far and the loop
@@ -351,6 +356,7 @@ impl<'a, H: Host> Lane<'a, H> {
         }
         match self.park_branch(step, || async { Ok(true) }).await {
             Parked::Stopped(stop) => StepEnd::Stopped(stop),
+            Parked::Left => StepEnd::Left,
             Parked::Resumed | Parked::Completed => StepEnd::Done,
         }
     }
@@ -366,6 +372,14 @@ impl<'a, H: Host> Lane<'a, H> {
             Some(self.last_step()),
             None,
         );
+    }
+
+    /// Marks the lane that a jump of the run left waiting, at its last step
+    /// and with no event: the run goes on at another stage.
+    pub fn left(&self) {
+        self.ctx
+            .shared
+            .set_lane(&self.role, LaneState::Waiting, Some(self.last_step()), None);
     }
 
     /// Marks the lane ended, with the event of its end.
@@ -439,6 +453,7 @@ impl<'a, H: Host> Lane<'a, H> {
                     Parked::Resumed => continue,
                     Parked::Completed => return StepEnd::Done,
                     Parked::Stopped(stop) => return StepEnd::Stopped(stop),
+                    Parked::Left => return StepEnd::Left,
                 }
             }
         })
@@ -515,7 +530,7 @@ impl<'a, H: Host> Lane<'a, H> {
         };
         if !matches!(
             end,
-            StepEnd::Suspend | StepEnd::Stopped(_) | StepEnd::Cancelled
+            StepEnd::Suspend | StepEnd::Stopped(_) | StepEnd::Cancelled | StepEnd::Left
         ) {
             let failure_kind = match &end {
                 StepEnd::Failed(f) | StepEnd::LaneFailed { failure: f, .. } => f.kind.clone(),
@@ -941,12 +956,7 @@ impl<'a, H: Host> Lane<'a, H> {
 
     /// The stop of the run, once it comes.
     async fn stop_of_the_run(&self) -> Stop {
-        let mut stop = self.ctx.stop.subscribe();
-        stop.wait_for(Option::is_some)
-            .await
-            .ok()
-            .and_then(|stop| *stop)
-            .unwrap_or(Stop::Interrupted)
+        self.ctx.until_stopped().await
     }
 
     /// The next fault of the lane, which it takes, so one branch of the lane
@@ -1517,9 +1527,9 @@ impl<'a, H: Host> Lane<'a, H> {
     }
 
     /// Parks the branch at `step` in the suspension of the lane until the
-    /// lane resumes it or the run stops. `check` gives whether the branch can
-    /// go on, at each check of a resume and once it resumes: `Ok(true)` ends
-    /// its step, and `Ok(false)` runs it again.
+    /// lane resumes it, a jump of the run leaves it or the run stops. `check`
+    /// gives whether the branch can go on, at each check of a resume and once
+    /// it resumes: `Ok(true)` ends its step, and `Ok(false)` runs it again.
     async fn park_branch<F, Fut>(&self, step: String, check: F) -> Parked
     where
         F: Fn() -> Fut,
@@ -1535,15 +1545,17 @@ impl<'a, H: Host> Lane<'a, H> {
                     let _ = reply.send(check().await);
                 }
                 Some(BranchCommand::Go) => break None,
+                Some(BranchCommand::Leave) => break Some(Parked::Left),
                 Some(BranchCommand::Stop) => {
-                    break Some(self.ctx.stop.borrow().unwrap_or(Stop::Interrupted));
+                    let stop = self.ctx.stop.borrow().unwrap_or(Stop::Interrupted);
+                    break Some(Parked::Stopped(stop));
                 }
-                None => break Some(Stop::Interrupted),
+                None => break Some(Parked::Stopped(Stop::Interrupted)),
             }
         };
         self.hold.unpark();
-        if let Some(stop) = leave {
-            return Parked::Stopped(stop);
+        if let Some(left) = leave {
+            return left;
         }
         match check().await {
             Ok(true) => Parked::Completed,
@@ -1645,6 +1657,12 @@ impl<'a, H: Host> Lane<'a, H> {
                 }
                 let _ = reply.send(answer);
             }
+            ParkCommand::Leave => {
+                let (_, branches) = self.hold.resume();
+                for branch in branches {
+                    let _ = branch.send(BranchCommand::Leave);
+                }
+            }
             ParkCommand::Go => {
                 let (step, branches) = self.hold.resume();
                 self.clock.resume(self.ctx.host.now());
@@ -1733,6 +1751,8 @@ enum Parked {
     Resumed,
     Completed,
     Stopped(Stop),
+    /// A jump of the run left the branch.
+    Left,
 }
 
 /// The named result of a step, for the `step_ends` event.

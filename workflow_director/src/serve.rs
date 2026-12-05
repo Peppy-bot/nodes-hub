@@ -13,7 +13,9 @@ use std::time::Duration;
 use serde_json::Value as Json;
 
 use peppygen::emitted_topics::director::run_events;
-use peppygen::exposed_actions::director::{abort, locations, next_run, resume, run, trial};
+use peppygen::exposed_actions::director::{
+    abort, jump_to_stage, locations, next_run, resume, run, trial,
+};
 use peppygen::exposed_services::director::{
     check, confirm, forget_robot, journal, judge_checks, judge_ending, replay, robots, runs,
     status, suspend,
@@ -30,7 +32,7 @@ use crate::checker;
 use crate::director::{Caller, Director, RunRequest, RunView, Source, TeachHold, parses};
 use crate::engine::failure::{PRECONDITION_FAILED, REJECTED};
 use crate::engine::host::Event;
-use crate::engine::{ChecksJudged, Phase, ResumeRefusal, RunCommand, status_of};
+use crate::engine::{ChecksJudged, JumpRefusal, Phase, ResumeRefusal, RunCommand, status_of};
 use crate::fleet::{self, Robot};
 use crate::hints;
 use crate::trial::{
@@ -48,6 +50,7 @@ pub async fn serve(director: Arc<Director>) -> peppygen::Result<()> {
     serve_services(&director);
     serve_run(Arc::clone(&director)).await?;
     serve_resume(Arc::clone(&director)).await?;
+    serve_jump_to_stage(Arc::clone(&director)).await?;
     serve_locations(Arc::clone(&director)).await?;
     serve_trial(Arc::clone(&director)).await?;
     serve_next_run(Arc::clone(&director)).await?;
@@ -620,8 +623,9 @@ fn answer_replay(
     ))
 }
 
-/// A goal that follows a run: the generated goal of `run`, `resume` or
-/// `abort`, which carry the same feedback and the same result.
+/// A goal that follows a run: the generated goal of `run`, `resume`,
+/// `jump_to_stage`, `abort` or `next_run`, which carry the same feedback and
+/// the same result.
 trait RunGoal: Send + Sync {
     fn feedback(&self, run: &str, event: &Event) -> impl Future<Output = ()> + Send;
     fn completed(&self, run: &str, result: &RunResult) -> impl Future<Output = ()> + Send;
@@ -712,6 +716,7 @@ macro_rules! run_goal {
 
 run_goal!(run);
 run_goal!(resume);
+run_goal!(jump_to_stage);
 run_goal!(abort);
 run_goal!(next_run);
 
@@ -769,10 +774,7 @@ async fn follow<G: RunGoal>(
         Follow::ToSuspension { commands } => commands.clone(),
         Follow::ToEnd => None,
     };
-    // The first progress comes a period after the goal: the run's first
-    // event is its own.
-    let mut progress =
-        tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
+    let mut progress = progress_ticks();
     let mut cancel_sent = false;
     loop {
         tokio::select! {
@@ -803,17 +805,59 @@ async fn follow<G: RunGoal>(
                     return;
                 }
             },
-            _ = progress.tick() => {
-                let status = status_of(&phase.borrow().clone());
-                let event = Event { role: String::new(), kind: EventKind::Progress, step: String::new(), failure_kind: String::new(), message: String::new(), details: json!(status) };
-                goal.feedback(&run, &event).await;
-            },
+            _ = progress.tick() => goal.feedback(&run, &progress_of(&phase)).await,
             _ = goal.cancelled(), if aborts.is_some() && !cancel_sent => {
                 cancel_sent = true;
                 if let Some(commands) = &aborts {
                     let _ = commands.send(RunCommand::Abort);
                 }
             },
+        }
+    }
+}
+
+/// The ticks of the progress of a goal: the first comes a period after the
+/// goal, since the first event of the run is its own.
+fn progress_ticks() -> tokio::time::Interval {
+    tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY)
+}
+
+/// The progress of a run in `phase`: how the run stands.
+fn progress_of(phase: &watch::Receiver<Phase>) -> Event {
+    let status = status_of(&phase.borrow().clone());
+    Event {
+        role: String::new(),
+        kind: EventKind::Progress,
+        step: String::new(),
+        failure_kind: String::new(),
+        message: String::new(),
+        details: json!(status),
+    }
+}
+
+/// Waits for the answer of the engine to a command of `run`, which can come
+/// minutes later: a jump answers once the reset of the robots ended. In the
+/// meantime, `goal` gets the progress of the run (`phase`) every
+/// [`PROGRESS_EVERY`], and its cancel aborts the run once. Gives the answer,
+/// and whether the cancel sent the abort.
+async fn wait_for_the_answer<G: RunGoal, A>(
+    goal: &G,
+    run: &str,
+    answer: oneshot::Receiver<A>,
+    phase: &watch::Receiver<Phase>,
+    commands: &mpsc::UnboundedSender<RunCommand>,
+) -> (Result<A, oneshot::error::RecvError>, bool) {
+    let mut progress = progress_ticks();
+    let mut cancel_sent = false;
+    tokio::pin!(answer);
+    loop {
+        tokio::select! {
+            answered = &mut answer => return (answered, cancel_sent),
+            _ = progress.tick() => goal.feedback(run, &progress_of(phase)).await,
+            () = goal.cancelled(), if !cancel_sent => {
+                cancel_sent = true;
+                let _ = commands.send(RunCommand::Abort);
+            }
         }
     }
 }
@@ -928,6 +972,7 @@ fn run_arguments(data: &run::GoalRequestData) -> RunArguments {
         incidents: data.incidents.as_ref().map(run_incidents),
         work_cell: data.work_cell.clone(),
         watch: data.watch.clone(),
+        start_stage: data.start_stage.clone(),
     }
 }
 
@@ -1007,52 +1052,77 @@ async fn serve_resume(director: Arc<Director>) -> peppygen::Result<()> {
             let run = goal.request().data.run.clone();
             let director = Arc::clone(&director);
             tokio::spawn(async move {
-                let Some(view) = director.view_of(&run) else {
-                    goal.failed(REJECTED, pruned(&run)).await;
-                    return;
-                };
-                let Some(commands) = view.commands else {
-                    goal.failed(PRECONDITION_FAILED, format!("the run `{run}` has ended"))
-                        .await;
-                    return;
-                };
-                let events = director.events.subscribe();
-                let (reply, resumed) = oneshot::channel();
-                if commands.send(RunCommand::Resume { reply }).is_err() {
-                    goal.failed(PRECONDITION_FAILED, format!("the run `{run}` has ended"))
-                        .await;
-                    return;
-                }
-                let how = Follow::ToSuspension {
-                    commands: Some(commands),
-                };
-                let refusal = match resumed.await {
-                    Ok(Ok(())) | Err(_) => {
-                        return follow(goal, run, events, view.phases, how).await;
-                    }
-                    Ok(Err(refusal)) => refusal,
-                };
-                if let ResumeRefusal::Check(_) = refusal {
-                    // The engine gave the suspension with the refusal before
-                    // its answer, and the event reaches the events of the
-                    // director a moment later: the caller reads it last.
-                    let mut events = events;
-                    let suspends = forward_until(&goal, &run, &mut events, EventKind::RunSuspends);
-                    if tokio::time::timeout(EVENT_IN_FLIGHT, suspends)
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            "the suspension of the refused resume of {run} did not come"
-                        );
-                    }
-                }
-                let (kind, message) = refused_resume(&director.me().instance, &run, &refusal);
-                goal.failed(kind, message).await;
+                let instance = director.me().instance;
+                let command = |reply| RunCommand::Resume { reply };
+                let refused = |refusal: &ResumeRefusal| refused_resume(&instance, &run, refusal);
+                command_and_follow(&director, goal, &run, command, refused).await;
             });
         }
     });
     Ok(())
+}
+
+/// How a goal ends whose command a run refused: its failure kind and its
+/// message, and whether the engine gave the suspension that names the
+/// refusal before its answer.
+struct Refused {
+    kind: &'static str,
+    message: String,
+    suspends: bool,
+}
+
+/// Sends `run` the command that `command` makes with the reply of its
+/// engine ([`wait_for_the_answer`]), then follows the run for `goal` when the
+/// engine takes the command or the run ends, and else ends the goal as
+/// `refused` says.
+async fn command_and_follow<G: RunGoal, R>(
+    director: &Director,
+    goal: G,
+    run: &str,
+    command: impl FnOnce(oneshot::Sender<Result<(), R>>) -> RunCommand,
+    refused: impl FnOnce(&R) -> Refused,
+) {
+    let Some(view) = director.view_of(run) else {
+        goal.failed(REJECTED, pruned(run)).await;
+        return;
+    };
+    let ended = || format!("the run `{run}` has ended");
+    let Some(commands) = view.commands else {
+        goal.failed(PRECONDITION_FAILED, ended()).await;
+        return;
+    };
+    let events = director.events.subscribe();
+    let (reply, answer) = oneshot::channel();
+    if commands.send(command(reply)).is_err() {
+        goal.failed(PRECONDITION_FAILED, ended()).await;
+        return;
+    }
+    let (answered, cancel_sent) =
+        wait_for_the_answer(&goal, run, answer, &view.phases, &commands).await;
+    // A goal whose cancel aborted the run follows it to its end.
+    let how = Follow::ToSuspension {
+        commands: (!cancel_sent).then_some(commands),
+    };
+    let refusal = match answered {
+        Ok(Ok(())) | Err(_) => {
+            return follow(goal, run.to_owned(), events, view.phases, how).await;
+        }
+        Ok(Err(refusal)) => refused(&refusal),
+    };
+    if refusal.suspends {
+        // The engine gave the suspension with the refusal before its
+        // answer, and the event reaches the events of the director a moment
+        // later: the caller reads it last.
+        let mut events = events;
+        let suspends = forward_until(&goal, run, &mut events, EventKind::RunSuspends);
+        if tokio::time::timeout(EVENT_IN_FLIGHT, suspends)
+            .await
+            .is_err()
+        {
+            tracing::warn!("the suspension of the refused command of {run} did not come");
+        }
+    }
+    goal.failed(refusal.kind, refusal.message).await;
 }
 
 /// The message of a goal whose run the registry of the director does not
@@ -1061,25 +1131,154 @@ fn pruned(run: &str) -> String {
     format!("no run `{run}`: its journal was pruned")
 }
 
-/// The kind and the message that end a resume goal whose resume `refusal`
-/// refused, for a director that runs as `instance`. A refused check leaves
-/// the run suspended, so its message names the commands that resume and
-/// abort the run after the cause.
-fn refused_resume(instance: &str, run: &str, refusal: &ResumeRefusal) -> (&'static str, String) {
+/// How a resume goal ends whose resume `refusal` refused, for a director
+/// that runs as `instance`. A refused check leaves the run suspended, so its
+/// message names the commands that resume and abort the run after the
+/// cause.
+fn refused_resume(instance: &str, run: &str, refusal: &ResumeRefusal) -> Refused {
+    let precondition = |message: String| Refused {
+        kind: PRECONDITION_FAILED,
+        message,
+        suspends: false,
+    };
     match refusal {
-        ResumeRefusal::NotSuspended => (
-            PRECONDITION_FAILED,
-            format!("the run `{run}` is not suspended, and only a suspended run resumes"),
-        ),
-        ResumeRefusal::Check(refusal) => (
-            RUN_SUSPENDED,
-            format!(
+        ResumeRefusal::NotSuspended => precondition(format!(
+            "the run `{run}` is not suspended, and only a suspended run resumes"
+        )),
+        ResumeRefusal::Jumping => precondition(format!(
+            "a jump of the run `{run}` to a stage runs: resume it once the jump ends"
+        )),
+        ResumeRefusal::Check(refusal) => Refused {
+            kind: RUN_SUSPENDED,
+            message: format!(
                 "the resume of `{run}` was refused at {}: {}; {}",
                 refusal.at,
                 refusal.message,
                 hints::resume_or_abort(instance, run)
             ),
+            suspends: true,
+        },
+    }
+}
+
+/// Admits a `jump_to_stage` goal: a run that the director keeps, whose
+/// workflow has the stage, that is suspended and no run of a trial. The
+/// engine checks the rest: an attended run, suspended in a stage.
+fn decide_jump_to_stage(
+    director: &Director,
+    request: &jump_to_stage::GoalRequest,
+) -> jump_to_stage::GoalDecision {
+    let jump_to_stage::GoalRequestData { run, stage } = &request.data;
+    let refuse = jump_to_stage::GoalDecision::refuse;
+    let Some(view) = director.view_of(run) else {
+        return refuse(
+            jump_to_stage::FailureKind::Rejected,
+            format!("no run `{run}`"),
+        );
+    };
+    let stages: Vec<String> = view
+        .workflow
+        .iter()
+        .flat_map(|workflow| &workflow.stages)
+        .map(|stage| format!("`{}`", stage.id))
+        .collect();
+    let known = view
+        .workflow
+        .as_ref()
+        .is_some_and(|workflow| workflow.stage_index(stage).is_some());
+    if !known {
+        return refuse(
+            jump_to_stage::FailureKind::Rejected,
+            format!(
+                "the workflow of the run `{run}` has no stage `{stage}`; its stages are {}",
+                stages.join(", ")
+            ),
+        );
+    }
+    if let Some(trial) = &view.trial {
+        return refuse(
+            jump_to_stage::FailureKind::PreconditionFailed,
+            format!(
+                "the run `{run}` is a run of the trial `{trial}`, which runs its stages in their order and does not jump"
+            ),
+        );
+    }
+    match view.phase {
+        Phase::Suspended(_) => jump_to_stage::GoalDecision::accept(),
+        phase => refuse(
+            jump_to_stage::FailureKind::PreconditionFailed,
+            format!(
+                "the run `{run}` is {}, and only a suspended run jumps to a stage; suspend it first",
+                state_name(&phase)
+            ),
         ),
+    }
+}
+
+async fn serve_jump_to_stage(director: Arc<Director>) -> peppygen::Result<()> {
+    let mut handle = jump_to_stage::ActionHandle::expose(&director.runner).await?;
+    tokio::spawn(async move {
+        loop {
+            let decided = {
+                let director = Arc::clone(&director);
+                handle
+                    .handle_goal_next_request(move |request| {
+                        Ok(decide_jump_to_stage(&director, request))
+                    })
+                    .await
+            };
+            let goal = match decided {
+                Ok(Some(goal)) => goal,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!("jump_to_stage: {error}");
+                    tokio::time::sleep(RETRY_BACKOFF).await;
+                    continue;
+                }
+            };
+            let jump_to_stage::GoalRequestData { run, stage } = goal.request().data.clone();
+            let director = Arc::clone(&director);
+            tokio::spawn(async move {
+                let Ok(stage_name) = Name::parse(&stage) else {
+                    goal.failed(REJECTED, format!("`{stage}` is no stage id"))
+                        .await;
+                    return;
+                };
+                let instance = director.me().instance;
+                let command = |reply| RunCommand::JumpToStage {
+                    stage: stage_name,
+                    reply,
+                };
+                let refused =
+                    |refusal: &JumpRefusal| refused_jump(&instance, &run, &stage, refusal);
+                command_and_follow(&director, goal, &run, command, refused).await;
+            });
+        }
+    });
+    Ok(())
+}
+
+/// How a jump goal ends whose jump `refusal` refused, for a director that
+/// runs as `instance`. A refused check leaves the run suspended, so its
+/// message names the commands that resume and abort the run after the
+/// cause.
+fn refused_jump(instance: &str, run: &str, stage: &str, refusal: &JumpRefusal) -> Refused {
+    match refusal {
+        JumpRefusal::Precondition(message) => Refused {
+            kind: PRECONDITION_FAILED,
+            message: format!("the run `{run}` does not jump to `{stage}`: {message}"),
+            suspends: false,
+        },
+        JumpRefusal::Check(refusal) => Refused {
+            kind: RUN_SUSPENDED,
+            message: format!(
+                "the jump of `{run}` to `{stage}` was refused at {}: {}; {}",
+                refusal.at,
+                refusal.message,
+                hints::resume_or_abort(instance, run)
+            ),
+            suspends: true,
+        },
     }
 }
 
@@ -1497,11 +1696,13 @@ mod tests {
 
     use super::*;
 
-    /// A goal of the tests: the events it was given, and how it ended.
+    /// A goal of the tests: the events it was given, how it ended, and when
+    /// its caller cancels it, if ever.
     #[derive(Default)]
     struct Recorded {
         events: Mutex<Vec<EventKind>>,
         end: Mutex<Option<String>>,
+        cancelled_at: Option<tokio::time::Instant>,
     }
 
     impl Recorded {
@@ -1524,7 +1725,10 @@ mod tests {
             self.ends(kind);
         }
         async fn cancelled(&self) {
-            std::future::pending().await
+            match self.cancelled_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
         }
         fn sender(&self) -> Caller {
             Caller {
@@ -1532,6 +1736,34 @@ mod tests {
                 core_node: "tests".to_owned(),
             }
         }
+    }
+
+    /// While the engine has not answered a command, as a jump answers once the reset of the robots ended, the goal
+    /// gets the progress of the run every 5 s, and its cancel aborts the run once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_goal_gets_progress_and_its_cancel_aborts_the_run_while_the_engine_answers() {
+        let goal = Arc::new(Recorded {
+            cancelled_at: Some(tokio::time::Instant::now() + Duration::from_secs(7)),
+            ..Recorded::default()
+        });
+        let (_phase_tx, phase) = watch::channel(Phase::Running);
+        let (commands, mut sent) = mpsc::unbounded_channel();
+        let (reply, answer) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let _ = reply.send(());
+        });
+        let (answered, cancel_sent) =
+            wait_for_the_answer(&goal, "r1", answer, &phase, &commands).await;
+        assert_eq!(answered, Ok(()));
+        assert!(cancel_sent);
+        assert_eq!(
+            *goal.events.lock().unwrap(),
+            [EventKind::Progress, EventKind::Progress],
+            "a progress at 5 s and at 10 s"
+        );
+        assert!(matches!(sent.try_recv(), Ok(RunCommand::Abort)));
+        assert!(sent.try_recv().is_err(), "the cancel aborts the run once");
     }
 
     /// The phase of a run turns `Ended` a moment before its `run_ends` reaches the events of the director: a goal
@@ -1570,27 +1802,68 @@ mod tests {
     }
 
     /// A resume whose run is not suspended when its engine reads it fails `precondition_failed`, as the decider
-    /// refuses it; a resume whose check refused it fails `run_suspended`, naming where, then the commands that
-    /// resume and abort the run.
+    /// refuses it, and so does a resume while a jump runs; a resume whose check refused it fails `run_suspended`
+    /// after the suspension, naming where, then the commands that resume and abort the run.
     #[test]
     fn a_resume_of_a_run_that_is_not_suspended_fails_precondition_failed() {
-        let (kind, message) = refused_resume("director_inst", "r1", &ResumeRefusal::NotSuspended);
-        assert_eq!(kind, "precondition_failed");
+        let refused = refused_resume("director_inst", "r1", &ResumeRefusal::NotSuspended);
         assert_eq!(
-            message,
+            (refused.kind, refused.suspends),
+            ("precondition_failed", false)
+        );
+        assert_eq!(
+            refused.message,
             "the run `r1` is not suspended, and only a suspended run resumes"
+        );
+        let refused = refused_resume("director_inst", "r1", &ResumeRefusal::Jumping);
+        assert_eq!(
+            (refused.kind, refused.suspends),
+            ("precondition_failed", false)
+        );
+        assert_eq!(
+            refused.message,
+            "a jump of the run `r1` to a stage runs: resume it once the jump ends"
         );
         let check = ResumeRefusal::Check(Located {
             at: "assumptions.in_reach".to_owned(),
             message: "the reach check is false".to_owned(),
         });
-        let (kind, message) = refused_resume("director_inst", "r1", &check);
-        assert_eq!(kind, "run_suspended");
+        let refused = refused_resume("director_inst", "r1", &check);
+        assert_eq!((refused.kind, refused.suspends), ("run_suspended", true));
         assert_eq!(
-            message,
+            refused.message,
             "the resume of `r1` was refused at assumptions.in_reach: the reach check is false; to resume: `peppy \
              node call director_inst resume --set run=r1`; to abort: `peppy node call director_inst abort --set \
              run=r1`"
+        );
+    }
+
+    /// A jump that the state of its run does not admit fails `precondition_failed` with the reason of the engine;
+    /// a jump whose check or reset refused it fails `run_suspended` after the suspension, naming where, then the
+    /// commands that resume and abort the run.
+    #[test]
+    fn a_refused_jump_fails_precondition_failed_or_run_suspended() {
+        let precondition = JumpRefusal::Precondition("an unattended run does not jump".to_owned());
+        let refused = refused_jump("director_inst", "r1", "pick", &precondition);
+        assert_eq!(
+            (refused.kind, refused.suspends),
+            ("precondition_failed", false)
+        );
+        assert_eq!(
+            refused.message,
+            "the run `r1` does not jump to `pick`: an unattended run does not jump"
+        );
+        let check = JumpRefusal::Check(Located {
+            at: "arm".to_owned(),
+            message: "`alpha` holds an item in its gripper `left`".to_owned(),
+        });
+        let refused = refused_jump("director_inst", "r1", "pick", &check);
+        assert_eq!((refused.kind, refused.suspends), ("run_suspended", true));
+        assert_eq!(
+            refused.message,
+            "the jump of `r1` to `pick` was refused at arm: `alpha` holds an item in its gripper `left`; to resume: \
+             `peppy node call director_inst resume --set run=r1`; to abort: `peppy node call director_inst abort \
+             --set run=r1`"
         );
     }
 

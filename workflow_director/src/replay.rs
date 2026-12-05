@@ -144,6 +144,9 @@ enum CommandRecord {
     },
     Suspend,
     Resume,
+    JumpToStage {
+        stage: Name,
+    },
     Abort,
     Stop {
         halted: bool,
@@ -171,6 +174,9 @@ impl CommandRecord {
             },
             RunCommand::Suspend => CommandRecord::Suspend,
             RunCommand::Resume { .. } => CommandRecord::Resume,
+            RunCommand::JumpToStage { stage, .. } => CommandRecord::JumpToStage {
+                stage: stage.clone(),
+            },
             RunCommand::Abort => CommandRecord::Abort,
             RunCommand::Stop { halted, reason } => CommandRecord::Stop {
                 halted: *halted,
@@ -200,6 +206,10 @@ impl CommandRecord {
             CommandRecord::Confirm { assumption } => RunCommand::Confirm { assumption },
             CommandRecord::Suspend => RunCommand::Suspend,
             CommandRecord::Resume => RunCommand::Resume {
+                reply: oneshot::channel().0,
+            },
+            CommandRecord::JumpToStage { stage } => RunCommand::JumpToStage {
+                stage,
                 reply: oneshot::channel().0,
             },
             CommandRecord::Abort => RunCommand::Abort,
@@ -784,6 +794,7 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
         cancel_timeout: Duration::from_nanos(planned.cancel_timeout_ns),
         watch: Watch::of(settings, recording.validation.as_ref()),
         of_a_trial: recording.of_a_trial,
+        start_stage: settings.start_stage.clone(),
     };
     let plan = checker::plan(
         Arc::new(recording.workflow.clone()),
@@ -971,8 +982,8 @@ mod tests {
     use super::*;
     use crate::engine::{Phase, ResultBase, RunCommand, drive};
     use crate::testing::{
-        Answer, ScriptedHost, found, home, name, one_arm, rest, robot, robot_name, snapshot,
-        with_beta,
+        Answer, ScriptedHost, found, home, name, one_arm, plan_starting_at, rest, robot_name,
+        robot_with_a_reset, snapshot, with_beta,
     };
 
     /// The journal of one run of a workflow that looks and grabs, its grab
@@ -1101,7 +1112,7 @@ mod tests {
         let fleet = snapshot(
             binding
                 .values()
-                .map(|robot| self::robot(robot.as_str()))
+                .map(|robot| robot_with_a_reset(robot.as_str()))
                 .collect(),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1132,7 +1143,12 @@ mod tests {
             run_ns: 0,
             wall_ns: 0,
         };
-        let mut plan = crate::testing::plan(value, planned.settings.attendance);
+        let mut plan = plan_starting_at(
+            value,
+            planned.settings.attendance,
+            &fleet,
+            planned.settings.start_stage.clone(),
+        );
         plan.watch = Watch::of(&planned.settings, None);
         plan.of_a_trial = commands.trial.is_some();
         let host = Recorded::new(scripted, &journals, &run);
@@ -1482,6 +1498,63 @@ mod tests {
         assert!(journal.contains(r#""type":"lease""#), "{journal}");
         let outcome = replay(&journal).unwrap();
         assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// A run that starts at a stage, then jumps back to it from its
+    /// suspension, replays to its decisions: the journal keeps the calls of
+    /// both resets and the jump.
+    #[tokio::test(start_paused = true)]
+    async fn the_journal_of_a_start_stage_and_a_jump_replays_to_its_decisions() {
+        let grabs = vec![
+            Answer::failing("unreachable"),
+            Answer::now(json!({ "success": true, "item_id": "b1" })),
+        ];
+        let scripted = ScriptedHost::new()
+            .answer("find", vec![Answer::now(found())])
+            .answer("grab", grabs)
+            .answer("home", vec![Answer::now(json!({ "at_home": true }))])
+            .answer(
+                "get_state",
+                vec![Answer::now(
+                    json!({ "gripper_names": ["left"], "holding": [false] }),
+                )],
+            )
+            .answer("move_to_ready", vec![Answer::after(2, json!({}))])
+            .answer("forget", vec![Answer::now(json!({ "item_ids": [] }))]);
+        let (reply, _jumped) = oneshot::channel();
+        let jump = RunCommand::JumpToStage {
+            stage: name("work"),
+            reply,
+        };
+        let commands = Commands {
+            queued: Vec::new(),
+            later: vec![(60, jump)],
+            trial: None,
+        };
+        let value = picking();
+        let workflow = Workflow::parse(&value.to_string()).unwrap();
+        let settings = RunConfig {
+            start_stage: Some(name("work")),
+            ..settings_of(&workflow)
+        };
+        let journal = journal_of_a_run_by(&value, scripted, settings, commands, |_| false).await;
+        for member in ["get_state", "move_to_ready", "forget"] {
+            let calls = journal
+                .lines()
+                .filter(|line| {
+                    line.contains(r#""type":"call""#)
+                        && line.contains(&format!(r#""member":"{member}""#))
+                })
+                .count();
+            assert_eq!(calls, 2, "{member}: {journal}");
+        }
+        assert!(
+            journal.contains(r#""command":"jump_to_stage","stage":"work""#),
+            "{journal}"
+        );
+        let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+        assert!(journal.contains(r#""ending":"completed""#), "{journal}");
     }
 
     /// A topic read replays as old as it was when the run read it, whatever
