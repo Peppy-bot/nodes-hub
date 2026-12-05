@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use control_core::fault::Fault;
 use peppy_codec::MessageCodec;
 use peppy_codec::contract::{InterfaceKind, MessageSide, PeppyContractParser};
 use peppygen::Parameters;
@@ -41,7 +42,6 @@ use peppylib::messaging::{SenderTarget, TopicMessenger};
 use peppylib::testing::{MockActionServerCore, MockServiceCore};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
-use workflow_director::Fault;
 
 /// How long the wire may take for any one exchange.
 pub const WIRE: Duration = Duration::from_secs(10);

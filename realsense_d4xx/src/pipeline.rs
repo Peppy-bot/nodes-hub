@@ -12,7 +12,7 @@ use std::ffi::CStr;
 use std::num::NonZeroU8;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use camera_core::controls::{AutoManualMode, ControlFailure, ControlFailureKind};
 use camera_core::encoding::ColorEncoding;
@@ -36,12 +36,7 @@ use crate::geometry::{Calibration, Distortion, Published, StreamExtrinsics, Stre
 use crate::modes::{AlignMode, rs2_format};
 use crate::stream::{Stream, StreamPair};
 
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-fn clock_now() -> std::result::Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| e.to_string())?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
+control_core::clock_now!();
 
 /// Bounded pipeline depth between capture and emit. Deep enough to absorb a
 /// transient emit hiccup, shallow enough that backpressure-dropped frames

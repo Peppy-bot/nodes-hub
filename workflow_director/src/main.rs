@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use control_core::fault::Fault;
 use peppygen::Result;
 
 fn main() -> Result<()> {
@@ -13,9 +14,11 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let fault = workflow_director::Fault::default();
+    let fault = Fault::default();
     let raised = fault.clone();
     peppygen::NodeBuilder::new()
         .run(move |params, runner| workflow_director::setup(params, runner, raised))?;
-    fault.end()
+    fault
+        .take()
+        .map_or(Ok(()), |reason| Err(peppygen::Error::Node(reason)))
 }

@@ -27,9 +27,3 @@ base_control_core::base_port! {
     drive_states: drive_states,
     transforms: transforms::payload,
 }
-
-base_control_core::base_goal_contexts! {
-    context: Generated,
-    drive_base: drive_base,
-    move_base: move_base,
-}

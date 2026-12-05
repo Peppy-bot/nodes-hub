@@ -186,7 +186,7 @@ does not.
 | `main.rs` | tracing, then the node runtime running `setup` |
 | `node.rs` | bringup: the parameters, the robot's tree, the limb names, the arms' bringup and the lift once the model is named, both loops once the robot is ready, task supervision; the first task to exit takes the node down; `setup` runs the arms' coordination loop on the host's time and `setup_with` on the time it is given (`ArmsTime`) |
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer, held to the arms, the body, the base and the lift this node drives |
-| `lift/mod.rs` | the lift this node runs: its name, its step |
+| `lift/mod.rs` | the lift's name, the link id of its pairing slot, which arm_control_core's `LiftModel` holds the model's lift to |
 | `lift/action.rs` | the move_lift handler and its generated context |
 | `lift/base.rs` | the base the lift stands on, as a goal of the lift reads it and holds it: the base's status and its slot |
 | `lift/port.rs` | the lift's port: the generated publishers of its joint_setpoints and lift_states |
