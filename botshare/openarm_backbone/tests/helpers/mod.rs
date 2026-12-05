@@ -77,7 +77,7 @@ impl Node {
     }
 
     /// [`Node::boot`], the node's parameters `parameters`.
-    pub async fn boot_with(parameters: peppygen::Parameters) -> (Self, PairingMocks) {
+    async fn boot_with(parameters: peppygen::Parameters) -> (Self, PairingMocks) {
         let fault = Fault::default();
         let raised = fault.clone();
         let (harness, mocks) = Harness::start_with(

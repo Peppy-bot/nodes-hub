@@ -1188,7 +1188,7 @@ mod tests {
     }
 
     /// What a step of a navigation starts: a plan, or one of the recoveries.
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Debug, PartialEq)]
     enum Started {
         Plan,
         Recovery(Recovery),

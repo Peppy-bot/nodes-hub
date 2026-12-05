@@ -48,4 +48,4 @@ mod startup;
 mod test_rig;
 mod transforms;
 
-pub use node::{ArmsTime, NodeError, setup, setup_with};
+pub use node::{ArmsTime, setup, setup_with};

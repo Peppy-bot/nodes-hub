@@ -21,7 +21,7 @@ use serde::{Serialize, Serializer};
 pub type Change = u64;
 
 /// What the page tells the drive controls.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug)]
 pub enum PageEvent {
     /// The page's controls of the base are deflected as `deflection` and its control of
     /// the lift as `lift`, acting on the node's count `change`.

@@ -472,7 +472,7 @@ pub(crate) mod tests {
     /// SO-101's URDF `urdf` with its base link on a lift: carried up from a column, the
     /// URDF's new root, by [`SO101_LIFT`], a prismatic joint along the column's z from the
     /// first of [`SO101_LIFT_POSITIONS`] to the last.
-    pub(crate) fn on_a_lift(urdf: &str) -> String {
+    fn on_a_lift(urdf: &str) -> String {
         let [lowest, .., highest] = SO101_LIFT_POSITIONS;
         urdf.replace(
             "</robot>",

@@ -34,4 +34,3 @@ opt-level = 3
 [dev-dependencies]
 node_test_support = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "node_test_support" }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
-tokio = { version = "1", features = ["test-util"] }

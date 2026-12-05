@@ -87,7 +87,7 @@ fn host_pace() -> Interval {
 
 /// What a wait in counted steps makes of an answer that comes before its
 /// last step.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum Early {
     /// The answer ends the wait: the node gives it within the steps.
     Ends,
