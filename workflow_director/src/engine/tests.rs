@@ -4673,6 +4673,41 @@ async fn a_stopped_clock_during_the_reset_of_a_jump_refuses_it() {
     assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
 }
 
+/// A stop of the simulation clock that comes while a jump closes the leases
+/// refuses its reset before any call of it.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_clock_while_a_jump_closes_the_leases_refuses_its_reset() {
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, None);
+    let host = with_a_reset(vec![Answer::failing("unreachable"), at_home()])
+        .closes_leases_after(Duration::from_secs(5));
+    let (jump, jumped) = jump_to("stage_1");
+    let commands = vec![
+        (60, jump),
+        (61, clock_stopped("alpha")),
+        (120, RunCommand::Abort),
+    ];
+    let (result, _) = run(&plan, &host, commands).await;
+    let Err(JumpRefusal::Check(refusal)) = jumped.await.unwrap() else {
+        panic!("the jump is refused");
+    };
+    assert!(
+        refusal
+            .message
+            .starts_with("a fault of `alpha` stops the reset of the robots, clock_stopped"),
+        "{}",
+        refusal.message
+    );
+    assert!(
+        !host
+            .members()
+            .iter()
+            .any(|member| THE_RESET.contains(&member.as_str())),
+        "{:?}",
+        host.members()
+    );
+    assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
+}
+
 /// An alert that stands once the moves of the reset ended refuses the
 /// forget after them.
 #[tokio::test(start_paused = true)]

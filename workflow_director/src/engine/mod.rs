@@ -857,9 +857,11 @@ async fn run_to_its_end<H: Host>(
     }
     if let Some(start) = plan.start_stage {
         // The robots move: the run runs, as during the reset of a jump, and
-        // the watch of the clock reports its stops.
+        // the watch of the clock reports its stops, which the reset reads
+        // from now on.
+        let faults = reset::Faults::from_now(&ctx);
         phase.send_replace(Phase::Running);
-        match reset_before_the_start(&ctx, &mut commands).await {
+        match reset_before_the_start(&ctx, &mut commands, faults).await {
             Ok(()) => {}
             Err(ResetEnd::Stopped(stop)) => {
                 return finish(&ctx, base, ending_of(stop), None, outcome, started).await;
@@ -975,8 +977,9 @@ fn failed_success(read: Result<bool, Failure>) -> FailedStep {
 async fn reset_before_the_start<H: Host>(
     ctx: &RunCtx<'_, H>,
     commands: &mut mpsc::UnboundedReceiver<RunCommand>,
+    faults: reset::Faults,
 ) -> Result<(), ResetEnd> {
-    let reset = reset::reset(ctx, "run again");
+    let reset = reset::reset(ctx, faults, "run again");
     tokio::pin!(reset);
     // A closed channel answers at once and for good: the run stops once.
     let mut caller_gone = false;
@@ -2020,6 +2023,9 @@ async fn jump<H: Host>(
     stage: usize,
     phase: &watch::Sender<Phase>,
 ) -> Jumped {
+    // The reset reads each fault that comes once the run runs, also while
+    // the jump closes the leases.
+    let faults = reset::Faults::from_now(ctx);
     phase.send_replace(Phase::Running);
     let parked = parked_roles(ctx, parks);
     let (closed, not_closed) = close_the_parked_leases(ctx, &parked).await;
@@ -2029,7 +2035,7 @@ async fn jump<H: Host>(
     }
     let refused = match not_closed.or_else(|| alert_refusal(ctx, ctx.plan.roles.keys(), "jump")) {
         Some(refusal) => Some(refusal),
-        None => match reset::reset(ctx, "jump").await {
+        None => match reset::reset(ctx, faults, "jump").await {
             Ok(()) => None,
             Err(ResetEnd::Refused(refusal)) => Some(refusal),
             Err(ResetEnd::Stopped(_)) => return Jumped::Stopped,

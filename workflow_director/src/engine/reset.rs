@@ -41,14 +41,18 @@ pub(crate) enum ResetEnd {
     Stopped(Stop),
 }
 
-/// Resets the bound robots of the run, as the module says. The refusal of
-/// an alert or a fault tells the person to do `again` once it clears.
-pub(crate) async fn reset<H: Host>(ctx: &RunCtx<'_, H>, again: &str) -> Result<(), ResetEnd> {
+/// Resets the bound robots of the run, as the module says, with the faults
+/// that came since `faults` started. The refusal of an alert or a fault
+/// tells the person to do `again` once it clears.
+pub(crate) async fn reset<H: Host>(
+    ctx: &RunCtx<'_, H>,
+    mut faults: Faults,
+    again: &str,
+) -> Result<(), ResetEnd> {
     let calls = &ctx.plan.reset;
     if let Some(unresolved) = calls.unresolved.first() {
         return Err(ResetEnd::Refused(unresolved.clone()));
     }
-    let mut faults = Faults::from_now(ctx);
     let mut held = Vec::new();
     for target in &calls.get_state {
         let state =
@@ -89,14 +93,16 @@ fn no_standing_alert<H: Host>(ctx: &RunCtx<'_, H>, again: &str) -> Result<(), Re
     }
 }
 
-/// The faults of the bound robots that come during a reset: an alert of
-/// severity 2 or 3, or a stop of the simulation clock. The reset reads them
-/// and leaves them to the lanes of their roles, as it found them.
-struct Faults(Vec<(Name, watch::Receiver<Option<Failure>>)>);
+/// The faults of the bound robots that come once the run runs for a reset:
+/// an alert of severity 2 or 3, or a stop of the simulation clock. The
+/// caller starts them before the run runs, so that the reset reads each
+/// fault that came since. The reset reads them and leaves them to the
+/// lanes of their roles, as it found them.
+pub(crate) struct Faults(Vec<(Name, watch::Receiver<Option<Failure>>)>);
 
 impl Faults {
     /// The faults that come from now on.
-    fn from_now<H: Host>(ctx: &RunCtx<'_, H>) -> Faults {
+    pub(crate) fn from_now<H: Host>(ctx: &RunCtx<'_, H>) -> Faults {
         Faults(
             ctx.faults
                 .iter()
