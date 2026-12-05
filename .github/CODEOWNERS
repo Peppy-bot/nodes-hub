@@ -1,17 +1,34 @@
-# A change to CI (the workflows and their actions), to the agent files
-# (.claude/, .mcp.json, AGENTS.md, CLAUDE.md and CLAUDE.local.md, at any depth),
-# or to the rules of OpenCodeReview (.opencodereview/) needs the review of an
-# owner. These files run CI and the review of each later pull request, and give
-# the rules and the tools of the agents and of the review, so only a person
-# approves a change of them. The App `peppy-open-code-review` approves a pull
-# request of a set when no finding of the set is open, but its approval does not
-# count for a file with an owner. The pattern .claude takes a symbolic link of
-# that name, which .claude/ does not.
+# A change to CI (the workflows and their actions), to the agent settings
+# (.claude/ and .mcp.json, at any depth) or to the rules of OpenCodeReview
+# (.opencodereview/) needs the review of an owner. The workflows run with the
+# secrets of the repository. .claude/ holds the hooks and the permissions of
+# the agents, and .mcp.json starts processes, on the machine of each
+# developer. .opencodereview/ gives the rules of each later review.
+#
+# The App `peppy-open-code-review` approves a pull request of a set when no
+# finding of the set is open, and the author controls that approval: a user
+# with write access can mark each finding "Will not fix". The approval of the
+# App does not count for a file with an owner, so a person approves each
+# change of these files.
+#
+# The agent text files (AGENTS.md, CLAUDE.md and CLAUDE.local.md) have no
+# owner, so the approval of the App is sufficient for them. The review does
+# not read them: OCR excludes each Markdown file. No workflow of this
+# repository runs an agent that reads them: a workflow that runs Claude runs
+# it in its safe mode, which loads no agent text file. The agent sessions of
+# the developers follow them and run the commands that they give, also the
+# sessions of scripts/claude-sandbox.sh of peppy-superproject, which run with
+# no permission prompt and with the GitHub token of the developer. A change
+# of a build script, of a test, or of a script that an agent text file tells
+# a session to run also merges with the approval of the App alone, but the
+# review reads it first, and its author must mark each finding of it. A
+# change of an agent text file has no such reader: the App approves it with
+# no finding.
+#
+# The pattern .claude takes a symbolic link of that name, which .claude/ does
+# not.
 /.github/ @Peppy-bot/peppy-super-admin
 .claude/ @Peppy-bot/peppy-super-admin
 .claude @Peppy-bot/peppy-super-admin
 .mcp.json @Peppy-bot/peppy-super-admin
-AGENTS.md @Peppy-bot/peppy-super-admin
-CLAUDE.md @Peppy-bot/peppy-super-admin
-CLAUDE.local.md @Peppy-bot/peppy-super-admin
 /.opencodereview/ @Peppy-bot/peppy-super-admin
