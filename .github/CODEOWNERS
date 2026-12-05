@@ -1,15 +1,26 @@
-# A change to CI (the workflows and their actions), to the agent settings
-# (.claude/ and .mcp.json, at any depth) or to the rules of OpenCodeReview
-# (.opencodereview/) needs the review of an owner. The workflows run with the
-# secrets of the repository. .claude/ holds the hooks and the permissions of
-# the agents, and .mcp.json starts processes, on the machine of each
-# developer. .opencodereview/ gives the rules of each later review.
+# A change to a file that guards the review, the merge or a release needs the
+# review of an owner, and each other file has no owner. The App
+# `peppy-open-code-review` approves a pull request when no finding of its set
+# is open, and the author controls that approval: a user with write access
+# can mark each finding "Will not fix". The approval of the App does not count
+# for a file with an owner, so a person approves each change of these files.
 #
-# The App `peppy-open-code-review` approves a pull request of a set when no
-# finding of the set is open, and the author controls that approval: a user
-# with write access can mark each finding "Will not fix". The approval of the
-# App does not count for a file with an owner, so a person approves each
-# change of these files.
+# These paths have an owner:
+# - /.github/, which holds the workflows, their lockfile and this file. The
+#   job `start` of open-code-review.yml names the environment
+#   open-code-review, which holds the private key of the App, and each
+#   workflow file of the default branch can name that environment and read
+#   the key. The lockfile selects the code of each action, and no review
+#   reads it. A path under /.github/ has no owner only when no job that names
+#   an environment runs it.
+# - The agent settings (.claude/ and .mcp.json, at any depth): .claude/ holds
+#   the hooks and the permissions of the agents, and .mcp.json starts
+#   processes, on the machine of each developer.
+# - /.opencodereview/, which gives the rules of each later review.
+#
+# The scripts and the tests of CI under /.github/scripts/ have no owner: only
+# jobs that name no environment run them. So the approval of the App is
+# sufficient for a change of them, as for the tests outside /.github/.
 #
 # The agent text files (AGENTS.md, CLAUDE.md and CLAUDE.local.md) have no
 # owner, so the approval of the App is sufficient for them. No workflow of
@@ -26,9 +37,13 @@
 # (.github/actions/open-code-review/rule.json of peppy-superproject) gives
 # the agent text files, at any depth, to it.
 #
-# The pattern .claude takes a symbolic link of that name, which .claude/ does
-# not.
+# The last pattern that matches a file gives its owners, and a pattern with
+# no owner gives its files no owner. So the lines with no owner come after
+# /.github/, and the lines of the agent settings come after them: an agent
+# setting has an owner at any depth. The pattern .claude takes a symbolic
+# link of that name, which .claude/ does not.
 /.github/ @Peppy-bot/peppy-super-admin
+/.github/scripts/
 .claude/ @Peppy-bot/peppy-super-admin
 .claude @Peppy-bot/peppy-super-admin
 .mcp.json @Peppy-bot/peppy-super-admin
