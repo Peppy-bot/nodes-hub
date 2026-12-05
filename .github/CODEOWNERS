@@ -13,8 +13,8 @@
 #
 # The agent text files (AGENTS.md, CLAUDE.md and CLAUDE.local.md) have no
 # owner, so the approval of the App is sufficient for them. No workflow of
-# this repository runs an agent that reads them: a workflow that runs Claude
-# runs it in its safe mode, which loads no agent text file. The agent
+# this repository runs an agent that follows them: a workflow that runs
+# Claude runs it in its safe mode, which loads no agent text file. The agent
 # sessions of the developers follow them and run the commands that they
 # give, also the sessions of scripts/claude-sandbox.sh of peppy-superproject,
 # which run with no permission prompt and with the GitHub token of the
@@ -24,7 +24,7 @@
 # first, and its author must mark each finding of it. OCR excludes each other
 # Markdown file: the rule file of the review
 # (.github/actions/open-code-review/rule.json of peppy-superproject) gives
-# the agent text files to it.
+# the agent text files, at any depth, to it.
 #
 # The pattern .claude takes a symbolic link of that name, which .claude/ does
 # not.
