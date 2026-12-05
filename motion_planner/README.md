@@ -159,7 +159,7 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   refuses, or one of another publisher whose start the tree holds beside the first, starts
   nothing over. The map then waits on its next frame, as after `clear_occupancy_map`, a plan
   or a check refused meanwhile naming the start-over and the new start, and a frame placed in
-  `odom` before the start-over marks nothing. The planning scene drops its objects no link
+  `odom` before the start-over, or before the odometry's first start, marks nothing. The planning scene drops its objects no link
   carries then (The planning scene), and the node logs both once at info, naming the new
   start, the objects to apply again and, where the map reads a camera, that the next depth
   frame fills the map again.
@@ -577,7 +577,7 @@ serves its four members on the scene as it stands:
 | Refusal | When |
 |---|---|
 | `rejected` | An object's id is empty, or names a link or `"occupancy_map"`; an add has no shape, its shapes left out or empty, or a shape that cannot be built, an open mesh among them; an add or a move has no position or orientation, a pose whose position is not finite or whose orientation has a squared norm 0.01 or more from 1, an empty frame, or a pose the tree places past the finite numbers; "move" or "remove" names an unknown object; the tree places an object the scene holds past the finite numbers for an attach or for `get_planning_scene`; an operation names an attached object; an operation is none of the member's; an attach names an object the scene does not hold, a link that is no arm's grasp link, a touch link that is no link of the robot, an object's id among them, or an attached object; a detach names an object the scene does not hold or one no link carries; `set_allowed_collision`'s `name` is no object of the scene, or `other_names` holds a name that is no link, no object and not `"occupancy_map"`, or the object itself. The message names what to send, and the call changes nothing. |
-| `precondition_failed` | An attach before the arms' joint positions are measured; on a robot with a mobile base, an apply whose objects, or a detach whose object, were placed before `odom` to `base_footprint` started over, the message saying to send it again. |
+| `precondition_failed` | An attach before the arms' joint positions are measured; on a robot with a mobile base, an apply whose objects, or a detach whose object, were placed before `odom` to `base_footprint` started over or before its first start, the message saying to send it again. |
 | `unknown_frame`, `no_chain`, `extrapolation`, `broken_tree` | The robot's tree cannot place an object of `apply_collision_objects` at its timestamp, a held object in the robot frame for an attach or for `get_planning_scene`, or a detached object on the floor; the message names the objects by their ids, then the cause. On a robot with a mobile base, the tree places no robot frame in `odom` at the latest time for an attach, a detach or `get_planning_scene`. |
 
 Where the scene departs from MoveIt, each a choice a caller sees, against moveit2 2.15.2
@@ -649,14 +649,13 @@ sampling, which departs too, is in "The robot".
 - `transforms` vacant on a mobile base: every plan, Cartesian path and check is refused with
   `precondition_failed`, naming the slot to bind (The map). MoveIt warns once when its tree
   gives no transform of the base's multi-DOF joint (moveit2 2.15.2,
-  current_state_monitor.cpp:443-451),
-  and move_group plans after a failed wait for the robot's state, which warns alone
-  (move_action_capability.cpp:92, plan_service_capability.cpp:75-76,
+  current_state_monitor.cpp:443-451), and move_group plans after a failed wait for the robot's
+  state, which warns alone (move_action_capability.cpp:92, plan_service_capability.cpp:75-76,
   planning_scene_monitor.cpp:1140-1141), with the base where its state holds it.
 - An apply or a detach across a start-over: on a robot with a mobile base, an apply whose
   objects, or a detach whose object, were placed before `odom` to `base_footprint` started over
-  is refused with `precondition_failed`, the message saying to send it again (The planning
-  scene). MoveIt adds an object where its frame stands at the add (moveit2 2.15.2,
+  or before its first start is refused with `precondition_failed`, the message saying to send
+  it again (The planning scene). MoveIt adds an object where its frame stands at the add (moveit2 2.15.2,
   planning_scene.cpp:1911-1920) and leaves a detached object where its link stands at the
   detach (planning_scene.cpp:1745-1746), whatever the odometry did since.
 
