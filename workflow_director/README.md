@@ -87,17 +87,17 @@ the call with `rejected` when it names another frame.
 
 ## A run
 
-A `run` goal gives its workflow as JSON5 text (`workflow`) or in the bytes of
-a `.workflow` archive (`bundle`), and its settings as arguments, each
+A `run` goal gives its workflow as JSON5 text (`workflow`) or in the bytes
+of a `.workflow` archive (`bundle`), and its settings as arguments, each
 optional: `roles`, `attendance`, `versions`, `confirmed`, `incidents`,
-`work_cell`, `watch` and `start_stage`. A request with neither or both of `workflow` and
-`bundle`, or whose `workflow`, `roles`, `work_cell`, `watch` or `caller_data`
-is no JSON5 text, is refused with `rejected`. Each other request is accepted
-and gets the id `r<N>`. A setting that does not read as its type or does not
-fit the workflow or the bundle, and bytes that are no archive, refuse the run
-(`run_refused`), naming the argument. The event `run_starts`, the journal and
-the run result give the settings as one record, with each setting that the
-request left out at its default.
+`work_cell`, `watch` and `start_stage`. A request with neither or both of
+`workflow` and `bundle`, or whose `workflow`, `roles`, `work_cell`, `watch`
+or `caller_data` is no JSON5 text, is refused with `rejected`. Each other
+request is accepted and gets the id `r<N>`. A setting that does not read as
+its type or does not fit the workflow or the bundle, and bytes that are no
+archive, refuse the run (`run_refused`), naming the argument. The event
+`run_starts`, the journal and the run result give the settings as one
+record, with each setting that the request left out at its default.
 
 The run
 reads a fresh fleet listing, refuses a halted stack, binds its roles (the
@@ -138,19 +138,20 @@ contracts, as each call of a run: get_state of each instance of
 `item_manipulation:v1`; when a gripper holds an item, the reset stops there,
 and the refusal names the robot and each such gripper. While an alert of
 severity 2 or 3 stands on a bound robot, the reset stops before any move,
-and the refusal names the alert. Then `move_to_ready`
-of each instance of `postures:v1` with `duration_s` 0, after
-`fleet.check_move`, and `forget` of each instance of `brain_model:v1`. A
-robot without one of these contracts skips that call. A held item, a
-standing alert, a call that fails or does not answer within its bound (10 s for a service, 125 s
-for `move_to_ready`), and a contract of the reset whose document did not
-read refuse the run (`run_refused`, cause `reset`); a halt ends it `halted`
-and an abort `aborted`. The run then runs the initialization of each role
-that has a lane from `start_stage` on, gives `stage_skipped` for each stage
-before `start_stage`, and runs the stages from `start_stage`. An unattended
-run on a physical robot with a `start_stage` is refused, as is each run of a
-trial with one: no person watches the reset. A run with no `start_stage`, or
-an empty one, resets no robot.
+and the refusal names the alert. Then `move_to_ready` of each instance of
+`postures:v1` with `duration_s` 0, after `fleet.check_move`, and `forget` of
+each instance of `brain_model:v1`. A robot without one of these contracts
+skips that call. A held item, a standing alert, a call that fails or does
+not answer within its bound (10 s for a service, 125 s for `move_to_ready`),
+and a contract of the reset whose document did not read refuse the run
+(`run_refused`, cause `reset`); a halt ends it `halted` and an abort
+`aborted`. The run then runs the initialization of each role, also of a role
+with no lane from `start_stage` on, so that a jump back finds each role
+initialized, gives `stage_skipped` for each stage before `start_stage`, and
+runs the stages from `start_stage`. An unattended run on a physical robot
+with a `start_stage` is refused, as is each run of a trial with one: no
+person watches the reset. A run with no `start_stage`, or an empty one,
+resets no robot.
 
 `jump_to_stage` takes a suspended run to a stage: an earlier stage, its
 stage or a later stage. It closes the open lease of each robot of the
