@@ -488,14 +488,20 @@ pub fn answered(
     match checked {
         Ok(answer) => Some(answer),
         Err(failure) => {
-            assert_eq!(
-                failure.kind,
-                check_joint_path::FailureKind::PreconditionFailed,
-                "{failure}"
-            );
+            still_waiting(&failure);
             None
         }
     }
+}
+
+/// Asserts `failure` is the precondition_failed of a check refused until the node has what
+/// the check needs.
+fn still_waiting(failure: &check_joint_path::Failure) {
+    assert_eq!(
+        failure.kind,
+        check_joint_path::FailureKind::PreconditionFailed,
+        "{failure}"
+    );
 }
 
 /// The answer of a check of the left arm standing still at `left`, once it stops being
@@ -539,11 +545,7 @@ pub async fn refused_naming(harness: &Harness, text: &str) -> check_joint_path::
         async || match check(harness, &still).await {
             Err(failure) if failure.message.contains(text) => Some(failure),
             Err(failure) => {
-                assert_eq!(
-                    failure.kind,
-                    check_joint_path::FailureKind::PreconditionFailed,
-                    "{failure}"
-                );
+                still_waiting(&failure);
                 None
             }
             Ok(answer) => panic!("the map takes no frame: {answer:?}"),
