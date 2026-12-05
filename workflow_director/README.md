@@ -392,9 +392,11 @@ clock of its time: the events before the engine starts (`run_starts`,
 `differences` and `uncovered`) have 0. A run that the node did not
 end when it stopped ends `interrupted` when it starts again. `journal` gives
 the journal of a run, and `replay` drives the engine again from a journal and
-compares its decisions with those of the run. The journal of a run of a
-trial stays with the report of its trial: the bounds of the journals neither
-count nor remove it.
+compares its decisions with those of the run. It does not compare the events
+of the stages, which follow from the lane ends, the start stage and the
+jumps: a journal with no such event replays the same. The journal of a run
+of a trial stays with the report of its trial: the bounds of the journals
+neither count nor remove it.
 
 ## Tests
 

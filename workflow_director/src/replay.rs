@@ -424,7 +424,10 @@ impl std::fmt::Display for Decision {
 /// Whether the replay compares the events of `kind`: the events of the
 /// engine, which its decisions give. The director gives the run's own events
 /// (its start, its differences, its end and its heartbeat), and a step gives
-/// its reports from the feedback of its goal, which decides nothing.
+/// its reports from the feedback of its goal, which decides nothing. The
+/// events of the stages follow from the lane ends, the start stage of the
+/// run and its jumps, which the replay compares or takes from the journal,
+/// so a journal with no event of a stage replays the same.
 fn compared(kind: EventKind) -> bool {
     !matches!(
         kind,
@@ -433,6 +436,9 @@ fn compared(kind: EventKind) -> bool {
             | EventKind::RunEnds
             | EventKind::Progress
             | EventKind::StepReports
+            | EventKind::StageStarts
+            | EventKind::StageEnds
+            | EventKind::StageSkipped
     )
 }
 
@@ -1426,6 +1432,26 @@ mod tests {
             |phase| matches!(phase, Phase::Suspended(_)),
         ));
         let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// A journal with no event of a stage, as a director that gave none
+    /// wrote it, replays to the decisions of its run.
+    #[tokio::test(start_paused = true)]
+    async fn a_journal_with_no_event_of_a_stage_replays_to_its_decisions() {
+        let journal = journal_of_a_run().await;
+        let of_a_stage = |line: &&str| {
+            ["stage_starts", "stage_ends", "stage_skipped"]
+                .iter()
+                .any(|kind| line.contains(&format!(r#""event":"{kind}""#)))
+        };
+        assert!(journal.lines().any(|line| of_a_stage(&line)), "{journal}");
+        let without: String = journal
+            .lines()
+            .filter(|line| !of_a_stage(line))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let outcome = replay(&without).unwrap();
         assert!(outcome.same, "{outcome:#?}");
     }
 
