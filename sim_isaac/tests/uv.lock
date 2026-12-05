@@ -14,7 +14,7 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py&rev=abfc56d43a1a12a71c09760af2cd2b42df147d21#abfc56d43a1a12a71c09760af2cd2b42df147d21" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py&rev=d93805d8a8456d26ed8d6a408df9946dce5844f8#d93805d8a8456d26ed8d6a408df9946dce5844f8" }
 
 [[package]]
 name = "glfw"
@@ -227,7 +227,7 @@ wheels = [
 [[package]]
 name = "robot-description-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=robot_description_py&rev=abfc56d43a1a12a71c09760af2cd2b42df147d21#abfc56d43a1a12a71c09760af2cd2b42df147d21" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=robot_description_py&rev=d93805d8a8456d26ed8d6a408df9946dce5844f8#d93805d8a8456d26ed8d6a408df9946dce5844f8" }
 
 [[package]]
 name = "sim-isaac-tests"
@@ -251,11 +251,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "control-core-py", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py&rev=abfc56d43a1a12a71c09760af2cd2b42df147d21" },
+    { name = "control-core-py", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py&rev=d93805d8a8456d26ed8d6a408df9946dce5844f8" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyjson5", specifier = "==2.0.1" },
-    { name = "robot-description-py", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=robot_description_py&rev=abfc56d43a1a12a71c09760af2cd2b42df147d21" },
-    { name = "sim-robot-core", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=sim_robot_core&rev=abfc56d43a1a12a71c09760af2cd2b42df147d21" },
+    { name = "robot-description-py", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=robot_description_py&rev=d93805d8a8456d26ed8d6a408df9946dce5844f8" },
+    { name = "sim-robot-core", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=sim_robot_core&rev=d93805d8a8456d26ed8d6a408df9946dce5844f8" },
 ]
 
 [package.metadata.requires-dev]
@@ -269,7 +269,7 @@ dev = [
 [[package]]
 name = "sim-robot-core"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=sim_robot_core&rev=abfc56d43a1a12a71c09760af2cd2b42df147d21#abfc56d43a1a12a71c09760af2cd2b42df147d21" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=sim_robot_core&rev=d93805d8a8456d26ed8d6a408df9946dce5844f8#d93805d8a8456d26ed8d6a408df9946dce5844f8" }
 dependencies = [
     { name = "control-core-py" },
     { name = "numpy" },
