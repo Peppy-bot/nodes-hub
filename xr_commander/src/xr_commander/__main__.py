@@ -206,8 +206,13 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     )
     # Shared by the drive_states listener, the base stream and the panel.
     base_reports = base.BaseReports()
+    # The elapsed instance clock of the lift steps: the lift_states they read
+    # and the setpoints of the base stream, whose window they wait out.
+    lift_timeline = base.InstanceTimeline()
     # Shared by the lift_states listener, the lift steps and the panel.
-    lift_reports = lift.LiftReports()
+    lift_reports = lift.LiftReports(lift_timeline)
+    # Shared by the base stream, which notes its setpoints, and the lift steps.
+    base_window = base.OwnStreamWindow(lift_timeline, settings.tick_period_ns)
     # Each stop of a robot, noted where it stands among the bases' reports.
     stops = base.NotedStops(
         drive.RobotStops(node_runner, robots, robot_stop_stop, fleet_timing),
@@ -433,6 +438,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         node_runner,
         robots=robots,
         reports=lift_reports,
+        window=base_window,
         modules=lift.LiftModules(
             lift_states=lift_state_lift_states,
             describe_lift=lift_state_describe_lift,
@@ -543,6 +549,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                 reports=base_reports,
                 session=session,
                 robots=robots,
+                window=base_window,
                 settings=settings,
                 token=token,
             )

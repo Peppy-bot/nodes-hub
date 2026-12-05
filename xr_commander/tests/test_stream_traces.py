@@ -85,7 +85,9 @@ from xr_commander.base import (
     STILL,
     BaseLimits,
     BaseReports,
+    InstanceTimeline,
     NotedStops,
+    OwnStreamWindow,
     Twist,
     base_tick,
     twist_of,
@@ -834,6 +836,9 @@ class BaseTraces(DriverTraces):
             reports=self.reports,
             session=self.session,
             robots=self.robots,
+            window=OwnStreamWindow(
+                InstanceTimeline(lambda: self.instance_ns), SETTINGS.tick_period_ns
+            ),
             settings=SETTINGS,
             clock=self.clock,
         )

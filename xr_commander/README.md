@@ -247,22 +247,29 @@ whatever camera you bind.
   headset, the larger takes it, the turn on a tie. So a diagonal push turns
   the base or steps the lift, never both. While up or down holds, the
   headset sends `move_lift` goals to the robot's `lift_motion`, one at a
-  time, as its `lift_state`'s `describe_lift` gives the lift: on a lift with
-  named states, each to the nearest one more than 0.002 m above the newest
-  measured position for up, or below it for down, settling within 0.002 m
-  of it; on a lift with none, each to the measured position plus
-  `step_length` for up, or minus it for down, within the lift's limits,
-  settling within half its travel, and none under 0.001 m. Each goes at the
-  fastest the lift's limits allow and settles within the time its travel
-  takes at the lift's `max_velocity` after the plan's end, at most 60 s. When a goal completes
-  and the stick still holds, the next goes from the new measured position;
-  when the stick rests or the grip is released, the headset cancels the
-  running goal. A step the backbone refuses (`leader_streaming` while the
-  headset drives the base, `precondition_failed` while the base moves), one
+  time, as its `lift_state`'s `describe_lift` gives the lift, by
+  `control_core`'s steps of a lift, which the web commander runs too
+  (`drive_controls_py`): on a lift with named states, each to the nearest
+  one more than 0.002 m above the newest measured position for up, or below
+  it for down, settling within 0.002 m of it; on a lift with none, each to
+  the measured position plus `step_length` for up, or minus it for down,
+  within the lift's limits, settling within half its travel, and none under
+  0.001 m. Each goes at the fastest the lift's limits allow and settles
+  within the time its travel takes at the lift's `max_velocity` after the
+  plan's end, at most 60 s. When a goal completes and the stick still holds,
+  the next goes from the new measured position; when the stick rests, the
+  grip is released or the robot changes, the headset cancels the running
+  goal. The backbone refuses a `move_lift` while a leader of `drive_link`
+  streams to the base, until 0.5 s pass after its last setpoint arrives: so
+  a step held while the headset drives the base, or within 0.5 s and one
+  tick of the headset's last setpoint to it, a zero of its release burst
+  included, waits, and its goal goes once those pass while the stick still
+  holds. A step the backbone refuses (`leader_streaming` while another
+  leader drives the base, `precondition_failed` while the base moves), one
   that fails, one that another caller ends, such as a robot stop, one that
   reaches the last step in its direction, and a press with no step left that
   way stop: nothing more goes until the stick rests, and the `BASE` row says
-  why.
+  why until the next press.
 - **Changing the robot**: choosing another robot releases both hands and the base. The previous robot stops where it is, and the next squeeze engages the new one. A grip held through the change drives nothing until it is released; the status panel says so.
 
 The mapping assumes you share the robot's facing (natural once your view is
@@ -302,11 +309,12 @@ names the value until the base sends one the headset keeps. While a step of
 the lift is held, or its last step stopped, the `BASE` row gives the lift
 instead, after a refused squeeze: "lift up to 0.300 m" while a goal runs,
 "stopping the lift" while a cancelled one ends, and "the lift stands at its
-top", "lift step refused: <cause>", "lift step failed: <cause>" or "lift
-step ended: <cause>" until the next press; and, while a step is held and
-no goal goes, "this robot has no lift", "reading the lift's limits", "the
-lift's limits are unreadable: <cause>" or "the lift does not report: check
-its backbone".
+highest step" or "its lowest step", "lift step refused: <cause>", "lift step
+failed: <cause>" or "lift step ended: <cause>" until the next press; and,
+while a step is held and no goal goes, "this robot has no lift", "reading
+the lift's description", "the lift's description is unreadable: <cause>",
+"the lift does not report: check its backbone" or "the lift step goes once
+0.5 s pass after the base drive".
 
 While the chosen robot has a recorder it also carries the task line: what
 the next episode records as, so the label is visible without taking the
