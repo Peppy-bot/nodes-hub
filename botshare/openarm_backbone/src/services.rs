@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use arm_control_core::actions::COORDINATOR;
 use arm_control_core::coordinator::CoordinatorRequest;
+use arm_control_core::lift::LiftModel;
 use base_control_core::config::{BaseConfig, MotionLimits};
 use base_control_core::control::{Event, EventSender};
 use control_core::asking::ask_loop;
@@ -25,7 +26,6 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
 use crate::base::port::Port;
-use crate::lift::LiftModel;
 
 /// The base's part name: the link id of its wheels' pairing slot, the name
 /// describe_base answers and the name a robot stop answers when it stopped

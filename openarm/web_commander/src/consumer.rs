@@ -76,12 +76,7 @@ pub fn parse_timestamp_validity(
     Ok(Validity::new(received_at, live_for))
 }
 
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-pub fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(SystemTime::UNIX_EPOCH + Duration::from_nanos(ns))
-}
+control_core::clock_now!();
 
 /// Drive one bound-set subscription until shutdown: `next_message` receives
 /// the next message with the producer that sent it (a generated

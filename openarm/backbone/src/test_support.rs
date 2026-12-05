@@ -11,8 +11,8 @@ mod params;
 pub(crate) use params::params;
 
 /// The arm bodies of `model`, from its bundled description and the collision meshes it
-/// bundles, which arm_fixtures writes once per test binary for the bodies' fit to read.
+/// bundles, which the bodies' fit reads from the model's meshes folder.
 pub(crate) fn arm_bodies(model: &str) -> ArmBodies {
-    ArmBodies::new(description(model), meshes(model))
+    ArmBodies::new(description(model), &meshes(model))
         .expect("the arm bodies of the bundled description")
 }

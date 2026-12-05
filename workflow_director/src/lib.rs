@@ -16,10 +16,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
+use control_core::fault::Fault;
 use peppygen::{NodeRunner, Parameters, Result};
-use peppylib::runtime::CancellationToken;
 use tokio::sync::{broadcast, watch};
 
 mod alerts;
@@ -58,31 +58,11 @@ pub(crate) fn refused(message: impl Into<String>) -> peppygen::Error {
     peppygen::Error::Node(std::io::Error::other(message.into()).into())
 }
 
-/// The fault that ends the node after its setup: the end of its lease
-/// goal, whose leases end with it, since a process runs one lease goal, or
-/// the end of the simulation clock its runs read. The first raise shuts the
-/// node down, and `main` exits with the fault as its error, which the
-/// restart policy `on_failure` restarts.
-#[derive(Clone, Debug, Default)]
-pub struct Fault(Arc<OnceLock<String>>);
-
-impl Fault {
-    /// Records `message`, unless a fault came first, and shuts the node down
-    /// through `stopping`, the node's cancellation token.
-    pub(crate) fn raise(&self, stopping: &CancellationToken, message: &str) {
-        tracing::error!("{message}");
-        let _ = self.0.set(message.to_owned());
-        stopping.cancel();
-    }
-
-    /// The end of the node: the error of its fault, if one was raised.
-    pub fn end(&self) -> Result<()> {
-        self.0
-            .get()
-            .map_or(Ok(()), |message| Err(refused(message.clone())))
-    }
-}
-
+/// Starts the director over `runner`. `fault` ends the node after its setup
+/// returns: the end of its lease goal, whose leases end with it, since a
+/// process runs one lease goal, or the end of the simulation clock its runs
+/// read raises it, and `main` exits with its reason, which the restart policy
+/// `on_failure` restarts.
 pub async fn setup(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     let config = Config::new(
         &params.allowed_contracts,

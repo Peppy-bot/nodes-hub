@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use arm_control_core::lift::LiftModel;
 use arm_control_core::robot::ARMS;
 use base_control_core::config::{BaseConfig, BaseParameters};
 use control_core::asking;
@@ -20,7 +21,7 @@ use peppygen::consumed_services::robot_identity::{get_description, get_identity}
 use robot_description::{Body, Driven, NodeArms, TWO_ARM_LIMBS};
 use srs_model::ARM_DOF;
 
-use crate::lift::LiftModel;
+use crate::lift::LIFT_NAME;
 use crate::node::NodeError;
 
 /// This backbone's arms, arm_control_core's on a lift on a differential base, as
@@ -104,7 +105,7 @@ fn driven_by(
         .ok()
         .flatten()
         .expect("a model of arms on a lift on a differential base has a lift");
-    let lift = LiftModel::of(lift)?;
+    let lift = LiftModel::of(lift, LIFT_NAME)?;
     driven.model().hold_digest(&answer.digest)?;
     Ok(Identified { driven, base, lift })
 }
