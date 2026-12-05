@@ -19,14 +19,9 @@ use peppygen::{NodeRunner, Parameters, Result};
 use peppylib::runtime::CancellationToken;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-/// Timestamp from this instance's bound clock: the OS clock under wall time,
-/// the domain's instant under a clock domain.
-fn timestamp_now() -> Result<SystemTime> {
-    let ns = peppygen::clock::now_ns()?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
+control_core::clock_now!();
 
 /// Everything this mock refuses to run on, or stops for.
 ///
@@ -323,7 +318,7 @@ async fn run_video_loop(
             },
         };
 
-        let timestamp = match timestamp_now() {
+        let timestamp = match clock_now() {
             Ok(timestamp) => timestamp,
             Err(e) => {
                 // Sim mode before the first tick: skip rather than mis-stamp.
