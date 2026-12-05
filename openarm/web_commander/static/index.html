@@ -1804,6 +1804,7 @@ function lift_line_text(status) {
     case 'reading_description': return "Reading the lift's description.";
     case 'description_unreadable': return `The lift's description cannot be read (${status.lift_why}). Check its backbone, then step again.`;
     case 'not_reporting': return 'The lift does not report. Check its backbone.';
+    case 'waiting': return 'The step goes once 0.5 s pass after this panel last drove the base.';
   }
 }
 

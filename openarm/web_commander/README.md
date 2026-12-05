@@ -144,20 +144,26 @@ half its travel; a step of less than 0.001 m sends no goal. Each asks
 the time its travel takes at `max_velocity`, at most 60. When a goal completes
 and the step is still held, the next goes from the new measured position. When
 the step is released, when the page goes silent for 0.25 s, and when its
-socket closes, the node cancels the running goal. A goal the lift's node
-refuses (`leader_streaming` while this panel drives the base,
-`precondition_failed` while the base moves), one that fails, one that another
-caller ends, such as a robot stop, one that reaches the last step in its
-direction, and a press with no step left that way stop the held step: nothing
-more goes until it is released.
+socket closes, the node cancels the running goal. The lift's node refuses a
+`move_lift` while a leader of `drive_link` streams to the base, until 0.5 s
+pass after its last setpoint arrives. So a step held while this panel drives
+the base, or within 0.5 s and one step of the node's drive loop of its last
+setpoint, a zero of its release burst included, waits, and its goal goes once
+those pass while the step is still held: the step of the loop covers the
+setpoint's way to the base. A goal the lift's node refuses (`leader_streaming`
+while another leader drives the base, `precondition_failed` while the base
+moves), one that fails, one that another caller ends, such as a robot stop, one
+that reaches the last step in its direction, and a press with no step left
+that way stop the held step: nothing more goes until it is released.
 
 The card's line says how the steps go: the target of the goal that runs,
 that the lift stops, that it stands at its highest or lowest step, each
 refusal, failure and end with why, until the next press, and, while a step is
 held and no goal goes, that the panel reaches no lift (its `lift_state` or
 `lift_motion` slot vacant), that it reads the lift's description, that the
-description cannot be read, with why, or that the lift does not report (no
-`lift_states` within 0.5 s, `lift_state`'s bound of silence).
+description cannot be read, with why, that the lift does not report (no
+`lift_states` within 0.5 s, `lift_state`'s bound of silence), or that the step
+waits for 0.5 s to pass after this panel's last setpoint to the base.
 
 ## Build
 

@@ -37,7 +37,7 @@ use crate::owner::Feedback;
 /// How often the task reads the node's clock, in wall time: a fifth of a stream step, so a
 /// setpoint leaves within 0.01 s of its step on a clock that runs at the wall's rate or
 /// slower.
-const CLOCK_POLL: Duration = Duration::from_millis(10);
+pub const CLOCK_POLL: Duration = Duration::from_millis(10);
 /// How long the lift's node may take to answer a goal, a cancel or a describe_lift (wall
 /// time): a round trip on the mesh, as xr_commander bounds its goal sends and cancels.
 const LIFT_ANSWER: Duration = Duration::from_secs(2);
