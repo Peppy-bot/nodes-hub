@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use control_core::robot_leases::{HALTED, LeaseEventKind};
 use peppygen::NodeRunner;
 use peppygen::consumed_actions::fleet::lease;
 use peppygen::consumed_services::fleet::{check_move, close, open, release, take};
@@ -13,28 +14,6 @@ use tokio::sync::broadcast;
 use crate::Fault;
 use crate::engine::failure::RESOURCE_UNAVAILABLE;
 use crate::fleet::DAEMON_TIMEOUT;
-
-/// What an event of the lease goal tells: an offer to the director and its
-/// end, and the end or the give-back of a lease of the director.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LeaseEventKind {
-    Offer,
-    OfferEnd,
-    LeaseEnd,
-    LeaseBack,
-}
-
-impl LeaseEventKind {
-    fn parse(event: &str) -> Option<LeaseEventKind> {
-        match event {
-            "offer" => Some(LeaseEventKind::Offer),
-            "offer_end" => Some(LeaseEventKind::OfferEnd),
-            "lease_end" => Some(LeaseEventKind::LeaseEnd),
-            "lease_back" => Some(LeaseEventKind::LeaseBack),
-            _ => None,
-        }
-    }
-}
 
 /// An event of the lease goal, of `robot`, with its cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,9 +31,6 @@ pub struct Refused {
     pub halted: bool,
     pub message: String,
 }
-
-/// The kind of failure the daemon gives while the stack is halted.
-const HALTED: &str = "halted";
 
 /// The lease holder of the director.
 pub struct Leases {
@@ -87,12 +63,12 @@ impl Leases {
         });
         tokio::spawn(async move {
             while let Ok(feedback) = goal.on_next_feedback_message().await {
-                let Some(kind) = LeaseEventKind::parse(&feedback.event) else {
-                    tracing::warn!(
-                        "the lease goal gave the event `{}`, which the director does not know",
-                        feedback.event
-                    );
-                    continue;
+                let kind = match LeaseEventKind::parse(&feedback.event) {
+                    Ok(kind) => kind,
+                    Err(unknown) => {
+                        tracing::warn!("the lease goal of the director: {unknown}");
+                        continue;
+                    }
                 };
                 let _ = events.send(LeaseEvent {
                     kind,
