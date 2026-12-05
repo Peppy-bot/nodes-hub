@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 use chain_kinematics::nalgebra::{Isometry3, Vector3};
 use control_core::geometry::pose_arrays;
 use control_core::robot_tree::MOBILE_ROBOT_FRAME;
+use frame_tree::Stamp;
 use peppygen::exposed_actions::motion_planning::plan_cartesian_path::GoalWaypointsItem;
 use peppygen::exposed_actions::motion_planning::plan_joint_path::{
     GoalArmsItem, GoalGoalJointConstraintsItem, GoalGoalPositionConstraintsItem,
@@ -40,8 +41,8 @@ use common::mobile_base::on_a_mobile_base;
 use common::{
     ARM_DOF, Ended, LEFT, OPENARM_V2, PLANNING_TIME_S, RIGHT, TIMEOUT, arms, at_ms,
     bundled_description, check, left_elbow, left_path, left_ready, looking_at, move_frame,
-    move_frame_since, next_map_where, over_the_table, parameters, plan, plan_to, publish_arms,
-    refused_naming, render, right_ready, robot_frame, start_described_with_camera,
+    move_frame_since, next_map_where, over_the_table, parameters, plan, plan_to, poll_until,
+    publish_arms, refused_naming, render, right_ready, robot_frame, start_described_with_camera,
     start_with_camera, start_without_camera, start_without_the_rig, table_across, take_frame,
     tree_start, under_the_table,
 };
@@ -595,20 +596,19 @@ async fn standing_since(mocks: &Mocks, at: SystemTime, start: SystemTime) -> pep
 /// The ids of the attached objects get_planning_scene answers once it answers no object no link
 /// carries. The timeout only bounds a test that fails.
 async fn attached_once_the_free_objects_drop(harness: &Harness) -> Vec<String> {
-    for _ in 0..TIMEOUT.as_secs() {
+    poll_until("the objects no link carries never dropped", async || {
         let scene = get_planning_scene::poll(harness, TIMEOUT)
             .await
             .expect("the scene");
-        if scene.objects.is_empty() {
-            return scene
+        scene.objects.is_empty().then(|| {
+            scene
                 .attached_objects
                 .into_iter()
                 .map(|object| object.id)
-                .collect();
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("the objects no link carries never dropped");
+                .collect()
+        })
+    })
+    .await
 }
 
 // On a robot with a mobile base, a new start of `odom` to its robot frame on the transforms link
@@ -653,10 +653,11 @@ async fn a_new_start_of_the_odometry_drops_the_free_objects_and_waits_for_a_fram
     standing_since(&mocks, at_ms(500), restart).await?;
     assert_eq!(attached_once_the_free_objects_drop(&harness).await, ["cup"]);
     let refused = refused_naming(&harness, "the odometry started over").await;
+    let restarted = Stamp::from_time(restart).expect("a stamp");
     assert!(
         refused
             .message
-            .contains(&format!("the odometry started over at {restart:?}")),
+            .contains(&format!("the odometry started over at {restarted}")),
         "{refused}"
     );
     standing_since(&mocks, at_ms(600), restart).await?;

@@ -15,7 +15,7 @@ use peppygen::paired_topics::leader_base::drive_states;
 use crate::generated::Generated;
 use crate::transforms;
 
-control_core::messaging!(pub Peppy);
+control_core::messaging!(Peppy);
 
 base_control_core::base_port! {
     messaging: Peppy,
