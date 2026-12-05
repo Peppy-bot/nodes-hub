@@ -13,7 +13,7 @@ pub mod tree;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use control_core::latched_log::LatchedLog;
 use frame_tree::FrameName;
@@ -161,13 +161,7 @@ async fn ask_robot_frame(runner: &NodeRunner) -> Result<FrameName, String> {
         .map_err(|e| format!("describe_sensors gives a robot_frame: {e}"))
 }
 
-/// Now, on the node's clock: the simulation's under `--clock simulation`. An error
-/// until the clock is ready, such as before the simulation's first tick.
-pub fn node_now() -> Result<SystemTime, String> {
-    peppygen::clock::now_ns()
-        .map(|nanoseconds| UNIX_EPOCH + Duration::from_nanos(nanoseconds))
-        .map_err(|e| format!("the node's clock: {e}"))
-}
+control_core::clock_now!();
 
 /// A future that ends when the node stops, holding no borrow of `runner`.
 pub fn stopped(runner: &NodeRunner) -> impl Future<Output = ()> + Send + 'static {

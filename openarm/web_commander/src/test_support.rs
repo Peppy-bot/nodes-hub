@@ -1,7 +1,8 @@
 //! Fixtures the unit tests share: the arms by place, a bundled description, the
-//! v2 arm models, the gesture roster baked from them once, the production jog
-//! caps, the tests' governor controls, a state built from both, a motor health
-//! reading at a given level, and the error of a result poll that timed out.
+//! v2 arm models, botshare's platform by its model id, the gesture roster baked from
+//! the v2 models once, the production jog caps, the tests' governor controls, a state
+//! built from both, a motor health reading at a given level, and the error of a result
+//! poll that timed out.
 
 use std::sync::OnceLock;
 
@@ -18,6 +19,9 @@ use crate::state::{GovernorSettings, HealthLevel, MotorHealthReading, UiState};
 pub(crate) const LEFT: ArmId = ArmId::new(0);
 /// The arm `robot::LIMBS` names second, right_arm.
 pub(crate) const RIGHT: ArmId = ArmId::new(1);
+
+/// botshare's platform: two OpenArm arms on its lift, on a mobile base.
+pub(crate) const PLATFORM: &str = "botshare_openarm_v2";
 
 /// The bundled model `model`, held to this node's arms.
 pub fn driven(model: &str) -> Driven<ARM_DOF, ARMS> {

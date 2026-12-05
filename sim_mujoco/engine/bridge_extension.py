@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 # pylint: disable=C0413
 """MujocoBridgeExtension owns the physics tick of the scene. Each step it
-applies the latest setpoint of every limb and base of every robot standing,
-clamps the integral of each wheel's rate loop, advances physics, and
-(throttled to state_rate_hz) publishes MuJoCo's own clock followed by the
-measured joint, gripper and wheel state it stamps and each robot's record on
+applies the latest setpoint of every limb, base and lift of every robot
+standing, clamps the integral of each wheel's rate loop, holds the weight
+each lift carries on its slide, advances physics, and (throttled to
+state_rate_hz) publishes MuJoCo's own clock followed by the measured joint,
+gripper, wheel and lift state it stamps and each robot's record on
 object_state under the same stamp, records where each robot that rolls
 stands, and sweeps the lidars of the robots standing against the geometry
 the step computed (exts.lidar_sensor).
 
-Every robot is driven through its own limb and base pairs and publishes its
-state back on them. A base's wheels run at the rates of its pair's latest
-setpoint, and at rate 0 while it holds none; once a reading of the pairs
-finds that pair gone, or the setpoint outlives its leader's window on the
-engine's clock, they are held where they stand, the integral of each wheel's
-rate loop cleared (sim_robot_core.setpoints). A robot's joints, actuators,
+Every robot is driven through its own limb, base and lift pairs and
+publishes its state back on them. A lift's slide runs its servo, the target
+moving toward the latest setpoint at no more than the lift's top speed from
+where the slide stands on the first step of each scene (exts.lift_drive). A
+base's wheels run at the rates of its pair's latest setpoint, and at rate 0
+while it holds none; once a reading of the pairs finds that pair gone, or
+the setpoint outlives its leader's window on the engine's clock, they are
+held where they stand, the integral of each wheel's rate loop cleared
+(sim_robot_core.setpoints). A robot's joints, actuators,
 cameras and bodies carry its own prefix in the scene, which is what tells one
 robot's limbs and lidars from another's when two robots of the same model
 stand together.
@@ -30,7 +34,7 @@ from dataclasses import dataclass, field
 from control_core_py.geometry import normalized, rotate, xyzw_of_wxyz
 from sim_robot_core.cameras import FramePacer
 from sim_robot_core.object_state import RobotRecord
-from sim_robot_core.setpoints import MAX_VALUE
+from sim_robot_core.setpoints import MAX_VALUE, LiftCommand, lift_command
 from sim_robot_core.world import rolled_placement
 from robot_description_py import FingerSpan
 
@@ -40,6 +44,7 @@ from exts import (
     MujocoCameraSensor,
     MujocoGripperSensor,
     MujocoLidarSensor,
+    MujocoLiftDrive,
     MujocoWheelDrive,
     home_inertia,
 )
@@ -64,9 +69,9 @@ class CarriedSensors:
 class _RobotLimbs:
     """One standing robot's own views of the scene: the actuators its limbs
     are driven through, the sensor each gripper is read from, the span each
-    finger travels, the rate loops of its base's wheels, where its joints sit
-    in the scene's state, and where the free joint of a robot that rolls
-    does."""
+    finger travels, the rate loops of its base's wheels, the servo of its
+    lift's slide with the command it ran last, where its joints sit in the
+    scene's state, and where the free joint of a robot that rolls does."""
 
     def __init__(self, robot: Robot, model, data) -> None:
         self.robot = robot
@@ -91,8 +96,8 @@ class _RobotLimbs:
         # Last force limit written per gripper, so the cap is not re-sent per
         # tick.
         self.applied_effort: dict[str, float] = {}
-        # The arms whose setpoint's control lies past what MuJoCo holds, each
-        # warned of once until a setpoint of it fits.
+        # The arms and the lift whose setpoint's control lies past what MuJoCo
+        # holds, each warned of once until a setpoint of it fits.
         self.refusing: set[str] = set()
         # Where each joint of this robot sits in the scene's joint order.
         self.joint_index: dict[str, int] = {}
@@ -100,6 +105,16 @@ class _RobotLimbs:
         # for a robot without a base.
         wheels = [self.scene_name(joint) for joint in self.entry.wheel_joints()]
         self.wheels = MujocoWheelDrive(model, data, wheels) if wheels else None
+        # The slide of its lift; none for a robot without a lift.
+        lift = self.entry.lift
+        self.lift = (
+            None
+            if lift is None
+            else MujocoLiftDrive(model, data, self.scene_name(lift.joint), lift.max_effort)
+        )
+        # The command the lift's servo ran on the last step this scene took,
+        # none before its first: the target starts where the slide stands.
+        self.lift_command: LiftCommand | None = None
         # Where the free joint a robot that rolls hangs on sits in qpos and
         # in qvel.
         self.free_qpos: int | None = None
@@ -160,6 +175,8 @@ class _RobotLimbs:
             self.finger_spans[gripper.name] = list(gripper.spans)
         if self.wheels is not None:
             self.wheels.setup()
+        if self.lift is not None:
+            self.lift.setup()
         if self.robot.known.rolls:
             import mujoco  # pylint: disable=C0415
 
@@ -193,11 +210,12 @@ class _RobotLimbs:
         )
 
     def fits(self, arm: str, controls: dict[int, float]) -> bool:
-        """Whether the controls a setpoint of `arm` gives its actuators, with
-        the feedforward of its velocities, are each a number from -MAX_VALUE
-        to MAX_VALUE, which MuJoCo holds. One past it drops the setpoint, as
-        one that is not a number is dropped, and the arm holds the setpoint
-        before it; the log names the arm once, until a setpoint of it fits."""
+        """Whether the controls a setpoint of `arm`, an arm or the lift, gives
+        its actuators, with the feedforward of its velocities, are each a
+        number from -MAX_VALUE to MAX_VALUE, which MuJoCo holds. One past it
+        drops the setpoint, as one that is not a number is dropped, and the
+        part holds the setpoint before it; the log names the part once, until
+        a setpoint of it fits."""
         beyond = [ctrl for ctrl in controls.values() if not abs(ctrl) <= MAX_VALUE]
         if not beyond:
             self.refusing.discard(arm)
@@ -262,7 +280,8 @@ class _RobotLimbs:
         """Puts this robot in the posture its model starts in, and holds it
         there: the joints are placed and the actuator of each joint one drives
         targets the same position, so the arm stands still until its first
-        setpoint. A finger an equality couples to another has no actuator."""
+        setpoint, and its lift's servo holds the slide where it stands. A
+        finger an equality couples to another has no actuator."""
         import mujoco  # pylint: disable=C0415
 
         posture = self.entry.start_posture
@@ -273,6 +292,8 @@ class _RobotLimbs:
         self.actuator.write_targets(
             {joint: position for joint, position in placed.items() if self.actuator.drives(joint)}
         )
+        if self.lift is not None:
+            self.lift.hold()
 
     def teardown(self) -> None:
         self.actuator.teardown()
@@ -422,6 +443,9 @@ class MujocoBridgeExtension:
                 limbs.wheels.drive(stopped if setpoint is None else setpoint.velocities)
                 limbs.wheels.clamp_integrals()
 
+            if limbs.lift is not None:
+                self._drive_lift(limbs)
+
             for gripper in limbs.entry.grippers:
                 setpoint = setpoints.gripper(robot, gripper.name)
                 if setpoint is None:
@@ -441,6 +465,31 @@ class MujocoBridgeExtension:
                     {name: span.position_at(setpoint.opening) for name, span in driven}
                 )
 
+    def _drive_lift(self, limbs: _RobotLimbs) -> None:
+        """Holds the weight the robot's lift carries on its slide, and runs
+        its servo on the command its latest setpoint gives for this step: the
+        target slewed at the lift's top speed over the scene's timestep from
+        the last command, or from where the slide stands on this scene's
+        first, with the setpoint's velocity fed forward. A lift no setpoint
+        reached holds where its servo stands; one whose control does not fit
+        holds the command before it."""
+        limbs.lift.carry_weight()
+        lift = limbs.entry.lift
+        setpoint = self._io.setpoints.lift(limbs.robot.instance, lift.name)
+        if setpoint is None:
+            return
+        command = lift_command(
+            lift,
+            setpoint,
+            float(self._model.opt.timestep),
+            limbs.lift_command,
+            limbs.lift.position(),
+        )
+        controls = limbs.lift.controls(command)
+        if limbs.fits(lift.name, controls):
+            limbs.actuator.write_controls(controls)
+            limbs.lift_command = command
+
     def _publish_state(self) -> None:
         states = self._articulation.get_joint_states()
         for limbs in self._limbs.values():
@@ -453,6 +502,12 @@ class MujocoBridgeExtension:
                 if limbs.wheels is not None:
                     self._io.publish_base_states(
                         robot, *limbs.measured(states, limbs.entry.wheel_joints())
+                    )
+                if limbs.lift is not None:
+                    self._io.publish_lift_states(
+                        robot,
+                        limbs.entry.lift.name,
+                        *limbs.measured(states, limbs.entry.lift_joints()),
                     )
 
             for name, sensor in limbs.gripper_sensors.items():

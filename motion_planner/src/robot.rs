@@ -1,14 +1,15 @@
 //! The robot the planner plans for, as the robot_identity of its initializer describes it:
 //! its arms, each an arm group of the description's SRDF, with the limits limb_motion
-//! enforces, as a plan checks them, the links describe_arms names, the body fixed around
-//! the arms, and the robot's own body. The planner's libraries fix an arm's joint count
-//! and the robot's arm count when they compile, so the planner builds the model of a
-//! description at the shape of its arms, which robot_description's `on_shape` picks.
+//! enforces, as a plan checks them, the links describe_arms names, the lift that carries
+//! the arms' bases on a robot whose arms ride one, the body around the arms, and the
+//! robot's own body. The planner's libraries fix an arm's joint count and the robot's arm
+//! count when they compile, so the planner builds the model of a description at the shape
+//! of its arms, which robot_description's `on_shape` picks.
 
 use std::collections::HashMap;
 
 use chain_kinematics::nalgebra::{Isometry3, Vector3};
-use chain_kinematics::{ChainSpec, JointKind, JointSelection, Tree};
+use chain_kinematics::{BaseFrame, Chain, ChainSpec, Joint, JointKind, JointSelection, Tree};
 use collision_geometry::chain::{BodyGeometry, CarriedPart, ChainGeometry, Rider, RiderBody};
 use frame_tree::{FrameName, FrameNameError};
 use motion_planning_core::{Arm, RiderOffTheArm};
@@ -17,6 +18,7 @@ use self_collision_model::{CollisionError, SelfCollisionModel};
 
 use crate::fingers::{FingerFault, riders_of_the_arms};
 use crate::own_body::OwnBody;
+use crate::request::listed;
 
 /// The axis of an arm's grasp frame along which its gripper approaches an item: the grasp
 /// link's +z, which points from the grasp point away from the hand, as robot_description's
@@ -39,7 +41,8 @@ pub struct ArmModel<const N: usize> {
     pub gripper_name: String,
     /// The arm's chain from its base link to its grasp point, with the joint limits
     /// limb_motion enforces, and the collision pieces of its links. Its chain gives the
-    /// grasp-point pose limb_state reports.
+    /// grasp-point pose limb_state reports, and its mount the joints that carry its base:
+    /// fixed joints alone, or the robot's lift.
     pub geometry: ChainGeometry<N>,
     /// The arm's joints, in limb_state's order.
     pub joint_names: Vec<String>,
@@ -56,14 +59,49 @@ pub struct ArmModel<const N: usize> {
     pub gripper_links: Vec<String>,
 }
 
+impl<const N: usize> ArmModel<N> {
+    /// Where the arm's base stands with the robot's lift at `lift`, none on a robot whose
+    /// arms ride no lift: the frame of every pose the node reads off the arm's chain. A base
+    /// the lift carries stands where the lift's position puts it, and one that fixed joints
+    /// alone carry where they hold it.
+    ///
+    /// # Panics
+    ///
+    /// When the lift carries the arm's base and `lift` holds no position: a measurement
+    /// holds the lift's position on every robot whose arms ride a lift.
+    pub fn base_at(&self, lift: Option<f64>) -> BaseFrame {
+        let chain = self.geometry.chain();
+        let positions: &[f64] = if chain.mount().joints().next().is_some() {
+            lift.as_slice()
+        } else {
+            &[]
+        };
+        chain
+            .base_frame_at(positions)
+            .expect("a base the lift carries takes its position, and one fixed joints carry none")
+    }
+}
+
+/// Where each arm of `arms` stands with the robot's lift at `lift`, none on a robot whose
+/// arms ride no lift ([`ArmModel::base_at`]).
+pub fn bases_at<const N: usize, const K: usize>(
+    arms: &PerArm<ArmModel<N>, K>,
+    lift: Option<f64>,
+) -> PerArm<BaseFrame, K> {
+    PerArm::from_fn(|arm| arms[arm].base_at(lift))
+}
+
 /// A robot's model, of `K` arms of `N` joints, `D` in all.
 pub struct RobotModel<const N: usize, const D: usize, const K: usize> {
     /// The robot frame: the URDF's root link, where the arms and the body are placed.
     pub frame: FrameName,
     pub arms: PerArm<ArmModel<N>, K>,
-    /// The links fixed around the arms.
+    /// The links around the arms: those fixed to the root, and those the lift carries.
     pub body: BodyGeometry,
     pub own: OwnBody<N, K>,
+    /// The joint of the lift that carries the arms' bases, the one prismatic joint above
+    /// them, as lift_state names a lift; none where fixed joints alone carry every base.
+    pub lift_joint: Option<String>,
 }
 
 /// Why a robot's model cannot be built.
@@ -78,10 +116,20 @@ pub enum ModelError {
     #[error("a finger of the robot's own body: {0}")]
     Finger(#[from] FingerFault),
     #[error(
-        "{arm} starts at {base}, which a moving joint carries; the planner plans arms whose \
-         base stands fixed to the robot's root"
+        "{arm} starts at {base}, which moves on {}; the planner plans arms whose base stands \
+         fixed to the robot's root or rides its lift, one prismatic joint",
+        listed(.joints.as_slice(), "and")
     )]
-    MovingBase { arm: String, base: String },
+    MovingBase {
+        arm: String,
+        base: String,
+        joints: Vec<String>,
+    },
+    #[error(
+        "the arms' bases ride {}; the planner plans the arms of a robot with one lift",
+        listed(.joints.as_slice(), "and")
+    )]
+    Lifts { joints: Vec<String> },
     #[error("{gripper} moves no finger; the planner plans grippers that move one or more")]
     NoFinger { gripper: String },
     #[error(
@@ -106,8 +154,9 @@ pub enum ModelError {
 
 /// The model of the robot `description` describes, of `K` arms of `N` joints, `D` in all,
 /// its collision meshes read from `meshes_dir`. Each arm's chain runs from its base link to
-/// its grasp link over its joints, with the URDF's limits. A finger of the self model that
-/// rides no joint of its arm stops the model.
+/// its grasp link over its joints, with the URDF's limits, its base fixed to the root or
+/// on the robot's lift, and the body holds the links fixed to the root and those the lift
+/// carries. A finger of the self model that rides no joint of its arm stops the model.
 ///
 /// # Panics
 ///
@@ -124,11 +173,26 @@ pub fn model<const N: usize, const D: usize, const K: usize>(
     );
     let arms = PerArm::from_fn(|id| arm_model(description, meshes_dir, id, &described[id.place()]))
         .transpose()?;
-    let body = BodyGeometry::from_urdf(description.urdf(), meshes_dir)?;
     let own = OwnBody {
         model: SelfCollisionModel::from_description(description, meshes_dir)?,
     };
-    built(arms, body, own)
+    let mount_joints = own.model.mount_joints();
+    let lift_joint = lift_of(mount_joints)?;
+    let body = BodyGeometry::from_urdf(description.urdf(), meshes_dir, mount_joints)?;
+    built(arms, body, own, lift_joint)
+}
+
+/// The joint of the lift that carries the arms' bases, of `mount_joints`, every joint that
+/// carries one: none where fixed joints alone carry every base. Bases on two joints or more
+/// are refused, naming them: a robot has at most one lift.
+fn lift_of(mount_joints: &[String]) -> Result<Option<String>, ModelError> {
+    match mount_joints {
+        [] => Ok(None),
+        [lift] => Ok(Some(lift.clone())),
+        joints => Err(ModelError::Lifts {
+            joints: joints.to_vec(),
+        }),
+    }
 }
 
 /// The model of `arm`, at `id` among the arms of `description`.
@@ -149,7 +213,8 @@ fn arm_model<const N: usize>(
         },
     )?;
     let tree = geometry.chain().tree();
-    stands_fixed(tree, arm)?;
+    stands_fixed_or_rides_a_lift(geometry.chain(), arm)?;
+    one_link_fingers(tree, arm)?;
     let closing_axis = closing_axis(tree, arm)?;
     Ok(ArmModel {
         id,
@@ -165,16 +230,26 @@ fn arm_model<const N: usize>(
     })
 }
 
-/// Refuses an arm whose base a moving joint carries, or whose gripper has a finger that
-/// carries another moving link.
-fn stands_fixed(tree: &Tree, arm: &robot_description::Arm) -> Result<(), ModelError> {
-    let root = tree.root();
-    if tree.link(root).name != arm.base_link && tree.fixed_path_to(root, &arm.base_link).is_none() {
-        return Err(ModelError::MovingBase {
+/// Refuses an arm of `chain` whose base moves on any joint above it but one prismatic
+/// joint, the lift it rides, naming every joint that moves it.
+fn stands_fixed_or_rides_a_lift<const N: usize>(
+    chain: &Chain<N>,
+    arm: &robot_description::Arm,
+) -> Result<(), ModelError> {
+    let moving: Vec<&Joint> = chain.mount().joints().collect();
+    match moving.as_slice() {
+        [] => Ok(()),
+        [lift] if matches!(lift.placement.kind, JointKind::Prismatic { .. }) => Ok(()),
+        joints => Err(ModelError::MovingBase {
             arm: arm.name.clone(),
             base: arm.base_link.clone(),
-        });
+            joints: joints.iter().map(|joint| joint.name.clone()).collect(),
+        }),
     }
+}
+
+/// Refuses an arm whose gripper has a finger that carries another moving link.
+fn one_link_fingers(tree: &Tree, arm: &robot_description::Arm) -> Result<(), ModelError> {
     for finger in &arm.gripper.fingers {
         let link = tree
             .link_index(&finger.link)
@@ -259,12 +334,13 @@ fn frame_axis(direction: &Vector3<f64>) -> Option<&'static str> {
     .map(|(name, _)| name)
 }
 
-/// The robot of `arms`, `body` and `own`, its frame the root of the first arm's URDF. A
-/// finger of `own` that does not fit its arm stops the model.
+/// The robot of `arms`, `body`, `own` and the lift on `lift_joint`, its frame the root of
+/// the first arm's URDF. A finger of `own` that does not fit its arm stops the model.
 fn built<const N: usize, const D: usize, const K: usize>(
     arms: PerArm<ArmModel<N>, K>,
     body: BodyGeometry,
     own: OwnBody<N, K>,
+    lift_joint: Option<String>,
 ) -> Result<RobotModel<N, D, K>, ModelError> {
     let fingers = riders_of_the_arms(&own, &arms)?;
     for (arm, fingers) in arms.iter().zip(fingers.iter()) {
@@ -279,12 +355,17 @@ fn built<const N: usize, const D: usize, const K: usize>(
         arms,
         body,
         own,
+        lift_joint,
     })
 }
 
-/// Refuses a finger of `fingers` that rides no joint of `arm`, naming the finger.
+/// Refuses a finger of `fingers` that rides no joint of `arm`, naming the finger. The check
+/// reads which link of the arm carries each finger, wherever the arm's base stands, so it
+/// stands the base where the URDF puts it with every joint at zero, as `closing_axis` reads
+/// the gripper.
 fn on_the_arm<const N: usize>(arm: &ArmModel<N>, fingers: &[Rider]) -> Result<(), RiderOffTheArm> {
-    Arm::new(&arm.name, &arm.geometry)
+    let at_zero = BaseFrame::new(arm.geometry.chain().mount().pose_with(|_| 0.0));
+    Arm::new(&arm.name, &arm.geometry, &at_zero)
         .riding(fingers)
         .map(|_| ())
 }
@@ -316,7 +397,7 @@ fn with_pieces<const N: usize>(geometry: &ChainGeometry<N>, links: Vec<String>) 
 fn moved_by<const N: usize>(geometry: &ChainGeometry<N>, joint: usize) -> Vec<String> {
     let chain = geometry.chain();
     let tree = chain.tree();
-    let link = chain.at(&[0.0; N]).link_name(joint).to_string();
+    let link = chain.link_name(joint).to_string();
     let index = tree
         .link_index(&link)
         .expect("a link of the chain is a link of its tree");
@@ -335,7 +416,9 @@ pub(crate) mod tests {
 
     use std::sync::LazyLock;
 
+    use chain_kinematics::Mount;
     use chain_kinematics::nalgebra::Point3;
+    use collision_geometry::chain::Padding;
     use robot_description::{OnShape, on_shape};
 
     /// The description `robot_description` bundles as `id`, edited by `urdf` and `srdf`,
@@ -377,6 +460,57 @@ pub(crate) mod tests {
         ) -> Result<RobotModel<N, D, K>, ModelError> {
             model(&self.description, self.meshes_dir())
         }
+    }
+
+    /// The joint of the lift that [`lifted_so101`] stands SO-101's arm on.
+    pub(crate) const SO101_LIFT: &str = "lift_joint";
+
+    /// The positions of that lift the tests stand the arm at (m): its lower limit, its
+    /// middle and its upper limit.
+    pub(crate) const SO101_LIFT_POSITIONS: [f64; 3] = [0.0, 0.175, 0.35];
+
+    /// SO-101's URDF `urdf` with its base link on a lift: carried up from a column, the
+    /// URDF's new root, by [`SO101_LIFT`], a prismatic joint along the column's z from the
+    /// first of [`SO101_LIFT_POSITIONS`] to the last.
+    fn on_a_lift(urdf: &str) -> String {
+        let [lowest, .., highest] = SO101_LIFT_POSITIONS;
+        urdf.replace(
+            "</robot>",
+            &format!(
+                r#"<link name="column"/>
+                   <joint name="{SO101_LIFT}" type="prismatic">
+                     <parent link="column"/><child link="base_link"/>
+                     <axis xyz="0 0 1"/>
+                     <limit lower="{lowest}" upper="{highest}" effort="100" velocity="0.05"/>
+                   </joint>
+                 </robot>"#
+            ),
+        )
+    }
+
+    /// SO-101 on a lift ([`on_a_lift`]), its SRDF as bundled.
+    pub(crate) fn lifted_so101() -> Described {
+        Described::edited("so101", on_a_lift, str::to_string)
+    }
+
+    /// The middle of the first piece of `link` of SO-101 on a lift, whose own body is `own`,
+    /// as its self model places it with the arm at `q` and the lift at `lift`.
+    pub(crate) fn piece_middle(
+        own: &OwnBody<5, 1>,
+        q: &[f64; 5],
+        lift: f64,
+        link: &str,
+    ) -> Point3<f64> {
+        let mut own = own.clone();
+        own.set_lift(Some(lift));
+        let (_, pieces) = own
+            .model
+            .pieces_in_root(&[*q])
+            .expect("finite joint positions")
+            .into_iter()
+            .find(|(name, _)| *name == link)
+            .unwrap_or_else(|| panic!("the self model holds {link}"));
+        pieces[0].pose() * pieces[0].hull().center()
     }
 
     /// The posture `name` of `arm` of the bundled description `id`, as its SRDF gives it.
@@ -461,7 +595,8 @@ pub(crate) mod tests {
     /// limb_state's order, its links from the first joint's down, the grasp link among them,
     /// and its gripper's links, the links of those the last joint moves that have collision
     /// pieces, which the grasp frame's link has none of; and the body is every link with
-    /// collision pieces fixed to the root.
+    /// collision pieces fixed to the root, or that the lift alone moves on a model whose arms
+    /// ride one.
     struct EachArmIsItsDescriptions<'d> {
         id: &'d str,
         described: &'d Described,
@@ -496,10 +631,17 @@ pub(crate) mod tests {
             }
             let tree = model.arms[ArmId::new(0)].geometry.chain().tree();
             for link in model.body.link_names() {
-                let root = tree.root();
+                let index = tree
+                    .link_index(link)
+                    .expect("a body link is a link of the URDF");
+                let moved_on: Vec<String> = Mount::of(tree, index)
+                    .joints()
+                    .map(|joint| joint.name.clone())
+                    .collect();
                 assert!(
-                    tree.link(root).name == link || tree.fixed_path_to(root, link).is_some(),
-                    "{id}: {link} stands fixed to the root"
+                    moved_on.is_empty() || moved_on.as_slice() == model.lift_joint.as_slice(),
+                    "{id}: {link} stands fixed to the root or on the lift alone, not on \
+                     {moved_on:?}"
                 );
             }
         }
@@ -590,21 +732,150 @@ pub(crate) mod tests {
         );
     }
 
-    // An arm whose chain starts at a link a moving joint carries is refused.
+    // An arm whose chain starts at a link that a joint other than one prismatic joint moves
+    // is refused, naming every joint that moves it: SO-101's arm from its shoulder link,
+    // which its pan joint turns, and, on a lift, which the lift and the pan joint move.
     #[test]
     fn an_arm_on_a_moving_base_is_refused() {
-        let riding = Described::edited("so101", str::to_string, |srdf| {
+        let from_the_shoulder = |srdf: &str| {
             without_states(srdf, "arm")
                 .replace("base_link=\"base_link\"", "base_link=\"shoulder_link\"")
-        });
-        let error = match riding.model::<4, 4, 1>() {
+        };
+        let refused = |described: Described| match described.model::<4, 4, 1>() {
+            Ok(_) => panic!("the model builds"),
+            Err(error) => error.to_string(),
+        };
+        let rule = "the planner plans arms whose base stands fixed to the robot's root or rides \
+                    its lift, one prismatic joint";
+        assert_eq!(
+            refused(Described::edited(
+                "so101",
+                str::to_string,
+                from_the_shoulder
+            )),
+            format!("arm starts at shoulder_link, which moves on shoulder_pan; {rule}")
+        );
+        assert_eq!(
+            refused(Described::edited("so101", on_a_lift, from_the_shoulder)),
+            format!(
+                "arm starts at shoulder_link, which moves on {SO101_LIFT} and shoulder_pan; \
+                 {rule}"
+            )
+        );
+    }
+
+    // Arms that ride two lifts, one each, are refused, naming both: OpenArm v2 with each
+    // arm's mount on a prismatic joint of its own.
+    #[test]
+    fn arms_on_two_lifts_are_refused() {
+        let mounts = [
+            "openarm_left_base_link_mount_joint",
+            "openarm_right_base_link_mount_joint",
+        ];
+        let on_two_lifts = Described::edited(
+            "openarm_v2",
+            |urdf| {
+                mounts.iter().fold(urdf.to_string(), |urdf, mount| {
+                    urdf.replace(
+                        &format!(r#"<joint name="{mount}" type="fixed">"#),
+                        &format!(
+                            r#"<joint name="{mount}" type="prismatic">
+                                 <axis xyz="0 0 1"/>
+                                 <limit lower="0" upper="0.1" effort="1" velocity="1"/>"#
+                        ),
+                    )
+                })
+            },
+            str::to_string,
+        );
+        let error = match on_two_lifts.model::<ARM_DOF, DUAL_DOF, ARMS>() {
             Ok(_) => panic!("the model builds"),
             Err(error) => error.to_string(),
         };
         assert_eq!(
             error,
-            "arm starts at shoulder_link, which a moving joint carries; the planner plans arms \
-             whose base stands fixed to the robot's root"
+            format!(
+                "the arms' bases ride {} and {}; the planner plans the arms of a robot with one \
+                 lift",
+                mounts[0], mounts[1]
+            )
+        );
+    }
+
+    // SO-101 on a lift builds: the lift's joint is the model's, the arm's base stands where
+    // the lift puts it, its grasp point rising with the lift at each position, and its base
+    // link rides in the body. SO-101 as bundled rides no lift, its base where fixed joints
+    // hold it.
+    #[test]
+    fn an_arm_on_a_lift_stands_where_the_lift_puts_its_base() {
+        let lifted = lifted_so101()
+            .model::<5, 5, 1>()
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(lifted.lift_joint.as_deref(), Some(SO101_LIFT));
+        assert!(
+            lifted.body.link_names().any(|link| link == "base_link"),
+            "the body holds the base link the lift carries"
+        );
+        let arm = &lifted.arms[ArmId::new(0)];
+        let chain = arm.geometry.chain();
+        let q = posture::<5>("so101", arm.id, robot_description::states::READY);
+        let lowest = chain.root_ee_pose(&arm.base_at(Some(0.0)), &q);
+        for lift in SO101_LIFT_POSITIONS {
+            let base = arm.base_at(Some(lift));
+            let up = Vector3::z() * lift;
+            assert!(
+                (base.base_in_root().translation.vector - up).norm() < 1e-12,
+                "the base at lift {lift}: {}",
+                base.base_in_root()
+            );
+            let raised = chain.root_ee_pose(&base, &q);
+            assert!(
+                (raised.translation.vector - lowest.translation.vector - up).norm() < 1e-12
+                    && raised.rotation.angle_to(&lowest.rotation) < 1e-12,
+                "the grasp point at lift {lift}: {raised} against {lowest}"
+            );
+        }
+        assert_eq!(SO101.lift_joint, None);
+        let fixed = &SO101.arms[ArmId::new(0)];
+        assert_eq!(
+            fixed.base_at(None),
+            fixed
+                .geometry
+                .chain()
+                .base_frame_at(&[])
+                .expect("SO-101's base stands on fixed joints")
+        );
+    }
+
+    // The body stands the links the lift carries where the lift holds them: the middle of a
+    // piece of SO-101's base link, as the self model places it at each position of the lift,
+    // lies inside the body placed there, and where it stands at the lift's lowest lies outside
+    // the body placed at its highest.
+    #[test]
+    fn the_body_rides_the_lift() {
+        let lifted = lifted_so101()
+            .model::<5, 5, 1>()
+            .unwrap_or_else(|error| panic!("{error}"));
+        let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
+        let base_middle = |lift: f64| piece_middle(&lifted.own, &[0.0; 5], lift, "base_link");
+        let holds = |lift: f64, point: &Point3<f64>| {
+            lifted
+                .body
+                .place(&[lift])
+                .expect("a position for the lift")
+                .mask(none)
+                .placed()
+                .contains(point)
+        };
+        for lift in SO101_LIFT_POSITIONS {
+            let point = base_middle(lift);
+            assert!(holds(lift, &point), "{point} at lift {lift}");
+        }
+        let [lowest, .., highest] = SO101_LIFT_POSITIONS;
+        let low = base_middle(lowest);
+        assert!(
+            !holds(highest, &low),
+            "{low}, the base link's at lift {lowest}, inside the body at lift {highest}"
         );
     }
 
@@ -674,8 +945,9 @@ pub(crate) mod tests {
                     .with_tool_link(&from.grasp_link)
                     .expect("the grasp link is the arm's tool");
             let bent = [0.3, 0.2, -0.4, 1.1, 0.5, -0.3, 0.7];
-            let planned = arm.geometry.chain().root_ee_pose(&bent);
-            let reported = closed_form.root_ee_pose(&bent);
+            let base = arm.base_at(None);
+            let planned = arm.geometry.chain().root_ee_pose(&base, &bent);
+            let reported = closed_form.root_ee_pose(&base, &bent);
             assert!(
                 (planned.translation.vector - reported.translation.vector).norm() < 1e-12
                     && planned.rotation.angle_to(&reported.rotation) < 1e-12,

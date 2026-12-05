@@ -68,8 +68,14 @@ def _gains(joints: int, **replaced) -> dict:
 
 
 class TestTheShippedEntries:
-    def test_the_engine_stands_the_four_models_it_has_an_entry_for(self):
-        assert IsaacModels.read().names() == ["botshare_base", "openarm_v1", "openarm_v2", "so101"]
+    def test_the_engine_stands_the_five_models_it_has_an_entry_for(self):
+        assert IsaacModels.read().names() == [
+            "botshare_base",
+            "botshare_openarm_v2",
+            "openarm_v1",
+            "openarm_v2",
+            "so101",
+        ]
 
     def test_an_openarm_v1_is_servoed_and_compensated_and_draws_no_head_camera(self):
         known = _world.known("openarm_v1")
@@ -108,6 +114,20 @@ class TestTheShippedEntries:
         assert (known.arm_gains, known.gripper_gains) == (None, None)
         assert (known.gravity_compensation, known.head_camera) == (False, False)
 
+    def test_botshare_openarm_v2_rolls_and_lifts_on_the_drives_its_stage_authors(self):
+        """Its entry names no gain: each wheel runs the rate loop its stage
+        authors, and the slide of its lift and each arm and finger joint the
+        servo its stage authors (test_botshare_openarm_v2_stage.py). Gravity
+        stays on every link, its base and its wheels among them, which grip
+        the floor by its weight."""
+        known = _world.known("botshare_openarm_v2")
+        assert known.stage == "botshare_openarm_v2/botshare_openarm_v2.usd"
+        assert (known.articulation_root, known.link_prims) == (".", {})
+        assert known.rolls and known.root_link == "base_footprint"
+        assert (known.entry.lift.name, known.entry.lift.joint) == ("lift", "lift_joint")
+        assert (known.arm_gains, known.gripper_gains) == (None, None)
+        assert (known.gravity_compensation, known.head_camera) == (False, False)
+
     def test_every_entry_is_the_shared_entry_of_the_same_model(self):
         models = IsaacModels.read()
         for name in models.names():
@@ -116,7 +136,10 @@ class TestTheShippedEntries:
     def test_an_unknown_model_says_what_the_engine_stands(self):
         with pytest.raises(
             ValueError,
-            match="unknown model 'openarm_v3': this engine stands botshare_base, openarm_v1, openarm_v2, so101",
+            match=(
+                "unknown model 'openarm_v3': this engine stands botshare_base, botshare_openarm_v2, openarm_v1, "
+                "openarm_v2, so101"
+            ),
         ):
             IsaacModels.read().of("openarm_v3", bundled("so101").description())
 
@@ -301,6 +324,27 @@ class TestGains:
             match=r"grippers of 1 fingers that move of their own, and the description's grippers have \[\]",
         ):
             stood("bare", bare, parse("bare", engine), {}, {}, "base_link")
+
+
+class TestGravityCompensation:
+    def test_a_robot_with_a_lift_is_refused_its_gravity_compensated(self):
+        """Its slide holds the weight it carries as a joint effort against
+        the stage's gravity."""
+        engine = {"stage": "platform.usd", "articulation_root": ".", "gravity_compensation": True}
+        with pytest.raises(
+            ModelEntryError,
+            match=r"models/botshare_openarm_v2\.json5: gravity_compensation is true, and the robot's lift "
+            r"'lift' holds the weight its slide carries as a joint effort against the stage's gravity: set "
+            r"gravity_compensation to false",
+        ):
+            stood(
+                "botshare_openarm_v2",
+                _entry("botshare_openarm_v2"),
+                parse("botshare_openarm_v2", engine),
+                {},
+                {},
+                "base_footprint",
+            )
 
 
 class TestDriveParams:

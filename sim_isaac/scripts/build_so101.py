@@ -22,8 +22,8 @@ rigid with. Where upstream and the description differ the description wins:
 each joint's limits are the URDF's, and the tool frame is the URDF's fixed
 joint that places the grasp link of the SRDF's arm, `gripper_frame_link`.
 
-CPU only: it needs the `mujoco`, `usd-core`, `numpy`, `robot_description_py`
-and `control_core_py` packages, no Isaac Sim.
+CPU only: it needs the `mujoco`, `usd-core`, `numpy`, `robot_description_py`,
+`control_core_py` and `sim_robot_core` packages, no Isaac Sim.
 
     python3 build_so101.py --release <staged release> --output <directory> \\
         --date <YYYY-MM-DD> [--archive <bundle.tar.gz>]
@@ -74,7 +74,7 @@ BUNDLE = Bundle(
     stage=STAGE_FILENAME,
     builder=Path(__file__),
     license="Apache-2.0",
-    upstream="",
+    upstreams=("",),
     changes=(
         "MuJoCo compiles so101.xml, as Waldo's catalogue holds it, and the stage "
         "is written from the compiled model: each body that carries a joint a link prim at its "

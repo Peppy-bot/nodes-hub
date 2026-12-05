@@ -9,7 +9,7 @@
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use v4l::buffer::Type;
 use v4l::capability::Flags;
@@ -46,13 +46,7 @@ const OVERFLOW_GID: u32 = 65534;
 /// runtime (the loopback integration tests) can use the wall clock directly.
 pub type TimestampSource = fn() -> Result<SystemTime>;
 
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-pub fn clock_now() -> Result<SystemTime> {
-    let ns =
-        peppygen::clock::now_ns().map_err(|e| Error::Other(format!("clock not ready: {e}")))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
+control_core::clock_now!();
 
 /// Wall-clock timestamps for contexts with no node runtime.
 pub fn wall_timestamp() -> Result<SystemTime> {

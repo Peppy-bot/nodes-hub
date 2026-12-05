@@ -1,8 +1,9 @@
 """The physics a stage simulates on, against real USD: the CPU pipeline, CPU
 dynamics with the MBP broadphase, authored on the stage's physics scene, which
 is the pipeline Isaac Sim pairs with the CPU device the engine's articulation
-views read and write on, the floor its robots stand on, and the rule that
-takes it up while the scene's own floor holds them."""
+views read and write on, the gravity that scene pulls with, the floor its
+robots stand on, and the rule that takes it up while the scene's own floor
+holds them."""
 
 import pytest
 from pxr import Gf, Usd, UsdGeom, UsdPhysics
@@ -23,6 +24,15 @@ def test_an_empty_stage_is_given_a_physics_scene_on_the_cpu_pipeline():
     assert world.PHYSX_SCENE_API in scene.GetMetadata("apiSchemas").ApplyOperations([])
     assert scene.GetAttribute(world.GPU_DYNAMICS).Get() is False
     assert scene.GetAttribute(world.BROADPHASE).Get() == "MBP"
+    _assert_pulls_down_with_the_engines_gravity(world, scene)
+
+
+def _assert_pulls_down_with_the_engines_gravity(world, scene) -> None:
+    """The scene's gravity is GRAVITY_M_S2 down -z of world, the pull a
+    lift's slide carries its load against."""
+    gravity = UsdPhysics.Scene(scene)
+    assert gravity.GetGravityDirectionAttr().Get() == Gf.Vec3f(0.0, 0.0, -1.0)
+    assert gravity.GetGravityMagnitudeAttr().Get() == pytest.approx(world.GRAVITY_M_S2)
 
 
 def test_a_stage_carrying_a_physics_scene_runs_that_scene_on_the_cpu_pipeline():
@@ -36,6 +46,7 @@ def test_a_stage_carrying_a_physics_scene_runs_that_scene_on_the_cpu_pipeline():
     assert [prim.GetPath() for prim in stage.Traverse() if prim.IsA(UsdPhysics.Scene)] == [carried.GetPath()]
     assert scene.GetAttribute(world.GPU_DYNAMICS).Get() is False
     assert scene.GetAttribute(world.BROADPHASE).Get() == "MBP"
+    _assert_pulls_down_with_the_engines_gravity(world, scene)
 
 
 def test_the_stage_stands_its_robots_on_a_floor_at_z_0():

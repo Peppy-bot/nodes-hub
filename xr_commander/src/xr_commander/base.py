@@ -4,7 +4,8 @@ drive_link while a grip of either hand is held.
 A squeeze takes the robot as it does for an arm (`grip_world`): the lease,
 then robot_stop's stop. The left thumbstick gives the velocity forward and
 back along x and, on a base that drives sideways, along y; the right
-thumbstick's left and right give the turn. A full deflection gives the limit
+thumbstick's left and right give the turn while the turn holds that stick
+(`devices.OneAxisStick`). A full deflection gives the limit
 in its direction that the newest drive_states gives, as base_state's
 describe_base gives it, and a partial one that fraction, so every setpoint
 lies within the base's limits. Each setpoint is in the robot frame at the
@@ -22,7 +23,9 @@ behind; the new base engages on the next squeeze.
 
 The times of drive_states count by their arrival on the instance's clock,
 the clock of transforms, never by their timestamps; a step back of that
-clock counts as no time passing.
+clock counts as no time passing. The stream notes each setpoint it sends, a
+zero of the burst included, so the lift steps wait out drive_link's window of
+it (`OwnStreamWindow`).
 """
 
 from __future__ import annotations
@@ -34,11 +37,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 import peppygen.clock
+from drive_controls_py import WINDOW_NS, window_ends_ns
 
 from xr_commander.bus import REAL_CLOCK, CancellationToken, Clock
 from xr_commander.config import Settings
 from xr_commander.devices import (
     RESTING,
+    TURN_HAND,
     FrameSource,
     Hand,
     Thumbstick,
@@ -66,18 +71,14 @@ from xr_commander.grip_world import (
 from xr_commander.publish import GripStream, run_stream
 from xr_commander.robots import PairedRobots
 
-# The thumbstick that gives the velocity along x and y, and the one whose
-# left and right give the turn.
+# The thumbstick that gives the velocity along x and y; `TURN_HAND`'s left
+# and right give the turn.
 LINEAR_HAND = Hand.LEFT
-TURN_HAND = Hand.RIGHT
 
 # A base that has sent no drive_states for longer than this (ns) on the
-# instance's clock does not report: base_state's bound of silence, 0.5 s.
+# instance's clock does not report: base_state's bound of silence, 0.5 s
+# (base_state.json5:14).
 REPORT_SILENCE_NS = 500_000_000
-# How long after a stop's answer or refusal a following starts the stream
-# (ns): a robot stop holds the base until more than 0.5 s pass, from the stop
-# on, with no setpoint, as drive_link states.
-STOP_HOLD_NS = 500_000_000
 
 
 class FollowState(StrEnum):
@@ -177,10 +178,12 @@ class BaseReport:
     def follows_after(self, answered_ns: int) -> bool:
         """Whether the base follows after a stop answered or refused at
         `answered_ns`: this report gives following and arrived more than
-        `STOP_HOLD_NS` after it."""
+        drive_link's window (`WINDOW_NS`) after it, as a robot stop holds the
+        base until more than 0.5 s pass, from the stop on, with no setpoint
+        (drive_link.json5:10)."""
         return (
             self.follow_state is FollowState.FOLLOWING
-            and self.arrived_ns - answered_ns > STOP_HOLD_NS
+            and self.arrived_ns - answered_ns > WINDOW_NS
         )
 
 
@@ -189,11 +192,9 @@ def _instance_now_ns() -> int:
     return peppygen.clock.now_ns()
 
 
-class BaseReports:
-    """Each paired base's newest drive_states, by the peer that reported it.
-    Every call runs on the loop: the drain records, the stream and the panel
-    read, and each call that reads the instance's clock keeps count of how
-    far it went back."""
+class InstanceTimeline:
+    """The time since the instance's clock was first read (ns), each step back
+    of the clock counted as no time passing. Every call runs on the loop."""
 
     def __init__(self, now_ns: Callable[[], int] = _instance_now_ns) -> None:
         self._now_ns = now_ns
@@ -202,6 +203,64 @@ class BaseReports:
         self._first_ns: int | None = None
         self._read_ns: int | None = None
         self._back_ns = 0
+
+    def elapsed_ns(self) -> int:
+        """Now on the timeline; RuntimeError while the instance's clock gives
+        no reading, as peppygen's clock of a simulation before its first
+        tick."""
+        now = self._now_ns()
+        if self._read_ns is None:
+            self._first_ns = now
+        elif now < self._read_ns:
+            self._back_ns += self._read_ns - now
+        self._read_ns = now
+        return now - self._first_ns + self._back_ns
+
+    def mark(self) -> int:
+        """Now on the timeline. Before the instance's clock gives its first
+        reading, now is that clock's start: no report arrives before that
+        reading, so a time after the start counts at least as long after now
+        on the shared clock."""
+        try:
+            return self.elapsed_ns()
+        except RuntimeError:
+            if self._read_ns is not None:
+                raise
+            return 0
+
+
+class OwnStreamWindow:
+    """drive_link's window of the headset's own stream to the base: when it
+    sent its last setpoint, a zero of the release burst included, on an
+    elapsed instance clock (`InstanceTimeline`), and when the window ends,
+    with one tick of the headset's loops, `tick_ns`, for the setpoint's way
+    to the base (`drive_controls_py.window_ends_ns`). Every call runs on the
+    loop."""
+
+    def __init__(self, timeline: InstanceTimeline, tick_ns: int) -> None:
+        self._timeline = timeline
+        self._tick_ns = tick_ns
+        self._last_sent_ns: int | None = None
+
+    def sent(self) -> None:
+        """The stream sends a setpoint now."""
+        self._last_sent_ns = self._timeline.mark()
+
+    def ends_ns(self) -> int | None:
+        """When the window of the last setpoint sent ends on the timeline
+        (ns), None before the first."""
+        if self._last_sent_ns is None:
+            return None
+        return window_ends_ns(self._last_sent_ns, self._tick_ns)
+
+
+class BaseReports:
+    """Each paired base's newest drive_states, by the peer that reported it.
+    Every call runs on the loop: the drain records, the stream and the panel
+    read, each on the elapsed instance clock (`InstanceTimeline`)."""
+
+    def __init__(self, now_ns: Callable[[], int] = _instance_now_ns) -> None:
+        self._timeline = InstanceTimeline(now_ns)
         self._newest: dict[object, BaseReport] = {}
         # Why the newest drive_states of each base was dropped, until one is
         # kept.
@@ -222,33 +281,13 @@ class BaseReports:
             follow_state=follow_state,
             mode=message.mode,
             limits=limits,
-            arrived_ns=self._elapsed_ns(),
+            arrived_ns=self._timeline.elapsed_ns(),
         )
         self._dropped.pop(peer, None)
 
-    def _elapsed_ns(self) -> int:
-        """The time since the instance's clock was first read, each step back
-        of the clock counted as no time passing."""
-        now = self._now_ns()
-        if self._read_ns is None:
-            self._first_ns = now
-        elif now < self._read_ns:
-            self._back_ns += self._read_ns - now
-        self._read_ns = now
-        return now - self._first_ns + self._back_ns
-
     def mark(self) -> int:
-        """Now on the elapsed instance clock (ns). Before the instance's clock
-        gives its first reading, as peppygen's clock of a simulation before
-        its first tick, now is that clock's start: no report arrives before
-        that reading, so a time after the start counts at least as long after
-        now on the shared clock."""
-        try:
-            return self._elapsed_ns()
-        except RuntimeError:
-            if self._read_ns is not None:
-                raise
-            return 0
+        """Now on the elapsed instance clock (ns) (`InstanceTimeline.mark`)."""
+        return self._timeline.mark()
 
     def newest(self, peer) -> BaseReport | None:
         """`peer`'s newest report while the base reports: None before its
@@ -257,7 +296,7 @@ class BaseReports:
         report = self._newest.get(peer) if peer is not None else None
         if report is None:
             return None
-        if self._elapsed_ns() - report.arrived_ns > REPORT_SILENCE_NS:
+        if self._timeline.elapsed_ns() - report.arrived_ns > REPORT_SILENCE_NS:
             return None
         return report
 
@@ -360,8 +399,9 @@ def follows_now(
 ) -> bool:
     """Whether the base of `report` follows now: `report` is its newest
     report within `REPORT_SILENCE_NS` and gives following, no stop of its
-    robot is in flight, and the report arrived more than `STOP_HOLD_NS`
-    after the newest stop of the robot that was answered or refused."""
+    robot is in flight, and the report arrived more than drive_link's window
+    (`WINDOW_NS`) after the newest stop of the robot that was answered or
+    refused."""
     if report is None or report.follow_state is not FollowState.FOLLOWING:
         return False
     if stops_in_flight:
@@ -379,12 +419,14 @@ async def stream_base(
     reports: BaseReports,
     session: FrameSource,
     robots: PairedRobots,
+    window: OwnStreamWindow,
     settings: Settings,
     token: CancellationToken,
     clock: Clock = REAL_CLOCK,
 ) -> None:
     """Drive the chosen robot's pair on the base slot from the thumbsticks
-    while a grip of either hand is held, as the module states."""
+    while a grip of either hand is held, as the module states, noting each
+    setpoint in `window`."""
     await run_stream(
         node_runner,
         topic_module,
@@ -398,6 +440,7 @@ async def stream_base(
             reports=reports,
             session=session,
             robots=robots,
+            window=window,
             settings=settings,
             clock=clock,
         ),
@@ -413,11 +456,12 @@ def base_tick(
     reports: BaseReports,
     session: FrameSource,
     robots: PairedRobots,
+    window: OwnStreamWindow,
     settings: Settings,
     clock: Clock,
 ) -> Callable[[], tuple[object, bytes] | None]:
     """One tick of the base stream: the base grip's `Tick`, the target, the
-    burst, its `Streamed`, then the setpoint to send."""
+    burst, its `Streamed`, then the setpoint to send, noted in `window`."""
     stream = GripStream[Twist](Slot.BASE)
 
     def tick() -> tuple[object, bytes] | None:
@@ -449,7 +493,9 @@ def base_tick(
         if streamed.send is None:
             return None
         pair, twist = streamed.send
-        return pair, _setpoint(topic_module, twist)
+        setpoint = _setpoint(topic_module, twist)
+        window.sent()
+        return pair, setpoint
 
     return tick
 

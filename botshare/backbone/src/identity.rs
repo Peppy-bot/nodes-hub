@@ -10,11 +10,11 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use base_control_core::config::{BaseConfig, BaseParameters};
 use control_core::asking;
 use peppygen::NodeRunner;
 use peppygen::consumed_services::robot_identity::{get_description, get_identity};
 
-use crate::config::{BaseConfig, BaseParameters};
 use crate::node::NodeError;
 
 /// How long the initializer may take to answer each question: the description carries
@@ -81,10 +81,11 @@ fn driven_by(
 mod tests {
     use super::*;
 
+    use crate::config::base_params;
     use crate::test_rig::params;
 
     fn parameters() -> BaseParameters {
-        BaseParameters::parse(&params()).expect("the rig's parameters")
+        BaseParameters::parse(&base_params(&params())).expect("the rig's parameters")
     }
 
     /// The base of the bundled model `answer` names, for a node started at

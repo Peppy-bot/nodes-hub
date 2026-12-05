@@ -3,9 +3,10 @@
 A headset has no console, so anything the node only logs is invisible to the
 operator wearing it. This carries the chosen robot and who holds it, the
 state that decides whether a hand can drive at all, why the robot's base
-does not follow, the alerts the robot is raising about itself, and each
-motor's health. teleop_xr renders every declared view as a floating panel,
-so nothing in the web stack needs to know this one is not a camera.
+does not follow, how the steps of its lift go, the alerts the robot is
+raising about itself, and each motor's health. teleop_xr renders every
+declared view as a floating panel, so nothing in the web stack needs to know
+this one is not a camera.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from xr_commander.devices import (
 )
 from xr_commander.drive import GripStatus, RobotLine
 from xr_commander.grip_world import Engaged, Slot, driven_pins, pin_on
+from xr_commander.lift import LiftLine
 from xr_commander.motor_health import Level
 from xr_commander.publish import MeasuredPoses
 from xr_commander.record import RecorderStatus
@@ -157,13 +159,14 @@ class HandSource:
 @dataclass(frozen=True)
 class BaseSource:
     """Everything the panel reads for the base: its grip, the bases' reports,
-    the headset's stops, and the chosen robot's pair on the base slot, read
-    live each snapshot."""
+    the headset's stops, the chosen robot's pair on the base slot, and the
+    line of the steps of the lift, read live each snapshot."""
 
     grip: Callable[[], GripStatus]
     reports: BaseReports
     stops: NotedStops
     peer: Callable[[], object | None]
+    lift: Callable[[], LiftLine | None]
 
 
 @dataclass(frozen=True)
@@ -332,13 +335,17 @@ def base_line(
     engaged: bool,
     following: bool,
     note: str | None = None,
+    lift: LiftLine | None = None,
 ) -> Row:
-    """The base's row, the first that holds: the base grip's note; a dropped
-    drive_states; a base that does not report; each hold its report gives;
-    no controller; no grip held; a squeeze to release first; a take, or the
-    burst's end, pending; a base that does not follow yet; driving."""
+    """The base's row, the first that holds: the base grip's note; the line
+    of the steps of the lift; a dropped drive_states; a base that does not
+    report; each hold its report gives; no controller; no grip held; a
+    squeeze to release first; a take, or the burst's end, pending; a base
+    that does not follow yet; driving."""
     if note:
         return Row(_BASE_LABEL, note, _WAITING)
+    if lift is not None:
+        return Row(_BASE_LABEL, lift.text, _DRIVING if lift.moving else _WAITING)
     if dropped is not None:
         text = _DROPPED.format(reason=dropped)
         return Row(_BASE_LABEL, text, _NOT_REPORTING_MAGENTA)
@@ -384,6 +391,7 @@ def _row_of_base(base: BaseSource, chosen_pair, frame: XrFrame | None) -> Row:
             stop_ended_ns=base.stops.ended_at(status.phase.robot),
         ),
         note=status.note or None,
+        lift=base.lift(),
     )
 
 

@@ -13,12 +13,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
 
 use control_core::drive_link;
 use control_core::fault::Fault;
-use frame_tree::Stamp;
+use control_core::node_clock::wire_from_ns;
 use frame_tree::arithmetic::quaternion_of_yaw;
+use node_test_support::{ANSWER_BUDGET, ns, within};
 use peppygen::fixtures::emitted_topics::transforms::transforms;
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::robot_stop::stop;
@@ -54,21 +54,6 @@ pub const WHEEL_LINKS: [&str; 2] = ["left_wheel_link", "right_wheel_link"];
 pub const ANCHOR_BOUND_RAD: f64 =
     (MAX_LINEAR_SPEED_M_S + MAX_ANGULAR_SPEED_RAD_S * WHEEL_SEPARATION_M / 2.0) / WHEEL_RADIUS_M
         * DT;
-
-/// How long a test waits for what the node answers once its time has come:
-/// a bound on a test that fails, never a pass condition.
-pub const ANSWER_BUDGET: Duration = Duration::from_secs(30);
-
-/// A wire time as nanoseconds, as its stamp counts them.
-pub fn ns(time: SystemTime) -> i64 {
-    let stamp = Stamp::from_time(time).expect("a time a stamp holds");
-    i64::try_from(stamp.as_nanos()).expect("a time of the rig's clock")
-}
-
-/// Nanoseconds of the rig's clock as a wire time.
-fn wire(time_ns: i64) -> SystemTime {
-    Stamp::from_nanos(u64::try_from(time_ns).expect("a time of the rig's clock")).time()
-}
 
 /// The forward speed (m/s) of a wheel setpoint's rates.
 pub fn forward_speed(setpoint: &base::joint_setpoints::Message) -> f64 {
@@ -326,7 +311,7 @@ impl Rig {
             .base
             .joint_states
             .publish(&base::joint_states::Message {
-                timestamp: wire(stamp_ns),
+                timestamp: wire_from_ns(stamp_ns),
                 positions: self.wheels,
                 velocities: rates,
                 efforts: Vec::new(),
@@ -339,7 +324,7 @@ impl Rig {
     /// `children`, skipping every other.
     pub async fn transforms_at(&mut self, t_ns: i64, children: &[&str]) -> transforms::Message {
         let messages = &mut self.harness.emitted.transforms_transforms;
-        tokio::time::timeout(ANSWER_BUDGET, async {
+        within("the node's transforms at the time", async {
             loop {
                 let message = messages
                     .next()
@@ -353,13 +338,12 @@ impl Rig {
             }
         })
         .await
-        .expect("the node publishes the transforms at the time")
     }
 
     /// The node's first base_states of time `t_ns` or later.
     pub async fn state_at(&mut self, t_ns: i64) -> BaseState {
         let states = &mut self.harness.emitted.base_state_base_states;
-        tokio::time::timeout(ANSWER_BUDGET, async {
+        within("the node's base_states at the time", async {
             loop {
                 let state = states
                     .next()
@@ -372,13 +356,12 @@ impl Rig {
             }
         })
         .await
-        .expect("the node publishes its state at the time")
     }
 
     /// The node's first drive_states of time `t_ns` or later.
     pub async fn drive_state_at(&mut self, t_ns: i64) -> leader_base::drive_states::Message {
         let states = &mut self.pairings.leader_base.drive_states;
-        tokio::time::timeout(ANSWER_BUDGET, async {
+        within("the node's drive_states at the time", async {
             loop {
                 let state = states
                     .next()
@@ -391,7 +374,6 @@ impl Rig {
             }
         })
         .await
-        .expect("the node publishes drive_states at the time")
     }
 
     /// Step with the wheels reporting: their measurement of the next step,
@@ -469,7 +451,7 @@ impl Rig {
     /// ones.
     pub async fn wheel_setpoint_at(&mut self, t_ns: i64) -> base::joint_setpoints::Message {
         let setpoints = &mut self.pairings.base.joint_setpoints;
-        tokio::time::timeout(ANSWER_BUDGET, async {
+        within("the node's wheel setpoint at the time", async {
             loop {
                 let setpoint = setpoints
                     .next()
@@ -487,15 +469,13 @@ impl Rig {
             }
         })
         .await
-        .expect("the node streams a wheel setpoint at the time")
     }
 
     /// The node's next wheel setpoint, in the order it streamed them.
     pub async fn next_wheel_setpoint(&mut self) -> base::joint_setpoints::Message {
         let setpoints = &mut self.pairings.base.joint_setpoints;
-        tokio::time::timeout(ANSWER_BUDGET, setpoints.next())
+        within("the node's next wheel setpoint", setpoints.next())
             .await
-            .expect("the node streams a wheel setpoint")
             .expect("joint_setpoints receive")
             .expect("joint_setpoints open")
     }
@@ -507,7 +487,7 @@ impl Rig {
             .drive_setpoints
             .publish(&leader_base::drive_setpoints::Message {
                 frame: None,
-                timestamp: Some(wire(self.now_ns)),
+                timestamp: Some(wire_from_ns(self.now_ns)),
                 linear_velocity,
                 angular_velocity: [0.0, 0.0, yaw_rate],
             })
@@ -569,9 +549,7 @@ impl Rig {
                 }
             }
         };
-        tokio::time::timeout(ANSWER_BUDGET, probes)
-            .await
-            .expect("a probe is refused with leader_streaming")
+        within("a probe refused with leader_streaming", probes).await
     }
 
     /// Cancel `probe`, an admitted drive that has not moved the base, and

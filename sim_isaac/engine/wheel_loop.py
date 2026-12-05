@@ -9,8 +9,8 @@ stiffness * (target position - position) + damping * (target velocity -
 velocity), capped at the drive's maximum force. A wheel's stage authors its
 drive as a velocity drive, no stiffness, the loop's proportional gain as its
 damping and the motor's torque as its maximum force, and the loop's integral
-gain as the joint's attribute INTEGRAL_GAIN_ATTRIBUTE
-(scripts/build_botshare_base.py); the engine reads the three as the wheel's
+gain as the joint's attribute INTEGRAL_GAIN_ATTRIBUTE (scripts/mujoco_usd.py,
+`define_wheel_joint`); the engine reads the three as the wheel's
 RateLoopGains when the robot stands, and PhysX applies the drive as
 authored. Each step the engine sets the drive's target velocity to the rate
 plus the integral term over the damping, which is the proportional gain:

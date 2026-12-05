@@ -18,6 +18,7 @@ occupancy_map = { git = "https://github.com/Peppy-bot/public-peppy-libs", packag
 
 [dev-dependencies]
 hegeltest = { version = "0.51", features = ["static-engine"] }
+node_test_support = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "node_test_support" }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
 serde_json = "1"
 

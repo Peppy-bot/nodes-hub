@@ -3,12 +3,15 @@
 //!
 //!   - the WS server sends operator input as `UiMsg` (a wire `Command` or a
 //!     disconnect) on the command channel;
-//!   - the state streams (arm/gripper/collision/motor health/alerts) and the
-//!     discrete goal tasks send measured state and goal outcomes as `Feedback`;
+//!   - the state streams (arm/gripper/lift/collision/motor health/alerts), the
+//!     discrete goal tasks and the drive controls' task send measured state, goal
+//!     outcomes and what the drive controls show as `Feedback`;
 //!   - the owner publishes the browser snapshot (pre-serialized) and the per-tick
-//!     `CommandFrame` (the setpoints to stream) on two watch channels.
+//!     `CommandFrame` (the setpoints to stream) on two watch channels, and hands the
+//!     page's drive controls and the lift's measured positions to the drive controls'
+//!     task, which leads the base and steps the lift.
 //!
-//! The owner is also the single motion authority: once per tick it advances each
+//! The owner is also the arms' single motion authority: once per tick it advances each
 //! arm's joint jog and republishes the frame. Because it is the only writer, the
 //! tick decision and every reducer are ordinary synchronous functions on owned
 //! state, with no lock discipline to reason about.
@@ -16,6 +19,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use control_core::drive_controls::{Deflection, LiftDeflection};
 use control_core::geometry::Pose;
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
 use peppygen::NodeRunner;
@@ -27,9 +31,11 @@ use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken as GoalToken;
 
 use crate::command_stream::CommandFrame;
+use crate::drive::{Change, DriveStatus, PageEvent};
+use crate::drive_stream::DriveEvent;
 use crate::gestures::{BakedGesture, Registry, advance_gesture_step, lead_in_duration};
 use crate::limits::{clamp_to_limits, gripper_limits};
-use crate::pose::{ArmModels, JogCaps, JointJog, JointJogStep, dist3, joint_jog_tick};
+use crate::pose::{ArmModels, JogCaps, JointJog, JointJogStep, PlacedArms, dist3, joint_jog_tick};
 use crate::robot::{self, ARMS};
 use crate::snapshot::build_snapshot_json;
 use crate::state::{
@@ -66,6 +72,8 @@ pub enum Feedback {
         // The gripper's reported effort ceiling (0 = no effort control).
         max_effort: f64,
     },
+    /// The lift's measured position (m), as lift_states gives it.
+    LiftMeasured(f64),
     Proximity(Proximity),
     // Boxed: seven readings dwarf every other variant, and this channel also
     // carries the high-rate measured-state stream.
@@ -106,6 +114,8 @@ pub enum Feedback {
     SessionFinished {
         summary: String,
     },
+    /// What the drive controls show, whenever it changes.
+    Drive(DriveStatus),
 }
 
 /// A discrete arm move, resolved to what the goal task needs. A move that preempts an
@@ -147,17 +157,22 @@ struct Owner {
     // A discrete arm move queued behind the in-flight one it preempted; fired when that
     // one reports done (the backbone is single-flight, so they must not overlap).
     pending: PerArm<Option<ArmGoal>, ARMS>,
+    /// The drive controls' task, which takes the page's drive controls and the lift's
+    /// measured positions; none for a robot with no base.
+    drive_events: Option<mpsc::UnboundedSender<DriveEvent>>,
 }
 
 /// The owner's channel ends, grouped for [`run`]: operator commands and feedback
-/// flow in, the command frame and the browser snapshot flow out. `feedback_tx` is
-/// the sender end the owner clones into each goal task it spawns.
+/// flow in, the command frame, the browser snapshot and what the drive controls take
+/// flow out. `feedback_tx` is the sender end the owner clones into each goal task it
+/// spawns; `drive_events` is none for a robot with no base.
 pub struct Channels {
     pub command_rx: mpsc::Receiver<UiMsg>,
     pub feedback_rx: mpsc::Receiver<Feedback>,
     pub feedback_tx: mpsc::Sender<Feedback>,
     pub frame_tx: watch::Sender<CommandFrame>,
     pub snapshot_tx: watch::Sender<String>,
+    pub drive_events: Option<mpsc::UnboundedSender<DriveEvent>>,
 }
 
 /// Run the owner until shutdown. Owns `state`; every other task holds only a channel
@@ -177,6 +192,7 @@ pub async fn run(
         feedback_tx,
         frame_tx,
         snapshot_tx,
+        drive_events,
     } = channels;
     let mut owner = Owner {
         state,
@@ -186,6 +202,7 @@ pub async fn run(
         token: token.clone(),
         feedback_tx,
         pending: PerArm::from_fn(|_| None),
+        drive_events,
     };
     owner.state.recorder.available = record::available(&owner.runner);
     owner.state.health_bound = motor_health::available(&owner.runner);
@@ -291,15 +308,56 @@ impl Owner {
     fn reduce_ui(&mut self, msg: UiMsg) {
         match msg {
             UiMsg::Command(cmd) => self.reduce_command(cmd),
-            UiMsg::Unreadable(reason) => self.state.set_status(format!(
-                "the panel sent a command this node could not read: {reason}"
-            )),
+            // A command the node cannot read may be the page's drive controls: they
+            // rest, as they do when the page's socket closes.
+            UiMsg::Unreadable(reason) => {
+                self.send_to_drive(DriveEvent::Page(PageEvent::Rest));
+                self.state.set_status(format!(
+                    "the panel sent a command this node could not read: {reason}"
+                ));
+            }
             UiMsg::Disconnect => self.on_disconnect(),
         }
     }
 
     fn on_disconnect(&mut self) {
         reset_on_disconnect(&mut self.state);
+        self.send_to_drive(DriveEvent::Page(PageEvent::Rest));
+    }
+
+    /// Hands `event` to the drive controls' task, while the robot has a base.
+    fn send_to_drive(&self, event: DriveEvent) {
+        if let Some(events) = &self.drive_events {
+            // The task ends only as the node stops, so a send that fails has no task
+            // to reach.
+            let _ = events.send(event);
+        }
+    }
+
+    /// The page's drive controls, `x`, `y` and `turn`, and its control of the lift, `lift`,
+    /// acting on the drive controls' count `change`: controls outside -1 to 1 rest every
+    /// control, and the status says why. A robot with no base has no drive controls, and
+    /// the status says so.
+    fn drive_controls(&mut self, x: f64, y: f64, turn: f64, lift: f64, change: Change) {
+        if self.drive_events.is_none() {
+            self.state
+                .set_status("this robot has no mobile base: the panel drives none");
+            return;
+        }
+        let controls = Deflection::parse(x, y, turn)
+            .and_then(|deflection| LiftDeflection::parse(lift).map(|lift| (deflection, lift)));
+        match controls {
+            Ok((deflection, lift)) => self.send_to_drive(DriveEvent::Page(PageEvent::Controls {
+                deflection,
+                lift,
+                change,
+            })),
+            Err(e) => {
+                self.send_to_drive(DriveEvent::Page(PageEvent::Rest));
+                self.state
+                    .set_status(format!("drive controls refused: {e}"));
+            }
+        }
     }
 
     fn reduce_command(&mut self, cmd: Command) {
@@ -321,8 +379,11 @@ impl Owner {
                     return;
                 }
                 clamp_to_limits(&mut joints, arm);
-                let target_ee = self.ee_position(arm, &joints);
-                let duration_s = match self.floored_duration(arm, target_ee, duration_s) {
+                // Both ends of a joint move are poses of the arm, as far apart wherever
+                // the lift that carries it stands.
+                let placed = self.models.lowest();
+                let target_ee = ee_position(&placed, arm, &joints);
+                let duration_s = match self.floored_duration(&placed, arm, target_ee, duration_s) {
                     Ok(duration_s) => duration_s,
                     Err(refusal) => {
                         self.status(arm, Limb::Arm, &refusal);
@@ -368,6 +429,17 @@ impl Owner {
                         return;
                     }
                 };
+                // The pose is in the robot frame: the arm's base stands where the lift's
+                // newest measured position puts it.
+                let Some(placed) = self.models.placed(self.state.lift_position) else {
+                    self.status(
+                        arm,
+                        Limb::Arm,
+                        "no measured lift position yet, not firing: the panel places the \
+                         arms the lift carries from lift_state's lift_states",
+                    );
+                    return;
+                };
                 let seed = self.state.arms[arm].joints;
                 // Preview the pose as joints (seeded from the current target) so both
                 // the sliders and the FK readout show where it is going. A pose with no
@@ -375,7 +447,7 @@ impl Owner {
                 // tolerances and can serve poses only approximately reachable, so its
                 // decision is the refusal that matters. Without a solution the preview
                 // holds the current joints, since there is no configuration to show.
-                let target_joints = match self.models.solve_ik(
+                let target_joints = match placed.solve_ik(
                     arm,
                     target.position().position(),
                     target.orientation().into(),
@@ -387,7 +459,7 @@ impl Owner {
                     }
                     None => seed,
                 };
-                let duration_s = match self.floored_duration(arm, position, duration_s) {
+                let duration_s = match self.floored_duration(&placed, arm, position, duration_s) {
                     Ok(duration_s) => duration_s,
                     Err(refusal) => {
                         self.status(arm, Limb::Arm, &refusal);
@@ -638,6 +710,15 @@ impl Owner {
                      gripper opening={max_gripper_rate_frac_s} /s"
                 ));
             }
+            Command::DriveControls {
+                x,
+                y,
+                turn,
+                lift,
+                change,
+            } => {
+                self.drive_controls(x, y, turn, lift, change);
+            }
         }
     }
 
@@ -660,6 +741,10 @@ impl Owner {
             } => {
                 self.state.grippers[arm].last_feedback = Some(opening);
                 self.state.grippers[arm].effort_ceiling = Some(max_effort);
+            }
+            Feedback::LiftMeasured(position) => {
+                self.state.lift_position = Some(position);
+                self.send_to_drive(DriveEvent::LiftMeasured(position));
             }
             Feedback::Proximity(proximity) => {
                 self.state.proximity = Some(proximity);
@@ -702,6 +787,9 @@ impl Owner {
             Feedback::SessionFinished { summary } => {
                 self.state.recorder.finishing = false;
                 self.state.set_status(summary);
+            }
+            Feedback::Drive(status) => {
+                self.state.drive = Some(status);
             }
         }
     }
@@ -754,24 +842,20 @@ impl Owner {
         self.status(arm, Limb::Arm, &format!("firing {action}"));
     }
 
-    // Robot-frame end-effector position (x, y, z) of a joint target.
-    fn ee_position(&self, arm: ArmId, joints: &JointVec) -> [f64; 3] {
-        let p = self.models.ee_pose_root(arm, joints);
-        [p[0], p[1], p[2]]
-    }
-
     // Floor a requested arm-move duration so the straight-line EE speed stays under the
     // governor cap (time >= distance / cap), or refuse a move that needs longer than a
-    // move may take at that cap. With no measured pose yet, just sanitize.
+    // move may take at that cap, the arm's measured pose read where `placed` stands its
+    // base. With no measured pose yet, just sanitize.
     fn floored_duration(
         &self,
+        placed: &PlacedArms<'_>,
         arm: ArmId,
         target_ee: [f64; 3],
         requested_s: f64,
     ) -> Result<f64, String> {
         match self.state.arms[arm].last_feedback {
             Some(measured) => {
-                let dist = dist3(self.ee_position(arm, &measured), target_ee);
+                let dist = dist3(ee_position(placed, arm, &measured), target_ee);
                 ee_speed_floored(
                     sane_duration(requested_s),
                     dist,
@@ -786,6 +870,13 @@ impl Owner {
         self.state
             .set_status(format!("{}: {what}", limb.name_of(arm)));
     }
+}
+
+// Robot-frame end-effector position (x, y, z) of a joint target, its base where
+// `placed` stands it.
+fn ee_position(placed: &PlacedArms<'_>, arm: ArmId, joints: &JointVec) -> [f64; 3] {
+    let p = placed.ee_pose_root(arm, joints);
+    [p[0], p[1], p[2]]
 }
 
 // Clamp a requested move duration into the contract's range (finite, 0..=60 s).

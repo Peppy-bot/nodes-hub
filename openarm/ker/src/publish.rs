@@ -14,7 +14,7 @@
 //! another's.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use control_core::setpoint_stream::{SetpointSink, stream_setpoints};
 use peppygen::NodeRunner;
@@ -27,12 +27,7 @@ use tokio::sync::watch;
 use crate::reader::KerSample;
 use crate::robot::{ARMS, LIMBS};
 
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
+control_core::clock_now!();
 
 type BuildJointSetpoint = fn(SystemTime, Vec<f64>, Vec<f64>, Vec<f64>) -> peppygen::Result<Payload>;
 type BuildGripperSetpoint = fn(SystemTime, f64, f64) -> peppygen::Result<Payload>;

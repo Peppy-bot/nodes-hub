@@ -10,7 +10,7 @@
 //! from the same rectification, computed once when the pipeline opens.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use camera_core::controls::{AutoManualMode, ControlFailure, VALUE_UNAVAILABLE};
 use camera_core::encoding::{ColorEncoding, DEPTH_ENCODING};
@@ -86,12 +86,7 @@ struct FrameSet {
     depth_z16: Vec<u8>,
 }
 
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-fn clock_now() -> std::result::Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| e.to_string())?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
+control_core::clock_now!();
 
 /// Validates the parameters, opens the pipeline on its own thread, and serves
 /// the streams and every service until the node stops.
@@ -700,6 +695,9 @@ spawn_cid_control_service!(spawn_set_color_contrast, set_color_contrast, CID_CON
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::time::UNIX_EPOCH;
+
     use zed_camera::geometry::RectifiedLeft;
 
     /// The frame sensor_mounts gives the camera.

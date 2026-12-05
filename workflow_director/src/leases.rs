@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 
+use control_core::fault::Fault;
 use peppygen::NodeRunner;
 use peppygen::consumed_actions::fleet::lease;
 use peppygen::consumed_services::fleet::{check_move, close, open, release, take};
 use tokio::sync::broadcast;
 
-use crate::Fault;
 use crate::engine::failure::RESOURCE_UNAVAILABLE;
 use crate::fleet::DAEMON_TIMEOUT;
 
@@ -101,8 +101,8 @@ impl Leases {
                 });
             }
             fault.raise(
-                runner.cancellation_token(),
                 "the lease goal of the director ended, and its leases with it; the node exits for its restart policy to start it with a new lease goal",
+                || runner.cancellation_token().cancel(),
             );
         });
         Ok(leases)

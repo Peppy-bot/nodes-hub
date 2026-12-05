@@ -5,8 +5,8 @@ A robot-agnostic teleoperation leader driven from a WebXR headset.
 It serves a WebXR page the headset's browser opens, reads the operator's
 controller poses, buttons and thumbsticks off that session, and streams a
 Cartesian setpoint per hand plus a gripper opening per hand, and a velocity to
-the robot's mobile base. Any bound camera is relayed back into the headset as a
-named WebRTC track.
+the robot's mobile base, and steps the robot's lift. Any bound camera is
+relayed back into the headset as a named WebRTC track.
 
 The node carries no kinematics and names no robot. It reads where each
 end-effector is and writes where it should be; solving that pose into joints, and
@@ -30,6 +30,8 @@ side and bind them in a launcher. No code here changes.
 | `rgbd_camera/v1` | contract | implementer | `rgbd_cameras` (any number, colour half only) |
 | `postures/v1` | contract | implementer | `postures` (any number; the chosen robot's takes the face buttons) |
 | `robot_stop/v1` | contract | implementer | `robot_stop` (any number; a squeeze stops the moves in flight on the robot it takes) |
+| `lift_state/v1` | contract | implementer | `lift_state` (any number; the lift's measured position and limits, from which each step goes) |
+| `lift_motion/v1` | contract | implementer | `lift_motion` (any number; the right thumbstick's up and down step the lift) |
 | `episode_recording/v1` | contract | implementer | `recorder` (any number; the chosen robot's takes the left face buttons) |
 
 The pairings are defined in `pairings-hub` (`robot/pose_link.json5`,
@@ -79,7 +81,9 @@ joins later brings them with it: `add_links: { postures: ["backbone_inst"],
 robot_stop: ["backbone_inst"], rgbd_cameras: ["chest"] }` on
 `headset_inst`. A mobile base's backbone pairs `leader_base:
 "headset_inst/base"` alone, and the launcher adds its robot_stop for the
-squeeze: `add_links: { robot_stop: ["backbone_inst"] }`. The page's **Robot** card
+squeeze: `add_links: { robot_stop: ["backbone_inst"] }`. A robot with a lift
+adds its lift too: `add_links: { lift_state: ["backbone_inst"], lift_motion:
+["backbone_inst"] }`. The page's **Robot** card
 lists the paired robots in name order and picks the one to drive; it works from a laptop's
 browser as well as the headset's. Until a robot is chosen, or while the
 chosen one is away, the controllers keep the robot they are driving; if that
@@ -219,7 +223,7 @@ whatever camera you bind.
   0.5 s after the stop's answer, counted on the instance's clock. The left
   thumbstick drives forward and back, and sideways on a base whose limits give
   a y range other than 0 to 0; the right thumbstick's left and right turn the
-  base. A full deflection drives at the limit in that direction that the
+  base while the turn holds that stick. A full deflection drives at the limit in that direction that the
   base's newest `drive_states` gives, a partial one at that fraction, so a
   `drive_states` with other limits scales the next setpoint. A stick rests
   when the velocity it commands on this base is zero: a sideways deflection on
@@ -234,6 +238,38 @@ whatever camera you bind.
   once. After each stop of the robot the headset sends, the base drives only
   from a `drive_states` that arrives more than 0.5 s after the stop's answer,
   or its refusal.
+- **Right thumbstick's up and down**: the lift, while either grip holds a
+  robot that pairs a base and has a lift. The right thumbstick registers one
+  axis at a time: the axis that leaves the rest band first, up and down for
+  the lift or left and right for the turn, holds the stick until the stick
+  is back within the rest band on both axes, and the other axis counts as at
+  rest meanwhile; when both leave the rest band in one update of the
+  headset, the larger takes it, the turn on a tie. So a diagonal push turns
+  the base or steps the lift, never both. While up or down holds, the
+  headset sends `move_lift` goals to the robot's `lift_motion`, one at a
+  time, as its `lift_state`'s `describe_lift` gives the lift, by
+  `control_core`'s steps of a lift, which the web commander runs too
+  (`drive_controls_py`): on a lift with named states, each to the nearest
+  one more than 0.002 m above the newest measured position for up, or below
+  it for down, settling within 0.002 m of it; on a lift with none, each to
+  the measured position plus `step_length` for up, or minus it for down,
+  within the lift's limits, settling within half its travel, and none under
+  0.001 m. Each goes at the fastest the lift's limits allow and settles
+  within the time its travel takes at the lift's `max_velocity` after the
+  plan's end, at most 60 s. When a goal completes and the stick still holds,
+  the next goes from the new measured position; when the stick rests, the
+  grip is released or the robot changes, the headset cancels the running
+  goal. The backbone refuses a `move_lift` while a leader of `drive_link`
+  streams to the base, until 0.5 s pass after its last setpoint arrives: so
+  a step held while the headset drives the base, or within 0.5 s and one
+  tick of the headset's last setpoint to it, a zero of its release burst
+  included, waits, and its goal goes once those pass while the stick still
+  holds. A step the backbone refuses (`leader_streaming` while another
+  leader drives the base, `precondition_failed` while the base moves), one
+  that fails, one that another caller ends, such as a robot stop, one that
+  reaches the last step in its direction, and a press with no step left that
+  way stop: nothing more goes until the stick rests, and the `BASE` row says
+  why until the next press.
 - **Changing the robot**: choosing another robot releases both hands and the base. The previous robot stops where it is, and the next squeeze engages the new one. A grip held through the change drives nothing until it is released; the status panel says so.
 
 The mapping assumes you share the robot's facing (natural once your view is
@@ -269,7 +305,16 @@ refused: <cause>", and on the `BASE` row when it asked for the base. A
 squeeze on a robot whose base does not report says `squeeze refused: the
 base does not report` there. A `drive_states` whose `follow_state` or limits
 `drive_link` does not allow is dropped and logged once, and the `BASE` row
-names the value until the base sends one the headset keeps.
+names the value until the base sends one the headset keeps. While a step of
+the lift is held, or its last step stopped, the `BASE` row gives the lift
+instead, after a refused squeeze: "lift up to 0.300 m" while a goal runs,
+"stopping the lift" while a cancelled one ends, and "the lift stands at its
+highest step" or "its lowest step", "lift step refused: <cause>", "lift step
+failed: <cause>" or "lift step ended: <cause>" until the next press; and,
+while a step is held and no goal goes, "this robot has no lift", "reading
+the lift's description", "the lift's description is unreadable: <cause>",
+"the lift does not report: check its backbone" or "the lift step goes once
+0.5 s pass after the base drive".
 
 While the chosen robot has a recorder it also carries the task line: what
 the next episode records as, so the label is visible without taking the
@@ -367,8 +412,8 @@ travel scale) and `gripper_open_fraction` (where a released trigger rests).
 0.5 s: the base drives on a frozen headset's last thumbsticks until its frames
 are that old, and `drive_link` brings a silent leader's base to rest after
 0.5 s. `view_max_width` bounds what the headset encoder is fed, and
-`status_panel_enabled: false` hides the status panel. See `peppy.json5` for the
-full list and defaults.
+`status_panel_enabled: false` hides the status panel. See `peppy.json5` for
+the full list and defaults.
 
 ## Development
 

@@ -43,6 +43,7 @@ from xr_commander.base import (
 from xr_commander.devices import Hand
 from xr_commander.drive import GripStatus, RobotLine
 from xr_commander.grip_world import Idle, Lingering, Pin, Slot
+from xr_commander.lift import LiftLine, LiftLineKind
 from xr_commander.publish import MeasuredPoses
 from xr_commander.record import RecorderStatus
 from xr_commander.task_page import UNNAMED_TASK
@@ -971,6 +972,45 @@ def test_the_earliest_base_row_wins(earlier, later):
     assert base_state_of(**conditions) == BASE_ROWS[earlier][1]
 
 
+RAISING = LiftLine(LiftLineKind.RAISING, target=0.25)
+
+
+@pytest.mark.parametrize("row", range(2, 14))
+def test_the_lift_takes_the_base_row_from_every_row_but_the_grips_note(row):
+    conditions = {**BASE_ROWS[row][0], "lift": RAISING}
+    assert base_line(**base_states(**conditions)) == panel.Row(
+        "BASE", "lift up to 0.250 m", panel._DRIVING
+    )
+
+
+def test_the_grips_note_comes_before_the_lift_and_a_stopped_step_waits():
+    assert base_state_of(note=BASE_NOTE, lift=RAISING) == BASE_NOTE
+    refused = LiftLine(LiftLineKind.REFUSED, why="the base moves")
+    assert base_line(**base_states(lift=refused)) == panel.Row(
+        "BASE", "lift step refused: the base moves", panel._WAITING
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        LiftLineKind.STOPPING,
+        LiftLineKind.AT_TOP,
+        LiftLineKind.AT_BOTTOM,
+        LiftLineKind.NO_LIFT,
+        LiftLineKind.READING_DESCRIPTION,
+        LiftLineKind.NOT_REPORTING,
+    ],
+)
+def test_every_fixed_lift_text_fits_the_row_whole(kind):
+    width = panel._WIDTH - panel._MARGIN_X - panel._STATE_X
+    text = base_state_of(lift=LiftLine(kind))
+    fitted, _scale = fit_text(
+        text, panel._FONT, panel._BODY_SCALE, panel._STROKE, width
+    )
+    assert fitted == text
+
+
 IDLE_BASE = GripStatus(Idle(), frozenset(), "")
 
 
@@ -986,6 +1026,7 @@ def base_source(
         reports=reports,
         stops=NotedStops(FakeStops([]), reports),
         peer=lambda: peer,
+        lift=lambda: None,
     )
 
 

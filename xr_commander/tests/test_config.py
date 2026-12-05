@@ -17,6 +17,7 @@ def params(**overrides):
 def test_the_defaults_parse_and_derive_the_tick_period():
     settings = config.from_parameters(params())
     assert settings.tick_period_s == pytest.approx(0.01)
+    assert settings.tick_period_ns == 10_000_000
     assert settings.motion_scale == pytest.approx(1.0)
 
 

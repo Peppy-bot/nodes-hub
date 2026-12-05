@@ -1,0 +1,444 @@
+// botshare_openarm_backbone: see src/lib.rs.
+//
+// An arm's upstream command is joints (joint_link) or an end-effector pose
+// (pose_link), never both: `upstream_mode` picks one per instance and only
+// that slot kind is subscribed.
+{
+  peppy_schema: "node/v1",
+  manifest: {
+    name: "botshare_openarm_backbone",
+    tag: "v1",
+    description: [
+      "The robot's backbone of botshare.ai's OpenArm-ready platform: a differential mobile base on two driven wheels, a lift on the base that carries two OpenArm arms, and a gripper on each arm. It opens no device: it leads the wheels, the lift, each arm and each gripper over their pairings, paired with whatever follows them, Waldo's slots in a simulation, so it runs the same in a simulation and on hardware.",
+      "The base: every velocity it executes, streamed by its leader of drive_link or planned for a base_motion goal, passes base_state's limiter, control_core's, at the base's limits, stepped on the node's clock (the simulation clock in a simulation), and becomes two wheel rates. The measured wheel angles give the base's odometry, which base_state and drive_link report, transforms places as odom to base_footprint, and base_motion's moves steer by.",
+      "The arms: it plans, governs and streams every move of both arms and both grippers against one self-collision model of the whole robot, the lift at its measured position. It plays the follower role toward the one leading node of the arms (the web panel, the KER leader arm or a headset): raw setpoints stream in on those pairs and the measured state relays back up them. Every end-effector pose here, commanded or reported, is the grasp point of the gripper, in the robot frame: a pose a leader holds still stays where it stands while the lift moves, the arm's joints following the lift.",
+      "The lift: the robot moves it only while its base rests, as lift_motion states, so a move_lift goal holds the base, as drive_link defines the hold of a goal that moves a part that the robot moves only while its base rests. move_lift and the goals of limb_motion and postures do not run together.",
+      "It asks the robot's initializer for the robot's model on robot_identity and drives the bundled model the initializer names, holding the digest of the description the initializer serves to the one it was built with; the model's URDF and SRDF in robot_description give the base, the lift and the arms. It runs its goals once the initializer reports the robot ready on robot_ready.",
+      "It places each goal, request and setpoint by the robot's tree, as each contract states: the transforms of the robot's initializer (the model's fixed joints) and of the other publishers bound to other_transforms, and the transforms it publishes itself, taken into the tree as it publishes them.",
+    ],
+    implements: [
+      // Whole-robot state snapshots for consumers that hold no pairing:
+      // joint positions, grasp-point poses, and gripper openings.
+      { name: "limb_state", tag: "v1", link_id: "limb_state" },
+      // The per-limb moves: one arm to a joint target or a grasp-point pose,
+      // one or both arms along a path of joint waypoints, one gripper to an
+      // opening. arm_name and gripper_name address the limb by the name the
+      // robot's description gives it, which names its pairing slots below:
+      // left_arm / right_arm and left_gripper / right_gripper.
+      { name: "limb_motion", tag: "v1", link_id: "limb_motion" },
+      // The governor proximity readout, published for any consumer that
+      // binds the capability.
+      { name: "collision_status", tag: "v1", link_id: "collision_status" },
+      // The whole-robot posture moves: both arms to Ready or Home.
+      // move_to_home first closes both grippers.
+      { name: "postures", tag: "v1", link_id: "postures" },
+      // The transforms of the joints it measures: every arm joint, finger
+      // joint and the lift's joint at the timestamp of each limb_states,
+      // odom to base_footprint with each base_states, and the wheel joints
+      // at each wheel measurement. It publishes nothing on
+      // static_transforms, whose fixed joints the robot's initializer
+      // publishes.
+      { name: "transforms", tag: "v1", link_id: "transforms" },
+      // The robot stop the robot's MCP endpoint calls as robot.stop: it ends
+      // every limb, posture, lift and base move this backbone runs and holds
+      // the base against the leader of drive_link.
+      { name: "robot_stop", tag: "v1", link_id: "robot_stop" },
+      // The measured motion of the base and what the base is: its odometry
+      // stream, and on demand its name, odometry source, the limits of its
+      // motion and its outline.
+      { name: "base_state", tag: "v1", link_id: "base_state" },
+      // The base's planned moves: a drive at one velocity for a time and a
+      // move to a pose near the robot.
+      { name: "base_motion", tag: "v1", link_id: "base_motion" },
+      // The lift's measured position at each limb_states, and on demand what
+      // the lift is: its name, its joint, its limits, its named states and
+      // the length of its step, from the model.
+      { name: "lift_state", tag: "v1", link_id: "lift_state" },
+      // The lift's planned move to a position.
+      { name: "lift_motion", tag: "v1", link_id: "lift_motion" },
+    ],
+    depends_on: {
+      contracts: [
+        { name: "robot_ready", tag: "v1", link_id: "robot_init" },
+        // The robot's model, whose bundled description (URDF and SRDF) the
+        // base, the lift, the arm models, the self-collision model and the
+        // Ready and Home postures come from. The backbone asks for it once
+        // its setup has returned, until the initializer answers, and holds
+        // the digest of the description the initializer serves to the one it
+        // was built with. A model of other arms, or of these arms on another
+        // body, ends the node naming the models it runs.
+        { name: "robot_identity", tag: "v1", link_id: "robot_identity" },
+        // Runtime governor controls: an optional backbone feature, since not
+        // every leader can produce them. A vacant slot leaves the
+        // launch-time band standing.
+        { name: "openarm_governor_control", tag: "v1", link_id: "collision_ctrl", cardinality: "zero_or_one" },
+        // The robot's tree of frames, bound to the other publishers of the
+        // tree: the robot's initializer (the fixed joints) and the robot's
+        // other publishers. The backbone takes the transforms it publishes
+        // itself into the tree as it publishes them.
+        { name: "transforms", tag: "v1", link_id: "other_transforms", cardinality: "one_or_more" },
+      ],
+      pairings: [
+        // The velocity stream of the base's one leader of drive_link, which
+        // gets the base's state and limits back with whether the base follows
+        // it.
+        { name: "drive_link", tag: "v1", role: "follower", link_id: "leader_base", cardinality: "zero_or_one" },
+        // The exclusive command loop with the one leading node of the arms,
+        // one slot per driven limb: the backbone plays the follower role,
+        // consumes the raw setpoint stream each slot carries, governs it, and
+        // relays that limb's measured state back up the same slot. Optional.
+        // Subscribed only under `upstream_mode: "joints"`.
+        { name: "joint_link", tag: "v1", role: "follower", link_id: "leader_left_arm", cardinality: "zero_or_one" },
+        { name: "joint_link", tag: "v1", role: "follower", link_id: "leader_right_arm", cardinality: "zero_or_one" },
+        // The Cartesian alternative, one slot per arm: an end-effector pose
+        // in a frame of the robot's tree streams in, placed into the robot
+        // frame, and the measured pose relays back in the robot frame.
+        // Subscribed only under `upstream_mode: "pose"`.
+        { name: "pose_link", tag: "v1", role: "follower", link_id: "leader_left_arm_pose", cardinality: "zero_or_one" },
+        { name: "pose_link", tag: "v1", role: "follower", link_id: "leader_right_arm_pose", cardinality: "zero_or_one" },
+        { name: "gripper_link", tag: "v1", role: "follower", link_id: "leader_left_gripper", cardinality: "zero_or_one" },
+        { name: "gripper_link", tag: "v1", role: "follower", link_id: "leader_right_gripper", cardinality: "zero_or_one" },
+        // The exclusive command loop with the wheels' follower: the backbone
+        // plays the leader role, streams the wheel angle setpoints down
+        // joint_setpoints and reads the measured wheel angles back on
+        // joint_states, both in the order [left, right]. The follower's
+        // duties: positions are each wheel's accumulated angle (rad), never
+        // wrapped, a positive angle on either wheel rolls the base forward,
+        // and each joint_states timestamp is on the node's clock. The slot
+        // takes the base's own name, the one describe_base answers.
+        { name: "joint_link", tag: "v1", role: "leader", link_id: "base" },
+        // The exclusive command loop with the lift's follower: the backbone
+        // plays the leader role, streams the lift's governed position down
+        // joint_setpoints and reads its measured position and velocity back
+        // on joint_states, each timestamp on the node's clock. The slot takes
+        // the lift's own name, the one describe_lift answers. The arms stand
+        // on the lift, so the backbone runs them once the lift reports.
+        { name: "joint_link", tag: "v1", role: "leader", link_id: "lift" },
+        // The exclusive command loop with each arm: the backbone plays the
+        // leader role, streams the governed joint setpoint down each slot's
+        // joint_setpoints, and reads that arm's measured state back on the
+        // slot's joint_states. Each slot takes its limb's own name, the one
+        // the robot answers to in limb_motion and limb_state.
+        { name: "joint_link", tag: "v1", role: "leader", link_id: "left_arm", cardinality: "zero_or_one" },
+        { name: "joint_link", tag: "v1", role: "leader", link_id: "right_arm", cardinality: "zero_or_one" },
+        // The exclusive command loop with each gripper: the backbone plays
+        // the leader role, streams the governed opening down each slot's
+        // gripper_setpoints, and reads that gripper's measured aperture back
+        // on the slot's gripper_states.
+        { name: "gripper_link", tag: "v1", role: "leader", link_id: "left_gripper", cardinality: "zero_or_one" },
+        { name: "gripper_link", tag: "v1", role: "leader", link_id: "right_gripper", cardinality: "zero_or_one" },
+      ],
+    },
+  },
+  interfaces: {
+    actions: {
+      exposes: [
+        // The postures contract's actions; formats come from the contract.
+        { link_id: "postures", name: "move_to_ready" },
+        { link_id: "postures", name: "move_to_home" },
+        // The limb_motion contract's actions; formats come from the contract.
+        // An OpenArm arm has seven joints, so the joint moves' generic joint
+        // vectors are pinned to that length: a goal carrying any other count
+        // is refused before the handler runs. An expected start of
+        // execute_joint_path stays open, since an empty one checks nothing.
+        {
+          link_id: "limb_motion",
+          name: "move_arm_joints",
+          refine: {
+            goal_service: {
+              request_message_format: {
+                joint_positions: { $length: 7 },
+                settle_tolerances_rad: { $length: 7 },
+              },
+            },
+            result_service: {
+              response_message_format: { final_joint_positions: { $length: 7 } },
+            },
+          },
+        },
+        {
+          link_id: "limb_motion",
+          name: "execute_joint_path",
+          refine: {
+            goal_service: {
+              request_message_format: {
+                arms: {
+                  $items: {
+                    waypoints: { $items: { joint_positions: { $length: 7 } } },
+                    settle_tolerances_rad: { $length: 7 },
+                  },
+                },
+              },
+            },
+            result_service: {
+              response_message_format: {
+                arms: { $items: { final_joint_positions: { $length: 7 } } },
+              },
+            },
+          },
+        },
+        { link_id: "limb_motion", name: "move_arm" },
+        { link_id: "limb_motion", name: "move_gripper" },
+        // The base_motion contract's actions; formats come from the contract.
+        { link_id: "base_motion", name: "drive_base" },
+        { link_id: "base_motion", name: "move_base" },
+        // The lift_motion contract's action; its format comes from the
+        // contract.
+        { link_id: "lift_motion", name: "move_lift" },
+      ],
+    },
+    topics: {
+      emits: [
+        // The leader role's topic on each limb's pairing slot: the governed
+        // setpoint this node streams down to the paired arm or gripper.
+        { link_id: "left_arm", name: "joint_setpoints" },
+        { link_id: "right_arm", name: "joint_setpoints" },
+        { link_id: "left_gripper", name: "gripper_setpoints" },
+        { link_id: "right_gripper", name: "gripper_setpoints" },
+        // The follower role's state back-channel on each upstream slot: the
+        // measured state relayed from the matching downstream pair.
+        { link_id: "leader_left_arm", name: "joint_states" },
+        { link_id: "leader_right_arm", name: "joint_states" },
+        { link_id: "leader_left_gripper", name: "gripper_states" },
+        { link_id: "leader_right_gripper", name: "gripper_states" },
+        // The Cartesian state back-channel on each pose_link slot: the
+        // measured end-effector pose, in the robot frame. Published only
+        // under upstream_mode "pose".
+        { link_id: "leader_left_arm_pose", name: "pose_states" },
+        { link_id: "leader_right_arm_pose", name: "pose_states" },
+        // The contract-backed readouts; formats come from the contracts.
+        { link_id: "collision_status", name: "collision_status" },
+        { link_id: "limb_state", name: "limb_states" },
+        { link_id: "lift_state", name: "lift_states" },
+        { link_id: "base_state", name: "base_states" },
+        { link_id: "transforms", name: "transforms" },
+        // The model's fixed joints are the robot initializer's: the node
+        // publishes nothing here.
+        { link_id: "transforms", name: "static_transforms" },
+        // The follower role's state back-channel to the base's leader: the
+        // same measurement as base_states, the limits describe_base answers,
+        // and whether the base follows it.
+        { link_id: "leader_base", name: "drive_states" },
+        // The wheel setpoint of each step, [left, right]: angles (rad) and
+        // the wheel rates (rad/s) as feedforward velocities.
+        {
+          link_id: "base",
+          name: "joint_setpoints",
+          refine: { message_format: { positions: { $length: 2 }, velocities: { $length: 2 } } },
+        },
+        // The lift's governed position (m) and the velocity (m/s) of its
+        // step as feedforward.
+        {
+          link_id: "lift",
+          name: "joint_setpoints",
+          refine: { message_format: { positions: { $length: 1 }, velocities: { $length: 1 } } },
+        },
+      ],
+      consumes: [
+        // The counterpart-role topic of each limb's pairing slot: the
+        // measured state each paired arm and gripper streams back.
+        { link_id: "left_arm", name: "joint_states" },
+        { link_id: "right_arm", name: "joint_states" },
+        { link_id: "left_gripper", name: "gripper_states" },
+        { link_id: "right_gripper", name: "gripper_states" },
+        // The leading node's raw setpoints, one slot per limb. Only the kind
+        // `upstream_mode` names is subscribed.
+        { link_id: "leader_left_arm", name: "joint_setpoints" },
+        { link_id: "leader_right_arm", name: "joint_setpoints" },
+        { link_id: "leader_left_arm_pose", name: "pose_setpoints" },
+        { link_id: "leader_right_arm_pose", name: "pose_setpoints" },
+        { link_id: "leader_left_gripper", name: "gripper_setpoints" },
+        { link_id: "leader_right_gripper", name: "gripper_setpoints" },
+        { link_id: "collision_ctrl", name: "governor_control" },
+        // The base leader's body velocity setpoints.
+        { link_id: "leader_base", name: "drive_setpoints" },
+        // The measured wheel angles (rad), [left, right].
+        {
+          link_id: "base",
+          name: "joint_states",
+          refine: { message_format: { positions: { $length: 2 } } },
+        },
+        // The lift's measured position (m) and velocity (m/s), which
+        // lift_states reports.
+        {
+          link_id: "lift",
+          name: "joint_states",
+          refine: { message_format: { positions: { $length: 1 }, velocities: { $length: 1 } } },
+        },
+        // Every message of the other publishers of the robot's tree, taken
+        // into the tree the goals, requests and setpoints are placed by.
+        { link_id: "other_transforms", name: "transforms" },
+        { link_id: "other_transforms", name: "static_transforms" },
+      ],
+    },
+    services: {
+      exposes: [
+        // The robot's limb vocabulary, answered from the same name tables
+        // that label limb_states, ahead of the readiness gate.
+        { link_id: "limb_state", name: "get_limb_names" },
+        // What the base is and what the lift is, answered from the
+        // parameters and the model for the life of the node, ahead of the
+        // readiness gate.
+        { link_id: "base_state", name: "describe_base" },
+        { link_id: "lift_state", name: "describe_lift" },
+        // The stop of every planned move in flight, whoever started it, and
+        // the plan check of a Cartesian move that moves nothing. Both wait
+        // behind the readiness gate with the moves.
+        { link_id: "robot_stop", name: "stop" },
+        { link_id: "limb_motion", name: "check_arm_move" },
+      ],
+      consumes: [
+        { link_id: "robot_init", name: "is_ready" },
+        { link_id: "robot_identity", name: "get_identity" },
+        { link_id: "robot_identity", name: "get_description" },
+      ],
+    },
+  },
+  execution: {
+    language: "rust",
+    container: {
+      def_file: "apptainer.def",
+    },
+    parameters: {
+      // Which upstream command kind this instance follows: "joints"
+      // (joint_link: panel, KER) or "pose" (pose_link: a Cartesian leader).
+      // Only the named kind is subscribed; a leader linked to the other kind
+      // streams into a slot nothing reads.
+      upstream_mode: "string",
+      // Coordination loop rate (Hz) of the arms and the lift: the rate
+      // governed setpoints are streamed at.
+      control_rate_hz: "u32",
+      // Rate (Hz) the arms' and grippers' measured-state streams (the
+      // slowest of them) are delivered at. A limb silent for four of these
+      // periods is frozen and any move on it fails; a follower delivering
+      // under three quarters of this rate over a second is warned about.
+      // Require a window of at least one control period and at most 0.5 s,
+      // i.e. a rate within [8, 4 x control_rate_hz].
+      follower_state_rate_hz: "u32",
+      // Self-collision governor band (m), signed surface distance of the
+      // nearest checked pair of the robot's own bodies. At/under d_stop_m
+      // motion toward contact is fully stopped; at/over d_safe_m it is
+      // unthrottled; between, it ramps linearly. Separating motion is never
+      // throttled. Require 0 < d_stop_m < d_safe_m. The lift's commands are
+      // judged as an arm's.
+      d_stop_m: "f64",
+      d_safe_m: "f64",
+      // Governor state at launch, before the first governor_control message.
+      collision_governor_enabled: "bool",
+      // Per-joint peak velocity (rad/s) sizing every arm action and chasing
+      // every stream: the OpenArm URDF's joint velocity limits.
+      max_joint_velocity_rad_s_1: { $type: "f64", $default: 16.754666 },
+      max_joint_velocity_rad_s_2: { $type: "f64", $default: 16.754666 },
+      max_joint_velocity_rad_s_3: { $type: "f64", $default: 5.445426 },
+      max_joint_velocity_rad_s_4: { $type: "f64", $default: 5.445426 },
+      max_joint_velocity_rad_s_5: { $type: "f64", $default: 20.943946 },
+      max_joint_velocity_rad_s_6: { $type: "f64", $default: 20.943946 },
+      max_joint_velocity_rad_s_7: { $type: "f64", $default: 20.943946 },
+      // Per-joint peak acceleration (rad/s²) every arm action is timed
+      // within: the OpenArm MoveIt configuration's max_acceleration of 5.0
+      // times its default_acceleration_scaling_factor of 0.1 (enactic
+      // openarm_ros2, joint_limits.yaml).
+      max_joint_acceleration_rad_s2_1: { $type: "f64", $default: 0.5 },
+      max_joint_acceleration_rad_s2_2: { $type: "f64", $default: 0.5 },
+      max_joint_acceleration_rad_s2_3: { $type: "f64", $default: 0.5 },
+      max_joint_acceleration_rad_s2_4: { $type: "f64", $default: 0.5 },
+      max_joint_acceleration_rad_s2_5: { $type: "f64", $default: 0.5 },
+      max_joint_acceleration_rad_s2_6: { $type: "f64", $default: 0.5 },
+      max_joint_acceleration_rad_s2_7: { $type: "f64", $default: 0.5 },
+      // How far (rad, each joint) an arm's measured joints may stand from the
+      // start of an execute_joint_path path, at the goal's take and at the
+      // path's run start. Past it, the goal fails with precondition_failed
+      // before the path plays. Require > 0.
+      start_tolerance_rad: "f64",
+      // End-effector linear-speed cap (m/s) on every arm stream, used only
+      // until the first governor_control message. Require > 0.
+      max_stream_ee_velocity_m_s: "f64",
+      // Largest rate (opening fraction per second) a gripper opening is
+      // driven at, used until the first governor_control message. Require
+      // finite and >= 0.01.
+      max_gripper_rate_frac_s: { $type: "f64", $default: 6.0 },
+      // Cutoff (Hz) for the first-order low-pass on each published desired
+      // velocity of an arm and of the lift. The default rounds the constant
+      // of enactic's one-pole differentiator, 90 rad/s or about 14.3 Hz.
+      velocity_filter_cutoff_hz: { $type: "f64", $default: 15.0 },
+      // The limits of the base's motion along x, forward (m/s, m/s^2), and
+      // of its turn, counterclockwise (rad/s, rad/s^2), which describe_base
+      // answers, and drive_states gives the leader, and base_state's limiter
+      // holds every velocity to: the range, its lowest value 0 or below and
+      // its highest 0 or above, not both 0; the acceleration and the
+      // deceleration, each above 0; and the deadband, 0 or above and below
+      // the larger magnitude of the range.
+      // linear_limits' rest_velocity, above 0, is the largest speed each
+      // wheel measures along the floor while the base stands. The base
+      // counts as at rest while its measured velocity along x lies within it
+      // and its turn rate within the turn of the two wheels each at
+      // rest_velocity, which describe_base answers as angular_limits'
+      // rest_rate. move_base drives the base ahead and turns it the shorter
+      // way: linear_limits' max_velocity is above 0, and angular_limits'
+      // min_rate is below 0 and its max_rate above 0, each past the deadband
+      // of its axis, which the limiter executes as 0, and linear_limits'
+      // min_velocity is 0 or below the negative of its deadband.
+      linear_limits: {
+        min_velocity: "f64",
+        max_velocity: "f64",
+        max_acceleration: "f64",
+        max_deceleration: "f64",
+        deadband: "f64",
+        rest_velocity: "f64",
+      },
+      angular_limits: {
+        min_rate: "f64",
+        max_rate: "f64",
+        max_acceleration: "f64",
+        max_deceleration: "f64",
+        deadband: "f64",
+      },
+      // How often (Hz) base_state's limiter steps, on the node's clock: one
+      // of 20, 25, 40, 50, 100, 125, 200, 250, 500 and 1000, each a period of
+      // whole milliseconds.
+      smoothing_frequency_hz: "f64",
+      // How many wheel measurements the odometry's reported velocity is the
+      // rolling mean of. At least 1.
+      velocity_rolling_window_size: "u32",
+      // The largest bearing (rad) at which move_base's drive goes on toward
+      // its target, as Nav2's regulated pure pursuit turns in place toward
+      // its path past its rotate_to_heading_min_angle. At least twice the
+      // finest orientation tolerance, below: a turn toward the target comes
+      // to rest within the finest of it, and the drive holds a bearing of up
+      // to twice that.
+      rotate_to_heading_min_angle_rad: "f64",
+      // The slowest rate (rad/s) move_base's turn commands, Nav2's Spin's
+      // min_rotational_vel, and the slowest speeds (m/s) its drive commands
+      // ahead and backward, DriveOnHeading's and BackUp's minimum_speed: each
+      // above 0, raised to just above the deadband and held to the limit of
+      // its way. A turn ends once less than 1e-6 rad of it remains, and a
+      // drive once it has covered its distance, each on the odometry, and a
+      // leg at its floor comes past its end by at most a step at the floor
+      // and the limiter's stop from it, the overshoot bound of its axis. The
+      // node refuses a turn's bound past 0.25 rad, Nav2's default goal yaw
+      // tolerance, and move_base refuses a position tolerance below the
+      // drive's bound and an orientation tolerance below the turn's, each by
+      // more than 1e-9 of it, or below 1e-6 rad by any amount.
+      min_turn_rate_rad_s: "f64",
+      min_forward_speed_m_s: "f64",
+      min_backward_speed_m_s: "f64",
+      // How long (s) robot_stop's stop waits for the arms' and the base's
+      // loops to take and answer it before it answers attempt_failed: below
+      // the deadline of the stop's callers. Above 0.
+      stop_answer_timeout_s: "f64",
+      // How long (s) the backbone keeps each moving transform of the robot's
+      // tree, counted back from the newest stamp of its child frame: finite
+      // and above 0. A goal stamped before that is refused with
+      // extrapolation. The default is tf2's default cache time
+      // (BUFFER_CORE_DEFAULT_CACHE_TIME), which MoveIt's planning scene
+      // monitor keeps.
+      cache_window_s: { $type: "f64", $default: 10.0 },
+      // How long (s) the placement of a goal, a request or a setpoint waits,
+      // on the backbone's clock, for the robot's tree to place it at its
+      // timestamp: finite and 0 or above, 0 for no wait. A goal whose wait
+      // runs out is refused with the failure of the lookup, and a setpoint
+      // is dropped.
+      lookup_timeout_s: "f64",
+    },
+  },
+}

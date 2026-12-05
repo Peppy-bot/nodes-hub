@@ -229,19 +229,33 @@ class IsaacActuatorCtrl:
     def write_velocity_targets(self, velocity_values: dict) -> int:
         """Write each {name: value} pair into the articulation's joint
         velocity targets: what a joint whose drive has no stiffness follows."""
+        return self._write_per_joint(
+            velocity_values, "velocity targets", lambda view: view.set_joint_velocity_targets
+        )
+
+    def write_efforts(self, effort_values: dict) -> int:
+        """Write each {name: value} pair into the articulation's joint
+        efforts: the force or torque PhysX applies on each joint beside its
+        drive's."""
+        return self._write_per_joint(effort_values, "efforts", lambda view: view.set_joint_efforts)
+
+    def _write_per_joint(self, values: dict, what: str, setter) -> int:
+        """Write each {name: value} pair of `values`, `what` of the joints
+        this controller resolved, through `setter(view)`, the view's setter
+        of them by joint index; returns how many were written."""
         if not self._ready or self._view is None:
             return 0
-        names = [name for name in velocity_values if name in self._name_to_idx]
+        names = [name for name in values if name in self._name_to_idx]
         if not names:
             return 0
         try:
-            self._view.set_joint_velocity_targets(
-                np.array([[float(velocity_values[name]) for name in names]], dtype=np.float32),
+            setter(self._view)(
+                np.array([[float(values[name]) for name in names]], dtype=np.float32),
                 joint_indices=np.array([self._name_to_idx[name] for name in names]),
             )
             return len(names)
         except Exception as exc:
-            logger.warning(f"Failed to write velocity targets on '{self._prim_path}': {exc}")
+            logger.warning(f"Failed to write {what} on '{self._prim_path}': {exc}")
             return 0
 
     @property

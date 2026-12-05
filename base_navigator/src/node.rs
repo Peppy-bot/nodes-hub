@@ -17,13 +17,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use control_core::fault::Fault;
-use control_core::robot_tree::{Placer, RobotTree};
+use control_core::robot_tree::{Placer, RobotTree, mobile_robot_frame};
+use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use peppygen::consumed_services::room_map::get_map_state;
 use peppygen::paired_topics::base::drive_setpoints;
 use peppygen::{NodeRunner, Parameters, Result};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::actions;
 use crate::admission::{Admission, Shared};
@@ -31,7 +32,7 @@ use crate::base::{self, BaseReads};
 use crate::clock;
 use crate::config::{ConfigError, NavigatorConfig};
 use crate::control::{self, Navigator};
-use crate::follow::{follow_tree, robot_frame};
+use crate::follow::follow_tree;
 use crate::grid::GridSlot;
 use crate::intake::{self, Intake};
 use crate::link::{self, Link};
@@ -65,18 +66,6 @@ impl From<NodeError> for peppygen::Error {
             other => peppygen::Error::Node(Box::new(other)),
         }
     }
-}
-
-/// Spawn a task meant to run for the life of the node into the supervised
-/// set, so its end takes the node down like any other task's.
-fn spawn_supervised<F>(set: &mut JoinSet<Result<()>>, task: F)
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    set.spawn(async move {
-        task.await;
-        Ok(())
-    });
 }
 
 /// The node's whole runtime, in the shape `NodeBuilder::run` takes once
@@ -142,7 +131,7 @@ async fn assemble(
     follow_tree(&runner, tree.clone()).await?;
     let placer = Arc::new(Placer::new(
         tree.clone(),
-        robot_frame(),
+        mobile_robot_frame(),
         config.lookup_timeout,
     ));
     let link = Arc::new(Mutex::new(Link::default()));
@@ -294,16 +283,6 @@ async fn assemble(
 
     // The first task to end ends the node, and the daemon starts a clean
     // process with every task.
-    tokio::spawn(async move {
-        if let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(Ok(())) => error!("navigator task exited; shutting node down"),
-                Ok(Err(e)) => error!(error = %e, "navigator task failed; shutting node down"),
-                Err(e) => error!(error = %e, "navigator task ended abnormally; shutting node down"),
-            }
-        }
-        token.cancel();
-        set.shutdown().await;
-    });
+    tokio::spawn(end_at_first_exit(set, "navigator", move || token.cancel()));
     Ok(())
 }

@@ -11,6 +11,7 @@ use control_core::fault::Fault;
 use control_core::footprint::Footprint;
 use control_core::geometry::Pose;
 use control_core::non_negative_finite::NonNegativeFinite;
+use control_core::robot_tree::MOBILE_ROBOT_FRAME;
 use control_core::sync::lock_ignoring_poison;
 use navigation_core::PaddedFootprint;
 use peppygen::NodeRunner;
@@ -27,8 +28,6 @@ use crate::lidar::ArrivedScan;
 use crate::messages::ns_of;
 use crate::odometry::{Measurement, OdometryStart};
 
-/// The frame the lidar's place is looked up in.
-const BASE_FRAME: &str = "base_footprint";
 /// How long (s) a lookup of the lidar's place waits, transform_lookup's longest.
 const LOOKUP_TIMEOUT_S: f64 = 1.0;
 /// How long (s) the node waits for a lookup's answer: the lookup's own wait, and as long
@@ -263,7 +262,7 @@ fn failing(inputs: &Inputs, why: String) {
 /// leaves the mount failing, its failure logged.
 async fn place_lidar(runner: &Arc<NodeRunner>, inputs: &Arc<Inputs>, frame: &str) {
     let request = lookup_transform::Request::new(
-        BASE_FRAME.to_string(),
+        MOBILE_ROBOT_FRAME.to_string(),
         frame.to_string(),
         None,
         None,
@@ -295,7 +294,7 @@ async fn place_lidar(runner: &Arc<NodeRunner>, inputs: &Arc<Inputs>, frame: &str
         Err(error) => failing(
             inputs,
             format!(
-                "the lookup of {frame} in {BASE_FRAME} failed: {}",
+                "the lookup of {frame} in {MOBILE_ROBOT_FRAME} failed: {}",
                 lookup_transform::Failure::of(&error)
                     .map_or_else(|| error.to_string(), |failure| failure.to_string())
             ),

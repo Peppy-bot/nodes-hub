@@ -1,8 +1,10 @@
 //! Boot with every zero_or_more slot empty (no recorder, no motor_health, no
 //! alerts producers), only the required backbone mock bound: the node must
 //! come up cleanly, stream `governor_control` from its launch parameters, keep
-//! every pairing setpoint stream silent while the deadmen are off, and render
-//! the unbound slots as unbound on its panel.
+//! every pairing setpoint stream silent while the deadmen are off, render
+//! the unbound slots as unbound on its panel, and, on the OpenArm's model, which
+//! stands on no mobile base and has no lift, draw no drive controls, lead no base and
+//! read no lift_states.
 //!
 //! One booting test per binary: `limits::init_limits` is once-per-process.
 
@@ -77,6 +79,36 @@ async fn boots_clean_with_empty_zero_or_more_slots() -> peppygen::Result<()> {
     }
     assert_eq!(snapshot["alerts_bound"], false);
     assert!(snapshot["proximity"].is_null(), "no backbone report yet");
+
+    // The OpenArm on its table stands on no mobile base: the panel draws no
+    // drive controls, refuses the page's, and sends nothing on the base slot.
+    assert!(snapshot["drive"].is_null(), "no base on {}", helpers::MODEL);
+    ws.send_text(r#"{"cmd":"drive_controls","x":1,"y":0,"turn":0,"lift":1,"change":0}"#)
+        .await
+        .expect("send drive_controls");
+    ws.snapshot_until(Duration::from_secs(10), "no base to drive", |s| {
+        s["status"] == "this robot has no mobile base: the panel drives none"
+    })
+    .await;
+    let quiet = tokio::time::timeout(
+        Duration::from_millis(400),
+        mocks.pairings.base.drive_setpoints.next(),
+    )
+    .await;
+    assert!(
+        quiet.is_err(),
+        "the base slot must stay silent on a robot with no base"
+    );
+    // Nor does it have a lift: the panel reads no lift_states, though the launch binds
+    // the slot.
+    let lift_state = mocks.deps.lift_state.as_ref().expect("the slot is bound");
+    assert!(
+        !lift_state
+            .lift_states
+            .wait_for_subscriber(Duration::from_millis(400))
+            .await?,
+        "a robot with no lift reads no lift_states"
+    );
 
     harness.shutdown().await
 }

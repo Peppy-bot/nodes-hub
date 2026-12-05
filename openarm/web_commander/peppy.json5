@@ -6,8 +6,10 @@
     name: "openarm_web_commander",
     tag: "v1",
     description: [
-      "The browser control panel of an OpenArm robot, either hardware generation. It opens no device: it needs only a browser that reaches its page.",
-      "The panel streams arm and gripper setpoints to openarm_backbone over the joint_link and gripper_link pairings (the backbone governs and streams them again), reads the live state by observing the downstream pairings of the backbone, jogs the arm in joint space, and sends move_arm_joints, move_arm and move_gripper goals through the limb_motion slot. It also controls the self-collision governor of the backbone at run time, and records episodes when a recorder is bound.",
+      "The browser control panel of a robot with two OpenArm arms: the OpenArm of either hardware generation, or botshare's platform on its mobile base. It opens no device: it needs only a browser that reaches its page.",
+      "The panel streams arm and gripper setpoints to the robot's backbone over the joint_link and gripper_link pairings (the backbone governs and streams them again), reads the live state by observing the downstream pairings of the backbone, jogs the arm in joint space, and sends move_arm_joints, move_arm and move_gripper goals through the limb_motion slot. It also controls the self-collision governor of the backbone at run time, and records episodes when a recorder is bound.",
+      "On a robot whose model stands on a mobile base, the panel's on-page stick, arrow keys and gamepad drive the base over drive_link, scaled to the limits that the base's drive_states give; released, the panel streams zero velocity for a quarter second, then nothing, and the base comes to rest. The panel shows whether the base follows, or the hold that keeps it.",
+      "On a robot whose arms ride a lift, the panel's step-up and step-down buttons, PageUp and PageDown and the gamepad's right stick step the lift with lift_motion's goals while held, each to the next of the named states that lift_state's describe_lift gives, or on a lift with none, describe_lift's step length on from the position lift_state measures; released, the panel cancels the running step. The panel shows how the steps go, each refusal among them, and reads the arms' poses with their bases where the lift's newest measured position puts them.",
     ],
     implements: [
       // Runtime on/off for the backbone's self-collision governor, driven by the UI.
@@ -40,7 +42,14 @@
         { name: "motor_health", tag: "v1", link_id: "motor_health", cardinality: "zero_or_more" },
         // Operator alerts from any producer the launcher wires; the panel
         // renders them without knowing what any producer measures.
-        { name: "alert", tag: "v1", link_id: "alerts", cardinality: "zero_or_more" }
+        { name: "alert", tag: "v1", link_id: "alerts", cardinality: "zero_or_more" },
+        // The lift that carries the arms, on a robot whose arms ride one:
+        // lift_state gives its measured position, which places the arms'
+        // bases, its limits and where its steps go, and lift_motion takes
+        // the move_lift goal of each step of the panel's lift controls.
+        // Vacant on a robot with no lift, whose panel reads neither slot.
+        { name: "lift_state", tag: "v1", link_id: "lift_state", cardinality: "zero_or_one" },
+        { name: "lift_motion", tag: "v1", link_id: "lift_motion", cardinality: "zero_or_one" }
       ],
       pairings: [
         // The exclusive command loop with the backbone, one slot per driven
@@ -52,6 +61,11 @@
         { name: "joint_link", tag: "v1", role: "leader", link_id: "right_arm", cardinality: "zero_or_one" },
         { name: "gripper_link", tag: "v1", role: "leader", link_id: "left_gripper", cardinality: "zero_or_one" },
         { name: "gripper_link", tag: "v1", role: "leader", link_id: "right_gripper", cardinality: "zero_or_one" },
+        // The velocity loop of the robot's mobile base, driven by the panel's
+        // stick, arrow keys and gamepad, scaled to the limits that the base's
+        // drive_states give. Vacant on a robot with no base: its model gives
+        // the panel no drive controls.
+        { name: "drive_link", tag: "v1", role: "leader", link_id: "base", cardinality: "zero_or_one" },
       ],
       // Live readouts: observe each backbone<->follower pairing's state
       // back-channel (positions for the sliders, gripper opening and effort
@@ -71,7 +85,9 @@
         { link_id: "robot_identity", name: "get_identity" },
         // The panel's Finish-session button: the recorder finalizes and
         // mirrors the current dataset and opens a fresh session in place.
-        { link_id: "recorder", name: "finish_session" }
+        { link_id: "recorder", name: "finish_session" },
+        // The lift's limits and where its steps go.
+        { link_id: "lift_state", name: "describe_lift" }
       ]
     },
     actions: {
@@ -103,7 +119,9 @@
         { link_id: "limb_motion", name: "move_gripper" },
         // One dataset episode per goal: fired by the panel's record button,
         // frame-count feedback while running, cancel = stop and save.
-        { link_id: "recorder", name: "record_episode" }
+        { link_id: "recorder", name: "record_episode" },
+        // One step of the lift per goal, from the panel's lift controls.
+        { link_id: "lift_motion", name: "move_lift" }
       ]
     },
     topics: {
@@ -120,6 +138,7 @@
         { link_id: "left_gripper", name: "gripper_setpoints" },
         { link_id: "right_gripper", name: "gripper_setpoints" },
         { link_id: "governor", name: "governor_control" },
+        { link_id: "base", name: "drive_setpoints" },
       ],
       consumes: [
         { link_id: "collision_status", name: "collision_status" },
@@ -130,6 +149,12 @@
         { link_id: "observed_right_arm", name: "joint_states" },
         { link_id: "observed_left_gripper", name: "gripper_states" },
         { link_id: "observed_right_gripper", name: "gripper_states" },
+        // The base's state, the limits of its motion, and whether it follows
+        // the panel.
+        { link_id: "base", name: "drive_states" },
+        // The lift's measured position, which places the arms' bases and
+        // from which the lift's steps go.
+        { link_id: "lift_state", name: "lift_states" },
       ]
     }
   },

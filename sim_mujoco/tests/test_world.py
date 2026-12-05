@@ -181,6 +181,12 @@ class TestGravityCompensation:
 
         assert _compensated(model) == {"fore", "tool"}
 
+    def test_a_rolling_robot_compensates_no_body_whatever_the_release_asks(self, tmp_path):
+        """Its wheels carry its whole weight."""
+        model = compile_spec(wheeled(tmp_path, gravity_compensation=True)).compile()
+
+        assert model.ngravcomp == 0
+
     def test_a_model_that_asks_for_none_compensates_no_body(self):
         model = _compile()
 

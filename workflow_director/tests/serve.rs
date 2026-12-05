@@ -630,14 +630,14 @@ async fn a_refused_resume_gives_its_caller_the_suspension_that_names_the_refusal
 async fn the_end_of_the_lease_goal_shuts_the_director_down_with_a_fault() -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
     listed_robots(&rig).await?;
-    assert!(rig.fault.end().is_ok());
+    assert!(rig.fault.take().is_none());
     rig.fleet.end_lease_goal();
     rig.harness
         .node_runner()
         .cancellation_token()
         .cancelled()
         .await;
-    let fault = rig.fault.end().expect_err("the director ends with a fault");
+    let fault = rig.fault.take().expect("the director ends with a fault");
     assert!(
         fault
             .to_string()

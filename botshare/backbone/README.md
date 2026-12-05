@@ -11,7 +11,8 @@ simulation, and the launcher decides what pairs there.
 The node asks the robot's initializer for the robot's model on
 robot_identity's `get_identity`, and for the digest of the description it
 serves on `get_description`, as openarm_backbone does (`identity.rs`): the
-model's URDF in robot_description gives the base (`model.rs`), and the node
+model's URDF in robot_description gives the base (base_control_core's
+`model`), and the node
 holds the served digest to the one of the bundled description it was built
 with. It answers `describe_base` from then, and runs its goals, its streams
 and the robot stop once the initializer reports the robot ready on
@@ -35,13 +36,13 @@ long): the messages of the publishers bound to its `other_transforms` link,
 the robot's initializer with the model's fixed joints, and the transforms it
 publishes itself, odom to base_footprint and its wheel joints, each taken into
 the tree as it publishes them (`follow.rs` follows the others, and
-`control.rs` takes its own). Each goal and each setpoint is placed by the
-tree, waiting up to `lookup_timeout_s` on the node's clock for it
-(control_core's `Placer`): a move_base target in odom and in the robot frame,
-where its frame stands at the latest time or, at a timestamp, where it stood
-then, through the root of its frame's chain; a drive_base velocity and each
-drive_link setpoint in the robot frame, by the place of their frame there at
-their own time, so a velocity in the robot frame stands in it at any time.
+base_control_core's control loop takes its own). Each goal and each setpoint
+is placed by the tree, waiting up to `lookup_timeout_s` on the node's clock
+for it (control_core's `Placer`): a move_base target in odom and in the robot
+frame, where its frame stands at the latest time or, at a timestamp, where it
+stood then, through the root of its frame's chain; a drive_base velocity and
+each drive_link setpoint in the robot frame, by the place of their frame there
+at their own time, so a velocity in the robot frame stands in it at any time.
 
 ```text
    leader_base (drive_link, follower, one leader)         base_motion: drive_base, move_base
@@ -60,13 +61,14 @@ their own time, so a velocity in the robot frame stands in it at any time.
 
 ## The step
 
-`control::run` owns the loop. It takes every event in arrival order: a wheel
-measurement, a leader's setpoint, an accepted goal and a robot stop. After
-each, and at each poll of one step of wall time, it reads the node's clock
-(`peppygen::clock`, the simulation's clock in a simulation) and runs every step
-that is due. Steps fall on whole multiples of `1 / smoothing_frequency_hz` of
-that clock, so a slow or paused simulation steps on its own time, and a loop
-that catches up several steps runs each at its own time. Each step, in order:
+base_control_core's `control::run` owns the loop. It takes every event in
+arrival order: a wheel measurement, a leader's setpoint, an accepted goal and
+a robot stop. After each, and at each poll of one step of wall time, it reads
+the node's clock (`peppygen::clock`, the simulation's clock in a simulation)
+and runs every step that is due. Steps fall on whole multiples of `1 /
+smoothing_frequency_hz` of that clock, so a slow or paused simulation steps on
+its own time, and a loop that catches up several steps runs each at its own
+time. Each step, in order:
 
 1. **The wheels**: the step judges them at its time. They are silent before
    their first measurement and while their newest measurement, by its stamp,
@@ -117,10 +119,10 @@ odometry started over`.
 
 ## The follower
 
-The node follows its one leader of drive_link by the arrival of each
-setpoint on the node's clock (`follower.rs`). The leader streams from each
-setpoint that arrives until more than 0.5 s pass with no setpoint. The base
-follows the leader's setpoints while no hold keeps the base from it; a
+The node follows its one leader of drive_link by the arrival of each setpoint
+on the node's clock (base_control_core's `follower`). The leader streams from
+each setpoint that arrives until more than 0.5 s pass with no setpoint. The
+base follows the leader's setpoints while no hold keeps the base from it; a
 setpoint that arrives during a hold is dropped, and counts for every 0.5 s
 rule. Three holds keep the base from the leader, and `drive_states` names the
 first that holds in its `follow_state`:
@@ -186,25 +188,26 @@ whose stamp lies within 0.2 s of the newest lies within its rest bound,
 `linear_limits.rest_velocity`, 0 along y, and for the turn rate twice
 `linear_limits.rest_velocity` over the wheel separation, the turn of the two
 wheels each at `linear_limits.rest_velocity` as the odometry reads it
-(`config.rs`'s `RestBounds`, `rest.rs`).
+(base_control_core's `config::RestBounds` and `rest`).
 
 The node publishes the transforms it measures on `transforms`, each set in a
-message of its own (`transforms.rs`). Before each `base_states` goes the
-transform odom to base_footprint at the pose the state reports, under the
-state's stamp and started at its `odometry_start_timestamp`, so it starts over
-with each epoch. The robot's tree takes it first, and the goals are placed by
-that odometry from then: a goal sent on a `base_states` is placed by the
-odometry it reports, and a goal placed by an odometry before a start-over
-fails as the loop takes it. At each measurement the odometry takes go the
-transforms of the two wheel joints, each wheel's link at its joint's origin
-turned about its axle by its measured angle, under the measurement's stamp and
-started when the node started, so an epoch that starts over leaves their
-start. The model's fixed joints are the robot initializer's: the node
-publishes nothing on `static_transforms`.
+message of its own (base_control_core's `transforms`). Before each
+`base_states` goes the transform odom to base_footprint at the pose the state
+reports, under the state's stamp and started at its
+`odometry_start_timestamp`, so it starts over with each epoch. The robot's
+tree takes it first, and the goals are placed by that odometry from then: a
+goal sent on a `base_states` is placed by the odometry it reports, and a goal
+placed by an odometry before a start-over fails as the loop takes it. At each
+measurement the odometry takes go the transforms of the two wheel joints, each
+wheel's link at its joint's origin turned about its axle by its measured
+angle, under the measurement's stamp and started when the node started, so an
+epoch that starts over leaves their start. The model's fixed joints are the
+robot initializer's: the node publishes nothing on `static_transforms`.
 
 ## Goals
 
-The handlers check each goal in base_motion's order (`goal.rs`, `actions.rs`):
+The handlers check each goal in base_motion's order (base_control_core's
+`goal`):
 they refuse a value the base does not take with `rejected`; place the goal by
 the robot's tree, refusing one the tree cannot place with the kind of the
 lookup, `unknown_frame`, `no_chain`, `extrapolation` or `broken_tree`; refuse
@@ -235,18 +238,18 @@ reached 0, its message giving the base's velocity then.
 
 `move_base` takes a target, which it places in odom at acceptance and steers
 to there, settle tolerances no finer than the base takes, and a duration and a
-settle timeout from 0 to 60 s (`move_control.rs`). The plan times, from where
-the robot frame stands at acceptance, the turn toward the target, the drive
-ahead and the turn to the target's heading, each turn the shorter way, as the
-fastest moves describe_base's limits allow at the speed of the way each leg
-goes, and scales each leg's speed to take the requested duration. The node
-takes a base that drives ahead and turns both ways: `linear_limits`'
-max_velocity above 0, and `angular_limits`' min_rate below 0 and max_rate
-above 0. A move whose plan takes longer than 60 s, as the fastest move to a
-far target does on a slow base, is refused, the refusal giving its time and
-saying to split it into moves to nearer targets. Each step steers on the
-odometry and the limiter's velocity: a turn as Nav2's Spin turns, a drive as
-Nav2's DriveOnHeading drives, ramping from the limiter's velocity, where
+settle timeout from 0 to 60 s (base_control_core's `move_control`). The plan
+times, from where the robot frame stands at acceptance, the turn toward the
+target, the drive ahead and the turn to the target's heading, each turn the
+shorter way, as the fastest moves describe_base's limits allow at the speed of
+the way each leg goes, and scales each leg's speed to take the requested
+duration. The node takes a base that drives ahead and turns both ways:
+`linear_limits`' max_velocity above 0, and `angular_limits`' min_rate below 0
+and max_rate above 0. A move whose plan takes longer than 60 s, as the fastest
+move to a far target does on a slow base, is refused, the refusal giving its
+time and saying to split it into moves to nearer targets. Each step steers on
+the odometry and the limiter's velocity: a turn as Nav2's Spin turns, a drive
+as Nav2's DriveOnHeading drives, ramping from the limiter's velocity, where
 DriveOnHeading ramps from its own last command, each braking at the speed from
 which the limiter's steps stop the base on the end of its leg, and each at
 least its floor: the node's `min_turn_rate_rad_s`, Spin's min_rotational_vel,
@@ -259,46 +262,44 @@ that way. The node refuses a way the base moves whose fastest speed lies above
 `angular_limits`' min_rate and max_rate. A leg ends on its measured progress,
 as Spin and DriveOnHeading end: a turn once less than 1e-6 rad of it remains
 on the odometry, Spin's end, and a drive once the odometry has covered its
-distance along the heading. The drive goes the way the
-limiter moves the base, and toward the target from rest. At its end a leg
-commands 0 on its axis, and the limiter brings the base to rest at the
-deceleration. A leg on its stopping speed stops on its end, and a leg at its
-floor passes its end by at most one step at the floor and the limiter's stop
-from the floor, the overshoot bound of its axis. The drive starts when its
-target lies ahead, and the base turns toward the target otherwise. The drive
-turns toward the target again once the target's bearing leaves its aim: the
-orientation tolerance, at least twice the finest orientation tolerance and
-at most the node's `rotate_to_heading_min_angle_rad`, as Nav2's regulated
-pure pursuit's rotate_to_heading_min_angle. A turn toward the target passes
-its end by at most the finest orientation tolerance, so an aim of twice that
-leaves the drive a bearing it holds. A leg that ends with the base outside
-the tolerances starts again from where the base stands. The finest tolerances
-the node takes are the overshoot bounds at the floors and the limiter: a
-position tolerance of at least the drive's, and an orientation tolerance of
-at least the turn's and at least 1e-6 rad, Spin's end. A finer one, below the
-finest by more than 1e-9 of it, is refused with `rejected`, the message
-naming the finest to 9 significant digits, and so is an orientation
-tolerance below 1e-6 rad by any amount. A base at rest outside its
-tolerances so has a leg that runs and moves the base, and each leg that ends
-comes to rest within its tolerance of its end. A drive comes to rest within
-its overshoot bound past its end, so a base that drives backward backs up
-only to a target that lies behind it past that bound, as after a move that
-starts while the base still rolls, and turns toward a target it passed
-abeam. The node refuses a turn whose overshoot bound lies past 0.25 rad,
-Nav2's default goal yaw tolerance (nav2_controller's SimpleGoalChecker), the
-refusal naming what shortens it. Measured on sweeps over targets and limits,
-a turn toward the target and the drive then close to about the finest
-position tolerance over the cosine of the finest orientation tolerance, at
-most 1.032 times the finest position tolerance within 0.25 rad, and the
-moves settle. These bounds hold on odometry that gives the pose of the
-current step. On odometry that lags by one step, a leg at its floor comes
-one step at the floor farther past its end, `min_turn_rate_rad_s` times the
+distance along the heading. The drive goes the way the limiter moves the base,
+and toward the target from rest. At its end a leg commands 0 on its axis, and
+the limiter brings the base to rest at the deceleration. A leg on its stopping
+speed stops on its end, and a leg at its floor passes its end by at most one
+step at the floor and the limiter's stop from the floor, the overshoot bound
+of its axis. The drive starts when its target lies ahead, and the base turns
+toward the target otherwise. The drive turns toward the target again once the
+target's bearing leaves its aim: the orientation tolerance, at least twice the
+finest orientation tolerance and at most the node's
+`rotate_to_heading_min_angle_rad`, as Nav2's regulated pure pursuit's
+rotate_to_heading_min_angle. A turn toward the target passes its end by at
+most the finest orientation tolerance, so an aim of twice that leaves the
+drive a bearing it holds. A leg that ends with the base outside the tolerances
+starts again from where the base stands. The finest tolerances the node takes
+are the overshoot bounds at the floors and the limiter: a position tolerance
+of at least the drive's, and an orientation tolerance of at least the turn's
+and at least 1e-6 rad, Spin's end. A finer one, below the finest by more than
+1e-9 of it, is refused with `rejected`, the message naming the finest to 9
+significant digits, and so is an orientation tolerance below 1e-6 rad by any
+amount. A base at rest outside its tolerances so has a leg that runs and moves
+the base, and each leg that ends comes to rest within its tolerance of its
+end. A drive comes to rest within its overshoot bound past its end, so a base
+that drives backward backs up only to a target that lies behind it past that
+bound, as after a move that starts while the base still rolls, and turns
+toward a target it passed abeam. The node refuses a turn whose overshoot bound
+lies past 0.25 rad, Nav2's default goal yaw tolerance (nav2_controller's
+SimpleGoalChecker), the refusal naming what shortens it. Measured on sweeps
+over targets and limits, a turn toward the target and the drive then close to
+about the finest position tolerance over the cosine of the finest orientation
+tolerance, at most 1.032 times the finest position tolerance within 0.25 rad,
+and the moves settle. These bounds hold on odometry that gives the pose of the
+current step. On odometry that lags by one step, a leg at its floor comes one
+step at the floor farther past its end, `min_turn_rate_rad_s` times the
 limiter's step for a turn, and the base may need a coarser tolerance to
-settle.
-The move completes once, at or after its planned end, the base rests within
-both tolerances, and fails with `timeout` at the settle timeout after the
-planned end. The message gives how far the base stands from the target, each
-tolerance it stands past, and what to do by how the base stands: a longer
+settle. The move completes once, at or after its planned end, the base rests
+within both tolerances, and fails with `timeout` at the settle timeout after
+the planned end. The message gives how far the base stands from the target,
+each tolerance it stands past, and what to do by how the base stands: a longer
 `settle_timeout_s`, or looser tolerances, for a base that has not come to
 rest; a clear way for one that rests while move_base has driven it through
 base_state's 0.2 s of rest, as an obstacle holds it; a longer
@@ -324,9 +325,11 @@ derived from `linear_limits.rest_velocity` as above, and the four corners of
 its footprint, counterclockwise, in base_footprint at every time. Each
 `drive_states` gives the leader the same `linear_limits` and
 `angular_limits`: `describe_base` and `drive_states` take them from
-`BaseConfig::motion_limits` (`config.rs`).
+base_control_core's `BaseConfig::motion_limits`.
 
 ## Module map
+
+The node holds its contracts' generated types and the glue around them:
 
 | Module | Owns |
 |---|---|
@@ -335,21 +338,32 @@ its footprint, counterclockwise, in base_footprint at every time. Each
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer |
 | `startup.rs` | the wait for the robot's initializer to report the robot ready |
 | `follow.rs` | the other publishers of the robot's tree, taken into it |
-| `config.rs` | every parameter parsed once, refused by name, and with the model's base, what the node runs on |
-| `model.rs` | the base a model's URDF gives: its wheels and its outline |
-| `control.rs` | the control loop: events, steps, the odometry epochs, the goal in flight, the wheel setpoints, the reports and the transforms |
-| `transforms.rs` | the messages of transforms: odom to base_footprint, and the wheel joints at their angles |
-| `follower.rs` | whether the base follows its leader of drive_link, and the holds that keep the base from it |
-| `reports.rs` | the reports that wait for a publish, and the newest one the clock has reached |
-| `rest.rs` | base_state's rest over the last 0.2 s of base_states |
-| `move_control.rs` | move_base's plan and its steering, pure |
-| `goal.rs` | the base_motion goals parsed off the wire, and their placed values held to the floor plane and the base's limits |
-| `status.rs` | what a goal is admitted on |
+| `config.rs` | the generated parameters as base_control_core takes them |
+| `port.rs` | the control loop's port: the generated publishers it publishes through, and the generated goal contexts it ends and gives feedback through |
+| `transforms.rs` | the messages of transforms as the generated topic carries them |
 | `actions.rs` | the drive_base and move_base handlers |
 | `streams.rs` | the wheel and setpoint subscriptions |
 | `services.rs` | describe_base and the robot stop |
-| `failure.rs` | the failure kinds of the goals, given to each generated member with those of a placement |
-| `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds, and the wire times |
+| `failure.rs` | the tests that hold each generated member to the failure kinds of the goals and those of a placement |
+| `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds |
+
+base_control_core holds the base's control:
+
+| Module | Owns |
+|---|---|
+| `config` | every parameter parsed once, refused by name, and with the model's base, what the node runs on |
+| `model` | the base a model's URDF gives: its wheels and its outline |
+| `control` | the control loop: events, steps, the odometry epochs, the goal in flight, the wheel setpoints, the reports and the transforms |
+| `port` | what the control loop sends through the node: the messages of its streams and the ends of its goals, over the node's messaging and its generated goal contexts (`base_port!`) |
+| `transforms` | the messages of transforms: odom to base_footprint, and the wheel joints at their angles |
+| `follower` | whether the base follows its leader of drive_link, and the holds that keep the base from it |
+| `reports` | the reports that wait for a publish, and the newest one the clock has reached |
+| `rest` | base_state's rest over the last 0.2 s of base_states |
+| `move_control` | move_base's plan and its steering, pure |
+| `goal` | the base_motion goals parsed off the wire, and their placed values held to the floor plane and the base's limits; their admission and hand-over to the control loop, which the handlers run (`base_motion_handlers!`) |
+| `streams` | the wheels' measurements and the leader's setpoints handed to the control loop, which the listeners run (`base_listeners!`) |
+| `status` | what a goal is admitted on |
+| `failure` | the failure kinds of the goals, each named as the contracts name it |
 
 ## Parameters and links
 
@@ -374,10 +388,20 @@ initializer.
 # Build into the node stack:
 peppy node add /path/to/nodes-hub/botshare/backbone -sb
 
-# A base over MCP in Waldo:
-peppy stack launch simulation_mcp --join botshare_sim:india
-
 # Unit and harness tests; the harness tests run the node on a simulated clock
 # the test ticks:
 cargo test
+```
+
+The links of `peppy.json5`, bound to the robot's initializer `init_inst` and
+to the `bases` slot of a simulation `simulation_inst`, with no leader:
+
+```json5
+links: {
+  robot_init: "init_inst",
+  robot_identity: "init_inst",
+  other_transforms: ["init_inst"],
+  base: "simulation_inst/bases",
+  leader_base: { vacant: "no leader drives the base" },
+},
 ```

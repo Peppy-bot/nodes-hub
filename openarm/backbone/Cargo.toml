@@ -8,16 +8,15 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
-tempfile = "3"
 peppygen = { path = ".peppy/libs/peppygen" }
 peppylib = { path = ".peppy/libs/peppylib" }
 srs_model = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "srs_model" }
-self_collision_model = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "self_collision_model" }
 robot_description = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "robot_description", features = ["meshes"] }
 control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core", features = ["nalgebra"] }
 frame_tree = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "frame_tree" }
 camera_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "camera_core" }
 workspace_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "workspace_core", features = ["description"] }
+arm_control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "arm_control_core" }
 
 # The collision narrowphase (GJK/EPA over convex hulls) and forward kinematics
 # are dense nalgebra f64 kernels. At the dev profile's opt-level 0 the governor's
@@ -40,6 +39,7 @@ opt-level = 3
 opt-level = 3
 
 [dev-dependencies]
+arm_fixtures = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "arm_fixtures" }
 hegeltest = { version = "0.51", features = ["static-engine"] }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
 tokio = { version = "1", features = ["test-util"] }

@@ -12,6 +12,7 @@ use robot_description::{ArmId, PerArm};
 use serde::Serialize;
 use srs_model::{ARM_DOF, JointVec};
 
+use crate::drive::DriveStatus;
 use crate::gestures::BakedGesture;
 use crate::pose::{JogCaps, JointJog};
 use crate::robot::{self, ARMS};
@@ -227,6 +228,13 @@ pub struct UiState {
     // set replaces its whole entry, one that leaves the slot takes its
     // entry with it, and one that stops refreshing ages out.
     pub alerts: BTreeMap<ProducerRef, AlertSet>,
+    // What the drive controls of the robot's base show, as their task last told
+    // it; none for a robot with no base, which the panel drives no base of.
+    pub drive: Option<DriveStatus>,
+    // The lift's newest measured position (m), as lift_states gives it: the arms the
+    // lift carries stand where it puts them. None before the first, and on a robot
+    // with no lift; a lift that falls silent leaves its newest position standing.
+    pub lift_position: Option<f64>,
     pub status: String,
 }
 
@@ -411,6 +419,8 @@ impl UiState {
             health_bound: false,
             alerts_bound: false,
             alerts: BTreeMap::new(),
+            drive: None,
+            lift_position: None,
             status: "ready".to_string(),
         }
     }

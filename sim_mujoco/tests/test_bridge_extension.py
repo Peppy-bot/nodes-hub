@@ -32,8 +32,9 @@ from entries import (
     placement_at,
 )
 from sim_robot_core import rate_loop
-from sim_robot_core.models import Arm, ModelEntry
+from sim_robot_core.models import Arm, Lift, ModelEntry
 from sim_robot_core.setpoints import MAX_VALUE, GripperSetpoint, JointSetpoint
+from bridge_fakes import FakeIO
 
 import runtime_fakes  # noqa: F401  pylint: disable=W0611  (installs the runtime the bridge imports)
 
@@ -115,67 +116,6 @@ _PINCHER_ENTRY = entry(
 )
 
 
-class FakeSetpoints:
-    """The setpoints as the bridge reads them: the latest of each limb and
-    base of each robot, the robots whose wheels a dropped setpoint
-    released, and the engine time of each read of a base."""
-
-    def __init__(self) -> None:
-        self.arms: dict[tuple[str, str], JointSetpoint] = {}
-        self.grippers: dict[tuple[str, str], GripperSetpoint] = {}
-        self.bases: dict[str, JointSetpoint] = {}
-        self.released: set[str] = set()
-        self.base_reads: list[float] = []
-
-    def arm(self, robot, arm):
-        return self.arms.get((robot, arm))
-
-    def gripper(self, robot, gripper):
-        return self.grippers.get((robot, gripper))
-
-    def base(self, robot, now_s):
-        self.base_reads.append(now_s)
-        return self.bases.get(robot)
-
-    def take_base_release(self, robot):
-        released = robot in self.released
-        self.released.discard(robot)
-        return released
-
-
-class FakeIO:
-    """The transport as the bridge meets it: the setpoints it took, and
-    everything the bridge recorded and published."""
-
-    def __init__(self) -> None:
-        self.setpoints = FakeSetpoints()
-        self.engine_times: list[float] = []
-        self.clock_ticks = 0
-        self.arm_states: list[tuple] = []
-        self.gripper_states: list[tuple] = []
-        self.base_states: list[tuple] = []
-        # Each capture of object_state: the robots' records.
-        self.object_states: list[list] = []
-
-    def publish_base_states(self, robot, positions, velocities):
-        self.base_states.append((robot, positions, velocities))
-
-    def publish_object_states(self, robots):
-        self.object_states.append(robots)
-
-    def record_engine_time(self, engine_time_s):
-        self.engine_times.append(engine_time_s)
-
-    def publish_clock_tick(self):
-        self.clock_ticks += 1
-
-    def publish_arm_states(self, robot, arm, positions, velocities):
-        self.arm_states.append((robot, arm, positions, velocities))
-
-    def publish_gripper_states(self, robot, gripper, opening):
-        self.gripper_states.append((robot, gripper, opening))
-
-
 @pytest.fixture(name="clock")
 def clock_fixture(monkeypatch):
     """A monotonic clock the test sets, so a state publish lands on the step
@@ -202,7 +142,7 @@ def assets_fixture(tmp_path, monkeypatch):
 
 
 # The body of each scene that carries its robot.
-_MOUNTS = {"jaw_arm": "base", "pincher": "palm", "wheeled": WHEELED_MOUNT}
+_MOUNTS = {"jaw_arm": "base", "pincher": "palm", "wheeled": WHEELED_MOUNT, "lifted": "column"}
 
 
 def _known(model: str, robot: ModelEntry, xml: str, **release):
@@ -895,6 +835,214 @@ def test_a_rolling_robot_whose_mount_body_stands_off_its_free_body_is_refused(mo
 
     with pytest.raises(RuntimeError, match=f"places its mount body '{WHEELED_MOUNT}' {re.escape(placed)}"):
         _wheeled(xml=xml)
+
+
+# A column carrying a carriage on a vertical slide, and a tool on the
+# carriage: the shape of a lift, small. The slide's servo is critically
+# damped against the carried mass, so a ramp at the lift's top speed is
+# tracked closely once its velocity is fed forward.
+_LIFT_TRAVEL_M = 0.35
+_LIFT_TOP_SPEED_M_S = 0.018
+_CARRIED_KG = 2.5
+_LIFT_KP = 1000.0
+_LIFT_KV = 2.0 * math.sqrt(_LIFT_KP * _CARRIED_KG)
+_LIFT_TRACKING_M = 0.001
+# The gains of a servo whose kv / kp, 1e12 s, carries the feedforward of the
+# lift's top speed to a control of 1.8e10, past MAX_VALUE.
+_OVERFED_KP = 1e-3
+_OVERFED_KV = 1e9
+
+
+def _lifted_xml(
+    joint_type: str = "slide",
+    servo: bool = True,
+    kp: float = _LIFT_KP,
+    kv: float = _LIFT_KV,
+    start_m: float = 0.0,
+) -> str:
+    """The lift's MJCF: its slide of `joint_type`, standing at `start_m` as
+    the scene composes (its `ref`), on a servo of `kp` and `kv` when
+    `servo`."""
+    actuator = (
+        f'<position name="lift_joint" joint="lift_joint" kp="{kp}" kv="{kv}" '
+        f'forcelimited="true" forcerange="-800 800" ctrlrange="0 {_LIFT_TRAVEL_M}"/>'
+        if servo
+        else ""
+    )
+    return f"""<mujoco model="lifted">
+  <compiler angle="radian"/>
+  <option timestep="0.002" integrator="implicitfast"/>
+  <worldbody>
+    <body name="column" pos="0 0 0.1">
+      <geom type="box" size="0.1 0.1 0.1" mass="10"/>
+      <body name="carriage" pos="0 0 0.2">
+        <joint name="lift_joint" type="{joint_type}" axis="0 0 1" range="0 {_LIFT_TRAVEL_M}" ref="{start_m}"/>
+        <geom type="box" size="0.05 0.05 0.05" mass="2"/>
+        <body name="tool" pos="0 0 0.1">
+          <geom type="sphere" size="0.02" mass="0.5"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>{actuator}</actuator>
+</mujoco>"""
+
+
+_LIFTED_ENTRY = entry(
+    "lifted",
+    lift=Lift(
+        name="lift",
+        joint="lift_joint",
+        lower=0.0,
+        upper=_LIFT_TRAVEL_M,
+        max_velocity=_LIFT_TOP_SPEED_M_S,
+        max_effort=800.0,
+    ),
+)
+
+
+def _lifted(io=None, xml: str | None = None):
+    xml = xml or _lifted_xml()
+    return _stand(xml, _known("lifted", _LIFTED_ENTRY, xml), io)
+
+
+def _slide_force(model, data) -> float:
+    return float(data.qfrc_applied[model.joint(f"{ROBOT}/lift_joint").dofadr[0]])
+
+
+class TestALift:
+    def test_the_slide_carries_the_weight_of_its_body_and_every_body_below_it(self):
+        model, data, _, _ = _lifted()
+
+        assert _slide_force(model, data) == pytest.approx(_CARRIED_KG * -model.opt.gravity[2])
+
+    def test_a_lift_no_setpoint_reached_holds_its_servo_where_the_slide_stands(self):
+        """The slide stands at 0.1 m as the scene composes, away from the 0 a
+        control starts at."""
+        model, data, _, bridge = _lifted(xml=_lifted_xml(start_m=0.1))
+        start = _qpos(model, data, "lift_joint")
+
+        for _ in range(10):
+            bridge.step()
+
+        assert start == pytest.approx(0.1)
+        assert _ctrl(model, data, "lift_joint") == pytest.approx(start)
+
+    def test_the_carriage_stands_at_its_setpoint_as_its_servo_carries_none_of_its_weight(self):
+        """The carried weight over the servo's kp is about 25 mm here: the
+        force on the slide takes all of it, so the carriage stands at the
+        setpoint itself."""
+        io = FakeIO()
+        io.setpoints.lifts[(ROBOT, "lift")] = JointSetpoint((0.1,), ())
+        model, data, _, bridge = _lifted(io)
+        stroke_steps = math.ceil(0.1 / (_LIFT_TOP_SPEED_M_S * model.opt.timestep))
+
+        for _ in range(stroke_steps + 1000):
+            bridge.step()
+
+        assert _qpos(model, data, "lift_joint") == pytest.approx(0.1, abs=1e-5)
+
+    def test_the_target_moves_toward_the_setpoint_at_the_lifts_top_speed(self):
+        io = FakeIO()
+        io.setpoints.lifts[(ROBOT, "lift")] = JointSetpoint((_LIFT_TRAVEL_M,), ())
+        model, data, _, bridge = _lifted(io)
+        start = _qpos(model, data, "lift_joint")
+        reach = _LIFT_TOP_SPEED_M_S * model.opt.timestep
+
+        controls = []
+        for _ in range(3):
+            bridge.step()
+            controls.append(_ctrl(model, data, "lift_joint"))
+
+        assert controls == pytest.approx([start + reach, start + 2 * reach, start + 3 * reach])
+
+    def test_the_setpoints_velocity_is_fed_forward_at_kv_over_kp(self):
+        io = FakeIO()
+        io.setpoints.lifts[(ROBOT, "lift")] = JointSetpoint((_LIFT_TRAVEL_M,), (_LIFT_TOP_SPEED_M_S,))
+        model, data, _, bridge = _lifted(io)
+        start = _qpos(model, data, "lift_joint")
+
+        bridge.step()
+
+        target = start + _LIFT_TOP_SPEED_M_S * model.opt.timestep
+        assert _ctrl(model, data, "lift_joint") == pytest.approx(
+            target + _LIFT_KV / _LIFT_KP * _LIFT_TOP_SPEED_M_S
+        )
+
+    def test_the_carriage_tracks_a_stroke_within_a_millimeter_and_stands_at_its_end(self):
+        """A leader streams the stroke at the lift's top speed, its velocity
+        with it, and then the end at rest: the carriage follows the slewed
+        target within a millimeter at every step, and stands at the end."""
+        io = FakeIO()
+        model, data, _, bridge = _lifted(io)
+        timestep = float(model.opt.timestep)
+        stroke_steps = math.ceil(_LIFT_TRAVEL_M / (_LIFT_TOP_SPEED_M_S * timestep))
+        settle_steps = 500
+
+        lags = []
+        for step in range(1, stroke_steps + settle_steps + 1):
+            aim = min(step * _LIFT_TOP_SPEED_M_S * timestep, _LIFT_TRAVEL_M)
+            moving = aim < _LIFT_TRAVEL_M
+            io.setpoints.lifts[(ROBOT, "lift")] = JointSetpoint(
+                (aim,), (_LIFT_TOP_SPEED_M_S if moving else 0.0,)
+            )
+            bridge.step()
+            command = bridge._limbs[ROBOT].lift_command  # pylint: disable=W0212
+            lags.append(abs(command.target - _qpos(model, data, "lift_joint")))
+
+        assert max(lags) <= _LIFT_TRACKING_M
+        assert _qpos(model, data, "lift_joint") == pytest.approx(_LIFT_TRAVEL_M, abs=_LIFT_TRACKING_M)
+
+    def test_a_control_past_what_mujoco_holds_is_dropped_and_the_lift_named_once(self, caplog):
+        """A servo whose kv / kp carries the feedforward of the lift's top
+        speed past MAX_VALUE: the setpoint is dropped, as an arm's is, and the
+        slide holds the control before it; the log names the lift once, and
+        anew once a setpoint of it fitted."""
+        io = FakeIO()
+        model, data, _, bridge = _lifted(io, xml=_lifted_xml(kp=_OVERFED_KP, kv=_OVERFED_KV))
+        held = _ctrl(model, data, "lift_joint")
+        beyond = JointSetpoint((_LIFT_TRAVEL_M,), (_LIFT_TOP_SPEED_M_S,))
+        controls = []
+        with caplog.at_level(logging.WARNING, logger="bridge_extension"):
+            for setpoint in (beyond, beyond, JointSetpoint((_LIFT_TRAVEL_M,), ()), beyond):
+                io.setpoints.lifts[(ROBOT, "lift")] = setpoint
+                bridge.step()
+                controls.append(_ctrl(model, data, "lift_joint"))
+
+        reach = _LIFT_TOP_SPEED_M_S * model.opt.timestep
+        assert controls == pytest.approx([held, held, held + reach, held + reach])
+        dropped = [record.getMessage() for record in caplog.records if "dropping" in record.getMessage()]
+        assert len(dropped) == 2, "the lift is named once, and anew after a setpoint of it fits"
+        assert dropped[0].startswith(
+            f"dropping the setpoints for '{ROBOT}' lift until one fits: with the feedforward of its "
+            "velocities it asks a control of 1.8"
+        )
+
+    def test_the_slides_position_and_velocity_go_back_on_the_state_rate(self, clock):
+        io = FakeIO()
+        io.setpoints.lifts[(ROBOT, "lift")] = JointSetpoint((0.1,), ())
+        model, data, _, bridge = _lifted(io)
+
+        bridge.step()
+
+        ((robot, lift, positions, velocities),) = io.lift_states
+        assert (robot, lift) == (ROBOT, "lift")
+        assert positions == [_qpos(model, data, "lift_joint")]
+        assert velocities == [float(data.qvel[model.joint(f"{ROBOT}/lift_joint").dofadr[0]])]
+
+    def test_a_lift_whose_joint_is_no_slide_is_refused_naming_it(self):
+        with pytest.raises(RuntimeError, match=f"the lift's joint '{ROBOT}/lift_joint' is not a slide"):
+            _lifted(xml=_lifted_xml(joint_type="hinge"))
+
+    def test_a_lift_whose_slide_no_servo_drives_is_refused_naming_what_its_mjcf_needs(self):
+        with pytest.raises(RuntimeError, match="no actuator drives it; drive the lift with one <position>"):
+            _lifted(xml=_lifted_xml(servo=False))
+
+    def test_a_lift_whose_servo_is_capped_off_its_effort_is_refused_naming_the_cap_to_give(self):
+        """The lift's effort is 800 N; its servo capped at 500 N is refused."""
+        capped_off = _lifted_xml().replace('forcerange="-800 800"', 'forcerange="-500 500"')
+        with pytest.raises(RuntimeError, match='effort is 800; give it forcerange="-800 800"'):
+            _lifted(xml=capped_off)
 
 
 class TestTheRecordsOnObjectState:

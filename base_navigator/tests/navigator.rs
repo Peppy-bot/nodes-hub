@@ -15,12 +15,15 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::time::Duration;
 
 use control_core::drive_link::FollowState;
+use control_core::node_clock::wire_from_ns;
+use control_core::robot_tree::MAP_FRAME;
 use helpers::log::{keep_the_log, logged_with};
 use helpers::mock_base::{MockBase, ModeReport, Planar};
 use helpers::outcome;
-use helpers::room_map::{FakeMap, MAP_FRAME, RoomState};
+use helpers::room_map::{FakeMap, RoomState};
 use helpers::scene::{Box3, DepthLens, Scene, pit};
 use helpers::*;
+use node_test_support::{ANSWER_BUDGET, ns, within};
 use peppygen::consumed_services::room_map::get_map_state;
 use peppygen::exposed_actions::base_navigation::navigate_to_pose::GoalTarget;
 use peppygen::fixtures::exposed_actions::base_navigation::{
@@ -312,15 +315,13 @@ async fn goals_with_a_value_the_navigator_does_not_take_are_refused_rejected() {
     rig.shutdown().await;
 }
 
-// A goal outside the grid centered on the base is refused with rejected,
-// the message naming the grid's half side, and one inside it is accepted.
+// A goal outside the grid's reach of the base is refused with rejected, the
+// message naming the reach, and one inside it is accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_goal_outside_the_grid_centered_on_the_base_is_refused_rejected() {
+async fn a_goal_outside_the_grids_reach_of_the_base_is_refused_rejected() {
     let mut rig = Rig::start(Scene::open()).await;
-    for (x, y) in [
-        (grid_half_side_m() + 0.1, 0.0),
-        (0.0, -grid_half_side_m() - 0.1),
-    ] {
+    let reach = format!("{} m", grid_reach_m());
+    for (x, y) in [(grid_reach_m() + 0.1, 0.0), (0.0, -grid_reach_m() - 0.1)] {
         let refusal = rig.refusal(&goal(x, y)).await;
         assert_eq!(
             refusal.kind,
@@ -329,7 +330,7 @@ async fn a_goal_outside_the_grid_centered_on_the_base_is_refused_rejected() {
         );
         assert_names(
             &refusal.message,
-            &["outside the grid", "2.5 m", "send a nearer target"],
+            &["outside the grid", reach.as_str(), "send a nearer target"],
         );
     }
     let inside = rig.send_when_ready(&goal(2.0, 0.0)).await;
@@ -417,7 +418,7 @@ async fn a_goal_with_two_causes_gets_the_kind_of_the_earlier_check() {
         max_speed_m_s: f64::NAN,
         ..goal(1.0, 0.0)
     };
-    let outside = goal(grid_half_side_m() + 0.1, 0.0);
+    let outside = goal(grid_reach_m() + 0.1, 0.0);
     for (data, kind) in [
         (&in_map, FailureKind::NotLocalized),
         (&nan_speed, FailureKind::Rejected),
@@ -585,9 +586,7 @@ async fn moves_the_base_cannot_run_are_refused_rejected() {
         .expect("a counterclockwise spin is refused");
     assert_eq!(refused.kind, spin::FailureKind::Rejected, "{refused:?}");
     assert_names(&refused.message, &["angle_rad 1", "max_rate 0"]);
-    let long = rig
-        .send_drive(&ahead(grid_half_side_m() + 0.1, 0.2, 0.0))
-        .await;
+    let long = rig.send_drive(&ahead(grid_reach_m() + 0.1, 0.2, 0.0)).await;
     let refused = long.refusal.expect("a drive past the grid is refused");
     assert_eq!(
         refused.kind,
@@ -766,7 +765,7 @@ async fn turn_at_a_goal_near_the_grids_first_edge(mut rig: Rig) {
 
 // base_navigation's grid: botshare's base, its camera reading the floor,
 // turns at a goal near the first grid's edge as
-// `turn_at_a_goal_near_the_grids_first_edge` gives it: the grid centers on
+// `turn_at_a_goal_near_the_grids_first_edge` gives it: the grid rolls to
 // the base with each reading while the goal runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_navigation_turning_at_a_goal_near_the_grids_first_edge_completes() {
@@ -1467,7 +1466,7 @@ async fn a_lidar_a_part_carries_is_refused_naming_its_carrier() {
 // turns at a goal near the first grid's edge as
 // `turn_at_a_goal_near_the_grids_first_edge` gives it, its padded
 // footprint's corners leaving the square the grid held when the goal was
-// accepted: the grid centers on the base with each scan while the goal runs,
+// accepted: the grid rolls to the base with each scan while the goal runs,
 // where the base stood at the scan's first ray.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lidar_only_grid_rolls_with_the_base_while_a_goal_runs() {
@@ -3745,7 +3744,7 @@ async fn a_map_poses_of_the_odometry_before_a_restart_admits_no_goal_sent_after_
     assert!(drive.accepted, "{:?}", drive.refusal);
     rig.run_until_ended().await;
     until_at_rest(&mut rig, DRIVE_STEPS).await;
-    let before_the_restart = wire(rig.world.now_ns);
+    let before_the_restart = wire_from_ns(rig.world.now_ns);
     rig.answer_describe_base(measured());
     let restart_ns = rig.world.now_ns + STEP_NS;
     rig.world.base.start_odometry_over(restart_ns);

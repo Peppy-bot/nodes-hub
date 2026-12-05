@@ -5,7 +5,7 @@
 //! flight, which ends cancelled by its caller's cancel when one came, and
 //! otherwise cancelled with its result where the robot frame stood at the
 //! timestamp of the newest drive_states when the new goal was accepted, and
-//! centers the grid on the base; a clear_grid empties the grid.
+//! rolls the grid toward the base; a clear_grid empties the grid.
 //!
 //! Each step gathers every ending of the goal in flight, from every
 //! drive_states that arrived since the goal's previous step, so a report that
@@ -54,7 +54,7 @@ use std::time::{Instant, SystemTime};
 use control_core::drive_link::{FollowState, LEADER_STREAM};
 use control_core::node_clock::wire_from_ns;
 use control_core::planar_pose::PlanarPose;
-use control_core::robot_tree;
+use control_core::robot_tree::{self, MAP_FRAME, ODOMETRY_FRAME};
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
 use control_core::twist::PlanarTwist;
@@ -71,14 +71,12 @@ use tracing::{error, info, warn};
 
 use crate::admission::{Admitted, Shared};
 use crate::base::Base;
-use crate::clock;
 use crate::drive::{
     BasePose, Navigation, NavigationGoal, NavigationInputs, NavigationStep, RunFrame,
 };
 use crate::failure::{
     Ended, Failure, FailureKind, NavigationFailure, NavigationKind, of_navigation,
 };
-use crate::follow::{MAP_FRAME, ODOMETRY_FRAME};
 use crate::grid::{GridSlot, Rolling};
 use crate::link::{DriveState, Received, Reports};
 use crate::lockstep::{Report, Reporter};
@@ -628,7 +626,10 @@ macro_rules! end_move {
                 )
                 .await
             }
-            Finish::Failed(failure) => $ctx.fail(failure.kind.into(), failure.message).await,
+            Finish::Failed(failure) => {
+                let (kind, message) = failure.for_member($action::FailureKind::parse);
+                $ctx.fail(kind, message).await
+            }
         }
     };
 }
@@ -689,7 +690,10 @@ async fn end_navigation(
             ctx.complete_cancelled(reason, record(located), driven_m, action_time)
                 .await
         }
-        Finish::Failed(failure) => ctx.fail(failure.kind.into(), failure.message).await,
+        Finish::Failed(failure) => {
+            let (kind, message) = failure.for_member(navigate_to_pose::FailureKind::parse);
+            ctx.fail(kind, message).await
+        }
     }
 }
 
@@ -864,7 +868,7 @@ impl Navigator {
             | AcceptedGoal::DriveOnHeading { admitted, .. }
             | AcceptedGoal::BackUp { admitted, .. } => admitted.clone(),
         };
-        let now_ns = clock::now_ns(&self.shared.clock);
+        let now_ns = self.shared.clock.now_signed_ns();
         let newest = lock_ignoring_poison(&self.shared.link)
             .newest()
             .expect("a goal is admitted once drive_states arrived");
@@ -942,7 +946,7 @@ impl Navigator {
         };
         let centered = lock_ignoring_poison(&self.shared.grid).roll_from([start.x(), start.y()]);
         if let Err(e) = centered {
-            let why = format!("the grid cannot be centered on the base: {e}");
+            let why = format!("the grid cannot roll to the base: {e}");
             running
                 .finish(failed(FailureKind::AttemptFailed, why))
                 .await;
@@ -981,7 +985,7 @@ impl Navigator {
     /// Run the latest step due on the node's clock, if it has not run: the
     /// setpoint it streams, if any, and the step's time.
     pub async fn advance(&mut self) -> Option<(PlanarTwist, i64)> {
-        let now_ns = clock::now_ns(&self.shared.clock);
+        let now_ns = self.shared.clock.now_signed_ns();
         let period = self.shared.config.step_ns;
         let due = now_ns.div_euclid(period) * period;
         if let Some(last_ns) = self.last_step_ns {
@@ -1278,7 +1282,7 @@ pub async fn run(
 ) {
     let mut cancelled = std::pin::pin!(cancelled);
     loop {
-        let now_ns = clock::now_ns(&navigator.shared.clock);
+        let now_ns = navigator.shared.clock.now_signed_ns();
         let due_ns = u64::try_from(navigator.next_step_ns(now_ns)).unwrap_or(0);
         let clock = navigator.shared.clock.clone();
         tokio::select! {
@@ -1790,7 +1794,7 @@ mod tests {
         let mut slot = GridSlot::default();
         slot.set(grid());
         slot.roll_from([0.0, 0.0])
-            .expect("the grid centers on the base");
+            .expect("the grid rolls to the base");
         let shared = Shared {
             config: config.clone(),
             clock: NodeClock::simulation().0,
@@ -1840,19 +1844,19 @@ mod tests {
         assert_eq!(rig.try_next_report(), Some(silent));
     }
 
-    /// Whether a reading with the base at x 2 m centers the grid of
-    /// `navigator`, around odom's origin before it, on the base: the grid
+    /// Whether a reading with the base at x 2 m rolls the grid of
+    /// `navigator`, around odom's origin before it, to the base: the grid
     /// then holds x 4.4 m.
-    fn a_reading_centers_the_grid(navigator: &Navigator) -> bool {
+    fn a_reading_rolls_the_grid(navigator: &Navigator) -> bool {
         let mut slot = lock_ignoring_poison(&navigator.shared.grid);
         read_at(&mut slot, 2.0, &[]);
         covers(slot.grid_mut().expect("a grid"), [4.4, 0.0])
     }
 
-    // base_navigation's grid: once a goal ends, the grid centers on the base
+    // base_navigation's grid: once a goal ends, the grid rolls to the base
     // with each reading while the release burst streams.
     #[tokio::test]
-    async fn a_reading_during_the_release_burst_centers_the_grid_on_the_base() {
+    async fn a_reading_during_the_release_burst_rolls_the_grid_to_the_base() {
         let mut navigator = after_a_goal_streamed();
         navigator.goal_ended(STEP_NS, Some(FollowState::Following));
         assert_eq!(
@@ -1860,7 +1864,7 @@ mod tests {
             Some(PlanarTwist::ZERO),
             "the burst streams"
         );
-        assert!(a_reading_centers_the_grid(&navigator));
+        assert!(a_reading_rolls_the_grid(&navigator));
     }
 
     // base_navigation's grid: once no goal runs and no release burst
@@ -1879,7 +1883,7 @@ mod tests {
             );
         }
         assert!(!ran_out.stream.bursts(), "the burst ran to its end");
-        assert!(!a_reading_centers_the_grid(&ran_out), "after the burst");
+        assert!(!a_reading_rolls_the_grid(&ran_out), "after the burst");
 
         let mut held = after_a_goal_streamed();
         held.goal_ended(STEP_NS, Some(FollowState::Following));
@@ -1891,12 +1895,12 @@ mod tests {
             None,
             "the hold ends the burst"
         );
-        assert!(!a_reading_centers_the_grid(&held), "after the hold");
+        assert!(!a_reading_rolls_the_grid(&held), "after the hold");
 
         let mut no_burst = after_a_goal_streamed();
         no_burst.goal_ended(STEP_NS, Some(FollowState::RobotStop));
         assert!(
-            !a_reading_centers_the_grid(&no_burst),
+            !a_reading_rolls_the_grid(&no_burst),
             "after an ending during a hold"
         );
     }

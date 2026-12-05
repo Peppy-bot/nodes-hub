@@ -25,8 +25,8 @@
 //!    reinitialize_global_localization;
 //! 4. a navigation whose target is in another frame: placed in odom by the
 //!    robot's tree at its timestamp, and refused with the lookup's kind, then
-//!    `rejected` when the placed target is not planar or lies outside the grid
-//!    centered on the base;
+//!    `rejected` when the placed target is not planar or lies outside the
+//!    grid's reach of the base (`GridSettings::reach_m`);
 //! 5. `resource_unavailable` while more than 0.5 s passed since the newest
 //!    drive_states arrived, while it reports base_silence, and while a sensor
 //!    the grid reads is silent, the refusal naming each that holds;
@@ -43,7 +43,7 @@ use control_core::geometry::{GeometryError, Pose, Stamped, target_off_the_floor}
 use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
-use control_core::robot_tree::{Placer, Unplaced};
+use control_core::robot_tree::{MAP_FRAME, Placer, Unplaced, odometry_frame};
 use control_core::sync::{lock_ignoring_poison, wait_for};
 use control_core::time::{seconds, wait_from_secs};
 use frame_tree::arithmetic::normalize_angle;
@@ -52,13 +52,11 @@ use peppygen::exposed_actions::base_navigation::{
 };
 
 use crate::base::{Base, BaseReads, OdometrySource, fastest};
-use crate::clock;
 use crate::config::{NavigatorConfig, duration_ns};
 use crate::drive::{NavigationGoal, NavigationRequest, RunFrame};
 use crate::failure::{
     Failure, FailureKind, NavigationFailure, NavigationKind, TargetFailure, of_navigation,
 };
-use crate::follow::{MAP_FRAME, odometry_frame};
 use crate::grid::GridSlot;
 use crate::link::{Link, Received};
 use crate::recovery::{Direction, SpinRequest, StraightRequest};
@@ -282,7 +280,7 @@ impl Admission {
         let source_timeout_ns = self.shared.config.stop.source_timeout_ns();
         let (state, arrivals) = wait_for(room.state(clock, source_timeout_ns))
             .map_err(|why| not_localized(format!("{why}; then {TO_LOCALIZE}")))?;
-        let answered_ns = clock::now_ns(clock);
+        let answered_ns = clock.now_signed_ns();
         let map = map_admission(target, &state)?;
         let deadline_ns = answered_ns.saturating_add(source_timeout_ns);
         let loaded_at = wait_for(room.map.admitted_load(
@@ -322,7 +320,7 @@ impl Admission {
     /// Checks 5 and 6: drive_states, the sensors, and the holds, with the
     /// newest drive_states the goal is admitted at.
     fn follows(&self, base: Arc<Base>) -> Result<Admitted, Failure> {
-        let now_ns = clock::now_ns(&self.shared.clock);
+        let now_ns = self.shared.clock.now_signed_ns();
         let at = lock_ignoring_poison(&self.shared.link)
             .newest()
             .expect("describe_base is read once drive_states arrived");
@@ -442,12 +440,12 @@ impl Admission {
             .value;
         let target = planar_target(placed, odom.as_str()).map_err(navigation)?;
         let grid = &self.shared.config.grid;
-        let half_side_m = grid.half_side_m();
+        let reach_m = grid.reach_m();
         let base_at = [newest.state.pose.x(), newest.state.pose.y()];
         if !grid.square_holds(base_at, [target.x(), target.y()]) {
             return Err(navigation(rejected(format!(
                 "the target, placed in odom at x {} m, y {} m, lies outside the grid of the floor \
-                 centered on the base, {half_side_m} m from it along odom's x and y: send a \
+                 about the base, which reaches {reach_m} m from it along odom's x and y: send a \
                  nearer target",
                 target.x(),
                 target.y()
@@ -513,12 +511,12 @@ impl Admission {
         }
         let pose = newest.state.pose;
         let grid = &self.shared.config.grid;
-        let half_side_m = grid.half_side_m();
+        let reach_m = grid.reach_m();
         let end = direction.end_of(pose, distance.get());
         if !grid.square_holds([pose.x(), pose.y()], end) {
             return Err(rejected(format!(
-                "distance_m {} m ends the drive outside the grid of the floor centered on the \
-                 base, {half_side_m} m from it along odom's x and y: send a shorter distance",
+                "distance_m {} m ends the drive outside the grid of the floor about the base, \
+                 which reaches {reach_m} m from it along odom's x and y: send a shorter distance",
                 distance.get()
             )));
         }
@@ -566,7 +564,7 @@ mod tests {
 
     use std::time::{Duration, SystemTime};
 
-    use control_core::robot_tree::RobotTree;
+    use control_core::robot_tree::{MOBILE_ROBOT_FRAME, RobotTree, mobile_robot_frame};
     use frame_tree::arithmetic::quaternion_of_yaw;
     use frame_tree::{MovingMessage, Publisher, TransformRecord};
     use hegel::TestCase;
@@ -577,7 +575,6 @@ mod tests {
     use crate::base::BaseRead;
     use crate::base::tests::answer;
     use crate::config::tests::config;
-    use crate::follow::{ROBOT_FRAME, robot_frame};
     use crate::grid::tests::grid;
     use crate::link::Mode;
     use crate::link::tests::state;
@@ -642,7 +639,7 @@ mod tests {
                 timestamp: stamp,
                 transforms: vec![TransformRecord::new(
                     "odom",
-                    ROBOT_FRAME,
+                    MOBILE_ROBOT_FRAME,
                     [1.0, 2.0, 0.0],
                     quaternion_of_yaw(0.5),
                 )],
@@ -650,7 +647,11 @@ mod tests {
             },
         )
         .expect("odom to the robot frame");
-        Arc::new(Placer::new(Arc::new(tree), robot_frame(), Duration::ZERO))
+        Arc::new(Placer::new(
+            Arc::new(tree),
+            mobile_robot_frame(),
+            Duration::ZERO,
+        ))
     }
 
     fn admission(c: Causes) -> Admission {
@@ -942,7 +943,7 @@ mod tests {
         let refused = admitted
             .as_ref()
             .err()
-            .map(|failure| (K::from(failure.kind), failure.message.clone()));
+            .map(|failure| failure.clone().for_member(K::parse));
         assert_eq!(
             refused.as_ref().map(|(kind, _)| *kind),
             map_earliest(c),
@@ -1015,7 +1016,7 @@ mod tests {
         }
     }
 
-    // A straight drive whose end leaves the grid centered on the base is
+    // A straight drive whose end leaves the grid's reach of the base is
     // rejected; a timeout of 0 sets no bound and one below 0 is rejected.
     #[test]
     fn a_straight_drive_ends_inside_the_grid_and_takes_its_timeout() {

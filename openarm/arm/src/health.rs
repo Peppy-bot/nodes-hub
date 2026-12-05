@@ -5,7 +5,7 @@
 //! `control`; this module observes and reports.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::latched_log::LatchedLog;
 use control_core::motor_health::{
@@ -54,12 +54,7 @@ pub struct HealthSample {
     pub captured: SystemTime,
 }
 
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-pub(crate) fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
+control_core::clock_now!();
 
 /// The per-tick health observer: owns the filters, the staleness edge state,
 /// and the clock-warning throttle, so the control loop makes one call per

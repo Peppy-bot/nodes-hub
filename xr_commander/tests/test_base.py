@@ -18,6 +18,7 @@ from functools import partial
 
 import peppygen.clock
 import pytest
+from drive_controls_py import WINDOW_NS
 from peppygen.consumed_services.robot_stop import stop
 from peppygen.consumed_actions.postures import move_to_home
 from peppygen.paired_topics.base import drive_setpoints, drive_states
@@ -134,6 +135,9 @@ class Rig(TickedRig):
         self.h = h
         self.robots = robots_of(h)
         self.reports = BaseReports()
+        self.window = base.OwnStreamWindow(
+            base.InstanceTimeline(), SETTINGS.tick_period_ns
+        )
         self.noted = base.NotedStops(wire_stops(h, self.robots), self.reports)
         self.driver = listed(driver_on_the_wire(h, self.noted, clock, goals), *robots)
         self.session = ScriptedHeadset(clock)
@@ -155,6 +159,7 @@ class Rig(TickedRig):
             reports=self.reports,
             session=self.session,
             robots=self.robots,
+            window=self.window,
             settings=SETTINGS,
             token=token,
             clock=self.clock,
@@ -276,7 +281,7 @@ class Rig(TickedRig):
         await self.answer_stop(robot)
         await self.until_engaged()
         await self.report("robot_stop", robot=robot)
-        await self.clock_by(base.STOP_HOLD_NS + 1)
+        await self.clock_by(WINDOW_NS + 1)
         await self.report(robot=robot)
         await self.ticks_until(lambda: self.follows(robot))
 
@@ -306,6 +311,7 @@ class Rig(TickedRig):
             reports=self.reports,
             stops=self.noted,
             peer=lambda: self.robots.peer_of(drive_setpoints, self.robots.chosen()),
+            lift=lambda: None,
         )
         state = panel.snapshot(
             self.session,
@@ -527,10 +533,10 @@ async def test_a_stop_cut_short_is_noted_at_its_end():
 
 def test_a_following_more_than_half_a_second_after_the_answer_follows():
     reported = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0)
-    assert not reported.follows_after(-base.STOP_HOLD_NS)
-    assert reported.follows_after(-base.STOP_HOLD_NS - 1)
+    assert not reported.follows_after(-WINDOW_NS)
+    assert reported.follows_after(-WINDOW_NS - 1)
     held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0)
-    assert not held.follows_after(-base.STOP_HOLD_NS - 1)
+    assert not held.follows_after(-WINDOW_NS - 1)
 
 
 def test_a_follow_state_outside_drive_link_is_named():
@@ -606,7 +612,7 @@ def follow_case(
     follows: bool,
     *,
     state: FollowState | None = FollowState.FOLLOWING,
-    after_ns: int = base.STOP_HOLD_NS + 1,
+    after_ns: int = WINDOW_NS + 1,
     refused: bool = False,
     in_flight: int = 0,
 ):
@@ -627,9 +633,9 @@ def follow_case(
         ),
         follow_case("no report", False, state=None),
         follow_case("in flight", False, in_flight=1),
-        follow_case("0.25 s", False, after_ns=base.STOP_HOLD_NS // 2),
-        follow_case("exactly 0.5 s", False, after_ns=base.STOP_HOLD_NS),
-        follow_case("refused", False, after_ns=base.STOP_HOLD_NS, refused=True),
+        follow_case("0.25 s", False, after_ns=WINDOW_NS // 2),
+        follow_case("exactly 0.5 s", False, after_ns=WINDOW_NS),
+        follow_case("refused", False, after_ns=WINDOW_NS, refused=True),
         follow_case("refused, then 0.5 s and 1 ns", True, refused=True),
     ],
 )
@@ -689,6 +695,9 @@ class TickRig:
         self.clock = ManualClock()
         self.now = {"ns": 0}
         self.reports = BaseReports(lambda: self.now["ns"])
+        self.window = base.OwnStreamWindow(
+            base.InstanceTimeline(lambda: self.now["ns"]), SETTINGS.tick_period_ns
+        )
         self.noted = base.NotedStops(FakeStops(self.log), self.reports)
         self.driver = scripted_driver(
             "alpha", "bravo", clock=self.clock, log=self.log, stops=self.noted
@@ -703,6 +712,7 @@ class TickRig:
             reports=self.reports,
             session=self.session,
             robots=self.robots,
+            window=self.window,
             settings=SETTINGS,
             clock=self.clock,
         )
@@ -736,7 +746,7 @@ class TickRig:
         await settle()
         assert isinstance(self.driver.world.grips.base.phase, Engaged)
         assert self.log == [("take", "alpha"), ("stop", "alpha")]
-        self.now["ns"] += base.STOP_HOLD_NS + 1
+        self.now["ns"] += WINDOW_NS + 1
         self.report()
 
 
@@ -817,6 +827,31 @@ async def test_the_base_tick_streams_by_the_rule(steps):
     await settle()
 
 
+# drive_link's window of the headset's own stream: 0.5 s, and one tick of
+# SETTINGS' 100 Hz for the setpoint's way to the base (ns).
+OWN_WINDOW_NS = 500_000_000 + 10_000_000
+
+
+async def test_the_base_tick_notes_each_setpoint_it_sends_in_its_window():
+    """The window ends 0.5 s and a tick after the last setpoint the base
+    tick sends, a zero of the release burst included, on the elapsed instance
+    clock whose first reading is the first setpoint's; none while the tick
+    has sent nothing."""
+    r = TickRig()
+    await r.engage()
+    rest(r)
+    assert await r.tick() is None
+    assert r.window.ends_ns() is None, "none before the first setpoint"
+    drive_half(r)
+    assert await r.tick() == DRIVEN
+    assert r.window.ends_ns() == OWN_WINDOW_NS
+    r.now["ns"] += 30_000_000
+    rest(r)
+    assert await r.tick() == ZERO
+    assert r.window.ends_ns() == 30_000_000 + OWN_WINDOW_NS
+    await settle()
+
+
 # The stream on the wire.
 
 
@@ -839,7 +874,7 @@ async def test_the_first_setpoint_comes_after_the_lease_the_stop_and_a_late_foll
         # and a report of the hold past 0.5 s starts nothing either.
         await r.tick(HELD_TICKS)
         await r.report("robot_stop")
-        await r.clock_by(base.STOP_HOLD_NS + 1)
+        await r.clock_by(WINDOW_NS + 1)
         await r.report("robot_stop")
         await r.tick(HELD_TICKS)
         assert r.row() == "a robot stop holds the base"
@@ -855,13 +890,13 @@ async def test_the_first_setpoint_comes_after_the_lease_the_stop_and_a_late_foll
 @pytest.mark.parametrize(
     ("answered_ns", "arrives_ns", "drives"),
     [
-        (0, base.STOP_HOLD_NS, False),
-        (0, base.STOP_HOLD_NS + 1, True),
+        (0, WINDOW_NS, False),
+        (0, WINDOW_NS + 1, True),
         # A following the base published before the stop, arriving 0.2 s
         # after the answer.
         (400_000_000, 600_000_000, False),
-        (400_000_000, 400_000_000 + base.STOP_HOLD_NS, False),
-        (400_000_000, 400_000_001 + base.STOP_HOLD_NS, True),
+        (400_000_000, 400_000_000 + WINDOW_NS, False),
+        (400_000_000, 400_000_001 + WINDOW_NS, True),
     ],
 )
 async def test_a_following_more_than_half_a_second_after_the_answer_starts_the_grip(
@@ -890,7 +925,7 @@ async def test_a_following_more_than_half_a_second_after_the_answer_starts_the_g
         await r.tick(HELD_TICKS)
         # Nothing went out: the first setpoint is the stick held at the next
         # following past 0.5 s.
-        await r.clock_by(base.STOP_HOLD_NS + 1)
+        await r.clock_by(WINDOW_NS + 1)
         r.hold(squeeze=True, forward=FULL)
         await r.report()
         assert setpoint_of(await r.next_setpoint()) == pytest.approx((0.8, 0.0, 0.0))
@@ -910,7 +945,7 @@ async def test_hold_reports_before_the_answer_then_a_late_following_starts_the_g
         await r.until_engaged()
         await r.report()
         await r.tick(HELD_TICKS)
-        await r.clock_by(base.STOP_HOLD_NS)
+        await r.clock_by(WINDOW_NS)
         await r.report()
         await r.tick(HELD_TICKS)
         assert not r.follows()
@@ -936,7 +971,7 @@ async def test_each_take_waits_past_the_answer_of_its_own_stop():
         await r.until_engaged()
         await r.report()
         await r.tick(HELD_TICKS)
-        await r.clock_by(base.STOP_HOLD_NS + 1)
+        await r.clock_by(WINDOW_NS + 1)
         r.hold(squeeze=True, forward=FULL)
         await r.report()
         assert setpoint_of(await r.next_setpoint()) == pytest.approx((0.8, 0.0, 0.0))

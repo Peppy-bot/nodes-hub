@@ -2,21 +2,24 @@
 
 The Isaac Sim 6.2.0 simulation node. It opens an empty stage and stands every
 robot that attaches to it, of any model it has an entry for, side by side: an
-OpenArm v1, an OpenArm v2, an SO-101 and a botshare base share one stage, one
-physics scene and the same six pairing slots. It runs headless with WebRTC
-streaming, renders each robot's own cameras, sweeps its own 2-D lidars, and
-serves runtime scene and object editing.
+OpenArm v1, an OpenArm v2, an SO-101, a botshare base and botshare's
+OpenArm-ready platform share one stage, one physics scene and the same seven
+pairing slots. It runs headless with WebRTC streaming, renders each robot's
+own cameras, sweeps its own 2-D lidars, and serves runtime scene and object
+editing.
 
 ## Features
 
 - Isaac Sim 6.2.0, from the container image `6.2.0.1`
 - Any number of robots on one stage, each of its own model: `openarm_v1`,
-  `openarm_v2`, `so101`, `botshare_base`
+  `openarm_v2`, `so101`, `botshare_base`, `botshare_openarm_v2`
 - One entry per model under `engine/models/`, beside the entry
   `sim_robot_core` shares with every engine
-- Peppy runtime integration over six pairing slots that name no robot
+- Peppy runtime integration over seven pairing slots that name no robot
 - A rolling robot, the botshare base, each wheel run as its driver runs it
   in profile velocity mode
+- botshare's OpenArm-ready platform, which rolls on the base's wheels and
+  carries two OpenArm arms on the slide of its lift
 - Headless WebRTC streaming
 - Runtime TCP commander on port `5556`
 - Whole-robot root repositioning
@@ -44,7 +47,7 @@ The node builds on `peppybot/sim-isaac`, which
 `sim_base_images/build_base_images.sh` produces from that image with the robot
 assets, the NGX core library, `sim_robot_core` and `control_core_py` baked in. The robot assets
 sit one directory per robot under `/opt/robot_assets` (`openarm/`, `so101/`,
-`botshare_base/`),
+`botshare_base/`, `botshare_openarm_v2/`),
 which is the default of `PEPPY_ROBOT_ASSETS_DIR`.
 
 Systems with less RAM may require additional swap during image build or startup.
@@ -53,7 +56,7 @@ Systems with less RAM may require additional swap during image build or startup.
 
 ```text
 sim_isaac/
-  peppy.json5          the node: its contracts, its six slots, its parameters
+  peppy.json5          the node: its contracts, its seven slots, its parameters
   apptainer.def        the node image, on peppybot/sim-isaac
   engine/              the engine, copied to /opt/sim_isaac/engine
     launch.py          the entry point
@@ -65,7 +68,7 @@ sim_isaac/
   tests/               GPU-free suites, their own uv project
 ```
 
-## The six slots
+## The seven slots
 
 The engine declares one slot per kind of pair, each `zero_or_more`:
 
@@ -77,9 +80,10 @@ The engine declares one slot per kind of pair, each `zero_or_more`:
 | `rgb_cameras` | `sim_rgb_camera_link` | camera | a colour camera of a robot |
 | `rgbd_cameras` | `sim_rgbd_camera_link` | camera | a colour and depth camera of a robot |
 | `lidars` | `sim_lidar_2d_link` | lidar | a 2-D lidar of a robot |
+| `lifts` | `joint_link` | follower | the lift of a robot: the slide it moves on |
 
-Nothing in a slot's name says which robot, limb, base, camera or lidar a pair
-is, so every pair is read for it through `sim_robot_core.pairs`:
+Nothing in a slot's name says which robot, limb, base, camera, lidar or lift a
+pair is, so every pair is read for it through `sim_robot_core.pairs`:
 
 - a pair's robot is the copy it carries, which is the name the robot attached
   under. A pair with no copy belongs to the only robot on the stage;
@@ -90,39 +94,44 @@ is, so every pair is read for it through `sim_robot_core.pairs`:
   `limb_state`, the names `attach` answers with, and the names the engine logs;
 - a base pair's base is the link it comes from on the robot's side too,
   `base`, the one name a robot answers to for its base in `base_state`;
+- a lift pair's lift is the link its backbone pairs it from, the name of the
+  lift group of the robot's description, the name the robot answers to for
+  its lift in `lift_state`: `lift` on botshare's OpenArm-ready platform;
 - a camera pair's camera and a lidar pair's lidar is its relay's name in the
   copy (`wrist_left`, `wrist`, `lidar`): the relay's instance id without the
   copy's prefix.
 
 A robot's pair grace time (`robot_pair_grace_ms`) starts again only while its
-pairs are its model's: every limb and the base of its model, and nothing its
-model lacks. A camera or a lidar its model carries may go unpaired, since a
-camera nobody views is not rendered and a lidar nobody views is not swept.
-When the pair grace time runs out the engine takes the
-robot out and fails its goal with `resource_unavailable`, saying either that
-the robot held no pair or naming both lists: what its pairs name and what its
-model has. A robot is ready once it stands and holds a pair
-for every limb and the base of its model, so an SO-101 is ready with its one
-arm and its one gripper, and a botshare base with its base. Each robot on the
-stage is held to its own model.
+pairs are its model's: every limb, the base and the lift of its model, and
+nothing its model lacks. A camera or a lidar its model carries may go unpaired,
+since a camera nobody views is not rendered and a lidar nobody views is not
+swept. When the pair grace time runs out the engine takes the robot out and
+fails its goal with `resource_unavailable`, saying either that the robot held
+no pair or naming both lists: what its pairs name and what its model has. A
+robot is ready once it stands and holds a pair for every limb, the base and the
+lift of its model, so an SO-101 is ready with its one arm and its one gripper,
+a botshare base with its base, and botshare's OpenArm-ready platform with its
+two arms, its two grippers, its base and its lift. Each robot on the stage is
+held to its own model.
 
-An arm's or a base's setpoint is taken as `sim_robot_core.setpoints` parses
-it: one position per joint, and no velocities or one per joint, each a
-number no further from 0 than the largest a simulation holds, a base's with
-one velocity per wheel. Any other is dropped with a warning naming the
-robot, the part and why, once until one of that part's setpoints fits. A
-base's wheels follow the velocities of its latest setpoint, as the base's
-driver runs them in profile velocity mode, and the positions go unread.
-They follow as `joint_link`'s follower of a velocity-mode device
-follows: from each setpoint that arrives until more than 0.5 s pass with no
-setpoint, on the engine clock, and then they are held where they stand,
-the integral of each wheel's loop cleared, at rate 0. The setpoint also
-belongs to the pair it came on: once a state tick reads the base's pairs
-without that pair, the log says so, naming the pair's leader, the wheels
-are held the same way, and a pair that comes back drives nothing until its
-leader sends. A robot that leaves takes its
-setpoints with it, so a copy that joins again under its name drives nothing
-until its own leaders send.
+An arm's, a base's or a lift's setpoint is taken as `sim_robot_core.setpoints`
+parses it: one position per joint, and no velocities or one per joint, each a
+number no further from 0 than the largest a simulation holds, a base's with one
+velocity per wheel and a lift's with the one position of its slide. Any other
+is dropped with a warning naming the robot, the part and why, once until one of
+that part's setpoints fits. A base's wheels follow the velocities of its latest
+setpoint, as the base's driver runs them in profile velocity mode, and the
+positions go unread. They follow as `joint_link`'s follower of a velocity-mode
+device follows: from each setpoint that arrives until more than 0.5 s pass with
+no setpoint, on the engine clock, and then they are held where they stand, the
+integral of each wheel's loop cleared, at rate 0. The setpoint also belongs to
+the pair it came on: once a state tick reads the base's pairs without that
+pair, the log says so, naming the pair's leader, the wheels are held the same
+way, and a pair that comes back drives nothing until its leader sends. A lift's
+slide follows its latest setpoint, and holds it once its leader stops sending,
+as an arm does (see [Lifts](#lifts)). A robot that leaves takes its setpoints
+with it, so a copy that joins again under its name drives nothing until its own
+leaders send.
 
 An `attach` goal's `placement` is a pose in `world`, the one frame of the
 simulation, which a placement with no frame names, whose orientation turns
@@ -150,22 +159,51 @@ itself: the pair grace time ran out, the caller could not be told that the
 robot stands, or the simulation stops. A stage that cannot stand the robot
 fails the goal with `attempt_failed`.
 
+## Lifts
+
+A robot's lift is the slide of its description's lift group, a prismatic
+joint along +z of the robot's root link, run as the lift's drive runs it in
+position mode on the linear drive its stage authors: the stiffness, the
+damping and the maximum force of the position servo its MuJoCo model runs the
+slide with, which the engine keeps as authored. Each step the engine moves the
+drive's target toward the latest setpoint's position, held within the slide's
+travel, from the target of the step before by at most the lift's top speed
+times the engine time since that step; the first step after the robot's views
+are taken sets the target where the slide stands, whatever engine time taking
+them spanned (`sim_robot_core.setpoints.lift_command`). The engine writes the
+setpoint's velocity as the drive's target velocity. A lift no setpoint reached
+holds where its drive stands. Its `joint_states` carry the slide's measured
+position and velocity back on the state rate, with no efforts.
+
+The slide carries the weight of what it lifts as a joint effort, written each
+step: the mass of the body the slide moves and of every body that hangs from
+it, as the stage gives each body's mass and the engine reads them as the robot
+stands, under the gravity the stage's physics scene authors, down -z of
+`world`, taken along the slide's axis as the robot's root stands tilted. The
+drive then carries none of that weight, and the reaction stands on the body
+the slide hangs from, which the wheels carry. A slide the stage lacks, one
+that moves no body, one its stage drives with no position drive (a linear
+drive with a positive stiffness), or a carried body whose mass is no positive
+number, is refused as the robot stands, naming the slide or the bodies. An
+entry that compensates the gravity of a robot with a lift is refused at
+`attach`, naming `gravity_compensation`: the slide holds what it carries
+against the stage's gravity.
+
 ## Models
 
-What a robot of a model is made of comes from the description its attach
-goal carries, its URDF and SRDF, through `sim_robot_core`'s entry of that
-model, shared with the MuJoCo node: its limbs under the names the robot
-answers to, the joints each limb moves, where the gripper's closed and open
-states put each finger, the wheels of its base, left then right, its cameras
-at their optical frames, its 2-D lidars at their frames with the ranges each
-measures, and the posture it starts in, every arm at its home
-state with its gripper closed. A robot whose description gives a
-differential base rolls.
-`sim_robot_core`, `robot_description_py` and `control_core_py` are installed
-in the base image (`sim_base_images/requirements.isaac.txt`), pinned to one
-commit. An attach
-whose description the engine's entry for the model does not fit is refused
-with `rejected`.
+What a robot of a model is made of comes from the description its attach goal
+carries, its URDF and SRDF, through `sim_robot_core`'s entry of that model,
+shared with the MuJoCo node: its limbs under the names the robot answers to,
+the joints each limb moves, where the gripper's closed and open states put each
+finger, the wheels of its base, left then right, its lift under the name of its
+lift group with the joint it moves and that joint's limit, its cameras at their
+optical frames, its 2-D lidars at their frames with the ranges each measures,
+and the posture it starts in, every arm at its home state with its gripper
+closed. A robot whose description gives a differential base rolls.
+`sim_robot_core`, `robot_description_py` and `control_core_py` are installed in
+the base image (`sim_base_images/requirements.isaac.txt`), pinned to one
+commit. An attach whose description the engine's entry for the model does not
+fit is refused with `rejected`.
 
 What Isaac Sim alone knows about a model is `engine/models/<model>.json5`,
 parsed strictly at node setup by `engine/isaac_models.py`:
@@ -177,7 +215,7 @@ parsed strictly at node setup by `engine/isaac_models.py`:
 | `link_prims` | URDF link name to the prim that is that link, where they differ |
 | `arm_gains` | `kp` and `kd`, one per joint of an arm, applied to every arm. An OpenArm's `kp` and `kd` are the real arm's, the defaults of `openarm/arm/peppy.json5`, which the MuJoCo node and Waldo run too, and `tests/test_isaac_models.py` holds them equal. Each drive is capped at the effort limit the description gives its joint |
 | `gripper_gains` | `kp` and `kd`, one per finger of a gripper that moves of its own, applied to every gripper, each drive capped as an arm's is. A finger the description gives a mimic has no drive: it follows the finger it mimics |
-| `gravity_compensation` | Whether gravity is taken off the robot's own links |
+| `gravity_compensation` | Whether gravity is taken off the robot's own links; `false` on a robot with a lift |
 | `head_camera` | Whether the robot draws the OpenArm v2 head camera pack |
 
 The engine's entries and `sim_robot_core`'s camera renders and lidar sweeps
@@ -188,10 +226,11 @@ What depends on the robot's description is checked at `attach`, which refuses
 with `rejected` gains whose length is not the number of joints of each arm or
 of fingers that move of their own of each gripper of the description, an
 effort limit of the description that is not positive on a joint whose drive it
-caps, a camera the description has and no render names, or the reverse, and a
-lidar the description has and no sweep names, or the reverse. A model with no
-entry is refused at `attach`
-naming the models the engine stands, and none falls back to another's entry.
+caps, a camera the description has and no render names, or the reverse, a
+lidar the description has and no sweep names, or the reverse, and gravity
+compensation on a robot with a lift. A model with no entry is refused at
+`attach` naming the models the engine stands, and none falls back to
+another's entry.
 
 Everything downstream of `attach` takes the robot's own model:
 
@@ -245,6 +284,8 @@ Everything downstream of `attach` takes the robot's own model:
   the robot stands;
 - the head camera pack, which is the business of the models whose entry says
   `head_camera: true`. The node reads no pack when no model draws it;
+- for a robot with a lift, the mass its slide carries, read off its stage as
+  it stands, and the slide's drive, as [Lifts](#lifts) says;
 - for a robot that rolls, its stance: it stands free on the floor, its
   wheels carrying it. The stage's floor is a plane collider at z 0 of
   `world`. It is taken up while the runtime scene's own floor lies within
@@ -293,17 +334,18 @@ it through PhysX articulation views, so the USD:
   base fixed to the world, or, for a robot that rolls, no joint to the world,
   its articulation rooted at the rigid body of its robot frame;
 - has one prim per link, named after the URDF link or mapped by `link_prims`,
-  with `PhysicsRigidBodyAPI`. A camera is defined, and a lidar's frame
-  placed, under the prim of its parent link, so that name is unique under the
-  robot's prim. The prim of a lidar's parent link is a rigid body, or hangs
-  from one, which carries the lidar;
+  with `PhysicsRigidBodyAPI`, and a `PhysicsMassAPI` mass on each link the
+  slide of a lift carries, which the slide's load is read from. A camera is
+  defined, and a lidar's frame placed, under the prim of its parent link, so
+  that name is unique under the robot's prim. The prim of a lidar's parent link
+  is a rigid body, or hangs from one, which carries the lidar;
 - has one joint prim per joint of the shared entry, named after it, since PhysX
   names a dof after its joint prim. Each is a `PhysicsRevoluteJoint` or a
   `PhysicsPrismaticJoint` with finite limits, which a gripper's span is read
   from, or a wheel's `PhysicsRevoluteJoint` without limits, and a
   `PhysicsDriveAPI`, which the gains and the start posture are written to,
-  and which a wheel's rate loop is read from with the joint's
-  `peppy:rateLoop:integralGain`;
+  which a wheel's rate loop is read from with the joint's
+  `peppy:rateLoop:integralGain`, and which a lift's slide runs as authored;
 - keeps links and joints out of instanceable prims; visual and collision
   geometry below a link may be instanceable;
 - carries no physics scene of its own: the stage's one scene runs the CPU
@@ -586,19 +628,19 @@ completes the goal as usual.
 
 ## Robot asset bundles
 
-The Isaac base image downloads one complete, prepared bundle per robot from
-the `isaac-sim-assets` R2 bucket and bakes each under
-`/opt/robot_assets/<robot>/`: the OpenArm bundle under `openarm/`, the
-SO-101's under `so101/` and the botshare base's under `botshare_base/`. Their
-immutable versioned keys and SHA-256s are
-pinned in `sim_base_images/isaac_assets.env`, with the SHA-256 of the stage
-each of the SO-101's and the botshare base's bundles holds. The Docker build
-copies that file before downloading, so a pin change invalidates the asset
-layer's cache. It checks every pin, downloads and verifies every archive,
-checks the stage of the SO-101's and of the botshare base's bundle, and only
-then extracts them, never falling back to a mutable asset directory. Robot
-startup uses only the baked files and the head camera pack below, with no
-GitHub access, asset conversion or conversion dependencies.
+The Isaac base image downloads one complete, prepared bundle per robot from the
+`isaac-sim-assets` R2 bucket and bakes each under `/opt/robot_assets/<robot>/`:
+the OpenArm bundle under `openarm/`, the SO-101's under `so101/`, the botshare
+base's under `botshare_base/` and the platform's under `botshare_openarm_v2/`.
+Their immutable versioned keys and SHA-256s are pinned in
+`sim_base_images/isaac_assets.env`, with the SHA-256 of the stage each of the
+SO-101's, the botshare base's and the platform's bundles holds. The Docker
+build copies that file before downloading, so a pin change invalidates the
+asset layer's cache. It checks every pin, downloads and verifies every archive,
+checks the stage of the SO-101's, the botshare base's and the platform's
+bundle, and only then extracts them, never falling back to a mutable asset
+directory. Robot startup uses only the baked files and the head camera pack
+below, with no GitHub access, asset conversion or conversion dependencies.
 
 ### OpenArm visual assets
 
@@ -785,7 +827,7 @@ baked stage, as in the image, the suite reads that stage.
 
 The botshare base's stage is built from its MuJoCo model, as the SO-101's is:
 the one in the release of Waldo's catalogue, which Waldo's
-`tools/botshare_base` writes from the base's URDF, `robot_description`'s, so
+`tools/botshare` writes from the base's URDF, `robot_description`'s, so
 the URDF is the one source of its geometry, and which the MuJoCo node bakes
 and Waldo loads. `scripts/build_botshare_base.py` compiles that MJCF with its
 mount body free and each body no joint moves fused into the body it hangs
@@ -846,6 +888,48 @@ without it the suite stages the pinned release. Where
 `PEPPY_ROBOT_ASSETS_DIR` holds a baked stage, as in the image, the suite
 reads that stage.
 
+### The stage of botshare's OpenArm-ready platform
+
+The stage of botshare's OpenArm-ready platform, `botshare_openarm_v2`, is
+built from its MuJoCo model as the botshare base's is: the one in the release
+of Waldo's catalogue, which Waldo's `tools/botshare` writes from the
+platform's URDF, with the arms' collision meshes from Enactic's
+`openarm_description` and their drawn meshes from Enactic's `openarm_mujoco`.
+`scripts/build_botshare_openarm_v2.py` writes the bodies, the colliders and
+the wheels with their rate loops as `scripts/build_botshare_base.py` does
+(`scripts/mujoco_usd.py`), and the lift's slide as a prismatic joint over the
+description's travel whose linear drive is the MJCF's position servo on it:
+its `kp` as the stiffness, its `kv` as the damping and its force cap, the
+URDF's effort, as the maximum force. Each arm and finger joint a servo drives
+is a revolute joint with that servo's drive, per degree, and each finger that
+follows another has no drive: the engine binds it to the finger it follows as
+the robot joins. From the repository root, CPU only, with the release staged
+by `python3 sim_base_images/waldo_catalogue.py fetch /tmp/platform-release
+--robot botshare_openarm_v2`:
+
+```bash
+uv run --project sim_isaac/tests --locked --group dev \
+  python sim_isaac/scripts/build_botshare_openarm_v2.py \
+  --release /tmp/platform-release \
+  --output /tmp/botshare-openarm-v2-isaac-assets \
+  --date "$(date -I)" \
+  --archive /tmp/botshare-openarm-v2-isaac-assets.tar.gz
+```
+
+The archive holds the stage, the `LICENSE`, `LICENSING.md` and `NOTICE.md` of
+each of botshare's two repositories, the license of each of Enactic's two,
+the `PROVENANCE.yaml` of the base's meshes, `MODIFICATIONS.md` and
+`bundle_manifest.json`, and is published at
+`botshare_openarm_v2/<version>/<sha256>.tar.gz` and pinned as
+`BOTSHARE_OPENARM_V2_ASSETS_KEY` and `BOTSHARE_OPENARM_V2_ASSETS_SHA256` in
+`isaac_assets.env`, with the SHA-256 of its `botshare_openarm_v2.usd` as
+`BOTSHARE_OPENARM_V2_STAGE_SHA256`. `tests/test_botshare_openarm_v2_stage.py`
+holds the stage to the description, to the model and to what the engine reads
+off it, the mass the lift's slide carries among it, and on Linux x86_64 holds
+its SHA-256 to `BOTSHARE_OPENARM_V2_STAGE_SHA256`.
+`BOTSHARE_OPENARM_V2_RELEASE` names the directory the pinned release is
+staged in; without it the suite stages the pinned release.
+
 ## Tests
 
 Run the GPU-free regression suites from the repository root:
@@ -887,6 +971,14 @@ grep -E \
 - Isaac Sim can require substantial RAM, swap, disk space and GPU memory.
 - Isaac Sim holds no template, so it refuses each `load_template` goal with `rejected`.
 - Isaac Sim resizes no object where it stands, so it refuses each `resize_object` goal with `rejected`.
+- botshare's OpenArm-ready platform stands with gravity on every link
+  (`gravity_compensation: false`): the engine's compensation takes gravity off
+  every rigid body under a robot's prim, the base and the wheels among them,
+  and a robot that rolls grips the floor by its weight. The platform's arms
+  hold against gravity on their servos alone.
+- A stand or a leave of any robot stops the timeline, which sets every joint
+  back on its stage, a lift's slide among them: the slide moves back to its
+  setpoint from there at its lift's top speed.
 
 ## Feedback
 

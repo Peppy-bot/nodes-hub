@@ -1,14 +1,15 @@
 //! What the node's tests share: the parameters the launchers give the planner, the planning
-//! time each plan asks for and what a refused start says to do, OpenArm v2's model, a depth
-//! camera and the frames it renders of the robot and of boxes, a table across the left arm's
-//! motion and the node with the arm under it once the camera has seen it, the node over the
-//! generated harness with that camera linked or vacant, and the plans and checks of the left
-//! arm.
+//! time each plan asks for and what a refused start says to do, OpenArm v2's model and its
+//! description, on a mobile base too, a depth camera and the frames it renders of the robot and
+//! of boxes, a table across the left arm's motion and the node with the arm under it once the
+//! camera has seen it, the node over the generated harness with that camera linked or vacant,
+//! the plans of either arm, and the checks of the left arm.
 //!
 //! Each integration test is its own crate, so items unused by one suite are expected;
 //! the allow keeps clippy's -D warnings gate meaningful for the rest.
 #![allow(dead_code)]
 
+pub mod mobile_base;
 mod parameters;
 
 use std::sync::LazyLock;
@@ -153,14 +154,19 @@ pub fn render(
     let chains: Vec<_> = OPENARM_V2
         .arms
         .iter()
-        .map(|arm| (arm.id, arm.geometry.mask(none)))
+        .map(|arm| (arm.id, arm.base_at(None), arm.geometry.mask(none)))
         .collect();
-    let body = OPENARM_V2.body.mask(none);
+    let body = OPENARM_V2
+        .body
+        .place(&[])
+        .expect("OpenArm v2 rides no lift")
+        .mask(none);
     let fingers = arms.map(|arms| {
         BodyMask::of(
             BOTH.into_iter().flat_map(|side| {
-                let arm = &OPENARM_V2.arms[side].geometry;
-                let posed = arm.chain().at(&arms[side]);
+                let model = &OPENARM_V2.arms[side];
+                let arm = &model.geometry;
+                let posed = arm.chain().at(&model.base_at(None), &arms[side]);
                 OPENARM_V2
                     .own
                     .fingers(side, arm)
@@ -180,7 +186,7 @@ pub fn render(
     let parts: Vec<PlacedMask> = match (arms, &fingers) {
         (Some(arms), Some(fingers)) => chains
             .iter()
-            .map(|(side, mask)| mask.at(&arms[*side]))
+            .map(|(side, base, mask)| mask.at(base, &arms[*side]))
             .chain([fingers.placed(), body.placed()])
             .collect(),
         _ => Vec::new(),
@@ -261,8 +267,14 @@ pub fn along(from: &[f64; ARM_DOF], to: &[f64; ARM_DOF], t: f64) -> [f64; ARM_DO
 /// lies where the grasp point crosses two fifths of the way up, found by bisection. The
 /// table, and the share of the motion at which the grasp point crosses its top.
 pub fn table_across(under: &[f64; ARM_DOF], over: &[f64; ARM_DOF]) -> (Solid, f64) {
-    let left = OPENARM_V2.arms[LEFT].geometry.chain();
-    let hand = |q: &[f64; ARM_DOF]| left.root_ee_pose(q).translation.vector;
+    let left = &OPENARM_V2.arms[LEFT];
+    let hand = |q: &[f64; ARM_DOF]| {
+        left.geometry
+            .chain()
+            .root_ee_pose(&left.base_at(None), q)
+            .translation
+            .vector
+    };
     let (low, high) = (hand(under).z, hand(over).z);
     assert!(high - low > 0.15, "the hand rises from {low} to {high}");
     let height = low + (high - low) * 0.4;
@@ -346,11 +358,13 @@ pub fn vacant_camera() -> Config {
 }
 
 /// The harness's configuration with the node's parameters `params` and every slot of the
-/// depth camera bound, its transforms slot to one publisher of the robot's tree.
+/// depth camera bound, its transforms slot to one publisher of the robot's tree, and
+/// lift_state vacant, as on a robot with no lift.
 pub fn camera_rig(params: Parameters) -> Config {
     Config {
         parameters: Some(params),
         transforms_instances: 1,
+        lift_state_vacant: true,
         ..Config::default()
     }
 }
@@ -378,25 +392,28 @@ pub async fn start_identified_as(
     config: Config,
     model: &str,
 ) -> peppygen::Result<(Harness, Mocks, Fault)> {
+    start_described(config, model, bundled_description(model, str::to_string)).await
+}
+
+/// The description robot_description bundles for `model`, its URDF as `urdf` edits it.
+pub fn bundled_description(
+    model: &str,
+    urdf: impl FnOnce(&str) -> String,
+) -> get_description::ResponseData {
     let bundled = robot_description::model(model).expect("robot_description bundles it");
-    start_described(
-        config,
-        model,
-        get_description::ResponseData::new(
-            bundled.urdf().to_string(),
-            bundled.srdf().to_string(),
-            bundled
-                .meshes()
-                .iter()
-                .map(|(name, data)| ResponseDataMeshesItem {
-                    name: name.to_string(),
-                    data: data.to_vec(),
-                })
-                .collect(),
-            bundled.digest().to_string(),
-        ),
+    get_description::ResponseData::new(
+        urdf(bundled.urdf()),
+        bundled.srdf().to_string(),
+        bundled
+            .meshes()
+            .iter()
+            .map(|(name, data)| ResponseDataMeshesItem {
+                name: name.to_string(),
+                data: data.to_vec(),
+            })
+            .collect(),
+        bundled.digest().to_string(),
     )
-    .await
 }
 
 /// The node over the harness as `config` binds it, its robot's identity answering the
@@ -451,6 +468,42 @@ async fn start_vacant(
     Ok((harness, mocks))
 }
 
+/// What `attempt` gives, once it gives something, tried once a second. The timeout only
+/// bounds a test that fails, which panics saying `never`.
+pub async fn poll_until<T>(never: &str, mut attempt: impl AsyncFnMut() -> Option<T>) -> T {
+    for _ in 0..TIMEOUT.as_secs() {
+        if let Some(given) = attempt().await {
+            return given;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("{never}");
+}
+
+/// The answer of a check, or none while the check is refused with precondition_failed, as it
+/// is until the node has what the check needs.
+pub fn answered(
+    checked: Result<check_joint_path::Response, check_joint_path::Failure>,
+) -> Option<check_joint_path::Response> {
+    match checked {
+        Ok(answer) => Some(answer),
+        Err(failure) => {
+            still_waiting(&failure);
+            None
+        }
+    }
+}
+
+/// Asserts `failure` is the precondition_failed of a check refused until the node has what
+/// the check needs.
+fn still_waiting(failure: &check_joint_path::Failure) {
+    assert_eq!(
+        failure.kind,
+        check_joint_path::FailureKind::PreconditionFailed,
+        "{failure}"
+    );
+}
+
 /// The answer of a check of the left arm standing still at `left`, once it stops being
 /// refused: once the arms' joint positions have arrived, on a node that reads no camera.
 pub async fn wait_for_the_arms(
@@ -458,18 +511,10 @@ pub async fn wait_for_the_arms(
     left: [f64; ARM_DOF],
 ) -> check_joint_path::Response {
     let still = left_path(&[], &[left]);
-    for _ in 0..TIMEOUT.as_secs() {
-        match check(harness, &still).await {
-            Ok(answer) => return answer,
-            Err(failure) => assert_eq!(
-                failure.kind,
-                check_joint_path::FailureKind::PreconditionFailed,
-                "{failure}"
-            ),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("the arms' joint positions never arrived");
+    poll_until("the arms' joint positions never arrived", async || {
+        answered(check(harness, &still).await)
+    })
+    .await
 }
 
 /// The next message of occupancy_map that `wanted` holds of. The timeout only bounds a
@@ -495,19 +540,18 @@ pub async fn next_map_where(harness: &mut Harness, wanted: impl Fn(&Message) -> 
 /// The refusal of a check of the left arm standing still, once its message holds `text`.
 pub async fn refused_naming(harness: &Harness, text: &str) -> check_joint_path::Failure {
     let still = left_path(&[], &[left_ready()]);
-    for _ in 0..TIMEOUT.as_secs() {
-        match check(harness, &still).await {
-            Err(failure) if failure.message.contains(text) => return failure,
-            Err(failure) => assert_eq!(
-                failure.kind,
-                check_joint_path::FailureKind::PreconditionFailed,
-                "{failure}"
-            ),
+    poll_until(
+        &format!("no refusal names {text:?}"),
+        async || match check(harness, &still).await {
+            Err(failure) if failure.message.contains(text) => Some(failure),
+            Err(failure) => {
+                still_waiting(&failure);
+                None
+            }
             Ok(answer) => panic!("the map takes no frame: {answer:?}"),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("no refusal names {text:?}");
+        },
+    )
+    .await
 }
 
 /// The alignment the camera's frames and geometry carry unless a test names another.
@@ -517,9 +561,25 @@ pub const ALIGNED: &str = "depth_to_color";
 /// description, its frames `ALIGNED`, is scripted, the robot's tree holds the camera's
 /// frame fixed at `camera` in the robot frame, and the node subscribes to its depth frames.
 pub async fn start_with_camera(camera: &Isometry3<f64>) -> peppygen::Result<(Harness, Mocks)> {
-    let (harness, mocks) = start(camera_rig(parameters())).await?;
+    start_described_with_camera(
+        bundled_description("openarm_v2", str::to_string),
+        &robot_frame(),
+        camera,
+    )
+    .await
+}
+
+/// `start_with_camera` for an OpenArm v2 that `description` describes, whose robot frame is
+/// `robot`.
+pub async fn start_described_with_camera(
+    description: get_description::ResponseData,
+    robot: &str,
+    camera: &Isometry3<f64>,
+) -> peppygen::Result<(Harness, Mocks)> {
+    let (harness, mocks, _) =
+        start_described(camera_rig(parameters()), "openarm_v2", description).await?;
     describe_camera(&mocks, ALIGNED)?;
-    fix_the_camera(&mocks, camera).await?;
+    fix_frame(&mocks, robot, CAMERA_FRAME, camera).await?;
     let stream = mocks
         .deps
         .camera
@@ -647,19 +707,31 @@ pub async fn fix_frame(
         .await
 }
 
-/// Publishes the camera's frame fixed at `camera` in the robot frame, on static_transforms.
-pub async fn fix_the_camera(mocks: &Mocks, camera: &Isometry3<f64>) -> peppygen::Result<()> {
-    fix_frame(mocks, &robot_frame(), CAMERA_FRAME, camera).await
+/// When the transforms of the harness's publisher of the tree start, unless a test starts them
+/// over.
+pub fn tree_start() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1)
 }
 
 /// Publishes the frame `child` at `pose` in `frame` measured at `at`, on transforms, as a
-/// publisher of the tree that moves it does.
+/// publisher of the tree that moves it does, its transforms started at `tree_start`.
 pub async fn move_frame(
     mocks: &Mocks,
     at: SystemTime,
     frame: &str,
     child: &str,
     pose: &Isometry3<f64>,
+) -> peppygen::Result<()> {
+    move_frame_since(mocks, at, (frame, child), pose, tree_start()).await
+}
+
+/// `move_frame` of the frame `child` in `frame`, the publisher's transforms started at `start`.
+pub async fn move_frame_since(
+    mocks: &Mocks,
+    at: SystemTime,
+    (frame, child): (&str, &str),
+    pose: &Isometry3<f64>,
+    start: SystemTime,
 ) -> peppygen::Result<()> {
     let (position, orientation) = pose_arrays(pose);
     tree_publisher(mocks)
@@ -674,7 +746,7 @@ pub async fn move_frame(
                     orientation,
                 },
             ],
-            start_timestamp: UNIX_EPOCH + Duration::from_secs(1),
+            start_timestamp: start,
         })
         .await
 }
@@ -722,7 +794,7 @@ pub async fn publish_arms_with_grippers_at(
                         &OPENARM_V2.arms[arm]
                             .geometry
                             .chain()
-                            .root_ee_pose(&arms[arm]),
+                            .root_ee_pose(&OPENARM_V2.arms[arm].base_at(None), &arms[arm]),
                     );
                     peppygen::consumed_topics::limb_state::limb_states::MessageGraspPointsItem {
                         position,
@@ -775,12 +847,18 @@ pub fn plan_to(q: &[f64; ARM_DOF]) -> GoalRequestData {
 /// A plan of the left arm from `start` (empty: where it stands) to every joint within
 /// 0.01 of `q`.
 pub fn plan_from(start: &[f64], q: &[f64; ARM_DOF]) -> GoalRequestData {
+    plan_of(LEFT, start, q)
+}
+
+/// A plan of OpenArm v2's arm `arm`, or of the arm of a model whose arms bear its arms'
+/// names, from `start` (empty: where it stands) to every joint within 0.01 of `q`.
+pub fn plan_of(arm: ArmId, start: &[f64], q: &[f64; ARM_DOF]) -> GoalRequestData {
     GoalRequestData {
         arms: vec![GoalArmsItem {
-            arm_name: "left_arm".to_string(),
+            arm_name: OPENARM_V2.arms[arm].name.clone(),
             start_joint_positions: start.to_vec(),
         }],
-        goal_joint_constraints: OPENARM_V2.arms[LEFT]
+        goal_joint_constraints: OPENARM_V2.arms[arm]
             .joint_names
             .iter()
             .zip(q)
@@ -896,18 +974,16 @@ pub async fn take_frame_aligned(
     align_mode: &str,
 ) -> peppygen::Result<()> {
     let probe = left_path(&[], &[left]);
-    for _ in 0..TIMEOUT.as_secs() {
-        publish_frame(mocks, at, render, align_mode).await?;
-        match check(harness, &probe).await {
-            Ok(answer) if answer.map_stamp == Some(at) => return Ok(()),
-            Ok(_) => {}
-            Err(failure) => assert_eq!(
-                failure.kind,
-                check_joint_path::FailureKind::PreconditionFailed,
-                "{failure}"
-            ),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("the map never took in the frame of {at:?}");
+    poll_until(
+        &format!("the map never took in the frame of {at:?}"),
+        async || {
+            if let Err(e) = publish_frame(mocks, at, render, align_mode).await {
+                return Some(Err(e));
+            }
+            answered(check(harness, &probe).await)
+                .filter(|answer| answer.map_stamp == Some(at))
+                .map(|_| Ok(()))
+        },
+    )
+    .await
 }

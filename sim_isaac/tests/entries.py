@@ -1,7 +1,7 @@
 """The entries of the robots these suites stand: what a description gives a
 robot (its arms, its grippers with where each finger closes and opens, the
 wheels of its base, its cameras, its lidars and its start posture), written
-out for a fake robot of a test."""
+out for a fake robot of a test, which has no lift."""
 
 from __future__ import annotations
 
@@ -42,5 +42,6 @@ def entry(
         lidars=lidars,
         start_posture=dict(start_posture or {}),
         base=Base(name=BASE_NAME, wheels=tuple(wheels)) if wheels else None,
+        lift=None,
     )
 

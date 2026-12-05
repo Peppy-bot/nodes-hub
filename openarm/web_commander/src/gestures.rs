@@ -3,7 +3,9 @@
 //!
 //! Gestures are authored in two forms: joint keyframes (interpolated with a C1
 //! cubic Hermite spline) and Cartesian parametric curves (resolved to joints by
-//! seed-chained IK against the same model the jog uses). `Registry::bake` runs
+//! seed-chained IK against the same model the jog uses, each arm placed at its
+//! lowest; a baked gesture plays in joint space, the same at any position of the
+//! lift that carries the arms). `Registry::bake` runs
 //! every definition through that resolution once at bringup and asserts
 //! feasibility (reachability, joint limits, branch continuity, velocity budget),
 //! so playback never validates: an infeasible definition aborts the node like a
@@ -477,10 +479,11 @@ fn bake_cartesian(
     let name = def.name;
     let arm_name = robot::LIMBS.arm_name(arm);
     let ready = models.ready(arm);
+    let placed = models.lowest();
     let anchor_pos = anchor_position(models, arm);
     // Hold the ready orientation across the whole trace: only the position
     // draws.
-    let rotation = models.ee_rotation_root(arm, &ready);
+    let rotation = placed.ee_rotation_root(arm, &ready);
 
     let (n, at) = grid(clock_s);
     let mut prev = ready;
@@ -492,10 +495,10 @@ fn bake_cartesian(
                 anchor_pos[1] + off[1],
                 anchor_pos[2] + off[2],
             ];
-            let q = models.solve_ik(arm, p, rotation, &prev).unwrap_or_else(|| {
+            let q = placed.solve_ik(arm, p, rotation, &prev).unwrap_or_else(|| {
                 panic!("gesture '{name}' {arm_name}: unreachable curve point {p:?} at sample {k}")
             });
-            let ee = models.ee_pose_root(arm, &q);
+            let ee = placed.ee_pose_root(arm, &q);
             let err = crate::pose::dist3([ee[0], ee[1], ee[2]], p);
             assert!(
                 err < CURVE_TRACK_TOL_M,
@@ -513,9 +516,10 @@ fn bake_cartesian(
     }
 }
 
-/// Curve offsets anchor on the arm's own ready end-effector position.
+/// Curve offsets anchor on the arm's own ready end-effector position, the arm at its
+/// lowest.
 fn anchor_position(models: &ArmModels, arm: ArmId) -> [f64; 3] {
-    let p = models.ee_pose_root(arm, &models.ready(arm));
+    let p = models.lowest().ee_pose_root(arm, &models.ready(arm));
     [p[0], p[1], p[2]]
 }
 
@@ -971,6 +975,7 @@ mod tests {
     #[test]
     fn cartesian_bakes_track_their_curves() {
         let m = models();
+        let placed = m.lowest();
         let registry = registry();
         for name in ["spiral", "figure_eight"] {
             let g = registry.find(name).unwrap();
@@ -981,8 +986,8 @@ mod tests {
                 // Adjacent samples stay close in task space too: no Cartesian
                 // teleports between grid points.
                 for w in track.joints.windows(2) {
-                    let a = m.ee_pose_root(arm, &w[0]);
-                    let b = m.ee_pose_root(arm, &w[1]);
+                    let a = placed.ee_pose_root(arm, &w[0]);
+                    let b = placed.ee_pose_root(arm, &w[1]);
                     let d = crate::pose::dist3([a[0], a[1], a[2]], [b[0], b[1], b[2]]);
                     assert!(
                         d < 0.01,
@@ -1024,13 +1029,17 @@ mod tests {
         // and reading its proximity feed: the closest untouched pair (the clap)
         // settles at 23 mm surface clearance with EE frames ~0.26 m apart.
         let m = models();
+        let placed = m.lowest();
         for g in registry().iter() {
             let (Some(l), Some(r)) = (g.tracks[LEFT].as_ref(), g.tracks[RIGHT].as_ref()) else {
                 continue;
             };
             let mut min_gap = f64::INFINITY;
             for (ql, qr) in l.joints.iter().zip(r.joints.iter()) {
-                let (pl, pr) = (m.ee_pose_root(LEFT, ql), m.ee_pose_root(RIGHT, qr));
+                let (pl, pr) = (
+                    placed.ee_pose_root(LEFT, ql),
+                    placed.ee_pose_root(RIGHT, qr),
+                );
                 let d = crate::pose::dist3([pl[0], pl[1], pl[2]], [pr[0], pr[1], pr[2]]);
                 min_gap = min_gap.min(d);
             }

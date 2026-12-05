@@ -17,7 +17,7 @@ use crate::model::arms::{ArmDescription, ArmsDescription};
 use crate::model::changes::scene_changes;
 use crate::model::placement::Placement;
 use crate::model::scene::{AttachedObject, PlanningScene, SceneObject, Shape, ShapeKind};
-use crate::wire::{SERVICE_TIMEOUT, Shared, node_now, sendable, stopped};
+use crate::wire::{SERVICE_TIMEOUT, Shared, clock_now, sendable, stopped};
 
 /// A planning scene the viewer cannot read.
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -248,7 +248,7 @@ pub async fn follow_scene(
         };
         // A scene is drawn at its time on the node's clock; until that clock is ready,
         // the scene waits for the next read.
-        let at = match node_now() {
+        let at = match clock_now() {
             Ok(at) => at,
             Err(reason) => {
                 failures.failure(reason);

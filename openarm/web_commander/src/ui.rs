@@ -24,6 +24,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tracing::warn;
 
+use crate::drive::Change;
 use crate::owner::UiMsg;
 use crate::robot;
 
@@ -312,6 +313,19 @@ pub(crate) enum Command {
     // Finalize and mirror the current session's dataset and open a fresh one;
     // the finished directory becomes replayable. Refused while recording.
     FinishSession,
+    // The drive controls of the robot's base and of its lift, each axis a fraction
+    // of full deflection from -1 to 1 past each stick's rest band (`x` forward, `y`
+    // leftward, `turn` counterclockwise, `lift` up, a step of the lift while held),
+    // acting on the drive status's `change`, the count the snapshot last told. The
+    // page sends them at each change and every 0.05 s while a control is out of
+    // rest.
+    DriveControls {
+        x: f64,
+        y: f64,
+        turn: f64,
+        lift: f64,
+        change: Change,
+    },
 }
 
 #[cfg(test)]
@@ -320,6 +334,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::RIGHT;
+    use control_core::drive_controls::PAGE_SILENCE;
     use srs_model::ARM_DOF;
 
     /// The value a panel input with `id` is prefilled with.
@@ -334,6 +349,31 @@ mod tests {
         value
             .parse()
             .unwrap_or_else(|e| panic!("{id} prefill {value}: {e}"))
+    }
+
+    /// The value the page's script gives its constant `name`.
+    fn page_constant(name: &str) -> f64 {
+        let at = INDEX_HTML
+            .find(&format!("const {name} = "))
+            .unwrap_or_else(|| panic!("the page has no {name}"));
+        let value = INDEX_HTML[at..]
+            .split(['=', ';'])
+            .nth(1)
+            .expect("a value")
+            .trim();
+        value
+            .parse()
+            .unwrap_or_else(|e| panic!("{name} {value}: {e}"))
+    }
+
+    // The node rests the drive controls of a page silent for 0.25 s: the page reports
+    // a control out of rest five times within it.
+    #[test]
+    fn the_page_reports_its_drive_controls_five_times_within_the_nodes_silence() {
+        const NS_PER_MS: f64 = 1e6;
+        let report_ns = (page_constant("DRIVE_REPORT_MS") * NS_PER_MS) as i64;
+        assert!(PAGE_SILENCE.streams(Some(0), 5 * report_ns));
+        assert!(!PAGE_SILENCE.streams(Some(0), 5 * report_ns + 1));
     }
 
     // The backbone refuses a tolerance that is not positive, so the panel's prefilled
@@ -382,6 +422,7 @@ mod tests {
                 ],
             ),
             ("fire_gripper", vec![("position", serde_json::json!(0.5))]),
+            ("drive_controls", vec![("change", serde_json::json!(1))]),
         ] {
             let sites = page_payload_keys(cmd);
             assert_eq!(sites.len(), 1, "the page sends {cmd} from one place");

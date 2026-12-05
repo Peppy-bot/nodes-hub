@@ -8,14 +8,14 @@
 //! robot_identity and reports the robot ready on robot_ready, and the model's
 //! URDF in robot_description gives the base's wheels and outline.
 //!
-//! One velocity path carries every motion: the leader's setpoint that the
-//! base follows, or the setpoint a goal plans each step, passes
-//! control_core's limiter, stepped once per `1 / smoothing_frequency_hz` on
-//! the node's clock, and the limited body velocity is mixed into the two
-//! wheel rates. Each step the limiter gives a velocity streams one wheel
-//! setpoint by control_core's `WheelSetpoint::next`, its anchor bound one step
-//! of travel at the fastest wheel rate the base's limits allow. The measured
-//! wheel angles feed control_core's wheel odometry.
+//! The base's control is base_control_core's: its parameters, its model, the
+//! control loop, the goals and their admission. This crate holds the
+//! generated types of the node's contracts and the glue around them: the
+//! parameters (`config`), the port the control loop publishes and ends its
+//! goals through (`port`), each generated goal context behind
+//! base_control_core's context traits (`generated`), the subscriptions
+//! (`streams`), the action handlers (`actions`), the services (`services`),
+//! and the node's clock, startup and assembly.
 //!
 //! The library crate exists so the harness tests boot the node in-process:
 //! [`setup`] is the node's whole entry point, and `src/main.rs` only hands it
@@ -26,20 +26,15 @@
 mod actions;
 mod clock;
 mod config;
-mod control;
+#[cfg(test)]
 mod failure;
 mod follow;
-mod follower;
-mod goal;
+mod generated;
 mod identity;
-mod model;
-mod move_control;
 mod node;
-mod reports;
-mod rest;
+mod port;
 mod services;
 mod startup;
-mod status;
 mod streams;
 #[cfg(test)]
 mod test_rig;

@@ -2,32 +2,37 @@
 //! describe_base; once the robot's initializer names the robot's model on robot_identity
 //! and serves its description, and reports the robot ready on robot_ready, spawn the
 //! control loop, the stream listeners, the action handlers and the robot stop for that
-//! model's base. All motion lives in the sibling modules; this is only the assembly.
+//! model's base. All motion lives in base_control_core; this is only the assembly.
 
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use base_control_core::config::{BaseConfig, BaseParameters, ConfigError};
+use base_control_core::control::{self, Base, Publishers};
+use base_control_core::model::ModelError;
+use base_control_core::status::BaseStatus;
 use control_core::fault::Fault;
+use control_core::footprint::PartsWithinFootprint;
 use control_core::move_slot::MoveSlot;
-use control_core::robot_tree::{Placer, RobotTree};
+use control_core::port::declared;
+use control_core::robot_tree::{Placer, RobotTree, mobile_robot_frame};
+use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use peppygen::{NodeRunner, Parameters, Result};
 use robot_description::OtherDescription;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tracing::{error, info};
+use tracing::info;
 
 use crate::actions;
 use crate::clock;
-use crate::config::{BaseConfig, BaseParameters, ConfigError};
-use crate::control::{self, Base, Publishers};
+use crate::config::base_params;
 use crate::follow::follow_tree;
 use crate::identity;
-use crate::model::ModelError;
+use crate::port::{self, Port};
 use crate::services;
 use crate::startup;
-use crate::status::BaseStatus;
 use crate::streams;
-use crate::transforms::robot_frame;
+use crate::transforms;
 
 /// Everything this node refuses to run on: a parameter, by name, or the
 /// runtime's own failure, passed through unchanged. A refusal `setup`
@@ -59,18 +64,6 @@ impl From<NodeError> for peppygen::Error {
     }
 }
 
-/// Spawn a task meant to run for the life of the node into the supervised
-/// set, so its exit takes the node down like any other task's.
-fn spawn_supervised<F>(set: &mut JoinSet<Result<()>>, task: F)
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    set.spawn(async move {
-        task.await;
-        Ok(())
-    });
-}
-
 /// The node's whole runtime, in the shape `NodeBuilder::run` and the test harness take
 /// once `fault` is bound: parse the parameters, start the robot's tree and serve
 /// describe_base's design answer, and, on a task of its own, ask the robot's initializer
@@ -92,7 +85,7 @@ async fn assemble(
     // limiter, is this instance's bound clock.
     peppygen::clock::init(&runner).await?;
     let started = SystemTime::now();
-    let parameters = BaseParameters::parse(&params)?;
+    let parameters = BaseParameters::parse(&base_params(&params))?;
     // The robot's tree, on the same clock, filled from the start, so a goal's
     // placement finds every transform published since.
     let tree_clock = clock::node_clock(&runner, fault.clone()).await?;
@@ -101,7 +94,8 @@ async fn assemble(
             .expect("duration_from_secs gives a window above 0"),
     );
     follow_tree(&runner, tree.clone()).await?;
-    let publishers = Publishers::declare(&runner, tree.clone()).await?;
+    let transforms = declared("transforms", transforms::declare_publisher(&runner)).await?;
+    let publishers = port::publishers(&runner, tree.clone(), transforms).await?;
     let token = runner.cancellation_token().clone();
     let run = run_once_identified(runner, parameters, tree, publishers, fault.clone(), started);
     tokio::spawn(
@@ -119,7 +113,7 @@ async fn run_once_identified(
     runner: Arc<NodeRunner>,
     parameters: BaseParameters,
     tree: Arc<RobotTree>,
-    publishers: Publishers,
+    publishers: Publishers<Port>,
     fault: Fault,
     started: SystemTime,
 ) {
@@ -137,7 +131,7 @@ async fn run_once_identified(
     );
     let placer = Arc::new(Placer::new(
         tree.clone(),
-        robot_frame(),
+        mobile_robot_frame(),
         parameters.lookup_timeout,
     ));
     // What the base is, answered for the life of the node from its parameters and its
@@ -159,7 +153,7 @@ async fn run(
     runner: Arc<NodeRunner>,
     config: Arc<BaseConfig>,
     placer: Arc<Placer>,
-    publishers: Publishers,
+    publishers: Publishers<Port>,
 ) {
     let token = runner.cancellation_token().clone();
     let status = BaseStatus::default();
@@ -167,7 +161,14 @@ async fn run(
     // One event waits for the control loop at a time: each source waits for
     // the loop to take its last event before it hands it the next.
     let (events_tx, events_rx) = mpsc::channel(1);
-    let base = Base::new(config.clone(), status.clone(), slot.clone(), publishers);
+    let base = Base::new(
+        config.clone(),
+        status.clone(),
+        slot.clone(),
+        PartsWithinFootprint::NoLimbs,
+        publishers,
+        clock::now_ns,
+    );
 
     let mut set = JoinSet::new();
     {
@@ -210,18 +211,5 @@ async fn run(
         ),
     );
 
-    // The first task to finish ends the node: it cancels the node, every
-    // other task stops and the process exits, the log naming the task.
-    if let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(Ok(())) => error!("base task exited; shutting node down"),
-            Ok(Err(e)) => error!(error = %e, "base task failed; shutting node down"),
-            Err(e) if e.is_panic() => {
-                error!(error = %e, "base task panicked; shutting node down")
-            }
-            Err(e) => error!(error = %e, "base task join failed; shutting node down"),
-        }
-    }
-    token.cancel();
-    set.shutdown().await;
+    end_at_first_exit(set, "base", || token.cancel()).await;
 }

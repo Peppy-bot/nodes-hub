@@ -42,9 +42,9 @@ use peppygen::fixtures::harness::{Harness, Mocks};
 use common::{
     ARM_DOF, CLEAR_OR_ALLOW_WAY_OUT, Ended, LEFT, OPENARM_V2, OWN_BODY_WAY_OUT, RIGHT, Solid,
     TIMEOUT, arms, at_ms, check, left_path, left_ready, looking_at, over_the_table, parameters,
-    plan, plan_to, planned_waypoints, publish_arms, render, right_ready, robot_frame, start,
-    start_with_camera, start_without_camera, start_without_camera_with, table_across, take_frame,
-    under_the_table, vacant_camera_rig, wait_for_the_arms,
+    plan, plan_to, planned_waypoints, poll_until, publish_arms, render, right_ready, robot_frame,
+    start, start_with_camera, start_without_camera, start_without_camera_with, table_across,
+    take_frame, under_the_table, vacant_camera_rig, wait_for_the_arms,
 };
 
 /// The left arm's grasp link.
@@ -52,7 +52,10 @@ const GRASP_LINK: &str = "openarm_left_tcp";
 
 /// The pose of the left arm's grasp link with the arm at `q`.
 fn grasp_pose(q: &[f64; ARM_DOF]) -> Isometry3<f64> {
-    OPENARM_V2.arms[LEFT].geometry.chain().root_ee_pose(q)
+    OPENARM_V2.arms[LEFT]
+        .geometry
+        .chain()
+        .root_ee_pose(&OPENARM_V2.arms[LEFT].base_at(None), q)
 }
 
 /// The left gripper's links, which a held item may touch.
@@ -371,7 +374,7 @@ fn farthest_z(points: impl IntoIterator<Item = Point3<f64>>) -> f64 {
 /// The left gripper where the arm stands at `q`.
 fn left_gripper(q: &[f64; ARM_DOF]) -> Gripper {
     let arm = &OPENARM_V2.arms[LEFT];
-    let posed = arm.geometry.chain().at(q);
+    let posed = arm.geometry.chain().at(&arm.base_at(None), q);
     let to_grasp = grasp_pose(q).inverse();
     let fingers: Vec<Vec<Point3<f64>>> = OPENARM_V2
         .own
@@ -403,7 +406,7 @@ fn left_gripper(q: &[f64; ARM_DOF]) -> Gripper {
     assert!(width > 0.02, "the fingers' centers stand {width} m apart");
     let links: Vec<(&str, Point3<f64>)> = arm
         .geometry
-        .place(q)
+        .place(&arm.base_at(None), q)
         .pieces()
         .flat_map(|(link, piece)| {
             piece
@@ -835,7 +838,7 @@ async fn a_closed_mesh_about_the_arm_collides_and_an_open_one_is_refused() -> pe
     let (harness, _mocks) = start_without_camera(&arms(under_the_table(), right_ready())).await?;
     let corners: Vec<Point3<f64>> = OPENARM_V2.arms[LEFT]
         .geometry
-        .place(&under_the_table())
+        .place(&OPENARM_V2.arms[LEFT].base_at(None), &under_the_table())
         .pieces()
         .flat_map(|(_, piece)| piece.vertices().collect::<Vec<_>>())
         .collect();
@@ -1050,16 +1053,12 @@ fn assert_pose(position: [f64; 3], orientation: [f64; 4], expected: &Isometry3<f
 /// Waits until the node over `harness` serves its planning scene, which it does once its
 /// robot's identity answers.
 async fn served(harness: &Harness) {
-    for _ in 0..TIMEOUT.as_secs() {
-        if get_planning_scene::poll(harness, Duration::from_secs(1))
+    poll_until("the node never served its planning scene", async || {
+        get_planning_scene::poll(harness, Duration::from_secs(1))
             .await
-            .is_ok()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("the node never served its planning scene");
+            .ok()
+    })
+    .await;
 }
 
 // Each refusal of the scene members comes with its kind and changes nothing. Before the

@@ -9,13 +9,12 @@
 use std::sync::Arc;
 
 use control_core::robot_tree;
-use control_core::sync::lock_ignoring_poison;
+use control_core::serving::{hand_over, serve_goals};
 use peppygen::exposed_actions::base_navigation::{
     back_up, drive_on_heading, navigate_to_pose, spin,
 };
 use peppygen::{NodeRunner, Result};
 use tokio::sync::mpsc;
-use tracing::error;
 
 use crate::admission::Admission;
 use crate::control::{AcceptedGoal, Event};
@@ -24,8 +23,10 @@ use crate::lockstep::StartGate;
 /// Expose the action `$action` as `$fn_name`: check each goal with the
 /// admission's `$check`, and hand an accepted one to the control loop as
 /// `AcceptedGoal::$variant`, once it passed the start gate of a test rig's
-/// lockstep, when the node has one. Written once here because the four
-/// generated action modules carry distinct types with an identical surface.
+/// lockstep, when the node has one. Each handler returns once its handle
+/// stops, or once the control loop has ended, and logs the loop's end. Written once here
+/// because the four generated action modules carry distinct types with an
+/// identical surface.
 macro_rules! goal_runner {
     ($fn_name:ident, $action:ident, $check:ident, $variant:ident) => {
         pub async fn $fn_name(
@@ -35,42 +36,42 @@ macro_rules! goal_runner {
             starts: Option<StartGate>,
         ) -> Result<()> {
             let mut handle = $action::ActionHandle::expose(&runner).await?;
-            loop {
+            serve_goals(
                 // The admitted goal passes out of the decider, which the
                 // generated handle calls once per goal.
-                let admitted = std::sync::Mutex::new(None);
-                let accepted = handle
-                    .handle_goal_next_request(|request| {
-                        Ok(match admission.$check(&request.data) {
-                            Ok(goal) => {
-                                *lock_ignoring_poison(&admitted) = Some(goal);
-                                $action::GoalDecision::accept()
-                            }
-                            Err(refusal) => {
-                                let (kind, message) = robot_tree::TargetFailure::from(refusal)
-                                    .for_member($action::FailureKind::parse);
-                                $action::GoalDecision::refuse(kind, message)
-                            }
+                async move |accepted| {
+                    handle
+                        .handle_goal_next_request(|request| {
+                            let admitted = admission.$check(&request.data).map_err(|refusal| {
+                                robot_tree::TargetFailure::from(refusal)
+                                    .for_member($action::FailureKind::parse)
+                            });
+                            Ok(accepted.decide(
+                                admitted,
+                                $action::GoalDecision::accept,
+                                $action::GoalDecision::refuse,
+                            ))
                         })
-                    })
-                    .await?;
-                let Some(ctx) = accepted else { return Ok(()) };
-                let (request, admitted) = lock_ignoring_poison(&admitted)
-                    .take()
-                    .expect("the decider keeps the goal it accepts");
-                let goal = AcceptedGoal::$variant {
-                    request,
-                    ctx: Box::new(ctx),
-                    admitted,
-                };
-                if let Some(starts) = &starts {
-                    starts.pass().await;
-                }
-                if events.send(Event::Goal(Box::new(goal))).await.is_err() {
-                    error!("{}: the control loop is not running", stringify!($action));
-                    return Ok(());
-                }
-            }
+                        .await
+                },
+                async move |(request, admitted), ctx| {
+                    if let Some(starts) = &starts {
+                        starts.pass().await;
+                    }
+                    let goal = AcceptedGoal::$variant {
+                        request,
+                        ctx: Box::new(ctx),
+                        admitted,
+                    };
+                    hand_over(
+                        &events,
+                        Event::Goal(Box::new(goal)),
+                        concat!(stringify!($action), ": the control loop is not running"),
+                    )
+                    .await
+                },
+            )
+            .await
         }
     };
 }

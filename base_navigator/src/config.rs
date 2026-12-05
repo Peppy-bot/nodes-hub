@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
+use control_core::robot_tree::odometry_frame;
 use control_core::time::{
     SecondsParameterError, duration_parameter, nanoseconds, seconds, wait_parameter,
 };
@@ -23,7 +24,6 @@ use navigation_core::progress_checker::ProgressCheckerParams;
 use occupancy_map::{MapError, VoxelMap};
 use peppygen::Parameters;
 
-use crate::follow::odometry_frame;
 use crate::grid::bounds_around;
 use crate::recovery::Stepping;
 
@@ -66,6 +66,13 @@ pub enum ConfigError {
          max_obstacle_height_m in voxels of grid.voxel_size_m"
     )]
     Grid(#[from] MapError),
+
+    #[error(
+        "grid.side_m must exceed two of grid.voxel_size_m, {voxel_m} m, as the grid rolls up to \
+         a voxel behind the base, got {side_m} m: give grid.side_m above {} m",
+        2.0 * voxel_m
+    )]
+    GridTooNarrow { side_m: f64, voxel_m: f64 },
 }
 
 fn positive(name: &'static str, value: f64) -> Result<PositiveFinite, ConfigError> {
@@ -111,11 +118,18 @@ impl GridSettings {
         self.side_m.get() / 2.0
     }
 
-    /// Whether `point` lies inside the square centered on `center`, both in
-    /// odom.
+    /// How far the grid always reaches from the base along each axis (m): half
+    /// its side less one voxel, the most the grid's center lags the base as
+    /// it rolls by whole voxels (`LiveGrid::roll_toward`).
+    pub fn reach_m(&self) -> f64 {
+        self.half_side_m() - self.voxel_m.get()
+    }
+
+    /// Whether `point` lies within the grid's reach (`reach_m`) of the base
+    /// at `center`, both in odom.
     pub fn square_holds(&self, center: [f64; 2], point: [f64; 2]) -> bool {
-        let half = self.half_side_m();
-        (0..2).all(|i| (point[i] - center[i]).abs() <= half)
+        let reach = self.reach_m();
+        (0..2).all(|i| (point[i] - center[i]).abs() <= reach)
     }
 }
 
@@ -313,8 +327,15 @@ impl NavigatorConfig {
 fn parse_grid(params: &Parameters) -> Result<GridSettings, ConfigError> {
     let grid = &params.grid;
     let voxel_m = positive("grid.voxel_size_m", grid.voxel_size_m)?;
+    let side_m = positive("grid.side_m", grid.side_m)?;
+    if side_m.get() <= 2.0 * voxel_m.get() {
+        return Err(ConfigError::GridTooNarrow {
+            side_m: side_m.get(),
+            voxel_m: voxel_m.get(),
+        });
+    }
     Ok(GridSettings {
-        side_m: positive("grid.side_m", grid.side_m)?,
+        side_m,
         voxel_m,
         min_z_m: grid.min_z_m,
         heights: ObstacleHeights::parse(ObstacleHeightsParams {
@@ -502,6 +523,46 @@ pub(crate) mod tests {
         };
         let error = NavigatorConfig::parse(&wide).expect_err("a map too wide to build");
         assert!(matches!(error, ConfigError::Grid(_)), "{error}");
+    }
+
+    // A grid of two voxels on a side or less is refused, naming the least side
+    // above it: the grid rolls up to a voxel behind the base, and reaches
+    // nothing past it.
+    #[test]
+    fn a_grid_of_two_voxels_or_less_is_refused() {
+        let parameters = parameters();
+        let narrow = Parameters {
+            grid: grid::Grid {
+                side_m: 2.0 * parameters.grid.voxel_size_m,
+                ..parameters.grid.clone()
+            },
+            ..parameters
+        };
+        let error = NavigatorConfig::parse(&narrow).expect_err("a grid of two voxels");
+        assert!(
+            matches!(error, ConfigError::GridTooNarrow { .. }),
+            "{error}"
+        );
+        assert!(
+            error.to_string().ends_with("give grid.side_m above 0.1 m"),
+            "{error}"
+        );
+    }
+
+    // A target lies within the grid's reach of the base, half its side less a
+    // voxel, the most the grid lags the base as it rolls: one between the
+    // reach and the half side, along either axis, lies outside it.
+    #[test]
+    fn a_target_within_the_grids_reach_of_the_base_is_held() {
+        let grid = config().grid;
+        let (half_side_m, voxel_m) = (grid.half_side_m(), grid.voxel_m.get());
+        assert_eq!(grid.reach_m(), half_side_m - voxel_m);
+        let base = [0.37, -0.12];
+        let short_of_the_half_side = half_side_m - voxel_m / 2.0;
+        assert!(!grid.square_holds(base, [base[0] + short_of_the_half_side, base[1]]));
+        assert!(!grid.square_holds(base, [base[0], base[1] - short_of_the_half_side]));
+        assert!(grid.square_holds(base, [base[0] + grid.reach_m(), base[1]]));
+        assert!(grid.square_holds(base, [base[0], base[1] - grid.reach_m()]));
     }
 
     #[test]

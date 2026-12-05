@@ -3,13 +3,13 @@
 Bridges the physics thread (sync, runs the engine step in an executor) to the
 node_runner's asyncio loop, where peppygen pairing pub/sub lives. The engine
 plays the follower role of every limb's joint_link / gripper_link pairing and
-of every base's joint_link pairing on three slots, `arms`, `grippers` and
-`bases`, each holding any number of pairs: one consume task per slot holds a
-generated `subscribe()` subscription (gap-free, in-order) and hands each
-setpoint to sim_robot_core's `Setpoints`, which keeps the latest of each
-limb and base of each robot; the physics thread reads those and publishes
-the robot's stamped measured state back on the pair of the same limb or
-base. A pair carries the copy its robot attached under and the link it comes
+of every base's and every lift's joint_link pairing on four slots, `arms`,
+`grippers`, `bases` and `lifts`, each holding any number of pairs: one
+consume task per slot holds a generated `subscribe()` subscription
+(gap-free, in-order) and hands each setpoint to sim_robot_core's
+`Setpoints`, which keeps the latest of each limb, base and lift of each
+robot; the physics thread reads those and publishes the robot's stamped
+measured state back on the pair of the same limb, base or lift. A pair carries the copy its robot attached under and the link it comes
 from on the robot's side, which is what tells one robot's parts from
 another's and one part from the next (sim_robot_core.pairs), and a pair of a
 robot the engine does not stand is left alone. The engine also plays the
@@ -59,6 +59,8 @@ from peppygen.paired_topics.bases import joint_states as base_states
 from peppygen.paired_topics.grippers import gripper_setpoints
 from peppygen.paired_topics.grippers import gripper_states
 from peppygen.paired_topics.lidars import scan_stream as lidar_scans
+from peppygen.paired_topics.lifts import joint_setpoints as lift_setpoints
+from peppygen.paired_topics.lifts import joint_states as lift_states
 from peppygen.paired_topics.rgb_cameras import geometry as rgb_geometry
 from peppygen.paired_topics.rgb_cameras import stream_info as rgb_info
 from peppygen.paired_topics.rgb_cameras import video_stream as rgb_video
@@ -75,6 +77,7 @@ from sim_robot_core.pairs import (
     BASES,
     GRIPPERS,
     LIDARS,
+    LIFTS,
     RGB_CAMERAS,
     RGBD_CAMERAS,
     Held,
@@ -90,6 +93,7 @@ _SETPOINT_TOPICS = (
     (ARMS, arm_setpoints),
     (GRIPPERS, gripper_setpoints),
     (BASES, base_setpoints),
+    (LIFTS, lift_setpoints),
 )
 
 # The clock topic reserves zero for "no tick observed yet", so the smallest
@@ -188,7 +192,8 @@ class SimTopicIO:
         # The robots in the scene, of which a capture of object_state lists
         # the ones that stand.
         self._robots = robots
-        # The six slots, read into robots, limbs, bases, cameras and lidars.
+        # The seven slots, read into robots, limbs, bases, cameras, lidars and
+        # lifts.
         self._pairs = PairTable(
             {
                 ARMS: lambda: arm_setpoints.peers(node_runner),
@@ -197,14 +202,16 @@ class SimTopicIO:
                 RGB_CAMERAS: lambda: rgb_video.peers(node_runner),
                 RGBD_CAMERAS: lambda: rgbd_video.peers(node_runner),
                 LIDARS: lambda: lidar_scans.peers(node_runner),
+                LIFTS: lambda: lift_setpoints.peers(node_runner),
             },
             robots.sole_name,
         )
         self._arm_pub: Optional[peppylib.PeerPublisher] = None
         self._gripper_pub: Optional[peppylib.PeerPublisher] = None
         self._base_pub: Optional[peppylib.PeerPublisher] = None
-        # The latest setpoint of each limb and base of each robot, whose
-        # models give each limb and base its joint count.
+        self._lift_pub: Optional[peppylib.PeerPublisher] = None
+        # The latest setpoint of each limb, base and lift of each robot,
+        # whose models give each part its joint count.
         self.setpoints = Setpoints(self._pairs, robots)
         # Held while a sensor's guard is made, on the thread that renders or
         # the one that steps the scene.
@@ -251,6 +258,7 @@ class SimTopicIO:
         self._arm_pub = await arm_states.declare_publisher(self._node_runner)
         self._gripper_pub = await gripper_states.declare_publisher(self._node_runner)
         self._base_pub = await base_states.declare_publisher(self._node_runner)
+        self._lift_pub = await lift_states.declare_publisher(self._node_runner)
         self._object_states_pub = await object_states.declare_publisher(self._node_runner)
         await self._declare_sensor_publishers(
             RGB_CAMERAS,
@@ -322,8 +330,8 @@ class SimTopicIO:
         )
 
     def held_by(self, robot: str) -> Held:
-        """What `robot` holds on the six slots: the limbs and the base its
-        pairs drive and the cameras and lidars they stream. Read on the node
+        """What `robot` holds on the seven slots: the limbs, the base and the
+        lift its pairs drive and the cameras and lidars they stream. Read on the node
         loop, which is what keeps a robot in the scene and what its readiness
         asks."""
         return self._pairs.held_by(robot)
@@ -442,6 +450,18 @@ class SimTopicIO:
         # torques.
         payload = base_states.build_message(self.timestamp_s(), positions, velocities, [])
         self._schedule_publish(self._base_pub, BASES, robot, BASE_NAME, payload)
+
+    def publish_lift_states(
+        self, robot: str, lift: str, positions: list[float], velocities: list[float]
+    ) -> None:
+        """The measured position and velocity of the slide of `robot`'s lift
+        `lift` on its lift's pair."""
+        if self._lift_pub is None:
+            return
+        # Efforts are empty, as an arm's are: the engine measures no joint
+        # forces.
+        payload = lift_states.build_message(self.timestamp_s(), positions, velocities, [])
+        self._schedule_publish(self._lift_pub, LIFTS, robot, lift, payload)
 
     def publish_object_states(self, robots: list[RobotRecord]) -> None:
         """Captures object_state as the robots stand now, stamped as this

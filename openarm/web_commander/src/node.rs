@@ -1,8 +1,9 @@
 //! Node composition: setup parses every parameter up front and binds the panel,
 //! then, once the robot's initializer names the model, the node bakes the arm models
-//! and gesture registry and wires the state owner, feedback streams, command
-//! publisher, and UI server together. All the real logic lives in the sibling
-//! modules; this is only the assembly.
+//! and gesture registry and wires the state owner, feedback streams (the lift's
+//! position among them on a robot whose arms ride a lift), command publisher, the
+//! drive controls of a robot that stands on a mobile base, and UI server together.
+//! All the real logic lives in the sibling modules; this is only the assembly.
 
 use std::net::{AddrParseError, IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -18,10 +19,13 @@ use tracing::info;
 use crate::alerts;
 use crate::collision_status;
 use crate::command_stream;
+use crate::drive::DriveStatus;
+use crate::drive_stream::{self, LiftNodes};
 use crate::gestures;
 use crate::gripper_states;
 use crate::identity;
 use crate::joint_states;
+use crate::lift_states;
 use crate::limits;
 use crate::motor_health;
 use crate::owner;
@@ -77,6 +81,9 @@ pub enum NodeError {
 
     #[error("the model the robot's initializer serves")]
     Model(#[source] robot_description::UndrivenModel),
+
+    #[error("the mobile base of the model the robot's initializer serves")]
+    Base(#[source] robot_description::NoDifferentialBase),
 
     #[error(transparent)]
     Limits(#[from] limits::LimitsAlreadySet),
@@ -242,6 +249,7 @@ fn run(
     // limits) and postures; the gripper axis is the unitless opening fraction
     // and everything else in the commander is model-blind.
     let driven = robot::LIMBS.model(model).map_err(NodeError::Model)?;
+    let drives_a_base = robot::drives_a_base(driven.description()).map_err(NodeError::Base)?;
     info!("driving {model}");
     limits::init_limits(driven.joint_limits())?;
     // Arm models for the panel's Cartesian pose fields (pose <-> joints), built
@@ -251,7 +259,10 @@ fn run(
     // clamps into: every gesture is resolved to a feasible joint trajectory
     // here or the node aborts bringup.
     let registry = gestures::Registry::bake(&models, limits::arm_ranges());
-    let state = state::UiState::new(launch.governor, launch.jog);
+    let state = state::UiState {
+        drive: drives_a_base.then(DriveStatus::default),
+        ..state::UiState::new(launch.governor, launch.jog)
+    };
     let command_period = launch.command_period;
 
     // The state owner is the one task that touches UiState; everything else holds a
@@ -290,6 +301,35 @@ fn run(
         feedback_tx.clone(),
         token.clone(),
     ));
+    // The arms the lift carries stand where its position puts them. A robot with no
+    // lift reads no lift_states.
+    if models.arms_ride_the_lift() {
+        tokio::spawn(lift_states::run(
+            node_runner.clone(),
+            feedback_tx.clone(),
+            token.clone(),
+        ));
+    }
+
+    // The drive controls of a robot that stands on a mobile base: the owner hands
+    // them the page's controls and the lift's measured positions, and they lead the
+    // base on the `base` slot and step the lift that carries the arms, while its
+    // lift_state and lift_motion slots are bound.
+    let drive_events = drives_a_base.then(|| {
+        let (events, received) = mpsc::unbounded_channel();
+        let lift = models
+            .arms_ride_the_lift()
+            .then(|| LiftNodes::bound(&node_runner))
+            .flatten();
+        tokio::spawn(drive_stream::run(
+            node_runner.clone(),
+            received,
+            feedback_tx.clone(),
+            token.clone(),
+            lift,
+        ));
+        events
+    });
 
     // The always-on publisher: streams each enabled arm's governed setpoint from
     // the owner's command frame at command_rate_hz. A disabled arm has None in the
@@ -316,6 +356,7 @@ fn run(
             feedback_tx,
             frame_tx,
             snapshot_tx,
+            drive_events,
         },
     ));
 
@@ -350,7 +391,7 @@ fn panel_address(params: &Parameters) -> NodeResult<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::driven;
+    use crate::test_support::{PLATFORM, driven};
 
     /// A launch the node accepts, for the cases that spoil one field of it.
     fn params() -> Parameters {
@@ -425,8 +466,8 @@ mod tests {
     }
 
     #[test]
-    fn both_openarm_models_drive_this_node_and_another_is_refused_by_name() {
-        for model in ["openarm_v1", "openarm_v2"] {
+    fn the_models_with_two_openarm_arms_drive_this_node_and_another_is_refused_by_name() {
+        for model in ["openarm_v1", "openarm_v2", PLATFORM] {
             robot::LIMBS
                 .model(model)
                 .unwrap_or_else(|error| panic!("{model}: {error}"));

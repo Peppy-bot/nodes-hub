@@ -4,6 +4,7 @@
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use arm_fixtures::fixed_base;
 use control_core::geometry::Pose;
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use robot_description::{RobotDescription, states};
@@ -120,7 +121,8 @@ pub fn recorded_tip_pose(model: &Arm, position: [f64; 3], quat_xyzw: [f64; 4]) -
 /// The chain-tip pose at `q` in the robot frame: the frame the field readouts are recorded
 /// in.
 pub fn tip_in_root(model: &Arm, q: &JointVec) -> Isometry3<f64> {
-    model.root_pose(&model.at(q).tip_pose())
+    let base = fixed_base(model);
+    base.root_pose(&model.at(&base, q).tip_pose())
 }
 
 /// The trajectory through `walk` at the launcher's v2 limits, resting at no sample
@@ -137,12 +139,17 @@ pub fn played(walk: &[JointVec], now: Instant) -> JointTrajectory<ARM_DOF> {
 
 /// The grasp pose of `model`, a right arm of [`V2`], at its Ready posture.
 pub fn ready_pose(model: &Arm) -> Isometry3<f64> {
-    model.root_pose(&model.at(&posture(V2, "right_arm", states::READY)).ee_pose())
+    let base = fixed_base(model);
+    base.root_pose(
+        &model
+            .at(&base, &posture(V2, "right_arm", states::READY))
+            .ee_pose(),
+    )
 }
 
 /// Asserts the hand at `q` lies on `end`, to the solver's rounding, on both axes.
 pub fn assert_lands_on(model: &Arm, q: &JointVec, end: &Isometry3<f64>) {
-    let miss = pose_miss(&model.root_ee_pose(q), end);
+    let miss = pose_miss(&model.root_ee_pose(&fixed_base(model), q), end);
     assert!(
         miss.position_m <= LANDING_SLACK && miss.orientation_rad <= LANDING_SLACK,
         "landed {miss:?} from the goal"
@@ -165,7 +172,7 @@ pub fn cross_body_pull(model: &Arm) -> (Isometry3<f64>, Isometry3<f64>, JointVec
     );
     let seed = model
         .solve_ik(
-            &model.base_pose(&start),
+            &fixed_base(model).base_pose(&start),
             ArmAnglePolicy::FromSeed,
             &REPORTED_START,
         )

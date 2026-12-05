@@ -5,6 +5,7 @@
 //! every finger and every attached object out of a depth frame. The robot's model
 //! refuses fingers that do not fit their arms when it is built.
 
+use chain_kinematics::BaseFrame;
 use collision_geometry::chain::Rider;
 use motion_planning_core::{PlanningScene, RiderOffTheArm};
 use robot_description::PerArm;
@@ -31,15 +32,16 @@ pub fn riders_of_the_arms<'g, const N: usize, const K: usize>(
     PerArm::from_fn(|arm| own.fingers(arm, &arms[arm].geometry)).transpose()
 }
 
-/// Every body the arm `arm` carries: `fingers`, its fingers, and the shapes of the objects
-/// `scene` attaches to its grasp link.
+/// Every body the arm `arm` carries, its base standing at `base`: `fingers`, its fingers,
+/// and the shapes of the objects `scene` attaches to its grasp link.
 pub fn with_held_objects<'a, const N: usize>(
     fingers: Vec<Rider<'a>>,
     arm: &'a ArmModel<N>,
+    base: &BaseFrame,
     scene: &'a PlanningScene,
 ) -> Vec<Rider<'a>> {
     fingers
         .into_iter()
-        .chain(scene.riders(&arm.grasp_link, &arm.geometry))
+        .chain(scene.riders(&arm.grasp_link, &arm.geometry, base))
         .collect()
 }

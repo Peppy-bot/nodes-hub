@@ -14,8 +14,8 @@ node asks the robot's initializer for on its `robot_identity` link. It asks
 once its setup has returned, since the initializer may start after it, and
 asks again each second until the initializer answers; it opens the KER only
 then. A model whose arms are not two of seven joints, each with its gripper,
-ends the node with an error that names the served model and the models the
-KER leads.
+on a fixed body, ends the node with an error that names the served model and
+the models the KER leads.
 
 An arm engages when its trigger is squeezed to `engage_trigger_opening` or
 deeper, having first read back above it for three frames in a row, so a

@@ -5,7 +5,6 @@
 mod common;
 
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use chain_kinematics::nalgebra::{Isometry3, UnitQuaternion, Vector3};
 use chain_kinematics::{Chain, ChainSpec, JointSelection};
@@ -36,8 +35,8 @@ use peppygen::mock::deps::limb_state;
 use robot_description::RobotDescription;
 
 use common::{
-    Ended, OWN_BODY_WAY_OUT, PLANNING_TIME_S, TIMEOUT, at_ms, check, plan, start_identified_as,
-    vacant_camera_rig,
+    Ended, OWN_BODY_WAY_OUT, PLANNING_TIME_S, TIMEOUT, answered, at_ms, check, plan, poll_until,
+    start_identified_as, vacant_camera_rig,
 };
 
 /// SO-101's description, as robot_description bundles it.
@@ -113,7 +112,11 @@ fn chain() -> Chain<ARM_DOF> {
 }
 
 fn tool_pose(q: &[f64; ARM_DOF]) -> Isometry3<f64> {
-    chain().root_ee_pose(q)
+    let chain = chain();
+    let base = chain
+        .base_frame_at(&[])
+        .expect("SO-101's arm stands on fixed joints");
+    chain.root_ee_pose(&base, q)
 }
 
 fn tool_point(q: &[f64; ARM_DOF]) -> [f64; 3] {
@@ -174,18 +177,11 @@ async fn started_at(q: &[f64; ARM_DOF]) -> peppygen::Result<(Harness, Mocks)> {
             gripper_openings: vec![0.0],
         })
         .await?;
-    for _ in 0..TIMEOUT.as_secs() {
-        match check(&harness, &path_through(&[*q])).await {
-            Ok(_) => return Ok((harness, mocks)),
-            Err(failure) => assert_eq!(
-                failure.kind,
-                check_joint_path::FailureKind::PreconditionFailed,
-                "{failure}"
-            ),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("the arm's joint positions never arrived");
+    poll_until("the arm's joint positions never arrived", async || {
+        answered(check(&harness, &path_through(&[*q])).await)
+    })
+    .await;
+    Ok((harness, mocks))
 }
 
 /// The check of the arm from where it stands through `waypoints`.

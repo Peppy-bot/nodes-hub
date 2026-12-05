@@ -1,9 +1,9 @@
 //! The robot the KER leads: [`ARMS`] arms of [`ARM_DOF`] joints, each with a
 //! gripper, in the order of the KER's halves ([`LIMBS`]). A model's description
-//! drives this node only when its arms are these, so every per-arm table of
-//! this crate, held in place order, meets the arm it names.
+//! drives this node only when its arms are these, on a fixed body, so every
+//! per-arm table of this crate, held in place order, meets the arm it names.
 
-use robot_description::NodeArms;
+use robot_description::{Body, NodeArms, TWO_ARM_LIMBS};
 
 /// The arms the KER leads, one per half.
 pub const ARMS: usize = 2;
@@ -14,8 +14,7 @@ pub const ARM_DOF: usize = 7;
 /// The arms the KER leads, in place order, each by the link ids of the
 /// joint_link and gripper_link pairing slots this node streams that arm and its
 /// gripper on.
-pub const LIMBS: NodeArms<ARM_DOF, ARMS> =
-    NodeArms::new([("left_arm", "left_gripper"), ("right_arm", "right_gripper")]);
+pub const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(TWO_ARM_LIMBS, &[Body::Fixed]);
 
 /// The arms this crate's tests name.
 #[cfg(test)]
@@ -52,5 +51,20 @@ mod tests {
                 .model(model)
                 .unwrap_or_else(|error| panic!("{model}: {error}"));
         }
+    }
+
+    // botshare's platform carries the KER's arms, two of seven joints each with its
+    // gripper, on a lift: it is refused naming its body and the models the KER leads.
+    #[test]
+    fn a_model_of_the_kers_arms_on_a_lift_is_refused_naming_its_body() {
+        let refusal = LIMBS
+            .model("botshare_openarm_v2")
+            .expect_err("the KER leads arms on a fixed body")
+            .to_string();
+        assert_eq!(
+            refusal,
+            "model botshare_openarm_v2 stands on a lift on a differential base, and this node \
+             runs arms on a fixed body; the models it runs are \"openarm_v1\" and \"openarm_v2\""
+        );
     }
 }

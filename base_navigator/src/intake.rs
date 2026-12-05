@@ -34,7 +34,7 @@ use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
 use control_core::receiving::receive;
-use control_core::robot_tree::RobotTree;
+use control_core::robot_tree::{RobotTree, mobile_robot_frame};
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::nanoseconds;
 use frame_tree::{FrameName, LookupTime, Stamp, Transform};
@@ -46,8 +46,7 @@ use tokio::sync::watch;
 use tracing::error;
 
 use crate::cameras::Camera;
-use crate::clock;
-use crate::follow::{robot_frame, robot_in_odom, unplaced};
+use crate::follow::{robot_in_odom, unplaced};
 use crate::grid::{GridSlot, LiveGrid};
 use crate::lockstep::{Report, Reporter};
 use crate::sensors::Sensors;
@@ -83,7 +82,7 @@ async fn hand_out<M, E: Display>(
                 .and_then(|source| newest.get(&source));
             if let Some(sender) = sender {
                 sender.send_replace(Some(Arrived {
-                    arrived_ns: clock::now_ns(&clock),
+                    arrived_ns: clock.now_signed_ns(),
                     reading: Arc::new(reading),
                 }));
             }
@@ -190,7 +189,7 @@ impl Intake {
         let found = self
             .tree
             .lookup_within(
-                &robot_frame(),
+                &mobile_robot_frame(),
                 frame,
                 LookupTime::At(stamp),
                 self.lookup_timeout,
@@ -416,12 +415,12 @@ mod tests {
 
     use camera_core::depth_camera::{DepthExtrinsics, DepthIntrinsics, read_depth_camera};
     use control_core::node_clock::NodeClock;
+    use control_core::robot_tree::MOBILE_ROBOT_FRAME;
     use frame_tree::arithmetic::quaternion_of_yaw;
     use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
     use navigation_core::grid::{CostGrid, LETHAL};
 
     use crate::cameras::DepthUnit;
-    use crate::follow::ROBOT_FRAME;
     use crate::grid::tests::grid;
     use crate::sensors::tests::{camera_slot, lidar_slot, sensors_of};
     use crate::sensors::{Described, SensorSlot, SensorState};
@@ -489,7 +488,7 @@ mod tests {
                     timestamp: at(stamp_s),
                     transforms: vec![TransformRecord::new(
                         "odom",
-                        ROBOT_FRAME,
+                        MOBILE_ROBOT_FRAME,
                         [0.0; 3],
                         quaternion_of_yaw(yaw),
                     )],
@@ -531,7 +530,7 @@ mod tests {
     /// robot frame at odom's origin from 10 s to 11 s.
     fn intake() -> Intake {
         let mount = TransformRecord::new(
-            ROBOT_FRAME,
+            MOBILE_ROBOT_FRAME,
             CAMERA_FRAME,
             [0.0, 0.0, 0.3],
             [-0.5, 0.5, -0.5, 0.5],
@@ -666,7 +665,7 @@ mod tests {
     /// [`SWEEP_TURN_RAD`] in place over one sweep.
     fn lidar_intake() -> Intake {
         let mount = TransformRecord::new(
-            ROBOT_FRAME,
+            MOBILE_ROBOT_FRAME,
             LIDAR_FRAME,
             [0.0, 0.0, 0.222],
             [0.0, 0.0, 0.0, 1.0],

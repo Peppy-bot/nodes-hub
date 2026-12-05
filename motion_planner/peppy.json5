@@ -1,15 +1,17 @@
 // motion_planner: plans joint paths for the arms, one or together, of the robot its
 // initializer's robot_identity names, around what the robot's depth camera sees and the
 // objects of its planning scene. It keeps a voxel map of the camera's depth
-// frames in the robot frame, the robot and the scene's objects cut out of each
-// frame where they stood, and plans with OMPL, keeping a clearance from the
+// frames fixed to the floor, in the robot frame, or in odom on a robot with a
+// mobile base, the robot and the scene's objects cut out of each frame where
+// they stood, and plans with OMPL, keeping a clearance from the
 // map, the objects and the robot's own body, every other joint held where it
-// stands and the objects attached to a planned arm's grasp link carried with
-// it. It checks joint paths from other sources the same way, describes the arms
-// by the names its goals take, and holds the planning scene: the collision
-// objects, the objects attached to an arm's grasp link, and the pairs allowed
-// to touch. It moves nothing: a caller runs a path with limb_motion's
-// execute_joint_path. See README.md.
+// stands, the lift that carries the arms on a robot that has one among them,
+// and the objects attached to a planned arm's grasp link carried with it. It
+// checks joint paths from other sources the same way, describes the arms by the
+// names its goals take, and holds the planning scene: the collision objects, the
+// objects attached to an arm's grasp link, and the pairs allowed to touch. It
+// moves nothing: a caller runs a path with limb_motion's execute_joint_path. See
+// README.md.
 {
   peppy_schema: "node/v1",
   manifest: {
@@ -17,7 +19,7 @@
     tag: "v1",
     description: [
       "Plans joint paths for the robot's arms, one or together, around what the robot's depth camera has seen and the objects of its planning scene, keeping the arms apart, and checks joint paths from other sources the same way. It moves nothing: a caller runs a path with limb_motion's execute_joint_path.",
-      "It implements motion_planning. It keeps a voxel map of the depth camera's frames, the robot and the planning scene's objects cut out of each frame, and plans with OMPL, each state keeping a clearance from the map, the objects and between the pairs of the robot's own links its self-collision model checks. It holds the planning scene: the collision objects, the objects attached to an arm's grasp link, and the pairs allowed to touch. It reads the robot's model from its initializer's robot_identity, the arms' measured joint positions from limb_state, the robot's tree from transforms, which places each goal, each request and each object at its timestamp and each depth frame by the frame its header names at its time, and the camera from camera and geometry; without a camera, a plan keeps clear of the scene's objects and the robot's own body alone.",
+      "It implements motion_planning. It keeps a voxel map of the depth camera's frames, the robot and the planning scene's objects cut out of each frame, and plans with OMPL, each state keeping a clearance from the map, the objects and between the pairs of the robot's own links its self-collision model checks. It holds the planning scene: the collision objects, the objects attached to an arm's grasp link, and the pairs allowed to touch. It reads the robot's model from its initializer's robot_identity, the arms' measured joint positions from limb_state, the measured position of the lift that carries the arms from lift_state on a robot whose arms ride one, the robot's tree from transforms, which places each goal, each request and each object at its timestamp and each depth frame by the frame its header names at its time, and the camera from camera and geometry; without a camera, a plan keeps clear of the scene's objects and the robot's own body alone.",
     ],
     implements: [
       { name: "motion_planning", tag: "v1", link_id: "motion_planning" },
@@ -25,19 +27,34 @@
     depends_on: {
       contracts: [
         // Who the robot is: its model gives the arms' chains and joint
-        // limits, their grasp and gripper links, the body, and the
-        // self-collision model. The planner serves once it has answered.
+        // limits, the lift that carries their bases on a robot that has one,
+        // their grasp and gripper links, the body, and the self-collision
+        // model. The planner serves once it has answered.
         { name: "robot_identity", tag: "v1", link_id: "identity" },
         // The measured joint positions of the arms and the grippers'
         // openings: a plan starts from them and holds every joint it does not
         // plan, and the map cuts the robot out of each depth frame at the
         // positions it stood at when the frame was taken.
         { name: "limb_state", tag: "v1", link_id: "limb_state" },
+        // The measured position of the lift that carries the arms' bases,
+        // on a robot whose arms ride one: a plan holds the lift where
+        // lift_states last measured it, as MoveIt holds the joints a plan
+        // does not name, and the map cuts the robot out of each depth frame
+        // with the lift where it stood when the frame was taken. Vacant on a
+        // robot with no lift. On a robot whose arms ride a lift, a vacant
+        // slot refuses every plan and check, the message naming the slot to
+        // bind.
+        { name: "lift_state", tag: "v1", link_id: "lift_state", cardinality: "zero_or_one" },
         // The robot's tree of frames, bound to every publisher of the tree:
         // it places each goal, request and object at its timestamp, and each
-        // depth frame by the frame its header names at its time. Vacant, the
-        // tree is empty and takes the robot frame alone: a value in any other
-        // frame is refused with unknown_frame at once.
+        // depth frame by the frame its header names at its time. On a robot
+        // with a mobile base, whose robot frame is base_footprint, the map and
+        // the objects stand in odom, goals and requests are placed through it,
+        // and the map empties and the objects no link carries drop when odom
+        // to base_footprint starts over. Vacant, the tree is empty and takes
+        // the robot frame alone: a value in any other frame is refused with
+        // unknown_frame at once, and the map and the objects stand in the
+        // robot frame.
         { name: "transforms", tag: "v1", link_id: "transforms", cardinality: "zero_or_more" },
         // The depth camera: its depth frames (camera) and its geometry
         // (geometry). With camera and geometry bound, the map reads the camera,
@@ -82,6 +99,7 @@
       ],
       consumes: [
         { link_id: "limb_state", name: "limb_states" },
+        { link_id: "lift_state", name: "lift_states" },
         { link_id: "camera", name: "depth_stream" },
         { link_id: "transforms", name: "transforms" },
         { link_id: "transforms", name: "static_transforms" },
@@ -115,7 +133,11 @@
       // voxel_size_m: above 0.
       voxel_size_m: "f64",
       // The box of the robot frame the map holds (m): its lowest and its
-      // highest corner, each minimum below its maximum.
+      // highest corner, each minimum below its maximum. On a robot with a
+      // mobile base the map holds a square along odom's axes centered on the
+      // robot frame where it stood at the last depth frame, its half side the
+      // box's farthest horizontal corner from the robot frame's origin, so it
+      // holds the box at every heading, over the box's heights.
       map_min_x_m: "f64",
       map_min_y_m: "f64",
       map_min_z_m: "f64",

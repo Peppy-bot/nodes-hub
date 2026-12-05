@@ -15,14 +15,14 @@ use control_core::drive_link;
 use control_core::odometry::{Odometry, WheelGeometry};
 use frame_tree::arithmetic::yaw_of_quaternion;
 use frame_tree::{Transform, UnitQuaternion};
+use node_test_support::{ANSWER_BUDGET, ns, within};
 
 use helpers::{
     ANCHOR_BOUND_RAD, ANGULAR_ACCELERATION_RAD_S2, ANGULAR_DEADBAND_RAD_S,
-    ANGULAR_DECELERATION_RAD_S2, ANSWER_BUDGET, BaseState, DT, LINEAR_ACCELERATION_M_S2,
-    LINEAR_DEADBAND_M_S, LINEAR_DECELERATION_M_S2, MAX_ANGULAR_SPEED_RAD_S, MAX_LINEAR_SPEED_M_S,
-    MODEL, REPORTING_SILENT_STEPS, REST_LINEAR_M_S, Rig, START_NS, STEP_NS, WHEEL_LINKS,
-    WHEEL_RADIUS_M, WHEEL_SEPARATION_M, drive_goal, forward_speed, move_goal, ns, target,
-    turn_rate, velocity,
+    ANGULAR_DECELERATION_RAD_S2, BaseState, DT, LINEAR_ACCELERATION_M_S2, LINEAR_DEADBAND_M_S,
+    LINEAR_DECELERATION_M_S2, MAX_ANGULAR_SPEED_RAD_S, MAX_LINEAR_SPEED_M_S, MODEL,
+    REPORTING_SILENT_STEPS, REST_LINEAR_M_S, Rig, START_NS, STEP_NS, WHEEL_LINKS, WHEEL_RADIUS_M,
+    WHEEL_SEPARATION_M, drive_goal, forward_speed, move_goal, target, turn_rate, velocity,
 };
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::base_state::describe_base;
@@ -357,9 +357,8 @@ async fn move_base_feedback_gives_what_remains_of_the_move() {
         .last()
         .is_none_or(|(distance, _)| (distance - 0.5).abs() > 1e-9)
     {
-        let feedback = tokio::time::timeout(ANSWER_BUDGET, goal.on_next_feedback())
+        let feedback = within("the goal's feedback", goal.on_next_feedback())
             .await
-            .expect("feedback within the budget")
             .expect("feedback receive");
         seen.push((feedback.distance_remaining_m, feedback.angle_remaining_rad));
     }
@@ -495,9 +494,7 @@ async fn a_robot_stop_ends_a_running_move_base_cancelled() {
             }
         }
     };
-    tokio::time::timeout(ANSWER_BUDGET, streamed)
-        .await
-        .expect("the node takes the leader's setpoint");
+    within("the node taking the leader's setpoint", streamed).await;
     assert_eq!(
         rig.stop("the test stops it").await,
         vec!["base".to_string()]
@@ -1719,9 +1716,7 @@ async fn a_clock_that_goes_back_keeps_the_leaders_stream_from_its_new_time() {
             }
         }
     };
-    tokio::time::timeout(ANSWER_BUDGET, silent)
-        .await
-        .expect("the base starts its timing over");
+    within("the base starting its timing over", silent).await;
     rig.publish_wheels().await;
     rig.state_at(rig.now_ns).await;
     let refused = refusal_of_drive(&rig, drive_goal(0.1, 1.0)).await;
@@ -1965,12 +1960,11 @@ async fn a_model_with_no_base_ends_the_node() {
     rig.serve_description(None)
         .await
         .expect("the node asks for the robot's description");
-    tokio::time::timeout(
-        ANSWER_BUDGET,
+    within(
+        "the node's end for a model of no base",
         rig.harness.node_runner().cancellation_token().cancelled(),
     )
-    .await
-    .expect("a model of no base ends the node");
+    .await;
     let reason = rig.fault.take().expect("the node raised its fault");
     assert_eq!(
         reason.to_string(),
@@ -1997,12 +1991,11 @@ async fn another_description_of_the_model_ends_the_node() {
     rig.serve_description(Some(&"0".repeat(64)))
         .await
         .expect("the node asks for the robot's description");
-    tokio::time::timeout(
-        ANSWER_BUDGET,
+    within(
+        "the node's end for another description",
         rig.harness.node_runner().cancellation_token().cancelled(),
     )
-    .await
-    .expect("another description ends the node");
+    .await;
     let reason = rig.fault.take().expect("the node raised its fault");
     assert!(
         reason
@@ -2015,12 +2008,11 @@ async fn another_description_of_the_model_ends_the_node() {
 
 /// The node's next base_states, in the order it published them.
 async fn next_state(rig: &mut Rig) -> BaseState {
-    tokio::time::timeout(
-        ANSWER_BUDGET,
+    within(
+        "the node's next base_states",
         rig.harness.emitted.base_state_base_states.next(),
     )
     .await
-    .expect("the node publishes base_states")
     .expect("base_states receive")
     .expect("base_states open")
 }
@@ -2053,12 +2045,13 @@ async fn base_states_repeat_the_newest_measurement_every_tenth_of_a_second_until
         .count();
     let mut stamps = Vec::new();
     for _ in 0..repeats + 2 {
-        let drive =
-            tokio::time::timeout(ANSWER_BUDGET, rig.pairings.leader_base.drive_states.next())
-                .await
-                .expect("the node publishes drive_states")
-                .expect("drive_states receive")
-                .expect("drive_states open");
+        let drive = within(
+            "the node's drive_states",
+            rig.pairings.leader_base.drive_states.next(),
+        )
+        .await
+        .expect("drive_states receive")
+        .expect("drive_states open");
         stamps.push(ns(drive.timestamp));
     }
     let expected: Vec<i64> = std::iter::repeat_n(START_NS, repeats + 1)

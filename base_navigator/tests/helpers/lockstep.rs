@@ -17,8 +17,9 @@ use std::time::SystemTime;
 
 use base_navigator::{LockstepRig, Report};
 use control_core::sync::lock_ignoring_poison;
+use node_test_support::{ns, within};
 
-use super::{STEP_NS, ns, within};
+use super::STEP_NS;
 
 /// A stream of readings the node takes in order, one at a time.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

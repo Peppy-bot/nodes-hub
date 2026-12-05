@@ -1,7 +1,8 @@
 //! The robot the backbone drives, as its initializer names it: the initializer answers
 //! the robot's model on robot_identity's `get_identity` and serves the description of
 //! that model on `get_description`. The backbone drives the bundled model the
-//! initializer names, when its arms are the ones this node drives, and holds the
+//! initializer names, when its arms are the ones this node drives on a fixed body
+//! ([`LIMBS`]), and holds the
 //! description's digest to the digest of the bundled description it was built with, so
 //! the arms are always modeled from the URDF the rest of the robot reads. The backbone
 //! asks after its setup has returned, since its initializer may start after it, and
@@ -10,14 +11,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arm_control_core::robot::ARMS;
 use control_core::asking;
 use peppygen::NodeRunner;
 use peppygen::consumed_services::robot_identity::{get_description, get_identity};
-use robot_description::Driven;
+use robot_description::{Body, Driven, NodeArms, TWO_ARM_LIMBS};
 use srs_model::ARM_DOF;
 
 use crate::node::NodeError;
-use crate::robot::{ARMS, LIMBS};
+
+/// This backbone's arms, arm_control_core's on a fixed body, as an OpenArm's stand on
+/// its table.
+const LIMBS: NodeArms<ARM_DOF, ARMS> = NodeArms::new(TWO_ARM_LIMBS, &[Body::Fixed]);
 
 /// How long the initializer may take to answer each question: the description carries
 /// the collision meshes.
@@ -119,6 +124,16 @@ mod tests {
                     .ends_with("the models of that shape are \"openarm_v1\" and \"openarm_v2\""),
             "{model}"
         );
+    }
+
+    // botshare's platform, whose arms are the OpenArm's on a lift on a differential base,
+    // is refused by its body.
+    #[test]
+    fn botshares_platform_is_refused_by_its_body() {
+        assert!(matches!(
+            LIMBS.model("botshare_openarm_v2"),
+            Err(robot_description::UndrivenModel::OtherBody { .. })
+        ));
     }
 
     // An initializer that serves another build of the model's description is refused,

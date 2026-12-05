@@ -12,6 +12,12 @@
 //! names, in a frame at a time, is placed in the robot frame by the robot's
 //! tree, which the backbone follows on its other_transforms link.
 //!
+//! The arms' control, from the goals' admission to the governed loop, is
+//! arm_control_core's; this crate holds the generated glue around it: the
+//! subscriptions that fill its streams, the handlers that admit each goal
+//! there, the output port over the publishers, and the goal contexts over the
+//! generated ones.
+//!
 //! The library crate exists so the harness-driven integration tests can boot
 //! the node in-process: [`setup`] is the node's whole entry point, and
 //! `src/main.rs` only hands it to `NodeBuilder::run` with the fault the node
@@ -20,28 +26,20 @@
 #![forbid(unsafe_code)]
 
 mod actions;
-mod arm_order;
 mod clock;
-mod coordinator;
+mod config;
+#[cfg(test)]
 mod failure;
 mod follow;
-mod governor;
-mod gripper_move;
+mod generated;
 mod identity;
-mod liveness;
 mod node;
-mod path_checks;
-mod planner;
-mod publish;
-mod robot;
-mod settle;
+mod port;
 mod startup;
 mod streams;
 #[cfg(test)]
 mod test_support;
 mod transforms;
-mod types;
-mod upstream;
 mod workspace;
 mod workspace_service;
 

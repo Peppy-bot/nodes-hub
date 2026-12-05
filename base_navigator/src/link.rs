@@ -21,16 +21,16 @@ use control_core::latched_log::LatchedLog;
 use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
 use control_core::receiving::receive;
+use control_core::robot_tree::{MOBILE_ROBOT_FRAME, ODOMETRY_FRAME};
 use control_core::stream_window::StreamWindow;
 use control_core::sync::lock_ignoring_poison;
 use control_core::twist::PlanarTwist;
+use frame_tree::Stamp;
 use peppygen::NodeRunner;
 use peppygen::paired_topics::base::drive_states;
 use tokio::sync::watch;
 use tracing::{error, info};
 
-use crate::clock;
-use crate::follow::{ODOMETRY_FRAME, ROBOT_FRAME};
 use crate::grid::GridSlot;
 use crate::lockstep::{Report, Reporter};
 
@@ -227,9 +227,9 @@ impl Link {
 /// One drive_states as the navigator takes it, or why it does not: its pose
 /// of the robot frame in odom and its twist on the floor plane.
 fn parse(message: &drive_states::Message) -> Result<DriveState, String> {
-    if message.frame != ODOMETRY_FRAME || message.child_frame != ROBOT_FRAME {
+    if message.frame != ODOMETRY_FRAME || message.child_frame != MOBILE_ROBOT_FRAME {
         return Err(format!(
-            "the pose of {:?} in {:?}, where drive_link gives {ROBOT_FRAME:?} in \
+            "the pose of {:?} in {:?}, where drive_link gives {MOBILE_ROBOT_FRAME:?} in \
              {ODOMETRY_FRAME:?}",
             message.child_frame, message.frame
         ));
@@ -278,7 +278,7 @@ pub async fn run_listener(
         runner.cancellation_token().cancelled(),
         async move || subscription.next().await,
         async move |(_peer, message): (peppygen::PeerInfo, drive_states::Message)| {
-            let arrived_ns = clock::now_ns(&clock);
+            let arrived_ns = clock.now_signed_ns();
             let state = match parse(&message) {
                 Ok(state) => state,
                 Err(reason) => {
@@ -290,7 +290,11 @@ pub async fn run_listener(
             dropped.success();
             let taken = lock_ignoring_poison(&link).take(state, arrived_ns);
             if let Taken::Started(start) = taken {
-                info!("the base's odometry started at {start:?}: the grid starts empty");
+                let named = match Stamp::from_time(start) {
+                    Ok(stamp) => stamp.to_string(),
+                    Err(e) => format!("a time no stamp holds ({e})"),
+                };
+                info!("the base's odometry started at {named}: the grid starts empty");
                 lock_ignoring_poison(&grid).empty();
                 starts.send_replace(Some(start));
             }
