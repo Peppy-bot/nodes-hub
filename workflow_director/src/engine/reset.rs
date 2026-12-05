@@ -2,7 +2,8 @@
 //! starts at or jumps to, in three steps, each through the host as every
 //! call of a run: get_state of each instance of item_manipulation:v1, and a
 //! refusal that names each robot and gripper that holds an item, before any
-//! other call; move_to_ready of each instance of postures:v1 with
+//! other call; a refusal while an alert of severity 2 or 3 stands on a bound
+//! robot, before any move; move_to_ready of each instance of postures:v1 with
 //! `duration_s` 0, after the move check, so that the arms clear the cameras
 //! before the first perception of the stage; and forget of each instance of
 //! brain_model:v1, so that the stage perceives the scene again. A stop of the
@@ -35,8 +36,9 @@ pub(crate) enum ResetEnd {
     Stopped(Stop),
 }
 
-/// Resets the bound robots of the run, as the module says.
-pub(crate) async fn reset<H: Host>(ctx: &RunCtx<'_, H>) -> Result<(), ResetEnd> {
+/// Resets the bound robots of the run, as the module says. The refusal of
+/// an alert tells the person to do `again` once it clears.
+pub(crate) async fn reset<H: Host>(ctx: &RunCtx<'_, H>, again: &str) -> Result<(), ResetEnd> {
     let calls = &ctx.plan.reset;
     if let Some(unresolved) = calls.unresolved.first() {
         return Err(ResetEnd::Refused(unresolved.clone()));
@@ -57,6 +59,11 @@ pub(crate) async fn reset<H: Host>(ctx: &RunCtx<'_, H>) -> Result<(), ResetEnd> 
                 message.join("; ")
             ),
         }));
+    }
+    // An alert that came since the run or the jump read the alerts refuses
+    // the moves, as it refuses a jump.
+    if let Some(refusal) = super::alert_refusal(ctx, ctx.plan.roles.keys(), again) {
+        return Err(ResetEnd::Refused(refusal));
     }
     for target in &calls.move_to_ready {
         reset_call(ctx, target, json!({ "duration_s": 0.0 }), MOVE_BOUND_NS).await?;

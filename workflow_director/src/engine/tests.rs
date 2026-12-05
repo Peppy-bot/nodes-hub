@@ -4574,6 +4574,44 @@ async fn a_failed_call_of_the_reset_refuses_the_run_and_names_the_call() {
     );
 }
 
+/// An alert that comes while the reset reads the grippers refuses the moves:
+/// the run with a start stage is refused, and a jump stays suspended.
+#[tokio::test(start_paused = true)]
+async fn an_alert_that_comes_during_the_reset_refuses_the_moves() {
+    let alert = "an alert of severity 2 or 3 stands on `alpha`: gripper_left (overheat)";
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, Some("stage_1"));
+    let host = with_a_reset(vec![at_home()]).answer(
+        "get_state",
+        vec![Answer::after(2, gripper_state([false, false]))],
+    );
+    let alerts = standing_on_alpha(&["gripper_left (overheat)"]);
+    let (result, _) = run(&plan, &host, vec![(1, alerts)]).await;
+    assert_eq!(result.ending, Ending::Refused, "{result:#?}");
+    let refusal = result.refusal.expect("a refusal");
+    assert_eq!(refusal.cause, RefusalCause::Reset);
+    assert_eq!(
+        refusal.errors[0].message,
+        format!("{alert}; run again once it clears")
+    );
+    assert_eq!(host.members(), ["get_state"]);
+
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, None);
+    let host = with_a_reset(vec![Answer::failing("unreachable"), at_home()]).answer(
+        "get_state",
+        vec![Answer::after(2, gripper_state([false, false]))],
+    );
+    let (jump, jumped) = jump_to("stage_1");
+    let alerts = standing_on_alpha(&["gripper_left (overheat)"]);
+    let commands = vec![(60, jump), (61, alerts), (120, RunCommand::Abort)];
+    let (result, _) = run(&plan, &host, commands).await;
+    let Err(JumpRefusal::Check(refusal)) = jumped.await.unwrap() else {
+        panic!("the jump is refused");
+    };
+    assert_eq!(refusal.message, format!("{alert}; jump once it clears"));
+    assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
+    assert_eq!(host.members(), ["home", "home", "get_state"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_abort_or_a_halt_during_the_reset_ends_the_run_and_the_move_settles_first() {
     let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, Some("stage_1"));

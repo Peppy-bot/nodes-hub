@@ -136,11 +136,13 @@ the confirmations, and before the initialization, the director resets each
 bound robot through the contracts of the robot, which need not be allowed
 contracts, as each call of a run: get_state of each instance of
 `item_manipulation:v1`; when a gripper holds an item, the reset stops there,
-and the refusal names the robot and each such gripper. Then `move_to_ready`
+and the refusal names the robot and each such gripper. While an alert of
+severity 2 or 3 stands on a bound robot, the reset stops before any move,
+and the refusal names the alert. Then `move_to_ready`
 of each instance of `postures:v1` with `duration_s` 0, after
 `fleet.check_move`, and `forget` of each instance of `brain_model:v1`. A
-robot without one of these contracts skips that call. A held item, a call
-that fails or does not answer within its bound (10 s for a service, 125 s
+robot without one of these contracts skips that call. A held item, a
+standing alert, a call that fails or does not answer within its bound (10 s for a service, 125 s
 for `move_to_ready`), and a contract of the reset whose document did not
 read refuse the run (`run_refused`, cause `reset`); a halt ends it `halted`
 and an abort `aborted`. The run then runs the initialization of each role

@@ -965,21 +965,21 @@ fn failed_success(read: Result<bool, Failure>) -> FailedStep {
 }
 
 /// Resets the robots of the run before its start stage, with the commands
-/// of the run beside the reset: an abort, a halt, the end of the leases and
-/// the loss of the caller stop the run, and end the reset once the call
+/// of the run beside the reset and before each of its steps: an alert that
+/// stands refuses the moves, and an abort, a halt, the end of the leases
+/// and the loss of the caller stop the run, and end the reset once the call
 /// that it sends settled.
 async fn reset_before_the_start<H: Host>(
     ctx: &RunCtx<'_, H>,
     commands: &mut mpsc::UnboundedReceiver<RunCommand>,
 ) -> Result<(), ResetEnd> {
-    let reset = reset::reset(ctx);
+    let reset = reset::reset(ctx, "run again");
     tokio::pin!(reset);
     // A closed channel answers at once and for good: the run stops once.
     let mut caller_gone = false;
     loop {
         tokio::select! {
             biased;
-            end = &mut reset => return end,
             command = commands.recv(), if !caller_gone => {
                 let stop = match command {
                     None => {
@@ -992,6 +992,7 @@ async fn reset_before_the_start<H: Host>(
                     ctx.stop_run(stop, "the run stops while it resets its robots");
                 }
             }
+            end = &mut reset => return end,
         }
     }
 }
@@ -1516,7 +1517,8 @@ async fn lanes<H: Host>(
     // reset call in flight.
     let jumped: OnceLock<usize> = OnceLock::new();
     let jump_runs = watch::Sender::new(false);
-    // The commands run beside the lanes and beside the checks of a resume.
+    // The commands run beside the lanes and beside the checks of a resume
+    // and the reset of a jump, each before their next step.
     let control = async {
         let mut suspended = false;
         // A closed channel answers at once and for good: the run stops once.
@@ -1525,6 +1527,7 @@ async fn lanes<H: Host>(
         let mut jumping: Option<Jumping<'_>> = None;
         loop {
             tokio::select! {
+                biased;
                 command = commands.recv(), if !caller_gone => match command {
                     None => {
                         caller_gone = true;
@@ -2003,7 +2006,7 @@ async fn jump<H: Host>(
     }
     let refused = match not_closed.or_else(|| alert_refusal(ctx, ctx.plan.roles.keys(), "jump")) {
         Some(refusal) => Some(refusal),
-        None => match reset::reset(ctx).await {
+        None => match reset::reset(ctx, "jump").await {
             Ok(()) => None,
             Err(ResetEnd::Refused(refusal)) => Some(refusal),
             Err(ResetEnd::Stopped(_)) => return Jumped::Stopped,
