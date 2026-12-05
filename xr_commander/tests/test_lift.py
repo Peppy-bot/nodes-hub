@@ -1,291 +1,122 @@
-"""The lift steps: the goals a held step sends, to named states or by a step
-length, its release, its refusals and its ends, the lift's reports and
-describe_lift as the headset reads them, and the
-shell that runs the goals on the lift's backbone, on fakes and on the
-generated mocks of a backbone. Every time is the test's: the instance's clock
-is a value the test sets, and each task the shell spawns runs to its next
-wait before the test reads."""
+"""The lift steps as the headset runs control_core's (`drive_controls_py`):
+the line of each of its lines on the panel, the lift's reports and
+describe_lift as the headset reads them, the wait out of drive_link's window
+of the headset's own base stream, a change of robot, the warnings of the
+steps, and the shell that runs the goals on the lift's backbone, on fakes and
+on the generated mocks of a backbone. The rule of the steps is control_core's,
+and its tests are there. Every time is the test's: the instance's clock is a
+value the test sets, and each task the shell spawns runs to its next wait
+before the test reads."""
 
 import asyncio
 import math
 from types import SimpleNamespace
 
 import pytest
+from drive_controls_py import (
+    DescriptionRead,
+    LiftDescription,
+    LiftLimits,
+    LiftReport,
+    LiftStep,
+    LiftSteps,
+    LiftView,
+    StepEnd,
+)
 from peppygen.consumed_actions.lift_motion import move_lift
 from peppygen.consumed_services.lift_state import describe_lift
 from peppygen.consumed_topics.lift_state import lift_states
 
-from tests.helpers import CALL_S, boot, eventually, robots_of
-from xr_commander.base import InstanceTimeline
+from tests.helpers import CALL_S, SETTINGS, boot, eventually, robots_of
+from xr_commander.base import InstanceTimeline, OwnStreamWindow
 from xr_commander.lift import (
-    Cancel,
-    Completed,
-    EndedBy,
-    DescriptionUnreadable,
-    LiftDescription,
     LiftDriver,
-    LiftLimits,
     LiftLine,
     LiftLineKind,
     LiftModules,
     LiftReports,
-    LiftStep,
-    LiftSteps,
-    NamedStates,
-    NoLift,
-    NotReporting,
-    ReadingDescription,
-    Reporting,
-    Send,
-    StepFailed,
-    StepGoal,
-    StepLength,
-    lift_step_of,
+    description_of,
 )
 
+MS = 1_000_000
 # A lift of 0.375 m stroke at 0.0625 m/s, of no named state, stepped 0.125 m
 # at a time: each a sum of powers of 2, so every target below is exact.
-STEP_M = 0.125
-LIMITS = LiftLimits(lower=0.0, upper=0.375, max_velocity=0.0625)
-BY_LENGTH = LiftDescription(LIMITS, StepLength(STEP_M))
+LOWER, UPPER, MAX_VELOCITY, STEP_M = 0.0, 0.375, 0.0625, 0.125
+LIMITS = LiftLimits.parse(LOWER, UPPER, MAX_VELOCITY)
+BY_LENGTH = LiftDescription.parse(LIMITS, [], STEP_M)
 # The named states of the same lift: its two limits and a state between them.
 NAMED = (0.0, 0.1875, 0.375)
-BY_STATES = LiftDescription(LIMITS, NamedStates(NAMED))
-MS = 1_000_000
+BY_STATES = LiftDescription.parse(LIMITS, NAMED, NAMED[1])
+# One tick of SETTINGS' 100 Hz (ns).
+TICK_NS = 10 * MS
 
 
-def at(measured: float) -> Reporting:
-    """The lift of no named state, measured at `measured`."""
-    return Reporting(BY_LENGTH, measured)
-
-
-def named_at(measured: float) -> Reporting:
-    """The lift of `NAMED`, measured at `measured`."""
-    return Reporting(BY_STATES, measured)
-
-
-def sent_to(order) -> float:
-    """The target of the goal `order` sends."""
-    assert isinstance(order, Send), order
-    return order.goal.joint_position
-
-
-def test_a_held_step_sends_a_goal_a_step_on_and_the_next_once_it_completes():
-    steps, order = LiftSteps().step(None, at(0.125))
-    assert order is None, "nothing while nothing is held"
-    steps, order = steps.step(LiftStep.UP, at(0.125))
-    assert order == Send(
-        StepGoal(
-            joint_position=0.25,
-            duration_s=0.0,
-            settle_tolerance_m=0.0625,
-            settle_timeout_s=2.0,
-        )
-    )
-    steps, order = steps.step(LiftStep.UP, at(0.15))
-    assert order is None, "one goal at a time"
-    steps, order = steps.answered(None)
-    assert order is None
-    assert steps.line(at(0.2)) == LiftLine(LiftLineKind.RAISING, target=0.25)
-    steps = steps.ended(Completed())
-    steps, order = steps.step(LiftStep.UP, at(0.1875))
-    assert sent_to(order) == 0.3125, "the next from the new measured position"
-
-
-def test_releasing_a_step_cancels_its_running_goal_and_the_next_waits_for_its_end():
-    steps, order = LiftSteps().step(LiftStep.DOWN, at(0.375))
-    assert sent_to(order) == 0.25
-    steps, _ = steps.answered(None)
-    assert steps.line(at(0.3)) == LiftLine(LiftLineKind.LOWERING, target=0.25)
-    steps, order = steps.step(None, at(0.3125))
-    assert order == Cancel()
-    assert steps.line(at(0.3125)) == LiftLine(LiftLineKind.STOPPING)
-    steps, order = steps.step(LiftStep.DOWN, at(0.3125))
-    assert order is None, "no goal until the cancelled one ends"
-    steps = steps.ended(Completed())
-    steps, order = steps.step(LiftStep.DOWN, at(0.3125))
-    assert sent_to(order) == 0.1875
-
-
-def test_a_goal_released_before_its_answer_is_cancelled_once_accepted():
-    steps, _ = LiftSteps().step(LiftStep.UP, at(0.0))
-    steps, order = steps.step(None, at(0.0))
-    assert order is None
-    steps, order = steps.answered(None)
-    assert order == Cancel()
-    steps = steps.ended(EndedBy("cancelled by its caller"))
-    assert steps.line(at(0.0)) is None, "the headset's own cancel says nothing"
-
-
-def test_a_refused_step_says_why_and_sends_nothing_more_until_released():
-    why = "a leader of drive_link drives the base"
-    steps, _ = LiftSteps().step(LiftStep.UP, at(0.125))
-    steps, order = steps.answered(why)
-    assert order is None
-    refused = LiftLine(LiftLineKind.REFUSED, why=why)
-    assert steps.line(at(0.125)) == refused
-    assert refused.text == f"lift step refused: {why}"
-    steps, order = steps.step(LiftStep.UP, at(0.125))
-    assert order is None
-    steps, order = steps.step(None, at(0.125))
-    assert order is None
-    assert steps.line(at(0.125)) == refused, "the line stands until the next press"
-    steps, order = steps.step(LiftStep.UP, at(0.125))
-    assert sent_to(order) == 0.25
-
-
-def test_a_refusal_after_the_release_still_says_why():
-    steps, _ = LiftSteps().step(LiftStep.DOWN, at(0.25))
-    steps, _ = steps.step(None, at(0.25))
-    steps, order = steps.answered("the base moves")
-    assert order is None
-    assert steps.line(at(0.25)).kind is LiftLineKind.REFUSED
-    steps, order = steps.step(LiftStep.DOWN, at(0.25))
-    assert sent_to(order) == 0.125, "a released step goes again at its next press"
-
-
-def test_a_failed_goal_and_one_another_caller_ends_stop_the_held_step():
-    steps, _ = LiftSteps().step(LiftStep.UP, at(0.125))
-    steps, _ = steps.answered(None)
-    steps = steps.ended(StepFailed("still 0.08 m from the target"))
-    steps, order = steps.step(LiftStep.UP, at(0.15))
-    assert order is None
-    assert steps.line(at(0.15)).text == "lift step failed: still 0.08 m from the target"
-    steps, _ = steps.step(None, at(0.15))
-    steps, order = steps.step(LiftStep.UP, at(0.15))
-    assert isinstance(order, Send)
-    steps, _ = steps.answered(None)
-    steps = steps.ended(EndedBy("stopped by the headset"))
-    steps, order = steps.step(LiftStep.UP, at(0.2))
-    assert order is None
-    assert steps.line(at(0.2)) == LiftLine(
-        LiftLineKind.ENDED, why="stopped by the headset"
+def reporting(measured: float, description=BY_LENGTH) -> LiftView:
+    """The view of the lift of `description`, measured at `measured` now."""
+    return LiftView.of(
+        DescriptionRead.read(description), LiftReport.parse(measured, 0), None, 0
     )
 
 
-def test_a_step_is_clamped_at_the_limits_and_one_that_reaches_a_limit_stops_there():
-    steps, order = LiftSteps().step(LiftStep.UP, at(0.3125))
-    assert sent_to(order) == 0.375
-    steps, _ = steps.answered(None)
-    steps = steps.ended(Completed())
-    steps, order = steps.step(LiftStep.UP, at(0.374))
-    assert order is None
-    assert steps.line(at(0.374)) == LiftLine(LiftLineKind.AT_TOP)
-    steps, _ = steps.step(None, at(0.374))
-    steps, order = steps.step(LiftStep.DOWN, at(0.0625))
-    assert sent_to(order) == 0.0
-    steps, _ = steps.answered(None)
-    steps = steps.ended(Completed())
-    steps, order = steps.step(LiftStep.DOWN, at(0.001))
-    assert order is None
-    assert steps.line(at(0.001)) == LiftLine(LiftLineKind.AT_BOTTOM)
-    steps, _ = steps.step(None, at(0.001))
-    steps, order = steps.step(LiftStep.UP, at(-0.25))
-    assert sent_to(order) == 0.0, "a position below the limits steps to the lower"
+def no_warning(message: str) -> None:
+    raise AssertionError(f"the steps warned: {message}")
 
 
-@pytest.mark.parametrize(
-    "view, line",
-    [
-        (NoLift(), LiftLine(LiftLineKind.NO_LIFT)),
-        (ReadingDescription(), LiftLine(LiftLineKind.READING_DESCRIPTION)),
-        (
-            DescriptionUnreadable("no answer"),
-            LiftLine(LiftLineKind.DESCRIPTION_UNREADABLE, why="no answer"),
-        ),
-        (NotReporting(), LiftLine(LiftLineKind.NOT_REPORTING)),
-    ],
-)
-def test_a_held_step_says_why_no_goal_goes_while_the_lift_is_not_ready(view, line):
-    steps = LiftSteps()
-    assert steps.line(view) is None, "nothing held"
-    steps, order = steps.step(LiftStep.UP, view)
-    assert order is None
-    assert steps.line(view) == line
-    steps, order = steps.step(LiftStep.UP, at(0.0))
-    assert sent_to(order) == 0.125, "a step held until the lift reports goes then"
+def lines_of_every_name() -> list:
+    """control_core's steps brought to each of their lines, at least once
+    each."""
+    unread = DescriptionRead.unread()
+    report = LiftReport.parse(0.125, 0)
+    lines = []
+
+    def held(view, step=LiftStep.UP):
+        steps = LiftSteps(no_warning)
+        steps.step(step, view)
+        lines.append(steps.line(view))
+        return steps
+
+    held(reporting(0.125))
+    held(reporting(0.125), LiftStep.DOWN)
+    stopping = held(reporting(0.125))
+    stopping.answered(None)
+    stopping.step(None, reporting(0.125))
+    lines.append(stopping.line(reporting(0.125)))
+    held(reporting(UPPER))
+    held(reporting(LOWER), LiftStep.DOWN)
+    refused = held(reporting(0.125))
+    refused.answered("the base moves")
+    lines.append(refused.line(reporting(0.125)))
+    for end in (StepEnd.failed("timeout"), StepEnd.cancelled("robot_stop")):
+        ended = held(reporting(0.125))
+        ended.answered(None)
+        ended.ended(end)
+        lines.append(ended.line(reporting(0.125)))
+    held(LiftView.no_lift())
+    held(LiftView.of(unread, report, None, 0))
+    held(LiftView.of(DescriptionRead.unreadable("no answer"), report, None, 0))
+    held(LiftView.of(DescriptionRead.read(BY_LENGTH), None, None, 0))
+    held(LiftView.of(DescriptionRead.read(BY_LENGTH), report, 0, 0))
+    return lines
 
 
-def test_another_robot_drops_the_line_of_the_last_stop():
-    steps, _ = LiftSteps().step(LiftStep.UP, at(0.125))
-    steps, _ = steps.answered("out of range")
-    steps, _ = steps.step(None, at(0.125))
-    assert steps.another_robot().line(at(0.125)) is None
-
-
-def test_the_settle_timeout_is_the_travel_at_the_fastest_and_at_most_a_minute():
-    slow = LiftDescription(LiftLimits(0.0, 0.375, 0.001), StepLength(STEP_M))
-    _, order = LiftSteps().step(LiftStep.UP, Reporting(slow, 0.0))
-    assert order.goal.settle_timeout_s == 60.0
-
-
-def test_a_held_step_goes_from_named_state_to_named_state_and_stops_at_the_last():
-    steps, order = LiftSteps().step(LiftStep.UP, named_at(0.0))
-    assert order == Send(
-        StepGoal(
-            joint_position=0.1875,
-            duration_s=0.0,
-            settle_tolerance_m=0.002,
-            settle_timeout_s=3.0,
-        )
+def test_every_line_of_the_steps_has_its_kind_and_its_text_on_the_panel():
+    lines = lines_of_every_name()
+    kinds = [LiftLine.of(line).kind for line in lines]
+    assert set(kinds) == set(LiftLineKind)
+    assert LiftLine.of(lines[0]) == LiftLine(LiftLineKind.RAISING, target=0.25)
+    for line in lines:
+        assert LiftLine.of(line).text
+    assert LiftLine(LiftLineKind.WAITING).text == (
+        "the lift step goes once 0.5 s pass after the base drive"
     )
-    steps, _ = steps.answered(None)
-    steps = steps.ended(Completed())
-    steps, order = steps.step(LiftStep.UP, named_at(0.1865))
-    assert sent_to(order) == 0.375, "within 2 mm of a state, the next state"
-    steps, _ = steps.answered(None)
-    steps = steps.ended(Completed())
-    steps, order = steps.step(LiftStep.UP, named_at(0.375))
-    assert order is None
-    assert steps.line(named_at(0.375)) == LiftLine(LiftLineKind.AT_TOP)
-    assert steps.line(named_at(0.375)).text == "the lift stands at its highest step"
-    steps, _ = steps.step(None, named_at(0.375))
-    steps, order = steps.step(LiftStep.DOWN, named_at(0.30))
-    assert sent_to(order) == 0.1875
-
-
-def test_a_press_with_no_named_state_left_in_its_direction_stops_at_once():
-    steps, order = LiftSteps().step(LiftStep.UP, named_at(0.374))
-    assert order is None
-    assert steps.line(named_at(0.374)) == LiftLine(LiftLineKind.AT_TOP)
-    steps, order = steps.step(LiftStep.UP, named_at(0.374))
-    assert order is None
-    steps, _ = steps.step(None, named_at(0.374))
-    assert steps.line(named_at(0.374)) == LiftLine(LiftLineKind.AT_TOP)
-    steps, order = steps.step(LiftStep.DOWN, named_at(0.0015))
-    assert order is None
-    assert steps.line(named_at(0.0015)) == LiftLine(LiftLineKind.AT_BOTTOM)
-    steps, _ = steps.step(None, named_at(0.0015))
-    steps, order = steps.step(LiftStep.DOWN, named_at(0.1890))
-    assert sent_to(order) == 0.0, "1.5 mm above a state, past it"
-
-
-def test_a_step_by_the_length_settles_within_half_its_travel_and_none_goes_under_1_mm():
-    steps, order = LiftSteps().step(LiftStep.UP, at(0.3125))
-    goal = order.goal
-    assert (goal.joint_position, goal.settle_tolerance_m, goal.settle_timeout_s) == (
-        0.375,
-        0.03125,
-        1.0,
+    assert LiftLine(LiftLineKind.REFUSED, why="the base moves").text == (
+        "lift step refused: the base moves"
     )
-    steps, _ = steps.answered(None)
-    steps = steps.ended(Completed())
-    steps, _ = steps.step(None, at(0.375))
-    for measured in (0.375, 0.3745):
-        steps, order = steps.step(LiftStep.UP, at(measured))
-        assert order is None, measured
-        assert steps.line(at(measured)) == LiftLine(LiftLineKind.AT_TOP), measured
-        steps, _ = steps.step(None, at(measured))
 
 
-def test_the_thumbsticks_up_and_down_ask_for_a_step_by_its_sign():
-    assert lift_step_of(0.3) is LiftStep.UP
-    assert lift_step_of(-1.0) is LiftStep.DOWN
-    assert lift_step_of(0.0) is None
-    assert lift_step_of(-0.0) is None
-
-
-def describe(lower=0.0, upper=0.375, velocity=0.0625, named=(), step_length=STEP_M):
+def describe(
+    lower=LOWER, upper=UPPER, velocity=MAX_VELOCITY, named=(), step_length=STEP_M
+):
     """An answer of describe_lift with the limits, named states and step
     length given."""
     return SimpleNamespace(
@@ -300,28 +131,15 @@ def describe(lower=0.0, upper=0.375, velocity=0.0625, named=(), step_length=STEP
     )
 
 
-def test_limits_that_are_not_a_lifts_are_refused():
-    def data(lower, upper, velocity):
-        return describe(lower, upper, velocity)
-
-    assert LiftLimits.parse(data(0.0, 0.375, 0.0625)) == LIMITS
+def test_an_answer_of_describe_lift_gives_its_limits_named_states_and_step_length():
+    assert description_of(describe()) == BY_LENGTH
+    assert description_of(describe(named=NAMED, step_length=NAMED[1])) == BY_STATES
     with pytest.raises(ValueError, match="upper limit above the lower"):
-        LiftLimits.parse(data(0.375, 0.0, 0.0625))
-    with pytest.raises(ValueError, match="upper limit above the lower"):
-        LiftLimits.parse(data(math.nan, 0.375, 0.0625))
-    with pytest.raises(ValueError, match="max_velocity of 0.0"):
-        LiftLimits.parse(data(0.0, 0.375, 0.0))
-
-
-def test_a_description_of_no_step_or_of_named_states_out_of_order_is_refused():
-    assert LiftDescription.parse(describe()) == BY_LENGTH
-    assert LiftDescription.parse(describe(named=NAMED)) == BY_STATES
-    for length in (0.0, -0.1, math.nan):
-        with pytest.raises(ValueError, match="step_length of"):
-            LiftDescription.parse(describe(step_length=length))
-    for named in ((0.0, 0.4), (-0.1, 0.2), (0.2, 0.1), (0.1, 0.1), (math.nan,)):
-        with pytest.raises(ValueError, match="named states at"):
-            LiftDescription.parse(describe(named=named))
+        description_of(describe(lower=0.375, upper=0.0))
+    with pytest.raises(ValueError, match="step_length of 0"):
+        description_of(describe(step_length=0.0))
+    with pytest.raises(ValueError, match=r"named states at \[0.2, 0.1\]"):
+        description_of(describe(named=(0.2, 0.1)))
 
 
 STATE = SimpleNamespace(core_node="cn-a", instance_id="backbone_inst")
@@ -335,18 +153,34 @@ def reports_at(clock: dict) -> LiftReports:
 def test_the_newest_lift_states_gives_the_measured_position_for_half_a_second():
     clock = {"now_ns": 10 * MS}
     reports = reports_at(clock)
-    assert reports.view(None, MOTION) == NoLift()
-    assert reports.view(STATE, None) == NoLift()
-    assert reports.view(STATE, MOTION) == ReadingDescription()
+    read = DescriptionRead.read(BY_LENGTH)
+    assert reports.view(None, MOTION, None) == LiftView.no_lift()
+    assert reports.view(STATE, None, None) == LiftView.no_lift()
+    reading = LiftView.of(DescriptionRead.unread(), None, None, 0)
+    assert reports.view(STATE, MOTION, None) == reading
     reports.description_read(STATE, BY_LENGTH)
-    assert reports.view(STATE, MOTION) == NotReporting()
+    not_reporting = LiftView.of(read, None, None, 0)
+    assert reports.view(STATE, MOTION, None) == not_reporting
     reports.record(STATE, SimpleNamespace(joint_position=0.25))
     clock["now_ns"] += 500 * MS
-    assert reports.view(STATE, MOTION) == at(0.25)
+    assert reports.view(STATE, MOTION, None) == reporting(0.25)
     clock["now_ns"] += 1
-    assert reports.view(STATE, MOTION) == NotReporting()
-    with pytest.raises(ValueError, match="joint_position of nan"):
+    assert reports.view(STATE, MOTION, None) == not_reporting
+    with pytest.raises(ValueError, match="joint_position of NaN"):
         reports.record(STATE, SimpleNamespace(joint_position=math.nan))
+
+
+def test_a_lift_that_reports_waits_through_the_window_of_the_headsets_own_stream():
+    clock = {"now_ns": 0}
+    reports = reports_at(clock)
+    reports.description_read(STATE, BY_LENGTH)
+    reports.record(STATE, SimpleNamespace(joint_position=0.25))
+    streaming = LiftView.of(
+        DescriptionRead.read(BY_LENGTH), LiftReport.parse(0.25, 0), 0, 0
+    )
+    assert reports.view(STATE, MOTION, 0) == streaming
+    clock["now_ns"] += 1
+    assert reports.view(STATE, MOTION, 0) == reporting(0.25)
 
 
 def test_a_description_that_cannot_be_read_is_asked_again_and_one_read_is_kept():
@@ -354,7 +188,8 @@ def test_a_description_that_cannot_be_read_is_asked_again_and_one_read_is_kept()
     assert not reports.answered(STATE)
     reports.description_read(STATE, "no answer")
     assert reports.answered(STATE)
-    assert reports.view(STATE, MOTION) == DescriptionUnreadable("no answer")
+    unreadable = LiftView.of(DescriptionRead.unreadable("no answer"), None, None, 0)
+    assert reports.view(STATE, MOTION, None) == unreadable
     reports.ask_again(STATE)
     assert not reports.answered(STATE)
     reports.description_read(STATE, BY_LENGTH)
@@ -363,8 +198,8 @@ def test_a_description_that_cannot_be_read_is_asked_again_and_one_read_is_kept()
 
 
 class FakeRobots:
-    """The one robot `alpha`, whose lift is `STATE` and `MOTION`, and no
-    robot chosen."""
+    """The robot `alpha`, whose lift is `STATE` and `MOTION`, the robot
+    `bravo`, with no lift, and no robot chosen."""
 
     def __init__(self, modules: LiftModules) -> None:
         self._modules = modules
@@ -396,10 +231,17 @@ class FakeGoal:
         return SimpleNamespace(state=SimpleNamespace(name="SIGNALLED"))
 
 
+def cancelled_by_its_caller() -> SimpleNamespace:
+    """The result of a goal its caller cancelled."""
+    return SimpleNamespace(
+        status=SimpleNamespace(name="CANCELLED"), cancel_reason="by caller"
+    )
+
+
 class FakeLift:
     """The generated modules of the lift's slots: describe_lift answers with
-    `limits`, of no named state and stepped STEP_M, and each goal is the
-    test's to accept or refuse."""
+    the test's lift of no named state, or fails with `fails`, and each goal is
+    the test's to accept or refuse."""
 
     TARGET_ACTION_NAME = "move_lift"
 
@@ -408,19 +250,15 @@ class FakeLift:
             super().__init__(message)
             self.message = message
 
-    def __init__(self, limits=LIMITS) -> None:
-        self.limits = limits
+    def __init__(self, fails: str | None = None) -> None:
+        self.fails = fails
         self.requests = []
         self.answers: asyncio.Queue = asyncio.Queue()
 
     async def poll(self, _runner, _target, _timeout_s):
-        if isinstance(self.limits, str):
-            raise FakeLift.Failure(self.limits)
-        return SimpleNamespace(
-            data=describe(
-                self.limits.lower, self.limits.upper, self.limits.max_velocity
-            )
-        )
+        if self.fails is not None:
+            raise FakeLift.Failure(self.fails)
+        return SimpleNamespace(data=describe())
 
     @staticmethod
     def GoalRequest(**fields):
@@ -444,22 +282,29 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
-def lift_driver(lift: FakeLift, clock: dict) -> tuple[LiftDriver, LiftReports]:
-    reports = reports_at(clock)
+def lift_driver(
+    lift: FakeLift, clock: dict
+) -> tuple[LiftDriver, LiftReports, OwnStreamWindow]:
+    """The steps on the fakes, with the lift's reports and the window of the
+    headset's own base stream on one elapsed instance clock at `clock`."""
+    timeline = InstanceTimeline(lambda: clock["now_ns"])
+    reports = LiftReports(timeline)
+    window = OwnStreamWindow(timeline, SETTINGS.tick_period_ns)
     modules = LiftModules(lift_states=object(), describe_lift=lift, move_lift=lift)
     driver = LiftDriver(
         None,
         robots=FakeRobots(modules),
         reports=reports,
+        window=window,
         modules=modules,
     )
-    return driver, reports
+    return driver, reports, window
 
 
 async def test_the_shell_sends_a_step_cancels_it_at_release_and_then_the_next():
     clock = {"now_ns": 0}
     lift = FakeLift()
-    driver, reports = lift_driver(lift, clock)
+    driver, reports, _ = lift_driver(lift, clock)
     driver.tick("alpha", LiftStep.UP)
     await settle()
     assert driver.line() == LiftLine(LiftLineKind.NOT_REPORTING)
@@ -467,6 +312,7 @@ async def test_the_shell_sends_a_step_cancels_it_at_release_and_then_the_next():
     driver.tick("alpha", LiftStep.UP)
     await settle()
     assert [request.joint_position for request in lift.requests] == [0.25]
+    assert lift.requests[0].settle_timeout_s == 2.0
     goal = FakeGoal()
     await lift.answers.put(goal)
     await settle()
@@ -478,11 +324,7 @@ async def test_the_shell_sends_a_step_cancels_it_at_release_and_then_the_next():
     driver.tick("alpha", LiftStep.UP)
     await settle()
     assert len(lift.requests) == 1, "no goal until the cancelled one ends"
-    goal.result.set_result(
-        SimpleNamespace(
-            status=SimpleNamespace(name="CANCELLED"), cancel_reason="by caller"
-        )
-    )
+    goal.result.set_result(cancelled_by_its_caller())
     await settle()
     driver.tick("alpha", LiftStep.UP)
     await settle()
@@ -492,7 +334,7 @@ async def test_the_shell_sends_a_step_cancels_it_at_release_and_then_the_next():
 async def test_the_shell_shows_a_refusal_and_why_the_description_cannot_be_read():
     clock = {"now_ns": 0}
     lift = FakeLift()
-    driver, reports = lift_driver(lift, clock)
+    driver, reports, _ = lift_driver(lift, clock)
     reports.record(STATE, SimpleNamespace(joint_position=0.125))
     driver.tick("alpha", LiftStep.DOWN)
     await settle()
@@ -506,8 +348,8 @@ async def test_the_shell_shows_a_refusal_and_why_the_description_cannot_be_read(
     await settle()
     assert driver.line() == LiftLine(LiftLineKind.REFUSED, why="the base moves")
 
-    unread = FakeLift(limits="describe_lift is not served")
-    driver, _ = lift_driver(unread, clock)
+    unread = FakeLift(fails="describe_lift is not served")
+    driver, _, _ = lift_driver(unread, clock)
     driver.tick("alpha", LiftStep.UP)
     await settle()
     assert driver.line() == LiftLine(
@@ -516,11 +358,87 @@ async def test_the_shell_shows_a_refusal_and_why_the_description_cannot_be_read(
 
 
 async def test_a_robot_with_no_lift_says_so_while_a_step_is_held():
-    driver, _ = lift_driver(FakeLift(), {"now_ns": 0})
+    driver, _, _ = lift_driver(FakeLift(), {"now_ns": 0})
     driver.tick("bravo", LiftStep.UP)
     await settle()
     assert driver.line() == LiftLine(LiftLineKind.NO_LIFT)
     assert driver.line().text == "this robot has no lift"
+
+
+# The base stream sent its last setpoint at 0 ms: drive_link's bare window
+# ends at 500 ms, and the window of the headset's own stream a tick later, at
+# 510 ms. The held step waits through 510 ms and goes at 520 ms, the next tick.
+async def test_a_step_held_within_the_headsets_own_window_waits_then_goes():
+    clock = {"now_ns": 0}
+    lift = FakeLift()
+    driver, reports, window = lift_driver(lift, clock)
+    window.sent()
+    sent_at_ms = []
+    for tick in range(1, 54):
+        clock["now_ns"] = tick * TICK_NS
+        reports.record(STATE, SimpleNamespace(joint_position=0.125))
+        driver.tick("alpha", LiftStep.UP)
+        await settle()
+        if lift.requests and not sent_at_ms:
+            sent_at_ms.append(clock["now_ns"] // MS)
+        if tick == 51:
+            assert driver.line() == LiftLine(LiftLineKind.WAITING)
+    assert sent_at_ms == [520]
+    assert [request.joint_position for request in lift.requests] == [0.25]
+
+
+async def test_a_change_of_robot_releases_the_held_step():
+    clock = {"now_ns": 0}
+    lift = FakeLift()
+    driver, reports, _ = lift_driver(lift, clock)
+    reports.record(STATE, SimpleNamespace(joint_position=0.125))
+    driver.tick("alpha", LiftStep.UP)
+    await settle()
+    driver.tick("alpha", LiftStep.UP)
+    await settle()
+    goal = FakeGoal()
+    await lift.answers.put(goal)
+    await settle()
+    driver.tick("bravo", LiftStep.UP)
+    await settle()
+    assert goal.cancels == 1, "the goal on alpha's lift is cancelled"
+    assert driver.line() == LiftLine(LiftLineKind.STOPPING)
+    goal.result.set_result(cancelled_by_its_caller())
+    await settle()
+    driver.tick("bravo", LiftStep.UP)
+    await settle()
+    assert driver.line() == LiftLine(LiftLineKind.NO_LIFT), "held on bravo"
+
+
+async def test_a_stops_line_stands_across_a_change_of_robot_until_the_next_press():
+    clock = {"now_ns": 0}
+    lift = FakeLift()
+    driver, reports, _ = lift_driver(lift, clock)
+    reports.record(STATE, SimpleNamespace(joint_position=0.125))
+    driver.tick("alpha", LiftStep.UP)
+    await settle()
+    driver.tick("alpha", LiftStep.UP)
+    await settle()
+    await lift.answers.put(
+        SimpleNamespace(accepted=False, refusal=SimpleNamespace(message="out of range"))
+    )
+    await settle()
+    driver.tick(None, None)
+    driver.tick("bravo", None)
+    refused = LiftLine(LiftLineKind.REFUSED, why="out of range")
+    assert driver.line() == refused
+    driver.tick("bravo", LiftStep.UP)
+    assert driver.line() == LiftLine(LiftLineKind.NO_LIFT)
+
+
+async def test_a_warning_of_the_steps_reaches_the_nodes_log(capsys):
+    driver, _, _ = lift_driver(FakeLift(), {"now_ns": 0})
+    # An answer that came to no goal sent: the shell's own answer path, with
+    # no goal of the headset in flight.
+    driver._answered(None)
+    assert capsys.readouterr().out == (
+        "[xr_commander] an answer of a lift step came to no sent goal (None)\n"
+    )
 
 
 # The robot of a wire rig, outside any copy: its backbone's instance id.
@@ -540,11 +458,13 @@ def boot_lift():
 def wire_driver(h, clock: dict) -> tuple[LiftDriver, LiftReports]:
     """The lift steps over the harness's runner, robots and generated
     modules, on an instance clock at `clock`."""
-    reports = reports_at(clock)
+    timeline = InstanceTimeline(lambda: clock["now_ns"])
+    reports = LiftReports(timeline)
     driver = LiftDriver(
         h.node_runner,
         robots=robots_of(h),
         reports=reports,
+        window=OwnStreamWindow(timeline, SETTINGS.tick_period_ns),
         modules=LiftModules(
             lift_states=lift_states, describe_lift=describe_lift, move_lift=move_lift
         ),
@@ -560,9 +480,9 @@ async def backbone_describes_its_lift(h) -> None:
         describe_lift.ResponseData(
             lift_name="lift",
             joint_name="lift_joint",
-            lower_limit=LIMITS.lower,
-            upper_limit=LIMITS.upper,
-            max_velocity=LIMITS.max_velocity,
+            lower_limit=LOWER,
+            upper_limit=UPPER,
+            max_velocity=MAX_VELOCITY,
             max_effort=1000.0,
             named_states=[],
             step_length=STEP_M,

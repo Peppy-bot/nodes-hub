@@ -211,7 +211,7 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#abfc56d43a1a12a71c09760af2cd2b42df147d21" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#a95d35639495fb71ab5f7b919f15f293bf382c1e" }
 
 [[package]]
 name = "cryptography"
@@ -280,6 +280,11 @@ sdist = { url = "https://files.pythonhosted.org/packages/e0/4d/f332313098c1de1b2
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a7/5f/ed01f9a3cdffbd5a008556fc7b2a08ddb1cc6ace7effa7340604b1d16699/docstring_parser-0.18.0-py3-none-any.whl", hash = "sha256:b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b", size = 22484, upload-time = "2026-04-14T04:09:18.638Z" },
 ]
+
+[[package]]
+name = "drive-controls-py"
+version = "0.1.0"
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=drive_controls_py#a95d35639495fb71ab5f7b919f15f293bf382c1e" }
 
 [[package]]
 name = "fastapi"
@@ -1198,6 +1203,7 @@ source = { editable = "." }
 dependencies = [
     { name = "control-core-py" },
     { name = "cryptography" },
+    { name = "drive-controls-py" },
     { name = "fastapi" },
     { name = "numpy" },
     { name = "opencv-python" },
@@ -1218,6 +1224,7 @@ dev = [
 requires-dist = [
     { name = "control-core-py", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py" },
     { name = "cryptography", specifier = ">=42" },
+    { name = "drive-controls-py", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=drive_controls_py" },
     { name = "fastapi", specifier = ">=0.110" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "opencv-python", specifier = ">=4.9" },

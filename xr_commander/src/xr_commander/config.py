@@ -10,6 +10,10 @@ import ipaddress
 import math
 from dataclasses import dataclass
 
+from drive_controls_py import WINDOW_NS
+
+_NS_PER_S = 1_000_000_000
+
 
 def _finite(name: str, value: float) -> float:
     value = float(value)
@@ -77,7 +81,7 @@ _MAX_VIEW_WIDTH_PX = 8192
 # drive_link's window: the leader streams from each setpoint until more
 # than 0.5 s pass with no setpoint, then the follower brings the base to rest
 # (drive_link.json5:9).
-_DRIVE_LINK_WINDOW_S = 0.5
+_DRIVE_LINK_WINDOW_S = WINDOW_NS / _NS_PER_S
 # The lowest whole rate whose tick is shorter than drive_link's window, as
 # the base stream sends its setpoints at this rate.
 _MIN_COMMAND_RATE_HZ = math.floor(1.0 / _DRIVE_LINK_WINDOW_S) + 1
@@ -137,6 +141,10 @@ class Settings:
     @property
     def tick_period_s(self) -> float:
         return 1.0 / self.command_rate_hz
+
+    @property
+    def tick_period_ns(self) -> int:
+        return round(self.tick_period_s * _NS_PER_S)
 
 
 def from_parameters(params) -> Settings:

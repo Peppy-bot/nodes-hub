@@ -39,7 +39,13 @@ from tests.helpers import (
     states,
     unlisted_driver,
 )
-from xr_commander.base import BaseReports, NotedStops, base_tick
+from xr_commander.base import (
+    BaseReports,
+    InstanceTimeline,
+    NotedStops,
+    OwnStreamWindow,
+    base_tick,
+)
 from xr_commander.bus import FLASH_S, Failed, Unanswered
 from xr_commander.clutch import HandClutch
 from xr_commander.devices import Hand, HandSample, Thumbstick
@@ -412,6 +418,9 @@ async def test_a_slow_call_holds_no_tick():
         reports=reports,
         session=session,
         robots=robots,
+        window=OwnStreamWindow(
+            InstanceTimeline(lambda: instance_ns["now"]), SETTINGS.tick_period_ns
+        ),
         settings=SETTINGS,
         clock=clock,
     )

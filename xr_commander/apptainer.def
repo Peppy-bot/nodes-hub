@@ -15,12 +15,24 @@ From: peppybot/python-uv-base:latest
     set -eux
     export DEBIAN_FRONTEND=noninteractive
 
-    # uv resolves control_core_py as a git dependency; the base image has no
-    # git. opencv-python links libGL and glib even when nothing is displayed;
-    # it is pulled in by teleop-xr regardless of our own import of it.
+    # uv resolves the shared libs as git dependencies; the base image has no
+    # git. gcc and libc6-dev link drive_controls_py, a Rust extension that uv
+    # builds from its source. opencv-python links libGL and glib even when
+    # nothing is displayed; it is pulled in by teleop-xr regardless of our own
+    # import of it.
     apt-get update
-    apt-get install -y --no-install-recommends git libgl1 libglib2.0-0
+    apt-get install -y --no-install-recommends git gcc libc6-dev libgl1 libglib2.0-0
     rm -rf /var/lib/apt/lists/*
+    # The Rust toolchain that builds drive_controls_py: rustup's minimal
+    # profile under /opt/rust, and the toolchain's own cargo and rustc on the
+    # default PATH, where they run without rustup's environment. CI needs
+    # that: it runs the tests in an image of this part of %post alone, with an
+    # environment and a HOME of its own.
+    export RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+    ln -s "$("$CARGO_HOME/bin/rustup" which cargo)" /usr/local/bin/cargo
+    ln -s "$("$CARGO_HOME/bin/rustup" which rustc)" /usr/local/bin/rustc
 
     # Keep the managed interpreter out of $HOME: at run time apptainer mounts
     # the daemon user's home over the image's, burying the venv's python and
@@ -31,7 +43,11 @@ From: peppybot/python-uv-base:latest
     uv python install
     # --locked fails the build on a stale lockfile instead of re-resolving;
     # --no-dev keeps the test-only group out of the runtime image.
-    uv sync --locked --no-editable --no-dev
+    # Cargo builds under /opt/rust, so the removal below takes its outputs.
+    CARGO_TARGET_DIR=/opt/rust/target uv sync --locked --no-editable --no-dev
+    # The runtime image keeps the built extension and no compiler.
+    rm -rf /opt/rust /usr/local/bin/cargo /usr/local/bin/rustc
+    apt-get purge -y --auto-remove gcc libc6-dev
 
 %runscript
     cd /opt/xr_commander

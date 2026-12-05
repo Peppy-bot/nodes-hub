@@ -23,7 +23,9 @@ behind; the new base engages on the next squeeze.
 
 The times of drive_states count by their arrival on the instance's clock,
 the clock of transforms, never by their timestamps; a step back of that
-clock counts as no time passing.
+clock counts as no time passing. The stream notes each setpoint it sends, a
+zero of the burst included, so the lift steps wait out drive_link's window of
+it (`OwnStreamWindow`).
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 import peppygen.clock
+from drive_controls_py import WINDOW_NS, window_ends_ns
 
 from xr_commander.bus import REAL_CLOCK, CancellationToken, Clock
 from xr_commander.config import Settings
@@ -73,12 +76,9 @@ from xr_commander.robots import PairedRobots
 LINEAR_HAND = Hand.LEFT
 
 # A base that has sent no drive_states for longer than this (ns) on the
-# instance's clock does not report: base_state's bound of silence, 0.5 s.
+# instance's clock does not report: base_state's bound of silence, 0.5 s
+# (base_state.json5:14).
 REPORT_SILENCE_NS = 500_000_000
-# How long after a stop's answer or refusal a following starts the stream
-# (ns): a robot stop holds the base until more than 0.5 s pass, from the stop
-# on, with no setpoint, as drive_link states.
-STOP_HOLD_NS = 500_000_000
 
 
 class FollowState(StrEnum):
@@ -178,10 +178,12 @@ class BaseReport:
     def follows_after(self, answered_ns: int) -> bool:
         """Whether the base follows after a stop answered or refused at
         `answered_ns`: this report gives following and arrived more than
-        `STOP_HOLD_NS` after it."""
+        drive_link's window (`WINDOW_NS`) after it, as a robot stop holds the
+        base until more than 0.5 s pass, from the stop on, with no setpoint
+        (drive_link.json5:10)."""
         return (
             self.follow_state is FollowState.FOLLOWING
-            and self.arrived_ns - answered_ns > STOP_HOLD_NS
+            and self.arrived_ns - answered_ns > WINDOW_NS
         )
 
 
@@ -225,6 +227,31 @@ class InstanceTimeline:
             if self._read_ns is not None:
                 raise
             return 0
+
+
+class OwnStreamWindow:
+    """drive_link's window of the headset's own stream to the base: when it
+    sent its last setpoint, a zero of the release burst included, on an
+    elapsed instance clock (`InstanceTimeline`), and when the window ends,
+    with one tick of the headset's loops, `tick_ns`, for the setpoint's way
+    to the base (`drive_controls_py.window_ends_ns`). Every call runs on the
+    loop."""
+
+    def __init__(self, timeline: InstanceTimeline, tick_ns: int) -> None:
+        self._timeline = timeline
+        self._tick_ns = tick_ns
+        self._last_sent_ns: int | None = None
+
+    def sent(self) -> None:
+        """The stream sends a setpoint now."""
+        self._last_sent_ns = self._timeline.mark()
+
+    def ends_ns(self) -> int | None:
+        """When the window of the last setpoint sent ends on the timeline
+        (ns), None before the first."""
+        if self._last_sent_ns is None:
+            return None
+        return window_ends_ns(self._last_sent_ns, self._tick_ns)
 
 
 class BaseReports:
@@ -372,8 +399,9 @@ def follows_now(
 ) -> bool:
     """Whether the base of `report` follows now: `report` is its newest
     report within `REPORT_SILENCE_NS` and gives following, no stop of its
-    robot is in flight, and the report arrived more than `STOP_HOLD_NS`
-    after the newest stop of the robot that was answered or refused."""
+    robot is in flight, and the report arrived more than drive_link's window
+    (`WINDOW_NS`) after the newest stop of the robot that was answered or
+    refused."""
     if report is None or report.follow_state is not FollowState.FOLLOWING:
         return False
     if stops_in_flight:
@@ -391,12 +419,14 @@ async def stream_base(
     reports: BaseReports,
     session: FrameSource,
     robots: PairedRobots,
+    window: OwnStreamWindow,
     settings: Settings,
     token: CancellationToken,
     clock: Clock = REAL_CLOCK,
 ) -> None:
     """Drive the chosen robot's pair on the base slot from the thumbsticks
-    while a grip of either hand is held, as the module states."""
+    while a grip of either hand is held, as the module states, noting each
+    setpoint in `window`."""
     await run_stream(
         node_runner,
         topic_module,
@@ -410,6 +440,7 @@ async def stream_base(
             reports=reports,
             session=session,
             robots=robots,
+            window=window,
             settings=settings,
             clock=clock,
         ),
@@ -425,11 +456,12 @@ def base_tick(
     reports: BaseReports,
     session: FrameSource,
     robots: PairedRobots,
+    window: OwnStreamWindow,
     settings: Settings,
     clock: Clock,
 ) -> Callable[[], tuple[object, bytes] | None]:
     """One tick of the base stream: the base grip's `Tick`, the target, the
-    burst, its `Streamed`, then the setpoint to send."""
+    burst, its `Streamed`, then the setpoint to send, noted in `window`."""
     stream = GripStream[Twist](Slot.BASE)
 
     def tick() -> tuple[object, bytes] | None:
@@ -461,7 +493,9 @@ def base_tick(
         if streamed.send is None:
             return None
         pair, twist = streamed.send
-        return pair, _setpoint(topic_module, twist)
+        setpoint = _setpoint(topic_module, twist)
+        window.sent()
+        return pair, setpoint
 
     return tick
 
