@@ -25,6 +25,7 @@ use control_core::robot_tree::{MOBILE_ROBOT_FRAME, ODOMETRY_FRAME};
 use control_core::stream_window::StreamWindow;
 use control_core::sync::lock_ignoring_poison;
 use control_core::twist::PlanarTwist;
+use frame_tree::Stamp;
 use peppygen::NodeRunner;
 use peppygen::paired_topics::base::drive_states;
 use tokio::sync::watch;
@@ -289,7 +290,11 @@ pub async fn run_listener(
             dropped.success();
             let taken = lock_ignoring_poison(&link).take(state, arrived_ns);
             if let Taken::Started(start) = taken {
-                info!("the base's odometry started at {start:?}: the grid starts empty");
+                let named = match Stamp::from_time(start) {
+                    Ok(stamp) => stamp.to_string(),
+                    Err(e) => format!("a time no stamp holds ({e})"),
+                };
+                info!("the base's odometry started at {named}: the grid starts empty");
                 lock_ignoring_poison(&grid).empty();
                 starts.send_replace(Some(start));
             }

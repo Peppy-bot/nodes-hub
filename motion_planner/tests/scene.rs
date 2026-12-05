@@ -42,9 +42,9 @@ use peppygen::fixtures::harness::{Harness, Mocks};
 use common::{
     ARM_DOF, CLEAR_OR_ALLOW_WAY_OUT, Ended, LEFT, OPENARM_V2, OWN_BODY_WAY_OUT, RIGHT, Solid,
     TIMEOUT, arms, at_ms, check, left_path, left_ready, looking_at, over_the_table, parameters,
-    plan, plan_to, planned_waypoints, publish_arms, render, right_ready, robot_frame, start,
-    start_with_camera, start_without_camera, start_without_camera_with, table_across, take_frame,
-    under_the_table, vacant_camera_rig, wait_for_the_arms,
+    plan, plan_to, planned_waypoints, poll_until, publish_arms, render, right_ready, robot_frame,
+    start, start_with_camera, start_without_camera, start_without_camera_with, table_across,
+    take_frame, under_the_table, vacant_camera_rig, wait_for_the_arms,
 };
 
 /// The left arm's grasp link.
@@ -1053,16 +1053,12 @@ fn assert_pose(position: [f64; 3], orientation: [f64; 4], expected: &Isometry3<f
 /// Waits until the node over `harness` serves its planning scene, which it does once its
 /// robot's identity answers.
 async fn served(harness: &Harness) {
-    for _ in 0..TIMEOUT.as_secs() {
-        if get_planning_scene::poll(harness, Duration::from_secs(1))
+    poll_until("the node never served its planning scene", async || {
+        get_planning_scene::poll(harness, Duration::from_secs(1))
             .await
-            .is_ok()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("the node never served its planning scene");
+            .ok()
+    })
+    .await;
 }
 
 // Each refusal of the scene members comes with its kind and changes nothing. Before the

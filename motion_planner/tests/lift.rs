@@ -7,7 +7,7 @@
 mod common;
 
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use chain_kinematics::nalgebra::Isometry3;
 use control_core::geometry::pose_arrays;
@@ -21,9 +21,9 @@ use peppygen::mock::deps::lift_state;
 use robot_description::{ArmId, states};
 
 use common::{
-    ARM_DOF, ARMS, BOTH, DUAL_DOF, LEFT, RIGHT, TIMEOUT, arms, at_ms, bundled_model, move_frame,
-    next_map_where, plan, plan_of, posture_of, publish_arms_with_grippers_at, refused_naming,
-    start_identified_as, vacant_camera, wait_for_the_arms,
+    ARM_DOF, ARMS, BOTH, DUAL_DOF, LEFT, RIGHT, arms, at_ms, bundled_model, move_frame,
+    next_map_where, plan, plan_of, poll_until, posture_of, publish_arms_with_grippers_at,
+    refused_naming, start_identified_as, vacant_camera, wait_for_the_arms,
 };
 
 /// The platform: botshare's base with its lift, and OpenArm's two arms on the lift's
@@ -131,16 +131,16 @@ async fn plan_once_the_lift_is_at(
     goal: &[f64; ARM_DOF],
     lift: f64,
 ) -> ResultData {
-    for _ in 0..TIMEOUT.as_secs() {
-        let planned = plan(harness, &plan_of(arm, &[], goal))
-            .await
-            .unwrap_or_else(|ended| panic!("a plan of {arm:?}: {ended:?}"));
-        if on_the_lift_at(&planned, arm, lift) {
-            return planned;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("no plan of {arm:?} took the lift at {lift} in");
+    poll_until(
+        &format!("no plan of {arm:?} took the lift at {lift} in"),
+        async || {
+            let planned = plan(harness, &plan_of(arm, &[], goal))
+                .await
+                .unwrap_or_else(|ended| panic!("a plan of {arm:?}: {ended:?}"));
+            on_the_lift_at(&planned, arm, lift).then_some(planned)
+        },
+    )
+    .await
 }
 
 // On the platform, a check waits for the lift's position as for the arms': with the arms

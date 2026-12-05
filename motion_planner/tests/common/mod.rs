@@ -468,6 +468,36 @@ async fn start_vacant(
     Ok((harness, mocks))
 }
 
+/// What `attempt` gives, once it gives something, tried once a second. The timeout only
+/// bounds a test that fails, which panics saying `never`.
+pub async fn poll_until<T>(never: &str, mut attempt: impl AsyncFnMut() -> Option<T>) -> T {
+    for _ in 0..TIMEOUT.as_secs() {
+        if let Some(given) = attempt().await {
+            return given;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("{never}");
+}
+
+/// The answer of a check, or none while the check is refused with precondition_failed, as it
+/// is until the node has what the check needs.
+pub fn answered(
+    checked: Result<check_joint_path::Response, check_joint_path::Failure>,
+) -> Option<check_joint_path::Response> {
+    match checked {
+        Ok(answer) => Some(answer),
+        Err(failure) => {
+            assert_eq!(
+                failure.kind,
+                check_joint_path::FailureKind::PreconditionFailed,
+                "{failure}"
+            );
+            None
+        }
+    }
+}
+
 /// The answer of a check of the left arm standing still at `left`, once it stops being
 /// refused: once the arms' joint positions have arrived, on a node that reads no camera.
 pub async fn wait_for_the_arms(
@@ -475,18 +505,10 @@ pub async fn wait_for_the_arms(
     left: [f64; ARM_DOF],
 ) -> check_joint_path::Response {
     let still = left_path(&[], &[left]);
-    for _ in 0..TIMEOUT.as_secs() {
-        match check(harness, &still).await {
-            Ok(answer) => return answer,
-            Err(failure) => assert_eq!(
-                failure.kind,
-                check_joint_path::FailureKind::PreconditionFailed,
-                "{failure}"
-            ),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("the arms' joint positions never arrived");
+    poll_until("the arms' joint positions never arrived", async || {
+        answered(check(harness, &still).await)
+    })
+    .await
 }
 
 /// The next message of occupancy_map that `wanted` holds of. The timeout only bounds a
@@ -512,19 +534,22 @@ pub async fn next_map_where(harness: &mut Harness, wanted: impl Fn(&Message) -> 
 /// The refusal of a check of the left arm standing still, once its message holds `text`.
 pub async fn refused_naming(harness: &Harness, text: &str) -> check_joint_path::Failure {
     let still = left_path(&[], &[left_ready()]);
-    for _ in 0..TIMEOUT.as_secs() {
-        match check(harness, &still).await {
-            Err(failure) if failure.message.contains(text) => return failure,
-            Err(failure) => assert_eq!(
-                failure.kind,
-                check_joint_path::FailureKind::PreconditionFailed,
-                "{failure}"
-            ),
+    poll_until(
+        &format!("no refusal names {text:?}"),
+        async || match check(harness, &still).await {
+            Err(failure) if failure.message.contains(text) => Some(failure),
+            Err(failure) => {
+                assert_eq!(
+                    failure.kind,
+                    check_joint_path::FailureKind::PreconditionFailed,
+                    "{failure}"
+                );
+                None
+            }
             Ok(answer) => panic!("the map takes no frame: {answer:?}"),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("no refusal names {text:?}");
+        },
+    )
+    .await
 }
 
 /// The alignment the camera's frames and geometry carry unless a test names another.
@@ -947,18 +972,16 @@ pub async fn take_frame_aligned(
     align_mode: &str,
 ) -> peppygen::Result<()> {
     let probe = left_path(&[], &[left]);
-    for _ in 0..TIMEOUT.as_secs() {
-        publish_frame(mocks, at, render, align_mode).await?;
-        match check(harness, &probe).await {
-            Ok(answer) if answer.map_stamp == Some(at) => return Ok(()),
-            Ok(_) => {}
-            Err(failure) => assert_eq!(
-                failure.kind,
-                check_joint_path::FailureKind::PreconditionFailed,
-                "{failure}"
-            ),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("the map never took in the frame of {at:?}");
+    poll_until(
+        &format!("the map never took in the frame of {at:?}"),
+        async || {
+            if let Err(e) = publish_frame(mocks, at, render, align_mode).await {
+                return Some(Err(e));
+            }
+            answered(check(harness, &probe).await)
+                .filter(|answer| answer.map_stamp == Some(at))
+                .map(|_| Ok(()))
+        },
+    )
+    .await
 }
