@@ -774,10 +774,7 @@ async fn follow<G: RunGoal>(
         Follow::ToSuspension { commands } => commands.clone(),
         Follow::ToEnd => None,
     };
-    // The first progress comes a period after the goal: the run's first
-    // event is its own.
-    let mut progress =
-        tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
+    let mut progress = progress_ticks();
     let mut cancel_sent = false;
     loop {
         tokio::select! {
@@ -808,17 +805,59 @@ async fn follow<G: RunGoal>(
                     return;
                 }
             },
-            _ = progress.tick() => {
-                let status = status_of(&phase.borrow().clone());
-                let event = Event { role: String::new(), kind: EventKind::Progress, step: String::new(), failure_kind: String::new(), message: String::new(), details: json!(status) };
-                goal.feedback(&run, &event).await;
-            },
+            _ = progress.tick() => goal.feedback(&run, &progress_of(&phase)).await,
             _ = goal.cancelled(), if aborts.is_some() && !cancel_sent => {
                 cancel_sent = true;
                 if let Some(commands) = &aborts {
                     let _ = commands.send(RunCommand::Abort);
                 }
             },
+        }
+    }
+}
+
+/// The ticks of the progress of a goal: the first comes a period after the
+/// goal, since the first event of the run is its own.
+fn progress_ticks() -> tokio::time::Interval {
+    tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY)
+}
+
+/// The progress of a run in `phase`: how the run stands.
+fn progress_of(phase: &watch::Receiver<Phase>) -> Event {
+    let status = status_of(&phase.borrow().clone());
+    Event {
+        role: String::new(),
+        kind: EventKind::Progress,
+        step: String::new(),
+        failure_kind: String::new(),
+        message: String::new(),
+        details: json!(status),
+    }
+}
+
+/// Waits for the answer of the engine to a command of `run`, which can come
+/// minutes later: a jump answers once the reset of the robots ended. In the
+/// meantime, `goal` gets the progress of the run (`phase`) every
+/// [`PROGRESS_EVERY`], and its cancel aborts the run once. Gives the answer,
+/// and whether the cancel sent the abort.
+async fn wait_for_the_answer<G: RunGoal, A>(
+    goal: &G,
+    run: &str,
+    answer: oneshot::Receiver<A>,
+    phase: &watch::Receiver<Phase>,
+    commands: &mpsc::UnboundedSender<RunCommand>,
+) -> (Result<A, oneshot::error::RecvError>, bool) {
+    let mut progress = progress_ticks();
+    let mut cancel_sent = false;
+    tokio::pin!(answer);
+    loop {
+        tokio::select! {
+            answered = &mut answer => return (answered, cancel_sent),
+            _ = progress.tick() => goal.feedback(run, &progress_of(phase)).await,
+            () = goal.cancelled(), if !cancel_sent => {
+                cancel_sent = true;
+                let _ = commands.send(RunCommand::Abort);
+            }
         }
     }
 }
@@ -1033,8 +1072,9 @@ struct Refused {
 }
 
 /// Sends `run` the command that `command` makes with the reply of its
-/// engine, then follows the run for `goal` when the engine takes the command
-/// or the run ends, and else ends the goal as `refused` says.
+/// engine ([`wait_for_the_answer`]), then follows the run for `goal` when the
+/// engine takes the command or the run ends, and else ends the goal as
+/// `refused` says.
 async fn command_and_follow<G: RunGoal, R>(
     director: &Director,
     goal: G,
@@ -1057,10 +1097,13 @@ async fn command_and_follow<G: RunGoal, R>(
         goal.failed(PRECONDITION_FAILED, ended()).await;
         return;
     }
+    let (answered, cancel_sent) =
+        wait_for_the_answer(&goal, run, answer, &view.phases, &commands).await;
+    // A goal whose cancel aborted the run follows it to its end.
     let how = Follow::ToSuspension {
-        commands: Some(commands),
+        commands: (!cancel_sent).then_some(commands),
     };
-    let refusal = match answer.await {
+    let refusal = match answered {
         Ok(Ok(())) | Err(_) => {
             return follow(goal, run.to_owned(), events, view.phases, how).await;
         }
@@ -1653,11 +1696,13 @@ mod tests {
 
     use super::*;
 
-    /// A goal of the tests: the events it was given, and how it ended.
+    /// A goal of the tests: the events it was given, how it ended, and when
+    /// its caller cancels it, if ever.
     #[derive(Default)]
     struct Recorded {
         events: Mutex<Vec<EventKind>>,
         end: Mutex<Option<String>>,
+        cancelled_at: Option<tokio::time::Instant>,
     }
 
     impl Recorded {
@@ -1680,7 +1725,10 @@ mod tests {
             self.ends(kind);
         }
         async fn cancelled(&self) {
-            std::future::pending().await
+            match self.cancelled_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
         }
         fn sender(&self) -> Caller {
             Caller {
@@ -1688,6 +1736,34 @@ mod tests {
                 core_node: "tests".to_owned(),
             }
         }
+    }
+
+    /// While the engine has not answered a command, as a jump answers once the reset of the robots ended, the goal
+    /// gets the progress of the run every 5 s, and its cancel aborts the run once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_goal_gets_progress_and_its_cancel_aborts_the_run_while_the_engine_answers() {
+        let goal = Arc::new(Recorded {
+            cancelled_at: Some(tokio::time::Instant::now() + Duration::from_secs(7)),
+            ..Recorded::default()
+        });
+        let (_phase_tx, phase) = watch::channel(Phase::Running);
+        let (commands, mut sent) = mpsc::unbounded_channel();
+        let (reply, answer) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let _ = reply.send(());
+        });
+        let (answered, cancel_sent) =
+            wait_for_the_answer(&goal, "r1", answer, &phase, &commands).await;
+        assert_eq!(answered, Ok(()));
+        assert!(cancel_sent);
+        assert_eq!(
+            *goal.events.lock().unwrap(),
+            [EventKind::Progress, EventKind::Progress],
+            "a progress at 5 s and at 10 s"
+        );
+        assert!(matches!(sent.try_recv(), Ok(RunCommand::Abort)));
+        assert!(sent.try_recv().is_err(), "the cancel aborts the run once");
     }
 
     /// The phase of a run turns `Ended` a moment before its `run_ends` reaches the events of the director: a goal

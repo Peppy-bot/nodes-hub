@@ -1464,7 +1464,8 @@ struct LanesEnd {
 /// suspended. `later` holds the roles that have a lane in a stage after
 /// these trees: a run that ends at these trees brings each of them that
 /// waits to its safe state ([`safe_states_of_the_roles_that_wait`]), with
-/// the commands of the run beside it; a jump brings none.
+/// the commands of the run beside it; a jump brings none. A stop of the run
+/// after a jump ends the run at these trees: no jump comes out of them.
 async fn lanes<H: Host>(
     ctx: &RunCtx<'_, H>,
     trees: &[(&Name, &Step)],
@@ -1591,7 +1592,7 @@ async fn lanes<H: Host>(
     let ended = async {
         let ends = futures::future::join_all(runs).await.into_iter().collect();
         let _ = jump_runs.subscribe().wait_for(|runs| !runs).await;
-        if jumped.get().is_none() {
+        if jumped.get().is_none() || ctx.stop.borrow().is_some() {
             safe_states_of_the_roles_that_wait(ctx, later, &ends).await;
         }
         ends
@@ -1611,7 +1612,10 @@ async fn lanes<H: Host>(
     }
     LanesEnd {
         ends,
-        jump: jumped.get().copied(),
+        jump: jumped
+            .get()
+            .copied()
+            .filter(|_| ctx.stop.borrow().is_none()),
     }
 }
 
@@ -1976,20 +1980,27 @@ async fn resume<H: Host>(
     Ok(())
 }
 
-/// Takes the suspended run to the stage `stage`: it closes the open lease of
-/// each robot of the suspended lanes, refuses while an alert of severity 2
-/// or 3 stands on a bound robot, resets the bound robots ([`reset::reset`]),
-/// and then the suspended lanes leave their stage with no second safe
-/// state. A refused jump opens the leases again, and the run stays
-/// suspended; a stop of the run during the reset ends the jump.
+/// Takes the suspended run to the stage `stage`: the run runs again, it
+/// closes the open lease of each robot of the suspended lanes, refuses while
+/// an alert of severity 2 or 3 stands on a bound robot, resets the bound
+/// robots ([`reset::reset`]), and then the suspended lanes leave their stage
+/// with no second safe state. A refused jump opens the leases again, and the
+/// run stays suspended. A stop of the run before the lanes leave ends the
+/// jump: the lanes leave their parks on the stop, and the run goes to its
+/// end.
 async fn jump<H: Host>(
     ctx: &RunCtx<'_, H>,
     parks: &BTreeMap<Name, mpsc::UnboundedSender<ParkCommand>>,
     stage: usize,
     phase: &watch::Sender<Phase>,
 ) -> Jumped {
+    phase.send_replace(Phase::Running);
     let parked = parked_roles(ctx, parks);
     let (closed, not_closed) = close_the_parked_leases(ctx, &parked).await;
+    let stopped = || ctx.stop.borrow().is_some();
+    if stopped() {
+        return Jumped::Stopped;
+    }
     let refused = match not_closed.or_else(|| alert_refusal(ctx, ctx.plan.roles.keys(), "jump")) {
         Some(refusal) => Some(refusal),
         None => match reset::reset(ctx).await {
@@ -1998,6 +2009,11 @@ async fn jump<H: Host>(
             Err(ResetEnd::Stopped(_)) => return Jumped::Stopped,
         },
     };
+    // A stop that came with the answer of the last call of the reset, or
+    // during a reset with no call, ends the jump too.
+    if stopped() {
+        return Jumped::Stopped;
+    }
     if let Some(refusal) = refused {
         stay_suspended(ctx, parks, closed, &refusal, phase).await;
         return Jumped::Refused(JumpRefusal::Check(refusal));

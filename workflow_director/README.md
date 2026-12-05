@@ -11,7 +11,7 @@ their language are in the crate `workflow_documents` of public-peppy-libs.
 
 | Parameter | Meaning |
 |---|---|
-| `allowed_contracts` | The contracts that runs may command and observe, `name:tag` items separated by commas, such as `"postures:v1, limb_motion:v1"`. With none, no run starts. |
+| `allowed_contracts` | The contracts that runs may command and observe, `name:tag` items separated by commas, such as `"postures:v1, limb_motion:v1"`. With none, no run starts. A run also calls `locations:v1` and the calls of the reset of the robots before a start stage or a jump, whatever this list holds. |
 | `poll_s` | The poll interval of each step without a `poll_s` of its own. |
 | `cancel_timeout_s` | How long, in wall time, a cancelled goal has to end before its robot counts as in an unknown state. |
 | `journal_root` | The absolute host directory of the journals, bound into the container at the same path. |

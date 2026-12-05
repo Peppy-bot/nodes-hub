@@ -4695,13 +4695,29 @@ async fn a_jump_forward_skips_the_stages_between() {
 #[tokio::test(start_paused = true)]
 async fn a_held_item_refuses_a_jump_and_the_run_stays_suspended_with_its_lease_open() {
     let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, None);
-    let host = with_a_reset(vec![Answer::failing("unreachable"), at_home()])
-        .answer("get_state", vec![Answer::now(gripper_state([true, true]))]);
+    let host = with_a_reset(vec![Answer::failing("unreachable"), at_home()]).answer(
+        "get_state",
+        vec![Answer::after(2, gripper_state([true, true]))],
+    );
     let (jump, jumped) = jump_to("stage_1");
-    let (result, _) = run(&plan, &host, vec![(60, jump), (120, RunCommand::Abort)]).await;
+    let (result, phases) = run(&plan, &host, vec![(60, jump), (120, RunCommand::Abort)]).await;
     let Err(JumpRefusal::Check(refusal)) = jumped.await.unwrap() else {
         panic!("the jump is refused");
     };
+    let states: Vec<&str> = phases
+        .iter()
+        .filter_map(|phase| match phase {
+            Phase::Running => Some("running"),
+            Phase::Suspended(_) => Some("suspended"),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        states
+            .windows(3)
+            .any(|states| states == ["suspended", "running", "suspended"]),
+        "the run runs while the jump resets the robots: {states:?}"
+    );
     assert_eq!(refusal.at, "alpha");
     assert!(
         refusal
@@ -4725,6 +4741,36 @@ async fn a_held_item_refuses_a_jump_and_the_run_stays_suspended_with_its_lease_o
     let suspends = host.event_details(EventKind::RunSuspends);
     assert_eq!(suspends.len(), 2, "the refused jump suspends the run again");
     assert_eq!(suspends[1]["resume_refusal"]["at"], "alpha");
+}
+
+/// An abort while a jump closes the leases ends the jump and the run: no
+/// stage starts after it, and no safe state runs again, also with no call of
+/// the reset (the robot has none of its contracts).
+#[tokio::test(start_paused = true)]
+async fn an_abort_while_a_jump_closes_the_leases_ends_the_run_where_it_stands() {
+    let plan = plan(&three_stages(), Attendance::Attended);
+    let host = ScriptedHost::new()
+        .answer("home", vec![Answer::failing("unreachable"), at_home()])
+        .closes_leases_after(Duration::from_secs(5));
+    let (jump, jumped) = jump_to("stage_1");
+    let (result, _) = run(&plan, &host, vec![(60, jump), (62, RunCommand::Abort)]).await;
+    assert!(
+        jumped.await.is_err(),
+        "a stop of the run gives the jump no reply"
+    );
+    assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
+    assert_eq!(homes_of(&host, 1).len(), 1, "no lane of stage_1 runs");
+    assert_eq!(safe_states_of(&host), [sent_at("alpha", 0.0)]);
+    assert_eq!(
+        stage_events(&host)
+            .into_iter()
+            .map(|(kind, stage, _)| (kind, stage))
+            .collect::<Vec<_>>(),
+        [
+            (EventKind::StageStarts, "stage_0".to_owned()),
+            (EventKind::StageEnds, "stage_0".to_owned()),
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
