@@ -227,7 +227,7 @@ peppy node add /path/to/nodes-hub/botshare/openarm_backbone -sb
 # steps, the arms' coordination loop on that clock too, each follower played
 # by a mock that reports once a step. A test waits in counted steps for what
 # the node does on that clock, and steps at most one step a step of real
-# time for what the host times; control_core's ANSWER_BUDGET of real time
+# time for what the host times; node_test_support's ANSWER_BUDGET of real time
 # bounds each wait:
 cargo test
 ```
