@@ -56,7 +56,7 @@ FIRST_PAUSE_S = 1.0
 # too many requests. A server error (5xx) asks the same.
 COME_BACK_STATUSES = (408, 429)
 # The release that private-nodes-hub's waldo/web/public/assets/catalogue.lock.json pins.
-RELEASE_DIGEST = "5459bb53ea860355211117ed0662fc758245368faccd926a5585aac5e6276aef"
+RELEASE_DIGEST = "fb92585e2a08c61323683ec00f21e40da42293276ff32d4624c068167bd8a88c"
 RELEASE_INDEX = "index.json"
 ROBOTS = "robots.json"
 TREE_INDEX = "index.json"
