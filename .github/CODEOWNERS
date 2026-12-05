@@ -12,18 +12,19 @@
 # change of these files.
 #
 # The agent text files (AGENTS.md, CLAUDE.md and CLAUDE.local.md) have no
-# owner, so the approval of the App is sufficient for them. The review does
-# not read them: OCR excludes each Markdown file. No workflow of this
-# repository runs an agent that reads them: a workflow that runs Claude runs
-# it in its safe mode, which loads no agent text file. The agent sessions of
-# the developers follow them and run the commands that they give, also the
-# sessions of scripts/claude-sandbox.sh of peppy-superproject, which run with
-# no permission prompt and with the GitHub token of the developer. A change
-# of a build script, of a test, or of a script that an agent text file tells
-# a session to run also merges with the approval of the App alone, but the
-# review reads it first, and its author must mark each finding of it. A
-# change of an agent text file has no such reader: the App approves it with
-# no finding.
+# owner, so the approval of the App is sufficient for them. No workflow of
+# this repository runs an agent that reads them: a workflow that runs Claude
+# runs it in its safe mode, which loads no agent text file. The agent
+# sessions of the developers follow them and run the commands that they
+# give, also the sessions of scripts/claude-sandbox.sh of peppy-superproject,
+# which run with no permission prompt and with the GitHub token of the
+# developer. So the review reads them as it reads a build script, a test, or
+# a script that an agent text file tells a session to run: a change of such
+# a file merges with the approval of the App alone, but the review reads it
+# first, and its author must mark each finding of it. OCR excludes each other
+# Markdown file: the rule file of the review
+# (.github/actions/open-code-review/rule.json of peppy-superproject) gives
+# the agent text files to it.
 #
 # The pattern .claude takes a symbolic link of that name, which .claude/ does
 # not.
