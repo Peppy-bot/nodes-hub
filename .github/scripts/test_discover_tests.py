@@ -180,6 +180,78 @@ class TakeInventory(unittest.TestCase):
         self.assertEqual(found.python_tests, [])
 
 
+class PythonProject(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def write(self, relative: str) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+
+    def test_the_nearest_pyproject_owns_the_suite(self):
+        self.write("pyproject.toml")
+        self.write("so101/leader/pyproject.toml")
+        self.assertEqual(
+            discovery.python_project("so101/leader/tests/test_params.py", self.root),
+            "so101/leader",
+        )
+
+    def test_a_pyproject_at_the_root_owns_a_suite_no_project_holds(self):
+        self.write("pyproject.toml")
+        self.assertEqual(discovery.python_project("tests/test_root.py", self.root), ".")
+
+    def test_a_suite_without_a_pyproject_is_refused(self):
+        with self.assertRaises(discovery.MissingProjectError):
+            discovery.python_project("so101/leader/tests/test_params.py", self.root)
+
+
+OWNERS = {
+    "openarm/ai_brain/tests/test_smoke.py": "openarm/ai_brain",
+    "so101/leader/tests/test_params.py": "so101/leader",
+}
+SHARDS = {"openarm/arm": 1, "openarm/ker": 2, "zed_camera": 1, "openarm/ai_brain": 2, "so101/leader": 3}
+
+
+class Shards(unittest.TestCase):
+    def test_the_units_are_the_rust_projects_and_the_python_projects(self):
+        self.assertEqual(
+            discovery.projects_with_tests(REPOSITORY, OWNERS),
+            ["openarm/ai_brain", "openarm/arm", "openarm/ker", "so101/leader", "zed_camera"],
+        )
+
+    def test_a_shard_runs_the_selected_suites_of_its_units_alone(self):
+        selection = discovery.select(REPOSITORY, None)
+        part = discovery.shard_selection(selection, OWNERS, SHARDS, 2)
+        self.assertEqual(part.rust_projects, ["openarm/ker"])
+        self.assertEqual(part.python_tests, ["openarm/ai_brain/tests/test_smoke.py"])
+
+    def test_the_shards_together_run_each_selected_suite_once(self):
+        selection = discovery.select(REPOSITORY, None)
+        parts = [
+            discovery.shard_selection(selection, OWNERS, SHARDS, shard)
+            for shard in discovery.selected_shards(selection, OWNERS, SHARDS)
+        ]
+        self.assertEqual(
+            sorted(project for part in parts for project in part.rust_projects),
+            selection.rust_projects,
+        )
+        self.assertEqual(
+            sorted(test for part in parts for test in part.python_tests),
+            selection.python_tests,
+        )
+
+    def test_only_the_shards_of_the_selected_units_run(self):
+        selection = discovery.select(REPOSITORY, ["so101/leader/pyproject.toml"])
+        self.assertEqual(discovery.selected_shards(selection, OWNERS, SHARDS), [3])
+
+    def test_a_run_that_selects_nothing_runs_no_shard(self):
+        selection = discovery.select(REPOSITORY, ["README.md"])
+        self.assertEqual(discovery.selected_shards(selection, OWNERS, SHARDS), [])
+
+
 class Main(unittest.TestCase):
     def setUp(self):
         checkout = tempfile.TemporaryDirectory()
@@ -188,30 +260,68 @@ class Main(unittest.TestCase):
         runner_temp = tempfile.TemporaryDirectory()
         self.addCleanup(runner_temp.cleanup)
         self.runner_temp = Path(runner_temp.name)
+        for project in ("openarm/arm", "zed_camera"):
+            (self.checkout / project).mkdir(parents=True)
+            (self.checkout / project / "Cargo.toml").write_text("")
 
-    def discover(self, changed):
+    def discover(self, changed, shard=""):
+        """Run discovery with two shards and no recorded minutes: the units
+        go to the shards in turn, by name."""
         environment = {
             "RUNNER_TEMP": str(self.runner_temp),
             "GITHUB_OUTPUT": str(self.runner_temp / "output"),
             "GITHUB_STEP_SUMMARY": str(self.runner_temp / "summary"),
+            "TEST_SHARD": shard,
         }
         with (
             contextlib.chdir(self.checkout),
             mock.patch.dict(os.environ, environment),
             mock.patch.object(discovery, "changed_files", return_value=changed),
+            mock.patch.object(discovery.shard_plan, "SHARD_COUNT", 2),
+            mock.patch.object(discovery.shard_plan, "RECORDED_MINUTES", {}),
         ):
-            self.assertEqual(discovery.main(), 0)
+            return discovery.main()
 
     def written(self, name):
         return (self.runner_temp / name).read_text()
 
-    def test_a_scoped_run_still_lists_every_rust_project(self):
-        for project in ("openarm/arm", "zed_camera"):
-            (self.checkout / project).mkdir(parents=True)
-            (self.checkout / project / "Cargo.toml").write_text("")
-        self.discover(["openarm/arm/src/main.rs"])
+    def test_the_plan_names_the_shards_that_run(self):
+        self.assertEqual(self.discover(["zed_camera/src/main.rs"]), 0)
+        self.assertEqual(self.written("output"), "shards=[2]\n")
+        self.assertIn("- Shard 2: zed_camera\n", self.written("summary"))
+
+    def test_a_plan_with_nothing_selected_runs_no_shard(self):
+        self.assertEqual(self.discover(["README.md"]), 0)
+        self.assertEqual(self.written("output"), "shards=[]\n")
+
+    def test_a_shard_tests_its_selected_units_and_keeps_all_of_its_own(self):
+        self.assertEqual(self.discover(["openarm/arm/src/main.rs"], shard="1"), 0)
         self.assertEqual(self.written("rust-test-dirs.txt"), "openarm/arm\n")
-        self.assertEqual(self.written("all-rust-projects.txt"), "openarm/arm\nzed_camera\n")
+        self.assertEqual(self.written("shard-rust-projects.txt"), "openarm/arm\n")
+
+    def test_a_shard_keeps_the_target_dirs_of_its_units_that_this_run_skips(self):
+        self.assertEqual(self.discover(["openarm/arm/src/main.rs"], shard="2"), 0)
+        self.assertEqual(self.written("rust-test-dirs.txt"), "")
+        self.assertEqual(self.written("shard-rust-projects.txt"), "zed_camera\n")
+
+    def test_a_shard_writes_the_project_of_each_python_suite(self):
+        (self.checkout / "so101/leader/tests").mkdir(parents=True)
+        (self.checkout / "so101/leader/pyproject.toml").write_text("")
+        (self.checkout / "so101/leader/peppy.json5").write_text("")
+        (self.checkout / "so101/leader/tests/test_params.py").write_text("")
+        # By name, openarm/arm goes to shard 1, so101/leader to shard 2 and
+        # zed_camera to shard 1.
+        self.assertEqual(self.discover(None, shard="2"), 0)
+        self.assertEqual(self.written("python-test-projects.txt"), "so101/leader\n")
+        self.assertEqual(
+            self.written("python-test-project-files.tsv"), "so101/leader\ttests/test_params.py\n"
+        )
+        self.assertEqual(self.written("sync-dirs.txt"), "so101/leader\n")
+
+    def test_a_python_suite_without_a_project_fails_the_discovery(self):
+        (self.checkout / "tests").mkdir()
+        (self.checkout / "tests/test_orphan.py").write_text("")
+        self.assertEqual(self.discover(None), 1)
 
 
 if __name__ == "__main__":
