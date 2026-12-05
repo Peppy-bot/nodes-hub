@@ -211,7 +211,7 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#a4659e6adf521dba9c6aa54f607ea3037d0343db" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#1db303c188f3aff6e087ee6d0a15bb45488ae59f" }
 
 [[package]]
 name = "cryptography"

@@ -430,7 +430,7 @@ dependencies = [
 [[package]]
 name = "chain_kinematics"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#130609dc09421d85ddd81159e5d4c801b4ec2bce"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#1db303c188f3aff6e087ee6d0a15bb45488ae59f"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -560,7 +560,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#130609dc09421d85ddd81159e5d4c801b4ec2bce"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#1db303c188f3aff6e087ee6d0a15bb45488ae59f"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -1148,7 +1148,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#130609dc09421d85ddd81159e5d4c801b4ec2bce"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#1db303c188f3aff6e087ee6d0a15bb45488ae59f"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2305,7 +2305,7 @@ dependencies = [
 [[package]]
 name = "instance_lock"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#130609dc09421d85ddd81159e5d4c801b4ec2bce"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#1db303c188f3aff6e087ee6d0a15bb45488ae59f"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3005,7 +3005,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openarm_can"
 version = "0.2.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#130609dc09421d85ddd81159e5d4c801b4ec2bce"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#1db303c188f3aff6e087ee6d0a15bb45488ae59f"
 dependencies = [
  "control_core",
  "nix 0.31.3",
@@ -3744,7 +3744,7 @@ dependencies = [
 [[package]]
 name = "robot_description"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#130609dc09421d85ddd81159e5d4c801b4ec2bce"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#1db303c188f3aff6e087ee6d0a15bb45488ae59f"
 dependencies = [
  "chain_kinematics",
  "frame_tree",
