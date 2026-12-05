@@ -992,7 +992,15 @@ async fn reset_before_the_start<H: Host>(
                     ctx.stop_run(stop, "the run stops while it resets its robots");
                 }
             }
-            end = &mut reset => return end,
+            end = &mut reset => {
+                // A stop that came with the answer of the last call of the
+                // reset, or before a reset that ends with no call, ends the
+                // run as the stop says, as it ends a jump.
+                return match *ctx.stop.borrow() {
+                    Some(stop) => Err(ResetEnd::Stopped(stop)),
+                    None => end,
+                };
+            }
         }
     }
 }
@@ -1534,10 +1542,12 @@ async fn lanes<H: Host>(
                         ctx.stop_run(Stop::Interrupted, "the caller of the run is gone");
                     }
                     Some(command) => {
+                        // A jump that went leaves the suspension: its lanes
+                        // leave, and the target stage runs next.
                         let running = Running {
                             parks: &parks,
                             part,
-                            suspended,
+                            suspended: suspended && jumped.get().is_none(),
                             phase,
                         };
                         command_while_running(ctx, command, &running, &mut resuming, &mut jumping);
@@ -1564,7 +1574,10 @@ async fn lanes<H: Host>(
                             let _ = jumped.set(stage);
                             let _ = reply.send(Ok(()));
                         }
+                        // The run stays suspended, which serves a suspend
+                        // that came during the jump.
                         Jumped::Refused(refusal) => {
+                            ctx.suspension_served();
                             let _ = reply.send(Err(refusal));
                         }
                         // The run ends: its caller follows it to its end.
@@ -1733,7 +1746,10 @@ fn command_while_running<'a, H: Host>(
     match command {
         RunCommand::Confirm { .. } | RunCommand::JudgeChecks { .. } => {}
         RunCommand::Suspend => {
-            if !suspended {
+            // The lanes of a jump stay parked until its reset ends and they
+            // leave: the lanes of the stage that it goes to owe the
+            // suspension.
+            if !suspended || jumping.is_some() {
                 ctx.owe_a_suspension();
             }
             for park in parks.values() {

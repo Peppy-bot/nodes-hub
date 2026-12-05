@@ -4612,6 +4612,47 @@ async fn an_alert_that_comes_during_the_reset_refuses_the_moves() {
     assert_eq!(host.members(), ["home", "home", "get_state"]);
 }
 
+/// A stop that the run has when its reset refuses ends the run as the stop
+/// says. The abort comes with the last confirmation, so it waits in the
+/// commands until the reset, which refuses at once on a contract whose
+/// document did not read.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_comes_with_the_refusal_of_the_reset_ends_the_run_as_the_stop_says() {
+    let mut value = three_stages();
+    value["assumptions"] = json!({ "clear": { "says": "The table is clear" } });
+    let mut plan = plan_with_a_reset(&value, Attendance::Attended, Some("stage_1"));
+    plan.reset.unresolved.push(workflow_documents::Located {
+        at: "alpha".to_owned(),
+        message: "the document of postures:v1 did not read".to_owned(),
+    });
+    let host = with_a_reset(vec![at_home()]);
+    let (commands_tx, commands) = mpsc::unbounded_channel();
+    let (phase, mut phases) = watch::channel(Phase::Preparing);
+    let base = ResultBase {
+        result: crate::director::empty_result(),
+    };
+    let confirm_and_abort = async move {
+        phases
+            .wait_for(|phase| matches!(phase, Phase::Confirming(_)))
+            .await
+            .unwrap();
+        let confirm = RunCommand::Confirm {
+            assumption: name("clear"),
+        };
+        commands_tx.send(confirm).unwrap();
+        commands_tx.send(RunCommand::Abort).unwrap();
+        // The caller of the run stays until the run ends.
+        commands_tx
+    };
+    let (result, _caller) = tokio::join!(
+        drive(&plan, &host, base, commands, phase, host.now()),
+        confirm_and_abort
+    );
+    assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
+    assert!(result.refusal.is_none(), "{result:#?}");
+    assert!(host.members().is_empty(), "{:?}", host.members());
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_abort_or_a_halt_during_the_reset_ends_the_run_and_the_move_settles_first() {
     let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, Some("stage_1"));
@@ -4697,6 +4738,87 @@ async fn a_jump_back_resets_the_robots_and_runs_again_from_the_target_stage_with
         "the lease opens at the suspension and closes at the jump"
     );
     assert_eq!(result.incidents.len(), 1);
+}
+
+/// A suspend while a jump resets the robots suspends the target stage at its
+/// first call: the jump goes, and its lanes park before the rest of
+/// `stage_1`.
+#[tokio::test(start_paused = true)]
+async fn a_suspend_during_a_jump_suspends_the_stage_that_it_goes_to() {
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, None);
+    let host = with_a_reset(vec![Answer::failing("unreachable"), at_home()]).answer(
+        "get_state",
+        vec![Answer::after(2, gripper_state([false, false]))],
+    );
+    let (jump, jumped) = jump_to("stage_1");
+    let commands = vec![
+        (60, jump),
+        (61, RunCommand::Suspend),
+        (120, RunCommand::Abort),
+    ];
+    let (result, phases) = run(&plan, &host, commands).await;
+    assert_eq!(jumped.await.unwrap(), Ok(()));
+    assert_eq!(result.ending, Ending::Aborted, "{result:#?}");
+    assert_eq!(
+        host.members(),
+        [
+            "home",
+            "home",
+            "get_state",
+            "move_to_ready",
+            "forget",
+            "home"
+        ]
+    );
+    assert_eq!(
+        homes_of(&host, 1).len(),
+        1,
+        "the lane of stage_1 parks before its rest"
+    );
+    assert_eq!(
+        safe_states_of(&host),
+        [sent_at("alpha", 0.0), sent_at("alpha", 62.0)],
+        "each suspension runs the safe state"
+    );
+    let suspensions = phases
+        .iter()
+        .filter(|phase| matches!(phase, Phase::Suspended(_)))
+        .count();
+    assert_eq!(suspensions, 2, "{phases:#?}");
+    assert_eq!(
+        stage_events(&host),
+        [
+            stage_event(EventKind::StageStarts, "stage_0", ""),
+            stage_event(EventKind::StageEnds, "stage_0", "run_suspended"),
+            stage_event(EventKind::StageStarts, "stage_1", ""),
+            stage_event(EventKind::StageEnds, "stage_1", ""),
+        ],
+        "the abort ends the suspended stage_1, with no failure kind"
+    );
+}
+
+/// A suspend during a jump that a held item refuses leaves no suspension
+/// owed: the resume after it runs `stage_0` again, and the stages after it
+/// run to the end.
+#[tokio::test(start_paused = true)]
+async fn a_suspend_during_a_refused_jump_leaves_no_suspension_for_the_resume() {
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, None);
+    let host = with_a_reset(vec![Answer::failing("unreachable"), at_home(), at_home()]).answer(
+        "get_state",
+        vec![Answer::after(2, gripper_state([true, false]))],
+    );
+    let (jump, jumped) = jump_to("stage_1");
+    let (reply, resumed) = oneshot::channel();
+    let commands = vec![
+        (60, jump),
+        (61, RunCommand::Suspend),
+        (90, RunCommand::Resume { reply }),
+        (300, RunCommand::Abort),
+    ];
+    let (result, _) = run(&plan, &host, commands).await;
+    assert!(matches!(jumped.await.unwrap(), Err(JumpRefusal::Check(_))));
+    assert_eq!(resumed.await.unwrap(), Ok(()));
+    assert_eq!(result.ending, Ending::Completed, "{result:#?}");
 }
 
 #[tokio::test(start_paused = true)]

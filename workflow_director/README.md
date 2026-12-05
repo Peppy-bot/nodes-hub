@@ -165,7 +165,9 @@ suspended. The director refuses with `rejected` a jump of a run or to a
 stage that it does not know, and with `precondition_failed` a jump of a run
 that is not suspended, that is unattended, that is a run of a trial, or that
 is suspended in its initialization. A resume while a jump runs, and a second
-jump, are refused.
+jump, are refused. A suspend while a jump runs lets it go on: the lanes of
+the target stage run their `safe_state` and suspend at their first wait or
+call.
 
 A run that fails or is aborted before its last stage starts leaves roles that
 wait for a later stage. Once the lanes of the stage have ended, the director
