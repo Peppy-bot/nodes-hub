@@ -95,10 +95,13 @@ controller costs a footprint. A sensor is silent while no reading of it went int
 
 The grid empties when the odometry starts over and is built again around odom's origin for the
 footprint read then; clear_grid empties it. While a goal runs, and while the release burst after it
-streams, the grid rolls with the base, as Nav2's local costmap rolls: it centers on the base when
-the goal is accepted and with each reading, on where the base stood at the reading's time (a scan's
-first ray), keeping what the square still holds. A goal's end lies inside the grid centered on the
-base when it is accepted.
+streams, the grid rolls with the base, as Nav2's local costmap rolls: it moves toward the base by
+whole voxels, as Nav2 moves its origin by whole cells (nav2_costmap_2d costmap_2d.cpp:353-361),
+when the goal is accepted and with each reading, toward where the base stood at the reading's time
+(a scan's first ray), keeping what the square still holds; its center stays within a voxel of the
+base. A goal's end lies within the grid's reach of the base when it is accepted: half of
+`grid.side_m` less one voxel along odom's x and y, which the grid holds wherever it lags the base.
+A `grid.side_m` of two voxels or less is refused.
 
 ## A goal
 
