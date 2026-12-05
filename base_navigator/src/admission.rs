@@ -25,8 +25,8 @@
 //!    reinitialize_global_localization;
 //! 4. a navigation whose target is in another frame: placed in odom by the
 //!    robot's tree at its timestamp, and refused with the lookup's kind, then
-//!    `rejected` when the placed target is not planar or lies outside the grid
-//!    centered on the base;
+//!    `rejected` when the placed target is not planar or lies outside the
+//!    grid's reach of the base (`GridSettings::reach_m`);
 //! 5. `resource_unavailable` while more than 0.5 s passed since the newest
 //!    drive_states arrived, while it reports base_silence, and while a sensor
 //!    the grid reads is silent, the refusal naming each that holds;
@@ -440,12 +440,12 @@ impl Admission {
             .value;
         let target = planar_target(placed, odom.as_str()).map_err(navigation)?;
         let grid = &self.shared.config.grid;
-        let half_side_m = grid.half_side_m();
+        let reach_m = grid.reach_m();
         let base_at = [newest.state.pose.x(), newest.state.pose.y()];
         if !grid.square_holds(base_at, [target.x(), target.y()]) {
             return Err(navigation(rejected(format!(
                 "the target, placed in odom at x {} m, y {} m, lies outside the grid of the floor \
-                 centered on the base, {half_side_m} m from it along odom's x and y: send a \
+                 about the base, which reaches {reach_m} m from it along odom's x and y: send a \
                  nearer target",
                 target.x(),
                 target.y()
@@ -511,12 +511,12 @@ impl Admission {
         }
         let pose = newest.state.pose;
         let grid = &self.shared.config.grid;
-        let half_side_m = grid.half_side_m();
+        let reach_m = grid.reach_m();
         let end = direction.end_of(pose, distance.get());
         if !grid.square_holds([pose.x(), pose.y()], end) {
             return Err(rejected(format!(
-                "distance_m {} m ends the drive outside the grid of the floor centered on the \
-                 base, {half_side_m} m from it along odom's x and y: send a shorter distance",
+                "distance_m {} m ends the drive outside the grid of the floor about the base, \
+                 which reaches {reach_m} m from it along odom's x and y: send a shorter distance",
                 distance.get()
             )));
         }
@@ -1016,7 +1016,7 @@ mod tests {
         }
     }
 
-    // A straight drive whose end leaves the grid centered on the base is
+    // A straight drive whose end leaves the grid's reach of the base is
     // rejected; a timeout of 0 sets no bound and one below 0 is rejected.
     #[test]
     fn a_straight_drive_ends_inside_the_grid_and_takes_its_timeout() {

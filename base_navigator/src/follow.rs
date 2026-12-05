@@ -6,9 +6,8 @@
 
 use std::time::Duration;
 
-use control_core::geometry::{Point, Pose};
 use control_core::planar_pose::PlanarPose;
-use control_core::robot_tree::{RobotTree, mobile_robot_frame, odometry_frame};
+use control_core::robot_tree::{PlaceError, RobotTree};
 use frame_tree::{LookupError, LookupTime, Stamp};
 use peppygen::consumed_topics::transforms;
 
@@ -20,26 +19,22 @@ pub(crate) fn unplaced(what: &str, error: &LookupError) -> String {
     format!("{}: {what}: {error}", error.failure_kind())
 }
 
-/// The robot frame in odom at `stamp`, on the floor plane, by `tree`, the lookup waiting up
-/// to `timeout`; `when` names the time in a refusal.
+/// The robot frame in odom at `stamp`, on the floor plane, by `tree`
+/// (`RobotTree::robot_in_odom`), the lookup waiting up to `timeout`; `when` names the time in
+/// a refusal.
 pub(crate) async fn robot_in_odom(
     tree: &RobotTree,
     stamp: Stamp,
     timeout: Duration,
     when: &str,
 ) -> Result<PlanarPose, String> {
-    let placement = tree
-        .lookup_within(
-            &odometry_frame(),
-            &mobile_robot_frame(),
-            LookupTime::At(stamp),
-            timeout,
-        )
+    let off_the_floor = |e| format!("the robot frame in odom at {when}: {e}");
+    let placed = tree
+        .robot_in_odom(LookupTime::At(stamp), timeout)
         .await
-        .map_err(|e| unplaced(&format!("the robot frame at {when}"), &e))?
-        .placement;
-    Point::parse(placement.position())
-        .map(|position| Pose::new(position, placement.orientation()))
-        .and_then(Pose::planar)
-        .map_err(|e| format!("the robot frame in odom at {when}: {e}"))
+        .map_err(|e| match e {
+            PlaceError::Lookup(e) => unplaced(&format!("the robot frame at {when}"), &e),
+            PlaceError::Value(e) => off_the_floor(e),
+        })?;
+    placed.value.planar().map_err(off_the_floor)
 }

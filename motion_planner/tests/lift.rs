@@ -1,4 +1,5 @@
-//! The planner of botshare_openarm_v2, whose two arms stand on its lift's carriage: a check
+//! The planner of botshare_openarm_v2, whose two arms stand on its lift's carriage, its mobile
+//! base placed in odom on the transforms link: a check
 //! waits for the lift's position from lift_states as for the arms' joints from limb_states,
 //! a plan holds the lift where it stood when the plan was taken, each arm's base where the
 //! lift put it, and with lift_state vacant every check is refused, naming the slot to bind.
@@ -8,7 +9,9 @@ mod common;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
+use chain_kinematics::nalgebra::Isometry3;
 use control_core::geometry::pose_arrays;
+use control_core::robot_tree::{MOBILE_ROBOT_FRAME, ODOMETRY_FRAME};
 use motion_planner::history::ArmJoints;
 use motion_planner::robot::RobotModel;
 use peppygen::fixtures::exposed_actions::motion_planning::plan_joint_path::ResultData;
@@ -18,9 +21,9 @@ use peppygen::mock::deps::lift_state;
 use robot_description::{ArmId, states};
 
 use common::{
-    ARM_DOF, ARMS, BOTH, DUAL_DOF, LEFT, RIGHT, TIMEOUT, arms, at_ms, bundled_model, plan, plan_of,
-    posture_of, publish_arms_with_grippers_at, refused_naming, start_identified_as,
-    vacant_camera_rig, wait_for_the_arms,
+    ARM_DOF, ARMS, BOTH, DUAL_DOF, LEFT, RIGHT, TIMEOUT, arms, at_ms, bundled_model, move_frame,
+    next_map_where, plan, plan_of, posture_of, publish_arms_with_grippers_at, refused_naming,
+    start_identified_as, vacant_camera, wait_for_the_arms,
 };
 
 /// The platform: botshare's base with its lift, and OpenArm's two arms on the lift's
@@ -56,14 +59,25 @@ fn at_ready() -> ArmJoints<ARM_DOF, ARMS> {
     )
 }
 
-/// The platform's planner over the harness, its depth camera's slots vacant, and lift_state
-/// vacant when `lift_vacant`.
+/// The platform's planner over the harness, its depth camera's slots vacant, transforms bound
+/// as its launcher binds them for its mobile base, and lift_state vacant when `lift_vacant`,
+/// once its tree holds the base standing at odom's origin since `at_ms(0)`: occupancy_map
+/// gives the time of the robot frame's newest place.
 async fn start_platform(lift_vacant: bool) -> peppygen::Result<(Harness, Mocks)> {
     let config = Config {
         lift_state_vacant: lift_vacant,
-        ..vacant_camera_rig()
+        ..vacant_camera()
     };
-    let (harness, mocks, _fault) = start_identified_as(config, PLATFORM).await?;
+    let (mut harness, mocks, _fault) = start_identified_as(config, PLATFORM).await?;
+    move_frame(
+        &mocks,
+        at_ms(0),
+        ODOMETRY_FRAME,
+        MOBILE_ROBOT_FRAME,
+        &Isometry3::identity(),
+    )
+    .await?;
+    next_map_where(&mut harness, |message| message.timestamp == at_ms(0)).await;
     Ok((harness, mocks))
 }
 

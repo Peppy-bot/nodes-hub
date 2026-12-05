@@ -68,13 +68,18 @@ pub struct UnplacedObjects {
 impl std::fmt::Display for UnplacedObjects {
     /// The objects by their ids, then the cause, as transform_lookup's message gives it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ids: Vec<String> = self.ids.iter().map(|id| format!("{id:?}")).collect();
-        let objects = match ids.as_slice() {
+        let objects = match self.ids.as_slice() {
             [_] => "the object",
             _ => "the objects",
         };
-        write!(f, "{objects} {}: {}", listed(&ids, "and"), self.error)
+        write!(f, "{objects} {}: {}", quoted(&self.ids), self.error)
     }
+}
+
+/// The objects of `ids` as a message names them: each id quoted, listed with "and".
+pub fn quoted(ids: &[String]) -> String {
+    let quoted: Vec<String> = ids.iter().map(|id| format!("{id:?}")).collect();
+    listed(&quoted, "and")
 }
 
 /// The entries of an apply_collision_objects request, in order, each as its operation reads

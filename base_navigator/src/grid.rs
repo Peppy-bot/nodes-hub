@@ -28,10 +28,12 @@
 //! runs, and while the release burst after it streams, the grid rolls with
 //! the base, as Nav2's local costmap rolls (nav2_bringup
 //! params/nav2_params.yaml:246 `rolling_window: true`; nav2_costmap_2d
-//! src/layered_costmap.cpp:144-148): it centers on the base when the goal is
-//! accepted ([`GridSlot::roll_from`]) and with each reading, on where the
-//! base stood at the reading's time, a scan's first ray, keeping what the
-//! square still holds.
+//! src/layered_costmap.cpp:144-148): it rolls toward the base by whole cells
+//! when the goal is accepted ([`GridSlot::roll_from`]) and with each reading,
+//! toward where the base stood at the reading's time, a scan's first ray,
+//! keeping what the square still holds, as Nav2 moves its origin by whole
+//! cells (costmap_2d.cpp:353-361): its center stays within a cell of the
+//! base.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -83,14 +85,15 @@ pub fn bounds_around(grid: &GridSettings, center: [f64; 2]) -> Bounds {
     )
 }
 
-/// The grid around one center, the stop beside it, and the occupancy of the
+/// The grid over one square, the stop beside it, and the occupancy of the
 /// grid as it stands, once built.
 pub struct LiveGrid {
     live: LiveObstacles,
     stop: Stop,
     inflation: Inflation,
     settings: GridSettings,
-    center: [f64; 2],
+    /// The square the grid covers in odom.
+    bounds: Bounds,
     /// For each sensor, whether a reading of it went in since the newest
     /// clearing, or since the grid was made.
     read_since_clearing: Vec<bool>,
@@ -114,10 +117,11 @@ impl LiveGrid {
             simulation_time_step_s: config.stop.simulation_time_step_s,
             source_timeout_s: config.stop.source_timeout_s,
         })?;
+        let bounds = bounds_around(&settings, center);
         Ok(Self {
             live: LiveObstacles::new(
                 odometry_frame(),
-                bounds_around(&settings, center),
+                bounds,
                 settings.heights,
                 settings.obstacle_max_range_m,
                 base.padded_footprint.clone(),
@@ -126,19 +130,21 @@ impl LiveGrid {
             stop,
             inflation: base.inflation.clone(),
             settings,
-            center,
+            bounds,
             read_since_clearing: vec![false; sensors.get()],
             occupancy: None,
         })
     }
 
-    /// The grid centered on `at`, keeping what the new square holds.
-    fn center_on(&mut self, at: [f64; 2]) -> Result<(), LiveObstaclesError> {
-        if self.center == at {
+    /// The grid rolled toward a base at `at` by whole cells
+    /// (`Bounds::rolled_toward`), keeping what the new square holds.
+    fn roll_toward(&mut self, at: [f64; 2]) -> Result<(), LiveObstaclesError> {
+        let bounds = self.bounds.rolled_toward(at, self.settings.voxel_m);
+        if bounds == self.bounds {
             return Ok(());
         }
-        self.live = self.live.recentered(bounds_around(&self.settings, at))?;
-        self.center = at;
+        self.live = self.live.recentered(bounds)?;
+        self.bounds = bounds;
         self.occupancy = None;
         Ok(())
     }
@@ -261,7 +267,7 @@ impl LiveGrid {
     }
 }
 
-/// Whether the grid centers on the base with each reading: while a goal runs
+/// Whether the grid rolls toward the base with each reading: while a goal runs
 /// or the release burst after it streams. The control loop stops it apart
 /// from the grid's lock, so the step that ends a burst waits for no reading's
 /// insertion. Clones read one flag.
@@ -318,18 +324,18 @@ impl GridSlot {
         }
     }
 
-    /// A goal starts with the base at `base` in odom: center the grid on it,
-    /// keeping what the square still holds, and center it on the base with
+    /// A goal starts with the base at `base` in odom: roll the grid toward it,
+    /// keeping what the square still holds, and roll it toward the base with
     /// each reading from now on.
     pub fn roll_from(&mut self, base: [f64; 2]) -> Result<(), LiveObstaclesError> {
         self.rolling.start();
         self.grid
             .as_mut()
-            .map_or(Ok(()), |grid| grid.center_on(base))
+            .map_or(Ok(()), |grid| grid.roll_toward(base))
     }
 
     /// The grid a reading taken with the base at `base` in odom goes into:
-    /// centered on `base` while the grid rolls; none while the grid waits for
+    /// rolled toward `base` while the grid rolls; none while the grid waits for
     /// describe_base.
     pub fn grid_for_reading(
         &mut self,
@@ -340,7 +346,7 @@ impl GridSlot {
             return Ok(None);
         };
         if rolls {
-            grid.center_on([base.x(), base.y()])?;
+            grid.roll_toward([base.x(), base.y()])?;
         }
         Ok(Some(grid))
     }
@@ -453,7 +459,24 @@ pub(crate) mod tests {
             .expect("source 0");
     }
 
-    // While a goal runs the grid centers on the base at its acceptance and
+    // The grid covers its reach about a base it lags by less than a voxel: a
+    // base just short of a voxel back along odom's x leaves the grid where it
+    // stands, which covers the point its reach puts behind the base, and not
+    // the one its half side puts there.
+    #[test]
+    fn the_grid_covers_its_reach_about_a_base_it_lags() {
+        let settings = config().grid;
+        let mut slot = GridSlot::default();
+        slot.set(grid());
+        let base = -0.99 * settings.voxel_m.get();
+        slot.roll_from([base, 0.0]).expect("the grid rolls");
+        let grid = slot.grid_mut().expect("a grid");
+        assert!(covers(grid, [base - settings.reach_m(), 0.0]));
+        assert!(covers(grid, [base + settings.reach_m(), 0.0]));
+        assert!(!covers(grid, [base - settings.half_side_m(), 0.0]));
+    }
+
+    // While a goal runs the grid rolls toward the base at its acceptance and
     // with each reading, keeping what the square still holds: a wall seen
     // from the start stays marked once the base has moved 2 m along x; once
     // the grid stops rolling, a reading leaves it where it stands.

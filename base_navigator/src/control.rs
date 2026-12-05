@@ -5,7 +5,7 @@
 //! flight, which ends cancelled by its caller's cancel when one came, and
 //! otherwise cancelled with its result where the robot frame stood at the
 //! timestamp of the newest drive_states when the new goal was accepted, and
-//! centers the grid on the base; a clear_grid empties the grid.
+//! rolls the grid toward the base; a clear_grid empties the grid.
 //!
 //! Each step gathers every ending of the goal in flight, from every
 //! drive_states that arrived since the goal's previous step, so a report that
@@ -946,7 +946,7 @@ impl Navigator {
         };
         let centered = lock_ignoring_poison(&self.shared.grid).roll_from([start.x(), start.y()]);
         if let Err(e) = centered {
-            let why = format!("the grid cannot be centered on the base: {e}");
+            let why = format!("the grid cannot roll to the base: {e}");
             running
                 .finish(failed(FailureKind::AttemptFailed, why))
                 .await;
@@ -1794,7 +1794,7 @@ mod tests {
         let mut slot = GridSlot::default();
         slot.set(grid());
         slot.roll_from([0.0, 0.0])
-            .expect("the grid centers on the base");
+            .expect("the grid rolls to the base");
         let shared = Shared {
             config: config.clone(),
             clock: NodeClock::simulation().0,
@@ -1844,19 +1844,19 @@ mod tests {
         assert_eq!(rig.try_next_report(), Some(silent));
     }
 
-    /// Whether a reading with the base at x 2 m centers the grid of
-    /// `navigator`, around odom's origin before it, on the base: the grid
+    /// Whether a reading with the base at x 2 m rolls the grid of
+    /// `navigator`, around odom's origin before it, to the base: the grid
     /// then holds x 4.4 m.
-    fn a_reading_centers_the_grid(navigator: &Navigator) -> bool {
+    fn a_reading_rolls_the_grid(navigator: &Navigator) -> bool {
         let mut slot = lock_ignoring_poison(&navigator.shared.grid);
         read_at(&mut slot, 2.0, &[]);
         covers(slot.grid_mut().expect("a grid"), [4.4, 0.0])
     }
 
-    // base_navigation's grid: once a goal ends, the grid centers on the base
+    // base_navigation's grid: once a goal ends, the grid rolls to the base
     // with each reading while the release burst streams.
     #[tokio::test]
-    async fn a_reading_during_the_release_burst_centers_the_grid_on_the_base() {
+    async fn a_reading_during_the_release_burst_rolls_the_grid_to_the_base() {
         let mut navigator = after_a_goal_streamed();
         navigator.goal_ended(STEP_NS, Some(FollowState::Following));
         assert_eq!(
@@ -1864,7 +1864,7 @@ mod tests {
             Some(PlanarTwist::ZERO),
             "the burst streams"
         );
-        assert!(a_reading_centers_the_grid(&navigator));
+        assert!(a_reading_rolls_the_grid(&navigator));
     }
 
     // base_navigation's grid: once no goal runs and no release burst
@@ -1883,7 +1883,7 @@ mod tests {
             );
         }
         assert!(!ran_out.stream.bursts(), "the burst ran to its end");
-        assert!(!a_reading_centers_the_grid(&ran_out), "after the burst");
+        assert!(!a_reading_rolls_the_grid(&ran_out), "after the burst");
 
         let mut held = after_a_goal_streamed();
         held.goal_ended(STEP_NS, Some(FollowState::Following));
@@ -1895,12 +1895,12 @@ mod tests {
             None,
             "the hold ends the burst"
         );
-        assert!(!a_reading_centers_the_grid(&held), "after the hold");
+        assert!(!a_reading_rolls_the_grid(&held), "after the hold");
 
         let mut no_burst = after_a_goal_streamed();
         no_burst.goal_ended(STEP_NS, Some(FollowState::RobotStop));
         assert!(
-            !a_reading_centers_the_grid(&no_burst),
+            !a_reading_rolls_the_grid(&no_burst),
             "after an ending during a hold"
         );
     }

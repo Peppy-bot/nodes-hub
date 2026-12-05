@@ -1,14 +1,15 @@
 //! What the node's tests share: the parameters the launchers give the planner, the planning
-//! time each plan asks for and what a refused start says to do, OpenArm v2's model, a depth
-//! camera and the frames it renders of the robot and of boxes, a table across the left arm's
-//! motion and the node with the arm under it once the camera has seen it, the node over the
-//! generated harness with that camera linked or vacant, the plans of either arm, and the
-//! checks of the left arm.
+//! time each plan asks for and what a refused start says to do, OpenArm v2's model and its
+//! description, on a mobile base too, a depth camera and the frames it renders of the robot and
+//! of boxes, a table across the left arm's motion and the node with the arm under it once the
+//! camera has seen it, the node over the generated harness with that camera linked or vacant,
+//! the plans of either arm, and the checks of the left arm.
 //!
 //! Each integration test is its own crate, so items unused by one suite are expected;
 //! the allow keeps clippy's -D warnings gate meaningful for the rest.
 #![allow(dead_code)]
 
+pub mod mobile_base;
 mod parameters;
 
 use std::sync::LazyLock;
@@ -391,25 +392,28 @@ pub async fn start_identified_as(
     config: Config,
     model: &str,
 ) -> peppygen::Result<(Harness, Mocks, Fault)> {
+    start_described(config, model, bundled_description(model, str::to_string)).await
+}
+
+/// The description robot_description bundles for `model`, its URDF as `urdf` edits it.
+pub fn bundled_description(
+    model: &str,
+    urdf: impl FnOnce(&str) -> String,
+) -> get_description::ResponseData {
     let bundled = robot_description::model(model).expect("robot_description bundles it");
-    start_described(
-        config,
-        model,
-        get_description::ResponseData::new(
-            bundled.urdf().to_string(),
-            bundled.srdf().to_string(),
-            bundled
-                .meshes()
-                .iter()
-                .map(|(name, data)| ResponseDataMeshesItem {
-                    name: name.to_string(),
-                    data: data.to_vec(),
-                })
-                .collect(),
-            bundled.digest().to_string(),
-        ),
+    get_description::ResponseData::new(
+        urdf(bundled.urdf()),
+        bundled.srdf().to_string(),
+        bundled
+            .meshes()
+            .iter()
+            .map(|(name, data)| ResponseDataMeshesItem {
+                name: name.to_string(),
+                data: data.to_vec(),
+            })
+            .collect(),
+        bundled.digest().to_string(),
     )
-    .await
 }
 
 /// The node over the harness as `config` binds it, its robot's identity answering the
@@ -530,9 +534,25 @@ pub const ALIGNED: &str = "depth_to_color";
 /// description, its frames `ALIGNED`, is scripted, the robot's tree holds the camera's
 /// frame fixed at `camera` in the robot frame, and the node subscribes to its depth frames.
 pub async fn start_with_camera(camera: &Isometry3<f64>) -> peppygen::Result<(Harness, Mocks)> {
-    let (harness, mocks) = start(camera_rig(parameters())).await?;
+    start_described_with_camera(
+        bundled_description("openarm_v2", str::to_string),
+        &robot_frame(),
+        camera,
+    )
+    .await
+}
+
+/// `start_with_camera` for an OpenArm v2 that `description` describes, whose robot frame is
+/// `robot`.
+pub async fn start_described_with_camera(
+    description: get_description::ResponseData,
+    robot: &str,
+    camera: &Isometry3<f64>,
+) -> peppygen::Result<(Harness, Mocks)> {
+    let (harness, mocks, _) =
+        start_described(camera_rig(parameters()), "openarm_v2", description).await?;
     describe_camera(&mocks, ALIGNED)?;
-    fix_the_camera(&mocks, camera).await?;
+    fix_frame(&mocks, robot, CAMERA_FRAME, camera).await?;
     let stream = mocks
         .deps
         .camera
@@ -660,19 +680,31 @@ pub async fn fix_frame(
         .await
 }
 
-/// Publishes the camera's frame fixed at `camera` in the robot frame, on static_transforms.
-pub async fn fix_the_camera(mocks: &Mocks, camera: &Isometry3<f64>) -> peppygen::Result<()> {
-    fix_frame(mocks, &robot_frame(), CAMERA_FRAME, camera).await
+/// When the transforms of the harness's publisher of the tree start, unless a test starts them
+/// over.
+pub fn tree_start() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1)
 }
 
 /// Publishes the frame `child` at `pose` in `frame` measured at `at`, on transforms, as a
-/// publisher of the tree that moves it does.
+/// publisher of the tree that moves it does, its transforms started at `tree_start`.
 pub async fn move_frame(
     mocks: &Mocks,
     at: SystemTime,
     frame: &str,
     child: &str,
     pose: &Isometry3<f64>,
+) -> peppygen::Result<()> {
+    move_frame_since(mocks, at, (frame, child), pose, tree_start()).await
+}
+
+/// `move_frame` of the frame `child` in `frame`, the publisher's transforms started at `start`.
+pub async fn move_frame_since(
+    mocks: &Mocks,
+    at: SystemTime,
+    (frame, child): (&str, &str),
+    pose: &Isometry3<f64>,
+    start: SystemTime,
 ) -> peppygen::Result<()> {
     let (position, orientation) = pose_arrays(pose);
     tree_publisher(mocks)
@@ -687,7 +719,7 @@ pub async fn move_frame(
                     orientation,
                 },
             ],
-            start_timestamp: UNIX_EPOCH + Duration::from_secs(1),
+            start_timestamp: start,
         })
         .await
 }
