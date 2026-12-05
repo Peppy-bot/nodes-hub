@@ -218,8 +218,10 @@ alert that comes while the role of the robot has no lane in the stage that
 runs waits for the lane of the role in a later stage, which meets it at its
 first step. A stop of the simulation clock is an incident of each lane that
 runs. For a role whose lane ended, whose initialization completed while that
-of another role runs, or that has no lane in the stage that runs, the stop is
-an incident with no effect on a later lane of the role.
+of another role runs, or that has no lane in the stage that runs, the stop
+is an incident with no effect on a later lane of the role. A stop that still
+stands once the run suspended and runs again, at a resume or a jump, is an
+incident of each lane that runs again, and refuses the reset of the jump.
 
 `suspend` suspends each lane that runs at its next wait or call, or at once
 in one. When each lane of the stage ends before a wait or a call, the lanes
