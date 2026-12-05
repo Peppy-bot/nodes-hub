@@ -63,7 +63,7 @@ enum ArmMount {
 
 /// Where an arm's base stands: its frame, and how far above its lowest the lift raises
 /// it (m), 0 for a base that fixed joints carry.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug)]
 struct Stand {
     base: BaseFrame,
     raised: f64,

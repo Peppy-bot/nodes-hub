@@ -47,7 +47,7 @@ const LIFT_ANSWER: Duration = Duration::from_secs(2);
 const STEP_RESULT: Duration = Duration::from_secs(120);
 
 /// What the owner hands the drive controls.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug)]
 pub enum DriveEvent {
     /// What the page told.
     Page(PageEvent),

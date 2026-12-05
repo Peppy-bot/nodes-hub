@@ -23,7 +23,7 @@ pub struct Measured<const N: usize, const K: usize> {
 }
 
 /// A stream of the measurements the history keeps, by the topic that carries it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Stream {
     /// Each arm's joints and each gripper's opening, from limb_states.
     Limbs,
@@ -44,7 +44,7 @@ impl Stream {
 /// The stream whose newest measurement is the oldest of the history's, with that
 /// measurement's instant, none before the stream's first: every stream holds measurements
 /// up to that instant.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Lagging {
     pub stream: Stream,
     pub newest: Option<SystemTime>,

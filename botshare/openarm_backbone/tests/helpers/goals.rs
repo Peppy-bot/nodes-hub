@@ -145,7 +145,7 @@ pub fn limiter_steps(count: u32) -> u32 {
 }
 
 /// A velocity in the robot frame at the latest time: `linear_x` (m/s) ahead.
-pub fn velocity(linear_x: f64) -> peppygen::exposed_actions::base_motion::drive_base::GoalVelocity {
+fn velocity(linear_x: f64) -> peppygen::exposed_actions::base_motion::drive_base::GoalVelocity {
     peppygen::exposed_actions::base_motion::drive_base::GoalVelocity {
         frame: None,
         timestamp: None,
