@@ -7,8 +7,12 @@ name: Tests
 # A push to main runs every suite. A pull request runs the suites of the
 # projects it touches, and anything it changes that no project holds (this
 # file, the scripts it runs, anything at the root) puts every project back in
-# scope. Every project a run leaves out is named in its summary, so a scoped
-# run never reads as full coverage.
+# scope. Metadata outside every project is the exception: the code owners,
+# the other workflows, the review, agent and editor settings, documentation
+# and the licence reach no project, and a pull request that changes them
+# alone runs no job but `lockfile` (see .github/scripts/discover-tests.py).
+# Every project a run leaves out is named in its summary, so a scoped run
+# never reads as full coverage.
 #
 # The last job, `test`, is the one status check the org ruleset requires on
 # main. It is green only when every other job of this workflow succeeded or
@@ -67,6 +71,48 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # What the change reaches, decided on the smallest runner before any job
+  # waits for peppy or boots a large runner. `code` is false when a pull
+  # request changes metadata alone: then no job but `lockfile` runs. `tests`
+  # is true when the change reaches a Rust or Python suite. A push to main,
+  # and a pull request whose diff cannot be read, reach every project.
+  scope:
+    name: Scope the run to the change
+    # The smallest RunsOn runner: the job reads the checkout and its history.
+    runs-on: runs-on=${{ github.run_id }}/runner=ci-small${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.discover.outputs.code }}
+      tests: ${{ steps.discover.outputs.any }}
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Full history: discovery diffs a pull request against its base to
+          # decide which projects' suites to run, and a shallow checkout holds
+          # neither the base commit nor the merge base with it.
+          fetch-depth: 0
+          # Nothing here pushes, so the job has no use for a writable
+          # credential sitting in .git/config for every later step to inherit.
+          persist-credentials: false
+
+      # Discovery decides what the rest of this workflow runs, so its own
+      # suite runs first: a selection bug is the one kind that goes
+      # unnoticed, because it reports success over the suites it never
+      # selected. The same step holds every recipe to the rules of
+      # test_recipes.py, before a build of one.
+      - name: Run the tests of the CI scripts and the rules of the recipes
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      - name: Discover the tests this change reaches
+        id: discover
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 .github/scripts/discover-tests.py
+
   # The peppy dev build that the jobs below install. When peppy and this hub
   # are pushed at the same time, peppy's CI uploads that build several
   # minutes after this run starts. This job waits for it (see `wait-only` in
@@ -75,6 +121,8 @@ jobs:
   # release build waits for nothing.
   wait-for-peppy:
     name: Wait for the peppy dev build
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     # The smallest RunsOn runner, 1 vCPU: the job only looks for the build.
     runs-on: runs-on=${{ github.run_id }}/runner=peppy-ci-ubuntu-24.04-x86_64/image=peppy-ubuntu24/cpu=1/ram=2+4/family=c8a+c7a+m8a+m7a${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
     # The action stops its wait after 20 minutes.
@@ -102,8 +150,8 @@ jobs:
   # the one the CI of every hub installs it with; the job summary names the
   # hub commits that action resolved.
   check-index:
-    needs: wait-for-peppy
-    if: github.event_name == 'pull_request'
+    needs: [scope, wait-for-peppy]
+    if: github.event_name == 'pull_request' && needs.scope.outputs.code == 'true'
     # The smallest RunsOn runner: the check is a filesystem walk. A pull
     # request from a fork runs on the same runners, so what holds fork code is
     # the repository's fork-PR approval gate.
@@ -137,6 +185,8 @@ jobs:
 
   python-syntax:
     name: Python syntax
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     runs-on: runs-on=${{ github.run_id }}/runner=peppy-ci-ubuntu-24.04-x86_64/image=peppy-ubuntu24/cpu=2/ram=4+8/family=c8a+c7a+m8a+m7a${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
     timeout-minutes: 5
     permissions:
@@ -164,6 +214,8 @@ jobs:
 
   javascript-typescript:
     name: JavaScript and TypeScript tests
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     runs-on: runs-on=${{ github.run_id }}/runner=peppy-ci-ubuntu-24.04-x86_64/image=peppy-ubuntu24/cpu=2/ram=4+8/family=c8a+c7a+m8a+m7a${{ fromJSON(github.run_attempt) >= 3 && '/spot=false' || '' }}  # custom Peppy AMI
     timeout-minutes: 15
     permissions:
@@ -184,7 +236,9 @@ jobs:
 
   discover-and-run:
     name: All Rust and Python tests
-    needs: wait-for-peppy
+    needs: [scope, wait-for-peppy]
+    # The job runs when the change reaches a suite (see the job `scope`).
+    if: needs.scope.outputs.tests == 'true'
     # An instance with 8 physical cores and 16 to 64 GB, of one of 9 types:
     # the 2xlarge of the AMD families c7a, m7a and r7a, where one vCPU is a
     # full core, and the 4xlarge of the Intel families c6i, m6i, c7i, m7i,
@@ -304,15 +358,9 @@ jobs:
             echo "No Docker Hub credentials in scope; pulls stay anonymous and count against this runner's address."
           fi
 
-      # Discovery decides what the rest of this job runs, so its own suite runs
-      # first: a selection bug is the one kind that goes unnoticed, because it
-      # reports success over the suites it never selected. The same step holds
-      # every recipe to the rules of test_recipes.py, before a build of one.
-      - name: Run the tests of the CI scripts and the rules of the recipes
-        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
-
+      # The job `scope` ran the tests of discovery and the same discovery on
+      # the same commit. This one writes the lists that the steps below read.
       - name: Discover the tests this change reaches
-        id: discover
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 .github/scripts/discover-tests.py
@@ -323,25 +371,20 @@ jobs:
       # the registry the daemon reads.
       - name: Install peppy and register the hub repositories
         id: peppy
-        if: steps.discover.outputs.any == 'true'
         uses: Peppy-bot/peppy/.github/actions/hub-ci-peppy@dev
 
       - name: Ready the bundled apptainer for unprivileged use
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/setup-apptainer.py
 
       - name: Start an isolated peppy daemon
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/start-peppy-daemon.py
 
       - name: Generate the tested nodes' interface code
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/sync-test-nodes.py
 
       # A lockfile that does not resolve is named with the peppy version that
       # generated the interfaces it was checked against.
       - name: Prove the committed lockfiles resolve against the generated interfaces
-        if: steps.discover.outputs.any == 'true'
         env:
           PEPPY_INSTALLED: ${{ steps.peppy.outputs.peppy-version }}
         run: python3 .github/scripts/check-lockfiles.py
@@ -349,15 +392,12 @@ jobs:
       # The action exports the path of the script that run-rust-tests.py
       # sweeps the target dirs with.
       - name: Get the cargo target sweep
-        if: steps.discover.outputs.any == 'true'
         uses: Peppy-bot/peppy/.github/actions/cargo-target-sweep@dev
 
       - name: Run the selected Rust tests in their build containers
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/run-rust-tests.py
 
       - name: Run the selected Python tests in their build containers
-        if: steps.discover.outputs.any == 'true'
         run: python3 .github/scripts/run-python-tests.py
 
       - name: Prove CI tested the committed manifests and lockfiles
@@ -403,7 +443,7 @@ jobs:
   # when every job above succeeded or was skipped, so a red job blocks the
   # merge whichever job it ran in.
   test:
-    needs: [wait-for-peppy, check-index, python-syntax, javascript-typescript, discover-and-run, lockfile]
+    needs: [scope, wait-for-peppy, check-index, python-syntax, javascript-typescript, discover-and-run, lockfile]
     # Runs whatever happened above: on the default condition a failed or
     # cancelled job would leave this check unreported instead of red.
     if: always()
