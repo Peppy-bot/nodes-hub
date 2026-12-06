@@ -18,11 +18,13 @@
 #   or reads it. A secret of the repository or of the organization outside an
 #   environment has no such guard: a pull_request workflow of a branch reads it
 #   before any review.
-# - The agent and editor settings (.claude/, .mcp.json, .vscode and .zed, at
-#   any depth): .claude/ holds the hooks and the permissions of the agents,
-#   .mcp.json starts processes, .vscode can start MCP servers and run a task
-#   when a folder opens, and .zed holds the tool permissions of the agent of
-#   Zed, on the machine of each developer.
+# - The agent and editor settings (.claude/, .mcp.json, .vscode, .zed, .idea
+#   and .helix, at any depth): .claude/ holds the hooks and the permissions of
+#   the agents, .mcp.json starts processes, .vscode can start MCP servers and
+#   run a task when a folder opens, .zed holds the tool permissions of the
+#   agent of Zed, .idea holds the file watchers of the JetBrains IDEs, which
+#   run a program when a file changes, and .helix names the language servers
+#   that Helix starts, on the machine of each developer.
 # - /.opencodereview, a directory or a symbolic link, which gives the rules
 #   of each later review.
 #
@@ -59,4 +61,6 @@
 .mcp.json @Peppy-bot/peppy-super-admin
 .vscode @Peppy-bot/peppy-super-admin
 .zed @Peppy-bot/peppy-super-admin
+.idea @Peppy-bot/peppy-super-admin
+.helix @Peppy-bot/peppy-super-admin
 /.opencodereview @Peppy-bot/peppy-super-admin
