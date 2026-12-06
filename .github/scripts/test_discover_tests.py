@@ -196,6 +196,17 @@ class Select(unittest.TestCase):
                 self.assertEqual(selection.rust_projects, REPOSITORY.rust_projects)
                 self.assertTrue(selection.reaches_code)
 
+    def test_a_source_file_in_a_settings_directory_runs_everything(self):
+        """python-syntax and javascript-typescript read each tracked source
+        file, also in a directory of settings."""
+        for path in (".claude/hooks/check.py", ".github/tools/check.test.ts"):
+            with self.subTest(path=path):
+                selection = discovery.select(REPOSITORY, [".claude/settings.json", path])
+                self.assertEqual(selection.rust_projects, REPOSITORY.rust_projects)
+                self.assertEqual(selection.python_tests, REPOSITORY.python_tests)
+                self.assertTrue(selection.reaches_code)
+                self.assertIn(path, selection.scope)
+
     def test_a_file_of_a_deleted_project_runs_everything(self):
         """A diff with no rename detection names the old path of a moved or
         deleted file, which no project of the checkout holds any more."""
@@ -245,6 +256,17 @@ class IsMetadata(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertTrue(discovery.is_metadata(path))
+
+    def test_source_files_are_not_metadata_wherever_they_are(self):
+        for path in (
+            ".claude/hooks/check.py",
+            ".claude/hooks/check.test.ts",
+            ".vscode/tasks.mjs",
+            ".github/tools/report.cjs",
+            "docs/Example.PY",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(discovery.is_metadata(path))
 
     def test_files_that_a_build_or_a_check_can_read_are_not_metadata(self):
         for path in (

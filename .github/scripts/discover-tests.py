@@ -24,6 +24,12 @@ TEST_HARNESS = (
     ".github/actions/",
 )
 
+# The suffixes of the source files that a job reads at any path, also in a
+# directory of settings: `python-syntax` compiles each tracked Python file, and
+# `javascript-typescript` runs each tracked Node test with the modules that it
+# imports. Such a file is never metadata.
+SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+
 # The directories of review, agent and editor settings, at any depth.
 METADATA_DIRECTORIES = {".claude", ".opencodereview", ".vscode"}
 
@@ -135,11 +141,14 @@ def is_metadata(path: str) -> bool:
     """Whether a path that no project holds is a file that no build and no
     test reads.
 
-    Under .github, each file is metadata but the test harness: the code
+    A source file (see `SOURCE_SUFFIXES`) is not, wherever it is. Under
+    .github, each other file is metadata but the test harness: the code
     owners, the templates and the other workflows. Outside it, documentation,
     the licence and the review, agent and editor settings are. Each other
     file is not, so a file that no rule names puts every project in scope.
     """
+    if path.lower().endswith(SOURCE_SUFFIXES):
+        return False
     if path.startswith(".github/"):
         return not is_test_harness(path)
     parts = PurePosixPath(path).parts

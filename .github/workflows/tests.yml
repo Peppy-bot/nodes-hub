@@ -8,9 +8,10 @@ name: Tests
 # projects it touches, and anything it changes that no project holds (this
 # file, the scripts it runs, anything at the root) puts every project back in
 # scope. Metadata outside every project is the exception: the code owners,
-# the other workflows, the review, agent and editor settings, documentation
-# and the licence reach no project, and a pull request that changes them
-# alone runs no job but `lockfile` (see .github/scripts/discover-tests.py).
+# the other workflows, the review, agent and editor settings (but a source
+# file in them), documentation and the licence reach no project, and a pull
+# request that changes them alone runs no job but `lockfile` (see
+# .github/scripts/discover-tests.py).
 # Every project a run leaves out is named in its summary, so a scoped run
 # never reads as full coverage.
 #
@@ -142,8 +143,9 @@ jobs:
   # regenerates it. A stale index makes an item silently invisible to every
   # machine that consumes this repository, and none of those machines can fix
   # it. This job catches that on the branch of the person who caused it, so
-  # it runs on pull requests alone. It runs on every pull request rather than
-  # behind a path filter: a removal or a rename drifts the index just as an
+  # it runs on pull requests alone. It runs on every pull request that
+  # changes more than metadata (see the job `scope`) rather than behind a
+  # narrower path filter: a removal or a rename drifts the index just as an
   # addition does, and the check is a filesystem walk that costs seconds.
   #
   # peppy comes from the shared hub-ci-peppy action of the peppy repository,
