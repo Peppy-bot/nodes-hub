@@ -8,8 +8,8 @@ name: Tests
 # projects it touches, and anything it changes that no project holds (this
 # file, the scripts it runs, anything at the root) puts every project back in
 # scope. Metadata outside every project is the exception: the code owners,
-# the other workflows, the review, agent and editor settings (but a source
-# file in them), documentation and the licence reach no project, and a pull
+# the other workflows, the review, agent and editor settings (which no job
+# reads), documentation and the licence reach no project, and a pull
 # request that changes them alone runs no job but `lockfile` (see
 # .github/scripts/discover-tests.py).
 # Every project a run leaves out is named in its summary, so a scoped run

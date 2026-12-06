@@ -1,7 +1,19 @@
-"""The files of the checkout that git tracks."""
+"""The files of the checkout that git tracks, and the directories of settings
+that no job reads."""
 
 import os
+from pathlib import PurePosixPath
 import subprocess
+
+# The directories of review, agent and editor settings, at any depth. No job
+# builds, checks or tests a file in them, so a change of such a file reaches
+# no code (see `is_metadata` in discover-tests.py).
+SETTINGS_DIRECTORIES = frozenset({".claude", ".opencodereview", ".vscode"})
+
+
+def in_settings_directory(path) -> bool:
+    """Whether a directory of settings holds the file at *path*."""
+    return not SETTINGS_DIRECTORIES.isdisjoint(PurePosixPath(path).parts[:-1])
 
 
 def tracked_files(root, *patterns):

@@ -8,11 +8,13 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 
+from tracked_files import SETTINGS_DIRECTORIES
+
 
 EXCLUDED_DIRECTORIES = {
     ".git", ".github", ".peppy", "target", "node_modules", ".venv", "venv", "dist", "build",
     "__pycache__",
-}
+} | SETTINGS_DIRECTORIES
 
 # The files under .github that .github/workflows/tests.yml runs or reads: the
 # workflow, the lockfile that pins the commits of its actions, its scripts and
@@ -24,14 +26,11 @@ TEST_HARNESS = (
     ".github/actions/",
 )
 
-# The suffixes of the source files that a job reads at any path, also in a
-# directory of settings: `python-syntax` compiles each tracked Python file, and
+# The suffixes of the source files that a job reads under .github too:
+# `python-syntax` compiles each tracked Python file, and
 # `javascript-typescript` runs each tracked Node test with the modules that it
-# imports. Such a file is never metadata.
+# imports. Such a file under .github is never metadata.
 SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
-
-# The directories of review, agent and editor settings, at any depth.
-METADATA_DIRECTORIES = {".claude", ".opencodereview", ".vscode"}
 
 # The files that no build and no test reads, by their lowercase name: the
 # licence, the notice and the MCP settings of the agents. A Markdown file is
@@ -141,18 +140,17 @@ def is_metadata(path: str) -> bool:
     """Whether a path that no project holds is a file that no build and no
     test reads.
 
-    A source file (see `SOURCE_SUFFIXES`) is not, wherever it is. Under
-    .github, each other file is metadata but the test harness: the code
-    owners, the templates and the other workflows. Outside it, documentation,
-    the licence and the review, agent and editor settings are. Each other
-    file is not, so a file that no rule names puts every project in scope.
+    Under .github, each file is metadata but the test harness and the source
+    files (see `SOURCE_SUFFIXES`): the code owners, the templates and the
+    other workflows. Outside it, documentation, the licence and each file in
+    a directory of settings (see `SETTINGS_DIRECTORIES`), which no job reads,
+    are. Each other file is not, so a file that no rule names puts every
+    project in scope.
     """
-    if path.lower().endswith(SOURCE_SUFFIXES):
-        return False
     if path.startswith(".github/"):
-        return not is_test_harness(path)
+        return not (is_test_harness(path) or path.lower().endswith(SOURCE_SUFFIXES))
     parts = PurePosixPath(path).parts
-    if METADATA_DIRECTORIES.intersection(parts):
+    if SETTINGS_DIRECTORIES.intersection(parts):
         return True
     name = parts[-1].lower()
     return name.endswith(".md") or name in METADATA_FILES
