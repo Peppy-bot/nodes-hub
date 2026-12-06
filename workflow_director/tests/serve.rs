@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use peppygen::DEFAULT_FEEDBACK_BOUND;
 use peppygen::exposed_actions::director::locations::GoalTeachItem;
-use peppygen::fixtures::exposed_actions::director::{abort, locations, resume, run};
-use peppygen::fixtures::exposed_services::director::{confirm, robots, runs, status, suspend};
+use peppygen::fixtures::exposed_actions::director::{abort, jump_to_stage, locations, resume, run};
+use peppygen::fixtures::exposed_services::director::{
+    confirm, journal, robots, runs, status, suspend,
+};
 use serde_json::{Value, json};
 
 mod common;
@@ -429,6 +431,193 @@ async fn a_stopped_step_suspends_the_run_and_a_resume_closes_the_lease_and_runs_
     assert_eq!(lease_calls, ["open alpha", "close alpha"]);
     assert_eq!(*rig.arm.goals.lock().unwrap(), 3);
     assert!(rig.fleet.state.borrow().leases.is_empty());
+    rig.harness.shutdown().await
+}
+
+/// The goal of a jump of the run `run` to the stage `stage`.
+async fn jump(rig: &Rig, run: &str, stage: &str) -> peppygen::Result<jump_to_stage::GoalHandle> {
+    let request = jump_to_stage::GoalRequestData {
+        run: run.to_owned(),
+        stage: stage.to_owned(),
+    };
+    jump_to_stage::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, WIRE).await
+}
+
+/// The failure kind of a jump that the director refuses before it starts, with its message.
+async fn refused_jump(rig: &Rig, run: &str, stage: &str) -> peppygen::Result<(String, String)> {
+    let refused = jump(rig, run, stage).await?;
+    assert!(!refused.accepted);
+    let failure = refused.refusal.expect("a refused goal names its failure");
+    Ok((failure.kind.to_string(), failure.message))
+}
+
+/// A jump of a run that the director does not keep, or to a stage that its workflow does not have, is rejected; a
+/// jump of a run that is not suspended fails its precondition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jump_names_a_suspended_run_that_the_director_keeps_and_a_stage_of_its_workflow()
+-> peppygen::Result<()> {
+    let rig = Rig::start(Home::AtOnce).await?;
+    let goal = run_home(&rig).await?;
+    goal.get_result(WIRE).await?;
+    assert_eq!(
+        refused_jump(&rig, "r9", "home").await?,
+        ("rejected".to_owned(), "no run `r9`".to_owned())
+    );
+    let (kind, message) = refused_jump(&rig, "r1", "away").await?;
+    assert_eq!(kind, "rejected");
+    assert_eq!(
+        message,
+        "the workflow of the run `r1` has no stage `away`; its stages are `home`"
+    );
+    let (kind, message) = refused_jump(&rig, "r1", "home").await?;
+    assert_eq!(kind, "precondition_failed");
+    assert!(
+        message.ends_with("only a suspended run jumps to a stage; suspend it first"),
+        "{message}"
+    );
+    rig.harness.shutdown().await
+}
+
+/// A jump of a suspended run to its stage closes the lease of the robot, gives the end of the stage that it leaves
+/// and the start of the stage that it goes to, and runs the stage again with no second safe state, to the end of
+/// the run. The journal keeps the jump, and each event of the engine on the run clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jump_of_a_suspended_run_closes_the_lease_and_runs_its_stage_again()
+-> peppygen::Result<()> {
+    let rig = Rig::start(Home::StoppedFirst).await?;
+    let mut goal = run_home(&rig).await?;
+    feedback_of(&mut goal).await;
+    goal.get_result(WIRE).await?;
+    assert_eq!(
+        *rig.arm.goals.lock().unwrap(),
+        2,
+        "the step, then the safe state"
+    );
+    let mut jumping = jump(&rig, "r1", "home").await?;
+    assert!(jumping.accepted, "{:?}", jumping.refusal);
+    let mut feedback = Vec::new();
+    while let Ok(progress) = jumping.on_next_feedback().await {
+        feedback.push((progress.event, progress.step, progress.failure_kind));
+    }
+    let ended = jumping.get_result(WIRE).await?;
+    let jump_to_stage::ResultOutcome::Completed(result) = ended.outcome else {
+        panic!("{:?}", ended.outcome)
+    };
+    assert!(
+        result.result.contains("\"ending\":\"completed\""),
+        "{}",
+        result.result
+    );
+    let of_the_stage: Vec<(&str, &str, &str)> = feedback
+        .iter()
+        .filter(|(event, ..)| event.starts_with("stage_"))
+        .map(|(event, step, failure_kind)| (event.as_str(), step.as_str(), failure_kind.as_str()))
+        .collect();
+    assert_eq!(
+        of_the_stage,
+        [
+            ("stage_ends", "home", "run_suspended"),
+            ("stage_starts", "home", ""),
+            ("stage_ends", "home", ""),
+        ]
+    );
+    assert_eq!(
+        *rig.arm.goals.lock().unwrap(),
+        3,
+        "the step runs again, and no second safe state runs"
+    );
+    let calls = rig.fleet.calls();
+    let lease_calls: Vec<&str> = calls
+        .iter()
+        .map(String::as_str)
+        .filter(|call| call.starts_with("open") || call.starts_with("close"))
+        .collect();
+    assert_eq!(lease_calls, ["open alpha", "close alpha"]);
+
+    let kept = journal::poll(
+        &rig.harness,
+        &journal::RequestData {
+            run: "r1".to_owned(),
+        },
+        WIRE,
+    )
+    .await?;
+    let records: Vec<Value> = kept
+        .journal
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a record of the journal is JSON"))
+        .collect();
+    assert!(
+        records.iter().any(|record| record["type"] == "command"
+            && record["body"]["command"] == "jump_to_stage"
+            && record["body"]["stage"] == "home"),
+        "{}",
+        kept.journal
+    );
+    let events: Vec<(&str, u64)> = records
+        .iter()
+        .filter(|record| record["type"] == "event")
+        .map(|record| {
+            (
+                record["body"]["event"].as_str().unwrap_or_default(),
+                record["run_ns"]
+                    .as_u64()
+                    .expect("a record has its run time"),
+            )
+        })
+        .collect();
+    let of_the_engine = events
+        .iter()
+        .skip_while(|(event, _)| *event != "initialization_starts");
+    assert!(
+        of_the_engine.clone().all(|(_, run_ns)| *run_ns > 0),
+        "{events:?}"
+    );
+    let times: Vec<u64> = of_the_engine.map(|(_, run_ns)| *run_ns).collect();
+    assert!(times.is_sorted(), "{events:?}");
+    rig.harness.shutdown().await
+}
+
+/// A jump that the director refuses, here as the lease of the robot does not close, fails `run_suspended` with a
+/// message that names the jump and ends with the commands that resume and abort the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_jump_fails_run_suspended_and_the_run_stays_suspended() -> peppygen::Result<()> {
+    let rig = Rig::start(Home::StoppedFirst).await?;
+    let mut goal = run_home(&rig).await?;
+    feedback_of(&mut goal).await;
+    goal.get_result(WIRE).await?;
+    rig.fleet
+        .state
+        .send_modify(|state| state.close_refused = true);
+    let mut jumping = jump(&rig, "r1", "home").await?;
+    assert!(jumping.accepted, "{:?}", jumping.refusal);
+    while jumping.on_next_feedback().await.is_ok() {}
+    let ended = jumping.get_result(WIRE).await?;
+    let jump_to_stage::ResultOutcome::Failed(failure) = ended.outcome else {
+        panic!("{:?}", ended.outcome)
+    };
+    assert_eq!(failure.kind.to_string(), "run_suspended");
+    let director = director_instance(&rig);
+    let commands = format!(
+        "; to resume: `peppy node call {director} resume --set run=r1`; to abort: `peppy node call {director} abort --set run=r1`"
+    );
+    assert!(
+        failure
+            .message
+            .starts_with("the jump of `r1` to `home` was refused at ")
+            && failure.message.ends_with(&commands),
+        "{}",
+        failure.message
+    );
+    let kept = status::poll(
+        &rig.harness,
+        &status::RequestData {
+            run: "r1".to_owned(),
+        },
+        WIRE,
+    )
+    .await?;
+    assert_eq!(kept.state, "suspended");
     rig.harness.shutdown().await
 }
 

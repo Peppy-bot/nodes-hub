@@ -107,21 +107,29 @@ pub async fn first_tick(clock: &NodeClock) -> Result<(), String> {
 
 /// Fails each lane of `roles` with `clock_stopped` once the clock has given
 /// no tick for [`CLOCK_STOP`] while the run is running, and again after
-/// each new stop.
+/// each new stop. A stop that still stands once the phase of the run
+/// changed fails them again while the run runs: a run that suspended on the
+/// stop meets it again when a resume or a jump runs it.
 pub async fn watch_for_stops(
     mut ticks: watch::Receiver<u64>,
-    phase: watch::Receiver<Phase>,
+    mut phase: watch::Receiver<Phase>,
     roles: BTreeSet<Name>,
     commands: mpsc::UnboundedSender<RunCommand>,
 ) {
-    let mut stopped = false;
+    // The stop that stands failed the lanes in the phase that the run has.
+    let mut reported = false;
     loop {
         match tokio::time::timeout(CLOCK_STOP, ticks.changed()).await {
-            Ok(Ok(())) => stopped = false,
+            Ok(Ok(())) => reported = false,
             Ok(Err(_)) => return,
-            Err(_) if stopped || *phase.borrow() != Phase::Running => {}
             Err(_) => {
-                stopped = true;
+                if phase.has_changed().unwrap_or(false) {
+                    reported = false;
+                }
+                if reported || *phase.borrow_and_update() != Phase::Running {
+                    continue;
+                }
+                reported = true;
                 let message = format!(
                     "the simulation clock gave no tick for {} s of wall time",
                     CLOCK_STOP.as_secs()
@@ -145,6 +153,8 @@ pub async fn watch_for_stops(
 
 #[cfg(test)]
 mod tests {
+    use workflow_documents::result::Suspension;
+
     use super::*;
     use crate::testing::name;
 
@@ -201,6 +211,44 @@ mod tests {
         assert!(
             faults(&mut sent).is_empty(),
             "a run that does not run has no stopped clock"
+        );
+
+        drop(ticks);
+        watching.await.unwrap();
+    }
+
+    /// A stop that still stands when the run suspended and runs again, here
+    /// within one bound of the clock, fails each lane again, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_stands_fails_the_lanes_again_once_the_run_runs_again() {
+        let (ticks, ticks_rx) = watch::channel(1u64);
+        let (phase, phase_rx) = watch::channel(Phase::Running);
+        let (commands, mut sent) = mpsc::unbounded_channel();
+        let roles = BTreeSet::from([name("left"), name("right")]);
+        let stopped = || {
+            ["left", "right"]
+                .map(|role| (role.to_owned(), "clock_stopped".to_owned()))
+                .to_vec()
+        };
+        let watching = tokio::spawn(watch_for_stops(ticks_rx, phase_rx, roles, commands));
+        let second = Duration::from_secs(1);
+
+        tokio::time::sleep(CLOCK_STOP + second).await;
+        assert_eq!(faults(&mut sent), stopped());
+        let suspension = Suspension {
+            lanes: Vec::new(),
+            incidents: Vec::new(),
+            resume_refusal: None,
+        };
+        phase.send_replace(Phase::Suspended(suspension));
+        tokio::time::sleep(second).await;
+        phase.send_replace(Phase::Running);
+        tokio::time::sleep(CLOCK_STOP).await;
+        assert_eq!(faults(&mut sent), stopped(), "the jump meets the stop");
+        tokio::time::sleep(3 * CLOCK_STOP).await;
+        assert!(
+            faults(&mut sent).is_empty(),
+            "one stop fails each lane once a phase"
         );
 
         drop(ticks);

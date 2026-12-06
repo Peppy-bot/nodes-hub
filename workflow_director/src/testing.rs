@@ -108,6 +108,15 @@ const PERCEPTION_PIN: &str = "22222222222222222222222222222222222222222222222222
 /// The contract of the locations a skill knows, as the hub gives it, and its pin.
 const TEST_LOCATIONS: &str = include_str!("../tests/fixtures/locations.json5");
 pub const LOCATIONS_PIN: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+/// The contracts of the reset of the robots, as the hub gives them, and
+/// their pins.
+const ITEM_MANIPULATION: &str = include_str!("../tests/fixtures/item_manipulation.json5");
+const ITEM_MANIPULATION_PIN: &str =
+    "6666666666666666666666666666666666666666666666666666666666666666";
+const POSTURES: &str = include_str!("../tests/fixtures/postures.json5");
+const POSTURES_PIN: &str = "7777777777777777777777777777777777777777777777777777777777777777";
+const BRAIN_MODEL: &str = include_str!("../tests/fixtures/brain_model.json5");
+const BRAIN_MODEL_PIN: &str = "8888888888888888888888888888888888888888888888888888888888888888";
 const CORE: &str = "core";
 /// The links of each robot of the tests, as its URDF names them: its robot
 /// frame first.
@@ -139,12 +148,6 @@ fn instance_of(robot: &str) -> String {
 /// A simulated, running robot that implements both test contracts on one
 /// instance.
 pub fn robot(name: &str) -> Robot {
-    let contract = |contract: &str, sha256: &str| RobotContract {
-        name: contract.to_owned(),
-        tag: "v1".to_owned(),
-        sha256: sha256.to_owned(),
-        instances: vec!["brain".to_owned()],
-    };
     Robot {
         name: name.to_owned(),
         core_node: CORE.to_owned(),
@@ -158,11 +161,33 @@ pub fn robot(name: &str) -> Robot {
             core_node: CORE.to_owned(),
         }],
         contracts: vec![
-            contract("test_arm", ARM_PIN),
-            contract("test_perception", PERCEPTION_PIN),
-            contract("locations", LOCATIONS_PIN),
+            on_the_brain("test_arm", ARM_PIN),
+            on_the_brain("test_perception", PERCEPTION_PIN),
+            on_the_brain("locations", LOCATIONS_PIN),
         ],
     }
+}
+
+/// The entry of `contract:v1` at `sha256`, served by the instance `brain`.
+fn on_the_brain(contract: &str, sha256: &str) -> RobotContract {
+    RobotContract {
+        name: contract.to_owned(),
+        tag: "v1".to_owned(),
+        sha256: sha256.to_owned(),
+        instances: vec!["brain".to_owned()],
+    }
+}
+
+/// [`robot`] `name`, whose instance `brain` also serves the contracts of
+/// the reset: item_manipulation:v1, postures:v1 and brain_model:v1.
+pub fn robot_with_a_reset(name: &str) -> Robot {
+    let mut robot = robot(name);
+    robot.contracts.extend([
+        on_the_brain("item_manipulation", ITEM_MANIPULATION_PIN),
+        on_the_brain("postures", POSTURES_PIN),
+        on_the_brain("brain_model", BRAIN_MODEL_PIN),
+    ]);
+    robot
 }
 
 /// A snapshot of a fleet of `robots`.
@@ -171,6 +196,9 @@ pub fn snapshot(robots: Vec<Robot>) -> Snapshot {
         (ARM_PIN, TEST_ARM),
         (PERCEPTION_PIN, TEST_PERCEPTION),
         (LOCATIONS_PIN, TEST_LOCATIONS),
+        (ITEM_MANIPULATION_PIN, ITEM_MANIPULATION),
+        (POSTURES_PIN, POSTURES),
+        (BRAIN_MODEL_PIN, BRAIN_MODEL),
     ]
     .into_iter()
     .map(|(pin, document)| {
@@ -228,6 +256,39 @@ pub fn plan(workflow: &Json, attendance: Attendance) -> Plan {
 /// The plan of `workflow` on the fleet of `snapshot`, with each role bound
 /// to the robot of its name, in a run of `attendance`.
 pub fn plan_on(workflow: &Json, attendance: Attendance, snapshot: &Snapshot) -> Plan {
+    plan_starting_at(workflow, attendance, snapshot, None)
+}
+
+/// The plan of `workflow` on robots with the contracts of the reset
+/// ([`robot_with_a_reset`]), each role bound to the robot of its name, in a
+/// run of `attendance` that starts at the stage `start_stage`, when given.
+pub fn plan_with_a_reset(
+    workflow: &Json,
+    attendance: Attendance,
+    start_stage: Option<&str>,
+) -> Plan {
+    let roles: Vec<Robot> = self::workflow(workflow)
+        .roles
+        .keys()
+        .map(|role| robot_with_a_reset(role.as_str()))
+        .collect();
+    plan_starting_at(
+        workflow,
+        attendance,
+        &snapshot(roles),
+        start_stage.map(name),
+    )
+}
+
+/// The plan of `workflow` on the fleet of `snapshot`, with each role bound
+/// to the robot of its name, in a run of `attendance` that starts at
+/// `start_stage`, when given.
+pub fn plan_starting_at(
+    workflow: &Json,
+    attendance: Attendance,
+    snapshot: &Snapshot,
+    start_stage: Option<Name>,
+) -> Plan {
     let workflow = self::workflow(workflow);
     let binding: BTreeMap<Name, RobotName> = workflow
         .roles
@@ -242,6 +303,7 @@ pub fn plan_on(workflow: &Json, attendance: Attendance, snapshot: &Snapshot) -> 
         cancel_timeout: Duration::from_secs(10),
         watch: Default::default(),
         of_a_trial: false,
+        start_stage,
     };
     checker::plan(Arc::new(workflow), snapshot, &allowed(), &binding, choices)
         .unwrap_or_else(|errors| panic!("the workflow does not hold: {errors:#?}"))

@@ -881,6 +881,7 @@ impl Director {
             cancel_timeout: self.config.cancel_timeout,
             watch: Watch::of(&run_settings, Some(&validation)),
             of_a_trial: true,
+            start_stage: None,
         };
         let plan = checker::plan(
             Arc::clone(&workflow),

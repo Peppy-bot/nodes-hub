@@ -24,7 +24,7 @@ use crate::config::AllowedContracts;
 use crate::contract::{ContractShape, Field, FieldKind, Format, Member};
 use crate::engine::plan::{
     BoundArg, BoundCall, BoundObservation, BoundRole, CallSite, MemberKind, MonitorPlan,
-    ObservationRead, Plan, Producer, SkillLocations, Target, Watch,
+    ObservationRead, Plan, Producer, ResetCalls, SkillLocations, Target, Watch,
 };
 use crate::fleet::{LOCATIONS, Robot, Snapshot};
 use crate::frames::{self, Crossing, FrameOfValues, Holder, Holding, Placed};
@@ -38,7 +38,18 @@ pub struct RunChoices<'a> {
     pub cancel_timeout: std::time::Duration,
     pub watch: Watch,
     pub of_a_trial: bool,
+    /// The stage that the run starts at after a reset of its robots, which
+    /// the settings of the run checked against its workflow.
+    pub start_stage: Option<Name>,
 }
+
+/// The contract whose get_state tells whether a gripper holds an item, the
+/// first call of the reset.
+pub const ITEM_MANIPULATION: (&str, &str) = ("item_manipulation", "v1");
+/// The contract whose move_to_ready brings an arm to its ready posture.
+pub const POSTURES: (&str, &str) = ("postures", "v1");
+/// The contract whose forget clears what the brain of a robot perceived.
+pub const BRAIN_MODEL: (&str, &str) = ("brain_model", "v1");
 
 /// Where each name of a role comes from: the role whose call or
 /// observation gives it, the producer of the result or the observation, the
@@ -1783,6 +1794,10 @@ pub fn plan(
             )
         })
         .collect();
+    let reset = reset_calls(snapshot, &roles);
+    let start_stage = choices
+        .start_stage
+        .and_then(|stage| workflow.stage_index(stage.as_str()));
     Ok(Plan {
         attendance: choices.attendance,
         confirmed: choices.confirmed,
@@ -1798,7 +1813,99 @@ pub fn plan(
         watch: choices.watch,
         of_a_trial: choices.of_a_trial,
         reads_links: checker.reads_links,
+        start_stage,
+        reset,
         workflow,
+    })
+}
+
+/// The calls of the reset of the robots of `roles`, from the contracts of
+/// each robot in the listing of `snapshot`, allowed or not.
+fn reset_calls(snapshot: &Snapshot, roles: &BTreeMap<Name, BoundRole>) -> ResetCalls {
+    let mut reset = ResetCalls::default();
+    let ResetCalls {
+        get_state,
+        move_to_ready,
+        forget,
+        unresolved,
+    } = &mut reset;
+    let robots: Vec<(&Name, &Robot)> = roles
+        .iter()
+        .filter_map(|(role, bound)| Some((role, snapshot.fleet.robots.get(bound.robot.as_str())?)))
+        .collect();
+    let calls = [
+        (
+            ITEM_MANIPULATION,
+            "get_state",
+            MemberKind::Service,
+            get_state,
+        ),
+        (POSTURES, "move_to_ready", MemberKind::Action, move_to_ready),
+        (BRAIN_MODEL, "forget", MemberKind::Service, forget),
+    ];
+    for (contract, member, kind, targets) in calls {
+        for (role, robot) in &robots {
+            for instance in robot.instances_of(contract.0, contract.1) {
+                match reset_target(snapshot, role, robot, contract, member, kind, instance) {
+                    Ok(target) => targets.push(target),
+                    Err(missing) => unresolved.push(missing),
+                }
+            }
+        }
+    }
+    reset
+}
+
+/// The target of the call `member` of the reset on `instance`, an instance
+/// of `contract` of `robot`, the robot of `role`; or why it has none.
+fn reset_target(
+    snapshot: &Snapshot,
+    role: &Name,
+    robot: &Robot,
+    (name, tag): (&str, &str),
+    member: &str,
+    kind: MemberKind,
+    instance: &crate::fleet::Instance,
+) -> Result<Target, Located> {
+    let unresolved = |message: String| Located {
+        at: role.to_string(),
+        message,
+    };
+    let shape = robot
+        .pin_of(name, tag, &instance.name)
+        .and_then(|pin| snapshot.contracts.get(&pin.sha256))
+        .ok_or_else(|| {
+            unresolved(format!(
+                "the document of `{name}:{tag}` of `{}` did not read, so the reset cannot call `{member}` on `{}`",
+                robot.name, instance.name
+            ))
+        })?;
+    let found = shape
+        .members
+        .get(member)
+        .filter(|found| found.kind == kind)
+        .ok_or_else(|| {
+            unresolved(format!(
+                "`{name}:{tag}` of `{}` has no {} `{member}` for the reset",
+                robot.name,
+                match kind {
+                    MemberKind::Service => "service",
+                    MemberKind::Action => "action",
+                }
+            ))
+        })?;
+    Ok(Target {
+        role: role.clone(),
+        contract: shape.name_tag(),
+        sha256: shape.sha256.clone(),
+        member: Name::parse(member).expect("a member of the reset is a name"),
+        kind,
+        producer: Producer {
+            core_node: instance.core_node.clone(),
+            instance: instance.instance.clone(),
+        },
+        moves_robot: found.marks.contains(MOVES_ROBOT),
+        activity: None,
     })
 }
 
