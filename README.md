@@ -142,3 +142,5 @@ scripts/relock.sh
 It syncs every node that locks something, refreshes each `Cargo.lock` and `uv.lock` against the
 interfaces it just generated, and prints what to commit. Only what the manifests now demand moves:
 every version the committed lockfile still satisfies stays where it is.
+
+<!-- A comment of the demonstration of FRAMEWORK-367: a change of metadata alone. -->

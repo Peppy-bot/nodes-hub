@@ -33,3 +33,4 @@
 .claude @Peppy-bot/peppy-super-admin
 .mcp.json @Peppy-bot/peppy-super-admin
 /.opencodereview/ @Peppy-bot/peppy-super-admin
+# A comment of the demonstration of FRAMEWORK-367: a change of metadata alone.
