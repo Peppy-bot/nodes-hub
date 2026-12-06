@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Compile every tracked Python file without importing runtime dependencies."""
+"""Compile every tracked Python file outside the directories of settings,
+without importing runtime dependencies."""
 
 import sys
 import traceback
 from pathlib import Path
 
-from tracked_files import tracked_files
+from tracked_files import in_settings_directory, tracked_files
 
 
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
-    files = tracked_files(root, "*.py")
+    files = [
+        filename for filename in tracked_files(root, "*.py")
+        if not in_settings_directory(filename)
+    ]
     failures = 0
     for filename in files:
         try:

@@ -8,11 +8,34 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 
+from tracked_files import SETTINGS_DIRECTORIES
+
 
 EXCLUDED_DIRECTORIES = {
     ".git", ".github", ".peppy", "target", "node_modules", ".venv", "venv", "dist", "build",
     "__pycache__",
-}
+} | SETTINGS_DIRECTORIES
+
+# The files under .github that .github/workflows/tests.yml runs or reads: the
+# workflow, the lockfile that pins the commits of its actions, its scripts and
+# the local actions. A name that ends with `/` is a directory.
+TEST_HARNESS = (
+    ".github/workflows/tests.yml",
+    ".github/workflows/actions.lock",
+    ".github/scripts/",
+    ".github/actions/",
+)
+
+# The suffixes of the source files that a job reads under .github too:
+# `python-syntax` compiles each tracked Python file, and
+# `javascript-typescript` runs each tracked Node test with the modules that it
+# imports. Such a file under .github is never metadata.
+SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+
+# The files that no build and no test reads, by their lowercase name: the
+# licence, the notice and the MCP settings of the agents. A Markdown file is
+# metadata too. `.gitignore` is not: `peppy repo index` reads it.
+METADATA_FILES = {"license", "license.txt", "notice", "notice.txt", ".mcp.json"}
 
 
 @dataclass(frozen=True)
@@ -32,11 +55,16 @@ class Inventory:
 
 @dataclass(frozen=True)
 class Selection:
-    """What this run tests, and the sentence its summary opens with."""
+    """What this run tests, and the sentence its summary opens with.
+
+    `reaches_code` is false when the change touches metadata alone: then no
+    job of the workflow that builds, tests or indexes the repository runs.
+    """
 
     scope: str
     rust_projects: list[str]
     python_tests: list[str]
+    reaches_code: bool = True
 
 
 def fail_walk(error: OSError) -> None:
@@ -100,6 +128,34 @@ def owning_project(path: str, projects: set[str]) -> str | None:
         candidate = candidate.parent
 
 
+def is_test_harness(path: str) -> bool:
+    """Whether the test workflow runs or reads the file at `path`."""
+    return any(
+        path.startswith(entry) if entry.endswith("/") else path == entry
+        for entry in TEST_HARNESS
+    )
+
+
+def is_metadata(path: str) -> bool:
+    """Whether a path that no project holds is a file that no build and no
+    test reads.
+
+    Under .github, each file is metadata but the test harness and the source
+    files (see `SOURCE_SUFFIXES`): the code owners, the templates and the
+    other workflows. Outside it, documentation, the licence and each file in
+    a directory of settings (see `SETTINGS_DIRECTORIES`), which no job reads,
+    are. Each other file is not, so a file that no rule names puts every
+    project in scope.
+    """
+    if path.startswith(".github/"):
+        return not (is_test_harness(path) or path.lower().endswith(SOURCE_SUFFIXES))
+    parts = PurePosixPath(path).parts
+    if SETTINGS_DIRECTORIES.intersection(parts):
+        return True
+    name = parts[-1].lower()
+    return name.endswith(".md") or name in METADATA_FILES
+
+
 def changed_files() -> list[str] | None:
     """The paths a pull request touches, or `None` when this run covers
     everything.
@@ -107,6 +163,8 @@ def changed_files() -> list[str] | None:
     Only a pull request has a base to compare against; a push to main has none.
     A diff that fails and a diff that comes back empty read the same way, since
     a run that cannot tell what changed is a run that has to cover all of it.
+    With no rename detection, a moved or deleted file counts at its old path
+    too.
     """
     if os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
         return None
@@ -114,7 +172,7 @@ def changed_files() -> list[str] | None:
     if not base:
         return None
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
+        ["git", "diff", "--no-renames", "--name-only", f"{base}...HEAD"],
         capture_output=True,
         text=True,
     )
@@ -135,10 +193,10 @@ def everything(inventory: Inventory, scope: str) -> Selection:
 def select(inventory: Inventory, changed: list[str] | None) -> Selection:
     """Narrow the inventory to the projects a change reaches.
 
-    A path no project holds reaches all of them: the workflow itself, the
-    scripts it runs, anything at the root. Markdown is the exception, since
-    nothing builds or tests it, so documentation outside every project is
-    passed over rather than escalated.
+    A path no project holds reaches all of them: the test workflow, the
+    scripts it runs, anything at the root. Metadata is the exception (see
+    `is_metadata`), since nothing builds or tests it, so it is passed over
+    rather than escalated.
     """
     if changed is None:
         return everything(inventory, "every project")
@@ -150,15 +208,16 @@ def select(inventory: Inventory, changed: list[str] | None) -> Selection:
         if project:
             reached.add(project)
             continue
-        if path.lower().endswith(".md"):
+        if is_metadata(path):
             continue
         return everything(inventory, f"every project ({path} belongs to none of them)")
 
     if not reached:
         return Selection(
-            "nothing: this pull request only changes documentation outside every project",
+            "nothing: this pull request only changes metadata outside every project",
             [],
             [],
+            reaches_code=False,
         )
     return Selection(
         scope="the projects this pull request touches",
@@ -225,8 +284,9 @@ def main() -> int:
     write_lines(output_dir / "sync-dirs.txt", sync_projects)
 
     any_tests = "true" if selection.rust_projects or selection.python_tests else "false"
+    reaches_code = "true" if selection.reaches_code else "false"
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-        output.write(f"any={any_tests}\n")
+        output.write(f"any={any_tests}\ncode={reaches_code}\n")
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
         summary.write(f"Running {selection.scope}.\n")
         for title, paths in (

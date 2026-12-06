@@ -6,10 +6,13 @@ from pathlib import Path
 import subprocess
 import sys
 
+from tracked_files import SETTINGS_DIRECTORIES
 
+
+# Build output, installed packages and the directories of settings.
 EXCLUDED_DIRECTORIES = {
     "node_modules", ".peppy", "target", "dist", "build", ".venv", "venv",
-}
+} | SETTINGS_DIRECTORIES
 TEST_PATTERNS = [
     ":(glob)**/*.test.[jt]s",
     ":(glob)**/*.test.[cm][jt]s",
