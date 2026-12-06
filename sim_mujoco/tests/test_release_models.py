@@ -16,8 +16,9 @@ import numpy as np
 import pytest
 import robot_description_py
 from control_core_py.geometry import normalized, rotation_of
-from entries import placement_at, staged_release
+from entries import lift_tracking_m, placement_at, staged_release
 from sim_robot_core.cameras import camera_pose
+from sim_robot_core.position_servo import position_servo
 from sim_robot_core.setpoints import JointSetpoint
 from bridge_fakes import FakeIO
 
@@ -324,12 +325,8 @@ class TestTheBotshareBase:
         assert {"india", "india/left_wheel_joint", "alpha/openarm_left_joint1"} <= joints
 
 
-# The lift's tracking bound: a critically damped servo lags a ramp at the
-# lift's top speed by a millimeter without its velocity fed forward, and the
-# servo writes that feedforward.
-LIFT_TRACKING_M = 0.001
 # How long the carriage stands at each end of the stroke once the stream
-# ends there.
+# ends there, and at the bottom with no setpoint before the first stroke.
 LIFT_HOLD_S = 1.0
 
 
@@ -360,20 +357,28 @@ class TestTheBotshareOpenArmPlatform:
 
     def test_its_carriage_tracks_its_stroke_up_and_back_and_stands_at_each_end(self):
         """The release's servo on the slide, with the carried weight on the
-        slide, follows the lift's whole stroke at its top speed within the
-        tracking bound at every step, up and back down, and stands at each
-        end."""
+        slide, follows the lift's whole stroke at its top speed within the lag
+        it shows as a stroke starts from rest (about 0.18 mm) at every step,
+        up and back down, and stands at each end. The platform first stands
+        at the bottom for LIFT_HOLD_S with no setpoint, its servo holding the
+        slide: its body rises off its spawn in its first steps, and the
+        carriage sinks while the column climbs."""
         io = FakeIO()
         known, compiled, data, bridge = _bridged("botshare_openarm_v2", io)
         lift = known.entry.lift
-        joint = compiled.joint(f"{ROBOT}/{lift.joint}").qposadr[0]
+        slide = compiled.joint(f"{ROBOT}/{lift.joint}")
+        joint = slide.qposadr[0]
+        servo = position_servo(compiled, slide.name, slide.id, lift.max_effort)
+        tracking_m = lift_tracking_m(servo.kv / servo.kp, lift.max_velocity)
 
+        for _ in range(math.ceil(LIFT_HOLD_S / float(compiled.opt.timestep))):
+            bridge.step()
         up = self._stroke(io, compiled, data, bridge, lift, lift.lower, lift.upper)
         top = float(data.qpos[joint])
         down = self._stroke(io, compiled, data, bridge, lift, lift.upper, lift.lower)
 
-        assert max(up) <= LIFT_TRACKING_M
-        assert top == pytest.approx(lift.upper, abs=LIFT_TRACKING_M)
-        assert max(down) <= LIFT_TRACKING_M
-        assert float(data.qpos[joint]) == pytest.approx(lift.lower, abs=LIFT_TRACKING_M)
+        assert max(up) <= tracking_m
+        assert top == pytest.approx(lift.upper, abs=tracking_m)
+        assert max(down) <= tracking_m
+        assert float(data.qpos[joint]) == pytest.approx(lift.lower, abs=tracking_m)
 

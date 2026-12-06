@@ -110,7 +110,7 @@ class _RobotLimbs:
         self.lift = (
             None
             if lift is None
-            else MujocoLiftDrive(model, data, self.scene_name(lift.joint), lift.max_effort)
+            else MujocoLiftDrive(model, data, self.scene_name(lift.joint), lift)
         )
         # The command the lift's servo ran on the last step this scene took,
         # none before its first: the target starts where the slide stands.

@@ -2,10 +2,12 @@
 robot (its arms, its grippers with where each finger closes and opens, its
 base, its lift, its cameras, its lidars and its start posture), and what the release
 of Waldo's catalogue gives its MuJoCo model, written out for a fake robot of
-a test; and where a test stands a robot."""
+a test; where a test stands a robot; and how closely a lift's carriage
+tracks its servo."""
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -88,6 +90,15 @@ def entry(
         base=Base(name=BASE_NAME, wheels=tuple(wheels)) if wheels else None,
         lift=lift,
     )
+
+
+def lift_tracking_m(kv_over_kp: float, max_velocity: float) -> float:
+    """How far a lift's carriage may stand from its servo's target (m) on a
+    stroke at `max_velocity`, the servo's kv / kp `kv_over_kp`: a critically
+    damped servo fed forward lags a stroke from rest by v t exp(-omega t), at
+    most v / (e omega) one 1/omega in, which is kv / kp times v over 2e as kv
+    is 2 sqrt(kp m)."""
+    return kv_over_kp * max_velocity / (2.0 * math.e)
 
 
 def placement_at(x: float, y: float = 0.0, z: float = 0.0, yaw: float = 0.0) -> Pose:

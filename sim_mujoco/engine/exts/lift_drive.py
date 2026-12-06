@@ -10,11 +10,13 @@ The slide carries the weight of what it lifts as a joint force on its
 degree of freedom (`qfrc_applied`): the mass of the slide's body and every
 body below it, less what MuJoCo's gravity compensation of the scene takes off
 each of them, against gravity's pull along the slide's axis as it stands in
-world. The servo then carries none of it, its target stays within its
-control range at the top of the travel, and the reaction stands on the body
-the slide hangs from, the column, which the wheels carry. `setup` refuses a
-lift whose MJCF does not run its slide so, naming the joint and what its MJCF
-needs.
+world. The servo then carries none of it, so the carriage stands on the
+servo's target, and the reaction stands on the body the slide hangs from, the
+column, which the wheels carry. The slide's control range is its travel
+widened by kv/kp × the top speed, so the feedforward reaches both ends:
+`setup` sets it on the compiled model, whose every control MuJoCo clips to
+it. `setup` refuses a lift whose MJCF does not run its slide so, naming the
+joint and what its MJCF needs.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from __future__ import annotations
 import logging
 
 import numpy as np
+from sim_robot_core.models import Lift
 from sim_robot_core.position_servo import position_servo
 from sim_robot_core.setpoints import LiftCommand
 
@@ -29,14 +32,14 @@ logger = logging.getLogger(__name__)
 
 
 class MujocoLiftDrive:
-    """Drives the slide of one robot's lift, by the joint's name in the
-    scene, its servo capped at `effort`, the lift's largest force (N)."""
+    """Drives the slide of `lift`, one robot's lift, by `joint`, the slide's
+    name in the scene."""
 
-    def __init__(self, model, data, joint: str, effort: float) -> None:
+    def __init__(self, model, data, joint: str, lift: Lift) -> None:
         self._model = model
         self._data = data
         self._joint = joint
-        self._effort = effort
+        self._lift = lift
         self._joint_id = -1
         self._qpos = -1
         self._dof = -1
@@ -49,8 +52,9 @@ class MujocoLiftDrive:
     def setup(self) -> None:
         """Resolves the slide and its servo: a slide joint that one position
         servo of gear 1 drives, capped at the lift's effort. Anything else raises
-        RuntimeError naming the joint and what its MJCF needs. The slide
-        carries its weight from here on (`carry_weight`)."""
+        RuntimeError naming the joint and what its MJCF needs. The servo's
+        control range is the slide's travel widened by kv/kp × the top speed
+        from here on, and the slide carries its weight (`carry_weight`)."""
         import mujoco  # pylint: disable=E0401,C0415
 
         model = self._model
@@ -61,7 +65,7 @@ class MujocoLiftDrive:
         if int(model.jnt_type[joint]) != int(mujoco.mjtJoint.mjJNT_SLIDE):
             raise RuntimeError(f"{where} is not a slide: a lift moves on one")
         try:
-            servo = position_servo(model, self._joint, joint, self._effort)
+            servo = position_servo(model, self._joint, joint, self._lift.max_effort)
         except ValueError as refusal:
             raise RuntimeError(str(refusal)) from refusal
         if servo is None:
@@ -74,6 +78,8 @@ class MujocoLiftDrive:
         self._dof = int(model.jnt_dofadr[joint])
         self._actuator = servo.actuator
         self._kv_over_kp = servo.kv / servo.kp
+        reach = self._kv_over_kp * self._lift.max_velocity
+        model.actuator_ctrlrange[servo.actuator] = (self._lift.lower - reach, self._lift.upper + reach)
         self._carried_kg = self._carried_mass(int(model.jnt_bodyid[joint]))
         self.carry_weight()
         logger.info(

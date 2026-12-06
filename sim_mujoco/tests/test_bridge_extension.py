@@ -29,11 +29,12 @@ from entries import (
     camera,
     entry,
     known as known_model,
+    lift_tracking_m,
     placement_at,
 )
 from sim_robot_core import rate_loop
 from sim_robot_core.models import Arm, Lift, ModelEntry
-from sim_robot_core.setpoints import MAX_VALUE, GripperSetpoint, JointSetpoint
+from sim_robot_core.setpoints import MAX_VALUE, GripperSetpoint, JointSetpoint, LiftCommand
 from bridge_fakes import FakeIO
 
 import runtime_fakes  # noqa: F401  pylint: disable=W0611  (installs the runtime the bridge imports)
@@ -846,7 +847,8 @@ _LIFT_TOP_SPEED_M_S = 0.018
 _CARRIED_KG = 2.5
 _LIFT_KP = 1000.0
 _LIFT_KV = 2.0 * math.sqrt(_LIFT_KP * _CARRIED_KG)
-_LIFT_TRACKING_M = 0.001
+# About 0.33 mm.
+_LIFT_TRACKING_M = lift_tracking_m(_LIFT_KV / _LIFT_KP, _LIFT_TOP_SPEED_M_S)
 # The gains of a servo whose kv / kp, 1e12 s, carries the feedforward of the
 # lift's top speed to a control of 1.8e10, past MAX_VALUE.
 _OVERFED_KP = 1e-3
@@ -969,10 +971,32 @@ class TestALift:
             target + _LIFT_KV / _LIFT_KP * _LIFT_TOP_SPEED_M_S
         )
 
-    def test_the_carriage_tracks_a_stroke_within_a_millimeter_and_stands_at_its_end(self):
+    def test_the_feedforward_of_the_top_speed_reaches_the_servo_at_both_ends_of_the_travel(self):
+        """The slide's control range is its travel widened by kv/kp × the top
+        speed, its MJCF's range the travel alone: at each end of the travel, a
+        command there moving outward at the top speed reaches the servo
+        whole, which pushes with kv times the top speed."""
+        model, data, _, bridge = _lifted()
+        drive = bridge._limbs[ROBOT].lift  # pylint: disable=W0212
+        actuator = model.actuator(f"{ROBOT}/lift_joint").id
+        joint = model.joint(f"{ROBOT}/lift_joint")
+        reach = _LIFT_KV / _LIFT_KP * _LIFT_TOP_SPEED_M_S
+
+        assert list(model.actuator_ctrlrange[actuator]) == pytest.approx([-reach, _LIFT_TRAVEL_M + reach])
+        for end, velocity in ((0.0, -_LIFT_TOP_SPEED_M_S), (_LIFT_TRAVEL_M, _LIFT_TOP_SPEED_M_S)):
+            data.qpos[joint.qposadr[0]] = end
+            data.qvel[joint.dofadr[0]] = 0.0
+            for index, control in drive.controls(LiftCommand(target=end, velocity=velocity)).items():
+                data.ctrl[index] = control
+            mujoco.mj_forward(model, data)
+
+            assert data.actuator_force[actuator] == pytest.approx(_LIFT_KV * velocity)
+
+    def test_the_carriage_tracks_a_stroke_within_its_servos_lag_from_rest_and_stands_at_its_end(self):
         """A leader streams the stroke at the lift's top speed, its velocity
         with it, and then the end at rest: the carriage follows the slewed
-        target within a millimeter at every step, and stands at the end."""
+        target within the lag its servo shows as a stroke starts from rest at
+        every step, and stands at the end."""
         io = FakeIO()
         model, data, _, bridge = _lifted(io)
         timestep = float(model.opt.timestep)
