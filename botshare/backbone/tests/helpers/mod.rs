@@ -159,12 +159,9 @@ impl Rig {
     /// `wheels` once the rig reports them.
     pub async fn boot(wheels: [f64; 2]) -> Self {
         let rig = Self::boot_unnamed(wheels).await;
-        name_model(&rig.identity, MODEL)
+        identify_as(&rig.identity, MODEL)
             .await
-            .expect("the node asks for the robot's model");
-        serve_description(&rig.identity, MODEL, None)
-            .await
-            .expect("the node asks for the robot's description");
+            .expect("the node asks for the robot's model and its description");
         rig.ready.store(true, Ordering::SeqCst);
         rig
     }

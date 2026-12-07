@@ -24,8 +24,8 @@ use node_test_support::{ANSWER_BUDGET, ns, within};
 
 use helpers::{
     ANCHOR_BOUND_RAD, BaseState, DT, MODEL, REPORTING_SILENT_STEPS, Rig, START_NS, STEP_NS,
-    WHEEL_LINKS, WHEEL_RADIUS_M, WHEEL_SEPARATION_M, drive_goal, forward_speed, move_goal,
-    name_model, serve_description, target, turn_rate, velocity,
+    WHEEL_LINKS, WHEEL_RADIUS_M, WHEEL_SEPARATION_M, drive_goal, forward_speed, identify_as,
+    move_goal, name_model, serve_description, target, turn_rate, velocity,
 };
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::base_state::describe_base;
@@ -1938,12 +1938,9 @@ async fn drive_states_carry_the_limits_describe_base_answers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_base_describes_itself_before_the_robot_is_ready_and_runs_once_it_is() {
     let mut rig = Rig::boot_unnamed([0.0, 0.0]).await;
-    name_model(&rig.identity, MODEL)
+    identify_as(&rig.identity, MODEL)
         .await
-        .expect("the node asks for the robot's model");
-    serve_description(&rig.identity, MODEL, None)
-        .await
-        .expect("the node asks for the robot's description");
+        .expect("the node asks for the robot's model and its description");
     let base = describe_base::poll(&rig.harness, ANSWER_BUDGET)
         .await
         .expect("describe_base answers before the robot is ready");
@@ -1957,12 +1954,9 @@ async fn the_base_describes_itself_before_the_robot_is_ready_and_runs_once_it_is
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_with_no_base_ends_the_node() {
     let rig = Rig::boot_unnamed([0.0, 0.0]).await;
-    name_model(&rig.identity, "so101")
+    identify_as(&rig.identity, "so101")
         .await
-        .expect("the node asks for the robot's model");
-    serve_description(&rig.identity, "so101", None)
-        .await
-        .expect("the node asks for the robot's description");
+        .expect("the node asks for the robot's model and its description");
     within(
         "the node's end for a model of no base",
         rig.harness.node_runner().cancellation_token().cancelled(),

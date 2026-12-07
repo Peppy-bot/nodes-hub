@@ -113,12 +113,9 @@ impl Node {
     /// Answer the node's asks of robot_identity as the initializer of a
     /// robot of `model` built with this node's libraries does.
     pub async fn identify_as(&self, model: &str) {
-        name_model(&self.identity, model)
+        identify_as(&self.identity, model)
             .await
-            .expect("the node asks for the robot's model");
-        serve_description(&self.identity, model, None)
-            .await
-            .expect("the node asks for the robot's description");
+            .expect("the node asks for the robot's model and its description");
     }
 
     /// The fault that ended the node, once it ended it, with each error it

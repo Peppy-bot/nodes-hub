@@ -40,7 +40,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 mod helpers;
 use helpers::fixtures::{contract_pose, description, posture};
 use helpers::parameters::params;
-use helpers::{MODEL, answer_readiness, name_model, serve_description};
+use helpers::{MODEL, answer_readiness, identify_as, name_model, serve_description};
 use robot_description::states;
 
 /// The arms of the robot the tests launch, by the names the wire carries, in
@@ -190,16 +190,6 @@ fn v2_camera_names() -> Vec<String> {
         .iter()
         .map(|camera| camera.name.clone())
         .collect()
-}
-
-/// Answers the node's questions of robot_identity at start as the initializer of a
-/// robot of the model `model` built with this backbone's libraries answers them.
-async fn answer_robot_identity(
-    mocks: &peppygen::fixtures::harness::Mocks,
-    model: &str,
-) -> peppygen::Result<()> {
-    name_model(&mocks.deps.robot_identity, model).await?;
-    serve_description(&mocks.deps.robot_identity, model, None).await
 }
 
 /// Plays one follower's state back-channel: waits for the node's pinned
@@ -730,7 +720,7 @@ async fn start_ready_vacant(
         mocks.deps.perception_geometry.is_none(),
         "a vacant perception_geometry slot must start no mock"
     );
-    answer_robot_identity(&mocks, model).await?;
+    identify_as(&mocks.deps.robot_identity, model).await?;
     Ok((harness, mocks))
 }
 
@@ -1310,7 +1300,7 @@ async fn a_goal_on_a_limb_with_no_fresh_follower_state_is_refused_at_admission()
         ..Default::default()
     })
     .await?;
-    answer_robot_identity(&mocks, MODEL).await?;
+    identify_as(&mocks.deps.robot_identity, MODEL).await?;
     answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
@@ -1360,7 +1350,7 @@ async fn move_arm_joints_streams_a_trajectory_the_arm_follows_to_the_target() ->
         ..Default::default()
     })
     .await?;
-    answer_robot_identity(&mocks, MODEL).await?;
+    identify_as(&mocks.deps.robot_identity, MODEL).await?;
     assert!(mocks.deps.collision_ctrl.is_some());
 
     answer_readiness(
@@ -3055,7 +3045,7 @@ async fn start_v2_with_camera_geometry()
         ..Default::default()
     })
     .await?;
-    answer_robot_identity(&mocks, V2).await?;
+    identify_as(&mocks.deps.robot_identity, V2).await?;
     Ok((harness, mocks))
 }
 
@@ -4823,7 +4813,7 @@ async fn a_backbone_whose_initializer_serves_a_model_it_does_not_drive_ends() ->
         ..Default::default()
     })
     .await?;
-    answer_robot_identity(&mocks, "so101").await?;
+    identify_as(&mocks.deps.robot_identity, "so101").await?;
     let reason = fault_reason(&harness, &fault).await;
     assert!(
         reason.starts_with("the model the robot's initializer serves: model so101 describes")
