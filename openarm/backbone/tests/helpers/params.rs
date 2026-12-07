@@ -1,5 +1,4 @@
-//! The node's parameter set for the tests, shared by the integration tests
-//! and the unit tests that boot a harness.
+//! The node's parameter set for the integration tests.
 
 /// Control rate for the tests: 20 ms cycle (Nyquist 25 Hz, above the 15 Hz
 /// velocity-filter default).

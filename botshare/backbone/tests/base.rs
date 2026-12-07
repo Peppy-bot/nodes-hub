@@ -22,7 +22,8 @@ use helpers::{
     ANGULAR_DECELERATION_RAD_S2, BaseState, DT, LINEAR_ACCELERATION_M_S2, LINEAR_DEADBAND_M_S,
     LINEAR_DECELERATION_M_S2, MAX_ANGULAR_SPEED_RAD_S, MAX_LINEAR_SPEED_M_S, MODEL,
     REPORTING_SILENT_STEPS, REST_LINEAR_M_S, Rig, START_NS, STEP_NS, WHEEL_LINKS, WHEEL_RADIUS_M,
-    WHEEL_SEPARATION_M, drive_goal, forward_speed, move_goal, target, turn_rate, velocity,
+    WHEEL_SEPARATION_M, drive_goal, forward_speed, move_goal, name_model, serve_description,
+    target, turn_rate, velocity,
 };
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::base_state::describe_base;
@@ -1935,10 +1936,10 @@ async fn drive_states_carry_the_limits_describe_base_answers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_base_describes_itself_before_the_robot_is_ready_and_runs_once_it_is() {
     let mut rig = Rig::boot_unnamed([0.0, 0.0]).await;
-    rig.name_model(MODEL)
+    name_model(&rig.identity, MODEL)
         .await
         .expect("the node asks for the robot's model");
-    rig.serve_description(None)
+    serve_description(&rig.identity, MODEL, None)
         .await
         .expect("the node asks for the robot's description");
     let base = describe_base::poll(&rig.harness, ANSWER_BUDGET)
@@ -1954,10 +1955,10 @@ async fn the_base_describes_itself_before_the_robot_is_ready_and_runs_once_it_is
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_with_no_base_ends_the_node() {
     let rig = Rig::boot_unnamed([0.0, 0.0]).await;
-    rig.name_model("so101")
+    name_model(&rig.identity, "so101")
         .await
         .expect("the node asks for the robot's model");
-    rig.serve_description(None)
+    serve_description(&rig.identity, "so101", None)
         .await
         .expect("the node asks for the robot's description");
     within(
@@ -1985,10 +1986,10 @@ async fn a_model_with_no_base_ends_the_node() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_description_of_the_model_ends_the_node() {
     let rig = Rig::boot_unnamed([0.0, 0.0]).await;
-    rig.name_model(MODEL)
+    name_model(&rig.identity, MODEL)
         .await
         .expect("the node asks for the robot's model");
-    rig.serve_description(Some(&"0".repeat(64)))
+    serve_description(&rig.identity, MODEL, Some(&"0".repeat(64)))
         .await
         .expect("the node asks for the robot's description");
     within(

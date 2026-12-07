@@ -38,9 +38,9 @@ use peppygen::mock::deps::perception_geometry::{get_color_intrinsics, get_depth_
 use tokio::sync::{mpsc, oneshot, watch};
 
 mod helpers;
-use helpers::MODEL;
 use helpers::fixtures::{contract_pose, description, posture};
 use helpers::params::params;
+use helpers::{MODEL, answer_readiness, name_model, serve_description};
 use robot_description::states;
 
 /// The arms of the robot the tests launch, by the names the wire carries, in
@@ -192,77 +192,14 @@ fn v2_camera_names() -> Vec<String> {
         .collect()
 }
 
-/// Answers the `robot_identity/get_identity` call the node makes at start with
-/// `model` as the robot's model, and returns once it answered.
-async fn answer_identity(
-    mocks: &peppygen::fixtures::harness::Mocks,
-    model: &str,
-) -> peppygen::Result<()> {
-    use peppygen::mock::deps::robot_identity::get_identity::ResponseData;
-    mocks
-        .deps
-        .robot_identity
-        .get_identity
-        .next_request(DEADLINE)
-        .await?
-        .respond(ResponseData {
-            robot: "openarm".to_owned(),
-            model: model.to_owned(),
-            core_node: "core".to_owned(),
-        })
-        .await
-}
-
-/// Answers the `robot_identity/get_description` call the node makes at start
-/// with the description of `model` as robot_description bundles it, or with
-/// `digest` in place of its digest, and returns once it answered.
-async fn answer_description(
-    mocks: &peppygen::fixtures::harness::Mocks,
-    model: &str,
-    digest: Option<&str>,
-) -> peppygen::Result<()> {
-    use peppygen::mock::deps::robot_identity::get_description::ResponseData;
-    let bundled = robot_description::model(model).expect("a bundled model");
-    mocks
-        .deps
-        .robot_identity
-        .get_description
-        .next_request(DEADLINE)
-        .await?
-        .respond(ResponseData {
-            urdf: bundled.urdf().to_owned(),
-            srdf: bundled.srdf().to_owned(),
-            meshes: Vec::new(),
-            digest: digest.unwrap_or(bundled.digest()).to_owned(),
-        })
-        .await
-}
-
 /// Answers the node's questions of robot_identity at start as the initializer of a
 /// robot of the model `model` built with this backbone's libraries answers them.
 async fn answer_robot_identity(
     mocks: &peppygen::fixtures::harness::Mocks,
     model: &str,
 ) -> peppygen::Result<()> {
-    answer_identity(mocks, model).await?;
-    answer_description(mocks, model, None).await
-}
-
-/// Answers every `robot_init/is_ready` poll with the current value of `flag`,
-/// until the mock's session closes (the node polls every 500 ms).
-fn pump_is_ready(
-    service: peppygen::mock::deps::robot_init::is_ready::Service,
-    flag: Arc<AtomicBool>,
-) {
-    tokio::spawn(async move {
-        use peppygen::mock::deps::robot_init::is_ready::ResponseData;
-        while let Ok(responder) = service.next_request(PUMP_TIMEOUT).await {
-            let ready = flag.load(Ordering::SeqCst);
-            if responder.respond(ResponseData { ready }).await.is_err() {
-                break;
-            }
-        }
-    });
+    name_model(&mocks.deps.robot_identity, model).await?;
+    serve_description(&mocks.deps.robot_identity, model, None).await
 }
 
 /// Plays one follower's state back-channel: waits for the node's pinned
@@ -825,7 +762,7 @@ struct LeftFollowers {
 /// - The right arm stands at [`home`] and the right gripper is half open.
 async fn start_with_left_followers(object_at: f64) -> peppygen::Result<(Harness, LeftFollowers)> {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1190,7 +1127,7 @@ async fn complete_gripper_move_within(
 async fn a_leader_command_fans_through_to_the_governed_arm_wire() -> peppygen::Result<()> {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
 
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1262,7 +1199,7 @@ async fn a_goal_on_an_arm_a_leader_streams_waits_for_the_stream_to_stop() -> pep
     use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1374,7 +1311,7 @@ async fn a_goal_on_a_limb_with_no_fresh_follower_state_is_refused_at_admission()
     })
     .await?;
     answer_robot_identity(&mocks, MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1426,7 +1363,7 @@ async fn move_arm_joints_streams_a_trajectory_the_arm_follows_to_the_target() ->
     answer_robot_identity(&mocks, MODEL).await?;
     assert!(mocks.deps.collision_ctrl.is_some());
 
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1484,7 +1421,7 @@ async fn a_joint_move_the_governor_holds_fails_its_settle_with_timeout() -> pepp
     wide.d_stop_m = 0.8;
     wide.d_safe_m = 1.0;
     let (harness, mocks) = start_ready_vacant(wide, MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1541,7 +1478,7 @@ async fn a_pose_move_that_cannot_settle_fails_and_a_cancelled_one_reports_the_me
     use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1656,7 +1593,7 @@ async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
         MODEL,
     )
     .await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1706,7 +1643,7 @@ async fn a_snapshot_holds_at_the_newest_joint_state_time_of_its_arms() -> peppyg
     let left_at = left_arm_measured_at();
     let right_at = left_at + Duration::from_secs(5);
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1755,7 +1692,7 @@ async fn move_gripper_answers_with_the_opening_the_lagging_jaws_stopped_at() -> 
 {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
 
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1862,7 +1799,7 @@ async fn the_coordinator_holds_everything_until_robot_init_reports_ready() -> pe
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
 
     let ready = Arc::new(AtomicBool::new(false));
-    pump_is_ready(mocks.deps.robot_init.is_ready, ready.clone());
+    answer_readiness(mocks.deps.robot_init.is_ready, ready.clone());
     // The follower pumps park on wait_for_subscriber while the gate holds.
     pump_arm_at_home!(
         mocks.pairings.left_arm.joint_states,
@@ -1920,7 +1857,7 @@ async fn a_closing_command_inside_d_stop_reads_stopped_on_collision_status() -> 
     let d_stop_m = wide.d_stop_m;
     let (mut harness, mocks) = start_ready_vacant(wide, MODEL).await?;
 
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -1999,7 +1936,7 @@ async fn a_closing_command_inside_d_stop_reads_stopped_on_collision_status() -> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn limb_states_snapshots_carry_names_counts_and_measured_state() -> peppygen::Result<()> {
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -2046,7 +1983,7 @@ async fn limb_names_are_answered_before_the_robot_is_ready() -> peppygen::Result
     use peppygen::fixtures::exposed_services::limb_state::get_limb_names;
 
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(false)),
     );
@@ -2065,7 +2002,7 @@ async fn limb_names_are_answered_before_the_robot_is_ready() -> peppygen::Result
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn goals_for_unknown_limb_names_are_refused() -> peppygen::Result<()> {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -2274,7 +2211,7 @@ async fn a_stop_leaves_a_settled_gripper_closed() -> peppygen::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_posture_result_reports_each_arms_measured_grasp_point() -> peppygen::Result<()> {
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -2324,7 +2261,7 @@ async fn a_posture_an_arm_stops_short_of_fails_with_timeout() -> peppygen::Resul
     use peppygen::fixtures::exposed_actions::postures::move_to_ready;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -2363,7 +2300,7 @@ async fn a_posture_an_arm_stops_short_of_fails_with_timeout() -> peppygen::Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_posture_goal_before_the_first_measurement_is_refused() -> peppygen::Result<()> {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -2379,7 +2316,7 @@ async fn a_posture_goal_before_the_first_measurement_is_refused() -> peppygen::R
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_posture_goal_above_the_duration_ceiling_is_refused() -> peppygen::Result<()> {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -2412,7 +2349,7 @@ async fn a_stopped_posture_reports_where_the_arms_stopped() -> peppygen::Result<
     use peppygen::fixtures::exposed_services::robot_stop::stop;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -2503,7 +2440,7 @@ async fn start_with_every_follower(
     left_object_at: f64,
 ) -> peppygen::Result<(Harness, EveryFollower)> {
     let (mut harness, mocks) = start_ready_vacant(parameters, model).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -2807,7 +2744,7 @@ async fn a_plan_check_answers_without_moving_the_arm() -> peppygen::Result<()> {
     use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -2900,7 +2837,7 @@ async fn a_position_goal_completes_at_the_turn_the_hand_starts_with() -> peppyge
     use peppygen::fixtures::exposed_actions::limb_motion::move_arm;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -3011,7 +2948,7 @@ fn place_in_the_robot_frame(
 async fn transforms_at_each_snapshot_place_the_grasp_points_it_reports() -> peppygen::Result<()> {
     let launched = SystemTime::now();
     let (mut harness, mocks) = start_ready_vacant(params(), V2).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -3099,7 +3036,7 @@ macro_rules! answer_as_the_chest_camera {
             .expect("a bound perception_geometry slot starts its mock");
         pump_answers!(geometry.get_color_intrinsics, $colour);
         pump_answers!(geometry.get_depth_intrinsics, $depth);
-        pump_is_ready(
+        answer_readiness(
             $mocks.deps.robot_init.is_ready,
             Arc::new(AtomicBool::new(false)),
         );
@@ -3178,7 +3115,7 @@ async fn without_camera_geometry_the_workspace_is_described_without_a_view_check
     use peppygen::fixtures::exposed_services::workspace::describe_workspace;
 
     let (harness, mocks) = start_ready_vacant(params(), V2).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(false)),
     );
@@ -3570,7 +3507,7 @@ async fn a_move_arm_joints_goal_on_a_busy_arm_is_refused_in_the_words_of_a_busy_
 async fn a_joint_path_whose_arm_stops_short_fails_its_settle_with_timeout() -> peppygen::Result<()>
 {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -3662,7 +3599,7 @@ async fn an_arm_move_ends_by_its_contact_gap_and_a_blocked_arm_holds_where_it_st
     use peppygen::fixtures::exposed_actions::limb_motion::move_arm;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -3952,7 +3889,7 @@ fn assert_on_rounded_path(trail: &[Vec<f64>], path: &[Vec<f64>], corners: &[Vec<
 /// grippers half open, and wait until the backbone streams to both arms.
 async fn start_with_left_arm() -> peppygen::Result<(Harness, ArmFollower)> {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -4046,7 +3983,7 @@ async fn an_expected_start_off_the_measured_arm_fails_the_path_before_it_moves()
 async fn a_joint_path_whose_rounded_corner_cuts_the_other_arm_fails_unreachable()
 -> peppygen::Result<()> {
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -4137,7 +4074,7 @@ async fn a_joint_path_the_guard_slows_stays_on_its_rounded_path_and_ends_at_its_
     wide.d_stop_m = 0.03;
     wide.d_safe_m = 0.2;
     let (mut harness, mocks) = start_ready_vacant(wide.clone(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -4525,7 +4462,7 @@ async fn start_with_arm_followers_off_by(
     right_error: [f64; 7],
 ) -> peppygen::Result<(Harness, ArmFollower, ArmFollower)> {
     let (mut harness, mocks) = start_ready_vacant(params(), model).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -4908,8 +4845,8 @@ async fn a_backbone_whose_initializer_serves_another_description_ends() -> peppy
     })
     .await?;
     let other = "0".repeat(64);
-    answer_identity(&mocks, MODEL).await?;
-    answer_description(&mocks, MODEL, Some(&other)).await?;
+    name_model(&mocks.deps.robot_identity, MODEL).await?;
+    serve_description(&mocks.deps.robot_identity, MODEL, Some(&other)).await?;
     let reason = fault_reason(&harness, &fault).await;
     let built = robot_description::model(MODEL)
         .expect("a bundled model")
@@ -5013,7 +4950,7 @@ async fn start_on_a_moving_base(
     use peppygen::fixtures::exposed_services::workspace::check_positions;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
@@ -5292,7 +5229,7 @@ async fn a_point_in_a_link_the_backbone_measures_is_placed_by_the_transforms_it_
     use peppygen::fixtures::exposed_services::workspace::check_positions;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
+    answer_readiness(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );

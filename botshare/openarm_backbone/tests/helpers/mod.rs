@@ -19,7 +19,7 @@ pub mod world;
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use botshare_openarm_backbone::ArmsTime;
 use control_core::fault::Fault;
@@ -110,48 +110,13 @@ impl Node {
         (node, pairings)
     }
 
-    /// Answer the node's ask of robot_identity's `get_identity` as the
-    /// initializer of a robot of `model` does.
-    async fn name_model(&self, model: &str) -> peppygen::Result<()> {
-        use robot_identity::get_identity::ResponseData;
-        self.identity
-            .get_identity
-            .next_request(ANSWER_BUDGET)
-            .await?
-            .respond(ResponseData {
-                robot: "platform".to_owned(),
-                model: model.to_owned(),
-                core_node: "core".to_owned(),
-            })
-            .await
-    }
-
-    /// Answer the node's ask of robot_identity's `get_description` as the
-    /// initializer of a robot of `model` built with this node's libraries
-    /// does.
-    async fn serve_description(&self, model: &str) -> peppygen::Result<()> {
-        use robot_identity::get_description::ResponseData;
-        let bundled = robot_description::model(model).expect("a bundled model");
-        self.identity
-            .get_description
-            .next_request(ANSWER_BUDGET)
-            .await?
-            .respond(ResponseData {
-                urdf: bundled.urdf().to_owned(),
-                srdf: bundled.srdf().to_owned(),
-                meshes: Vec::new(),
-                digest: bundled.digest().to_owned(),
-            })
-            .await
-    }
-
     /// Answer the node's asks of robot_identity as the initializer of a
-    /// robot of `model` does.
+    /// robot of `model` built with this node's libraries does.
     pub async fn identify_as(&self, model: &str) {
-        self.name_model(model)
+        name_model(&self.identity, model)
             .await
             .expect("the node asks for the robot's model");
-        self.serve_description(model)
+        serve_description(&self.identity, model, None)
             .await
             .expect("the node asks for the robot's description");
     }
@@ -181,20 +146,4 @@ impl Node {
     }
 }
 
-/// Answers each robot_init `is_ready` poll of the node with the value of
-/// `ready` at the poll, as the robot's initializer does, until the mock's
-/// session closes or [`ANSWER_BUDGET`] passes with no poll.
-fn answer_readiness(
-    service: peppygen::mock::deps::robot_init::is_ready::Service,
-    ready: Arc<AtomicBool>,
-) {
-    use peppygen::mock::deps::robot_init::is_ready::ResponseData;
-    tokio::spawn(async move {
-        while let Ok(responder) = service.next_request(ANSWER_BUDGET).await {
-            let ready = ready.load(Ordering::SeqCst);
-            if responder.respond(ResponseData { ready }).await.is_err() {
-                break;
-            }
-        }
-    });
-}
+node_test_support::initializer_answers!();

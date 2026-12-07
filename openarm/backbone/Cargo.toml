@@ -41,5 +41,6 @@ opt-level = 3
 [dev-dependencies]
 arm_fixtures = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "arm_fixtures" }
 hegeltest = { version = "0.51", features = ["static-engine"] }
+node_test_support = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "node_test_support" }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
 tokio = { version = "1", features = ["test-util"] }

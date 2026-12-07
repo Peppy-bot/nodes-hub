@@ -1,4 +1,5 @@
-//! Fixtures shared by the backbone's integration tests.
+//! Fixtures shared by the backbone's integration tests, with the answers of the
+//! robot's initializer (node_test_support's `initializer_answers!`).
 //!
 //! Each integration test is its own crate, so items unused by one suite are
 //! expected; the allow keeps clippy's -D warnings gate meaningful for the rest.
@@ -20,6 +21,8 @@ const SETUP_BUDGET: Duration = Duration::from_secs(30);
 
 /// How often a test checks whether the node's `setup` has returned.
 const SETUP_POLL: Duration = Duration::from_millis(50);
+
+node_test_support::initializer_answers!();
 
 /// Boots the node over the harness as `config` binds it, with the fault that
 /// ends it once its setup has returned.

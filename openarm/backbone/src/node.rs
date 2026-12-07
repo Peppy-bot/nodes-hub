@@ -15,13 +15,11 @@ use arm_control_core::config::{ArmLaunch, ConfigError};
 use arm_control_core::coordinator;
 use arm_control_core::lift::{Lift, NoLift};
 use arm_control_core::robot::{self, ARMS};
-use arm_control_core::types::limb_names;
 use arm_control_core::upstream::UpstreamMode;
 use control_core::fault::Fault;
 use control_core::loop_time::LoopTime;
 use control_core::port::declared;
 use control_core::robot_tree::{Placer, RobotTree};
-use control_core::serving;
 use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use frame_tree::{FrameName, FrameNameError};
 use peppygen::consumed_topics::collision_ctrl::governor_control;
@@ -134,7 +132,7 @@ pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Faul
     if governor_control::bound_producer(&node_runner).is_none() {
         info!("no governor_control producer bound; the launch-time band stands");
     }
-    serve_limb_names(&node_runner);
+    tokio::spawn(serve_limb_names(node_runner.clone()));
     let token = node_runner.cancellation_token().clone();
     let run = run_once_identified(node_runner, launch, tree, fault.clone());
     tokio::spawn(
@@ -145,25 +143,11 @@ pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Faul
     Ok(())
 }
 
-/// The limb name tables, answered for the life of the node and ahead of the robot's
-/// identity and the readiness gate: this node's arms fix them, so a consumer learns
-/// which limbs this robot has well before it can move one.
-fn serve_limb_names(node_runner: &Arc<NodeRunner>) {
-    let runner = node_runner.clone();
-    let token = node_runner.cancellation_token().clone();
-    tokio::spawn(async move {
-        serving::serve("get_limb_names", token.cancelled(), || {
-            get_limb_names::handle_requests(&runner, |_request| {
-                let names = limb_names();
-                Ok(get_limb_names::Response::new(
-                    names.arm_names,
-                    names.joints_per_arm,
-                    names.gripper_names,
-                ))
-            })
-        })
-        .await;
-    });
+// The limb name tables, answered for the life of the node and ahead of the robot's
+// identity and the readiness gate: this node's arms fix them, so a consumer learns
+// which limbs this robot has well before it can move one.
+arm_control_core::limb_names_handler! {
+    get_limb_names: get_limb_names,
 }
 
 /// Asks the robot's initializer for the model until it answers, then runs the node for

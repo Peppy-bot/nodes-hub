@@ -124,23 +124,7 @@ pub fn move_to(
     }
 }
 
-/// Answers every robot_init `is_ready` poll of the node with the value of
-/// `ready` at the poll, as the robot's initializer does, until the mock's
-/// session closes.
-fn answer_readiness(
-    service: peppygen::mock::deps::robot_init::is_ready::Service,
-    ready: Arc<AtomicBool>,
-) {
-    use peppygen::mock::deps::robot_init::is_ready::ResponseData;
-    tokio::spawn(async move {
-        while let Ok(responder) = service.next_request(ANSWER_BUDGET).await {
-            let ready = ready.load(Ordering::SeqCst);
-            if responder.respond(ResponseData { ready }).await.is_err() {
-                break;
-            }
-        }
-    });
-}
+node_test_support::initializer_answers!();
 
 /// One base_states message of the node.
 pub type BaseState = peppygen::fixtures::emitted_topics::base_state::base_states::Message;
@@ -174,33 +158,14 @@ impl Rig {
     /// `wheels` once the rig reports them.
     pub async fn boot(wheels: [f64; 2]) -> Self {
         let rig = Self::boot_unnamed(wheels).await;
-        rig.name_model(MODEL)
+        name_model(&rig.identity, MODEL)
             .await
             .expect("the node asks for the robot's model");
-        rig.serve_description(None)
+        serve_description(&rig.identity, MODEL, None)
             .await
             .expect("the node asks for the robot's description");
         rig.ready.store(true, Ordering::SeqCst);
         rig
-    }
-
-    /// Answer the node's ask of robot_identity's `get_description` as the
-    /// initializer of a robot of [`MODEL`] does, its digest `digest` when
-    /// given and the bundled description's otherwise.
-    pub async fn serve_description(&self, digest: Option<&str>) -> peppygen::Result<()> {
-        use peppygen::mock::deps::robot_identity::get_description::ResponseData;
-        let bundled = robot_description::model(MODEL).expect("the bundled base");
-        self.identity
-            .get_description
-            .next_request(ANSWER_BUDGET)
-            .await?
-            .respond(ResponseData {
-                urdf: bundled.urdf().to_owned(),
-                srdf: bundled.srdf().to_owned(),
-                meshes: Vec::new(),
-                digest: digest.unwrap_or(bundled.digest()).to_owned(),
-            })
-            .await
     }
 
     /// The node on a simulated clock that reads no time yet, with its leader
@@ -234,22 +199,6 @@ impl Rig {
             origin_ns: START_NS,
             wheels,
         }
-    }
-
-    /// Answer the node's ask of robot_identity's `get_identity` as the
-    /// initializer of a robot of `model` does.
-    pub async fn name_model(&self, model: &str) -> peppygen::Result<()> {
-        use peppygen::mock::deps::robot_identity::get_identity::ResponseData;
-        self.identity
-            .get_identity
-            .next_request(ANSWER_BUDGET)
-            .await?
-            .respond(ResponseData {
-                robot: "base".to_owned(),
-                model: model.to_owned(),
-                core_node: "core".to_owned(),
-            })
-            .await
     }
 
     /// The node on a simulated clock at [`START_NS`], the wheels reporting
