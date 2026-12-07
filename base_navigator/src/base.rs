@@ -491,8 +491,14 @@ pub(crate) mod tests {
     // words naming the axis, the limit and its value, as the navigator logs them.
     #[test]
     fn an_answer_of_a_limit_below_0_is_refused_naming_its_axis_and_the_limit() {
-        let mut turn = answer(1.0);
-        turn.angular_limits.deadband = -0.05;
+        let valid = answer(1.0);
+        let turn = describe_base::ResponseData {
+            angular_limits: ResponseDataAngularLimits {
+                deadband: -0.05,
+                ..valid.angular_limits
+            },
+            ..valid
+        };
         for (spoiled, words) in [
             (
                 answer(-1.0),
