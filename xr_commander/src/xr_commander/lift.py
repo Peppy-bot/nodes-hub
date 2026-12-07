@@ -33,7 +33,6 @@ and of the base stream's setpoints count on one elapsed instance clock
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -55,10 +54,8 @@ from xr_commander.base import InstanceTimeline, OwnStreamWindow
 from xr_commander.bus import (
     GOAL_CANCEL_TIMEOUT_S,
     GOAL_SEND_TIMEOUT_S,
-    REAL_CLOCK,
     Answered,
     CancellationToken,
-    Clock,
     cause,
     fire_goal,
     log,
@@ -404,13 +401,13 @@ async def _cancel(handle) -> None:
     log(f"lift step: cancel {outcome.state.name.lower()}")
 
 
-def held_step(driver: Driver, session: FrameSource, settings: Settings, clock: Clock):
+def _held_step(driver: Driver, session: FrameSource, settings: Settings):
     """The robot the base grip holds and the step its frame holds: (robot,
     step), (None, None) while the base grip holds no robot."""
     phase = driver.world.grips.base.phase
     if not isinstance(phase, Engaged):
         return None, None
-    frame = fresh_frame(session, settings.stale_timeout_s, clock)
+    frame = fresh_frame(session, settings.stale_timeout_s)
     sample = frame.hand(TURN_HAND) if frame is not None else None
     forward = sample.thumbstick.forward if sample is not None else 0.0
     return phase.robot, LiftStep.of(forward)
@@ -423,11 +420,9 @@ async def run_lift_steps(
     session: FrameSource,
     settings: Settings,
     token: CancellationToken,
-    clock: Clock = REAL_CLOCK,
-    reading: Callable[..., tuple[str | None, LiftStep | None]] = held_step,
 ) -> None:
     """Step the lift at each tick of the command rate, as the module
     states."""
-    async for _ in ticks(settings.tick_period_s, token, clock):
-        robot, held = reading(driver, session, settings, clock)
+    async for _ in ticks(settings.tick_period_s, token):
+        robot, held = _held_step(driver, session, settings)
         lift.tick(robot, held)
