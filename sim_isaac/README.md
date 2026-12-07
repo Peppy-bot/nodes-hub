@@ -216,7 +216,10 @@ Everything downstream of `attach` takes the robot's own model:
 - the camera rig, which is the cameras of the robot's own model, each defined
   under the prim its parent link is on that robot. With `cameras_enabled` a rig
   is mounted on each robot holding a camera pair, and a model with no camera
-  renders none. Each picture's header names the camera's frame, the optical
+  renders none. A camera renders its model's `fps` frames a simulated second,
+  on the engine clock, up to one every two steps of the engine, the steps one
+  capture takes, and sends its stream info and geometry on the same clock.
+  Each picture's header names the camera's frame, the optical
   frame the robot's description gives the camera's name (the link
   `<name>_optical_frame`, which sensor_mounts gives for it), its capture time
   and its `capture_index`, which a colour and a depth picture of one capture

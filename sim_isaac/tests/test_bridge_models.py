@@ -110,6 +110,7 @@ class _Views:
 
     def rig(self, robot, root_prim, known, io):
         built = Mock(spec=["setup", "teardown", "step"])
+        built.setup.return_value = True
         self.rigs.append((robot, root_prim, known))
         return built
 
@@ -443,6 +444,19 @@ class TestRigs:
 
         assert engine.views.rigs == []
         fleet._io.camera_robots.assert_not_called()
+
+    def test_a_rig_its_robot_pairs_is_stepped_on_each_step_at_the_engine_time(self, engine, rolling):
+        rolling._renders = True
+        rolling._io.camera_robots.return_value = {"delta"}
+
+        # The state tick of this step mounts the rig, and the steps after it
+        # render it.
+        _step_at(rolling, 0.0)
+        _step_at(rolling, _STEP_S)
+        _step_at(rolling, 2 * _STEP_S)
+
+        rig = rolling._camera_sensors["delta"]
+        assert [call.args for call in rig.step.call_args_list] == [(_STEP_S,), (2 * _STEP_S,)]
 
 
 # Each wheel's rate loop as a stage authors it: other gains on each wheel, so
