@@ -4,9 +4,9 @@
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use arm_fixtures::fixed_base;
 use control_core::geometry::Pose;
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
+use kinematics_properties::fixed_base;
 use robot_description::{RobotDescription, states};
 use srs_model::chain_kinematics::pose_miss;
 use srs_model::nalgebra::Isometry3;
@@ -121,7 +121,7 @@ pub fn recorded_tip_pose(model: &Arm, position: [f64; 3], quat_xyzw: [f64; 4]) -
 /// The chain-tip pose at `q` in the robot frame: the frame the field readouts are recorded
 /// in.
 pub fn tip_in_root(model: &Arm, q: &JointVec) -> Isometry3<f64> {
-    let base = fixed_base(model);
+    let base = fixed_base(model.chain());
     base.root_pose(&model.at(&base, q).tip_pose())
 }
 
@@ -139,7 +139,7 @@ pub fn played(walk: &[JointVec], now: Instant) -> JointTrajectory<ARM_DOF> {
 
 /// The grasp pose of `model`, a right arm of [`V2`], at its Ready posture.
 pub fn ready_pose(model: &Arm) -> Isometry3<f64> {
-    let base = fixed_base(model);
+    let base = fixed_base(model.chain());
     base.root_pose(
         &model
             .at(&base, &posture(V2, "right_arm", states::READY))
@@ -149,7 +149,7 @@ pub fn ready_pose(model: &Arm) -> Isometry3<f64> {
 
 /// Asserts the hand at `q` lies on `end`, to the solver's rounding, on both axes.
 pub fn assert_lands_on(model: &Arm, q: &JointVec, end: &Isometry3<f64>) {
-    let miss = pose_miss(&model.root_ee_pose(&fixed_base(model), q), end);
+    let miss = pose_miss(&model.root_ee_pose(&fixed_base(model.chain()), q), end);
     assert!(
         miss.position_m <= LANDING_SLACK && miss.orientation_rad <= LANDING_SLACK,
         "landed {miss:?} from the goal"
@@ -172,7 +172,7 @@ pub fn cross_body_pull(model: &Arm) -> (Isometry3<f64>, Isometry3<f64>, JointVec
     );
     let seed = model
         .solve_ik(
-            &fixed_base(model).base_pose(&start),
+            &fixed_base(model.chain()).base_pose(&start),
             ArmAnglePolicy::FromSeed,
             &REPORTED_START,
         )

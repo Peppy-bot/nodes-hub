@@ -365,7 +365,8 @@ mod tests {
     use robot_description::states;
 
     use arm_control_core::robot::postures_of;
-    use arm_fixtures::{LEFT, RIGHT, V1, V2, bundled_arm, description, driven, fixed_base};
+    use arm_fixtures::{LEFT, RIGHT, V1, V2, bundled_arm, description, driven};
+    use kinematics_properties::fixed_base;
 
     use crate::test_support::arm_bodies;
 
@@ -375,7 +376,7 @@ mod tests {
 
     /// Where the base of each of `arms` stands, each fixed on an OpenArm.
     fn bases(arms: &PerArm<Arm, ARMS>) -> PerArm<BaseFrame, ARMS> {
-        PerArm::from_fn(|arm| fixed_base(&arms[arm]))
+        PerArm::from_fn(|arm| fixed_base(arms[arm].chain()))
     }
 
     /// The grasps at `target`, in the robot frame, in the 16 grasp orientations.
@@ -421,7 +422,7 @@ mod tests {
             .into_iter()
             .flat_map(|pose| {
                 arms.iter()
-                    .map(move |arm| arm.reach_shortfall(&fixed_base(arm).base_pose(&pose)))
+                    .map(move |arm| arm.reach_shortfall(&fixed_base(arm.chain()).base_pose(&pose)))
             })
             .fold(f64::INFINITY, f64::min)
     }
@@ -442,7 +443,7 @@ mod tests {
     ) -> Option<Solution> {
         let model = &arms[arm];
         model.solve_ik(
-            &fixed_base(model).base_pose(pose),
+            &fixed_base(model.chain()).base_pose(pose),
             ArmAnglePolicy::FromSeed,
             &postures_of(driven(V2), states::READY).expect("each arm's posture")[arm],
         )
@@ -520,7 +521,7 @@ mod tests {
                 else {
                     continue;
                 };
-                let base = fixed_base(model);
+                let base = fixed_base(model.chain());
                 let reached = base.root_pose(&model.at(&base, &solution.q).ee_pose());
                 let position = reached.translation.vector;
                 assert!(

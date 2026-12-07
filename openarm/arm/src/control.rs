@@ -392,18 +392,12 @@ fn read_state(
 mod tests {
     use super::*;
 
+    use kinematics_properties::fixed_base;
+
     /// A posture of the v2 right arm, bent at the elbow and inside its limits.
     const POSE: JointVec = [0.15, 0.4, -0.48, 0.95, 0.1, 0.1, 0.1];
     /// A commanded velocity on every joint.
     const DQ: JointVec = [0.3, -0.2, 0.25, 0.4, -0.5, 0.2, 0.1];
-
-    /// Where an OpenArm arm's base stands: fixed joints alone carry it, so its frame
-    /// takes no mount positions.
-    fn fixed_base(model: &srs_model::Arm) -> BaseFrame {
-        model
-            .base_frame_at(&[])
-            .expect("an OpenArm's arms stand on fixed joints")
-    }
 
     /// The v2's right arm, the second of its description.
     fn v2_arm() -> srs_model::Arm {
@@ -435,7 +429,7 @@ mod tests {
 
     /// Gravity at `q`, with Coriolis and v2's friction at `dq`.
     fn inverse_dynamics(model: &srs_model::Arm, q: &JointVec, dq: &JointVec) -> JointVec {
-        let posed = model.at(&fixed_base(model), q);
+        let posed = model.at(&fixed_base(model.chain()), q);
         let (gravity, coriolis) = (posed.gravity_torques(), posed.coriolis_torques(dq));
         let friction = friction::torques(&v2_friction(), dq);
         std::array::from_fn(|i| gravity[i] + coriolis[i] + friction[i])
@@ -448,7 +442,7 @@ mod tests {
         let setpoint = arrived(POSE, DQ);
         let tick = tick_command(
             &model,
-            &fixed_base(&model),
+            &fixed_base(model.chain()),
             &v2_friction(),
             &POSE,
             Some(setpoint),
@@ -456,7 +450,7 @@ mod tests {
             setpoint.received,
         );
         assert_eq!(tick.ff_tau, inverse_dynamics(&model, &POSE, &DQ));
-        let posed = model.at(&fixed_base(&model), &POSE);
+        let posed = model.at(&fixed_base(model.chain()), &POSE);
         assert!(
             posed.coriolis_torques(&DQ).iter().any(|&tau| tau != 0.0),
             "the velocity turns a Coriolis term on"
@@ -472,7 +466,7 @@ mod tests {
         let tick_with = |version| {
             tick_command(
                 &model,
-                &fixed_base(&model),
+                &fixed_base(model.chain()),
                 &friction_of(version),
                 &POSE,
                 Some(setpoint),
@@ -497,7 +491,7 @@ mod tests {
         let setpoint = arrived(ahead, ZERO);
         let tick = tick_command(
             &model,
-            &fixed_base(&model),
+            &fixed_base(model.chain()),
             &v2_friction(),
             &POSE,
             Some(setpoint),
@@ -515,7 +509,7 @@ mod tests {
         let limits = model.limits();
         let tick = tick_command(
             &model,
-            &fixed_base(&model),
+            &fixed_base(model.chain()),
             &v2_friction(),
             &POSE,
             None,
@@ -540,7 +534,7 @@ mod tests {
         let after = |silence| {
             tick_command(
                 &model,
-                &fixed_base(&model),
+                &fixed_base(model.chain()),
                 &v2_friction(),
                 &POSE,
                 Some(setpoint),
@@ -568,7 +562,7 @@ mod tests {
         let setpoint = arrived(past_the_limit, [1.0; ARM_DOF]);
         let tick = tick_command(
             &model,
-            &fixed_base(&model),
+            &fixed_base(model.chain()),
             &v2_friction(),
             &POSE,
             Some(setpoint),

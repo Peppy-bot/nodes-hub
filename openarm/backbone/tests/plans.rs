@@ -4,9 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use arm_fixtures::fixed_base;
 use hegel::TestCase;
 use hegel::generators as gs;
+use kinematics_properties::fixed_base;
 use robot_description::states;
 use srs_model::chain_kinematics::{interpolate, pose_miss};
 use srs_model::nalgebra::{Isometry3, Translation3, Unit, UnitQuaternion, Vector3};
@@ -36,7 +36,7 @@ fn strays(
     start: &Isometry3<f64>,
     end: &Isometry3<f64>,
 ) -> (f64, f64) {
-    let base = fixed_base(model);
+    let base = fixed_base(model.chain());
     let t0 = Instant::now();
     let traj = played(walk, t0);
     let duration = traj.clock().duration();
@@ -84,7 +84,7 @@ fn swing_of(walk: &[JointVec]) -> f64 {
 #[test]
 fn the_cross_body_pull_is_a_line() {
     let model = v2_right_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let (start, end, seed) = cross_body_pull(&model);
     let walk = plan_line(&model, &base, &end, seed).expect("the pull tracks as a line");
     assert_lands_on(&model, &walk[walk.len() - 1], &end);
@@ -100,7 +100,7 @@ fn the_cross_body_pull_is_a_line() {
 #[test]
 fn the_reported_pull_to_x_minus_02_plans_a_line() {
     let model = v2_right_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     // The recorded pull is a tip coordinate, so -0.2 is placed there and carried to the
     // tool: the same physical motion, in the frame commanded.
     let mut end_tip = tip_in_root(&model, &REPORTED_START);
@@ -115,7 +115,7 @@ fn the_reported_pull_to_x_minus_02_plans_a_line() {
 #[test]
 fn small_nudge_after_the_cross_body_pull_stays_a_quiet_line() {
     let model = v2_right_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let (_, end, seed) = cross_body_pull(&model);
     let pull = plan_line(&model, &base, &end, seed).expect("the pull tracks as a line");
     let parked = pull[pull.len() - 1];
@@ -131,7 +131,7 @@ fn small_nudge_after_the_cross_body_pull_stays_a_quiet_line() {
 #[test]
 fn an_easy_move_sweeps_no_joint() {
     let model = v2_right_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let mut end = ready_pose(&model);
     end.translation.vector.z += 0.05;
     let walk = plan_line(&model, &base, &end, posture(V2, "right_arm", states::READY))
@@ -145,7 +145,7 @@ fn an_easy_move_sweeps_no_joint() {
 #[test]
 fn the_field_lift_stays_on_the_line_inside_the_limits() {
     let model = v2_left_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let mut end = model.root_ee_pose(&base, &REPORTED_START_LEFT);
     end.translation.vector.z += 0.25;
     let walk =
@@ -176,7 +176,7 @@ fn the_field_lift_stays_on_the_line_inside_the_limits() {
 #[test]
 fn a_pure_reorientation_plans_a_line() {
     let model = v2_right_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let start = ready_pose(&model);
     let mut end = start;
     end.rotation = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), 0.7) * end.rotation;
@@ -189,7 +189,7 @@ fn a_pure_reorientation_plans_a_line() {
 #[test]
 fn an_unreachable_goal_has_no_line() {
     let arm = v1_left_arm();
-    let base = fixed_base(&arm);
+    let base = fixed_base(arm.chain());
     let seed = [0.0, 0.3, 0.0, 0.8, 0.0, 0.5, 0.0];
     let mut unreachable = base.root_pose(&arm.at(&base, &seed).ee_pose());
     unreachable.translation.vector.x += 10.0;
@@ -205,7 +205,7 @@ fn an_unreachable_goal_has_no_line() {
 #[test]
 fn a_turn_in_place_on_a_joint_limit_takes_the_time_of_its_walk() {
     let model = v2_right_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let seed: JointVec = [
         -0.5,
         3.3160999999999996,
@@ -244,7 +244,7 @@ fn a_turn_in_place_on_a_joint_limit_takes_the_time_of_its_walk() {
 #[test]
 fn a_line_past_the_shoulders_near_gimbal_sweeps_no_joint_out_and_back() {
     let model = v2_right_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let seed: JointVec = [
         0.30536698277083985,
         1.6329557795173737,
@@ -277,7 +277,7 @@ fn a_line_past_the_shoulders_near_gimbal_sweeps_no_joint_out_and_back() {
 #[test]
 fn a_line_no_descent_continues_has_no_plan() {
     let model = v2_right_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let seed: JointVec = [
         1.8492735835567866,
         1.6619512835286385,
@@ -314,7 +314,7 @@ fn a_line_no_descent_continues_has_no_plan() {
 #[test]
 fn a_line_halves_the_steps_that_leave_the_line() {
     let model = v2_right_arm();
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let seed: JointVec = [
         0.6184468721467242,
         1.7813815400246413,
@@ -359,7 +359,7 @@ fn drawn_unit(tc: &TestCase) -> Unit<Vector3<f64>> {
 fn drawn_move(tc: &TestCase) -> (Arm, JointVec, Isometry3<f64>) {
     let right: bool = tc.draw(gs::booleans());
     let model = if right { v2_right_arm() } else { v2_left_arm() };
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let limits = model.limits();
     let mut seed: JointVec = std::array::from_fn(|i| {
         tc.draw(gs::floats().min_value(limits[i].lo).max_value(limits[i].hi))
@@ -395,7 +395,7 @@ fn drawn_move(tc: &TestCase) -> (Arm, JointVec, Isometry3<f64>) {
 #[hegel::test(test_cases = 200, seed = Some(69))]
 fn a_played_line_keeps_the_hand_on_the_line(tc: TestCase) {
     let (model, seed, end) = drawn_move(&tc);
-    let base = fixed_base(&model);
+    let base = fixed_base(model.chain());
     let Some(walk) = plan_line(&model, &base, &end, seed) else {
         tc.event("no line");
         return;

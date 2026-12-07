@@ -667,6 +667,8 @@ fn enable_motors(arm: &mut ArmCan) -> std::result::Result<(), openarm_can::Enabl
 
 #[cfg(test)]
 mod tests {
+    use kinematics_properties::fixed_base;
+
     use super::*;
     use crate::friction::DRIVEN_MODELS;
 
@@ -847,7 +849,7 @@ mod tests {
                 let base = base_frame(model, &description, arm, &srs)
                     .unwrap_or_else(|e| panic!("{model} {}: {e}", arm.name));
                 let Some(lift) = description.lift().expect("a bundled lift reads") else {
-                    assert_eq!(base, srs.base_frame_at(&[]).expect("a fixed base"));
+                    assert_eq!(base, fixed_base(srs.chain()));
                     continue;
                 };
                 assert_eq!(base, srs.base_frame_at(&[lift.lower]).expect("the lift's"));

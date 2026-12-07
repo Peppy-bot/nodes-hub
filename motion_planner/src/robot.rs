@@ -419,6 +419,7 @@ pub(crate) mod tests {
     use chain_kinematics::Mount;
     use chain_kinematics::nalgebra::Point3;
     use collision_geometry::chain::Padding;
+    use kinematics_properties::fixed_base;
     use robot_description::{OnShape, on_shape};
 
     /// The description `robot_description` bundles as `id`, edited by `urdf` and `srdf`,
@@ -837,14 +838,7 @@ pub(crate) mod tests {
         }
         assert_eq!(SO101.lift_joint, None);
         let fixed = &SO101.arms[ArmId::new(0)];
-        assert_eq!(
-            fixed.base_at(None),
-            fixed
-                .geometry
-                .chain()
-                .base_frame_at(&[])
-                .expect("SO-101's base stands on fixed joints")
-        );
+        assert_eq!(fixed.base_at(None), fixed_base(fixed.geometry.chain()));
     }
 
     // The body stands the links the lift carries where the lift holds them: the middle of a

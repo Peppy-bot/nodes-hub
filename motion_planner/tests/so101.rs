@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use chain_kinematics::nalgebra::{Isometry3, UnitQuaternion, Vector3};
 use chain_kinematics::{Chain, ChainSpec, JointSelection};
 use control_core::geometry::pose_arrays;
+use kinematics_properties::fixed_base;
 use motion_planner::request::{Named, Planner, Refiner};
 use peppygen::Parameters;
 use peppygen::exposed_actions::motion_planning::plan_cartesian_path::GoalWaypointsItem;
@@ -113,9 +114,7 @@ fn chain() -> Chain<ARM_DOF> {
 
 fn tool_pose(q: &[f64; ARM_DOF]) -> Isometry3<f64> {
     let chain = chain();
-    let base = chain
-        .base_frame_at(&[])
-        .expect("SO-101's arm stands on fixed joints");
+    let base = fixed_base(&chain);
     chain.root_ee_pose(&base, q)
 }
 

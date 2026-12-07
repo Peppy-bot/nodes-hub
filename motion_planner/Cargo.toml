@@ -25,6 +25,7 @@ self_collision_model = { git = "https://github.com/Peppy-bot/public-peppy-libs",
 [dev-dependencies]
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
 urdf-rs = "0.10"
+kinematics_properties = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "kinematics_properties" }
 robot_description = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "robot_description", features = ["meshes"] }
 srs_model = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "srs_model" }
 

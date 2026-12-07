@@ -387,6 +387,7 @@ mod tests {
     use std::time::SystemTime;
 
     use chain_kinematics::{Chain, ChainSpec, JointSelection};
+    use kinematics_properties::fixed_base;
 
     use super::*;
     use crate::model::arms::{ArmState, GripperState};
@@ -672,9 +673,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let base = chain
-                .base_frame_at(&[])
-                .expect("a chain from the URDF root has no mount");
+            let base = fixed_base(&chain);
             let posed = chain.at(&base, &joints);
             for segment in 0..7 {
                 let link = chain.link_name(segment);

@@ -18,4 +18,5 @@ peppygen = { path = ".peppy/libs/peppygen" }
 peppylib = { path = ".peppy/libs/peppylib" }
 
 [dev-dependencies]
+kinematics_properties = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "kinematics_properties" }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
