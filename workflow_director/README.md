@@ -1,16 +1,17 @@
 # workflow_director
 
 The node that checks workflows and runs them on the robots of the stack. It
-implements `workflow_director:v1`. A workflow (`workflow/v1`) names roles and
-the contracts of their skills; a run (`run/v1`) binds each role to a robot of
-the fleet listing. The documents and their language are in the crate
-`workflow_documents` of public-peppy-libs.
+implements `workflow_director:v1`. A workflow (`workflow/v1`) names roles, the
+contracts of their skills and its stages; a run binds each role to a robot of
+the fleet listing. A bundle (`workflow_bundle/v1`) is a workflow with its lock,
+its validation and its assets, in one `.workflow` archive. The documents and
+their language are in the crate `workflow_documents` of public-peppy-libs.
 
 ## Configuration
 
 | Parameter | Meaning |
 |---|---|
-| `allowed_contracts` | The contracts that runs may command and observe, `name:tag` items separated by commas, such as `"postures:v1, limb_motion:v1"`. With none, no run starts. |
+| `allowed_contracts` | The contracts that runs may command and observe, `name:tag` items separated by commas, such as `"postures:v1, limb_motion:v1"`. With none, no run starts. A run also calls `locations:v1` and the calls of the reset of the robots before a start stage or a jump, whatever this list holds. |
 | `poll_s` | The poll interval of each step without a `poll_s` of its own. |
 | `cancel_timeout_s` | How long, in wall time, a cancelled goal has to end before its robot counts as in an unknown state. |
 | `journal_root` | The absolute host directory of the journals, bound into the container at the same path. |
@@ -86,7 +87,19 @@ the call with `rejected` when it names another frame.
 
 ## A run
 
-A `run` goal that is well formed is accepted and gets the id `r<N>`. The run
+A `run` goal gives its workflow as JSON5 text (`workflow`) or in the bytes
+of a `.workflow` archive (`bundle`), and its settings as arguments, each
+optional: `roles`, `attendance`, `versions`, `confirmed`, `incidents`,
+`work_cell`, `watch` and `start_stage`. A request with neither or both of
+`workflow` and `bundle`, or whose `workflow`, `roles`, `work_cell`, `watch`
+or `caller_data` is no JSON5 text, is refused with `rejected`. Each other
+request is accepted and gets the id `r<N>`. A setting that does not read as
+its type or does not fit the workflow or the bundle, and bytes that are no
+archive, refuse the run (`run_refused`), naming the argument. The event
+`run_starts`, the journal and the run result give the settings as one
+record, with each setting that the request left out at its default.
+
+The run
 reads a fresh fleet listing, refuses a halted stack, binds its roles (the
 named roles, then each `"auto"` role to the first fitting robot in name
 order, among the robots the caller offered to the director when it offered
@@ -100,12 +113,94 @@ contracts) and refuses a run that names one the skill does not know. Then it
 checks the assumptions, refuses an unattended run that does not confirm each
 assumption without a check (naming the first one: no person confirms it),
 waits for the confirmations of an attended run, runs
-the initialization and the lanes, and at its end releases each lease before
+the initialization and the stages, and at its end releases each lease before
 the event `run_ends`. The lock of the run names each contract it reads: those
 of its calls, observations and monitor, `locations:v1` of each skill it gives
 a location, `alert:v1` of each physical robot and `robot_identity:v1` of each
 robot whose role names a model or gives a literal record that names its
 frame.
+
+The stages of the workflow run in their order, each once the lanes of the
+stage before it completed. Each stage runs one lane for each of its roles.
+A lane of a stage starts with no named result and no signal of another
+stage. The run evaluates `success` and `minimum` after the last stage. A lane
+that fails runs the `safe_state` that the workflow gives its role, and no
+later stage starts. Each stage gives `stage_starts` when its lanes start and
+`stage_ends` when they end, with the stage id in `step`, no role, the label
+as the message and `{ id, label }` as the details. The `stage_ends` of a
+stage that did not complete names the failure kind of its first lane that
+did not complete, else the kind of the end of the run.
+
+A run with a `start_stage` starts at that stage. After the assumptions and
+the confirmations, and before the initialization, the director resets each
+bound robot through the contracts of the robot, which need not be allowed
+contracts, as each call of a run: get_state of each instance of
+`item_manipulation:v1`; when a gripper holds an item, the reset stops there,
+and the refusal names the robot and each such gripper. Then `move_to_ready`
+of each instance of `postures:v1` with `duration_s` 0, after
+`fleet.check_move`, and `forget` of each instance of `brain_model:v1`. A
+robot without one of these contracts skips that call. An alert of severity 2
+or 3 that stands on a bound robot refuses each `move_to_ready` and each
+`forget`, and a fault that comes during the reset (such an alert, or a stop
+of the simulation clock) cancels the call that runs and refuses the reset,
+as it fails a step of a lane. The run is `running` during the reset, so the
+watch of the clock reports its stops, and a suspend lets the reset go on and
+suspends the run at its first wait or call. A held item, an alert, a fault,
+a call that fails or does not answer within its bound (10 s for a service,
+125 s for `move_to_ready`), and a contract of the reset whose document did
+not read refuse the run (`run_refused`, cause `reset`); a halt ends it
+`halted` and an abort `aborted`. The run then runs the initialization of
+each role, also of a role with no lane from `start_stage` on, so that a jump
+back finds each role initialized, gives `stage_skipped` for each stage
+before `start_stage`, and runs the stages from `start_stage`. An unattended
+run on a physical robot with a `start_stage` is refused, as is each run of a
+trial with one: no person watches the reset. A run with no `start_stage`, or
+an empty one, resets no robot.
+
+`jump_to_stage` takes a suspended run to a stage: an earlier stage, its
+stage or a later stage. It closes the open lease of each robot of the
+suspended lanes, refuses while an alert of severity 2 or 3 stands on a bound
+robot, and resets the bound robots as above. Then the suspended lanes leave
+their stage with no second `safe_state`, and the roles that wait for a later
+stage run none: the stage gives `stage_ends` with `run_suspended`, each
+stage that a jump forward passes gives `stage_skipped`, and the stages run
+from the target stage. A refused jump opens the leases again, gives
+`run_suspends` with the refusal, and fails `run_suspended`: the run stays
+suspended. The director refuses with `rejected` a jump of a run or to a
+stage that it does not know, and with `precondition_failed` a jump of a run
+that is not suspended, that is unattended, that is a run of a trial, or that
+is suspended in its initialization. A resume while a jump runs, and a second
+jump, are refused. A suspend while a jump runs lets it go on: the lanes of
+the target stage run their `safe_state` and suspend at their first wait or
+call.
+
+A run that fails or is aborted before its last stage starts leaves roles that
+wait for a later stage. Once the lanes of the stage have ended, the director
+runs the `safe_state` of each role that has a lane in a later stage, all at
+once. It runs none for a role whose lane of the stage did not complete: that
+lane ran the `safe_state` when it failed, suspended or was aborted. The rule
+is the same for a run that ends at its initialization, for each role that has
+a lane in a stage. A halt, the end of a lease and the loss of the caller of
+the run cancel these calls and send no more of them, as for the `safe_state`
+of a lane. The run is `running` while these calls run, also after an abort of
+a suspended run. A call of these that fails is an incident of its role at
+that call, with the end of each call of that `safe_state`: the `incident`
+event and the run result give it. A call that completes, and a call that a
+stop of the run cancels, is no incident. The journal of the run holds each of
+these calls.
+
+A call whose failure has the kind `attempt_failed`, `timeout`, `unverified`,
+`provider_failed` or `not_found` goes again while the `retry` of its step
+lasts, inside the `timeout_s` of the step. Such a failure also runs again a
+step around the call that has a `retry`, from its start, and each `as` of
+that step takes the result of the new attempt. So a `sequence` with `retry`
+of a look and a grab looks again after a grab that failed, and the grab goes
+to the place that the new look gives. When the retries of a step are used
+up, the incident is at that step, and the resume of an attended run runs the
+whole step again. A step whose `timeout_s` passed fails with `timeout` and no
+`retry` runs it again, neither its own nor that of a step around it. A
+failure of each other kind runs no step again: outside a loop, it is an
+incident at the step that failed.
 
 The calls go through the codec API of peppy, so a workflow can name contracts
 this node was not built with. Before each call of a member with the mark
@@ -118,7 +213,21 @@ state, the lease of its robot opens for a take-over, and `resume` closes it,
 checks the lane and runs the failed step again. An incident of an unattended
 run fails its lane. An alert of severity 2 or 3 of a bound physical robot
 refuses the run when it stands at the start, is an incident of the robot's
-lane during the run, and refuses a resume of that lane while it stands.
+lane during the run, and refuses a resume of that lane while it stands. An
+alert that comes while the role of the robot has no lane in the stage that
+runs waits for the lane of the role in a later stage, which meets it at its
+first step. A stop of the simulation clock is an incident of each lane that
+runs. For a role whose lane ended, whose initialization completed while that
+of another role runs, or that has no lane in the stage that runs, the stop
+is an incident with no effect on a later lane of the role. A stop that still
+stands once the run suspended and runs again, at a resume or a jump, is an
+incident of each lane that runs again, and refuses the reset of the jump.
+The stop that refuses a jump is an incident of the run, and the parked lanes
+do not meet it later.
+
+`suspend` suspends each lane that runs at its next wait or call, or at once
+in one. When each lane of the stage ends before a wait or a call, the lanes
+of the next stage suspend at their first one.
 
 The incident of a step whose `done_when` is false holds the result of its
 call, of its last attempt for a step with `retry`, so that a reader knows the
@@ -126,8 +235,21 @@ cause of the failure: the result when its JSON text is 8 KiB or less, else
 the size of that text. The `call` line of the step in the journal holds each
 result. The journal, the run result and the suspension give the incident.
 
-`run`, `resume` and `abort` give each event of the run as feedback, and the
-status of the run every 5 s; `run_events` gives every event of every run.
+`run`, `resume`, `jump_to_stage` and `abort` give each event of the run as
+feedback, and the status of the run every 5 s; `run_events` gives every event
+of every run. The message of `to_confirm` gives, for each assumption that
+waits, the command that confirms it, and the message of `run_suspends` gives
+the cause of a refused resume or jump, then the commands that resume and
+abort the run:
+
+```text
+peppy node call <instance> confirm --set run=<run> --set assumption=<name>
+peppy node call <instance> resume --set run=<run>
+peppy node call <instance> abort --set run=<run>
+```
+
+Each command names the instance of the director and the run. The
+`run_suspended` failure of a goal gives the resume and abort commands too.
 
 The call of a step whose action has a string field with the mark `activity` at
 the top of its feedback message, such as `grab_item` of `item_manipulation:v1`,
@@ -159,9 +281,8 @@ the robot until the teach ends.
 
 ## The work cell
 
-A run made from roles takes its work cell block as `work_cell` (JSON5), and a
-run document gives its own `work_cell` and `watch`; a request that gives a
-run document with roles or with `work_cell` is refused with `rejected`. A run
+A run takes its work cell block as `work_cell` and its watch parameters as
+`watch`, each JSON5 text. A run
 of a bundle whose work cell block gives a value of another shape than its
 parameter in the bundle, or a value of a watch parameter, or whose own watch
 parameter has the name of a parameter of the bundle, is refused. After the
@@ -176,8 +297,9 @@ envelope. The run result gives the work cell block and each watch value.
 
 An attended run may bind physical robots, and goes on with values that no
 test covered. An unattended run that binds a physical robot needs, before
-its initialization: `versions: "refuse"` (a run document with
-`versions: "warn"` is refused), checked before the lock; then a bundle
+its initialization: `versions: "refuse"` (a run with
+`versions: "warn"` is refused) and no `start_stage`, checked before the lock;
+then a bundle
 whose validation gives an envelope, with each value of its work cell block
 inside it, and a sign-off record that matches the run; then, after the
 locations, each watch value inside the envelope. Each refusal names its
@@ -208,8 +330,12 @@ gives how many it removed.
 
 ## Trials
 
-`trial` runs a trial (`trial/v1`) of a bundle on the physical robots of the
-stack, and gets the id `t<N>`. The director refuses it (`trial_refused`)
+`trial` runs a trial of a bundle on the physical robots of the stack. Its
+arguments are its settings (`name`, `revision`, `roles`, `runs`, and the
+optional `work_cell` and `incidents`) and the bytes of the `.workflow`
+archive of the bundle (`bundle`). A request with a setting that does not
+parse is refused with `rejected`; each other trial gets the id `t<N>`. The
+director refuses it (`trial_refused`)
 before its first run, naming each cause, unless the stack is not halted, the
 bundle opens with its digests and has an envelope, each value of its work
 cell is inside the envelope, each assumption of the workflow has a check,
@@ -245,7 +371,7 @@ its run. Once the trial ends, `judge_ending` takes no judgement.
 The trial ends after its last run that counts, or once the runs left cannot
 meet the thresholds of the bundle (plain rates and counts). It then releases
 its leases, keeps a sign-off record when its runs meet the thresholds, and
-gives `trial_ends` with its report: the trial document, each run with its
+gives `trial_ends` with its report: the settings of the trial, each run with its
 ending, its journal and the judgements of the operator, the four measures,
 the core node, whether it signs off, and its sign-off record. Its goal
 completes only for a sign-off; it ends cancelled when its caller cancels it
@@ -263,17 +389,22 @@ gives; once the trial ended, with the journal of each run.
 ## Journals
 
 Each run has a journal, `<journal_root>/workflow_director/journals/r<N>.jsonl`:
-the request (of a bundle, the bundle document and the workflow alone: the
-bundle document names each other file by its digest), the inputs of its plan, the locations each skill knows, each
+the request with its settings (of a bundle, the bundle document and the
+workflow alone: the bundle document names each other file by its digest), the
+inputs of its plan, the locations each skill knows, each
 call with how it ended, each topic read with how old its message was, each
 read that took the answer of another reader's read, each answer of the
-daemon to an open or a close of a lease with when it came, each command and
-each event, and its end. A run that the node did not
+daemon to an open or a close of a lease with when it came, each command
+(a jump with its stage) and each event, and its end. Each record has the run
+clock of its time: the events before the engine starts (`run_starts`,
+`differences` and `uncovered`) have 0. A run that the node did not
 end when it stopped ends `interrupted` when it starts again. `journal` gives
 the journal of a run, and `replay` drives the engine again from a journal and
-compares its decisions with those of the run. The journal of a run of a
-trial stays with the report of its trial: the bounds of the journals neither
-count nor remove it.
+compares its decisions with those of the run. It does not compare the events
+of the stages, which follow from the lane ends, the start stage and the
+jumps: a journal with no such event replays the same. The journal of a run
+of a trial stays with the report of its trial: the bounds of the journals
+neither count nor remove it.
 
 ## Tests
 

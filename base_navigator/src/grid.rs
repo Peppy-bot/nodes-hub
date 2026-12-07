@@ -2,16 +2,25 @@
 //! square of `grid.side_m` around its center, from `grid.min_z_m` up to
 //! `max_obstacle_height_m`, with the stop that reads each sensor's newest
 //! reading beside it. Each reading goes in with the sensor's place on the base
-//! and the base's place in odom at its time; the grid drops what lies within
-//! the base's outline, marks only the returns within `obstacle_max_range_m` of
-//! the sensor along the floor, and clears the padded footprint there.
+//! and the base's place in odom at its time: a depth frame's at its timestamp,
+//! a scan's at its first and at its last ray, each ray placed where the sensor
+//! stood at the ray's time. The grid drops what lies within the base's outline,
+//! marks only the returns within `obstacle_max_range_m` of the sensor along the
+//! floor (of the sensor at a scan's first ray), and clears the padded footprint
+//! where the base stood at the reading's time, a scan's first ray.
 //!
 //! The grid answers one occupancy query, [`LiveGrid::occupancy`]: the cost
 //! grid of what the sensors have seen, inflated for the padded footprint,
-//! built once per change. The planner, the collision test, the sweeps of the
-//! turns and the straight drives, and the slowing all read it; the slowing
-//! ([`LiveGrid::slowed`]) checks the padded footprint against each sensor's
-//! newest points and against the cost grid along its outline.
+//! built once per change. The planner of a navigation in odom, the collision
+//! test, the follow's check of its arc, the sweeps of the turns and the
+//! straight drives, and the slowing all read it, for a navigation in map too,
+//! as Nav2's controller, Spin and BackUp read its local costmap, which holds no
+//! static layer (nav2_bringup params/nav2_params.yaml:251; nav2_behaviors
+//! plugins/spin.cpp:173, include/nav2_behaviors/plugins/drive_on_heading.hpp:231).
+//! The slowing ([`LiveGrid::slowed`]) checks the padded footprint against each
+//! sensor's newest points and against the cost grid along its outline. A
+//! navigation in map plans on the obstacles projected onto its map's lattice
+//! ([`LiveGrid::obstacles_on`]), over the loaded map's occupied cells.
 //!
 //! [`GridSlot`] holds the grid between the tasks: none from each start of the
 //! odometry until describe_base's answer gives the footprint, then centered on
@@ -21,21 +30,23 @@
 //! params/nav2_params.yaml:246 `rolling_window: true`; nav2_costmap_2d
 //! src/layered_costmap.cpp:144-148): it centers on the base when the goal is
 //! accepted ([`GridSlot::roll_from`]) and with each reading, on where the
-//! base stood at the reading's time, keeping what the square still holds.
+//! base stood at the reading's time, a scan's first ray, keeping what the
+//! square still holds.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use camera_core::laser_scan::{LaserScan, Sweep};
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
 use control_core::twist::PlanarTwist;
 use frame_tree::Transform;
 use navigation_core::costmap::{ComposeError, compose};
-use navigation_core::grid::CostGrid;
+use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
 use navigation_core::obstacles::{
-    GridPoses, LiveObstacles, LiveObstaclesError, PlacementNotFinite,
+    GridPoses, LiveObstacles, LiveObstaclesError, ObstacleLayer, PlacementNotFinite,
 };
 use navigation_core::stop::{Stop, StopCause, StopDecision, StopError, StopParams, UnknownSource};
 use occupancy_map::Bounds;
@@ -87,6 +98,7 @@ pub struct LiveGrid {
     /// For each sensor, whether a reading of it went in since the newest
     /// clearing, or since the grid was made.
     read_since_clearing: Vec<bool>,
+    /// The occupancy as built, none until the next query after a change.
     occupancy: Option<Arc<CostGrid>>,
 }
 
@@ -151,6 +163,33 @@ impl LiveGrid {
     ) -> Result<(), UnknownSource> {
         self.live
             .insert_depth_frame(source, points, base, sensor_on_base, range)?;
+        self.reading_went_in(source, arrived_ns)
+    }
+
+    /// Insert the hits of a scan of `source`, the base at `base`'s poses in
+    /// odom at the scan's first and last rays and the sensor at
+    /// `sensor_on_base` in the robot frame, each hit placed at its ray's time
+    /// and `range`, the scan's farthest range, bounding its rays; the scan
+    /// arrived at `arrived_ns` on the node's clock, the source's newest reading
+    /// for the stop.
+    pub fn insert_laser_scan(
+        &mut self,
+        source: usize,
+        scan: &LaserScan,
+        base: Sweep<PlanarPose>,
+        sensor_on_base: Transform,
+        range: PositiveFinite,
+        arrived_ns: i64,
+    ) -> Result<(), UnknownSource> {
+        self.live
+            .insert_laser_scan(source, scan, base, sensor_on_base, range)?;
+        self.reading_went_in(source, arrived_ns)
+    }
+
+    /// A reading of `source` that arrived at `arrived_ns` went in: the stop's
+    /// newest of the source, read since the newest clearing, and a change of
+    /// the occupancy.
+    fn reading_went_in(&mut self, source: usize, arrived_ns: i64) -> Result<(), UnknownSource> {
         self.stop.reading_arrived(&self.live, source, arrived_ns)?;
         self.read_since_clearing[source] = true;
         self.occupancy = None;
@@ -171,18 +210,28 @@ impl LiveGrid {
     }
 
     /// The occupancy of the grid as it stands: what the sensors have seen,
-    /// projected onto the grid of the map's columns in odom and inflated for
-    /// the padded footprint, built once per change.
+    /// projected onto the grid of the voxel map's columns in odom and inflated
+    /// for the padded footprint; built once per change.
     pub fn occupancy(&mut self) -> Result<Arc<CostGrid>, OccupancyError> {
         if let Some(occupancy) = &self.occupancy {
             return Ok(occupancy.clone());
         }
-        let layer = self
-            .live
-            .project(PlanarPose::IDENTITY, self.live.columns())?;
-        let built = Arc::new(compose(None, &layer, Some(&self.inflation))?);
-        self.occupancy = Some(built.clone());
-        Ok(built)
+        let columns = self.live.columns();
+        let layer = self.live.project(PlanarPose::IDENTITY, columns)?;
+        let grid = Arc::new(compose(None, &layer, Some(&self.inflation))?);
+        self.occupancy = Some(grid.clone());
+        Ok(grid)
+    }
+
+    /// The obstacles the sensors have seen on a grid of `geometry` in map, the
+    /// voxel map, in odom, placed in map at `map_from_odom`: the obstacle layer
+    /// of a plan in map.
+    pub fn obstacles_on(
+        &self,
+        map_from_odom: PlanarPose,
+        geometry: GridGeometry,
+    ) -> Result<ObstacleLayer, PlacementNotFinite> {
+        self.live.project(map_from_odom, geometry)
     }
 
     /// What the stop does with `command` at `now_ns`, the base at `base` in
@@ -385,8 +434,9 @@ pub(crate) mod tests {
         assert_eq!(grid.silent_sensors(0), [0]);
         grid.insert_depth_frame(0, &[], PlanarPose::IDENTITY, sensor_on_base(), range(), 0)
             .expect("source 0");
-        assert!(grid.silent_sensors(500_000_000).is_empty());
-        assert_eq!(grid.silent_sensors(500_000_001), [0]);
+        let timeout_ns = config().stop.source_timeout_ns();
+        assert!(grid.silent_sensors(timeout_ns).is_empty());
+        assert_eq!(grid.silent_sensors(timeout_ns + 1), [0]);
     }
 
     /// Whether the occupancy of `grid` holds a cell at `point` in odom.

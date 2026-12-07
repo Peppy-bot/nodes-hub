@@ -14,7 +14,7 @@
             $items: { $type: "object", frame: { $type: "string", $optional: true }, timestamp: { $type: "time", $optional: true }, position: { $type: "array", $items: "f64", $length: 3 } },
           },
         },
-        response_message_format: { reachable: { $type: "bool", $marks: ["checks_reach"] }, margin: "f64" },
+        response_message_format: { reachable: "bool", margin: "f64" },
       },
       {
         name: "check_positions",
@@ -24,7 +24,7 @@
           timestamp: { $type: "time", $optional: true },
           points: { $type: "array", $items: { $type: "object", position: { $type: "array", $items: "f64", $length: 3 } } },
         },
-        response_message_format: { all_workable: { $type: "bool", $marks: ["checks_reach"] } },
+        response_message_format: { all_workable: "bool" },
       },
       {
         name: "find",
@@ -148,7 +148,7 @@
         },
         result_service: { response_message_format: { success: "bool", item_id: { $type: "string", $marks: ["item_id"] } } },
         failure_kinds: ["unreachable"],
-        marks: ["moves_robot", "reaches_for_item"],
+        marks: ["moves_robot"],
       },
       {
         name: "move_arm",

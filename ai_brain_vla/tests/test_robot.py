@@ -5,7 +5,8 @@ fires to the outcome it reads."""
 import asyncio
 
 from brain_core.robot import GripResult, MoveCheck, MoveEnd, MoveResult, Robot
-from conftest import PARAMS, ROBOT_FRAME, answer_the_camera
+from brain_wire_testing import ROBOT_FRAME
+from conftest import PARAMS, answer_the_camera
 from peppygen.consumed_actions.limb_motion import move_arm, move_gripper
 from peppygen.consumed_services.limb_motion import check_arm_move
 from peppygen.fixtures import harness

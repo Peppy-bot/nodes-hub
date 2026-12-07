@@ -3,8 +3,10 @@
 
 import contextlib
 import importlib.util
+import io
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -128,7 +130,7 @@ class Select(unittest.TestCase):
         selection = discovery.select(REPOSITORY, ["README.md", "docs/Guide.MD"])
         self.assertEqual(selection.rust_projects, [])
         self.assertEqual(selection.python_tests, [])
-        self.assertIn("documentation", selection.scope)
+        self.assertIn("metadata", selection.scope)
 
     def test_documentation_inside_a_project_runs_that_project(self):
         selection = discovery.select(REPOSITORY, ["openarm/arm/README.md"])
@@ -137,6 +139,255 @@ class Select(unittest.TestCase):
     def test_documentation_beside_an_escalating_file_still_escalates(self):
         selection = discovery.select(REPOSITORY, ["README.md", "Makefile"])
         self.assertEqual(selection.rust_projects, REPOSITORY.rust_projects)
+
+    def test_metadata_alone_runs_nothing_and_reaches_no_code(self):
+        selection = discovery.select(
+            REPOSITORY,
+            [
+                ".github/CODEOWNERS",
+                ".github/workflows/open-code-review.yml",
+                ".github/workflows/pr-title.yml",
+                ".opencodereview/rule.json",
+                ".claude/settings.json",
+                "LICENSE",
+                "AGENTS.md",
+            ],
+        )
+        self.assertEqual(selection.rust_projects, [])
+        self.assertEqual(selection.python_tests, [])
+        self.assertFalse(selection.reaches_code)
+        self.assertIn("metadata", selection.scope)
+
+    def test_metadata_beside_a_project_runs_that_project(self):
+        selection = discovery.select(
+            REPOSITORY, [".github/CODEOWNERS", "zed_camera/src/lib.rs"]
+        )
+        self.assertEqual(selection.rust_projects, ["zed_camera"])
+        self.assertTrue(selection.reaches_code)
+
+    def test_a_project_with_no_suite_still_reaches_code(self):
+        """The index check reads each project, so a change to a node with no
+        suite still runs the jobs that read the code."""
+        selection = discovery.select(
+            inventory(projects=["camera_geometry_check"]),
+            ["camera_geometry_check/peppy.json5"],
+        )
+        self.assertEqual(selection.rust_projects, [])
+        self.assertEqual(selection.python_tests, [])
+        self.assertTrue(selection.reaches_code)
+
+    def test_the_test_harness_runs_everything(self):
+        for path in (
+            ".github/workflows/tests.yml",
+            ".github/workflows/actions.lock",
+            ".github/scripts/run-rust-tests.py",
+            ".github/actions/setup/action.yml",
+        ):
+            with self.subTest(path=path):
+                selection = discovery.select(REPOSITORY, [".github/CODEOWNERS", path])
+                self.assertEqual(selection.rust_projects, REPOSITORY.rust_projects)
+                self.assertEqual(selection.python_tests, REPOSITORY.python_tests)
+                self.assertIn(path, selection.scope)
+
+    def test_an_unknown_root_file_runs_everything(self):
+        for path in ("peppy_repository.json5", ".gitignore", "scripts/relock.sh"):
+            with self.subTest(path=path):
+                selection = discovery.select(REPOSITORY, ["README.md", path])
+                self.assertEqual(selection.rust_projects, REPOSITORY.rust_projects)
+                self.assertTrue(selection.reaches_code)
+
+    def test_a_source_file_under_github_runs_everything(self):
+        """python-syntax and javascript-typescript read each tracked source
+        file under .github too."""
+        for path in (".github/tools/check.py", ".github/tools/check.test.ts"):
+            with self.subTest(path=path):
+                selection = discovery.select(REPOSITORY, [".github/CODEOWNERS", path])
+                self.assertEqual(selection.rust_projects, REPOSITORY.rust_projects)
+                self.assertEqual(selection.python_tests, REPOSITORY.python_tests)
+                self.assertTrue(selection.reaches_code)
+                self.assertIn(path, selection.scope)
+
+    def test_a_suite_in_a_settings_directory_runs_nothing(self):
+        """No job reads a directory of settings: discovery, python-syntax and
+        javascript-typescript leave it out."""
+        selection = discovery.select(
+            REPOSITORY,
+            [
+                ".claude/hooks/test_check.py",
+                ".claude/hooks/pyproject.toml",
+                ".claude/hooks/uv.lock",
+                ".vscode/tools/check.test.ts",
+            ],
+        )
+        self.assertEqual(selection.rust_projects, [])
+        self.assertEqual(selection.python_tests, [])
+        self.assertFalse(selection.reaches_code)
+
+    def test_a_file_of_a_deleted_project_runs_everything(self):
+        """A diff with no rename detection names the old path of a moved or
+        deleted file, which no project of the checkout holds any more."""
+        selection = discovery.select(
+            REPOSITORY, ["old_camera/Cargo.toml", "old_camera/README.md"]
+        )
+        self.assertEqual(selection.rust_projects, REPOSITORY.rust_projects)
+
+
+class IsMetadata(unittest.TestCase):
+    def test_files_under_github_other_than_the_test_harness_are_metadata(self):
+        for path in (
+            ".github/CODEOWNERS",
+            ".github/workflows/open-code-review.yml",
+            ".github/workflows/pr-title.yml",
+            ".github/pull_request_template.md",
+            ".github/ISSUE_TEMPLATE/bug.yml",
+            ".github/release.yml",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(discovery.is_metadata(path))
+
+    def test_the_test_harness_is_not_metadata(self):
+        for path in (
+            ".github/workflows/tests.yml",
+            ".github/workflows/actions.lock",
+            ".github/scripts/discover-tests.py",
+            ".github/scripts/README.md",
+            ".github/actions/setup/action.yml",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(discovery.is_metadata(path))
+
+    def test_documentation_licences_and_agent_settings_are_metadata(self):
+        for path in (
+            "README.md",
+            "docs/Guide.MD",
+            "CLAUDE.local.md",
+            "LICENSE",
+            "NOTICE",
+            ".mcp.json",
+            ".claude",
+            ".claude/settings.json",
+            "docs/.claude/commands/review.md",
+            ".opencodereview/rule.json",
+            ".vscode/settings.json",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(discovery.is_metadata(path))
+
+    def test_a_source_file_under_github_or_outside_settings_is_not_metadata(self):
+        for path in (
+            ".github/tools/report.py",
+            ".github/tools/report.test.ts",
+            ".github/hooks/run.cjs",
+            ".github/Example.PY",
+            "docs/example.mjs",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(discovery.is_metadata(path))
+
+    def test_each_file_in_a_settings_directory_is_metadata(self):
+        for path in (
+            ".claude/hooks/check.py",
+            ".claude/hooks/pyproject.toml",
+            ".claude/hooks/uv.lock",
+            ".vscode/tools/check.test.ts",
+            ".vscode/tools/package.json",
+            "docs/.opencodereview/rule.mjs",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(discovery.is_metadata(path))
+
+    def test_files_that_a_build_or_a_check_can_read_are_not_metadata(self):
+        for path in (
+            "peppy_repository.json5",
+            ".gitignore",
+            "scripts/relock.sh",
+            "license.py",
+            "Makefile",
+            "github/CODEOWNERS",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(discovery.is_metadata(path))
+
+
+def git(*arguments, cwd):
+    """Run git in `cwd` with no configuration of the host, so a signing key
+    or a hook of the machine that runs the tests changes nothing."""
+    environment = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "CI",
+        "GIT_AUTHOR_EMAIL": "ci@example.invalid",
+        "GIT_COMMITTER_NAME": "CI",
+        "GIT_COMMITTER_EMAIL": "ci@example.invalid",
+    }
+    return subprocess.run(
+        ["git", *arguments], cwd=cwd, env=environment, check=True,
+        capture_output=True, text=True,
+    ).stdout.strip()
+
+
+class ChangedFiles(unittest.TestCase):
+    """The diff of a pull request, in a repository of its own."""
+
+    def setUp(self):
+        repository = tempfile.TemporaryDirectory()
+        self.addCleanup(repository.cleanup)
+        self.root = Path(repository.name)
+        git("init", "--quiet", "--initial-branch=main", cwd=self.root)
+        self.write("openarm/arm/Cargo.toml", "[package]\n")
+        self.write("openarm/arm/src/main.rs", "fn main() {}\n" * 20)
+        self.write("README.md", "# Nodes\n")
+        self.base = self.commit("base")
+
+    def write(self, relative, content):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    def commit(self, message):
+        git("add", "--all", cwd=self.root)
+        git("commit", "--quiet", "--allow-empty", "--message", message, cwd=self.root)
+        return git("rev-parse", "HEAD", cwd=self.root)
+
+    def changed(self, base, event="pull_request"):
+        environment = {"GITHUB_EVENT_NAME": event, "BASE_SHA": base}
+        with contextlib.chdir(self.root), mock.patch.dict(os.environ, environment):
+            return discovery.changed_files()
+
+    def test_a_moved_file_counts_at_its_old_and_its_new_path(self):
+        (self.root / "docs").mkdir()
+        git("mv", "openarm/arm/src/main.rs", "docs/main.rs", cwd=self.root)
+        self.commit("move")
+        self.assertEqual(
+            sorted(self.changed(self.base)), ["docs/main.rs", "openarm/arm/src/main.rs"]
+        )
+
+    def test_a_deleted_file_counts_at_its_path(self):
+        git("rm", "--quiet", "-r", "openarm", cwd=self.root)
+        self.commit("delete")
+        self.assertEqual(
+            sorted(self.changed(self.base)),
+            ["openarm/arm/Cargo.toml", "openarm/arm/src/main.rs"],
+        )
+
+    def test_only_a_pull_request_with_a_base_has_a_diff(self):
+        self.write("README.md", "# Nodes of the hub\n")
+        self.commit("edit")
+        self.assertEqual(self.changed(self.base), ["README.md"])
+        self.assertIsNone(self.changed(self.base, event="push"))
+        self.assertIsNone(self.changed(""))
+
+    def test_an_empty_diff_covers_everything(self):
+        self.commit("nothing")
+        self.assertIsNone(self.changed(self.base))
+
+    def test_a_base_that_cannot_be_read_covers_everything(self):
+        self.write("README.md", "# Nodes of the hub\n")
+        self.commit("edit")
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertIsNone(self.changed("0" * 40))
+        self.assertIn("::warning::", printed.getvalue())
 
 
 class TakeInventory(unittest.TestCase):
@@ -171,6 +422,16 @@ class TakeInventory(unittest.TestCase):
         self.write(".github/scripts/test_discover_tests.py")
         found = discovery.take_inventory(self.root)
         self.assertEqual(found.rust_projects, ["zed_camera"])
+        self.assertEqual(found.python_tests, [])
+
+    def test_it_looks_past_the_directories_of_settings(self):
+        self.write(".claude/hooks/test_check.py")
+        self.write(".claude/hooks/pyproject.toml")
+        self.write(".vscode/tools/Cargo.toml")
+        self.write("docs/.opencodereview/peppy.json5")
+        found = discovery.take_inventory(self.root)
+        self.assertEqual(found.rust_projects, [])
+        self.assertEqual(found.projects, [])
         self.assertEqual(found.python_tests, [])
 
     def test_a_python_file_that_only_looks_like_a_suite_is_not_one(self):
@@ -287,12 +548,16 @@ class Main(unittest.TestCase):
 
     def test_the_plan_names_the_shards_that_run(self):
         self.assertEqual(self.discover(["zed_camera/src/main.rs"]), 0)
-        self.assertEqual(self.written("output"), "shards=[2]\n")
+        self.assertEqual(self.written("output"), "shards=[2]\nany=true\ncode=true\n")
         self.assertIn("- Shard 2: zed_camera\n", self.written("summary"))
 
-    def test_a_plan_with_nothing_selected_runs_no_shard(self):
-        self.assertEqual(self.discover(["README.md"]), 0)
-        self.assertEqual(self.written("output"), "shards=[]\n")
+    def test_a_metadata_change_runs_no_shard_and_reaches_no_code(self):
+        self.assertEqual(self.discover([".github/CODEOWNERS", "README.md"]), 0)
+        self.assertEqual(self.written("output"), "shards=[]\nany=false\ncode=false\n")
+
+    def test_a_run_with_no_diff_runs_every_shard(self):
+        self.assertEqual(self.discover(None), 0)
+        self.assertEqual(self.written("output"), "shards=[1, 2]\nany=true\ncode=true\n")
 
     def test_a_shard_tests_its_selected_units_and_keeps_all_of_its_own(self):
         self.assertEqual(self.discover(["openarm/arm/src/main.rs"], shard="1"), 0)

@@ -7,7 +7,8 @@
 //! last followed, and the states of the last drive_link window that reported
 //! an ending of a goal, so a goal reads each report once; [`run_listener`]
 //! feeds it and, when the odometry starts over, empties the grid of the floor
-//! and hands the new start to describe_base's reader.
+//! and hands the new start to describe_base's reader, and reports each
+//! drive_states it took or dropped to a test rig's lockstep.
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
@@ -31,6 +32,7 @@ use tracing::{error, info};
 use crate::clock;
 use crate::follow::{ODOMETRY_FRAME, ROBOT_FRAME};
 use crate::grid::GridSlot;
+use crate::lockstep::{Report, Reporter};
 
 /// The navigator's deadman on drive_states: the base counts silent once more
 /// than 0.5 s pass with no drive_states, on the node's clock, which refuses a
@@ -255,14 +257,16 @@ fn parse(message: &drive_states::Message) -> Result<DriveState, String> {
 }
 
 /// Receive drive_states until the node cancels: keep each in `link` with its
-/// arrival on `clock`, and at each start of the odometry empty `grid` and
-/// hand the start to `starts`.
+/// arrival on `clock`, at each start of the odometry empty `grid` and hand the
+/// start to `starts`, and report each drive_states taken or dropped to
+/// `reporter`.
 pub async fn run_listener(
     runner: Arc<NodeRunner>,
     clock: NodeClock,
     link: Arc<Mutex<Link>>,
     grid: Arc<Mutex<GridSlot>>,
     starts: watch::Sender<Option<SystemTime>>,
+    reporter: Reporter,
 ) {
     let mut subscription = match drive_states::subscribe(&runner).await {
         Ok(subscription) => subscription,
@@ -279,6 +283,7 @@ pub async fn run_listener(
                 Ok(state) => state,
                 Err(reason) => {
                     dropped.failure(format!("dropping a state: {reason}"));
+                    reporter.report(|| Report::DriveStates(message.timestamp));
                     return ControlFlow::Continue(());
                 }
             };
@@ -289,6 +294,7 @@ pub async fn run_listener(
                 lock_ignoring_poison(&grid).empty();
                 starts.send_replace(Some(start));
             }
+            reporter.report(|| Report::DriveStates(state.timestamp));
             ControlFlow::Continue(())
         },
     )

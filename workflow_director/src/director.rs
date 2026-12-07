@@ -19,11 +19,11 @@ use workflow_documents::result::{
     Difference, DifferenceKind, Duration as RunDuration, Ending, RefusalCause, RunRefusal,
     RunResult, RunWorkflow,
 };
-use workflow_documents::run::{Attendance, RoleBinding, RunDocument, VersionPolicy};
+use workflow_documents::run::{Attendance, RoleBinding, VersionPolicy};
 use workflow_documents::work_cell::Uncovered;
 use workflow_documents::{
-    EventKind, KnownLocation, Located, Name, NameTag, RobotName, Run, Sha256, Validation, WorkCell,
-    Workflow, run_lease_name, uncovered_work_cell,
+    EventKind, KnownLocation, Located, Name, NameTag, Refusals, RobotName, Run, RunArguments,
+    RunConfig, Sha256, Validation, WorkCell, Workflow, run_lease_name, uncovered_work_cell,
 };
 
 use crate::alerts;
@@ -34,6 +34,7 @@ use crate::engine::host::{Event, Host};
 use crate::engine::plan::{Plan, Watch};
 use crate::engine::{self, Phase, ResultBase, RunCommand, outside_the_envelope};
 use crate::fleet::{self, Fleet, Snapshot};
+use crate::hints;
 use crate::journal::{self, Journals, Record, wall_ns};
 use crate::leases::{LeaseEventKind, Leases};
 use crate::live::LiveHost;
@@ -48,64 +49,65 @@ pub struct Caller {
     pub core_node: String,
 }
 
-/// What a caller asks a run of.
+/// What a caller asks a run of: where its workflow comes from, its
+/// settings as the arguments of the call hold them, and its labels.
 #[derive(Clone, Debug)]
 pub struct RunRequest {
-    pub workflow: Option<String>,
-    pub bundle: Option<Vec<BundleFile>>,
-    pub run_document: Option<String>,
-    pub roles: Option<String>,
-    pub work_cell: Option<String>,
+    pub source: Source,
+    pub settings: RunArguments,
     pub started_by: String,
     pub caller_data: Option<String>,
     /// The trial of a run of a trial, `t<N>`.
     pub trial: Option<String>,
 }
 
-/// Where the workflow of a run comes from: its text, or a bundle.
-pub enum Source<'r> {
-    Workflow(&'r str),
-    Bundle(&'r [BundleFile]),
+/// Where the workflow of a run comes from: its text, or the bytes of the
+/// `.workflow` archive of a bundle. A request holds both, and a check of a
+/// request borrows them.
+#[derive(Clone, Debug)]
+pub enum Source<Text = String, Archive = Vec<u8>> {
+    Workflow(Text),
+    Archive(Archive),
 }
 
-/// How a run binds its roles: by a run document, or by roles and a work
-/// cell block, each optional.
-pub enum Binding<'r> {
-    Document(&'r str),
-    Roles {
-        roles: Option<&'r str>,
-        work_cell: Option<&'r str>,
-    },
-}
-
-impl RunRequest {
-    /// The source and the binding of the run. Refuses a request that gives
-    /// a run document with roles or with a work cell block, or neither or
-    /// both of a workflow and a bundle.
-    pub fn shape(&self) -> Result<(Source<'_>, Binding<'_>), String> {
-        let source = match (&self.workflow, &self.bundle) {
-            (Some(text), None) => Source::Workflow(text),
-            (None, Some(files)) => Source::Bundle(files),
-            (Some(_), Some(_)) => return Err("give a workflow or a bundle, not both".to_owned()),
-            (None, None) => return Err("give a workflow or a bundle".to_owned()),
-        };
-        let binding = match (&self.run_document, &self.roles, &self.work_cell) {
-            (Some(text), None, None) => Binding::Document(text),
-            (None, roles, work_cell) => Binding::Roles {
-                roles: roles.as_deref(),
-                work_cell: work_cell.as_deref(),
-            },
-            (Some(_), Some(_), _) => {
-                return Err("give a run_document or roles, not both".to_owned());
-            }
-            (Some(_), None, Some(_)) => {
-                return Err(
-                    "a run_document gives its own work_cell: give work_cell with roles".to_owned(),
-                );
-            }
-        };
-        Ok((source, binding))
+impl<Text, Archive> Source<Text, Archive> {
+    /// The source of a request that gives `workflow` or `bundle`. Refuses a
+    /// request that gives neither, or both.
+    pub fn of(workflow: Option<Text>, bundle: Option<Archive>) -> Result<Self, String> {
+        match (workflow, bundle) {
+            (Some(text), None) => Ok(Source::Workflow(text)),
+            (None, Some(archive)) => Ok(Source::Archive(archive)),
+            (Some(_), Some(_)) => Err("give a workflow or a bundle, not both".to_owned()),
+            (None, None) => Err("give a workflow or a bundle".to_owned()),
+        }
     }
+}
+
+impl Source {
+    /// The documents that the source gives. Refuses an archive that does
+    /// not read.
+    fn documents(self) -> Result<Documents, Refusals> {
+        match self {
+            Source::Workflow(text) => Ok(Documents::Workflow(text)),
+            Source::Archive(archive) => Bundle::files_of_archive(&archive).map(Documents::Bundle),
+        }
+    }
+}
+
+/// The documents of a run: the text of its workflow, or the files of its
+/// bundle.
+enum Documents {
+    Workflow(String),
+    Bundle(Vec<BundleFile>),
+}
+
+/// A run that started: the documents of its source, or why its archive does
+/// not read, and the rest of its request.
+struct Started {
+    documents: Result<Documents, Refusals>,
+    settings: RunArguments,
+    caller_data: Option<String>,
+    trial: Option<String>,
 }
 
 /// A run the director keeps: its workflow once it parsed, who started it,
@@ -221,12 +223,12 @@ struct Prepared {
 }
 
 /// What a run request gives once it reads: its workflow, its bundle, the
-/// base of its run result and its run document.
+/// base of its run result and its settings.
 struct ParsedRun {
     workflow: Arc<Workflow>,
     bundle: Option<Bundle>,
     base: RunResult,
-    run_document: RunDocument,
+    settings: RunConfig,
 }
 
 /// The run result of a run that `message` refuses, with `errors`.
@@ -243,7 +245,7 @@ fn refusal_of(
     Box::new(result)
 }
 
-fn located(refusals: workflow_documents::Refusals) -> Vec<Located> {
+fn located(refusals: &Refusals) -> Vec<Located> {
     refusals.iter().map(|r| r.located()).collect()
 }
 
@@ -318,13 +320,17 @@ impl Director {
         })
     }
 
-    /// Gives an event of `run`: to its goals, `run_events` and its journal.
-    pub fn event(&self, run: &str, event: Event) {
-        self.journal(run, 0, journal::EVENT, json!(event));
+    /// Gives an event of `run` at `run_ns` on its run clock: to its goals,
+    /// `run_events` and its journal, with the commands of its next steps in
+    /// its message ([`hints`]). An event before the run clock of the run
+    /// starts comes at 0.
+    pub fn event(&self, run: &str, run_ns: u64, event: Event) {
+        let event = hints::with_commands(event, &self.me().instance, run);
+        self.journal(run, run_ns, journal::EVENT, json!(event));
         let _ = self.events.send((run.to_owned(), event));
     }
 
-    fn run_event(&self, run: &str, kind: EventKind, details: Json) {
+    fn run_event(&self, run: &str, run_ns: u64, kind: EventKind, details: Json) {
         let failure_kind = match (
             kind,
             details
@@ -342,7 +348,7 @@ impl Director {
             message: String::new(),
             details,
         };
-        self.event(run, event);
+        self.event(run, run_ns, event);
     }
 
     /// Brings back the runs of the journals: each ended run as it ended, and
@@ -371,7 +377,9 @@ impl Director {
                 Some(result) => result,
                 None => {
                     let result = interrupted_result(workflow.as_deref(), &records);
-                    self.record_end(&run, &result, &watch::Sender::new(Phase::Preparing));
+                    let last_ns = records.iter().map(|r| r.run_ns).max().unwrap_or_default();
+                    let phase = watch::Sender::new(Phase::Preparing);
+                    self.record_end(&run, last_ns, &result, &phase);
                     result
                 }
             };
@@ -410,10 +418,17 @@ impl Director {
             .map_err(|error| format!("the journal of the run did not open: {error}"))?;
         let (phase_tx, phase_rx) = watch::channel(Phase::Preparing);
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let RunRequest {
+            source,
+            settings,
+            started_by,
+            caller_data,
+            trial,
+        } = request;
         let entry = RunEntry {
             workflow: None,
-            started_by: request.started_by.clone(),
-            trial: request.trial.clone(),
+            started_by: started_by.clone(),
+            trial: trial.clone(),
             robots: Vec::new(),
             phase: phase_rx.clone(),
             commands: Some(commands_tx.clone()),
@@ -422,19 +437,29 @@ impl Director {
             .lock()
             .expect("no run panics holding the runs")
             .insert(run.clone(), entry);
-        let bundle = request.bundle.as_deref().map(journaled_bundle);
+        let documents = source.documents();
+        let (workflow, bundle) = match &documents {
+            Ok(Documents::Workflow(text)) => (Some(text.as_str()), None),
+            Ok(Documents::Bundle(files)) => (None, Some(journaled_bundle(files))),
+            Err(_) => (None, None),
+        };
         let opened = json!({
-            "workflow": request.workflow, "bundle": bundle, "run_document": request.run_document,
-            "roles": request.roles, "work_cell": request.work_cell, "started_by": request.started_by,
-            "caller_data": request.caller_data, "trial": request.trial,
+            "workflow": workflow, "bundle": bundle, "settings": settings,
+            "started_by": started_by, "caller_data": caller_data, "trial": trial,
             "caller": { "instance": caller.instance, "core_node": caller.core_node },
         });
         self.journal(&run, 0, journal::OPENED, opened);
+        let started = Started {
+            documents,
+            settings,
+            caller_data,
+            trial,
+        };
         let director = Arc::clone(self);
         let id = run.clone();
         tokio::spawn(async move {
             director
-                .run(&id, request, caller, &phase_tx, commands_tx, commands_rx)
+                .run(&id, started, caller, &phase_tx, commands_tx, commands_rx)
                 .await;
         });
         Ok((run, phase_rx))
@@ -443,7 +468,7 @@ impl Director {
     async fn run(
         self: &Arc<Self>,
         run: &str,
-        request: RunRequest,
+        request: Started,
         caller: Caller,
         phase: &watch::Sender<Phase>,
         commands_tx: mpsc::UnboundedSender<RunCommand>,
@@ -453,7 +478,7 @@ impl Director {
         let prepared = match self.prepare(run, &request, &caller).await {
             Ok(prepared) => prepared,
             Err(refused) => {
-                self.end(run, &refused, phase).await;
+                self.end(run, 0, &refused, phase).await;
                 return *refused;
             }
         };
@@ -467,7 +492,9 @@ impl Director {
         } = prepared;
         let refuse = |message: String| refused_result(base.result.clone(), &message, started);
         if let Err(message) = self.skills_know_the_locations(run, &plan, &snapshot).await {
-            return self.end_released(run, refuse(message), &taken, phase).await;
+            return self
+                .end_released(run, 0, refuse(message), &taken, phase)
+                .await;
         }
         let run_clock = match &self.clock {
             ClockSource::Simulation {
@@ -475,7 +502,9 @@ impl Director {
                 domain,
             } if reads_the_clock(domain, &plan, &snapshot.fleet) => {
                 if let Err(message) = clock::first_tick(simulation).await {
-                    return self.end_released(run, refuse(message), &taken, phase).await;
+                    return self
+                        .end_released(run, 0, refuse(message), &taken, phase)
+                        .await;
                 }
                 simulation.clone()
             }
@@ -487,12 +516,15 @@ impl Director {
             Box::new(move |body: Json| director.journal(&run, 0, journal::ALERT, body))
                 as alerts::Note
         };
-        let alerts = match alerts::watch(&self.runner, &snapshot, &plan, commands_tx.clone(), note)
-            .await
-        {
-            Ok(alerts) => alerts,
-            Err(message) => return self.end_released(run, refuse(message), &taken, phase).await,
-        };
+        let alerts =
+            match alerts::watch(&self.runner, &snapshot, &plan, commands_tx.clone(), note).await {
+                Ok(alerts) => alerts,
+                Err(message) => {
+                    return self
+                        .end_released(run, 0, refuse(message), &taken, phase)
+                        .await;
+                }
+            };
         let stops = run_clock.ticks().map(|ticks| {
             let roles = plan.roles.keys().cloned().collect();
             tokio::spawn(clock::watch_for_stops(
@@ -502,7 +534,7 @@ impl Director {
                 commands_tx.clone(),
             ))
         });
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<Event>();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<(u64, Event)>();
         let live = LiveHost::new(
             Arc::clone(&self.runner),
             &plan,
@@ -514,7 +546,11 @@ impl Director {
         .await;
         let live = match live {
             Ok(live) => live,
-            Err(message) => return self.end_released(run, refuse(message), &taken, phase).await,
+            Err(message) => {
+                return self
+                    .end_released(run, 0, refuse(message), &taken, phase)
+                    .await;
+            }
         };
         let host = Recorded::new(live, &self.journals, run);
         planned.run_ns = host.now();
@@ -541,8 +577,8 @@ impl Director {
             std::future::pending::<()>().await
         };
         let events = async {
-            while let Some(event) = events_rx.recv().await {
-                self.event(run, event);
+            while let Some((run_ns, event)) = events_rx.recv().await {
+                self.event(run, run_ns, event);
             }
             std::future::pending::<()>().await
         };
@@ -554,17 +590,21 @@ impl Director {
         stopper.abort();
         stops.iter().for_each(tokio::task::JoinHandle::abort);
         drop(alerts);
+        let ended_ns = host.now();
         drop(host);
-        while let Ok(event) = events_rx.try_recv() {
-            self.event(run, event);
+        while let Ok((run_ns, event)) = events_rx.try_recv() {
+            self.event(run, run_ns, event);
         }
-        self.end_released(run, result, &taken, phase).await
+        self.end_released(run, ended_ns, result, &taken, phase)
+            .await
     }
 
-    /// Ends a run that holds leases: each lease goes back first.
+    /// Ends a run that holds leases at `run_ns` on its run clock: each lease
+    /// goes back first.
     async fn end_released(
         &self,
         run: &str,
+        run_ns: u64,
         result: RunResult,
         taken: &[RobotName],
         phase: &watch::Sender<Phase>,
@@ -572,7 +612,7 @@ impl Director {
         for robot in taken {
             self.leases.release(robot.as_str()).await;
         }
-        self.end(run, &result, phase).await;
+        self.end(run, run_ns, &result, phase).await;
         result
     }
 
@@ -616,14 +656,14 @@ impl Director {
         &self,
         run: &str,
         workflow: &Workflow,
-        document: &RunDocument,
+        settings: &RunConfig,
         snapshot: &Snapshot,
         parties: &Parties<'_>,
         records: &[SignOffRecord],
     ) -> Result<BTreeMap<Name, RobotName>, Vec<Located>> {
         let mut runs = self.runs.lock().expect("no run panics holding the runs");
         let held = self.holders(&runs, run, parties.trial);
-        let binding = bind(workflow, document, snapshot, parties, &held, records)?;
+        let binding = bind(workflow, settings, snapshot, parties, &held, records)?;
         if let Some(entry) = runs.get_mut(run) {
             entry.robots = binding
                 .iter()
@@ -757,26 +797,27 @@ impl Director {
         lists
     }
 
-    /// The end of a run: its record, its phase `Ended`, its event, then the
-    /// pruning of the journals.
-    async fn end(&self, run: &str, result: &RunResult, phase: &watch::Sender<Phase>) {
-        self.record_end(run, result, phase);
+    /// The end of a run at `run_ns` on its run clock: its record, its phase
+    /// `Ended`, its event, then the pruning of the journals.
+    async fn end(&self, run: &str, run_ns: u64, result: &RunResult, phase: &watch::Sender<Phase>) {
+        self.record_end(run, run_ns, result, phase);
         self.prune_journals();
     }
 
-    /// The record of the end of a run, its phase `Ended` on `phase` with no
-    /// more commands, then the event of its end. A follower that ends its
-    /// goal at `run_ends` finds the run ended in the registry.
-    fn record_end(&self, run: &str, result: &RunResult, phase: &watch::Sender<Phase>) {
+    /// The record of the end of a run at `run_ns` on its run clock (0 for a
+    /// run that ended before its run clock started), its phase `Ended` on
+    /// `phase` with no more commands, then the event of its end. A follower
+    /// that ends its goal at `run_ends` finds the run ended in the registry.
+    fn record_end(&self, run: &str, run_ns: u64, result: &RunResult, phase: &watch::Sender<Phase>) {
         self.journal(
             run,
-            0,
+            run_ns,
             journal::END,
             json!({ "ending": result.ending, "result": result }),
         );
         self.update(run, |entry| entry.commands = None);
         phase.send_replace(Phase::Ended(Box::new(result.clone())));
-        self.run_event(run, EventKind::RunEnds, json!(result));
+        self.run_event(run, run_ns, EventKind::RunEnds, json!(result));
     }
 
     /// Removes the journals of ended runs past the bounds, and their runs
@@ -800,41 +841,33 @@ impl Director {
         fleet::snapshot_described(&self.runner, fleet, &latest).await
     }
 
-    /// The workflow, the bundle and the run document of `request`, and
-    /// the base of its run result.
+    /// The workflow, the bundle and the settings of `request`, and the
+    /// base of its run result.
     fn parse_run(
         &self,
         run: &str,
-        request: &RunRequest,
+        request: &Started,
         started: u64,
     ) -> Result<Box<ParsedRun>, Box<RunResult>> {
-        let refuse = |base: RunResult, message: String, errors: Vec<Located>| {
-            refusal_of(base, &message, errors, started)
+        let refuse = |base: RunResult, message: &str, errors: &Refusals| {
+            refusal_of(base, message, located(errors), started)
         };
-        let (source, binding) = request
-            .shape()
-            .map_err(|message| refuse(empty_result(), message, Vec::new()))?;
-        let (workflow, bundle) = match source {
-            Source::Workflow(text) => match Workflow::parse(text) {
-                Ok(workflow) => (workflow, None),
-                Err(refusals) => {
-                    return Err(refuse(
-                        empty_result(),
-                        "the workflow does not parse".to_owned(),
-                        located(refusals),
-                    ));
-                }
-            },
-            Source::Bundle(files) => match Bundle::open(files.to_vec()) {
-                Ok(bundle) => (bundle.workflow.clone(), Some(bundle)),
-                Err(refusals) => {
-                    return Err(refuse(
-                        empty_result(),
-                        "the bundle does not open".to_owned(),
-                        located(refusals),
-                    ));
-                }
-            },
+        let (workflow, bundle) = match &request.documents {
+            Ok(Documents::Workflow(text)) => {
+                let workflow = Workflow::parse(text).map_err(|refusals| {
+                    refuse(empty_result(), "the workflow does not parse", &refusals)
+                })?;
+                (workflow, None)
+            }
+            Ok(Documents::Bundle(files)) => {
+                let bundle = Bundle::open(files.clone()).map_err(|refusals| {
+                    refuse(empty_result(), "the bundle does not open", &refusals)
+                })?;
+                (bundle.workflow.clone(), Some(bundle))
+            }
+            Err(refusals) => {
+                return Err(refuse(empty_result(), "the bundle does not open", refusals));
+            }
         };
         let workflow = Arc::new(workflow);
         self.update(run, |entry| entry.workflow = Some(Arc::clone(&workflow)));
@@ -844,59 +877,31 @@ impl Director {
             .caller_data
             .as_deref()
             .and_then(|text| parses(text).ok());
-        let document = match binding {
-            Binding::Document(text) => RunDocument::parse(text).map_err(|refusals| {
-                refuse(
-                    base.clone(),
-                    "the run document does not parse".to_owned(),
-                    located(refusals),
-                )
-            })?,
-            Binding::Roles { roles, work_cell } => {
-                let named = match roles.map(named_roles).transpose() {
-                    Ok(named) => named.unwrap_or_default(),
-                    Err(reason) => {
-                        return Err(refuse(base, format!("roles: {reason}"), Vec::new()));
-                    }
-                };
-                let work_cell = match work_cell.map(work_cell_of).transpose() {
-                    Ok(work_cell) => work_cell.unwrap_or_default(),
-                    Err(reason) => {
-                        return Err(refuse(base, format!("work_cell: {reason}"), Vec::new()));
-                    }
-                };
-                RunDocument::of_roles(&workflow, named, work_cell).map_err(|refusals| {
-                    refuse(
-                        base.clone(),
-                        "the roles do not fit the workflow".to_owned(),
-                        located(refusals),
-                    )
-                })?
-            }
-        };
-        let run_document = Run::new(&workflow, document)
+        let settings = RunConfig::of_arguments(&workflow, &request.settings)
+            .and_then(|settings| Run::new(&workflow, settings))
             .map_err(|refusals| {
                 refuse(
                     base.clone(),
-                    "the run does not fit the workflow".to_owned(),
-                    located(refusals),
+                    "the settings of the run do not fit the workflow",
+                    &refusals,
                 )
             })?
-            .document;
-        base.work_cell = run_document.work_cell.clone();
-        let misfits = bundle_misfits(validation_of(bundle.as_ref()), &run_document);
+            .config;
+        base.work_cell = settings.work_cell.clone();
+        let misfits = bundle_misfits(validation_of(bundle.as_ref()), &settings);
         if !misfits.is_empty() {
-            return Err(refuse(
+            return Err(refusal_of(
                 base,
-                "the run does not fit its bundle".to_owned(),
+                "the run does not fit its bundle",
                 misfits,
+                started,
             ));
         }
         Ok(Box::new(ParsedRun {
             workflow,
             bundle,
             base,
-            run_document,
+            settings,
         }))
     }
 
@@ -906,7 +911,7 @@ impl Director {
     async fn prepare(
         &self,
         run: &str,
-        request: &RunRequest,
+        request: &Started,
         caller: &Caller,
     ) -> Result<Prepared, Box<RunResult>> {
         let started = wall_ns();
@@ -914,17 +919,17 @@ impl Director {
             refusal_of(base, &message, errors, started)
         };
         // Every accepted run starts: its run_starts comes before any check
-        // of the request refuses it, with its run document once that reads.
+        // of the request refuses it, with its settings once they read.
         let parsed = self.parse_run(run, request, started);
         let details = parsed
             .as_ref()
-            .map_or(Json::Null, |parsed| json!(parsed.run_document));
-        self.run_event(run, EventKind::RunStarts, details);
+            .map_or(Json::Null, |parsed| json!(parsed.settings));
+        self.run_event(run, 0, EventKind::RunStarts, details);
         let ParsedRun {
             workflow,
             bundle,
             mut base,
-            run_document,
+            settings,
         } = *parsed?;
         if self.config.allowed.is_empty() {
             return Err(refuse(
@@ -955,7 +960,7 @@ impl Director {
             .bind_and_reserve(
                 run,
                 &workflow,
-                &run_document,
+                &settings,
                 &snapshot,
                 &Parties {
                     caller,
@@ -967,13 +972,14 @@ impl Director {
             .map_err(|errors| refuse(base.clone(), "the roles do not bind".to_owned(), errors))?;
         let validation = validation_of(bundle.as_ref());
         let choices = RunChoices {
-            attendance: run_document.attendance,
-            confirmed: run_document.confirmed.clone(),
-            incidents: &run_document.incidents,
+            attendance: settings.attendance,
+            confirmed: settings.confirmed.clone(),
+            incidents: &settings.incidents,
             poll: self.config.poll,
             cancel_timeout: self.config.cancel_timeout,
-            watch: Watch::of(&run_document, validation),
+            watch: Watch::of(&settings, validation),
             of_a_trial: request.trial.is_some(),
+            start_stage: settings.start_stage.clone(),
         };
         let plan = checker::plan(
             Arc::clone(&workflow),
@@ -993,21 +999,24 @@ impl Director {
         base.versions = versions(&snapshot, &plan, &nodes)
             .map_err(|message| refuse(base.clone(), message, Vec::new()))?;
         let gated = plan.is_unattended_on_a_physical_robot();
-        if gated && run_document.versions == VersionPolicy::Warn {
+        if gated && settings.versions == VersionPolicy::Warn {
             return Err(refuse(
                 base,
                 WARN_ON_A_PHYSICAL_ROBOT.to_owned(),
                 Vec::new(),
             ));
         }
+        if settings.start_stage.is_some() && (gated || request.trial.is_some()) {
+            return Err(refuse(base, START_STAGE_UNATTENDED.to_owned(), Vec::new()));
+        }
         if let Some(bundle) = &bundle {
             let (differences, unlocked) =
                 differences(&bundle.document.lock, &base.versions, &nodes);
             base.unlocked_nodes = unlocked;
             if !differences.is_empty() {
-                self.run_event(run, EventKind::Differences, json!(differences));
+                self.run_event(run, 0, EventKind::Differences, json!(differences));
             }
-            match under_the_policy(run_document.versions, differences) {
+            match under_the_policy(settings.versions, differences) {
                 Ok(differences) => base.differences = differences,
                 Err((message, differences)) => {
                     let mut refused = refuse(base, message, Vec::new());
@@ -1016,10 +1025,10 @@ impl Director {
                 }
             }
         }
-        base.uncovered = uncovered_work_cell(validation, &run_document.work_cell);
+        base.uncovered = uncovered_work_cell(validation, &settings.work_cell);
         if gated && let Some(message) = work_cell_unfit(bundle.as_ref(), &base.uncovered) {
             if !base.uncovered.is_empty() {
-                self.run_event(run, EventKind::Uncovered, json!(base.uncovered));
+                self.run_event(run, 0, EventKind::Uncovered, json!(base.uncovered));
             }
             return Err(refuse(base, message, Vec::new()));
         }
@@ -1030,7 +1039,7 @@ impl Director {
                 &snapshot,
                 &binding,
                 &base.versions,
-                &run_document.incidents,
+                &settings.incidents,
             );
             if let Some(message) = refusal_of_no_record(&records, &sign_off) {
                 return Err(refuse(base, message, Vec::new()));
@@ -1071,7 +1080,7 @@ impl Director {
             links: snapshot.links.clone(),
             allowed: self.config.allowed.to_string(),
             binding,
-            run_document,
+            settings,
             poll_s: self.config.poll.seconds(),
             cancel_timeout_ns: self.config.cancel_timeout.as_nanos() as u64,
             run_ns: 0,
@@ -1276,11 +1285,6 @@ pub fn parses(text: &str) -> Result<Json, String> {
     workflow_documents::parse(text).map_err(|e| e.to_string())
 }
 
-/// The work cell block of a run made from roles, from its JSON5 text.
-fn work_cell_of(text: &str) -> Result<WorkCell, String> {
-    serde_json::from_value(parses(text)?).map_err(|e| e.to_string())
-}
-
 /// The validation of `bundle`, when it has one.
 fn validation_of(bundle: Option<&Bundle>) -> Option<&Validation> {
     bundle.and_then(|bundle| bundle.document.validation.as_ref())
@@ -1290,15 +1294,15 @@ fn validation_of(bundle: Option<&Bundle>) -> Option<&Validation> {
 /// its work cell block of another shape than its parameter, or of a watch
 /// parameter, and each of its own watch parameters that the bundle names,
 /// whose value the director reads by the parameter of the bundle.
-fn bundle_misfits(validation: Option<&Validation>, document: &RunDocument) -> Vec<Located> {
+fn bundle_misfits(validation: Option<&Validation>, settings: &RunConfig) -> Vec<Located> {
     let Some(validation) = validation else {
         return Vec::new();
     };
     let work_cell = validation
-        .work_cell_refusals("work_cell", &document.work_cell)
+        .work_cell_refusals("work_cell", &settings.work_cell)
         .into_iter()
         .map(|refusal| refusal.located());
-    let watch = document
+    let watch = settings
         .watch
         .keys()
         .filter(|name| validation.work_cell_parameters.contains_key(*name))
@@ -1309,29 +1313,20 @@ fn bundle_misfits(validation: Option<&Validation>, document: &RunDocument) -> Ve
     work_cell.chain(watch).collect()
 }
 
-/// The roles a run names: a JSON5 map of each role to a robot name or
-/// `"auto"`; a role it leaves out binds `"auto"` too.
-fn named_roles(text: &str) -> Result<BTreeMap<Name, RobotName>, String> {
-    let named: BTreeMap<Name, RoleBinding> =
-        serde_json::from_value(parses(text)?).map_err(|e| e.to_string())?;
-    Ok(named
-        .into_iter()
-        .filter_map(|(role, binding)| match binding {
-            RoleBinding::Robot(robot) => Some((role, robot)),
-            RoleBinding::Auto => None,
-        })
-        .collect())
-}
-
-/// What a run of an unattended run on a physical robot whose run document
-/// gives `versions: "warn"` is told.
-const WARN_ON_A_PHYSICAL_ROBOT: &str = "an unattended run on a physical robot runs only on a stack that matches the lock of its bundle: give its run document `versions: \"refuse\"`, or no `versions`";
+/// What an unattended run on a physical robot whose settings give
+/// `versions: "warn"` is told.
+const WARN_ON_A_PHYSICAL_ROBOT: &str = "an unattended run on a physical robot runs only on a stack that matches the lock of its bundle: give `versions: \"refuse\"`, or no `versions`";
 
 /// The digest of `bundle`, without its trials.
 pub fn digest_of(bundle: &Bundle) -> Sha256 {
     Sha256::parse(&bundle.document.digest().to_string())
         .expect("a digest is 64 lowercase hex digits")
 }
+
+/// What a run with a start stage that is unattended on a physical robot, or
+/// a run of a trial, is refused with: no person watches the reset of its
+/// robots.
+const START_STAGE_UNATTENDED: &str = "an unattended run on a physical robot, and each run of a trial, starts at the first stage, since no person watches the reset of the robots before a start stage: give no start_stage, or attend the run";
 
 /// Why the work cell of an unattended run on a physical robot does not fit
 /// its bundle, given the values `uncovered` that no test covered: the run
@@ -1392,7 +1387,7 @@ pub fn trial_lease_name(trial: &str) -> String {
 /// holds.
 fn bind(
     workflow: &Workflow,
-    document: &RunDocument,
+    settings: &RunConfig,
     snapshot: &Snapshot,
     parties: &Parties<'_>,
     held: &BTreeMap<RobotName, Holder>,
@@ -1418,7 +1413,7 @@ fn bind(
         .collect();
     let mut errors = Vec::new();
     let mut binding = BTreeMap::new();
-    for (role, bound) in &document.roles {
+    for (role, bound) in &settings.roles {
         let RoleBinding::Robot(robot) = bound else {
             continue;
         };
@@ -1441,7 +1436,7 @@ fn bind(
         }
         binding.insert(role.clone(), robot.clone());
     }
-    let autos: Vec<&Name> = document
+    let autos: Vec<&Name> = settings
         .roles
         .iter()
         .filter(|(_, bound)| **bound == RoleBinding::Auto)
@@ -1472,16 +1467,16 @@ fn bind(
                 }
             }
         }
-        checker::misfits(workflow, snapshot, role, robot, &document.confirmed)
+        checker::misfits(workflow, snapshot, role, robot, &settings.confirmed)
             .into_iter()
             .next()
     };
-    let unattended = document.attendance == Attendance::Unattended;
+    let unattended = settings.attendance == Attendance::Unattended;
     let by_record = (unattended && !autos.is_empty()).then(|| {
         let taken: BTreeSet<&str> = binding.values().map(RobotName::as_str).collect();
         let fits = |record: &&SignOffRecord| {
             let binds = &record.sign_off.binding;
-            let agrees = document.roles.iter().all(|(role, bound)| match bound {
+            let agrees = settings.roles.iter().all(|(role, bound)| match bound {
                 RoleBinding::Robot(robot) => binds.get(role).is_some_and(|b| b.name == *robot),
                 RoleBinding::Auto => binds.contains_key(role),
             });
@@ -1730,8 +1725,7 @@ pub fn versions(snapshot: &Snapshot, plan: &Plan, nodes: &[RunNode]) -> Result<L
 /// The differences of a run from the lock of its bundle as its versions
 /// policy takes them: with `warn`, or with no difference, the run goes on and
 /// its result names each; with `refuse`, a difference refuses the run, and
-/// the refusal says how many and what to give the run document to run on
-/// this stack as it is.
+/// the refusal says how many and which setting runs on this stack as it is.
 fn under_the_policy(
     policy: VersionPolicy,
     differences: Vec<Difference>,
@@ -1740,7 +1734,7 @@ fn under_the_policy(
         return Ok(differences);
     }
     let message = format!(
-        "the stack differs from the lock of the bundle in {} ways; to run on this stack as it is, give the run document `versions: \"warn\"`",
+        "the stack differs from the lock of the bundle in {} ways; to run on this stack as it is, give `versions: \"warn\"`",
         differences.len()
     );
     Err((message, differences))
@@ -1923,6 +1917,12 @@ mod tests {
         )
     }
 
+    /// The settings of an attended run of `workflow` that binds the roles
+    /// of `roles`, a JSON object from each role to a robot name or `"auto"`.
+    fn settings(workflow: &Workflow, roles: serde_json::Value) -> RunConfig {
+        RunConfig::of_roles(workflow, serde_json::from_value(roles).unwrap()).unwrap()
+    }
+
     fn lease(robot: &str, holder: &Caller, receiver: Option<&Caller>) -> Lease {
         Lease {
             robot: robot.to_owned(),
@@ -1941,12 +1941,11 @@ mod tests {
         attendance: Attendance,
     ) -> Result<BTreeMap<Name, RobotName>, Vec<String>> {
         let workflow = workflow(&rest());
-        let named: BTreeMap<Name, RobotName> = serde_json::from_value(roles).unwrap();
-        let mut document = RunDocument::of_roles(&workflow, named, WorkCell::new()).unwrap();
-        document.attendance = attendance;
+        let mut settings = settings(&workflow, roles);
+        settings.attendance = attendance;
         bind(
             &workflow,
-            &document,
+            &settings,
             fleet,
             &Parties {
                 caller: &chat(),
@@ -1959,43 +1958,37 @@ mod tests {
         .map_err(|errors| errors.into_iter().map(|e| e.message).collect())
     }
 
-    /// A request of a run with no workflow source, a run document with roles or with a work cell block, has no
-    /// shape, each named.
+    /// A request gives its workflow as its text or in the archive of a
+    /// bundle: one that gives neither, or both, has no source.
     #[test]
-    fn a_run_document_goes_with_neither_roles_nor_a_work_cell() {
-        let request = RunRequest {
-            workflow: Some("{}".to_owned()),
-            bundle: None,
-            run_document: Some("{}".to_owned()),
-            roles: None,
-            work_cell: None,
-            started_by: String::new(),
-            caller_data: None,
-            trial: None,
+    fn a_request_gives_a_workflow_or_a_bundle_and_never_both() {
+        let text = || Some("{}".to_owned());
+        let archive = || Some(vec![0x50, 0x4b]);
+        let of = |workflow, bundle| -> Result<Source, String> { Source::of(workflow, bundle) };
+        assert!(matches!(of(text(), None), Ok(Source::Workflow(_))));
+        assert!(matches!(of(None, archive()), Ok(Source::Archive(_))));
+        assert_eq!(
+            of(text(), archive()).unwrap_err(),
+            "give a workflow or a bundle, not both"
+        );
+        assert_eq!(of(None, None).unwrap_err(), "give a workflow or a bundle");
+    }
+
+    /// The source of a bundle gives the files of its archive, and bytes
+    /// that are no archive give the refusal that ends the run.
+    #[test]
+    fn the_archive_of_a_bundle_gives_its_files_and_other_bytes_are_refused() {
+        let workflow = workflow(&rest());
+        let files = Bundle::write(&workflow, Vec::new(), Lock::default()).unwrap();
+        let archive = Bundle::write_archive(&files).unwrap();
+        let Ok(Documents::Bundle(mut read)) = Source::Archive(archive).documents() else {
+            panic!("the archive of a bundle gives its files");
         };
-        assert!(request.shape().is_ok());
-        let refused = |request: RunRequest| request.shape().err().unwrap_or_default();
-        assert_eq!(
-            refused(RunRequest {
-                roles: Some("{}".to_owned()),
-                ..request.clone()
-            }),
-            "give a run_document or roles, not both"
-        );
-        assert_eq!(
-            refused(RunRequest {
-                work_cell: Some("{}".to_owned()),
-                ..request.clone()
-            }),
-            "a run_document gives its own work_cell: give work_cell with roles"
-        );
-        assert_eq!(
-            refused(RunRequest {
-                workflow: None,
-                ..request
-            }),
-            "give a workflow or a bundle"
-        );
+        read.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut written = files;
+        written.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(read, written);
+        assert!(Source::Archive(b"no archive".to_vec()).documents().is_err());
     }
 
     /// A value of the work cell of another shape than its parameter in the bundle, and a watch parameter of the run
@@ -2010,17 +2003,14 @@ mod tests {
             json!({ "belt_speed_mps": [0.05, 0.25], "loose": [0, 3] }),
         );
         let workflow = workflow(&rest());
-        let mut document = RunDocument::of_roles(
-            &workflow,
-            BTreeMap::new(),
-            serde_json::from_value(json!({ "belt_speed_mps": { "arm": 0.2 } })).unwrap(),
-        )
-        .unwrap();
-        document.watch = serde_json::from_value(
+        let mut settings = settings(&workflow, json!({}));
+        settings.work_cell =
+            serde_json::from_value(json!({ "belt_speed_mps": { "arm": 0.2 } })).unwrap();
+        settings.watch = serde_json::from_value(
             json!({ "loose": { "unit": "items", "observation": "target.count" } }),
         )
         .unwrap();
-        let found: Vec<String> = bundle_misfits(Some(&validation), &document)
+        let found: Vec<String> = bundle_misfits(Some(&validation), &settings)
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -2031,7 +2021,7 @@ mod tests {
                 "watch.loose: is a parameter of the bundle, which the director reads by the bundle; name the watch parameter of the run another way",
             ]
         );
-        assert!(bundle_misfits(None, &document).is_empty());
+        assert!(bundle_misfits(None, &settings).is_empty());
     }
 
     #[test]
@@ -2083,10 +2073,9 @@ mod tests {
             .contracts
             .retain(|contract| contract.name != "locations");
         let fleet = snapshot(vec![unknowing, robot("baker")]);
-        let document = RunDocument::of_roles(&workflow, BTreeMap::new(), WorkCell::new()).unwrap();
         let binding = bind(
             &workflow,
-            &document,
+            &settings(&workflow, json!({})),
             &fleet,
             &Parties {
                 caller: &chat(),
@@ -2125,13 +2114,11 @@ mod tests {
         physical.kind = "physical".to_owned();
         let fleet = snapshot(vec![physical, robot("baker")]);
         let workflow = workflow(&rest());
-        let mut document =
-            RunDocument::of_roles(&workflow, BTreeMap::new(), WorkCell::new()).unwrap();
-        document.attendance = Attendance::Attended;
-        document.confirmed = [name("clear")].into();
+        let mut settings = settings(&workflow, json!({}));
+        settings.confirmed = [name("clear")].into();
         let binding = bind(
             &workflow,
-            &document,
+            &settings,
             &fleet,
             &Parties {
                 caller: &chat(),
@@ -2183,17 +2170,9 @@ mod tests {
         let fleet = snapshot(vec![robot("alpha")]);
         let workflow = workflow(&rest());
         let elsewhere = BTreeMap::from([(robot_name("alpha"), Holder::Run("r1".to_owned()))]);
-        let document = |roles: serde_json::Value| {
-            RunDocument::of_roles(
-                &workflow,
-                serde_json::from_value(roles).unwrap(),
-                WorkCell::new(),
-            )
-            .unwrap()
-        };
         let named = bind(
             &workflow,
-            &document(json!({ "arm": "alpha" })),
+            &settings(&workflow, json!({ "arm": "alpha" })),
             &fleet,
             &Parties {
                 caller: &chat(),
@@ -2214,7 +2193,7 @@ mod tests {
         assert!(
             bind(
                 &workflow,
-                &document(json!({})),
+                &settings(&workflow, json!({})),
                 &fleet,
                 &Parties {
                     caller: &chat(),
@@ -2229,7 +2208,7 @@ mod tests {
         let taught = BTreeMap::from([(robot_name("alpha"), Holder::Teach)]);
         let teaching = bind(
             &workflow,
-            &document(json!({ "arm": "alpha" })),
+            &settings(&workflow, json!({ "arm": "alpha" })),
             &fleet,
             &Parties {
                 caller: &chat(),
@@ -2261,16 +2240,11 @@ mod tests {
         records: &[SignOffRecord],
     ) -> Result<BTreeMap<Name, RobotName>, Vec<Located>> {
         let workflow = workflow(value);
-        let mut document = RunDocument::of_roles(
-            &workflow,
-            serde_json::from_value(named).unwrap(),
-            WorkCell::new(),
-        )
-        .unwrap();
-        document.attendance = Attendance::Unattended;
+        let mut settings = settings(&workflow, named);
+        settings.attendance = Attendance::Unattended;
         bind(
             &workflow,
-            &document,
+            &settings,
             fleet,
             &Parties {
                 caller: &chat(),
@@ -2322,7 +2296,7 @@ mod tests {
         use crate::sign_off::tests::record;
         let mut value = rest();
         value["roles"] = json!({ "arm": {}, "helper": {} });
-        value["actions"]["helper"] = value["actions"]["arm"].clone();
+        value["stages"][0]["actions"]["helper"] = value["stages"][0]["actions"]["arm"].clone();
         let fleet = snapshot(vec![
             physical("arm_a"),
             physical("arm_b"),
@@ -2514,7 +2488,7 @@ mod tests {
         assert_eq!(
             message,
             format!(
-                "the stack differs from the lock of the bundle in {} ways; to run on this stack as it is, give the run document `versions: \"warn\"`",
+                "the stack differs from the lock of the bundle in {} ways; to run on this stack as it is, give `versions: \"warn\"`",
                 found.len()
             )
         );
@@ -2673,8 +2647,10 @@ mod tests {
     fn a_contract_pinned_at_two_shas_refuses_the_run_naming_both() {
         let mut value = rest();
         value["roles"] = json!({ "left": {}, "right": {} });
-        let tree = value["actions"]["arm"]["tree"].clone();
-        value["actions"] = json!({ "left": { "tree": tree.clone() }, "right": { "tree": tree } });
+        value["safe_state"] = json!({});
+        let tree = value["stages"][0]["actions"]["arm"]["tree"].clone();
+        value["stages"][0]["actions"] =
+            json!({ "left": { "tree": tree.clone() }, "right": { "tree": tree } });
         value["observations"]["target"]["role"] = json!("left");
         let robots = [("left", SHA_A), ("right", SHA_B)]
             .into_iter()

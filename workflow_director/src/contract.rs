@@ -355,7 +355,7 @@ pub(crate) mod tests {
         assert_eq!(shape.name_tag(), "test_arm:v1");
         let grab = &shape.members["grab"];
         assert_eq!(grab.kind, MemberKind::Action);
-        assert!(grab.marks.contains("moves_robot") && grab.marks.contains("reaches_for_item"));
+        assert!(grab.marks.contains("moves_robot"));
         assert_eq!(grab.activity.as_deref(), Some("activity"));
         assert_eq!(shape.members["home"].activity, None);
         assert_eq!(shape.members["find"].activity, None);
