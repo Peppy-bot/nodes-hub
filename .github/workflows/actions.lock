@@ -41,7 +41,7 @@ dependencies:
         repo_id: 192625955
     'peppy-bot/peppy@dev':
         ref: 'dev'
-        commit: 'sha1-a6cc428db92567b247165a0eac5ffef97c81a2d7'
+        commit: 'sha1-eca01fa4a8ec07b2f9cbfa78fdc175f5079c31a9'
         owner_id: 211768652
         repo_id: 1028771363
         uses:
