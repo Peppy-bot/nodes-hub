@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Discover the Rust and Python tests a change reaches, and their environments."""
+"""Discover the Rust and Python tests a change reaches, and the shard that runs each."""
 
 from dataclasses import dataclass
 import fnmatch
+import json
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 
+import shard_plan
 from tracked_files import SETTINGS_DIRECTORIES
 
 
@@ -232,71 +234,86 @@ def select(inventory: Inventory, changed: list[str] | None) -> Selection:
     )
 
 
-def main() -> int:
-    output_dir = Path(os.environ["RUNNER_TEMP"])
-    inventory = take_inventory()
-    selection = select(inventory, changed_files())
+class MissingProjectError(ValueError):
+    """A Python suite has no pyproject.toml above it to run pytest from."""
 
-    write_lines(output_dir / "rust-test-dirs.txt", selection.rust_projects)
-    write_lines(output_dir / "python-test-files.txt", selection.python_tests)
-    # The Rust step removes the target dir of every project the checkout no
-    # longer holds, so it needs all of them, not only the ones this run tests.
-    write_lines(output_dir / "all-rust-projects.txt", inventory.rust_projects)
 
-    # A nested project owns its own tests, and a root pyproject.toml may own
-    # tests too. Keeping each file's exact owner avoids running it twice in
-    # different environments.
-    python_projects = set()
-    with (
-        (output_dir / "python-test-projects.txt").open("w") as projects_file,
-        (output_dir / "python-test-project-files.tsv").open("w") as ownership_file,
-    ):
-        for test_file in selection.python_tests:
-            path = Path(test_file)
-            project = path.parent
-            while not (project / "pyproject.toml").is_file():
-                if project == Path("."):
-                    print(
-                        f"::error::{test_file} has no pyproject.toml above it "
-                        "to run pytest from"
-                    )
-                    return 1
-                project = project.parent
-            project_name = project.as_posix()
-            python_projects.add(project_name)
-            projects_file.write(f"{project_name}\n")
-            relative_file = path.relative_to(project).as_posix()
-            ownership_file.write(f"{project_name}\t{relative_file}\n")
-    write_lines(
-        output_dir / "python-test-projects.txt",
-        sorted(python_projects, key=os.fsencode),
+def python_project(test_file: str, root: Path = Path(".")) -> str:
+    """The project pytest runs *test_file* from: the nearest directory above
+    it that holds a pyproject.toml.
+
+    A nested project owns its own tests, and a root pyproject.toml may own
+    tests too. Keeping each file's exact owner avoids running it twice in
+    different environments.
+    """
+    project = PurePosixPath(test_file).parent
+    while not (root / project / "pyproject.toml").is_file():
+        if project == PurePosixPath("."):
+            raise MissingProjectError(
+                f"{test_file} has no pyproject.toml above it to run pytest from"
+            )
+        project = project.parent
+    return project.as_posix()
+
+
+def python_projects(python_tests: list[str], root: Path = Path(".")) -> dict[str, str]:
+    """The project of each Python suite, by its path."""
+    return {test: python_project(test, root) for test in python_tests}
+
+
+def projects_with_tests(inventory: Inventory, owners: dict[str, str]) -> list[str]:
+    """Every project that owns tests: each Rust project, and the project of
+    each Python suite."""
+    return sorted(set(inventory.rust_projects) | set(owners.values()), key=os.fsencode)
+
+
+def shard_selection(
+    selection: Selection, owners: dict[str, str], shards: dict[str, int], shard: int
+) -> Selection:
+    """The part of *selection* that *shard* runs."""
+    return Selection(
+        scope=f"shard {shard} of {shard_plan.SHARD_COUNT}",
+        rust_projects=[
+            project for project in selection.rust_projects if shards[project] == shard
+        ],
+        python_tests=[
+            test for test in selection.python_tests if shards[owners[test]] == shard
+        ],
     )
 
-    # Only tested nodes need generated interfaces. Their node dependencies
-    # resolve through the daemon's registry directly from this checkout.
-    sync_projects = [
-        project
-        for project in sorted(
-            set(selection.rust_projects) | python_projects, key=os.fsencode
-        )
-        if (Path(project) / "peppy.json5").is_file()
-    ]
-    write_lines(output_dir / "sync-dirs.txt", sync_projects)
 
+def selected_shards(
+    selection: Selection, owners: dict[str, str], shards: dict[str, int]
+) -> list[int]:
+    """The shards that run at least one suite of *selection*, in order."""
+    return sorted(
+        {shards[project] for project in selection.rust_projects}
+        | {shards[owners[test]] for test in selection.python_tests}
+    )
+
+
+def write_list(title: str, paths: list[str], summary) -> None:
+    summary.write(f"\n### {title}\n")
+    summary.write("".join(f"- {path}\n" for path in paths) if paths else "_none selected_\n")
+
+
+def write_plan(
+    inventory: Inventory,
+    selection: Selection,
+    owners: dict[str, str],
+    shards: dict[str, int],
+) -> None:
+    """Give the workflow the shards to run and whether the change reaches code
+    and a suite, and name what each shard runs."""
+    planned = selected_shards(selection, owners, shards)
     any_tests = "true" if selection.rust_projects or selection.python_tests else "false"
     reaches_code = "true" if selection.reaches_code else "false"
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-        output.write(f"any={any_tests}\ncode={reaches_code}\n")
+        output.write(f"shards={json.dumps(planned)}\nany={any_tests}\ncode={reaches_code}\n")
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
         summary.write(f"Running {selection.scope}.\n")
-        for title, paths in (
-            ("Rust test crates", selection.rust_projects),
-            ("Python test files", selection.python_tests),
-        ):
-            summary.write(f"\n### {title}\n")
-            summary.write(
-                "".join(f"- {path}\n" for path in paths) if paths else "_none selected_\n"
-            )
+        write_list("Rust test crates", selection.rust_projects, summary)
+        write_list("Python test files", selection.python_tests, summary)
         # A scoped run never reads as full coverage: what it left out is named
         # beside what it ran.
         selected_crates = set(selection.rust_projects)
@@ -306,6 +323,87 @@ def main() -> int:
         if skipped:
             summary.write("\n### Skipped crates (untouched by this change)\n")
             summary.write("".join(f"- {project}\n" for project in skipped))
+        summary.write(f"\n### Shards (of {shard_plan.SHARD_COUNT})\n")
+        for shard in planned:
+            part = shard_selection(selection, owners, shards, shard)
+            units = sorted(
+                set(part.rust_projects) | {owners[test] for test in part.python_tests},
+                key=os.fsencode,
+            )
+            summary.write(f"- Shard {shard}: {', '.join(units)}\n")
+        if not planned:
+            summary.write("_no shard runs_\n")
+
+
+def write_shard_lists(
+    output_dir: Path,
+    inventory: Inventory,
+    selection: Selection,
+    owners: dict[str, str],
+    shards: dict[str, int],
+    shard: int,
+) -> None:
+    """Write the lists that the later steps of the shard read."""
+    part = shard_selection(selection, owners, shards, shard)
+    write_lines(output_dir / "rust-test-dirs.txt", part.rust_projects)
+    # The Rust step removes the target dir of every project that is not in
+    # this shard: the sticky disk of the shard keeps the target dirs of its
+    # own projects only, the ones this run tests and the ones it does not.
+    write_lines(
+        output_dir / "shard-rust-projects.txt",
+        [project for project in inventory.rust_projects if shards[project] == shard],
+    )
+
+    projects = sorted({owners[test] for test in part.python_tests}, key=os.fsencode)
+    write_lines(output_dir / "python-test-projects.txt", projects)
+    with (output_dir / "python-test-project-files.tsv").open("w") as ownership_file:
+        for test in part.python_tests:
+            relative_file = PurePosixPath(test).relative_to(owners[test]).as_posix()
+            ownership_file.write(f"{owners[test]}\t{relative_file}\n")
+
+    # Only tested nodes need generated interfaces. Their node dependencies
+    # resolve through the daemon's registry directly from this checkout.
+    write_lines(
+        output_dir / "sync-dirs.txt",
+        [
+            project
+            for project in sorted(set(part.rust_projects) | set(projects), key=os.fsencode)
+            if (Path(project) / "peppy.json5").is_file()
+        ],
+    )
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+        summary.write(f"Running {part.scope}.\n")
+        write_list("Rust test crates", part.rust_projects, summary)
+        write_list("Python test files", part.python_tests, summary)
+
+
+def main() -> int:
+    """Without TEST_SHARD, plan the shards of the run. With TEST_SHARD, write
+    the lists of the suites that this shard runs.
+
+    Both read the same commit and the same base, so a shard runs what the
+    plan gave it.
+    """
+    inventory = take_inventory()
+    selection = select(inventory, changed_files())
+    try:
+        owners = python_projects(inventory.python_tests)
+        shards = shard_plan.assign_shards(
+            projects_with_tests(inventory, owners),
+            shard_plan.SHARD_COUNT,
+            shard_plan.RECORDED_MINUTES,
+        )
+    except (MissingProjectError, shard_plan.StaleRecordError) as error:
+        print(f"::error::{error}", flush=True)
+        return 1
+
+    shard = os.environ.get("TEST_SHARD", "")
+    if not shard:
+        write_plan(inventory, selection, owners, shards)
+        return 0
+    write_shard_lists(
+        Path(os.environ["RUNNER_TEMP"]), inventory, selection, owners, shards, int(shard)
+    )
     return 0
 
 
