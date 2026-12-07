@@ -16,7 +16,6 @@ use control_core::asking;
 use control_core::footprint::{Footprint, FootprintError};
 use control_core::limiter::{AxisLimits, AxisLimitsParams, LimiterError};
 use control_core::node_clock::NodeClock;
-use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::robot_tree::MOBILE_ROBOT_FRAME;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
@@ -65,15 +64,6 @@ pub enum BaseError {
     )]
     Odometry(String),
 
-    #[error(
-        "describe_base answers a {name} of {value} for {axis}, which is no number of at least 0"
-    )]
-    Limit {
-        axis: &'static str,
-        name: &'static str,
-        value: f64,
-    },
-
     #[error("describe_base answers {axis} limits base_state's limiter refuses")]
     Axis {
         axis: &'static str,
@@ -103,32 +93,10 @@ pub enum BaseError {
     Inflation(#[from] InflationBelowInscribed),
 }
 
-/// The limits of one axis, as describe_base gives them, by the names of the
-/// limiter's parameters.
-struct AxisAnswer {
-    axis: &'static str,
-    min_velocity: f64,
-    max_velocity: f64,
-    max_acceleration: f64,
-    max_deceleration: f64,
-    deadband: f64,
-}
-
-impl AxisAnswer {
-    fn parse(self) -> Result<AxisLimits, BaseError> {
-        let axis = self.axis;
-        let limit = |name: &'static str, value: f64| {
-            NonNegativeFinite::parse(value).map_err(|_| BaseError::Limit { axis, name, value })
-        };
-        AxisLimits::parse(AxisLimitsParams {
-            min_velocity: self.min_velocity,
-            max_velocity: self.max_velocity,
-            max_acceleration: limit("max_acceleration", self.max_acceleration)?,
-            max_deceleration: limit("max_deceleration", self.max_deceleration)?,
-            deadband: limit("deadband", self.deadband)?,
-        })
-        .map_err(|source| BaseError::Axis { axis, source })
-    }
+/// The limits describe_base answers for `axis`, as base_state's limiter
+/// takes them.
+fn axis_limits(axis: &'static str, limits: AxisLimitsParams) -> Result<AxisLimits, BaseError> {
+    AxisLimits::parse(limits).map_err(|source| BaseError::Axis { axis, source })
 }
 
 /// The larger magnitude of `axis`'s slowest and fastest velocity.
@@ -160,25 +128,27 @@ impl Base {
             other => return Err(BaseError::Odometry(other.to_string())),
         };
         let linear = &answer.linear_limits;
-        let linear_x = AxisAnswer {
-            axis: "linear_limits along x",
-            min_velocity: linear.min_velocity[0],
-            max_velocity: linear.max_velocity[0],
-            max_acceleration: linear.max_acceleration[0],
-            max_deceleration: linear.max_deceleration[0],
-            deadband: linear.deadband[0],
-        }
-        .parse()?;
+        let linear_x = axis_limits(
+            "linear_limits along x",
+            AxisLimitsParams {
+                min_velocity: linear.min_velocity[0],
+                max_velocity: linear.max_velocity[0],
+                max_acceleration: linear.max_acceleration[0],
+                max_deceleration: linear.max_deceleration[0],
+                deadband: linear.deadband[0],
+            },
+        )?;
         let turn = &answer.angular_limits;
-        let angular = AxisAnswer {
-            axis: "angular_limits",
-            min_velocity: turn.min_rate,
-            max_velocity: turn.max_rate,
-            max_acceleration: turn.max_acceleration,
-            max_deceleration: turn.max_deceleration,
-            deadband: turn.deadband,
-        }
-        .parse()?;
+        let angular = axis_limits(
+            "angular_limits",
+            AxisLimitsParams {
+                min_velocity: turn.min_rate,
+                max_velocity: turn.max_rate,
+                max_acceleration: turn.max_acceleration,
+                max_deceleration: turn.max_deceleration,
+                deadband: turn.deadband,
+            },
+        )?;
         let forward = linear_x.velocity_range().1;
         if forward <= 0.0 {
             return Err(BaseError::CannotDrive(forward));
@@ -515,6 +485,35 @@ pub(crate) mod tests {
             Base::parse(&elsewhere, &config()),
             Err(BaseError::FootprintFrame(_))
         ));
+    }
+
+    // A limit of an axis that describe_base answers below 0 is refused, the read's
+    // words naming the axis, the limit and its value, as the navigator logs them.
+    #[test]
+    fn an_answer_of_a_limit_below_0_is_refused_naming_its_axis_and_the_limit() {
+        let mut turn = answer(1.0);
+        turn.angular_limits.deadband = -0.05;
+        for (spoiled, words) in [
+            (
+                answer(-1.0),
+                "describe_base answers linear_limits along x limits base_state's limiter \
+                 refuses: max_deceleration must be a finite number of at least 0, got -1",
+            ),
+            (
+                turn,
+                "describe_base answers angular_limits limits base_state's limiter refuses: \
+                 deadband must be a finite number of at least 0, got -0.05",
+            ),
+        ] {
+            let refused = read(
+                &spoiled,
+                &config(),
+                NonZeroUsize::MIN,
+                &Mutex::new(GridSlot::default()),
+            )
+            .expect_err("a limit below 0");
+            assert_eq!(refused, words);
+        }
     }
 
     // A goal that arrives before drive_states is refused naming

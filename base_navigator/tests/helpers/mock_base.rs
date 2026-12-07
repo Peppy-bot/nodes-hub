@@ -93,13 +93,12 @@ impl Planar {
 
 /// The limits of one axis of `max` (m/s or rad/s) each way.
 fn axis(max: f64, acceleration: f64, deceleration: f64, deadband: f64) -> AxisLimits {
-    let limit = |value: f64| NonNegativeFinite::parse(value).expect("the rig's limit");
     AxisLimits::parse(AxisLimitsParams {
         min_velocity: -max,
         max_velocity: max,
-        max_acceleration: limit(acceleration),
-        max_deceleration: limit(deceleration),
-        deadband: limit(deadband),
+        max_acceleration: acceleration,
+        max_deceleration: deceleration,
+        deadband,
     })
     .expect("the rig's axis")
 }
