@@ -153,7 +153,7 @@ fn launched_posture(arm_name: &str, state: &str) -> [f64; 7] {
 /// node's subscription to appear; only expires once the harness is gone.
 const PUMP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Follower back-channel period; must stay well inside the 80 ms follower
+/// Follower back-channel period; must stay well inside the 40 ms follower
 /// stale window or the coordinator freezes that limb.
 const STATE_PUMP_PERIOD: Duration = Duration::from_millis(10);
 
@@ -3948,7 +3948,7 @@ async fn an_expected_start_off_the_measured_arm_fails_the_path_before_it_moves()
         execute_joint_path::Failure::new(
             execute_joint_path::FailureKind::PreconditionFailed,
             "left_arm stands 0.200 rad from expected_start_joint_positions at joint 2, past the \
-             0.010 rad start tolerance; plan the path from where the arm stands"
+             0.050 rad start tolerance; plan the path from where the arm stands"
         )
     );
     assert!(
@@ -4588,7 +4588,7 @@ async fn an_expected_start_of_either_arm_off_its_tolerance_fails_the_path_before
                 execute_joint_path::FailureKind::PreconditionFailed,
                 format!(
                     "{arm} stands 0.200 rad from expected_start_joint_positions at joint 2, past \
-                     the 0.010 rad start tolerance; plan the path from where the arm stands"
+                     the 0.050 rad start tolerance; plan the path from where the arm stands"
                 )
             )
         );
