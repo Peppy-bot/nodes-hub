@@ -1,7 +1,7 @@
-//! The `stop` service of robot_stop, the robot stop the robot's MCP
-//! endpoint calls: it ends every planned move in flight on the robot, whoever
-//! started it, through the coordinator, and answers the limbs whose move was
-//! ended. The moves of both motion contracts run on the coordinator's tick, so
+//! The services the backbone answers: the `stop` service of robot_stop, the
+//! robot stop the robot's MCP endpoint calls. It ends every planned move in
+//! flight on the robot, whoever started it, through the coordinator, and
+//! answers the limbs whose move was ended. The moves of both motion contracts run on the coordinator's tick, so
 //! the request is handed to it and its reply awaited
 //! ([`CoordinatorRequest::Stop`]); each goal a stop ends is cancelled with a
 //! reason that names the stop, and each arm whose move it ends holds where it

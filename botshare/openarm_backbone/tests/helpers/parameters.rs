@@ -1,5 +1,5 @@
 //! The parameters of the robot the tests run, the one source of the harness
-//! rig's (`tests/helpers/rig.rs`) and of the unit tests' (`src/test_rig.rs`):
+//! rig's (`tests/helpers/rig.rs`) and of the unit tests' (`src/test_support.rs`):
 //! the base's as botshare_backbone's tests give them, and the arms' as
 //! openarm_backbone's tests give them.
 

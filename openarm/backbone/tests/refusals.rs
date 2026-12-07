@@ -9,7 +9,7 @@
 use peppygen::fixtures::harness::Config;
 
 mod helpers;
-use helpers::{params::params, shutdown_once_setup_returns, start};
+use helpers::{parameters::params, shutdown_once_setup_returns, start};
 
 /// Boot the node with one parameter spoiled and return the refusal as an
 /// operator reads it: the whole Display chain, since a wrapping variant names

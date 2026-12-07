@@ -45,7 +45,7 @@ mod port;
 mod services;
 mod startup;
 #[cfg(test)]
-mod test_rig;
+mod test_support;
 mod transforms;
 
 pub use node::{ArmsTime, setup, setup_with};

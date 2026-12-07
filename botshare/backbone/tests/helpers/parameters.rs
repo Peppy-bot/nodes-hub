@@ -1,5 +1,5 @@
 //! The parameters of the base the tests run, the one source of the harness
-//! rig's (`tests/helpers/mod.rs`) and of the unit tests' (`src/test_rig.rs`):
+//! rig's (`tests/helpers/mod.rs`) and of the unit tests' (`src/test_support.rs`):
 //! limits with their accelerations apart from their decelerations, and a rest
 //! velocity apart from every limit along x.
 

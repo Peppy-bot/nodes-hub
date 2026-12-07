@@ -115,7 +115,7 @@ mod tests {
     use super::*;
 
     use crate::config::base_params;
-    use crate::test_rig::{MODEL, params};
+    use crate::test_support::{MODEL, params};
 
     fn parameters() -> BaseParameters {
         BaseParameters::parse(&base_params(&params())).expect("the rig's parameters")

@@ -38,6 +38,7 @@ use crate::config::arm_params;
 use crate::follow::follow_tree;
 use crate::identity;
 use crate::port;
+use crate::services;
 use crate::startup;
 use crate::streams;
 use crate::transforms;
@@ -359,7 +360,7 @@ fn run(
         ));
         spawn_supervised(
             &mut set,
-            actions::stop::run_robot_stop(
+            services::run_robot_stop(
                 runner.clone(),
                 token.clone(),
                 request_tx.clone(),

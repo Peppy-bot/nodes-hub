@@ -37,7 +37,7 @@ mod services;
 mod startup;
 mod streams;
 #[cfg(test)]
-mod test_rig;
+mod test_support;
 mod transforms;
 
 pub use node::setup;

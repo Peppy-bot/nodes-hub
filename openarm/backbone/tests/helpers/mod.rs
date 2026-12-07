@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 pub mod fixtures;
-pub mod params;
+pub mod parameters;
 
 use std::time::Duration;
 

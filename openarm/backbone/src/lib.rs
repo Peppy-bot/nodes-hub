@@ -35,6 +35,7 @@ mod generated;
 mod identity;
 mod node;
 mod port;
+mod services;
 mod startup;
 mod streams;
 #[cfg(test)]

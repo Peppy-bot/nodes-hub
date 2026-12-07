@@ -13,7 +13,7 @@
 
 pub mod followers;
 pub mod goals;
-pub mod params;
+pub mod parameters;
 pub mod rig;
 pub mod world;
 
@@ -29,7 +29,7 @@ use peppygen::mock::deps::robot_identity;
 use peppylib::testing::HarnessClock;
 
 pub use goals::*;
-pub use params::*;
+pub use parameters::*;
 pub use rig::*;
 pub use world::*;
 
