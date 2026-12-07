@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use control_core::geometry::Pose;
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use kinematics_properties::fixed_base;
+use node_test_support::parameters::arms;
 use robot_description::{RobotDescription, states};
 use srs_model::chain_kinematics::pose_miss;
 use srs_model::nalgebra::Isometry3;
@@ -21,11 +22,6 @@ pub const WRIST_BEND: usize = 5;
 
 /// The launcher-default per-joint acceleration limits (peppy.json5).
 pub const A_MAX: JointVec = [0.5; ARM_DOF];
-
-/// The launcher-default per-joint velocity limits (peppy.json5), j1..j7.
-pub const V_MAX_V2: JointVec = [
-    16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
-];
 
 /// The description of each bundled model, by the model's id, parsed at the
 /// first call of [`description`] in the test binary. A fixture reads a
@@ -130,7 +126,7 @@ pub fn tip_in_root(model: &Arm, q: &JointVec) -> Isometry3<f64> {
 pub fn played(walk: &[JointVec], now: Instant) -> JointTrajectory<ARM_DOF> {
     JointTrajectory::through(
         &distinct_joint_waypoints(walk),
-        &V_MAX_V2,
+        &arms::MAX_JOINT_VELOCITY_RAD_S,
         &A_MAX,
         Duration::ZERO,
         now,
