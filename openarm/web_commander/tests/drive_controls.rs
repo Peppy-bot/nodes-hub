@@ -263,7 +263,7 @@ async fn the_drive_controls_lead_the_base_within_its_limits_and_release_it() -> 
     })
     .await?;
     let mut clock = TestClock::start(&harness).await?;
-    helpers::answer_identity(&mocks, PLATFORM).await?;
+    helpers::name_model(&mocks.deps.robot_identity, PLATFORM).await?;
     let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
 
     // The base drives no sideways: the panel lays out no sideways stick.

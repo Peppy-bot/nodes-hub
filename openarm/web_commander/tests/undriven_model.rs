@@ -22,7 +22,7 @@ async fn a_model_the_panel_does_not_drive_ends_the_node_naming_the_driven_ones()
         ..Config::default()
     })
     .await?;
-    helpers::answer_identity(&mocks, "so101").await?;
+    helpers::name_model(&mocks.deps.robot_identity, "so101").await?;
     tokio::time::timeout(
         FAULT_BUDGET,
         harness.node_runner().cancellation_token().cancelled(),

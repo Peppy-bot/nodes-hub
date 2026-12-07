@@ -111,7 +111,7 @@ async fn the_lift_places_the_arms_and_a_held_step_goes_one_goal_at_a_time() -> p
     lift_state(&mocks)
         .describe_lift
         .enqueue_response(platform_lift())?;
-    helpers::answer_identity(&mocks, PLATFORM).await?;
+    helpers::name_model(&mocks.deps.robot_identity, PLATFORM).await?;
     let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
 
     // Before the lift's first lift_states the arms take no place. The drive controls

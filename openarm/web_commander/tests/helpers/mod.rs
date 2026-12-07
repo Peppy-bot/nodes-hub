@@ -20,10 +20,6 @@ use tokio::net::TcpStream;
 /// The model of the tests' robot, as its initializer names it.
 pub const MODEL: &str = "openarm_v2";
 
-/// How long the robot's initializer mock waits for the node to ask for the
-/// robot's model.
-const IDENTITY_BUDGET: Duration = Duration::from_secs(30);
-
 /// How long one handshake attempt may take before it is retried.
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 
@@ -267,28 +263,13 @@ pub async fn boot(config: Config) -> peppygen::Result<(Harness, Mocks, Fault)> {
     Ok((harness, mocks, fault))
 }
 
-/// Answers the node's ask for the robot's model with `model`.
-pub async fn answer_identity(mocks: &Mocks, model: &str) -> peppygen::Result<()> {
-    use peppygen::mock::deps::robot_identity::get_identity::ResponseData;
-    mocks
-        .deps
-        .robot_identity
-        .get_identity
-        .next_request(IDENTITY_BUDGET)
-        .await?
-        .respond(ResponseData {
-            robot: "alpha".to_owned(),
-            model: model.to_owned(),
-            core_node: "harness".to_owned(),
-        })
-        .await
-}
+node_test_support::get_identity_answer!();
 
 /// Boots the node over the harness as `config` binds it, its robot's
 /// initializer naming [`MODEL`].
 pub async fn start(config: Config) -> peppygen::Result<(Harness, Mocks)> {
     let (harness, mocks, _fault) = boot(config).await?;
-    answer_identity(&mocks, MODEL).await?;
+    name_model(&mocks.deps.robot_identity, MODEL).await?;
     Ok((harness, mocks))
 }
 
