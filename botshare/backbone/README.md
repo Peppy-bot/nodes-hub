@@ -343,7 +343,7 @@ The node holds its contracts' generated types and the glue around them:
 | `transforms.rs` | the messages of transforms as the generated topic carries them |
 | `actions.rs` | the drive_base and move_base handlers |
 | `streams.rs` | the wheel and setpoint subscriptions |
-| `services.rs` | describe_base and the robot stop |
+| `services.rs` | describe_base, by base_control_core's handler, and the robot stop |
 | `failure.rs` | the tests that hold each generated member to the failure kinds of the goals and those of a placement |
 | `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds |
 
