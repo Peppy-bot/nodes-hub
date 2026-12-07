@@ -1,8 +1,11 @@
-//! The services the backbone answers: the `stop` service of robot_stop, the
-//! robot stop the robot's MCP endpoint calls. It ends every planned move in
-//! flight on the robot, whoever started it, through the coordinator, and
-//! answers the limbs whose move was ended. The moves of both motion contracts run on the coordinator's tick, so
-//! the request is handed to it and its reply awaited
+//! The services the backbone answers: the limb tables of limb_state's
+//! get_limb_names, from the node's start, by arm_control_core's handler
+//! ([`limb_names_handler!`](arm_control_core::limb_names_handler)); and the
+//! `stop` service of robot_stop, the robot stop the robot's MCP endpoint
+//! calls. It ends every planned move in flight on the robot, whoever started
+//! it, through the coordinator, and answers the limbs whose move was ended.
+//! The moves of both motion contracts run on the coordinator's tick, so the
+//! request is handed to it and its reply awaited
 //! ([`CoordinatorRequest::Stop`]); each goal a stop ends is cancelled with a
 //! reason that names the stop, and each arm whose move it ends holds where it
 //! stands.
@@ -18,6 +21,7 @@ use control_core::asking::ask_loop;
 use control_core::serving;
 use control_core::sync::wait_for;
 use peppygen::NodeRunner;
+use peppygen::exposed_services::limb_state::get_limb_names;
 use peppygen::exposed_services::robot_stop::stop;
 use peppylib::runtime::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
@@ -25,6 +29,10 @@ use tracing::error;
 
 use arm_control_core::actions::COORDINATOR;
 use arm_control_core::coordinator::CoordinatorRequest;
+
+arm_control_core::limb_names_handler! {
+    get_limb_names: get_limb_names,
+}
 
 /// Hand a stop to the coordinator, which ends the moves at the start of its
 /// next tick, and return the limbs it stopped, or why it could not, the

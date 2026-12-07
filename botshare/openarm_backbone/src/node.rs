@@ -32,7 +32,6 @@ use control_core::port::declared;
 use control_core::robot_tree::{Placer, RobotTree, mobile_robot_frame};
 use control_core::supervision::{end_at_first_exit, spawn_supervised};
 use peppygen::consumed_topics::collision_ctrl::governor_control;
-use peppygen::exposed_services::limb_state::get_limb_names;
 use peppygen::{NodeRunner, Parameters, Result};
 use peppylib::TopicPublisher;
 use robot_description::{Driven, OtherDescription, states};
@@ -187,7 +186,7 @@ async fn assemble(
     if governor_control::bound_producer(&runner).is_none() {
         info!("no governor_control producer bound; the launch-time band stands");
     }
-    tokio::spawn(serve_limb_names(runner.clone()));
+    tokio::spawn(services::serve_limb_names(runner.clone()));
     let transforms = declared("transforms", transforms::declare_publisher(&runner)).await?;
     let publishers = NodePublishers {
         base: base::port::publishers(&runner, tree.clone(), transforms.clone()).await?,
@@ -210,13 +209,6 @@ async fn assemble(
         }),
     );
     Ok(())
-}
-
-// The limb name tables, answered for the life of the node and ahead of the robot's
-// identity and the readiness gate: this node's arms fix them, so a consumer learns
-// which limbs this robot has well before it can move one.
-arm_control_core::limb_names_handler! {
-    get_limb_names: get_limb_names,
 }
 
 /// Asks the robot's initializer for the model until it answers, then runs the robot

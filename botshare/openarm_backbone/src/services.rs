@@ -1,10 +1,12 @@
-//! The services the backbone answers: what the base is (describe_base), from
-//! the parameters and the robot's model, by base_control_core's handler
-//! ([`describe_base_handler!`](base_control_core::describe_base_handler)),
-//! what the lift is (describe_lift),
-//! from the robot's model, and the robot stop of robot_stop,
-//! which the base's control loop and the arms' coordination loop, which runs
-//! the lift too, carry out together.
+//! The services the backbone answers: the limb tables (get_limb_names), from
+//! the node's start, by arm_control_core's handler
+//! ([`limb_names_handler!`](arm_control_core::limb_names_handler)); what the
+//! base is (describe_base), from the parameters and the robot's model, by
+//! base_control_core's handler
+//! ([`describe_base_handler!`](base_control_core::describe_base_handler));
+//! what the lift is (describe_lift), from the robot's model; and the robot
+//! stop of robot_stop, which the base's control loop and the arms'
+//! coordination loop, which runs the lift too, carry out together.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +21,7 @@ use control_core::sync::wait_for;
 use peppygen::NodeRunner;
 use peppygen::exposed_services::base_state::describe_base;
 use peppygen::exposed_services::lift_state::describe_lift;
+use peppygen::exposed_services::limb_state::get_limb_names;
 use peppygen::exposed_services::robot_stop::stop;
 use peppygen::paired_topics::base::joint_setpoints;
 use peppylib::runtime::CancellationToken;
@@ -31,6 +34,10 @@ use crate::base::port::Port;
 /// describe_base answers and the name a robot stop answers when it stopped
 /// the base.
 const BASE_NAME: &str = joint_setpoints::LINK_ID;
+
+arm_control_core::limb_names_handler! {
+    get_limb_names: get_limb_names,
+}
 
 base_control_core::describe_base_handler! {
     describe_base: describe_base,
