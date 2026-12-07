@@ -13,9 +13,8 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Protocol
 
-from control_core_py.drive_controls import STICK_REST_BAND
 from control_core_py.geometry import Pose
-from drive_controls_py import OneAxisStick
+from drive_controls_py import STICK_REST_BAND, OneAxisStick
 
 from xr_commander.bus import REAL_CLOCK, Clock
 
