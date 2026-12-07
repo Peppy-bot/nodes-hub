@@ -239,12 +239,14 @@ whatever camera you bind.
   from a `drive_states` that arrives more than 0.5 s after the stop's answer,
   or its refusal.
 - **Right thumbstick's up and down**: the lift, while either grip holds a
-  robot that pairs a base and has a lift. The right thumbstick registers one
-  axis at a time: the axis that leaves the rest band first, up and down for
-  the lift or left and right for the turn, holds the stick until the stick
-  is back within the rest band on both axes, and the other axis counts as at
-  rest meanwhile; when both leave the rest band in one update of the
-  headset, the larger takes it, the turn on a tie. So a diagonal push turns
+  robot that pairs a base and has a lift. The right thumbstick registers
+  one axis at a time, by `control_core`'s one-axis stick, which the web
+  commander runs too (`drive_controls_py`): the axis that leaves the rest
+  band first, up and down for the lift or left and right for the turn,
+  holds the stick until the stick is back within the rest band on both
+  axes, and the other axis counts as at rest meanwhile; when both leave the
+  rest band in one update of the headset, the larger takes it, the turn on
+  a tie. So a diagonal push turns
   the base or steps the lift, never both. While up or down holds, the
   headset sends `move_lift` goals to the robot's `lift_motion`, one at a
   time, as its `lift_state`'s `describe_lift` gives the lift, by

@@ -2,14 +2,14 @@ import math
 from types import SimpleNamespace
 
 import pytest
+from drive_controls_py import OneAxisStick
 
 from tests.helpers import ScriptedHeadset, controller, squeezing_hand
 from xr_commander.devices import (
     RESTING,
     Hand,
-    OneAxisStick,
+    HandSample,
     RisingEdge,
-    StickAxis,
     Thumbstick,
     XrFrame,
     fresh_sample,
@@ -250,75 +250,32 @@ def test_a_hands_squeeze_is_read_from_its_sample_and_unknown_without_one():
     assert hand_squeezing(None, Hand.LEFT) is None
 
 
-def readings(*sticks: Thumbstick) -> list[Thumbstick]:
-    """Each reading of `sticks` in turn as the one-axis rule registers it,
-    from a stick at rest."""
-    rule, registered = OneAxisStick(), []
-    for stick in sticks:
-        rule, kept = rule.register(stick)
-        registered.append(kept)
-    return registered
-
-
-def test_a_diagonal_push_turns_the_base_when_the_turn_leaves_the_rest_band_first():
-    assert readings(
-        Thumbstick(forward=0.0, left=0.2),
-        Thumbstick(forward=0.7, left=0.6),
-        Thumbstick(forward=0.9, left=0.0),
-        Thumbstick(),
-        Thumbstick(forward=0.3, left=0.0),
-    ) == [
-        Thumbstick(forward=0.0, left=0.2),
-        Thumbstick(forward=0.0, left=0.6),
-        RESTING,
-        RESTING,
-        Thumbstick(forward=0.3, left=0.0),
-    ], "the lift counts as at rest until both axes rest, then it takes the stick"
-
-
-def test_a_diagonal_push_steps_the_lift_when_the_lift_leaves_the_rest_band_first():
-    assert readings(
-        Thumbstick(forward=-0.1, left=0.0),
-        Thumbstick(forward=-0.4, left=-0.9),
-        Thumbstick(forward=0.0, left=-0.9),
-        Thumbstick(),
-        Thumbstick(forward=0.0, left=-0.9),
-    ) == [
-        Thumbstick(forward=-0.1, left=0.0),
-        Thumbstick(forward=-0.4, left=0.0),
-        RESTING,
-        RESTING,
-        Thumbstick(forward=0.0, left=-0.9),
-    ], "the turn counts as at rest until both axes rest, then it takes the stick"
-
-
-def test_when_both_axes_leave_the_rest_band_in_one_reading_the_larger_takes_the_stick():
-    lift, _ = OneAxisStick().register(Thumbstick(forward=-0.5, left=0.3))
-    assert lift.holder is StickAxis.LIFT
-    turn, _ = OneAxisStick().register(Thumbstick(forward=0.3, left=-0.5))
-    assert turn.holder is StickAxis.TURN
-    tie, kept = OneAxisStick().register(Thumbstick(forward=0.4, left=-0.4))
-    assert (tie.holder, kept) == (
-        StickAxis.TURN,
-        Thumbstick(forward=0.0, left=-0.4),
-    ), "the turn on a tie"
+def right_stick(axes) -> dict[Hand, HandSample]:
+    """The hands of a frame that tracks the right controller alone, its
+    gamepad carrying `axes`."""
+    return parse_hands([controller("right", axes=axes)])
 
 
 def test_the_rule_reads_the_right_controller_and_an_untracked_one_as_at_rest():
+    stick = OneAxisStick()
     hands = parse_hands(
         [
             controller("left", axes=(0.0, 0.0, -0.6, -0.6)),
             controller("right", axes=(0.0, 0.0, 0.0, -0.6)),
         ]
     )
-    rule, registered = register_turn_and_lift(OneAxisStick(), hands)
-    assert rule.holder is StickAxis.LIFT
-    assert registered["left"] == hands["left"], "the left stick is the base's alone"
-    diagonal = parse_hands([controller("right", axes=(0.0, 0.0, -0.6, -0.6))])
-    rule, registered = register_turn_and_lift(rule, diagonal)
-    assert registered["right"].thumbstick == Thumbstick(
-        forward=past_rest_band(0.6), left=0.0
+    assert register_turn_and_lift(stick, hands) == hands, (
+        "the lift takes the stick, and the left stick is the base's alone"
     )
-    rule, registered = register_turn_and_lift(rule, {})
-    assert (rule.holder, registered) == (None, {}), "untracked: the stick rests"
-
+    diagonal = right_stick((0.0, 0.0, -0.6, -0.6))
+    assert register_turn_and_lift(stick, diagonal)["right"].thumbstick == Thumbstick(
+        forward=past_rest_band(0.6), left=0.0
+    ), "the lift holds the stick"
+    assert register_turn_and_lift(stick, {}) == {}
+    turning = right_stick((0.0, 0.0, -0.6, 0.0))
+    assert register_turn_and_lift(stick, turning) == turning, (
+        "untracked, the stick rested: the turn takes it"
+    )
+    assert register_turn_and_lift(stick, diagonal)["right"].thumbstick == Thumbstick(
+        forward=0.0, left=past_rest_band(0.6)
+    ), "the turn holds the stick"

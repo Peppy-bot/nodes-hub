@@ -15,6 +15,7 @@ from typing import Protocol
 
 from control_core_py.drive_controls import STICK_REST_BAND
 from control_core_py.geometry import Pose
+from drive_controls_py import OneAxisStick
 
 from xr_commander.bus import REAL_CLOCK, Clock
 
@@ -32,7 +33,7 @@ POSTURE_HAND = Hand.RIGHT
 # The controller whose face buttons drive the recorder.
 RECORDER_HAND = Hand.LEFT
 # The controller whose thumbstick's left and right turn the base and whose up
-# and down step the lift, one axis at a time (`OneAxisStick`).
+# and down step the lift, one axis at a time (`drive_controls_py.OneAxisStick`).
 TURN_HAND = Hand.RIGHT
 
 # WebXR `xr-standard` gamepad indices (oculus-touch-v3).
@@ -59,66 +60,22 @@ class Thumbstick:
 RESTING = Thumbstick()
 
 
-class StickAxis(StrEnum):
-    """An axis of the thumbstick that turns the base and steps the lift."""
-
-    # Left and right: the base's turn.
-    TURN = "turn"
-    # Up and down: the lift's steps.
-    LIFT = "lift"
-
-
-@dataclass(frozen=True)
-class OneAxisStick:
-    """The one-axis rule of the thumbstick that turns the base and steps the
-    lift: the axis that leaves the rest band first takes the stick until the
-    stick is back within the rest band on both axes, and the other axis
-    counts as at rest meanwhile. When both leave the rest band in the same
-    reading, the axis of the larger deflection takes the stick, the turn on a
-    tie. So a diagonal push turns the base or steps the lift, never both.
-
-    A reading is a `Thumbstick`, past the rest band already: an axis lies
-    within the rest band exactly where it is 0. `holder` is the axis that
-    holds the stick, None while it rests."""
-
-    holder: StickAxis | None = None
-
-    def register(self, stick: Thumbstick) -> tuple[OneAxisStick, Thumbstick]:
-        """The rule after a reading of `stick`, and the stick as it registers:
-        `forward` the lift's axis and `left` the turn's, the axis that does
-        not hold the stick at rest."""
-        rule = OneAxisStick(self._holder_at(stick))
-        match rule.holder:
-            case StickAxis.TURN:
-                return rule, Thumbstick(forward=0.0, left=stick.left)
-            case StickAxis.LIFT:
-                return rule, Thumbstick(forward=stick.forward, left=0.0)
-            case None:
-                return rule, RESTING
-
-    def _holder_at(self, stick: Thumbstick) -> StickAxis | None:
-        turns = stick.left != 0.0
-        lifts = stick.forward != 0.0
-        if not turns and not lifts:
-            return None
-        if self.holder is not None:
-            return self.holder
-        if turns and abs(stick.left) >= abs(stick.forward):
-            return StickAxis.TURN
-        return StickAxis.LIFT
-
-
 def register_turn_and_lift(
-    rule: OneAxisStick, hands: Mapping[Hand, HandSample]
-) -> tuple[OneAxisStick, dict[Hand, HandSample]]:
-    """The rule after a frame's `hands`, and the hands with `TURN_HAND`'s
-    thumbstick as the rule registers it. An untracked `TURN_HAND` reads as a
-    stick at rest."""
+    stick: OneAxisStick, hands: Mapping[Hand, HandSample]
+) -> dict[Hand, HandSample]:
+    """A frame's `hands`, `TURN_HAND`'s thumbstick one reading of `stick`,
+    with that thumbstick as `stick` registers it: its `left` the turn the
+    stick gives, and its `forward` the lift's deflection while the stick
+    gives a step of the lift, 0 otherwise. An untracked `TURN_HAND` reads as
+    a stick at rest."""
     sample = hands.get(TURN_HAND)
-    rule, stick = rule.register(sample.thumbstick if sample else RESTING)
+    thumbstick = sample.thumbstick if sample is not None else RESTING
+    turn, step = stick.register(thumbstick.left, thumbstick.forward)
     if sample is None:
-        return rule, dict(hands)
-    return rule, {**hands, TURN_HAND: replace(sample, thumbstick=stick)}
+        return dict(hands)
+    lift = thumbstick.forward if step is not None else 0.0
+    registered = Thumbstick(forward=lift, left=turn)
+    return {**hands, TURN_HAND: replace(sample, thumbstick=registered)}
 
 
 @dataclass(frozen=True)

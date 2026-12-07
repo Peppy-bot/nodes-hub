@@ -1,7 +1,7 @@
 """The lift steps: while the base grip holds the chosen robot (a grip of
 either hand, the deadman) and the right thumbstick's up or down holds that
-stick (`devices.OneAxisStick`), the headset steps the robot's lift with
-lift_motion's move_lift goals, by control_core's steps of a lift
+stick (`drive_controls_py.OneAxisStick`), the headset steps the robot's lift
+with lift_motion's move_lift goals, by control_core's steps of a lift
 (`drive_controls_py.LiftSteps`), as the web commander steps it.
 
 The goals go to the robot's producer of lift_motion, one at a time, as its

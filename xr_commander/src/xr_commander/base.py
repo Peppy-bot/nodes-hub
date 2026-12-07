@@ -5,10 +5,10 @@ A squeeze takes the robot as it does for an arm (`grip_world`): the lease,
 then robot_stop's stop. The left thumbstick gives the velocity forward and
 back along x and, on a base that drives sideways, along y; the right
 thumbstick's left and right give the turn while the turn holds that stick
-(`devices.OneAxisStick`). A full deflection gives the limit
-in its direction that the newest drive_states gives, as base_state's
-describe_base gives it, and a partial one that fraction, so every setpoint
-lies within the base's limits. Each setpoint is in the robot frame at the
+(`drive_controls_py.OneAxisStick`). A full deflection gives the limit in its
+direction that the newest drive_states gives, as base_state's describe_base
+gives it, and a partial one that fraction, so every setpoint lies within the
+base's limits. Each setpoint is in the robot frame at the
 latest time: it carries no frame and no timestamp.
 
 The stream streams the commanded twist while the base grip is engaged, the
