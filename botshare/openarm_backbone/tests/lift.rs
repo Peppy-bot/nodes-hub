@@ -10,6 +10,7 @@
 //! leader holds while the lift runs, and the governor at both ends of the
 //! lift.
 
+use node_test_support::parameters::arms;
 use node_test_support::{ANSWER_BUDGET, ns};
 use peppygen::exposed_actions::lift_motion::move_lift::GoalRequestData;
 use peppygen::fixtures::emitted_topics::collision_status::collision_status;
@@ -33,7 +34,7 @@ use helpers::{
 const UPPER_M: f64 = 0.35;
 const MAX_VELOCITY_M_S: f64 = 0.018;
 /// The period of the loop that runs the arms and the lift (s).
-const CONTROL_PERIOD_S: f64 = 1.0 / helpers::CONTROL_RATE_HZ as f64;
+const CONTROL_PERIOD_S: f64 = 1.0 / arms::CONTROL_RATE_HZ as f64;
 
 /// How old (s) a measurement of the lift grows before the lift's position
 /// sensing is silent (contracts-hub robot/lift_state.json5:10).
@@ -582,7 +583,7 @@ async fn reported_in_the_band(rig: &mut Rig, reported_before: usize) {
     rig.step_until(0, "a collision_status of a pair within the band", |world| {
         world.seen.collision_status[reported_before..]
             .iter()
-            .any(|status| status.distance < helpers::D_SAFE_M)
+            .any(|status| status.distance < arms::D_SAFE_M)
             .then_some(())
     })
     .await;
@@ -613,7 +614,7 @@ fn assert_held_off_the_column((distance, link_a, link_b): &(f64, String, String)
         "the nearest pair is the column's: {link_a} and {link_b}, {distance} m"
     );
     assert!(
-        (helpers::D_STOP_M - FLOOR_SLACK_M..helpers::D_SAFE_M).contains(distance),
+        (arms::D_STOP_M - FLOOR_SLACK_M..arms::D_SAFE_M).contains(distance),
         "held within the band, at least the stop distance from the column: {distance} m"
     );
 }
@@ -1120,7 +1121,7 @@ const LAG_M: f64 = 0.002;
 /// carries its last value into a tick of no step, as control_core's
 /// LowPassFilter sets it from its cutoff and the loop's period.
 fn velocity_filter_carry() -> f64 {
-    1.0 / (1.0 + CONTROL_PERIOD_S * std::f64::consts::TAU * helpers::VELOCITY_FILTER_CUTOFF_HZ)
+    1.0 / (1.0 + CONTROL_PERIOD_S * std::f64::consts::TAU * arms::VELOCITY_FILTER_CUTOFF_HZ)
 }
 
 // A stop once the lift moved ends the move cancelled for the stop and names
@@ -1310,7 +1311,7 @@ async fn a_lift_falling_silent_away_from_its_command_fails_an_arm_move_and_holds
         .map(|joint| joint - ARM_LAG_RAD)
         .collect();
     rig.world.left_arm.report_at(measured.clone());
-    let away = 0.1 + helpers::D_STOP_M + PAST_THE_STOP_DISTANCE_M;
+    let away = 0.1 + arms::D_STOP_M + PAST_THE_STOP_DISTANCE_M;
     rig.world.lift.report_at(vec![away]);
     lift_reads(&mut rig, away).await;
     rig.world.lift.fall_silent();

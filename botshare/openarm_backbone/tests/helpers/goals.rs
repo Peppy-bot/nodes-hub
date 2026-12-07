@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 
 use control_core::path_timing::JointTrajectory;
 use node_test_support::ANSWER_BUDGET;
+use node_test_support::parameters::base::SMOOTHING_FREQUENCY_HZ;
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_actions::limb_motion::move_arm_joints;
 use peppygen::fixtures::exposed_actions::{base_motion, lift_motion, limb_motion, postures};
 use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 use robot_description::states;
 
-use super::{MODEL, Node, Rig, SMOOTHING_FREQUENCY_HZ, params, steps_in, steps_ns};
+use super::{MODEL, Node, Rig, params, steps_in, steps_ns};
 
 /// The handle of a goal a test sent, as the rig waits for its end.
 pub trait SentGoal {

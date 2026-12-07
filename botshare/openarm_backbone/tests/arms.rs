@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use arm_control_core::liveness::stale_limit;
+use node_test_support::parameters::arms::{CONTROL_RATE_HZ, FOLLOWER_STATE_RATE_HZ};
 use node_test_support::within;
 use peppygen::fixtures::exposed_actions::limb_motion::move_arm_joints;
 use peppygen::fixtures::exposed_actions::postures::move_to_ready;
@@ -17,9 +18,9 @@ use robot_description::states;
 
 mod helpers;
 use helpers::{
-    ARM_SETTLE_TOLERANCE_RAD, CONTROL_RATE_HZ, FOLLOWER_STATE_RATE_HZ, OUTLASTS_THE_TEST_S, Rig,
-    STATES_S, check_the_left_arm, drive_goal, drive_stops_within, joints_at, left_arm_plan_s,
-    left_arm_to_ready, start_left_arm_move, steps_in, steps_ns,
+    ARM_SETTLE_TOLERANCE_RAD, OUTLASTS_THE_TEST_S, Rig, STATES_S, check_the_left_arm, drive_goal,
+    drive_stops_within, joints_at, left_arm_plan_s, left_arm_to_ready, start_left_arm_move,
+    steps_in, steps_ns,
 };
 
 // A move_arm_joints goal moves the left arm from Home to Ready on the lift at

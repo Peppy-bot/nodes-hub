@@ -5096,7 +5096,7 @@ async fn a_goal_is_placed_where_its_frame_stood_at_its_time_as_the_base_moves()
 /// empty list of points gets `rejected` before its frame is placed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_goal_the_tree_cannot_place_is_refused_before_the_arm_moves() -> peppygen::Result<()> {
-    use helpers::parameters::CACHE_WINDOW_S;
+    use node_test_support::parameters::CACHE_WINDOW_S;
     use peppygen::fixtures::exposed_actions::limb_motion::move_arm;
     use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
     use peppygen::fixtures::exposed_services::workspace::check_positions;

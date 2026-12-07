@@ -4,13 +4,15 @@
 //! base's control; these prove the node runs it on the platform.
 
 use node_test_support::ANSWER_BUDGET;
+use node_test_support::parameters::base::{
+    LINEAR_ACCELERATION_M_S2, LINEAR_DECELERATION_M_S2, MAX_LINEAR_SPEED_M_S,
+};
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::base_state::describe_base;
 
 mod helpers;
 use helpers::{
-    DRIVE_SETTLE_TIMEOUT_S, LINEAR_ACCELERATION_M_S2, LINEAR_DECELERATION_M_S2,
-    MAX_LINEAR_SPEED_M_S, MODEL, MOVE_POSITION_TOLERANCE_M, MOVE_SETTLE_TIMEOUT_S, Node,
+    DRIVE_SETTLE_TIMEOUT_S, MODEL, MOVE_POSITION_TOLERANCE_M, MOVE_SETTLE_TIMEOUT_S, Node,
     OUTLASTS_THE_TEST_S, Rig, drive_goal, drive_stops_within, limiter_steps, move_ahead_goal,
     steps_in, turning,
 };

@@ -18,6 +18,7 @@ use control_core::drive_link;
 use control_core::fault::Fault;
 use control_core::node_clock::wire_from_ns;
 use frame_tree::arithmetic::quaternion_of_yaw;
+use node_test_support::parameters::base::{MAX_ANGULAR_SPEED_RAD_S, MAX_LINEAR_SPEED_M_S};
 use node_test_support::{ANSWER_BUDGET, ns, within};
 use peppygen::fixtures::emitted_topics::transforms::transforms;
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};

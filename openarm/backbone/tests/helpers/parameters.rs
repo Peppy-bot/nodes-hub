@@ -1,57 +1,39 @@
-//! The node's parameter set for the integration tests.
+//! The node's parameter set for the integration tests: node_test_support's
+//! arms' parameters, which arm_control_core's unit tests run too.
 
-/// Control rate for the tests: 20 ms cycle (Nyquist 25 Hz, above the 15 Hz
-/// velocity-filter default).
-const CONTROL_RATE_HZ: u32 = 50;
-
-/// Declared follower rate for the tests: four of its periods make an 80 ms
-/// stale window, comfortably above the 10 ms state pumps even on a loaded
-/// machine.
-const FOLLOWER_STATE_RATE_HZ: u32 = 50;
-
-/// How long the tests' tree keeps each moving transform (s): a stamp older
-/// than this before the newest of its frame has no value.
-pub const CACHE_WINDOW_S: f64 = 10.0;
-
-/// How long a placement waits for the tests' tree (s): long enough for a
-/// transform the test publishes before its goal to reach the tree.
-pub const LOOKUP_TIMEOUT_S: f64 = 1.0;
-
-/// How long the robot stop waits for the coordinator in the tests: a hang
-/// guard, which a coordinator ticking at [`CONTROL_RATE_HZ`] never runs out.
-const STOP_ANSWER_TIMEOUT_S: f64 = 5.0;
+use node_test_support::parameters::{CACHE_WINDOW_S, LOOKUP_TIMEOUT_S, arms};
 
 /// The node's full parameter set (most have no schema default, so every test
-/// passes them explicitly): joints-mode upstream, the validated collision band,
-/// and a permissive EE cap so streamed chases converge fast. The start
-/// tolerance of a joint path is 0.01 rad.
+/// passes them explicitly).
 pub fn params() -> peppygen::Parameters {
+    let [v1, v2, v3, v4, v5, v6, v7] = arms::MAX_JOINT_VELOCITY_RAD_S;
+    let [a1, a2, a3, a4, a5, a6, a7] = arms::MAX_JOINT_ACCELERATION_RAD_S2;
     peppygen::Parameters {
-        collision_governor_enabled: true,
-        control_rate_hz: CONTROL_RATE_HZ,
-        d_safe_m: 0.02,
-        d_stop_m: 0.005,
-        follower_state_rate_hz: FOLLOWER_STATE_RATE_HZ,
-        max_stream_ee_velocity_m_s: 2.0,
-        max_gripper_rate_frac_s: 6.0,
-        max_joint_velocity_rad_s_1: 16.754666,
-        max_joint_velocity_rad_s_2: 16.754666,
-        max_joint_velocity_rad_s_3: 5.445426,
-        max_joint_velocity_rad_s_4: 5.445426,
-        max_joint_velocity_rad_s_5: 20.943946,
-        max_joint_velocity_rad_s_6: 20.943946,
-        max_joint_velocity_rad_s_7: 20.943946,
-        max_joint_acceleration_rad_s2_1: 5.0,
-        max_joint_acceleration_rad_s2_2: 5.0,
-        max_joint_acceleration_rad_s2_3: 5.0,
-        max_joint_acceleration_rad_s2_4: 5.0,
-        max_joint_acceleration_rad_s2_5: 5.0,
-        max_joint_acceleration_rad_s2_6: 5.0,
-        max_joint_acceleration_rad_s2_7: 5.0,
-        start_tolerance_rad: 0.01,
-        stop_answer_timeout_s: STOP_ANSWER_TIMEOUT_S,
-        upstream_mode: "joints".to_string(),
-        velocity_filter_cutoff_hz: 15.0,
+        collision_governor_enabled: arms::COLLISION_GOVERNOR_ENABLED,
+        control_rate_hz: arms::CONTROL_RATE_HZ,
+        d_safe_m: arms::D_SAFE_M,
+        d_stop_m: arms::D_STOP_M,
+        follower_state_rate_hz: arms::FOLLOWER_STATE_RATE_HZ,
+        max_stream_ee_velocity_m_s: arms::MAX_STREAM_EE_VELOCITY_M_S,
+        max_gripper_rate_frac_s: arms::MAX_GRIPPER_RATE_FRAC_S,
+        max_joint_velocity_rad_s_1: v1,
+        max_joint_velocity_rad_s_2: v2,
+        max_joint_velocity_rad_s_3: v3,
+        max_joint_velocity_rad_s_4: v4,
+        max_joint_velocity_rad_s_5: v5,
+        max_joint_velocity_rad_s_6: v6,
+        max_joint_velocity_rad_s_7: v7,
+        max_joint_acceleration_rad_s2_1: a1,
+        max_joint_acceleration_rad_s2_2: a2,
+        max_joint_acceleration_rad_s2_3: a3,
+        max_joint_acceleration_rad_s2_4: a4,
+        max_joint_acceleration_rad_s2_5: a5,
+        max_joint_acceleration_rad_s2_6: a6,
+        max_joint_acceleration_rad_s2_7: a7,
+        start_tolerance_rad: arms::START_TOLERANCE_RAD,
+        stop_answer_timeout_s: arms::STOP_ANSWER_TIMEOUT_S,
+        upstream_mode: arms::UPSTREAM_MODE.to_string(),
+        velocity_filter_cutoff_hz: arms::VELOCITY_FILTER_CUTOFF_HZ,
         cache_window_s: CACHE_WINDOW_S,
         lookup_timeout_s: LOOKUP_TIMEOUT_S,
     }

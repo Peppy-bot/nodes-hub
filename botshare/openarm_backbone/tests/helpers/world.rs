@@ -30,6 +30,7 @@
 use std::collections::HashMap;
 
 use control_core::node_clock::wire_from_ns;
+use node_test_support::parameters::arms::CONTROL_RATE_HZ;
 use node_test_support::{ns, within};
 use peppygen::fixtures::emitted_topics::base_state::base_states;
 use peppygen::fixtures::emitted_topics::collision_status::collision_status;
@@ -44,7 +45,7 @@ use peppygen::mock::pairings::{
 use peppylib::testing::MockClock;
 
 use super::followers::{Follower, Setpoint};
-use super::{CONTROL_RATE_HZ, MODEL, home, ready_now};
+use super::{MODEL, home, ready_now};
 
 /// One step of the rig's clock (ns): one period of the loop that runs the
 /// arms and the lift, which runs one tick a step.
