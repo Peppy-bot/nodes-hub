@@ -269,7 +269,7 @@ impl LeaderActivity {
 /// A limb's latest command from the leader that holds the robot, and when it
 /// arrived, on the monotonic clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Arrived<C> {
+pub struct LatestCommand<C> {
     pub at: Instant,
     pub command: C,
 }
@@ -298,19 +298,20 @@ impl SharedLeaderHold {
 
 /// A leader's setpoint of one limb as it arrived: the producer that
 /// published it, when, on the monotonic clock, and its fields.
-struct Arrival<Raw> {
+struct LeaderSetpoint<Raw> {
     leader: ProducerRef,
     at: Instant,
-    setpoint: Raw,
+    fields: Raw,
 }
 
-impl<Raw> Arrival<Raw> {
-    /// `setpoint`, which the peer `peer` published, arriving now.
-    fn now(peer: PeerInfo, setpoint: Raw) -> Self {
+impl<Raw> LeaderSetpoint<Raw> {
+    /// The setpoint of `fields`, which the peer `peer` published, arriving
+    /// now.
+    fn now(peer: PeerInfo, fields: Raw) -> Self {
         Self {
             leader: peer.producer,
             at: Instant::now(),
-            setpoint,
+            fields,
         }
     }
 }
@@ -344,7 +345,7 @@ impl<Reason: Display> Display for Dropped<Reason> {
 #[derive(Clone)]
 pub struct KeptSetpoints<C> {
     hold: SharedLeaderHold,
-    latest: PerArm<watch::Sender<Option<Arrived<C>>>, ARMS>,
+    latest: PerArm<watch::Sender<Option<LatestCommand<C>>>, ARMS>,
     activity: PerArm<LeaderActivity, ARMS>,
 }
 
@@ -353,9 +354,9 @@ pub struct KeptSetpoints<C> {
 /// in `arm_commands` and its activity in `arm_activity`, each gripper's to
 /// `gripper_commands` and `gripper_activity`.
 pub fn kept_setpoints(
-    arm_commands: PerArm<watch::Sender<Option<Arrived<Upstream>>>, ARMS>,
+    arm_commands: PerArm<watch::Sender<Option<LatestCommand<Upstream>>>, ARMS>,
     arm_activity: PerArm<LeaderActivity, ARMS>,
-    gripper_commands: PerArm<watch::Sender<Option<Arrived<GripperCommand>>>, ARMS>,
+    gripper_commands: PerArm<watch::Sender<Option<LatestCommand<GripperCommand>>>, ARMS>,
     gripper_activity: PerArm<LeaderActivity, ARMS>,
 ) -> (KeptSetpoints<Upstream>, KeptSetpoints<GripperCommand>) {
     let hold = SharedLeaderHold::default();
@@ -407,7 +408,7 @@ impl<C> KeptSetpoints<C> {
         self.latest[arm].send_if_modified(|latest| {
             let newest = latest.as_ref().is_none_or(|latest| latest.at <= at);
             if newest {
-                *latest = Some(Arrived { at, command });
+                *latest = Some(LatestCommand { at, command });
             }
             newest
         });
@@ -508,7 +509,7 @@ async fn follow_leaders<Raw, Shape, C: Clone, Reason: Display, Placing>(
     what: &'static str,
     cancelled: impl Future<Output = ()>,
     mut next_message: impl AsyncFnMut() -> Result<
-        Option<(ArmId, Arrival<Raw>)>,
+        Option<(ArmId, LeaderSetpoint<Raw>)>,
         Tagged<ArmId, peppygen::Error>,
     >,
     parse: impl Fn(Raw) -> Result<Shape, Reason>,
@@ -524,13 +525,9 @@ async fn follow_leaders<Raw, Shape, C: Clone, Reason: Display, Placing>(
         what,
         cancelled,
         named_errors,
-        async move |(arm, arrival)| {
-            let Arrival {
-                leader,
-                at,
-                setpoint,
-            } = arrival;
-            let shape = parse(setpoint);
+        async move |(arm, received)| {
+            let LeaderSetpoint { leader, at, fields } = received;
+            let shape = parse(fields);
             let (kept, place) = (kept.clone(), place.clone());
             if let Err(dropped) = kept.keep(arm, &leader, at, shape, place).await
                 && drop_log.admits(&dropped, at)
@@ -572,7 +569,7 @@ pub async fn run_pose_command_listener(
                 left_arm,
                 left.next().await.map(|m| {
                     m.map(|(peer, msg)| {
-                        Arrival::now(
+                        LeaderSetpoint::now(
                             peer,
                             PoseSetpoint {
                                 frame: msg.frame,
@@ -590,7 +587,7 @@ pub async fn run_pose_command_listener(
                 right_arm,
                 right.next().await.map(|m| {
                     m.map(|(peer, msg)| {
-                        Arrival::now(
+                        LeaderSetpoint::now(
                             peer,
                             PoseSetpoint {
                                 frame: msg.frame,
@@ -619,11 +616,11 @@ async fn follow_pose_setpoints(
     what: &'static str,
     stopped: &CancellationToken,
     next_left: impl AsyncFnMut() -> Result<
-        Option<(ArmId, Arrival<PoseSetpoint>)>,
+        Option<(ArmId, LeaderSetpoint<PoseSetpoint>)>,
         Tagged<ArmId, peppygen::Error>,
     >,
     next_right: impl AsyncFnMut() -> Result<
-        Option<(ArmId, Arrival<PoseSetpoint>)>,
+        Option<(ArmId, LeaderSetpoint<PoseSetpoint>)>,
         Tagged<ArmId, peppygen::Error>,
     >,
     placer: Arc<Placer>,
@@ -663,8 +660,8 @@ pub async fn run_joint_command_listener(runner: Arc<NodeRunner>, kept: KeptSetpo
         runner.cancellation_token().cancelled(),
         async move || {
             tokio::select! {
-                r = left.next() => tagged(left_arm, r.map(|m| m.map(|(peer, msg)| Arrival::now(peer, msg.positions)))),
-                r = right.next() => tagged(right_arm, r.map(|m| m.map(|(peer, msg)| Arrival::now(peer, msg.positions)))),
+                r = left.next() => tagged(left_arm, r.map(|m| m.map(|(peer, msg)| LeaderSetpoint::now(peer, msg.positions)))),
+                r = right.next() => tagged(right_arm, r.map(|m| m.map(|(peer, msg)| LeaderSetpoint::now(peer, msg.positions)))),
             }
         },
         parse_joint_command,
@@ -696,8 +693,8 @@ pub async fn run_gripper_command_listener(
         WHAT,
         runner.cancellation_token().cancelled(),
         async move || tokio::select! {
-            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(peer, msg)| Arrival::now(peer, (msg.opening, msg.max_effort))))),
-            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(peer, msg)| Arrival::now(peer, (msg.opening, msg.max_effort))))),
+            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(peer, msg)| LeaderSetpoint::now(peer, (msg.opening, msg.max_effort))))),
+            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(peer, msg)| LeaderSetpoint::now(peer, (msg.opening, msg.max_effort))))),
         },
         |(opening, max_effort)| parse_gripper_command(opening, max_effort),
         |command| ready(Ok(command)),
@@ -1074,7 +1071,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_setpoint_that_waits_for_the_tree_holds_back_only_its_own_arm() {
         type Received =
-            Result<Option<(ArmId, Arrival<PoseSetpoint>)>, Tagged<ArmId, peppygen::Error>>;
+            Result<Option<(ArmId, LeaderSetpoint<PoseSetpoint>)>, Tagged<ArmId, peppygen::Error>>;
         let identity = [0.0, 0.0, 0.0, 1.0];
         let placer = Arc::new(placer_waiting(Duration::from_secs(3600)));
         let (arms, _) = robot();
@@ -1089,7 +1086,7 @@ mod tests {
             left_sent = true;
             left_taken.notify_one();
             let waits = setpoint("nowhere", None, [0.0; 3], identity);
-            Ok(Some((LEFT, arrival(&first(), start, waits))))
+            Ok(Some((LEFT, leader_setpoint(&first(), start, waits))))
         };
         let mut right_sent = false;
         let next_right = async || -> Received {
@@ -1099,7 +1096,7 @@ mod tests {
             left_taken.notified().await;
             right_sent = true;
             let placed = setpoint("base_link", None, [0.4, -0.1, 0.3], identity);
-            Ok(Some((RIGHT, arrival(&first(), start, placed))))
+            Ok(Some((RIGHT, leader_setpoint(&first(), start, placed))))
         };
         let stopped = CancellationToken::new();
         let following = follow_pose_setpoints(
@@ -1242,12 +1239,12 @@ mod tests {
         )
     }
 
-    /// `setpoint`, which `leader` published, arriving at `at`.
-    fn arrival<Raw>(leader: &ProducerRef, at: Instant, setpoint: Raw) -> Arrival<Raw> {
-        Arrival {
+    /// The setpoint of `fields`, which `leader` published, arriving at `at`.
+    fn leader_setpoint<Raw>(leader: &ProducerRef, at: Instant, fields: Raw) -> LeaderSetpoint<Raw> {
+        LeaderSetpoint {
             leader: leader.clone(),
             at,
-            setpoint,
+            fields,
         }
     }
 

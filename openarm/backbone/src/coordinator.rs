@@ -59,7 +59,7 @@ use crate::planner::{
 use crate::publish::{LimbStateSnapshot, Publishers};
 use crate::robot::{ARMS, LIMBS};
 use crate::streams::{
-    ArmState, Arrived, GovernorConfig, GripperCommand, GripperState, LeaderActivity,
+    ArmState, GovernorConfig, GripperCommand, GripperState, LatestCommand, LeaderActivity,
 };
 use crate::transforms::JointTransforms;
 use crate::upstream::Upstream;
@@ -81,8 +81,8 @@ const SEED_WAIT_WARN_PERIOD: Duration = Duration::from_secs(2);
 /// fired cannot re-target the arm (or snap the grippers) when the move ends. The
 /// stream listener holds a clone of the same sender and fills it.
 pub struct ArmChannels {
-    pub command: watch::Sender<Option<Arrived<Upstream>>>,
-    pub gripper_command: watch::Sender<Option<Arrived<GripperCommand>>>,
+    pub command: watch::Sender<Option<LatestCommand<Upstream>>>,
+    pub gripper_command: watch::Sender<Option<LatestCommand<GripperCommand>>>,
     /// When the arm's and the gripper's leaders last streamed a kept
     /// command. A command is followed only while its leader is streaming.
     pub leader: LeaderActivity,
@@ -1564,7 +1564,7 @@ mod tests {
         measured_tx.send_replace(Some(standing_at(held)));
         let target = [0.3, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0];
         let at = Instant::now();
-        channels.command.send_replace(Some(Arrived {
+        channels.command.send_replace(Some(LatestCommand {
             at,
             command: Upstream::Joints(target),
         }));
@@ -2339,7 +2339,7 @@ mod tests {
 
         let mut reach = BOTH_HELD[RIGHT];
         reach[0] += 0.3;
-        channels[RIGHT].command.send_replace(Some(Arrived {
+        channels[RIGHT].command.send_replace(Some(LatestCommand {
             at: start,
             command: Upstream::Joints(reach),
         }));
