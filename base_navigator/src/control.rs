@@ -631,22 +631,23 @@ macro_rules! pose_record {
     }};
 }
 
-/// End `$ctx`, the context of a move's action, on `$finish`, with the final
-/// pose as `$action`'s `$final_pose` type, after `$action_time` (s). Written
-/// once here because the three generated contexts carry distinct types with
-/// an identical surface.
-macro_rules! end_move {
-    ($ctx:expr, $finish:expr, $action_time:expr, $action:ident::$final_pose:ident) => {
+/// End `$ctx`, the context of a goal's action, on `$finish`: completed or
+/// cancelled with the final pose as `$action`'s `$final_pose` type and the
+/// result's values after it, `$value`, in the action's order, or failed.
+/// Written once here because the six generated contexts carry distinct types
+/// with an identical surface.
+macro_rules! end_goal {
+    ($ctx:expr, $finish:expr, $action:ident::$final_pose:ident, $($value:expr),+) => {
         match $finish {
             Finish::Completed(located) => {
-                $ctx.complete(pose_record!($action::$final_pose, located), $action_time)
+                $ctx.complete(pose_record!($action::$final_pose, located), $($value),+)
                     .await
             }
             Finish::Cancelled(reason, located) => {
                 $ctx.complete_cancelled(
                     reason,
                     pose_record!($action::$final_pose, located),
-                    $action_time,
+                    $($value),+
                 )
                 .await
             }
@@ -682,47 +683,18 @@ impl MoveContext {
 
     async fn end(self, finish: Finish<FailureKind>, action_time: f64) -> peppygen::Result<()> {
         match self {
-            Self::Spin(ctx) => end_move!(ctx, finish, action_time, spin::SpinResultFinalPose),
-            Self::DriveOnHeading(ctx) => end_move!(
+            Self::Spin(ctx) => end_goal!(ctx, finish, spin::SpinResultFinalPose, action_time),
+            Self::DriveOnHeading(ctx) => end_goal!(
                 ctx,
                 finish,
-                action_time,
-                drive_on_heading::DriveOnHeadingResultFinalPose
+                drive_on_heading::DriveOnHeadingResultFinalPose,
+                action_time
             ),
             Self::BackUp(ctx) => {
-                end_move!(ctx, finish, action_time, back_up::BackUpResultFinalPose)
+                end_goal!(ctx, finish, back_up::BackUpResultFinalPose, action_time)
             }
         }
     }
-}
-
-/// End `$ctx`, the context of a route's action, on `$finish`, with the final
-/// pose as `$action`'s `$final_pose` type, the base having driven `$driven_m`,
-/// after `$action_time` (s). Written once here because the three generated
-/// contexts carry distinct types with an identical surface.
-macro_rules! end_route {
-    ($ctx:expr, $finish:expr, $driven_m:expr, $action_time:expr, $action:ident::$final_pose:ident) => {
-        match $finish {
-            Finish::Completed(located) => {
-                $ctx.complete(
-                    pose_record!($action::$final_pose, located),
-                    $driven_m,
-                    $action_time,
-                )
-                .await
-            }
-            Finish::Cancelled(reason, located) => {
-                $ctx.complete_cancelled(
-                    reason,
-                    pose_record!($action::$final_pose, located),
-                    $driven_m,
-                    $action_time,
-                )
-                .await
-            }
-            Finish::Failed(failure) => $ctx.fail(failure.kind.into(), failure.message).await,
-        }
-    };
 }
 
 impl RouteContext {
@@ -797,26 +769,26 @@ impl RouteContext {
         action_time: f64,
     ) -> peppygen::Result<()> {
         match self {
-            Self::NavigateToPose(ctx) => end_route!(
+            Self::NavigateToPose(ctx) => end_goal!(
                 ctx,
                 finish,
+                navigate_to_pose::NavigateToPoseResultFinalPose,
                 driven_m,
-                action_time,
-                navigate_to_pose::NavigateToPoseResultFinalPose
+                action_time
             ),
-            Self::NavigateThroughPoses(ctx) => end_route!(
+            Self::NavigateThroughPoses(ctx) => end_goal!(
                 ctx,
                 finish,
+                navigate_through_poses::NavigateThroughPosesResultFinalPose,
                 driven_m,
-                action_time,
-                navigate_through_poses::NavigateThroughPosesResultFinalPose
+                action_time
             ),
-            Self::FollowPath(ctx) => end_route!(
+            Self::FollowPath(ctx) => end_goal!(
                 ctx,
                 finish,
+                follow_path::FollowPathResultFinalPose,
                 driven_m,
-                action_time,
-                follow_path::FollowPathResultFinalPose
+                action_time
             ),
         }
     }

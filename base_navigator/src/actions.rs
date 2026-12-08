@@ -8,8 +8,6 @@
 
 use std::sync::Arc;
 
-use control_core::robot_tree;
-use control_core::sync::lock_ignoring_poison;
 use peppygen::exposed_actions::base_navigation::{
     back_up, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose, spin,
 };
@@ -20,6 +18,43 @@ use tracing::error;
 use crate::admission::Admission;
 use crate::control::{AcceptedGoal, Event};
 use crate::lockstep::StartGate;
+
+/// The next goal that `$handle`, the handle of the action `$action`, takes,
+/// with what `$admission`'s `$check` admitted of it, or none once the handle
+/// takes no more goals: a goal that the check refuses is refused with the kind
+/// and the message of its refusal. Written once here because the seven
+/// generated action modules carry distinct types with an identical surface.
+macro_rules! next_admitted {
+    ($handle:expr, $action:ident, $admission:expr, $check:ident) => {{
+        // The admitted goal passes out of the decider, which the generated
+        // handle calls once per goal.
+        let admitted = std::sync::Mutex::new(None);
+        let accepted = $handle
+            .handle_goal_next_request(|request| {
+                Ok(match $admission.$check(&request.data) {
+                    Ok(goal) => {
+                        *control_core::sync::lock_ignoring_poison(&admitted) = Some(goal);
+                        $action::GoalDecision::accept()
+                    }
+                    Err(refusal) => {
+                        let (kind, message) =
+                            control_core::robot_tree::TargetFailure::from(refusal)
+                                .for_member($action::FailureKind::parse);
+                        $action::GoalDecision::refuse(kind, message)
+                    }
+                })
+            })
+            .await?;
+        accepted.map(|ctx| {
+            let goal = control_core::sync::lock_ignoring_poison(&admitted)
+                .take()
+                .expect("the decider keeps the goal it accepts");
+            (ctx, goal)
+        })
+    }};
+}
+
+pub(crate) use next_admitted;
 
 /// Expose the action `$action` as `$fn_name`: check each goal with the
 /// admission's `$check`, and hand an accepted one to the control loop as
@@ -36,28 +71,11 @@ macro_rules! goal_runner {
         ) -> Result<()> {
             let mut handle = $action::ActionHandle::expose(&runner).await?;
             loop {
-                // The admitted goal passes out of the decider, which the
-                // generated handle calls once per goal.
-                let admitted = std::sync::Mutex::new(None);
-                let accepted = handle
-                    .handle_goal_next_request(|request| {
-                        Ok(match admission.$check(&request.data) {
-                            Ok(goal) => {
-                                *lock_ignoring_poison(&admitted) = Some(goal);
-                                $action::GoalDecision::accept()
-                            }
-                            Err(refusal) => {
-                                let (kind, message) = robot_tree::TargetFailure::from(refusal)
-                                    .for_member($action::FailureKind::parse);
-                                $action::GoalDecision::refuse(kind, message)
-                            }
-                        })
-                    })
-                    .await?;
-                let Some(ctx) = accepted else { return Ok(()) };
-                let (request, admitted) = lock_ignoring_poison(&admitted)
-                    .take()
-                    .expect("the decider keeps the goal it accepts");
+                let Some((ctx, (request, admitted))) =
+                    next_admitted!(handle, $action, admission, $check)
+                else {
+                    return Ok(());
+                };
                 let goal = AcceptedGoal::$variant {
                     request,
                     ctx: Box::new(ctx),

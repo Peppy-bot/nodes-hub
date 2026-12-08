@@ -29,6 +29,7 @@ use peppygen::{NodeRunner, Result};
 use tokio::sync::oneshot;
 use tracing::error;
 
+use crate::actions::next_admitted;
 use crate::admission::{Admission, ComputeGoal, PoseName, PoseNames, Shared};
 use crate::clock;
 use crate::control::{self, RunPlacement, position_and_orientation};
@@ -147,27 +148,10 @@ pub async fn run_compute_path(
     let mut handle = compute_path::ActionHandle::expose(&runner).await?;
     let queue = ComputeQueue::default();
     loop {
-        // The admitted request passes out of the decider, which the
-        // generated handle calls once per request.
-        let admitted = Mutex::new(None);
-        let accepted = handle
-            .handle_goal_next_request(|request| {
-                Ok(match admission.compute_path(&request.data) {
-                    Ok(goal) => {
-                        *lock_ignoring_poison(&admitted) = Some(goal);
-                        compute_path::GoalDecision::accept()
-                    }
-                    Err(refusal) => {
-                        let (kind, message) = refusal.for_member(compute_path::FailureKind::parse);
-                        compute_path::GoalDecision::refuse(kind, message)
-                    }
-                })
-            })
-            .await?;
-        let Some(ctx) = accepted else { return Ok(()) };
-        let goal = lock_ignoring_poison(&admitted)
-            .take()
-            .expect("the decider keeps the request it accepts");
+        let Some((ctx, goal)) = next_admitted!(handle, compute_path, admission, compute_path)
+        else {
+            return Ok(());
+        };
         // The request enters the queue as it is accepted, so the requests
         // take their turns in the order of their acceptance.
         let entered = queue.enter();

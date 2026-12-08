@@ -82,29 +82,30 @@ impl From<FailureKind> for NavigationKind {
     }
 }
 
-impl From<NavigationKind> for navigate_to_pose::FailureKind {
-    fn from(kind: NavigationKind) -> Self {
-        match kind {
-            NavigationKind::Goal(kind) => kind.into(),
-            NavigationKind::Unreachable => Self::Unreachable,
-            NavigationKind::StartInCollision => Self::StartInCollision,
-            NavigationKind::NoPath => Self::NoPath,
-            NavigationKind::NotLocalized => Self::NotLocalized,
+/// `From<NavigationKind>` for the kind of each action `$member` that declares
+/// every kind of a navigation, each by the kind of the same name. Written once
+/// here because the generated kinds carry distinct types with identical
+/// members.
+macro_rules! navigation_failure_kinds {
+    ($($member:ty),+) => {$(
+        impl From<NavigationKind> for $member {
+            fn from(kind: NavigationKind) -> Self {
+                match kind {
+                    NavigationKind::Goal(kind) => kind.into(),
+                    NavigationKind::Unreachable => Self::Unreachable,
+                    NavigationKind::StartInCollision => Self::StartInCollision,
+                    NavigationKind::NoPath => Self::NoPath,
+                    NavigationKind::NotLocalized => Self::NotLocalized,
+                }
+            }
         }
-    }
+    )+};
 }
 
-impl From<NavigationKind> for navigate_through_poses::FailureKind {
-    fn from(kind: NavigationKind) -> Self {
-        match kind {
-            NavigationKind::Goal(kind) => kind.into(),
-            NavigationKind::Unreachable => Self::Unreachable,
-            NavigationKind::StartInCollision => Self::StartInCollision,
-            NavigationKind::NoPath => Self::NoPath,
-            NavigationKind::NotLocalized => Self::NotLocalized,
-        }
-    }
-}
+navigation_failure_kinds!(
+    navigate_to_pose::FailureKind,
+    navigate_through_poses::FailureKind
+);
 
 impl From<NavigationKind> for follow_path::FailureKind {
     fn from(kind: NavigationKind) -> Self {
