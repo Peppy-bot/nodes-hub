@@ -286,13 +286,13 @@ def make_setup(hardware_factory=_lerobot_hardware):
         alert_publisher = await alerts_topic.declare_publisher(node_runner)
         alert_bus = _AlertBus(alert_publisher)
 
-        def submit_joints(message):
+        def submit_joints(_peer, message):
             positions_rad = parse_joint_setpoints(
                 message.positions, message.velocities, message.efforts
             )
             device.submit_arm_target(units.joints_deg_from_rad(positions_rad))
 
-        def submit_gripper(message):
+        def submit_gripper(_peer, message):
             opening = parse_gripper_setpoint(message.opening, message.max_effort)
             device.submit_gripper_target(units.gripper_percent_from_fraction(opening))
 
