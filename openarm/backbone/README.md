@@ -1,8 +1,8 @@
 # openarm_backbone
 
 The bimanual motion authority. One node sits between whatever leads (the
-commander panel, a leader arm rig, a headset or Waldo's hands) and the four
-followers (two arms, two grippers), and everything that reaches a follower has passed through one
+commander panel, a leader arm rig or a headset) and the four followers (two
+arms, two grippers), and everything that reaches a follower has passed through one
 governed pipeline against one self-collision model, built by `self_collision_model`
 from the robot's description, which leaves out the pairs whose collisions the
 SRDF disables. The same binary drives
@@ -49,8 +49,8 @@ the holder falls silent, each limb holds its setpoint.
 Each pairing stays one leader to one follower per pair: the backbone relays
 each pair's states to that pair's leader. The joint leader slots take one
 leader each (the panel or the KER leader arm); the pose and gripper leader
-slots take any number (a headset and Waldo's hands at once), and every leader
-paired into one gets that limb's states.
+slots take any number, and every leader paired into one gets that limb's
+states.
 
 ## The tick
 

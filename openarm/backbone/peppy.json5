@@ -11,7 +11,7 @@
     tag: "v1",
     description: [
       "The motion authority of an OpenArm robot: it plans, governs and streams every move of both arms and both grippers against one self-collision model. It opens no device: it drives the arm and gripper nodes, or a simulation, over their pairings, so the same node runs on the real robot and in MuJoCo, Isaac Sim or Waldo.",
-      "It plays the follower role toward its leading nodes (the web panel, the KER leader arm, a headset, Waldo's hands): raw setpoints stream in on those pairs and each pair's measured state relays back up it. It follows one leader at a time: the first leader that streams a well-formed setpoint on any of its arm, pose or gripper leader slots holds them all until it has been silent on every one for 0.25 s, and another leader's setpoints are dropped meanwhile; a pose the robot's tree cannot place counts as no setpoint. It plays the leader role toward each arm and each gripper: governed setpoints stream down each pair and the measured state streams back on it. It runs the joint, Cartesian, gripper and posture moves itself, and publishes the collision status and, at each limb_states, the transform of every arm and finger joint it measures.",
+      "It plays the follower role toward its leading nodes (the web panel, the KER leader arm or a headset): raw setpoints stream in on those pairs and each pair's measured state relays back up it. It follows one leader at a time: the first leader that streams a well-formed setpoint on any of its arm, pose or gripper leader slots holds them all until it has been silent on every one for 0.25 s, and another leader's setpoints are dropped meanwhile; a pose the robot's tree cannot place counts as no setpoint. It plays the leader role toward each arm and each gripper: governed setpoints stream down each pair and the measured state streams back on it. It runs the joint, Cartesian, gripper and posture moves itself, and publishes the collision status and, at each limb_states, the transform of every arm and finger joint it measures.",
       "Every end-effector pose here, commanded or reported, is the grasp point of the gripper: on the jaw closing axis midway between the pads, not the wrist flange they mount on. Commanding the centre of an object puts the pads around it.",
     ],
     implements: [
@@ -90,8 +90,8 @@
         // The Cartesian command loop, one slot per arm: an end-effector pose
         // in a frame of the robot's tree streams in, placed into the robot
         // frame, and the measured pose relays back in the robot frame. Each
-        // slot takes any number of leaders (a headset, Waldo's hands), and
-        // every leader paired into it receives its states.
+        // slot takes any number of leaders, and every leader paired into it
+        // receives its states.
         { name: "pose_link", tag: "v1", role: "follower", link_id: "leader_left_arm_pose", cardinality: "zero_or_more" },
         { name: "pose_link", tag: "v1", role: "follower", link_id: "leader_right_arm_pose", cardinality: "zero_or_more" },
         // The gripper command loop, one slot per gripper: an opening streams
