@@ -2551,7 +2551,7 @@ fn plan<const N: usize, const D: usize, const K: usize>(
 /// `start` names, in contact or inside the clearance, what the caller does to leave it.
 fn with_way_out(message: String, start: Option<&StartFault>) -> String {
     let pair = match start {
-        Some(StartFault::InCollision(contact)) => contact,
+        Some(StartFault::InCollision(overlap)) => &overlap.pair,
         Some(StartFault::InsideClearance { reading, .. }) => &reading.pair,
         Some(StartFault::OutsideLimits { .. }) | None => return message,
     };
