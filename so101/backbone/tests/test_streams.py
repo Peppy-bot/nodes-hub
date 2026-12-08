@@ -2,7 +2,7 @@
 coordinator, under the set clock: each leader is the producer of its
 setpoints, and a setpoint that does not parse or that the tree cannot place
 keeps no hold. Times are binary fractions of a second, so each sum at the
-deadman's edge is exact."""
+deadman's edge is exact. And the send of a state to every leader of a slot."""
 
 import asyncio
 from types import SimpleNamespace
@@ -14,7 +14,12 @@ from control_core_py.runtime import Latch, SetpointError
 from so101.staleness import COMMAND_SILENCE_LIMIT_S
 
 from so101_backbone.model import ROBOT_FRAME
-from so101_backbone.streams import keep_gripper_setpoint, keep_joint_setpoints, keep_pose_setpoint
+from so101_backbone.streams import (
+    ToEveryMember,
+    keep_gripper_setpoint,
+    keep_joint_setpoints,
+    keep_pose_setpoint,
+)
 
 
 def leader(instance_id: str) -> peppylib.PeerInfo:
@@ -133,3 +138,28 @@ async def test_a_pose_whose_leader_lost_the_hold_while_it_was_placed_is_dropped(
     await placed
     assert not c.leader_streams_arm()
     assert tick_arm_at(c, clock, 100.5) is None
+
+
+class RefusingPeerPublisher:
+    """A multi slot's publisher whose slot holds `peers`, refusing a send to
+    each peer of `refused`."""
+
+    def __init__(self, peers, refused):
+        self._peers = list(peers)
+        self._refused = set(refused)
+        self.sent = []
+
+    def peers(self):
+        return list(self._peers)
+
+    async def publish_to(self, peer, payload):
+        if peer in self._refused:
+            raise RuntimeError(f"{peer} refused the send")
+        self.sent.append((peer, payload))
+
+
+async def test_a_send_to_every_member_goes_on_past_a_member_that_refuses_and_raises_after():
+    publisher = RefusingPeerPublisher(["first", "refusing", "last"], refused=["refusing"])
+    with pytest.raises(RuntimeError, match="refusing refused the send"):
+        await ToEveryMember(publisher).publish(b"state")
+    assert publisher.sent == [("first", b"state"), ("last", b"state")]

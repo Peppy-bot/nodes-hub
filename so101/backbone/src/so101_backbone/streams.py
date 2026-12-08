@@ -6,7 +6,8 @@ leader. A setpoint that does not parse, and a pose the tree cannot place,
 raise SetpointError before any note: they keep no hold and mark no limb.
 
 Each step takes `arrival_s`, the time.monotonic reading as the setpoint
-arrived, which the coordinator's limb stamps read too."""
+arrived, which the coordinator's limb stamps read too. The states go back to
+every leader of a slot that holds several (ToEveryMember)."""
 
 from __future__ import annotations
 
@@ -65,3 +66,30 @@ async def keep_pose_setpoint(
         arrival_s,
         now_s() if m.timestamp is None else m.timestamp,
     )
+
+
+class ToEveryMember:
+    """The publisher of a topic on a leader slot that holds several leaders:
+    each message goes to every leader the slot holds."""
+
+    def __init__(self, publisher) -> None:
+        self._publisher = publisher
+
+    async def publish(self, payload) -> None:
+        """Send `payload` to every member of the slot. A send that fails stops
+        no send to another member; the first failure is raised once every
+        member was sent to."""
+        failures = []
+        for peer in self._publisher.peers():
+            try:
+                await self._publisher.publish_to(peer, payload)
+            except Exception as e:
+                failures.append(e)
+        if failures:
+            raise failures[0]
+
+
+async def declare_to_every_member(node_runner, topic_module) -> ToEveryMember:
+    """The publisher of `topic_module`, a topic of a leader slot that holds
+    several leaders, sending to every member."""
+    return ToEveryMember(await topic_module.declare_publisher(node_runner))

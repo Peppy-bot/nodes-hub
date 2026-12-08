@@ -87,7 +87,7 @@ from workspace_core_py import REACH_TOLERANCE
 from so101.staleness import WIRE_AGE_LIMIT_S
 
 from so101_backbone import description_check, placement, postures
-from so101_backbone.__main__ import _ToEveryMember, setup
+from so101_backbone.__main__ import setup
 from so101_backbone.coordinator import GRIPPER_STILL_WINDOW_S
 from so101_backbone.kinematics import LINE_POSITION_BAR_M, Kinematics
 from so101_backbone.model import ARM, DESCRIPTION, MODEL, ROBOT_FRAME, urdf_path
@@ -536,31 +536,6 @@ async def test_each_leader_on_the_pose_and_gripper_slots_receives_the_measured_s
                 assert state.opening == pytest.approx(0.25)
         finally:
             feeder.cancel()
-
-
-class RefusingPeerPublisher:
-    """A multi slot's publisher whose slot holds `peers`, refusing a send to
-    each peer of `refused`, as a peer that left the slot is refused."""
-
-    def __init__(self, peers, refused):
-        self._peers = list(peers)
-        self._refused = set(refused)
-        self.sent = []
-
-    def peers(self):
-        return list(self._peers)
-
-    async def publish_to(self, peer, payload):
-        if peer in self._refused:
-            raise RuntimeError(f"{peer} is not a member of the slot")
-        self.sent.append((peer, payload))
-
-
-async def test_a_send_to_every_member_goes_on_past_a_member_that_refuses_and_raises_after():
-    publisher = RefusingPeerPublisher(["first", "gone", "last"], refused=["gone"])
-    with pytest.raises(RuntimeError, match="gone is not a member"):
-        await _ToEveryMember(publisher).publish(b"state")
-    assert publisher.sent == [("first", b"state"), ("last", b"state")]
 
 
 async def _stream_leader_opening_and_pose(gripper_leader, pose_leader, opening: float, frame: str):

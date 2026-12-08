@@ -185,33 +185,6 @@ async def _consume(
     await runtime.consume_gated(subscription, token, label, _now_s, stale_timeout_s, handle)
 
 
-class _ToEveryMember:
-    """The publisher of a topic on a leader slot that holds several leaders:
-    each message goes to every leader the slot holds."""
-
-    def __init__(self, publisher) -> None:
-        self._publisher = publisher
-
-    async def publish(self, payload) -> None:
-        """Send `payload` to every member of the slot. A send that fails stops
-        no send to another member; the first failure is raised once every
-        member was sent to."""
-        failures = []
-        for peer in self._publisher.peers():
-            try:
-                await self._publisher.publish_to(peer, payload)
-            except Exception as e:
-                failures.append(e)
-        if failures:
-            raise failures[0]
-
-
-async def _declare_to_every_member(node_runner: NodeRunner, topic_module) -> _ToEveryMember:
-    """The publisher of `topic_module`, a topic of a leader slot that holds
-    several leaders, sending to every member."""
-    return _ToEveryMember(await topic_module.declare_publisher(node_runner))
-
-
 async def _relay_states(
     node_runner: NodeRunner,
     *,
@@ -290,7 +263,7 @@ async def _publish_readouts(
     the robot frame, and stamps are the measurement's capture time."""
     limb_publisher = await limb_states.declare_publisher(node_runner)
     transforms_publisher = await transforms.declare_publisher(node_runner)
-    pose_publisher = await _declare_to_every_member(node_runner, leader_pose_states)
+    pose_publisher = await streams.declare_to_every_member(node_runner, leader_pose_states)
     failing = runtime.Latch()
     async for _ in runtime.ticks(_READOUT_PERIOD_S, token):
         measured = coordinator.fresh_measured_joints()
@@ -390,7 +363,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             _relay_states(
                 node_runner,
                 source_module=follower_gripper_states,
-                declare_sink=lambda: _declare_to_every_member(node_runner, leader_gripper_states),
+                declare_sink=lambda: streams.declare_to_every_member(node_runner, leader_gripper_states),
                 label="gripper_states",
                 state_timeout_s=WIRE_AGE_LIMIT_S,
                 token=token,
