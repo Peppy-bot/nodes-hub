@@ -763,8 +763,11 @@ optional and established by the launcher. The two joint leader slots and the
 four toward the followers each either name a peer, from this instance's
 `links` or the peer's own, or are declared `{ vacant: "<why>" }`, and such a
 slot left unmentioned by both ends fails launch validation. The four pose and
-gripper leader slots take any number of leaders, each linked with
-`add_links`, and a launch that links none into one leaves it unmentioned.
+gripper leader slots take any number of leaders: each is linked by an array
+in this instance's `links` or in an adjustment's `add_links`, as the launchers
+link the headset, or from the leader's own `links`, as the panel and the KER
+link their grippers, and a launch that links none into one leaves it
+unmentioned.
 Publishing on a vacant slot is a legal no-op, so partial deployments and
 monitors boot cleanly. The `perception_geometry`
 dependency slot is optional too: bind it to the camera_geometry provider of
