@@ -2,10 +2,10 @@
 
 The bimanual motion authority. One node sits between whatever leads (the
 commander panel, a leader arm rig or a headset) and the four followers (two
-arms, two grippers), and everything that reaches a follower has passed through one
-governed pipeline against one self-collision model, built by `self_collision_model`
-from the robot's description, which leaves out the pairs whose collisions the
-SRDF disables. The same binary drives
+arms, two grippers), and everything that reaches a follower has passed through
+one governed pipeline against one self-collision model, built by
+`self_collision_model` from the robot's description, which leaves out the
+pairs whose collisions the SRDF disables. The same binary drives
 hardware, MuJoCo, and Isaac, because the launcher decides what pairs into
 each slot.
 
@@ -605,9 +605,9 @@ with `rejected` where a coordinate it places leaves the finite numbers, its
 message naming the target or the points (`the points: ...`), then the
 cause, before anything moves; a setpoint the tree cannot place is dropped,
 with a throttled log line, and counts as no setpoint of its leader
-([One leader at a time](#one-leader-at-a-time)). An orientation whose squared norm lies 0.01 or
-more from 1 is refused with `rejected`, a setpoint with one dropped, and each
-orientation taken is normalized (`control_core::geometry`).
+([One leader at a time](#one-leader-at-a-time)). An orientation whose squared
+norm lies 0.01 or more from 1 is refused with `rejected`, a setpoint with one
+dropped, and each orientation taken is normalized (`control_core::geometry`).
 
 ### workspace
 

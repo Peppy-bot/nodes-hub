@@ -71,9 +71,8 @@ const SEED_WAIT_WARN_PERIOD: Duration = Duration::from_secs(2);
 
 /// One arm's inbound channels into the coordinator: the arm command stream and
 /// the gripper opening command stream of the leader that holds the robot, the
-/// measured arm state,
-/// the measured gripper opening, the accepted-goal queues, and the move slots
-/// (one for arm moves, one for gripper moves).
+/// measured arm state, the measured gripper opening, the accepted-goal queues,
+/// and the move slots (one for arm moves, one for gripper moves).
 ///
 /// The two command streams are held as their `watch::Sender`, not a receiver: the
 /// coordinator both reads the latest (`borrow`) and clears it (`send_replace`)
