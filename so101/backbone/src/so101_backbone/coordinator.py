@@ -521,7 +521,7 @@ class Coordinator:
         """Note `leader`'s arm `command`, which arrived at `arrival_s`, on the
         leader hold. A kept command becomes the arm's streamed command, with
         its capture stamp `wire_timestamp_s`, unless a command that arrived
-        after it stands: a pose placed late replaces no newer command."""
+        after it was set: a pose placed late replaces no newer command."""
         if not self._leaders.note(leader, arrival_s):
             return
         if self._streamed_arm_arrival_s is not None and arrival_s < self._streamed_arm_arrival_s:
