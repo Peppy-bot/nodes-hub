@@ -215,7 +215,7 @@ parsed strictly at node setup by `engine/isaac_models.py`:
 | `link_prims` | URDF link name to the prim that is that link, where they differ |
 | `arm_gains` | `kp` and `kd`, one per joint of an arm, applied to every arm. An OpenArm's `kp` and `kd` are the real arm's, the defaults of `openarm/arm/peppy.json5`, which the MuJoCo node and Waldo run too, and `tests/test_isaac_models.py` holds them equal. Each drive is capped at the effort limit the description gives its joint |
 | `gripper_gains` | `kp` and `kd`, one per finger of a gripper that moves of its own, applied to every gripper, each drive capped as an arm's is. A finger the description gives a mimic has no drive: it follows the finger it mimics |
-| `gravity_compensation` | Whether gravity is taken off the robot's own links; `false` on a robot with a lift |
+| `gravity_compensation` | Whether gravity is taken off the robot's own links; `false` on a robot that rolls or has a lift |
 | `head_camera` | Whether the robot draws the OpenArm v2 head camera pack |
 
 The engine's entries and `sim_robot_core`'s camera renders and lidar sweeps
@@ -228,9 +228,9 @@ of fingers that move of their own of each gripper of the description, an
 effort limit of the description that is not positive on a joint whose drive it
 caps, a camera the description has and no render names, or the reverse, a
 lidar the description has and no sweep names, or the reverse, and gravity
-compensation on a robot with a lift. A model with no entry is refused at
-`attach` naming the models the engine stands, and none falls back to
-another's entry.
+compensation on a robot that rolls or has a lift. A model with no entry is
+refused at `attach` naming the models the engine stands, and none falls back
+to another's entry.
 
 Everything downstream of `attach` takes the robot's own model:
 
@@ -971,11 +971,12 @@ grep -E \
 - Isaac Sim can require substantial RAM, swap, disk space and GPU memory.
 - Isaac Sim holds no template, so it refuses each `load_template` goal with `rejected`.
 - Isaac Sim resizes no object where it stands, so it refuses each `resize_object` goal with `rejected`.
-- botshare's OpenArm-ready platform stands with gravity on every link
-  (`gravity_compensation: false`): the engine's compensation takes gravity off
-  every rigid body under a robot's prim, the base and the wheels among them,
-  and a robot that rolls grips the floor by its weight. The platform's arms
-  hold against gravity on their servos alone.
+- A robot that rolls stands with gravity on every link
+  (`gravity_compensation: false`, and `attach` refuses `true`): the engine's
+  compensation takes gravity off every rigid body under a robot's prim, the
+  base and the wheels among them, and a robot that rolls grips the floor by
+  its weight. The arms of botshare's OpenArm-ready platform hold against
+  gravity on their servos alone.
 - A stand or a leave of any robot stops the timeline, which sets every joint
   back on its stage, a lift's slide among them: the slide moves back to its
   setpoint from there at its lift's top speed.

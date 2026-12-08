@@ -4,7 +4,9 @@ description through sim_robot_core's entry of the same name."""
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -65,6 +67,13 @@ def _parse(model: str, **engine):
 
 def _gains(joints: int, **replaced) -> dict:
     return {"kp": [1.0] * joints, "kd": [0.1] * joints, **replaced}
+
+
+def _compensated(model: str, robot_entry):
+    """A robot of `model`, as `robot_entry` describes it, standing on an
+    entry of this engine that compensates its gravity."""
+    engine = {"stage": f"{model}.usd", "articulation_root": ".", "gravity_compensation": True}
+    return stood(model, robot_entry, parse(model, engine), {}, {}, "base_footprint")
 
 
 class TestTheShippedEntries:
@@ -327,24 +336,37 @@ class TestGains:
 
 
 class TestGravityCompensation:
+    def test_a_robot_that_rolls_is_refused_its_gravity_compensated(self):
+        """Its wheels grip the floor by its weight."""
+        refusal = (
+            "models/botshare_base.json5: botshare_base rolls on its wheels left_wheel_joint and "
+            "right_wheel_joint, which grip the floor by its weight, and gravity_compensation takes gravity "
+            "off every rigid body under its prim: set gravity_compensation to false for it"
+        )
+        with pytest.raises(ModelEntryError, match=f"^{re.escape(refusal)}$"):
+            _compensated("botshare_base", _entry("botshare_base"))
+
     def test_a_robot_with_a_lift_is_refused_its_gravity_compensated(self):
         """Its slide holds the weight it carries as a joint effort against
         the stage's gravity."""
-        engine = {"stage": "platform.usd", "articulation_root": ".", "gravity_compensation": True}
-        with pytest.raises(
-            ModelEntryError,
-            match=r"models/botshare_openarm_v2\.json5: gravity_compensation is true, and the robot's lift "
-            r"'lift' holds the weight its slide carries as a joint effort against the stage's gravity: set "
-            r"gravity_compensation to false",
-        ):
-            stood(
-                "botshare_openarm_v2",
-                _entry("botshare_openarm_v2"),
-                parse("botshare_openarm_v2", engine),
-                {},
-                {},
-                "base_footprint",
-            )
+        standing = dataclasses.replace(_entry("botshare_openarm_v2"), base=None)
+        refusal = (
+            "models/botshare_openarm_v2.json5: botshare_openarm_v2 holds its lift 'lift' on a slide that "
+            "carries its load as a joint effort against the stage's gravity, and gravity_compensation takes "
+            "gravity off every rigid body under its prim: set gravity_compensation to false for it"
+        )
+        with pytest.raises(ModelEntryError, match=f"^{re.escape(refusal)}$"):
+            _compensated("botshare_openarm_v2", standing)
+
+    def test_a_robot_that_rolls_on_a_lift_is_refused_its_gravity_compensated_naming_both(self):
+        refusal = (
+            "models/botshare_openarm_v2.json5: botshare_openarm_v2 rolls on its wheels left_wheel_joint and "
+            "right_wheel_joint, which grip the floor by its weight, and holds its lift 'lift' on a slide "
+            "that carries its load as a joint effort against the stage's gravity, and gravity_compensation "
+            "takes gravity off every rigid body under its prim: set gravity_compensation to false for it"
+        )
+        with pytest.raises(ModelEntryError, match=f"^{re.escape(refusal)}$"):
+            _compensated("botshare_openarm_v2", _entry("botshare_openarm_v2"))
 
 
 class TestDriveParams:

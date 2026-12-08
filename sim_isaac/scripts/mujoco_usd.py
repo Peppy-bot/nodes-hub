@@ -50,6 +50,7 @@ import waldo_catalogue  # noqa: E402  pylint: disable=C0413
 # The engine's wheel loop, pure Python, names the attribute the stage carries.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 from wheel_loop import INTEGRAL_GAIN_ATTRIBUTE  # noqa: E402  pylint: disable=C0413
+from words import listed  # noqa: E402  pylint: disable=C0413
 
 MANIFEST_FILENAME = "bundle_manifest.json"
 MODIFICATIONS_FILENAME = "MODIFICATIONS.md"
@@ -227,11 +228,6 @@ def bundle_parser(doc: str, robot_id: str) -> argparse.ArgumentParser:
     return parser
 
 
-def _listed(items: list[str]) -> str:
-    """`items` as a sentence lists them: `a`, `a and b`, `a, b and c`."""
-    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
-
-
 def modifications(bundle: Bundle, release: Path, date: datetime.date) -> str:
     """The text of MODIFICATIONS.md: which upstream files the stage is a
     modified form of, under which license, how it changes them, and who
@@ -240,7 +236,7 @@ def modifications(bundle: Bundle, release: Path, date: datetime.date) -> str:
     upstreams = [upstream_of(release, bundle.robot_id, prefix) for prefix in bundle.upstreams]
     paragraphs = (
         f"{bundle.stage} is a modified form of the files at "
-        f"{_listed(upstreams)}, under {bundle.license}. "
+        f"{listed(upstreams)}, under {bundle.license}. "
         f"{bundle.changes}",
         f"{MODIFIER} made it on {date.isoformat()} with sim_isaac/scripts/{bundle.builder.name} and "
         f"sim_isaac/scripts/{Path(__file__).name} of Peppy-bot/nodes-hub, from the release "

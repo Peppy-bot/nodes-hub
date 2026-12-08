@@ -26,6 +26,8 @@ from robot_description_py import RobotDescription
 from sim_robot_core.errors import ModelEntryError
 from sim_robot_core.models import Arm, Gripper, ModelEntry, Models
 
+from words import listed
+
 ENTRIES_DIR = Path(__file__).parent / "models"
 
 # Where the base image bakes every model's files, one directory per robot.
@@ -304,16 +306,27 @@ def _effort_limits_fit(model: str, joints: list[str], gains: Optional[DriveGains
 
 
 def _compensation_fits(model: str, entry: ModelEntry, compensated: bool) -> None:
-    """Refuses gravity compensation on a robot with a lift: the compensation
-    takes gravity off every rigid body under the robot's prim, the bodies the
-    lift's slide carries among them, and the slide holds the weight they
-    carry as a joint effort against the stage's gravity (bridge_extension's
-    _held_weight)."""
-    if compensated and entry.lift is not None:
+    """Refuses gravity compensation on a robot that rolls and on a robot with
+    a lift. The compensation takes gravity off every rigid body under the
+    robot's prim: the wheels of a robot that rolls grip the floor by the
+    weight they carry, and a lift's slide holds the weight of the bodies it
+    carries as a joint effort against the stage's gravity
+    (bridge_extension's _held_weight)."""
+    if not compensated:
+        return
+    reasons = []
+    if entry.rolls:
+        reasons.append(f"rolls on its wheels {listed(entry.base.wheels)}, which grip the floor by its weight")
+    if entry.lift is not None:
+        reasons.append(
+            f"holds its lift '{entry.lift.name}' on a slide that carries its load as a joint effort against "
+            "the stage's gravity"
+        )
+    if reasons:
         raise _fail(
             model,
-            f"gravity_compensation is true, and the robot's lift '{entry.lift.name}' holds the weight its "
-            "slide carries as a joint effort against the stage's gravity: set gravity_compensation to false",
+            f"{model} {', and '.join(reasons)}, and gravity_compensation takes gravity off every rigid body "
+            "under its prim: set gravity_compensation to false for it",
         )
 
 
@@ -331,8 +344,8 @@ def stood(
     effort limit the robot's description gives each of its joints, cap their
     drives, `position_limits`, the position limits it gives each, are what
     the stage's joints hold, and `root_link`, the description's root link, is
-    its robot frame. An entry that compensates the gravity of a robot with a
-    lift is refused."""
+    its robot frame. An entry that compensates the gravity of a robot that
+    rolls or has a lift is refused."""
     _gains_fit(model, "arm_gains", entry.arm_joint_counts(), "arms", "joints", fields["arm_gains"])
     _gains_fit(
         model,
