@@ -2,8 +2,9 @@
 models built into the node and the catalog.
 
 Each role accepts the models built into the node (`BUILT_IN`): "none",
-the role's missing model, for both, and "scripted", the scripted
-manipulator with no model call, for manipulation. Each role also accepts
+the role's missing model, for both, and for manipulation "scripted", the
+scripted manipulator with no model call, and "graspgenx", the grab at a
+grasp of a GraspGenX server at GRASPGENX_ADDRESS. Each role also accepts
 every catalog model that serves it: for perception the model is the
 detector; for manipulation it is the model that aligns the gripper above
 the item in the scripted grab and above the spot in the scripted place

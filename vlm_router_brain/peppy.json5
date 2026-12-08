@@ -154,8 +154,11 @@
       // alignment step, in which that model looks through the arm's wrist
       // camera and the chest camera above the item and corrects the
       // gripper's place and turn before the descent, at most five steps of
-      // at most 3 cm and 90 degrees; "none" refuses every sequence naming
-      // the missing model, while abort and get_state work.
+      // at most 3 cm and 90 degrees; "graspgenx" grabs at a grasp that a
+      // GraspGenX server at GRASPGENX_ADDRESS (tcp://localhost:5556 when
+      // unset) gives for the item's depth points, and places and drops as
+      // "scripted" does; "none" refuses every sequence naming the missing
+      // model, while abort and get_state work.
       manipulation_model: { $type: "string", $default: "scripted" },
       // Each arm with the wrist camera it carries, comma separated, by the
       // instance id the camera runs under in the stack:
