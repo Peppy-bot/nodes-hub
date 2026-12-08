@@ -40,6 +40,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 mod helpers;
 use helpers::MODEL;
 use helpers::fixtures::{contract_pose, description, posture};
+use helpers::log::{keep_the_log, logged};
 use helpers::params::params;
 use robot_description::states;
 
@@ -1765,6 +1766,137 @@ async fn every_leader_paired_into_a_pose_or_gripper_slot_receives_its_states()
             .expect("each gripper leader gets gripper_states before the deadline")?
             .expect("gripper_states subscription open");
     }
+    harness.shutdown().await
+}
+
+/// The pose listener runs beside the joint listener, on the robot's one hold:
+/// a pose leader that streams first moves its arm, and a joint leader that
+/// streams meanwhile is dropped, as the backbone logs, its arm held, until the
+/// pose leader falls silent; then the joint leader's arm follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pose_leader_holds_the_robot_against_a_joint_leader_until_it_falls_silent()
+-> peppygen::Result<()> {
+    use peppygen::mock::pairings::leader_left_arm::{MOCK_CORE_NODE, MOCK_INSTANCE_ID};
+    use peppygen::paired_topics::leader_right_arm_pose::pose_setpoints;
+
+    keep_the_log();
+    let (mut harness, mocks) = start_ready_vacant_with(
+        Config {
+            parameters: Some(params()),
+            leader_right_arm_pose_instances: 1,
+            ..Default::default()
+        },
+        MODEL,
+    )
+    .await?;
+    pump_is_ready(
+        mocks.deps.robot_init.is_ready,
+        Arc::new(AtomicBool::new(true)),
+    );
+    let mut left_followed = spawn_left_arm_follower(
+        mocks.pairings.left_arm.joint_states,
+        mocks.pairings.left_arm.joint_setpoints,
+    )
+    .followed;
+    pump_right_arm_and_grippers!(mocks);
+    let mut right_wire = mocks.pairings.right_arm.joint_setpoints;
+
+    // The pose leader streams the right arm's grasp point 3 cm up every state
+    // period, until the test lets go.
+    let snapshot = next_snapshot(&mut harness).await?;
+    let (position, orientation) = grasp_point_of(&snapshot, 1);
+    let raised = pose_setpoints::Message {
+        frame: Some(robot_frame()),
+        timestamp: None,
+        position: [position[0], position[1], position[2] + 0.03],
+        orientation,
+    };
+    let pose_leader = mocks
+        .pairings
+        .leader_right_arm_pose
+        .into_iter()
+        .next()
+        .expect("one leader paired into the right arm's pose slot");
+    let (let_go, mut released) = oneshot::channel::<()>();
+    let posing = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
+        loop {
+            tokio::select! {
+                _ = &mut released => return,
+                _ = ticker.tick() => {
+                    if pose_leader.pose_setpoints.publish(&raised).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    // The pose listener keeps it: the right arm's governed wire leaves home.
+    let home = right_home();
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let setpoint = tokio::time::timeout_at(deadline, right_wire.next())
+            .await
+            .expect("the pose leader moved the right arm before the deadline")?
+            .expect("right arm subscription open");
+        if setpoint
+            .positions
+            .iter()
+            .zip(home)
+            .any(|(q, h)| (q - h).abs() > 0.005)
+        {
+            break;
+        }
+    }
+
+    // A joint leader streams a bent left elbow meanwhile: the one hold drops
+    // its setpoints, and the left arm holds.
+    let joint_leader = mocks.pairings.leader_left_arm.joint_setpoints;
+    assert!(
+        joint_leader.wait_for_subscriber(DEADLINE).await?,
+        "the node never subscribed to the left leader"
+    );
+    let mut bent = left_home();
+    bent[3] = 0.4;
+    let joints = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
+        loop {
+            ticker.tick().await;
+            if joint_leader.publish(&leader_command(bent)).await.is_err() {
+                return;
+            }
+        }
+    });
+    let dropped = format!(
+        "upstream joint_setpoints: dropping left_arm message of \
+         {MOCK_CORE_NODE}/{MOCK_INSTANCE_ID} while another leader holds the robot"
+    );
+    while !logged(&dropped) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no drop of the joint leader's setpoints logged before the deadline"
+        );
+        tokio::time::sleep(STATE_PUMP_PERIOD).await;
+    }
+    assert!(
+        (left_followed.borrow()[3] - left_home()[3]).abs() < 0.01,
+        "the left arm holds while the pose leader streams"
+    );
+
+    // Silent past the window, the pose leader hands the robot over, and the
+    // left arm follows the joint leader.
+    let_go
+        .send(())
+        .expect("the pose leader streams until let go");
+    posing.await.expect("the pose leader's task ends");
+    tokio::time::timeout_at(
+        deadline,
+        left_followed.wait_for(|q| q[3] - left_home()[3] >= 0.01),
+    )
+    .await
+    .expect("the joint leader moved the left arm before the deadline")
+    .expect("the left follower is open");
+    joints.abort();
     harness.shutdown().await
 }
 
