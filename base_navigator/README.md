@@ -146,31 +146,42 @@ drive_states that reports a hold ends it, and so does the next goal's first setp
 ### A navigation
 
 A navigation runs in tries (`drive.rs`). A try plans with Smac 2D on its own task (`planning.rs`),
-so a plan still running delays no controller step, or keeps the path it has while that path is
-shorter than `near_goal_distance_m` with no pose in collision or off the grid that judges it, and
-follows it (`following.rs`), planning again at `replan_rate_hz`. The follow is navigation_core's
-`controller_server::Follow`, whose cycle runs in Nav2's controller server's order: the path handler,
-the goal checker, the progress checker, then regulated pure pursuit (nav2_controller
-src/controller_server.cpp:565-575, :738-791). A follow fails when the base makes no progress, and
-when the controller gives no valid command: with a `failure_tolerance_s` of 0 at the first step with
-none, and above 0 once none has been valid for longer than the tolerance; until then a step with
-none commands zero velocity. The grid that judges a pose is the grid of the floor, with the newest
-readings, where the pose lies on it; for a navigation in map, a pose off the grid of the floor is
-judged on the grid in map the plan of its path ran on, which each plan that finds a path replaces.
-Nav2's ValidatePath judges the path left on the planner's global costmap, whose static layer takes
-each new map at its next update (nav2_costmap_2d plugins/static_layer.cpp:301-316, :380-382); the
-navigator judges on a newer grid in map once a plan that finds a path has run on it. A plan the
-planner refuses leaves the navigation no path to keep, as Nav2's ComputePathToPose leaves an empty
-path. The try after the clearing recovery reads that rule on the emptied grid, where no pose is in
-collision, and follows the path it keeps from the step after the clearing, on the emptied grid. A
-plan that finds no path, and a follow that fails, empty the grid and run once more on the readings
-that arrive after the clearing; while a follow's retry waits, its replanning runs on, as Nav2's
-ComputePathToPose runs on while FollowPath retries: a path a plan finds becomes the retry's, and
-after a refusal the retry has none and fails, as Nav2's controller server refuses an empty path.
-When a try fails, the recoveries run (`recovery.rs`): a clearing, a turn of
-`recoveries.turn_angle_rad`, a wait of `recoveries.wait_s` streaming zero velocity, and a back-up of
-`recoveries.back_up_distance_m`, each once; after the back-up the navigation fails, `blocked` or
-`no_path`. The navigation completes at the step the goal checker finds the goal reached.
+so a plan still running delays no controller step, or keeps the path it has, and follows it
+(`following.rs`), planning again at `replan_rate_hz`. It keeps the path as Nav2's trees keep theirs
+(navigation_core's `kept_path`: IsGoalNearby, TruncatePathLocal and ValidatePath): while the path
+from its pose nearest the base, searched within `near_goal_search_distance_m` along the path from
+the pose found at the decision before, or from the first pose of a new path, is shorter than
+`near_goal_distance_m`, and no pose from the path's pose nearest the base over the whole path, the
+last of equally near poses, to the goal is in collision or off the grid that judges it. The
+feedback's `distance_remaining_m` runs along the path from the first pose of its segment nearest the
+base, searched within `feedback_search_window_m` along the path from the segment found before, as
+Nav2's navigators measure it (navigation_core's `PathProgress`); with no path it is the straight
+distance to the goal, where Nav2's navigators give none. Both searches take a distance of 0 or more,
+as every distance of the navigator does, where Nav2 reads a negative `max_robot_pose_search_dist` as
+a search of the whole path at each tick and a negative `search_window` as a search that stops before
+its first segment. The follow is navigation_core's `controller_server::Follow`, whose cycle runs in
+Nav2's controller server's order: the path handler, the goal checker, the progress checker, then
+regulated pure pursuit (nav2_controller src/controller_server.cpp:565-575, :738-791). A follow fails
+when the base makes no progress, and when the controller gives no valid command: with a
+`failure_tolerance_s` of 0 at the first step with none, and above 0 once none has been valid for
+longer than the tolerance; until then a step with none commands zero velocity. The grid that judges
+a pose is the grid of the floor, with the newest readings, where the pose lies on it; for a
+navigation in map, a pose off the grid of the floor is judged on the grid in map the plan of its
+path ran on, which each plan that finds a path replaces. Nav2's ValidatePath judges the path left on
+the planner's global costmap, whose static layer takes each new map at its next update
+(nav2_costmap_2d plugins/static_layer.cpp:301-316, :380-382); the navigator judges on a newer grid
+in map once a plan that finds a path has run on it. A plan the planner refuses leaves the navigation
+no path to keep, as Nav2's ComputePathToPose leaves an empty path. The try after the clearing
+recovery reads that rule on the emptied grid, where no pose is in collision, and follows the path it
+keeps from the step after the clearing, on the emptied grid. A plan that finds no path, and a follow
+that fails, empty the grid and run once more on the readings that arrive after the clearing; while a
+follow's retry waits, its replanning runs on, as Nav2's ComputePathToPose runs on while FollowPath
+retries: a path a plan finds becomes the retry's, and after a refusal the retry has none and fails,
+as Nav2's controller server refuses an empty path. When a try fails, the recoveries run
+(`recovery.rs`): a clearing, a turn of `recoveries.turn_angle_rad`, a wait of `recoveries.wait_s`
+streaming zero velocity, and a back-up of `recoveries.back_up_distance_m`, each once; after the
+back-up the navigation fails, `blocked` or `no_path`. The navigation completes at the step the goal
+checker finds the goal reached.
 
 A navigate_through_poses is the same navigation with one pose or more (navigation_core's `Goals`),
 the last its goal. Each plan passes the poses left in their order (navigation_core's
@@ -209,13 +220,15 @@ A follow_path follows its poses as its path (`following.rs`'s `PathFollow`) with
 follow, in Nav2's controller server's order, and with no plan, no retry and no recovery, as Nav2's
 controller server holds none. A follow that fails ends the goal `blocked`; where the follow steered
 in a gap between two poses wider than the pose spacing, the smaller of
-`controller.min_lookahead_dist_m` and `path_length_tolerance_m`, the message names the two poses
-and the gap. A path whose pose nearest the base, among the poses within the path handler's search
-distance along the path, lies outside the grid of the floor at the first step fails
+`controller.min_lookahead_dist_m` and `path_length_tolerance_m`, the message names the two poses and
+the gap: from the pose the path handler found nearest the base to the next. Its feedback's
+`distance_remaining_m` runs along the path as a navigation's does, where Nav2's FollowPath gives no
+distance in its feedback. A path whose pose nearest the base, among the poses within the path
+handler's search distance along the path, lies outside the grid of the floor at the first step fails
 `attempt_failed`, as Nav2's FollowPath aborts with INVALID_PATH at its first cycle (nav2_controller
 plugins/feasible_path_handler.cpp:250, src/controller_server.cpp:629-636), and so does a base or a
-path that leaves the grid at a later step. The goal completes at the step the goal checker finds
-its last pose reached. A goal in `map` steps as a navigation in map does: on the grid of the floor,
+path that leaves the grid at a later step. The goal completes at the step the goal checker finds its
+last pose reached. A goal in `map` steps as a navigation in map does: on the grid of the floor,
 which holds what the sensors see alone, its feedback and its result in `map`.
 
 A navigation whose target is in `map` runs in `map`: its target, its path and its feedback and
@@ -259,17 +272,18 @@ tests and the harness tests run; the launcher's fragment holds Nav2's defaults, 
 ## Tests
 
 Each module's unit tests run on simulated clocks or on times they set: the admission's order of
-checks, the first pose of a list that fails a check, a compute_path's admission under the holds
-and its refusals' words, the shared endings and the release burst, the tries and recoveries of a
-navigation with plans run in the test, the drop of passed poses and the plan it forces, the follow
-of a caller's path and each of its endings, the words of a plan's failures for a goal and for a
-request, the copy of the grid a compute_path plans on and each of its endings, the gated planner,
-the lockstep's start gate and the order of its reports,
-the turns, the straight drives and the moves, the follow, the grid's marks, clearing and centering,
-the sensors' pairing and refusals, a depth frame and a scan placed by the tree (a scan swept while
-the base turns, clockwise and counterclockwise), describe_base's parse and wait, a map's grids, the
-placement of map_poses and the causes of a step in map in order, the plan's lattice, and the map
-checks of a goal over drawn map states.
+checks, the first pose of a list that fails a check, a compute_path's admission under the holds and
+its refusals' words, the shared endings and the release burst, the tries and recoveries of a
+navigation with plans run in the test, the kept path's checked poses and its near-goal search on a
+path out and back, the feedback along the path, the drop of passed poses and the plan it forces, the
+follow of a caller's path and each of its endings, the words of a plan's failures for a goal and for
+a request, the copy of the grid a compute_path plans on and each of its endings, the gated planner,
+the lockstep's start gate and the order of its reports, the turns, the straight drives and the
+moves, the follow, the grid's marks, clearing and centering, the sensors' pairing and refusals, a
+depth frame and a scan placed by the tree (a scan swept while the base turns, clockwise and
+counterclockwise), describe_base's parse and wait, a map's grids, the placement of map_poses and the
+causes of a step in map in order, the plan's lattice, and the map checks of a goal over drawn map
+states.
 
 The harness tests (`tests/navigator.rs`) boot the node in-process through `setup_with` on a
 simulated clock the test ticks, against a mock base of drive_link that commands each setpoint
@@ -303,6 +317,8 @@ pose and for several; a computed path's start, end, frame, timestamp and length,
 running navigation, a robot stop and a second request, its plan failures, its refusals and its
 endings before it answers; the poses a navigation through poses drops and counts, its failures
 naming a pose by its place, its retries and recoveries, its speed cap and its rest at the last pose
-alone; a follow_path to its last pose, from the pose nearest the base, at the pose spacing and past
-it, into a box and from a base in collision, in map, and its endings; and each member's refusals of
-an empty list, a pose off the grid, a pose that is not finite and poses in map with no map loaded.
+alone, and route (a), out to a pose and back, where the base turns back short of the far pose as
+Nav2's path handler does; a follow_path to its last pose, from the pose nearest the base, at the
+pose spacing and past it, into a box and from a base in collision, in map, and its endings; and each
+member's refusals of an empty list, a pose off the grid, a pose that is not finite and poses in map
+with no map loaded.

@@ -21,6 +21,7 @@
   },
   "replan_rate_hz": 1.0,
   "near_goal_distance_m": 4.0,
+  "near_goal_search_distance_m": 1.5,
   "through_poses": {
     "passed_radius_m": 0.7,
     "replan_rate_hz": 0.333
@@ -29,6 +30,7 @@
   "failure_tolerance_s": 0.0,
   "path_length_tolerance_m": 1.0,
   "prune_distance_m": 2.0,
+  "feedback_search_window_m": 2.0,
   "controller": {
     "lookahead_time_s": 1.5,
     "min_lookahead_dist_m": 0.3,

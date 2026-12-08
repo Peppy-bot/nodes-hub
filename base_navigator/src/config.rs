@@ -14,6 +14,7 @@ use control_core::time::{
 };
 use navigation_core::controller::{InvertedLookahead, VelocityScaledLookahead};
 use navigation_core::inflation::InflationParams;
+use navigation_core::kept_path::GoalNearbyParams;
 use navigation_core::obstacles::{ObstacleHeights, ObstacleHeightsError, ObstacleHeightsParams};
 use navigation_core::path_handler::PathHandlerParams;
 use navigation_core::planner::{
@@ -139,8 +140,9 @@ pub struct ControllerSettings {
 }
 
 /// How a goal follows its path: the controller, the path handler, the goal
-/// checker's path length tolerance, the progress checker and the failure
-/// tolerance (s).
+/// checker's path length tolerance, the progress checker, the failure
+/// tolerance (s), and how far (m) along the path the feedback's search for
+/// the base's segment reaches (Nav2's navigators' `search_window`).
 #[derive(Clone, Copy, Debug)]
 pub struct FollowSettings {
     pub controller: ControllerSettings,
@@ -148,6 +150,7 @@ pub struct FollowSettings {
     pub path_length_tolerance_m: NonNegativeFinite,
     pub progress: ProgressCheckerParams,
     pub failure_tolerance_s: NonNegativeFinite,
+    pub feedback_search_window_m: NonNegativeFinite,
 }
 
 impl FollowSettings {
@@ -217,7 +220,9 @@ pub struct NavigatorConfig {
     pub grid: GridSettings,
     pub planner: PlannerParams,
     pub replan_period_ns: i64,
-    pub near_goal_distance_m: NonNegativeFinite,
+    /// The near-goal distance and how far along the path its search reaches,
+    /// which decide whether a navigation keeps its path.
+    pub near_goal: GoalNearbyParams,
     pub through_poses: ThroughPosesSettings,
     /// The period (ns) of the controller's steps.
     pub step_ns: i64,
@@ -253,10 +258,16 @@ impl NavigatorConfig {
         Ok(Self {
             planner: parse_planner(params)?,
             replan_period_ns: nanoseconds(1.0 / replan_rate.get()),
-            near_goal_distance_m: non_negative(
-                "near_goal_distance_m",
-                params.near_goal_distance_m,
-            )?,
+            near_goal: GoalNearbyParams {
+                proximity_threshold_m: non_negative(
+                    "near_goal_distance_m",
+                    params.near_goal_distance_m,
+                )?,
+                max_robot_pose_search_dist_m: non_negative(
+                    "near_goal_search_distance_m",
+                    params.near_goal_search_distance_m,
+                )?,
+            },
             through_poses: ThroughPosesSettings {
                 passed_radius_m: non_negative(
                     "through_poses.passed_radius_m",
@@ -292,6 +303,10 @@ impl NavigatorConfig {
                 failure_tolerance_s: non_negative(
                     "failure_tolerance_s",
                     params.failure_tolerance_s,
+                )?,
+                feedback_search_window_m: non_negative(
+                    "feedback_search_window_m",
+                    params.feedback_search_window_m,
                 )?,
             },
             stop: StopSettings {
@@ -551,6 +566,42 @@ pub(crate) mod tests {
         };
         let error = NavigatorConfig::parse(&wide).expect_err("a map too wide to build");
         assert!(matches!(error, ConfigError::Grid(_)), "{error}");
+    }
+
+    // The near-goal search and the feedback's search window take the
+    // launcher's values, and 0 as Nav2 takes it; a distance below 0 is refused
+    // by its name.
+    #[test]
+    fn the_searches_take_0_and_refuse_a_negative_distance() {
+        let config = config();
+        assert_eq!(config.near_goal.proximity_threshold_m.get(), 4.0);
+        assert_eq!(config.near_goal.max_robot_pose_search_dist_m.get(), 1.5);
+        assert_eq!(config.follow.feedback_search_window_m.get(), 2.0);
+        let zero = Parameters {
+            near_goal_search_distance_m: 0.0,
+            feedback_search_window_m: 0.0,
+            ..parameters()
+        };
+        assert!(NavigatorConfig::parse(&zero).is_ok());
+        let refused = |parameters: Parameters| {
+            NavigatorConfig::parse(&parameters)
+                .expect_err("a negative distance")
+                .to_string()
+        };
+        assert_eq!(
+            refused(Parameters {
+                near_goal_search_distance_m: -0.5,
+                ..parameters()
+            }),
+            "near_goal_search_distance_m must be a number of at least 0, got -0.5"
+        );
+        assert_eq!(
+            refused(Parameters {
+                feedback_search_window_m: -0.5,
+                ..parameters()
+            }),
+            "feedback_search_window_m must be a number of at least 0, got -0.5"
+        );
     }
 
     #[test]

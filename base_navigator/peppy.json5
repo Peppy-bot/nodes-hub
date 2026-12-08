@@ -151,8 +151,14 @@
       replan_rate_hz: "f64",
       // The near-goal distance (m): a path shorter than this from its pose
       // nearest the robot frame's origin to the goal, with no pose in
-      // collision, is kept, and no plan replaces it.
+      // collision from the robot frame's place along the path on, is kept, and
+      // no plan replaces it (Nav2's IsGoalNearby proximity_threshold).
       near_goal_distance_m: "f64",
+      // How far (m) along the path the search for its pose nearest the robot
+      // frame's origin reaches, 0 or more, from the pose found at the decision
+      // before, or from the first pose of a new path (Nav2's IsGoalNearby
+      // max_robot_pose_search_dist).
+      near_goal_search_distance_m: "f64",
       // A navigate_through_poses (Nav2's default through-poses tree): how near
       // (m) the robot frame's origin a pose counts as passed when the
       // navigation plans (RemovePassedGoals' radius), and how often (Hz) the
@@ -179,6 +185,12 @@
       // How far (m) the path handler keeps the plan ahead of the base (Nav2's
       // prune_distance).
       prune_distance_m: "f64",
+      // How far (m) along the path the feedback's search for the segment
+      // nearest the robot frame's origin reaches, 0 or more, from the segment
+      // found before, or from the first segment of a path of another count of
+      // poses or another last pose; distance_remaining_m runs from that
+      // segment's first pose (Nav2's navigators' search_window).
+      feedback_search_window_m: "f64",
       // Regulated pure pursuit's settings, by Nav2's names, the lookahead
       // scaled by the forward speed. Its speed is the goal's max_speed_m_s,
       // or describe_base's forward limit. A command is valid while the

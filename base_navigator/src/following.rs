@@ -22,9 +22,11 @@
 //! This module makes a follow's settings from the navigator's parameters and
 //! from what a goal gives, its tolerances at the last pose and its speed. It
 //! holds what a navigation and a follow_path share of a follow: the distance
-//! driven and the feedback of the path left. And it holds [`PathFollow`], the
-//! follow of a caller's path: a follow_path, with no plan, no retry and no
-//! recovery, which fails with `blocked` when its follow fails.
+//! driven and the feedback of the path left, its distance measured along the
+//! path as Nav2's navigators measure it ([`PathProgress`]). And it holds
+//! [`PathFollow`], the follow of a caller's path: a follow_path, with no plan,
+//! no retry and no recovery, which fails with `blocked` when its follow
+//! fails.
 
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::planar_pose::PlanarPose;
@@ -36,6 +38,7 @@ use navigation_core::controller_server::{Follow, FollowError, FollowParams, Foll
 use navigation_core::goal_checker::GoalCheckerParams;
 use navigation_core::inflation::Inflation;
 use navigation_core::path_handler::PruneError;
+use navigation_core::path_progress::PathProgress;
 
 use crate::config::FollowSettings;
 use crate::drive::NavigationInputs;
@@ -57,18 +60,15 @@ pub struct PathFeedback {
 }
 
 /// The feedback of a base at `pose` moving at `speed_m_s` toward `goal`, both
-/// in the frame the goal runs in: the length left of `path` from its pose
-/// nearest the base, or with no path the straight distance to the goal, the
-/// turn left to the goal's heading, and the time the distance takes at the
-/// base's speed.
+/// in the frame the goal runs in, `distance_remaining_m` from it: that
+/// distance, the turn left to the goal's heading, and the time the distance
+/// takes at the base's speed.
 pub fn path_feedback(
-    path: Option<&Path>,
+    distance_remaining_m: f64,
     goal: PlanarPose,
     pose: PlanarPose,
     speed_m_s: f64,
 ) -> PathFeedback {
-    let distance_remaining_m =
-        path.map_or_else(|| pose.distance_to(goal), |path| path.remaining_from(pose));
     let estimated_time_remaining_s = if speed_m_s <= SLOWEST_ESTIMATED_SPEED_M_S
         || distance_remaining_m <= NEAREST_ESTIMATED_DISTANCE_M
     {
@@ -232,6 +232,8 @@ pub struct PathFollow {
     goal: PlanarPose,
     driven: Driven,
     stepped: bool,
+    /// The feedback's distance along the path.
+    progress: PathProgress,
     /// How far (m) the path handler searches the path's pose nearest the
     /// base from the path's first pose.
     search_m: f64,
@@ -257,6 +259,7 @@ impl PathFollow {
             goal,
             driven: Driven::starting_at(start),
             stepped: false,
+            progress: PathProgress::new(settings.feedback_search_window_m),
             search_m: settings.path_handler.max_robot_pose_search_dist_m.get(),
             pose_spacing_m: settings.pose_spacing_m(),
         }
@@ -276,7 +279,11 @@ impl PathFollow {
         self.driven.extend_to(base.in_odom());
         let first = !std::mem::replace(&mut self.stepped, true);
         let speed_m_s = inputs.velocity.linear_x().hypot(inputs.velocity.linear_y());
-        let feedback = path_feedback(Some(&self.path), self.goal, base.in_run(), speed_m_s);
+        let distance_remaining_m = self
+            .progress
+            .distance_remaining(self.path.poses(), base.in_run())
+            .expect("a path holds a pose");
+        let feedback = path_feedback(distance_remaining_m, self.goal, base.in_run(), speed_m_s);
         let followed = self.follow.step(
             base.in_odom(),
             inputs.velocity,
@@ -289,7 +296,7 @@ impl PathFollow {
             Ok(Followed::NoCommand) => (Some(PlanarTwist::ZERO), None),
             Ok(Followed::Reached) => (None, Some(Ended::Completed)),
             Err(error) => {
-                let failure = self.failure(error, first, base.in_run());
+                let failure = self.failure(error, first);
                 (None, Some(Ended::Failed(failure)))
             }
         };
@@ -301,14 +308,12 @@ impl PathFollow {
     }
 
     /// The failure of the goal for `error`, at the follow's `first` step or
-    /// a later one, the base at `base` in the frame the path runs in.
-    fn failure(&self, error: FollowError, first: bool, base: PlanarPose) -> NavigationFailure {
+    /// a later one.
+    fn failure(&self, error: FollowError, first: bool) -> NavigationFailure {
         let failed =
             |kind: FailureKind, message: String| NavigationFailure::new(kind.into(), message);
         match error {
-            FollowError::NoProgress(_) => {
-                failed(FailureKind::Blocked, self.no_progress(&error, base))
-            }
+            FollowError::NoProgress(_) => failed(FailureKind::Blocked, self.no_progress(&error)),
             FollowError::NoValidControl(_) | FollowError::PatienceExceeded { .. } => {
                 failed(FailureKind::Blocked, error.to_string())
             }
@@ -331,11 +336,12 @@ impl PathFollow {
         }
     }
 
-    /// The message of a follow that made no progress, the base at `base`:
-    /// the follow's own, and where the gap it steered in is wider than the
-    /// pose spacing, the two poses of that gap and what to send.
-    fn no_progress(&self, error: &FollowError, base: PlanarPose) -> String {
-        match self.path.gap_at(base) {
+    /// The message of a follow that made no progress: the follow's own, and
+    /// where the gap it steered in, from the pose its path handler found
+    /// nearest the base, is wider than the pose spacing, the two poses of that
+    /// gap and what to send.
+    fn no_progress(&self, error: &FollowError) -> String {
+        match self.path.gap_after(self.follow.closest_index()) {
             Some((place, gap_m)) if gap_m > self.pose_spacing_m => format!(
                 "{error}; the follow steered toward poses[{place}], which lies {gap_m} m from \
                  poses[{}], farther apart than the pose spacing of {} m: send a path with poses \
@@ -570,7 +576,7 @@ mod tests {
         for error in [not_finite, not_in_frame] {
             for first in [true, false] {
                 assert_eq!(
-                    follow.failure(error, first, PlanarPose::IDENTITY),
+                    follow.failure(error, first),
                     NavigationFailure::new(FailureKind::AttemptFailed.into(), error.to_string()),
                     "{error:?} at the first step: {first}"
                 );

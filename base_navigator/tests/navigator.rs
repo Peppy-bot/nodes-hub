@@ -4818,6 +4818,48 @@ async fn through_poses_plans_that_find_no_path_run_the_retries_and_the_recoverie
     rig.shutdown().await;
 }
 
+// Route (a): a navigation out to a pose 1.5 m ahead and back to the start
+// keeps its first path, 3 m long, within the near-goal distance. Its path
+// handler takes the way back once its search reaches the twin of the base's
+// pose, as Nav2's controller server does 0.3 m out on that route (the ROS
+// reference harness's controller_server_route_a): the base turns back short
+// of the far pose, never drops it, and completes at the start. Its feedback's
+// distance holds at the segment where the base turned back, as Nav2's
+// navigators measure it (path_progress_route_a, 2.75 m), short of the 3 m of
+// the whole path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn route_a_turns_back_short_of_its_far_pose_and_completes_at_its_start() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let poses = [floor_pose(1.5, 0.0, 0.0), floor_pose(0.0, 0.0, PI)];
+    let handle = rig.send_through_when_ready(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let steps = rig.run_until_ended().await;
+    let feedbacks: Vec<&navigate_through_poses::Feedback> =
+        steps.iter().filter_map(StepSeen::through_poses).collect();
+    let farthest_m = feedbacks
+        .iter()
+        .map(|feedback| feedback.current_pose.position[0])
+        .fold(f64::MIN, f64::max);
+    assert!(farthest_m < 0.6, "the base reached {farthest_m} m out");
+    assert!(
+        feedbacks
+            .iter()
+            .all(|feedback| feedback.poses_remaining == 2),
+        "the far pose stays"
+    );
+    let last_m = feedbacks.last().expect("a feedback").distance_remaining_m;
+    assert!(
+        (2.6..2.85).contains(&last_m),
+        "the last feedback reads {last_m} m"
+    );
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    assert_completed_at(
+        outcome::navigate_through_poses::completed(&result),
+        [0.0, 0.0],
+    );
+    rig.shutdown().await;
+}
+
 // A navigation through one pose counts that pose at each step and completes
 // at it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5060,8 +5102,9 @@ async fn a_follow_path_reaches_the_paths_last_pose() {
 
 // follow_path joins its path at the pose nearest the base, as Nav2's path
 // handler prunes a plan: a path that starts 1 m behind the base measures, at
-// the follow's first step, the 1.5 m from the base's own pose to the end,
-// and the base never drives back to the path's start.
+// the follow's first step, 1.75 m of its 2.5 m, from the first pose of the
+// first of the two segments that meet at the base's pose, as Nav2's
+// navigators measure it, and the base never drives back to the path's start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follow_path_joins_its_path_at_the_pose_nearest_the_base() {
     let mut rig = Rig::start(Scene::open()).await;
@@ -5070,7 +5113,7 @@ async fn a_follow_path_joins_its_path_at_the_pose_nearest_the_base() {
     assert!(handle.accepted, "{:?}", handle.refusal);
     let first = rig.run_on(1).await.remove(0);
     let feedback = first.path_follow().expect("the follow's feedback");
-    assert_eq!(feedback.distance_remaining_m, 1.5, "{feedback:?}");
+    assert_eq!(feedback.distance_remaining_m, 1.75, "{feedback:?}");
     rig.run_checking(|base| assert!(base.truth.x >= -0.05, "{:?}", base.truth))
         .await;
     let result = outcome::follow_path::result_of(&handle).await;
@@ -5321,6 +5364,26 @@ async fn a_follow_path_in_map_follows_by_map_poses() {
         TURNED_MAP_FROM_WORLD,
         [x, y],
     );
+    rig.shutdown().await;
+}
+
+// follow_path in map follows on the grid of the floor, which holds what the
+// sensors see alone, as a navigation in map does: a path through a wall only
+// the loaded map holds, which no camera sees, takes the base through where the
+// wall lies, and the follow completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_path_in_map_passes_a_wall_only_the_map_holds() {
+    let wall = Box3::new([-3.0, 1.0, 0.0], [7.0, 1.1, 0.4]);
+    let mut rig = open_room("wall_across_the_path", &[wall]).await;
+    let path = line(START_IN_MAP, FRAC_PI_2, GAP_M, 10, FRAC_PI_2);
+    let handle = rig.send_path_stepping(&follow_in_map(&path)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let mut passed_through = false;
+    rig.run_checking(|base| passed_through |= touches_in_map(base, MAP_FROM_WORLD, &wall))
+        .await;
+    assert!(passed_through, "the base never reached the map's wall");
+    let result = outcome::follow_path::result_of(&handle).await;
+    outcome::follow_path::completed(&result);
     rig.shutdown().await;
 }
 

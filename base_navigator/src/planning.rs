@@ -34,6 +34,7 @@ use navigation_core::goals::Goals;
 use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
 use navigation_core::obstacles::ObstacleLayer;
+use navigation_core::path_geometry::calculate_path_length;
 use navigation_core::planner::{LegError, PlanError, PlannerParams, plan_through};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -63,46 +64,21 @@ impl Path {
         self.0
     }
 
-    /// The index of the pose nearest the robot frame's origin at `pose`.
-    pub fn nearest_index(&self, pose: PlanarPose) -> usize {
-        self.0
-            .iter()
-            .enumerate()
-            .min_by(|a, b| a.1.distance_to(pose).total_cmp(&b.1.distance_to(pose)))
-            .map(|(index, _)| index)
-            .expect("a path holds a pose")
-    }
-
-    /// The length (m) of the path from its pose at `index` to its end.
-    pub fn length_from(&self, index: usize) -> f64 {
-        self.0[index..]
-            .windows(2)
-            .map(|leg| leg[0].distance_to(leg[1]))
-            .sum()
-    }
-
-    /// The length (m) of the whole path.
+    /// The length (m) of the whole path, as nav2_util's
+    /// `calculate_path_length` adds it.
     pub fn length(&self) -> f64 {
-        self.length_from(0)
+        calculate_path_length(&self.0, 0)
     }
 
-    /// The length (m) of the path from the robot frame's origin at `pose`:
-    /// the distance to the path's pose nearest it, then along the path from
-    /// there.
-    pub fn remaining_from(&self, pose: PlanarPose) -> f64 {
-        let nearest = self.nearest_index(pose);
-        self.0[nearest].distance_to(pose) + self.length_from(nearest)
-    }
-
-    /// The gap a follow steers in for a base at `pose`, in the path's frame:
-    /// from the pose nearest the base along the whole path, the first of
-    /// equally near poses, to the next, or the last two poses where the last
-    /// is the nearest. It gives the place of the gap's second pose and the two
-    /// poses' distance (m), and none on a path of one pose.
-    pub fn gap_at(&self, pose: PlanarPose) -> Option<(usize, f64)> {
-        let last = self.0.len().checked_sub(1).filter(|&last| last > 0)?;
-        let second = (self.nearest_index(pose) + 1).min(last);
-        Some((second, self.0[second - 1].distance_to(self.0[second])))
+    /// The gap a follow steers in from the path's pose at `found`, the pose
+    /// the path handler found nearest the base, which is never the last of
+    /// two or more ([`navigation_core::controller_server::Follow::closest_index`]):
+    /// from that pose to the next. It gives the place of the gap's second pose
+    /// and the two poses' distance (m), and none past the path's last pose.
+    pub fn gap_after(&self, found: usize) -> Option<(usize, f64)> {
+        let second = found + 1;
+        let next = *self.0.get(second)?;
+        Some((second, self.0[found].distance_to(next)))
     }
 }
 
@@ -650,21 +626,6 @@ mod tests {
         assert_eq!(Path::new(one.clone()).map(Path::into_poses), Some(one));
     }
 
-    // The path left from the robot frame's origin is never shorter than the
-    // straight line to the path's end, and is the whole path from its start.
-    #[test]
-    fn what_remains_along_a_path_is_at_least_the_straight_distance_to_its_end() {
-        let poses = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
-            .iter()
-            .map(|&[x, y]| PlanarPose::new(x, y, 0.0).unwrap())
-            .collect();
-        let path = Path::new(poses).expect("three poses");
-        assert_eq!(path.remaining_from(path.poses()[0]), 2.0);
-        let beside = PlanarPose::new(0.5, -0.5, 0.0).unwrap();
-        let left = path.remaining_from(beside);
-        assert!(left >= beside.distance_to(path.poses()[2]), "{left}");
-    }
-
     fn request(id: u64) -> PlanRequest {
         PlanRequest {
             id,
@@ -888,12 +849,11 @@ mod tests {
         PlanarPose::new(x, y, 0.0).unwrap()
     }
 
-    // The gap a follow steers in runs from the path's pose nearest the base to
-    // the next: before a gap's middle that gap, after the middle of a gap
-    // that is not the last the next gap, and in the last gap the last two
-    // poses on both sides of its middle. A path of one pose has no gap.
+    // The gap a follow steers in runs from the pose the path handler found to
+    // the next; the path's last pose has no gap after it, and a path of one
+    // pose none at all. A path is as long as its steps.
     #[test]
-    fn the_gap_at_a_base_runs_from_the_nearest_pose_to_the_next() {
+    fn the_gap_after_a_pose_runs_to_the_next() {
         let path = Path::new(vec![
             pose(0.0, 0.0),
             pose(1.0, 0.0),
@@ -901,13 +861,13 @@ mod tests {
             pose(3.0, 0.0),
         ])
         .expect("four poses");
-        assert_eq!(path.gap_at(pose(0.25, 0.0)), Some((1, 1.0)));
-        assert_eq!(path.gap_at(pose(0.75, 0.0)), Some((2, 1.5)));
-        assert_eq!(path.gap_at(pose(2.625, 0.0)), Some((3, 0.5)));
-        assert_eq!(path.gap_at(pose(2.875, 0.0)), Some((3, 0.5)));
+        assert_eq!(path.gap_after(0), Some((1, 1.0)));
+        assert_eq!(path.gap_after(1), Some((2, 1.5)));
+        assert_eq!(path.gap_after(2), Some((3, 0.5)));
+        assert_eq!(path.gap_after(3), None);
         assert_eq!(path.length(), 3.0);
         let one = Path::new(vec![pose(1.0, 0.0)]).expect("one pose");
-        assert_eq!(one.gap_at(pose(0.0, 0.0)), None);
+        assert_eq!(one.gap_after(0), None);
     }
 
     // A plan through goals that the planner refuses gives the leg that failed,
