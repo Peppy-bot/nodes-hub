@@ -154,9 +154,9 @@ fn launched_posture(arm_name: &str, state: &str) -> [f64; 7] {
 /// node's subscription to appear; only expires once the harness is gone.
 const PUMP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Follower back-channel period: half a period of the node's loop, so a follower measures each
-/// setpoint before the loop's next tick reads it, and well inside the 40 ms follower stale window,
-/// past which the coordinator freezes that limb.
+/// Follower back-channel period: half a period of the node's loop, so a follower publishes at
+/// twice the loop's rate, well inside the 40 ms follower stale window, past which the
+/// coordinator freezes that limb.
 const STATE_PUMP_PERIOD: Duration =
     Duration::from_nanos(500_000_000 / arms::CONTROL_RATE_HZ as u64);
 
