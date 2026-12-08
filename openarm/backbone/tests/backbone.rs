@@ -41,6 +41,7 @@ mod helpers;
 use helpers::fixtures::{contract_pose, description, posture};
 use helpers::parameters::params;
 use helpers::{MODEL, answer_readiness, identify_as, name_model, serve_description};
+use node_test_support::parameters::arms;
 use robot_description::states;
 
 /// The arms of the robot the tests launch, by the names the wire carries, in
@@ -153,9 +154,11 @@ fn launched_posture(arm_name: &str, state: &str) -> [f64; 7] {
 /// node's subscription to appear; only expires once the harness is gone.
 const PUMP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Follower back-channel period; must stay well inside the 40 ms follower
-/// stale window or the coordinator freezes that limb.
-const STATE_PUMP_PERIOD: Duration = Duration::from_millis(10);
+/// Follower back-channel period: half a period of the node's loop, so a follower measures each
+/// setpoint before the loop's next tick reads it, and well inside the 40 ms follower stale window,
+/// past which the coordinator freezes that limb.
+const STATE_PUMP_PERIOD: Duration =
+    Duration::from_nanos(500_000_000 / arms::CONTROL_RATE_HZ as u64);
 
 /// The Home posture of the arm `arm_name` of the launched model, where the
 /// tests seed its follower: inside every joint's limits, so the planner's
@@ -486,11 +489,14 @@ fn spawn_right_arm_follower_off_by(
     )
 }
 
+/// The speed (opening fraction per s) of the lagging gripper follower's jaws: 1.0 against the
+/// 6.0 the backbone commands at, so the jaws arrive many state periods after the commanded ramp
+/// has landed.
+const LAGGING_GRIPPER_RATE: f64 = 1.0;
+
 /// Jaw travel (opening fraction) the lagging gripper follower covers per
-/// [`STATE_PUMP_PERIOD`]: 1.0 per second against the 6.0 per second the
-/// backbone commands at, so the jaws arrive many state periods after the
-/// commanded ramp has landed.
-const LAGGING_GRIPPER_STEP: f64 = 0.01;
+/// [`STATE_PUMP_PERIOD`], at [`LAGGING_GRIPPER_RATE`].
+const LAGGING_GRIPPER_STEP: f64 = LAGGING_GRIPPER_RATE * STATE_PUMP_PERIOD.as_secs_f64();
 
 /// Jaw travel per [`STATE_PUMP_PERIOD`] of a gripper follower whose jaws
 /// stand on the latest setpoint at each state it publishes: the whole jaw
@@ -1710,7 +1716,7 @@ async fn move_gripper_answers_with_the_opening_the_lagging_jaws_stopped_at() -> 
     await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
 
     // Close from half open: the commanded ramp covers the 0.4 travel in about
-    // 70 ms, the lagging jaws need 40 state periods and then stand still.
+    // 70 ms, the lagging jaws need 0.4 s and then stand still.
     let target = 0.1;
     let data = complete_left_gripper_move(&harness, target, 0.0).await?;
     assert!(data.settled, "the jaws stood still on the target: {data:?}");

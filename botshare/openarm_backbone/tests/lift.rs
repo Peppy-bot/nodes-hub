@@ -720,10 +720,10 @@ async fn the_lift_falling_silent_mid_move_fails_it_and_keeps_its_command() {
 
 /// The settle tolerance (m) of a test of a lift that stops short of its
 /// target, and how far (m) short it stops: outside that tolerance, and within
-/// the most one tick sends, 0.36 mm, so the hold at the move's end stands the
+/// the most one tick sends, 0.18 mm, so the hold at the move's end stands the
 /// command at the lift on the tick that ends the move.
 const FINE_TOLERANCE_M: f64 = 0.0001;
-const STOPS_SHORT_M: f64 = 0.0002;
+const STOPS_SHORT_M: f64 = 0.00015;
 const _: () = assert!(
     FINE_TOLERANCE_M < STOPS_SHORT_M && STOPS_SHORT_M < MAX_VELOCITY_M_S * CONTROL_PERIOD_S
 );
@@ -1368,7 +1368,7 @@ async fn a_lift_falling_silent_away_from_its_command_fails_an_arm_move_and_holds
 const LEFT_HOLDING_START: [f64; 7] = [-1.194, -1.0875, 0.4326, 1.4778, 0.0378, 0.0706, -0.6409];
 
 /// How far (m) a pose_states may stand from the grasp point its leader holds
-/// while the lift runs: the lift's travel over a few ticks, 0.36 mm a tick,
+/// while the lift runs: the lift's travel over a few ticks, 0.18 mm a tick,
 /// between the measurement the arm's command is solved on and the one its
 /// pose is reported on.
 const HELD_POSE_TOLERANCE_M: f64 = 0.002;
