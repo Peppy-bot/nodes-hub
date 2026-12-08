@@ -57,7 +57,7 @@ def test_silence_publishes_nothing(fake_kinematics):
 def test_stream_passes_the_leader_target_through_unmodified(fake_kinematics):
     c = make_coordinator(fake_kinematics)
     c.measured_joints.set(MEASURED)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     # Under the limits the governed step IS the leader's tuple, the same
     # object: no walk, no arithmetic residue.
     assert c.arm_tick(time.monotonic()) is FAR_TARGET
@@ -65,7 +65,7 @@ def test_stream_passes_the_leader_target_through_unmodified(fake_kinematics):
 
 def test_stream_without_measured_state_stays_silent(fake_kinematics):
     c = make_coordinator(fake_kinematics)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     assert c.arm_tick(time.monotonic()) is None
 
 
@@ -73,14 +73,14 @@ def test_leader_silence_goes_quiet_then_resumes_pass_through(fake_kinematics, mo
     monkeypatch.setattr("so101_backbone.coordinator.COMMAND_SILENCE_LIMIT_S", 0.01)
     c = make_coordinator(fake_kinematics)
     c.measured_joints.set(MEASURED)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     assert c.arm_tick(time.monotonic()) is not None
     time.sleep(0.02)  # leader input ages past the deadman gate
     assert c.arm_tick(time.monotonic()) is None
     # Resume is the reference behavior: the fresh leader value goes through
     # (the governor alone may slow a large re-engage step).
     c.measured_joints.set(MEASURED)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     assert c.arm_tick(time.monotonic()) is FAR_TARGET
 
 
@@ -90,7 +90,7 @@ def test_plan_owns_the_arm_and_drops_mid_plan_stream_input(fake_kinematics):
     assert c.try_claim_arm()
     adopted = c.adopt_arm_plan(plan(MEASURED, FAR_TARGET, 0.05, (100.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M)
 
-    c.leader_arm.set(JointsCommand((9.0,) * 5))  # streamed input during the plan
+    c.streamed_arm.set(JointsCommand((9.0,) * 5))  # streamed input during the plan
     start = time.monotonic()
     while not adopted.done.is_set():
         c.measured_joints.set(MEASURED)  # the live follower keeps streaming
@@ -102,7 +102,7 @@ def test_plan_owns_the_arm_and_drops_mid_plan_stream_input(fake_kinematics):
     # The plan landed on its end target.
     assert c.arm_anchor() == FAR_TARGET
     # While the goal is still claimed, stream input stays ignored.
-    c.leader_arm.set(JointsCommand((9.0,) * 5))
+    c.streamed_arm.set(JointsCommand((9.0,) * 5))
     assert c.arm_tick(time.monotonic()) is None
     c.release_arm()
     # After release the drained mid-plan input is gone; silence until fresh.
@@ -363,7 +363,7 @@ def test_publish_failure_fails_a_gripper_plan_in_flight(fake_kinematics, followe
 def test_a_pose_stream_streams_through_ik(fake_kinematics):
     c = make_coordinator(fake_kinematics)
     c.measured_joints.set(MEASURED)
-    c.leader_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
+    c.streamed_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
     stepped = c.arm_tick(time.monotonic())
     assert stepped is not None
     assert fake_kinematics.solve_calls[0][0] == "stream", (
@@ -371,7 +371,7 @@ def test_a_pose_stream_streams_through_ik(fake_kinematics):
     )
     # A corrupted solver output holds instead of moving somewhere undefined.
     fake_kinematics.corrupted = True
-    c.leader_arm.set(PoseCommand((5.0, 5.0, 5.0), (0.0, 0.0, 0.0, 1.0)))
+    c.streamed_arm.set(PoseCommand((5.0, 5.0, 5.0), (0.0, 0.0, 0.0, 1.0)))
     assert c.arm_tick(time.monotonic()) is None
 
 
@@ -382,13 +382,13 @@ def test_streamed_setpoints_carry_the_leader_capture_stamp_of_either_kind(fake_k
     # tick read.
     joints = make_coordinator(fake_kinematics)
     joints.measured_joints.set(MEASURED)
-    joints.leader_arm.set(JointsCommand(FAR_TARGET), wire_timestamp_s=1234.5)
+    joints.streamed_arm.set(JointsCommand(FAR_TARGET), wire_timestamp_s=1234.5)
     assert joints.arm_tick(time.monotonic()) is not None
     assert joints.arm_tick_stamp_s == 1234.5
 
     pose = make_coordinator(fake_kinematics)
     pose.measured_joints.set(MEASURED)
-    pose.leader_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)), wire_timestamp_s=99.5)
+    pose.streamed_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)), wire_timestamp_s=99.5)
     assert pose.arm_tick(time.monotonic()) is not None
     assert pose.arm_tick_stamp_s == 99.5
 
@@ -400,7 +400,7 @@ def test_a_pose_streams_ik_output_is_rate_stepped_per_joint(fake_kinematics):
     # solution within one step lands exactly.
     c = make_coordinator(fake_kinematics, max_joint_velocity_rad_s=(2.0,) * 5)
     c.measured_joints.set(MEASURED)
-    c.leader_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
+    c.streamed_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
     # The scripted solution sits 0.1 above MEASURED per joint; 2.0 rad/s at
     # 100 Hz allows 0.02 per tick.
     stepped = c.arm_tick(time.monotonic())
@@ -411,7 +411,7 @@ def test_a_pose_streams_ik_output_is_rate_stepped_per_joint(fake_kinematics):
         if value == fake_kinematics.solution:
             break
         c.measured_joints.set(MEASURED)
-        c.leader_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
+        c.streamed_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
         value = c.arm_tick(time.monotonic())
         c.arm_published(True, value)
     assert value == fake_kinematics.solution
@@ -420,7 +420,7 @@ def test_a_pose_streams_ik_output_is_rate_stepped_per_joint(fake_kinematics):
 def test_a_joint_stream_is_clamped_into_the_joint_limits(fake_kinematics):
     c = make_coordinator(fake_kinematics)
     c.measured_joints.set((3.0,) * 5)
-    c.leader_arm.set(JointsCommand((9.0,) * 5))  # far beyond the 3.1 rad model limit
+    c.streamed_arm.set(JointsCommand((9.0,) * 5))  # far beyond the 3.1 rad model limit
     assert c.arm_tick(time.monotonic()) == (3.1,) * 5
 
 
@@ -428,7 +428,7 @@ def test_a_joint_stream_steps_at_the_joint_velocity_limits(fake_kinematics):
     # 1 rad/s at the 100 Hz of these tests is 0.01 rad a tick.
     c = make_coordinator(fake_kinematics, max_joint_velocity_rad_s=(1.0,) * 5)
     c.measured_joints.set((0.0,) * 5)
-    c.leader_arm.set(JointsCommand((0.5, -0.5, 0.0, 0.5, -0.5)))
+    c.streamed_arm.set(JointsCommand((0.5, -0.5, 0.0, 0.5, -0.5)))
     assert c.arm_tick(time.monotonic()) == pytest.approx((0.01, -0.01, 0.0, 0.01, -0.01))
 
 
@@ -436,7 +436,7 @@ def test_a_joint_stream_within_the_limits_goes_downstream_as_the_same_object(fak
     c = make_coordinator(fake_kinematics, max_joint_velocity_rad_s=(1.0,) * 5)
     c.measured_joints.set((0.0,) * 5)
     within = (0.005, -0.005, 0.0, 0.005, -0.005)
-    c.leader_arm.set(JointsCommand(within))
+    c.streamed_arm.set(JointsCommand(within))
     assert c.arm_tick(time.monotonic()) is within
 
 
@@ -445,7 +445,7 @@ def test_a_pose_stream_steps_at_the_same_joint_velocity_limits():
     c = make_coordinator(kinematics, max_joint_velocity_rad_s=(1.0,) * 5)
     c.measured_joints.set((0.0,) * 5)
     kinematics.solution = (0.5,) * 5
-    c.leader_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
+    c.streamed_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
     assert c.arm_tick(time.monotonic()) == pytest.approx((0.01,) * 5)
 
 
@@ -454,7 +454,7 @@ def test_a_pose_stream_is_clamped_into_the_joint_limits():
     c = make_coordinator(kinematics)
     c.measured_joints.set((3.0,) * 5)
     kinematics.solution = (9.0,) * 5
-    c.leader_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
+    c.streamed_arm.set(PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)))
     assert c.arm_tick(time.monotonic()) == (3.1,) * 5
 
 
@@ -476,7 +476,7 @@ def test_release_resets_anchors_to_measured(fake_kinematics):
     # the leader's value straight through.
     displaced = (0.5, 0.5, 0.5, 0.5, 0.5)
     c.measured_joints.set(displaced)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     assert c.arm_tick(time.monotonic()) is FAR_TARGET
 
 
@@ -521,16 +521,16 @@ def test_follower_staleness_silences_the_stream_until_it_returns(fake_kinematics
     # control rate.
     c = make_coordinator(fake_kinematics)
     c.measured_joints.set(MEASURED)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     assert c.arm_tick(time.monotonic()) is not None
     time.sleep(STALE_FOLLOWER_TIMEOUT_S * 1.5)  # the follower goes dark
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     # No fresh measured state: nothing may be commanded, however live the
     # leader looks.
     assert c.arm_tick(time.monotonic()) is None
     # The follower returns: the stream resumes as pass-through.
     c.measured_joints.set((0.5,) * 5)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     assert c.arm_tick(time.monotonic()) is FAR_TARGET
 
 
@@ -576,7 +576,7 @@ def test_publish_failure_fails_the_plan_the_setpoint_came_from(fake_kinematics):
 def test_publish_failure_with_no_plan_touches_nothing(fake_kinematics):
     c = make_coordinator(fake_kinematics)
     c.measured_joints.set(MEASURED)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     assert c.arm_tick(time.monotonic()) is not None
     # A failed streamed publish has no goal to fail; the plan installed
     # between the tick and the outcome must be untouched.
@@ -623,13 +623,13 @@ def test_gripper_streams_while_an_arm_plan_runs(fake_kinematics):
 def test_streamed_publish_failure_resets_the_anchor(fake_kinematics):
     c = make_coordinator(fake_kinematics)
     c.measured_joints.set(MEASURED)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     assert c.arm_tick(time.monotonic()) is not None
     # The step never reached the follower: the governor must measure its
     # next step from delivered state (here: none), and the retry is still
     # the leader's value under transparent caps.
     c.arm_published(False, None)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     assert c.arm_tick(time.monotonic()) is FAR_TARGET
 
 
@@ -649,7 +649,7 @@ def test_streamed_gripper_publish_failure_resets_the_anchor(fake_kinematics):
 def test_admission_during_a_doomed_publish_anchors_on_delivered_state(fake_kinematics):
     c = make_coordinator(fake_kinematics)
     c.measured_joints.set(MEASURED)
-    c.leader_arm.set(JointsCommand(FAR_TARGET))
+    c.streamed_arm.set(JointsCommand(FAR_TARGET))
     stepped = c.arm_tick(time.monotonic())
     assert stepped is not None
     # The publish is in flight when a goal is admitted: the anchor must be
@@ -1181,7 +1181,7 @@ def test_a_stream_holds_the_linear_cap_and_the_velocity_limit_on_the_real_arm(
     command = JointsCommand(far) if kind is JointsCommand else PoseCommand(*kinematics.forward_kinematics(far))
     fastest = 0.0
     for _ in range(300):
-        c.leader_arm.set(command)
+        c.streamed_arm.set(command)
         c.measured_joints.set(q)
         commanded = c.arm_tick(time.monotonic())
         for joint, (a, b) in enumerate(zip(q, commanded, strict=True)):

@@ -1699,7 +1699,7 @@ async def test_a_goal_on_a_limb_a_leader_streams_is_refused_with_leader_streamin
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     coordinator.measured_gripper.set(0.5)
-    coordinator.leader_arm.set(JointsCommand((0.0,) * 5))
+    coordinator.streamed_arm.set(JointsCommand((0.0,) * 5))
     coordinator.leader_gripper.set(0.5)
     pose = SimpleNamespace(data=pose_goal_data([0.1, 0.0, 0.2], [0.0, 0.0, 0.0, 1.0]))
     gripper = SimpleNamespace(
@@ -1739,7 +1739,7 @@ async def test_a_goal_on_a_limb_a_leader_streams_is_refused_with_leader_streamin
 def test_a_joint_path_on_an_arm_a_leader_streams_is_refused_with_leader_streaming():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
-    coordinator.leader_arm.set(JointsCommand((0.0,) * 5))
+    coordinator.streamed_arm.set(JointsCommand((0.0,) * 5))
     request = SimpleNamespace(data=joint_path_goal((0.1,) * 5))
     decision = layer.decide_joint_path(PendingSlot())(request)
     assert decision.refusal == execute_joint_path.Failure(
@@ -2677,7 +2677,7 @@ def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops(monkeypatch):
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     coordinator.measured_gripper.set(0.5)
-    coordinator.leader_arm.set(JointsCommand((0.0,) * 5))
+    coordinator.streamed_arm.set(JointsCommand((0.0,) * 5))
     coordinator.leader_gripper.set(0.5)
     pose = ((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0))
     with pytest.raises(Refusal) as raised:
@@ -2729,7 +2729,7 @@ async def test_the_move_check_refuses_in_the_goals_order():
     # No follower state and a streaming leader: the anchor is refused first,
     # by the check and by the goal alike.
     coordinator, layer = make_layer()
-    coordinator.leader_arm.set(JointsCommand((0.0,) * 5))
+    coordinator.streamed_arm.set(JointsCommand((0.0,) * 5))
     pose = ((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0))
     with pytest.raises(Refusal) as raised:
         await layer.check_arm_move("arm", check_target(*pose), 0.0, None)
@@ -2742,7 +2742,7 @@ async def test_the_move_check_refuses_in_the_goals_order():
 async def test_the_move_check_gives_the_streaming_refusal_without_claiming():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
-    coordinator.leader_arm.set(JointsCommand((0.0,) * 5))
+    coordinator.streamed_arm.set(JointsCommand((0.0,) * 5))
     with pytest.raises(Refusal) as raised:
         await layer.check_arm_move(
             "arm", check_target((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)), 0.0, None

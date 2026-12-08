@@ -112,7 +112,11 @@ def joint_past_tolerance(
     return worst, errors[worst]
 
 
-class _LatestValue:
+# The value a _LatestValue holds.
+Value = TypeVar("Value")
+
+
+class _LatestValue(Generic[Value]):
     """Latest-wins holder with an arrival stamp, plus the producer's capture
     stamp and a clear().
 
@@ -123,7 +127,7 @@ class _LatestValue:
     holder beside it."""
 
     def __init__(self) -> None:
-        self._value = None
+        self._value: Value | None = None
         # When the value last arrived; None until one has.
         self._stamp: float | None = None
         # How many values have arrived: a reader that saw this count tells a
@@ -134,13 +138,13 @@ class _LatestValue:
         # this node relayed it.
         self.wire_timestamp_s: float | None = None
 
-    def set(self, value, wire_timestamp_s: float | None = None) -> None:
+    def set(self, value: Value, wire_timestamp_s: float | None = None) -> None:
         self._value = value
         self._stamp = time.monotonic()
         self.deliveries += 1
         self.wire_timestamp_s = wire_timestamp_s
 
-    def fresh(self, timeout_s: float):
+    def fresh(self, timeout_s: float) -> Value | None:
         if self._value is None or not self.set_within(timeout_s):
             return None
         return self._value
@@ -436,15 +440,15 @@ class Coordinator:
         self._reach = reach
         # The leader whose setpoints the arm and the gripper follow.
         self._leaders = LeaderHold(COMMAND_SILENCE_LIMIT_S)
-        # The arm's streamed command, an ArmCommand.
-        self.leader_arm = _LatestValue()
+        # The arm's streamed command, from the joint or the pose slot.
+        self.streamed_arm: _LatestValue[ArmCommand] = _LatestValue()
         # When the arm command set last arrived (time.monotonic seconds). A
         # goal boundary clears the command and leaves this time, so a command
         # that arrived before it is set no more.
-        self._leader_arm_arrival_s: float | None = None
-        self.leader_gripper = _LatestValue()
-        self.measured_joints = _LatestValue()
-        self.measured_gripper = _LatestValue()
+        self._streamed_arm_arrival_s: float | None = None
+        self.leader_gripper: _LatestValue[float] = _LatestValue()
+        self.measured_joints: _LatestValue[tuple[float, ...]] = _LatestValue()
+        self.measured_gripper: _LatestValue[float] = _LatestValue()
 
         period_s = 1.0 / config.control_rate_hz
         self._governor = EEGovernor(
@@ -492,7 +496,7 @@ class Coordinator:
         """True while an arm command the leader hold kept arrived within the
         deadman. Reads the arrival time, which goal boundaries do not clear,
         so a leader keeps the arm across them."""
-        return self.leader_arm.set_within(COMMAND_SILENCE_LIMIT_S)
+        return self.streamed_arm.set_within(COMMAND_SILENCE_LIMIT_S)
 
     def leader_streams_gripper(self) -> bool:
         """Whether a gripper command the leader hold kept arrived within the
@@ -520,10 +524,10 @@ class Coordinator:
         after it stands: a pose placed late replaces no newer command."""
         if not self._leaders.note(leader, arrival_s):
             return
-        if self._leader_arm_arrival_s is not None and arrival_s < self._leader_arm_arrival_s:
+        if self._streamed_arm_arrival_s is not None and arrival_s < self._streamed_arm_arrival_s:
             return
-        self._leader_arm_arrival_s = arrival_s
-        self.leader_arm.set(command, wire_timestamp_s=wire_timestamp_s)
+        self._streamed_arm_arrival_s = arrival_s
+        self.streamed_arm.set(command, wire_timestamp_s=wire_timestamp_s)
 
     def keep_gripper_opening(
         self,
@@ -577,11 +581,11 @@ class Coordinator:
     ) -> ArmPlan:
         """Install an admitted action's trajectory, its settle and its
         contact gap. Streamed input already in flight must not re-target the
-        arm when the plan ends, so the arm's leader holders are dropped here
+        arm when the plan ends, so the arm's streamed command is dropped here
         and again at release. The plan commands the arm from its first tick,
         so it takes the place of the goal's hold and of a hold the arm is
         still owed. The goal is unstarted no more."""
-        self.leader_arm.clear()
+        self.streamed_arm.clear()
         self._arm.held = None
         self._arm.owes_hold = False
         self._unstarted_arm_goal = None
@@ -731,7 +735,7 @@ class Coordinator:
         self._arm.held = None
         self._unstarted_arm_goal = None
         self._arm.reset_command()
-        self.leader_arm.clear()
+        self.streamed_arm.clear()
 
     def release_gripper(self) -> None:
         self._gripper.busy = False
@@ -806,7 +810,7 @@ class Coordinator:
             return None
         # Within the EE cap the leader's value goes downstream as-is.
         self._arm.commanded = self._governor.govern(anchor, desired)
-        self._arm.tick_stamp_s = self.leader_arm.wire_timestamp_s
+        self._arm.tick_stamp_s = self.streamed_arm.wire_timestamp_s
         return self._arm.commanded
 
     def _stands_on_contact(self, plan: ArmPlan, measured: tuple[float, ...]) -> bool:
@@ -835,7 +839,7 @@ class Coordinator:
         self._arm.plan = None
         # Streamed input that arrived mid-plan must not re-target the arm on
         # the very next tick; the leader re-engages fresh.
-        self.leader_arm.clear()
+        self.streamed_arm.clear()
         self._arm.completing = plan
 
     def _complete_on_contact(self, plan: ArmPlan, measured) -> tuple[float, ...]:
@@ -936,7 +940,7 @@ class Coordinator:
         the joint limits and rate-stepped per joint from the anchor the
         caller already resolved; a sample that needs neither goes downstream
         as the same object."""
-        streamed = self.leader_arm.fresh(COMMAND_SILENCE_LIMIT_S)
+        streamed = self.streamed_arm.fresh(COMMAND_SILENCE_LIMIT_S)
         if streamed is None or seed is None:
             return None
         match streamed:
