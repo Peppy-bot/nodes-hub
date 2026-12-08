@@ -52,7 +52,7 @@ use control_core::robot_tree::{Placer, Unplaced};
 use control_core::sync::{lock_ignoring_poison, wait_for};
 use control_core::time::{seconds, wait_from_secs};
 use frame_tree::arithmetic::normalize_angle;
-use navigation_core::goals::Goals;
+use navigation_core::goals::{Goals, NoGoals};
 use peppygen::exposed_actions::base_navigation::{
     back_up, compute_path, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose,
     spin,
@@ -377,6 +377,29 @@ pub fn map_admission(
     Ok(map)
 }
 
+/// The poses of a goal or a request as checks 2 to 4 place them: its goals
+/// and a compute_path's start, in the frame they run in, and that frame.
+struct PlacedPoses {
+    goals: Goals,
+    start: Option<PlanarPose>,
+    frame: RunFrame,
+}
+
+impl PlacedPoses {
+    /// The poses of `goals` and `start`, named, placed in `frame`.
+    fn of(
+        goals: Goals<(PoseName, PlanarPose)>,
+        start: Option<(PoseName, PlanarPose)>,
+        frame: RunFrame,
+    ) -> Self {
+        Self {
+            goals: goals.map(|(_, pose)| pose),
+            start: start.map(|(_, pose)| pose),
+            frame,
+        }
+    }
+}
+
 /// What a goal that follows a path gives of its end, as sent.
 struct Ends {
     position_tolerance_m: f64,
@@ -388,7 +411,7 @@ struct Ends {
 /// they run in, that frame, the end of its follow, its speed cap, and the base
 /// and the drive_states it is admitted on.
 struct PathGoal {
-    poses: Vec<PlanarPose>,
+    poses: Goals,
     frame: RunFrame,
     follow: FollowRequest,
     max_speed_m_s: Option<PositiveFinite>,
@@ -401,7 +424,7 @@ impl PathGoal {
     fn navigation(self, names: PoseNames, replan_period_ns: i64) -> (NavigationGoal, Admitted) {
         let goal = NavigationGoal {
             request: NavigationRequest {
-                goals: Goals::new(self.poses).expect("a goal of at least one pose"),
+                goals: self.poses,
                 names,
                 follow: self.follow,
                 max_speed_m_s: self.max_speed_m_s,
@@ -583,69 +606,76 @@ impl Admission {
         frame: Option<&str>,
         timestamp: Option<SystemTime>,
         poses: &[NamedPose],
-    ) -> Result<Vec<(PoseName, Stamped<Pose>)>, Failure> {
-        if poses.is_empty() {
-            return Err(rejected("poses holds no pose: send at least one pose"));
-        }
-        let frame = self.placer.frame_of(frame);
-        poses
-            .iter()
-            .map(|named| {
-                Pose::parse(named.position, named.orientation)
-                    .and_then(|pose| Stamped::parse(frame, timestamp, pose))
-                    .map(|stamped| (named.name, stamped))
-                    .map_err(|e| rejected(format!("{}: {e}", named.name)))
-            })
-            .collect()
+    ) -> Result<Goals<(PoseName, Stamped<Pose>)>, Failure> {
+        Goals::new(poses.iter().collect())
+            .map_err(|NoGoals| rejected("poses holds no pose: send at least one pose"))?
+            .try_map(|named| self.stamped_pose(frame, timestamp, named))
     }
 
-    /// Checks 2 to 4 of `poses`, each check over the poses in their order,
-    /// and the frame they run in. Poses in map: each on the floor plane, each
-    /// inside the loaded map, and the map's run. Poses in another frame: each
-    /// placed in odom by the robot's tree, each on the floor plane, and each
-    /// inside the grid of the floor centered on the base at `base_at`. The
-    /// refusals speak to the caller that `sent` the poses.
+    /// The pose `named`, parsed, in `frame` at `timestamp`: refused with
+    /// `rejected` when it is no pose.
+    fn stamped_pose(
+        &self,
+        frame: Option<&str>,
+        timestamp: Option<SystemTime>,
+        named: &NamedPose,
+    ) -> Result<(PoseName, Stamped<Pose>), Failure> {
+        Pose::parse(named.position, named.orientation)
+            .and_then(|pose| Stamped::parse(self.placer.frame_of(frame), timestamp, pose))
+            .map(|stamped| (named.name, stamped))
+            .map_err(|e| rejected(format!("{}: {e}", named.name)))
+    }
+
+    /// Checks 2 to 4 of `goals` and a compute_path's `start`, each check over
+    /// the goals in their order, then the start, and the frame they run in.
+    /// Poses in map: each on the floor plane, each inside the loaded map, and
+    /// the map's run. Poses in another frame: each placed in odom by the
+    /// robot's tree, each on the floor plane, and each inside the grid of the
+    /// floor centered on the base at `base_at`. The refusals speak to the
+    /// caller that `sent` the poses.
     fn placed(
         &self,
-        poses: &[(PoseName, Stamped<Pose>)],
+        goals: Goals<(PoseName, Stamped<Pose>)>,
+        start: Option<(PoseName, Stamped<Pose>)>,
         base_at: [f64; 2],
         sent: Sent,
-    ) -> Result<(Vec<PlanarPose>, RunFrame), TargetFailure> {
+    ) -> Result<PlacedPoses, TargetFailure> {
         let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
-        let in_map = poses
+        let in_map = goals
+            .poses()
             .first()
             .is_some_and(|(_, stamped)| stamped.frame().as_str() == MAP_FRAME);
         if in_map {
-            let planar: Vec<(PoseName, PlanarPose)> = poses
-                .iter()
-                .map(|(name, stamped)| {
-                    planar_pose(*name, *stamped.value(), MAP_FRAME).map(|pose| (*name, pose))
-                })
-                .collect::<Result<_, _>>()
-                .map_err(navigation)?;
-            let run = self.map_run(&planar, sent)?;
-            let poses = planar.into_iter().map(|(_, pose)| pose).collect();
-            return Ok((poses, RunFrame::Map(run)));
+            let on_the_floor = |(name, stamped): (PoseName, Stamped<Pose>)| {
+                planar_pose(name, *stamped.value(), MAP_FRAME).map(|pose| (name, pose))
+            };
+            let goals = goals.try_map(on_the_floor).map_err(navigation)?;
+            let start = start.map(on_the_floor).transpose().map_err(navigation)?;
+            let every: Vec<(PoseName, PlanarPose)> =
+                goals.poses().iter().copied().chain(start).collect();
+            let run = self.map_run(&every, sent)?;
+            return Ok(PlacedPoses::of(goals, start, RunFrame::Map(run)));
         }
         let odom = odometry_frame();
-        let placed: Vec<(PoseName, Pose)> = poses
-            .iter()
-            .map(|(name, stamped)| {
-                self.placer
-                    .place_in_now(stamped, &odom)
-                    .map(|placed| (*name, placed.value))
-                    .map_err(|e| Unplaced::of(name, &e))
-            })
-            .collect::<Result<_, _>>()?;
-        let planar: Vec<(PoseName, PlanarPose)> = placed
-            .into_iter()
-            .map(|(name, pose)| planar_pose(name, pose, odom.as_str()).map(|pose| (name, pose)))
-            .collect::<Result<_, _>>()
-            .map_err(navigation)?;
+        let in_odom = |(name, stamped): (PoseName, Stamped<Pose>)| {
+            self.placer
+                .place_in_now(&stamped, &odom)
+                .map(|placed| (name, placed.value))
+                .map_err(|e| Unplaced::of(name, &e))
+        };
+        let goals = goals.try_map(in_odom)?;
+        let start = start.map(in_odom).transpose()?;
+        let on_the_floor = |(name, pose): (PoseName, Pose)| {
+            planar_pose(name, pose, odom.as_str()).map(|pose| (name, pose))
+        };
+        let goals = goals.try_map(on_the_floor).map_err(navigation)?;
+        let start = start.map(on_the_floor).transpose().map_err(navigation)?;
         let grid = &self.shared.config.grid;
         let half_side_m = grid.half_side_m();
-        let outside = planar
+        let outside = goals
+            .poses()
             .iter()
+            .chain(&start)
             .find(|(_, pose)| !grid.square_holds(base_at, [pose.x(), pose.y()]));
         if let Some((name, pose)) = outside {
             return Err(navigation(rejected(format!(
@@ -657,8 +687,7 @@ impl Admission {
                 name.noun()
             ))));
         }
-        let poses = planar.into_iter().map(|(_, pose)| pose).collect();
-        Ok((poses, RunFrame::Odometry))
+        Ok(PlacedPoses::of(goals, start, RunFrame::Odometry))
     }
 
     /// The checks of a goal that follows a path, in base_navigation's order:
@@ -688,11 +717,11 @@ impl Admission {
             speed_m_s: navigation_speed(max_speed_m_s, &base),
         };
         let base_at = [newest.state.pose.x(), newest.state.pose.y()];
-        let (poses, frame) = self.placed(&stamped, base_at, Sent::Goal)?;
+        let placed = self.placed(stamped, None, base_at, Sent::Goal)?;
         let admitted = self.follows(base).map_err(navigation)?;
         Ok(PathGoal {
-            poses,
-            frame,
+            poses: placed.goals,
+            frame: placed.frame,
             follow,
             max_speed_m_s,
             admitted,
@@ -751,7 +780,7 @@ impl Admission {
         let poses = named_poses!(data.poses);
         let checked = self.path_goal(data.frame.as_deref(), data.timestamp, &poses, ends)?;
         let goal = FollowGoal {
-            path: Path::new(checked.poses).expect("a goal of at least one pose"),
+            path: Path::through(checked.poses),
             follow: checked.follow,
             frame: checked.frame,
         };
@@ -767,31 +796,31 @@ impl Admission {
     ) -> Result<ComputeGoal, TargetFailure> {
         let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
         let (base, newest) = self.base(Sent::Request).map_err(navigation)?;
-        let start = data.start.as_ref().map(|start| NamedPose {
-            name: PoseName::Start,
-            position: start.position,
-            orientation: start.orientation,
-        });
+        let (frame, timestamp) = (data.frame.as_deref(), data.timestamp);
         let through = named_poses!(data.poses);
-        let stamped = self
-            .stamped(data.frame.as_deref(), data.timestamp, &through)
+        let goals = self
+            .stamped(frame, timestamp, &through)
             .map_err(navigation)?;
-        let stamped_start = start
-            .map(|start| self.stamped(data.frame.as_deref(), data.timestamp, &[start]))
+        let start = data
+            .start
+            .as_ref()
+            .map(|start| {
+                let named = NamedPose {
+                    name: PoseName::Start,
+                    position: start.position,
+                    orientation: start.orientation,
+                };
+                self.stamped_pose(frame, timestamp, &named)
+            })
             .transpose()
-            .map_err(navigation)?
-            .unwrap_or_default();
-        let has_start = !stamped_start.is_empty();
-        let all: Vec<(PoseName, Stamped<Pose>)> =
-            stamped.into_iter().chain(stamped_start).collect();
+            .map_err(navigation)?;
         let base_at = [newest.state.pose.x(), newest.state.pose.y()];
-        let (mut poses, frame) = self.placed(&all, base_at, Sent::Request)?;
-        let start = has_start.then(|| poses.pop()).flatten();
+        let placed = self.placed(goals, start, base_at, Sent::Request)?;
         let at = self.fresh(Sent::Request).map_err(navigation)?;
         Ok(ComputeGoal {
-            start,
-            goals: Goals::new(poses).expect("a request of at least one pose"),
-            frame,
+            start: placed.start,
+            goals: placed.goals,
+            frame: placed.frame,
             base,
             at,
         })
@@ -1568,15 +1597,20 @@ mod tests {
         );
     }
 
-    // A goal or a request with no pose is refused with rejected.
+    // A goal or a request with no pose is refused with rejected, a request's
+    // list of no pose before its start, which here is no pose either.
     #[test]
     fn a_list_of_no_pose_is_refused_rejected() {
         let admission = admission(NO_CAUSE);
+        let no_rotation = ([0.5, 0.0, 0.0], [0.0; 4]);
         let refused = runtime().block_on(async {
             [
                 admission.through_poses(&through(&[])).map(|_| ()),
                 admission.follow_path(&path(&[])).map(|_| ()),
                 admission.compute_path(&request(&[], None)).map(|_| ()),
+                admission
+                    .compute_path(&request(&[], Some(no_rotation)))
+                    .map(|_| ()),
             ]
         });
         for admitted in refused {

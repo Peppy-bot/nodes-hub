@@ -57,6 +57,11 @@ impl Path {
         (!poses.is_empty()).then_some(Self(poses))
     }
 
+    /// The path through `goals`, in their order.
+    pub fn through(goals: Goals) -> Self {
+        Self(goals.into_poses())
+    }
+
     pub fn poses(&self) -> &[PlanarPose] {
         &self.0
     }
