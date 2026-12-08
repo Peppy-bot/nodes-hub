@@ -42,7 +42,7 @@ use crate::planner::{PathGuard, PlanConfig, Planner};
 use crate::robot::{self, ARMS, LIMBS};
 use crate::startup;
 use crate::streams;
-use crate::streams::LeaderActivity;
+use crate::streams::{LEADER_STREAMING_WINDOW, LONGEST_PLACEMENT_WAIT, LeaderActivity};
 use crate::transforms::JointTransforms;
 use crate::types::limb_names;
 use crate::workspace::Workspace;
@@ -103,6 +103,16 @@ pub enum NodeError {
 
     #[error("the root link of the robot's description, the robot frame")]
     RobotFrame(#[source] FrameNameError),
+
+    #[error(
+        "parameter lookup_timeout_s is {lookup_timeout_s} s, above {longest_s} s, half the \
+         {window_s} s leader window: set it to at most {longest_s} s"
+    )]
+    LookupTimeout {
+        lookup_timeout_s: f64,
+        longest_s: f64,
+        window_s: f64,
+    },
 
     #[error(transparent)]
     OtherDescription(#[from] OtherDescription),
@@ -193,6 +203,19 @@ fn joint_caps(
     Ok(caps)
 }
 
+/// The wait of a placement, refused above [`LONGEST_PLACEMENT_WAIT`], half the
+/// leader window.
+fn placement_wait(lookup_timeout: Duration) -> NodeResult<Duration> {
+    if lookup_timeout > LONGEST_PLACEMENT_WAIT {
+        return Err(NodeError::LookupTimeout {
+            lookup_timeout_s: lookup_timeout.as_secs_f64(),
+            longest_s: LONGEST_PLACEMENT_WAIT.as_secs_f64(),
+            window_s: LEADER_STREAMING_WINDOW.as_secs_f64(),
+        });
+    }
+    Ok(lookup_timeout)
+}
+
 /// What the launch parameters resolve to, each parsed in `setup`, before the robot's
 /// model is known.
 struct Launch {
@@ -247,7 +270,8 @@ impl Launch {
         let start_tolerance =
             PositiveFinite::parse(params.start_tolerance_rad).map_err(NodeError::StartTolerance)?;
         let cache_window = duration_parameter("cache_window_s", params.cache_window_s)?;
-        let lookup_timeout = wait_parameter("lookup_timeout_s", params.lookup_timeout_s)?;
+        let lookup_timeout =
+            placement_wait(wait_parameter("lookup_timeout_s", params.lookup_timeout_s)?)?;
         let stop_answer_timeout =
             duration_parameter("stop_answer_timeout_s", params.stop_answer_timeout_s)?;
         // Enforce the documented contract: the cutoff must sit below the control loop's
@@ -731,4 +755,30 @@ fn run(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A placement may wait up to half the leader window, to its edge, and a
+    // longer wait is refused naming it, the bound and the window.
+    #[test]
+    fn a_placement_waits_at_most_half_the_leader_window() {
+        let half = Duration::from_millis(125);
+        assert_eq!(placement_wait(half).ok(), Some(half));
+        let refused = placement_wait(half + Duration::from_nanos(1)).expect_err("past half");
+        assert!(
+            matches!(refused, NodeError::LookupTimeout { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(
+            placement_wait(Duration::from_millis(126)).map_err(|e| e.to_string()),
+            Err(
+                "parameter lookup_timeout_s is 0.126 s, above 0.125 s, half the 0.25 s leader \
+                 window: set it to at most 0.125 s"
+                    .to_string()
+            )
+        );
+    }
 }

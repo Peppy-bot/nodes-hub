@@ -138,6 +138,11 @@ async fn a_filter_cutoff_at_or_above_nyquist_is_refused_by_name() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lookup_timeout_above_half_the_leader_window_is_refused_by_name() {
+    refusal_names("lookup_timeout_s", |p| p.lookup_timeout_s = 0.126).await;
+}
+
 /// The refusal reaches the runtime as `Error::Node` carrying this node's own
 /// error, which is what `#[source]` on that variant buys: the operator reads
 /// the message, and a caller can still recover the typed cause. Wrapping it in

@@ -729,8 +729,11 @@ robot's initializer and, where the robot has one, to the base. The backbone
 takes the transforms it publishes into its tree itself. `cache_window_s`
 (above 0) is how long the tree keeps each moving transform, by default tf2's
 default cache time, which MoveIt's planning scene monitor keeps.
-`lookup_timeout_s` (0 or above) is required: how long a placement waits for
-the tree ([Placement](#placement)).
+`lookup_timeout_s` (0 to 0.125 s) is required: how long a placement waits for
+the tree ([Placement](#placement)). Its bound is half the leader window: each
+arm's pose setpoints are placed one after another and count from their
+arrival, so a holder whose every pose waits that long keeps streaming, and a
+longer value is refused at launch, naming the bound.
 
 See `peppy.json5` for the full commented list. The operational governor
 parameters (`d_stop_m`, `d_safe_m`, `collision_governor_enabled`,

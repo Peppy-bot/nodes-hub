@@ -357,10 +357,11 @@
       // monitor keeps.
       cache_window_s: { $type: "f64", $default: 10.0 },
       // How long (s) the placement of a command waits, on the backbone's
-      // clock, for the robot's tree to place it at its timestamp: finite and
-      // 0 or above, 0 for no wait. A goal or a request whose wait runs out is
-      // refused with the failure of the lookup, and a pose setpoint is
-      // dropped.
+      // clock, for the robot's tree to place it at its timestamp: from 0, for
+      // no wait, to 0.125 s, half the leader window, so a leader whose every
+      // pose setpoint waits that long keeps streaming. A goal or a request
+      // whose wait runs out is refused with the failure of the lookup, and a
+      // pose setpoint is dropped.
       lookup_timeout_s: "f64",
     }
   }

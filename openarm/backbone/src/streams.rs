@@ -225,6 +225,14 @@ async fn subscribe_pair<L, R>(
 /// stream. It covers the gaps of a stream at 4 Hz or faster.
 pub const LEADER_STREAMING_WINDOW: Duration = Duration::from_millis(250);
 
+/// The longest a placement may wait for the robot's tree: half the leader
+/// window. Each arm's pose setpoints are placed one after another and count
+/// from their arrival, so a holder whose every pose takes this long to place
+/// is noted again within the window and keeps its stream live.
+pub const LONGEST_PLACEMENT_WAIT: Duration = LEADER_STREAMING_WINDOW
+    .checked_div(2)
+    .expect("the leader window halves");
+
 /// A leader's stream of one limb, on the monotonic clock: live within
 /// [`LEADER_STREAMING_WINDOW`] of its newest command.
 const LEADER_STREAM: StreamWindow<Duration> = StreamWindow::new(LEADER_STREAMING_WINDOW);

@@ -14,9 +14,9 @@ const FOLLOWER_STATE_RATE_HZ: u32 = 50;
 /// than this before the newest of its frame has no value.
 pub const CACHE_WINDOW_S: f64 = 10.0;
 
-/// How long a placement waits for the tests' tree (s): long enough for a
-/// transform the test publishes before its goal to reach the tree.
-pub const LOOKUP_TIMEOUT_S: f64 = 1.0;
+/// How long a placement waits for the tests' tree (s): the value the
+/// launchers ship.
+pub const LOOKUP_TIMEOUT_S: f64 = 0.1;
 
 /// How long the robot stop waits for the coordinator in the tests: a hang
 /// guard, which a coordinator ticking at [`CONTROL_RATE_HZ`] never runs out.
