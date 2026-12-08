@@ -617,7 +617,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#d93805d8a8456d26ed8d6a408df9946dce5844f8"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#9a11427d68f6c25f8ebdcf0f597e1cca1aa79c2c"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -974,7 +974,7 @@ dependencies = [
 [[package]]
 name = "documents_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#d93805d8a8456d26ed8d6a408df9946dce5844f8"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#9a11427d68f6c25f8ebdcf0f597e1cca1aa79c2c"
 dependencies = [
  "json5 1.3.7",
  "serde",
@@ -1174,7 +1174,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#d93805d8a8456d26ed8d6a408df9946dce5844f8"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#9a11427d68f6c25f8ebdcf0f597e1cca1aa79c2c"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -5443,7 +5443,7 @@ dependencies = [
 [[package]]
 name = "workflow_documents"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#d93805d8a8456d26ed8d6a408df9946dce5844f8"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#9a11427d68f6c25f8ebdcf0f597e1cca1aa79c2c"
 dependencies = [
  "cel",
  "documents_core",
