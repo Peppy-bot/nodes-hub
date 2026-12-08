@@ -55,11 +55,10 @@ from so101_backbone.actions import (
     note_ignored_max_effort,
     serve_action,
 )
-from so101_backbone.coordinator import Coordinator
+from so101_backbone.coordinator import Coordinator, JointsCommand, PoseCommand
 from so101_backbone.failures import Refusal
 from so101_backbone.kinematics import Kinematics
 from so101_backbone.model import ARM, DESCRIPTION, ROBOT_FRAME, urdf_path
-from so101_backbone.params import UpstreamMode
 from so101_backbone.placement import Placer
 from so101_backbone.reach import fit_reach_ball
 from so101_backbone.transforms import transforms_message
@@ -182,7 +181,8 @@ async def _consume(
     label: str,
     handle,
 ):
-    """One upstream leader stream over the shared gated consume."""
+    """One upstream leader slot's stream over the shared gated consume, which
+    hands `handle` each message with its peer."""
     subscription = await topic_module.subscribe(node_runner)
     await runtime.consume_gated(subscription, token, label, _now_s, stale_timeout_s, handle)
 
@@ -193,22 +193,29 @@ async def _consume_pose_setpoints(
     placer: Placer,
     token: CancellationToken,
 ):
-    """The leader's pose stream over the shared gated consume: each setpoint
-    parsed into a pose in its frame at its time, then placed in the robot
-    frame by the robot's tree, as pose_link places a setpoint. A setpoint
-    stamped at a time keeps its stamp downstream; one with no timestamp, at
-    the latest time, is stamped as it is taken. A setpoint the tree cannot
-    place is rejected, as one no contract takes is."""
+    """The leaders' pose streams over the shared gated consume: each setpoint
+    parsed into a pose in its frame at its time, then, when the leader hold
+    keeps its leader, placed in the robot frame by the robot's tree, as
+    pose_link places a setpoint, and noted on the hold at its arrival. A
+    setpoint stamped at a time keeps its stamp downstream; one with no
+    timestamp, at the latest time, is stamped as it is taken. A setpoint the
+    tree cannot place is rejected, as one no contract takes is, and marks no
+    leader."""
 
-    async def handle(m) -> None:
+    async def handle(peer, m) -> None:
+        arrival_s = time.monotonic()
         setpoint = parse_pose_setpoint(m.frame, m.timestamp, m.position, m.orientation)
+        if not coordinator.keeps_leader(peer.producer, arrival_s):
+            return
         try:
             pose = await placer.place_setpoint(setpoint)
         except Refusal as e:
             raise SetpointError(str(e)) from None
-        coordinator.leader_pose.set(
-            (pose.position.position, pose.orientation.xyzw),
-            wire_timestamp_s=_now_s() if m.timestamp is None else m.timestamp,
+        coordinator.keep_arm_command(
+            peer.producer,
+            PoseCommand(pose.position.position, pose.orientation.xyzw),
+            arrival_s,
+            _now_s() if m.timestamp is None else m.timestamp,
         )
 
     await _consume(
@@ -217,11 +224,38 @@ async def _consume_pose_setpoints(
     )
 
 
+class _ToEveryMember:
+    """The publisher of a topic on a leader slot that holds several leaders:
+    each message goes to every leader the slot holds."""
+
+    def __init__(self, publisher) -> None:
+        self._publisher = publisher
+
+    async def publish(self, payload) -> None:
+        """Send `payload` to every member of the slot. A send that fails stops
+        no send to another member; the first failure is raised once every
+        member was sent to."""
+        failures = []
+        for peer in self._publisher.peers():
+            try:
+                await self._publisher.publish_to(peer, payload)
+            except Exception as e:
+                failures.append(e)
+        if failures:
+            raise failures[0]
+
+
+async def _declare_to_every_member(node_runner: NodeRunner, topic_module) -> _ToEveryMember:
+    """The publisher of `topic_module`, a topic of a leader slot that holds
+    several leaders, sending to every member."""
+    return _ToEveryMember(await topic_module.declare_publisher(node_runner))
+
+
 async def _relay_states(
     node_runner: NodeRunner,
     *,
     source_module,
-    sink_module,
+    declare_sink,
     label: str,
     state_timeout_s: float,
     token: CancellationToken,
@@ -229,7 +263,8 @@ async def _relay_states(
     apply,
 ):
     """One measured-state relay: fold the follower's state into the
-    coordinator and republish it upstream.
+    coordinator and republish it upstream, through the publisher
+    `declare_sink` declares.
 
     Measured state is a trust boundary like any other input, so `parse`
     returns None for a message that must neither anchor motion nor be
@@ -239,7 +274,7 @@ async def _relay_states(
     message to relay.
     """
     subscription = await source_module.subscribe(node_runner)
-    publisher = await sink_module.declare_publisher(node_runner)
+    publisher = await declare_sink()
     malformed = runtime.Latch()
     stale = runtime.Latch()
     failing = runtime.Latch()
@@ -283,7 +318,6 @@ async def _publish_readouts(
     node_runner: NodeRunner,
     coordinator: Coordinator,
     kinematics: Kinematics,
-    pose_mode: bool,
     started_s: float,
     token: CancellationToken,
 ):
@@ -291,11 +325,11 @@ async def _publish_readouts(
     pairing-free whole-robot readout; any stale limb skips the tick, a
     partial robot is not a snapshot), the transforms of the arm's and the
     gripper's joints of that snapshot, which started over at `started_s`,
-    and, in pose mode, the pose_states relay on the leader slot. Every pose
-    is in the robot frame, and stamps are the measurement's capture time."""
+    and the pose_states to every leader on the pose slot. Every pose is in
+    the robot frame, and stamps are the measurement's capture time."""
     limb_publisher = await limb_states.declare_publisher(node_runner)
     transforms_publisher = await transforms.declare_publisher(node_runner)
-    pose_publisher = await leader_pose_states.declare_publisher(node_runner) if pose_mode else None
+    pose_publisher = await _declare_to_every_member(node_runner, leader_pose_states)
     failing = runtime.Latch()
     async for _ in runtime.ticks(_READOUT_PERIOD_S, token):
         measured = coordinator.fresh_measured_joints()
@@ -307,12 +341,6 @@ async def _publish_readouts(
                 "the relay sets the capture stamp with the value it belongs to"
             )
             position, orientation = kinematics.forward_kinematics(measured)
-            if pose_publisher is not None:
-                await pose_publisher.publish(
-                    leader_pose_states.build_message(
-                        ROBOT_FRAME, timestamp, list(position), list(orientation)
-                    )
-                )
             opening = coordinator.fresh_measured_gripper()
             if opening is not None:
                 grasp_point = limb_states.MessageGraspPointsItem(
@@ -333,6 +361,13 @@ async def _publish_readouts(
                 await transforms_publisher.publish(
                     transforms_message(timestamp, measured, opening, started_s)
                 )
+            # Last: a leader that leaves the pose slot while it is sent to
+            # costs this tick no snapshot.
+            await pose_publisher.publish(
+                leader_pose_states.build_message(
+                    ROBOT_FRAME, timestamp, list(position), list(orientation)
+                )
+            )
             failing.clear()
         except Exception as e:
             failing.trip(f"readout publish failing: {e!r}")
@@ -360,24 +395,25 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     coordinator = Coordinator(config, kinematics, limits, reach)
     placer = Placer(node_runner, ROBOT_FRAME, config.lookup_timeout_s)
     layer = ActionLayer(coordinator, config, limits, placer, _now_s)
-    runtime.log(f"upstream_mode={config.upstream_mode.value}")
 
     token = node_runner.cancellation_token()
     period_s = 1.0 / config.control_rate_hz
     effort_unsupported = runtime.Latch()
 
-    def on_joint_setpoints(m):
-        coordinator.leader_joints.set(
-            parse_joint_setpoints(m.positions, m.velocities, m.efforts),
-            wire_timestamp_s=m.timestamp,
-        )
+    # Each leader's setpoints are noted on the leader hold at their arrival,
+    # keyed by their producer.
+    def on_joint_setpoints(peer, m):
+        arrival_s = time.monotonic()
+        joints = parse_joint_setpoints(m.positions, m.velocities, m.efforts)
+        coordinator.keep_arm_command(peer.producer, JointsCommand(joints), arrival_s, m.timestamp)
 
-    def on_gripper_setpoints(m):
+    def on_gripper_setpoints(peer, m):
+        arrival_s = time.monotonic()
         opening = parse_gripper_setpoint(m.opening, m.max_effort)
         # The opening still streams, and the follower's states already
         # advertise max_effort 0 (no effort control).
         note_ignored_max_effort(effort_unsupported, m.max_effort, "leader")
-        coordinator.leader_gripper.set(opening, wire_timestamp_s=m.timestamp)
+        coordinator.keep_gripper_opening(peer.producer, opening, arrival_s, m.timestamp)
 
     tasks = [
         asyncio.create_task(_run_control(node_runner, coordinator, layer, period_s, token)),
@@ -385,7 +421,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             _relay_states(
                 node_runner,
                 source_module=follower_joint_states,
-                sink_module=leader_joint_states,
+                declare_sink=lambda: leader_joint_states.declare_publisher(node_runner),
                 label="arm joint_states",
                 state_timeout_s=WIRE_AGE_LIMIT_S,
                 token=token,
@@ -397,7 +433,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             _relay_states(
                 node_runner,
                 source_module=follower_gripper_states,
-                sink_module=leader_gripper_states,
+                declare_sink=lambda: _declare_to_every_member(node_runner, leader_gripper_states),
                 label="gripper_states",
                 state_timeout_s=WIRE_AGE_LIMIT_S,
                 token=token,
@@ -405,6 +441,13 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                 apply=_adopt_gripper_states(coordinator),
             )
         ),
+        asyncio.create_task(
+            _consume(
+                node_runner, leader_joint_setpoints, WIRE_AGE_LIMIT_S, token,
+                "leader joint_setpoints", on_joint_setpoints,
+            )
+        ),
+        asyncio.create_task(_consume_pose_setpoints(node_runner, coordinator, placer, token)),
         asyncio.create_task(
             _consume(
                 node_runner, leader_gripper_setpoints, WIRE_AGE_LIMIT_S, token,
@@ -419,21 +462,6 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         # another build ends the node.
         asyncio.create_task(description_check.check(node_runner)),
     ]
-    # Only the mode's slot kind is subscribed: a leader linked to the other
-    # kind streams into a slot nothing reads.
-    if config.upstream_mode is UpstreamMode.JOINTS:
-        tasks.append(
-            asyncio.create_task(
-                _consume(
-                    node_runner, leader_joint_setpoints, WIRE_AGE_LIMIT_S, token,
-                    "leader joint_setpoints", on_joint_setpoints,
-                )
-            )
-        )
-    else:
-        tasks.append(
-            asyncio.create_task(_consume_pose_setpoints(node_runner, coordinator, placer, token))
-        )
 
     def server(module, make_decide, driver, label):
         # One pending slot per server: a failed delivery on one action can
@@ -508,10 +536,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     )
     tasks.append(
         asyncio.create_task(
-            _publish_readouts(
-                node_runner, coordinator, kinematics,
-                config.upstream_mode is UpstreamMode.POSE, started_s, token,
-            )
+            _publish_readouts(node_runner, coordinator, kinematics, started_s, token)
         )
     )
     # The workspace answers measure reach in a worker process of their own,

@@ -1,11 +1,17 @@
 """The per-tick motion authority: one loop resolves what the follower is told.
 
+Streamed input comes from one leader at a time: the first leader whose
+setpoint the arm, pose or gripper listener keeps holds the arm and the
+gripper, and another leader's setpoints are dropped until the holder has been
+silent for the deadman (control_core_py.leader_hold). A dropped setpoint
+reaches no limb.
+
 Precedence per limb per tick: an admitted action plan owns the limb (streamed
 input is ignored while one runs), and a goal is admitted only while no leader
 target arrived within the deadman, so a streaming leader keeps the limb;
-otherwise a fresh streamed leader target, or the pose-mode stream's IK
-output, goes downstream within the joint limits, rate-stepped per joint, under
-the end-effector-speed governor; otherwise silence, and the follower holds. The
+otherwise a fresh streamed leader target, joints or the IK output of a pose,
+goes downstream within the joint limits, rate-stepped per joint, under the
+end-effector-speed governor; otherwise silence, and the follower holds. The
 arm and the gripper claim independently, so a long arm move never freezes
 gripper teleop and vice versa. An arm plan owns the arm past the planned end
 of its trajectory: it keeps commanding its end sample until the measured
@@ -46,10 +52,12 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from collections.abc import Hashable
 from dataclasses import dataclass, field
-from typing import Generic, TypeVar
+from typing import Generic, TypeVar, assert_never
 
 from control_core_py.geometry import angle_shortest_path
+from control_core_py.leader_hold import LeaderHold
 from control_core_py.runtime import Latch
 from path_timing_py import JointTrajectory
 from so101.staleness import COMMAND_SILENCE_LIMIT_S
@@ -58,7 +66,7 @@ from so101_backbone.failures import FailureKind
 from so101_backbone.governor import EEGovernor, rate_step
 from so101_backbone.limits import JointLimits
 from so101_backbone.model import ARM
-from so101_backbone.params import Config, UpstreamMode
+from so101_backbone.params import Config
 from so101_backbone.reach import ReachBall
 
 # Follower liveness: measured state older than this silences the wire and
@@ -143,6 +151,27 @@ class _LatestValue:
 
     def clear(self) -> None:
         self._value = None
+
+
+@dataclass(frozen=True)
+class JointsCommand:
+    """A leader's arm command in joint space: the joints to chase, in the
+    arm's joint order. The leader has solved the arm."""
+
+    joints: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class PoseCommand:
+    """A leader's arm command in Cartesian space: a grasp pose in the robot
+    frame, which the tick solves."""
+
+    position: tuple[float, ...]
+    orientation: tuple[float, ...]
+
+
+# What a leader streams to the arm.
+ArmCommand = JointsCommand | PoseCommand
 
 
 @dataclass(frozen=True)
@@ -405,8 +434,14 @@ class Coordinator:
         self._kinematics = kinematics
         self._limits = limits
         self._reach = reach
-        self.leader_joints = _LatestValue()
-        self.leader_pose = _LatestValue()
+        # The leader whose setpoints the arm and the gripper follow.
+        self._leaders = LeaderHold(COMMAND_SILENCE_LIMIT_S)
+        # The arm's streamed command, an ArmCommand.
+        self.leader_arm = _LatestValue()
+        # When the arm command set last arrived (time.monotonic seconds). A
+        # goal boundary clears the command and leaves this time, so a command
+        # that arrived before it is set no more.
+        self._leader_arm_arrival_s: float | None = None
         self.leader_gripper = _LatestValue()
         self.measured_joints = _LatestValue()
         self.measured_gripper = _LatestValue()
@@ -454,14 +489,54 @@ class Coordinator:
         return self._gripper.tick_stamp_s
 
     def leader_streams_arm(self) -> bool:
-        """True while a leader's arm command arrived within the deadman. Reads
-        the arrival time, which goal boundaries do not clear, so a leader
-        keeps the arm across them."""
-        return self._leader_arm.set_within(COMMAND_SILENCE_LIMIT_S)
+        """True while an arm command the leader hold kept arrived within the
+        deadman. Reads the arrival time, which goal boundaries do not clear,
+        so a leader keeps the arm across them."""
+        return self.leader_arm.set_within(COMMAND_SILENCE_LIMIT_S)
 
     def leader_streams_gripper(self) -> bool:
-        """Whether a leader's gripper command arrived within the deadman."""
+        """Whether a gripper command the leader hold kept arrived within the
+        deadman."""
         return self.leader_gripper.set_within(COMMAND_SILENCE_LIMIT_S)
+
+    # ------------------------------------------------------------------ leaders
+
+    def keeps_leader(self, leader: Hashable, arrival_s: float) -> bool:
+        """Whether the leader hold keeps a setpoint of `leader`, its producer,
+        that arrived at `arrival_s` (time.monotonic seconds). Changes
+        nothing."""
+        return self._leaders.keeps(leader, arrival_s)
+
+    def keep_arm_command(
+        self,
+        leader: Hashable,
+        command: ArmCommand,
+        arrival_s: float,
+        wire_timestamp_s: float | None,
+    ) -> None:
+        """Note `leader`'s arm `command`, which arrived at `arrival_s`, on the
+        leader hold. A kept command becomes the arm's streamed command, with
+        its capture stamp `wire_timestamp_s`, unless a command that arrived
+        after it stands: a pose placed late replaces no newer command."""
+        if not self._leaders.note(leader, arrival_s):
+            return
+        if self._leader_arm_arrival_s is not None and arrival_s < self._leader_arm_arrival_s:
+            return
+        self._leader_arm_arrival_s = arrival_s
+        self.leader_arm.set(command, wire_timestamp_s=wire_timestamp_s)
+
+    def keep_gripper_opening(
+        self,
+        leader: Hashable,
+        opening: float,
+        arrival_s: float,
+        wire_timestamp_s: float | None,
+    ) -> None:
+        """Note `leader`'s gripper `opening`, which arrived at `arrival_s`, on
+        the leader hold. A kept opening becomes the gripper's streamed
+        opening, with its capture stamp `wire_timestamp_s`."""
+        if self._leaders.note(leader, arrival_s):
+            self.leader_gripper.set(opening, wire_timestamp_s=wire_timestamp_s)
 
     # ------------------------------------------------------------------ anchors
 
@@ -474,15 +549,6 @@ class Coordinator:
         """The opening the follower measured, or None once its state is older
         than the follower liveness window."""
         return self.measured_gripper.fresh(STALE_FOLLOWER_TIMEOUT_S)
-
-    @property
-    def _leader_arm(self) -> _LatestValue:
-        """The holder the configured mode drives the arm from: it owns both
-        the streamed target and the capture stamp that rides downstream with
-        it."""
-        if self._config.upstream_mode is UpstreamMode.JOINTS:
-            return self.leader_joints
-        return self.leader_pose
 
     def arm_anchor(self) -> tuple[float, ...] | None:
         """Where arm motion continues from: the last delivered command for
@@ -515,7 +581,7 @@ class Coordinator:
         and again at release. The plan commands the arm from its first tick,
         so it takes the place of the goal's hold and of a hold the arm is
         still owed. The goal is unstarted no more."""
-        self._drop_arm_leader_input()
+        self.leader_arm.clear()
         self._arm.held = None
         self._arm.owes_hold = False
         self._unstarted_arm_goal = None
@@ -665,16 +731,12 @@ class Coordinator:
         self._arm.held = None
         self._unstarted_arm_goal = None
         self._arm.reset_command()
-        self._drop_arm_leader_input()
+        self.leader_arm.clear()
 
     def release_gripper(self) -> None:
         self._gripper.busy = False
         self._gripper.reset_command()
         self.leader_gripper.clear()
-
-    def _drop_arm_leader_input(self) -> None:
-        self.leader_joints.clear()
-        self.leader_pose.clear()
 
     def _fail_arm_plan(self, plan: ArmPlan, failure: PlanFailure) -> None:
         plan.frozen = plan.last_sample(time.monotonic())
@@ -744,7 +806,7 @@ class Coordinator:
             return None
         # Within the EE cap the leader's value goes downstream as-is.
         self._arm.commanded = self._governor.govern(anchor, desired)
-        self._arm.tick_stamp_s = self._leader_arm.wire_timestamp_s
+        self._arm.tick_stamp_s = self.leader_arm.wire_timestamp_s
         return self._arm.commanded
 
     def _stands_on_contact(self, plan: ArmPlan, measured: tuple[float, ...]) -> bool:
@@ -773,7 +835,7 @@ class Coordinator:
         self._arm.plan = None
         # Streamed input that arrived mid-plan must not re-target the arm on
         # the very next tick; the leader re-engages fresh.
-        self._drop_arm_leader_input()
+        self.leader_arm.clear()
         self._arm.completing = plan
 
     def _complete_on_contact(self, plan: ArmPlan, measured) -> tuple[float, ...]:
@@ -870,29 +932,37 @@ class Coordinator:
         return self._gripper.commanded
 
     def _streamed_arm_target(self, seed: tuple[float, ...] | None) -> tuple[float, ...] | None:
-        """The streamed target, or None for silence, clamped into the joint
-        limits and rate-stepped per joint from the anchor the caller already
-        resolved; a sample that needs neither goes downstream as the same
-        object. The pose path is best effort: an out-of-reach pose tracks the
-        workspace boundary through the bounded streaming solver, seeded on that
-        anchor."""
-        streamed = self._leader_arm.fresh(COMMAND_SILENCE_LIMIT_S)
-        if self._config.upstream_mode is UpstreamMode.JOINTS:
-            if streamed is None or seed is None:
-                return streamed
-            return self._stream_step(seed, streamed)
+        """The streamed command's target, or None for silence, clamped into
+        the joint limits and rate-stepped per joint from the anchor the
+        caller already resolved; a sample that needs neither goes downstream
+        as the same object."""
+        streamed = self.leader_arm.fresh(COMMAND_SILENCE_LIMIT_S)
         if streamed is None or seed is None:
             return None
-        position, orientation = streamed
+        match streamed:
+            case JointsCommand(joints):
+                return self._stream_step(seed, joints)
+            case PoseCommand():
+                return self._solved_pose_step(seed, streamed)
+            case _:
+                assert_never(streamed)
+
+    def _solved_pose_step(
+        self, seed: tuple[float, ...], command: PoseCommand
+    ) -> tuple[float, ...] | None:
+        """The step toward the joints that place the grasp point on
+        `command`'s pose, or None for silence when the solver fails. Best
+        effort: an out-of-reach pose tracks the workspace boundary through the
+        bounded streaming solver, seeded on `seed`, the anchor."""
         # Targets are clipped into the reachable ball before the solver sees
         # them, so it is never asked to chase an out-of-reach pose.
-        clamped_position = self._reach.clamp(position)
-        if clamped_position is position:
+        clamped_position = self._reach.clamp(command.position)
+        if clamped_position is command.position:
             self._out_of_reach.clear()
         else:
             self._out_of_reach.trip("pose target outside reach; tracking the workspace boundary")
         solution = self._kinematics.inverse_kinematics_streaming(
-            seed, clamped_position, orientation
+            seed, clamped_position, command.orientation
         )
         if solution is None:
             self._ik_failing.trip("streamed pose corrupted the solver output; holding")

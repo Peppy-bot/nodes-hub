@@ -79,6 +79,7 @@ from peppygen.paired_topics.arm import joint_states as arm_states_topic
 from peppygen.paired_topics.leader_arm import joint_states as leader_joint_states_topic
 from peppygen.paired_topics.gripper import gripper_states as gripper_states_topic
 from peppygen.paired_topics.leader_arm import joint_setpoints as leader_setpoints_topic
+from peppygen.paired_topics.leader_gripper import gripper_setpoints as leader_gripper_topic
 from peppygen.paired_topics.leader_pose import pose_setpoints as leader_pose_topic
 from peppygen.parameters import Parameters
 from workspace_core_py import REACH_TOLERANCE
@@ -86,7 +87,7 @@ from workspace_core_py import REACH_TOLERANCE
 from so101.staleness import WIRE_AGE_LIMIT_S
 
 from so101_backbone import description_check, placement, postures
-from so101_backbone.__main__ import setup
+from so101_backbone.__main__ import _ToEveryMember, setup
 from so101_backbone.coordinator import GRIPPER_STILL_WINDOW_S
 from so101_backbone.kinematics import LINE_POSITION_BAR_M, Kinematics
 from so101_backbone.model import ARM, DESCRIPTION, MODEL, ROBOT_FRAME, urdf_path
@@ -104,7 +105,6 @@ MEASURED_POSE = Kinematics(urdf_path()).forward_kinematics(MEASURED)
 
 def make_parameters(**overrides) -> Parameters:
     base = {
-        "upstream_mode": "joints",
         "control_rate_hz": 100,
         "max_joint_velocity_rad_s_1": 8.0,
         "max_joint_velocity_rad_s_2": 8.0,
@@ -245,11 +245,13 @@ async def serve_tree(h, tree: BaseTree) -> None:
 @contextlib.asynccontextmanager
 async def started(parameters=None, tree=None, **options):
     """The node booted on `parameters` (make_parameters() when None) and the
-    harness `options`, its initializer serving the description this backbone
-    was built with, and its transform_lookup answering from `tree`, a robot
-    on no base when None."""
+    harness `options`, one mock leader paired into each of the pose and
+    gripper slots unless `options` names their leaders, its initializer
+    serving the description this backbone was built with, and its
+    transform_lookup answering from `tree`, a robot on no base when None."""
     if parameters is None:
         parameters = make_parameters()
+    options = {"leader_pose_instances": 1, "leader_gripper_instances": 1, **options}
     async with harness.start(setup, parameters=parameters, **options) as h:
         server = asyncio.create_task(serve_tree(h, tree or BaseTree()))
         try:
@@ -319,7 +321,7 @@ async def feeding_measured(h, positions=MEASURED, opening=0.0) -> asyncio.Task:
     feeder = asyncio.create_task(keep_measured_fresh(h, positions, opening))
     try:
         await asyncio.wait_for(h.mocks.pairings.leader_arm.joint_states.next(), TIMEOUT_S)
-        await asyncio.wait_for(h.mocks.pairings.leader_gripper.gripper_states.next(), TIMEOUT_S)
+        await asyncio.wait_for(h.mocks.pairings.leader_gripper[0].gripper_states.next(), TIMEOUT_S)
     except BaseException:
         feeder.cancel()
         raise
@@ -519,15 +521,119 @@ async def test_backlog_replayed_follower_state_is_not_anchored_or_relayed():
             await asyncio.wait_for(h.mocks.pairings.leader_arm.joint_states.next(), 0.3)
 
 
-async def test_pose_mode_streams_downstream_under_the_leader_capture_stamp():
-    # The pose path reads a different upstream slot, solves IK inside the
-    # tick, and rate-steps the result; none of that may cost the leader's
-    # capture stamp, or the follower's wire-age deadman judges this node's
-    # publish time instead of when the headset sampled the hand.
-    async with started(
-        parameters=make_parameters(upstream_mode="pose"),
-        leader_arm_vacant=True,
-    ) as h:
+async def test_each_leader_on_the_pose_and_gripper_slots_receives_the_measured_states():
+    # Two leaders on each slot that takes several: each receives the
+    # measured grasp pose and the measured opening.
+    async with started(leader_pose_instances=2, leader_gripper_instances=2) as h:
+        feeder = asyncio.create_task(keep_measured_fresh(h, opening=0.25))
+        try:
+            for leader in h.mocks.pairings.leader_pose:
+                state = await asyncio.wait_for(leader.pose_states.next(), TIMEOUT_S)
+                assert state.frame == ROBOT_FRAME
+                assert state.position == pytest.approx(MEASURED_POSE[0])
+            for leader in h.mocks.pairings.leader_gripper:
+                state = await asyncio.wait_for(leader.gripper_states.next(), TIMEOUT_S)
+                assert state.opening == pytest.approx(0.25)
+        finally:
+            feeder.cancel()
+
+
+class RefusingPeerPublisher:
+    """A multi slot's publisher whose slot holds `peers`, refusing a send to
+    each peer of `refused`, as a peer that left the slot is refused."""
+
+    def __init__(self, peers, refused):
+        self._peers = list(peers)
+        self._refused = set(refused)
+        self.sent = []
+
+    def peers(self):
+        return list(self._peers)
+
+    async def publish_to(self, peer, payload):
+        if peer in self._refused:
+            raise RuntimeError(f"{peer} is not a member of the slot")
+        self.sent.append((peer, payload))
+
+
+async def test_a_send_to_every_member_goes_on_past_a_member_that_refuses_and_raises_after():
+    publisher = RefusingPeerPublisher(["first", "gone", "last"], refused=["gone"])
+    with pytest.raises(RuntimeError, match="gone is not a member"):
+        await _ToEveryMember(publisher).publish(b"state")
+    assert publisher.sent == [("first", b"state"), ("last", b"state")]
+
+
+async def _stream_leader_opening_and_pose(gripper_leader, pose_leader, opening: float, frame: str):
+    """Publish `opening` on `gripper_leader`'s gripper stream and MEASURED_POSE
+    in `frame` on `pose_leader`'s pose stream every 10 ms until cancelled."""
+    position, orientation = MEASURED_POSE
+    while True:
+        await gripper_leader.gripper_setpoints.publish(
+            leader_gripper_topic.Message(timestamp=time.time(), opening=opening, max_effort=0.0)
+        )
+        await pose_leader.pose_setpoints.publish(
+            leader_pose_topic.Message(
+                frame=frame, timestamp=time.time(),
+                position=list(position), orientation=list(orientation),
+            )
+        )
+        await asyncio.sleep(0.01)
+
+
+async def test_one_leader_holds_the_pose_and_gripper_slots_and_another_is_dropped(monkeypatch):
+    # The holder leads the arm on the pose slot while the joint slot is
+    # paired, and its opening on the gripper slot is kept: one producer is one
+    # leader on every slot. The other leader's openings and poses, streamed
+    # all the while, are dropped, and its poses ask the tree nothing. The
+    # deadman is an hour here, so the holder's stream lapses on no host,
+    # however slow, and the other is dropped whatever the host's speed.
+    monkeypatch.setattr("so101_backbone.coordinator.COMMAND_SILENCE_LIMIT_S", 3600.0)
+    leaders = {"holder": None, "other": None}
+    async with started(leader_pose_members=leaders, leader_gripper_members=leaders) as h:
+        pose_holder, pose_other = h.mocks.pairings.leader_pose
+        gripper_holder, gripper_other = h.mocks.pairings.leader_gripper
+        feeder = await feeding_measured(h)
+        other = None
+        try:
+            position, orientation = MEASURED_POSE
+            await pose_holder.pose_setpoints.publish(
+                leader_pose_topic.Message(
+                    frame=ROBOT_FRAME, timestamp=time.time(),
+                    position=list(position), orientation=list(orientation),
+                )
+            )
+            await asyncio.wait_for(h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S)
+            await gripper_holder.gripper_setpoints.publish(
+                leader_gripper_topic.Message(timestamp=time.time(), opening=0.25, max_effort=0.0)
+            )
+            while True:
+                setpoint = await asyncio.wait_for(
+                    h.mocks.pairings.gripper.gripper_setpoints.next(), TIMEOUT_S
+                )
+                if setpoint.opening == pytest.approx(0.25):
+                    break
+            other = asyncio.create_task(
+                _stream_leader_opening_and_pose(gripper_other, pose_other, 0.875, "odom")
+            )
+            for _ in range(30):
+                setpoint = await asyncio.wait_for(
+                    h.mocks.pairings.gripper.gripper_setpoints.next(), TIMEOUT_S
+                )
+                assert setpoint.opening == pytest.approx(0.25)
+            lookups = h.mocks.deps.transform_lookup.lookup_transform.captured()
+            assert not any(lookup.source_frame == "odom" for lookup in lookups)
+        finally:
+            if other is not None:
+                other.cancel()
+            feeder.cancel()
+
+
+async def test_a_pose_stream_goes_downstream_under_the_leader_capture_stamp():
+    # The pose path reads its own upstream slot, solves IK inside the tick,
+    # and rate-steps the result; none of that may cost the leader's capture
+    # stamp, or the follower's wire-age deadman judges this node's publish
+    # time instead of when the headset sampled the hand.
+    async with started(leader_arm_vacant=True) as h:
         feeder = asyncio.create_task(keep_measured_fresh(h))
         stamps: list[float] = []
         streamer = asyncio.create_task(
@@ -567,7 +673,7 @@ async def _stream_leader_pose(h, frame, pose, stamps: list, timestamp_of=time.ti
     while True:
         stamp = timestamp_of()
         stamps.append(stamp)
-        await h.mocks.pairings.leader_pose.pose_setpoints.publish(
+        await h.mocks.pairings.leader_pose[0].pose_setpoints.publish(
             leader_pose_topic.Message(
                 frame=frame,
                 timestamp=stamp,
@@ -961,7 +1067,7 @@ async def obedient_follower(h, positions, opening):
     ]
     try:
         await asyncio.wait_for(h.mocks.pairings.leader_arm.joint_states.next(), TIMEOUT_S)
-        await asyncio.wait_for(h.mocks.pairings.leader_gripper.gripper_states.next(), TIMEOUT_S)
+        await asyncio.wait_for(h.mocks.pairings.leader_gripper[0].gripper_states.next(), TIMEOUT_S)
         yield taken
     finally:
         for task in tasks:
@@ -1789,9 +1895,7 @@ async def test_a_pose_setpoint_is_placed_by_its_frame_and_one_the_tree_cannot_pl
     )
     tree = BaseTree({THEN: BASE_THEN, NOW: BASE_NOW})
     kinematics = Kinematics(urdf_path())
-    async with started(
-        parameters=make_parameters(upstream_mode="pose"), leader_arm_vacant=True, tree=tree
-    ) as h:
+    async with started(leader_arm_vacant=True, tree=tree) as h:
         feeder = asyncio.create_task(keep_measured_fresh(h))
         unplaced: list[float] = []
         streamer = asyncio.create_task(_stream_leader_pose(h, "nowhere", in_robot, unplaced))
@@ -1830,9 +1934,7 @@ async def test_a_robot_frame_setpoint_at_a_time_is_placed_where_the_robot_frame_
         return stamp
 
     kinematics = Kinematics(urdf_path())
-    async with started(
-        parameters=make_parameters(upstream_mode="pose"), leader_arm_vacant=True, tree=tree
-    ) as h:
+    async with started(leader_arm_vacant=True, tree=tree) as h:
         feeder = asyncio.create_task(keep_measured_fresh(h))
         sent_at: list[float] = []
         streamer = asyncio.create_task(
@@ -1855,9 +1957,7 @@ async def test_a_robot_frame_setpoint_with_no_timestamp_is_taken_as_it_comes_and
     # between the two clock readings around the stream.
     in_robot, _in_odom, _in_robot_then = the_place()
     kinematics = Kinematics(urdf_path())
-    async with started(
-        parameters=make_parameters(upstream_mode="pose"), leader_arm_vacant=True
-    ) as h:
+    async with started(leader_arm_vacant=True) as h:
         feeder = asyncio.create_task(keep_measured_fresh(h))
         before_s = time.time()
         streamer = asyncio.create_task(
@@ -1879,9 +1979,7 @@ async def test_a_pose_setpoint_backlog_replayed_after_a_stall_is_dropped_by_age(
     # replays a held backlog, are dropped by their age: the first setpoint
     # downstream is one of the fresh setpoints that follow them.
     in_robot, _in_odom, _in_robot_then = the_place()
-    async with started(
-        parameters=make_parameters(upstream_mode="pose"), leader_arm_vacant=True
-    ) as h:
+    async with started(leader_arm_vacant=True) as h:
         feeder = asyncio.create_task(keep_measured_fresh(h))
         held: list[float] = []
         streamer = asyncio.create_task(
@@ -1917,9 +2015,7 @@ async def test_a_pose_setpoint_whose_handling_fails_is_dropped_and_the_stream_go
         return await look_up(node_runner, producer, request, timeout)
 
     monkeypatch.setattr(placement.lookup_transform, "poll", poll)
-    async with started(
-        parameters=make_parameters(upstream_mode="pose"), leader_arm_vacant=True
-    ) as h:
+    async with started(leader_arm_vacant=True) as h:
         feeder = asyncio.create_task(keep_measured_fresh(h))
         streamer = asyncio.create_task(_stream_leader_pose(h, "faulty", in_robot, []))
         try:

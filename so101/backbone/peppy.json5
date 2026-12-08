@@ -1,8 +1,10 @@
-// so101_backbone: the upstream command is joints (joint_link) or an
-// end-effector pose (pose_link), never both: `upstream_mode` picks one per
-// instance and only that slot kind is subscribed. Poses are solved with
-// placo's kinematics against the URDF of SO-101's model in
-// robot_description, the model its postures and limits are read from.
+// so101_backbone: the arm follows joints (joint_link) or an end-effector
+// pose (pose_link), and the gripper an opening (gripper_link), from one
+// leader at a time: the first leader to stream a setpoint on any of those
+// slots holds them all until it has been silent for 0.25 s, and another
+// leader's setpoints are dropped meanwhile. Poses are solved with placo's
+// kinematics against the URDF of SO-101's model in robot_description, the
+// model its postures and limits are read from.
 {
   peppy_schema: "node/v1",
   manifest: {
@@ -10,7 +12,7 @@
     tag: "v1",
     description: [
       "The motion authority of an SO-101 robot, one arm with a gripper: it plans and streams every move of the arm and its gripper. It opens no device: it drives so101_follower, or a simulation, over the downstream pairings.",
-      "\"Leader\" and \"follower\" here name pairing roles, not the lerobot arms. The node plays the follower role toward the commander (so101_leader, xr_commander, a policy runner): raw setpoints stream in on the leader_* slots and the measured state relays back up them. It plays the leader role toward the arm and the gripper. It runs the joint, Cartesian and gripper moves itself, and answers where the robot can work (workspace) from its design alone. Everything the follower executes leaves through the arm and gripper slots, so a recorder that observes those slots captures teleoperation and moves identically.",
+      "\"Leader\" and \"follower\" here name pairing roles, not the lerobot arms. The node plays the follower role toward the commander (so101_leader, xr_commander, a policy runner): raw setpoints stream in on the leader_* slots, from one leader at a time until it has been silent for 0.25 s, and the measured state relays back up them to every leader paired. It plays the leader role toward the arm and the gripper. It runs the joint, Cartesian and gripper moves itself, and answers where the robot can work (workspace) from its design alone. Everything the follower executes leaves through the arm and gripper slots, so a recorder that observes those slots captures teleoperation and moves identically.",
       "Every pose this node reports or takes is the fixed gripper_frame_link TCP of the URDF: the limb_state poses, the limb_motion goal and result poses, the postures result poses and the grasp point of the workspace answers. On this gripper, with one moving jaw, the midpoint of the pads shifts with the opening, so no static frame is exactly the grasp point of the contracts.",
     ],
     implements: [
@@ -41,16 +43,17 @@
     ],
     depends_on: {
       pairings: [
-        // Upstream: the exclusive command loop with the one leading node.
-        // Optional: action-only sessions boot with these unbound.
-        // Subscribed only under upstream_mode "joints".
+        // Upstream: the command loops with the leaders. One leader at a
+        // time leads the three slots below, each setpoint's leader its
+        // producer. Optional: action-only sessions boot with these unbound.
+        // The joint slot takes one leader, a leader arm or a policy runner.
         { name: "joint_link", tag: "v1", role: "follower", link_id: "leader_arm", cardinality: "zero_or_one" },
-        // The Cartesian alternative: an end-effector pose in a frame of the
-        // robot's tree streams in, placed into the robot frame, and the
-        // measured pose relays back in the robot frame. Subscribed only
-        // under upstream_mode "pose".
-        { name: "pose_link", tag: "v1", role: "follower", link_id: "leader_pose", cardinality: "zero_or_one" },
-        { name: "gripper_link", tag: "v1", role: "follower", link_id: "leader_gripper", cardinality: "zero_or_one" },
+        // An end-effector pose in a frame of the robot's tree streams in,
+        // placed into the robot frame, and the measured pose relays back in
+        // the robot frame. The pose and gripper slots take any number of
+        // leaders, and each leader paired receives the measured states.
+        { name: "pose_link", tag: "v1", role: "follower", link_id: "leader_pose", cardinality: "zero_or_more" },
+        { name: "gripper_link", tag: "v1", role: "follower", link_id: "leader_gripper", cardinality: "zero_or_more" },
         // Downstream: the exclusive command loops with the follower. The
         // slots scope both directions, so no id demux and no other producer
         // can pose as the arm. Each slot takes its limb's own name, the one
@@ -153,8 +156,8 @@
         // measured state relayed from the matching downstream pair.
         { link_id: "leader_arm", name: "joint_states", refine: { message_format: { positions: { $length: 5 } } } },
         { link_id: "leader_gripper", name: "gripper_states" },
-        // The measured end-effector pose (FK of the measured joints).
-        // Published only under upstream_mode "pose".
+        // The measured end-effector pose (FK of the measured joints), to
+        // every leader on the pose slot.
         { link_id: "leader_pose", name: "pose_states" },
         // The contract-backed whole-robot readout; format comes from the
         // contract.
@@ -202,14 +205,9 @@
       def_file: "apptainer.def",
     },
     parameters: {
-      // Which upstream command kind this instance follows: "joints"
-      // (joint_link: so101_leader, a policy runner) or "pose" (pose_link:
-      // xr_commander, a keyboard teleop). Only the named kind is subscribed;
-      // a leader linked to the other kind streams into a slot nothing reads.
-      upstream_mode: "string",
       // Coordination loop rate (Hz, 1..=1000): the rate setpoints stream
-      // downstream. 60 is the validated rate; in pose mode the streaming IK
-      // runs inside the tick, so higher rates are untested there.
+      // downstream. 60 is the validated rate; a streamed pose is solved
+      // inside the tick, so higher rates are untested for a pose stream.
       control_rate_hz: "u32",
       // Per-joint peak velocity (rad/s), shoulder_pan..wrist_roll: sizes every
       // action and bounds every stream's per-tick joint steps. The URDF's joint

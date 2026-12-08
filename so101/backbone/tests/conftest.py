@@ -5,6 +5,7 @@
 - the measured joints;
 - a fake kinematics;
 - a follower whose liveness does not ride the host's clock;
+- a monotonic clock the test sets;
 - one gripper control tick;
 - an execute_joint_path goal, and the joints of its result;
 - the targets and checks of the workspace tests;
@@ -26,7 +27,7 @@ from so101_backbone.coordinator import Coordinator
 from so101_backbone.failures import FailureKind, Refusal
 from so101_backbone.limits import JointLimits
 from so101_backbone.model import ROBOT_FRAME
-from so101_backbone.params import Config, UpstreamMode
+from so101_backbone.params import Config
 from so101_backbone.placement import Placed
 from so101_backbone.reach import ReachBall
 
@@ -139,7 +140,6 @@ class RobotFramePlacer:
 def make_config(**overrides) -> Config:
     base = {
         "lookup_timeout_s": 0.1,
-        "upstream_mode": UpstreamMode.JOINTS,
         "control_rate_hz": 100,
         "max_joint_velocity_rad_s": (2.0,) * 5,
         "max_joint_acceleration_rad_s2": (MAX_JOINT_ACCELERATION_RAD_S2,) * 5,
@@ -242,6 +242,25 @@ def path_result_joints(arms) -> list[float]:
 @pytest.fixture
 def fake_kinematics():
     return FakeKinematics()
+
+
+class SetClock:
+    """time.monotonic at `now_s`, which the test sets: the clock the
+    coordinator stamps each arrival by."""
+
+    def __init__(self, now_s: float) -> None:
+        self.now_s = now_s
+
+    def __call__(self) -> float:
+        return self.now_s
+
+
+@pytest.fixture
+def clock(monkeypatch) -> SetClock:
+    """time.monotonic set to 100 s, moved by the test alone."""
+    set_clock = SetClock(100.0)
+    monkeypatch.setattr(time, "monotonic", set_clock)
+    return set_clock
 
 
 @pytest.fixture

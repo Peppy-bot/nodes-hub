@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
 
 from control_core_py.params import require_positive, require_rate
 from so101.device import BUS_MAX_RATE_HZ
@@ -12,14 +11,8 @@ from so101_backbone.model import ARM
 from so101_backbone.placement import MAX_LOOKUP_TIMEOUT_S
 
 
-class UpstreamMode(Enum):
-    JOINTS = "joints"
-    POSE = "pose"
-
-
 @dataclass(frozen=True)
 class Config:
-    upstream_mode: UpstreamMode
     control_rate_hz: int
     # Sizes action trajectories (postures, joint moves, joint paths,
     # move_arm) and bounds every stream's per-tick joint steps.
@@ -43,12 +36,6 @@ class Config:
 
 
 def parse(params) -> Config:
-    try:
-        mode = UpstreamMode(params.upstream_mode)
-    except ValueError:
-        raise ValueError(
-            f'upstream_mode must be "joints" or "pose", got {params.upstream_mode!r}'
-        ) from None
     # This node touches no serial bus of its own; the ceiling is the
     # downstream follower's bus, since setpoints it cannot write are
     # setpoints not worth computing. The stack runs at 60 Hz.
@@ -57,7 +44,6 @@ def parse(params) -> Config:
     velocity_caps = _per_joint(params, "max_joint_velocity_rad_s")
     acceleration_caps = _per_joint(params, "max_joint_acceleration_rad_s2")
     return Config(
-        upstream_mode=mode,
         control_rate_hz=control_rate_hz,
         max_joint_velocity_rad_s=velocity_caps,
         max_joint_acceleration_rad_s2=acceleration_caps,

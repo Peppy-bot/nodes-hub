@@ -4,10 +4,8 @@ import pytest
 from so101.device import BUS_MAX_RATE_HZ
 
 from so101_backbone import params as params_mod
-from so101_backbone.params import UpstreamMode
 
 GOOD = {
-    "upstream_mode": "joints",
     "control_rate_hz": 60,
     "max_joint_velocity_rad_s_1": 2.0,
     "max_joint_velocity_rad_s_2": 2.0,
@@ -33,7 +31,7 @@ def parse(**overrides):
 
 def test_good_config_parses():
     config = parse()
-    assert config.upstream_mode is UpstreamMode.JOINTS
+    assert config.control_rate_hz == 60
     assert config.max_joint_velocity_rad_s == (2.0,) * 5
 
 
@@ -45,10 +43,6 @@ def test_the_joint_path_parameters_parse():
 
 def test_the_stop_answer_timeout_parses():
     assert parse().stop_answer_timeout_s == 1.5
-
-
-def test_pose_mode_parses():
-    assert parse(upstream_mode="pose").upstream_mode is UpstreamMode.POSE
 
 
 @pytest.mark.parametrize("timeout_s", [0.0, 0.1, 1.0])
@@ -65,7 +59,6 @@ def test_a_lookup_timeout_transform_lookup_does_not_take_is_refused_naming_it(ti
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("upstream_mode", "cartesian"),
         ("control_rate_hz", 0),
         ("max_joint_velocity_rad_s_3", 0.0),
         ("max_gripper_rate_frac_s", -1.0),
