@@ -1,8 +1,9 @@
 //! Every publisher the backbone owns, and the one path that stamps, builds,
 //! publishes and reports a message. (Peppy vocabulary throughout: a *publisher*
-//! sends on a topic; a pairing *slot* carries one direction of a pairing's two
-//! one-way streams to its one *peer*; "wire" below means the encoded message
-//! on the transport, nothing else.)
+//! sends on a topic; a pairing *slot* holds one pair, or any number for the
+//! pose and gripper leader slots, and carries one direction of each pair's two
+//! one-way streams to that pair's *peer*; "wire" below means the encoded
+//! message on the transport, nothing else.)
 //!
 //! Each pairing slot is its own generated module, so two slots carrying the
 //! same schema expose two distinct `build_message` items. Holding the builder
@@ -13,7 +14,7 @@
 //! every slot at bringup and publishes regardless; a follower simply starts
 //! tracking once its pair is established. A pose or gripper leader slot holds
 //! any number of pairs, and each state it relays goes to every one of them
-//! ([`Wire`]). A slot that cannot be declared at all is a bringup fault and
+//! ([`Delivery`]). A slot that cannot be declared at all is a bringup fault and
 //! takes the node down.
 
 use std::future::Future;
@@ -101,21 +102,21 @@ pub struct LimbStateSnapshot {
     pub measured_at: SystemTime,
 }
 
-/// What a declared publisher sends each message on: a topic, or the one pair
-/// of a pairing slot that holds one, or every pair of a slot that holds any
-/// number.
-pub trait Wire {
-    /// Publishes `payload` to every reader the wire reaches.
+/// Where a declared publisher delivers each message: on a topic, to the one
+/// pair of a pairing slot that holds one, or to every pair of a slot that
+/// holds any number.
+pub trait Delivery {
+    /// Publishes `payload` to every reader the delivery reaches.
     fn publish(&self, payload: Payload) -> impl Future<Output = peppygen::Result<()>> + Send;
 }
 
-impl Wire for TopicPublisher {
+impl Delivery for TopicPublisher {
     async fn publish(&self, payload: Payload) -> peppygen::Result<()> {
         TopicPublisher::publish(self, payload).await
     }
 }
 
-impl Wire for PeerPublisher {
+impl Delivery for PeerPublisher {
     /// Publishes `payload` to each pair the slot holds, each with
     /// `publish_to` ([`to_each_pair`]).
     async fn publish(&self, payload: Payload) -> peppygen::Result<()> {
@@ -152,10 +153,10 @@ where
     first_failure
 }
 
-/// One outbound slot: its declared publisher on its wire `W`, that slot's
-/// generated `build_message`, and the phrase naming it in a log line.
-pub struct Publisher<Build, W = TopicPublisher> {
-    publisher: W,
+/// One outbound slot: its declared publisher through its delivery `D`, that
+/// slot's generated `build_message`, and the phrase naming it in a log line.
+pub struct Publisher<Build, D = TopicPublisher> {
+    publisher: D,
     build: Build,
     what: String,
     /// Throttles this slot's failure logs: a stalled clock or a persistently
@@ -167,10 +168,10 @@ pub struct Publisher<Build, W = TopicPublisher> {
     error_log: Mutex<Throttle>,
 }
 
-impl<Build, W> Publisher<Build, W> {
+impl<Build, D> Publisher<Build, D> {
     async fn declare(
         what: String,
-        declaring: impl Future<Output = peppygen::Result<W>>,
+        declaring: impl Future<Output = peppygen::Result<D>>,
         build: Build,
     ) -> peppygen::Result<Self> {
         Ok(Self {
@@ -315,7 +316,7 @@ impl Publisher<TransformsBuild> {
     }
 }
 
-impl<Build, W: Wire> Publisher<Build, W> {
+impl<Build, D: Delivery> Publisher<Build, D> {
     /// Emit one failure line for this slot, at most once per throttle window.
     fn log_throttled(&self, emit: impl FnOnce()) {
         let mut error_log = self.error_log.lock().expect("no panic while logging");
@@ -551,10 +552,10 @@ impl Publishers {
 }
 
 /// Declare one publisher, naming it in the error.
-async fn declare<W>(
+async fn declare<D>(
     what: &str,
-    declaring: impl Future<Output = peppygen::Result<W>>,
-) -> peppygen::Result<W> {
+    declaring: impl Future<Output = peppygen::Result<D>>,
+) -> peppygen::Result<D> {
     declaring
         .await
         .inspect_err(|e| error!("declare {what} publisher: {e}"))
@@ -675,10 +676,9 @@ mod tests {
         };
         let (publisher, state) = (&publisher, &state);
         for mock in [&mut alpha, &mut bravo] {
-            send_until_read(
-                mock,
-                || async move { Wire::publish(publisher, state()?).await },
-            )
+            send_until_read(mock, || async move {
+                Delivery::publish(publisher, state()?).await
+            })
             .await?;
         }
 

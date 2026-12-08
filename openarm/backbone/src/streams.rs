@@ -1,7 +1,9 @@
 //! Every subscription the backbone holds. (Peppy vocabulary throughout: a
-//! pairing *slot* delivers one direction of its pairing's two one-way *streams*
-//! from its one *peer*; a *subscription* receives a stream, live and never
-//! replayed, and delivers nothing while the slot is unpaired.)
+//! pairing *slot* holds one pair, or any number for the pose and gripper
+//! leader slots, and delivers one direction of each pair's two one-way
+//! *streams* from that pair's *peer*; a *subscription* receives the streams of
+//! every pair the slot holds, live and never replayed, and delivers nothing
+//! while the slot holds none.)
 //!
 //! The streams: the leaders' per-limb setpoints (the upstream pairings'
 //! command direction), both paired arms' measured joint state, both paired
