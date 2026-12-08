@@ -133,17 +133,17 @@ async fn a_velocity_outside_the_bases_limits_is_rejected_saying_what_to_send() {
     let rig = Rig::start([0.0, 0.0]).await;
     for (goal, message) in [
         (
-            drive_goal(0.51, 1.0),
-            "the velocity's linear_velocity x, placed in the robot frame, is 0.51, outside the \
-             base's linear_limits along x of -0.5 to 0.5: send a velocity within them",
+            drive_goal(0.21, 1.0),
+            "the velocity's linear_velocity x, placed in the robot frame, is 0.21, outside the \
+             base's linear_limits along x of -0.2 to 0.2: send a velocity within them",
         ),
         (
             drive_base::GoalRequestData {
-                velocity: velocity(0.0, -1.6),
+                velocity: velocity(0.0, -0.6),
                 ..drive_goal(0.0, 1.0)
             },
-            "the velocity's angular_velocity z, placed in the robot frame, is -1.6, outside the \
-             base's angular_limits of -1.5 to 1.5: send a velocity within them",
+            "the velocity's angular_velocity z, placed in the robot frame, is -0.6, outside the \
+             base's angular_limits of -0.5 to 0.5: send a velocity within them",
         ),
         // A differential base moves along no y: the refusal says to send a
         // velocity with vy 0.
@@ -198,14 +198,14 @@ async fn a_hold_duration_of_0_and_a_settle_timeout_past_60_s_are_rejected() {
     rig.shutdown().await;
 }
 
-// The fastest drive of d m straight ahead takes 0.375 s + 2 s/m * d: 0.5 s up
-// to 0.5 m/s at 1 m/s^2 and 0.25 s down at 2 m/s^2, over 0.1875 m, and the
-// rest at 0.5 m/s. 31 m take 62.375 s, past 60 s; 29 m take 58.375 s.
+// The fastest drive of d m straight ahead takes 0.14 s + 5 s/m * d: 0.2 s up
+// to 0.2 m/s at 1 m/s^2 and 0.08 s down at 2.5 m/s^2, over 0.028 m, and the
+// rest at 0.2 m/s. 12.5 m take 62.64 s, past 60 s; 11.5 m take 57.64 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_the_limits_cannot_run_within_60_s_is_rejected() {
     let rig = Rig::start([0.0, 0.0]).await;
     let far = rig
-        .send_move(&move_goal(31.0, 0.0, 0.0, 1.0))
+        .send_move(&move_goal(12.5, 0.0, 0.0, 1.0))
         .await
         .refusal
         .expect("a move past 60 s is refused");
@@ -217,10 +217,10 @@ async fn a_move_the_limits_cannot_run_within_60_s_is_rejected() {
         "{}",
         far.message
     );
-    let near = rig.send_move(&move_goal(29.0, 0.0, 0.0, 1.0)).await;
+    let near = rig.send_move(&move_goal(11.5, 0.0, 0.0, 1.0)).await;
     assert!(
         near.accepted,
-        "a move of 58.4 s is taken: {:?}",
+        "a move of 57.6 s is taken: {:?}",
         near.refusal
     );
     rig.shutdown().await;
@@ -298,17 +298,17 @@ async fn a_leader_setpoint_past_the_limits_is_clamped() {
     // The speed is clamped to its limit, y to 0, and the axes ramp together
     // toward the clamped velocity, the speed at its acceleration limit: each
     // step the turn gains the share of its rate the speed gains of its limit,
-    // and both arrive at the tenth step.
+    // and both arrive at the fourth step.
     assert_close(
         MAX_LINEAR_SPEED_M_S / SPEED_UP,
-        10.0,
+        4.0,
         "the steps of the speed's ramp",
     );
-    for step in [5, 10] {
+    for step in [2, 4] {
         let at = rig.origin_ns + step * STEP_NS;
         rig.step_to(at).await;
         let setpoint = rig.wheel_setpoint_at(at).await;
-        let share = step as f64 / 10.0;
+        let share = step as f64 / 4.0;
         assert_close(
             forward_speed(&setpoint),
             share * MAX_LINEAR_SPEED_M_S,
@@ -348,9 +348,10 @@ async fn move_base_feedback_gives_what_remains_of_the_move() {
     let mut goal = rig.send_move(&move_goal(1.0, 0.0, PI / 2.0, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.25)).await;
-    // The wheels roll the base 0.5 m straight ahead over five steps, 0.1 m a
-    // step, within what they turn in a step at the base's limits, then hold.
-    let turn = 0.1 / WHEEL_RADIUS_M;
+    // The wheels roll the base 0.2 m straight ahead over five steps, 0.04 m a
+    // step, within the 0.45 rad a wheel's measurement may reach in a step at
+    // the base's limits, then hold.
+    let turn = 0.04 / WHEEL_RADIUS_M;
     for _ in 0..5 {
         rig.wheels = [rig.wheels[0] + turn, rig.wheels[1] + turn];
         rig.step().await;
@@ -358,7 +359,7 @@ async fn move_base_feedback_gives_what_remains_of_the_move() {
     let mut seen: Vec<(f64, f64)> = Vec::new();
     while seen
         .last()
-        .is_none_or(|(distance, _)| (distance - 0.5).abs() > 1e-9)
+        .is_none_or(|(distance, _)| (distance - 0.8).abs() > 1e-9)
     {
         let feedback = within("the goal's feedback", goal.on_next_feedback())
             .await
@@ -434,24 +435,24 @@ fn assert_completes_within_tolerances(
 }
 
 /// The wheel rate (rad/s) below which the wheels of the turn's stiction test
-/// stand still: that of a turn of 0.025 rad/s, above the 0.019 rad/s at which
+/// stand still: that of a turn of 0.025 rad/s, above the 0.015 rad/s at which
 /// the test's turn's stopping speeds end and below the rig's
 /// `min_turn_rate_rad_s`, 0.03 rad/s.
 const TURN_STUCK_BELOW_RAD_S: f64 = 0.025 * WHEEL_SEPARATION_M / 2.0 / WHEEL_RADIUS_M;
 /// The wheel rate (rad/s) below which the wheels of the drive's stiction test
-/// stand still: that of 0.01 m/s ahead, above the 0.006 m/s at which the
+/// stand still: that of 0.01 m/s ahead, above the 0.0075 m/s at which the
 /// test's drive's stopping speeds end and below the rig's
 /// `min_forward_speed_m_s`, 0.02 m/s.
 const DRIVE_STUCK_BELOW_RAD_S: f64 = 0.01 / WHEEL_RADIUS_M;
 
-// A turn of 1 rad whose stopping speeds end at 0.019 rad/s, 0.04 rad/s of
+// A turn of 0.993 rad whose stopping speeds end at 0.015 rad/s, 0.03 rad/s of
 // wheel rate, on wheels that stand still below 0.05 rad/s: the turn commands
 // at least min_turn_rate_rad_s until it ends, and the move completes within
 // its tolerances.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_on_wheels_that_stick_below_a_rate_completes() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    let request = move_goal(0.0, 0.0, 1.0, 5.0);
+    let request = move_goal(0.0, 0.0, 0.993, 5.0);
     let goal = rig.send_move(&request).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     let result = rig
@@ -461,14 +462,14 @@ async fn a_turn_on_wheels_that_stick_below_a_rate_completes() {
     rig.shutdown().await;
 }
 
-// A drive of 0.214 m whose stopping speeds end at 0.006 m/s, 0.06 rad/s of
+// A drive of 0.212 m whose stopping speeds end at 0.0075 m/s, 0.075 rad/s of
 // wheel rate, on wheels that stand still below 0.1 rad/s: the drive commands at
 // least min_forward_speed_m_s until it ends, and the move completes within its
 // tolerances.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drive_on_wheels_that_stick_below_a_rate_completes() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    let request = move_goal(0.214, 0.0, 0.0, 5.0);
+    let request = move_goal(0.212, 0.0, 0.0, 5.0);
     let goal = rig.send_move(&request).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     let result = rig
@@ -535,7 +536,7 @@ async fn a_robot_stop_ends_a_running_move_base_cancelled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_goal_whose_base_drifts_ends_cancelled_at_its_settle_timeout() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    let goal = rig.send_drive(&drive_goal(0.3, 5.0)).await;
+    let goal = rig.send_drive(&drive_goal(0.2, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.3)).await;
     assert_eq!(
@@ -580,7 +581,7 @@ async fn a_stopped_goal_whose_base_drifts_ends_cancelled_at_its_settle_timeout()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_goal_holds_the_base_until_it_rests() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    let goal = rig.send_drive(&drive_goal(0.3, 5.0)).await;
+    let goal = rig.send_drive(&drive_goal(0.2, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.3)).await;
     assert_eq!(
@@ -591,19 +592,17 @@ async fn a_stopped_goal_holds_the_base_until_it_rests() {
     // leader streaming: it names nothing.
     let second = rig.stop("the test stops it").await;
     assert!(second.is_empty(), "{second:?}");
-    // From 0.3 m/s the base slows at its deceleration limit, and the goal
-    // holds the base until it rests, at 0.45 s.
-    for (seconds, speed) in [(0.35, 0.3 - SLOW_DOWN), (0.4, 0.3 - 2.0 * SLOW_DOWN)] {
-        assert_speeds(&mut rig, &[(seconds, speed)]).await;
-        let refused = refusal_of_drive(&rig, drive_goal(0.1, 1.0)).await;
-        assert_eq!(
-            refused.kind,
-            drive_base::FailureKind::PreconditionFailed,
-            "{}",
-            refused.message
-        );
-    }
-    assert_speeds(&mut rig, &[(0.45, 0.0)]).await;
+    // From 0.2 m/s the base slows at its deceleration limit, and the goal
+    // holds the base until it rests, at 0.4 s.
+    assert_speeds(&mut rig, &[(0.35, 0.2 - SLOW_DOWN)]).await;
+    let refused = refusal_of_drive(&rig, drive_goal(0.1, 1.0)).await;
+    assert_eq!(
+        refused.kind,
+        drive_base::FailureKind::PreconditionFailed,
+        "{}",
+        refused.message
+    );
+    assert_speeds(&mut rig, &[(0.4, 0.0)]).await;
     let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
     let drive_base::ResultOutcome::Cancelled { reason, .. } = result.outcome else {
         panic!("a stopped drive ends cancelled: {:?}", result.outcome);
@@ -621,7 +620,7 @@ async fn a_stopped_goal_holds_the_base_until_it_rests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_caller_cancel_ends_the_goal_cancelled_at_rest() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    let goal = rig.send_drive(&drive_goal(0.3, 5.0)).await;
+    let goal = rig.send_drive(&drive_goal(0.2, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.3)).await;
     let refused_move = rig
@@ -638,17 +637,9 @@ async fn a_caller_cancel_ends_the_goal_cancelled_at_rest() {
         .await
         .expect("the cancel answers");
     assert_eq!(cancel, drive_base::CancelState::Signalled);
-    // From 0.3 m/s the base comes to rest at its deceleration limit, and
+    // From 0.2 m/s the base comes to rest at its deceleration limit, and
     // the goal ends then.
-    assert_speeds(
-        &mut rig,
-        &[
-            (0.35, 0.3 - SLOW_DOWN),
-            (0.4, 0.3 - 2.0 * SLOW_DOWN),
-            (0.45, 0.0),
-        ],
-    )
-    .await;
+    assert_speeds(&mut rig, &[(0.35, 0.2 - SLOW_DOWN), (0.4, 0.0)]).await;
     let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
     let drive_base::ResultOutcome::Cancelled { reason, data } = result.outcome else {
         panic!("a cancelled drive ends cancelled: {:?}", result.outcome);
@@ -685,7 +676,7 @@ async fn the_base_rests_once_more_than_half_a_second_passes_after_the_last_setpo
         held,
         held,
         held - SLOW_DOWN,
-        held - 2.0 * SLOW_DOWN,
+        0.0,
     ];
     for (step, expected) in (1..).zip(expected) {
         let at = rig.origin_ns + step * STEP_NS;
@@ -729,22 +720,22 @@ async fn a_move_already_within_its_tolerances_completes_with_no_settle_time() {
 async fn move_base_times_out_after_its_settle_timeout() {
     // Wheels held still: the base never reaches the target.
     let mut rig = Rig::start([0.0, 0.0]).await;
-    let goal = rig.send_move(&move_goal(1.0, 0.0, 0.0, 0.625)).await;
+    let goal = rig.send_move(&move_goal(1.0, 0.0, 0.0, 0.385)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
-    // The fastest 1 m drive takes 2.375 s: 0.5 s up at 1 m/s^2, 0.25 s down
-    // at 2 m/s^2 and the rest at 0.5 m/s. Its settle ends 0.625 s later, at
-    // 3 s: the move drives the base at full speed through that step, which
-    // fails it. From the next step the base comes to rest from 0.5 m/s at
-    // its deceleration limit, by 3.5 s.
+    // The fastest 1 m drive takes 5.14 s: 0.2 s up at 1 m/s^2, 0.08 s down
+    // at 2.5 m/s^2 and the rest at 0.2 m/s. Its settle ends 0.385 s later, at
+    // 5.525 s: the move drives the base at full speed through the step at
+    // 5.55 s, which fails it. From the next step the base comes to rest from
+    // 0.2 m/s at its deceleration limit, by 5.65 s.
     assert_speeds(
         &mut rig,
         &[
-            (3.0, MAX_LINEAR_SPEED_M_S),
-            (3.05, MAX_LINEAR_SPEED_M_S - SLOW_DOWN),
+            (5.55, MAX_LINEAR_SPEED_M_S),
+            (5.6, MAX_LINEAR_SPEED_M_S - SLOW_DOWN),
         ],
     )
     .await;
-    rig.step_to(rig.at(3.5)).await;
+    rig.step_to(rig.at(5.7)).await;
     let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
     let move_base::ResultOutcome::Failed(failure) = result.outcome else {
         panic!("an unsettled move fails: {:?}", result.outcome);
@@ -754,7 +745,7 @@ async fn move_base_times_out_after_its_settle_timeout() {
         failure.message,
         "the base stands 1.000 m and 0.000 rad from the target at the end of its settle \
          timeout, past settle_position_tolerance_m 0.020, and the base rests while move_base \
-         drives it at 0.500 m/s along x and 0.000 rad/s, so something holds it, such as an \
+         drives it at 0.200 m/s along x and 0.000 rad/s, so something holds it, such as an \
          obstacle: clear its way and send the move again"
     );
     rig.shutdown().await;
@@ -791,8 +782,8 @@ async fn a_move_held_short_of_its_target_within_its_tolerances_times_out_saying_
     assert_eq!(failure.kind, move_base::FailureKind::Timeout);
     assert_eq!(
         failure.message,
-        "the base stands 0.040 m and 0.000 rad from the target at the end of its settle \
-         timeout, within both tolerances, and the base rests while move_base drives it at 0.350 \
+        "the base stands 0.045 m and 0.000 rad from the target at the end of its settle \
+         timeout, within both tolerances, and the base rests while move_base drives it at 0.200 \
          m/s along x and 0.000 rad/s, so something holds it, such as an obstacle: clear its way \
          and send the move again"
     );
@@ -810,8 +801,9 @@ async fn odometry_follows_the_measured_wheels() {
     assert_eq!(resting.mode, "standing");
     assert!(resting.parts_within_footprint);
     // Straight ahead for 10 steps, then a left turn of more than half a turn
-    // in place, so the heading wraps.
-    let moves = std::iter::repeat_n([0.5, 0.5], 10).chain(std::iter::repeat_n([-0.5, 0.5], 40));
+    // in place, so the heading wraps, each wheel 0.4 rad a step, within the
+    // 0.45 rad a wheel's measurement may reach in a step at the base's limits.
+    let moves = std::iter::repeat_n([0.4, 0.4], 10).chain(std::iter::repeat_n([-0.4, 0.4], 40));
     let mut last: Option<BaseState> = None;
     for [left, right] in moves {
         rig.wheels = [rig.wheels[0] + left, rig.wheels[1] + right];
@@ -962,7 +954,7 @@ async fn held_wheels_wind_up_no_more_than_the_anchor_bound() {
     // held wheel by more than the bound and one step.
     let measured = [1.0, -2.0];
     let mut rig = Rig::start(measured).await;
-    let goal = rig.send_drive(&drive_goal(0.3, 2.0)).await;
+    let goal = rig.send_drive(&drive_goal(0.2, 2.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     let mut reanchored = false;
     let mut last_lead = 0.0;
@@ -1003,7 +995,7 @@ async fn a_zero_velocity_holds_the_wheels_at_their_angle_of_the_stop_while_they_
     // one that moves the base.
     rig.step_to(rig.at(0.5)).await;
     // The wheels drift forward 0.02 rad a step, as on a slope, faster than
-    // the deadband: the drive waits for the base to rest. The first setpoint
+    // the rest velocity: the drive waits for the base to rest. The first setpoint
     // of zero velocity holds the wheels at their angle measured at that
     // step, and every one after it holds them there.
     let mut stopped_at = None;
@@ -1044,7 +1036,7 @@ async fn a_robot_stop_ends_every_base_goal() {
     let idle = rig.stop("operator").await;
     assert!(idle.is_empty(), "no goal in flight, no leader: {idle:?}");
 
-    let goal = rig.send_drive(&drive_goal(0.3, 5.0)).await;
+    let goal = rig.send_drive(&drive_goal(0.2, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.2)).await;
     assert_eq!(rig.stop("operator").await, vec!["base".to_string()]);
@@ -1055,7 +1047,7 @@ async fn a_robot_stop_ends_every_base_goal() {
     };
     assert_eq!(reason, "stopped: operator");
     // A goal after the stop runs as usual, as robot_stop states.
-    let next = rig.send_drive(&drive_goal(0.3, 1.0)).await;
+    let next = rig.send_drive(&drive_goal(0.2, 1.0)).await;
     assert!(
         next.accepted,
         "a goal after the stop runs: {:?}",
@@ -1083,7 +1075,7 @@ async fn drive_base_holds_its_velocity_for_its_hold_duration_from_reaching_it() 
         held,
         held,
         held - SLOW_DOWN,
-        held - 2.0 * SLOW_DOWN,
+        0.0,
     ];
     for (step, expected) in (1..).zip(expected) {
         let at = START_NS + step * STEP_NS;
@@ -1745,12 +1737,12 @@ async fn a_clock_that_goes_back_keeps_the_leaders_stream_from_its_new_time() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_goal_after_one_that_failed_is_refused_until_the_base_rests() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    // The wheels hold still: the move's settle ends at 3 s with the base at
-    // full speed, which fails it, as in
+    // The wheels hold still: the move's settle ends at 5.525 s with the base
+    // at full speed, which fails it on the step at 5.55 s, as in
     // move_base_times_out_after_its_settle_timeout.
-    let goal = rig.send_move(&move_goal(1.0, 0.0, 0.0, 0.625)).await;
+    let goal = rig.send_move(&move_goal(1.0, 0.0, 0.0, 0.385)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
-    rig.step_to(rig.at(3.0)).await;
+    rig.step_to(rig.at(5.55)).await;
     let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
     assert!(
         matches!(result.outcome, move_base::ResultOutcome::Failed(_)),
@@ -2225,14 +2217,15 @@ async fn a_target_in_the_camera_frame_at_a_state_time_is_placed_in_odom_by_the_t
     let mut rig = Rig::start([0.0, 0.0]).await;
     rig.publish_fixed_transforms().await;
     // The base turns on an arc, so the odometry at the state's time is a pose
-    // of its own.
-    for wheels in [[0.5, 0.8], [1.0, 1.6]] {
+    // of its own, each wheel within the 0.45 rad its measurement may reach in a
+    // step at the base's limits.
+    for wheels in [[0.25, 0.4], [0.5, 0.8]] {
         rig.wheels = wheels;
         rig.step().await;
     }
-    rig.wheels = [1.5, 2.4];
+    rig.wheels = [0.75, 1.2];
     let seen = rig.step().await;
-    for wheels in [[2.0, 3.0], [2.5, 3.5]] {
+    for wheels in [[1.0, 1.5], [1.25, 1.75]] {
         rig.wheels = wheels;
         rig.step().await;
     }
