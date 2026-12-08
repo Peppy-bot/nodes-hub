@@ -71,6 +71,7 @@ from peppygen.fixtures.exposed_services.workspace import (
 from peppygen.fixtures.exposed_services.workspace import (
     describe_workspace as describe_workspace_fx,
 )
+from peppygen.mock.pairings import leader_gripper as leader_gripper_mock
 from peppygen.mock.deps.robot_identity import (
     GetDescriptionResponseData,
     GetIdentityResponseData,
@@ -88,7 +89,7 @@ from so101.staleness import WIRE_AGE_LIMIT_S
 
 from so101_backbone import description_check, placement, postures
 from so101_backbone.__main__ import setup
-from so101_backbone.coordinator import GRIPPER_STILL_WINDOW_S
+from so101_backbone.coordinator import GRIPPER_STILL_WINDOW_S, Coordinator, PoseCommand
 from so101_backbone.kinematics import LINE_POSITION_BAR_M, Kinematics
 from so101_backbone.model import ARM, DESCRIPTION, MODEL, ROBOT_FRAME, urdf_path
 
@@ -555,14 +556,45 @@ async def _stream_leader_opening_and_pose(gripper_leader, pose_leader, opening: 
         await asyncio.sleep(0.01)
 
 
+class HandledSetpoints:
+    """Counts the setpoints of `producer` the backbone has handled, as its
+    pose slot asks the leader hold of each (Coordinator.keeps_leader) and its
+    gripper slot notes each (Coordinator.keep_gripper_opening), and holds the
+    coordinator that handled them. `reached` is set once `count` of each kind
+    were handled."""
+
+    def __init__(self, monkeypatch, producer, count: int) -> None:
+        self.coordinator = None
+        self.reached = asyncio.Event()
+        self._producer = producer
+        self._count = count
+        self._handled = {"pose": 0, "gripper": 0}
+        for kind, name in (("pose", "keeps_leader"), ("gripper", "keep_gripper_opening")):
+            monkeypatch.setattr(Coordinator, name, self._counting(kind, getattr(Coordinator, name)))
+
+    def _counting(self, kind, method):
+        def counted(coordinator, leader, *args):
+            answer = method(coordinator, leader, *args)
+            self.coordinator = coordinator
+            if leader == self._producer:
+                self._handled[kind] += 1
+                if min(self._handled.values()) >= self._count:
+                    self.reached.set()
+            return answer
+
+        return counted
+
+
 async def test_one_leader_holds_the_pose_and_gripper_slots_and_another_is_dropped(monkeypatch):
     # The holder leads the arm on the pose slot while the joint slot is
     # paired, and its opening on the gripper slot is kept: one producer is one
     # leader on every slot. The other leader's openings and poses, streamed
-    # all the while, are dropped, and its poses ask the tree nothing. The
-    # deadman is an hour here, so the holder's stream lapses on no host,
-    # however slow, and the other is dropped whatever the host's speed.
+    # all the while, are dropped once the backbone has handled five of each,
+    # and its poses ask the tree nothing. The deadman is an hour here, so the
+    # holder's stream lapses on no host, however slow, and the other is
+    # dropped whatever the host's speed.
     monkeypatch.setattr("so101_backbone.coordinator.COMMAND_SILENCE_LIMIT_S", 3600.0)
+    handled = HandledSetpoints(monkeypatch, leader_gripper_mock.peer_info_for("other").producer, 5)
     leaders = {"holder": None, "other": None}
     async with started(leader_pose_members=leaders, leader_gripper_members=leaders) as h:
         pose_holder, pose_other = h.mocks.pairings.leader_pose
@@ -590,6 +622,11 @@ async def test_one_leader_holds_the_pose_and_gripper_slots_and_another_is_droppe
             other = asyncio.create_task(
                 _stream_leader_opening_and_pose(gripper_other, pose_other, 0.875, "odom")
             )
+            await asyncio.wait_for(handled.reached.wait(), TIMEOUT_S)
+            assert handled.coordinator.leader_gripper.fresh(math.inf) == pytest.approx(0.25)
+            streamed = handled.coordinator.streamed_arm.fresh(math.inf)
+            assert isinstance(streamed, PoseCommand)
+            assert streamed.position == pytest.approx(position)
             for _ in range(30):
                 setpoint = await asyncio.wait_for(
                     h.mocks.pairings.gripper.gripper_setpoints.next(), TIMEOUT_S
