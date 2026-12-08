@@ -414,11 +414,34 @@ fn arm_named(error: Tagged<ArmId, peppygen::Error>) -> Tagged<&'static str, pepp
     }
 }
 
-/// Logs that a message of `arm` on the stream `what` was dropped, and `why`,
-/// at most once per window of `throttle`.
-fn warn_dropped(throttle: &mut Throttle, what: &str, arm: ArmId, why: impl Display) {
-    if throttle.admit() {
-        warn!("{what}: dropping {} message {why}", LIMBS.arm_name(arm));
+/// Logs that a message of `arm` on the stream `what` was dropped, and `why`.
+fn warn_dropped(what: &str, arm: ArmId, why: impl Display) {
+    warn!("{what}: dropping {} message {why}", LIMBS.arm_name(arm));
+}
+
+/// The throttles of one leader stream's drop log: one for the setpoints it
+/// refuses (malformed, or a pose the tree cannot place) and one for another
+/// leader's, so each kind keeps its line a window while the other recurs.
+struct DropLog {
+    refused: Throttle,
+    other_leader: Throttle,
+}
+
+impl DropLog {
+    fn new() -> Self {
+        Self {
+            refused: Throttle::new(LOG_WINDOW),
+            other_leader: Throttle::new(LOG_WINDOW),
+        }
+    }
+
+    /// Whether a drop of the kind of `dropped` at `at` is logged: the first of
+    /// its kind in each window.
+    fn admits<Reason>(&mut self, dropped: &Dropped<Reason>, at: Instant) -> bool {
+        match dropped {
+            Dropped::Refused(_) => self.refused.admit_at(at),
+            Dropped::OtherLeader | Dropped::HoldLost => self.other_leader.admit_at(at),
+        }
     }
 }
 
@@ -450,7 +473,9 @@ async fn follow_states<Raw, State>(
                 latest[arm].send_replace(Some(state));
             }
             Err(reason) => {
-                warn_dropped(&mut drop_warn, &stream, arm, format_args!("with {reason}"))
+                if drop_warn.admit() {
+                    warn_dropped(&stream, arm, format_args!("with {reason}"));
+                }
             }
         }
         ControlFlow::Continue(())
@@ -463,7 +488,8 @@ async fn follow_states<Raw, State>(
 /// arrival, or giving one arm's alone ([`follow_pose_setpoints`]). Each goes
 /// through the keep step ([`KeptSetpoints::keep`]): its fields parsed to its
 /// shape by `parse`, and a kept shape placed by `place`. A dropped setpoint is
-/// logged, throttled, naming its leader and why.
+/// logged naming its leader and why, one line a window of each kind
+/// ([`DropLog`]).
 ///
 /// The receive handler borrows nothing of its own across the keep step's
 /// wait: it takes copies of `kept` and `place` for each setpoint, so the
@@ -481,7 +507,7 @@ async fn follow_leaders<Raw, Shape, C: Clone, Reason: Display, Placing>(
 ) where
     Placing: Future<Output = Result<C, Reason>>,
 {
-    let mut drop_warn = Throttle::new(LOG_WINDOW);
+    let mut drop_log = DropLog::new();
     let stream = what.to_owned();
     let named_errors = async move || next_message().await.map_err(arm_named);
     receive(
@@ -496,9 +522,11 @@ async fn follow_leaders<Raw, Shape, C: Clone, Reason: Display, Placing>(
             } = arrival;
             let shape = parse(setpoint);
             let (kept, place) = (kept.clone(), place.clone());
-            if let Err(dropped) = kept.keep(arm, &leader, at, shape, place).await {
+            if let Err(dropped) = kept.keep(arm, &leader, at, shape, place).await
+                && drop_log.admits(&dropped, at)
+            {
                 let why = format_args!("of {}/{} {dropped}", leader.core_node, leader.instance_id);
-                warn_dropped(&mut drop_warn, &stream, arm, why);
+                warn_dropped(&stream, arm, why);
             }
             ControlFlow::Continue(())
         },
@@ -1466,5 +1494,19 @@ mod tests {
             .await;
         assert_eq!(lost, Err(Dropped::HoldLost));
         assert_eq!(latest(&arms, LEFT), Some(Upstream::Joints([0.2; ARM_DOF])));
+    }
+
+    // Each kind of drop keeps its own line a window: another leader's steady
+    // drops leave the setpoints the stream refuses their line.
+    #[test]
+    fn another_leaders_drops_leave_the_refused_setpoints_their_log_line() {
+        let mut drops = DropLog::new();
+        let start = Instant::now();
+        let refused = Dropped::Refused("non-finite values");
+        assert!(drops.admits(&Dropped::<&str>::OtherLeader, start));
+        assert!(drops.admits(&refused, start), "in another leader's window");
+        assert!(!drops.admits(&Dropped::<&str>::HoldLost, start));
+        assert!(!drops.admits(&refused, start + LOG_WINDOW - NANOSECOND));
+        assert!(drops.admits(&refused, start + LOG_WINDOW));
     }
 }
