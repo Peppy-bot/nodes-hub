@@ -243,7 +243,9 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
     assert!(
         !in_contact.clear
             && in_contact.clear_waypoints == 0
-            && in_contact.reason.contains("touches the occupancy map")
+            && in_contact
+                .reason
+                .contains(" overlaps the occupancy map by ")
             && in_contact.reason.ends_with(CLEAR_OR_ALLOW_WAY_OUT),
         "a start in contact with the table: {in_contact:?}"
     );
@@ -253,7 +255,7 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
     };
     assert_eq!(collided.kind, FailureKind::StartInCollision, "{collided}");
     assert!(
-        collided.message.contains("touches the occupancy map")
+        collided.message.contains(" overlaps the occupancy map by ")
             && collided.message.ends_with(CLEAR_OR_ALLOW_WAY_OUT),
         "{collided}"
     );

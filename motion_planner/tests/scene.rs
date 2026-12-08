@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime};
 
 use chain_kinematics::nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
 use collision_geometry::chain::RiderBody;
+use collision_geometry::gjk::{self, Placed};
 use control_core::geometry::pose_arrays;
 use motion_planning_core::pose_from_parts;
 use peppygen::Parameters;
@@ -49,6 +50,25 @@ use common::{
 
 /// The left arm's grasp link.
 const GRASP_LINK: &str = "openarm_left_tcp";
+
+/// How deep (m) a ball the tests of a start in contact put into a piece reaches.
+const BALL_DEPTH_M: f64 = 0.01;
+/// How far (m) outside a piece the center of such a ball stands.
+const BALL_CENTER_OUT_M: f64 = 0.005;
+
+/// The center and the radius of a ball that overlaps `piece` by `BALL_DEPTH_M`: its center
+/// stands `BALL_CENTER_OUT_M` outside the piece, off the point of it nearest a point past
+/// its bounding sphere along `toward`.
+fn ball_into(piece: &Placed, toward: &Vector3<f64>) -> (Point3<f64>, f64) {
+    let (center, radius) = piece.bounding_sphere();
+    let past = center + toward.normalize() * (2.0 * radius);
+    let surface = gjk::distance(piece, &gjk::Vertex(past)).on_a;
+    let ball = surface + (past - surface).normalize() * BALL_CENTER_OUT_M;
+    (
+        ball,
+        gjk::distance(piece, &gjk::Vertex(ball)).distance + BALL_DEPTH_M,
+    )
+}
 
 /// The pose of the left arm's grasp link with the arm at `q`.
 fn grasp_pose(q: &[f64; ARM_DOF]) -> Isometry3<f64> {
@@ -548,7 +568,7 @@ async fn an_attached_item_is_carried_around_the_box() -> peppygen::Result<()> {
             && touching.clear_waypoints == 0
             && touching
                 .reason
-                .starts_with("the start is in contact: item touches openarm_left_"),
+                .starts_with("the start is in contact: item overlaps openarm_left_"),
         "an attached item in the hand with no touch links: {touching:?}"
     );
     let Err(Ended::Failed(collided)) = plan(&harness, &plan_to(&over_the_table())).await else {
@@ -582,9 +602,10 @@ async fn an_attached_item_is_carried_around_the_box() -> peppygen::Result<()> {
     harness.shutdown().await
 }
 
-// An item the left gripper holds keeps clear of what the plan does not move: an item
-// reaching into the right hand, and one reaching into the torso, put the start in
-// contact with them.
+// An item the left gripper holds keeps clear of what the plan does not move: a ball
+// reaching `BALL_DEPTH_M` into the right hand, and one reaching as deep into the torso,
+// put the start in contact with them, the check naming the pair, the depth and the way
+// out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_item_keeps_clear_of_the_other_arm_and_the_body() -> peppygen::Result<()> {
     let (harness, _mocks) = start_without_camera(&arms(under_the_table(), right_ready())).await?;
@@ -593,16 +614,19 @@ async fn a_held_item_keeps_clear_of_the_other_arm_and_the_body() -> peppygen::Re
     let bodies = model
         .pieces_in_root(&[under_the_table(), right_ready()])
         .expect("the bodies where the arms stand");
-    let center_of = |body: &str| {
+    let piece_of = |body: &str| {
         let (_, pieces) = bodies
             .iter()
             .find(|(name, _)| *name == body)
             .unwrap_or_else(|| panic!("the self model has no body {body}"));
-        pieces[0].bounding_sphere().0
+        &pieces[0]
     };
     for body in ["openarm_right_ee_base_link", "openarm_body_link0"] {
+        let piece = piece_of(body);
+        let toward_the_grasp = grasp.translation.vector - piece.bounding_sphere().0.coords;
+        let (center, radius) = ball_into(piece, &toward_the_grasp);
         let reaching = Isometry3::from_parts(
-            Translation3::from((grasp.inverse() * center_of(body)).coords),
+            Translation3::from((grasp.inverse() * center).coords),
             UnitQuaternion::identity(),
         );
         apply(
@@ -610,7 +634,7 @@ async fn a_held_item_keeps_clear_of_the_other_arm_and_the_body() -> peppygen::Re
             vec![add(
                 "item",
                 &grasp,
-                vec![primitive("sphere", &[0.02], &reaching)],
+                vec![primitive("sphere", &[radius], &reaching)],
             )],
         )
         .await
@@ -622,7 +646,10 @@ async fn a_held_item_keeps_clear_of_the_other_arm_and_the_body() -> peppygen::Re
         assert!(
             !touching.clear
                 && touching.reason
-                    == format!("the start is in contact: item touches {body}{OWN_BODY_WAY_OUT}"),
+                    == format!(
+                        "the start is in contact: item overlaps {body} by {BALL_DEPTH_M:.4} m\
+                         {OWN_BODY_WAY_OUT}"
+                    ),
             "an item reaching into {body}: {touching:?}"
         );
         detach(&harness, "item")
@@ -632,6 +659,49 @@ async fn a_held_item_keeps_clear_of_the_other_arm_and_the_body() -> peppygen::Re
             .await
             .expect("the item is removed");
     }
+    harness.shutdown().await
+}
+
+/// The link of the left arm that the test of a start in contact with an object reaches
+/// into.
+const ELBOW_LINK: &str = "openarm_left_link4";
+
+// A ball that reaches `BALL_DEPTH_M` into a link of the left arm from above puts the arm's
+// start in contact with it: a check from where the arm stands and a plan from there both
+// fail, naming the link, the ball, the depth and the way out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_in_contact_with_an_object_names_how_deep_it_overlaps() -> peppygen::Result<()> {
+    let (harness, _mocks) = start_without_camera(&arms(under_the_table(), right_ready())).await?;
+    let placed = OPENARM_V2.arms[LEFT].geometry.place(&under_the_table());
+    let (_, piece) = placed
+        .pieces()
+        .find(|(link, _)| *link == ELBOW_LINK)
+        .unwrap_or_else(|| panic!("the left arm has no link {ELBOW_LINK}"));
+    let (center, radius) = ball_into(&piece, &Vector3::z());
+    apply(
+        &harness,
+        vec![add(
+            "ball",
+            &Isometry3::translation(center.x, center.y, center.z),
+            vec![primitive("sphere", &[radius], &Isometry3::identity())],
+        )],
+    )
+    .await
+    .expect("the ball is added");
+    let expected = format!(
+        "the start is in contact: {ELBOW_LINK} overlaps ball by {BALL_DEPTH_M:.4} m\
+         {CLEAR_OR_ALLOW_WAY_OUT}"
+    );
+    let touching = standing(&harness, under_the_table()).await;
+    assert!(
+        !touching.clear && touching.clear_waypoints == 0 && touching.reason == expected,
+        "{touching:?}"
+    );
+    let Err(Ended::Failed(refused)) = plan(&harness, &plan_to(&over_the_table())).await else {
+        panic!("a plan from a start in contact fails once taken");
+    };
+    assert_eq!(refused.kind, FailureKind::StartInCollision, "{refused}");
+    assert_eq!(refused.message, expected);
     harness.shutdown().await
 }
 
@@ -664,9 +734,10 @@ async fn an_item_the_right_arm_holds_stands_where_it_holds_it() -> peppygen::Res
                 standing_still
                     .reason
                     .starts_with("the start is in contact: openarm_left_")
+                    && standing_still.reason.contains(" overlaps item by ")
                     && standing_still
                         .reason
-                        .ends_with(&format!(" touches item{CLEAR_OR_ALLOW_WAY_OUT}")),
+                        .ends_with(&format!(" m{CLEAR_OR_ALLOW_WAY_OUT}")),
                 "{standing_still:?}"
             );
         }
@@ -698,7 +769,7 @@ async fn pairs_let_the_item_rest_on_the_table_and_the_fingers_close_on_it() -> p
         .expect("the item is added");
     let between = standing(&harness, under_the_table()).await;
     assert!(
-        !between.clear && between.reason.contains("touches item"),
+        !between.clear && between.reason.contains("overlaps item by "),
         "the fingers on an item no pair names: {between:?}"
     );
     allow(&harness, "item", &gripper_links(), true)
@@ -715,7 +786,7 @@ async fn pairs_let_the_item_rest_on_the_table_and_the_fingers_close_on_it() -> p
         .expect("the table is added");
     let resting = standing(&harness, under_the_table()).await;
     assert!(
-        !resting.clear && resting.reason.contains("item touches table"),
+        !resting.clear && resting.reason.contains("item overlaps table by "),
         "the held item on the table: {resting:?}"
     );
     allow(&harness, "item", &["table".to_string()], true)
@@ -856,7 +927,7 @@ async fn a_closed_mesh_about_the_arm_collides_and_an_open_one_is_refused() -> pe
         .expect("the cube is added");
     let inside = standing(&harness, under_the_table()).await;
     assert!(
-        !inside.clear && inside.clear_waypoints == 0 && inside.reason.contains("touches cube"),
+        !inside.clear && inside.clear_waypoints == 0 && inside.reason.contains("overlaps cube by "),
         "the arm inside the cube: {inside:?}"
     );
     let mut open = cube_mesh(side);
