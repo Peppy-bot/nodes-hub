@@ -184,7 +184,7 @@ does not.
 | Module | Owns |
 |---|---|
 | `main.rs` | tracing, then the node runtime running `setup` |
-| `node.rs` | bringup: the parameters, the robot's tree, the limb names, the arms' bringup and the lift once the model is named, both loops once the robot is ready, task supervision; the first task to exit takes the node down; `setup` runs the arms' coordination loop on the host's time and `setup_with` on the time it is given (`ArmsTime`) |
+| `node.rs` | bringup: the parameters, the robot's tree, the spawn of get_limb_names, the arms' bringup and the lift once the model is named, both loops once the robot is ready, task supervision; the first task to exit takes the node down; `setup` runs the arms' coordination loop on the host's time and `setup_with` on the time it is given (`ArmsTime`) |
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer, held to the arms, the body, the base and the lift this node drives |
 | `lift/mod.rs` | the lift's name, the link id of its pairing slot, which arm_control_core's `LiftModel` holds the model's lift to |
 | `lift/action.rs` | the move_lift handler and its generated context |
@@ -203,7 +203,7 @@ does not.
 | `base/streams.rs` | the wheel and drive_link setpoint subscriptions |
 | `generated.rs` | the wrapper of a generated goal context behind the libraries' context traits |
 | `transforms.rs` | the messages of transforms as the generated topic carries them |
-| `services.rs` | describe_base, by base_control_core's handler, describe_lift and the robot stop over both loops |
+| `services.rs` | get_limb_names, by arm_control_core's handler (`limb_names_handler!`), describe_base, by base_control_core's handler, describe_lift and the robot stop over both loops |
 | `failure.rs` | the tests that hold each generated member to the failure kinds of its goals and those of a placement |
 | `clock.rs` | the node's clock, wall or simulated, in integer nanoseconds |
 
