@@ -478,7 +478,7 @@ pub struct Navigation {
     /// How many poses of the goal were dropped as passed.
     dropped: usize,
     /// Whether a pose was dropped since the navigation last decided whether
-    /// to plan, as Nav2's GloballyUpdatedGoal holds the goals of its last
+    /// to plan, as Nav2's GlobalUpdatedGoal holds the goals of its last
     /// tick.
     goals_changed: bool,
     /// The name of the frame the navigation runs in.

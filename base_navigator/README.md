@@ -236,10 +236,10 @@ in a gap between two poses wider than the pose spacing, the smaller of
 `controller.min_lookahead_dist_m` and `path_length_tolerance_m`, the message names the two poses and
 the gap: from the pose the path handler found nearest the base to the next. Its feedback's
 `distance_remaining_m` is the `remaining_path_length` of the tracking feedback of Nav2's controller
-server (nav2_controller src/controller_server.cpp:796-843): the path's length from the first pose of
-its segment nearest the base, searched within `search_window_m`, the server's `search_window`, along
-the path from the segment found before, and 0 on a path of one pose, for which the server gives no
-tracking feedback. `search_window_m` takes 0 or more, as `feedback_search_window_m` does. A path
+server (nav2_controller src/controller_server.cpp:798 and :812-843): the path's length from the
+first pose of its segment nearest the base, searched within `search_window_m`, the server's
+`search_window`, along the path from the segment found before, and 0 on a path of one pose, for
+which the server gives no tracking feedback. `search_window_m` takes 0 or more, as `feedback_search_window_m` does. A path
 whose pose nearest the base, among the poses within the path handler's search distance along the
 path, lies outside the grid of the floor at the first step fails `attempt_failed`, as Nav2's
 FollowPath aborts with INVALID_PATH at its first cycle (nav2_controller
@@ -336,8 +336,8 @@ running navigation and a robot stop, a second request that waits for the first p
 that replaces the waiting one, a cancel of the running one whose search ends at the cancel and that
 hands its turn on, its plan failures, its refusals and its endings before it answers; the poses a
 navigation through poses drops and counts, its failures naming a pose by its place, its retries and
-recoveries, its speed cap and its rest at the last pose alone, and route (a), out to a pose and
-back, where the base turns back short of the far pose as Nav2's path handler does; a follow_path to
-its last pose, from the pose nearest the base, at the pose spacing and past it, into a box and from
-a base in collision, in map, and its endings; and each member's refusals of an empty list, a pose
-off the grid, a pose that is not finite and poses in map with no map loaded.
+recoveries, its speed cap and its rest at the last pose alone, and the out-and-back route, out to
+a pose and back, where the base turns back short of the far pose as Nav2's path handler does; a
+follow_path to its last pose, from the pose nearest the base, at the pose spacing and past it, into
+a box and from a base in collision, in map, and its endings; and each member's refusals of an empty
+list, a pose off the grid, a pose that is not finite and poses in map with no map loaded.

@@ -640,7 +640,7 @@ mod tests {
     // A follow_path of one pose reads no distance left wherever the base
     // stands, as Nav2's controller server gives a path of under two poses no
     // tracking feedback, its remaining_path_length 0 (nav2_controller
-    // src/controller_server.cpp:796-798).
+    // src/controller_server.cpp:798 and :812-843).
     #[test]
     fn a_follow_path_of_one_pose_reads_no_distance_left() {
         let free = grid(&[]);

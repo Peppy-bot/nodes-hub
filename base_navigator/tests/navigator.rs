@@ -4098,7 +4098,7 @@ async fn until_streaming(rig: &mut Rig) -> StepSeen {
     panic!("no step streamed in {READY_STEPS} steps");
 }
 
-// D17: the first step of a follow_path of compute_path's result measures the
+// The first step of a follow_path of compute_path's result measures the
 // distance a navigation to the same goal measures at the step that takes its
 // first plan, to the bit. Both bases rest at the odometry's origin, the
 // grid's center, before a box off the line to the goal.
@@ -4126,9 +4126,8 @@ async fn a_follow_of_a_computed_path_measures_as_a_navigations_first_path() {
     );
 }
 
-// D17 through poses: the same through three poses, none within the passed
-// radius of the base, so the navigation's first plan drops none, as a
-// compute_path drops none.
+// The same through three poses, none within the passed radius of the base,
+// so the navigation's first plan drops none, as a compute_path drops none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follow_of_a_computed_path_through_poses_measures_as_a_navigation_through_them() {
     let poses = [
@@ -4892,17 +4891,17 @@ async fn through_poses_plans_that_find_no_path_run_the_retries_and_the_recoverie
     rig.shutdown().await;
 }
 
-// Route (a): a navigation out to a pose 1.5 m ahead and back to the start
-// keeps its first path, 3 m long, within the near-goal distance. Its path
-// handler takes the way back once its search reaches the twin of the base's
-// pose, as Nav2's controller server does 0.3 m out on that route (the ROS
-// reference harness's controller_server_route_a): the base turns back short
-// of the far pose, never drops it, and completes at the start. Its feedback's
-// distance holds at the segment where the base turned back, as Nav2's
-// navigators measure it (path_progress_route_a, 2.75 m), short of the 3 m of
-// the whole path.
+// The out-and-back route: a navigation out to a pose 1.5 m ahead and back to
+// the start keeps its first path, 3 m long, within the near-goal distance.
+// Its path handler takes the way back once its search reaches the twin of the
+// base's pose, as Nav2's controller server does 0.3 m out on that route (the
+// ROS reference harness's controller_server_out_and_back): the base turns
+// back short of the far pose, never drops it, and completes at the start. Its
+// feedback's distance holds at the segment where the base turned back, as
+// Nav2's navigators measure it (path_progress_out_and_back, 2.75 m), short of
+// the 3 m of the whole path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn route_a_turns_back_short_of_its_far_pose_and_completes_at_its_start() {
+async fn the_out_and_back_route_turns_back_short_of_its_far_pose_and_completes_at_its_start() {
     let mut rig = Rig::start(Scene::open()).await;
     let poses = [floor_pose(1.5, 0.0, 0.0), floor_pose(0.0, 0.0, PI)];
     let handle = rig.send_through_when_ready(&through(&poses)).await;
@@ -5216,7 +5215,7 @@ async fn max_speed_caps_a_follow_path() {
     rig.shutdown().await;
 }
 
-// D18: a path whose poses lie the pose spacing apart is followed to its last
+// A path whose poses lie the pose spacing apart is followed to its last
 // pose. The shortest look-ahead is 0.25 m here, which a speed of 0.15 m/s
 // keeps the look-ahead at, and the poses lie 0.25 m apart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5238,7 +5237,7 @@ async fn a_path_with_poses_at_the_pose_spacing_is_followed_to_its_end() {
     rig.shutdown().await;
 }
 
-// D18: a path of two poses 1.5 m apart, farther apart than the pose spacing
+// A path of two poses 1.5 m apart, farther apart than the pose spacing
 // and than path_length_tolerance_m, so the goal check reads no position: the
 // base stops between them, the progress time passes on the node's clock, and
 // the follow fails with blocked, naming the gap, its two poses and the
@@ -5494,7 +5493,7 @@ async fn load_map_during_a_follow_path_fails_not_localized() {
     rig.shutdown().await;
 }
 
-// D15: a follow_path in map whose path lies inside the loaded map and 4 m
+// A follow_path in map whose path lies inside the loaded map and 4 m
 // from the base, so its pose nearest the base lies outside the grid of the
 // floor, fails with attempt_failed at its first step, before the base moves,
 // saying to send a path that starts near the base.
