@@ -545,20 +545,14 @@ mod tests {
     use robot_description::states;
     use srs_model::nalgebra::{Isometry3, Vector3};
 
-    use std::sync::LazyLock;
-
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::robot::LIMBS;
     use crate::test_support::{LEFT, RIGHT, V2, postures};
 
-    /// The time each admission of these tests is asked at.
-    static ASKED_AT: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-    /// A limb's leader activity, with a leader that streamed it at
-    /// [`ASKED_AT`].
-    fn streamed() -> LeaderActivity {
+    /// A limb's leader activity, with a leader that streamed it at `at`.
+    fn streamed(at: Instant) -> LeaderActivity {
         let activity = LeaderActivity::default();
-        activity.note(*ASKED_AT);
+        activity.note(at);
         activity
     }
 
@@ -579,21 +573,22 @@ mod tests {
         PerArm::from_fn(|_| Arc::new(AtomicBool::new(true)))
     }
 
-    /// [`admit_posture`] on a robot whose arms deliver fresh state.
+    /// [`admit_posture`] at `now` on a robot whose arms deliver fresh state.
     fn admit<'g>(
         duration_s: f64,
         arms: &Limbs<Goal>,
         grippers: Option<&'g Limbs<GripperGoal>>,
+        now: Instant,
     ) -> std::result::Result<PostureClaims<'g>, Failure> {
-        admit_posture(duration_s, arms, &fresh_arms(), grippers, *ASKED_AT)
+        admit_posture(duration_s, arms, &fresh_arms(), grippers, now)
     }
 
-    /// The claims of a goal [`admit`] admits.
+    /// The claims of a goal [`admit`] admits on limbs no leader streams.
     fn admitted<'g>(
         arms: &Limbs<Goal>,
         grippers: Option<&'g Limbs<GripperGoal>>,
     ) -> PostureClaims<'g> {
-        admit(0.0, arms, grippers).expect("a posture goal on free limbs")
+        admit(0.0, arms, grippers, Instant::now()).expect("a posture goal on free limbs")
     }
 
     /// The limbs of one kind as [`limbs`] gives them, with no queue: for a
@@ -651,7 +646,7 @@ mod tests {
             let (arms, grippers) = (admitted_limbs(), admitted_limbs());
             let _other = arms.move_slots[busy].claim().expect("a free arm");
             assert_eq!(
-                admit(1.0, &arms, Some(&grippers)).err(),
+                admit(1.0, &arms, Some(&grippers), Instant::now()).err(),
                 refused(FailureKind::PreconditionFailed, message)
             );
             let other_move = PerArm::from_fn(|arm| arm == busy);
@@ -669,7 +664,7 @@ mod tests {
             let (arms, grippers) = (admitted_limbs(), admitted_limbs());
             let _other = grippers.move_slots[busy].claim().expect("a free gripper");
             assert_eq!(
-                admit(1.0, &arms, Some(&grippers)).err(),
+                admit(1.0, &arms, Some(&grippers), Instant::now()).err(),
                 refused(FailureKind::PreconditionFailed, message)
             );
             let other_move = PerArm::from_fn(|arm| arm == busy);
@@ -684,14 +679,15 @@ mod tests {
     fn a_leader_streaming_a_gripper_refuses_the_goal_that_closes_it() {
         let arms = admitted_limbs();
         let mut grippers = admitted_limbs::<GripperGoal>();
-        grippers.activity[RIGHT] = streamed();
+        let now = Instant::now();
+        grippers.activity[RIGHT] = streamed(now);
         assert_eq!(
-            admit(1.0, &arms, Some(&grippers)).err(),
+            admit(1.0, &arms, Some(&grippers), now).err(),
             refused(FailureKind::LeaderStreaming, GRIPPER_WORDS.leader_streaming)
         );
         assert_eq!(held(&grippers), NONE_HELD);
         assert_eq!(held(&arms), NONE_HELD);
-        assert!(admit(1.0, &arms, None).is_ok());
+        assert!(admit(1.0, &arms, None, now).is_ok());
     }
 
     /// An arm whose follower delivers no fresh state refuses the goal, with
@@ -703,7 +699,7 @@ mod tests {
         for grippers in [None, Some(admitted_limbs::<GripperGoal>())] {
             let arms = admitted_limbs();
             assert_eq!(
-                admit_posture(1.0, &arms, &arms_fresh, grippers.as_ref(), *ASKED_AT).err(),
+                admit_posture(1.0, &arms, &arms_fresh, grippers.as_ref(), Instant::now()).err(),
                 refused(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state)
             );
             assert_eq!(held(&arms), NONE_HELD);
@@ -718,17 +714,18 @@ mod tests {
     fn an_arm_refuses_the_goal_ahead_of_a_gripper() {
         let mut arms = admitted_limbs();
         let mut grippers = admitted_limbs::<GripperGoal>();
-        arms.activity[LEFT] = streamed();
-        grippers.activity[LEFT] = streamed();
+        let now = Instant::now();
+        arms.activity[LEFT] = streamed(now);
+        grippers.activity[LEFT] = streamed(now);
         assert_eq!(
-            admit(1.0, &arms, Some(&grippers)).err(),
+            admit(1.0, &arms, Some(&grippers), now).err(),
             refused(FailureKind::LeaderStreaming, ARM_WORDS.leader_streaming)
         );
 
         let (arms, grippers) = (admitted_limbs(), admitted_limbs::<GripperGoal>());
         let _other_arm = arms.move_slots[LEFT].claim().expect("a free arm");
         let _other_gripper = grippers.move_slots[LEFT].claim().expect("a free gripper");
-        let ready = admit(1.0, &arms, None).err();
+        let ready = admit(1.0, &arms, None, now).err();
         assert_eq!(
             ready,
             refused(
@@ -736,7 +733,7 @@ mod tests {
                 "left_arm: arm is already executing a motion"
             )
         );
-        assert_eq!(admit(1.0, &arms, Some(&grippers)).err(), ready);
+        assert_eq!(admit(1.0, &arms, Some(&grippers), now).err(), ready);
         let other_moves = PerArm::new([true, false]);
         assert_eq!(held(&arms), other_moves, "the other move keeps its arm");
         assert_eq!(held(&grippers), other_moves, "the other move keeps it");
