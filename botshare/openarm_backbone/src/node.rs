@@ -588,7 +588,6 @@ async fn run(runner: Arc<NodeRunner>, robot: Robot) {
         &mut set,
         arms::actions::arm::run_check_arm_move(
             runner.clone(),
-            token.clone(),
             placer.clone(),
             request_tx.clone(),
             readiness,

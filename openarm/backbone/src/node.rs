@@ -363,7 +363,6 @@ fn run(
             &mut set,
             actions::arm::run_check_arm_move(
                 runner.clone(),
-                token.clone(),
                 placer.clone(),
                 request_tx,
                 readiness.clone(),
