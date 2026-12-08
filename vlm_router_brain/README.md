@@ -43,14 +43,14 @@ with the settings of the model's first route.
 
 Both roles also accept `none`, the role's missing model: its goals are
 refused naming it, a search with `precondition_failed`. Manipulation runs
-a model built into the node, `scripted`, its default, or `none`, which
-refuses `grab_item`, `drop_item` and `place_item` in their result with
+a model built into the node, `scripted`, its default, `graspgenx`, or `none`,
+which refuses `grab_item`, `drop_item` and `place_item` in their result with
 `no manipulation model: manipulation_model is 'none'`, or a catalog model
 that serves manipulation, which runs the scripted grab with an alignment
 step the model answers (below). Every shipped model serves both roles:
 each passed the real-call check of the alignment on 2026-10-24 (a cube 45
 degrees off the jaws, one `move` with `roll_deg` 45 or 37). A catalog
-model is never named `none` or `scripted`.
+model is never named `none`, `scripted` or `graspgenx`.
 
 ## The scripted manipulator
 
@@ -114,6 +114,18 @@ opened in the robot frame at the time the backbone measured it.
 Known limitation: an abort while the arm climbs back after a `place_item`
 released the item leaves the held flag set, though the jaws are open and the
 item is down; `get_state`'s gripper opening shows the open jaws.
+
+## The GraspGenX manipulator
+
+`graspgenx` is brain_core's `GraspGenXManipulator` and makes no model call of
+the node's own: a `grab_item` sends the item's depth points to a GraspGenX
+server and moves the arm straight to one of its grasps, with no roll search,
+no alignment step and no line down. The server runs outside the node, at
+`GRASPGENX_ADDRESS` (`tcp://localhost:5556` when unset), with the gripper
+`openarm_v2`. brain_core's README ("A GraspGenX grab") gives the steps. A
+grab with no grasp, such as when the server does not answer, is the scripted
+grab, and its log line says why. `drop_item` and `place_item` are the
+scripted ones with no alignment step.
 
 ## The motion planner
 
@@ -369,7 +381,7 @@ sequenceDiagram
         H->>M: switch(role, model, job): the checks of the decision again
         M->>M: mark the role as switching
         M->>RM: await prepare(entry), cut short by the job's cancel
-        alt a model built into the node: none, or scripted for manipulation
+        alt a model built into the node: none, or scripted or graspgenx for manipulation
             RM-->>M: its backend, no call made
             M->>M: the job's cancel is checked, then the lane, with no await before the set
             M->>M: the role's model is the new backend
@@ -429,7 +441,7 @@ sequenceDiagram
 |---|---|---|
 | `limbs` | required | Each arm with its gripper, `"left_arm:left_gripper,right_arm:right_gripper"` |
 | `perception_model` | `gemini-robotics-er-2-preview` | A catalog model that serves perception, or `none` |
-| `manipulation_model` | `scripted` | `scripted`, `none`, or a catalog model that serves manipulation, which aligns the scripted grab |
+| `manipulation_model` | `scripted` | `scripted`, `graspgenx`, `none`, or a catalog model that serves manipulation, which aligns the scripted grab |
 | `camera_name` | required | The name the camera the brain looks through runs under, which each search's result names |
 | `lookup_timeout_s` | required | How long a lookup in the robot's tree waits for the robot's transforms of its time (s), from 0 to 1, the longest wait `transform_lookup` takes |
 | `wrist_cameras` | `left_arm:wrist_left,right_arm:wrist_right` | Each arm with the instance id of the wrist camera it carries; an arm not named has no wrist camera |

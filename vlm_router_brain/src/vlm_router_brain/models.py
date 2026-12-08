@@ -37,12 +37,13 @@ import os
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Mapping, Optional, Sequence, Union
 
+from brain_core.manipulators.graspgenx import GraspGenXManipulator
 from brain_core.manipulators.none import NoneManipulator
 from brain_core.manipulators.scripted import CentreProposer, ScriptedManipulator
 from brain_core.perception.none import NoneDetector
 from brain_core.ports import FailureKind, Refusal, Role
 
-from .catalog import NONE, SCRIPTED, Catalog, CatalogEntry, Route
+from .catalog import GRASPGENX, NONE, SCRIPTED, Catalog, CatalogEntry, Route
 from .keys import first_keyed, no_key_message
 from .manipulators.vlm import probe_alignment, vlm_manipulator
 from .openai_compatible import CompatibleApi, route_of
@@ -73,7 +74,11 @@ Entry = Union[BuiltIn, RouterEntry]
 # The models built into the node, by role, each with the backend it runs.
 BUILT_IN: Mapping[Role, Mapping[str, Callable[[], object]]] = {
     Role.PERCEPTION: {NONE: NoneDetector},
-    Role.MANIPULATION: {NONE: NoneManipulator, SCRIPTED: lambda: ScriptedManipulator(CentreProposer())},
+    Role.MANIPULATION: {
+        NONE: NoneManipulator,
+        SCRIPTED: lambda: ScriptedManipulator(CentreProposer()),
+        GRASPGENX: GraspGenXManipulator,
+    },
 }
 
 
