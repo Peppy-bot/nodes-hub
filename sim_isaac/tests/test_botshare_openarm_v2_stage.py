@@ -268,6 +268,13 @@ def test_the_engine_holds_the_stage_to_the_description(stage):
     world.World._hold_to_description(stage.GetPrimAtPath(ROBOT), known(builder.ROBOT_ID))
 
 
+def test_the_engine_holds_the_slide_to_its_servo(stage):
+    """The slide's drive is a position drive capped at the lift's largest
+    force, as the engine stands a lift's slide (engine/world.py)."""
+    world = world_module()
+    world.World._hold_slide_to_a_position_drive(stage.GetPrimAtPath(ROBOT), known(builder.ROBOT_ID))
+
+
 def test_the_robot_roots_its_articulation_and_stands_free(stage, description):
     root = stage.GetPrimAtPath(ROBOT)
     assert root.HasAPI(UsdPhysics.ArticulationRootAPI)

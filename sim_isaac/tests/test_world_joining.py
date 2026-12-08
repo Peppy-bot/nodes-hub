@@ -6,6 +6,7 @@ nothing else on the stage; and what is read off its stage as it joins, each
 wheel's rate loop, the mass its lift's slide carries and the slide's position
 drive."""
 
+import dataclasses
 import math
 import sys
 import xml.etree.ElementTree as ET
@@ -566,8 +567,10 @@ def _lifting_stage(masses: dict[str, float]):
     """botshare's OpenArm-ready platform as the mass its lift carries and the
     drive of its slide read it: each body of `masses` a rigid body of that
     mass under the robot's prim, the slide hanging the carriage from the
-    robot frame on a linear position drive, an arm link and a finger hanging
-    from the carriage joint by joint, and a wheel from the robot frame."""
+    robot frame on a linear position drive capped at the lift's largest
+    force, an arm link and a finger hanging from the carriage joint by joint,
+    and a wheel from the robot frame."""
+    platform = known("botshare_openarm_v2")
     stage = Usd.Stage.CreateInMemory()
     root = stage.DefinePrim("/World/lima", "Xform")
     for body, mass in masses.items():
@@ -585,7 +588,8 @@ def _lifting_stage(masses: dict[str, float]):
         hung.CreateBody1Rel().SetTargets([f"/World/lima/{child}"])
     slide = UsdPhysics.DriveAPI.Apply(stage.GetPrimAtPath("/World/lima/joints/lift_joint"), "linear")
     slide.CreateStiffnessAttr(_SLIDE_STIFFNESS)
-    return stage, root, known("botshare_openarm_v2")
+    slide.CreateMaxForceAttr(platform.entry.lift.max_effort)
+    return stage, root, platform
 
 
 # What each body of the lifting stage weighs (kg): what the slide carries
@@ -676,6 +680,54 @@ class TestASlidesDrive:
 
         with pytest.raises(RuntimeError, match=r"drives the slide 'lift_joint' of its lift with no position drive"):
             world.World._hold_slide_to_a_position_drive(root, model_known)
+
+    @pytest.mark.parametrize("damping", [-1.0, float("inf"), float("nan")])
+    def test_a_slide_whose_drive_has_no_finite_damping_of_0_or_more_is_refused(self, damping):
+        world = world_module()
+        stage, root, model_known = _lifting_stage(_MASSES)
+        prim = stage.GetPrimAtPath("/World/lima/joints/lift_joint")
+        UsdPhysics.DriveAPI(prim, "linear").CreateDampingAttr(damping)
+
+        with pytest.raises(RuntimeError, match=r"gives the drive of the slide 'lift_joint' of its lift the damping"):
+            world.World._hold_slide_to_a_position_drive(root, model_known)
+
+    @pytest.mark.parametrize("share", [0.5, 1.0 + 1e-5, float("inf"), float("nan")])
+    def test_a_slide_whose_drive_is_capped_at_another_force_than_its_lifts_is_refused(self, share):
+        """The cap of an older effort, or none: MuJoCo refuses the same servo
+        as the robot stands (sim_robot_core.position_servo)."""
+        world = world_module()
+        stage, root, model_known = _lifting_stage(_MASSES)
+        effort = model_known.entry.lift.max_effort
+        prim = stage.GetPrimAtPath("/World/lima/joints/lift_joint")
+        UsdPhysics.DriveAPI(prim, "linear").GetMaxForceAttr().Set(effort * share)
+
+        with pytest.raises(
+            RuntimeError,
+            match=rf"caps the drive of the slide 'lift_joint' of its lift at .+ N, and the lift's largest force "
+            rf"is {effort:g} N",
+        ):
+            world.World._hold_slide_to_a_position_drive(root, model_known)
+
+    def test_a_slide_whose_drive_is_left_at_usds_default_force_is_refused(self):
+        """USD's default force caps nothing."""
+        world = world_module()
+        stage, root, model_known = _lifting_stage(_MASSES)
+        stage.GetPrimAtPath("/World/lima/joints/lift_joint").GetAttribute("drive:linear:physics:maxForce").Clear()
+
+        with pytest.raises(RuntimeError, match=r"caps the drive of the slide 'lift_joint' of its lift at inf N"):
+            world.World._hold_slide_to_a_position_drive(root, model_known)
+
+    def test_a_cap_the_stage_keeps_in_single_precision_is_the_lifts_force(self):
+        world = world_module()
+        stage, root, platform = _lifting_stage(_MASSES)
+        effort = 812.3
+        lift = dataclasses.replace(platform.entry.lift, max_effort=effort)
+        model_known = dataclasses.replace(platform, entry=dataclasses.replace(platform.entry, lift=lift))
+        drive = UsdPhysics.DriveAPI(stage.GetPrimAtPath("/World/lima/joints/lift_joint"), "linear")
+        drive.GetMaxForceAttr().Set(effort)
+
+        assert drive.GetMaxForceAttr().Get() != effort
+        world.World._hold_slide_to_a_position_drive(root, model_known)
 
     def test_a_stage_with_no_slide_is_refused(self):
         world = world_module()

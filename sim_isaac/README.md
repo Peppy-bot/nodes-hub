@@ -182,12 +182,14 @@ stands, under the gravity the stage's physics scene authors, down -z of
 `world`, taken along the slide's axis as the robot's root stands tilted. The
 drive then carries none of that weight, and the reaction stands on the body
 the slide hangs from, which the wheels carry. A slide the stage lacks, one
-that moves no body, one its stage drives with no position drive (a linear
-drive with a positive stiffness), or a carried body whose mass is no positive
-number, is refused as the robot stands, naming the slide or the bodies. An
-entry that compensates the gravity of a robot with a lift is refused at
-`attach`, naming `gravity_compensation`: the slide holds what it carries
-against the stage's gravity.
+that moves no body, one its stage drives with no position drive capped at the
+slide's effort limit in the description (a linear drive with a positive
+stiffness, a damping of 0 or more and that limit as its maximum force, the
+servo the MuJoCo node holds the slide to), or a carried body whose mass is no
+positive number, is refused as the robot stands, naming the slide or the
+bodies. An entry that compensates the gravity of a robot with a lift is
+refused at `attach`, naming `gravity_compensation`: the slide holds what it
+carries against the stage's gravity.
 
 ## Models
 

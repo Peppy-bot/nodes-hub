@@ -84,6 +84,11 @@ LINEAR = "linear"
 # revolute joint's in degrees, 3.2e-7 rad off at most on the OpenArm bundles.
 LIMIT_TOLERANCE = 1e-6
 
+# How far the maximum force of a stage's drive may stand from the effort the
+# description caps it at, as a fraction of that effort: a stage keeps a
+# drive's maximum force in single precision, 6e-8 of it off at most.
+FORCE_TOLERANCE = 1e-6
+
 # The PhysX schema that binds one joint's position to another's, applied
 # once per degree of freedom under an instance name that names its axis,
 # "rot" and the joint's axis for a revolute and a prismatic joint alike, and
@@ -750,25 +755,38 @@ class World:
     @staticmethod
     def _hold_slide_to_a_position_drive(root, known: IsaacModel) -> None:
         """Refuses a stage that drives the slide of the robot's lift with no
-        position drive: a linear drive with a positive finite stiffness, which
-        the engine writes the slide's targets to (bridge_extension's
-        _drive_lift). A slide the stage lacks is refused; a robot without a
-        lift holds to nothing here."""
+        position drive capped at the lift's largest force: a linear drive with
+        a positive finite stiffness, which the engine writes the slide's
+        targets to (bridge_extension's _drive_lift), a finite damping of 0 or
+        more, and the lift's max_effort as its maximum force, within
+        FORCE_TOLERANCE, the rule MuJoCo's lift drive holds the slide's servo
+        to (sim_robot_core.position_servo). A slide the stage lacks is
+        refused; a robot without a lift holds to nothing here."""
         from pxr import UsdPhysics  # pylint: disable=C0415
 
         lift = known.entry.lift
         if lift is None:
             return
         slide = _slide_of(root, known)
-        stiffness = (
-            UsdPhysics.DriveAPI(slide, LINEAR).GetStiffnessAttr().Get()
-            if slide.HasAPI(UsdPhysics.DriveAPI, LINEAR)
-            else None
-        )
+        drive = UsdPhysics.DriveAPI(slide, LINEAR) if slide.HasAPI(UsdPhysics.DriveAPI, LINEAR) else None
+        stiffness = drive.GetStiffnessAttr().Get() if drive is not None else None
         if stiffness is None or not math.isfinite(stiffness) or stiffness <= 0.0:
             raise RuntimeError(
                 f"{known.stage} drives the slide '{lift.joint}' of its lift with no position drive: a "
                 f"slide's drive has a positive stiffness. {_REBUILD_THE_BUNDLE}"
+            )
+        damping = drive.GetDampingAttr().Get()
+        if damping is None or not math.isfinite(damping) or damping < 0.0:
+            raise RuntimeError(
+                f"{known.stage} gives the drive of the slide '{lift.joint}' of its lift the damping {damping}: a "
+                f"slide's drive has a finite damping of 0 or more. {_REBUILD_THE_BUNDLE}"
+            )
+        max_force = drive.GetMaxForceAttr().Get()
+        if max_force is None or not math.isclose(max_force, lift.max_effort, rel_tol=FORCE_TOLERANCE):
+            raise RuntimeError(
+                f"{known.stage} caps the drive of the slide '{lift.joint}' of its lift at {max_force} N, and the "
+                f"lift's largest force is {lift.max_effort:g} N: a slide's drive is capped at it. "
+                f"{_REBUILD_THE_BUNDLE}"
             )
 
     @staticmethod
