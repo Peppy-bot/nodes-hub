@@ -142,7 +142,7 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#ea94790e4c21a13ffa8c7990f2f270dd65cde633" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#ac0b30f72710212e47ee5b5e76f8bf259a297fee" }
 
 [[package]]
 name = "cuda-bindings"
@@ -958,7 +958,7 @@ wheels = [
 [[package]]
 name = "so101"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=so101#ea94790e4c21a13ffa8c7990f2f270dd65cde633" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=so101#ac0b30f72710212e47ee5b5e76f8bf259a297fee" }
 dependencies = [
     { name = "control-core-py" },
 ]
