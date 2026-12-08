@@ -137,6 +137,13 @@
       planner: {
         cost_travel_multiplier: "f64",
         max_iterations: "u32",
+        // How many iterations a search runs between two reads of its plan's
+        // cancel, 1 or more (Smac 2D's terminal_checking_interval,
+        // nav2_smac_planner include/nav2_smac_planner/
+        // smac_planner_2d_impl.hpp:83-84, read at a_star_impl.hpp:386-387): a
+        // cancelled compute_path, and a navigation's plan that a newer one
+        // supersedes, end their search at the next read.
+        terminal_checking_interval: "u32",
         use_final_approach_orientation: "bool",
         smoother: {
           tolerance_m: "f64",

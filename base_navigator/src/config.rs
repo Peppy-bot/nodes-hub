@@ -395,6 +395,10 @@ fn parse_planner(params: &Parameters) -> Result<PlannerParams, ConfigError> {
             // base_navigation counts a cell never seen as free.
             allow_unknown: true,
             max_iterations: at_least_one("planner.max_iterations", planner.max_iterations)?,
+            terminal_checking_interval: at_least_one(
+                "planner.terminal_checking_interval",
+                planner.terminal_checking_interval,
+            )?,
         },
         use_final_approach_orientation: planner.use_final_approach_orientation,
         smoother: Some(SmootherParams {
@@ -615,6 +619,25 @@ pub(crate) mod tests {
                 ..parameters()
             }),
             "search_window_m must be a number of at least 0, got -0.5"
+        );
+    }
+
+    // The planner reads its cancel every planner.terminal_checking_interval
+    // iterations, the launcher's 5000, and an interval of 0 is refused by its
+    // name.
+    #[test]
+    fn the_planner_reads_its_cancel_every_terminal_checking_interval() {
+        assert_eq!(
+            config().planner.search.terminal_checking_interval.get(),
+            5000
+        );
+        let mut never = parameters();
+        never.planner.terminal_checking_interval = 0;
+        assert_eq!(
+            NavigatorConfig::parse(&never)
+                .expect_err("an interval of 0")
+                .to_string(),
+            "planner.terminal_checking_interval must be at least 1, got 0"
         );
     }
 

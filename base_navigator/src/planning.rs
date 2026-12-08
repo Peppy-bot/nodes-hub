@@ -26,6 +26,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use control_core::planar_pose::PlanarPose;
 use navigation_core::PaddedFootprint;
@@ -136,13 +137,14 @@ impl Refusal {
     /// The kind the refused plan fails with: `start_in_collision` for the
     /// first leg's start in collision, `unreachable` for another pose in
     /// collision, `no_path` for a leg that finds no path, and
-    /// `attempt_failed` for a pose off the grid the plan ran on.
+    /// `attempt_failed` for a pose off the grid the plan ran on and for a
+    /// plan cancelled before its search ended.
     pub fn kind(&self) -> NavigationKind {
         match self.error {
             PlanError::StartOccupied(_) if self.leg == 0 => NavigationKind::StartInCollision,
             PlanError::StartOccupied(_) | PlanError::GoalOccupied(_) => NavigationKind::Unreachable,
             PlanError::NoPath => NavigationKind::NoPath,
-            PlanError::StartOffGrid(_) | PlanError::GoalOffGrid(_) => {
+            PlanError::StartOffGrid(_) | PlanError::GoalOffGrid(_) | PlanError::Cancelled => {
                 FailureKind::AttemptFailed.into()
             }
         }
@@ -213,6 +215,9 @@ pub fn refusal_message(
         }
         PlanError::GoalOffGrid(_) => {
             off_grid(&to, at(refusal.to), names, sent, in_map, half_side_m)
+        }
+        PlanError::Cancelled => {
+            format!("the plan was cancelled before its search ended: send the {sent} again")
         }
     }
 }
@@ -363,10 +368,40 @@ impl Outcome {
     }
 }
 
+/// Where a plan runs from and through: its start, the goals it passes in
+/// their order, and the place of the first of them among the poses the caller
+/// sent.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlanEnds {
+    pub start: PlanarPose,
+    pub goals: Goals,
+    pub first_place: usize,
+}
+
+/// The cancel of one plan, which its search reads once every
+/// `terminal_checking_interval` iterations, as Nav2's planner server hands
+/// Smac its request's cancel checker (nav2_planner src/planner_server.cpp:
+/// 398-400): once set, the search ends at its next check and the plan is
+/// refused with [`PlanError::Cancelled`].
+#[derive(Clone, Debug, Default)]
+pub struct PlanCancel(Arc<AtomicBool>);
+
+impl PlanCancel {
+    /// Cancel the plan.
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the plan is cancelled.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// The plan from `start` through `goals` on `grid`, for a base of
-/// `footprint`: what it found, and for a plan in map the grid it ran on.
-/// `first_place` is the place of the first of `goals` among the poses the
-/// caller sent.
+/// `footprint`, its search ended once `cancel` is set: what it found, and for
+/// a plan in map the grid it ran on. `first_place` is the place of the first
+/// of `goals` among the poses the caller sent.
 pub(crate) fn planned(
     grid: PlanGrid,
     footprint: &PaddedFootprint,
@@ -374,13 +409,14 @@ pub(crate) fn planned(
     goals: &Goals,
     first_place: usize,
     params: &PlannerParams,
+    cancel: &PlanCancel,
 ) -> Outcome {
     let in_map = matches!(grid, PlanGrid::Map(_));
     let costs = match grid.costs() {
         Ok(costs) => costs,
         Err(why) => return Outcome::grid_not_built(why),
     };
-    let planned = match plan_through(&costs, footprint, start, goals, params) {
+    let planned = match plan_through(&costs, footprint, start, goals, params, &|| cancel.is_set()) {
         Ok(poses) => Planned::Path(Path::new(poses).expect("the planner's path holds a pose")),
         Err(LegError { leg, error }) => Planned::Refused(Refusal {
             error,
@@ -399,11 +435,13 @@ pub(crate) fn planned(
 }
 
 /// The gate a gated planner waits at before each plan: each permit lets one
-/// plan start. It counts the plans asked of the planner.
+/// plan start. It counts the plans asked of the planner, and the plans that
+/// ended at their cancel.
 #[derive(Clone, Debug)]
 pub struct PlanGate {
     permits: Arc<Semaphore>,
     asked: Arc<watch::Sender<usize>>,
+    cancelled: Arc<watch::Sender<usize>>,
 }
 
 impl PlanGate {
@@ -427,8 +465,27 @@ impl PlanGate {
             .expect("the gate holds the count's sender");
     }
 
+    /// How many plans ended at their cancel, refused with
+    /// [`PlanError::Cancelled`], each counted before its outcome reaches its
+    /// caller.
+    pub fn cancelled(&self) -> usize {
+        *self.cancelled.borrow()
+    }
+
     fn count_asked(&self) {
         self.asked.send_modify(|asked| *asked += 1);
+    }
+
+    /// Counts the plan that found `planned` when its search ended at its
+    /// cancel.
+    fn count_ended(&self, planned: &Planned) {
+        if let Planned::Refused(Refusal {
+            error: PlanError::Cancelled,
+            ..
+        }) = planned
+        {
+            self.cancelled.send_modify(|cancelled| *cancelled += 1);
+        }
     }
 }
 
@@ -448,6 +505,7 @@ impl Planner {
         let gate = PlanGate {
             permits: Arc::new(Semaphore::new(0)),
             asked: Arc::new(watch::Sender::new(0)),
+            cancelled: Arc::new(watch::Sender::new(0)),
         };
         (
             Self {
@@ -472,29 +530,27 @@ impl Planner {
         self.reporter.report(|| Report::PlanAsked);
     }
 
-    /// Start the plan from `start` through `goals` for a base of
-    /// `footprint`, on the grid that `grid` builds: counted as asked at once,
-    /// then run on a task of its own, on a blocking thread once a gated
-    /// planner's gate lets it start. The receiver gives what the plan found,
-    /// and closes with nothing when the plan's task ended with no outcome.
-    /// The plan's end is reported once its outcome is sent.
+    /// Start the plan through `ends` for a base of `footprint`, on the grid
+    /// that `grid` builds, its search ended once `cancel` is set: counted as
+    /// asked at once, then run on a task of its own, on a blocking thread once
+    /// a gated planner's gate lets it start. The receiver gives what the plan
+    /// found, and closes with nothing when the plan's task ended with no
+    /// outcome. The plan's end is reported once its outcome is sent.
     pub(crate) fn start(
         &self,
         grid: impl FnOnce() -> Result<PlanGrid, String> + Send + 'static,
         footprint: PaddedFootprint,
-        start: PlanarPose,
-        goals: Goals,
-        first_place: usize,
+        ends: PlanEnds,
         params: PlannerParams,
+        cancel: PlanCancel,
     ) -> oneshot::Receiver<Outcome> {
         self.count_asked();
         let (sender, outcome) = oneshot::channel();
         let gate = self.gate.clone();
         let reporter = self.reporter.clone();
         tokio::spawn(async move {
-            let let_start = match gate {
-                Some(gate) => gate
-                    .permits
+            let let_start = match &gate {
+                Some(gate) => Arc::clone(&gate.permits)
                     .acquire_owned()
                     .await
                     .map(OwnedSemaphorePermit::forget),
@@ -502,11 +558,22 @@ impl Planner {
             };
             if let_start.is_ok() {
                 let found = tokio::task::spawn_blocking(move || match grid() {
-                    Ok(grid) => planned(grid, &footprint, start, &goals, first_place, &params),
+                    Ok(grid) => planned(
+                        grid,
+                        &footprint,
+                        ends.start,
+                        &ends.goals,
+                        ends.first_place,
+                        &params,
+                        &cancel,
+                    ),
                     Err(why) => Outcome::grid_not_built(why),
                 })
                 .await;
                 if let Ok(found) = found {
+                    if let Some(gate) = &gate {
+                        gate.count_ended(&found.planned);
+                    }
                     let _ = sender.send(found);
                 }
             }
@@ -525,10 +592,11 @@ impl Planner {
     }
 }
 
-/// The plan of the navigation in flight while one runs.
+/// The plan of the navigation in flight while one runs, and its cancel.
 struct Pending {
     id: u64,
     outcome: oneshot::Receiver<Outcome>,
+    cancel: PlanCancel,
 }
 
 /// The control loop's planning: the planner, its settings, and the plan
@@ -550,28 +618,39 @@ impl Planning {
     }
 
     /// Start the plan of `request` on `grid` for a base of `footprint`, in
-    /// place of a plan that still runs, whose outcome no step takes.
+    /// place of a plan that still runs, which is cancelled and whose outcome
+    /// no step takes.
     pub fn start(&mut self, request: PlanRequest, grid: PlanGrid, footprint: PaddedFootprint) {
+        self.forget();
+        let cancel = PlanCancel::default();
+        let ends = PlanEnds {
+            start: request.start,
+            goals: request.goals,
+            first_place: request.first_place,
+        };
         let outcome = self.planner.start(
             move || Ok(grid),
             footprint,
-            request.start,
-            request.goals,
-            request.first_place,
+            ends,
             self.params,
+            cancel.clone(),
         );
         self.pending = Some(Pending {
             id: request.id,
             outcome,
+            cancel,
         });
     }
 
     /// Finish the plan of `request` at once, its grid not built for `why`, in
-    /// place of a plan that still runs, whose outcome no step takes.
+    /// place of a plan that still runs, which is cancelled and whose outcome
+    /// no step takes.
     pub fn refuse(&mut self, request: PlanRequest, why: String) {
+        self.forget();
         self.pending = Some(Pending {
             id: request.id,
             outcome: self.planner.refused(why),
+            cancel: PlanCancel::default(),
         });
     }
 
@@ -592,9 +671,12 @@ impl Planning {
         })
     }
 
-    /// Forget the plan running: no step takes its outcome.
+    /// Forget the plan running: it is cancelled, and no step takes its
+    /// outcome.
     pub fn forget(&mut self) {
-        self.pending = None;
+        if let Some(pending) = self.pending.take() {
+            pending.cancel.set();
+        }
     }
 }
 
@@ -712,6 +794,70 @@ mod tests {
             outcome(&mut planning).await.planned,
             Planned::Path(_)
         ));
+    }
+
+    /// The cancel of the plan running.
+    fn running_cancel(planning: &Planning) -> PlanCancel {
+        planning
+            .pending
+            .as_ref()
+            .map(|pending| pending.cancel.clone())
+            .expect("a plan runs")
+    }
+
+    // A plan that a newer one replaces, and a plan the planning forgets as its
+    // navigation ends, are cancelled, so each search ends at its next check of
+    // the cancel, as Nav2's tree halts ComputePathThroughPoses when its
+    // navigation ends, which cancels the node's goal (nav2_behavior_tree
+    // include/nav2_behavior_tree/bt_action_node.hpp:398-399); the newer plan
+    // runs on uncancelled.
+    #[tokio::test]
+    async fn a_replaced_or_forgotten_plan_is_cancelled() {
+        let (planner, _gate) = Planner::gated();
+        let mut planning = Planning::new(planner, config().planner);
+        let occupancy = grid().occupancy().expect("an occupancy");
+        let footprint = base(1.0).padded_footprint;
+        planning.start(
+            request(1),
+            PlanGrid::Floor(occupancy.clone()),
+            footprint.clone(),
+        );
+        let first = running_cancel(&planning);
+        planning.start(request(2), PlanGrid::Floor(occupancy), footprint);
+        let second = running_cancel(&planning);
+        assert!(first.is_set() && !second.is_set());
+        planning.forget();
+        assert!(second.is_set());
+    }
+
+    // A plan whose cancel is set before its search starts is refused
+    // cancelled, at its first leg, with attempt_failed and words that say to
+    // send the request again.
+    #[test]
+    fn a_cancelled_plan_is_refused_cancelled() {
+        let cancel = PlanCancel::default();
+        cancel.set();
+        let goals = Goals::one(pose(3.5, 0.5));
+        let refused = planned(
+            PlanGrid::Floor(Arc::new(cells(&[]))),
+            &base(1.0).padded_footprint,
+            pose(0.5, 0.5),
+            &goals,
+            0,
+            &config().planner,
+            &cancel,
+        )
+        .planned;
+        let Planned::Refused(refusal) = refused else {
+            panic!("{refused:?}")
+        };
+        assert_eq!((refusal.error, refusal.leg), (PlanError::Cancelled, 0));
+        assert_eq!(refusal.kind(), FailureKind::AttemptFailed.into());
+        let message = refusal_message(&refusal, PoseNames::Poses, None, Sent::Request, "odom", 2.5);
+        assert_eq!(
+            message,
+            "the plan was cancelled before its search ended: send the request again"
+        );
     }
 
     /// A map 4 m by 3 m of 0.05 m cells from map's origin, a wall across it from
@@ -886,6 +1032,7 @@ mod tests {
                 &goals,
                 2,
                 &config().planner,
+                &PlanCancel::default(),
             )
             .planned
         };

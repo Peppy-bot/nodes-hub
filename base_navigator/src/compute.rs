@@ -2,7 +2,8 @@
 //! order up to the check of drive_states and the sensors
 //! ([`Admission::compute_path`]), refused with the kind of the earliest check
 //! it fails, or accepted and planned on a task of its own, beside the goal in
-//! flight and beside other requests. The plan runs through the node's
+//! flight. One request runs and one waits, as Nav2's planner server holds the
+//! goals of its action ([`ComputeQueue`]). The plan runs through the node's
 //! [`Planner`], from the request's start, or with none from where the base
 //! stood at the drive_states of the acceptance, through the request's poses,
 //! on a copy of what the grid of the floor holds on the square centered on the
@@ -12,14 +13,20 @@
 //! Before it answers, a request fails with `resource_unavailable` when the
 //! base's odometry started over, and one in map with `not_localized` when the
 //! base stopped being localized or the loaded map changed. A cancel ends it
-//! cancelled, with a path of no pose.
+//! cancelled at once, with a path of no pose, and a cancel of the running
+//! request also ends its search at its next check of the cancel, once every
+//! `planner.terminal_checking_interval` iterations, as Nav2's planner server
+//! hands Smac the request's cancel checker (nav2_planner
+//! src/planner_server.cpp:398-400).
 
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
 use control_core::planar_pose::PlanarPose;
 use control_core::sync::lock_ignoring_poison;
 use peppygen::exposed_actions::base_navigation::compute_path;
 use peppygen::{NodeRunner, Result};
+use tokio::sync::oneshot;
 use tracing::error;
 
 use crate::admission::{Admission, ComputeGoal, PoseName, PoseNames, Shared};
@@ -27,7 +34,108 @@ use crate::clock;
 use crate::control::{self, RunPlacement, position_and_orientation};
 use crate::failure::{FailureKind, NavigationFailure, NavigationKind, of_navigation};
 use crate::grid::waits_for_describe_base;
-use crate::planning::{Outcome, Planned, Planner, Sent, refusal_message};
+use crate::planning::{Outcome, PlanCancel, PlanEnds, Planned, Planner, Sent, refusal_message};
+
+/// The reason of a request that a newer one replaced in the pending slot.
+const REPLACED_WHILE_WAITING: &str =
+    "a newer compute_path replaced it while it waited for the request that runs";
+
+/// The compute_path requests the node plans, as Nav2's planner server holds
+/// the goals of its action (nav2_ros_common include/nav2_ros_common/
+/// simple_action_server.hpp:221-257, :288-294): one request runs, and one
+/// waits in the pending slot. A request that arrives while one runs takes the
+/// slot; one that finds the slot taken replaces the request there, which Nav2
+/// terminates (:229-234), aborting it with an empty result (:646), and which
+/// ends here cancelled, with [`REPLACED_WHILE_WAITING`], as a goal of
+/// base_navigation that a new goal replaces ends cancelled. The request in the
+/// slot runs once the running request's plan has ended (:288-294).
+#[derive(Clone, Default)]
+struct ComputeQueue(Arc<Mutex<Slots>>);
+
+/// Whether a request runs, the request in the pending slot, and the ticket of
+/// the next request to wait.
+#[derive(Default)]
+struct Slots {
+    running: bool,
+    pending: Option<Waiting>,
+    next_ticket: u64,
+}
+
+/// A request in the pending slot: its ticket, and where its turn goes.
+struct Waiting {
+    ticket: u64,
+    turn: oneshot::Sender<Turn>,
+}
+
+/// What ends a request's wait in the pending slot.
+#[derive(Debug, PartialEq)]
+enum Turn {
+    Run,
+    Replaced,
+}
+
+/// Where a request that enters the queue stands: it runs, or it waits in the
+/// pending slot under its ticket for its turn.
+enum Entered {
+    Runs,
+    Waits {
+        ticket: u64,
+        turn: oneshot::Receiver<Turn>,
+    },
+}
+
+impl ComputeQueue {
+    /// A request enters: it runs when none runs, and otherwise takes the
+    /// pending slot, the request there replaced.
+    fn enter(&self) -> Entered {
+        let mut slots = lock_ignoring_poison(&self.0);
+        if !slots.running {
+            slots.running = true;
+            return Entered::Runs;
+        }
+        if let Some(replaced) = slots.pending.take() {
+            let _ = replaced.turn.send(Turn::Replaced);
+        }
+        let ticket = slots.next_ticket;
+        slots.next_ticket += 1;
+        let (turn, receiver) = oneshot::channel();
+        slots.pending = Some(Waiting { ticket, turn });
+        Entered::Waits {
+            ticket,
+            turn: receiver,
+        }
+    }
+
+    /// The running request's plan ended: the request in the pending slot
+    /// runs, or none runs.
+    fn release(&self) {
+        let mut slots = lock_ignoring_poison(&self.0);
+        let handed = slots
+            .pending
+            .take()
+            .is_some_and(|waiting| waiting.turn.send(Turn::Run).is_ok());
+        slots.running = handed;
+    }
+
+    /// The waiting request of `ticket` was cancelled: it leaves the pending
+    /// slot, or, where the turn to run already came to it, the turn passes on
+    /// to the next request.
+    fn leave(&self, ticket: u64, turn: &mut oneshot::Receiver<Turn>) {
+        let mut slots = lock_ignoring_poison(&self.0);
+        if slots
+            .pending
+            .as_ref()
+            .is_some_and(|waiting| waiting.ticket == ticket)
+        {
+            slots.pending = None;
+            return;
+        }
+        drop(slots);
+        if turn.try_recv() == Ok(Turn::Run) {
+            self.release();
+        }
+    }
+}
 
 /// Expose compute_path: check each request with the admission, and plan an
 /// accepted one on a task of its own.
@@ -37,6 +145,7 @@ pub async fn run_compute_path(
     planner: Planner,
 ) -> Result<()> {
     let mut handle = compute_path::ActionHandle::expose(&runner).await?;
+    let queue = ComputeQueue::default();
     loop {
         // The admitted request passes out of the decider, which the
         // generated handle calls once per request.
@@ -59,7 +168,17 @@ pub async fn run_compute_path(
         let goal = lock_ignoring_poison(&admitted)
             .take()
             .expect("the decider keeps the request it accepts");
-        tokio::spawn(answer(ctx, goal, admission.shared.clone(), planner.clone()));
+        // The request enters the queue as it is accepted, so the requests
+        // take their turns in the order of their acceptance.
+        let entered = queue.enter();
+        tokio::spawn(answer(
+            ctx,
+            goal,
+            admission.shared.clone(),
+            planner.clone(),
+            queue.clone(),
+            entered,
+        ));
     }
 }
 
@@ -106,10 +225,16 @@ fn ending(planned: Planned, start: Option<PoseName>, frame: &str, half_side_m: f
     failed(refusal.kind(), message)
 }
 
-/// The ending of `goal`, planned by `planner`: its plan's, unless the base's
-/// odometry started over or, for a request in map, the map no longer places
-/// the base, before the plan finished.
-async fn planned_ending(goal: &ComputeGoal, shared: &Shared, planner: &Planner) -> Ending {
+/// The ending of `goal`, planned by `planner`, its search ended once `cancel`
+/// is set: its plan's, unless the base's odometry started over or, for a
+/// request in map, the map no longer places the base, before the plan
+/// finished.
+async fn planned_ending(
+    goal: &ComputeGoal,
+    shared: &Shared,
+    planner: &Planner,
+    cancel: &PlanCancel,
+) -> Ending {
     let at = &goal.at.state;
     let placement = match control::placement(
         shared,
@@ -154,14 +279,18 @@ async fn planned_ending(goal: &ComputeGoal, shared: &Shared, planner: &Planner) 
         None => RunPlacement::Odometry.plan_grid(&seen, &inflation),
         Some((run, placed)) => RunPlacement::Map { run: &run, placed }.plan_grid(&seen, &inflation),
     };
+    let ends = PlanEnds {
+        start,
+        goals: goal.goals.clone(),
+        first_place: 0,
+    };
     let Outcome { planned, .. } = planner
         .start(
             grid,
             goal.base.padded_footprint.clone(),
-            start,
-            goal.goals.clone(),
-            0,
+            ends,
             shared.config.planner,
+            cancel.clone(),
         )
         .await
         .unwrap_or_else(|_| Outcome::lost());
@@ -191,29 +320,65 @@ async fn planned_ending(goal: &ComputeGoal, shared: &Shared, planner: &Planner) 
     )
 }
 
-/// Plan `goal` and answer it on `ctx`: its path, its failure, or, on a cancel,
-/// a path of no pose.
+/// The reason of the cancel of the request of `ctx`.
+fn cancel_reason(ctx: &compute_path::GoalContext) -> String {
+    ctx.cancel_cause()
+        .map(|cause| cause.reason().to_string())
+        .unwrap_or_default()
+}
+
+/// Plan `goal`, which `entered` `queue`, in its turn and answer it on `ctx`:
+/// its path, its failure, or, on a cancel or once a newer request replaced it
+/// in the pending slot, a path of no pose. A cancel answers at once; the
+/// running request's plan, its search ended at its next check of the cancel,
+/// ends before the request in the pending slot runs.
 async fn answer(
     ctx: compute_path::GoalContext,
     goal: ComputeGoal,
     shared: Shared,
     planner: Planner,
+    queue: ComputeQueue,
+    entered: Entered,
 ) {
     let frame = goal.frame.name().to_owned();
     let timestamp = goal.at.state.timestamp;
+    if let Entered::Waits { ticket, mut turn } = entered {
+        let left = tokio::select! {
+            biased;
+            () = ctx.cancel_signal() => {
+                queue.leave(ticket, &mut turn);
+                Some(cancel_reason(&ctx))
+            }
+            turned = &mut turn => match turned.expect("the queue hands each waiting request its turn") {
+                Turn::Run => None,
+                Turn::Replaced => Some(REPLACED_WHILE_WAITING.to_string()),
+            },
+        };
+        if let Some(reason) = left {
+            let answered = ctx
+                .complete_cancelled(reason, frame, timestamp, Vec::new(), 0.0)
+                .await;
+            if let Err(e) = answered {
+                error!("compute_path's answer: {e}");
+            }
+            return;
+        }
+    }
+    let cancel = PlanCancel::default();
+    let mut planning = pin!(planned_ending(&goal, &shared, &planner, &cancel));
     let ending = tokio::select! {
         biased;
         () = ctx.cancel_signal() => None,
-        ending = planned_ending(&goal, &shared, &planner) => Some(ending),
+        ending = &mut planning => Some(ending),
     };
     let answered = match ending {
         None => {
-            let reason = ctx
-                .cancel_cause()
-                .map(|cause| cause.reason().to_string())
-                .unwrap_or_default();
-            ctx.complete_cancelled(reason, frame, timestamp, Vec::new(), 0.0)
-                .await
+            cancel.set();
+            let answered = ctx
+                .complete_cancelled(cancel_reason(&ctx), frame, timestamp, Vec::new(), 0.0)
+                .await;
+            planning.await;
+            answered
         }
         Some(Ending::Path { poses, length_m }) => {
             let poses = poses
@@ -230,6 +395,7 @@ async fn answer(
         }
         Some(Ending::Failed(failure)) => ctx.fail(failure.kind.into(), failure.message).await,
     };
+    queue.release();
     if let Err(e) = answered {
         error!("compute_path's answer: {e}");
     }
@@ -359,5 +525,54 @@ mod tests {
             kind_and_message(ending(Outcome::lost().planned, None, "odom", 2.5)),
             (NavigationKind::Goal(FailureKind::AttemptFailed), lost)
         );
+    }
+
+    /// The turn the waiting request `entered` got, none while it waits.
+    fn turn_of(entered: &mut Entered) -> Option<Turn> {
+        match entered {
+            Entered::Waits { turn, .. } => turn.try_recv().ok(),
+            Entered::Runs => panic!("a waiting request"),
+        }
+    }
+
+    // As Nav2's planner server holds the goals of its action: the first
+    // request runs, the second waits, a third replaces the second, whose turn
+    // ends it replaced, and once the running request's plan ends the third
+    // runs; once that one ends too, the next request to enter runs.
+    #[test]
+    fn one_request_runs_one_waits_and_a_newer_one_replaces_the_waiting_one() {
+        let queue = ComputeQueue::default();
+        assert!(matches!(queue.enter(), Entered::Runs));
+        let mut second = queue.enter();
+        assert_eq!(turn_of(&mut second), None);
+        let mut third = queue.enter();
+        assert_eq!(turn_of(&mut second), Some(Turn::Replaced));
+        assert_eq!(turn_of(&mut third), None);
+        queue.release();
+        assert_eq!(turn_of(&mut third), Some(Turn::Run));
+        queue.release();
+        assert!(matches!(queue.enter(), Entered::Runs));
+    }
+
+    // A waiting request that is cancelled leaves the pending slot, so the
+    // running request's end runs none; one cancelled after its turn came hands
+    // the turn on to the request that waits after it.
+    #[test]
+    fn a_cancelled_waiting_request_leaves_the_slot_or_hands_on_its_turn() {
+        let queue = ComputeQueue::default();
+        assert!(matches!(queue.enter(), Entered::Runs));
+        let Entered::Waits { ticket, mut turn } = queue.enter() else {
+            panic!("a request waits while one runs")
+        };
+        queue.leave(ticket, &mut turn);
+        queue.release();
+        assert!(matches!(queue.enter(), Entered::Runs));
+        let Entered::Waits { ticket, mut turn } = queue.enter() else {
+            panic!("a request waits while one runs")
+        };
+        queue.release();
+        let mut next = queue.enter();
+        queue.leave(ticket, &mut turn);
+        assert_eq!(turn_of(&mut next), Some(Turn::Run));
     }
 }

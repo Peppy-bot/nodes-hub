@@ -200,21 +200,34 @@ navigate_to_pose is the navigation of one pose, which no step drops.
 ### A path
 
 A compute_path (`compute.rs`) is checked as a navigate_through_poses is, up to and including the
-silences, its `start`, when given, as one more pose, and is planned when it is accepted, on a task
-of its own: beside the goal in flight, which it does not replace, and beside other requests. It
-plans with the navigation's planner (`planning.rs`), from its `start`, or with none from where the
-base stood at the drive_states of the acceptance, through its poses, on a copy of what the grid of
-the floor holds on the square of `grid.side_m` centered on the base there; a request in `map` plans
-as a navigation in map does, with that copy's obstacles. It moves no base and leaves the grid where
-it stands. Its result is the path's poses in the frame it runs in, `map` or `odom`, and the path's
-length. A plan the planner refuses fails the request with the plan's kind, naming the pose. Before
-it answers, a request fails with `resource_unavailable` when the base's odometry started over, and
-one in `map` with `not_localized` when the base stopped being localized or the loaded map changed. A
-cancel ends it cancelled, with a path of no pose. Nav2's planner server creates one action server
-per action (nav2_planner src/planner_server.cpp:129, :137), each of which holds one request in
-flight and one pending, which a newer request ends (nav2_ros_common
-include/nav2_ros_common/simple_action_server.hpp:226-236, `handle_accepted`); the navigator plans
-each request it accepts.
+silences, its `start`, when given, as one more pose, and is planned on a task of its own, beside the
+goal in flight, which it does not replace. One request plans at a time and one waits, as Nav2's
+planner server holds the goals of its action (nav2_ros_common
+include/nav2_ros_common/simple_action_server.hpp:221-257, `handle_accepted`, and :288-294, `work`):
+a request accepted while another plans waits, and plans once the plan of the one before it has ended
+(nav2_planner src/planner_server.cpp:386); one accepted while another waits replaces the waiting
+one, which ends cancelled, with a path of no pose and a reason that names the newer request, as a
+goal that a new goal replaces ends, where Nav2 terminates the replaced goal
+(simple_action_server.hpp:229-234), aborting it with an empty result (:646). It plans with the
+navigation's planner (`planning.rs`), from its `start`, or with none from where the base stood at
+the drive_states of the acceptance, through its poses, on a copy of what the grid of the floor holds
+on the square of `grid.side_m` centered on the base there as its plan starts; a request in `map`
+plans as a navigation in map does, with that copy's obstacles. It moves no base and leaves the grid
+where it stands. Its result is the path's poses in the frame it runs in, `map` or `odom`, and the
+path's length. A plan the planner refuses fails the request with the plan's kind, naming the pose.
+Before it answers, a request fails with `resource_unavailable` when the base's odometry started
+over, and one in `map` with `not_localized` when the base stopped being localized or the loaded map
+changed. A cancel ends it cancelled at once, with a path of no pose; the search of a cancelled
+request that plans ends at its next check of the cancel, once every
+`planner.terminal_checking_interval` iterations (Smac 2D's, nav2_smac_planner
+include/nav2_smac_planner/a_star_impl.hpp:386-387), and the waiting request then plans. A cancel
+ends only the request it names, where Nav2's planner server, while a goal waits, reads that goal's
+cancel as the running goal's (simple_action_server.hpp:473-489). A navigation's plan that its
+navigation forgets as it ends is cancelled the same way, as Nav2's tree halts
+ComputePathThroughPoses when its navigation ends, which cancels the node's goal (nav2_behavior_tree
+include/nav2_behavior_tree/bt_action_node.hpp:398-399); where a new navigation replaces a running
+one, Nav2's tree, preempted, lets the running plan's search run on and takes its path, and here the
+new navigation plans afresh.
 
 A follow_path follows its poses as its path (`following.rs`'s `PathFollow`) with the navigation's
 follow, in Nav2's controller server's order, and with no plan, no retry and no recovery, as Nav2's
@@ -282,10 +295,11 @@ navigation with plans run in the test, the kept path's checked poses and its nea
 path out and back, the feedback along the path, the search window each route's feedback reads, a
 follow_path of one pose, the drop of passed poses and the plan it forces, the follow of a caller's
 path and each of its endings, the words of a plan's failures for a goal and for a request, the copy
-of the grid a compute_path plans on and each of its endings, the gated planner, the lockstep's start
-gate and the order of its reports, the turns, the straight drives and the moves, the follow, the
-grid's marks, clearing and centering, the sensors' pairing and refusals, a depth frame and a scan
-placed by the tree (a scan swept while the base turns, clockwise and counterclockwise),
+of the grid a compute_path plans on and each of its endings, the compute_path that runs, the one
+that waits and the one that replaces it, a plan that is cancelled, the gated planner, the lockstep's
+start gate and the order of its reports, the turns, the straight drives and the moves, the follow,
+the grid's marks, clearing and centering, the sensors' pairing and refusals, a depth frame and a
+scan placed by the tree (a scan swept while the base turns, clockwise and counterclockwise),
 describe_base's parse and wait, a map's grids, the placement of map_poses and the causes of a step
 in map in order, the plan's lattice, and the map checks of a goal over drawn map states.
 
@@ -318,11 +332,12 @@ the loaded map, a start_mapping, a remove_map and scans that stop matching, and 
 that leaves the navigation running. For navigate_through_poses, compute_path and follow_path they
 cover a follow of a computed path that measures as a navigation's first path, to the bit, for one
 pose and for several; a computed path's start, end, frame, timestamp and length, its answer beside a
-running navigation, a robot stop and a second request, its plan failures, its refusals and its
-endings before it answers; the poses a navigation through poses drops and counts, its failures
-naming a pose by its place, its retries and recoveries, its speed cap and its rest at the last pose
-alone, and route (a), out to a pose and back, where the base turns back short of the far pose as
-Nav2's path handler does; a follow_path to its last pose, from the pose nearest the base, at the
-pose spacing and past it, into a box and from a base in collision, in map, and its endings; and each
-member's refusals of an empty list, a pose off the grid, a pose that is not finite and poses in map
-with no map loaded.
+running navigation and a robot stop, a second request that waits for the first plan's end, a third
+that replaces the waiting one, a cancel of the running one whose search ends at the cancel and that
+hands its turn on, its plan failures, its refusals and its endings before it answers; the poses a
+navigation through poses drops and counts, its failures naming a pose by its place, its retries and
+recoveries, its speed cap and its rest at the last pose alone, and route (a), out to a pose and
+back, where the base turns back short of the far pose as Nav2's path handler does; a follow_path to
+its last pose, from the pose nearest the base, at the pose spacing and past it, into a box and from
+a base in collision, in map, and its endings; and each member's refusals of an empty list, a pose
+off the grid, a pose that is not finite and poses in map with no map loaded.

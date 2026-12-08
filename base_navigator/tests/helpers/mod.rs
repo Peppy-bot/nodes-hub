@@ -814,6 +814,14 @@ impl World {
             .asked()
     }
 
+    /// How many of the node's held plans ended at their cancel.
+    pub fn plans_cancelled(&self) -> usize {
+        self.gate
+            .as_ref()
+            .expect("the node's plans are held")
+            .cancelled()
+    }
+
     /// Wait until the node asked `count` plans of its held planner.
     pub async fn until_plans_asked(&self, count: usize) {
         let gate = self.gate.as_ref().expect("the node's plans are held");

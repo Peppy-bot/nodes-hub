@@ -1368,6 +1368,7 @@ mod tests {
             &request.goals,
             request.first_place,
             &config().planner,
+            &planning::PlanCancel::default(),
         );
         PlanDone {
             id: request.id,

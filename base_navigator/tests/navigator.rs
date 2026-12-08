@@ -4596,32 +4596,106 @@ async fn load_map_during_a_compute_path_in_map_fails_not_localized() {
     rig.shutdown().await;
 }
 
-// Two compute_paths run side by side: both are accepted, and the planner
-// counts both plans asked before it lets either run; two permits then answer
-// each with its own path.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_compute_paths_run_side_by_side() {
-    let mut rig = Rig::start_held(Scene::open()).await;
-    rig.ready().await;
-    let ends = [[1.0, 0.5], [1.0, -0.5]];
+/// The compute_paths sent to the ends `ends`, each accepted, in their order.
+async fn computes_to(rig: &mut Rig, ends: &[[f64; 2]]) -> Vec<outcome::compute_path::Sent> {
     let mut sent = Vec::new();
-    for [x, y] in ends {
+    for &[x, y] in ends {
         let request = rig
             .send_compute(&path_through(&[floor_pose(x, y, 0.0)]))
             .await;
         assert!(request.accepted, "{:?}", request.refusal);
         sent.push(request);
     }
-    rig.world.until_plans_asked(ends.len()).await;
-    rig.world.release_plans(ends.len());
-    for (request, [x, y]) in sent.iter().zip(ends) {
-        let result = outcome::compute_path::result_of(request).await;
-        let data = outcome::compute_path::completed(&result);
-        assert_eq!(last_position(data), [x, y, 0.0], "{data:?}");
-    }
+    sent
+}
+
+/// Asserts that `request` completed with a path to `end`.
+async fn completed_to(request: &outcome::compute_path::Sent, [x, y]: [f64; 2]) {
+    let result = outcome::compute_path::result_of(request).await;
+    let data = outcome::compute_path::completed(&result);
+    assert_eq!(last_position(data), [x, y, 0.0], "{data:?}");
+}
+
+// A compute_path that arrives while one runs waits in the pending slot, as
+// Nav2's planner server holds a second goal of its action
+// (simple_action_server.hpp:226-236): the planner is asked for the first plan
+// alone, and for the second once the first plan ends; each answers its own
+// path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_waits_while_one_runs_and_runs_once_its_plan_ends() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.ready().await;
+    let ends = [[1.0, 0.5], [1.0, -0.5]];
+    let sent = computes_to(&mut rig, &ends).await;
+    rig.world.until_plans_asked(1).await;
+    assert_eq!(rig.world.plans_asked(), 1, "the second request waits");
+    rig.world.release_plans(1);
+    completed_to(&sent[0], ends[0]).await;
+    rig.world.until_plans_asked(2).await;
+    rig.world.release_plans(1);
+    completed_to(&sent[1], ends[1]).await;
     rig.shutdown().await;
 }
 
+// A compute_path that finds the pending slot taken replaces the request
+// there, which ends cancelled with a reason that names the newer request, as
+// Nav2's planner server terminates the goal it replaces
+// (simple_action_server.hpp:229-234); the newer request runs once the running
+// request's plan ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_third_compute_path_replaces_the_waiting_one() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.ready().await;
+    let ends = [[1.0, 0.5], [1.0, -0.5], [1.5, 0.0]];
+    let sent = computes_to(&mut rig, &ends).await;
+    let result = outcome::compute_path::result_of(&sent[1]).await;
+    let (reason, data) = outcome::compute_path::cancelled(&result);
+    assert!(
+        reason.contains("a newer compute_path replaced it"),
+        "{reason}"
+    );
+    assert!(data.poses.is_empty(), "{data:?}");
+    rig.world.until_plans_asked(1).await;
+    rig.world.release_plans(1);
+    completed_to(&sent[0], ends[0]).await;
+    rig.world.until_plans_asked(2).await;
+    rig.world.release_plans(1);
+    completed_to(&sent[2], ends[2]).await;
+    rig.shutdown().await;
+}
+
+// A cancel of the running compute_path answers at once, with its plan still
+// held; its search, released, ends at its first check of the cancel, and the
+// request in the pending slot then runs. The planner's count of plans ended
+// at their cancel reads the first plan's end before the second plan is
+// asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_running_compute_path_hands_its_turn_on_once_its_plan_ends() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.ready().await;
+    let ends = [[1.0, 0.5], [1.0, -0.5]];
+    let sent = computes_to(&mut rig, &ends).await;
+    rig.world.until_plans_asked(1).await;
+    outcome::compute_path::cancel(&sent[0]).await;
+    let result = outcome::compute_path::result_of(&sent[0]).await;
+    outcome::compute_path::cancelled(&result);
+    assert_eq!(rig.world.plans_asked(), 1, "the second request waits");
+    rig.world.release_plans(1);
+    rig.world.until_plans_asked(2).await;
+    assert_eq!(
+        rig.world.plans_cancelled(),
+        1,
+        "the first search ended at its cancel"
+    );
+    rig.world.release_plans(1);
+    completed_to(&sent[1], ends[1]).await;
+    assert_eq!(
+        rig.world.plans_cancelled(),
+        1,
+        "the second search ran to its path"
+    );
+    rig.shutdown().await;
+}
 // base_navigation's checks: a compute_path in map while room_map's
 // set_initial_pose waits for its scan is refused with precondition_failed,
 // saying to send the request again once it answers.
