@@ -32,8 +32,9 @@ use peppygen::paired_topics::{
     leader_left_arm, leader_left_arm_pose, leader_left_gripper, leader_right_arm,
     leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper, right_arm, right_gripper,
 };
+use peppylib::messaging::PeerInfo;
 use peppylib::runtime::PeerPublisher;
-use peppylib::{Payload, TopicPublisher};
+use peppylib::{Payload, PeppyError, TopicPublisher};
 use robot_description::PerArm;
 use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
@@ -116,18 +117,39 @@ impl Wire for TopicPublisher {
 
 impl Wire for PeerPublisher {
     /// Publishes `payload` to each pair the slot holds, each with
-    /// `publish_to`; a pair that fails leaves the others their message, and
-    /// the first failure is the answer.
+    /// `publish_to` ([`to_each_pair`]).
     async fn publish(&self, payload: Payload) -> peppygen::Result<()> {
-        let mut first_failure = Ok(());
-        for peer in self.peers() {
-            let sent = self.publish_to(&peer, payload.clone()).await;
-            if first_failure.is_ok() {
-                first_failure = sent;
+        to_each_pair(self.peers(), |peer| {
+            let payload = payload.clone();
+            async move { self.publish_to(&peer, payload).await }
+        })
+        .await
+    }
+}
+
+/// Sends to each of `peers` with `send`, in their order: a pair that fails
+/// leaves the others their message, and the first failure is the answer. A
+/// pair that left the slot after `peers` was read (`PeerNotPaired`) is sent
+/// nothing and is no failure.
+async fn to_each_pair<Sending>(
+    peers: Vec<PeerInfo>,
+    mut send: impl FnMut(PeerInfo) -> Sending,
+) -> peppygen::Result<()>
+where
+    Sending: Future<Output = peppygen::Result<()>>,
+{
+    let mut first_failure = Ok(());
+    for peer in peers {
+        match send(peer).await {
+            Ok(()) | Err(PeppyError::PeerNotPaired { .. }) => {}
+            Err(failure) => {
+                if first_failure.is_ok() {
+                    first_failure = Err(failure);
+                }
             }
         }
-        first_failure
     }
+    first_failure
 }
 
 /// One outbound slot: its declared publisher on its wire `W`, that slot's
@@ -536,4 +558,143 @@ async fn declare<W>(
     declaring
         .await
         .inspect_err(|e| error!("declare {what} publisher: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::future::ready;
+    use std::time::Duration;
+
+    use peppygen::mock::pairings::leader_left_arm_pose::{
+        LINK_ID, Mock, PAIRING_NAME, PAIRING_TAG, peer_info_for,
+    };
+    use peppylib::config::QoSProfile;
+    use peppylib::messaging::{PeerMember, PeerSetState, SenderTarget};
+    use peppylib::runtime::declare_peer_publisher_with_watch;
+    use peppylib::testing::{EphemeralRouter, STANDALONE_CORE_NODE};
+    use tokio::sync::watch;
+
+    /// How long a test waits for a message to reach a mock pair before it
+    /// sends again, a best-effort stream dropping one now and then.
+    const READ_WINDOW: Duration = Duration::from_millis(200);
+
+    /// How long a test waits for a mock pair to receive anything at all.
+    const DEADLINE: Duration = Duration::from_secs(60);
+
+    /// A pair of the left arm's pose slot whose mock runs as `instance_id`.
+    fn member(instance_id: &str) -> PeerMember {
+        PeerMember {
+            info: peer_info_for(instance_id),
+            copy: None,
+        }
+    }
+
+    // Each pair is sent to in its order, whatever came of the pairs before
+    // it: a pair that left the slot is no failure, and the first failure is
+    // the answer.
+    #[tokio::test]
+    async fn each_pair_is_sent_to_and_the_first_failure_is_the_answer() {
+        let pairs = ["left", "closed", "not_ready", "live"].map(peer_info_for);
+        let mut sent_to = Vec::new();
+        let answer = to_each_pair(pairs.to_vec(), |peer| {
+            let instance = peer.producer.instance_id.clone();
+            sent_to.push(instance.clone());
+            ready(match instance.as_str() {
+                "left" => Err(PeppyError::PeerNotPaired {
+                    link_id: LINK_ID.to_owned(),
+                    peer: instance,
+                }),
+                "closed" => Err(PeppyError::PairingSlotClosed),
+                "not_ready" => Err(PeppyError::ClockNotReady),
+                _ => Ok(()),
+            })
+        })
+        .await;
+        assert_eq!(sent_to, ["left", "closed", "not_ready", "live"]);
+        assert!(
+            matches!(answer, Err(PeppyError::PairingSlotClosed)),
+            "{answer:?}"
+        );
+    }
+
+    /// Sends with `send` until `mock` reads a pose_states, at most
+    /// [`DEADLINE`], each send answering `Ok`.
+    async fn send_until_read<Sending>(
+        mock: &mut Mock,
+        mut send: impl FnMut() -> Sending,
+    ) -> peppygen::Result<()>
+    where
+        Sending: Future<Output = peppygen::Result<()>>,
+    {
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            send().await?;
+            if let Ok(read) = tokio::time::timeout(READ_WINDOW, mock.pose_states.next()).await {
+                read?.expect("the pose_states subscription is open");
+                return Ok(());
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no pose_states reached the mock before the deadline"
+            );
+        }
+    }
+
+    // A state on a slot of several pairs reaches every pair the slot holds,
+    // and a pair that left the slot after its pairs were read is sent nothing
+    // and fails nothing, the pairs that remain still reached. The slot's
+    // pairs are driven through `declare_peer_publisher_with_watch`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_state_reaches_every_pair_and_a_pair_that_left_fails_nothing() -> peppygen::Result<()>
+    {
+        let router = EphemeralRouter::start().await?;
+        let node = "backbone_under_test";
+        let mut alpha = Mock::start_as(&router, "alpha", node).await?;
+        let mut bravo = Mock::start_as(&router, "bravo", node).await?;
+        let (slot, pairs) =
+            watch::channel(PeerSetState::seeded(vec![member("alpha"), member("bravo")]));
+        let publisher = declare_peer_publisher_with_watch(
+            router.connect().await?,
+            STANDALONE_CORE_NODE.to_owned(),
+            node.to_owned(),
+            LINK_ID.to_owned(),
+            pairs,
+            SenderTarget::pairing(PAIRING_NAME, PAIRING_TAG)?,
+            leader_left_arm_pose::pose_states::TOPIC_NAME.to_owned(),
+            QoSProfile::SensorData,
+        );
+        let state = || {
+            leader_left_arm_pose::pose_states::build_message(
+                "base_link".to_owned(),
+                SystemTime::UNIX_EPOCH,
+                [0.4, -0.1, 0.3],
+                [0.0, 0.0, 0.0, 1.0],
+            )
+        };
+        let (publisher, state) = (&publisher, &state);
+        for mock in [&mut alpha, &mut bravo] {
+            send_until_read(
+                mock,
+                || async move { Wire::publish(publisher, state()?).await },
+            )
+            .await?;
+        }
+
+        slot.send_replace(PeerSetState {
+            sequence: 1,
+            members: vec![member("alpha")],
+        });
+        let read_before_the_leave = &[peer_info_for("bravo"), peer_info_for("alpha")];
+        send_until_read(&mut alpha, || async move {
+            let payload = state()?;
+            to_each_pair(read_before_the_leave.to_vec(), |peer| {
+                let payload = payload.clone();
+                async move { publisher.publish_to(&peer, payload).await }
+            })
+            .await
+        })
+        .await
+    }
 }
