@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use control_core::geometry::pose_arrays;
+use control_core::test_support::{keep_the_log, logged_with};
 use peppygen::exposed_actions::limb_motion::execute_joint_path::{
     GoalArmsItem, GoalArmsItemWaypointsItem,
 };
@@ -40,7 +41,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 mod helpers;
 use helpers::MODEL;
 use helpers::fixtures::{contract_pose, description, posture};
-use helpers::log::{keep_the_log, logged};
 use helpers::params::params;
 use robot_description::states;
 
@@ -1779,7 +1779,7 @@ async fn a_pose_leader_holds_the_robot_against_a_joint_leader_until_it_falls_sil
     use peppygen::mock::pairings::leader_left_arm::{MOCK_CORE_NODE, MOCK_INSTANCE_ID};
     use peppygen::paired_topics::leader_right_arm_pose::pose_setpoints;
 
-    keep_the_log();
+    keep_the_log("openarm_backbone", tracing::Level::WARN);
     let (mut harness, mocks) = start_ready_vacant_with(
         Config {
             parameters: Some(params()),
@@ -1871,7 +1871,7 @@ async fn a_pose_leader_holds_the_robot_against_a_joint_leader_until_it_falls_sil
         "upstream joint_setpoints: dropping left_arm message of \
          {MOCK_CORE_NODE}/{MOCK_INSTANCE_ID} while another leader holds the robot"
     );
-    while !logged(&dropped) {
+    while logged_with(&[&dropped]).is_empty() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "no drop of the joint leader's setpoints logged before the deadline"
