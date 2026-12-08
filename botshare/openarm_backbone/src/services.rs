@@ -210,7 +210,9 @@ mod tests {
 
     // A stop that the coordination loop takes and answers and the base's loop is
     // not running to take fails naming the base's loop, and the coordination
-    // loop runs its stop.
+    // loop runs its stop. The coordination loop answers as soon as it runs, so
+    // the stop waits for it up to node_test_support's ANSWER_BUDGET, the bound
+    // of a test that fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_that_the_bases_loop_does_not_take_fails_naming_it() {
         let (base, _) = mpsc::channel(1);
@@ -227,7 +229,7 @@ mod tests {
             stop_moves(
                 &loops,
                 "the operator asked".to_string(),
-                Duration::from_secs(1)
+                node_test_support::ANSWER_BUDGET
             ),
             Err(format!("the {BASE_LOOP} is not running"))
         );
