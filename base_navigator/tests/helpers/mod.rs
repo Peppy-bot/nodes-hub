@@ -1,5 +1,5 @@
 //! The rig the navigator's harness tests drive, through the node's wire
-//! alone: drive_link's pair, the four actions and clear_grid, and the
+//! alone: drive_link's pair, base_navigation's actions and clear_grid, and the
 //! simulated clock the test ticks. The node boots in-process, its plans
 //! starting at once or each held until the test lets it start
 //! (`base_navigator::setup_with`). The base is played by a mock of
@@ -32,7 +32,9 @@
 //! goal's feedback of that step, or the end of its feedback, which the node
 //! gives at the step that ends the goal. A goal in map waits, the clock
 //! standing still, for the fake room_map's answer of get_map_state
-//! ([`Rig::send_stepping`]).
+//! ([`Rig::send_stepping`]). A compute_path the node accepts passes no start
+//! gate and is no goal in flight: the node plans it on a task of its own
+//! ([`Rig::send_compute`]).
 //! The node stamps each setpoint with its step's time, and the rig keeps each
 //! by its stamp. The base commands a setpoint from the step after it arrives,
 //! and the rig waits for the setpoint of each step whose report says it
@@ -77,9 +79,11 @@ use peppygen::consumed_services::base_state::describe_base::{
 use peppygen::consumed_services::geometry::get_depth_to_color_extrinsics::ResponseDataDepthToColor;
 use peppygen::consumed_topics::cameras::depth_stream::{self, MessageHeader};
 use peppygen::consumed_topics::lidars::scan_stream;
+use peppygen::exposed_actions::base_navigation::compute_path::GoalStart;
 use peppygen::exposed_actions::base_navigation::navigate_to_pose::GoalTarget;
 use peppygen::fixtures::exposed_actions::base_navigation::{
-    back_up, drive_on_heading, navigate_to_pose, spin,
+    back_up, compute_path, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose,
+    spin,
 };
 use peppygen::fixtures::exposed_services::base_navigation::clear_grid;
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
@@ -329,8 +333,8 @@ pub const ANSWER_BUDGET: Duration = Duration::from_secs(30);
 /// How many steps the rig takes while it waits on the node: for the node to
 /// know the base and every sensor, to log a message or to refuse a goal as a
 /// test expects, a bound on a test that fails, never a pass condition; for the
-/// node's answer of a goal, the steps after which the clock stands still until
-/// the node answers ([`World::answer_stepping`]).
+/// node's answer of a goal or a request, the steps after which the clock
+/// stands still until the node answers ([`World::answered_stepping`]).
 pub const READY_STEPS: usize = 100;
 
 /// How many steps a drive takes at most before a test calls it stuck: 60 s of
@@ -469,6 +473,86 @@ pub fn goal(x: f64, y: f64) -> navigate_to_pose::GoalRequestData {
     }
 }
 
+/// A pose of a request's or a result's `poses`: its position and its
+/// orientation.
+pub type PoseRecord = ([f64; 3], [f64; 4]);
+
+/// The pose at (`x`, `y`) on the floor, heading `yaw`.
+pub fn floor_pose(x: f64, y: f64, yaw: f64) -> PoseRecord {
+    ([x, y, 0.0], quaternion_of_yaw(yaw))
+}
+
+/// `$poses` as the poses of a request of `$action`, written once here because
+/// the generated module of each action that takes `poses` carries its own
+/// type with identical fields.
+macro_rules! poses_of {
+    ($action:ident, $poses:expr) => {
+        $poses
+            .iter()
+            .map(|&(position, orientation)| {
+                peppygen::exposed_actions::base_navigation::$action::GoalPosesItem {
+                    position,
+                    orientation,
+                }
+            })
+            .collect()
+    };
+}
+
+/// A navigation through `poses` in odom at the latest time, within 0.1 m and
+/// 0.2 rad of the last, at the base's top speed.
+pub fn through(poses: &[PoseRecord]) -> navigate_through_poses::GoalRequestData {
+    navigate_through_poses::GoalRequestData {
+        frame: Some(ODOMETRY_FRAME.to_string()),
+        timestamp: None,
+        poses: poses_of!(navigate_through_poses, poses),
+        position_tolerance_m: 0.1,
+        orientation_tolerance_rad: 0.2,
+        max_speed_m_s: 0.0,
+    }
+}
+
+/// A follow of the path `poses` in `frame` at `timestamp`, as a compute_path's
+/// result gives the three, within 0.1 m and 0.2 rad of the last pose, at the
+/// base's top speed.
+pub fn path_goal(
+    frame: Option<&str>,
+    timestamp: Option<SystemTime>,
+    poses: &[PoseRecord],
+) -> follow_path::GoalRequestData {
+    follow_path::GoalRequestData {
+        frame: frame.map(str::to_string),
+        timestamp,
+        poses: poses_of!(follow_path, poses),
+        position_tolerance_m: 0.1,
+        orientation_tolerance_rad: 0.2,
+        max_speed_m_s: 0.0,
+    }
+}
+
+/// A compute_path through `poses` in odom at the latest time, from where the
+/// base stands.
+pub fn path_through(poses: &[PoseRecord]) -> compute_path::GoalRequestData {
+    compute_path::GoalRequestData {
+        frame: Some(ODOMETRY_FRAME.to_string()),
+        timestamp: None,
+        poses: poses_of!(compute_path, poses),
+        start: None,
+    }
+}
+
+/// A compute_path through `poses` in odom at the latest time, from `start`.
+pub fn path_from(start: PoseRecord, poses: &[PoseRecord]) -> compute_path::GoalRequestData {
+    let (position, orientation) = start;
+    compute_path::GoalRequestData {
+        start: Some(GoalStart {
+            position,
+            orientation,
+        }),
+        ..path_through(poses)
+    }
+}
+
 /// A spin of `angle_rad`, within `timeout_s` (0: no bound).
 pub fn spin_by(angle_rad: f64, timeout_s: f64) -> spin::GoalRequestData {
     spin::GoalRequestData {
@@ -525,6 +609,8 @@ pub fn turns_in_place(setpoint: &Setpoint) -> bool {
 #[derive(Clone, Debug)]
 pub enum Feedback {
     Navigate(navigate_to_pose::Feedback),
+    NavigateThroughPoses(navigate_through_poses::Feedback),
+    FollowPath(follow_path::Feedback),
     Spin(spin::Feedback),
     DriveOnHeading(drive_on_heading::Feedback),
     BackUp(back_up::Feedback),
@@ -549,6 +635,32 @@ impl StepSeen {
             _ => None,
         }
     }
+
+    /// The feedback of the navigation through poses in flight at this step.
+    pub fn through_poses(&self) -> Option<&navigate_through_poses::Feedback> {
+        match &self.feedback {
+            Some(Feedback::NavigateThroughPoses(feedback)) => Some(feedback),
+            _ => None,
+        }
+    }
+
+    /// The feedback of the follow_path in flight at this step.
+    pub fn path_follow(&self) -> Option<&follow_path::Feedback> {
+        match &self.feedback {
+            Some(Feedback::FollowPath(feedback)) => Some(feedback),
+            _ => None,
+        }
+    }
+
+    /// The recoveries of the navigation in flight at this step, to a pose or
+    /// through poses.
+    pub fn recoveries(&self) -> Option<u32> {
+        match &self.feedback {
+            Some(Feedback::Navigate(feedback)) => Some(feedback.recoveries),
+            Some(Feedback::NavigateThroughPoses(feedback)) => Some(feedback.recoveries),
+            _ => None,
+        }
+    }
 }
 
 /// The handle of a goal the rig sent, which the rig and the test share.
@@ -565,6 +677,8 @@ pub struct Goal<H, F> {
 /// The goal in flight, by its action, whose feedback each step reads.
 enum InFlight {
     Navigate(Shared<navigate_to_pose::GoalHandle>),
+    NavigateThroughPoses(Shared<navigate_through_poses::GoalHandle>),
+    FollowPath(Shared<follow_path::GoalHandle>),
     Spin(Shared<spin::GoalHandle>),
     DriveOnHeading(Shared<drive_on_heading::GoalHandle>),
     BackUp(Shared<back_up::GoalHandle>),
@@ -572,8 +686,8 @@ enum InFlight {
 
 /// The feedback of the next step of the goal of `$handle`, `$variant` of
 /// [`Feedback`], or none once the node ended the goal's feedback. Written
-/// once here because the four generated handles carry distinct types with an
-/// identical surface.
+/// once here because the generated handles of the actions that give feedback
+/// carry distinct types with an identical surface.
 macro_rules! next_step {
     ($handle:expr, $variant:ident) => {{
         let next = $handle.lock().await.on_next_feedback().await;
@@ -590,6 +704,8 @@ impl InFlight {
     async fn next_step(&self) -> Option<Feedback> {
         match self {
             Self::Navigate(handle) => next_step!(handle, Navigate),
+            Self::NavigateThroughPoses(handle) => next_step!(handle, NavigateThroughPoses),
+            Self::FollowPath(handle) => next_step!(handle, FollowPath),
             Self::Spin(handle) => next_step!(handle, Spin),
             Self::DriveOnHeading(handle) => next_step!(handle, DriveOnHeading),
             Self::BackUp(handle) => next_step!(handle, BackUp),
@@ -696,6 +812,21 @@ impl World {
             .as_ref()
             .expect("the node's plans are held")
             .asked()
+    }
+
+    /// How many of the node's held plans ended at their cancel.
+    pub fn plans_cancelled(&self) -> usize {
+        self.gate
+            .as_ref()
+            .expect("the node's plans are held")
+            .cancelled()
+    }
+
+    /// Wait until the node asked `count` plans of its held planner.
+    pub async fn until_plans_asked(&self, count: usize) {
+        let gate = self.gate.as_ref().expect("the node's plans are held");
+        let asked = gate.asked_reaches(count);
+        within(format!("{count} plans asked of the planner"), asked).await;
     }
 
     /// The node's clock reading at the rig's time `rig_ns`.
@@ -1247,8 +1378,8 @@ pub struct Rig {
     pub world: World,
 }
 
-/// The senders of goals to an action, written once here because the four
-/// generated action modules carry distinct types with an identical surface.
+/// The senders of goals to an action, written once here because each
+/// action's generated module carries distinct types with an identical surface.
 /// [`sender!`] sends a goal now, with the clock standing still; a goal the
 /// node accepts is the goal in flight, its `$variant` of [`InFlight`], once
 /// the control loop took it ([`World::sent`]).
@@ -1294,10 +1425,33 @@ macro_rules! ready_sender {
     };
 }
 
-/// A goal's answer as the rig keeps it, written once here because the four
-/// generated handles carry distinct types with an identical surface: the
-/// handle shared with the test, and, once the node accepted the goal, the
-/// goal in flight.
+/// A sender of goals to `$action` that steps the rig while the node has not
+/// answered, `$frame` reading the frame of the goal's poses; a goal the node
+/// accepts is the goal in flight, its `$variant` of [`InFlight`].
+macro_rules! stepping_sender {
+    ($send_stepping:ident, $action:ident, $variant:ident, $frame:expr) => {
+        /// Send `goal`, stepping the rig while the node has not answered
+        /// ([`World::answered_in_room`]).
+        pub async fn $send_stepping(
+            &mut self,
+            goal: &$action::GoalRequestData,
+        ) -> Goal<$action::GoalHandle, $action::Failure> {
+            let frame: fn(&$action::GoalRequestData) -> Option<&str> = $frame;
+            let in_map = frame(goal) == Some(MAP_FRAME);
+            let sent = $action::send_goal(&self.harness, goal, FEEDBACK_KEPT, ANSWER_BUDGET);
+            let handle = self
+                .world
+                .answered_in_room(&self.harness.clock, stringify!($action), in_map, sent)
+                .await;
+            self.world.sent(handle, InFlight::$variant).await
+        }
+    };
+}
+
+/// A goal's answer as the rig keeps it, written once here because each
+/// action's generated handle carries a distinct type with an identical
+/// surface: whether the node accepted it, the failure it refused it with, and
+/// the handle shared with the test.
 macro_rules! sent {
     ($($action:ident),+) => {
         $(
@@ -1314,22 +1468,28 @@ macro_rules! sent {
     };
 }
 
-sent!(navigate_to_pose, spin, drive_on_heading, back_up);
+sent!(
+    navigate_to_pose,
+    navigate_through_poses,
+    follow_path,
+    compute_path,
+    spin,
+    drive_on_heading,
+    back_up
+);
 
 impl World {
-    /// The node's answer of `sent`, a navigation sent to it, as [`World::sent`]
-    /// keeps it: the rig steps while the node has not answered, so that a goal
-    /// whose checks wait on the node's clock is answered once the clock reaches
-    /// the end of the wait; after [`READY_STEPS`] steps, past every such wait,
-    /// the clock stands still until the node answers.
-    pub async fn answer_stepping<F>(
+    /// The node's answer of `sent`, a goal or a request of `action` sent to
+    /// it: the rig steps while the node has not answered, so that one whose
+    /// checks wait on the node's clock is answered once the clock reaches the
+    /// end of the wait; after [`READY_STEPS`] steps, past every such wait, the
+    /// clock stands still until the node answers.
+    async fn answered_stepping<H>(
         &mut self,
         clock: &MockClock,
-        mut sent: Pin<&mut F>,
-    ) -> Goal<navigate_to_pose::GoalHandle, navigate_to_pose::Failure>
-    where
-        F: Future<Output = peppygen::Result<navigate_to_pose::GoalHandle>>,
-    {
+        action: &str,
+        mut sent: Pin<&mut impl Future<Output = peppygen::Result<H>>>,
+    ) -> H {
         for _ in 0..READY_STEPS {
             let answered = tokio::select! {
                 biased;
@@ -1337,16 +1497,71 @@ impl World {
                 () = std::future::ready(()) => None,
             };
             if let Some(handle) = answered {
-                let handle = handle.expect("navigate_to_pose answers");
-                return self.sent(handle, InFlight::Navigate).await;
+                return handle.unwrap_or_else(|e| panic!("{action} answers: {e}"));
             }
             self.step(clock).await;
         }
-        let waited = format!("the node's answer of the goal after {READY_STEPS} steps");
-        let handle = within(waited, sent)
+        let waited = format!("the node's answer of the {action} after {READY_STEPS} steps");
+        within(waited, sent)
             .await
-            .expect("navigate_to_pose answers");
+            .unwrap_or_else(|e| panic!("{action} answers: {e}"))
+    }
+
+    /// The node's answer of `sent`, a navigation sent to it, as [`World::sent`]
+    /// keeps it, the rig stepping while the node has not answered
+    /// ([`World::answered_stepping`]).
+    pub async fn answer_stepping<F>(
+        &mut self,
+        clock: &MockClock,
+        sent: Pin<&mut F>,
+    ) -> Goal<navigate_to_pose::GoalHandle, navigate_to_pose::Failure>
+    where
+        F: Future<Output = peppygen::Result<navigate_to_pose::GoalHandle>>,
+    {
+        let handle = self
+            .answered_stepping(clock, "navigate_to_pose", sent)
+            .await;
         self.sent(handle, InFlight::Navigate).await
+    }
+
+    /// The node's answer of `sent`, a goal or a request of `action` that the
+    /// rig sends by this call, its poses in map when `in_map`. One in map
+    /// against a fake room_map that answers get_map_state first waits, the
+    /// clock standing still, until the fake answered an ask after the send, so
+    /// every map_poses of the steps arrives after the node asked, whatever the
+    /// host's speed. The rig then steps while the node has not answered
+    /// ([`World::answered_stepping`]).
+    async fn answered_in_room<H>(
+        &mut self,
+        clock: &MockClock,
+        action: &str,
+        in_map: bool,
+        sent: impl Future<Output = peppygen::Result<H>>,
+    ) -> H {
+        let room = self.room.as_ref().filter(|_| in_map);
+        let mut answered = room.filter(|room| room.answers()).map(|room| {
+            let mut answered = room.answered();
+            answered.borrow_and_update();
+            answered
+        });
+        tokio::pin!(sent);
+        if let Some(answered) = answered.as_mut() {
+            let waited = format!("the fake's answer of get_map_state, or the {action}'s");
+            let first = within(waited, async {
+                tokio::select! {
+                    handle = &mut sent => Some(handle),
+                    changed = answered.changed() => {
+                        changed.expect("the fake counts its answers while it lives");
+                        None
+                    }
+                }
+            })
+            .await;
+            if let Some(handle) = first {
+                return handle.unwrap_or_else(|e| panic!("{action} answers: {e}"));
+            }
+        }
+        self.answered_stepping(clock, action, sent).await
     }
 
     /// The goal of `handle`, which the node answered. A goal the node accepted
@@ -1658,44 +1873,68 @@ impl Rig {
     sender!(send_drive, drive_on_heading, DriveOnHeading);
     ready_sender!(send_drive_when_ready, send_drive, drive_on_heading);
     sender!(send_back_up, back_up, BackUp);
+    sender!(send_through, navigate_through_poses, NavigateThroughPoses);
+    ready_sender!(
+        send_through_when_ready,
+        send_through,
+        navigate_through_poses
+    );
+    sender!(send_path, follow_path, FollowPath);
+    ready_sender!(send_path_when_ready, send_path, follow_path);
 
-    /// Send `goal`, stepping the rig while the node has not answered: a goal
-    /// whose checks wait on the node's clock is answered once the clock reaches
-    /// the end of the wait. A goal in map against a fake room_map that answers
-    /// get_map_state first waits, the clock standing still, until the fake
-    /// answered an ask after the send, so every map_poses of the steps arrives
-    /// after the node asked, whatever the host's speed. The rig steps while the
-    /// node has not answered as [`World::answer_stepping`] does.
-    pub async fn send_stepping(
+    stepping_sender!(send_stepping, navigate_to_pose, Navigate, |goal| goal
+        .target
+        .frame
+        .as_deref());
+    stepping_sender!(
+        send_through_stepping,
+        navigate_through_poses,
+        NavigateThroughPoses,
+        |goal| goal.frame.as_deref()
+    );
+    stepping_sender!(send_path_stepping, follow_path, FollowPath, |goal| goal
+        .frame
+        .as_deref());
+
+    /// Send `request` to compute_path now; the clock stands still while the
+    /// node answers. The node plans a request it accepts on a task of its own:
+    /// it passes no start gate and is no goal in flight.
+    pub async fn send_compute(
+        &self,
+        request: &compute_path::GoalRequestData,
+    ) -> Goal<compute_path::GoalHandle, compute_path::Failure> {
+        let sent = compute_path::send_goal(&self.harness, request, FEEDBACK_KEPT, ANSWER_BUDGET);
+        let handle = within("compute_path", sent)
+            .await
+            .expect("compute_path answers");
+        Goal::from(handle)
+    }
+
+    /// [`Rig::send_compute`], stepping the rig while the node has not
+    /// answered, as [`Rig::send_stepping`] does for a goal: a request in map
+    /// waits first for the fake room_map's answer of get_map_state.
+    pub async fn send_compute_stepping(
         &mut self,
-        goal: &navigate_to_pose::GoalRequestData,
-    ) -> Goal<navigate_to_pose::GoalHandle, navigate_to_pose::Failure> {
-        let in_map = goal.target.frame.as_deref() == Some(MAP_FRAME);
-        let room = self.world.room.as_ref().filter(|_| in_map);
-        let mut answered = room.filter(|room| room.answers()).map(|room| {
-            let mut answered = room.answered();
-            answered.borrow_and_update();
-            answered
-        });
-        let sent = navigate_to_pose::send_goal(&self.harness, goal, FEEDBACK_KEPT, ANSWER_BUDGET);
-        tokio::pin!(sent);
-        if let Some(answered) = answered.as_mut() {
-            let first = within("the fake's answer of get_map_state, or the goal's", async {
-                tokio::select! {
-                    handle = &mut sent => Some(handle),
-                    changed = answered.changed() => {
-                        changed.expect("the fake counts its answers while it lives");
-                        None
-                    }
-                }
-            })
+        request: &compute_path::GoalRequestData,
+    ) -> Goal<compute_path::GoalHandle, compute_path::Failure> {
+        let in_map = request.frame.as_deref() == Some(MAP_FRAME);
+        let sent = compute_path::send_goal(&self.harness, request, FEEDBACK_KEPT, ANSWER_BUDGET);
+        let handle = self
+            .world
+            .answered_in_room(&self.harness.clock, "compute_path", in_map, sent)
             .await;
-            if let Some(handle) = first {
-                let handle = handle.expect("navigate_to_pose answers");
-                return self.world.sent(handle, InFlight::Navigate).await;
-            }
-        }
-        self.world.answer_stepping(&self.harness.clock, sent).await
+        Goal::from(handle)
+    }
+
+    /// The result of `request`, sent to compute_path now and accepted, the
+    /// rig standing while the node plans and answers.
+    pub async fn compute(
+        &self,
+        request: &compute_path::GoalRequestData,
+    ) -> compute_path::ResultResponse {
+        let sent = self.send_compute(request).await;
+        assert!(sent.accepted, "{:?}", sent.refusal);
+        outcome::compute_path::result_of(&sent).await
     }
 
     /// The failure `goal` is refused with now.
@@ -1849,11 +2088,11 @@ impl Rig {
 }
 
 /// One reading of the ending of a goal of the action `$action`, off its
-/// result, written once here because the four generated action modules carry
+/// result, written once here because each action's generated module carries
 /// distinct types with an identical surface.
 macro_rules! outcome {
     (result_of, $action:ident) => {
-        /// The result of `goal`, which has ended.
+        /// The result of `goal`, once it has ended.
         pub async fn result_of(goal: &Sent) -> $action::ResultResponse {
             let handle = goal.handle.lock().await;
             within("the goal's result", handle.get_result(ANSWER_BUDGET))
@@ -1915,6 +2154,9 @@ macro_rules! outcomes {
 /// The endings of each action's goals, each reading the tests take.
 pub mod outcome {
     outcomes!(navigate_to_pose: result_of, completed, failure, cancelled, cancel);
+    outcomes!(navigate_through_poses: result_of, completed, failure, cancelled);
+    outcomes!(follow_path: result_of, completed, failure, cancelled);
+    outcomes!(compute_path: result_of, completed, failure, cancelled, cancel);
     outcomes!(spin: result_of, completed, failure, cancelled, cancel);
     outcomes!(drive_on_heading: result_of, completed);
     outcomes!(back_up: result_of, completed);

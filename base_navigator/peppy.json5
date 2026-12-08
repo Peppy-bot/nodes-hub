@@ -5,10 +5,10 @@
     name: "base_navigator",
     tag: "v1",
     description: [
-      "Drives a robot's mobile base to a pose around what its 2-D lidars and depth cameras see, turns it in place, and drives it straight ahead or back clear of the same, as Nav2's NavigateToPose, Spin, DriveOnHeading and BackUp drive a base: it implements base_navigation on navigation_core and leads the base over drive_link.",
-      "The grid of the floor reads every depth camera of its cameras slot, an rgbd_camera bound with its camera_geometry under the same name, and every 2-D lidar of its lidars slot, a lidar_2d, each a sensor that sensor_mounts' describe_sensors names fixed to the base, one or more sensors in all. Every depth camera sees the floor: a reading's rays that read the floor deeper than max_step_down_m, within obstacle_max_range_m of the camera along the floor, mark a drop. A 2-D lidar marks what its scan plane meets, each ray from where the lidar stood at the ray's time, and sees the floor only where its rays cross the floor's plane, its rays there voting for a drop as a camera's do: a lidar whose scan plane is level marks no drop. It keeps the grid in the base's odometry frame, plans a navigation in odom on it with Smac 2D when the navigation starts and again at replan_rate_hz, follows the path with regulated pure pursuit, and slows and stops the base before an obstacle the grid or a sensor's newest reading holds.",
+      "Drives a robot's mobile base to a pose, or through poses in their order, around what its 2-D lidars and depth cameras see, follows a path a caller gives, plans the path of a navigation with nothing moved, turns the base in place, and drives it straight ahead or back clear of the same, as Nav2's NavigateToPose, NavigateThroughPoses, FollowPath, ComputePathToPose, ComputePathThroughPoses, Spin, DriveOnHeading and BackUp do: it implements base_navigation on navigation_core and leads the base over drive_link.",
+      "The grid of the floor reads every depth camera of its cameras slot, an rgbd_camera bound with its camera_geometry under the same name, and every 2-D lidar of its lidars slot, a lidar_2d, each a sensor that sensor_mounts' describe_sensors names fixed to the base, one or more sensors in all. Every depth camera sees the floor: a reading's rays that read the floor deeper than max_step_down_m, within obstacle_max_range_m of the camera along the floor, mark a drop. A 2-D lidar marks what its scan plane meets, each ray from where the lidar stood at the ray's time, and sees the floor only where its rays cross the floor's plane, its rays there voting for a drop as a camera's do: a lidar whose scan plane is level marks no drop. It keeps the grid in the base's odometry frame, plans a navigation in odom on it with Smac 2D when the navigation starts and again at replan_rate_hz, a navigate_through_poses at through_poses.replan_rate_hz, follows the path with regulated pure pursuit, and slows and stops the base before an obstacle the grid or a sensor's newest reading holds.",
       "It reads what the base is from base_state's describe_base, again at each start of the base's odometry, the odometry, the mode and whether the base follows it from drive_link's drive_states, and places each goal in odom or the robot frame, each depth frame and each scan by the robot's tree, which transforms and static_transforms fill.",
-      "A navigation whose target is in map runs in map on room_map's loaded map: it reads the map's grid from map_grids, the robot frame's place in it from map_poses, and the map state from get_map_state at each such goal. It plans such a navigation with Smac 2D over the loaded map's whole grid, its occupied cells and the grid of the floor's obstacles in one cost grid, and follows, stops and turns on the grid of the floor, which holds what the sensors see alone, as Nav2's local costmap holds no static layer; a kept path's poses beyond the grid of the floor are judged on the grid in map its plan ran on. With its room_map link vacant, no map is loaded.",
+      "A navigation whose target is in map, a follow_path whose path is in map and a compute_path whose poses are in map run in map on room_map's loaded map: the node reads the map's grid from map_grids, the robot frame's place in it from map_poses, and the map state from get_map_state at each such goal and request. It plans in map with Smac 2D over the loaded map's whole grid, its occupied cells and the grid of the floor's obstacles in one cost grid, and follows, stops and turns on the grid of the floor, which holds what the sensors see alone, as Nav2's local costmap holds no static layer; a kept path's poses beyond the grid of the floor are judged on the grid in map its plan ran on. With its room_map link vacant, no map is loaded.",
     ],
     implements: [
       { name: "base_navigation", tag: "v1", link_id: "base_navigation" },
@@ -23,10 +23,10 @@
         // base.
         { name: "sensor_mounts", tag: "v1", link_id: "sensor_mounts" },
         // The robot's tree of frames, bound to the publishers of odom's tree:
-        // it places each navigation's target at its timestamp, each depth
-        // frame by the frame its header names at its time, and each scan by
-        // the base's places at its first and its last ray. The navigator
-        // places map by room_map's map_poses.
+        // it places the poses of each goal and request at their timestamp,
+        // each depth frame by the frame its header names at its time, and
+        // each scan by the base's places at its first and its last ray. The
+        // navigator places map by room_map's map_poses.
         { name: "transforms", tag: "v1", link_id: "transforms", cardinality: "one_or_more" },
         // The depth cameras the grid reads: their depth frames (cameras)
         // and the lens and the offset that place each sample (geometry), one
@@ -37,10 +37,11 @@
         // lidars give the grid one sensor or more, each under a name of its
         // own; the setup refuses a launch that binds none.
         { name: "lidar_2d", tag: "v1", link_id: "lidars", cardinality: "zero_or_more" },
-        // The loaded map of a navigation whose target is in map: its grid
-        // (map_grids), the robot frame's place in it (map_poses), and the
-        // map state each such goal is checked against (get_map_state). A
-        // vacant link loads no map.
+        // The loaded map of a navigation, a follow_path or a compute_path
+        // whose poses are in map: its grid (map_grids), the robot frame's
+        // place in it (map_poses), and the map state each such goal or
+        // request is checked against (get_map_state). A vacant link loads no
+        // map.
         { name: "room_map", tag: "v1", link_id: "room_map", cardinality: "zero_or_one" },
       ],
       pairings: [
@@ -55,6 +56,9 @@
     actions: {
       exposes: [
         { link_id: "base_navigation", name: "navigate_to_pose" },
+        { link_id: "base_navigation", name: "navigate_through_poses" },
+        { link_id: "base_navigation", name: "compute_path" },
+        { link_id: "base_navigation", name: "follow_path" },
         { link_id: "base_navigation", name: "spin" },
         { link_id: "base_navigation", name: "drive_on_heading" },
         { link_id: "base_navigation", name: "back_up" },
@@ -133,6 +137,13 @@
       planner: {
         cost_travel_multiplier: "f64",
         max_iterations: "u32",
+        // How many iterations a search runs between two reads of its plan's
+        // cancel, 1 or more (Smac 2D's terminal_checking_interval,
+        // nav2_smac_planner include/nav2_smac_planner/
+        // smac_planner_2d_impl.hpp:83-84, read at a_star_impl.hpp:386-387): a
+        // cancelled compute_path, and a navigation's plan that a newer one
+        // supersedes, end their search at the next read.
+        terminal_checking_interval: "u32",
         use_final_approach_orientation: "bool",
         smoother: {
           tolerance_m: "f64",
@@ -147,8 +158,23 @@
       replan_rate_hz: "f64",
       // The near-goal distance (m): a path shorter than this from its pose
       // nearest the robot frame's origin to the goal, with no pose in
-      // collision, is kept, and no plan replaces it.
+      // collision from the robot frame's place along the path on, is kept, and
+      // no plan replaces it (Nav2's IsGoalNearby proximity_threshold).
       near_goal_distance_m: "f64",
+      // How far (m) along the path the search for its pose nearest the robot
+      // frame's origin reaches, 0 or more, from the pose found at the decision
+      // before, or from the first pose of a new path (Nav2's IsGoalNearby
+      // max_robot_pose_search_dist).
+      near_goal_search_distance_m: "f64",
+      // A navigate_through_poses (Nav2's default through-poses tree): how near
+      // (m) the robot frame's origin a pose counts as passed when the
+      // navigation plans (RemovePassedGoals' radius), and how often (Hz) the
+      // navigation plans again while it follows (the tree's RateController),
+      // on the node's clock.
+      through_poses: {
+        passed_radius_m: "f64",
+        replan_rate_hz: "f64",
+      },
       // How often (Hz) a goal steps, on the node's clock: one setpoint and
       // one feedback a step. Above 2 Hz, as drive_link brings the base to rest
       // 0.5 s after a leader's last setpoint.
@@ -159,11 +185,29 @@
       // meanwhile.
       failure_tolerance_s: "f64",
       // The longest path (m) left to the goal at which a navigation can reach
-      // it (Nav2's path_length_tolerance).
+      // it (Nav2's path_length_tolerance). The smaller of it and
+      // controller.min_lookahead_dist_m is the pose spacing: the widest gap
+      // between two poses in a row that a follow_path is sure to pass.
       path_length_tolerance_m: "f64",
       // How far (m) the path handler keeps the plan ahead of the base (Nav2's
       // prune_distance).
       prune_distance_m: "f64",
+      // How far (m) along the path a navigation's feedback searches for the
+      // segment nearest the robot frame's origin, 0 or more, from the segment
+      // found before, or from the first segment of a path of another count of
+      // poses or another last pose; distance_remaining_m runs from that
+      // segment's first pose (Nav2's navigators' search_window,
+      // nav2_bt_navigator src/navigators/navigate_through_poses.cpp:49 and
+      // navigate_to_pose.cpp:45).
+      feedback_search_window_m: "f64",
+      // How far (m) along the path a follow_path's feedback searches for the
+      // segment nearest the robot frame's origin, 0 or more, from the segment
+      // found before; distance_remaining_m runs from that segment's first
+      // pose, 0 on a path of one pose (Nav2's controller server's
+      // search_window, nav2_controller src/parameter_handler.cpp:52, which
+      // reads FollowPath's remaining_path_length, src/controller_server.cpp:
+      // 798 and :812-843).
+      search_window_m: "f64",
       // Regulated pure pursuit's settings, by Nav2's names, the lookahead
       // scaled by the forward speed. Its speed is the goal's max_speed_m_s,
       // or describe_base's forward limit. A command is valid while the
