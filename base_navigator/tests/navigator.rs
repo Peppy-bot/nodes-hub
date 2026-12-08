@@ -5368,18 +5368,20 @@ async fn a_new_goal_ends_a_running_follow_path_cancelled() {
     rig.shutdown().await;
 }
 
-// A robot stop ends a running follow_path cancelled, its reason naming the
-// hold and its result where the drive_states that first reported the hold
-// placed the robot frame, at its timestamp.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_robot_stop_ends_a_running_follow_path_cancelled() {
+/// A running follow_path that `hold`, a follow_state other than following,
+/// ends: it ends cancelled, its reason naming the hold and its result where
+/// the drive_states that first reported the hold placed the robot frame, at
+/// its timestamp; the base comes to rest, and the navigator streams nothing
+/// from the hold's first report, through the hold and once the base follows
+/// again.
+async fn a_hold_ends_the_running_follow_path(hold: FollowState) {
     let mut rig = Rig::start(Scene::open()).await;
     let handle = rig
         .send_path_when_ready(&follow_in_odom(&two_meters_ahead()))
         .await;
     assert!(handle.accepted, "{:?}", handle.refusal);
     rig.run_until(|base| base.velocity.linear_x() > 0.3).await;
-    rig.world.base.follow_state = FollowState::RobotStop;
+    rig.world.base.follow_state = hold;
     let held = rig.step().await;
     let (first_report, first_ns) = (rig.world.base.odometry, rig.world.now_ns);
     if !held.goal_ended {
@@ -5387,13 +5389,34 @@ async fn a_robot_stop_ends_a_running_follow_path_cancelled() {
     }
     let result = outcome::follow_path::result_of(&handle).await;
     let (reason, data) = outcome::follow_path::cancelled(&result);
-    assert_names(reason, &["robot_stop"]);
+    assert_names(reason, &[hold.as_str()]);
     assert_eq!(
         data.final_pose.position,
         [first_report.x, first_report.y, 0.0]
     );
     assert_eq!(ns(data.final_pose.timestamp), first_ns);
+    until_at_rest(&mut rig, 20).await;
+    rig.world.base.follow_state = FollowState::Following;
+    rig.step().await;
+    let fence_ns = rig.fence().await;
+    assert_streams_nothing(
+        &rig.world.setpoints_in(held.at_ns..fence_ns),
+        &format!("{hold:?}, from its first report until the fence's spin streams"),
+    );
     rig.shutdown().await;
+}
+
+// A robot stop ends a running follow_path cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_robot_stop_ends_a_running_follow_path_cancelled() {
+    a_hold_ends_the_running_follow_path(FollowState::RobotStop).await;
+}
+
+// base_navigation's holds: a goal of the base's node, follower_goal, ends a
+// running follow_path the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_goal_ends_a_running_follow_path_cancelled() {
+    a_hold_ends_the_running_follow_path(FollowState::FollowerGoal).await;
 }
 
 // follow_path in map: a path in a map turned and moved in the world, from
