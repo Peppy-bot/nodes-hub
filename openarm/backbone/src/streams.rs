@@ -1280,6 +1280,15 @@ mod tests {
             .await
     }
 
+    /// The shape of a pose setpoint in the robot frame at the latest time, as
+    /// `placer` parses it.
+    fn parsed_pose(placer: &Placer) -> Result<Stamped<Pose>, String> {
+        parse_pose_command(
+            placer,
+            setpoint("base_link", None, [0.4, -0.1, 0.3], IDENTITY),
+        )
+    }
+
     /// The keep step of a pose setpoint of `arm` at `position` in `frame`,
     /// placed by [`placer`].
     async fn keep_pose(
@@ -1342,10 +1351,7 @@ mod tests {
 
         let joints = keep_joints(&arms, RIGHT, &second(), at, [0.2; ARM_DOF]).await;
         assert_eq!(joints, Err(Dropped::OtherLeader));
-        let pose = parse_pose_command(
-            &placer(),
-            setpoint("base_link", None, [0.4, -0.1, 0.3], IDENTITY),
-        );
+        let pose = parsed_pose(&placer());
         let unplaced = |_| -> std::future::Ready<Result<Upstream, String>> {
             panic!("a dropped setpoint is placed")
         };
@@ -1411,10 +1417,7 @@ mod tests {
         let joints = keep_joints(&arms, LEFT, &first(), start, [0.1; ARM_DOF]).await;
         assert_eq!(joints, Ok(()));
 
-        let pose = parse_pose_command(
-            &placer,
-            setpoint("base_link", None, [0.4, -0.1, 0.3], IDENTITY),
-        );
+        let pose = parsed_pose(&placer);
         let placed_late = arms
             .keep(LEFT, &first(), after(10), pose, |stamped| async {
                 let newer = keep_joints(&arms, LEFT, &first(), after(20), [0.2; ARM_DOF]).await;
@@ -1486,10 +1489,7 @@ mod tests {
         let held = keep_joints(&arms, LEFT, &first(), start, [0.1; ARM_DOF]).await;
         assert_eq!(held, Ok(()));
 
-        let pose = parse_pose_command(
-            &placer,
-            setpoint("base_link", None, [0.4, -0.1, 0.3], IDENTITY),
-        );
+        let pose = parsed_pose(&placer);
         let taken = start + LEADER_STREAMING_WINDOW + NANOSECOND;
         let arrived = start + Duration::from_millis(100);
         let lost = arms
