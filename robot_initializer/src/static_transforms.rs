@@ -7,12 +7,14 @@
 //! as long as this node runs. The node publishes nothing on transforms: the
 //! robot's backbone publishes the joints it measures.
 
-use frame_tree::{StaticMessage, TransformRecord};
-use peppygen::emitted_topics::transforms::static_transforms::{self, MessageTransformsItem};
+use frame_tree::StaticMessage;
+use peppygen::emitted_topics::transforms::static_transforms;
 use peppygen::{NodeRunner, Result};
 use robot_description::RobotDescription;
 
 use crate::refused;
+
+control_core::static_transforms_payload!(static_transforms);
 
 /// The static_transforms message of `description`: the transform of every
 /// fixed joint of its URDF, in the URDF's order of joints. A joint whose
@@ -32,34 +34,13 @@ fn message_of(description: &RobotDescription) -> Result<StaticMessage> {
         .map_err(|refusal| refused(format!("static_transforms: {refusal}")))
 }
 
-/// The record of the wire for a transform record of the tree, field for
-/// field.
-fn item_of(record: TransformRecord) -> MessageTransformsItem {
-    let TransformRecord {
-        frame,
-        child_frame,
-        position,
-        orientation,
-    } = record;
-    MessageTransformsItem {
-        frame,
-        child_frame,
-        position,
-        orientation,
-    }
-}
-
 /// Publishes the transforms of the fixed joints of `description`, once,
 /// with no timestamp: each holds at every time.
 pub async fn publish(description: &RobotDescription, runner: &NodeRunner) -> Result<()> {
     let message = message_of(description)?;
     let joints = message.transforms.len();
     let publisher = static_transforms::declare_publisher(runner).await?;
-    publisher
-        .publish(static_transforms::build_message(
-            message.transforms.into_iter().map(item_of).collect(),
-        )?)
-        .await?;
+    publisher.publish(static_payload(message)?).await?;
     tracing::info!("static_transforms published: the transforms of {joints} fixed joints");
     Ok(())
 }
