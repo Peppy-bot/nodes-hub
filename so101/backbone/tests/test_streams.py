@@ -163,3 +163,23 @@ async def test_a_send_to_every_member_goes_on_past_a_member_that_refuses_and_rai
     with pytest.raises(RuntimeError, match="refusing refused the send"):
         await ToEveryMember(publisher).publish(b"state")
     assert publisher.sent == [("first", b"state"), ("last", b"state")]
+
+
+class LeavingPeerPublisher(RefusingPeerPublisher):
+    """A multi slot's publisher whose members of `leaving` leave the slot as
+    they are sent to, and are refused the send, as peppylib refuses a peer
+    the slot no longer holds."""
+
+    def __init__(self, peers, leaving):
+        super().__init__(peers, refused=leaving)
+
+    async def publish_to(self, peer, payload):
+        if peer in self._refused:
+            self._peers.remove(peer)
+        await super().publish_to(peer, payload)
+
+
+async def test_a_member_that_leaves_during_its_send_is_no_failure():
+    publisher = LeavingPeerPublisher(["first", "leaving", "last"], leaving=["leaving"])
+    await ToEveryMember(publisher).publish(b"state")
+    assert publisher.sent == [("first", b"state"), ("last", b"state")]

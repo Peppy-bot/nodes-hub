@@ -77,14 +77,16 @@ class ToEveryMember:
 
     async def publish(self, payload) -> None:
         """Send `payload` to every member of the slot. A send that fails stops
-        no send to another member; the first failure is raised once every
-        member was sent to."""
+        no send to another member, and the first failure is raised once every
+        member was sent to. A member that left the slot during its send is
+        refused it, and that refusal is no failure."""
         failures = []
         for peer in self._publisher.peers():
             try:
                 await self._publisher.publish_to(peer, payload)
             except Exception as e:
-                failures.append(e)
+                if peer in self._publisher.peers():
+                    failures.append(e)
         if failures:
             raise failures[0]
 
