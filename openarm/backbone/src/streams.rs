@@ -3,21 +3,27 @@
 //! from its one *peer*; a *subscription* receives a stream, live and never
 //! replayed, and delivers nothing while the slot is unpaired.)
 //!
-//! The streams: the leading node's per-limb setpoints (the upstream pairings'
+//! The streams: the leaders' per-limb setpoints (the upstream pairings'
 //! command direction), both paired arms' measured joint state, both paired
 //! grippers' measured aperture, and the runtime governor controls. Each
 //! listener holds one subscription and keeps the latest well-formed message in
 //! a watch channel the coordinator reads every tick. One held subscription per
 //! stream means no re-subscribe gap, so a message is never dropped between
 //! receives.
+//!
+//! The robot follows one leader at a time on every arm, pose and gripper
+//! leader slot, on one hold ([`kept_setpoints`]): a leader's setpoint is kept
+//! only while its producer holds them, and one kept writes its limb's latest
+//! command and leader activity ([`KeptSetpoints::keep`]).
 
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::future::{Future, ready};
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use control_core::geometry::{Pose, Stamped};
+use control_core::leader_hold::LeaderHold;
 use control_core::receiving::{Tagged, receive, tagged};
 use control_core::robot_tree::Placer;
 use control_core::stream_window::StreamWindow;
@@ -28,6 +34,7 @@ use peppygen::paired_topics::{
     leader_left_arm, leader_left_arm_pose, leader_left_gripper, leader_right_arm,
     leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper, right_arm, right_gripper,
 };
+use peppylib::messaging::{PeerInfo, ProducerRef};
 use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
@@ -124,20 +131,23 @@ struct PoseSetpoint {
 }
 
 /// Parses one commanded end-effector pose into the geometry types, in its
-/// frame or, with none, in the robot frame, and places it in the robot frame
-/// by the robot's tree, as pose_link places a setpoint; a pose no contract
-/// takes, as one whose orientation is no unit quaternion,
-/// and one the tree cannot place are refused, and the listener drops them.
-async fn place_pose_command(
-    placer: Arc<Placer>,
-    setpoint: PoseSetpoint,
-) -> Result<Upstream, String> {
-    let stamped = Pose::parse(setpoint.position, setpoint.orientation)
+/// frame or, with none, in the robot frame; a pose no contract takes, as one
+/// whose orientation is no unit quaternion, is refused.
+fn parse_pose_command(placer: &Placer, setpoint: PoseSetpoint) -> Result<Stamped<Pose>, String> {
+    Pose::parse(setpoint.position, setpoint.orientation)
         .and_then(|pose| {
             let frame = placer.frame_of(setpoint.frame.as_deref());
             Stamped::parse(frame, setpoint.timestamp, pose)
         })
-        .map_err(|e| format!("a pose no contract takes: {e}"))?;
+        .map_err(|e| format!("a pose no contract takes: {e}"))
+}
+
+/// Places a parsed pose in the robot frame by the robot's tree, as pose_link
+/// places a setpoint; a pose the tree cannot place is refused.
+async fn place_pose_command(
+    placer: Arc<Placer>,
+    stamped: Stamped<Pose>,
+) -> Result<Upstream, String> {
     let placed = placer
         .place(&stamped)
         .await
@@ -207,98 +217,240 @@ async fn subscribe_pair<L, R>(
 /// A leader command younger than this means a leader is streaming the limb:
 /// the limb is the leader's, and a goal on it is refused until the stream
 /// stops; a limb whose leader has stopped streaming holds its setpoint, its
-/// last command dropped. The window is the SO-101 backbone's leader deadman and the
-/// headset's release burst, both a quarter second: a refusal lasts as long as
-/// a follower would still follow the stream, and the burst after a grip is
-/// released reads as one unbroken stream. It covers the gaps of a stream at
-/// 4 Hz or faster.
+/// last command dropped. The leader that holds the robot holds it until it
+/// has been silent this long on every leader slot. The window is the SO-101
+/// backbone's leader deadman and the headset's release burst, both a quarter
+/// second: a refusal lasts as long as a follower would still follow the
+/// stream, and the burst after a grip is released reads as one unbroken
+/// stream. It covers the gaps of a stream at 4 Hz or faster.
 pub const LEADER_STREAMING_WINDOW: Duration = Duration::from_millis(250);
 
 /// A leader's stream of one limb, on the monotonic clock: live within
 /// [`LEADER_STREAMING_WINDOW`] of its newest command.
 const LEADER_STREAM: StreamWindow<Duration> = StreamWindow::new(LEADER_STREAMING_WINDOW);
 
-/// When a leader last streamed a well-formed command for one limb. Written by
-/// the limb's listener, read by the goal handlers, which refuse a goal on a
-/// limb a leader is streaming, and by the coordinator, which follows a command
-/// only while its leader is streaming.
+/// When the leader that holds the robot last streamed a well-formed command
+/// for one limb, on the monotonic clock. Written by the limb's listeners as
+/// each kept command arrives, read by the goal handlers, which refuse a goal
+/// on a limb a leader is streaming, and by the coordinator, which follows a
+/// command only while its leader is streaming.
 #[derive(Clone, Default)]
 pub struct LeaderActivity {
     last: Arc<Mutex<Option<Instant>>>,
 }
 
 impl LeaderActivity {
-    /// A leader that streams however long a test takes: its last command is
-    /// stamped an hour ahead, so no test host is slow enough to end the
-    /// stream.
-    #[cfg(test)]
-    pub fn streaming_always() -> Self {
-        let ahead = Instant::now() + Duration::from_secs(3600);
-        Self {
-            last: Arc::new(Mutex::new(Some(ahead))),
-        }
+    /// A leader command of the limb arrived at `at`. The stamp keeps the
+    /// newest arrival, so a command noted after a newer one moves it back by
+    /// nothing.
+    pub fn note(&self, at: Instant) {
+        let mut last = self.last.lock().expect("stamp lock poisoned");
+        *last = Some(last.map_or(at, |last| last.max(at)));
     }
 
-    /// A leader command arrived now.
-    pub fn note(&self) {
-        *self.last.lock().expect("stamp lock poisoned") = Some(Instant::now());
-    }
-
-    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`].
-    pub fn streaming(&self) -> bool {
+    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`]
+    /// of `now`.
+    pub fn streaming(&self, now: Instant) -> bool {
         let last = *self.last.lock().expect("stamp lock poisoned");
-        LEADER_STREAM.streams(last, Instant::now())
+        LEADER_STREAM.streams(last, now)
     }
 }
 
-/// Receive a paired stream until `cancelled` resolves or a subscription
-/// `next_message` receives closes, keeping the latest well-formed message per
-/// arm: `next_message` gives the next message tagged with its arm, by a
-/// select over both arms' subscriptions, so whichever arm delivers next wins
-/// and the other stays queued in its own subscription, or from one arm's
-/// subscription alone ([`follow_pose_setpoints`]).
+/// A limb's latest command from the leader that holds the robot, and when it
+/// arrived, on the monotonic clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arrived<C> {
+    pub at: Instant,
+    pub command: C,
+}
+
+/// The robot's one leader hold, shared by the listeners of every arm, pose
+/// and gripper leader slot: the producer of the first well-formed setpoint on
+/// any of them holds them all until it has been silent on every one for
+/// [`LEADER_STREAMING_WINDOW`], and another leader's setpoints are dropped
+/// meanwhile.
+#[derive(Clone)]
+struct SharedLeaderHold(Arc<Mutex<LeaderHold<ProducerRef, Instant, Duration>>>);
+
+impl Default for SharedLeaderHold {
+    fn default() -> Self {
+        let hold = LeaderHold::new(LEADER_STREAMING_WINDOW)
+            .expect("the leader window is a quarter second, above zero");
+        Self(Arc::new(Mutex::new(hold)))
+    }
+}
+
+impl SharedLeaderHold {
+    fn held(&self) -> MutexGuard<'_, LeaderHold<ProducerRef, Instant, Duration>> {
+        self.0.lock().expect("hold lock poisoned")
+    }
+}
+
+/// A leader's setpoint of one limb as it arrived: the producer that
+/// published it, when, on the monotonic clock, and its fields.
+struct Arrival<Raw> {
+    leader: ProducerRef,
+    at: Instant,
+    setpoint: Raw,
+}
+
+impl<Raw> Arrival<Raw> {
+    /// `setpoint`, which the peer `peer` published, arriving now.
+    fn now(peer: PeerInfo, setpoint: Raw) -> Self {
+        Self {
+            leader: peer.producer,
+            at: Instant::now(),
+            setpoint,
+        }
+    }
+}
+
+/// Why a leader's setpoint moves no limb.
+#[derive(Debug, PartialEq)]
+enum Dropped<Reason> {
+    /// Its fields form no setpoint the pairing takes, or the robot's tree
+    /// cannot place its pose.
+    Refused(Reason),
+    /// Another leader holds the robot.
+    OtherLeader,
+    /// Its leader lost the hold while its pose was placed.
+    HoldLost,
+}
+
+impl<Reason: Display> Display for Dropped<Reason> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(reason) => write!(f, "with {reason}"),
+            Self::OtherLeader => f.write_str("while another leader holds the robot"),
+            Self::HoldLost => f.write_str("after its leader lost the hold while it was placed"),
+        }
+    }
+}
+
+/// Where the kept setpoints of one kind of limb go: the robot's one leader
+/// hold, which decides which are kept, and each limb's latest command and
+/// leader activity, which a kept one writes. The arm's latest command is one
+/// watch for both its joint and its pose setpoints.
+#[derive(Clone)]
+pub struct KeptSetpoints<C> {
+    hold: SharedLeaderHold,
+    latest: PerArm<watch::Sender<Option<Arrived<C>>>, ARMS>,
+    activity: PerArm<LeaderActivity, ARMS>,
+}
+
+/// Where the robot's kept arm setpoints and kept gripper setpoints go, on its
+/// one leader hold: each arm's joint and pose setpoints to its latest command
+/// in `arm_commands` and its activity in `arm_activity`, each gripper's to
+/// `gripper_commands` and `gripper_activity`.
+pub fn kept_setpoints(
+    arm_commands: PerArm<watch::Sender<Option<Arrived<Upstream>>>, ARMS>,
+    arm_activity: PerArm<LeaderActivity, ARMS>,
+    gripper_commands: PerArm<watch::Sender<Option<Arrived<GripperCommand>>>, ARMS>,
+    gripper_activity: PerArm<LeaderActivity, ARMS>,
+) -> (KeptSetpoints<Upstream>, KeptSetpoints<GripperCommand>) {
+    let hold = SharedLeaderHold::default();
+    let arms = KeptSetpoints {
+        hold: hold.clone(),
+        latest: arm_commands,
+        activity: arm_activity,
+    };
+    let grippers = KeptSetpoints {
+        hold,
+        latest: gripper_commands,
+        activity: gripper_activity,
+    };
+    (arms, grippers)
+}
+
+impl<C> KeptSetpoints<C> {
+    /// The keep step of one setpoint of `arm`'s limb, which `leader`
+    /// published and which arrived at `at`, in its order: its shape parsed
+    /// (`shape`), the hold asked whether it keeps the leader's setpoint, a
+    /// kept one placed (`place`), then noted on the hold, on the limb's leader
+    /// activity and as the limb's latest command. A malformed setpoint and a
+    /// pose the tree cannot place count as no setpoint, and a dropped one is
+    /// never placed. The note asks the hold again: a setpoint whose leader
+    /// lost the hold while it was placed is dropped then. The hold, the
+    /// activity and the latest command each keep the newest arrival, so a
+    /// setpoint noted after a newer one moves no time back and replaces no
+    /// newer command.
+    async fn keep<Shape, Reason, Placing>(
+        &self,
+        arm: ArmId,
+        leader: &ProducerRef,
+        at: Instant,
+        shape: Result<Shape, Reason>,
+        place: impl FnOnce(Shape) -> Placing,
+    ) -> Result<(), Dropped<Reason>>
+    where
+        Placing: Future<Output = Result<C, Reason>>,
+    {
+        let shape = shape.map_err(Dropped::Refused)?;
+        if !self.hold.held().keeps(leader, at) {
+            return Err(Dropped::OtherLeader);
+        }
+        let command = place(shape).await.map_err(Dropped::Refused)?;
+        if !self.hold.held().note(leader, at) {
+            return Err(Dropped::HoldLost);
+        }
+        self.activity[arm].note(at);
+        self.latest[arm].send_if_modified(|latest| {
+            let newest = latest.as_ref().is_none_or(|latest| latest.at <= at);
+            if newest {
+                *latest = Some(Arrived { at, command });
+            }
+            newest
+        });
+        Ok(())
+    }
+}
+
+/// A receive error of a paired stream, naming the arm whose subscription
+/// gave it.
+fn arm_named(error: Tagged<ArmId, peppygen::Error>) -> Tagged<&'static str, peppygen::Error> {
+    Tagged {
+        tag: LIMBS.arm_name(error.tag),
+        error: error.error,
+    }
+}
+
+/// Logs that a message of `arm` on the stream `what` was dropped, and `why`,
+/// at most once per window of `throttle`.
+fn warn_dropped(throttle: &mut Throttle, what: &str, arm: ArmId, why: impl Display) {
+    if throttle.admit() {
+        warn!("{what}: dropping {} message {why}", LIMBS.arm_name(arm));
+    }
+}
+
+/// Receive a paired stream of measured state until `cancelled` resolves or a
+/// subscription `next_message` receives closes, keeping the latest
+/// well-formed message per arm: `next_message` gives the next message tagged
+/// with its arm, by a select over both arms' subscriptions, so whichever arm
+/// delivers next wins and the other stays queued in its own subscription.
 ///
-/// This is the whole receive policy, in one place: a well-formed message
-/// replaces that arm's latest and, on a leader's stream, notes the leader's
-/// activity, and a malformed one is dropped with a throttled reason and
-/// drives no arm. Receive errors take control_core's receive policy. Each
-/// generated slot has its own message type and the subscriptions share no
-/// trait, so the select stays with its listener; everything after it is here.
-async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
+/// This is the whole receive policy of a state stream, in one place: a
+/// well-formed message replaces that arm's latest, and a malformed one is
+/// dropped with a throttled reason and drives no arm. Receive errors take
+/// control_core's receive policy. Each generated slot has its own message
+/// type and the subscriptions share no trait, so the select stays with its
+/// listener; everything after it is here.
+async fn follow_states<Raw, State>(
     what: &'static str,
     cancelled: impl Future<Output = ()>,
     mut next_message: impl AsyncFnMut() -> Result<Option<(ArmId, Raw)>, Tagged<ArmId, peppygen::Error>>,
-    parse: impl Fn(Raw) -> Parsing,
-    latest: PerArm<watch::Sender<Option<Parsed>>, ARMS>,
-    activity: Option<PerArm<LeaderActivity, ARMS>>,
-) where
-    Parsing: Future<Output = Result<Parsed, Reason>>,
-{
-    let mut reject_warn = Throttle::new(LOG_WINDOW);
+    parse: impl Fn(Raw) -> Result<State, &'static str>,
+    latest: PerArm<watch::Sender<Option<State>>, ARMS>,
+) {
+    let mut drop_warn = Throttle::new(LOG_WINDOW);
     let stream = what.to_owned();
-    let named_errors = async move || {
-        next_message()
-            .await
-            .map_err(|Tagged { tag, error }| Tagged {
-                tag: LIMBS.arm_name(tag),
-                error,
-            })
-    };
+    let named_errors = async move || next_message().await.map_err(arm_named);
     receive(what, cancelled, named_errors, async move |(arm, raw)| {
-        match parse(raw).await {
-            Ok(parsed) => {
-                latest[arm].send_replace(Some(parsed));
-                if let Some(activity) = &activity {
-                    activity[arm].note();
-                }
+        match parse(raw) {
+            Ok(state) => {
+                latest[arm].send_replace(Some(state));
             }
             Err(reason) => {
-                if reject_warn.admit() {
-                    warn!(
-                        "{stream}: dropping {} message with {reason}",
-                        LIMBS.arm_name(arm)
-                    );
-                }
+                warn_dropped(&mut drop_warn, &stream, arm, format_args!("with {reason}"))
             }
         }
         ControlFlow::Continue(())
@@ -306,15 +458,62 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
     .await;
 }
 
-/// Receive both arms' upstream pose streams forever, keeping the latest
-/// well-formed pose per arm, placed in the robot frame by `placer`. The
-/// Cartesian mirror of [`run_joint_command_listener`]; `upstream_mode` spawns
-/// exactly one of the two.
+/// Receive one kind of leader setpoint of both arms as [`follow_states`]
+/// receives a stream, `next_message` giving each with its arm and its
+/// arrival, or giving one arm's alone ([`follow_pose_setpoints`]). Each goes
+/// through the keep step ([`KeptSetpoints::keep`]): its fields parsed to its
+/// shape by `parse`, and a kept shape placed by `place`. A dropped setpoint is
+/// logged, throttled, naming its leader and why.
+///
+/// The receive handler borrows nothing of its own across the keep step's
+/// wait: it takes copies of `kept` and `place` for each setpoint, so the
+/// listener's task stays `Send`.
+async fn follow_leaders<Raw, Shape, C: Clone, Reason: Display, Placing>(
+    what: &'static str,
+    cancelled: impl Future<Output = ()>,
+    mut next_message: impl AsyncFnMut() -> Result<
+        Option<(ArmId, Arrival<Raw>)>,
+        Tagged<ArmId, peppygen::Error>,
+    >,
+    parse: impl Fn(Raw) -> Result<Shape, Reason>,
+    place: impl Fn(Shape) -> Placing + Clone,
+    kept: KeptSetpoints<C>,
+) where
+    Placing: Future<Output = Result<C, Reason>>,
+{
+    let mut drop_warn = Throttle::new(LOG_WINDOW);
+    let stream = what.to_owned();
+    let named_errors = async move || next_message().await.map_err(arm_named);
+    receive(
+        what,
+        cancelled,
+        named_errors,
+        async move |(arm, arrival)| {
+            let Arrival {
+                leader,
+                at,
+                setpoint,
+            } = arrival;
+            let shape = parse(setpoint);
+            let (kept, place) = (kept.clone(), place.clone());
+            if let Err(dropped) = kept.keep(arm, &leader, at, shape, place).await {
+                let why = format_args!("of {}/{} {dropped}", leader.core_node, leader.instance_id);
+                warn_dropped(&mut drop_warn, &stream, arm, why);
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await;
+}
+
+/// Receive both arms' upstream pose streams forever, keeping the latest pose
+/// per arm that the leader holding the robot streams, placed in the robot
+/// frame by `placer`. The Cartesian mirror of [`run_joint_command_listener`];
+/// both run, and an arm follows whichever kind its holder streams.
 pub async fn run_pose_command_listener(
     runner: Arc<NodeRunner>,
     placer: Arc<Placer>,
-    latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    kept: KeptSetpoints<Upstream>,
 ) {
     const WHAT: &str = "upstream pose_setpoints";
     let [left_arm, right_arm] = slot_arms();
@@ -334,11 +533,16 @@ pub async fn run_pose_command_listener(
             tagged(
                 left_arm,
                 left.next().await.map(|m| {
-                    m.map(|(_, msg)| PoseSetpoint {
-                        frame: msg.frame,
-                        timestamp: msg.timestamp,
-                        position: msg.position,
-                        orientation: msg.orientation,
+                    m.map(|(peer, msg)| {
+                        Arrival::now(
+                            peer,
+                            PoseSetpoint {
+                                frame: msg.frame,
+                                timestamp: msg.timestamp,
+                                position: msg.position,
+                                orientation: msg.orientation,
+                            },
+                        )
                     })
                 }),
             )
@@ -347,69 +551,64 @@ pub async fn run_pose_command_listener(
             tagged(
                 right_arm,
                 right.next().await.map(|m| {
-                    m.map(|(_, msg)| PoseSetpoint {
-                        frame: msg.frame,
-                        timestamp: msg.timestamp,
-                        position: msg.position,
-                        orientation: msg.orientation,
+                    m.map(|(peer, msg)| {
+                        Arrival::now(
+                            peer,
+                            PoseSetpoint {
+                                frame: msg.frame,
+                                timestamp: msg.timestamp,
+                                position: msg.position,
+                                orientation: msg.orientation,
+                            },
+                        )
                     })
                 }),
             )
         },
         placer,
-        latest,
-        activity,
+        kept,
     )
     .await;
 }
 
-/// Follow both arms' pose setpoints as [`follow_pair`] follows a stream, each
-/// arm's on a loop of its own, until `stopped` cancels or either arm's
+/// Follow both arms' pose setpoints as [`follow_leaders`] follows a stream,
+/// each arm's on a loop of its own, until `stopped` cancels or either arm's
 /// subscription closes: `next_left` and `next_right` receive the next
-/// setpoint of each arm, and `placer` places it, waiting up to its lookup
-/// timeout for the tree, which holds back only the setpoints of that arm.
+/// setpoint of each arm, and `placer` places a kept one, waiting up to its
+/// lookup timeout for the tree, which holds back only the setpoints of that
+/// arm.
 async fn follow_pose_setpoints(
     what: &'static str,
     stopped: &CancellationToken,
-    next_left: impl AsyncFnMut()
-        -> Result<Option<(ArmId, PoseSetpoint)>, Tagged<ArmId, peppygen::Error>>,
-    next_right: impl AsyncFnMut()
-        -> Result<Option<(ArmId, PoseSetpoint)>, Tagged<ArmId, peppygen::Error>>,
+    next_left: impl AsyncFnMut() -> Result<
+        Option<(ArmId, Arrival<PoseSetpoint>)>,
+        Tagged<ArmId, peppygen::Error>,
+    >,
+    next_right: impl AsyncFnMut() -> Result<
+        Option<(ArmId, Arrival<PoseSetpoint>)>,
+        Tagged<ArmId, peppygen::Error>,
+    >,
     placer: Arc<Placer>,
-    latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    kept: KeptSetpoints<Upstream>,
 ) {
-    let left_placer = placer.clone();
+    let parse = {
+        let placer = placer.clone();
+        move |setpoint| parse_pose_command(&placer, setpoint)
+    };
+    let place = move |stamped| place_pose_command(placer.clone(), stamped);
     tokio::select! {
-        () = follow_pair(
-            what,
-            stopped.cancelled(),
-            next_left,
-            move |setpoint| place_pose_command(left_placer.clone(), setpoint),
-            latest.clone(),
-            Some(activity.clone()),
-        ) => {}
-        () = follow_pair(
-            what,
-            stopped.cancelled(),
-            next_right,
-            move |setpoint| place_pose_command(placer.clone(), setpoint),
-            latest,
-            Some(activity),
-        ) => {}
+        () = follow_leaders(what, stopped.cancelled(), next_left, parse.clone(), place.clone(), kept.clone()) => {}
+        () = follow_leaders(what, stopped.cancelled(), next_right, parse, place, kept) => {}
     }
 }
 
-/// Receive both upstream arm setpoint streams forever (the leading node's
-/// joint_link command direction), keeping the latest well-formed message per
-/// arm. The slot IS the arm (a pairing delivers only its one peer), so there
-/// is no id demux. Whichever slot delivers next wins the select; the other
-/// stays queued in its own subscription, so neither arm can starve the other.
-pub async fn run_joint_command_listener(
-    runner: Arc<NodeRunner>,
-    latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
-) {
+/// Receive both upstream arm setpoint streams forever (the leaders'
+/// joint_link command direction), keeping the latest setpoint per arm that
+/// the leader holding the robot streams. The slot IS the arm (a pairing
+/// delivers only its one peer), so there is no id demux. Whichever slot
+/// delivers next wins the select; the other stays queued in its own
+/// subscription, so neither arm can starve the other.
+pub async fn run_joint_command_listener(runner: Arc<NodeRunner>, kept: KeptSetpoints<Upstream>) {
     const WHAT: &str = "upstream joint_setpoints";
     let [left_arm, right_arm] = slot_arms();
     let Some((mut left, mut right)) = subscribe_pair(
@@ -421,29 +620,28 @@ pub async fn run_joint_command_listener(
     else {
         return;
     };
-    follow_pair(
+    follow_leaders(
         WHAT,
         runner.cancellation_token().cancelled(),
         async move || {
             tokio::select! {
-                r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| msg.positions))),
-                r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| msg.positions))),
+                r = left.next() => tagged(left_arm, r.map(|m| m.map(|(peer, msg)| Arrival::now(peer, msg.positions)))),
+                r = right.next() => tagged(right_arm, r.map(|m| m.map(|(peer, msg)| Arrival::now(peer, msg.positions)))),
             }
         },
-        |positions| ready(parse_joint_command(positions)),
-        latest,
-        Some(activity),
+        parse_joint_command,
+        |command| ready(Ok(command)),
+        kept,
     )
     .await;
 }
 
 /// Receive both upstream gripper setpoint streams forever, keeping the latest
-/// well-formed command per arm. The 1-DOF mirror of
-/// [`run_joint_command_listener`].
+/// command per gripper that the leader holding the robot streams. The 1-DOF
+/// mirror of [`run_joint_command_listener`].
 pub async fn run_gripper_command_listener(
     runner: Arc<NodeRunner>,
-    latest: PerArm<watch::Sender<Option<GripperCommand>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    kept: KeptSetpoints<GripperCommand>,
 ) {
     const WHAT: &str = "upstream gripper_setpoints";
     let [left_arm, right_arm] = slot_arms();
@@ -456,16 +654,16 @@ pub async fn run_gripper_command_listener(
     else {
         return;
     };
-    follow_pair(
+    follow_leaders(
         WHAT,
         runner.cancellation_token().cancelled(),
         async move || tokio::select! {
-            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.max_effort)))),
-            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.max_effort)))),
+            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(peer, msg)| Arrival::now(peer, (msg.opening, msg.max_effort))))),
+            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(peer, msg)| Arrival::now(peer, (msg.opening, msg.max_effort))))),
         },
-        |(opening, max_effort)| ready(parse_gripper_command(opening, max_effort)),
-        latest,
-        Some(activity),
+        |(opening, max_effort)| parse_gripper_command(opening, max_effort),
+        |command| ready(Ok(command)),
+        kept,
     )
     .await;
 }
@@ -490,16 +688,15 @@ pub async fn run_joint_state_listener(
     else {
         return;
     };
-    follow_pair(
+    follow_states(
         WHAT,
         runner.cancellation_token().cancelled(),
         async move || tokio::select! {
             r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))),
             r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))),
         },
-        |(timestamp, positions, velocities)| ready(parse_joint_state(timestamp, positions, velocities)),
+        |(timestamp, positions, velocities)| parse_joint_state(timestamp, positions, velocities),
         latest,
-        None,
     )
     .await;
 }
@@ -523,16 +720,15 @@ pub async fn run_gripper_state_listener(
     else {
         return;
     };
-    follow_pair(
+    follow_states(
         WHAT,
         runner.cancellation_token().cancelled(),
         async move || tokio::select! {
             r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort)))),
             r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort)))),
         },
-        |(opening, effort, max_effort)| ready(parse_gripper_state(opening, effort, max_effort)),
+        |(opening, effort, max_effort)| parse_gripper_state(opening, effort, max_effort),
         latest,
-        None,
     )
     .await;
 }
@@ -592,14 +788,19 @@ mod tests {
 
     use crate::test_support::{LEFT, RIGHT, measured_at};
 
+    // A leader streams a limb through the window after its newest command, at
+    // its edge too, and a command noted after a newer one moves the window
+    // back by nothing.
     #[test]
-    fn a_leader_streams_a_limb_for_the_window_after_its_last_command() {
+    fn a_leader_streams_a_limb_for_the_window_after_its_newest_command() {
+        let start = Instant::now();
         let activity = LeaderActivity::default();
-        assert!(!activity.streaming());
-        activity.note();
-        assert!(activity.streaming());
-        std::thread::sleep(LEADER_STREAMING_WINDOW + Duration::from_millis(20));
-        assert!(!activity.streaming());
+        assert!(!activity.streaming(start));
+        activity.note(start);
+        assert!(activity.streaming(start + LEADER_STREAMING_WINDOW));
+        assert!(!activity.streaming(start + LEADER_STREAMING_WINDOW + NANOSECOND));
+        activity.note(start - Duration::from_secs(1));
+        assert!(activity.streaming(start + LEADER_STREAMING_WINDOW));
     }
 
     #[test]
@@ -754,7 +955,8 @@ mod tests {
         placer: &Arc<Placer>,
         setpoint: PoseSetpoint,
     ) -> Result<Isometry3<f64>, String> {
-        match place_pose_command(placer.clone(), setpoint).await? {
+        let stamped = parse_pose_command(placer, setpoint)?;
+        match place_pose_command(placer.clone(), stamped).await? {
             Upstream::Pose(pose) => Ok(pose),
             Upstream::Joints(_) => panic!("the pose placement produced a joint command"),
         }
@@ -833,11 +1035,13 @@ mod tests {
     // alone, the bound first.
     #[tokio::test(start_paused = true)]
     async fn a_setpoint_that_waits_for_the_tree_holds_back_only_its_own_arm() {
-        type Received = Result<Option<(ArmId, PoseSetpoint)>, Tagged<ArmId, peppygen::Error>>;
+        type Received =
+            Result<Option<(ArmId, Arrival<PoseSetpoint>)>, Tagged<ArmId, peppygen::Error>>;
         let identity = [0.0, 0.0, 0.0, 1.0];
         let placer = Arc::new(placer_waiting(Duration::from_secs(3600)));
-        let latest = PerArm::from_fn(|_| watch::Sender::new(None));
-        let mut right_latest = latest[RIGHT].subscribe();
+        let (arms, _) = robot();
+        let mut right_latest = arms.latest[RIGHT].subscribe();
+        let start = Instant::now();
         let left_taken = tokio::sync::Notify::new();
         let mut left_sent = false;
         let next_left = async || -> Received {
@@ -846,7 +1050,8 @@ mod tests {
             }
             left_sent = true;
             left_taken.notify_one();
-            Ok(Some((LEFT, setpoint("nowhere", None, [0.0; 3], identity))))
+            let waits = setpoint("nowhere", None, [0.0; 3], identity);
+            Ok(Some((LEFT, arrival(&first(), start, waits))))
         };
         let mut right_sent = false;
         let next_right = async || -> Received {
@@ -855,10 +1060,8 @@ mod tests {
             }
             left_taken.notified().await;
             right_sent = true;
-            Ok(Some((
-                RIGHT,
-                setpoint("base_link", None, [0.4, -0.1, 0.3], identity),
-            )))
+            let placed = setpoint("base_link", None, [0.4, -0.1, 0.3], identity);
+            Ok(Some((RIGHT, arrival(&first(), start, placed))))
         };
         let stopped = CancellationToken::new();
         let following = follow_pose_setpoints(
@@ -867,8 +1070,7 @@ mod tests {
             next_left,
             next_right,
             placer,
-            latest.clone(),
-            PerArm::from_fn(|_| LeaderActivity::default()),
+            arms.clone(),
         );
         tokio::select! {
             () = following => panic!("the setpoints stopped being followed"),
@@ -878,8 +1080,8 @@ mod tests {
                     .expect("the right arm's latest is open");
             }
         }
-        assert!(matches!(*right_latest.borrow(), Some(Upstream::Pose(_))));
-        assert_eq!(*latest[LEFT].borrow(), None);
+        assert!(matches!(latest(&arms, RIGHT), Some(Upstream::Pose(_))));
+        assert_eq!(latest(&arms, LEFT), None);
     }
 
     #[tokio::test]
@@ -974,5 +1176,295 @@ mod tests {
             parse_gripper_command(0.5, -1.0),
             Err("a negative max_effort")
         );
+    }
+
+    /// One nanosecond, the least a time can pass the leader window by.
+    const NANOSECOND: Duration = Duration::from_nanos(1);
+
+    /// The orientation of a pose that turns nothing.
+    const IDENTITY: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+
+    /// The first leader of a test to stream.
+    fn first() -> ProducerRef {
+        ProducerRef::new("core", "first_leader")
+    }
+
+    /// A second leader, which streams while or after the first does.
+    fn second() -> ProducerRef {
+        ProducerRef::new("core", "second_leader")
+    }
+
+    /// Where a robot's kept arm and gripper setpoints go, on its one hold.
+    fn robot() -> (KeptSetpoints<Upstream>, KeptSetpoints<GripperCommand>) {
+        kept_setpoints(
+            PerArm::from_fn(|_| watch::Sender::new(None)),
+            PerArm::from_fn(|_| LeaderActivity::default()),
+            PerArm::from_fn(|_| watch::Sender::new(None)),
+            PerArm::from_fn(|_| LeaderActivity::default()),
+        )
+    }
+
+    /// `setpoint`, which `leader` published, arriving at `at`.
+    fn arrival<Raw>(leader: &ProducerRef, at: Instant, setpoint: Raw) -> Arrival<Raw> {
+        Arrival {
+            leader: leader.clone(),
+            at,
+            setpoint,
+        }
+    }
+
+    /// The latest command of `arm`'s limb that `kept` holds.
+    fn latest<C: Copy>(kept: &KeptSetpoints<C>, arm: ArmId) -> Option<C> {
+        kept.latest[arm].borrow().map(|arrived| arrived.command)
+    }
+
+    /// The keep step of a joint setpoint of `arm` at `positions`.
+    async fn keep_joints(
+        arms: &KeptSetpoints<Upstream>,
+        arm: ArmId,
+        leader: &ProducerRef,
+        at: Instant,
+        positions: JointVec,
+    ) -> Result<(), Dropped<&'static str>> {
+        let shape = parse_joint_command(positions.to_vec());
+        arms.keep(arm, leader, at, shape, |command| ready(Ok(command)))
+            .await
+    }
+
+    /// The keep step of an opening of `arm`'s gripper.
+    async fn keep_opening(
+        grippers: &KeptSetpoints<GripperCommand>,
+        arm: ArmId,
+        leader: &ProducerRef,
+        at: Instant,
+        opening: f64,
+    ) -> Result<(), Dropped<&'static str>> {
+        let shape = parse_gripper_command(opening, 0.0);
+        grippers
+            .keep(arm, leader, at, shape, |command| ready(Ok(command)))
+            .await
+    }
+
+    /// The keep step of a pose setpoint of `arm` at `position` in `frame`,
+    /// placed by [`placer`].
+    async fn keep_pose(
+        arms: &KeptSetpoints<Upstream>,
+        arm: ArmId,
+        leader: &ProducerRef,
+        at: Instant,
+        frame: &str,
+        position: [f64; 3],
+    ) -> Result<(), Dropped<String>> {
+        let placer = Arc::new(placer());
+        let shape = parse_pose_command(&placer, setpoint(frame, None, position, IDENTITY));
+        arms.keep(arm, leader, at, shape, |stamped| {
+            place_pose_command(placer.clone(), stamped)
+        })
+        .await
+    }
+
+    // The leader of the first kept setpoint holds every leader slot: its
+    // joints, its poses and its openings, of either arm, are kept and mark
+    // their limbs streamed.
+    #[tokio::test]
+    async fn the_holder_keeps_every_slot() {
+        let (arms, grippers) = robot();
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let joints = keep_joints(&arms, LEFT, &first(), start, [0.1; ARM_DOF]).await;
+        assert_eq!(joints, Ok(()));
+        let pose = keep_pose(
+            &arms,
+            RIGHT,
+            &first(),
+            after(10),
+            "base_link",
+            [0.4, -0.1, 0.3],
+        )
+        .await;
+        assert_eq!(pose, Ok(()));
+        let opening = keep_opening(&grippers, LEFT, &first(), after(20), 0.5).await;
+        assert_eq!(opening, Ok(()));
+
+        assert_eq!(latest(&arms, LEFT), Some(Upstream::Joints([0.1; ARM_DOF])));
+        assert!(matches!(latest(&arms, RIGHT), Some(Upstream::Pose(_))));
+        assert_eq!(latest(&grippers, LEFT).map(|c| c.opening), Some(0.5));
+        assert!(arms.activity[LEFT].streaming(after(20)));
+        assert!(arms.activity[RIGHT].streaming(after(20)));
+        assert!(grippers.activity[LEFT].streaming(after(20)));
+    }
+
+    // While a leader holds the robot, a second leader's joints, pose and
+    // opening are dropped, the pose never placed: they move no limb and mark
+    // none streamed, so a goal on the limb is not refused.
+    #[tokio::test]
+    async fn another_leaders_setpoints_are_dropped_unplaced_and_mark_no_limb() {
+        let (arms, grippers) = robot();
+        let start = Instant::now();
+        let at = start + Duration::from_millis(1);
+        let held = keep_joints(&arms, LEFT, &first(), start, [0.1; ARM_DOF]).await;
+        assert_eq!(held, Ok(()));
+
+        let joints = keep_joints(&arms, RIGHT, &second(), at, [0.2; ARM_DOF]).await;
+        assert_eq!(joints, Err(Dropped::OtherLeader));
+        let pose = parse_pose_command(
+            &placer(),
+            setpoint("base_link", None, [0.4, -0.1, 0.3], IDENTITY),
+        );
+        let unplaced = |_| -> std::future::Ready<Result<Upstream, String>> {
+            panic!("a dropped setpoint is placed")
+        };
+        let pose = arms.keep(RIGHT, &second(), at, pose, unplaced).await;
+        assert_eq!(pose, Err(Dropped::OtherLeader));
+        let opening = keep_opening(&grippers, RIGHT, &second(), at, 0.5).await;
+        assert_eq!(opening, Err(Dropped::OtherLeader));
+
+        assert_eq!(latest(&arms, RIGHT), None);
+        assert_eq!(latest(&grippers, RIGHT), None);
+        assert!(
+            !arms.activity[RIGHT].streaming(at),
+            "a goal on the right arm is not refused"
+        );
+        assert!(
+            !grippers.activity[RIGHT].streaming(at),
+            "a goal on the right gripper is not refused"
+        );
+    }
+
+    // The hold passes only after its holder has been silent on every slot
+    // for the window: the first leader's opening keeps it through the
+    // silence of its joints, to the window's edge.
+    #[tokio::test]
+    async fn the_hold_passes_only_after_silence_on_every_slot() {
+        let (arms, grippers) = robot();
+        let start = Instant::now();
+        let opened = start + Duration::from_millis(200);
+        let joints = keep_joints(&arms, LEFT, &first(), start, [0.1; ARM_DOF]).await;
+        assert_eq!(joints, Ok(()));
+        let opening = keep_opening(&grippers, RIGHT, &first(), opened, 0.5).await;
+        assert_eq!(opening, Ok(()));
+
+        let joints_silent = start + LEADER_STREAMING_WINDOW + NANOSECOND;
+        let early = keep_joints(&arms, LEFT, &second(), joints_silent, [0.2; ARM_DOF]).await;
+        assert_eq!(early, Err(Dropped::OtherLeader));
+        let edge = opened + LEADER_STREAMING_WINDOW;
+        let at_edge = keep_joints(&arms, LEFT, &second(), edge, [0.2; ARM_DOF]).await;
+        assert_eq!(at_edge, Err(Dropped::OtherLeader));
+        let silent = edge + NANOSECOND;
+        let taken = keep_joints(&arms, LEFT, &second(), silent, [0.2; ARM_DOF]).await;
+        assert_eq!(taken, Ok(()));
+
+        assert_eq!(latest(&arms, LEFT), Some(Upstream::Joints([0.2; ARM_DOF])));
+        let first_again = keep_opening(&grippers, RIGHT, &first(), silent, 0.9).await;
+        assert_eq!(
+            first_again,
+            Err(Dropped::OtherLeader),
+            "the second leader holds the grippers too"
+        );
+    }
+
+    // A leader streams joints, then poses, then joints again: the arm's latest
+    // command follows each kind in arrival order, and a pose that arrived
+    // before a joint setpoint and was placed after it replaces nothing and
+    // moves the stream's newest arrival back by nothing.
+    #[tokio::test]
+    async fn joints_to_a_pose_and_back_follow_the_newest_arrival() {
+        let (arms, _) = robot();
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let placer = Arc::new(placer());
+        let joints = keep_joints(&arms, LEFT, &first(), start, [0.1; ARM_DOF]).await;
+        assert_eq!(joints, Ok(()));
+
+        let pose = parse_pose_command(
+            &placer,
+            setpoint("base_link", None, [0.4, -0.1, 0.3], IDENTITY),
+        );
+        let placed_late = arms
+            .keep(LEFT, &first(), after(10), pose, |stamped| async {
+                let newer = keep_joints(&arms, LEFT, &first(), after(20), [0.2; ARM_DOF]).await;
+                assert_eq!(newer, Ok(()), "joints arrive while the pose is placed");
+                place_pose_command(placer.clone(), stamped).await
+            })
+            .await;
+        assert_eq!(placed_late, Ok(()));
+        assert_eq!(
+            latest(&arms, LEFT),
+            Some(Upstream::Joints([0.2; ARM_DOF])),
+            "the late pose replaces no newer joints"
+        );
+        assert!(arms.activity[LEFT].streaming(after(20) + LEADER_STREAMING_WINDOW));
+
+        let pose = keep_pose(
+            &arms,
+            LEFT,
+            &first(),
+            after(30),
+            "base_link",
+            [0.5, -0.1, 0.3],
+        )
+        .await;
+        assert_eq!(pose, Ok(()));
+        let Some(Upstream::Pose(pose)) = latest(&arms, LEFT) else {
+            panic!("the pose of the newest arrival is the arm's latest");
+        };
+        assert!((pose.translation.vector - Vector3::new(0.5, -0.1, 0.3)).norm() < 1e-12);
+        let back = keep_joints(&arms, LEFT, &first(), after(40), [0.3; ARM_DOF]).await;
+        assert_eq!(back, Ok(()));
+        assert_eq!(latest(&arms, LEFT), Some(Upstream::Joints([0.3; ARM_DOF])));
+    }
+
+    // A pose the robot's tree cannot place counts as no setpoint: a holder
+    // that streams only such poses loses the hold once the window passes
+    // after its last kept setpoint, and its limb stops streaming then.
+    #[tokio::test]
+    async fn a_holder_whose_poses_the_tree_cannot_place_loses_the_hold_after_the_window() {
+        let (arms, _) = robot();
+        let start = Instant::now();
+        let placed = keep_pose(&arms, LEFT, &first(), start, "base_link", [0.4, -0.1, 0.3]).await;
+        assert_eq!(placed, Ok(()));
+        for after in [100, 200, 250] {
+            let at = start + Duration::from_millis(after);
+            let unplaced = keep_pose(&arms, LEFT, &first(), at, "odom", [0.4, -0.1, 0.3]).await;
+            assert!(
+                matches!(&unplaced, Err(Dropped::Refused(reason))
+                    if reason.starts_with("a pose the robot's tree cannot place")),
+                "{unplaced:?}"
+            );
+        }
+
+        let silent = start + LEADER_STREAMING_WINDOW + NANOSECOND;
+        assert!(!arms.activity[LEFT].streaming(silent));
+        let taken = keep_joints(&arms, LEFT, &second(), silent, [0.2; ARM_DOF]).await;
+        assert_eq!(taken, Ok(()));
+        assert_eq!(latest(&arms, LEFT), Some(Upstream::Joints([0.2; ARM_DOF])));
+    }
+
+    // A pose whose leader lost the hold while the tree placed it is dropped
+    // at its note: a second leader took the hold after the first's silence,
+    // and its joints stay the arm's latest.
+    #[tokio::test]
+    async fn a_setpoint_whose_leader_lost_the_hold_while_it_was_placed_is_dropped() {
+        let (arms, _) = robot();
+        let start = Instant::now();
+        let placer = Arc::new(placer());
+        let held = keep_joints(&arms, LEFT, &first(), start, [0.1; ARM_DOF]).await;
+        assert_eq!(held, Ok(()));
+
+        let pose = parse_pose_command(
+            &placer,
+            setpoint("base_link", None, [0.4, -0.1, 0.3], IDENTITY),
+        );
+        let taken = start + LEADER_STREAMING_WINDOW + NANOSECOND;
+        let arrived = start + Duration::from_millis(100);
+        let lost = arms
+            .keep(LEFT, &first(), arrived, pose, |stamped| async {
+                let take = keep_joints(&arms, LEFT, &second(), taken, [0.2; ARM_DOF]).await;
+                assert_eq!(take, Ok(()), "the second leader takes the hold");
+                place_pose_command(placer.clone(), stamped).await
+            })
+            .await;
+        assert_eq!(lost, Err(Dropped::HoldLost));
+        assert_eq!(latest(&arms, LEFT), Some(Upstream::Joints([0.2; ARM_DOF])));
     }
 }

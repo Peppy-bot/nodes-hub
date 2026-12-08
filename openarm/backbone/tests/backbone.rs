@@ -10,13 +10,13 @@
 //!   services stand outside that gate and answer from bringup.
 //! - `coordinator::seed_all` then gates streaming on a first measured state
 //!   from BOTH arms and BOTH grippers, and `liveness` freezes a limb that goes
-//!   silent for four periods of `follower_state_rate_hz`. The harness pins every pairing slot to a
-//!   mock (only the `collision_ctrl` and `perception_geometry` dependency
-//!   slots have a `_vacant` knob), so
-//!   each test pumps all four follower back-channels at a rate inside the
-//!   stale limit. The unselected slots (pose pairs, upstream gripper pairs,
-//!   and any leader pair a test does not drive) stay silent, which is exactly
-//!   what an unbound optional slot delivers.
+//!   silent for four periods of `follower_state_rate_hz`. The harness pins
+//!   every scalar pairing slot to a mock, so each test pumps all four
+//!   follower back-channels at a rate inside the stale limit. It pairs no
+//!   mock into the pose and gripper leader slots, which take any number of
+//!   leaders, unless a test asks for some ([`start_ready_vacant_with`]). The
+//!   leader pairs a test does not drive stay silent, which is exactly what an
+//!   unbound optional slot delivers.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -778,11 +778,26 @@ async fn start_ready_vacant(
     parameters: peppygen::Parameters,
     model: &str,
 ) -> peppygen::Result<(Harness, peppygen::fixtures::harness::Mocks)> {
+    start_ready_vacant_with(
+        Config {
+            parameters: Some(parameters),
+            ..Default::default()
+        },
+        model,
+    )
+    .await
+}
+
+/// [`start_ready_vacant`] with the pairing slots `config` sets, such as the
+/// leaders paired into a pose or a gripper leader slot.
+async fn start_ready_vacant_with(
+    config: Config,
+    model: &str,
+) -> peppygen::Result<(Harness, peppygen::fixtures::harness::Mocks)> {
     let (harness, mocks, _fault) = helpers::start(Config {
-        parameters: Some(parameters),
         collision_ctrl_vacant: true,
         perception_geometry_vacant: true,
-        ..Default::default()
+        ..config
     })
     .await?;
     assert!(
@@ -1642,16 +1657,18 @@ async fn a_pose_move_that_cannot_settle_fails_and_a_cancelled_one_reports_the_me
     harness.shutdown().await
 }
 
-/// In pose mode the backbone relays each arm's measured grasp point up its
-/// pose_link slot: each pose_states names the robot frame and the time of the
-/// joints it comes from, and stands where limb_states reports the grasp point.
+/// The backbone relays each arm's measured grasp point up its pose_link slot
+/// to a leader paired into it: each pose_states names the robot frame and the
+/// time of the joints it comes from, and stands where limb_states reports the
+/// grasp point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
 -> peppygen::Result<()> {
-    let (mut harness, mocks) = start_ready_vacant(
-        peppygen::Parameters {
-            upstream_mode: "pose".to_string(),
-            ..params()
+    let (mut harness, mocks) = start_ready_vacant_with(
+        Config {
+            parameters: Some(params()),
+            leader_left_arm_pose_instances: 1,
+            ..Default::default()
         },
         MODEL,
     )
@@ -1660,7 +1677,13 @@ async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
-    let mut pose_states = mocks.pairings.leader_left_arm_pose.pose_states;
+    let leader = mocks
+        .pairings
+        .leader_left_arm_pose
+        .into_iter()
+        .next()
+        .expect("one leader paired into the pose slot");
+    let mut pose_states = leader.pose_states;
     let ready = launched_posture("left_arm", states::READY);
     pump_states!(mocks.pairings.left_arm.joint_states, || {
         peppygen::paired_topics::left_arm::joint_states::Message {
@@ -1695,6 +1718,53 @@ async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
         &orientation,
         1e-9,
     );
+    harness.shutdown().await
+}
+
+/// Each leader paired into a pose or a gripper leader slot receives that
+/// limb's states, whichever leader holds the robot: two leaders in the left
+/// arm's pose slot each get pose_states, and two in the left gripper's slot
+/// each get gripper_states.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_leader_paired_into_a_pose_or_gripper_slot_receives_its_states()
+-> peppygen::Result<()> {
+    let (harness, mocks) = start_ready_vacant_with(
+        Config {
+            parameters: Some(params()),
+            leader_left_arm_pose_instances: 2,
+            leader_left_gripper_instances: 2,
+            ..Default::default()
+        },
+        MODEL,
+    )
+    .await?;
+    pump_is_ready(
+        mocks.deps.robot_init.is_ready,
+        Arc::new(AtomicBool::new(true)),
+    );
+    pump_arm_at_home!(
+        mocks.pairings.left_arm.joint_states,
+        peppygen::paired_topics::left_arm::joint_states,
+        left_home(),
+    );
+    pump_right_arm_and_grippers!(mocks);
+
+    assert_eq!(mocks.pairings.leader_left_arm_pose.len(), 2);
+    for leader in mocks.pairings.leader_left_arm_pose {
+        let mut pose_states = leader.pose_states;
+        tokio::time::timeout(DEADLINE, pose_states.next())
+            .await
+            .expect("each pose leader gets pose_states before the deadline")?
+            .expect("pose_states subscription open");
+    }
+    assert_eq!(mocks.pairings.leader_left_gripper.len(), 2);
+    for leader in mocks.pairings.leader_left_gripper {
+        let mut gripper_states = leader.gripper_states;
+        tokio::time::timeout(DEADLINE, gripper_states.next())
+            .await
+            .expect("each gripper leader gets gripper_states before the deadline")?
+            .expect("gripper_states subscription open");
+    }
     harness.shutdown().await
 }
 

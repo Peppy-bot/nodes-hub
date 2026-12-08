@@ -138,15 +138,6 @@ async fn a_filter_cutoff_at_or_above_nyquist_is_refused_by_name() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_upstream_mode_is_refused_by_name() {
-    let text = refusal(|p| p.upstream_mode = "telepathy".to_string()).await;
-    assert!(
-        text.contains("telepathy"),
-        "the refusal must quote the offending value, got: {text}"
-    );
-}
-
 /// The refusal reaches the runtime as `Error::Node` carrying this node's own
 /// error, which is what `#[source]` on that variant buys: the operator reads
 /// the message, and a caller can still recover the typed cause. Wrapping it in

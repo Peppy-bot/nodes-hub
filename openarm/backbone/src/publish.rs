@@ -11,8 +11,10 @@
 //!
 //! Publishing on an unpaired slot is a legal no-op, so the backbone declares
 //! every slot at bringup and publishes regardless; a follower simply starts
-//! tracking once its pair is established. A slot that cannot be declared at
-//! all is a bringup fault and takes the node down.
+//! tracking once its pair is established. A pose or gripper leader slot holds
+//! any number of pairs, and each state it relays goes to every one of them
+//! ([`Wire`]). A slot that cannot be declared at all is a bringup fault and
+//! takes the node down.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -30,6 +32,7 @@ use peppygen::paired_topics::{
     leader_left_arm, leader_left_arm_pose, leader_left_gripper, leader_right_arm,
     leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper, right_arm, right_gripper,
 };
+use peppylib::runtime::PeerPublisher;
 use peppylib::{Payload, TopicPublisher};
 use robot_description::PerArm;
 use srs_model::JointVec;
@@ -97,10 +100,40 @@ pub struct LimbStateSnapshot {
     pub measured_at: SystemTime,
 }
 
-/// One outbound slot: its declared publisher, that slot's generated
-/// `build_message`, and the phrase naming it in a log line.
-pub struct Publisher<Build> {
-    publisher: TopicPublisher,
+/// What a declared publisher sends each message on: a topic, or the one pair
+/// of a pairing slot that holds one, or every pair of a slot that holds any
+/// number.
+pub trait Wire {
+    /// Publishes `payload` to every reader the wire reaches.
+    fn publish(&self, payload: Payload) -> impl Future<Output = peppygen::Result<()>> + Send;
+}
+
+impl Wire for TopicPublisher {
+    async fn publish(&self, payload: Payload) -> peppygen::Result<()> {
+        TopicPublisher::publish(self, payload).await
+    }
+}
+
+impl Wire for PeerPublisher {
+    /// Publishes `payload` to each pair the slot holds, each with
+    /// `publish_to`; a pair that fails leaves the others their message, and
+    /// the first failure is the answer.
+    async fn publish(&self, payload: Payload) -> peppygen::Result<()> {
+        let mut first_failure = Ok(());
+        for peer in self.peers() {
+            let sent = self.publish_to(&peer, payload.clone()).await;
+            if first_failure.is_ok() {
+                first_failure = sent;
+            }
+        }
+        first_failure
+    }
+}
+
+/// One outbound slot: its declared publisher on its wire `W`, that slot's
+/// generated `build_message`, and the phrase naming it in a log line.
+pub struct Publisher<Build, W = TopicPublisher> {
+    publisher: W,
     build: Build,
     what: String,
     /// Throttles this slot's failure logs: a stalled clock or a persistently
@@ -112,10 +145,10 @@ pub struct Publisher<Build> {
     error_log: Mutex<Throttle>,
 }
 
-impl<Build> Publisher<Build> {
+impl<Build, W> Publisher<Build, W> {
     async fn declare(
         what: String,
-        declaring: impl Future<Output = peppygen::Result<TopicPublisher>>,
+        declaring: impl Future<Output = peppygen::Result<W>>,
         build: Build,
     ) -> peppygen::Result<Self> {
         Ok(Self {
@@ -154,7 +187,14 @@ impl Publisher<OpeningBuild> {
     }
 }
 
-impl Publisher<PoseBuild> {
+impl<Build> Publisher<Build, PeerPublisher> {
+    /// Whether the slot holds a pair, so a message on it reaches a leader.
+    pub fn has_members(&self) -> bool {
+        !self.publisher.peers().is_empty()
+    }
+}
+
+impl Publisher<PoseBuild, PeerPublisher> {
     /// Publish one arm's measured end-effector pose in `frame`, the robot
     /// frame, at `measured_at`, the time of the joints it comes from. What
     /// lets a Cartesian leader hold no kinematics of its own.
@@ -167,7 +207,7 @@ impl Publisher<PoseBuild> {
     }
 }
 
-impl Publisher<ApertureBuild> {
+impl Publisher<ApertureBuild, PeerPublisher> {
     /// Relay one gripper's measured state as its follower reported it.
     pub async fn send(&self, measured: &GripperState) {
         self.emit(|timestamp| {
@@ -253,7 +293,7 @@ impl Publisher<TransformsBuild> {
     }
 }
 
-impl<Build> Publisher<Build> {
+impl<Build, W: Wire> Publisher<Build, W> {
     /// Emit one failure line for this slot, at most once per throttle window.
     fn log_throttled(&self, emit: impl FnOnce()) {
         let mut error_log = self.error_log.lock().expect("no panic while logging");
@@ -310,11 +350,12 @@ pub struct Publishers {
     /// Each arm's measured state, relayed up its leader slot so the leading
     /// node sees the same back-channel a follower gives the backbone.
     pub arm_states: PerArm<Publisher<JointBuild>, ARMS>,
-    /// Each gripper's measured state, relayed up its leader slot.
-    pub gripper_states: PerArm<Publisher<ApertureBuild>, ARMS>,
+    /// Each gripper's measured state, relayed up its leader slot to every
+    /// leader paired into it.
+    pub gripper_states: PerArm<Publisher<ApertureBuild, PeerPublisher>, ARMS>,
     /// Each arm's measured end-effector pose, relayed up its Cartesian leader
-    /// slot in pose mode (an unpaired slot is a no-op).
-    pub arm_pose_states: PerArm<Publisher<PoseBuild>, ARMS>,
+    /// slot to every leader paired into it.
+    pub arm_pose_states: PerArm<Publisher<PoseBuild, PeerPublisher>, ARMS>,
     /// The governor proximity readout, on its contract-backed topic.
     status: Publisher<StatusBuild>,
     /// The whole-robot state snapshot, on its contract-backed topic.
@@ -488,10 +529,10 @@ impl Publishers {
 }
 
 /// Declare one publisher, naming it in the error.
-async fn declare(
+async fn declare<W>(
     what: &str,
-    declaring: impl Future<Output = peppygen::Result<TopicPublisher>>,
-) -> peppygen::Result<TopicPublisher> {
+    declaring: impl Future<Output = peppygen::Result<W>>,
+) -> peppygen::Result<W> {
     declaring
         .await
         .inspect_err(|e| error!("declare {what} publisher: {e}"))

@@ -16,6 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::arm_order::ArmOrder;
 use crate::robot::{ARMS, LIMBS};
@@ -148,8 +149,8 @@ fn expected_start(arm: ArmId, joints: &[f64]) -> std::result::Result<Option<Join
     Ok(Some(start))
 }
 
-/// Admit a goal on the arms `arms` names: each free in the goal's order
-/// ([`check_limb_free`]), then each claimed ([`claim_slots`]), giving the
+/// Admit a goal on the arms `arms` names at `now`: each free in the goal's
+/// order ([`check_limb_free`]), then each claimed ([`claim_slots`]), giving the
 /// release of each claim in the goal's order, or refused with
 /// `precondition_failed` for the first busy arm. On a goal of both arms a
 /// refusal names the arm ([`PathOrder::failure_of`]).
@@ -158,11 +159,12 @@ fn admit_arms(
     fresh: &PerArm<Arc<AtomicBool>, ARMS>,
     activity: &PerArm<LeaderActivity, ARMS>,
     move_slots: &PerArm<MoveSlot, ARMS>,
+    now: Instant,
 ) -> std::result::Result<Vec<SlotRelease>, Failure> {
     for &arm in arms.ids() {
         check_limb_free(
             fresh[arm].load(Ordering::Acquire),
-            activity[arm].streaming(),
+            activity[arm].streaming(now),
             &ARM_WORDS,
         )
         .map_err(|refusal| arms.failure_of(arm, refusal))?;
@@ -336,7 +338,13 @@ pub async fn run_execute_joint_path(
                 let admitted = execute_joint_path_goal(&req.data, &limits)
                     .map_err(|reason| Failure::new(FailureKind::Rejected, reason))
                     .and_then(|goal| {
-                        let claims = admit_arms(&goal.path.arms, &fresh, &activity, &move_slots)?;
+                        let claims = admit_arms(
+                            &goal.path.arms,
+                            &fresh,
+                            &activity,
+                            &move_slots,
+                            Instant::now(),
+                        )?;
                         Ok((goal, claims))
                     });
                 Ok(match admitted {
@@ -611,6 +619,7 @@ mod tests {
         let move_slots = PerArm::from_fn(|_| MoveSlot::default());
         let fresh = PerArm::from_fn(|_| Arc::new(AtomicBool::new(true)));
         let idle = PerArm::from_fn(|_| LeaderActivity::default());
+        let now = Instant::now();
 
         let right_stale = PerArm::new([
             Arc::new(AtomicBool::new(true)),
@@ -618,18 +627,18 @@ mod tests {
         ]);
         let stale = Failure::new(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state);
         assert_eq!(
-            admit_arms(&both, &right_stale, &idle, &move_slots).err(),
+            admit_arms(&both, &right_stale, &idle, &move_slots, now).err(),
             Some(stale.clone().labelled(LIMBS.arm_name(RIGHT)))
         );
         assert_eq!(
-            admit_arms(&right, &right_stale, &idle, &move_slots).err(),
+            admit_arms(&right, &right_stale, &idle, &move_slots, now).err(),
             Some(stale)
         );
 
         let left_streamed = PerArm::from_fn(|_| LeaderActivity::default());
-        left_streamed[LEFT].note();
+        left_streamed[LEFT].note(now);
         assert_eq!(
-            admit_arms(&both, &fresh, &left_streamed, &move_slots).err(),
+            admit_arms(&both, &fresh, &left_streamed, &move_slots, now).err(),
             Some(
                 Failure::new(FailureKind::LeaderStreaming, ARM_WORDS.leader_streaming)
                     .labelled(LIMBS.arm_name(LEFT))
@@ -645,7 +654,7 @@ mod tests {
             .claim()
             .expect("another move holds the right arm");
         assert_eq!(
-            admit_arms(&both, &fresh, &idle, &right_busy).err(),
+            admit_arms(&both, &fresh, &idle, &right_busy, now).err(),
             Some(Failure::new(
                 FailureKind::PreconditionFailed,
                 "right_arm: arm is already executing a motion"
@@ -656,14 +665,14 @@ mod tests {
             "the refusal releases the left arm it claimed"
         );
         assert_eq!(
-            admit_arms(&right, &fresh, &idle, &right_busy).err(),
+            admit_arms(&right, &fresh, &idle, &right_busy, now).err(),
             Some(Failure::new(
                 FailureKind::PreconditionFailed,
                 ARM_WORDS.busy
             ))
         );
 
-        let claims = admit_arms(&both, &fresh, &idle, &move_slots).expect("free arms");
+        let claims = admit_arms(&both, &fresh, &idle, &move_slots, now).expect("free arms");
         assert_eq!(claims.len(), 2);
         assert!(move_slots.iter().all(MoveSlot::is_claimed));
         drop(claims);

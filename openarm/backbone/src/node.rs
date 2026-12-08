@@ -45,7 +45,6 @@ use crate::streams;
 use crate::streams::LeaderActivity;
 use crate::transforms::JointTransforms;
 use crate::types::limb_names;
-use crate::upstream::UpstreamMode;
 use crate::workspace::Workspace;
 use crate::workspace_service;
 
@@ -107,9 +106,6 @@ pub enum NodeError {
 
     #[error(transparent)]
     OtherDescription(#[from] OtherDescription),
-
-    #[error(transparent)]
-    UpstreamMode(#[from] crate::upstream::UnknownUpstreamMode),
 
     #[error("build the model of {arm}")]
     ArmModel {
@@ -209,7 +205,6 @@ struct Launch {
     start_tolerance: PositiveFinite,
     stop_answer_timeout: Duration,
     velocity_filter_cutoff_hz: f64,
-    upstream_mode: UpstreamMode,
     governor: governor::Settings,
     cache_window: Duration,
     lookup_timeout: Duration,
@@ -290,7 +285,6 @@ impl Launch {
             start_tolerance,
             stop_answer_timeout,
             velocity_filter_cutoff_hz: params.velocity_filter_cutoff_hz,
-            upstream_mode: params.upstream_mode.parse::<UpstreamMode>()?,
             governor,
             cache_window,
             lookup_timeout,
@@ -321,7 +315,6 @@ pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Faul
         "a follower silent for over {:?} is frozen (followers report at {} Hz, control loop {} Hz)",
         launch.stale_limit, launch.follower_state_rate_hz, params.control_rate_hz
     );
-    info!("following upstream {} commands", launch.upstream_mode);
     // Governor controls are optional and exclusive: zero producers leaves
     // the launch-time band standing, more than one is a mis-wired launch.
     // At most one producer is the slot's zero_or_one cardinality: an
@@ -403,7 +396,6 @@ fn run(
         start_tolerance,
         stop_answer_timeout,
         velocity_filter_cutoff_hz,
-        upstream_mode,
         governor: governor_settings,
         cache_window: _,
         lookup_timeout,
@@ -535,6 +527,14 @@ fn run(
     // on a limb a leader is streaming.
     let arm_activity = PerArm::from_fn(|_| LeaderActivity::default());
     let gripper_activity = PerArm::from_fn(|_| LeaderActivity::default());
+    // Where the setpoints of the leader that holds the robot go, the one hold
+    // over every arm, pose and gripper leader slot deciding which are kept.
+    let (kept_arm_setpoints, kept_gripper_setpoints) = streams::kept_setpoints(
+        command_txs.clone(),
+        arm_activity.clone(),
+        gripper_command_txs.clone(),
+        gripper_activity.clone(),
+    );
     // Each arm's channels, the goals of its arm and of its gripper received
     // there and sent by the action handlers.
     let (goal_txs, channels) = PerArm::from_fn(|arm| {
@@ -596,7 +596,6 @@ fn run(
                 stale_limit,
                 follower_state_rate_hz,
                 velocity_filter_cutoff_hz,
-                upstream_mode,
             },
             token.clone(),
         ));
@@ -688,30 +687,19 @@ fn run(
         // so a listener that dies takes the node down instead of leaving the
         // coordinator streaming on stale measured state or governor controls while
         // the node still reports healthy.
-        // Exactly one upstream listener; the other slot kind is never
-        // subscribed.
-        match upstream_mode {
-            UpstreamMode::Joints => spawn_supervised(
-                &mut set,
-                streams::run_joint_command_listener(runner.clone(), command_txs, arm_activity),
-            ),
-            UpstreamMode::Pose => spawn_supervised(
-                &mut set,
-                streams::run_pose_command_listener(
-                    runner.clone(),
-                    placer,
-                    command_txs,
-                    arm_activity,
-                ),
-            ),
-        }
+        // Every leader slot is subscribed: the one hold decides whose
+        // setpoints each listener keeps.
         spawn_supervised(
             &mut set,
-            streams::run_gripper_command_listener(
-                runner.clone(),
-                gripper_command_txs,
-                gripper_activity,
-            ),
+            streams::run_joint_command_listener(runner.clone(), kept_arm_setpoints.clone()),
+        );
+        spawn_supervised(
+            &mut set,
+            streams::run_pose_command_listener(runner.clone(), placer, kept_arm_setpoints),
+        );
+        spawn_supervised(
+            &mut set,
+            streams::run_gripper_command_listener(runner.clone(), kept_gripper_setpoints),
         );
         spawn_supervised(
             &mut set,

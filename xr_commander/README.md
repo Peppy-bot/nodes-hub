@@ -64,10 +64,10 @@ from its own side, naming this node's slots:
   instances: [{
     instance_id: "backbone_inst",
     links: {
-      leader_left_arm_pose: "headset_inst/left_arm",
-      leader_right_arm_pose: "headset_inst/right_arm",
-      leader_left_gripper: "headset_inst/left_gripper",
-      leader_right_gripper: "headset_inst/right_gripper",
+      leader_left_arm_pose: ["headset_inst/left_arm"],
+      leader_right_arm_pose: ["headset_inst/right_arm"],
+      leader_left_gripper: ["headset_inst/left_gripper"],
+      leader_right_gripper: ["headset_inst/right_gripper"],
     },
   }],
 }

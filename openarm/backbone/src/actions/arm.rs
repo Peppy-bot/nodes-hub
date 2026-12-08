@@ -17,7 +17,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::robot::{ARMS, arm_in};
 use control_core::asking::ask_loop;
@@ -231,8 +231,13 @@ pub async fn run_move_arm_joints(
                     .map_err(|reason| Failure::new(FailureKind::Rejected, reason))
                     .and_then(|request| {
                         let arm = request.arm;
-                        let move_slot =
-                            admit_limb(&fresh[arm], &activity[arm], &move_slots[arm], &ARM_WORDS)?;
+                        let move_slot = admit_limb(
+                            &fresh[arm],
+                            &activity[arm],
+                            &move_slots[arm],
+                            &ARM_WORDS,
+                            Instant::now(),
+                        )?;
                         Ok((request, move_slot))
                     });
                 Ok(match admitted {
@@ -285,8 +290,13 @@ pub async fn run_move_arm(
             .handle_goal_next_request(|req| {
                 let admitted = move_arm_goal(&placer, &req.data).and_then(|goal| {
                     let arm = goal.request.arm;
-                    let move_slot =
-                        admit_limb(&fresh[arm], &activity[arm], &move_slots[arm], &ARM_WORDS)?;
+                    let move_slot = admit_limb(
+                        &fresh[arm],
+                        &activity[arm],
+                        &move_slots[arm],
+                        &ARM_WORDS,
+                        Instant::now(),
+                    )?;
                     Ok((goal, move_slot))
                 });
                 Ok(match admitted {
@@ -343,7 +353,8 @@ pub async fn run_check_arm_move(
 ) {
     serving::serve("check_arm_move", token.cancelled(), || {
         check_arm_move::handle_requests(&runner, |req| {
-            check_plan(&placer, &requests, &fresh, &activity, &req.data).map_err(|f| {
+            let now = Instant::now();
+            check_plan(&placer, &requests, &fresh, &activity, &req.data, now).map_err(|f| {
                 let (kind, message) = f.for_member(check_arm_move::FailureKind::parse);
                 check_arm_move::Failure::new(kind, message)
             })
@@ -352,14 +363,15 @@ pub async fn run_check_arm_move(
     .await;
 }
 
-/// The answer to one plan check, or the refusal a `move_arm` goal with these
-/// fields would get.
+/// The answer to one plan check asked at `now`, or the refusal a `move_arm`
+/// goal with these fields would get.
 fn check_plan(
     placer: &Placer,
     requests: &mpsc::Sender<CoordinatorRequest>,
     fresh: &PerArm<Arc<AtomicBool>, ARMS>,
     activity: &PerArm<LeaderActivity, ARMS>,
     d: &check_arm_move::RequestData,
+    now: Instant,
 ) -> std::result::Result<check_arm_move::Response, TargetFailure> {
     let target = TargetFields {
         frame: placer.frame_of(d.target.frame.as_deref()),
@@ -371,7 +383,7 @@ fn check_plan(
     let arm = request.arm;
     check_limb_free(
         fresh[arm].load(Ordering::Acquire),
-        activity[arm].streaming(),
+        activity[arm].streaming(now),
         &ARM_WORDS,
     )?;
     let (reply, answer) = oneshot::channel();

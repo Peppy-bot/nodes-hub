@@ -23,9 +23,9 @@ pub const LOOKUP_TIMEOUT_S: f64 = 1.0;
 const STOP_ANSWER_TIMEOUT_S: f64 = 5.0;
 
 /// The node's full parameter set (most have no schema default, so every test
-/// passes them explicitly): joints-mode upstream, the validated collision band,
-/// and a permissive EE cap so streamed chases converge fast. The start
-/// tolerance of a joint path is 0.01 rad.
+/// passes them explicitly): the validated collision band and a permissive EE
+/// cap so streamed chases converge fast. The start tolerance of a joint path
+/// is 0.01 rad.
 pub fn params() -> peppygen::Parameters {
     peppygen::Parameters {
         collision_governor_enabled: true,
@@ -51,7 +51,6 @@ pub fn params() -> peppygen::Parameters {
         max_joint_acceleration_rad_s2_7: 5.0,
         start_tolerance_rad: 0.01,
         stop_answer_timeout_s: STOP_ANSWER_TIMEOUT_S,
-        upstream_mode: "joints".to_string(),
         velocity_filter_cutoff_hz: 15.0,
         cache_window_s: CACHE_WINDOW_S,
         lookup_timeout_s: LOOKUP_TIMEOUT_S,

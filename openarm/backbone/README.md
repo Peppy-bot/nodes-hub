@@ -1,8 +1,8 @@
 # openarm_backbone
 
 The bimanual motion authority. One node sits between whatever leads (the
-commander panel or a leader arm rig) and the four followers (two arms, two
-grippers), and everything that reaches a follower has passed through one
+commander panel, a leader arm rig, a headset or Waldo's hands) and the four
+followers (two arms, two grippers), and everything that reaches a follower has passed through one
 governed pipeline against one self-collision model, built by `self_collision_model`
 from the robot's description, which leaves out the pairs whose collisions the
 SRDF disables. The same binary drives
@@ -10,10 +10,10 @@ hardware, MuJoCo, and Isaac, because the launcher decides what pairs into
 each slot.
 
 ```text
-        leader_left_arm . leader_right_arm             [joints mode]
-        leader_left_arm_pose . leader_right_arm_pose   [pose mode; pose_states back up]
-        leader_left_gripper . leader_right_gripper     [either mode]
- (streams in)  joint_ or pose_setpoints  |  gripper_setpoints  [pairing slots, leading node]
+        leader_left_arm . leader_right_arm             [joints; one leader each]
+        leader_left_arm_pose . leader_right_arm_pose   [poses; pose_states back up]
+        leader_left_gripper . leader_right_gripper     [openings]
+ (streams in)  joint_ or pose_setpoints  |  gripper_setpoints  [pairing slots, one leader holds all]
                            v             v
  collision_ctrl --> +--------------------------------+ --> collision_status, limb_states,
  (governor_control) |          coordinator           |     transforms (readout topics)
@@ -31,6 +31,26 @@ Sixteen degrees of freedom are governed as one configuration: seven joints per
 arm plus each gripper's opening fraction (0 closed to 1 fully open).
 A gripper is an ordinary governed DOF, so every guarantee the arms get covers the
 fingers identically.
+
+## One leader at a time
+
+The backbone follows one leader at a time on its arm (`leader_*_arm`), pose
+(`leader_*_arm_pose`) and gripper (`leader_*_gripper`) leader slots. A leader
+is the producer of the message. The first leader that streams a well-formed
+setpoint on any of them holds them all until it has been silent on every one
+for 0.25 s (`LEADER_STREAMING_WINDOW`). Another leader's setpoints are dropped
+meanwhile, unplaced, and the next setpoint after the silence takes the hold,
+whoever sends it. A setpoint counts once its shape parses and, for a pose, the
+robot's tree places it ([Placement](#placement)): a pose the tree cannot place
+counts as none, as pose_link states. Both the joint and the pose listener run,
+and an arm follows the newest command of either kind its holder streams. When
+the holder falls silent, each limb holds its setpoint.
+
+Each pairing stays one leader to one follower per pair: the backbone relays
+each pair's states to that pair's leader. The joint leader slots take one
+leader each (the panel or the KER leader arm); the pose and gripper leader
+slots take any number (a headset and Waldo's hands at once), and every leader
+paired into one gets that limb's states.
 
 ## The tick
 
@@ -69,9 +89,10 @@ fingers identically.
    whole, and their planners play the path's clock on by the share of the
    step they got.
 8. **Publish** - governed setpoints to the follower slots, measured states
-   relayed up the leader slots (in pose mode each arm's grasp point as
-   `pose_states`, in the robot frame at the time its follower stamped the
-   joints), and the proximity readout at ~20 Hz.
+   relayed up the leader slots to every leader paired into each (each arm's
+   grasp point as `pose_states` while a leader is paired into its pose slot,
+   in the robot frame at the time its follower stamped the joints), and the
+   proximity readout at ~20 Hz.
 
 The action handlers admit goals before the loop runs them, and refuse each
 goal with a failure kind of the limb_motion and postures contracts. A goal on
@@ -80,9 +101,10 @@ it stopped reporting, is refused with `resource_unavailable` and `no fresh
 follower state to anchor the move from` (`no fresh gripper state to anchor the
 move from` for a gripper), and `check_arm_move` gives an error reply of that
 kind; until the coordinator has seeded on every follower's first state, every
-goal is refused that way. A goal on a limb that received a leader command
-within the last 250 ms is refused with `leader_streaming`, so whoever is
-streaming the limb keeps it until the stream stops. A posture is refused
+goal is refused that way. A goal on a limb that received a kept leader
+command within the last 250 ms is refused with `leader_streaming`, so the
+leader streaming the limb keeps it until the stream stops; a dropped setpoint
+of another leader refuses no goal. A posture is refused
 while a limb that it moves is being streamed, either arm, and for
 `move_to_home` either gripper too, and `check_arm_move` gives an error reply
 of the same kind. A goal on a limb that executes a move is refused with
@@ -568,8 +590,9 @@ it, waiting up to `lookup_timeout_s` on the backbone's clock for the tree to
 answer. A `move_arm` goal and a `check_arm_move` request are placed once, when
 the backbone decides on the goal or takes the request; the points of a
 `check_positions` request together, in its one `frame` at its one `timestamp`;
-and each `pose_setpoints` sample as it comes, each arm's on a loop of its own,
-so a sample that waits for the tree holds back only its own arm. Each is
+and each `pose_setpoints` sample of the leader that holds the robot as it
+comes, each arm's on a loop of its own, so a sample that waits for the tree
+holds back only its own arm; another leader's sample is never placed. Each is
 placed by `RobotTree::place`: with no timestamp, where its frame stands at the
 latest time; at a time, where its frame stood then, through the root of its
 frame's chain (odom or map on a mobile base, the robot frame on a fixed one),
@@ -581,7 +604,8 @@ the lookup (`unknown_frame`, `no_chain`, `extrapolation`, `broken_tree`), or
 with `rejected` where a coordinate it places leaves the finite numbers, its
 message naming the target or the points (`the points: ...`), then the
 cause, before anything moves; a setpoint the tree cannot place is dropped,
-with a throttled log line. An orientation whose squared norm lies 0.01 or
+with a throttled log line, and counts as no setpoint of its leader
+([One leader at a time](#one-leader-at-a-time)). An orientation whose squared norm lies 0.01 or
 more from 1 is refused with `rejected`, a setpoint with one dropped, and each
 orientation taken is normalized (`control_core::geometry`).
 
@@ -662,8 +686,8 @@ The robot's own body is not checked for hiding a point from the camera.
 | `node.rs` | bringup: params in `setup`, then, once the robot's initializer names the model, models, channels, task supervision | first task exit is fatal; the daemon restarts a clean process |
 | `identity.rs` | the model the robot's initializer names, held to this backbone's arms, then the digest of the description it serves, held to the one this backbone was built with | the backbone runs only a model it drives, from the description it was built with |
 | `startup.rs` | the robot_initializer gate | nothing streams before the robot is ready |
-| `streams.rs` | every subscription + parse-at-the-boundary types (`GripperCommand`, `ArmState`, `GripperState`) | one receive policy (`subscribe_pair` + `accept`); a malformed message is dropped with a reason, never driven |
-| `upstream.rs` | `UpstreamMode` (which upstream slot kind is followed) + `Upstream` (the parsed joint or pose command) | one command authority per arm is unrepresentable, not checked per tick |
+| `streams.rs` | every subscription, parse-at-the-boundary types (`GripperCommand`, `ArmState`, `GripperState`), the robot's one leader hold and the keep step of a leader's setpoint (`KeptSetpoints::keep`) | one receive policy per kind of stream; a malformed message, or another leader's, is dropped with a reason, never driven |
+| `upstream.rs` | `Upstream`, the parsed joint or pose command of an arm | one latest command per arm, of either kind |
 | `publish.rs` | every publisher (`Publishers`), one stamp/build/publish/log path | peppy vocabulary: a publisher on a slot; "wire" means the transport encoding only |
 | `coordinator.rs` | the tick, each gripper's target and chase, the upstream relay | IO orchestration; its seam with the safety core is exactly one `govern_along` call, which is why the governor is not folded into it |
 | `gripper_move.rs` | gripper move execution: a `move_gripper` goal, or the close of a gripper for a `move_to_home` goal, admitted into a free arm, the effort cap it relays, the terminal it gets once the jaws stand still, its settle timeout passes or its travel timeout runs out, and the end of its goal or the report to its posture goal | the gripper analog of `planner.rs` + `settle.rs`; the coordinator drives it each tick |
@@ -717,10 +741,6 @@ measured state at, of which four silent periods freeze the limb, and under
 three quarters of which draws a warning. A launcher declares what its followers
 deliver: the real arms deliver at their `state_rate_hz`, and Isaac once per rendered
 frame.
-`upstream_mode` is likewise required: `"joints"` follows the joint_link
-leader slots, `"pose"` the pose_link ones, and only the named kind is
-subscribed. Link the leader into the slots that kind names, or nothing it
-streams is read and the arms never move.
 `max_stream_ee_velocity_m_s` caps the hand on every stream and on nothing else:
 `move_arm`, `move_arm_joints`, the postures and `execute_joint_path` run under
 the joint limits and the goal's duration.
@@ -735,12 +755,15 @@ its path is judged.
 `stop_answer_timeout_s`, required too, is how long (s) the robot stop waits
 for the coordinator to take and answer it before it gives an error reply
 with `attempt_failed`: set it below the deadline of the stop's callers, the
-robots' MCP endpoint's `robot.stop` among them. All ten pairing slots (six toward the leading node, four
-toward the followers) are optional and established by the launcher: each one
-either names a peer, from this instance's `links` or the peer's own, or is
-declared `{ vacant: "<why>" }`, and a slot left unmentioned by both ends
-fails launch validation. Publishing on a vacant slot is a legal no-op, so
-partial deployments and monitors boot cleanly. The `perception_geometry`
+robots' MCP endpoint's `robot.stop` among them. All ten pairing slots are
+optional and established by the launcher. The two joint leader slots and the
+four toward the followers each either name a peer, from this instance's
+`links` or the peer's own, or are declared `{ vacant: "<why>" }`, and such a
+slot left unmentioned by both ends fails launch validation. The four pose and
+gripper leader slots take any number of leaders, each linked with
+`add_links`, and a launch that links none into one leaves it unmentioned.
+Publishing on a vacant slot is a legal no-op, so partial deployments and
+monitors boot cleanly. The `perception_geometry`
 dependency slot is optional too: bind it to the camera_geometry provider of
 the perception camera (`chest` on v2) for the workspace answers to check the
 view, or leave it vacant for reach alone.
