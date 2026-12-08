@@ -123,9 +123,13 @@ server and moves the arm straight to one of its grasps, with no roll search,
 no alignment step and no line down. The server runs outside the node, at
 `GRASPGENX_ADDRESS` (`tcp://localhost:5556` when unset), with the gripper
 `openarm_v2`. brain_core's README ("A GraspGenX grab") gives the steps. A
-grab with no grasp, such as when the server does not answer, is the scripted
-grab, and its log line says why. `drop_item` and `place_item` are the
-scripted ones with no alignment step.
+grab with no grasp, such as when the server does not answer, fails, and its
+message gives the cause. A `GRASPGENX_ADDRESS` that is not
+`tcp://<host>:<port>` or `ipc://<path>` stops the node when `graspgenx` is
+its starting model, and refuses a `switch_model` to it as
+`resource_unavailable`. `drop_item` and `place_item` are the scripted ones
+with no alignment step: they go from above, so an item that the hand took
+from the side turns with the hand.
 
 ## The motion planner
 

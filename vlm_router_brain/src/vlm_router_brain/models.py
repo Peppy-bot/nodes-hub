@@ -130,7 +130,12 @@ class RouterModels:
 
     async def prepare(self, entry: Entry):
         if isinstance(entry, BuiltIn):
-            return _built_in(entry)
+            try:
+                return _built_in(entry)
+            except ValueError as error:
+                # A built-in model whose setting it cannot take, such as
+                # the GRASPGENX_ADDRESS of graspgenx.
+                raise Refusal(FailureKind.RESOURCE_UNAVAILABLE, f"'{entry.name}': {error}") from None
         model = entry.catalog_entry
         route = self._route(model)
         if route is None:

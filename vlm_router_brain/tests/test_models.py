@@ -197,6 +197,16 @@ async def test_graspgenx_builds_the_graspgenx_manipulator_with_no_aligner_and_no
     assert provider.calls == []
 
 
+async def test_a_graspgenx_address_it_cannot_take_stops_the_node_at_the_start_and_refuses_a_switch(monkeypatch):
+    monkeypatch.setenv("GRASPGENX_ADDRESS", "localhost:5556")
+    models = Models(router(), Sequencer(), Senses(None, LimbStateStore(), None, None, None))
+    with pytest.raises(ValueError, match="^GRASPGENX_ADDRESS 'localhost:5556' is not tcp://<host>:<port>"):
+        await models.start({Role.PERCEPTION: "none", Role.MANIPULATION: "graspgenx"})
+    with pytest.raises(Refusal, match="^'graspgenx': GRASPGENX_ADDRESS 'localhost:5556' is not tcp://<host>:<port>") as raised:
+        await router().prepare(router().offered(Role.MANIPULATION, "graspgenx"))
+    assert raised.value.kind is FailureKind.RESOURCE_UNAVAILABLE
+
+
 def test_each_built_in_model_runs_under_its_own_name():
     for role, models in BUILT_IN.items():
         for name, build in models.items():
