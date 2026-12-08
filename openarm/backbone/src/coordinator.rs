@@ -1593,6 +1593,28 @@ mod tests {
         );
     }
 
+    /// A leader's opening is followed only while its leader streams, to the
+    /// window's edge: past it, the gripper holds its opening.
+    #[test]
+    fn a_gripper_follows_a_leaders_opening_only_while_it_streams() {
+        let (channels, _measured_tx, _goal_tx) = arm_channels();
+        let at = Instant::now();
+        channels.gripper_command.send_replace(Some(LatestCommand {
+            at,
+            command: cmd(0.6).expect("an opening"),
+        }));
+        assert_eq!(
+            gripper_target(&None, &channels, None, at),
+            None,
+            "no leader streams"
+        );
+        channels.gripper_leader.note(at);
+        let edge = at + LEADER_STREAMING_WINDOW;
+        assert_eq!(gripper_target(&None, &channels, None, edge), target(0.6));
+        let past = edge + Duration::from_nanos(1);
+        assert_eq!(gripper_target(&None, &channels, None, past), None);
+    }
+
     /// Each delivery counts once, on the tick that judges it: a state that
     /// arrives after the tick judged its arm, and before the tick commands
     /// that arm, counts on the next tick.
