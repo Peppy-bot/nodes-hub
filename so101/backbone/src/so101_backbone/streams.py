@@ -33,13 +33,13 @@ def keep_gripper_setpoint(
     coordinator: Coordinator, effort_unsupported: Latch, peer, m, arrival_s: float
 ) -> None:
     """Keep the gripper setpoint `m` of the leader `peer` streams on the
-    gripper slot, which arrived at `arrival_s`. A max_effort is logged once a
-    run on `effort_unsupported`."""
+    gripper slot, which arrived at `arrival_s`. The max_effort of a kept
+    setpoint is logged once a run on `effort_unsupported`."""
     opening = parse_gripper_setpoint(m.opening, m.max_effort)
-    # The opening still streams, and the follower's states already
-    # advertise max_effort 0 (no effort control).
-    note_ignored_max_effort(effort_unsupported, m.max_effort, "leader")
-    coordinator.keep_gripper_opening(peer.producer, opening, arrival_s, m.timestamp)
+    if coordinator.keep_gripper_opening(peer.producer, opening, arrival_s, m.timestamp):
+        # The opening still streams, and the follower's states already
+        # advertise max_effort 0 (no effort control).
+        note_ignored_max_effort(effort_unsupported, m.max_effort, "leader")
 
 
 async def keep_pose_setpoint(

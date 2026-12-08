@@ -44,8 +44,8 @@ def joint_setpoints(positions):
     return SimpleNamespace(timestamp=None, positions=list(positions), velocities=[], efforts=[])
 
 
-def gripper_setpoint(opening: float):
-    return SimpleNamespace(timestamp=None, opening=opening, max_effort=0.0)
+def gripper_setpoint(opening: float, max_effort: float = 0.0):
+    return SimpleNamespace(timestamp=None, opening=opening, max_effort=max_effort)
 
 
 def pose_setpoint(frame: str, timestamp=None, orientation=IDENTITY):
@@ -101,6 +101,19 @@ async def test_a_malformed_setpoint_keeps_no_hold(fake_kinematics, clock, send_m
     keep_gripper_setpoint(c, Latch(), HEADSET, gripper_setpoint(0.25), clock.now_s)
     assert tick_arm_at(c, clock, clock.now_s) == TARGET
     assert c.gripper_tick(clock.now_s) == 0.25
+
+
+def test_the_max_effort_of_the_holders_openings_alone_is_logged(fake_kinematics, clock):
+    # The dropped leader's max_effort between the holder's ends no run: the
+    # holder's run logs once.
+    c = make_coordinator(fake_kinematics)
+    lines = []
+    effort_unsupported = Latch(lines.append)
+    for sender, max_effort in [(HANDS, 0.5), (HEADSET, 0.0), (HANDS, 0.5), (HEADSET, 0.5)]:
+        keep_gripper_setpoint(
+            c, effort_unsupported, sender, gripper_setpoint(0.25, max_effort), clock.now_s
+        )
+    assert lines == ["leader max_effort ignored: gripper ceiling is fixed in firmware; suppressing repeats"]
 
 
 class GatedPlacer(RobotFramePlacer):

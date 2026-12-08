@@ -535,12 +535,15 @@ class Coordinator:
         opening: float,
         arrival_s: float,
         wire_timestamp_s: float | None,
-    ) -> None:
+    ) -> bool:
         """Note `leader`'s gripper `opening`, which arrived at `arrival_s`, on
-        the leader hold. A kept opening becomes the gripper's streamed
-        opening, with its capture stamp `wire_timestamp_s`."""
-        if self._leaders.note(leader, arrival_s):
-            self.leader_gripper.set(opening, wire_timestamp_s=wire_timestamp_s)
+        the leader hold: whether it is kept. A kept opening becomes the
+        gripper's streamed opening, with its capture stamp
+        `wire_timestamp_s`."""
+        if not self._leaders.note(leader, arrival_s):
+            return False
+        self.leader_gripper.set(opening, wire_timestamp_s=wire_timestamp_s)
+        return True
 
     # ------------------------------------------------------------------ anchors
 
