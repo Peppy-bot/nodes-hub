@@ -526,8 +526,6 @@ pub(crate) mod tests {
         assert_eq!(config.approach_warning(), None);
     }
 
-    // The pose spacing is the smaller of the controller's shortest lookahead
-    // and the path length tolerance, whichever that is.
     #[test]
     fn the_pose_spacing_is_the_smaller_of_the_shortest_lookahead_and_the_path_length_tolerance() {
         let follow = config().follow;

@@ -216,8 +216,7 @@
       // time of base_navigation. min_approach_linear_velocity_m_s at or above
       // the base's deadband along x lets the base close on its goal; an
       // approach_velocity_scaling_dist_m past half of grid.side_m draws a
-      // warning at the setup. The smaller of min_lookahead_dist_m and
-      // path_length_tolerance_m is the pose spacing of a follow_path.
+      // warning at the setup.
       controller: {
         lookahead_time_s: "f64",
         min_lookahead_dist_m: "f64",

@@ -1430,13 +1430,8 @@ macro_rules! ready_sender {
 /// accepts is the goal in flight, its `$variant` of [`InFlight`].
 macro_rules! stepping_sender {
     ($send_stepping:ident, $action:ident, $variant:ident, $frame:expr) => {
-        /// Send `goal`, stepping the rig while the node has not answered: a
-        /// goal whose checks wait on the node's clock is answered once the
-        /// clock reaches the end of the wait. A goal in map against a fake
-        /// room_map that answers get_map_state first waits, the clock standing
-        /// still, until the fake answered an ask after the send, so every
-        /// map_poses of the steps arrives after the node asked, whatever the
-        /// host's speed ([`World::answered_in_room`]).
+        /// Send `goal`, stepping the rig while the node has not answered
+        /// ([`World::answered_in_room`]).
         pub async fn $send_stepping(
             &mut self,
             goal: &$action::GoalRequestData,
