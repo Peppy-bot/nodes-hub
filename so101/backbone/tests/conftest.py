@@ -6,7 +6,7 @@
 - a fake kinematics;
 - a follower whose liveness does not ride the host's clock;
 - a monotonic clock the test sets;
-- one gripper control tick;
+- one arm control tick on the set clock, and one gripper control tick;
 - an execute_joint_path goal, and the joints of its result;
 - the targets and checks of the workspace tests;
 - a link's pose in the robot frame, composed from the robot's transforms;
@@ -28,7 +28,7 @@ from so101_backbone.failures import FailureKind, Refusal
 from so101_backbone.limits import JointLimits
 from so101_backbone.model import ROBOT_FRAME
 from so101_backbone.params import Config
-from so101_backbone.placement import Placed
+from so101_backbone.placement import Placed, Placer
 from so101_backbone.reach import ReachBall
 
 WIDE_LIMITS = JointLimits(lower=(-3.1,) * 5, upper=(3.1,) * 5)
@@ -127,6 +127,8 @@ class RobotFramePlacer:
     frame no transform names."""
 
     robot_frame = ROBOT_FRAME
+    # A pose setpoint is placed as the node's placer places one.
+    place_setpoint = Placer.place_setpoint
 
     async def place(self, stamped, what: str) -> Placed:
         if stamped.frame != ROBOT_FRAME:
@@ -185,6 +187,14 @@ def assert_rectangle_inside_reach(answer) -> None:
     r_x_min, r_x_max, r_y_min, r_y_max = answer.rectangle
     assert x_min <= r_x_min < r_x_max <= x_max
     assert y_min <= r_y_min < r_y_max <= y_max
+
+
+def tick_arm_at(coordinator, clock, now_s: float):
+    """The arm's setpoint of a tick at `now_s` on the set `clock`, the
+    follower reporting MEASURED."""
+    clock.now_s = now_s
+    coordinator.measured_joints.set(MEASURED)
+    return coordinator.arm_tick(now_s)
 
 
 def gripper_step(coordinator, measured: float, now: float) -> float | None:

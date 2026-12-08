@@ -13,7 +13,7 @@ import time
 
 import peppygen.clock
 from control_core_py import runtime
-from control_core_py.runtime import CancellationToken, SetpointError
+from control_core_py.runtime import CancellationToken
 from peppygen import NodeBuilder, NodeRunner
 from peppygen.emitted_topics.limb_state import limb_states
 from peppygen.emitted_topics.transforms import transforms
@@ -42,27 +42,25 @@ from peppygen.paired_topics.leader_gripper import gripper_states as leader_gripp
 from peppygen.paired_topics.leader_pose import pose_setpoints as leader_pose_setpoints
 from peppygen.paired_topics.leader_pose import pose_states as leader_pose_states
 from peppygen.parameters import Parameters
-from so101.setpoints import parse_gripper_setpoint, parse_joint_setpoints
 from so101.staleness import WIRE_AGE_LIMIT_S
 
-from so101_backbone import description_check, postures, workspace_service
+from so101_backbone import description_check, postures, streams, workspace_service
 from so101_backbone import limits as limits_mod
 from so101_backbone import params as params_mod
 from so101_backbone.actions import (
     ActionLayer,
     PendingSlot,
     drive_taking,
-    note_ignored_max_effort,
     serve_action,
 )
-from so101_backbone.coordinator import Coordinator, JointsCommand, PoseCommand
+from so101_backbone.coordinator import Coordinator
 from so101_backbone.failures import Refusal
 from so101_backbone.kinematics import Kinematics
 from so101_backbone.model import ARM, DESCRIPTION, ROBOT_FRAME, urdf_path
 from so101_backbone.placement import Placer
 from so101_backbone.reach import fit_reach_ball
 from so101_backbone.transforms import transforms_message
-from so101_backbone.wire import parse_arm_states, parse_gripper_states, parse_pose_setpoint
+from so101_backbone.wire import parse_arm_states, parse_gripper_states
 from so101_backbone.workspace import ReachWorker
 
 runtime.configure("so101_backbone")
@@ -185,43 +183,6 @@ async def _consume(
     hands `handle` each message with its peer."""
     subscription = await topic_module.subscribe(node_runner)
     await runtime.consume_gated(subscription, token, label, _now_s, stale_timeout_s, handle)
-
-
-async def _consume_pose_setpoints(
-    node_runner: NodeRunner,
-    coordinator: Coordinator,
-    placer: Placer,
-    token: CancellationToken,
-):
-    """The leaders' pose streams over the shared gated consume: each setpoint
-    parsed into a pose in its frame at its time, then, when the leader hold
-    keeps its leader, placed in the robot frame by the robot's tree, as
-    pose_link places a setpoint, and noted on the hold at its arrival. A
-    setpoint stamped at a time keeps its stamp downstream; one with no
-    timestamp, at the latest time, is stamped as it is taken. A setpoint the
-    tree cannot place is rejected, as one no contract takes is, and marks no
-    leader."""
-
-    async def handle(peer, m) -> None:
-        arrival_s = time.monotonic()
-        setpoint = parse_pose_setpoint(m.frame, m.timestamp, m.position, m.orientation)
-        if not coordinator.keeps_leader(peer.producer, arrival_s):
-            return
-        try:
-            pose = await placer.place_setpoint(setpoint)
-        except Refusal as e:
-            raise SetpointError(str(e)) from None
-        coordinator.keep_arm_command(
-            peer.producer,
-            PoseCommand(pose.position.position, pose.orientation.xyzw),
-            arrival_s,
-            _now_s() if m.timestamp is None else m.timestamp,
-        )
-
-    await _consume(
-        node_runner, leader_pose_setpoints, WIRE_AGE_LIMIT_S, token,
-        "leader pose_setpoints", handle,
-    )
 
 
 class _ToEveryMember:
@@ -400,20 +361,16 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     period_s = 1.0 / config.control_rate_hz
     effort_unsupported = runtime.Latch()
 
-    # Each leader's setpoints are noted on the leader hold at their arrival,
-    # keyed by their producer.
+    # Each leader's setpoint is kept with the time.monotonic reading of its
+    # arrival.
     def on_joint_setpoints(peer, m):
-        arrival_s = time.monotonic()
-        joints = parse_joint_setpoints(m.positions, m.velocities, m.efforts)
-        coordinator.keep_arm_command(peer.producer, JointsCommand(joints), arrival_s, m.timestamp)
+        streams.keep_joint_setpoints(coordinator, peer, m, time.monotonic())
+
+    def on_pose_setpoint(peer, m):
+        return streams.keep_pose_setpoint(coordinator, placer, _now_s, peer, m, time.monotonic())
 
     def on_gripper_setpoints(peer, m):
-        arrival_s = time.monotonic()
-        opening = parse_gripper_setpoint(m.opening, m.max_effort)
-        # The opening still streams, and the follower's states already
-        # advertise max_effort 0 (no effort control).
-        note_ignored_max_effort(effort_unsupported, m.max_effort, "leader")
-        coordinator.keep_gripper_opening(peer.producer, opening, arrival_s, m.timestamp)
+        streams.keep_gripper_setpoint(coordinator, effort_unsupported, peer, m, time.monotonic())
 
     tasks = [
         asyncio.create_task(_run_control(node_runner, coordinator, layer, period_s, token)),
@@ -447,7 +404,12 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                 "leader joint_setpoints", on_joint_setpoints,
             )
         ),
-        asyncio.create_task(_consume_pose_setpoints(node_runner, coordinator, placer, token)),
+        asyncio.create_task(
+            _consume(
+                node_runner, leader_pose_setpoints, WIRE_AGE_LIMIT_S, token,
+                "leader pose_setpoints", on_pose_setpoint,
+            )
+        ),
         asyncio.create_task(
             _consume(
                 node_runner, leader_gripper_setpoints, WIRE_AGE_LIMIT_S, token,

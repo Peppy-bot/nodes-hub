@@ -3,7 +3,7 @@ import random
 import time
 
 import pytest
-from conftest import MEASURED, FakeKinematics, gripper_step, make_coordinator
+from conftest import MEASURED, FakeKinematics, gripper_step, make_coordinator, tick_arm_at
 from path_timing_py import JointTrajectory
 from so101.staleness import COMMAND_SILENCE_LIMIT_S
 
@@ -1202,13 +1202,6 @@ HEADSET = "headset"
 POSE = PoseCommand((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0))
 # The smallest step past the deadman's edge the tests take.
 PAST_S = 2.0**-20
-
-
-def tick_arm_at(c, clock, now_s):
-    """The arm's setpoint of a tick at `now_s`, the follower reporting MEASURED."""
-    clock.now_s = now_s
-    c.measured_joints.set(MEASURED)
-    return c.arm_tick(now_s)
 
 
 def test_the_leader_that_streams_first_holds_the_arm_and_the_gripper(fake_kinematics, clock):
