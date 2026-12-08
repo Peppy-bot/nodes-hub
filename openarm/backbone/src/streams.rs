@@ -268,7 +268,7 @@ impl LeaderActivity {
 
 /// A limb's latest command from the leader that holds the robot, and when it
 /// arrived, on the monotonic clock.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct LatestCommand<C> {
     pub at: Instant,
     pub command: C,
