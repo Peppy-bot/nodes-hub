@@ -496,7 +496,7 @@ impl Navigation {
         start: PlanarPose,
         frame_name: &'static str,
     ) -> Self {
-        let feedback_search_window_m = config.follow.feedback_search_window_m;
+        let feedback_search_window_m = config.feedback_search_window_m;
         Self {
             dropped: 0,
             goals_changed: false,
@@ -2678,5 +2678,64 @@ mod tests {
         assert_eq!(done.ended, Some(Ended::Completed));
         assert_eq!(done.feedback.poses_remaining, 2);
         assert_eq!((ahead.plan, turning.plan, done.plan), (None, None, None));
+    }
+
+    // A navigation's feedback searches within feedback_search_window_m, the
+    // navigators' search_window, and a follow_path's within search_window_m,
+    // the controller server's. The two windows differ here, 0 and 3 m, so each
+    // route's distance shows the window it read: on the straight path to the
+    // goal with the base 1.21 m along, the window of 0 searches the path's
+    // first segment alone and reads the whole path, and the window of 3 m
+    // finds the base's segment.
+    #[test]
+    fn a_navigation_and_a_follow_path_read_their_own_search_windows() {
+        let mut windows = parameters();
+        windows.feedback_search_window_m = 0.0;
+        windows.search_window_m = 3.0;
+        let config = NavigatorConfig::parse(&windows).expect("the tests' parameters");
+        let free = grid(|_| false);
+        let along = at(1.21, 0.0);
+        let period = config.through_poses.replan_period_ns;
+        let mut navigation = navigation_through(&[goal()], config.clone(), period);
+        let request = step_at(&mut navigation, 0, along, &free, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        let planned = PlanDone {
+            id: request.id,
+            planned: Planned::Path(straight_to_the_goal()),
+            map_grid: None,
+        };
+        let taken = step_at(&mut navigation, STEP_NS, along, &free, Some(planned), true);
+        assert_eq!(
+            taken.feedback.distance_remaining_m,
+            straight_to_the_goal().length()
+        );
+        let follow_request = FollowRequest {
+            position_tolerance_m: PositiveFinite::parse(0.1).unwrap(),
+            orientation_tolerance_rad: PositiveFinite::parse(0.2).unwrap(),
+            speed_m_s: PositiveFinite::parse(0.5).unwrap(),
+        };
+        let mut follow = PathFollow::new(
+            straight_to_the_goal(),
+            &follow_request,
+            &config.follow,
+            &base(1.0).inflation,
+            PlanarPose::IDENTITY,
+            0,
+        );
+        let footprint = base(1.0).padded_footprint;
+        let followed = follow.step(&NavigationInputs {
+            now_ns: 0,
+            base: BasePose::in_odometry(along),
+            velocity: PlanarTwist::ZERO,
+            grid: &free,
+            footprint: &footprint,
+            read_since_clearing: true,
+            plan: None,
+        });
+        assert_eq!(
+            followed.feedback.distance_remaining_m,
+            calculate_path_length(straight_to_the_goal().poses(), 24)
+        );
     }
 }

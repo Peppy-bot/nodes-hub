@@ -141,8 +141,9 @@ pub struct ControllerSettings {
 
 /// How a goal follows its path: the controller, the path handler, the goal
 /// checker's path length tolerance, the progress checker, the failure
-/// tolerance (s), and how far (m) along the path the feedback's search for
-/// the base's segment reaches (Nav2's navigators' `search_window`).
+/// tolerance (s), and how far (m) along the path a follow_path's feedback
+/// searches for the base's segment (Nav2's controller server's
+/// `search_window`).
 #[derive(Clone, Copy, Debug)]
 pub struct FollowSettings {
     pub controller: ControllerSettings,
@@ -150,7 +151,7 @@ pub struct FollowSettings {
     pub path_length_tolerance_m: NonNegativeFinite,
     pub progress: ProgressCheckerParams,
     pub failure_tolerance_s: NonNegativeFinite,
-    pub feedback_search_window_m: NonNegativeFinite,
+    pub search_window_m: NonNegativeFinite,
 }
 
 impl FollowSettings {
@@ -223,6 +224,9 @@ pub struct NavigatorConfig {
     /// The near-goal distance and how far along the path its search reaches,
     /// which decide whether a navigation keeps its path.
     pub near_goal: GoalNearbyParams,
+    /// How far (m) along the path a navigation's feedback searches for the
+    /// base's segment (Nav2's navigators' `search_window`).
+    pub feedback_search_window_m: NonNegativeFinite,
     pub through_poses: ThroughPosesSettings,
     /// The period (ns) of the controller's steps.
     pub step_ns: i64,
@@ -268,6 +272,10 @@ impl NavigatorConfig {
                     params.near_goal_search_distance_m,
                 )?,
             },
+            feedback_search_window_m: non_negative(
+                "feedback_search_window_m",
+                params.feedback_search_window_m,
+            )?,
             through_poses: ThroughPosesSettings {
                 passed_radius_m: non_negative(
                     "through_poses.passed_radius_m",
@@ -304,10 +312,7 @@ impl NavigatorConfig {
                     "failure_tolerance_s",
                     params.failure_tolerance_s,
                 )?,
-                feedback_search_window_m: non_negative(
-                    "feedback_search_window_m",
-                    params.feedback_search_window_m,
-                )?,
+                search_window_m: non_negative("search_window_m", params.search_window_m)?,
             },
             stop: StopSettings {
                 time_before_collision_s: positive(
@@ -568,18 +573,20 @@ pub(crate) mod tests {
         assert!(matches!(error, ConfigError::Grid(_)), "{error}");
     }
 
-    // The near-goal search and the feedback's search window take the
-    // launcher's values, and 0 as Nav2 takes it; a distance below 0 is refused
-    // by its name.
+    // The near-goal search and the two feedbacks' search windows, a
+    // navigation's and a follow_path's, take the launcher's values, and 0 as
+    // Nav2 takes it; a distance below 0 is refused by its name.
     #[test]
     fn the_searches_take_0_and_refuse_a_negative_distance() {
         let config = config();
         assert_eq!(config.near_goal.proximity_threshold_m.get(), 4.0);
         assert_eq!(config.near_goal.max_robot_pose_search_dist_m.get(), 1.5);
-        assert_eq!(config.follow.feedback_search_window_m.get(), 2.0);
+        assert_eq!(config.feedback_search_window_m.get(), 2.0);
+        assert_eq!(config.follow.search_window_m.get(), 2.0);
         let zero = Parameters {
             near_goal_search_distance_m: 0.0,
             feedback_search_window_m: 0.0,
+            search_window_m: 0.0,
             ..parameters()
         };
         assert!(NavigatorConfig::parse(&zero).is_ok());
@@ -601,6 +608,13 @@ pub(crate) mod tests {
                 ..parameters()
             }),
             "feedback_search_window_m must be a number of at least 0, got -0.5"
+        );
+        assert_eq!(
+            refused(Parameters {
+                search_window_m: -0.5,
+                ..parameters()
+            }),
+            "search_window_m must be a number of at least 0, got -0.5"
         );
     }
 

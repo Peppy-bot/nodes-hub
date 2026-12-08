@@ -259,7 +259,7 @@ impl PathFollow {
             goal,
             driven: Driven::starting_at(start),
             stepped: false,
-            progress: PathProgress::new(settings.feedback_search_window_m),
+            progress: PathProgress::new(settings.search_window_m),
             search_m: settings.path_handler.max_robot_pose_search_dist_m.get(),
             pose_spacing_m: settings.pose_spacing_m(),
         }
@@ -635,5 +635,17 @@ mod tests {
             "{}",
             above.message
         );
+    }
+
+    // A follow_path of one pose reads no distance left wherever the base
+    // stands, as Nav2's controller server gives a path of under two poses no
+    // tracking feedback, its remaining_path_length 0 (nav2_controller
+    // src/controller_server.cpp:796-798).
+    #[test]
+    fn a_follow_path_of_one_pose_reads_no_distance_left() {
+        let free = grid(&[]);
+        let mut follow = path_follow(along_x(&[0.5]));
+        let stepped = step_at(&mut follow, 0, PlanarPose::IDENTITY, &free);
+        assert_eq!(stepped.feedback.distance_remaining_m, 0.0);
     }
 }

@@ -185,12 +185,22 @@
       // How far (m) the path handler keeps the plan ahead of the base (Nav2's
       // prune_distance).
       prune_distance_m: "f64",
-      // How far (m) along the path the feedback's search for the segment
-      // nearest the robot frame's origin reaches, 0 or more, from the segment
+      // How far (m) along the path a navigation's feedback searches for the
+      // segment nearest the robot frame's origin, 0 or more, from the segment
       // found before, or from the first segment of a path of another count of
       // poses or another last pose; distance_remaining_m runs from that
-      // segment's first pose (Nav2's navigators' search_window).
+      // segment's first pose (Nav2's navigators' search_window,
+      // nav2_bt_navigator src/navigators/navigate_through_poses.cpp:49 and
+      // navigate_to_pose.cpp:45).
       feedback_search_window_m: "f64",
+      // How far (m) along the path a follow_path's feedback searches for the
+      // segment nearest the robot frame's origin, 0 or more, from the segment
+      // found before; distance_remaining_m runs from that segment's first
+      // pose, 0 on a path of one pose (Nav2's controller server's
+      // search_window, nav2_controller src/parameter_handler.cpp:52, which
+      // reads FollowPath's remaining_path_length, src/controller_server.cpp:
+      // 810-843).
+      search_window_m: "f64",
       // Regulated pure pursuit's settings, by Nav2's names, the lookahead
       // scaled by the forward speed. Its speed is the goal's max_speed_m_s,
       // or describe_base's forward limit. A command is valid while the

@@ -31,6 +31,7 @@
   "path_length_tolerance_m": 1.0,
   "prune_distance_m": 2.0,
   "feedback_search_window_m": 2.0,
+  "search_window_m": 2.0,
   "controller": {
     "lookahead_time_s": 1.5,
     "min_lookahead_dist_m": 0.3,

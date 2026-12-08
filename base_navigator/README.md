@@ -222,10 +222,14 @@ controller server holds none. A follow that fails ends the goal `blocked`; where
 in a gap between two poses wider than the pose spacing, the smaller of
 `controller.min_lookahead_dist_m` and `path_length_tolerance_m`, the message names the two poses and
 the gap: from the pose the path handler found nearest the base to the next. Its feedback's
-`distance_remaining_m` runs along the path as a navigation's does, where Nav2's FollowPath gives no
-distance in its feedback. A path whose pose nearest the base, among the poses within the path
-handler's search distance along the path, lies outside the grid of the floor at the first step fails
-`attempt_failed`, as Nav2's FollowPath aborts with INVALID_PATH at its first cycle (nav2_controller
+`distance_remaining_m` is the `remaining_path_length` of the tracking feedback of Nav2's controller
+server (nav2_controller src/controller_server.cpp:796-843): the path's length from the first pose of
+its segment nearest the base, searched within `search_window_m`, the server's `search_window`, along
+the path from the segment found before, and 0 on a path of one pose, for which the server gives no
+tracking feedback. `search_window_m` takes 0 or more, as `feedback_search_window_m` does. A path
+whose pose nearest the base, among the poses within the path handler's search distance along the
+path, lies outside the grid of the floor at the first step fails `attempt_failed`, as Nav2's
+FollowPath aborts with INVALID_PATH at its first cycle (nav2_controller
 plugins/feasible_path_handler.cpp:250, src/controller_server.cpp:629-636), and so does a base or a
 path that leaves the grid at a later step. The goal completes at the step the goal checker finds its
 last pose reached. A goal in `map` steps as a navigation in map does: on the grid of the floor,
@@ -275,15 +279,15 @@ Each module's unit tests run on simulated clocks or on times they set: the admis
 checks, the first pose of a list that fails a check, a compute_path's admission under the holds and
 its refusals' words, the shared endings and the release burst, the tries and recoveries of a
 navigation with plans run in the test, the kept path's checked poses and its near-goal search on a
-path out and back, the feedback along the path, the drop of passed poses and the plan it forces, the
-follow of a caller's path and each of its endings, the words of a plan's failures for a goal and for
-a request, the copy of the grid a compute_path plans on and each of its endings, the gated planner,
-the lockstep's start gate and the order of its reports, the turns, the straight drives and the
-moves, the follow, the grid's marks, clearing and centering, the sensors' pairing and refusals, a
-depth frame and a scan placed by the tree (a scan swept while the base turns, clockwise and
-counterclockwise), describe_base's parse and wait, a map's grids, the placement of map_poses and the
-causes of a step in map in order, the plan's lattice, and the map checks of a goal over drawn map
-states.
+path out and back, the feedback along the path, the search window each route's feedback reads, a
+follow_path of one pose, the drop of passed poses and the plan it forces, the follow of a caller's
+path and each of its endings, the words of a plan's failures for a goal and for a request, the copy
+of the grid a compute_path plans on and each of its endings, the gated planner, the lockstep's start
+gate and the order of its reports, the turns, the straight drives and the moves, the follow, the
+grid's marks, clearing and centering, the sensors' pairing and refusals, a depth frame and a scan
+placed by the tree (a scan swept while the base turns, clockwise and counterclockwise),
+describe_base's parse and wait, a map's grids, the placement of map_poses and the causes of a step
+in map in order, the plan's lattice, and the map checks of a goal over drawn map states.
 
 The harness tests (`tests/navigator.rs`) boot the node in-process through `setup_with` on a
 simulated clock the test ticks, against a mock base of drive_link that commands each setpoint
