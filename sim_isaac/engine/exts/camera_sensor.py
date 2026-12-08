@@ -3,7 +3,6 @@ from __future__ import annotations
 import enum
 import logging
 import math
-import time
 
 import numpy as np
 
@@ -206,12 +205,15 @@ class IsaacCameraSensor:
         self._warming.clear()
         self._ready = False
 
-    def step(self) -> None:
-        """Runs on the main thread right after sim_app.update(): read the
-        cameras armed earlier, promote warming ones, then arm those due."""
-        now = time.monotonic()
+    def step(self, now_s: float) -> None:
+        """Runs on the main thread right after sim_app.update() advanced the
+        engine clock to `now_s`: read the cameras armed earlier, promote
+        warming ones, then arm those due. Frames and stream info are due on
+        the engine clock, so a camera at f Hz renders f frames a simulated
+        second, up to one every two steps, however long a loop takes on the
+        wall clock."""
         for name, pacer in self._info_pacers.items():
-            if pacer.take_if_due(now):
+            if pacer.take_if_due(now_s):
                 self._publish_stream_info(self._cameras[name])
                 self._publish_geometry(self._cameras[name])
 
@@ -232,7 +234,7 @@ class IsaacCameraSensor:
         self._warming.clear()
 
         for name, pacer in self._frame_pacers.items():
-            if not pacer.take_if_due(now):
+            if not pacer.take_if_due(now_s):
                 continue
             if not self._throttled:
                 # Unthrottled render products render every update, so the

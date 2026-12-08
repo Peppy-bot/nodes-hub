@@ -1,20 +1,24 @@
 //! Why the navigator refuses or fails a goal: a failure kind that peppy or
-//! base_navigation declares, and a message for a person. Each of the four
-//! actions has a generated `FailureKind`; the admission and the control loop
-//! pass the node's own kinds, and each member gets the kind of the same name.
+//! base_navigation declares, and a message for a person. Each action has a
+//! generated `FailureKind`; the admission, the control loop and a
+//! compute_path's task pass the node's own kinds, and each member gets the
+//! kind of the same name.
 //!
-//! [`FailureKind`] holds the kinds every action of base_navigation declares,
-//! and [`NavigationKind`] adds those navigate_to_pose alone declares: the
-//! kinds of its plans and of its map. A spin, a drive_on_heading and a
-//! back_up fail with a [`Failure`], whose kind holds none of a navigation's
-//! own. A navigation the robot's tree cannot place is refused with the kind
-//! of the placement (control_core's
+//! [`FailureKind`] holds the kinds every action that moves the base declares,
+//! and [`NavigationKind`] adds the kinds of a plan and of a map, which
+//! navigate_to_pose and navigate_through_poses declare; a follow_path declares
+//! the map's alone. A compute_path declares the kinds of a plan and of a map,
+//! and each kind of [`FailureKind`] but `blocked`. A spin, a
+//! drive_on_heading and a back_up fail with a [`Failure`], whose kind holds
+//! none of a navigation's own. Poses the robot's tree cannot place are refused
+//! with the kind of the placement (control_core's
 //! [`Unplaced`](control_core::robot_tree::Unplaced)), through
 //! [`TargetFailure`].
 
 use control_core::robot_tree;
 use peppygen::exposed_actions::base_navigation::{
-    back_up, drive_on_heading, navigate_to_pose, spin,
+    back_up, compute_path, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose,
+    spin,
 };
 
 /// A failure kind of every goal of base_navigation.
@@ -50,23 +54,25 @@ control_core::member_failure_kinds!(
         Timeout,
         AttemptFailed,
         Blocked,
-    } => navigate_to_pose::FailureKind, spin::FailureKind, drive_on_heading::FailureKind,
+    } => navigate_to_pose::FailureKind, navigate_through_poses::FailureKind,
+        follow_path::FailureKind, spin::FailureKind, drive_on_heading::FailureKind,
         back_up::FailureKind
 );
 
-/// A failure kind of a navigation: a kind of every goal, or one of its plans
-/// and its map.
+/// A failure kind of a goal that follows a path and of a compute_path: a kind
+/// of every goal, or one of a plan and of a map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationKind {
     Goal(FailureKind),
-    /// The goal is in collision with an obstacle the sensors have seen.
+    /// A pose is in collision with an obstacle the sensors have seen.
     Unreachable,
-    /// The base stands in collision with an obstacle the sensors have seen.
+    /// The base, or a compute_path's start, stands in collision with an
+    /// obstacle the sensors have seen.
     StartInCollision,
-    /// No path joins the base to the goal, after the recoveries.
+    /// No path joins the poses: for a navigation, after the recoveries.
     NoPath,
-    /// A navigation whose target is in the map frame has no loaded map, the
-    /// base is not localized in it, or its loaded map changed.
+    /// Poses in the map frame have no loaded map, the base is not localized
+    /// in it, or the loaded map changed.
     NotLocalized,
 }
 
@@ -76,10 +82,56 @@ impl From<FailureKind> for NavigationKind {
     }
 }
 
-impl From<NavigationKind> for navigate_to_pose::FailureKind {
+/// `From<NavigationKind>` for the kind of each action `$member` that declares
+/// every kind of a navigation, each by the kind of the same name. Written once
+/// here because the generated kinds carry distinct types with identical
+/// members.
+macro_rules! navigation_failure_kinds {
+    ($($member:ty),+) => {$(
+        impl From<NavigationKind> for $member {
+            fn from(kind: NavigationKind) -> Self {
+                match kind {
+                    NavigationKind::Goal(kind) => kind.into(),
+                    NavigationKind::Unreachable => Self::Unreachable,
+                    NavigationKind::StartInCollision => Self::StartInCollision,
+                    NavigationKind::NoPath => Self::NoPath,
+                    NavigationKind::NotLocalized => Self::NotLocalized,
+                }
+            }
+        }
+    )+};
+}
+
+navigation_failure_kinds!(
+    navigate_to_pose::FailureKind,
+    navigate_through_poses::FailureKind
+);
+
+impl From<NavigationKind> for follow_path::FailureKind {
     fn from(kind: NavigationKind) -> Self {
         match kind {
             NavigationKind::Goal(kind) => kind.into(),
+            NavigationKind::NotLocalized => Self::NotLocalized,
+            NavigationKind::Unreachable
+            | NavigationKind::StartInCollision
+            | NavigationKind::NoPath => {
+                unreachable!("a follow_path makes no plan: {kind:?}")
+            }
+        }
+    }
+}
+
+impl From<NavigationKind> for compute_path::FailureKind {
+    fn from(kind: NavigationKind) -> Self {
+        match kind {
+            NavigationKind::Goal(FailureKind::Rejected) => Self::Rejected,
+            NavigationKind::Goal(FailureKind::PreconditionFailed) => Self::PreconditionFailed,
+            NavigationKind::Goal(FailureKind::ResourceUnavailable) => Self::ResourceUnavailable,
+            NavigationKind::Goal(FailureKind::Timeout) => Self::Timeout,
+            NavigationKind::Goal(FailureKind::AttemptFailed) => Self::AttemptFailed,
+            NavigationKind::Goal(FailureKind::Blocked) => {
+                unreachable!("a compute_path moves nothing: {kind:?}")
+            }
             NavigationKind::Unreachable => Self::Unreachable,
             NavigationKind::StartInCollision => Self::StartInCollision,
             NavigationKind::NoPath => Self::NoPath,
@@ -88,10 +140,10 @@ impl From<NavigationKind> for navigate_to_pose::FailureKind {
     }
 }
 
-/// Why a navigation is refused or fails.
+/// Why a goal that follows a path, or a compute_path, is refused or fails.
 pub type NavigationFailure = robot_tree::Failure<NavigationKind>;
 
-/// Why a navigation is refused: a failure of the navigation, or a target the
+/// Why such a goal or request is refused: a failure of its own, or a pose the
 /// robot's tree cannot place.
 pub type TargetFailure = robot_tree::TargetFailure<NavigationKind>;
 
@@ -125,10 +177,28 @@ mod tests {
         (FailureKind::Blocked, "blocked"),
     ];
 
+    /// The kinds of a plan and of a map.
+    const OWN: [(NavigationKind, &str); 4] = [
+        (NavigationKind::Unreachable, "unreachable"),
+        (NavigationKind::StartInCollision, "start_in_collision"),
+        (NavigationKind::NoPath, "no_path"),
+        (NavigationKind::NotLocalized, "not_localized"),
+    ];
+
+    /// The shared kinds as kinds of a navigation.
+    fn shared_of_a_navigation() -> [(NavigationKind, &'static str); 6] {
+        SHARED.map(|(kind, name)| (NavigationKind::Goal(kind), name))
+    }
+
     #[test]
     fn each_member_gets_the_shared_kind_of_the_same_name() {
         for (kind, name) in SHARED {
             assert_eq!(navigate_to_pose::FailureKind::from(kind).as_str(), name);
+            assert_eq!(
+                navigate_through_poses::FailureKind::from(kind).as_str(),
+                name
+            );
+            assert_eq!(follow_path::FailureKind::from(kind).as_str(), name);
             assert_eq!(spin::FailureKind::from(kind).as_str(), name);
             assert_eq!(drive_on_heading::FailureKind::from(kind).as_str(), name);
             assert_eq!(back_up::FailureKind::from(kind).as_str(), name);
@@ -137,15 +207,29 @@ mod tests {
 
     #[test]
     fn a_navigation_gets_its_own_kinds_by_name() {
-        let own = [
-            (NavigationKind::Unreachable, "unreachable"),
-            (NavigationKind::StartInCollision, "start_in_collision"),
-            (NavigationKind::NoPath, "no_path"),
-            (NavigationKind::NotLocalized, "not_localized"),
-            (NavigationKind::Goal(FailureKind::Blocked), "blocked"),
-        ];
-        for (kind, name) in own {
+        for (kind, name) in OWN.into_iter().chain(shared_of_a_navigation()) {
             assert_eq!(navigate_to_pose::FailureKind::from(kind).as_str(), name);
+            assert_eq!(
+                navigate_through_poses::FailureKind::from(kind).as_str(),
+                name
+            );
+        }
+    }
+
+    // A follow_path gets not_localized and the shared kinds by name, and a
+    // compute_path each kind but blocked.
+    #[test]
+    fn a_follow_path_and_a_compute_path_get_the_kinds_they_declare_by_name() {
+        let not_localized = [(NavigationKind::NotLocalized, "not_localized")];
+        for (kind, name) in not_localized.into_iter().chain(shared_of_a_navigation()) {
+            assert_eq!(follow_path::FailureKind::from(kind).as_str(), name);
+        }
+        let computed = OWN
+            .into_iter()
+            .chain(shared_of_a_navigation())
+            .filter(|&(kind, _)| kind != NavigationKind::Goal(FailureKind::Blocked));
+        for (kind, name) in computed {
+            assert_eq!(compute_path::FailureKind::from(kind).as_str(), name);
         }
     }
 

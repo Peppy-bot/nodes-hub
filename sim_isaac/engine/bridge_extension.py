@@ -404,7 +404,7 @@ class IsaacBridgeExtension:
         self._roll(ready, self._io.timestamp_s())
         for sensor in self._camera_sensors.values():
             if sensor.setup():
-                sensor.step()
+                sensor.step(now_s)
         for key, sensor in self._lidar_sensors.items():
             if key in self._lidar_pairs and sensor.setup():
                 sensor.step(now_s)

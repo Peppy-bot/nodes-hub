@@ -1,5 +1,6 @@
-//! room_map's loaded map as the navigator reads it, for a navigation whose target is in
-//! the map frame. Two listeners follow the link and ask nothing:
+//! room_map's loaded map as the navigator reads it, for a navigation, a follow_path or a
+//! compute_path whose poses are in the map frame. Two listeners follow the link and ask
+//! nothing:
 //!
 //! - map_grids: each grid in map is of a load of the loaded map ([`MapLoad`]), its map's
 //!   name and its map_load_timestamp; the newest is kept ([`LoadedGrid`]). A grid whose
@@ -18,22 +19,23 @@
 //!   dropped and logged with the lookup's failure kind, and its reason stays until a
 //!   map_poses is placed.
 //!
-//! A map-frame goal asks get_map_state, the generated poll raced against the source
-//! timeout on the node's clock ([`RoomLink::state`]), and waits, up to the source timeout
-//! from the answer, for a map_poses that arrives after the ask and for a grid of the
-//! answer's map ([`RoomMap::admitted_load`]), as Nav2's planner waits for its static
-//! layer's first map; the navigation runs on the load of that map's newest grid. At each
-//! step of the navigation, [`RoomMap::place`] gives where map stands in odom, by the newest
-//! estimate of the navigation's odometry, and the map's newest grid; or why the navigation ends
-//! with not_localized, in this order: the loaded map changed (the newest grid is of
-//! another load, or the estimate names another map), the base is not localized, or no
-//! map_poses of the odometry arrived within the source timeout. A plan of the navigation
-//! runs on [`PlanLattice`]: the map's newest grid, padded with unknown cells out to the
-//! extent the goal was admitted against. The follow, the stop and the turns read the grid
-//! of the floor alone, which holds what the sensors see, for a navigation in map too, as
-//! Nav2's controller, Spin and BackUp read a local costmap that holds no static layer
-//! (nav2_bringup params/nav2_params.yaml:251); the map's occupied cells count in the plans,
-//! as Nav2's global costmap holds its static layer (:305).
+//! A map-frame goal or compute_path asks get_map_state, the generated poll raced against
+//! the source timeout on the node's clock ([`RoomLink::state`]), and waits, up to the
+//! source timeout from the answer, for a map_poses that arrives after the ask and for a
+//! grid of the answer's map ([`RoomMap::admitted_load`]), as Nav2's planner waits for its
+//! static layer's first map; it runs on the load of that map's newest grid. At each step
+//! of a map-frame goal, and before and after a compute_path's plan, [`RoomMap::place`]
+//! gives where map stands in odom, by the newest estimate of the odometry it runs on, and
+//! the map's newest grid; or why it ends with not_localized, in this order: the loaded
+//! map changed (the newest grid is of another load, or the estimate names another map),
+//! the base is not localized, or no map_poses of the odometry arrived within the source
+//! timeout. A plan of a navigation or a compute_path runs on [`PlanLattice`]: the map's
+//! newest grid, padded with unknown cells out to the extent its poses were admitted
+//! against. The follow, the stop and the turns read the grid of the floor alone, which
+//! holds what the sensors see, for a goal in map too, as Nav2's controller, Spin and
+//! BackUp read a local costmap that holds no static layer (nav2_bringup
+//! params/nav2_params.yaml:251); the map's occupied cells count in the plans, as Nav2's
+//! global costmap holds its static layer (:305).
 
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};

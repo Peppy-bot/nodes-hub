@@ -1,6 +1,7 @@
 //! The rig's side of the node's lockstep ([`base_navigator::Lockstep`]): the readings the
 //! rig published, the node's reports that it took them, ran a step, took a goal from the
-//! start gate, asked for a plan and ended one, and the waits on those reports.
+//! start gate, and that a plan was asked of its planner and that one ended, and the waits
+//! on those reports.
 //!
 //! The rig waits for a reading it published once the node takes it without its clock: a
 //! drive_states or a grid of a map at once, and a reading the node places by the robot's
@@ -146,8 +147,9 @@ impl Awaited {
 
 /// The node's reports as the rig reads them, into the readings of `awaited`, the newest
 /// step the control loop ran with whether it streams a setpoint, how many goals it took,
-/// and how many plans it asked for, how many of them ended, and how many may run: each
-/// one, or as many as the test released of a planner whose plans it holds.
+/// and how many plans were asked of the node's planner, the control loop's and each
+/// compute_path's, how many of them ended, and how many may run: each one, or as many as
+/// the test released of a planner whose plans it holds.
 pub struct NodeLock {
     rig: LockstepRig,
     awaited: Awaited,
@@ -221,12 +223,11 @@ impl NodeLock {
         self.absorb_sent();
     }
 
-    /// Wait until every plan the control loop asked for that may run ended, so its next
-    /// step takes each outcome.
+    /// Wait until every plan asked of the node's planner that may run ended, so the
+    /// control loop's next step takes the outcome of its plan.
     pub async fn until_plans_ended(&mut self) {
         while self.plans_ended < self.plans_asked.min(self.plans_let_run) {
-            self.absorb_next("the plan the control loop asked for")
-                .await;
+            self.absorb_next("a plan asked of the planner").await;
         }
     }
 

@@ -36,8 +36,8 @@ use peppygen::mock::deps::limb_state;
 use robot_description::RobotDescription;
 
 use common::{
-    Ended, OWN_BODY_WAY_OUT, PLANNING_TIME_S, TIMEOUT, at_ms, check, plan, start_identified_as,
-    vacant_camera_rig,
+    Ended, OWN_BODY_WAY_OUT, PLANNING_TIME_S, TIMEOUT, at_ms, bundled_model, check, plan,
+    start_identified_as, vacant_camera_rig,
 };
 
 /// SO-101's description, as robot_description bundles it.
@@ -330,26 +330,30 @@ async fn it_describes_its_one_arm() -> peppygen::Result<()> {
 }
 
 // The arm folded over its base touches itself: a check of it fails, the reason naming the
-// links that touch and the home posture to plan from, and answers no map stamp, its map
-// empty. A plan from there is refused with the same way out.
+// links that touch, how deep they overlap as the self model measures them, and the home
+// posture to plan from, and answers no map stamp, its map empty. A plan from there is
+// refused with the same reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn it_keeps_its_own_links_apart() -> peppygen::Result<()> {
     let (harness, _mocks) = started_at(&FOLDED).await?;
     let folded = checked(&harness, &[FOLDED]).await;
     assert!(!folded.clear, "the folded arm touches itself");
-    assert!(
-        folded.reason.starts_with("the start is in contact: ")
-            && folded.reason.contains(" touches ")
-            && folded.reason.ends_with(OWN_BODY_WAY_OUT),
-        "{}",
-        folded.reason
+    let mut model = bundled_model::<ARM_DOF, ARM_DOF, 1>("so101").own.model;
+    let nearest = model
+        .min_distance(&[FOLDED])
+        .expect("the self model measures the folded arm");
+    assert!(nearest.distance < 0.0, "{nearest:?}");
+    let expected = format!(
+        "the start is in contact: {} overlaps {} by {:.4} m{OWN_BODY_WAY_OUT}",
+        nearest.link_a, nearest.link_b, -nearest.distance
     );
+    assert_eq!(folded.reason, expected);
     assert_eq!(folded.map_stamp, None);
     let Err(Ended::Failed(refused)) = plan(&harness, &joints_at(&REACHED)).await else {
         panic!("a plan from the folded arm fails once taken");
     };
     assert_eq!(refused.kind, FailureKind::StartInCollision, "{refused}");
-    assert!(refused.message.ends_with(OWN_BODY_WAY_OUT), "{refused}");
+    assert_eq!(refused.message, expected);
     Ok(())
 }
 
@@ -474,7 +478,7 @@ async fn a_held_object_keeps_clear_of_the_base() -> peppygen::Result<()> {
     assert!(!held.clear, "the held box reaches into the base");
     assert!(
         held.reason
-            .contains(&format!("held touches {}", arm().base_link)),
+            .contains(&format!("held overlaps {} by ", arm().base_link)),
         "{}",
         held.reason
     );

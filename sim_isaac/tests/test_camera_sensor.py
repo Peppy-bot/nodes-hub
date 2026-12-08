@@ -5,6 +5,8 @@ stand in for annotators and render products; the renderer's own behavior is
 exercised only in a live engine."""
 
 import sys
+import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +18,6 @@ sys.path.insert(0, str(_ENGINE_DIR))
 sys.path.insert(0, str(_ENGINE_DIR / "exts"))
 
 import _world  # noqa: E402
-import camera_sensor  # noqa: E402
 import isaac_models  # noqa: E402
 from camera_sensor import _MAX_CAPTURE_FAILURES, IsaacCameraSensor  # noqa: E402
 from entries import entry  # noqa: E402
@@ -24,6 +25,9 @@ from sim_robot_core.cameras import DEPTH_TO_COLOR, CameraConfig, DepthSpec, pinh
 
 _WIDTH, _HEIGHT = 4, 2
 _FPS = 10
+_HALF_RESOLUTION_DEPTH = DepthSpec(
+    width=_WIDTH // 2, height=_HEIGHT // 2, min_depth_m=0.1, max_range_m=1.0
+)
 
 
 class FakeAnnotator:
@@ -91,103 +95,106 @@ def _known(*cameras, **engine):
     return isaac_models.stood("rig", rig, isaac_models.parse("rig", raw), {}, {}, "base_link")
 
 
-@pytest.fixture
-def clock(monkeypatch):
-    state = {"t": 0.0}
-    monkeypatch.setattr(camera_sensor.time, "monotonic", lambda: state["t"])
-    return state
-
-
-def _sensor(throttled=True):
-    camera = CameraConfig(
-        name="cam",
-        frame="cam_optical_frame",
+def _camera(name="cam", fps=_FPS, depth=None):
+    """A camera hung from `link` with its optical frame named after it."""
+    return CameraConfig(
+        name=name,
+        frame=f"{name}_optical_frame",
         parent_link="link",
         pos=(0.0, 0.0, 0.0),
         quat_wxyz=(1.0, 0.0, 0.0, 0.0),
         fovy_deg=60.0,
         width=_WIDTH,
         height=_HEIGHT,
-        fps=_FPS,
-        depth=None,
+        fps=fps,
+        depth=depth,
     )
+
+
+def _rig(*cameras, throttled=True):
+    """A sensor rendering `cameras`, each through a stand-in render product
+    and color annotator of its own, and the IO it publishes to."""
     io = FakeIO()
-    sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(camera), io)
-    annotator = FakeAnnotator()
-    render_product = FakeRenderProduct()
-    sensor._annotators[("cam", "color")] = annotator
-    sensor._render_products[("cam", "color")] = render_product
+    sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(*cameras), io)
+    annotators = {camera.name: FakeAnnotator() for camera in cameras}
+    render_products = {camera.name: FakeRenderProduct() for camera in cameras}
+    for camera in cameras:
+        sensor._annotators[(camera.name, "color")] = annotators[camera.name]
+        sensor._render_products[(camera.name, "color")] = render_products[camera.name]
     sensor._ready = True
     sensor._throttled = throttled
-    return sensor, annotator, render_product, io
+    return sensor, annotators, render_products, io
+
+
+def _sensor(throttled=True):
+    """A sensor rendering one color camera, `cam`."""
+    sensor, annotators, render_products, io = _rig(_camera(), throttled=throttled)
+    return sensor, annotators["cam"], render_products["cam"], io
 
 
 class TestThrottledCycle:
-    def test_reads_only_on_the_second_step_after_arming(self, clock):
+    def test_reads_only_on_the_second_step_after_arming(self):
         sensor, annotator, render_product, io = _sensor()
         annotator.make_valid()
 
-        sensor.step()
+        sensor.step(0.0)
         assert render_product.updates == [True]
         assert io.frames == []
 
-        sensor.step()
+        sensor.step(0.0)
         assert io.frames == []
 
-        sensor.step()
+        sensor.step(0.0)
         assert io.frames == [("alpha", "cam", "cam_optical_frame", 0)]
         assert render_product.updates == [True, False]
 
-    def test_empty_annotator_keeps_camera_armed(self, clock):
+    def test_empty_annotator_keeps_camera_armed(self):
         sensor, annotator, render_product, io = _sensor()
 
         for _ in range(5):
-            sensor.step()
+            sensor.step(0.0)
         assert io.frames == []
         assert render_product.updates == [True]
 
         annotator.make_valid()
-        sensor.step()
+        sensor.step(0.0)
         assert io.frames == [("alpha", "cam", "cam_optical_frame", 0)]
         assert render_product.updates == [True, False]
 
-    def test_next_cycle_waits_for_the_pacer(self, clock):
+    def test_next_cycle_waits_for_the_pacer(self):
         sensor, annotator, render_product, io = _sensor()
         annotator.make_valid()
         for _ in range(3):
-            sensor.step()
+            sensor.step(0.0)
         assert io.frames == [("alpha", "cam", "cam_optical_frame", 0)]
 
-        sensor.step()
+        sensor.step(0.0)
         assert render_product.updates == [True, False]
 
-        clock["t"] += 1.0 / _FPS
         for _ in range(3):
-            sensor.step()
+            sensor.step(1.0 / _FPS)
         assert io.frames == [("alpha", "cam", "cam_optical_frame", 0), ("alpha", "cam", "cam_optical_frame", 1)]
         assert render_product.updates == [True, False, True, False]
 
-    def test_deadline_during_capture_does_not_double_arm(self, clock):
+    def test_deadline_during_capture_does_not_double_arm(self):
         sensor, _annotator, render_product, _io = _sensor()
 
-        sensor.step()
-        clock["t"] += 1.0 / _FPS
-        sensor.step()
-        clock["t"] += 1.0 / _FPS
-        sensor.step()
+        sensor.step(0.0)
+        sensor.step(1.0 / _FPS)
+        sensor.step(2.0 / _FPS)
         assert render_product.updates == [True]
         assert sensor._warming | sensor._armed == {"cam"}
 
-    def test_persistent_failure_raises_at_bound(self, clock):
+    def test_persistent_failure_raises_at_bound(self):
         sensor, _annotator, _render_product, _io = _sensor()
 
-        sensor.step()
-        sensor.step()
+        sensor.step(0.0)
+        sensor.step(0.0)
         with pytest.raises(RuntimeError, match="consecutive reads"):
             for _ in range(_MAX_CAPTURE_FAILURES):
-                sensor.step()
+                sensor.step(0.0)
 
-    def test_transport_drops_are_not_renderer_failures(self, clock):
+    def test_transport_drops_are_not_renderer_failures(self):
         """A publish the transport drops is a consumer falling behind, not a
         renderer that disagrees with the config. Counting drops toward the bound
         would raise "renderer output and camera config disagree" at a camera
@@ -198,9 +205,8 @@ class TestThrottledCycle:
         io.delivers = False
 
         # Well past the bound: if a drop counted, this would raise.
-        for _ in range(_MAX_CAPTURE_FAILURES + 10):
-            clock["t"] += 1.0 / _FPS
-            sensor.step()
+        for frame in range(1, _MAX_CAPTURE_FAILURES + 11):
+            sensor.step(frame / _FPS)
 
         assert sensor._capture_failures["cam"] == 0
         assert io.frames, "frames were rendered and offered to the transport"
@@ -209,44 +215,68 @@ class TestThrottledCycle:
         # forever; the repeated False entries are that disarm still happening.
         assert render_product.updates.count(False) > 1
 
-    def test_success_resets_the_failure_count(self, clock):
+    def test_success_resets_the_failure_count(self):
         sensor, annotator, _render_product, _io = _sensor()
         for _ in range(4):
-            sensor.step()
+            sensor.step(0.0)
         assert sensor._capture_failures["cam"] > 0
 
         annotator.make_valid()
-        sensor.step()
+        sensor.step(0.0)
         assert sensor._capture_failures["cam"] == 0
 
 
+# The engine time one loop of the launcher advances: one step of Isaac's
+# fixed-step timeline, which runs at real time under the node's 60 Hz loop
+# while no camera renders.
+_LOOP_ENGINE_S = 1.0 / 60.0
+# A loop on the wall clock longer than a 15 Hz frame's 66.7 ms: the median
+# update Isaac measured with four 15 Hz cameras rendering in one update.
+_SLOW_LOOP_WALL_S = 0.112
+
+
+class TestPacedOnTheEngineClock:
+    """A camera's frames and stream info are due on the engine clock."""
+
+    def test_slow_loops_arm_each_camera_once_a_period_of_engine_time(self, monkeypatch):
+        # The wall clock, on which each loop takes _SLOW_LOOP_WALL_S.
+        wall = {"now_s": 0.0}
+        monkeypatch.setattr(time, "monotonic", lambda: wall["now_s"])
+        cameras = [_camera(f"cam{index}", fps=15) for index in range(4)]
+        sensor, annotators, render_products, io = _rig(*cameras)
+        for annotator in annotators.values():
+            annotator.make_valid()
+
+        # One simulated second.
+        armed_on = {camera.name: [] for camera in cameras}
+        for loop in range(60):
+            arms_before = {name: product.updates.count(True) for name, product in render_products.items()}
+            sensor.step(loop * _LOOP_ENGINE_S)
+            wall["now_s"] += _SLOW_LOOP_WALL_S
+            for name, product in render_products.items():
+                if product.updates.count(True) > arms_before[name]:
+                    armed_on[name].append(loop)
+
+        # Every 4th loop is a 15 Hz camera's period of engine time.
+        assert armed_on == {camera.name: list(range(0, 60, 4)) for camera in cameras}
+        assert Counter(name for _, name, _, _ in io.frames) == {camera.name: 15 for camera in cameras}
+        assert Counter(name for _, name, *_ in io.infos) == {camera.name: 1 for camera in cameras}
+
+
 class TestUnthrottled:
-    def test_due_captures_immediately_without_arming(self, clock):
+    def test_due_captures_immediately_without_arming(self):
         sensor, annotator, render_product, io = _sensor(throttled=False)
         annotator.make_valid()
 
-        sensor.step()
+        sensor.step(0.0)
         assert io.frames == [("alpha", "cam", "cam_optical_frame", 0)]
         assert render_product.updates == []
         assert sensor._armed == set() and sensor._warming == set()
 
 
 class TestRgbdCapture:
-    def test_throttled_cycle_publishes_subsampled_depth(self, clock):
-        camera = CameraConfig(
-            name="rgbd",
-            frame="rgbd_optical_frame",
-            parent_link="link",
-            pos=(0.0, 0.0, 0.0),
-            quat_wxyz=(1.0, 0.0, 0.0, 0.0),
-            fovy_deg=60.0,
-            width=_WIDTH,
-            height=_HEIGHT,
-            fps=_FPS,
-            depth=DepthSpec(
-                width=_WIDTH // 2, height=_HEIGHT // 2, min_depth_m=0.1, max_range_m=1.0
-            ),
-        )
+    def test_throttled_cycle_publishes_subsampled_depth(self):
+        camera = _camera("rgbd", depth=_HALF_RESOLUTION_DEPTH)
         io = FakeIO()
         sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(camera), io)
         color = FakeAnnotator()
@@ -261,7 +291,7 @@ class TestRgbdCapture:
         sensor._throttled = True
 
         for _ in range(3):
-            sensor.step()
+            sensor.step(0.0)
         assert io.frames == [("alpha", "rgbd", "rgbd_optical_frame", 0)]
         assert render_product.updates == [True, False]
         (_, _, _, payload) = io.depth_payloads[0]
@@ -269,27 +299,14 @@ class TestRgbdCapture:
 
 
 class TestGeometry:
-    def test_geometry_goes_out_with_the_stream_info(self, clock):
+    def test_geometry_goes_out_with_the_stream_info(self):
         sensor, _, _, io = _sensor()
-        sensor.step()
+        sensor.step(0.0)
         assert len(io.infos) == 1
         assert io.geometries == [("alpha", "cam", pinhole(60.0, _WIDTH, _HEIGHT))]
 
-    def test_an_rgbd_cameras_depth_grid_is_a_centred_pinhole(self, clock):
-        camera = CameraConfig(
-            name="rgbd",
-            frame="rgbd_optical_frame",
-            parent_link="link",
-            pos=(0.0, 0.0, 0.0),
-            quat_wxyz=(1.0, 0.0, 0.0, 0.0),
-            fovy_deg=60.0,
-            width=_WIDTH,
-            height=_HEIGHT,
-            fps=_FPS,
-            depth=DepthSpec(
-                width=_WIDTH // 2, height=_HEIGHT // 2, min_depth_m=0.1, max_range_m=1.0
-            ),
-        )
+    def test_an_rgbd_cameras_depth_grid_is_a_centred_pinhole(self):
+        camera = _camera("rgbd", depth=_HALF_RESOLUTION_DEPTH)
         io = FakeIO()
         sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(camera), io)
 
@@ -333,7 +350,7 @@ class TestWhereAModelsCamerasHang:
             for camera in known.entry.cameras
         ]
 
-    def test_each_picture_names_the_optical_frame_the_robots_description_gives_its_camera(self, clock):
+    def test_each_picture_names_the_optical_frame_the_robots_description_gives_its_camera(self):
         so101 = _world.known("so101")
         sensor = IsaacCameraSensor("charlo", "/World/charlo", so101, FakeIO())
         annotator = FakeAnnotator()
@@ -341,7 +358,7 @@ class TestWhereAModelsCamerasHang:
         sensor._annotators[("wrist", "color")] = annotator
         sensor._ready = True
 
-        sensor.step()
+        sensor.step(0.0)
 
         (described,) = robot_description_py.model("so101").description().cameras
         assert sensor._io.frames == [("charlo", "wrist", described.frame, 0)]
