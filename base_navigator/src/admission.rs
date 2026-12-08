@@ -11,10 +11,11 @@
 //! 2. `rejected` for a value it does not take, each action's own, a list of
 //!    no pose among them;
 //! 3. poses in the map frame, a navigate_to_pose's target being its one pose
-//!    ([`map_admission`]): `not_localized` while no node serves room_map to
-//!    the navigator, and while get_map_state gives no answer within the
-//!    source timeout on the node's clock, as base_navigation reads no node
-//!    serving room_map as no map loaded; `rejected` for a pose outside the
+//!    ([`map_admission`]): `rejected` for a pose off the floor plane;
+//!    `not_localized` while no node serves room_map to the navigator, and
+//!    while get_map_state gives no answer within the source timeout on the
+//!    node's clock, as base_navigation reads no node serving room_map as no
+//!    map loaded; `rejected` for a pose outside the
 //!    loaded map's extent, or on a map with no extent yet; `not_localized`
 //!    while no map is loaded or the base is not localized in it;
 //!    `precondition_failed` while room_map's set_initial_pose waits; and

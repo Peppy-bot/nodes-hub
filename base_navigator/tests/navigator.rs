@@ -1198,8 +1198,8 @@ async fn max_speed_caps_the_norm_of_every_setpoints_linear_velocity() {
     rig.shutdown().await;
 }
 
-/// How far (m/s) below its cap a capped drive's fastest setpoint comes at
-/// least.
+/// How far (m/s) below its cap a capped drive's fastest setpoint lies at
+/// most.
 const NEAR_THE_CAP_M_S: f64 = 0.05;
 
 /// Asserts that the norm of every setpoint of `ran` stays at or below

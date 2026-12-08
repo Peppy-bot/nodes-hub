@@ -226,9 +226,14 @@ fn ending(planned: Planned, start: Option<PoseName>, frame: &str, half_side_m: f
 }
 
 /// The ending of `goal`, planned by `planner`, its search ended once `cancel`
-/// is set: its plan's, unless the base's odometry started over or, for a
-/// request in map, the map no longer places the base, before the plan
-/// finished.
+/// is set: `not_localized` while the request's frame does not place the
+/// base, `attempt_failed` for a base its map cannot place and for a grid of
+/// the floor that gives no view around the base, and `resource_unavailable`
+/// while that grid waits for describe_base; then its plan's ending, a path or
+/// the plan's failure, a search that `cancel` ended among them, unless before
+/// the plan finished the base's odometry started over, `resource_unavailable`,
+/// or, for a request in map, the map no longer places the base,
+/// `not_localized`.
 async fn planned_ending(
     goal: &ComputeGoal,
     shared: &Shared,
