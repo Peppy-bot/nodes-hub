@@ -2,13 +2,14 @@
 //! `cameras` and `geometry` slots, and its description, asked in the background again until
 //! it answers once describe_sensors gives the camera's frame ([`crate::sensors`]): its depth
 //! lens and model, where its depth optical frame stands in its colour optical frame, by
-//! camera_core's reader, which must be the frame describe_sensors gives the camera, its depth
-//! unit and its farthest depth.
+//! camera_core's reader, which must be the frame describe_sensors gives the camera, the rays
+//! of its depth pixels, made one time, its depth unit and its farthest depth.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use camera_core::depth_camera::{DepthCamera, DepthExtrinsics, DepthIntrinsics, read_depth_camera};
+use camera_core::pinhole::PixelRays;
 use control_core::latched_log::LatchedLog;
 use control_core::positive_finite::PositiveFinite;
 use control_core::time::sleep_unless_cancelled;
@@ -53,11 +54,13 @@ impl DepthUnit {
     }
 }
 
-/// A described camera: its depth stream, the meters of one depth count, and
-/// the farthest depth (m) it reports, beyond which a sample of 0 met nothing.
+/// A described camera: its depth stream, the rays of its depth lens's pixels,
+/// the meters of one depth count, and the farthest depth (m) it reports,
+/// beyond which a sample of 0 met nothing.
 #[derive(Clone, Debug)]
 pub struct Camera {
     pub depth: DepthCamera,
+    pub rays: PixelRays,
     pub depth_unit: DepthUnit,
     pub range: PositiveFinite,
 }
@@ -132,6 +135,7 @@ async fn describe(runner: &NodeRunner, slot: &CameraSlot, frame: &str) -> Result
         range.get()
     );
     Ok(Camera {
+        rays: PixelRays::of(&depth.lens),
         depth,
         depth_unit,
         range,
