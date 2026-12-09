@@ -19,7 +19,10 @@ is the one through the API, under the model's catalog name, and a model
 always has it. Without one it is the first of the model's routes whose key
 is set in the node's environment, and a model may have none.
 
-A built-in model makes no call, so a start and a switch build it alike.
+A built-in model makes no model call, so a start and a switch build it
+alike. "graspgenx" checks only that GRASPGENX_ADDRESS parses when it is
+built, and sends its server a warm-up call once it starts: a switch to it
+does not tell whether the server answers, the first grab does.
 At the node's start (`start`) a catalog model makes no call either: the
 first search or the first grab is its first call, and a provider failure
 fails that goal alone. A switch to a catalog model (`prepare`) probes the
