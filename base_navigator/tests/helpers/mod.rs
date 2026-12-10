@@ -51,7 +51,6 @@
 //! stands still.
 
 pub mod lockstep;
-pub mod log;
 pub mod mock_base;
 pub mod room_map;
 pub mod scene;
@@ -96,8 +95,8 @@ use peppylib::testing::{HarnessClock, MockClock};
 use tokio::sync::Mutex;
 
 use self::lockstep::{Awaited, NodeLock, Reading, Stream};
-use self::log::logged_with;
 use control_core::drive_link::FollowState;
+use control_core::test_support::logged_with;
 use mock_base::{Limits, MockBase, Planar};
 use room_map::{FakeMap, FakeRoomMap, MAP_FRAME, RoomState};
 use scene::{DepthLens, LidarLens, Pose3, Scene, TurnedBox};
@@ -1827,7 +1826,8 @@ impl Rig {
     }
 
     /// Step until the node logged a message that holds each of `parts`:
-    /// a test reads the node's log from [`log::keep_the_log`] on.
+    /// a test reads the node's log from
+    /// [`keep_the_log`](control_core::test_support::keep_the_log) on.
     pub async fn until_logged(&mut self, parts: &[&str]) {
         for _ in 0..READY_STEPS {
             if !logged_with(parts).is_empty() {

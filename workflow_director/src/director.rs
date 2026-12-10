@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use control_core::node_clock::NodeClock;
+use control_core::robot_leases::LeaseEventKind;
 use peppygen::NodeRunner;
 use serde_json::{Value as Json, json};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -36,7 +37,7 @@ use crate::engine::{self, Phase, ResultBase, RunCommand, outside_the_envelope};
 use crate::fleet::{self, Fleet, Snapshot};
 use crate::hints;
 use crate::journal::{self, Journals, Record, wall_ns};
-use crate::leases::{LeaseEventKind, Leases};
+use crate::leases::Leases;
 use crate::live::LiveHost;
 use crate::replay::{Planned, Recorded, journal_command};
 use crate::sign_off::{SignOff, SignOffRecord, SignOffs, refusal_of_no_record};

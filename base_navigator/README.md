@@ -140,8 +140,9 @@ not localized in it, or no map_poses of its odometry within `source_timeout_s`, 
 remove_map, which publishes no grid; the goal's completion at its end, its result where the newest
 drive_states placed the robot frame; then every other failure. After each ending, completed,
 cancelled or failed, while the navigator's stream is live and the base follows it, the navigator
-streams its release burst, zero velocity for 0.25 s and at least 3 setpoints, then nothing; a
-drive_states that reports a hold ends it, and so does the next goal's first setpoint.
+streams its release burst, zero velocity for 0.25 s and at least 3 setpoints (control_core's
+`release_burst`), then nothing; a drive_states that reports a hold ends it, and so does the next
+goal's first setpoint.
 
 ### A navigation
 

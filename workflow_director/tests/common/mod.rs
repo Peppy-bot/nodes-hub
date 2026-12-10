@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use control_core::robot_leases::MoveRefusalKind;
 use peppy_codec::MessageCodec;
 use peppy_codec::contract::{InterfaceKind, MessageSide, PeppyContractParser};
 use peppygen::Parameters;
@@ -273,7 +274,7 @@ impl ScriptedFleet {
                     calls.lock().unwrap().push(format!("check_move {target}"));
                     let refusal = state.borrow().halted.then(|| {
                         peppygen::consumed_services::fleet::check_move::ResponseDataRefusal {
-                            failure_kind: "halted".to_owned(),
+                            failure_kind: MoveRefusalKind::Halted.as_str().to_owned(),
                             message: "the stack is halted".to_owned(),
                         }
                     });
