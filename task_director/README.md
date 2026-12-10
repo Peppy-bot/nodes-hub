@@ -79,7 +79,11 @@ its environment or its memory. When its `lease` goal ends, the node exits
 with an error and peppy starts it again (`restart: on_failure`), so that the
 new process holds leases under a new goal. At its shutdown the node stops
 each running task (`task_stopped`) and waits for it up to the shutdown grace
-of the node (peppy's default is 5 s).
+of the node: the daemon's `lifecycle.shutdown_grace_secs` in its
+`peppy_config.json5`, the same for every node (peppy's default is 5 s). A
+whole stop can take longer (a cancelled goal gets 15 s to end), so each stop
+sends `robot.stop` before it waits on the worker or the arms; a machine that
+runs the director can set the grace to about 30 s.
 
 ## A task
 
@@ -141,7 +145,7 @@ quaternions `[x, y, z, w]` in the robot frame unless a frame is named.
 | `robot.move_arm`, `robot.move_arm_joints`, `robot.move_gripper` | limb_motion | final pose, joints or opening |
 | `robot.move_arm_planned`, `robot.move_arm_planned_joints` | motion_planning `plan_joint_path`, then limb_motion `execute_joint_path` | final joints and pose |
 | `robot.move_to_ready`, `robot.move_to_home` | postures | |
-| `robot.stop` | robot_stop, on each instance that implements it | stopped parts |
+| `robot.stop` | robot_stop, on each instance that implements it (each one, even when another fails) | stopped parts |
 | `planner.*` | motion_planning | the robot's answer |
 | `brain.*` | item_perception, item_manipulation, brain_model | the answer of the robot's existing Peppy brain backend (`success: false` is a failure) |
 | `vlm.ask` | | text from the node's VLM, counted in the model budget |

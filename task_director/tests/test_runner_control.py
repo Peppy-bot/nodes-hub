@@ -94,6 +94,18 @@ async def test_a_stop_whose_reconcile_raises_still_ends_and_records_the_error(tm
     await asyncio.wait_for(run.stop("again"), 5)
 
 
+async def test_a_stop_sends_robot_stop_before_it_ends_the_worker(tmp_path):
+    gateway = ControlGateway()
+
+    class RecordingWorker(OneCellWorker):
+        async def interrupt(self, reason: str = "") -> None:
+            gateway.calls.append("interrupt")
+
+    run = make_run(tmp_path, gateway, RecordingWorker(timed_out_cell()))
+    await run.stop("the director shuts down", by_caller=False)
+    assert gateway.calls == ["cancel", "robot.stop", "interrupt", "reconcile"]
+
+
 async def test_a_cell_that_leaves_motion_locked_stops_the_robot_and_reconciles(tmp_path):
     gateway = ControlGateway(motion_locked=True)
     run = make_run(tmp_path, gateway, OneCellWorker(timed_out_cell()))

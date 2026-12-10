@@ -138,7 +138,10 @@ class EventLog:
             return [event for event in self._recent if kind is None or event["kind"] == kind]
 
     def close(self) -> None:
+        """Close the file; the events kept in memory are dropped too (the
+        file keeps them)."""
         with self._lock:
+            self._recent = []
             if self._file is not None:
                 self._file.close()
                 self._file = None

@@ -70,6 +70,11 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     )
 
     async def stop_at_shutdown() -> None:
+        # The grace is the daemon's `lifecycle.shutdown_grace_secs` (its
+        # peppy_config.json5, 5 s by default), the same for every node: a
+        # node's manifest and a launcher cannot set it. A whole stop can take
+        # longer (a cancelled goal gets 15 s to end), so each stop sends
+        # robot.stop before it waits on the worker or the arms.
         await service.shutdown(max(0.0, node_runner.shutdown_grace_secs() - SHUTDOWN_MARGIN_S))
         await fleet.close()
 

@@ -116,7 +116,7 @@ async def test_stop_during_a_cell_ends_the_task_cancelled_and_stops_the_robot(tm
     result = await asyncio.wait_for(task, 60)
     assert result["outcome"] == "cancelled" and result["stopped_by_caller"] is True
     assert gateway.stopped and gateway.cancelled and gateway.closed
-    kinds = [event["kind"] for event in run.events.recent()]
+    kinds = [json.loads(line)["kind"] for line in (run.run_dir / "events.jsonl").read_text().splitlines()]
     assert "stop_requested" in kinds and "stopped" in kinds
 
 

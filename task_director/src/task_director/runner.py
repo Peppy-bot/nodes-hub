@@ -15,7 +15,7 @@ robot), the isolated code worker, the Director and the run record. The order:
 5. `result.json` next to `events.jsonl` in the run directory.
 
 A stop (`TaskRun.stop`) blocks new robot operations, cancels the ones in
-flight, ends the cell by killing the worker, sends `robot.stop` and waits
+flight, sends `robot.stop`, ends the cell by killing the worker and waits
 until the arms hold still; `robot.stop` and the wait go to the robot only
 while the task holds its lease. The end of the lease under the task, or a
 halt of the stack, stops the task. An internal error, or motion still locked
@@ -283,7 +283,7 @@ class TaskRun:
 
     async def stop(self, reason: str = "stopped by the user", *, by_caller: bool = True) -> None:
         """End the task now: no new robot operation, cancel those in flight,
-        kill the running cell, stop the robot, wait for still arms.
+        stop the robot, kill the running cell, wait for still arms.
         `by_caller` says whether the caller of the task stops it. An
         unexpected exception on the way is recorded as a `stop_error` event;
         the stop counts as done either way, so the task can end."""
@@ -312,22 +312,27 @@ class TaskRun:
             self._stop_task = asyncio.get_running_loop().create_task(self.stop(reason, by_caller=False))
 
     async def _bring_to_rest(self, reason: str) -> None:
-        """Cancel every robot operation, end the worker, send `robot.stop` and
-        wait until the arms hold still. Without the lease (a stop before the
-        take succeeded) nothing goes to the robot: another client may hold
-        it, and the task has not moved it."""
+        """Cancel every robot operation, send `robot.stop`, end the worker and
+        wait until the arms hold still. `robot.stop` goes out before the
+        worker's end, which can take seconds (a shutdown has only its
+        grace); the cancel already blocks every new operation but a stop.
+        Without the lease (a stop before the take succeeded) nothing goes to
+        the robot: another client may hold it, and the task has not moved
+        it."""
         try:
             self.cancel_event.set()
             gateway = self._gateway
+            held = gateway is not None and self._lease_held
             if gateway is not None:
                 gateway.cancel(reason)
-            if self._worker is not None:
-                await self._worker.interrupt(reason)
-            if gateway is not None and self._lease_held:
+            if held:
                 try:
                     await gateway.stop_robot(reason)
                 except RobotError as error:
                     self.events.emit("stop_robot_failed", outcome=error.outcome, failure_kind=error.failure_kind, message=error.message)
+            if self._worker is not None:
+                await self._worker.interrupt(reason)
+            if held:
                 try:
                     state = await gateway.reconcile()
                     self.events.emit("stopped", arms_still=True, state_timestamp=state.get("timestamp"))
@@ -663,7 +668,11 @@ class TaskRun:
 
     def _finish(self, director_result: DirectorResult | None, failure: str | None, refusal: str | None) -> dict:
         """Set the result and write the record. `_done` is set even when the
-        record cannot be written, so that no waiter hangs."""
+        record cannot be written, so that no waiter hangs. An ended task
+        keeps what `tasks`, `status` and `stop` read (its spec, result,
+        session and times) and drops the rest: the robot gateway and its
+        port, the worker, the model client, the pictures, the cells and the
+        events in memory (the run directory keeps the record)."""
         try:
             self.result = self._result(director_result, failure, refusal)
             (self.run_dir / "result.json").write_text(json.dumps(self.result, indent=2, default=str))
@@ -675,6 +684,11 @@ class TaskRun:
             self.events.close()
         finally:
             self.status = "finished"
+            self._gateway = None
+            self._worker = None
+            self._vlm = None
+            self._cell_images = []
+            self.cells = []
             self._done.set()
         return self.result
 

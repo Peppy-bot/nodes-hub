@@ -134,6 +134,9 @@ async def test_a_task_ends_with_its_verdict_and_the_record(tmp_path) -> None:
     assert (item.task, item.robot, item.state, item.outcome, item.started_by) == (task_id, "alpha", "ended", "success", "studio-chat")
     status = built.status(SimpleNamespace(data=SimpleNamespace(task=task_id)))
     assert status.state == "ended" and json.loads(status.details)["outcome"] == "success"
+    # The ended task keeps what the services read, and none of the robot, the worker or the events.
+    run = built.runs[task_id]
+    assert (run._gateway, run._worker, run._vlm, run._cell_images, run.cells, run.events.recent()) == (None, None, None, [], [], [])
 
 
 async def test_without_a_provider_each_task_is_refused(tmp_path) -> None:
