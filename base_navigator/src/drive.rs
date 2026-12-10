@@ -122,7 +122,7 @@ use crate::recovery::{
     Direction, MotionStep, RECOVERIES, Recovery, SpinRequest, StraightDrive, StraightRequest, Turn,
 };
 use crate::room_map::MapRun;
-use crate::zones::{LatticeKeepout, StepZones, limited_speed};
+use crate::zones::{StepZones, limited_speed};
 
 /// The frame a navigation runs in: odom, for a target in any frame but map,
 /// or map, on room_map's loaded map.
@@ -588,8 +588,9 @@ impl Navigation {
     /// grid of the floor in odom, with the newest readings, where the pose lies
     /// on it. For a navigation in map, a pose off `floor` is judged on the grid
     /// in map its plan ran on, which holds the map beyond the grid of the
-    /// floor, with `keepout`, the keepout filter of the newest zones, run over
-    /// it, as Nav2's ValidatePath reads the live global cost map.
+    /// floor, as `zoned` gives it with the newest zones over it, as Nav2's
+    /// ValidatePath reads the live global cost map; `zoned` runs at the first
+    /// pose a decision judges off the floor, and then never again.
     ///
     /// `blocked` is [`in_collision`] at a try's start and at a replan, as
     /// Nav2's ValidatePath checks the path left on the planner's global
@@ -601,19 +602,12 @@ impl Navigation {
         &mut self,
         base: BasePose,
         floor: &CostGrid,
-        keepout: Option<&LatticeKeepout>,
+        zoned: impl Fn(&Arc<CostGrid>) -> Arc<CostGrid>,
         blocked: fn(&CostGrid, Option<PlanarPose>) -> bool,
     ) -> Option<&Path> {
         let map = self.path.as_ref()?.map_grid.clone();
-        // The map with the newest zones filtered over it, built at the first
-        // pose off the floor that a decision judges.
         let filtered: OnceCell<Arc<CostGrid>> = OnceCell::new();
-        let off_the_floor = |map: &Arc<CostGrid>| {
-            Arc::clone(filtered.get_or_init(|| match keepout {
-                Some(keepout) => Arc::new(keepout.filtered(map)),
-                None => Arc::clone(map),
-            }))
-        };
+        let off_the_floor = |map: &Arc<CostGrid>| Arc::clone(filtered.get_or_init(|| zoned(map)));
         self.kept_path_unless(base, |on_path| {
             let in_odom = base.to_odom(on_path);
             match map.as_ref() {
@@ -687,7 +681,11 @@ impl Navigation {
             .zones
             .as_ref()
             .and_then(|zones| zones.keepout.as_ref());
-        self.kept_path_judged(inputs.base, inputs.grid, keepout, blocked)
+        let zoned = |map: &Arc<CostGrid>| match keepout {
+            Some(keepout) => Arc::new(keepout.filtered(map)),
+            None => Arc::clone(map),
+        };
+        self.kept_path_judged(inputs.base, inputs.grid, zoned, blocked)
             .cloned()
     }
 
@@ -1217,7 +1215,6 @@ mod tests {
     use navigation_core::grid::{FREE, GridGeometry};
     use navigation_core::path_geometry::calculate_path_length;
     use navigation_core::planner::PlanError;
-    use navigation_core::zones::{Zone, ZoneKind, ZonePolygon};
 
     use crate::base::tests::base;
     use crate::config::tests::parameters;
@@ -2154,31 +2151,14 @@ mod tests {
         );
     }
 
-    // A decision whether to keep the path filters the newest zones over the
-    // grid in map its plan ran on only when it judges a pose off the grid of
-    // the floor, and then once: a base too far from the goal to keep the path,
-    // or a path that lies on the grid of the floor, filters nothing.
+    // A decision whether to keep the path gives the newest zones over the grid
+    // in map its plan ran on only when it judges a pose off the grid of the
+    // floor, and then once: a base too far from the goal to keep the path, or
+    // a path that lies on the grid of the floor, asks for none.
     #[test]
-    fn a_kept_path_filters_the_zones_over_its_map_once_and_only_off_the_floor() {
-        let footprint = base(1.0).padded_footprint;
-        let replan_due_ns = STEP_NS + config().replan_period_ns;
+    fn a_kept_path_asks_for_its_zoned_map_once_and_only_off_the_floor() {
         let map = Arc::new(grid(|_| false));
-        let away_from_the_path = Zone {
-            name: "corner".to_string(),
-            kind: ZoneKind::Keepout,
-            polygon: ZonePolygon::parse(&[[-1.9, -1.9], [-1.5, -1.9], [-1.5, -1.5]])
-                .expect("a triangle"),
-        };
-        let runs_at_the_replan = |pose: PlanarPose, floor: &CostGrid| {
-            let keepout = LatticeKeepout::of(
-                config().zones.keepout,
-                map.geometry(),
-                std::slice::from_ref(&away_from_the_path),
-                [pose.x(), pose.y()],
-            )
-            .expect("a mask")
-            .expect("a keepout zone");
-            let runs = Arc::clone(&keepout.runs);
+        let zoned_at = |pose: PlanarPose, floor: &CostGrid| {
             let mut navigation = navigation();
             let request = step(&mut navigation, 0, floor, None, true)
                 .plan
@@ -2189,39 +2169,32 @@ mod tests {
                 map_grid: Some(Arc::clone(&map)),
             };
             step(&mut navigation, STEP_NS, floor, Some(path), true);
-            let decided = navigation.step(NavigationInputs {
-                zones: Some(StepZones {
-                    keepout: Some(keepout),
-                    speed_limit: None,
-                }),
-                now_ns: replan_due_ns,
-                base: BasePose::in_odometry(pose),
-                velocity: PlanarTwist::ZERO,
-                grid: floor,
-                footprint: &footprint,
-                read_since_clearing: true,
-                plan: None,
-            });
-            (
-                runs.load(std::sync::atomic::Ordering::Relaxed),
-                decided.plan,
-            )
+            let asked = std::cell::Cell::new(0);
+            let zoned = |map: &Arc<CostGrid>| {
+                asked.set(asked.get() + 1);
+                Arc::clone(map)
+            };
+            let kept = navigation
+                .kept_path_judged(BasePose::in_odometry(pose), floor, zoned, in_collision)
+                .is_some();
+            (asked.get(), kept)
         };
         let near_x = goal().x() - config().near_goal.proximity_threshold_m.get() / 2.0;
         let near = PlanarPose::new(near_x, 0.0, 0.0).unwrap();
         let short = cut_short(|_| false);
-        let (runs, plan) = runs_at_the_replan(near, &short);
         assert_eq!(
-            (runs, plan),
-            (1, None),
-            "kept, poses past x 1.4 judged on the map"
+            zoned_at(near, &short),
+            (1, true),
+            "kept, the poses past x 1.4 judged on the map"
         );
-        let (runs, plan) = runs_at_the_replan(PlanarPose::IDENTITY, &short);
-        assert_eq!(runs, 0, "too far to keep the path");
-        assert!(plan.is_some());
         assert_eq!(
-            runs_at_the_replan(near, &grid(|_| false)),
-            (0, None),
+            zoned_at(PlanarPose::IDENTITY, &short),
+            (0, false),
+            "too far to keep the path"
+        );
+        assert_eq!(
+            zoned_at(near, &grid(|_| false)),
+            (0, true),
             "every pose judged on the grid of the floor"
         );
     }

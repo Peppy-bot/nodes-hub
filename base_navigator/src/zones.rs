@@ -31,15 +31,22 @@ use control_core::positive_finite::PositiveFinite;
 use navigation_core::filters::keepout::{KeepoutFilter, KeepoutParams, MaskFrame};
 use navigation_core::filters::speed::{PathLookahead, SpeedFilter};
 use navigation_core::grid::{CostGrid, GridGeometry};
-use navigation_core::mask::{Mask, OccupancyValue, SpeedMaskValue, keepout_mask, speed_mask};
+use navigation_core::mask::{
+    Mask, OccupancyValue, SpeedMaskValue, ZoneOffMask, keepout_mask, speed_mask,
+};
 use navigation_core::zones::{Zone, ZoneKind};
+
+/// `drawn`, a mask of the loaded map's zones, or why it is none, in words.
+fn of_the_zones<T>(drawn: Result<Mask<T>, ZoneOffMask>) -> Result<Mask<T>, String> {
+    drawn.map_err(|e| format!("the loaded map's zones: {e}"))
+}
 
 /// The keepout mask of `zones` on `lattice`, or why it is none.
 pub(crate) fn keepout_mask_on(
     lattice: GridGeometry,
     zones: &[Zone],
 ) -> Result<Mask<OccupancyValue>, String> {
-    keepout_mask(lattice, zones).map_err(|e| format!("the loaded map's zones: {e}"))
+    of_the_zones(keepout_mask(lattice, zones))
 }
 
 /// Whether `zones` hold a keepout zone.
@@ -75,9 +82,6 @@ pub struct LatticeKeepout {
     filter: KeepoutFilter,
     mask: Arc<Mask<OccupancyValue>>,
     robot_in_map: [f64; 2],
-    /// How many grids the filter ran over, which the tests count.
-    #[cfg(test)]
-    pub(crate) runs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LatticeKeepout {
@@ -97,15 +101,11 @@ impl LatticeKeepout {
             filter: KeepoutFilter::new(params),
             mask: Arc::new(keepout_mask_on(lattice, zones)?),
             robot_in_map,
-            #[cfg(test)]
-            runs: Arc::default(),
         }))
     }
 
     /// `grid`, a grid in map, with the keepout filter run over every cell.
     pub fn filtered(&self, grid: &CostGrid) -> CostGrid {
-        #[cfg(test)]
-        self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         filtered_with(
             &self.filter,
             grid,
@@ -240,8 +240,6 @@ impl RunZones {
             filter: self.keepout,
             mask: Arc::clone(mask),
             robot_in_map: [robot_in_map.x(), robot_in_map.y()],
-            #[cfg(test)]
-            runs: Arc::default(),
         });
         Ok((
             grid,
@@ -265,10 +263,7 @@ impl RunZones {
             .then(|| keepout_mask_on(inputs.lattice, inputs.zones).map(Arc::new))
             .transpose()?;
         let speed = holds_speed(inputs.zones)
-            .then(|| {
-                speed_mask(inputs.lattice, inputs.zones)
-                    .map_err(|e| format!("the loaded map's zones: {e}"))
-            })
+            .then(|| of_the_zones(speed_mask(inputs.lattice, inputs.zones)))
             .transpose()?;
         self.masks = Some(Masks {
             generation: inputs.generation,

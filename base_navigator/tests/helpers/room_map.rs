@@ -42,7 +42,7 @@ const LOADED_AT: Duration = Duration::from_secs(7);
 /// What a zone of a map does: the base keeps out of a keepout zone, and keeps
 /// at or below a speed zone's speed (m/s).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum FakeZoneKind {
+enum FakeZoneKind {
     Keepout,
     Speed(f64),
 }
@@ -52,7 +52,7 @@ pub enum FakeZoneKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FakeZone {
     pub name: &'static str,
-    pub kind: FakeZoneKind,
+    kind: FakeZoneKind,
     pub min: [f64; 2],
     pub max: [f64; 2],
 }

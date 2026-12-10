@@ -46,7 +46,7 @@ const SMOOTHING_NS: u128 = 300_000_000;
 /// [`SMOOTHING_NS`] of the newest one's, oldest first, as nav2_util's
 /// `OdomSmoother` keeps its history (src/odometry_utils.cpp:26-80).
 #[derive(Debug, Default)]
-pub struct MeasuredSpeed {
+struct MeasuredSpeed {
     history: VecDeque<(SystemTime, f64)>,
 }
 
@@ -66,7 +66,7 @@ impl MeasuredSpeed {
     /// The magnitude (m/s) of the linear velocity along x averaged over the
     /// velocities kept, 0 before the first, as Nav2's speed filter reads
     /// `std::abs(twist.linear.x)` of the smoother (speed_filter.cpp:429-430).
-    pub fn m_s(&self) -> f64 {
+    fn m_s(&self) -> f64 {
         let count = self.history.len() as f64;
         if count == 0.0 {
             return 0.0;
