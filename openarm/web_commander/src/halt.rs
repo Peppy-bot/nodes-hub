@@ -130,34 +130,15 @@ async fn show(gate: &HaltGate, feedback: &mpsc::Sender<Feedback>) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use control_core::halt::HaltState;
     use control_core::robot_leases::UnknownChangeKind;
+    use control_core::test_support::{keep_the_log, logged_with};
     use peppygen::consumed_actions::fleet::changes::RobotLeasesChangesActionFeedbackMessageListing as Listing;
-    use tracing::field::Field;
-    use tracing_subscriber::Layer;
-    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing::Level;
 
     use super::*;
 
     const BY: &str = "mcp_inst";
-
-    /// Keeps the message of each event logged under it.
-    #[derive(Clone, Default)]
-    struct Kept(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for Kept {
-        fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
-            let mut message = String::new();
-            event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
-                if field.name() == "message" {
-                    message = format!("{value:?}");
-                }
-            });
-            self.0.lock().unwrap().push(message);
-        }
-    }
 
     /// A feedback of `change` at `revision` whose listing is halted by `by`,
     /// and holds nothing else.
@@ -181,36 +162,28 @@ mod tests {
         }
     }
 
-    /// Folds `message` into `gate` under a subscriber of its own: the
-    /// messages the fold logged.
-    fn logged_folding(gate: &HaltGate, message: &changes::FeedbackMessage) -> Vec<String> {
-        let kept = Kept::default();
-        let subscriber = tracing_subscriber::registry().with(kept.clone());
-        tracing::subscriber::with_default(subscriber, || fold(gate, message));
-        kept.0.lock().unwrap().clone()
-    }
-
-    // The one test of this binary that reaches the warn folds on this thread
-    // under a subscriber of its own.
     #[test]
     fn a_feedback_of_a_change_robot_leases_does_not_name_is_logged_and_changes_nothing() {
+        keep_the_log("openarm_web_commander", Level::WARN);
+        let unknown = UnknownChangeKind("halt".to_owned()).to_string();
         let gate = HaltGate::default();
-        assert!(logged_folding(&gate, &feedback_of("listing", 3, None)).is_empty());
+        fold(&gate, &feedback_of("listing", 3, None));
         assert_eq!(gate.state(), HaltState::Clear);
 
-        let logged = logged_folding(&gate, &feedback_of("halt", 4, Some(BY)));
+        fold(&gate, &feedback_of("halt", 4, Some(BY)));
         assert_eq!(
-            logged,
-            [UnknownChangeKind("halt".to_owned()).to_string()],
+            logged_with(&[&unknown]),
+            std::slice::from_ref(&unknown),
             "the change it does not name is logged"
         );
         assert_eq!(gate.state(), HaltState::Clear, "and changes nothing");
 
-        assert!(logged_folding(&gate, &feedback_of("halt_start", 4, Some(BY))).is_empty());
+        fold(&gate, &feedback_of("halt_start", 4, Some(BY)));
         assert_eq!(
             gate.state(),
             HaltState::Halted { by: BY.to_owned() },
             "a change it names, of the same revision, counts"
         );
+        assert_eq!(logged_with(&[&unknown]).len(), 1, "and is not logged");
     }
 }
