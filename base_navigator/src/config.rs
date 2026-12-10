@@ -70,11 +70,17 @@ pub enum ConfigError {
     )]
     Grid(#[from] MapError),
 
-    #[error("keepout_filter.{0}")]
+    #[error("keepout_filter.lethal_override_cost")]
     LethalOverrideCost(#[from] NotNonObstacleCost),
 
-    #[error("speed_filter: {0}")]
-    SpeedLookahead(#[from] PathLookaheadError),
+    #[error("speed_filter.max_decel_m_s2")]
+    MaxDecel(#[source] PathLookaheadError),
+
+    #[error("speed_filter.min_lookahead_m")]
+    MinLookahead(#[source] PathLookaheadError),
+
+    #[error("speed_filter.max_lookahead_m")]
+    MaxLookahead(#[source] PathLookaheadError),
 }
 
 fn positive(name: &'static str, value: f64) -> Result<PositiveFinite, ConfigError> {
@@ -523,7 +529,12 @@ fn parse_zones(params: &Parameters) -> Result<ZoneSettings, ConfigError> {
         speed.max_decel_m_s2,
         speed.min_lookahead_m,
         speed.max_lookahead_m,
-    )?;
+    )
+    .map_err(|error| match error {
+        PathLookaheadError::Decel(_) => ConfigError::MaxDecel(error),
+        PathLookaheadError::MinLookahead(_) => ConfigError::MinLookahead(error),
+        PathLookaheadError::MaxLookahead { .. } => ConfigError::MaxLookahead(error),
+    })?;
     Ok(ZoneSettings {
         keepout: KeepoutParams {
             override_lethal_cost: keepout.override_lethal_cost,
@@ -702,20 +713,36 @@ pub(crate) mod tests {
         assert!(zones.keepout.override_lethal_cost);
         assert_eq!(zones.keepout.lethal_override_cost.get(), 200);
         assert_eq!(zones.lookahead, None);
+        // The key the launcher writes, and the cause with what to give.
         let refused = |tune: fn(&mut Parameters)| {
             let mut params = parameters();
             tune(&mut params);
-            NavigatorConfig::parse(&params)
-                .expect_err("a refused value")
-                .to_string()
+            let error = NavigatorConfig::parse(&params).expect_err("a refused value");
+            let cause = std::error::Error::source(&error)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            (error.to_string(), cause)
         };
-        assert!(
-            refused(|p| p.keepout_filter.lethal_override_cost = 253)
-                .starts_with("keepout_filter.lethal_override_cost 253"),
-        );
-        assert!(refused(|p| p.speed_filter.max_decel_m_s2 = 0.0).contains("max_decel 0"));
-        assert!(refused(|p| p.speed_filter.min_lookahead_m = -0.1).contains("min_lookahead -0.1"));
-        assert!(refused(|p| p.speed_filter.max_lookahead_m = 0.2).contains("max_lookahead 0.2"));
+        for (key, cause, tune) in [
+            (
+                "keepout_filter.lethal_override_cost",
+                "253",
+                (|p| p.keepout_filter.lethal_override_cost = 253) as fn(&mut Parameters),
+            ),
+            ("speed_filter.max_decel_m_s2", "0", |p| {
+                p.speed_filter.max_decel_m_s2 = 0.0
+            }),
+            ("speed_filter.min_lookahead_m", "-0.1", |p| {
+                p.speed_filter.min_lookahead_m = -0.1
+            }),
+            ("speed_filter.max_lookahead_m", "0.2", |p| {
+                p.speed_filter.max_lookahead_m = 0.2
+            }),
+        ] {
+            let (said, why) = refused(tune);
+            assert_eq!(said, key);
+            assert!(why.contains(cause) && why.contains("give"), "{key}: {why}");
+        }
         let mut looking = parameters();
         looking.speed_filter.enable_path_lookahead = true;
         assert!(
