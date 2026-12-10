@@ -242,7 +242,7 @@ impl Intake {
         tokio::task::block_in_place(|| {
             let points = depth_points(
                 &frame.data,
-                &camera.depth.lens,
+                &camera.rays,
                 camera.depth_unit.get(),
                 camera.depth.depth_model,
             )
@@ -415,6 +415,7 @@ mod tests {
     use std::time::SystemTime;
 
     use camera_core::depth_camera::{DepthExtrinsics, DepthIntrinsics, read_depth_camera};
+    use camera_core::pinhole::PixelRays;
     use control_core::node_clock::NodeClock;
     use frame_tree::arithmetic::quaternion_of_yaw;
     use frame_tree::{MovingMessage, Publisher, StaticMessage, TransformRecord};
@@ -458,6 +459,7 @@ mod tests {
         )
         .expect("a depth camera");
         Camera {
+            rays: PixelRays::of(&depth.lens),
             depth,
             depth_unit: DepthUnit::parse(0.001).expect("a positive depth unit"),
             range: PositiveFinite::parse(4.0).unwrap(),
