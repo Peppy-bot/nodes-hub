@@ -292,11 +292,7 @@ fn run(
         token.clone(),
     ));
     // The halt of the stack, for the status line.
-    tokio::spawn(halt::run(
-        node_runner.clone(),
-        feedback_tx.clone(),
-        token.clone(),
-    ));
+    tokio::spawn(halt::run(node_runner.clone(), feedback_tx.clone()));
 
     // The always-on publisher: streams each enabled arm's governed setpoint from
     // the owner's command frame at command_rate_hz. A disabled arm has None in the

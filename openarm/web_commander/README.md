@@ -152,10 +152,11 @@ shows the halt.
 
 **The arms hold while the status line shows no halt**
 The backbone holds the arms while the stack is halted and while the backbone
-has no fleet listing, and refuses each move then with `the backbone has no
-fleet listing: it holds the robot until the daemon answers`. `peppy fleet
-list` tells which: with the stack not halted, the backbone has no listing, and
-its hold ends once it reads the fleet.
+has no fleet listing, and refuses each move then with ``the backbone has no
+fleet listing: it holds the robot until the daemon answers; `peppy fleet list`
+tells whether the stack is halted or the backbone has no fleet listing``. With
+the stack not halted, the backbone has no listing, and its hold ends once it
+reads the fleet.
 
 **The status line says the panel has no fleet listing**
 The panel cannot read the fleet from its daemon, so it cannot tell whether the
