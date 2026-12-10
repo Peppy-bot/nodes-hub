@@ -10,9 +10,9 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "peppygen",
     "peppylib",
-    # The library the code of a task imports in the worker (brainlib), with
-    # the perception, the skills and the worker's entry.
-    "intelligence_brain",
+    # The library the code of a task imports in the worker, with the
+    # perception, the skills and the worker's entry.
+    "brainlib",
     # The model providers: Anthropic's API, and an OpenAI-compatible API over HTTP.
     "anthropic>=2.16",
     "httpx>=0.28",
@@ -45,4 +45,5 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.uv.sources]
 peppygen = { path = ".peppy/libs/peppygen" }
 peppylib = { path = ".peppy/libs/peppylib" }
-intelligence_brain = { path = "../../public-peppy-libs/intelligence_brain" }
+# brainlib lives in the public-peppy-libs repository, pinned to a commit.
+brainlib = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brainlib", rev = "86db67ec9c6d0e185b168341a3580178d5ba02a2" }
