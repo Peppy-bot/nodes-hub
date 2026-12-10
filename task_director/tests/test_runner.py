@@ -1,112 +1,25 @@
-"""TaskRun end to end offline: the real Apptainer worker, a scripted model and
-a fake robot that serves the recorded scene_a frames."""
+"""TaskRun end to end offline: the real confined worker, a scripted model,
+a fake fleet and a fake robot that serves the recorded scene_a frames."""
 
 import asyncio
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-from brainlib.errors import RobotError
+from fakes import FakeFleet, FakeGateway, FakeProvider, Scripted, opener
 from task_director import direct_tools
-from task_director.model import ModelTurn, ToolCall, Usage
 from task_director.runner import TaskOptions, TaskRun, TaskSpec
-from task_director.sandbox.image import find_apptainer
-
-sys.path.insert(0, str(Path(__file__).parent))
-from fixtures.load import load_frame, load_meta  # noqa: E402
-
-def _have_apptainer() -> bool:
-    try:
-        return bool(find_apptainer())
-    except Exception:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _have_apptainer(), reason="no apptainer")
-
-
-class FakeGateway:
-    """The operations the first observation and the scripted cells use."""
-
-    def __init__(self, *, block_motion: asyncio.Event | None = None):
-        self.calls: list[str] = []
-        self.cancelled = False
-        self.stopped = False
-        self.block_motion = block_motion
-        meta = load_meta("a")
-        limb = meta["limb_state"]
-        self.state_value = {
-            "timestamp": limb["timestamp"],
-            "arms": {
-                name: {"joints": [], "position": limb["grasp_points"][index]["position"], "orientation": limb["grasp_points"][index]["orientation"]}
-                for index, name in enumerate(limb["arm_names"])
-            },
-            "grippers": {"left_gripper": 1.0, "right_gripper": 1.0},
-            "collision": {},
-        }
-
-    async def execute(self, op, args):
-        if self.cancelled:
-            raise RobotError(op, "blocked", "stopping", "the task is stopping")
-        self.calls.append(op)
-        if op == "robot.info":
-            return {
-                "robot": "alpha",
-                "model": "openarm_v2",
-                "robot_frame": "base_link",
-                "arms": [{"name": "left_arm", "gripper": "left_gripper"}, {"name": "right_arm", "gripper": "right_gripper"}],
-                "cameras": [{"name": "chest", "kind": "rgbd", "carried_by": ""}],
-            }
-        if op == "robot.state":
-            return self.state_value
-        if op == "robot.capture":
-            return load_frame("a", args.get("camera", "chest")).to_wire()
-        if op == "robot.move_to_ready":
-            if self.block_motion is not None:
-                await asyncio.sleep(30)
-            return {}
-        raise RobotError(op, "refused", "rejected", f"the fake robot has no {op}")
-
-    def metrics(self):
-        return {"robot_actions": self.calls.count("robot.move_to_ready"), "robot_actions_left": 100}
-
-    def cancel(self, reason="stop"):
-        self.cancelled = True
-
-    async def stop_robot(self, reason=""):
-        self.stopped = True
-        return {}
-
-    async def reconcile(self):
-        return self.state_value
-
-
-class Scripted:
-    model = "scripted"
-
-    def __init__(self, rounds):
-        self.rounds = list(rounds)
-        self.seen = []
-
-    async def complete(self, *, system, messages, tools, max_tokens):
-        self.seen.append((system, messages[-1], [tool["name"] for tool in tools]))
-        calls = self.rounds.pop(0)
-        if calls == "wait":
-            await asyncio.sleep(60)
-        content = [{"type": "tool_use", "id": f"t{len(self.seen)}_{n}", "name": name, "input": args} for n, (name, args) in enumerate(calls)]
-        return ModelTurn(content, "", [ToolCall(f"t{len(self.seen)}_{n}", name, args) for n, (name, args) in enumerate(calls)], "tool_use", Usage(calls=1, input_tokens=100, output_tokens=10), "scripted")
 
 
 def make_run(tmp_path, rounds, *, mode="cap", gateway=None, **options):
     model = Scripted(rounds)
     gateway = gateway or FakeGateway()
     run = TaskRun(
-        TaskSpec(task="count the objects", options=TaskOptions(mode=mode, final_capture=False, **options)),
+        TaskSpec(task="count the objects", robot="alpha", options=TaskOptions(mode=mode, final_capture=False, **options)),
         runs_root=tmp_path,
-        model_factory=lambda provider, name, effort: model,
-        gateway_factory=lambda run: gateway,
+        fleet=FakeFleet(),
+        provider=FakeProvider(model),
+        open_gateway=opener(gateway),
     )
     return run, model, gateway
 
@@ -185,29 +98,24 @@ def test_direct_tools_refuse_bad_numbers():
 
 
 async def test_stop_during_a_cell_ends_the_task_cancelled_and_stops_the_robot(tmp_path):
-    blocker = asyncio.Event()
     gateway = FakeGateway()
-    run, model, _ = make_run(tmp_path, [[("python", {"code": "robot.move_to_ready()"})]], gateway=gateway)
-    gateway.block_motion = blocker
-    gateway_first = gateway.execute
+    run, _, _ = make_run(tmp_path, [[("python", {"code": "robot.move_to_ready()"})]], gateway=gateway)
+    started = asyncio.Event()
+    execute = gateway.execute
 
-    async def slow_after_start(op, args):
-        if op == "robot.move_to_ready" and len(run.cells) >= 1:
-            await asyncio.sleep(30)
-        return await gateway_first(op, args)
+    async def held_in_the_director_cell(op, args):
+        if op == "robot.move_to_ready" and run.cells:
+            gateway.hold_motion = True
+            started.set()
+        return await execute(op, args)
 
-    gateway.execute = slow_after_start
-    gateway.block_motion = None
+    gateway.execute = held_in_the_director_cell
     task = asyncio.create_task(run.run())
-    for _ in range(200):
-        await asyncio.sleep(0.1)
-        if len(run.cells) >= 1 and run.events.recent("cell_start")[-1:] and run.events.recent("cell_start")[-1]["label"] == "director":
-            break
-    await asyncio.sleep(0.5)
+    await asyncio.wait_for(started.wait(), 60)
     await run.stop("test stop")
-    result = await asyncio.wait_for(task, 20)
-    assert result["outcome"] == "cancelled"
-    assert gateway.stopped and gateway.cancelled
+    result = await asyncio.wait_for(task, 60)
+    assert result["outcome"] == "cancelled" and result["stopped_by_caller"] is True
+    assert gateway.stopped and gateway.cancelled and gateway.closed
     kinds = [event["kind"] for event in run.events.recent()]
     assert "stop_requested" in kinds and "stopped" in kinds
 
@@ -225,3 +133,50 @@ def test_options_reject_unknown_keys_and_modes():
     with pytest.raises(ValueError):
         TaskOptions.from_dict({"mode": "free"})
     assert TaskOptions.from_dict({"max_wall_s": 30}).max_wall_s == 30.0
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"final_capture": "false"},
+        {"final_capture": 0},
+        {"max_wall_s": True},
+        {"max_wall_s": "30"},
+        {"max_wall_s": float("nan")},
+        {"max_wall_s": float("inf")},
+        {"max_wall_s": 0},
+        {"max_robot_actions": -1},
+        {"max_robot_actions": 2.5},
+        {"max_rounds": 10**400},
+        {"model": 5},
+        {"brain_backend": "maybe"},
+    ],
+)
+def test_options_reject_values_of_the_wrong_kind(options):
+    with pytest.raises(ValueError):
+        TaskOptions.from_dict(options)
+
+
+def test_options_take_the_node_defaults_under_the_task_options():
+    defaults = {"model": "node-model", "vlm_model": "node-vlm"}
+    options = TaskOptions.from_dict({"vlm_model": "task-vlm", "max_rounds": 4.0, "final_capture": False}, defaults)
+    assert (options.model, options.vlm_model, options.max_rounds, options.final_capture) == ("node-model", "task-vlm", 4, False)
+    assert isinstance(options.max_rounds, int)
+
+
+async def test_the_result_records_the_provider_and_the_sandbox(tmp_path):
+    run, _, _ = make_run(tmp_path, [[("finish", {"outcome": "success", "summary": "done", "evidence": "-"})]])
+    result = await run.run()
+    assert result["model"]["provider"] == "fake"
+    assert result["sandbox"]["process"] == "child" and result["sandbox"]["seccomp"] is True
+    session = json.loads((run.run_dir / "session.json").read_text())
+    assert session["sandbox"] == result["sandbox"]
+    assert run.provider.made == [("claude-opus-5-5", "high")]
+
+
+async def test_without_a_provider_the_task_is_refused_before_the_robot(tmp_path):
+    gateway = FakeGateway()
+    run = TaskRun(TaskSpec(task="count the objects", robot="alpha"), runs_root=tmp_path, fleet=FakeFleet(), provider=None, open_gateway=opener(gateway))
+    result = await run.run()
+    assert result["outcome"] == "refused" and "no model provider" in result["reason"]
+    assert gateway.calls == [] and result["model"]["provider"] is None

@@ -625,6 +625,13 @@ class RobotGateway:
     async def close(self) -> None:
         await self.port.close()
 
+    def brain_backend_absent(self) -> str | None:
+        """Why the robot offers no Peppy brain backend (it implements none of
+        its contracts), or None when it offers one."""
+        if any(self.port.offers(contract) for contract in BRAIN_CONTRACTS):
+            return None
+        return f"robot {self.robot} implements neither {' nor '.join(BRAIN_CONTRACTS)}"
+
     # --- robot.info ----------------------------------------------------
 
     async def _load_info(self) -> dict:

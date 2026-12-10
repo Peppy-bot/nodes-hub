@@ -3,9 +3,10 @@
 `TaskRun` owns the parts of one task: the robot gateway (the only path to the
 robot), the isolated code worker, the Director and the run record. The order:
 
-1. read the robot's description, take the robot's lease through the stack's
-   `brain_lease` node when the service has its URL (a lease held by another
-   client ends the task refused, before any motion), and start the worker;
+1. open the robot's gateway and read the robot's description, take the
+   robot's lease from the daemon (`Fleet.take`; a lease held by another
+   client or a halted stack ends the task refused, before any motion), and
+   start the worker;
 2. a first observation cell (arms out of the view, chest RGB-D, the table-top
    scene) whose picture and table open the Director's conversation;
 3. the Director's loop of cells until it finishes, a budget is spent, or a
@@ -15,44 +16,38 @@ robot), the isolated code worker, the Director and the run record. The order:
 
 A stop (`TaskRun.stop`) blocks new robot operations, cancels the ones in
 flight, ends the cell by killing the worker, sends `robot.stop` and waits
-until the arms hold still. A lease that ends under the task (a halt, a lost
-lease node) stops the task. The lease is released on every terminal path,
-after the robot stopped. The product service and the evaluator both run
-tasks through this class.
+until the arms hold still. The end of the lease under the task, or a halt of
+the stack, stops the task. An internal error stops the robot the same way.
+The lease is released on every terminal path, after the robot stopped.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import os
+import math
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Awaitable, Callable
 
 import numpy as np
 from PIL import Image
 
-from brainlib.errors import BLOCKED, FAILED, REFUSED, RobotError
+from brainlib.errors import BLOCKED, REFUSED, RobotError
 
 from . import direct_tools, prompts
 from .director import CellView, Director, DirectorConfig, DirectorResult, image_block
 from .events import EventLog
-from .gateway import OPERATIONS, GatewayLimits, RobotGateway
-from .lease import DEFAULT_RENEW_PERIOD_S, DEFAULT_TTL_S, LeaseClient, LeaseError, TaskLease
-from .mcp import McpClient
-from .model import ModelClient, ModelTurn, Usage, make_model
+from .fleet import Fleet, Refused
+from .gateway import OPERATIONS
+from .model import NO_PROVIDER, ModelClient, ModelTurn, Provider, Usage
 from .sandbox.host import CellResult, WorkerHost
 
-DEFAULT_ROBOT_ENDPOINT = "http://127.0.0.1:8900/robot_control/v1/mcp"
-# The deployment setting of the robot's existing Peppy brain backend.
-BRAIN_BACKEND_ENV = "INTELLIGENCE_BRAIN_BACKEND"
-BRAIN_BACKEND_REASON_ENV = "INTELLIGENCE_BRAIN_BACKEND_REASON"
 BRAIN_BACKEND_SETTINGS = ("on", "off")
-DEFAULT_BRAIN_BACKEND_REASON = f"the deployment turned it off ({BRAIN_BACKEND_ENV}=off)"
+DEFAULT_BRAIN_BACKEND_REASON = "the task's options turned it off (brain_backend off)"
 # The watchdog ends a task this long after its wall time (a cell or model call
 # that runs past it); a final report leaves room for the final record capture.
 WATCHDOG_GRACE_S = 60.0
@@ -87,7 +82,6 @@ class TaskOptions:
     # "cap": the model writes Python cells (code as policy); "direct_tools":
     # the ablation, a fixed tool per skill and no code of the model's own.
     mode: str = "cap"
-    provider: str = "anthropic"
     model: str = "claude-opus-5-5"
     effort: str = "high"
     vlm_model: str = "claude-sonnet-5-5"
@@ -101,25 +95,26 @@ class TaskOptions:
     final_capture: bool = True
     # "on" offers the robot's existing Peppy brain backend (`brain.*` and the
     # `peppy_brain.pick_place` policy); "off" withholds it: the Director's
-    # manual leaves it out and the gateway refuses it. The service and the
-    # CLI take the default from INTELLIGENCE_BRAIN_BACKEND and the reason
-    # from INTELLIGENCE_BRAIN_BACKEND_REASON.
+    # manual leaves it out and the gateway refuses it.
     brain_backend: str = "on"
     brain_backend_reason: str = ""
 
     def brain_backend_withheld(self) -> str | None:
-        """Why the brain backend is withheld, or None when it is offered."""
+        """Why the options withhold the brain backend, or None."""
         if self.brain_backend == "on":
             return None
         return self.brain_backend_reason.strip() or DEFAULT_BRAIN_BACKEND_REASON
 
     @classmethod
-    def from_dict(cls, data: dict | None) -> "TaskOptions":
+    def from_dict(cls, data: dict | None, defaults: dict | None = None) -> "TaskOptions":
+        """The options `data` sets over `defaults` (the node's own, such as
+        its models) and the built-in values. Raises ValueError for an unknown
+        option or a value of the wrong kind: a boolean option takes only a
+        boolean, a numeric one only a finite number above 0 (a whole one for
+        a count), a text one only text."""
         options = cls()
-        for key, value in (data or {}).items():
-            if not hasattr(options, key):
-                raise ValueError(f"unknown task option {key!r}")
-            setattr(options, key, type(getattr(options, key))(value))
+        for key, value in {**(defaults or {}), **(data or {})}.items():
+            setattr(options, key, _option_value(options, key, value))
         if options.mode not in ("cap", "direct_tools"):
             raise ValueError(f"mode must be cap or direct_tools, not {options.mode!r}")
         options.brain_backend = options.brain_backend.strip().lower()
@@ -128,29 +123,44 @@ class TaskOptions:
         return options
 
 
-def options_from_env(environ: Mapping[str, str] | None = None) -> dict:
-    """The task options a deployment sets through the environment of the
-    service or the CLI: INTELLIGENCE_BRAIN_BACKEND ("on" or "off") and
-    INTELLIGENCE_BRAIN_BACKEND_REASON. Unset variables set nothing."""
-    environ = os.environ if environ is None else environ
-    options: dict = {}
-    if environ.get(BRAIN_BACKEND_ENV, "").strip():
-        options["brain_backend"] = environ[BRAIN_BACKEND_ENV].strip().lower()
-    if environ.get(BRAIN_BACKEND_REASON_ENV, "").strip():
-        options["brain_backend_reason"] = environ[BRAIN_BACKEND_REASON_ENV].strip()
-    return options
+def _option_value(options: TaskOptions, key: str, value: Any) -> Any:
+    if key not in {item.name for item in fields(TaskOptions)}:
+        raise ValueError(f"unknown task option {key!r}")
+    current = getattr(options, key)
+    if isinstance(current, bool):
+        if not isinstance(value, bool):
+            raise ValueError(f"task option {key} must be true or false, not {value!r}")
+        return value
+    if isinstance(current, str):
+        if not isinstance(value, str):
+            raise ValueError(f"task option {key} must be text, not {value!r}")
+        return value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"task option {key} must be a number, not {value!r}")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError(f"task option {key} is too large") from None
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"task option {key} must be a finite number above 0, not {value!r}")
+    if isinstance(current, int):
+        if number != int(number):
+            raise ValueError(f"task option {key} must be a whole number, not {value!r}")
+        return int(number)
+    return number
 
 
 @dataclass
 class TaskSpec:
     task: str
-    robot: str = "alpha"
+    # The name of the robot in the fleet listing.
+    robot: str
     # Earlier turns of the same conversation, oldest first: short texts such
-    # as "user: put the apple on the plate / brain: success, the apple is on the plate".
+    # as "user: put the apple on the plate / director: success, the apple is on the plate".
     context: list[str] = field(default_factory=list)
     options: TaskOptions = field(default_factory=TaskOptions)
-    # Who asked: "studio-chat", "cli", "evaluation".
-    origin: str = "cli"
+    # Who asked: "studio-chat", "evaluation", ...
+    started_by: str = ""
 
 
 class CountingModel:
@@ -173,10 +183,14 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def new_task_id() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+
+
 class TaskRefused(Exception):
-    """The task cannot start on the robot (its lease is held by another
-    client, or the lease node does not answer): it ends refused, before any
-    motion."""
+    """The task cannot start on the robot (no model provider, no such robot,
+    its lease held by another client, a halted stack, a task of the director
+    on it): it ends refused, before any motion."""
 
 
 def is_motion(op: str) -> bool:
@@ -192,43 +206,42 @@ class TaskRun:
         spec: TaskSpec,
         *,
         runs_root: str | Path,
-        robot_endpoint: str = DEFAULT_ROBOT_ENDPOINT,
+        fleet: Fleet,
+        provider: Provider | None,
+        open_gateway: Callable[["TaskRun"], Awaitable[Any]],
         task_id: str | None = None,
-        model_factory: Callable[[str, str, str], ModelClient] = make_model,
-        sif: str | Path | None = None,
-        gateway_factory: Callable[["TaskRun"], Any] | None = None,
-        lease_url: str | None = None,
-        lease_token: str | None = None,
-        lease_ttl_s: float = DEFAULT_TTL_S,
-        lease_renew_period_s: float = DEFAULT_RENEW_PERIOD_S,
     ):
-        """`gateway_factory(run)` builds the robot gateway (tests pass a fake);
-        by default a `RobotGateway` over the robot's MCP endpoint. With
-        `lease_url`, the URL of the stack's `brain_lease` node, the task holds
-        the robot's lease from before its first motion to its end."""
+        """`open_gateway(run)` opens the robot gateway of the task (a
+        `RobotGateway` on the robot's native port; tests pass a fake) and
+        raises RobotError `unknown_robot` for a robot the fleet does not
+        list. `fleet` gives the robot's lease. `provider` makes the model
+        clients; None refuses the task."""
         self.spec = spec
         self.options = spec.options
-        self.task_id = task_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+        self.task_id = task_id or new_task_id()
         self.run_dir = Path(runs_root) / self.task_id
         self.run_dir.mkdir(parents=True, exist_ok=True)
         (self.run_dir / "images").mkdir(exist_ok=True)
         self.events = EventLog(self.run_dir / "events.jsonl", task_id=self.task_id)
-        self.robot_endpoint = robot_endpoint
-        self.model_factory = model_factory
-        self.sif = sif
-        self.gateway_factory = gateway_factory
-        self.lease_url = lease_url or None
-        self.lease_token = lease_token or None
-        self.lease_ttl_s = lease_ttl_s
-        self.lease_renew_period_s = lease_renew_period_s
-        self._lease: TaskLease | None = None
-        self.lease_record: dict[str, Any] = {"url": self.lease_url, "name": None, "acquired": False, "released": None, "lost": None, "refusal": None}
+        self.fleet = fleet
+        self.provider = provider
+        self.open_gateway = open_gateway
+        self.lease_name = f"task {self.task_id}"
+        self._lease_held = False
+        self._unwatch_lease: Callable[[], None] | None = None
+        self.lease_record: dict[str, Any] = {"name": self.lease_name, "acquired": False, "released": None, "lost": None, "refusal": None}
         self.status = "pending"
         self.result: dict | None = None
+        self.started_at = now_iso()
         self.started_monotonic: float | None = None
         self.first_motion_s: float | None = None
         self.cancel_event = asyncio.Event()
         self.stop_reason: str | None = None
+        # Whether the caller of the task stopped it (a cancel or the stop
+        # service), rather than a halt, the end of its lease, its wall time or
+        # the end of the director.
+        self.stopped_by_caller = False
+        self.brain_backend_withheld = spec.options.brain_backend_withheld()
         self.director_usage = Usage()
         self.vlm_usage = Usage()
         self.model_calls = 0
@@ -236,8 +249,7 @@ class TaskRun:
         self.progress_messages: list[str] = []
         self._cell_images: list[tuple[np.ndarray, str]] = []
         self._image_count = 0
-        self._mcp: McpClient | None = None
-        self._gateway: RobotGateway | None = None
+        self._gateway: Any = None
         self._worker: WorkerHost | None = None
         self._vlm: ModelClient | None = None
         self._stopped = asyncio.Event()
@@ -255,23 +267,41 @@ class TaskRun:
             "grippers": None,
             "last_cell": None,
             "budgets": {},
+            "sandbox": None,
             "outcome": None,
         }
 
     # --- control ---------------------------------------------------------
 
-    async def stop(self, reason: str = "stopped by the user") -> None:
+    async def stop(self, reason: str = "stopped by the user", *, by_caller: bool = True) -> None:
         """End the task now: no new robot operation, cancel those in flight,
-        kill the running cell, stop the robot, wait for still arms. An
+        kill the running cell, stop the robot, wait for still arms.
+        `by_caller` says whether the caller of the task stops it. An
         unexpected exception on the way is recorded as a `stop_error` event;
         the stop counts as done either way, so the task can end."""
         if self.stop_reason is not None:
             await self._stopped.wait()
             return
         self.stop_reason = reason
+        self.stopped_by_caller = by_caller
         self.status = "stopping"
         try:
-            self.events.emit("stop_requested", reason=reason)
+            self.events.emit("stop_requested", reason=reason, by_caller=by_caller)
+            await self._bring_to_rest(reason)
+        finally:
+            self._stopped.set()
+
+    def stop_later(self, reason: str) -> None:
+        """Start a stop that the caller did not ask for (the lease, the
+        watchdog), as its own asyncio task, so that the end of what started
+        it cannot cut it short."""
+        if self.stop_reason is None and not self._done.is_set() and self._stop_task is None:
+            self._stop_task = asyncio.get_running_loop().create_task(self.stop(reason, by_caller=False))
+
+    async def _bring_to_rest(self, reason: str) -> None:
+        """Cancel every robot operation, end the worker, send `robot.stop` and
+        wait until the arms hold still."""
+        try:
             self.cancel_event.set()
             gateway = self._gateway
             if gateway is not None:
@@ -290,8 +320,6 @@ class TaskRun:
                     self.events.emit("stopped", arms_still=False, message=error.message)
         except Exception as error:
             self.events.emit("stop_error", message=f"{type(error).__name__}: {error}")
-        finally:
-            self._stopped.set()
 
     async def wait(self) -> dict:
         await self._done.wait()
@@ -344,7 +372,7 @@ class TaskRun:
         if op == "vlm.ask":
             return await self._on_vlm(args)
         if op == "session.capabilities":
-            withheld = self.options.brain_backend_withheld()
+            withheld = self.brain_backend_withheld
             return {"brain_backend": "off" if withheld else "on", "brain_backend_reason": withheld or ""}
         if self._gateway is None:
             raise RobotError(op, BLOCKED, "not_ready", "the robot gateway is not ready")
@@ -368,7 +396,8 @@ class TaskRun:
         if self.model_calls >= self.options.max_model_calls:
             raise RobotError("vlm.ask", BLOCKED, "budget", "the task's model-call budget is spent")
         if self._vlm is None:
-            self._vlm = CountingModel(self.model_factory(self.options.provider, self.options.vlm_model, self.options.vlm_effort), self.vlm_usage, self._count_call)
+            assert self.provider is not None
+            self._vlm = CountingModel(self.provider.make(self.options.vlm_model, self.options.vlm_effort), self.vlm_usage, self._count_call)
         question = str(args.get("question", ""))[:4000]
         images = [np.asarray(image) for image in args.get("images", [])][:6]
         content: list[dict] = [image_block(image, 1024) for image in images]
@@ -415,7 +444,7 @@ class TaskRun:
     async def _settle_after_cell(self, result: CellResult) -> None:
         """A cell that ended while a motion of it ran (its deadline, its end
         with a call in flight) leaves the gateway's motion locked: the
-        abandoned MCP task got `tasks/cancel`, but the robot may still move.
+        abandoned goal got its cancel, but the robot may still move.
         Outside a stop (which does this itself), send `robot.stop` and
         reconcile, so the task's later motions run once the arms hold still.
         The cell's notes say what happened."""
@@ -522,45 +551,48 @@ class TaskRun:
         self.status = "running"
         self.session["status"] = "running"
         self.started_monotonic = time.monotonic()
-        started_at = now_iso()
         director_result: DirectorResult | None = None
         failure: str | None = None
         refusal: str | None = None
         watchdog = asyncio.create_task(self._watch_wall_time())
-        self.events.emit("task_start", task=self.spec.task, robot=self.spec.robot, origin=self.spec.origin, options=asdict(self.options), context=self.spec.context)
+        self.events.emit("task_start", task=self.spec.task, robot=self.spec.robot, started_by=self.spec.started_by, options=asdict(self.options), context=self.spec.context)
         try:
-            withheld = self.options.brain_backend_withheld()
-            if withheld is not None:
-                self.events.emit("brain_backend_withheld", reason=withheld)
-            if self.gateway_factory is not None:
-                self._gateway = self.gateway_factory(self)
-                if withheld is not None and hasattr(self._gateway, "brain_backend_withheld"):
-                    self._gateway.brain_backend_withheld = withheld
-            else:
-                self._mcp = McpClient(self.robot_endpoint)
-                limits = GatewayLimits(max_robot_actions=self.options.max_robot_actions)
-                self._gateway = RobotGateway(self._mcp, self.spec.robot, self.events, limits, brain_backend_withheld=withheld)
+            if self.provider is None:
+                raise TaskRefused(NO_PROVIDER)
+            try:
+                self._gateway = await self.open_gateway(self)
+            except RobotError as error:
+                if error.failure_kind == "unknown_robot":
+                    raise TaskRefused(error.message) from None
+                raise
             info = await self._gateway.execute("robot.info", {})
-            await self._acquire_lease()
+            self.brain_backend_withheld = self.brain_backend_withheld or self._gateway.brain_backend_absent()
+            if self.brain_backend_withheld is not None:
+                self._gateway.brain_backend_withheld = self.brain_backend_withheld
+                self.events.emit("brain_backend_withheld", reason=self.brain_backend_withheld)
+            await self._take_lease()
+            if self.cancel_event.is_set():
+                raise asyncio.CancelledError
             self._worker = WorkerHost(
                 self._handle,
                 run_dir=self.run_dir,
                 cell_timeout_s=self.options.cell_timeout_s,
                 memory_limit_mb=self.options.memory_limit_mb,
-                sif=self.sif,
             )
             await self._worker.start()
+            self.session["sandbox"] = self._worker.sandbox
+            self.events.emit("sandbox", **(self._worker.sandbox or {}))
             self.events.set_step("observe")
             first = await self.run_cell(FIRST_OBSERVATION_CELL, label="first observation")
             if self.cancel_event.is_set():
                 raise asyncio.CancelledError
-            model = CountingModel(self.model_factory(self.options.provider, self.options.model, self.options.effort), self.director_usage, self._count_call)
+            model = CountingModel(self.provider.make(self.options.model, self.options.effort), self.director_usage, self._count_call)
             if self.options.mode == "direct_tools":
                 director = Director(model, DirectorConfig(max_rounds=self.options.max_rounds), on_event=self._director_event, tools=direct_tools.TOOLS, translate=direct_tools.translate)
                 system = direct_tools.SYSTEM
             else:
                 director = Director(model, DirectorConfig(max_rounds=self.options.max_rounds), on_event=self._director_event)
-                system = prompts.system_text(brain_backend_withheld=withheld)
+                system = prompts.system_text(brain_backend_withheld=self.brain_backend_withheld)
             budgets = f"at most {self.options.max_rounds} rounds, {self.options.max_robot_actions} robot actions, {self.options.max_wall_s:.0f} s wall time"
             text = prompts.first_message(self.spec.task, info, budgets, self._context_text() + "Observation at the start (already done for you):\n" + first.text)
             first_message = [{"type": "text", "text": text}] + [block for block in self._image_blocks(first)]
@@ -596,9 +628,23 @@ class TaskRun:
                 await asyncio.gather(self._stop_task, return_exceptions=True)
             if self.stop_reason is not None:
                 await self._stopped.wait()
+            elif self._lease_held and failure is not None:
+                # An error ended the task while it held the lease: the robot
+                # stops before the lease is released.
+                await self._bring_to_rest(f"the task ended with an error: {failure}")
             await self._release_lease()
             await self._close()
-        self.result = self._result(director_result, failure, started_at, refusal)
+        return self._finish(director_result, failure, refusal)
+
+    async def refuse(self, reason: str) -> dict:
+        """End the task refused before it runs (a task of the director runs
+        on its robot already): nothing moved."""
+        self.started_monotonic = time.monotonic()
+        self.events.emit("task_start", task=self.spec.task, robot=self.spec.robot, started_by=self.spec.started_by, options=asdict(self.options), context=self.spec.context)
+        return self._finish(None, None, reason)
+
+    def _finish(self, director_result: DirectorResult | None, failure: str | None, refusal: str | None) -> dict:
+        self.result = self._result(director_result, failure, refusal)
         (self.run_dir / "result.json").write_text(json.dumps(self.result, indent=2, default=str))
         self.session["status"] = "finished"
         self.session["outcome"] = {key: self.result[key] for key in ("outcome", "reason", "summary", "evidence")}
@@ -660,62 +706,45 @@ class TaskRun:
         # The Director checks the budget between rounds; this ends a task whose
         # cell or model call runs past the wall time, with a grace period.
         await asyncio.sleep(self.options.max_wall_s + WATCHDOG_GRACE_S)
-        if not self._done.is_set():
-            # Its own task: cancelling the watchdog must not cut a stop short.
-            self._stop_task = asyncio.create_task(self.stop("the task's wall time ran out"))
+        self.stop_later("the task's wall time ran out")
 
     # --- the robot's lease ----------------------------------------------------
 
-    async def _acquire_lease(self) -> None:
-        """Take the robot's lease for the task through the `brain_lease` node,
-        before any motion; a refusal ends the task refused."""
-        if self.lease_url is None:
-            return
-        client = LeaseClient(self.lease_url, token=self.lease_token)
-        self._lease = TaskLease.for_task(client, self.spec.robot, self.task_id, ttl_s=self.lease_ttl_s, renew_period_s=self.lease_renew_period_s)
-        self.lease_record["name"] = self._lease.name
+    async def _take_lease(self) -> None:
+        """Take the robot's closed lease for the task, before any motion; a
+        refusal ends the task refused. Then watch it: its end, or a halt,
+        stops the task."""
         try:
-            lease = await self._lease.acquire()
-        except LeaseError as error:
-            self.lease_record["refusal"] = {"code": error.code, "kind": error.kind, "message": error.message}
-            self.events.emit("lease_refused", robot=self.spec.robot, name=self._lease.name, code=error.code, failure_kind=error.kind, message=error.message)
-            raise TaskRefused(f"lease: {error.message}") from None
+            await self.fleet.take(self.spec.robot, self.lease_name)
+        except Refused as refusal:
+            self.lease_record["refusal"] = {"kind": refusal.kind, "message": refusal.message}
+            self.events.emit("lease_refused", robot=self.spec.robot, name=self.lease_name, failure_kind=refusal.kind, message=refusal.message)
+            raise TaskRefused(f"the daemon refused the lease of robot {self.spec.robot}: {refusal.kind}: {refusal.message}") from None
+        self._lease_held = True
         self.lease_record["acquired"] = True
-        self.events.emit(
-            "lease_acquired",
-            robot=self.spec.robot,
-            name=self._lease.name,
-            holder=lease.get("holder"),
-            open=lease.get("open"),
-            ttl_s=lease.get("ttl_s"),
-            url=self.lease_url,
-        )
-        self._lease.watch(self._on_lease_lost)
+        self.events.emit("lease_acquired", robot=self.spec.robot, name=self.lease_name)
+        self._unwatch_lease = self.fleet.watch(self.spec.robot, self.lease_name, self._on_lease_lost)
 
-    async def _on_lease_lost(self, reason: str) -> None:
-        """The lease ended under the running task: stop the task (its own
-        asyncio task, so that the end of the lease watch cannot cut it short)."""
+    def _on_lease_lost(self, reason: str) -> None:
+        """The lease ended under the running task, or the stack halted: stop
+        the task."""
         self.lease_record["lost"] = reason
-        self.events.emit("lease_lost", robot=self.spec.robot, name=self._lease.name if self._lease else None, reason=reason)
-        if self.stop_reason is None and not self._done.is_set():
-            self._stop_task = asyncio.create_task(self.stop(f"the robot lease was lost: {reason}"))
+        self.events.emit("lease_lost", robot=self.spec.robot, name=self.lease_name, reason=reason)
+        self.stop_later(f"the robot lease was lost: {reason}")
 
     async def _release_lease(self) -> None:
-        lease, self._lease = self._lease, None
-        if lease is None:
+        if self._unwatch_lease is not None:
+            self._unwatch_lease()
+            self._unwatch_lease = None
+        if not self._lease_held:
             return
+        self._lease_held = False
         try:
-            released = await lease.release()
-            self.lease_record["released"] = bool(released.get("released"))
-            self.events.emit("lease_released", robot=self.spec.robot, name=lease.name, released=bool(released.get("released")), reason=released.get("reason"))
-        except LeaseError as error:
-            self.lease_record["released"] = False
-            self.events.emit("lease_released", robot=self.spec.robot, name=lease.name, released=False, reason=error.message)
-        except Exception as error:  # the record must say why; the node's time to live ends the lease
-            self.lease_record["released"] = False
-            self.events.emit("lease_released", robot=self.spec.robot, name=lease.name, released=False, reason=f"{type(error).__name__}: {error}")
-        finally:
-            await lease.client.aclose()
+            released, why = await self.fleet.release(self.spec.robot)
+        except Exception as error:  # the record must say why
+            released, why = False, f"{type(error).__name__}: {error}"
+        self.lease_record["released"] = released
+        self.events.emit("lease_released", robot=self.spec.robot, name=self.lease_name, released=released, reason=why)
 
     async def _close(self) -> None:
         if self._worker is not None:
@@ -723,21 +752,24 @@ class TaskRun:
                 await self._worker.stop()
             except Exception as error:
                 self.events.emit("worker_stop_failed", message=str(error))
-        if self._mcp is not None:
-            await self._mcp.aclose()
+        if self._gateway is not None:
+            try:
+                await self._gateway.close()
+            except Exception as error:
+                self.events.emit("gateway_close_failed", message=str(error))
 
-    def _result(self, director: DirectorResult | None, failure: str | None, started_at: str, refusal: str | None = None) -> dict:
+    def _result(self, director: DirectorResult | None, failure: str | None, refusal: str | None = None) -> dict:
         wall_s = time.monotonic() - (self.started_monotonic or time.monotonic())
         if refusal is not None:
             outcome, reason = "refused", refusal
-            summary = "The Brain did not move the robot: it could not hold the robot's lease. " + refusal
+            summary = "The director did not move the robot: " + refusal
         elif self.stop_reason is not None:
             outcome, reason = "cancelled", f"stopped: {self.stop_reason}"
             summary = director.summary if director and director.outcome != "cancelled" else "The task was stopped before it finished."
         elif director is not None:
             outcome, reason, summary = director.outcome, director.reason, director.summary
         else:
-            outcome, reason, summary = "error", failure or "unknown", "The Brain could not run the task: " + (failure or "unknown error")
+            outcome, reason, summary = "error", failure or "unknown", "The director could not run the task: " + (failure or "unknown error")
         usage = Usage()
         usage.add(self.director_usage)
         usage.add(self.vlm_usage)
@@ -748,12 +780,13 @@ class TaskRun:
             "task_id": self.task_id,
             "task": self.spec.task,
             "robot": self.spec.robot,
-            "origin": self.spec.origin,
+            "started_by": self.spec.started_by,
             "outcome": outcome,
             "reason": reason,
             "summary": summary,
             "evidence": director.evidence if director else "",
-            "started_at": started_at,
+            "stopped_by_caller": self.stopped_by_caller if self.stop_reason is not None else None,
+            "started_at": self.started_at,
             "ended_at": now_iso(),
             "wall_s": round(wall_s, 3),
             "time_to_first_motion_s": None if self.first_motion_s is None else round(self.first_motion_s, 3),
@@ -762,7 +795,7 @@ class TaskRun:
             "cells": len(self.cells),
             "cell_failures": sum(1 for cell in self.cells if not cell["ok"]),
             "model": {
-                "provider": self.options.provider,
+                "provider": self.provider.name if self.provider else None,
                 "director_model": self.options.model,
                 "director_effort": self.options.effort,
                 "served_model": director.model if director else None,
@@ -774,10 +807,11 @@ class TaskRun:
             },
             "gateway": metrics,
             "lease": dict(self.lease_record),
+            "sandbox": self._worker.sandbox if self._worker else None,
             "worker_restarts": self._worker.restarts if self._worker else 0,
             "progress": self.progress_messages,
             "options": asdict(self.options),
-            "brain_backend": {"setting": self.options.brain_backend, "withheld_reason": self.options.brain_backend_withheld()},
+            "brain_backend": {"setting": self.options.brain_backend, "withheld_reason": self.brain_backend_withheld},
             "context": self.spec.context,
             "run_dir": str(self.run_dir),
         }

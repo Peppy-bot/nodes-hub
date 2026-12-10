@@ -186,6 +186,7 @@ class Fleet:
         self._watches: list[_Watch] = []
         self._lease_goal: Any = None
         self._changes_goal: Any = None
+        self._closing = False
         self.listing: Listing | None = None
 
     # --- start and the two goals -------------------------------------------
@@ -210,6 +211,8 @@ class Fleet:
                 raise
             except Exception as error:
                 self._lost_all("the lease goal of the director ended")
+                if self._closing:
+                    return
                 raise FleetLost(f"the lease goal of the node ended ({error!r}): the node exits so that a new process holds leases") from None
             if event.event == "lease_end":
                 await self._lease_ended(event.robot, event.cause)
@@ -236,6 +239,8 @@ class Fleet:
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
+                    if self._closing:
+                        return
                     log.warning("the changes goal ended: %r", error)
                     break
                 self._take_listing(Listing.of(feedback.listing))
@@ -243,7 +248,8 @@ class Fleet:
             await asyncio.sleep(self._retry_s)
 
     async def close(self) -> None:
-        """Cancel the two goals of the node."""
+        """Cancel the two goals of the node (at its shutdown)."""
+        self._closing = True
         for handle in (self._changes_goal, self._lease_goal):
             if handle is None:
                 continue
