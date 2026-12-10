@@ -1,21 +1,20 @@
 """`WorkerHost`: the trusted side of the worker pipe.
 
-It starts one worker container (README, "Trust zones"):
+It starts the code worker as a plain child process of the node, from the
+node's own interpreter (README, "The worker sandbox"):
 
-    apptainer exec --containall --no-home --cleanenv --net --network none \\
-        --no-mount sys --pwd / \\
-        --bind <brainlib>:/opt/brainlib/brainlib:ro --bind <empty dir>:/dev/shm:ro <sif> \\
-        prlimit --as=<bytes> --nproc=<tasks> env PYTHONPATH=/opt/brainlib ... python3 -u -m brainlib.worker_main
+    <python> -I -B -u <task_director/sandbox/worker.py> '<layers JSON>'
 
-as an asyncio subprocess in its own process group, with a minimal environment
-of its own (`image.minimal_env`), so no variable of the host process reaches
-Apptainer or the container. Only the `brainlib` directory is bound, read-only.
-The container has its own network namespace with nothing but its own loopback,
-no host sysfs, and a read-only /dev/shm (an unbounded tmpfs otherwise); its
-writable scratch is Apptainer's 64 MiB session tmpfs (/tmp, /var/tmp). The
-address-space limit bounds the worker's memory and the task limit (threads
-included, counted in the container's own user namespace) bounds its processes;
-both are hard limits the cell cannot raise.
+as an asyncio subprocess in its own process group, with pipes on its stdin,
+stdout and stderr and no other file descriptor, an explicit environment that
+inherits no variable of the node, and an empty private directory as its
+working directory. The worker entry confines itself before it reads a cell,
+with the layers the host decides (`layers`): hard resource limits (address
+space, no file size, no core), Landlock when the kernel offers it (read-only
+access to `read_allowlist()` alone, no TCP), and a seccomp filter (no socket,
+no new process or program, no file change). The worker exits before its
+`ready` message when a layer fails, so a worker that is ready holds every
+layer of `sandbox`.
 
 `run_cell` sends one cell and serves the worker's requests through `handler`,
 each in its own task, until the cell's result arrives. A cell that outlives its
@@ -23,9 +22,9 @@ deadline, an `interrupt()` and a worker that dies all end the worker: the cell
 fails, and the next cell starts a new worker whose result says the variables
 of the earlier cells are lost.
 
-The worker's stderr (and anything a cell's subprocess writes to fd 1 or 2)
-is a pipe that the host reads to its end and copies to `<run_dir>/worker.log`,
-with the host's own lines about the worker. The log keeps at most the first
+The worker's stderr (and anything a cell writes to fd 1 or 2) is a pipe that
+the host reads to its end and copies to `<run_dir>/worker.log`, with the
+host's own lines about the worker. The log keeps at most the first
 `STDERR_HEAD_BYTES` and the last `STDERR_TAIL_BYTES` of each worker's stderr,
 and a host line says how many bytes between them were cut.
 """
@@ -34,8 +33,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import signal
+import sys
+import sysconfig
 import time
 import traceback
 from dataclasses import asdict, dataclass, field
@@ -46,12 +48,16 @@ import brainlib
 from brainlib import protocol
 from brainlib.errors import CANCELLED, FAILED, RobotError
 
-from task_director.sandbox.image import ensure_worker_image, find_apptainer, minimal_env
+from task_director.sandbox import confine
 
 Handler = Callable[[str, dict], Awaitable[Any]]
 
-BRAINLIB_DIR = Path(brainlib.__file__).resolve().parent
-CONTAINER_BRAINLIB_PARENT = "/opt/brainlib"
+WORKER_ENTRY = Path(__file__).resolve().with_name("worker.py")
+# The directories that hold the packages `task_director` and `brainlib`: the
+# venv's site-packages when they are installed, a checkout's `src` otherwise.
+PACKAGE_PARENTS = tuple(
+    dict.fromkeys(str(path) for path in (Path(__file__).resolve().parents[2], Path(brainlib.__file__).resolve().parents[1]))
+)
 
 # Error types of a cell that the host, not the cell, ended.
 CELL_TIMEOUT = "CellTimeout"
@@ -65,6 +71,46 @@ STDERR_HEAD_BYTES = 8 * 1024 * 1024
 STDERR_TAIL_BYTES = 1024 * 1024
 # How long the end of a worker waits for the rest of its stderr.
 STDERR_DRAIN_TIMEOUT_S = 10.0
+
+
+def read_allowlist() -> list[str]:
+    """What a worker under Landlock may read: the interpreter's prefix (its
+    standard library), the venv's site-packages, the directories of
+    `task_director` and `brainlib`, the directory of the C library (the
+    shared libraries that numpy, SciPy and OpenCV load, such as libstdc++)
+    with the loader's cache, /dev/null and /dev/urandom. Paths that do not
+    exist here are left out."""
+    paths = (
+        sys.base_prefix,
+        sysconfig.get_path("purelib"),
+        sysconfig.get_path("platlib"),
+        *PACKAGE_PARENTS,
+        _c_library_dir(),
+        "/etc/ld.so.cache",
+        os.devnull,
+        "/dev/urandom",
+    )
+    return [path for path in dict.fromkeys(paths) if path and os.path.exists(path)]
+
+
+def _c_library_dir() -> str | None:
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split()
+            if len(fields) == 6 and os.path.basename(fields[5]).startswith("libc.so"):
+                return os.path.dirname(os.path.realpath(fields[5]))
+    return None
+
+
+def worker_env(threads: int) -> dict[str, str]:
+    """The worker's whole environment: no variable of the node reaches it."""
+    count = str(threads)
+    return {
+        "LANG": "C.UTF-8",
+        "OMP_NUM_THREADS": count,
+        "OPENBLAS_NUM_THREADS": count,
+        "MKL_NUM_THREADS": count,
+    }
 
 
 @dataclass
@@ -115,12 +161,13 @@ class WorkerGone(Exception):
 
 
 class WorkerHost:
-    """Runs cells in one worker container and serves the worker's requests.
+    """Runs cells in one confined worker process and serves its requests.
 
     `handler(op, args)` executes one request and returns its value or raises
     `RobotError`; any other exception becomes a reply with outcome "failed"
     and failure kind "internal". `run_cell` serializes cells. `restarts`
-    counts the workers started after the first one.
+    counts the workers started after the first one. After `start()`,
+    `sandbox` says which layers hold in the worker.
     """
 
     def __init__(
@@ -130,26 +177,21 @@ class WorkerHost:
         run_dir: str | os.PathLike,
         cell_timeout_s: float = 120.0,
         memory_limit_mb: int = 4096,
-        apptainer: str | os.PathLike | None = None,
-        sif: str | os.PathLike | None = None,
         start_timeout_s: float = 60.0,
         threads: int = 4,
-        max_tasks: int = 256,
     ):
         self._handler = handler
         self.run_dir = Path(run_dir)
         self.cell_timeout_s = float(cell_timeout_s)
         self.memory_limit_mb = int(memory_limit_mb)
-        self._apptainer = apptainer
-        self._sif = None if sif is None else Path(sif)
         self.start_timeout_s = float(start_timeout_s)
         self.threads = int(threads)
-        self.max_tasks = int(max_tasks)
-        self._empty_dir = self.run_dir / "worker-empty"
+        self._cwd = self.run_dir / "worker-cwd"
 
         self.restarts = 0
         self.last_start_s: float | None = None
         self.ready_info: dict | None = None
+        self.sandbox: dict | None = None
 
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_pump: asyncio.Task | None = None
@@ -169,67 +211,46 @@ class WorkerHost:
     def running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
-    def command(self, sif: Path, apptainer: str) -> list[str]:
+    def layers(self, landlock_abi: int | None) -> dict:
+        """What the worker entry applies to itself (`task_director.sandbox.worker`)."""
+        return {
+            "sys_path": list(PACKAGE_PARENTS),
+            "address_space_bytes": self.memory_limit_mb * 1024 * 1024,
+            "landlock": None if landlock_abi is None else {"abi": landlock_abi, "read": read_allowlist()},
+        }
+
+    def command(self, layers: dict) -> list[str]:
         """The argv that starts the worker."""
-        threads = str(self.threads)
-        return [
-            apptainer,
-            "exec",
-            "--containall",
-            "--no-home",
-            "--cleanenv",
-            "--net",
-            "--network",
-            "none",
-            "--no-mount",
-            "sys",
-            "--pwd",
-            "/",
-            "--bind",
-            f"{BRAINLIB_DIR}:{CONTAINER_BRAINLIB_PARENT}/brainlib:ro",
-            "--bind",
-            f"{self._empty_dir}:/dev/shm:ro",
-            str(sif),
-            "prlimit",
-            f"--as={self.memory_limit_mb * 1024 * 1024}",
-            f"--nproc={self.max_tasks}",
-            "env",
-            f"PYTHONPATH={CONTAINER_BRAINLIB_PARENT}",
-            "PYTHONDONTWRITEBYTECODE=1",
-            f"OMP_NUM_THREADS={threads}",
-            f"OPENBLAS_NUM_THREADS={threads}",
-            f"MKL_NUM_THREADS={threads}",
-            "python3",
-            "-u",
-            "-m",
-            "brainlib.worker_main",
-        ]
+        return [sys.executable, "-I", "-B", "-u", str(WORKER_ENTRY), json.dumps(layers)]
 
     async def start(self) -> None:
         """Start a worker and wait for its `ready` (idempotent while one runs).
 
-        Builds the worker image first when it is not cached. Raises
-        `RuntimeError` when the worker does not come up.
+        Raises `RuntimeError` when the worker does not come up, a worker that
+        cannot confine itself included.
         """
         if self.running:
             return
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        self._empty_dir.mkdir(exist_ok=True)
-        apptainer = find_apptainer(self._apptainer)
-        if self._sif is None:
-            self._sif = await asyncio.to_thread(ensure_worker_image, apptainer)
+        self._cwd.mkdir(mode=0o700, exist_ok=True)
         if self._log is None:
             self._log = open(self.run_dir / "worker.log", "ab")
+        landlock_abi = confine.landlock_abi()
+        layers = self.layers(landlock_abi)
         began = time.monotonic()
-        self._note(f"starting worker (memory limit {self.memory_limit_mb} MiB)")
+        self._note(
+            f"starting worker (memory limit {self.memory_limit_mb} MiB, "
+            f"Landlock {'ABI ' + str(landlock_abi) if landlock_abi else 'not available'})"
+        )
         self._interrupt.clear()
         self._proc = await asyncio.create_subprocess_exec(
-            *self.command(self._sif, apptainer),
+            *self.command(layers),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=minimal_env(),
-            cwd=self.run_dir,
+            env=worker_env(self.threads),
+            cwd=self._cwd,
+            close_fds=True,
             start_new_session=True,
             limit=protocol.MAX_MESSAGE_BYTES + 1024,
         )
@@ -239,17 +260,27 @@ class WorkerHost:
         except (asyncio.TimeoutError, WorkerGone, protocol.ProtocolError) as error:
             await self._kill("start failed")
             detail = "no ready message in time" if isinstance(error, asyncio.TimeoutError) else str(error) or "exited"
-            raise RuntimeError(f"the worker did not start ({detail}); see {self.run_dir / 'worker.log'}") from error
+            last_line = self._log_tail(worker_only=True)
+            raise RuntimeError(
+                f"the worker did not start ({detail}){': ' + last_line if last_line else ''}; "
+                f"see {self.run_dir / 'worker.log'}"
+            ) from error
         if message["type"] != protocol.READY:
             await self._kill("start failed")
             raise RuntimeError(f"the worker's first message was {message['type']}, not ready")
         self.ready_info = message
+        self.sandbox = {
+            "process": "child",
+            "seccomp": True,
+            "landlock_abi": landlock_abi,
+            "rlimits": {"address_space_mb": self.memory_limit_mb, "file_size_bytes": 0, "core_bytes": 0},
+        }
         self.last_start_s = time.monotonic() - began
         if self._started_before:
             self.restarts += 1
         self._started_before = True
         self._cells_in_worker = 0
-        self._note(f"worker ready in {self.last_start_s:.2f} s (pid {message['pid']} in the container)")
+        self._note(f"worker ready in {self.last_start_s:.2f} s (pid {message['pid']})")
 
     async def stop(self) -> None:
         """Kill the worker's process group (idempotent)."""
@@ -555,12 +586,17 @@ class WorkerHost:
             self._log.write(f"[{stamp} host] {text}\n".encode())
             self._log.flush()
 
-    def _log_tail(self, size: int = 600) -> str:
+    def _log_tail(self, size: int = 600, *, worker_only: bool = False) -> str:
+        """The log's last line; with `worker_only`, the last line the worker
+        wrote rather than the host."""
         path = self.run_dir / "worker.log"
         try:
             with open(path, "rb") as log:
                 log.seek(0, os.SEEK_END)
                 log.seek(max(0, log.tell() - size))
-                return log.read().decode(errors="replace").strip().splitlines()[-1][:300]
-        except (OSError, IndexError):
+                lines = log.read().decode(errors="replace").strip().splitlines()
+        except OSError:
             return ""
+        if worker_only:
+            lines = [line for line in lines if not (line.startswith("[") and " host] " in line)]
+        return lines[-1][:300] if lines else ""
