@@ -82,8 +82,8 @@ enum Happening {
 }
 
 /// What a trace draws next: a step of the clock four times as often as
-/// most, a target and a drive twice as often.
-const HAPPENINGS: [Happening; 20] = [
+/// most, a target, a drive and an admit of the leases twice as often.
+const HAPPENINGS: [Happening; 21] = [
     Happening::Poll,
     Happening::Poll,
     Happening::Poll,
@@ -101,6 +101,7 @@ const HAPPENINGS: [Happening; 20] = [
     Happening::Silence,
     Happening::Goal,
     Happening::Joins,
+    Happening::Admit,
     Happening::Admit,
     Happening::Refuse,
     Happening::LetGo,
@@ -183,7 +184,7 @@ impl Trace {
                 .collect(),
             restarts: 0,
             other_counts: 0,
-            joins: true,
+            joins: tc.draw(gs::booleans()),
             log: Vec::new(),
         }
     }

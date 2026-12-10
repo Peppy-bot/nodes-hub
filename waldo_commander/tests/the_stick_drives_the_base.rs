@@ -463,20 +463,26 @@ async fn a_hand_joins_the_stick_and_the_lease_stays_through_the_sticks_burst()
         zeros.push(drive.next_setpoint().await?.linear_velocity);
     }
     assert_eq!(zeros, vec![[0.0; 3]; BURST_ZEROS]);
+
+    // The lease stayed while the hand drove: the stick, pressed again, joins
+    // it at once, with no second take.
+    drive.press(following.count, 1.0).await?;
+    assert_eq!(drive.next_setpoint().await?.linear_velocity, FULL_FORWARD);
     assert_eq!(
-        next_pose(&mut drive.rig.arm.pose_setpoints).await?.position,
-        TARGET_AT
-    );
-    assert!(
-        !drive
-            .rig
-            .fleet
-            .calls()
-            .contains(&format!("release {ALPHA}")),
+        takes(&drive.rig),
+        1,
         "the lease stays while the hand drives"
     );
+    assert_eq!(drive.rig.stops.reasons(), [LEASE_NAME]);
 
     hand.send(()).expect("the surface streams");
+    drive.press(following.count, 0.0).await?;
+    let mut zeros = vec![drive.next_setpoint().await?.linear_velocity];
+    while zeros.len() < BURST_ZEROS {
+        drive.step(following.count, 0.0).await?;
+        zeros.push(drive.next_setpoint().await?.linear_velocity);
+    }
+    assert_eq!(zeros, vec![[0.0; 3]; BURST_ZEROS]);
     until_the_node_holds_alpha(&drive.rig, false).await;
     assert_eq!(takes(&drive.rig), 1);
     Ok(())
