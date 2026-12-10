@@ -16,9 +16,16 @@ use crate::gestures::BakedGesture;
 use crate::pose::{JogCaps, JointJog};
 use crate::robot::{self, ARMS};
 
-use control_core::halt::HaltState;
+use control_core::halt::{HaltState, halt_reason};
 pub use control_core::motor_health::{AlertSeverity, HealthLevel};
 use peppylib::messaging::ProducerRef;
+
+/// What the status line says above the status while the panel has no fleet
+/// listing: from its start until its follow of the fleet gives one, and from
+/// each end of that follow until the next one gives one.
+const NO_LISTING_LINE: &str =
+    "the panel has no fleet listing: it cannot tell whether the stack is halted";
+
 // The gripper axis is the unitless opening fraction (0 = closed, 1 = open);
 // this is only the startup default for the gripper target.
 const GRIPPER_CLOSED: f64 = 0.0;
@@ -437,13 +444,15 @@ impl UiState {
         self.status = message.into();
     }
 
-    /// The status line: while the halt gate holds the robot, the reason it
-    /// gives on the first line and the status on the second; the status
-    /// alone while the stack is clear.
+    /// The status line: the halt on the first line and the status on the
+    /// second while the stack is halted, [`NO_LISTING_LINE`] on the first
+    /// line while the panel has no fleet listing, and the status alone while
+    /// the stack is clear.
     pub fn status_line(&self) -> String {
-        match self.halt.hold_reason() {
-            Some(reason) => format!("{reason}\n{}", self.status),
-            None => self.status.clone(),
+        match &self.halt {
+            HaltState::Clear => self.status.clone(),
+            HaltState::Halted { by } => format!("{}\n{}", halt_reason(by), self.status),
+            HaltState::NoListing => format!("{NO_LISTING_LINE}\n{}", self.status),
         }
     }
 
@@ -463,20 +472,20 @@ impl UiState {
 
 #[cfg(test)]
 mod tests {
-    use control_core::halt::{NO_LISTING_REASON, halt_reason};
-
     use super::*;
     use crate::consumer::HEALTH_STALE_AFTER;
     use crate::test_support::{reading, ui_state};
 
     #[test]
-    fn the_status_line_shows_the_hold_above_the_status_while_the_gate_holds() {
+    fn the_status_line_shows_the_halt_or_the_want_of_a_listing_above_the_status() {
         let firing = "left_arm: firing move_arm_joints";
         let mut s = ui_state();
         s.set_status(firing);
         assert_eq!(
             s.status_line(),
-            format!("{NO_LISTING_REASON}\n{firing}"),
+            format!(
+                "the panel has no fleet listing: it cannot tell whether the stack is halted\n{firing}"
+            ),
             "a new panel has no fleet listing"
         );
         s.halt = HaltState::Halted {

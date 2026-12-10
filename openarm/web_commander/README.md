@@ -73,8 +73,8 @@ move with `halted`, which the status line shows as the move's failure. After
 `peppy fleet clear-halt` the halt line goes and the arms follow the panel
 again. While the panel has no fleet listing, from its start until the daemon
 answers and after it loses the follow until the daemon answers again, the line
-above the status says `the backbone has no fleet listing: it holds the robot
-until the daemon answers`.
+above the status says `the panel has no fleet listing: it cannot tell whether
+the stack is halted`.
 
 ## Build
 

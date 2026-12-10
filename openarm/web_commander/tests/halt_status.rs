@@ -1,8 +1,8 @@
 //! The halt of the stack on the panel's status line, over the panel's
 //! WebSocket: the line shows the halt above the status while the stack is
-//! halted, the reason the backbone has no fleet listing while the panel's
-//! follow of the fleet is lost, and nothing more once the stack is clear and
-//! the panel follows the fleet again.
+//! halted, that the panel has no fleet listing while its follow of the fleet
+//! is lost, and nothing more once the stack is clear and the panel follows
+//! the fleet again.
 //!
 //! One booting test per binary: `limits::init_limits` is once-per-process.
 
@@ -10,7 +10,7 @@ mod helpers;
 
 use std::time::Duration;
 
-use control_core::halt::{NO_LISTING_REASON, halt_reason};
+use control_core::halt::halt_reason;
 use peppygen::fixtures::harness::Config;
 
 const PANEL_PORT: u16 = 18639;
@@ -23,6 +23,10 @@ const READY: &str = "ready";
 
 /// The client that halts the stack.
 const BY: &str = "mcp_inst";
+
+/// What the line says above the status while the panel has no fleet listing.
+const NO_LISTING: &str =
+    "the panel has no fleet listing: it cannot tell whether the stack is halted";
 
 /// Reads snapshots until the status line reads `line`.
 async fn status_until(ws: &mut helpers::WsClient, what: &str, line: &str) {
@@ -40,7 +44,7 @@ async fn the_status_line_shows_the_halt_while_the_stack_is_halted() -> peppygen:
     let fleet = helpers::fleet::ScriptedFleet::serve(mocks.deps.fleet);
     let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
     let halted = format!("{}\n{READY}", halt_reason(BY));
-    let no_listing = format!("{NO_LISTING_REASON}\n{READY}");
+    let no_listing = format!("{NO_LISTING}\n{READY}");
 
     status_until(&mut ws, "the clear listing", READY).await;
     fleet.halt(BY);
