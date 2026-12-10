@@ -363,9 +363,7 @@ def follows_now(
     report within `REPORT_SILENCE_NS` and gives following, no stop of its
     robot is in flight, and the report arrived more than `STOP_HOLD_NS`
     after the newest stop of the robot that was answered or refused."""
-    if report is None or report.follow_state is not FollowState.FOLLOWING:
-        return False
-    if stops_in_flight:
+    if report is None or stops_in_flight:
         return False
     assert stop_ended_ns is not None, "an engaged base was taken with a stop"
     return report.follows_after(stop_ended_ns)
