@@ -84,39 +84,133 @@ async fn follow_once(
     failing.success();
     let ended = forward(&mut goal, gate, feedback).await;
     failing.failure(format!("the goal ended: {ended}"));
-    report(gate, FeedEvent::Lost, feedback).await;
+    let _edge = gate.follow(FeedEvent::Lost);
+    show(gate, feedback).await;
     let _ = goal.cancel_goal(CALL_TIMEOUT).await;
 }
 
 /// Folds each feedback of `goal` into `gate` and hands the owner the gate's
-/// state after it, until a read fails: the error of that read. A feedback
-/// whose change robot_leases does not name changes nothing.
+/// state after it, until a read fails: the error of that read.
 async fn forward(
     goal: &mut changes::ActionHandle,
     gate: &HaltGate,
     feedback: &mpsc::Sender<Feedback>,
 ) -> peppygen::Error {
     loop {
-        let message = match goal.on_next_feedback_message().await {
-            Ok(message) => message,
+        match goal.on_next_feedback_message().await {
+            Ok(message) => fold(gate, &message),
             Err(e) => return e,
-        };
-        let listing = &message.listing;
-        match FeedEvent::parse(
-            &message.change,
-            message.revision,
-            listing.halted,
-            &listing.halted_by,
-        ) {
-            Ok(event) => report(gate, event, feedback).await,
-            Err(unknown) => warn!("{unknown}"),
         }
+        show(gate, feedback).await;
     }
 }
 
-/// Folds `event` into `gate` and hands the owner the gate's state after it.
-/// The panel shows the state, so the edge of the hold goes unused.
-async fn report(gate: &HaltGate, event: FeedEvent, feedback: &mpsc::Sender<Feedback>) {
-    let _edge = gate.follow(event);
+/// Folds the change `message` gives into `gate`. A feedback whose change
+/// robot_leases does not name is logged and changes nothing. The panel shows
+/// the gate's state, so the edge of the hold goes unused.
+fn fold(gate: &HaltGate, message: &changes::FeedbackMessage) {
+    let listing = &message.listing;
+    match FeedEvent::parse(
+        &message.change,
+        message.revision,
+        listing.halted,
+        &listing.halted_by,
+    ) {
+        Ok(event) => {
+            let _edge = gate.follow(event);
+        }
+        Err(unknown) => warn!("{unknown}"),
+    }
+}
+
+/// Hands the owner the state of `gate`.
+async fn show(gate: &HaltGate, feedback: &mpsc::Sender<Feedback>) {
     let _ = feedback.send(Feedback::Halt(gate.state())).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use control_core::halt::HaltState;
+    use control_core::robot_leases::UnknownChangeKind;
+    use peppygen::consumed_actions::fleet::changes::RobotLeasesChangesActionFeedbackMessageListing as Listing;
+    use tracing::field::Field;
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    use super::*;
+
+    const BY: &str = "mcp_inst";
+
+    /// Keeps the message of each event logged under it.
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Kept {
+        fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
+            let mut message = String::new();
+            event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" {
+                    message = format!("{value:?}");
+                }
+            });
+            self.0.lock().unwrap().push(message);
+        }
+    }
+
+    /// A feedback of `change` at `revision` whose listing is halted by `by`,
+    /// and holds nothing else.
+    fn feedback_of(change: &str, revision: u64, by: Option<&str>) -> changes::FeedbackMessage {
+        changes::FeedbackMessage {
+            change: change.to_owned(),
+            robot: String::new(),
+            revision,
+            listing: Listing {
+                version: String::new(),
+                core_node: String::new(),
+                launcher: String::new(),
+                halted: by.is_some(),
+                halted_by: by.unwrap_or_default().to_owned(),
+                robots: Vec::new(),
+                leases: Vec::new(),
+                options: Vec::new(),
+                documents: Vec::new(),
+                nodes: Vec::new(),
+            },
+        }
+    }
+
+    /// Folds `message` into `gate` under a subscriber of its own: the
+    /// messages the fold logged.
+    fn logged_folding(gate: &HaltGate, message: &changes::FeedbackMessage) -> Vec<String> {
+        let kept = Kept::default();
+        let subscriber = tracing_subscriber::registry().with(kept.clone());
+        tracing::subscriber::with_default(subscriber, || fold(gate, message));
+        kept.0.lock().unwrap().clone()
+    }
+
+    // The one test of this binary that reaches the warn folds on this thread
+    // under a subscriber of its own.
+    #[test]
+    fn a_feedback_of_a_change_robot_leases_does_not_name_is_logged_and_changes_nothing() {
+        let gate = HaltGate::default();
+        assert!(logged_folding(&gate, &feedback_of("listing", 3, None)).is_empty());
+        assert_eq!(gate.state(), HaltState::Clear);
+
+        let logged = logged_folding(&gate, &feedback_of("halt", 4, Some(BY)));
+        assert_eq!(
+            logged,
+            [UnknownChangeKind("halt".to_owned()).to_string()],
+            "the change it does not name is logged"
+        );
+        assert_eq!(gate.state(), HaltState::Clear, "and changes nothing");
+
+        assert!(logged_folding(&gate, &feedback_of("halt_start", 4, Some(BY))).is_empty());
+        assert_eq!(
+            gate.state(),
+            HaltState::Halted { by: BY.to_owned() },
+            "a change it names, of the same revision, counts"
+        );
+    }
 }
