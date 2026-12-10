@@ -25,7 +25,7 @@ use crate::contract::ContractShape;
 use crate::engine::failure::{Failure, RESOURCE_UNAVAILABLE};
 use crate::engine::host::{CallEnd, Event, Feedback, Host, Join, Joining};
 use crate::engine::plan::{MemberKind, ObservationRead, Plan, Target, TopicKey};
-use crate::leases::Leases;
+use crate::leases::{Leases, Refused};
 
 /// How long a goal has to be admitted.
 const ADMISSION: Duration = Duration::from_secs(10);
@@ -550,6 +550,13 @@ impl Host for LiveHost {
     }
 
     fn joined(&self, _name: &Name, _nth: u64, _join: &Join) {}
+
+    async fn stack_halted(&self, target: &Target) -> bool {
+        matches!(
+            self.leases.check_move(&target.producer.instance).await,
+            Ok(Some(Refused { halted: true, .. }))
+        )
+    }
 
     async fn set_lease_open(&self, robot: &RobotName, open: bool) -> Result<(), String> {
         self.leases.set_open(robot.as_str(), open).await

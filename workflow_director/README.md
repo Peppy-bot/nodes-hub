@@ -216,7 +216,10 @@ this node was not built with. Before each call of a member with the mark
 its leases stops a run at once: every goal is cancelled and nothing more is
 sent. A call that its robot refuses with `halted`, as a backbone does while
 the stack is halted, ends the run `halted` the same way, in a step, in a
-`safe_state` and in the reset.
+`safe_state` and in the reset. So does a goal that another client cancelled
+while `fleet.check_move` answers that the stack is halted: the fleet hold of
+a backbone cancels each goal in flight when the stack halts. The journal
+keeps each such answer, so a replay decides as the run did.
 
 An incident of an attended run suspends its lane: the lane runs its safe
 state, the lease of its robot opens for a take-over, and `resume` closes it,

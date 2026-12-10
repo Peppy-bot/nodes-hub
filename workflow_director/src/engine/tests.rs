@@ -724,6 +724,36 @@ async fn a_goal_refused_halted_ends_the_run_halted_and_sends_nothing_more() {
     );
 }
 
+/// A goal that another client cancelled ends the run halted while
+/// `fleet.check_move` answers that the stack is halted, since the fleet hold
+/// of a backbone cancels its goals at a halt, and fails its step `stopped`
+/// while the stack is not halted.
+#[tokio::test(start_paused = true)]
+async fn a_goal_another_client_cancelled_ends_the_run_halted_while_the_stack_is_halted() {
+    let plan = plan(
+        &one_arm("alpha", find_then_grab(grab(0, "grabbed.success")), home()),
+        Attendance::Unattended,
+    );
+    let cancelled = Answer::cancelled_by_another_client("the stack is halted");
+    let host = arm()
+        .answer("grab", vec![cancelled.clone()])
+        .with_the_stack_halted();
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Halted, "{result:#?}");
+    assert_eq!(result.lanes[0].state, LaneState::Interrupted);
+    assert!(result.incidents.is_empty(), "{:?}", result.incidents);
+    assert!(
+        host.calls_of("home").is_empty(),
+        "no safe state after a halt"
+    );
+
+    let host = arm().answer("grab", vec![cancelled]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Failed, "{result:#?}");
+    assert_eq!(result.failed.unwrap().failure_kind, "stopped");
+    assert_eq!(host.calls_of("home").len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_leader_streaming_refusal_is_sent_again_each_second_within_the_bound() {
     let tree = rest("rest");
@@ -4868,19 +4898,26 @@ async fn an_abort_or_a_halt_during_the_reset_ends_the_run_and_the_move_settles_f
     }
 }
 
-/// A move of the reset that its robot refuses with `halted` ends the run
-/// halted, as a halt during the reset does, and the reset calls nothing
-/// more.
+/// A move of the reset that its robot refuses with `halted`, or that another
+/// client cancelled while the stack is halted, ends the run halted, as a halt
+/// during the reset does, and the reset calls nothing more.
 #[tokio::test(start_paused = true)]
-async fn a_reset_move_refused_halted_ends_the_run_halted() {
+async fn a_reset_move_refused_halted_or_cancelled_in_a_halt_ends_the_run_halted() {
     let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, Some("stage_1"));
-    let host =
-        with_a_reset(vec![at_home()]).answer("move_to_ready", vec![Answer::refusing("halted")]);
-    let (result, _) = run(&plan, &host, Vec::new()).await;
-    assert_eq!(result.ending, Ending::Halted, "{result:#?}");
-    assert_eq!(result.refusal, None);
-    assert_eq!(host.members(), ["get_state", "move_to_ready"]);
-    assert!(stage_events(&host).is_empty());
+    let ends = [
+        Answer::refusing("halted"),
+        Answer::cancelled_by_another_client("the stack is halted"),
+    ];
+    for ended in ends {
+        let host = with_a_reset(vec![at_home()])
+            .answer("move_to_ready", vec![ended.clone()])
+            .with_the_stack_halted();
+        let (result, _) = run(&plan, &host, Vec::new()).await;
+        assert_eq!(result.ending, Ending::Halted, "{ended:?}: {result:#?}");
+        assert_eq!(result.refusal, None, "{ended:?}");
+        assert_eq!(host.members(), ["get_state", "move_to_ready"], "{ended:?}");
+        assert!(stage_events(&host).is_empty(), "{ended:?}");
+    }
 }
 
 /// The jump of the run to `stage`, with its reply.

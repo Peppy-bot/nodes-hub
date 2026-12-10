@@ -149,9 +149,9 @@ pub const REJECTED: &str = "rejected";
 /// The kind a backbone refuses a goal with while a leader streams its limb.
 pub const LEADER_STREAMING: &str = "leader_streaming";
 
-/// The kind a backbone refuses a goal or a check_arm_move request with while
-/// the stack is halted.
-pub const HALTED: &str = "halted";
+/// The failure kind a backbone refuses a goal or a check_arm_move request
+/// with while the stack is halted.
+pub const HALTED_KIND: &str = "halted";
 
 /// The class of a failure kind: the kinds of peppy, of the robot contracts
 /// and of the director by their tables, and every other kind a contract

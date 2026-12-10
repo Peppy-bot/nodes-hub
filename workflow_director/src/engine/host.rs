@@ -115,6 +115,10 @@ pub trait Host: Send + Sync {
     /// reader's read in flight, goes on as `join` says.
     fn joined(&self, name: &Name, nth: u64, join: &Join);
 
+    /// Whether `fleet.check_move` answers that the stack is halted for the
+    /// producer of `target`; a check that gets no answer reads as not halted.
+    fn stack_halted(&self, target: &Target) -> impl Future<Output = bool> + Send;
+
     /// Opens or closes the lease of a robot of the run for a take-over, or
     /// gives why the daemon did not.
     fn set_lease_open(

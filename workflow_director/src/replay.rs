@@ -1,7 +1,8 @@
 //! The record of a run's inputs and its replay. While a run goes, the
 //! [`Recorded`] host writes each call with how it ended, each topic read,
-//! each answer to an open or a close of a lease and the plan's inputs to the
-//! journal; the director writes each command. A
+//! each answer to an open or a close of a lease, each answer of the halt
+//! check after a goal that another client cancelled and the plan's inputs to
+//! the journal; the director writes each command. A
 //! replay rebuilds the plan from the journal and drives the engine again on
 //! a clock of its own, with each call answered as the journal says, and
 //! compares the decisions of each lane: the calls it sends and the events it
@@ -97,6 +98,15 @@ struct LeaseRecord {
     robot: String,
     open: bool,
     refusal: Option<String>,
+}
+
+/// What `fleet.check_move` answered for the producer of a goal of `role`
+/// that another client cancelled: whether the stack is halted. The run time
+/// of its record is when the answer came.
+#[derive(Serialize, Deserialize)]
+struct HaltCheckRecord {
+    role: String,
+    halted: bool,
 }
 
 /// A step of the read `nth` of `name` in the run, which joined another
@@ -339,6 +349,16 @@ impl<H: Host> Host for Recorded<'_, H> {
         self.inner.joined(name, nth, join);
     }
 
+    async fn stack_halted(&self, target: &Target) -> bool {
+        let halted = self.inner.stack_halted(target).await;
+        let record = HaltCheckRecord {
+            role: target.role.to_string(),
+            halted,
+        };
+        self.write(journal::HALT_CHECK, json!(record));
+        halted
+    }
+
     async fn set_lease_open(&self, robot: &RobotName, open: bool) -> Result<(), String> {
         let answer = self.inner.set_lease_open(robot, open).await;
         let record = LeaseRecord {
@@ -452,6 +472,10 @@ type Reads = BTreeMap<TopicKey, VecDeque<ReadRecord>>;
 /// with the run time each came.
 type Leases = BTreeMap<String, VecDeque<(u64, Result<(), String>)>>;
 
+/// The recorded answers of the halt check after a goal of each role that
+/// another client cancelled, with the run time each came.
+type HaltChecks = BTreeMap<String, VecDeque<(u64, bool)>>;
+
 /// The recorded reads that joined another reader's read, by the observation
 /// and the place of the read among its reads: how each went on last, and
 /// when.
@@ -468,6 +492,7 @@ struct Recording {
     calls: Calls,
     reads: Reads,
     leases: Leases,
+    halt_checks: HaltChecks,
     shares: Shares,
     commands: Vec<(u64, CommandEntry)>,
     decisions: Decisions,
@@ -508,6 +533,7 @@ impl Recording {
             calls: BTreeMap::new(),
             reads: BTreeMap::new(),
             leases: BTreeMap::new(),
+            halt_checks: BTreeMap::new(),
             shares: BTreeMap::new(),
             commands: Vec::new(),
             decisions: BTreeMap::new(),
@@ -543,6 +569,14 @@ impl Recording {
                         .entry(lease.robot)
                         .or_default()
                         .push_back((record.run_ns, answer));
+                }
+                journal::HALT_CHECK => {
+                    let check: HaltCheckRecord = body(record)?;
+                    recording
+                        .halt_checks
+                        .entry(check.role)
+                        .or_default()
+                        .push_back((record.run_ns, check.halted));
                 }
                 journal::SHARED => {
                     let shared: SharedRecord = body(record)?;
@@ -605,6 +639,7 @@ struct ReplayHost {
     calls: Mutex<Calls>,
     reads: Mutex<Reads>,
     leases: Mutex<Leases>,
+    halt_checks: Mutex<HaltChecks>,
     shares: Mutex<Shares>,
     decisions: Mutex<Decisions>,
 }
@@ -738,6 +773,22 @@ impl Host for ReplayHost {
 
     fn joined(&self, _name: &Name, _nth: u64, _join: &Join) {}
 
+    /// The next recorded answer of the halt check of the role of `target`,
+    /// at the run time it came; a check with no record reads as not halted.
+    async fn stack_halted(&self, target: &Target) -> bool {
+        let answer = self
+            .halt_checks
+            .lock()
+            .expect("no replay panics")
+            .get_mut(target.role.as_str())
+            .and_then(VecDeque::pop_front);
+        let Some((at, halted)) = answer else {
+            return false;
+        };
+        tokio::time::sleep_until(self.instant_of(at)).await;
+        halted
+    }
+
     /// The next recorded answer to an open or a close of the lease of
     /// `robot`, at the run time it came.
     async fn set_lease_open(&self, robot: &RobotName, _open: bool) -> Result<(), String> {
@@ -826,6 +877,7 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
         calls: Mutex::new(recording.calls.clone()),
         reads: Mutex::new(recording.reads.clone()),
         leases: Mutex::new(recording.leases.clone()),
+        halt_checks: Mutex::new(recording.halt_checks.clone()),
         shares: Mutex::new(recording.shares.clone()),
         decisions: Mutex::new(BTreeMap::new()),
     };
@@ -1348,6 +1400,31 @@ mod tests {
         assert_eq!(calls, 2, "each attempt of the grab is in the journal whole");
     }
 
+    /// The journal keeps the answer of the halt check after a goal that
+    /// another client cancelled, so a run that such a cancel ended halted
+    /// replays to its decisions.
+    #[tokio::test(start_paused = true)]
+    async fn the_journal_of_a_run_a_cancel_in_a_halt_ended_replays_to_its_decisions() {
+        let scripted = ScriptedHost::new()
+            .answer("find", vec![Answer::now(found())])
+            .answer(
+                "grab",
+                vec![Answer::cancelled_by_another_client("the stack is halted")],
+            )
+            .answer("home", vec![Answer::now(json!({ "at_home": true }))])
+            .with_the_stack_halted();
+        let journal = journal_of(
+            scripted,
+            Attendance::Unattended,
+            Commands::default(),
+            |_| false,
+        )
+        .await;
+        assert!(journal.contains(r#""type":"halt_check""#), "{journal}");
+        let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_replay_of_a_journal_makes_the_decisions_of_its_run() {
         let journal = journal_of_a_run().await;
@@ -1614,6 +1691,7 @@ mod tests {
                 VecDeque::from([read]),
             )])),
             leases: Mutex::new(BTreeMap::new()),
+            halt_checks: Mutex::new(BTreeMap::new()),
             shares: Mutex::new(BTreeMap::new()),
             decisions: Mutex::new(BTreeMap::new()),
         };

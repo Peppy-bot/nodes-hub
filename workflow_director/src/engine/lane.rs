@@ -23,7 +23,7 @@ use workflow_documents::workflow::{Call, Policy, SafeCall, Step, StepKind};
 use workflow_documents::{EventKind, Located, Name, RobotName};
 
 use super::failure::{
-    ATTEMPT_FAILED, Cause, Class, DirectorKind, Failure, HALTED, LEADER_STREAMING,
+    ATTEMPT_FAILED, Cause, Class, DirectorKind, Failure, HALTED_KIND, LEADER_STREAMING,
     PRECONDITION_FAILED, RESOURCE_UNAVAILABLE, TIMEOUT,
 };
 use super::hold::{BranchCommand, Hold, Met};
@@ -1072,8 +1072,9 @@ impl<'a, H: Host> Lane<'a, H> {
 
     /// Sends a bound call until it ends, again every second of run time
     /// while a leader's stream refuses it, so a call of the safe state of a
-    /// park, whose lane time stands, goes again too. A refusal `halted`
-    /// stops the run halted. The call of the step `step` gives its reports
+    /// park, whose lane time stands, goes again too. A refusal `halted`, and
+    /// a goal that another client cancelled while the stack is halted, stop
+    /// the run halted. The call of the step `step` gives its reports
     /// (`StepReports`); a call of the safe state gives none.
     async fn send(
         &self,
@@ -1120,8 +1121,8 @@ impl<'a, H: Host> Lane<'a, H> {
                         _ = cancel.cancelled() => return Err(StepEnd::Cancelled),
                     }
                 }
-                CallEnd::Refused(f) | CallEnd::Failed(f) if f.kind == HALTED => {
-                    return Err(StepEnd::Stopped(self.ctx.stop_for_a_halted_refusal()));
+                CallEnd::Refused(f) | CallEnd::Failed(f) if f.kind == HALTED_KIND => {
+                    return Err(StepEnd::Stopped(self.ctx.stop_for_the_halt()));
                 }
                 CallEnd::Refused(f) | CallEnd::Failed(f) => return Err(StepEnd::Failed(f)),
                 CallEnd::Cancelled { asked: true, .. } => return Err(StepEnd::Cancelled),
@@ -1129,6 +1130,9 @@ impl<'a, H: Host> Lane<'a, H> {
                     asked: false,
                     reason,
                 } => {
+                    if let Some(stop) = self.ctx.halt_of_a_cancel(&bound.target).await {
+                        return Err(StepEnd::Stopped(stop));
+                    }
                     return Err(StepEnd::Failed(Failure::of(
                         DirectorKind::Stopped,
                         format!("another client stopped the goal: {reason}"),
