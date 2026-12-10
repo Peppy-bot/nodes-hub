@@ -124,7 +124,7 @@ fn halted_text(by: &str) -> String {
 
 fn not_listed(robot: &str) -> String {
     format!(
-        "{robot} is not in the fleet listing, which holds the copies of the stack: join a robot as a copy with {JOIN_COMMAND}"
+        "{robot} is not in the fleet listing, which holds the copies of the stack: {JOIN_COMMAND}"
     )
 }
 
@@ -1423,7 +1423,13 @@ mod tests {
             refused,
             [refuse("alpha_backbone", &not_listed("alpha_backbone"))]
         );
-        assert!(not_listed("alpha_backbone").contains(JOIN_COMMAND));
+        assert_eq!(
+            not_listed("alpha_backbone"),
+            "alpha_backbone is not in the fleet listing, which holds the copies of the stack: \
+             join an OpenArm or an SO-101 with robot_commander=none, or a botshare base with \
+             navigator=none, such as with peppy stack join openarm_sim:bravo --with \
+             robot_commander=none"
+        );
     }
 
     #[test]

@@ -8,11 +8,11 @@
 use peppygen::{PeerInfo, PeerMember};
 use peppylib::messaging::BoundMember;
 
-/// How a robot joins the stack as a copy, which the fleet listing holds, as
-/// xr_commander says it (robots.py:22): an arm robot with
-/// robot_commander=none, a base with its join alone.
-pub const JOIN_COMMAND: &str =
-    "peppy stack join OPTION:NAME, an arm robot --with robot_commander=none";
+/// How the operator joins a robot the commander leads, as a copy the fleet
+/// listing holds: an arm robot with robot_commander=none pairs its arms, and
+/// a botshare base with navigator=none pairs its base, as xr_commander says
+/// it (robots.py:20-28).
+pub const JOIN_COMMAND: &str = "join an OpenArm or an SO-101 with robot_commander=none, or a botshare base with navigator=none, such as with peppy stack join openarm_sim:bravo --with robot_commander=none";
 
 /// An operator's hand, as a target names it; the left orders first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
