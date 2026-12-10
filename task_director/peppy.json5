@@ -5,11 +5,12 @@
 //
 // The model credentials come from the node's environment, never from a
 // parameter, and the node logs none of them and gives none to its worker:
-// OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY together send every
-// model call through that OpenAI-compatible API under the model's own name;
-// one of the two alone stops the node at its start; else ANTHROPIC_API_KEY
-// sends them to Anthropic. With no credentials the node runs and refuses each
-// task with task_refused.
+// ANTHROPIC_API_KEY sends every model call to Anthropic; else
+// OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY together send them
+// through that OpenAI-compatible API under the model's own name, and one of
+// the two alone stops the node at its start. With no credentials the node
+// runs and refuses each task with task_refused. It never reads
+// GEMINI_API_KEY.
 {
   peppy_schema: "node/v1",
   manifest: {
@@ -18,7 +19,7 @@
     description: [
       "The task director: it runs a task given in words on one robot of the stack, in a closed loop. It observes the surroundings of the robot through the robot's own sensors, has a model write Python code as policy, runs that code in an isolated worker process that reaches the robot only through the director, checks the result from fresh observations, and reports a verified outcome.",
       "It calls the members of the robot's contracts natively, through the codec API of peppy, and finds the robots in the fleet listing. A task holds the closed lease of its robot from before its first motion to its end, and the director asks the daemon before each call that moves the robot. It keeps the record of each task (events, images, session and result) on the disk of its machine, in the directory that runs_root names.",
-      "It needs the API key of a model provider in its environment: ANTHROPIC_API_KEY, or OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY for an OpenAI-compatible API.",
+      "It needs the API key of a model provider in its environment: ANTHROPIC_API_KEY, or else OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY for an OpenAI-compatible API.",
     ],
     implements: [
       { name: "task_director", tag: "v1", link_id: "director" },

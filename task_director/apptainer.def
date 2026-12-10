@@ -1,0 +1,33 @@
+Bootstrap: docker
+From: peppybot/python-uv-base:latest
+
+%labels
+    Name task_director
+    Version v1
+
+%environment
+    export PATH="/opt/task_director/.venv/bin:$PATH"
+
+%files
+    . /opt/task_director
+
+%post
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    # uv resolves brainlib as a git dependency; the base image has no git.
+    # The base image keeps libseccomp2, which the worker's seccomp filter loads.
+    apt-get update -qq
+    apt-get install -qqy --no-install-recommends git
+    rm -rf /var/lib/apt/lists/*
+
+    # Keep the interpreter out of the container user's home directory: at run
+    # time apptainer mounts the daemon user's home over the image's own.
+    export UV_PYTHON_INSTALL_DIR=/opt/uv-python
+
+    cd /opt/task_director
+    uv python install
+    uv sync --no-editable --no-dev
+
+%runscript
+    cd /opt/task_director
+    exec ./.venv/bin/python -u -m task_director
