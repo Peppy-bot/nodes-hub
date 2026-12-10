@@ -1,9 +1,10 @@
 """End-to-end against the real lerobot library: create a dataset from a
 discovered-style schema, write frames, save the episode, and load it back.
-Needs lerobot + ffmpeg; skipped where they are absent."""
+Needs lerobot; skipped where it is absent. Every reload decodes through
+PyAV, the library whose bundled FFmpeg encodes the videos, so the suite runs
+on a host with no system FFmpeg."""
 
 import asyncio
-import importlib
 
 import numpy as np
 import pytest
@@ -13,20 +14,6 @@ from lerobot_recorder.sink import Sink
 from tests.support import action_entry, joint_entry, make_plan
 
 lerobot = pytest.importorskip("lerobot")
-
-
-def _video_decode_available() -> bool:
-    try:
-        importlib.import_module("torchcodec.decoders")
-    except Exception:
-        return False
-    return True
-
-
-requires_video_decode = pytest.mark.skipif(
-    not _video_decode_available(),
-    reason="torchcodec cannot load its ffmpeg libraries on this host",
-)
 
 FPS = 10
 FRAMES = 10
@@ -66,7 +53,6 @@ def row(i: int) -> FrameRow:
     )
 
 
-@requires_video_decode
 def test_record_two_episodes_finalize_reload(tmp_path):
     plan = camera_plan()
     sink = _sink(tmp_path)
@@ -85,7 +71,7 @@ def test_record_two_episodes_finalize_reload(tmp_path):
 
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-    ds = LeRobotDataset("test/session", root=str(tmp_path / "dataset"))
+    ds = LeRobotDataset("test/session", root=str(tmp_path / "dataset"), video_backend="pyav")
     assert ds.meta.total_episodes == 2
     assert len(ds) == 2 * FRAMES
     item = ds[0]
@@ -143,7 +129,7 @@ def test_failed_save_recovers_via_discard(tmp_path):
 
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-    ds = LeRobotDataset("test/session", root=str(tmp_path / "dataset"))
+    ds = LeRobotDataset("test/session", root=str(tmp_path / "dataset"), video_backend="pyav")
     assert ds.meta.total_episodes == 1
     assert len(ds) == FRAMES
 
@@ -193,6 +179,28 @@ def _record_one_episode_and_finalize(sink: Sink) -> None:
         await sink.finalize()
 
     asyncio.run(run())
+
+
+def test_create_and_resume_name_the_decode_backend(tmp_path, monkeypatch):
+    """The library probes torchcodec, which loads the system's FFmpeg
+    libraries, only for a dataset opened without a decode backend. The sink
+    names one at create and at resume, so the probe never runs."""
+    from lerobot.datasets import lerobot_dataset
+
+    def probe():
+        raise AssertionError("the sink opened a dataset without a decode backend")
+
+    monkeypatch.setattr(lerobot_dataset, "get_safe_default_video_backend", probe)
+    _record_one_episode_and_finalize(_sink(tmp_path))
+    resumed = _sink(tmp_path)
+
+    async def resume():
+        manifest = await resumed.preflight_resume()
+        await resumed.resume(manifest, schema_with_camera(), camera_plan())
+        await resumed.finalize()
+
+    asyncio.run(resume())
+    assert resumed.episodes_saved == 1
 
 
 def test_resume_appends_to_a_finalized_session(tmp_path):
