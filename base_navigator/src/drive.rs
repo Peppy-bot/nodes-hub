@@ -139,6 +139,14 @@ impl RunFrame {
             Self::Map(_) => MAP_FRAME,
         }
     }
+
+    /// The run in map of a goal or a request in map; none in odom.
+    pub fn map_run(&self) -> Option<&MapRun> {
+        match self {
+            Self::Odometry => None,
+            Self::Map(run) => Some(run),
+        }
+    }
 }
 
 /// A navigation the checks admit: its request, and the frame it runs in,
@@ -278,6 +286,8 @@ pub struct NavigationStep {
     pub plan: Option<PlanRequest>,
     pub feedback: NavigationFeedback,
     pub ended: Option<Ended<NavigationKind>>,
+    /// The path the navigation took from a plan at this step, if it took one.
+    pub new_path: Option<Path>,
 }
 
 /// What the control loop runs for a goal that follows a path: a navigation,
@@ -303,6 +313,9 @@ pub struct RouteStep {
     pub plan: Option<PlanRequest>,
     pub feedback: RouteFeedback,
     pub ended: Option<Ended<NavigationKind>>,
+    /// The path a navigation took from a plan at this step; none for the
+    /// follow of a caller's path, which plans nothing.
+    pub new_path: Option<Path>,
 }
 
 impl Route {
@@ -326,6 +339,7 @@ impl Route {
                     plan: step.plan,
                     feedback: RouteFeedback::Navigation(step.feedback),
                     ended: step.ended,
+                    new_path: step.new_path,
                 }
             }
             Self::Path(follow) => {
@@ -340,6 +354,7 @@ impl Route {
                     plan: None,
                     feedback: RouteFeedback::Path(feedback),
                     ended,
+                    new_path: None,
                 }
             }
         }
@@ -366,6 +381,7 @@ struct StepAsks {
     clear_grid: bool,
     plan: Option<PlanRequest>,
     ended: Option<Ended<NavigationKind>>,
+    new_path: Option<Path>,
 }
 
 /// What a navigation does now.
@@ -839,11 +855,11 @@ impl Navigation {
     }
 
     /// Take `done`, a plan of this navigation, as its newest plan: the path it
-    /// found, which becomes the navigation's with the grid in map it ran on, or
-    /// why it gives none. A
-    /// refusal leaves the navigation no path, as Nav2's ComputePathToPose
-    /// writes an empty path when it aborts.
-    fn take_plan(&mut self, done: PlanDone) -> Result<Path, PlanTaken> {
+    /// found, which becomes the navigation's with the grid in map it ran on and
+    /// goes out with `step`, or why it gives none. A refusal leaves the
+    /// navigation no path, as Nav2's ComputePathToPose writes an empty path
+    /// when it aborts.
+    fn take_plan(&mut self, done: PlanDone, step: &mut StepAsks) -> Result<Path, PlanTaken> {
         let refusal = match done.planned {
             Planned::Path(path) => {
                 self.newest_plan = NewestPlan::Path;
@@ -852,6 +868,7 @@ impl Navigation {
                     done.map_grid,
                     self.config.near_goal,
                 ));
+                step.new_path = Some(path.clone());
                 return Ok(path);
             }
             Planned::CouldNotRun(cause) => {
@@ -889,6 +906,7 @@ impl Navigation {
             // reads the length left.
             feedback: self.feedback(inputs.base.in_run, speed_m_s),
             ended: asks.ended,
+            new_path: asks.new_path,
         }
     }
 
@@ -938,7 +956,7 @@ impl Navigation {
                             asked,
                         });
                     };
-                    match self.take_plan(done) {
+                    match self.take_plan(done, step) {
                         Ok(path) => self.follow(path, inputs),
                         Err(PlanTaken::Unplanned(why)) => {
                             step.ended = Some(Self::failed(FailureKind::AttemptFailed, why));
@@ -1166,7 +1184,7 @@ impl Navigation {
                 let Some(done) = inputs.plan.clone().filter(|done| done.id == id) else {
                     return Ok((Replan::Asked { id, retry }, None));
                 };
-                match self.take_plan(done) {
+                match self.take_plan(done, step) {
                     Ok(path) => Ok((due, Some(path))),
                     Err(PlanTaken::Unplanned(why)) => Err(why),
                     Err(PlanTaken::Refused(_)) if self.newest_plan == FOUND_NO_PATH && !retry => {

@@ -13,11 +13,11 @@
 //!   of the floor ([`RunZones`]): each cell's center placed in map by the
 //!   newest map_poses, as the keepout filter places the cells of a cost map in
 //!   another frame than its mask's (keepout_filter.cpp:274-276, :366-373). The
-//!   copy and the speed limit are rebuilt at a step when the grid of the floor
-//!   or the zones changed since the copy was built, as Nav2's filters run at
-//!   each update of their cost map; the grid of the floor itself, which the
-//!   stop reads, holds no zone.
-//! - The speed filter takes each path a plan of the goal finds, as Nav2's
+//!   copy and the speed limit are rebuilt at a step when the grid of the floor,
+//!   the zones or the plan's lattice changed since the copy was built, as
+//!   Nav2's filters run at each update of their cost map; the grid of the
+//!   floor itself, which the stop reads, holds no zone.
+//! - The speed filter takes each path the goal takes from its plans, as Nav2's
 //!   speed filter takes each path its planner server publishes
 //!   (speed_filter.cpp:240-249), and the measured speed of drive_states
 //!   averaged over 0.3 s, as Nav2's odometry smoother gives it
@@ -35,7 +35,7 @@ use navigation_core::mask::{Mask, OccupancyValue, SpeedMaskValue, keepout_mask, 
 use navigation_core::zones::{Zone, ZoneKind};
 
 /// The keepout mask of `zones` on `lattice`, or why it is none.
-pub fn keepout_mask_on(
+pub(crate) fn keepout_mask_on(
     lattice: GridGeometry,
     zones: &[Zone],
 ) -> Result<Mask<OccupancyValue>, String> {
@@ -47,13 +47,28 @@ fn holds_keepout(zones: &[Zone]) -> bool {
     zones.iter().any(|zone| zone.kind == ZoneKind::Keepout)
 }
 
+/// `grid` with `filter` run over every cell, its `mask` placed by `frame` and
+/// the robot frame's origin at `robot` in the grid's frame.
+fn filtered_with(
+    filter: &KeepoutFilter,
+    grid: &CostGrid,
+    mask: &Mask<OccupancyValue>,
+    frame: &MaskFrame,
+    robot: [f64; 2],
+) -> CostGrid {
+    let mut filtered = grid.clone();
+    let window = CellWindow::whole(&filtered.geometry());
+    filter.process(&mut filtered, window, mask, frame, robot);
+    filtered
+}
+
 /// The keepout filter over a grid on the plan's lattice in map: its mask, and
 /// where the robot frame's origin stands in map, which decides the override.
 #[derive(Clone, Debug)]
 pub struct LatticeKeepout {
-    pub filter: KeepoutFilter,
-    pub mask: Arc<Mask<OccupancyValue>>,
-    pub robot_in_map: [f64; 2],
+    filter: KeepoutFilter,
+    mask: Arc<Mask<OccupancyValue>>,
+    robot_in_map: [f64; 2],
 }
 
 impl LatticeKeepout {
@@ -78,16 +93,13 @@ impl LatticeKeepout {
 
     /// `grid`, a grid in map, with the keepout filter run over every cell.
     pub fn filtered(&self, grid: &CostGrid) -> CostGrid {
-        let mut filtered = grid.clone();
-        let window = CellWindow::whole(&filtered.geometry());
-        self.filter.process(
-            &mut filtered,
-            window,
+        filtered_with(
+            &self.filter,
+            grid,
             &self.mask,
             &MaskFrame::Grid,
             self.robot_in_map,
-        );
-        filtered
+        )
     }
 }
 
@@ -142,7 +154,7 @@ pub struct ZoneInputs<'a> {
 /// filtered copy of the grid of the floor and the grid it was built from, and
 /// the speed filter with the limit of its newest run.
 pub struct RunZones {
-    keepout: KeepoutParams,
+    keepout: KeepoutFilter,
     masks: Option<Masks>,
     built_from: Option<Arc<CostGrid>>,
     filtered: Option<Arc<CostGrid>>,
@@ -155,7 +167,7 @@ impl RunZones {
     /// the speed filter's path lookahead, none when it is off.
     pub fn new(keepout: KeepoutParams, lookahead: Option<PathLookahead>) -> Self {
         Self {
-            keepout,
+            keepout: KeepoutFilter::new(keepout),
             masks: None,
             built_from: None,
             filtered: None,
@@ -187,19 +199,18 @@ impl RunZones {
                 .as_ref()
                 .is_none_or(|floor| !Arc::ptr_eq(floor, inputs.floor));
         if stale {
+            let in_map = MaskFrame::Other {
+                mask_from_grid: inputs.map_from_odom.to_transform(),
+            };
+            let robot_in_odom = [inputs.robot_in_odom.x(), inputs.robot_in_odom.y()];
             self.filtered = masks.keepout.as_ref().map(|mask| {
-                let mut filtered = CostGrid::clone(inputs.floor);
-                let window = CellWindow::whole(&filtered.geometry());
-                KeepoutFilter::new(self.keepout).process(
-                    &mut filtered,
-                    window,
+                Arc::new(filtered_with(
+                    &self.keepout,
+                    inputs.floor,
                     mask,
-                    &MaskFrame::Other {
-                        mask_from_grid: inputs.map_from_odom.to_transform(),
-                    },
-                    [inputs.robot_in_odom.x(), inputs.robot_in_odom.y()],
-                );
-                Arc::new(filtered)
+                    &in_map,
+                    robot_in_odom,
+                ))
             });
             self.limit = self
                 .speed
@@ -211,7 +222,7 @@ impl RunZones {
             .clone()
             .unwrap_or_else(|| Arc::clone(inputs.floor));
         let keepout = masks.keepout.as_ref().map(|mask| LatticeKeepout {
-            filter: KeepoutFilter::new(self.keepout),
+            filter: self.keepout,
             mask: Arc::clone(mask),
             robot_in_map: [robot_in_map.x(), robot_in_map.y()],
         });

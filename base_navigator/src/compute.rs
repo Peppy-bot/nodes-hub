@@ -7,8 +7,8 @@
 //! [`Planner`], from the request's start, or with none from where the base
 //! stood at the drive_states of the acceptance, through the request's poses,
 //! on a copy of what the grid of the floor holds on the square centered on the
-//! base there, and in map with the loaded map's zones. It moves nothing, and it changes neither the goal in flight nor
-//! the grid.
+//! base there, and in map with the loaded map's zones. It moves nothing, and
+//! it changes neither the goal in flight nor the grid.
 //!
 //! Before it answers, a request fails with `resource_unavailable` when the
 //! base's odometry started over, and one in map with `not_localized` when the
@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use control_core::planar_pose::PlanarPose;
 use control_core::sync::lock_ignoring_poison;
+use navigation_core::inflation::Inflation;
 use peppygen::exposed_actions::base_navigation::compute_path;
 use peppygen::{NodeRunner, Result};
 use tokio::sync::oneshot;
@@ -37,9 +38,9 @@ use crate::drive::RunFrame;
 use crate::failure::{FailureKind, NavigationFailure, NavigationKind, of_navigation};
 use crate::grid::waits_for_describe_base;
 use crate::link::DriveState;
-use crate::planning::PlanGrid;
-use crate::planning::{Outcome, PlanCancel, PlanEnds, Planned, Planner, Sent, refusal_message};
-use navigation_core::inflation::Inflation;
+use crate::planning::{
+    Outcome, PlanCancel, PlanEnds, PlanGrid, Planned, Planner, Sent, refusal_message,
+};
 
 /// The reason of a request that a newer one replaced in the pending slot.
 const REPLACED_WHILE_WAITING: &str =
@@ -235,7 +236,7 @@ pub(crate) fn request_plan_grid(
 > {
     let placement = control::placement(
         shared,
-        frame,
+        frame.map_run(),
         at.odometry_start,
         clock::now_ns(&shared.clock),
     )?;
@@ -326,7 +327,7 @@ async fn planned_ending(
     }
     let still_placed = control::placement(
         shared,
-        &goal.frame,
+        goal.frame.map_run(),
         at.odometry_start,
         clock::now_ns(&shared.clock),
     );
