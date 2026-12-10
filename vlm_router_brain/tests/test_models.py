@@ -8,6 +8,7 @@ import pytest
 from conftest import BOTH_KEYS, TEST_CATALOG, FakeProvider, catalog_of, model, records_of
 
 from brain_core.limb_state import LimbStateStore
+from brain_core.manipulators.graspgenx import GraspGenXManipulator
 from brain_core.manipulators.none import NoneManipulator
 from brain_core.manipulators.scripted import CentreProposer, ScriptedManipulator
 from brain_core.models import Models
@@ -41,7 +42,7 @@ def test_both_roles_accept_none_manipulation_scripted_and_perception_the_catalog
     models = router()
     assert models.roles() == (Role.PERCEPTION, Role.MANIPULATION)
     assert models.names(Role.PERCEPTION) == ["none", "fast", "careful"]
-    assert models.names(Role.MANIPULATION) == ["none", "scripted"]
+    assert models.names(Role.MANIPULATION) == ["none", "scripted", "graspgenx"]
     shipped = RouterModels(load_catalog(), FakeProvider(), BOTH_KEYS)
     assert shipped.names(Role.PERCEPTION) == ["none", "gemini-robotics-er-2-preview", "gemini-4-argon", "claude-opus-5.5", "gpt-6-astra"]
 
@@ -66,7 +67,7 @@ def test_each_role_a_catalog_model_serves_has_a_builder_and_a_probe():
 def test_a_catalog_model_in_manipulation_is_the_scripted_grab_aligned_by_that_model():
     aligning = catalog_of({**model("fast", "gemini:gemini-fast"), "roles": ["perception", "manipulation"]})
     models = RouterModels(aligning, FakeProvider(), BOTH_KEYS)
-    assert models.names(Role.MANIPULATION) == ["none", "scripted", "fast"]
+    assert models.names(Role.MANIPULATION) == ["none", "scripted", "graspgenx", "fast"]
     manipulator = models.start(models.offered(Role.MANIPULATION, "fast"))
     assert isinstance(manipulator, ScriptedManipulator) and isinstance(manipulator.aligner, ModelAligner)
     assert isinstance(manipulator.aligner.model, RouterStepModel) and manipulator.aligner.model.name == "fast"
@@ -183,6 +184,27 @@ async def test_scripted_builds_a_scripted_manipulator_on_the_centre_proposer_at_
     # Each start and each switch builds its own; none calls a provider.
     assert started is not switched
     assert provider.calls == []
+
+
+async def test_graspgenx_builds_the_graspgenx_manipulator_with_no_aligner_and_no_provider_call():
+    provider = FakeProvider()
+    models = router(provider=provider)
+    started = models.start(BuiltIn(Role.MANIPULATION, "graspgenx"))
+    switched = await models.prepare(models.offered(Role.MANIPULATION, "graspgenx"))
+    for manipulator in (started, switched):
+        assert isinstance(manipulator, GraspGenXManipulator) and manipulator.aligner is None
+        assert manipulator.name == "graspgenx"
+    assert provider.calls == []
+
+
+async def test_a_graspgenx_address_it_cannot_take_stops_the_node_at_the_start_and_refuses_a_switch(monkeypatch):
+    monkeypatch.setenv("GRASPGENX_ADDRESS", "localhost:5556")
+    models = Models(router(), Sequencer(), Senses(None, LimbStateStore(), None, None, None))
+    with pytest.raises(ValueError, match="^GRASPGENX_ADDRESS 'localhost:5556' is not tcp://<host>:<port>"):
+        await models.start({Role.PERCEPTION: "none", Role.MANIPULATION: "graspgenx"})
+    with pytest.raises(Refusal, match="^'graspgenx': GRASPGENX_ADDRESS 'localhost:5556' is not tcp://<host>:<port>") as raised:
+        await router().prepare(router().offered(Role.MANIPULATION, "graspgenx"))
+    assert raised.value.kind is FailureKind.RESOURCE_UNAVAILABLE
 
 
 def test_each_built_in_model_runs_under_its_own_name():

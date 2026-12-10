@@ -40,10 +40,12 @@ CATALOG_ROLES = frozenset({Role.PERCEPTION, Role.MANIPULATION})
 COORDINATES = ("yx_0_1000",)
 REASONING_EFFORTS = get_args(ReasoningEffort)
 # The names of the models built into the node, never a catalog model's:
-# "none", a role's missing model, and "scripted", the scripted manipulator.
+# "none", a role's missing model, "scripted", the scripted manipulator, and
+# "graspgenx", the grab straight to a grasp of a GraspGenX server.
 NONE = "none"
 SCRIPTED = "scripted"
-BUILT_IN_NAMES = (NONE, SCRIPTED)
+GRASPGENX = "graspgenx"
+BUILT_IN_NAMES = (NONE, SCRIPTED, GRASPGENX)
 
 _ENTRY_FIELDS = frozenset({"name", "roles", "coordinates", "routes"})
 _ROUTE_FIELDS = frozenset({"route", "min_call_timeout_s", "reasoning_effort"})

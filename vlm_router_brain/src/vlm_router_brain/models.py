@@ -2,8 +2,9 @@
 models built into the node and the catalog.
 
 Each role accepts the models built into the node (`BUILT_IN`): "none",
-the role's missing model, for both, and "scripted", the scripted
-manipulator with no model call, for manipulation. Each role also accepts
+the role's missing model, for both, and for manipulation "scripted", the
+scripted manipulator with no model call, and "graspgenx", the grab at a
+grasp of a GraspGenX server at GRASPGENX_ADDRESS. Each role also accepts
 every catalog model that serves it: for perception the model is the
 detector; for manipulation it is the model that aligns the gripper above
 the item in the scripted grab and above the spot in the scripted place
@@ -18,7 +19,10 @@ is the one through the API, under the model's catalog name, and a model
 always has it. Without one it is the first of the model's routes whose key
 is set in the node's environment, and a model may have none.
 
-A built-in model makes no call, so a start and a switch build it alike.
+A built-in model makes no model call, so a start and a switch build it
+alike. "graspgenx" checks only that GRASPGENX_ADDRESS parses when it is
+built, and sends its server a warm-up call once it starts: a switch to it
+does not tell whether the server answers, the first grab does.
 At the node's start (`start`) a catalog model makes no call either: the
 first search or the first grab is its first call, and a provider failure
 fails that goal alone. A switch to a catalog model (`prepare`) probes the
@@ -37,12 +41,13 @@ import os
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Mapping, Optional, Sequence, Union
 
+from brain_core.manipulators.graspgenx import GraspGenXManipulator
 from brain_core.manipulators.none import NoneManipulator
 from brain_core.manipulators.scripted import CentreProposer, ScriptedManipulator
 from brain_core.perception.none import NoneDetector
 from brain_core.ports import FailureKind, Refusal, Role
 
-from .catalog import NONE, SCRIPTED, Catalog, CatalogEntry, Route
+from .catalog import GRASPGENX, NONE, SCRIPTED, Catalog, CatalogEntry, Route
 from .keys import first_keyed, no_key_message
 from .manipulators.vlm import probe_alignment, vlm_manipulator
 from .openai_compatible import CompatibleApi, route_of
@@ -73,7 +78,11 @@ Entry = Union[BuiltIn, RouterEntry]
 # The models built into the node, by role, each with the backend it runs.
 BUILT_IN: Mapping[Role, Mapping[str, Callable[[], object]]] = {
     Role.PERCEPTION: {NONE: NoneDetector},
-    Role.MANIPULATION: {NONE: NoneManipulator, SCRIPTED: lambda: ScriptedManipulator(CentreProposer())},
+    Role.MANIPULATION: {
+        NONE: NoneManipulator,
+        SCRIPTED: lambda: ScriptedManipulator(CentreProposer()),
+        GRASPGENX: GraspGenXManipulator,
+    },
 }
 
 
@@ -125,7 +134,12 @@ class RouterModels:
 
     async def prepare(self, entry: Entry):
         if isinstance(entry, BuiltIn):
-            return _built_in(entry)
+            try:
+                return _built_in(entry)
+            except ValueError as error:
+                # A built-in model whose setting it cannot take, such as
+                # the GRASPGENX_ADDRESS of graspgenx.
+                raise Refusal(FailureKind.RESOURCE_UNAVAILABLE, f"'{entry.name}': {error}") from None
         model = entry.catalog_entry
         route = self._route(model)
         if route is None:
