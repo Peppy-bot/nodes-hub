@@ -1425,6 +1425,33 @@ mod tests {
         assert!(outcome.same, "{outcome:#?}");
     }
 
+    /// A journal with no answer of the halt check, as a director with no
+    /// halt check wrote it, replays a goal that another client cancelled as
+    /// that director decided: the step fails `stopped` and the safe state
+    /// runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_journal_with_no_halt_check_replays_a_cancel_as_not_halted() {
+        let scripted = ScriptedHost::new()
+            .answer("find", vec![Answer::now(found())])
+            .answer(
+                "grab",
+                vec![Answer::cancelled_by_another_client("a robot stop")],
+            )
+            .answer("home", vec![Answer::now(json!({ "at_home": true }))]);
+        let journal = journal_of(
+            scripted,
+            Attendance::Unattended,
+            Commands::default(),
+            |_| false,
+        )
+        .await;
+        let checks = r#""type":"halt_check""#;
+        assert!(journal.contains(checks), "{journal}");
+        assert!(journal.contains(r#""member":"home""#), "{journal}");
+        let outcome = replay(&without_lines(&journal, |line| line.contains(checks))).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_replay_of_a_journal_makes_the_decisions_of_its_run() {
         let journal = journal_of_a_run().await;
@@ -1517,19 +1544,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_journal_with_no_event_of_a_stage_replays_to_its_decisions() {
         let journal = journal_of_a_run().await;
-        let of_a_stage = |line: &&str| {
+        let of_a_stage = |line: &str| {
             ["stage_starts", "stage_ends", "stage_skipped"]
                 .iter()
                 .any(|kind| line.contains(&format!(r#""event":"{kind}""#)))
         };
-        assert!(journal.lines().any(|line| of_a_stage(&line)), "{journal}");
-        let without: String = journal
-            .lines()
-            .filter(|line| !of_a_stage(line))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        let outcome = replay(&without).unwrap();
+        assert!(journal.lines().any(of_a_stage), "{journal}");
+        let outcome = replay(&without_lines(&journal, of_a_stage)).unwrap();
         assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// `journal` without each of its lines that `dropped` holds.
+    fn without_lines(journal: &str, dropped: impl Fn(&str) -> bool) -> String {
+        journal
+            .lines()
+            .filter(|line| !dropped(line))
+            .map(|line| format!("{line}\n"))
+            .collect()
     }
 
     #[tokio::test(start_paused = true)]
