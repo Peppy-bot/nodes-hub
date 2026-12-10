@@ -936,6 +936,19 @@ async def test_stop_robot_stops_each_instance_that_implements_robot_stop(tmp_pat
     assert (raised.value.outcome, raised.value.failure_kind) == (UNAVAILABLE, "not_offered")
 
 
+async def test_stop_robot_stops_every_instance_when_one_fails(tmp_path) -> None:
+    port, _ = fake_robot()
+    port.instances["robot_stop"] = ["backbone_inst", "base_inst", "torso_inst"]
+    answers = iter([fail(UNAVAILABLE, "no_answer", "backbone_inst did not answer"), answer({"stopped": ["left_arm"]}), fail(FAILED, "attempt_failed", "torso_inst broke")])
+    port.members[("robot_stop", "stop")] = lambda request: next(answers)(request)
+    gateway, _ = make_gateway(tmp_path, port)
+    with pytest.raises(RobotError) as raised:
+        await gateway.stop_robot("end")
+    assert [instance for contract, _, _, instance in port.calls if contract == "robot_stop"] == ["backbone_inst", "base_inst", "torso_inst"]
+    assert (raised.value.operation, raised.value.outcome, raised.value.failure_kind) == ("robot.stop", UNAVAILABLE, "no_answer")
+    assert raised.value.message == "backbone_inst: backbone_inst did not answer; torso_inst: torso_inst broke"
+
+
 async def test_close_closes_the_port(tmp_path) -> None:
     port, _ = fake_robot()
     gateway, _ = make_gateway(tmp_path, port)

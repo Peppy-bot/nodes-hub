@@ -1527,7 +1527,8 @@ class RobotGateway:
 
     async def stop_robot(self, reason: str = "") -> dict:
         """`robot.stop`: end every move in flight on the robot, on each
-        instance that implements robot_stop."""
+        instance that implements robot_stop. Each instance gets the stop
+        even when an earlier one fails; the failures raise after the last."""
 
         def check() -> dict:
             return {"reason": _string("reason", reason, allow_empty=True)}
@@ -1537,9 +1538,22 @@ class RobotGateway:
             if not instances:
                 raise RobotError("robot.stop", UNAVAILABLE, "not_offered", f"robot {self.robot} implements no robot_stop")
             stopped: list[str] = []
+            failures: list[tuple[str, RobotError]] = []
             for instance in instances:
-                answer = await self._read("robot_stop", "stop", request, instance=instance)
+                try:
+                    answer = await self._read("robot_stop", "stop", request, instance=instance)
+                except RobotError as error:
+                    failures.append((instance, error))
+                    continue
+                except Exception as error:
+                    failures.append((instance, RobotError("robot.stop", FAILED, "internal", f"{type(error).__name__}: {error}")))
+                    continue
                 stopped.extend(answer.get("stopped") or [])
+            if len(failures) == 1:
+                raise failures[0][1]
+            if failures:
+                first = failures[0][1]
+                raise RobotError("robot.stop", first.outcome, first.failure_kind, "; ".join(f"{instance}: {error.message}" for instance, error in failures))
             return {"stopped": stopped}
 
         return await self._governed("robot.stop", {"reason": reason}, check, run)

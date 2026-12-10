@@ -7,7 +7,8 @@ path, after the robot stopped."""
 import asyncio
 import json
 
-from brainlib.errors import UNAVAILABLE, RobotError
+import pytest
+from brainlib.errors import FAILED, UNAVAILABLE, RobotError
 from fakes import FakeFleet, FakeGateway, FakeProvider, Scripted, opener
 from task_director.runner import TaskOptions, TaskRun, TaskSpec
 
@@ -132,3 +133,102 @@ async def test_a_refusal_before_the_run_writes_a_refused_record(tmp_path):
     assert json.loads((run.run_dir / "result.json").read_text())["outcome"] == "refused"
     assert gateway.calls == [] and fleet.calls == []
     assert kinds_of(run) == ["task_start", "task_end"]
+
+
+class SlowTakeFleet(FakeFleet):
+    """A fleet whose take waits for `gate`; `entered` tells that it waits."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def take(self, robot, name):
+        self.entered.set()
+        await self.gate.wait()
+        return await super().take(robot, name)
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_stop_before_the_take_succeeds_sends_nothing_to_the_robot(tmp_path, refused):
+    fleet = SlowTakeFleet()
+    if refused:
+        fleet.refusals["alpha"] = ("leased", "robot alpha is leased by workflow_director_inst (run 3)")
+    run, _, gateway, _ = make_run(tmp_path, [FINISH], fleet=fleet)
+    job = asyncio.create_task(run.run())
+    await fleet.entered.wait()
+    await run.stop("user stop")
+    fleet.gate.set()
+    result = await job
+    assert result["outcome"] == ("refused" if refused else "cancelled")
+    assert not gateway.stopped and gateway.calls == ["robot.info"]
+    assert "stopped" not in kinds_of(run)
+    assert fleet.held == {}
+
+
+class SlowReleaseFleet(FakeFleet):
+    """A fleet whose release waits for `gate` once the lease is given back."""
+
+    def __init__(self):
+        super().__init__()
+        self.releasing = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def release(self, robot):
+        answer = await super().release(robot)
+        self.releasing.set()
+        await self.gate.wait()
+        return answer
+
+
+async def test_a_stop_while_the_task_ends_waits_and_keeps_the_verdict(tmp_path):
+    fleet = SlowReleaseFleet()
+    run, _, gateway, _ = make_run(tmp_path, [FINISH], fleet=fleet)
+    job = asyncio.create_task(run.run())
+    await fleet.releasing.wait()
+    stopper = asyncio.create_task(run.stop("user stop"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    run.stop_later("the task's wall time ran out")
+    assert not stopper.done() and run.stop_reason is None and run._stop_task is None
+    fleet.gate.set()
+    result = await job
+    await stopper
+    assert result["outcome"] == "success" and result["stopped_by_caller"] is None
+    assert not gateway.stopped and "stop_requested" not in kinds_of(run)
+
+
+class UnsettledGateway(FakeGateway):
+    """A robot whose arms never settle once robot.move_to_ready ran: its
+    motion stays locked."""
+
+    def __init__(self):
+        super().__init__()
+        self.motion_locked = False
+        self.stops = 0
+
+    async def execute(self, op, args):
+        answer = await super().execute(op, args)
+        if op == "robot.move_to_ready":
+            self.motion_locked = True
+        return answer
+
+    async def stop_robot(self, reason=""):
+        self.stops += 1
+        return await super().stop_robot(reason)
+
+    async def reconcile(self):
+        raise RobotError("reconcile", FAILED, "not_still", "the arms kept moving")
+
+
+async def test_motion_locked_at_the_end_stops_the_robot_before_the_release(tmp_path):
+    gateway = UnsettledGateway()
+    run, _, _, fleet = make_run(tmp_path, [FINISH], gateway=gateway)
+    result = await run.run()
+    assert result["outcome"] == "success"
+    # Once after the first cell (its abandoned motion), once before the release.
+    assert gateway.stops == 2
+    kinds = kinds_of(run)
+    assert kinds.index("stopped") < kinds.index("lease_released")
+    assert event(run, "stopped")["arms_still"] is False
+    assert fleet.held == {}

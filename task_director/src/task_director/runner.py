@@ -16,9 +16,12 @@ robot), the isolated code worker, the Director and the run record. The order:
 
 A stop (`TaskRun.stop`) blocks new robot operations, cancels the ones in
 flight, ends the cell by killing the worker, sends `robot.stop` and waits
-until the arms hold still. The end of the lease under the task, or a halt of
-the stack, stops the task. An internal error stops the robot the same way.
-The lease is released on every terminal path, after the robot stopped.
+until the arms hold still; `robot.stop` and the wait go to the robot only
+while the task holds its lease. The end of the lease under the task, or a
+halt of the stack, stops the task. An internal error, or motion still locked
+at the end of the task, stops the robot the same way. The lease is released
+on every terminal path, after the robot stopped. A stop that comes once the
+task is ending (releasing the lease, closing) only waits for its end.
 """
 
 from __future__ import annotations
@@ -255,6 +258,8 @@ class TaskRun:
         self._stopped = asyncio.Event()
         self._done = asyncio.Event()
         self._stop_task: asyncio.Task | None = None
+        # Set when run() starts its end: a stop then only waits for `_done`.
+        self._ending = False
         # The task session: what the task is, what was last observed, what
         # the grippers hold, the last cell and the budgets (session.json).
         self.session: dict[str, Any] = {
@@ -282,6 +287,11 @@ class TaskRun:
         if self.stop_reason is not None:
             await self._stopped.wait()
             return
+        if self._ending:
+            # The task is ending: it releases the lease and closes on its
+            # own, and its verdict stays.
+            await self._done.wait()
+            return
         self.stop_reason = reason
         self.stopped_by_caller = by_caller
         self.status = "stopping"
@@ -295,12 +305,14 @@ class TaskRun:
         """Start a stop that the caller did not ask for (the lease, the
         watchdog), as its own asyncio task, so that the end of what started
         it cannot cut it short."""
-        if self.stop_reason is None and not self._done.is_set() and self._stop_task is None:
+        if self.stop_reason is None and not self._ending and not self._done.is_set() and self._stop_task is None:
             self._stop_task = asyncio.get_running_loop().create_task(self.stop(reason, by_caller=False))
 
     async def _bring_to_rest(self, reason: str) -> None:
         """Cancel every robot operation, end the worker, send `robot.stop` and
-        wait until the arms hold still."""
+        wait until the arms hold still. Without the lease (a stop before the
+        take succeeded) nothing goes to the robot: another client may hold
+        it, and the task has not moved it."""
         try:
             self.cancel_event.set()
             gateway = self._gateway
@@ -308,7 +320,7 @@ class TaskRun:
                 gateway.cancel(reason)
             if self._worker is not None:
                 await self._worker.interrupt(reason)
-            if gateway is not None:
+            if gateway is not None and self._lease_held:
                 try:
                     await gateway.stop_robot(reason)
                 except RobotError as error:
@@ -621,6 +633,7 @@ class TaskRun:
             failure = f"{type(error).__name__}: {error}"
             self.events.emit("internal_error", message=failure)
         finally:
+            self._ending = True
             watchdog.cancel()
             # A stop that the lease watch or the watchdog started runs to its
             # end before the lease is released.
@@ -628,10 +641,12 @@ class TaskRun:
                 await asyncio.gather(self._stop_task, return_exceptions=True)
             if self.stop_reason is not None:
                 await self._stopped.wait()
-            elif self._lease_held and failure is not None:
-                # An error ended the task while it held the lease: the robot
-                # stops before the lease is released.
-                await self._bring_to_rest(f"the task ended with an error: {failure}")
+            elif self._lease_held and (failure is not None or getattr(self._gateway, "motion_locked", False)):
+                # An error ended the task, or a motion may still run (a cell
+                # abandoned it and the arms did not settle): the robot stops
+                # before the lease is released.
+                why = f"the task ended with an error: {failure}" if failure is not None else "the task ended with motion locked"
+                await self._bring_to_rest(why)
             await self._release_lease()
             await self._close()
         return self._finish(director_result, failure, refusal)

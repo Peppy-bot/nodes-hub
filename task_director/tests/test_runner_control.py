@@ -74,6 +74,7 @@ def make_run(tmp_path, gateway, worker=None) -> TaskRun:
     run = TaskRun(TaskSpec(task="move the cup", robot="alpha"), runs_root=tmp_path, fleet=FakeFleet(), provider=None, open_gateway=opener(gateway))
     run._gateway = gateway
     run._worker = worker
+    run._lease_held = True
     return run
 
 
