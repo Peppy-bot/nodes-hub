@@ -51,17 +51,15 @@ pub struct MeasuredSpeed {
 }
 
 impl MeasuredSpeed {
-    /// Takes `velocity`, measured at `timestamp`, and drops each older one
-    /// stamped more than [`SMOOTHING_NS`] before it.
+    /// Takes `velocity`, measured at `timestamp`, and keeps of the others
+    /// those stamped before it by at most [`SMOOTHING_NS`]: one stamped at or
+    /// after it, of a clock that ran back, goes too.
     fn take(&mut self, timestamp: SystemTime, velocity: PlanarTwist) {
-        let within = |earlier: SystemTime| {
+        self.history.retain(|(at, _)| {
             timestamp
-                .duration_since(earlier)
-                .map_or(true, |since| since.as_nanos() <= SMOOTHING_NS)
-        };
-        while self.history.front().is_some_and(|(at, _)| !within(*at)) {
-            self.history.pop_front();
-        }
+                .duration_since(*at)
+                .is_ok_and(|since| !since.is_zero() && since.as_nanos() <= SMOOTHING_NS)
+        });
         self.history.push_back((timestamp, velocity.linear_x()));
     }
 
@@ -258,6 +256,9 @@ impl Link {
         };
         self.taken += 1;
         self.newest = Some(received);
+        if started {
+            self.speed = MeasuredSpeed::default();
+        }
         self.speed.take(state.timestamp, state.velocity);
         if state.reports_an_ending() {
             self.reports.push_back(received);
@@ -477,5 +478,40 @@ pub(crate) mod tests {
         assert!((speed.m_s() - 0.5).abs() < 1e-12, "0 ms is kept");
         speed.take(at_ms(301), moving(-0.3, 0.4));
         assert!((speed.m_s() - 0.3).abs() < 1e-12, "0 ms is dropped");
+    }
+
+    // A drive_states stamped before the velocities kept, of a clock that ran
+    // back, keeps none of them, and one stamped as the newest replaces it.
+    #[test]
+    fn the_measured_speed_keeps_no_velocity_stamped_at_or_after_the_newest() {
+        let at_ms = |ms: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+        let moving = |x: f64| PlanarTwist::new(x, 0.0, 0.0).expect("a twist");
+        let mut speed = MeasuredSpeed::default();
+        speed.take(at_ms(1_000), moving(0.9));
+        speed.take(at_ms(1_100), moving(0.7));
+        speed.take(at_ms(200), moving(0.1));
+        assert!((speed.m_s() - 0.1).abs() < 1e-12, "the clock ran back");
+        speed.take(at_ms(200), moving(0.3));
+        assert!((speed.m_s() - 0.3).abs() < 1e-12, "the same stamp");
+    }
+
+    // A start of the odometry clears the measured speed: the velocities of
+    // the odometry before it count no more.
+    #[test]
+    fn a_start_of_the_odometry_clears_the_measured_speed() {
+        let moving = |start_s: u64, after_ms: u64, x: f64| DriveState {
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_millis(10_000 + after_ms),
+            velocity: PlanarTwist::new(x, 0.0, 0.0).expect("a twist"),
+            ..state(start_s, 10, 0.0, FollowState::Following)
+        };
+        let mut link = Link::default();
+        link.take(moving(5, 0, 0.8), 10);
+        link.take(moving(5, 50, 0.8), 10);
+        assert!((link.measured_speed_m_s() - 0.8).abs() < 1e-12);
+        link.take(moving(25, 100, 0.2), 30);
+        assert!(
+            (link.measured_speed_m_s() - 0.2).abs() < 1e-12,
+            "the new odometry's speed alone, 0.1 s after the old odometry's"
+        );
     }
 }
