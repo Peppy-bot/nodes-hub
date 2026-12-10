@@ -30,7 +30,7 @@ const BY: &str = "mcp_inst";
 
 /// What the line says above the status while the panel has no fleet listing.
 const NO_LISTING: &str =
-    "the panel has no fleet listing: it cannot tell whether the stack is halted";
+    "the panel has no fleet listing to tell whether the stack is halted: run peppy fleet list";
 
 /// Reads snapshots until the status line reads `line`.
 async fn status_until(ws: &mut helpers::WsClient, what: &str, line: &str) {

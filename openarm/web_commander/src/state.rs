@@ -24,7 +24,7 @@ use peppylib::messaging::ProducerRef;
 /// listing: from its start until its follow of the fleet gives one, and from
 /// each end of that follow until the next one gives one.
 const NO_LISTING_LINE: &str =
-    "the panel has no fleet listing: it cannot tell whether the stack is halted";
+    "the panel has no fleet listing to tell whether the stack is halted: run peppy fleet list";
 
 // The gripper axis is the unitless opening fraction (0 = closed, 1 = open);
 // this is only the startup default for the gripper target.
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(
             s.status_line(),
             format!(
-                "the panel has no fleet listing: it cannot tell whether the stack is halted\n{firing}"
+                "the panel has no fleet listing to tell whether the stack is halted: run peppy fleet list\n{firing}"
             ),
             "a new panel has no fleet listing"
         );

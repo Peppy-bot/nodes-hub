@@ -68,13 +68,15 @@ The status line shows the halt of the stack. The panel follows the fleet
 listing on its `fleet` target, robot_leases' `changes`, and while the stack is
 halted it shows `the stack is halted by <client> until peppy fleet clear-halt`
 on a line of its own above the status. The backbone holds the robot while the
-stack is halted: it ignores the panel's streamed setpoints and refuses each
-move with `halted`, which the status line shows as the move's failure. After
-`peppy fleet clear-halt` the halt line goes and the arms follow the panel
-again. While the panel has no fleet listing, from its start until the daemon
-answers and after it loses the follow until the daemon answers again, the line
-above the status says `the panel has no fleet listing: it cannot tell whether
-the stack is halted`.
+stack is halted and while the backbone has no fleet listing (`peppy fleet list`
+tells which): it ignores the panel's streamed setpoints and refuses its moves,
+each refusal showing on the status line as the move's failure, `halted`
+during a halt. Once the halt ends (`peppy fleet clear-halt`) and the backbone
+reads the fleet, the halt line goes and the arms follow the panel again. While
+the panel has no fleet listing, from its start until the daemon answers and
+after it loses the follow until the daemon answers again, the line above the
+status says `the panel has no fleet listing to tell whether the stack is
+halted: run peppy fleet list`.
 
 ## Build
 
@@ -147,6 +149,18 @@ Backbone isn't up or isn't healthy. Check `peppy stack list`, then
 A client halted the stack (`peppy fleet halt` is one), and the line names it.
 The backbone holds the arms until `peppy fleet clear-halt`; `peppy fleet list`
 shows the halt.
+
+**The arms hold while the status line shows no halt**
+The backbone holds the arms while the stack is halted and while the backbone
+has no fleet listing, and refuses each move then with `the backbone has no
+fleet listing: it holds the robot until the daemon answers`. `peppy fleet
+list` tells which: with the stack not halted, the backbone has no listing, and
+its hold ends once it reads the fleet.
+
+**The status line says the panel has no fleet listing**
+The panel cannot read the fleet from its daemon, so it cannot tell whether the
+stack is halted. `peppy fleet list` shows whether it is. The panel follows the
+fleet again a second after each loss, and the line goes at the first listing.
 
 **The status line says a move or gesture is still in flight**
 Each arm takes one discrete move at a time and one gesture plays at a time; wait
