@@ -121,6 +121,7 @@ use crate::recovery::{
     Direction, MotionStep, RECOVERIES, Recovery, SpinRequest, StraightDrive, StraightRequest, Turn,
 };
 use crate::room_map::MapRun;
+use crate::zones::{LatticeKeepout, StepZones, limited_speed};
 
 /// The frame a navigation runs in: odom, for a target in any frame but map,
 /// or map, on room_map's loaded map.
@@ -234,7 +235,8 @@ pub struct NavigationInputs<'a> {
     /// Where the newest drive_states places the robot frame.
     pub base: BasePose,
     pub velocity: PlanarTwist,
-    /// The grid of the floor's occupancy, in odom.
+    /// The grid of the floor's occupancy, in odom: for a goal in map, the
+    /// copy with the loaded map's keepout cells written in.
     pub grid: &'a CostGrid,
     pub footprint: &'a PaddedFootprint,
     /// Whether every sensor's reading went into the grid since its newest
@@ -242,6 +244,15 @@ pub struct NavigationInputs<'a> {
     pub read_since_clearing: bool,
     /// The plan that finished since the step before, if one did.
     pub plan: Option<PlanDone>,
+    /// What a goal in map reads of the loaded map's zones; none in odom.
+    pub zones: Option<StepZones>,
+}
+
+impl NavigationInputs<'_> {
+    /// The speed limit of the zones for a goal whose own speed is `speed`.
+    pub fn speed_limit(&self, speed: PositiveFinite) -> Option<PositiveFinite> {
+        limited_speed(self.zones.as_ref()?.speed_limit, speed)
+    }
 }
 
 /// What a navigation reports each step.
@@ -560,7 +571,8 @@ impl Navigation {
     /// grid of the floor in odom, with the newest readings, where the pose lies
     /// on it. For a navigation in map, a pose off `floor` is judged on the grid
     /// in map its plan ran on, which holds the map beyond the grid of the
-    /// floor.
+    /// floor, with `keepout`, the keepout filter of the newest zones, run over
+    /// it, as Nav2's ValidatePath reads the live global cost map.
     ///
     /// `blocked` is [`in_collision`] at a try's start and at a replan, as
     /// Nav2's ValidatePath checks the path left on the planner's global
@@ -572,9 +584,18 @@ impl Navigation {
         &mut self,
         base: BasePose,
         floor: &CostGrid,
+        keepout: Option<&LatticeKeepout>,
         blocked: fn(&CostGrid, Option<PlanarPose>) -> bool,
     ) -> Option<&Path> {
-        let map = self.path.as_ref()?.map_grid.clone();
+        let map = self
+            .path
+            .as_ref()?
+            .map_grid
+            .clone()
+            .map(|map| match keepout {
+                Some(keepout) => Arc::new(keepout.filtered(&map)),
+                None => map,
+            });
         self.kept_path_unless(base, |on_path| {
             let in_odom = base.to_odom(on_path);
             match map.as_deref() {
@@ -636,14 +657,18 @@ impl Navigation {
     /// [`Navigation::kept_path_judged`] keeps it with `blocked`.
     fn keeps_path(
         &mut self,
-        base: BasePose,
-        floor: &CostGrid,
+        inputs: &NavigationInputs,
         blocked: fn(&CostGrid, Option<PlanarPose>) -> bool,
     ) -> Option<Path> {
         if std::mem::take(&mut self.goals_changed) {
             return None;
         }
-        self.kept_path_judged(base, floor, blocked).cloned()
+        let keepout = inputs
+            .zones
+            .as_ref()
+            .and_then(|zones| zones.keepout.as_ref());
+        self.kept_path_judged(inputs.base, inputs.grid, keepout, blocked)
+            .cloned()
     }
 
     /// The replan due a planning period after `now_ns`.
@@ -686,7 +711,7 @@ impl Navigation {
     /// The start of a try at `inputs`: the path it keeps, followed at once,
     /// or a plan.
     fn start_try(&mut self, inputs: &NavigationInputs) -> Phase {
-        if let Some(path) = self.keeps_path(inputs.base, inputs.grid, in_collision) {
+        if let Some(path) = self.keeps_path(inputs, in_collision) {
             return self.follow(path, inputs);
         }
         Phase::Planning {
@@ -700,7 +725,7 @@ impl Navigation {
     /// clears: the path it keeps, followed from the next step on, or a plan
     /// on the readings after the clearing.
     fn start_try_after_clearing(&mut self, inputs: &NavigationInputs) -> Phase {
-        if let Some(path) = self.keeps_path(inputs.base, inputs.grid, off_grid) {
+        if let Some(path) = self.keeps_path(inputs, off_grid) {
             return Phase::FollowAfterClearing(path);
         }
         Phase::Planning {
@@ -1020,6 +1045,7 @@ impl Navigation {
             }
         };
         let base = inputs.base;
+        follower.set_speed_limit(inputs.speed_limit(self.request.follow.speed_m_s));
         let followed = follower
             .step(
                 base.in_odom,
@@ -1111,10 +1137,7 @@ impl Navigation {
         match replan {
             Replan::Due { due_ns } if inputs.now_ns < due_ns => Ok((Replan::Due { due_ns }, None)),
             Replan::Due { .. } => {
-                if self
-                    .keeps_path(inputs.base, inputs.grid, in_collision)
-                    .is_some()
-                {
+                if self.keeps_path(inputs, in_collision).is_some() {
                     return Ok((due, None));
                 }
                 let request = self.ask(inputs.base);
@@ -1306,6 +1329,7 @@ mod tests {
     ) -> NavigationStep {
         let footprint = base(1.0).padded_footprint;
         navigation.step(NavigationInputs {
+            zones: None,
             now_ns,
             base: BasePose::in_odometry(pose),
             velocity: PlanarTwist::ZERO,
@@ -2050,6 +2074,7 @@ mod tests {
             map_grid: None,
         };
         let at_goal = navigation.step(NavigationInputs {
+            zones: None,
             now_ns: STEP_NS,
             base: BasePose::in_odometry(goal()),
             velocity: PlanarTwist::new(0.1, 0.0, 0.0).unwrap(),
@@ -2086,6 +2111,7 @@ mod tests {
             step(&mut navigation, STEP_NS, &free, Some(path), true);
             navigation
                 .step(NavigationInputs {
+                    zones: None,
                     now_ns: replan_due_ns,
                     base: BasePose::in_odometry(pose),
                     velocity: PlanarTwist::ZERO,
@@ -2121,6 +2147,7 @@ mod tests {
         let plan_at_the_replan = |grid: &CostGrid| {
             let mut navigation = navigation();
             let inputs = |now_ns, in_run, plan| NavigationInputs {
+                zones: None,
                 now_ns,
                 base: base_at(in_run),
                 velocity: PlanarTwist::ZERO,
@@ -2726,6 +2753,7 @@ mod tests {
         );
         let footprint = base(1.0).padded_footprint;
         let followed = follow.step(&NavigationInputs {
+            zones: None,
             now_ns: 0,
             base: BasePose::in_odometry(along),
             velocity: PlanarTwist::ZERO,

@@ -8,7 +8,9 @@
 //! plan in map runs as Nav2's global cost map composes its layers: the loaded
 //! map's newest grid as the static layer, padded with unknown cells out to the
 //! extent its poses were admitted against, the grid of the floor's obstacles
-//! projected onto it, and the inflation, composed on the blocking thread. A
+//! projected onto it, and the inflation, composed on the blocking thread, then
+//! the keepout filter of the loaded map's zones over it, as Nav2's layered cost
+//! map runs its filters after its layers ([`crate::zones`]). A
 //! plan still running delays no step of the controller and the stop, and a
 //! step asks for no second plan while one runs.
 //!
@@ -31,12 +33,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use control_core::planar_pose::PlanarPose;
 use navigation_core::PaddedFootprint;
 use navigation_core::costmap::compose;
+use navigation_core::filters::keepout::KeepoutParams;
 use navigation_core::goals::Goals;
 use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
 use navigation_core::obstacles::ObstacleLayer;
 use navigation_core::path_geometry::calculate_path_length;
 use navigation_core::planner::{LegError, PlanError, PlannerParams, plan_through};
+use navigation_core::zones::Zone;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
@@ -45,6 +49,7 @@ use crate::failure::{FailureKind, NavigationKind};
 use crate::follow::MAP_FRAME;
 use crate::lockstep::{Report, Reporter};
 use crate::room_map::{MapGrid, PlanLattice};
+use crate::zones::LatticeKeepout;
 
 /// A path the planner found: its poses in the frame its navigation runs in,
 /// from the base's cell to the goal, at least one.
@@ -179,32 +184,42 @@ pub fn refusal_message(
     let from_the_base = refusal.leg == 0 && start.is_none();
     let at = |pose: PlanarPose| format!("at x {} m, y {} m in {frame}", pose.x(), pose.y());
     let in_map = frame == MAP_FRAME;
+    // A plan in map reads the loaded map's keepout zones too.
+    let (with, clear_of, around) = if in_map {
+        (
+            "an obstacle or a keepout zone",
+            "every obstacle and keepout zone",
+            "the obstacles and the keepout zones",
+        )
+    } else {
+        ("an obstacle", "every obstacle", "the obstacles")
+    };
     match refusal.error {
         PlanError::GoalOccupied(_) => format!(
-            "{to}, {}, stands in collision with an obstacle: send {to} clear of every obstacle",
+            "{to}, {}, stands in collision with {with}: send {to} clear of {clear_of}",
             at(refusal.to)
         ),
         PlanError::StartOccupied(_) if from_the_base => format!(
-            "the base, {}, stands in collision with an obstacle: move the base clear of every \
-             obstacle, then send the {sent} again",
+            "the base, {}, stands in collision with {with}: move the base clear of {clear_of}, \
+             then send the {sent} again",
             at(refusal.from)
         ),
         PlanError::StartOccupied(_) if refusal.leg == 0 => format!(
-            "start, {}, stands in collision with an obstacle: send a start clear of every \
-             obstacle, or leave start out to plan from the base",
+            "start, {}, stands in collision with {with}: send a start clear of {clear_of}, or \
+             leave start out to plan from the base",
             at(refusal.from)
         ),
         PlanError::StartOccupied(_) => format!(
-            "{from}, {}, stands in collision with an obstacle: send {from} clear of every obstacle",
+            "{from}, {}, stands in collision with {with}: send {from} clear of {clear_of}",
             at(refusal.from)
         ),
         PlanError::NoPath if from_the_base => format!(
-            "no path joins the base to {to} around the obstacles: send {to} where the base can \
-             reach it"
+            "no path joins the base to {to} around {around}: send {to} where the base can reach \
+             it"
         ),
         PlanError::NoPath => format!(
-            "no path joins {from} to {to} around the obstacles: send {to} where the base can \
-             reach it from {from}"
+            "no path joins {from} to {to} around {around}: send {to} where the base can reach it \
+             from {from}"
         ),
         PlanError::StartOffGrid(_) if from_the_base && in_map => format!(
             "the base, {}, lies outside the grid the plan ran on: move the base inside the loaded \
@@ -281,26 +296,51 @@ pub struct PlanRequest {
 /// The layers of a plan of a navigation in map: the lattice that holds the
 /// extent its goal was admitted against, the loaded map's newest grid as the
 /// static layer, none while it has no cell, the grid of the floor's obstacles
-/// projected onto the lattice, and the inflation.
+/// projected onto the lattice, the inflation, and the loaded map's zones with
+/// the keepout filter's override and where the robot frame's origin stands in
+/// map, which decides it.
 pub struct MapLayers {
     pub lattice: PlanLattice,
     pub map: Option<Arc<MapGrid>>,
     pub obstacles: ObstacleLayer,
     pub inflation: Inflation,
+    pub zones: Arc<[Zone]>,
+    pub keepout: KeepoutParams,
+    pub robot_in_map: [f64; 2],
+}
+
+/// A plan's grid in map: composed of its layers, and with the keepout filter
+/// run over it, the grid the planner reads.
+pub struct MapCosts {
+    pub composed: Arc<CostGrid>,
+    pub filtered: Arc<CostGrid>,
 }
 
 impl MapLayers {
     /// The cost grid of the layers, composed as Nav2's global cost map
-    /// composes a static, an obstacle and an inflation layer.
-    fn composed(&self) -> Result<CostGrid, String> {
+    /// composes a static, an obstacle and an inflation layer, and that grid
+    /// with the keepout filter of the zones run over it.
+    pub fn composed(&self) -> Result<MapCosts, String> {
         let saved = self
             .map
             .as_deref()
             .map(|map| self.lattice.static_layer(map))
             .transpose()
             .map_err(|e| format!("the loaded map's grid on the plan's grid: {e}"))?;
-        compose(saved.as_ref(), &self.obstacles, Some(&self.inflation))
-            .map_err(|e| format!("the plan's grid: {e}"))
+        let composed = compose(saved.as_ref(), &self.obstacles, Some(&self.inflation))
+            .map(Arc::new)
+            .map_err(|e| format!("the plan's grid: {e}"))?;
+        let keepout = LatticeKeepout::of(
+            self.keepout,
+            self.lattice.geometry,
+            &self.zones,
+            self.robot_in_map,
+        )?;
+        let filtered = match keepout {
+            Some(keepout) => Arc::new(keepout.filtered(&composed)),
+            None => Arc::clone(&composed),
+        };
+        Ok(MapCosts { composed, filtered })
     }
 }
 
@@ -328,19 +368,22 @@ pub enum PlanGrid {
 }
 
 impl PlanGrid {
-    /// The cost grid the planner reads, or why it gives none.
-    fn costs(self) -> Result<Arc<CostGrid>, String> {
+    /// The cost grid the planner reads, and for a plan in map the grid composed
+    /// of its layers before the keepout filter; or why it gives none.
+    pub(crate) fn costs(self) -> Result<(Arc<CostGrid>, Option<Arc<CostGrid>>), String> {
         match self {
-            Self::Floor(grid) => Ok(grid),
-            Self::Map(layers) => layers.composed().map(Arc::new),
+            Self::Floor(grid) => Ok((grid, None)),
+            Self::Map(layers) => layers
+                .composed()
+                .map(|costs| (costs.filtered, Some(costs.composed))),
         }
     }
 }
 
 /// A plan that finished: the number of its ask, what it found, and, for a
 /// plan of a navigation in map, the grid in map it ran on, composed of its
-/// layers, which judges the poses of the path it found off the grid of the
-/// floor.
+/// layers before the keepout filter, which, with the newest zones filtered
+/// over it, judges the poses of the path it found off the grid of the floor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanDone {
     pub id: u64,
@@ -416,8 +459,7 @@ pub(crate) fn planned(
     params: &PlannerParams,
     cancel: &PlanCancel,
 ) -> Outcome {
-    let in_map = matches!(grid, PlanGrid::Map(_));
-    let costs = match grid.costs() {
+    let (costs, map_grid) = match grid.costs() {
         Ok(costs) => costs,
         Err(why) => return Outcome::grid_not_built(why),
     };
@@ -433,10 +475,7 @@ pub(crate) fn planned(
             to: goals.poses()[leg],
         }),
     };
-    Outcome {
-        planned,
-        map_grid: in_map.then_some(costs),
-    }
+    Outcome { planned, map_grid }
 }
 
 /// The gate a gated planner waits at before each plan: each permit lets one
@@ -888,6 +927,8 @@ mod tests {
             columns: 80,
             rows: 60,
             cells,
+            keepout_zones: Vec::new(),
+            speed_zones: Vec::new(),
         };
         LoadedGrid::parse(message)
             .expect("a map's grid")
@@ -920,6 +961,9 @@ mod tests {
             map: Some(map),
             obstacles,
             inflation: base(1.0).inflation,
+            zones: Arc::from([]),
+            keepout: config().zones.keepout,
+            robot_in_map: [0.5, 0.5],
         };
         let mut planning = Planning::new(Planner::default(), config().planner);
         let across = PlanRequest {
@@ -1125,8 +1169,13 @@ mod tests {
         let occupied = refusal(PlanError::GoalOccupied(cell), 0, 2);
         assert_eq!(
             message(occupied, Poses, BASE, Goal, "map"),
-            "poses[2], at x 1.5 m, y 2 m in map, stands in collision with an obstacle: send \
-             poses[2] clear of every obstacle"
+            "poses[2], at x 1.5 m, y 2 m in map, stands in collision with an obstacle or a \
+             keepout zone: send poses[2] clear of every obstacle and keepout zone"
+        );
+        assert_eq!(
+            message(refusal(PlanError::NoPath, 1, 3), Poses, BASE, Goal, "map"),
+            "no path joins poses[2] to poses[3] around the obstacles and the keepout zones: send \
+             poses[3] where the base can reach it from poses[2]"
         );
         assert_eq!(
             message(occupied, Target, BASE, Goal, "odom"),

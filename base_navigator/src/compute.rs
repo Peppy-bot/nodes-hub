@@ -7,7 +7,7 @@
 //! [`Planner`], from the request's start, or with none from where the base
 //! stood at the drive_states of the acceptance, through the request's poses,
 //! on a copy of what the grid of the floor holds on the square centered on the
-//! base there. It moves nothing, and it changes neither the goal in flight nor
+//! base there, and in map with the loaded map's zones. It moves nothing, and it changes neither the goal in flight nor
 //! the grid.
 //!
 //! Before it answers, a request fails with `resource_unavailable` when the
@@ -33,9 +33,13 @@ use crate::actions::next_admitted;
 use crate::admission::{Admission, ComputeGoal, PoseName, PoseNames, Shared};
 use crate::clock;
 use crate::control::{self, RunPlacement, position_and_orientation};
+use crate::drive::RunFrame;
 use crate::failure::{FailureKind, NavigationFailure, NavigationKind, of_navigation};
 use crate::grid::waits_for_describe_base;
+use crate::link::DriveState;
+use crate::planning::PlanGrid;
 use crate::planning::{Outcome, PlanCancel, PlanEnds, Planned, Planner, Sent, refusal_message};
+use navigation_core::inflation::Inflation;
 
 /// The reason of a request that a newer one replaced in the pending slot.
 const REPLACED_WHILE_WAITING: &str =
@@ -209,6 +213,69 @@ fn ending(planned: Planned, start: Option<PoseName>, frame: &str, half_side_m: f
     failed(refusal.kind(), message)
 }
 
+/// What a plan of a request in `frame`, admitted at the drive_states `at`,
+/// runs on, for a base of `inflation`: where the base stands in `frame`, and
+/// the build of the plan's grid, run on the planner's thread, from a copy of
+/// what the grid of the floor holds on the square centered on the base, in
+/// map with the loaded map's layers and zones. `not_localized` while `frame`
+/// does not place the base, `attempt_failed` for a base its map cannot place
+/// and for a grid of the floor that gives no view around the base, and
+/// `resource_unavailable` while that grid waits for describe_base.
+pub(crate) fn request_plan_grid(
+    shared: &Shared,
+    frame: &RunFrame,
+    at: &DriveState,
+    inflation: Inflation,
+) -> std::result::Result<
+    (
+        PlanarPose,
+        impl FnOnce() -> std::result::Result<PlanGrid, String> + Send + 'static,
+    ),
+    NavigationFailure,
+> {
+    let placement = control::placement(
+        shared,
+        frame,
+        at.odometry_start,
+        clock::now_ns(&shared.clock),
+    )?;
+    let base_in_run = placement
+        .base_pose(at.pose)
+        .map_err(of_navigation)?
+        .in_run();
+    let seen = {
+        let mut slot = lock_ignoring_poison(&shared.grid);
+        let grid = slot.grid_mut().ok_or_else(|| {
+            NavigationFailure::new(
+                FailureKind::ResourceUnavailable.into(),
+                waits_for_describe_base(Sent::Request),
+            )
+        })?;
+        grid.seen_around([at.pose.x(), at.pose.y()]).map_err(|e| {
+            NavigationFailure::new(
+                FailureKind::AttemptFailed.into(),
+                format!("the grid of the floor: {e}"),
+            )
+        })?
+    };
+    let in_map = match placement {
+        RunPlacement::Odometry => None,
+        RunPlacement::Map { run, placed } => Some((run.clone(), placed)),
+    };
+    let (keepout, robot_in_odom) = (shared.config.zones.keepout, at.pose);
+    let grid = move || {
+        let placement = match &in_map {
+            None => RunPlacement::Odometry,
+            Some((run, placed)) => RunPlacement::Map {
+                run,
+                placed: placed.clone(),
+            },
+        };
+        placement.plan_grid(&seen, &inflation, keepout, robot_in_odom)
+    };
+    Ok((base_in_run, grid))
+}
+
 /// The ending of `goal`, planned by `planner`, its search ended once `cancel`
 /// is set: `not_localized` while the request's frame does not place the
 /// base, `attempt_failed` for a base its map cannot place and for a grid of
@@ -225,49 +292,14 @@ async fn planned_ending(
     cancel: &PlanCancel,
 ) -> Ending {
     let at = &goal.at.state;
-    let placement = match control::placement(
-        shared,
-        &goal.frame,
-        at.odometry_start,
-        clock::now_ns(&shared.clock),
-    ) {
-        Ok(placement) => placement,
-        Err(not_localized) => return Ending::Failed(not_localized),
-    };
-    let base_in_run = match placement.base_pose(at.pose) {
-        Ok(base) => base.in_run(),
-        Err(failure) => return Ending::Failed(of_navigation(failure)),
-    };
+    let (base_in_run, grid) =
+        match request_plan_grid(shared, &goal.frame, at, goal.base.inflation.clone()) {
+            Ok(planned) => planned,
+            Err(failure) => return Ending::Failed(failure),
+        };
     let (start, start_name) = goal
         .start
         .map_or((base_in_run, None), |start| (start, Some(PoseName::Start)));
-    let seen = {
-        let mut slot = lock_ignoring_poison(&shared.grid);
-        let Some(grid) = slot.grid_mut() else {
-            return failed(
-                FailureKind::ResourceUnavailable,
-                waits_for_describe_base(Sent::Request),
-            );
-        };
-        match grid.seen_around([at.pose.x(), at.pose.y()]) {
-            Ok(seen) => seen,
-            Err(e) => {
-                return failed(
-                    FailureKind::AttemptFailed,
-                    format!("the grid of the floor: {e}"),
-                );
-            }
-        }
-    };
-    let in_map = match placement {
-        RunPlacement::Odometry => None,
-        RunPlacement::Map { run, placed } => Some((run.clone(), placed)),
-    };
-    let inflation = goal.base.inflation.clone();
-    let grid = move || match in_map {
-        None => RunPlacement::Odometry.plan_grid(&seen, &inflation),
-        Some((run, placed)) => RunPlacement::Map { run: &run, placed }.plan_grid(&seen, &inflation),
-    };
     let ends = PlanEnds {
         start,
         goals: goal.goals.clone(),

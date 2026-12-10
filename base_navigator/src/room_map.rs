@@ -10,7 +10,11 @@
 //!   frame, with a cell off 0, 100 and 255, whose extent does not hold its cells, or with
 //!   cells and no extent, is dropped and logged, its reason kept until a grid reads, and
 //!   the grid before it stays.
-//!   The first grid of each load is logged.
+//!   The first grid of each load is logged. Its zones, each a polygon in map of 3
+//!   points or more inside the grid's closed extent, and a speed zone's speed
+//!   above 0, are the loaded map's ([`MapZones`]); a grid with no extent holds none.
+//!   Each grid whose zones differ from the zones of the grid before it is a new
+//!   generation of the zones.
 //! - map_poses: each map_poses in map is placed as it arrives ([`Estimate`]): the tree
 //!   gives the robot frame in odom at its timestamp, and `map_from_odom = map_pose ∘
 //!   odom_pose⁻¹` is the transform room_map publishes beside it. Each estimate records
@@ -53,6 +57,7 @@ use control_core::time::seconds;
 use frame_tree::Stamp;
 use navigation_core::grid::GridGeometry;
 use navigation_core::saved_grid::{MapExtent, SavedGrid, SavedGridError};
+use navigation_core::zones::{Zone, ZoneKind, ZonePolygon};
 use peppygen::consumed_services::room_map::get_map_state;
 use peppygen::consumed_topics::room_map::{map_grids, map_poses};
 use peppygen::{NodeRunner, ProducerRef};
@@ -93,12 +98,74 @@ pub struct MapLoad {
     pub loaded_at: SystemTime,
 }
 
-/// The newest map_grids the navigator took: the load it is of, and its grid of cells,
-/// none for a new map's grid before its mapping read a scan.
+/// The newest map_grids the navigator took: the load it is of, its grid of cells, none
+/// for a new map's grid before its mapping read a scan, and the loaded map's zones.
 #[derive(Debug)]
 pub struct LoadedGrid {
     pub load: MapLoad,
     pub grid: Option<Arc<MapGrid>>,
+    pub zones: Arc<[Zone]>,
+}
+
+/// The zones of one zone record of map_grids, `$zone`, with its polygon, `$kind`
+/// giving its kind: the zone, or why the grid is dropped.
+macro_rules! zone_of {
+    ($zone:expr, $kind:expr, $extent:expr) => {{
+        let zone = $zone;
+        let polygon = &zone.polygon;
+        if polygon.frame != MAP_FRAME {
+            return Err(format!(
+                "the zone {:?} is in the frame {:?}, where room_map gives the loaded map's \
+                 zones in {MAP_FRAME:?}",
+                zone.name, polygon.frame
+            ));
+        }
+        let points: Vec<[f64; 2]> = polygon
+            .points
+            .iter()
+            .map(|point| [point.position[0], point.position[1]])
+            .collect();
+        let polygon =
+            ZonePolygon::parse(&points).map_err(|e| format!("the zone {:?}: {e}", zone.name))?;
+        if let Some(point) = points.iter().find(|&&point| !$extent.contains(point)) {
+            return Err(format!(
+                "the zone {:?} reaches {point:?}, outside the grid's extent {:?}",
+                zone.name, $extent
+            ));
+        }
+        Zone {
+            name: zone.name.clone(),
+            kind: $kind,
+            polygon,
+        }
+    }};
+}
+
+/// The zones of `message`, keepout then speed, each in its order, inside `extent`, the
+/// grid's; or why the grid is dropped. A grid with no extent holds no zone.
+fn zones_of(
+    message: &map_grids::Message,
+    extent: Option<MapExtent>,
+) -> Result<Arc<[Zone]>, String> {
+    let Some(extent) = extent else {
+        if message.keepout_zones.is_empty() && message.speed_zones.is_empty() {
+            return Ok(Arc::from([]));
+        }
+        return Err(
+            "the grid has no extent and gives zones: room_map gives a map being built no zone"
+                .to_string(),
+        );
+    };
+    let mut zones = Vec::new();
+    for zone in &message.keepout_zones {
+        zones.push(zone_of!(zone, ZoneKind::Keepout, extent));
+    }
+    for zone in &message.speed_zones {
+        let max_speed_m_s = PositiveFinite::parse_field("max_speed_m_s", zone.max_speed_m_s)
+            .map_err(|e| format!("the zone {:?}: {e}", zone.name))?;
+        zones.push(zone_of!(zone, ZoneKind::Speed { max_speed_m_s }, extent));
+    }
+    Ok(zones.into())
 }
 
 impl LoadedGrid {
@@ -115,6 +182,12 @@ impl LoadedGrid {
             map_name: message.map_name.clone(),
             loaded_at: message.map_load_timestamp,
         };
+        let extent = message
+            .extent
+            .map(MapExtent::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let zones = zones_of(&message, extent)?;
         let grid = match message.extent {
             Some(extent) => Some(Arc::new(MapGrid::parse(extent, message)?)),
             None => {
@@ -122,7 +195,7 @@ impl LoadedGrid {
                 None
             }
         };
-        Ok(Self { load, grid })
+        Ok(Self { load, grid, zones })
     }
 }
 
@@ -397,13 +470,15 @@ impl Estimate {
     }
 }
 
-/// Where map stands in odom at a step of a navigation in map, and the map's newest grid,
-/// none while it has no cell.
+/// Where map stands in odom at a step of a navigation in map, the map's newest grid, none
+/// while it has no cell, and the newest grid's zones with their generation.
 #[derive(Clone, Debug)]
 pub struct MapPlacement {
     pub map_from_odom: PlanarPose,
     pub odom_from_map: PlanarPose,
     pub grid: Option<Arc<MapGrid>>,
+    pub zones: Arc<[Zone]>,
+    pub zone_generation: u64,
 }
 
 /// What the listeners hold.
@@ -411,6 +486,8 @@ pub struct MapPlacement {
 struct Held {
     /// The newest grid that read, none before the first.
     grid: Option<LoadedGrid>,
+    /// How many grids that read held zones other than those of the grid before them.
+    zone_generation: u64,
     /// Why the newest map_grids was dropped, while none read after it.
     grid_dropped: Option<String>,
     /// How many map_poses arrived.
@@ -520,6 +597,10 @@ impl RoomMap {
                 .inspect_err(|reason| held.grid_dropped = Some(reason.clone()))?;
             let first = (held.grid.as_ref().map(|grid| &grid.load) != Some(&taken.load))
                 .then(|| first_of_its_load(&taken));
+            let zones_before = held.grid.as_ref().map_or(&[][..], |grid| &grid.zones[..]);
+            if zones_before != &taken.zones[..] {
+                held.zone_generation += 1;
+            }
             held.grid = Some(taken);
             held.grid_dropped = None;
             first
@@ -643,6 +724,11 @@ impl RoomMap {
             map_from_odom: estimate.map_from_odom,
             odom_from_map: estimate.odom_from_map,
             grid: held.grid.as_ref().and_then(|grid| grid.grid.clone()),
+            zones: held
+                .grid
+                .as_ref()
+                .map_or_else(|| Arc::from([]), |grid| Arc::clone(&grid.zones)),
+            zone_generation: held.zone_generation,
         })
     }
 }
@@ -902,6 +988,8 @@ mod tests {
             columns: 4,
             rows: 3,
             cells,
+            keepout_zones: Vec::new(),
+            speed_zones: Vec::new(),
         }
     }
 
@@ -1159,6 +1247,190 @@ mod tests {
     // The first grid of a load names the map and its size, a later one nothing. A grid
     // in another frame, with a cell off 0, 100 and 255, whose extent does not hold its
     // cells, or with cells and no extent, is dropped, and the grid before it stays.
+    /// A keepout zone record of map_grids named `name` over `points` in `frame`.
+    fn keepout_record(
+        name: &str,
+        frame: &str,
+        points: &[[f64; 2]],
+    ) -> map_grids::MessageKeepoutZonesItem {
+        map_grids::MessageKeepoutZonesItem {
+            name: name.to_string(),
+            polygon: map_grids::MessageKeepoutZonesItemPolygon {
+                frame: frame.to_string(),
+                timestamp: None,
+                points: points
+                    .iter()
+                    .map(
+                        |&[x, y]| map_grids::MessageKeepoutZonesItemPolygonPointsItem {
+                            position: [x, y, 0.0],
+                        },
+                    )
+                    .collect(),
+            },
+        }
+    }
+
+    /// A speed zone record of map_grids over the triangle inside
+    /// [`grid_message`]'s extent, of `max_speed_m_s`.
+    fn speed_record(max_speed_m_s: f64) -> map_grids::MessageSpeedZonesItem {
+        map_grids::MessageSpeedZonesItem {
+            name: "slow".to_string(),
+            polygon: map_grids::MessageSpeedZonesItemPolygon {
+                frame: MAP_FRAME.to_string(),
+                timestamp: None,
+                points: [[-1.0, -1.0], [1.0, -1.0], [1.0, 0.5]]
+                    .iter()
+                    .map(
+                        |&[x, y]| map_grids::MessageSpeedZonesItemPolygonPointsItem {
+                            position: [x, y, 0.0],
+                        },
+                    )
+                    .collect(),
+            },
+            max_speed_m_s,
+        }
+    }
+
+    const TRIANGLE: [[f64; 2]; 3] = [[-1.0, -1.0], [0.0, -1.0], [0.0, 0.0]];
+
+    // A grid's zones are the loaded map's, keepout then speed, and a zone in
+    // another frame, of two points, reaching past the grid's closed extent, of
+    // a speed not above 0, or on a grid with no extent drops the grid, naming
+    // why; a point on the extent's far corner is inside.
+    #[test]
+    fn a_grids_zones_read_inside_its_extent() {
+        let zoned = map_grids::Message {
+            keepout_zones: vec![keepout_record(
+                "stairs",
+                MAP_FRAME,
+                &[[-1.0, -1.0], [1.0, 0.5], [0.0, 0.5]],
+            )],
+            speed_zones: vec![speed_record(0.2)],
+            ..grid_message("lab")
+        };
+        let taken = LoadedGrid::parse(zoned.clone()).expect("a zoned grid");
+        let kinds: Vec<(&str, ZoneKind)> = taken
+            .zones
+            .iter()
+            .map(|zone| (zone.name.as_str(), zone.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("stairs", ZoneKind::Keepout),
+                (
+                    "slow",
+                    ZoneKind::Speed {
+                        max_speed_m_s: PositiveFinite::parse(0.2).unwrap()
+                    }
+                )
+            ]
+        );
+        let refusals = [
+            (
+                map_grids::Message {
+                    keepout_zones: vec![keepout_record("odd", ODOMETRY_FRAME, &TRIANGLE)],
+                    ..grid_message("lab")
+                },
+                "\"odom\"",
+            ),
+            (
+                map_grids::Message {
+                    keepout_zones: vec![keepout_record("pair", MAP_FRAME, &TRIANGLE[..2])],
+                    ..grid_message("lab")
+                },
+                "at least 3 points",
+            ),
+            (
+                map_grids::Message {
+                    keepout_zones: vec![keepout_record(
+                        "far",
+                        MAP_FRAME,
+                        &[[-1.0, -1.0], [1.01, -1.0], [0.0, 0.0]],
+                    )],
+                    ..grid_message("lab")
+                },
+                "outside the grid's extent",
+            ),
+            (
+                map_grids::Message {
+                    speed_zones: vec![speed_record(0.0)],
+                    ..grid_message("lab")
+                },
+                "max_speed_m_s",
+            ),
+            (
+                map_grids::Message {
+                    keepout_zones: vec![keepout_record("early", MAP_FRAME, &TRIANGLE)],
+                    ..empty_grid_message("lab")
+                },
+                "gives zones",
+            ),
+        ];
+        for (message, words) in refusals {
+            let refused = LoadedGrid::parse(message).expect_err("a refusal");
+            assert!(refused.contains(words), "{words}: {refused}");
+        }
+    }
+
+    // A zone that reaches the extent's far corner, as room_map takes a point on
+    // the closed extent, is drawn on the plan's lattice, which holds the closed
+    // extent.
+    #[test]
+    fn a_zone_on_the_extents_far_corner_is_drawn_on_the_plans_lattice() {
+        let zoned = map_grids::Message {
+            keepout_zones: vec![keepout_record(
+                "corner",
+                MAP_FRAME,
+                &[[0.0, -1.0], [1.0, -1.0], [1.0, 0.5]],
+            )],
+            ..grid_message("lab")
+        };
+        let taken = LoadedGrid::parse(zoned).expect("a zoned grid");
+        let lattice = run("lab")
+            .plan_lattice(taken.grid.as_deref())
+            .expect("a lattice");
+        let mask = crate::zones::keepout_mask_on(lattice.geometry, &taken.zones)
+            .expect("the zone lies on the lattice");
+        assert!(
+            mask.values()
+                .contains(&navigation_core::mask::OccupancyValue::OCCUPIED),
+            "the zone covers a cell"
+        );
+    }
+
+    // Each grid whose zones differ from the zones of the grid before it is a
+    // new generation of the zones, and the placement of a step gives the
+    // newest grid's zones with their generation.
+    #[test]
+    fn a_grid_of_other_zones_is_a_new_generation() {
+        let room = RoomMap::default();
+        room.take_estimate(Ok(estimate("lab", 1, NOW_NS)));
+        let zoned = map_grids::Message {
+            keepout_zones: vec![keepout_record("stairs", MAP_FRAME, &TRIANGLE)],
+            ..grid_message("lab")
+        };
+        let generation = |room: &RoomMap| {
+            let placed = room
+                .place(&run("lab"), at(1), NOW_NS, TIMEOUT_NS)
+                .expect("a placement");
+            (placed.zone_generation, placed.zones.len())
+        };
+        room.take_grid(grid_message("lab")).expect("a grid");
+        assert_eq!(generation(&room), (0, 0));
+        room.take_grid(zoned.clone()).expect("a zoned grid");
+        assert_eq!(generation(&room), (1, 1));
+        room.take_grid(zoned).expect("the same zones");
+        assert_eq!(
+            generation(&room),
+            (1, 1),
+            "the same zones are no new generation"
+        );
+        room.take_grid(grid_message("lab"))
+            .expect("the zones removed");
+        assert_eq!(generation(&room), (2, 0));
+    }
+
     #[test]
     fn a_grid_that_does_not_read_keeps_the_grid_before_it() {
         let room = RoomMap::default();

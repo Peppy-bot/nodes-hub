@@ -437,6 +437,16 @@ impl PathGoal {
     }
 }
 
+/// A get_grid the checks admit: the frame of the goal whose grid it gives,
+/// map or odom, the base whose footprint that grid inflates around, and the
+/// newest drive_states when it was answered.
+#[derive(Debug)]
+pub struct GridRequest {
+    pub frame: RunFrame,
+    pub base: Arc<Base>,
+    pub at: Received,
+}
+
 /// A compute_path the checks admit: its start, when the request gives one,
 /// and its poses, in the frame they run in, that frame, the base it plans
 /// for, and the newest drive_states when it was accepted.
@@ -822,6 +832,38 @@ impl Admission {
             start: placed.start,
             goals: placed.goals,
             frame: placed.frame,
+            base,
+            at,
+        })
+    }
+
+    /// A get_grid, checked as base_navigation states: the read of describe_base
+    /// waited for as a goal waits for it; for the map frame, the checks of a
+    /// navigation in map ([`map_admission`]) with no pose; for any other frame,
+    /// the frame placed in odom by the robot's tree at the latest time,
+    /// refused with the lookup's kind.
+    pub fn get_grid(&self, frame: Option<&str>) -> Result<GridRequest, TargetFailure> {
+        let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
+        let mut reads = self.base_reads.clone();
+        let base = wait_for(reads.newest(self.shared.config.stop.source_timeout_ns()))
+            .map_err(navigation)?;
+        let frame = self.placer.frame_of(frame);
+        let run = if frame == MAP_FRAME {
+            RunFrame::Map(self.map_run(&[], Sent::Request)?)
+        } else {
+            let origin = Pose::parse([0.0; 3], [0.0, 0.0, 0.0, 1.0])
+                .and_then(|origin| Stamped::parse(frame, None, origin))
+                .map_err(|e| navigation(rejected(format!("frame {frame:?}: {e}"))))?;
+            self.placer
+                .place_in_now(&origin, &odometry_frame())
+                .map_err(|e| Unplaced::of(format!("frame {frame:?}"), &e))?;
+            RunFrame::Odometry
+        };
+        let at = lock_ignoring_poison(&self.shared.link)
+            .newest()
+            .expect("describe_base is read once drive_states arrived");
+        Ok(GridRequest {
+            frame: run,
             base,
             at,
         })

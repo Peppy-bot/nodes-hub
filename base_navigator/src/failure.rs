@@ -20,6 +20,7 @@ use peppygen::exposed_actions::base_navigation::{
     back_up, compute_path, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose,
     spin,
 };
+use peppygen::exposed_services::base_navigation::get_grid;
 
 /// A failure kind of every goal of base_navigation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +137,28 @@ impl From<NavigationKind> for compute_path::FailureKind {
             NavigationKind::StartInCollision => Self::StartInCollision,
             NavigationKind::NoPath => Self::NoPath,
             NavigationKind::NotLocalized => Self::NotLocalized,
+        }
+    }
+}
+
+impl From<NavigationKind> for get_grid::FailureKind {
+    fn from(kind: NavigationKind) -> Self {
+        match kind {
+            NavigationKind::Goal(FailureKind::Rejected) => Self::Rejected,
+            NavigationKind::Goal(FailureKind::PreconditionFailed) => Self::PreconditionFailed,
+            // get_grid declares no attempt_failed: a grid the navigator cannot
+            // build for it answers resource_unavailable, its message naming the
+            // cause.
+            NavigationKind::Goal(FailureKind::ResourceUnavailable | FailureKind::AttemptFailed) => {
+                Self::ResourceUnavailable
+            }
+            NavigationKind::NotLocalized => Self::NotLocalized,
+            NavigationKind::Goal(FailureKind::Timeout | FailureKind::Blocked)
+            | NavigationKind::Unreachable
+            | NavigationKind::StartInCollision
+            | NavigationKind::NoPath => {
+                unreachable!("a get_grid plans nothing and moves nothing: {kind:?}")
+            }
         }
     }
 }

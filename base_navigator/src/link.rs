@@ -5,7 +5,9 @@
 //! state in arrival order and keeps the newest with its arrival on the node's
 //! clock and the first state that reported the base not following since it
 //! last followed, and the states of the last drive_link window that reported
-//! an ending of a goal, so a goal reads each report once; [`run_listener`]
+//! an ending of a goal, so a goal reads each report once, and the base's
+//! measured speed, its velocity averaged over the drive_states of the newest
+//! 0.3 s as Nav2's odometry smoother averages it ([`MeasuredSpeed`]); [`run_listener`]
 //! feeds it and, when the odometry starts over, empties the grid of the floor
 //! and hands the new start to describe_base's reader, and reports each
 //! drive_states it took or dropped to a test rig's lockstep.
@@ -33,6 +35,51 @@ use crate::clock;
 use crate::follow::{ODOMETRY_FRAME, ROBOT_FRAME};
 use crate::grid::GridSlot;
 use crate::lockstep::{Report, Reporter};
+
+/// How far back (ns) from the newest drive_states the measured speed averages
+/// the velocities, as Nav2's speed filter's odometry smoother does
+/// (nav2_costmap_2d plugins/costmap_filters/speed_filter.cpp:143-144).
+const SMOOTHING_NS: u128 = 300_000_000;
+
+/// The velocities of the drive_states whose timestamps lie within
+/// [`SMOOTHING_NS`] of the newest one's, oldest first, as nav2_util's
+/// `OdomSmoother` keeps its history (src/odometry_utils.cpp:26-80).
+#[derive(Debug, Default)]
+pub struct MeasuredSpeed {
+    history: VecDeque<(SystemTime, PlanarTwist)>,
+}
+
+impl MeasuredSpeed {
+    /// Takes `velocity`, measured at `timestamp`, and drops each older one
+    /// stamped more than [`SMOOTHING_NS`] before it.
+    fn take(&mut self, timestamp: SystemTime, velocity: PlanarTwist) {
+        let within = |earlier: SystemTime| {
+            timestamp
+                .duration_since(earlier)
+                .map_or(true, |since| since.as_nanos() <= SMOOTHING_NS)
+        };
+        while self.history.front().is_some_and(|(at, _)| !within(*at)) {
+            self.history.pop_front();
+        }
+        self.history.push_back((timestamp, velocity));
+    }
+
+    /// The norm (m/s) of the linear velocity averaged over the velocities
+    /// kept, 0 before the first.
+    pub fn m_s(&self) -> f64 {
+        let count = self.history.len() as f64;
+        if count == 0.0 {
+            return 0.0;
+        }
+        let [x, y] = self
+            .history
+            .iter()
+            .fold([0.0, 0.0], |[x, y], (_, velocity)| {
+                [x + velocity.linear_x(), y + velocity.linear_y()]
+            });
+        (x / count).hypot(y / count)
+    }
+}
 
 /// The navigator's deadman on drive_states: the base counts silent once more
 /// than 0.5 s pass with no drive_states, on the node's clock, which refuses a
@@ -169,11 +216,17 @@ pub struct Link {
     /// The drive_states that reported an ending of a goal and arrived within
     /// the deadman's 0.5 s of the newest, oldest first.
     reports: VecDeque<Received>,
+    speed: MeasuredSpeed,
 }
 
 impl Link {
     pub fn newest(&self) -> Option<Received> {
         self.newest
+    }
+
+    /// The base's measured speed (m/s).
+    pub fn measured_speed_m_s(&self) -> f64 {
+        self.speed.m_s()
     }
 
     /// The reports of the drive_states taken after the one numbered `after`.
@@ -208,6 +261,7 @@ impl Link {
         };
         self.taken += 1;
         self.newest = Some(received);
+        self.speed.take(state.timestamp, state.velocity);
         if state.reports_an_ending() {
             self.reports.push_back(received);
         }
@@ -407,5 +461,26 @@ pub(crate) mod tests {
         ] {
             assert_eq!(Mode::parse(mode.as_str()), Some(mode));
         }
+    }
+
+    // The measured speed is the norm of the linear velocity averaged over the
+    // drive_states stamped within 0.3 s of the newest, as Nav2's odometry
+    // smoother keeps a velocity exactly 0.3 s older and drops one older still.
+    #[test]
+    fn the_measured_speed_averages_the_newest_three_tenths_of_a_second() {
+        let at_ms = |ms: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+        let moving = |x: f64, y: f64| PlanarTwist::new(x, y, 0.0).expect("a twist");
+        let mut speed = MeasuredSpeed::default();
+        assert_eq!(speed.m_s(), 0.0, "before the first drive_states");
+        speed.take(at_ms(0), moving(0.9, 0.0));
+        speed.take(at_ms(100), moving(0.3, 0.4));
+        assert!((speed.m_s() - 0.6_f64.hypot(0.2)).abs() < 1e-12);
+        speed.take(at_ms(300), moving(0.3, 0.4));
+        assert!(
+            (speed.m_s() - 0.5_f64.hypot(0.8 / 3.0)).abs() < 1e-12,
+            "0 ms is kept"
+        );
+        speed.take(at_ms(301), moving(0.3, 0.4));
+        assert!((speed.m_s() - 0.5).abs() < 1e-12, "0 ms is dropped");
     }
 }
