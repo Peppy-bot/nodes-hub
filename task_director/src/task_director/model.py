@@ -1,17 +1,25 @@
 """The Director's model provider.
 
-The Director speaks to one model through `ModelClient`. A provider turns the
+The Director speaks to one model through `ModelClient`. A client turns the
 Director's conversation (system text, messages in the Anthropic Messages shape,
-tool definitions) into one model turn and reports what it cost. Only the
-Anthropic provider exists; another provider implements the same `complete`.
+tool definitions) into one model turn and reports what it cost.
+
+`resolve_provider` reads the node's own environment, and nothing else, once:
+with OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY set, every model
+runs through that OpenAI-compatible API under its own name
+(`openai_compatible.OpenAICompatibleModel`); one of the two alone is an error
+that names both; else, with ANTHROPIC_API_KEY set, every model runs on the
+Anthropic Messages API (`AnthropicModel`); else there is no provider. The
+`Provider` holds the key: no key or base address is logged, in a message or in
+a repr.
 """
 
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
+from urllib.parse import urlsplit
 
 # USD per million tokens, for the cost estimate of a run record. Cache writes
 # cost 1.25 times the input rate and cache reads the rate below.
@@ -98,27 +106,23 @@ class ModelClient(Protocol):
 
 
 class AnthropicModel:
-    """Claude through the Anthropic Messages API.
+    """Claude through the Anthropic Messages API, with the key `api_key`.
 
-    The key is read from `api_key_env` in the trusted process only. The system
-    text is cached; the conversation is append-only, so each round reads the
-    previous rounds from the cache.
+    The system text is cached; the conversation is append-only, so each round
+    reads the previous rounds from the cache.
     """
 
     def __init__(
         self,
+        api_key: str,
         model: str = "claude-opus-5-5",
         *,
         effort: str = "high",
-        api_key_env: str = "STUDIO_CHAT_ANTHROPIC_API_KEY",
         timeout_s: float = 300.0,
         fallback: bool = True,
     ):
         import anthropic
 
-        api_key = os.environ.get(api_key_env) or os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            raise ModelError(f"no model API key: set {api_key_env} or ANTHROPIC_API_KEY in the Brain's environment")
         self.model = model
         self.effort = effort
         self.fallback = fallback
@@ -180,8 +184,59 @@ class AnthropicModel:
         )
 
 
-def make_model(provider: str, model: str, effort: str) -> ModelClient:
-    """The configured provider. Only `anthropic` is implemented."""
-    if provider == "anthropic":
-        return AnthropicModel(model=model, effort=effort)
-    raise ModelError(f"unknown model provider {provider!r}; available: anthropic")
+ANTHROPIC = "anthropic"
+OPENAI_COMPATIBLE = "openai_compatible"
+ANTHROPIC_KEY_VARIABLE = "ANTHROPIC_API_KEY"
+API_BASE_VARIABLE = "OPENAI_COMPATIBLE_API_BASE"
+API_KEY_VARIABLE = "OPENAI_COMPATIBLE_API_KEY"
+NO_PROVIDER = f"no model provider: set {ANTHROPIC_KEY_VARIABLE}, or {API_BASE_VARIABLE} and {API_KEY_VARIABLE}"
+
+
+@dataclass(frozen=True)
+class Provider:
+    """Where every model of the node runs: `name` is "anthropic" or
+    "openai_compatible", `base` the OpenAI-compatible API's base address
+    (empty for Anthropic). Neither the key nor the base, which can carry a
+    user and a password, is in the repr."""
+
+    name: str
+    key: str = field(repr=False)
+    base: str = field(default="", repr=False)
+
+    def make(self, model: str, effort: str) -> ModelClient:
+        """A client of `model`. `effort` applies to Anthropic; the
+        OpenAI-compatible API gets no effort (see OpenAICompatibleModel)."""
+        if self.name == ANTHROPIC:
+            return AnthropicModel(self.key, model, effort=effort)
+        # Imported here: openai_compatible imports this module's types.
+        from .openai_compatible import OpenAICompatibleModel
+
+        return OpenAICompatibleModel(self.base, self.key, model)
+
+
+def resolve_provider(environ: Mapping[str, str]) -> Provider | None:
+    """The provider `environ` names, or None when it names none. A value of
+    spaces counts as not set. A ModelError names what is wrong: one of the
+    OpenAI-compatible variables alone, or a base that is not an http:// or
+    https:// address with a host."""
+    base = environ.get(API_BASE_VARIABLE, "").strip()
+    key = environ.get(API_KEY_VARIABLE, "").strip()
+    if base or key:
+        if not (base and key):
+            raise ModelError(f"{API_BASE_VARIABLE} and {API_KEY_VARIABLE} go together: set both, or neither")
+        if not _is_http_address(base):
+            raise ModelError(f"{API_BASE_VARIABLE} must be an http:// or https:// address with a host, such as http://localhost:11434/v1")
+        return Provider(OPENAI_COMPATIBLE, key, base)
+    anthropic_key = environ.get(ANTHROPIC_KEY_VARIABLE, "").strip()
+    if anthropic_key:
+        return Provider(ANTHROPIC, anthropic_key)
+    return None
+
+
+def _is_http_address(base: str) -> bool:
+    try:
+        parts = urlsplit(base)
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        # urlsplit refuses a malformed address, such as an IPv6 host with no closing bracket.
+        return False
