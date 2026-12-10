@@ -136,6 +136,17 @@ async def test_a_refusal_before_the_run_writes_a_refused_record(tmp_path):
     assert kinds_of(run) == ["task_start", "task_end"]
 
 
+async def test_a_record_that_cannot_be_written_still_ends_the_waiters(tmp_path):
+    run, _, _, _ = make_run(tmp_path, [FINISH])
+    (run.run_dir / "result.json").mkdir()
+    waiter = asyncio.create_task(run.wait())
+    with pytest.raises(IsADirectoryError):
+        await run.refuse("task X of the director runs on robot alpha")
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert waiter.done() and waiter.result()["outcome"] == "refused"
+
+
 class SlowTakeFleet(FakeFleet):
     """A fleet whose take waits for `gate`; `entered` tells that it waits."""
 

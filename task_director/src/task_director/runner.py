@@ -662,16 +662,20 @@ class TaskRun:
         return self._finish(None, None, reason)
 
     def _finish(self, director_result: DirectorResult | None, failure: str | None, refusal: str | None) -> dict:
-        self.result = self._result(director_result, failure, refusal)
-        (self.run_dir / "result.json").write_text(json.dumps(self.result, indent=2, default=str))
-        self.session["status"] = "finished"
-        self.session["outcome"] = {key: self.result[key] for key in ("outcome", "reason", "summary", "evidence")}
-        self._write_session()
-        self._save_candidate_policy()
-        self.events.emit("task_end", **{key: self.result[key] for key in ("outcome", "reason", "summary", "wall_s")})
-        self.events.close()
-        self.status = "finished"
-        self._done.set()
+        """Set the result and write the record. `_done` is set even when the
+        record cannot be written, so that no waiter hangs."""
+        try:
+            self.result = self._result(director_result, failure, refusal)
+            (self.run_dir / "result.json").write_text(json.dumps(self.result, indent=2, default=str))
+            self.session["status"] = "finished"
+            self.session["outcome"] = {key: self.result[key] for key in ("outcome", "reason", "summary", "evidence")}
+            self._write_session()
+            self._save_candidate_policy()
+            self.events.emit("task_end", **{key: self.result[key] for key in ("outcome", "reason", "summary", "wall_s")})
+            self.events.close()
+        finally:
+            self.status = "finished"
+            self._done.set()
         return self.result
 
     def _save_candidate_policy(self) -> None:

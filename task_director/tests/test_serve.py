@@ -241,6 +241,50 @@ async def test_a_report_of_a_cell_is_feedback(tmp_path) -> None:
     assert [item["message"] for item in reports] == ["the left arm moves to the cup"]
 
 
+class BrokenFeedbackCtx(Ctx):
+    """A goal whose feedback never goes out."""
+
+    async def publish_feedback(self, **fields) -> None:
+        raise RuntimeError("the sender is gone")
+
+
+async def test_feedback_that_does_not_go_out_leaves_the_goal_to_end(tmp_path) -> None:
+    built, _ = service(tmp_path, progress_s=0.0)
+    ctx = BrokenFeedbackCtx(goal())
+    await built.serve_goal(ctx)
+    kind, fields = ctx.ended
+    assert kind == "completed" and fields["outcome"] == "success"
+
+
+async def test_an_error_in_the_goal_stops_its_task_and_fails_task_error(tmp_path) -> None:
+    built, parts = service(tmp_path, ["wait"])
+
+    async def broken_follow(ctx, run, job, events):
+        while (await events.get())["kind"] != "cell_end":
+            pass
+        raise RuntimeError("the follower broke")
+
+    built._follow = broken_follow
+    ctx = Ctx(goal())
+    await built.serve_goal(ctx)
+    kind, failure, message = ctx.ended
+    assert (kind, failure, message) == ("failed", "task_error", "RuntimeError: the follower broke")
+    (run,) = built.runs.values()
+    assert run.result["outcome"] == "cancelled" and "the goal failed: RuntimeError: the follower broke" in run.result["reason"]
+    assert parts.gateway.stopped and parts.fleet.held == {}
+
+
+async def test_an_error_before_the_task_starts_fails_task_error(tmp_path) -> None:
+    root = tmp_path / "not_a_directory"
+    root.write_text("")
+    built, parts = service(root)
+    ctx = Ctx(goal())
+    await built.serve_goal(ctx)
+    kind, failure, _ = ctx.ended
+    assert (kind, failure) == ("failed", "task_error")
+    assert built.runs == {} and parts.gateway.calls == []
+
+
 async def test_the_shutdown_stops_running_tasks(tmp_path) -> None:
     built, parts = service(tmp_path, ["wait"])
     ctx = Ctx(goal())

@@ -143,7 +143,24 @@ class TaskService:
         return next((run for run in self.runs.values() if run.spec.robot == robot and run.result is None), None)
 
     async def serve_goal(self, ctx: Any) -> None:
-        """Run the task of an accepted goal and end the goal."""
+        """Run the task of an accepted goal and end the goal. An unexpected
+        error stops the task and fails the goal `task_error`: it never
+        leaves this goal's asyncio task, whose exception no one reads."""
+        started: list[TaskRun] = []
+        try:
+            await self._serve_goal(ctx, started)
+        except Exception as error:
+            log.exception("the goal %s failed", ctx.goal_id())
+            reason = f"{type(error).__name__}: {error}"
+            try:
+                for run in started:
+                    run.stop_later(f"the goal failed: {reason}")
+                    await run.wait()
+                await ctx.fail(run_action.FailureKind.TASK_ERROR, reason)
+            except Exception:
+                log.exception("the goal %s could not end", ctx.goal_id())
+
+    async def _serve_goal(self, ctx: Any, started: list[TaskRun]) -> None:
         try:
             spec = goal_spec(ctx.request().data, self.defaults)
         except ValueError as error:
@@ -162,6 +179,7 @@ class TaskService:
         else:
             job = asyncio.create_task(run.run())
             watcher = asyncio.create_task(self._watch_cancel(ctx, run))
+        started.append(run)
         try:
             await self._follow(ctx, run, job, events)
         finally:
@@ -175,7 +193,7 @@ class TaskService:
             log.exception("task %s ended with an error", run.task_id)
             await ctx.fail(run_action.FailureKind.TASK_ERROR, f"{type(error).__name__}: {error}")
             return
-        await ctx.publish_feedback(task=run.task_id, event="task_ends", message=result["summary"], details=to_json(result))
+        await self._feedback(ctx, run, event="task_ends", message=result["summary"], details=to_json(result))
         await self._end_goal(ctx, run, result)
         log.info("task %s ended: %s", run.task_id, result["outcome"])
 
@@ -194,10 +212,18 @@ class TaskService:
             getter.cancel()
             if job in done:
                 break
-            await ctx.publish_feedback(task=run.task_id, event="progress", message=f"the task is {state_of(run)}", details=to_json(run.session))
+            await self._feedback(ctx, run, event="progress", message=f"the task is {state_of(run)}", details=to_json(run.session))
             last = time.monotonic()
         while not events.empty():
             await self._publish_event(ctx, run, events.get_nowait())
+
+    async def _feedback(self, ctx: Any, run: TaskRun, **fields: Any) -> None:
+        """One feedback of the goal; one that does not go out is logged, and
+        the task and its goal go on."""
+        try:
+            await ctx.publish_feedback(task=run.task_id, **fields)
+        except Exception as error:
+            log.warning("task %s: the feedback %s did not go out: %r", run.task_id, fields.get("event"), error)
 
     async def _publish_event(self, ctx: Any, run: TaskRun, event: dict) -> None:
         name = FEEDBACK_EVENTS.get(event["kind"])
@@ -212,7 +238,7 @@ class TaskService:
         else:
             message = str(event.get("reason", ""))
         details = "" if name in ("report", "stopping") else to_json(event)
-        await ctx.publish_feedback(task=run.task_id, event=name, message=message, details=details)
+        await self._feedback(ctx, run, event=name, message=message, details=details)
 
     async def _watch_cancel(self, ctx: Any, run: TaskRun) -> None:
         await ctx.cancel_signal()
