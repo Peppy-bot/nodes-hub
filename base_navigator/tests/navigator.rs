@@ -5911,14 +5911,20 @@ async fn a_waiting_compute_path_decides_the_override_where_the_base_stands_at_it
     rig.shutdown().await;
 }
 
-// base_navigation's zones: a goal in another frame holds no zone, so a
-// navigation in odom drives the robot frame's origin across the place of a
-// keepout zone of the loaded map to its goal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_navigation_in_odom_crosses_the_place_of_a_keepout_zone() {
+/// Steps a navigation to 2 m ahead of the base, its target in `frame`,
+/// across the place of a keepout zone of the loaded map to its goal, and
+/// asserts that the robot frame's origin crossed that place.
+async fn crosses_the_place_of_a_keepout_zone(name: &'static str, frame: &str) {
     let across = FakeZone::keepout("across", [0.4, 0.3], [1.6, 0.7]);
-    let (mut rig, _) = zoned_room("odom_crosses", vec![across.clone()]).await;
-    let handle = rig.send_stepping(&to([2.0, 0.0])).await;
+    let (mut rig, _) = zoned_room(name, vec![across.clone()]).await;
+    let ahead = GoalRequestData {
+        target: GoalTarget {
+            frame: Some(frame.to_string()),
+            ..in_odom(2.0, 0.0, 0.0)
+        },
+        ..goal(0.0, 0.0)
+    };
+    let handle = rig.send_stepping(&ahead).await;
     assert!(handle.accepted, "{:?}", handle.refusal);
     let mut crossed = false;
     rig.run_checking(|base| {
@@ -5928,6 +5934,114 @@ async fn a_navigation_in_odom_crosses_the_place_of_a_keepout_zone() {
     let result = outcome::navigate_to_pose::result_of(&handle).await;
     outcome::navigate_to_pose::completed(&result);
     assert!(crossed, "the robot frame's origin crossed the zone's place");
+    rig.shutdown().await;
+}
+
+// base_navigation's zones: a goal in another frame holds no zone, so a
+// navigation in odom drives the robot frame's origin across the place of a
+// keepout zone of the loaded map to its goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_in_odom_crosses_the_place_of_a_keepout_zone() {
+    crosses_the_place_of_a_keepout_zone("odom_crosses", ODOMETRY_FRAME).await;
+}
+
+// base_navigation's zones: a navigation whose target is in the robot frame,
+// placed in odom at its acceptance, holds no zone either, and crosses the
+// place of a keepout zone to its goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_in_the_robot_frame_crosses_the_place_of_a_keepout_zone() {
+    crosses_the_place_of_a_keepout_zone("robot_frame_crosses", ROBOT_FRAME).await;
+}
+
+/// A navigation through `poses` in map, within 0.1 m and 0.2 rad of the last.
+fn through_in_map(poses: &[PoseRecord]) -> navigate_through_poses::GoalRequestData {
+    navigate_through_poses::GoalRequestData {
+        frame: Some(MAP_FRAME.to_string()),
+        ..through(poses)
+    }
+}
+
+// base_navigation's zones: a navigate_through_poses in map whose later pose
+// lies in a keepout zone fails with unreachable before the base moves, while
+// the base stands outside every keepout zone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_through_poses_with_a_pose_in_a_keepout_zone_fails_unreachable() {
+    let (mut rig, _) = zoned_room("through_a_zone", vec![zone_on_the_goal()]).await;
+    let [x, y] = START_IN_MAP;
+    let poses = [
+        floor_pose(x, y + 1.0, FRAC_PI_2),
+        floor_pose(AHEAD_IN_MAP[0], AHEAD_IN_MAP[1], FRAC_PI_2),
+    ];
+    let handle = rig.send_through_stepping(&through_in_map(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    let failure = outcome::navigate_through_poses::failure(&result);
+    assert_eq!(
+        failure.kind,
+        navigate_through_poses::FailureKind::Unreachable,
+        "{failure:?}"
+    );
+    assert_names(&failure.message, &["poses[1]", "keepout zone"]);
+    assert_eq!(
+        rig.world.base.truth,
+        Planar::default(),
+        "the base never moved"
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's zones: the plan of a navigation through poses in map, as
+// compute_path gives it through the same poses, goes around a keepout zone
+// across the straight line between two poses, no pose of the path in the
+// zone, and reaches the last pose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_through_poses_in_map_goes_around_a_keepout_zone() {
+    let [x, y] = START_IN_MAP;
+    let across = FakeZone::keepout("across", [x - 0.4, y + 1.2], [x + 0.4, y + 1.6]);
+    let (mut rig, _) = zoned_room("plan_around_a_zone", vec![across.clone()]).await;
+    let poses = [
+        floor_pose(x, y + 0.8, FRAC_PI_2),
+        floor_pose(x, y + 2.4, FRAC_PI_2),
+    ];
+    let sent = rig.send_compute_stepping(&compute_in_map(&poses)).await;
+    assert!(sent.accepted, "{:?}", sent.refusal);
+    let result = outcome::compute_path::result_of(&sent).await;
+    let data = outcome::compute_path::completed(&result);
+    assert!(
+        data.poses
+            .iter()
+            .all(|pose| !across.holds([pose.position[0], pose.position[1]])),
+        "no pose of the path lies in the zone"
+    );
+    assert_eq!(last_position(data), [x, y + 2.4, 0.0]);
+    rig.shutdown().await;
+}
+
+// base_navigation's zones: a keepout zone removed while a map-frame
+// navigation runs frees its cells from the navigation's next plan. A zone
+// across the whole map between the base and its goal leaves no path, and the
+// navigation runs its recoveries; once map_grids carries the zone removed, the
+// next plan finds the path, and the base reaches the goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keepout_zone_removed_during_a_map_goal_frees_its_cells_from_its_next_plan() {
+    let wall = FakeZone::keepout("wall", [-2.9, 0.9], [6.9, 1.2]);
+    let (mut rig, map) = zoned_room("zone_removed_running", vec![wall]).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_feedback(|feedback| feedback.recoveries > 0)
+        .await;
+    publish_zones(&mut rig, &map.with_zones(Vec::new())).await;
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        AHEAD_IN_MAP,
+    );
     rig.shutdown().await;
 }
 

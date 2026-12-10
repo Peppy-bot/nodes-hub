@@ -273,19 +273,19 @@ lattice in map, as Nav2's vector object server fills a polygon: a cell is the zo
 center lies inside the outline; the lattice holds the closed extent, so a point on the extent's far
 edge stays on the mask.
 
-- A plan in map composes its layers, then runs the keepout filter over every cell, as Nav2's
-  layered cost map runs its filters after the inflation (nav2_costmap_2d
-  src/layered_costmap.cpp:203-250): a keepout cell takes the lethal cost where that cost is higher
-  than its own, or the lethal override cost while `keepout_filter.override_lethal_cost` holds and the
-  robot frame's origin stands in a keepout cell. So a goal in a zone fails `unreachable`, a base in
-  one `start_in_collision` with the override off, and with it on the base plans its way out.
+- A plan in map composes its layers, then runs the keepout filter over every cell, as Nav2's layered
+  cost map runs its filters after the inflation (nav2_costmap_2d src/layered_costmap.cpp:203-250): a
+  keepout cell takes the lethal cost where that cost is higher than its own, or the lethal override
+  cost while `keepout_filter.override_lethal_cost` holds and the robot frame's origin stands in a
+  keepout cell. So a goal in a zone fails `unreachable`, a base in one `start_in_collision` with the
+  override off, and with it on the base plans its way out.
 - A goal in map follows, turns and backs up on a copy of the grid of the floor with the keepout
   cells written in, each cell's center placed in map by the newest map_poses, as the keepout filter
   places a cost map in another frame (keepout_filter.cpp:274-276, :366-373). The copy, the override
   and the speed limit are rebuilt at a step when the grid of the floor changed (a reading, a
   recentering or a clearing), the zones' generation did or the plan's lattice did, as Nav2's filters
-  run at each update of their cost map. The grid of the floor itself, which the stop reads, holds no zone, and clear_grid
-  leaves the zones.
+  run at each update of their cost map. The grid of the floor itself, which the stop reads, holds no
+  zone, and clear_grid leaves the zones.
 - A kept path's poses past the grid of the floor are judged on the grid its plan composed, with the
   newest zones' keepout filter run over it, as Nav2's ValidatePath reads the live global cost map.
 - The speed filter gives the limit of the speed zone under the robot frame's origin, none outside
@@ -295,9 +295,9 @@ edge stays on the mask.
   navigation takes from its plans, as Nav2's filter takes each path its planner server publishes; a
   follow_path, which plans nothing, reads the limit under the origin. The measured speed is the
   magnitude of drive_states' linear velocity along x averaged over the drive_states of the newest
-  0.3 s, as Nav2's speed filter reads its odometry smoother. The controller's fastest forward speed is the limit, at most the
-  goal's own speed, as regulated pure pursuit's `setSpeedLimit` takes an absolute limit; the back-up
-  of a recovery keeps to the goal's max_speed_m_s alone.
+  0.3 s, as Nav2's speed filter reads its odometry smoother. The controller's fastest forward speed
+  is the limit, at most the goal's own speed, as regulated pure pursuit's `setSpeedLimit` takes an
+  absolute limit; the back-up of a recovery keeps to the goal's max_speed_m_s alone.
 
 A goal or a compute_path in odom or the robot frame, a spin, a drive_on_heading and a back_up hold
 no zone. The two filters' values, refused at the setup when out of range where Nav2 warns and
@@ -309,10 +309,10 @@ get_grid gives the cost grid a plan in its frame reads at the time of the answer
 node's clock with that time, as Nav2's GetCostmap stamps its cost map (src/costmap_2d_publisher.cpp:
 292-301). In `map`, after the checks of a navigation in map with no pose, the plan's lattice with
 the loaded map's cells, the grid of the floor's obstacles, the inflation and the keepout cells; in
-any other frame, placed in odom at the latest time or refused with the lookup's kind, the grid of the
-floor on the square centered on the base, as a compute_path in odom plans on it. The grid is built
-on the service's task, off the control loop. A grid the navigator cannot build gets an error reply
-with `attempt_failed`, the message naming the cause.
+any other frame, placed in odom at the latest time or refused with the lookup's kind, the grid of
+the floor on the square centered on the base, as a compute_path in odom plans on it. The grid is
+built on the service's task, off the control loop. A grid the navigator cannot build gets an error
+reply with `attempt_failed`, the message naming the cause.
 
 ### The moves
 
@@ -356,10 +356,12 @@ start gate and the order of its reports, the turns, the straight drives and the 
 the grid's marks, clearing and centering, the sensors' pairing and refusals, a depth frame and a
 scan placed by the tree (a scan swept while the base turns, clockwise and counterclockwise),
 describe_base's parse and wait, a map's grids and zones and their generations, the placement of
-map_poses and the causes of a step in map in order, the plan's lattice, the map checks of a goal over
-drawn map states, the filtered copy of the grid of the floor, its override and its rebuilds, the
-speed limit under the base and along the path ahead, the measured speed, and the filters' values
-refused at the setup.
+map_poses and the causes of a step in map in order, the plan's lattice, the map checks of a goal
+over drawn map states, the filtered copy of the grid of the floor, its override and its rebuilds,
+the speed limit under the base and along the path ahead, the measured speed, the stamps it keeps and
+its clearing at a start of the odometry, the kept path's map with the zones built once and only for
+a pose off the floor, get_grid's failure kinds and its costs cell for cell with the planner's, and
+the filters' values refused at the setup.
 
 The harness tests (`tests/navigator.rs`) boot the node in-process through `setup_with` on a
 simulated clock the test ticks, against a mock base of drive_link that commands each setpoint
@@ -394,14 +396,16 @@ running navigation and a robot stop, a second request that waits for the first p
 that replaces the waiting one, a cancel of the running one whose search ends at the cancel and that
 hands its turn on, its plan failures, its refusals and its endings before it answers; the poses a
 navigation through poses drops and counts, its failures naming a pose by its place, its retries and
-recoveries, its speed cap and its rest at the last pose alone, and the out-and-back route, out to
-a pose and back, where the base turns back short of the far pose as Nav2's path handler does; a
+recoveries, its speed cap and its rest at the last pose alone, and the out-and-back route, out to a
+pose and back, where the base turns back short of the far pose as Nav2's path handler does; a
 follow_path to its last pose, from the pose nearest the base, at the pose spacing and past it, into
 a box and from a base in collision, in map, and its endings; and each member's refusals of an empty
 list, a pose off the grid, a pose that is not finite and poses in map with no map loaded. For the
-zones they cover a goal in a keepout zone, a base in one with the override on and off, a zone added
-during a navigation and one removed, clear_grid that leaves them, a navigation in odom across a
-zone's place, a follow_path in map through a zone, a kept path the newest zones block past the grid
-of the floor, a speed zone's limit on the setpoints of a navigation and of a follow_path, the base
-slowed before a speed zone with the path lookahead on, and get_grid in map and in odom and its
-refusals.
+zones they cover a goal in a keepout zone, a navigation through poses with a pose in one and a plan
+through poses around one, a base in one with the override on and off, a zone added during a
+navigation, one removed during a navigation and one removed before a compute_path, clear_grid that
+leaves them, a navigation in odom and one in the robot frame across a zone's place, a follow_path in
+map through a zone, a kept path the newest zones block past the grid of the floor, a waiting
+compute_path that decides the override where the base stands at its plan, a speed zone's limit on
+the setpoints of a navigation and of a follow_path, the base slowed before a speed zone with the
+path lookahead on, and get_grid in map and in odom and its refusals.

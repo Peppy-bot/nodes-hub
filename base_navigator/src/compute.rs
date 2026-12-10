@@ -219,11 +219,12 @@ fn ending(planned: Planned, start: Option<PoseName>, frame: &str, half_side_m: f
 /// the build of the plan's grid, run on the planner's thread, from a copy of
 /// what the grid of the floor holds on the square centered on the base, in
 /// map with the loaded map's layers and zones, their override decided from
-/// where the newest drive_states of `at`'s odometry places the robot frame
-/// now, by the newest placement, as each plan decides it. `not_localized` while `frame`
-/// does not place the base, `attempt_failed` for a base its map cannot place
-/// and for a grid of the floor that gives no view around the base, and
-/// `resource_unavailable` while that grid waits for describe_base.
+/// where the newest drive_states of `at`'s odometry places the robot frame,
+/// placed in `frame` by the placement taken at this call, as each plan
+/// decides it. `not_localized` while `frame` does not place the base,
+/// `attempt_failed` for a base its map cannot place and for a grid of the
+/// floor that gives no view around the base, and `resource_unavailable` while
+/// that grid waits for describe_base.
 pub(crate) fn request_plan_grid(
     shared: &Shared,
     frame: &RunFrame,

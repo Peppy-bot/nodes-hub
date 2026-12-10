@@ -199,7 +199,7 @@ impl RunZones {
     /// written in, and what it reads of the zones. The filtered copy and the
     /// speed limit are rebuilt when the grid of the floor differs from the one
     /// of the newest rebuild, and when the masks are drawn again, at a new
-    /// generation of the zones.
+    /// generation of the zones or a new lattice.
     pub fn step(&mut self, inputs: &ZoneInputs) -> Result<(Arc<CostGrid>, StepZones), String> {
         let redrawn = self.draw_masks(inputs)?;
         let masks = self.masks.as_ref().expect("the masks are drawn");
