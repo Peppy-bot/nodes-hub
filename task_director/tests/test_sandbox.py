@@ -12,7 +12,6 @@ nothing changed on its side.
 import asyncio
 import json
 import os
-import socket
 import stat
 import subprocess
 import sys
@@ -564,7 +563,8 @@ async def test_the_memory_limit_stops_a_huge_allocation(tmp_path):
             worker,
             "import resource\n"
             "kept = 7\n"
-            "json.dumps([resource.getrlimit(getattr(resource, name)) for name in ('RLIMIT_AS', 'RLIMIT_FSIZE', 'RLIMIT_CORE')])",
+            "json.dumps([resource.getrlimit(limit)\n"
+            "            for limit in (resource.RLIMIT_AS, resource.RLIMIT_FSIZE, resource.RLIMIT_CORE)])",
         )
         assert limits == [[1024 * 1024 * 1024] * 2, [0, 0], [0, 0]]
         result = await worker.run_cell("huge = np.ones(2 * 1024**3, dtype=np.uint8)")

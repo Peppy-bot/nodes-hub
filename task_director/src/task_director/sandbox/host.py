@@ -56,7 +56,9 @@ WORKER_ENTRY = Path(__file__).resolve().with_name("worker.py")
 # The directories that hold the packages `task_director` and `brainlib`: the
 # venv's site-packages when they are installed, a checkout's `src` otherwise.
 PACKAGE_PARENTS = tuple(
-    dict.fromkeys(str(path) for path in (Path(__file__).resolve().parents[2], Path(brainlib.__file__).resolve().parents[1]))
+    dict.fromkeys(
+        str(path) for path in (Path(__file__).resolve().parents[2], Path(brainlib.__file__).resolve().parents[1])
+    )
 )
 
 # Error types of a cell that the host, not the cell, ended.
