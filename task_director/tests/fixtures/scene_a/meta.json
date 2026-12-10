@@ -1,0 +1,205 @@
+{
+ "robot": "alpha",
+ "chest_color": {
+  "header": {
+   "frame": "chest_optical_frame",
+   "timestamp": "1970-01-01T01:41:55.054000328Z",
+   "capture_index": 6115,
+   "align_mode": "depth_to_color"
+  },
+  "encoding": "mjpeg",
+  "width": 1280,
+  "height": 720
+ },
+ "chest_depth": {
+  "header": {
+   "frame": "chest_optical_frame",
+   "timestamp": "1970-01-01T01:41:55.054000328Z",
+   "capture_index": 6115,
+   "align_mode": "depth_to_color"
+  },
+  "encoding": "png",
+  "width": 640,
+  "height": 360
+ },
+ "chest_color_intrinsics": {
+  "width": 1280,
+  "height": 720,
+  "fx": 738.1093829685466,
+  "fy": 738.1093829685466,
+  "cx": 639.5,
+  "cy": 359.5,
+  "distortion_model": "none",
+  "distortion": []
+ },
+ "chest_depth_intrinsics": {
+  "width": 640,
+  "height": 360,
+  "fx": 369.0546914842733,
+  "fy": 369.0546914842733,
+  "cx": 319.5,
+  "cy": 179.5,
+  "distortion_model": "none",
+  "distortion": [],
+  "depth_model": "z",
+  "min_depth_m": 0.1,
+  "max_depth_m": 10.0,
+  "align_mode": "depth_to_color"
+ },
+ "chest_depth_info": {
+  "width": 640,
+  "height": 360,
+  "frames_per_second": 15,
+  "encoding": "z16",
+  "depth_unit": 0.0010000000474974513
+ },
+ "chest_T_base": {
+  "frame": "base_link",
+  "child_frame": "chest_optical_frame",
+  "position": [
+   0.0792,
+   0.0315,
+   0.7941
+  ],
+  "orientation": [
+   -0.6861026680693407,
+   0.6861026680728424,
+   -0.17106469204917477,
+   0.17106469204830171
+  ]
+ },
+ "wrist_left": {
+  "header": {
+   "frame": "wrist_left_optical_frame",
+   "timestamp": "1970-01-01T01:41:55.808000328Z",
+   "capture_index": 6117
+  },
+  "encoding": "mjpeg",
+  "width": 960,
+  "height": 600
+ },
+ "wrist_left_intrinsics": {
+  "width": 960,
+  "height": 600,
+  "fx": 461.95948914437486,
+  "fy": 461.95948914437486,
+  "cx": 479.5,
+  "cy": 299.5,
+  "distortion_model": "none",
+  "distortion": []
+ },
+ "wrist_left_T_base": {
+  "frame": "base_link",
+  "child_frame": "wrist_left_optical_frame",
+  "position": [
+   0.3391537601104541,
+   0.2833196693841591,
+   0.5907234107479717
+  ],
+  "orientation": [
+   -0.27540706053420927,
+   0.7575890090041278,
+   -0.28872872513678066,
+   0.516570970656443
+  ]
+ },
+ "wrist_right": {
+  "header": {
+   "frame": "wrist_right_optical_frame",
+   "timestamp": "1970-01-01T01:41:56.052000329Z",
+   "capture_index": 6116
+  },
+  "encoding": "mjpeg",
+  "width": 960,
+  "height": 600
+ },
+ "wrist_right_intrinsics": {
+  "width": 960,
+  "height": 600,
+  "fx": 461.95948914437486,
+  "fy": 461.95948914437486,
+  "cx": 479.5,
+  "cy": 299.5,
+  "distortion_model": "none",
+  "distortion": []
+ },
+ "wrist_right_T_base": {
+  "frame": "base_link",
+  "child_frame": "wrist_right_optical_frame",
+  "position": [
+   0.3391537778396019,
+   -0.28331983203095923,
+   0.5907236495770518
+  ],
+  "orientation": [
+   0.7575883338779485,
+   -0.27540931101036986,
+   0.5165700651296816,
+   -0.28872997002864753
+  ]
+ },
+ "limb_state": {
+  "frame": "base_link",
+  "timestamp": "1970-01-01T01:41:56.540000329Z",
+  "arm_names": [
+   "left_arm",
+   "right_arm"
+  ],
+  "joints_per_arm": [
+   7,
+   7
+  ],
+  "joint_positions": [
+   -0.1502420802778063,
+   -0.6803129534409688,
+   0.049952694529151076,
+   1.5501213636152258,
+   -3.5623080258698346e-06,
+   7.859557636312634e-05,
+   5.086970238528642e-05,
+   0.15024231193614157,
+   0.6803143166109784,
+   -0.049953052553255654,
+   1.5501213374379252,
+   3.5612197985689083e-06,
+   -7.865355378084169e-05,
+   -5.050874906295562e-05
+  ],
+  "grasp_points": [
+   {
+    "position": [
+     0.3996239028925832,
+     0.28306597063895267,
+     0.5663870737322207
+    ],
+    "orientation": [
+     0.2328487741677175,
+     0.6280724689488673,
+     0.23995116385065787,
+     0.7026591357719473
+    ]
+   },
+   {
+    "position": [
+     0.39962391564007105,
+     -0.2830660805959686,
+     0.5663872196007
+    ],
+    "orientation": [
+     -0.2328494148696299,
+     0.6280723237041164,
+     -0.23995145927651673,
+     0.7026589523964333
+    ]
+   }
+  ],
+  "gripper_names": [
+   "left_gripper",
+   "right_gripper"
+  ],
+  "gripper_openings": [
+   2.7244578895477027e-14,
+   0.0
+  ]
+ }
+}
