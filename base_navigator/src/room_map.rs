@@ -171,9 +171,9 @@ fn zones_of(
         .iter()
         .map(|zone| zone_of(outline_of!(zone), ZoneKind::Keepout, extent));
     let speed = message.speed_zones.iter().map(|zone| {
-        let max_speed_m_s = PositiveFinite::parse_field("max_speed_m_s", zone.max_speed_m_s)
+        let kind = ZoneKind::speed(zone.max_speed_m_s)
             .map_err(|e| format!("the zone {:?}: {e}", zone.name))?;
-        zone_of(outline_of!(zone), ZoneKind::Speed { max_speed_m_s }, extent)
+        zone_of(outline_of!(zone), kind, extent)
     });
     keepout.chain(speed).collect()
 }
