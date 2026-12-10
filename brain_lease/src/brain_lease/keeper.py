@@ -151,10 +151,33 @@ class LeaseKeeper:
         for robot in list(self.held):
             self._ended(robot, f"the lease goal of the node ended: {cause}")
 
-    def lease_ended(self, robot: str, cause: str) -> None:
-        """The daemon ended the lease of `robot` (a halt, a new launch)."""
-        if robot in self.held:
+    async def lease_ended(self, robot: str, cause: str) -> None:
+        """The daemon ended a lease of `robot` (a halt, a new launch, a
+        release of the node). The event comes on the feedback of the goal,
+        apart from the replies, so the end of a lease that the node released
+        can come after a new hold of the robot: the node ends the lease that
+        it holds only when the fleet listing no longer gives it, or when the
+        daemon gives no listing."""
+        async with self._lock:
+            if robot not in self.held:
+                return
+            try:
+                listing = await self.port.listing()
+            except (Refused, Unanswered):
+                listing = None
+            if listing is not None and self._listed(listing, robot):
+                return
             self._ended(robot, cause)
+
+    def _listed(self, listing: dict, robot: str) -> bool:
+        """Whether the fleet listing gives a lease of `robot` held by this
+        node."""
+        return any(
+            lease.get("robot") == robot
+            and lease.get("holder") == self.instance
+            and lease.get("holder_core_node") == self.core_node
+            for lease in listing.get("leases", [])
+        )
 
     def _ended(self, robot: str, cause: str) -> None:
         lease = self.held.pop(robot)

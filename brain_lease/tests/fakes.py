@@ -7,6 +7,7 @@ from brain_lease.keeper import Refused, Unanswered
 
 ME = "brain_lease_inst"
 OTHER = "workflow_director_inst"
+CORE_NODE = "cn-test"
 
 
 class FakeDaemon:
@@ -18,6 +19,9 @@ class FakeDaemon:
         self.silent = False
         self.refuse_open: str | None = None
         self.calls: list[tuple] = []
+        # The `lease_end` events of the `lease` goal that the daemon sent and
+        # the test has not handed to the keeper yet: (robot, cause).
+        self.lease_ends: list[tuple[str, str]] = []
 
     def port(self, holder: str = ME) -> "FakePort":
         return FakePort(self, holder)
@@ -46,6 +50,9 @@ class FakeDaemon:
         if lease is None or lease[0] != holder:
             raise Refused("not_leased", f"`{holder}` holds no lease of robot `{robot}`")
         del self.leases[robot]
+        # The daemon tells the holder about its own release too, on the
+        # feedback of its goal, apart from the reply.
+        self.lease_ends.append((robot, f"`{holder}` on `{CORE_NODE}` released it"))
 
     def halt(self, by: str) -> None:
         self.halted_by = by
@@ -81,7 +88,7 @@ class FakePort:
             "halted_by": self.daemon.halted_by or "",
             "robots": sorted(self.daemon.robots),
             "leases": [
-                {"robot": robot, "holder": holder, "name": name, "open": is_open}
+                {"robot": robot, "holder": holder, "holder_core_node": CORE_NODE, "name": name, "open": is_open}
                 for robot, (holder, name, is_open) in sorted(self.daemon.leases.items())
             ],
         }

@@ -4,7 +4,8 @@ daemon target `fleet`.
 
 From its start the node keeps one `lease` goal of `robot_leases:v1` running.
 Its feedback gives the end of each lease of the node, which the keeper
-records. When the goal ends, the daemon has ended every lease of the node:
+records unless the fleet listing still gives the lease (the late end of a
+lease that the node released before a new hold). When the goal ends, the daemon has ended every lease of the node:
 the keeper records that too, and the node starts a new goal as soon as the
 daemon answers. While the daemon still ends the last goal of this process, it
 refuses a new one with `precondition_failed`, and the node asks again after
@@ -148,7 +149,7 @@ async def _read_until_end(handle, keeper: LeaseKeeper) -> str:
             return repr(error)
         if event.event == "lease_end":
             log(f"the lease of robot `{event.robot}` ended: {event.cause}")
-            keeper.lease_ended(event.robot, event.cause)
+            await keeper.lease_ended(event.robot, event.cause)
 
 
 def _log_once(last: str, message: str) -> str:

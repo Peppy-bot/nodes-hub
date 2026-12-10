@@ -144,7 +144,7 @@ async def test_a_halt_ends_the_lease_and_a_release_reports_the_cause():
     keeper = keeper_of(daemon)
     await keeper.hold("alpha", "t1")
     daemon.halt("the operator")
-    keeper.lease_ended("alpha", "the stack is halted (by the operator)")
+    await keeper.lease_ended("alpha", "the stack is halted (by the operator)")
     assert keeper.held == {}
     released = await keeper.release("alpha", "t1")
     assert released == {"robot": "alpha", "released": False, "reason": "the stack is halted (by the operator)"}
@@ -199,7 +199,9 @@ async def test_status_reports_the_holder_the_leases_and_the_fleet():
     assert status["holder"] == {"instance": ME, "core_node": "cn-test"}
     assert status["goal"] == GOAL_HOLDING
     assert status["held"]["alpha"]["name"] == "t1" and status["held"]["alpha"]["open"] is True
-    assert status["fleet"]["leases"] == [{"robot": "alpha", "holder": ME, "name": "t1", "open": True}]
+    assert status["fleet"]["leases"] == [
+        {"robot": "alpha", "holder": ME, "holder_core_node": "cn-test", "name": "t1", "open": True}
+    ]
     daemon.silent = True
     status = await keeper.status()
     assert "fleet" not in status and "timeout" in status["fleet_error"]
@@ -258,7 +260,7 @@ async def test_a_renewal_of_a_lease_that_ended_says_how_and_takes_nothing():
     keeper, _ = keeper_with_clock(daemon)
     await keeper.hold("alpha", "t1", ttl_s=10)
     daemon.halt("the operator")
-    keeper.lease_ended("alpha", "the stack is halted (by the operator)")
+    await keeper.lease_ended("alpha", "the stack is halted (by the operator)")
     daemon.halted_by = None
     calls = len(daemon.calls)
     with pytest.raises(HoldError) as refused:
@@ -282,3 +284,61 @@ async def test_a_bad_time_to_live_is_a_bad_request(ttl_s):
     with pytest.raises(HoldError) as refused:
         await keeper.hold("alpha", "t1", ttl_s=ttl_s)
     assert refused.value.status == 400
+
+
+async def first_lease_released_by_a_release(daemon: FakeDaemon, keeper: LeaseKeeper, clock: Clock) -> None:
+    await keeper.hold("alpha", "t1", ttl_s=10)
+    await keeper.release("alpha", "t1")
+
+
+async def first_lease_released_by_its_expiry(daemon: FakeDaemon, keeper: LeaseKeeper, clock: Clock) -> None:
+    await keeper.hold("alpha", "t1", ttl_s=10)
+    clock.now += 10
+    assert await keeper.expire_due() == ["alpha"]
+
+
+async def first_lease_released_after_a_refused_open(daemon: FakeDaemon, keeper: LeaseKeeper, clock: Clock) -> None:
+    daemon.refuse_open = "rejected"
+    with pytest.raises(HoldError):
+        await keeper.hold("alpha", "t1", ttl_s=10)
+    daemon.refuse_open = None
+
+
+@pytest.mark.parametrize(
+    "release_first_lease",
+    [first_lease_released_by_a_release, first_lease_released_by_its_expiry, first_lease_released_after_a_refused_open],
+)
+async def test_the_late_lease_end_of_a_release_of_the_node_keeps_the_next_hold(release_first_lease):
+    daemon = FakeDaemon()
+    keeper, clock = keeper_with_clock(daemon)
+    await release_first_lease(daemon, keeper, clock)
+    assert keeper.held == {} and len(daemon.lease_ends) == 1
+    # A new task holds the robot before the end of the first lease arrives.
+    await keeper.hold("alpha", "t2", ttl_s=10)
+    late = daemon.lease_ends.pop()
+    await keeper.lease_ended(*late)
+    assert keeper.held["alpha"].name == "t2"
+    renewed = await keeper.renew("alpha", "t2")
+    assert renewed.name == "t2" and daemon.leases["alpha"] == [ME, "t2", True]
+    # A real end of the new lease still ends it.
+    daemon.halt("the operator")
+    await keeper.lease_ended("alpha", "the stack is halted (by the operator)")
+    assert keeper.held == {}
+    assert keeper.endings["alpha"].cause == "the stack is halted (by the operator)"
+
+
+async def test_a_lease_end_ends_the_lease_when_the_daemon_gives_no_listing():
+    daemon = FakeDaemon()
+    keeper = keeper_of(daemon)
+    await keeper.hold("alpha", "t1")
+    daemon.silent = True
+    await keeper.lease_ended("alpha", "the stack is halted (by the operator)")
+    assert keeper.held == {}
+    assert keeper.endings["alpha"].cause == "the stack is halted (by the operator)"
+
+
+async def test_a_lease_end_of_a_robot_not_held_asks_nothing():
+    daemon = FakeDaemon()
+    keeper = keeper_of(daemon)
+    await keeper.lease_ended("alpha", "`brain_lease_inst` on `cn-test` released it")
+    assert daemon.calls == [] and keeper.held == {}
