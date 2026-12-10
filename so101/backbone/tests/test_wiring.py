@@ -8,13 +8,13 @@ import math
 import re
 import time
 
+import peppygen
 import pytest
 import robot_description_py
 from conftest import (
     CLOSE,
     FAR,
     FAR_SHORT_BY_MORE_THAN,
-    FIRST_REVISION,
     HALTED,
     HALTER,
     MAX_JOINT_ACCELERATION_RAD_S2,
@@ -25,10 +25,15 @@ from conftest import (
     STOP_ANSWER_TIMEOUT_S,
     TREE_TOLERANCE,
     assert_rectangle_inside_reach,
-    fleet_change,
     joint_path_goal,
     path_result_joints,
     place_in_robot_frame,
+)
+from control_core_py_testing.fleet import (
+    MoveAsk,
+    ScriptedFleet,
+    serve_fleet_changes,
+    serve_fleet_check_move,
 )
 from control_core_py.geometry import (
     angle_shortest_path,
@@ -56,8 +61,6 @@ from peppygen.fixtures.exposed_actions.limb_motion import (
 )
 from peppygen.fixtures.exposed_actions.postures import move_to_home as move_to_home_fx
 from peppygen.fixtures.exposed_actions.postures import move_to_ready as move_to_ready_fx
-from peppygen.consumed_actions.fleet import changes as changes_prod
-from peppygen.consumed_services.fleet import check_move as check_move_prod
 from peppygen.consumed_services.transform_lookup import lookup_transform
 from peppygen.exposed_services.limb_motion import check_arm_move as check_arm_move_prod
 from peppygen.exposed_services.robot_stop import stop as robot_stop_prod
@@ -132,12 +135,14 @@ def make_parameters(**overrides) -> Parameters:
     return Parameters(**{**base, **overrides})
 
 
+# The robot that the initializer of the tests names, and their fleet lists.
+ROBOT = "so101_under_test"
+
+
 async def answer_identity(h, model):
     """Answers the node's request for who the robot is with `model`."""
     responder = await h.mocks.deps.robot_identity.get_identity.next_request(TIMEOUT_S)
-    await responder.respond(
-        GetIdentityResponseData(robot="so101_under_test", model=model, core_node="harness")
-    )
+    await responder.respond(GetIdentityResponseData(robot=ROBOT, model=model, core_node="harness"))
 
 
 async def answer_description(h, digest):
@@ -249,58 +254,14 @@ async def serve_tree(h, tree: BaseTree) -> None:
         await responder.respond(answer)
 
 
-class Fleet:
-    """The daemon's side of the node's fleet, through the harness's mock of
-    the target `fleet`: the `changes` goal the node follows, the changes it
-    gives, each at the revision after the last, and its answers to the
-    node's check_move."""
-
-    def __init__(self, h):
-        self._h = h
-        self._mock = h.mocks.deps.fleet
-        # The goal of the node's follow, once accepted.
-        self.follow = None
-        # The revision of the last change given.
-        self.revision = 0
-
-    async def listed(self, revision: int = FIRST_REVISION, halted_by: str | None = None):
-        """Accept the node's next `changes` goal, and give its listing at
-        `revision` of a stack that `halted_by` halted, or that is not halted
-        for None."""
-        self.follow = await (await self._mock.changes.next_goal(TIMEOUT_S)).accept()
-        self.revision = revision
-        await self.follow.publish_feedback(fleet_change("listing", revision, halted_by))
-
-    async def changed(self, change: str, halted_by: str | None = None):
-        """Give `change` at the next revision, the stack after it halted by
-        `halted_by`, or not halted for None."""
-        self.revision += 1
-        await self.follow.publish_feedback(fleet_change(change, self.revision, halted_by))
-
-    async def halt(self):
-        await self.changed("halt_start", HALTER)
-
-    async def clear_halt(self):
-        await self.changed("halt_end")
-
-    async def end_follow(self):
-        """End the goal of the node's follow, as a daemon that stops ends it."""
-        await self.follow.fail(changes_prod.FailureKind.RESOURCE_UNAVAILABLE, "the daemon stops")
-
-    async def answers_check(self, revision: int, failure_kind: str | None = None):
-        """Answer the node's next check_move, which asks about the robot of
-        its own instance: at `revision`, refused with `failure_kind`, or a
-        yes for None."""
-        request, responder = await self._mock.check_move.next_request(TIMEOUT_S)
-        assert (request.instance, request.robot) == (self._h.instance_id, None)
-        refusal = (
-            None
-            if failure_kind is None
-            else check_move_prod.ResponseDataRefusal(
-                failure_kind=failure_kind, message=f"refused with {failure_kind}"
-            )
-        )
-        await responder.respond(check_move_prod.ResponseData(refusal=refusal, revision=revision))
+def serve_fleet(h, fleet: ScriptedFleet) -> list[asyncio.Task]:
+    """Serve `fleet` on the harness's mock of the target `fleet`: the node's
+    follows of `changes` and its check_move. Gives the tasks that serve."""
+    mock = h.mocks.deps.fleet
+    return [
+        serve_fleet_changes(peppygen, mock.changes, fleet),
+        serve_fleet_check_move(peppygen, mock.check_move, fleet),
+    ]
 
 
 async def serving(h) -> None:
@@ -336,21 +297,26 @@ async def booted(parameters=None, tree=None, **options):
 
 
 @contextlib.asynccontextmanager
-async def started_on_fleet(
-    parameters=None,
-    tree=None,
-    revision: int = FIRST_REVISION,
-    halted_by: str | None = None,
-    **options,
-):
-    """The node booted as `booted` boots it, and the daemon's side of its
-    fleet, a Fleet, once the node serves: the fleet listing at `revision`
-    of a stack that `halted_by` halted, or that is not halted for None."""
+async def started_on_fleet(parameters=None, tree=None, fleet=None, **options):
+    """The node booted as `booted` boots it, its daemon serving `fleet`, a
+    ScriptedFleet of ROBOT with no halt and no lease unless given, once the
+    node serves on its first listing of it."""
+    fleet = fleet if fleet is not None else ScriptedFleet(ROBOT)
     async with booted(parameters, tree, **options) as h:
-        fleet = Fleet(h)
-        await fleet.listed(revision, halted_by)
-        await serving(h)
-        yield h, fleet
+        servers = serve_fleet(h, fleet)
+        try:
+            await serving(h)
+            yield h, fleet
+        finally:
+            for server in servers:
+                server.cancel()
+
+
+def halted_fleet() -> ScriptedFleet:
+    """A ScriptedFleet of ROBOT whose stack HALTER halted."""
+    fleet = ScriptedFleet(ROBOT)
+    fleet.halt(HALTER)
+    return fleet
 
 
 @contextlib.asynccontextmanager
@@ -2045,6 +2011,15 @@ async def a_tick_of_the_control_loop(h) -> None:
     assert answer.stopped == []
 
 
+async def commanded_where_it_stands(h) -> None:
+    """Return once the node commands the arm at MEASURED, where it stands;
+    TimeoutError past TIMEOUT_S while it commands it elsewhere."""
+    await asyncio.wait_for(
+        next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(MEASURED)),
+        TIMEOUT_S,
+    )
+
+
 async def relayed_arm_state(h, positions) -> None:
     """Return once the node relays the follower's arm state at `positions`:
     from then on it measures the arm there, while the feeder publishes
@@ -2113,42 +2088,34 @@ async def test_a_halt_ends_a_planned_move_and_commands_the_arm_where_it_stands()
                 h, lambda positions: positions != pytest.approx(MEASURED, abs=0.01)
             )
 
-            await fleet.halt()
+            fleet.halt(HALTER)
 
             result = await slow.get_result(TIMEOUT_S)
             assert result.status == move_arm_joints_fx.ResultStatus.CANCELLED
             assert result.cancel_reason == HALTED
-            await next_arm_setpoint_where(
-                h, lambda positions: positions == pytest.approx(MEASURED)
-            )
+            await commanded_where_it_stands(h)
         finally:
             feeder.cancel()
 
 
 async def test_a_halt_the_daemon_confirms_refuses_goals_and_plan_checks_with_halted():
-    async with started_on_fleet(halted_by=HALTER) as (h, fleet):
+    async with started_on_fleet(fleet=halted_fleet()) as (h, fleet):
         feeder = await feeding_measured(h)
         try:
-            goal = asyncio.ensure_future(
-                move_arm_joints_fx.send_goal(h, joints_goal_data(MEASURED), TIMEOUT_S)
-            )
-            await fleet.answers_check(FIRST_REVISION, "halted")
-            refused = await goal
+            refused = await move_arm_joints_fx.send_goal(h, joints_goal_data(MEASURED), TIMEOUT_S)
             assert (refused.refusal.kind, refused.refusal.message) == (
                 move_arm_joints_fx.FailureKind.HALTED,
                 HALTED,
             )
-
-            check = asyncio.ensure_future(
-                check_arm_move_fx.poll(h, plan_check_of_measured_pose(), TIMEOUT_S)
-            )
-            await fleet.answers_check(FIRST_REVISION, "halted")
             with pytest.raises(check_arm_move_fx.Failure) as raised:
-                await check
+                await check_arm_move_fx.poll(h, plan_check_of_measured_pose(), TIMEOUT_S)
             assert (raised.value.kind, raised.value.message) == (
                 check_arm_move_fx.FailureKind.HALTED,
                 HALTED,
             )
+            # The node asked the daemon before each refusal, about the robot
+            # of its own instance.
+            assert fleet.asked() == [MoveAsk(h.instance_id, None)] * 2
         finally:
             feeder.cancel()
 
@@ -2160,11 +2127,11 @@ async def test_a_halt_holds_the_arm_against_its_leader_and_the_clear_lets_it_lea
         try:
             await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(LED))
 
-            await fleet.halt()
+            fleet.halt(HALTER)
 
             # The arm, which the leader led, is commanded where it stands,
             # and the control loop runs on while the leader streams.
-            await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(MEASURED))
+            await commanded_where_it_stands(h)
             await a_tick_of_the_control_loop(h)
             # Something pushes the arm, and the node measures it there before
             # the clear.
@@ -2172,7 +2139,7 @@ async def test_a_halt_holds_the_arm_against_its_leader_and_the_clear_lets_it_lea
             feeder = await feeding_measured(h, positions=PUSHED)
             await relayed_arm_state(h, PUSHED)
 
-            await fleet.clear_halt()
+            fleet.clear_halt()
 
             # The command after the hold steps toward the leader from where
             # the arm measures at the clear: the leader led the arm nowhere
@@ -2193,15 +2160,14 @@ async def test_a_halt_holds_the_arm_against_its_leader_and_the_clear_lets_it_lea
 
 
 async def test_a_goal_checked_after_a_clear_the_node_has_not_heard_goes_through():
-    async with started_on_fleet(halted_by=HALTER) as (h, fleet):
+    async with started_on_fleet(fleet=halted_fleet()) as (h, fleet):
         feeder = await feeding_measured(h)
         try:
-            goal = asyncio.ensure_future(
-                move_arm_joints_fx.send_goal(h, joints_goal_data(MEASURED), TIMEOUT_S)
-            )
-            # The daemon reads the stack clear at the revision of the clear.
-            await fleet.answers_check(FIRST_REVISION + 1)
-            admitted = await goal
+            # The stack is cleared, and the feed keeps the clear from the
+            # node.
+            fleet.hold_feed()
+            fleet.clear_halt()
+            admitted = await move_arm_joints_fx.send_goal(h, joints_goal_data(MEASURED), TIMEOUT_S)
             assert admitted.accepted
             result = await admitted.get_result(TIMEOUT_S)
             assert result.status == move_arm_joints_fx.ResultStatus.COMPLETED
@@ -2214,28 +2180,21 @@ async def test_a_lease_holders_goal_after_a_clear_the_node_has_not_heard_runs_to
 ):
     # follower_never_stale keeps a pause of the event loop from failing the
     # move on a stale follower.
-    async with started_on_fleet(halted_by=HALTER) as (h, fleet):
+    async with started_on_fleet(fleet=halted_fleet()) as (h, fleet):
         async with obedient_follower(h, MEASURED, 0.0):
-            goal = asyncio.ensure_future(
-                move_arm_joints_fx.send_goal(
-                    h, joints_goal_data(LED, duration_s=1.0), TIMEOUT_S
-                )
+            # The stack is cleared and a lease holder takes the robot, and
+            # the feed keeps both from the node. The daemon refuses the
+            # backbone, which holds no lease, with `leased`.
+            fleet.hold_feed()
+            fleet.clear_halt()
+            fleet.start_lease("director_inst", "tidy the table")
+            admitted = await move_arm_joints_fx.send_goal(
+                h, joints_goal_data(LED, duration_s=1.0), TIMEOUT_S
             )
-            # A robot joins while the stack is halted, the stack is cleared,
-            # and a lease holder takes the robot: three changes the node has
-            # not heard. The daemon refuses the backbone, which holds no
-            # lease, with `leased` at the revision of the take.
-            leased = FIRST_REVISION + 3
-            await fleet.answers_check(leased, "leased")
-            admitted = await goal
             assert admitted.accepted
 
-            # The follow gives the changes late, the join with the stack
-            # halted: none of them ends the move.
-            await fleet.changed("join", HALTER)
-            await fleet.changed("halt_end")
-            await fleet.changed("lease_start")
-            assert fleet.revision == leased
+            # The follow gives the changes late: none of them ends the move.
+            fleet.release_feed()
 
             result = await admitted.get_result(TIMEOUT_S)
             assert result.status == move_arm_joints_fx.ResultStatus.COMPLETED
@@ -2245,20 +2204,26 @@ async def test_setup_returns_on_a_silent_fleet_and_the_node_serves_from_its_firs
     # That the node serves no move and follows no leader before the listing
     # is ordered by the event loop alone in the tests of the start of the
     # servers (test_fleet) and of a new coordinator (test_coordinator).
+    fleet = ScriptedFleet(ROBOT)
+    fleet.silence()
     async with booted() as h:
-        await asyncio.wait_for(setup_returned(h), TIMEOUT_S)
-        # The daemon takes the node's follow and gives no listing yet.
-        follow = await (await h.mocks.deps.fleet.changes.next_goal(TIMEOUT_S)).accept()
+        servers = serve_fleet(h, fleet)
         feeder = await feeding_measured(h)
         streamer = asyncio.create_task(_stream_leader_target(h, LED, []))
         try:
-            await follow.publish_feedback(fleet_change("listing", FIRST_REVISION, None))
+            # The daemon took the node's follow and gives it nothing.
+            await asyncio.wait_for(fleet.followed(1), TIMEOUT_S)
+            await asyncio.wait_for(setup_returned(h), TIMEOUT_S)
+
+            # The daemon answers again: the silent follow ends as lost, and
+            # the node's next follow lists the fleet.
+            fleet.answer_again()
 
             await serving(h)
             await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(LED))
         finally:
-            streamer.cancel()
-            feeder.cancel()
+            for task in (streamer, feeder, *servers):
+                task.cancel()
 
 
 async def test_a_lost_feed_holds_the_robot_and_refuses_with_resource_unavailable():
@@ -2268,9 +2233,12 @@ async def test_a_lost_feed_holds_the_robot_and_refuses_with_resource_unavailable
         try:
             await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(LED))
 
-            await fleet.end_follow()
+            # The daemon falls silent and loses the node's follow: each
+            # follow of the node from here on gets nothing.
+            fleet.silence()
+            fleet.lose_follow()
 
-            await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(MEASURED))
+            await commanded_where_it_stands(h)
             grip = await move_gripper_fx.send_goal(h, gripper_goal_data(0.5), TIMEOUT_S)
             assert (grip.refusal.kind, grip.refusal.message) == (
                 move_gripper_fx.FailureKind.RESOURCE_UNAVAILABLE,
@@ -2283,30 +2251,29 @@ async def test_a_lost_feed_holds_the_robot_and_refuses_with_resource_unavailable
                 NO_LISTING,
             )
             # The node refuses with no listing without asking the daemon.
-            assert h.mocks.deps.fleet.check_move.captured() == []
+            assert fleet.asked() == []
         finally:
             streamer.cancel()
             feeder.cancel()
 
 
 async def test_a_refollow_starts_at_its_listing():
-    async with started_on_fleet(revision=5) as (h, fleet):
+    async with started_on_fleet() as (h, fleet):
         feeder = await feeding_measured(h)
         streamer = asyncio.create_task(_stream_leader_target(h, LED, []))
         try:
             await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(LED))
-            await fleet.end_follow()
-            await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(MEASURED))
+            fleet.lose_follow()
+            await commanded_where_it_stands(h)
 
-            # The node follows again, and the daemon, restarted, lists the
-            # fleet at an earlier revision than the last the node heard.
-            await fleet.listed(FIRST_REVISION)
+            # The node follows again, and the listing of that follow ends the
+            # hold: the arm follows its leader again.
+            await asyncio.wait_for(fleet.followed(2), TIMEOUT_S)
             await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(LED))
 
-            # A halt after that listing counts, at a revision the node
-            # heard before the listing.
-            await fleet.halt()
-            await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(MEASURED))
+            # The changes after that listing count.
+            fleet.halt(HALTER)
+            await commanded_where_it_stands(h)
         finally:
             streamer.cancel()
             feeder.cancel()
@@ -2327,7 +2294,7 @@ async def test_a_halt_leaves_the_gripper_where_it_is_commanded():
             assert close.accepted
             await asyncio.wait_for(h.mocks.pairings.gripper.gripper_setpoints.next(), TIMEOUT_S)
 
-            await fleet.halt()
+            fleet.halt(HALTER)
 
             result = await close.get_result(TIMEOUT_S)
             assert result.status == move_gripper_fx.ResultStatus.CANCELLED
@@ -2337,11 +2304,10 @@ async def test_a_halt_leaves_the_gripper_where_it_is_commanded():
 
             # A goal after a clear the node has not heard opens the jaws from
             # where they stand.
-            reopen = asyncio.ensure_future(
-                move_gripper_fx.send_goal(h, gripper_goal_data(0.9), TIMEOUT_S)
-            )
-            await fleet.answers_check(fleet.revision + 1)
-            assert (await reopen).accepted
+            fleet.hold_feed()
+            fleet.clear_halt()
+            reopen = await move_gripper_fx.send_goal(h, gripper_goal_data(0.9), TIMEOUT_S)
+            assert reopen.accepted
             # Every opening before the first of the reopening is one the
             # close commanded, below where the jaws stand: the halt commanded
             # the gripper nothing.
