@@ -23,7 +23,7 @@ pub(crate) mod bases;
 mod limits;
 mod stream;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 #[cfg(test)]
 mod trace_tests;
 

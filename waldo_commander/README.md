@@ -37,7 +37,12 @@ waldo_commander leads the robot that target names.
   driving the robot, it asks `check_move` and stops the robot first, as the
   headset's grips join (and a hand whose targets come back during its
   release burst drives again only where a hand joins at once). The lease
-  goes back once the release burst of every hand on that robot ended. A take
+  goes back once the release burst of every hand on that robot ended. A lease
+  end heard while a take runs, before its stop answers (a stack reset during
+  the take's stop), drives nothing at that answer. After a take of the lease,
+  `check_move` confirms the lease with the daemon: a refusal lets go of the
+  robot, and a yes keeps the hold. Under another client's open lease, what
+  waits joins through `check_move` and a stop, as a hand joins there. A take
   or a join that is refused, gets no answer within 2 s, or whose stop fails
   sends nothing to that robot, and the hand's targets toward it count for
   nothing until they pause for 0.1 s; the next target takes again.

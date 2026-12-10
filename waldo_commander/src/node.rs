@@ -33,7 +33,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::claims::Claims;
 use crate::fleet::{self, Calls};
-use crate::leases::{Effect, Event, Leases, Want, with_want};
+use crate::leases::{Ask, Effect, Event, Leases, Want, with_want};
 use crate::robots::{Hand, PairedRobot, Slot, paired_robots};
 use crate::stick::bases::Count;
 use crate::stick::{OfferedBase, Stick};
@@ -314,7 +314,7 @@ async fn drain(
             measured.insert(peer, pose);
         }
         while let Ok(event) = heard.try_recv() {
-            step(&mut leases, &mut claims, &mut stick, &calls, event);
+            run_calls(&calls, step(&mut leases, &mut claims, &mut stick, event));
         }
         while let Ok(arrival) = arrivals.try_recv() {
             claims.receive(arrival);
@@ -357,12 +357,9 @@ async fn drain(
         claims.prune(now);
         sends.keep_only(|key| claims.holds(key));
         let wanted = wanted_by_both(claims.wanted(), stick.wanted());
-        step(
-            &mut leases,
-            &mut claims,
-            &mut stick,
+        run_calls(
             &calls,
-            Event::Wanted(wanted),
+            step(&mut leases, &mut claims, &mut stick, Event::Wanted(wanted)),
         );
         let offering = offer(&paired_now, &stick, stick_now_ns, &leases, &claims);
         if offered.as_ref() != Some(&offering) {
@@ -404,32 +401,46 @@ fn wanted_by_both(
     })
 }
 
-/// Steps `leases` at `event` and runs each of its effects: a call or a retry
-/// on `calls`, and an admission, a refusal or a let-go on the claims of the
-/// hands and of the stick on its robot, the last two logged.
-fn step(leases: &mut Leases, claims: &mut Claims, stick: &mut Stick, calls: &Calls, event: Event) {
-    for effect in leases.step(event) {
-        match effect {
-            Effect::Call {
-                robot,
-                call,
-                request,
-            } => calls.run(robot, call, request),
-            Effect::StartRetry { robot, timer } => calls.retry(robot, timer),
+/// Steps `leases` at `event` and hands each admission, refusal and let-go
+/// to the claims of the hands and of the stick on its robot, the last two
+/// logged: gives the calls and the retries the leases ask for.
+fn step(leases: &mut Leases, claims: &mut Claims, stick: &mut Stick, event: Event) -> Vec<Ask> {
+    leases
+        .step(event)
+        .into_iter()
+        .filter_map(|effect| match effect {
             Effect::Admit { robot } => {
                 claims.admit(&robot);
                 stick.admit(&robot);
+                None
             }
             Effect::Refuse { robot, why } => {
                 tracing::info!("{NODE}: does not drive {robot}: {why}");
                 claims.refuse(&robot, &why, &leases.view(&robot));
                 stick.refuse(&robot, &why);
+                None
             }
             Effect::LetGo { robot, why } => {
                 tracing::info!("{NODE}: lets go of {robot}: {why}");
                 claims.let_go(&robot, &why, &leases.view(&robot));
                 stick.let_go(&robot, &why);
+                None
             }
+            Effect::Ask(ask) => Some(ask),
+        })
+        .collect()
+}
+
+/// Runs each call and each retry of `asks` on `calls`.
+fn run_calls(calls: &Calls, asks: Vec<Ask>) {
+    for ask in asks {
+        match ask {
+            Ask::Call {
+                robot,
+                call,
+                request,
+            } => calls.run(robot, call, request),
+            Ask::StartRetry { robot, timer } => calls.retry(robot, timer),
         }
     }
 }
@@ -836,6 +847,117 @@ mod tests {
         );
         let before_the_clock = offer(&[], &stick, None, &leases, &Claims::default());
         assert_eq!(before_the_clock[0].base, None);
+    }
+
+    // A stack reset that ends the lease the stick took while the stick's stop
+    // runs: the stick streams nothing, the lease end is confirmed, and the
+    // daemon's refusal lets go of alpha, which changes the base's count.
+    #[test]
+    fn a_reset_during_the_sticks_stop_streams_nothing_and_changes_the_count() {
+        use control_core::drive_link::FollowState;
+
+        use crate::leases::testing::the_call;
+        use crate::leases::{Checked, Holder, Listing, Outcome, Request};
+        use crate::stick::testing::{differential, member, states};
+
+        let mut leases = Leases::new(Holder {
+            instance: "waldo_commander_inst".into(),
+            core_node: "cn-1".into(),
+        });
+        let mut claims = Claims::default();
+        let mut stick = Stick::default();
+        let alpha = member("alpha");
+        let listing = |revision| Listing {
+            revision,
+            robots: ["alpha".to_owned()].into(),
+            leases: BTreeMap::new(),
+            halted_by: None,
+        };
+        let mut step_on = |leases: &mut Leases, stick: &mut Stick, event| -> Vec<Effect> {
+            step(leases, &mut claims, stick, event)
+                .into_iter()
+                .map(Effect::Ask)
+                .collect()
+        };
+        step_on(
+            &mut leases,
+            &mut stick,
+            Event::GoalsStarted { generation: 1 },
+        );
+        step_on(&mut leases, &mut stick, Event::Listing(listing(1)));
+        stick.follow_pairs(std::slice::from_ref(&alpha));
+        stick
+            .report(
+                &alpha.info,
+                &states(FollowState::Following, &differential()),
+                0,
+            )
+            .unwrap();
+        let count = stick.offered("alpha", 0).unwrap().count;
+        let forward = Deflection::parse(1.0, 0.0, 0.0).unwrap();
+        stick.target("alpha".into(), count, forward, 0);
+
+        assert_eq!(
+            stick.step(0, |robot| leases.joins_at_once(robot, false)),
+            [],
+            "nothing before the take"
+        );
+        let wanted = stick.wanted();
+        let take = step_on(&mut leases, &mut stick, Event::Wanted(wanted));
+        let stop = step_on(
+            &mut leases,
+            &mut stick,
+            Event::Called {
+                robot: "alpha".into(),
+                call: the_call(&take, Request::Take),
+                outcome: Outcome::Answered,
+            },
+        );
+        let stopping = the_call(&stop, Request::Stop);
+        step_on(
+            &mut leases,
+            &mut stick,
+            Event::LeaseEnded {
+                robot: "alpha".into(),
+                why: "a stack reset".into(),
+            },
+        );
+        step_on(&mut leases, &mut stick, Event::Listing(listing(2)));
+        let stopped = step_on(
+            &mut leases,
+            &mut stick,
+            Event::Called {
+                robot: "alpha".into(),
+                call: stopping,
+                outcome: Outcome::Answered,
+            },
+        );
+        assert_eq!(
+            stick.step(0, |robot| leases.joins_at_once(robot, false)),
+            [],
+            "no stream past the reset"
+        );
+
+        step_on(
+            &mut leases,
+            &mut stick,
+            Event::Checked {
+                robot: "alpha".into(),
+                call: the_call(&stopped, Request::CheckMove),
+                checked: Checked::Refused("the hands hold no lease of alpha".into()),
+            },
+        );
+        assert_eq!(stick.offered("alpha", 0).unwrap().count, count + 1);
+        assert_eq!(
+            stick.step(0, |robot| leases.joins_at_once(robot, false)),
+            [],
+            "the held target's count went"
+        );
+        assert!(
+            stick
+                .reason("alpha")
+                .is_some_and(|why| why.starts_with("a stack reset; "))
+        );
     }
 
     // A robot is one to drive while the hands or the stick wait to drive it,
