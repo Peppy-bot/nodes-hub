@@ -9,8 +9,10 @@ use peppygen::{PeerInfo, PeerMember};
 use peppylib::messaging::BoundMember;
 
 /// How a robot joins the stack as a copy, which the fleet listing holds, as
-/// xr_commander says it (robots.py:22).
-pub const JOIN_COMMAND: &str = "peppy stack join OPTION:NAME --with robot_commander=none";
+/// xr_commander says it (robots.py:22): an arm robot with
+/// robot_commander=none, a base with its join alone.
+pub const JOIN_COMMAND: &str =
+    "peppy stack join OPTION:NAME, an arm robot --with robot_commander=none";
 
 /// An operator's hand, as a target names it; the left orders first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -61,7 +63,7 @@ impl Slot {
 
 /// The robot of a pair: the copy its backbone runs in, else the backbone's
 /// instance id.
-fn robot_of(member: &PeerMember) -> String {
+pub fn robot_of(member: &PeerMember) -> String {
     robot_named(member.copy.as_deref(), &member.info.producer.instance_id)
 }
 

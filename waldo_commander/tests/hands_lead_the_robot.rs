@@ -65,6 +65,7 @@ async fn a_left_hand_takes_alpha_stops_it_leads_it_and_releases_it_after_the_bur
         mut gripper,
         fleet,
         stops,
+        ..
     } = start(HarnessClock::Wall, 0, vec![directors_lease(false)]).await?;
     offered_with(&mut harness, Some(LEASED_BY_DIRECTOR)).await?;
     fleet.change(|state| state.leases.clear());

@@ -1,10 +1,13 @@
-//! The node: the reader of hand_targets' targets, and the drain that follows
-//! the four slots' pairs, the arms' measured poses and the robot leases,
-//! publishes the robots paired into the arm slots with why the hands cannot
+//! The node: the readers of hand_targets' and drive_targets' targets and of
+//! the bases' drive_states, and the drain that follows the slots' pairs, the
+//! arms' measured poses and the robot leases, publishes the robots paired
+//! into the arm slots and the base slot with each base and why it cannot
 //! drive each one at each change, and at each tick of the node streams each
-//! hand whose claim the leases admit toward the robot its targets name.
+//! hand and each base whose claim the leases admit toward the robot its
+//! targets name. The stick steps on the node's clock, read at each tick; a
+//! tick at which the clock gives no time steps the hands alone.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -13,8 +16,10 @@ use control_core::fault::Fault;
 use control_core::geometry::Pose;
 use control_core::latched_log::LatchedLog;
 use control_core::receiving;
-use peppygen::consumed_topics::hand_targets;
+use control_core::twist::PlanarTwist;
+use peppygen::consumed_topics::{drive_targets, hand_targets};
 use peppygen::emitted_topics::robots;
+use peppygen::paired_topics::base::{drive_setpoints, drive_states};
 use peppygen::paired_topics::{left_arm, left_gripper, right_arm, right_gripper};
 use peppygen::{NodeRunner, Parameters, PeerInfo, PeerMember, PeerPublisher};
 use peppylib::runtime::CancellationToken;
@@ -24,8 +29,9 @@ use tokio::time::MissedTickBehavior;
 
 use crate::claims::Claims;
 use crate::fleet::{self, Calls};
-use crate::leases::{Effect, Event, Leases};
+use crate::leases::{Effect, Event, Leases, Want, with_want};
 use crate::robots::{Hand, PairedRobot, Slot, paired_robots};
+use crate::stick::{Count, Deflection, OfferedBase, Stick, Timeline};
 use crate::stream::Setpoints;
 use crate::targets::{self as parsing, Arrival, Fields, Opening};
 
@@ -47,11 +53,20 @@ pub async fn setup(
 ) -> peppygen::Result<()> {
     peppygen::clock::init(&runner).await?;
     let subscription = hand_targets::targets::subscribe(&runner).await?;
+    let drive_subscription = drive_targets::targets::subscribe(&runner).await?;
+    let states = drive_states::subscribe(&runner).await?;
     let (arrivals, arrived) = mpsc::unbounded_channel();
+    let (stick_arrivals, stick_arrived) = mpsc::unbounded_channel();
     let stopping = runner.cancellation_token().clone();
     tokio::spawn(read_targets(stopping.clone(), arrivals, subscription));
+    tokio::spawn(read_drive_targets(
+        stopping.clone(),
+        stick_arrivals.clone(),
+        drive_subscription,
+    ));
+    tokio::spawn(read_drive_states(stopping.clone(), stick_arrivals, states));
     tokio::spawn(async move {
-        if let Err(reason) = drain(runner, arrived).await {
+        if let Err(reason) = drain(runner, arrived, stick_arrived).await {
             fault.raise(reason, || stopping.cancel());
         }
     });
@@ -96,19 +111,129 @@ async fn read_targets(
     .await;
 }
 
-/// The publishers of the four slots.
+/// What arrives for the stick, in arrival order.
+enum StickArrival {
+    /// A target of `robot`'s base, carrying `count`.
+    Target {
+        robot: String,
+        count: Count,
+        deflection: Deflection,
+    },
+    /// A drive_states of the pair `pair`.
+    States {
+        pair: PeerInfo,
+        message: Box<drive_states::Message>,
+    },
+}
+
+/// Reads drive_targets' targets until the node stops, each parsed and
+/// handed to the drain; a refused one is logged once per run of refusals
+/// and dropped.
+async fn read_drive_targets(
+    cancelled: CancellationToken,
+    arrivals: mpsc::UnboundedSender<StickArrival>,
+    mut subscription: drive_targets::targets::Subscription,
+) {
+    let refused = LatchedLog::warn(format!("{NODE}: taking drive_targets' targets"));
+    receiving::receive(
+        &format!("{NODE}: drive_targets' targets"),
+        cancelled.cancelled(),
+        async move || subscription.next().await,
+        async move |(_, message): (_, drive_targets::targets::Message)| {
+            let deflection = match Deflection::parse(message.x, message.y, message.turn) {
+                Ok(deflection) => {
+                    refused.success();
+                    deflection
+                }
+                Err(e) => {
+                    refused.failure(format!("a target of {}: {e}", message.robot));
+                    return ControlFlow::Continue(());
+                }
+            };
+            let arrival = StickArrival::Target {
+                robot: message.robot,
+                count: message.count,
+                deflection,
+            };
+            match arrivals.send(arrival) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(_) => ControlFlow::Break(()),
+            }
+        },
+    )
+    .await;
+}
+
+/// Reads the bases' drive_states until the node stops, each handed to the
+/// drain with its pair.
+async fn read_drive_states(
+    cancelled: CancellationToken,
+    arrivals: mpsc::UnboundedSender<StickArrival>,
+    mut subscription: drive_states::Subscription,
+) {
+    receiving::receive(
+        &format!("{NODE}: drive_states"),
+        cancelled.cancelled(),
+        async move || subscription.next().await,
+        async move |(pair, message): (PeerInfo, drive_states::Message)| {
+            let arrival = StickArrival::States {
+                pair,
+                message: Box::new(message),
+            };
+            match arrivals.send(arrival) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(_) => ControlFlow::Break(()),
+            }
+        },
+    )
+    .await;
+}
+
+/// The node's clock in ns, none while it gives no time, as a simulation
+/// clock before its first tick.
+fn clock_ns() -> Option<i64> {
+    peppygen::clock::now_ns()
+        .ok()
+        .and_then(|now_ns| i64::try_from(now_ns).ok())
+}
+
+/// The publishers of the four hand slots and the base slot.
 struct Publishers {
     arms: [PeerPublisher; 2],
     grippers: [PeerPublisher; 2],
+    base: PeerPublisher,
 }
 
-/// One robot as the surface offers it: its name, the hands it takes, and
-/// why the hands cannot drive it now (none while they can).
+/// One robot as the surface offers it: its name, the hands it takes, its
+/// base while the stick leads one, and why it cannot be driven now (none
+/// while it can).
 #[derive(Debug, PartialEq)]
 struct Offered {
     name: String,
     hands: Vec<Hand>,
+    base: Option<OfferedBase>,
     reason: Option<String>,
+}
+
+/// The logs of the drain, each latched per run of failures.
+struct DrainLogs {
+    pairs: LatchedLog,
+    base_pairs: LatchedLog,
+    robots: LatchedLog,
+    drive_states: LatchedLog,
+    base_sends: LatchedLog,
+}
+
+impl DrainLogs {
+    fn new() -> Self {
+        Self {
+            pairs: LatchedLog::warn(format!("{NODE}: reading the slots' pairs")),
+            base_pairs: LatchedLog::warn(format!("{NODE}: reading the base slot's pairs")),
+            robots: LatchedLog::warn(format!("{NODE}: publishing the robots it drives")),
+            drive_states: LatchedLog::warn(format!("{NODE}: reading drive_states")),
+            base_sends: LatchedLog::warn(format!("{NODE}: sending drive_setpoints")),
+        }
+    }
 }
 
 /// Follows the slots, the measured poses, the robot leases and `arrivals`
@@ -116,6 +241,7 @@ struct Offered {
 async fn drain(
     runner: Arc<NodeRunner>,
     mut arrivals: mpsc::UnboundedReceiver<Arrival>,
+    mut stick_arrivals: mpsc::UnboundedReceiver<StickArrival>,
 ) -> Result<(), String> {
     let publishers = declare_publishers(&runner).await?;
     let robots_out = robots::robots::declare_publisher(&runner)
@@ -127,10 +253,11 @@ async fn drain(
     let calls = Calls::new(Arc::clone(&runner), fleet_events);
     let mut leases = Leases::new(fleet::holder(&runner));
     let mut claims = Claims::default();
+    let mut stick = Stick::default();
+    let mut timeline = Timeline::default();
     let mut measured: HashMap<PeerInfo, Pose> = HashMap::new();
     let mut offered: Option<Vec<Offered>> = None;
-    let pairs_log = LatchedLog::warn(format!("{NODE}: reading the slots' pairs"));
-    let robots_log = LatchedLog::warn(format!("{NODE}: publishing the robots it drives"));
+    let logs = DrainLogs::new();
     let mut sends = StreamLogs::default();
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -142,19 +269,32 @@ async fn drain(
         }
         let paired_now = match paired(&runner) {
             Ok(robots) => {
-                pairs_log.success();
+                logs.pairs.success();
                 robots
             }
             Err(e) => {
-                pairs_log.failure(e);
+                logs.pairs.failure(e);
                 continue;
             }
         };
+        match drive_setpoints::peers(&runner) {
+            Ok(members) => {
+                logs.base_pairs.success();
+                stick.follow_pairs(&members);
+            }
+            Err(e) => logs.base_pairs.failure(e),
+        }
+        let stick_now_ns = timeline.at(clock_ns());
+        while let Ok(arrival) = stick_arrivals.try_recv() {
+            if let Some(now_ns) = stick_now_ns {
+                take_stick_arrival(&mut stick, &logs, arrival, now_ns);
+            }
+        }
         while let Ok((peer, pose)) = arrived_poses.try_recv() {
             measured.insert(peer, pose);
         }
         while let Ok(event) = heard.try_recv() {
-            step(&mut leases, &mut claims, &calls, event);
+            step(&mut leases, &mut claims, &mut stick, &calls, event);
         }
         while let Ok(arrival) = arrivals.try_recv() {
             claims.receive(arrival);
@@ -167,9 +307,20 @@ async fn drain(
                     .iter()
                     .any(|robot| robot.name() == name && robot.pair(Slot::Arm(hand)).is_some())
             },
-            |name, beside| leases.joins_at_once(name, beside),
+            |name, beside| leases.joins_at_once(name, beside || stick.drives(name)),
             |name| leases.view(name),
         );
+        if let Some(now_ns) = stick_now_ns {
+            let setpoints = stick.step(now_ns, |name| {
+                leases.joins_at_once(name, claims.drives(name, now))
+            });
+            for (pair, setpoint) in setpoints {
+                match send_drive(&publishers.base, &pair, setpoint).await {
+                    Ok(()) => logs.base_sends.success(),
+                    Err(e) => logs.base_sends.failure(e),
+                }
+            }
+        }
         for ((name, hand), stream) in claims.sending() {
             let robot = paired_now.iter().find(|robot| robot.name() == name);
             let arm = robot.and_then(|robot| robot.pair(Slot::Arm(*hand)));
@@ -185,25 +336,58 @@ async fn drain(
         }
         claims.prune(now);
         sends.keep_only(|key| claims.holds(key));
-        let wanted = claims.wanted();
-        step(&mut leases, &mut claims, &calls, Event::Wanted(wanted));
-        let offering = offer(&paired_now, &leases, &claims);
+        let wanted = wanted_by_both(claims.wanted(), stick.wanted());
+        step(
+            &mut leases,
+            &mut claims,
+            &mut stick,
+            &calls,
+            Event::Wanted(wanted),
+        );
+        let offering = offer(&paired_now, &stick, stick_now_ns, &leases, &claims);
         if offered.as_ref() != Some(&offering) {
             match publish_robots(&robots_out, &offering).await {
                 Ok(()) => {
-                    robots_log.success();
+                    logs.robots.success();
                     offered = Some(offering);
                 }
-                Err(e) => robots_log.failure(e),
+                Err(e) => logs.robots.failure(e),
             }
         }
     }
 }
 
+/// Hands `arrival`, read at `now_ns`, to the stick; a drive_states it drops
+/// is logged.
+fn take_stick_arrival(stick: &mut Stick, logs: &DrainLogs, arrival: StickArrival, now_ns: i64) {
+    match arrival {
+        StickArrival::Target {
+            robot,
+            count,
+            deflection,
+        } => stick.target(robot, count, deflection, now_ns),
+        StickArrival::States { pair, message } => match stick.report(&pair, &message, now_ns) {
+            Ok(()) => logs.drive_states.success(),
+            Err(e) => logs.drive_states.failure(e),
+        },
+    }
+}
+
+/// The robots the hands or the stick want: each robot either wants, to
+/// drive while either waits to drive it, else to keep.
+fn wanted_by_both(
+    hands: BTreeMap<String, Want>,
+    stick: BTreeMap<String, Want>,
+) -> BTreeMap<String, Want> {
+    stick.into_iter().fold(hands, |wanted, (robot, want)| {
+        with_want(wanted, robot, want)
+    })
+}
+
 /// Steps `leases` at `event` and runs each of its effects: a call or a retry
-/// on `calls`, and an admission, a refusal or a let-go on the claims of its
-/// robot, the last two logged.
-fn step(leases: &mut Leases, claims: &mut Claims, calls: &Calls, event: Event) {
+/// on `calls`, and an admission, a refusal or a let-go on the claims of the
+/// hands and of the stick on its robot, the last two logged.
+fn step(leases: &mut Leases, claims: &mut Claims, stick: &mut Stick, calls: &Calls, event: Event) {
     for effect in leases.step(event) {
         match effect {
             Effect::Call {
@@ -212,35 +396,56 @@ fn step(leases: &mut Leases, claims: &mut Claims, calls: &Calls, event: Event) {
                 request,
             } => calls.run(robot, call, request),
             Effect::StartRetry { robot, timer } => calls.retry(robot, timer),
-            Effect::Admit { robot } => claims.admit(&robot),
+            Effect::Admit { robot } => {
+                claims.admit(&robot);
+                stick.admit(&robot);
+            }
             Effect::Refuse { robot, why } => {
-                tracing::info!("{NODE}: the hands do not drive {robot}: {why}");
+                tracing::info!("{NODE}: does not drive {robot}: {why}");
                 claims.refuse(&robot, &why, &leases.view(&robot));
+                stick.refuse(&robot);
             }
             Effect::LetGo { robot, why } => {
-                tracing::info!("{NODE}: the hands let go of {robot}: {why}");
+                tracing::info!("{NODE}: lets go of {robot}: {why}");
                 claims.let_go(&robot, &why, &leases.view(&robot));
+                stick.let_go(&robot);
             }
         }
     }
 }
 
-/// The robots `paired_now` offers the surface: each robot that holds an arm
-/// pair, by name, with the hands whose arm slot it holds a pair in, and why
-/// the hands cannot drive it now: the fleet's reason, else that a claim on
-/// it stood down, with what the operator does to drive again.
-fn offer(paired_now: &[PairedRobot], leases: &Leases, claims: &Claims) -> Vec<Offered> {
-    paired_now
+/// The robots offered the surface: each robot of `paired_now` that holds an
+/// arm pair, then each robot of the stick's bases not among them, by name,
+/// with the hands whose arm slot it holds a pair in, its base at
+/// `stick_now_ns` while the stick's slot holds one and the clock gives a
+/// time, and why it cannot be driven now: the fleet's reason, else that a
+/// hand's claim on it stood down, with what the operator does to drive
+/// again.
+fn offer(
+    paired_now: &[PairedRobot],
+    stick: &Stick,
+    stick_now_ns: Option<i64>,
+    leases: &Leases,
+    claims: &Claims,
+) -> Vec<Offered> {
+    let with_arms: Vec<&PairedRobot> = paired_now
         .iter()
         .filter(|robot| !robot.hands().is_empty())
-        .map(|robot| {
-            let name = robot.name();
-            let reason = leases.reason(name).or_else(|| claims.reason(name));
-            Offered {
-                name: name.to_owned(),
-                hands: robot.hands(),
-                reason,
-            }
+        .collect();
+    let base_only = stick
+        .robots()
+        .into_iter()
+        .filter(|name| !with_arms.iter().any(|robot| robot.name() == *name))
+        .map(|name| (name, Vec::new()));
+    with_arms
+        .iter()
+        .map(|robot| (robot.name(), robot.hands()))
+        .chain(base_only)
+        .map(|(name, hands)| Offered {
+            name: name.to_owned(),
+            hands,
+            base: stick_now_ns.and_then(|now_ns| stick.offered(name, now_ns)),
+            reason: leases.reason(name).or_else(|| claims.reason(name)),
         })
         .collect()
 }
@@ -256,6 +461,7 @@ async fn publish_robots(out: &TopicPublisher, offering: &[Offered]) -> Result<()
                 .iter()
                 .map(|hand| hand.as_str().to_owned())
                 .collect(),
+            base: offered.base.as_ref().map(base_item),
             reason: offered.reason.clone(),
         })
         .collect();
@@ -263,7 +469,22 @@ async fn publish_robots(out: &TopicPublisher, offering: &[Offered]) -> Result<()
     out.publish(payload).await.map_err(|e| e.to_string())
 }
 
-/// Declares the four slots' setpoint publishers.
+/// The drivable_robots entry of `base`.
+fn base_item(base: &OfferedBase) -> robots::robots::MessageRobotsItemBase {
+    robots::robots::MessageRobotsItemBase {
+        axes: base
+            .axes
+            .iter()
+            .map(|axis| axis.as_str().to_owned())
+            .collect(),
+        mode: base.mode.clone(),
+        count: base.count,
+        state: base.state.as_str().to_owned(),
+        reason: base.state.reason().map(str::to_owned),
+    }
+}
+
+/// Declares the five slots' setpoint publishers.
 async fn declare_publishers(runner: &NodeRunner) -> Result<Publishers, String> {
     let declare = |what: &str, e: peppygen::Error| {
         format!("{NODE}: declaring the {what} slot's setpoints: {e}")
@@ -285,6 +506,9 @@ async fn declare_publishers(runner: &NodeRunner) -> Result<Publishers, String> {
                 .await
                 .map_err(|e| declare("right_gripper", e))?,
         ],
+        base: drive_setpoints::declare_publisher(runner)
+            .await
+            .map_err(|e| declare("base", e))?,
     })
 }
 
@@ -337,6 +561,20 @@ async fn send(
         )?;
     }
     Ok(())
+}
+
+/// Sends `setpoint` to `pair` as drive_link's leader: in the robot frame at
+/// the latest time, a setpoint with no frame and no timestamp, its linear
+/// velocity [x, y, 0] and its angular velocity [0, 0, turn].
+async fn send_drive(
+    publisher: &PeerPublisher,
+    pair: &PeerInfo,
+    setpoint: PlanarTwist,
+) -> Result<(), String> {
+    let [x, y, turn] = setpoint.axes();
+    let payload = drive_setpoints::build_message(None, None, [x, y, 0.0], [0.0, 0.0, turn])
+        .map_err(|e| e.to_string())?;
+    sent_to(pair, publisher.publish_to(pair, payload).await)
 }
 
 /// The outcome of a publish to `peer`: a pair that left the slots after the
@@ -540,6 +778,69 @@ mod tests {
             Err(peppygen::Error::Node("the router is gone".into())),
         );
         assert!(refused.unwrap_err().starts_with("to alpha_backbone: "));
+    }
+
+    /// The pair of `robot`'s base, its backbone in the copy `robot`.
+    fn base_of(robot: &str) -> PeerMember {
+        PeerMember {
+            info: PeerInfo {
+                producer: ProducerRef::new("cn-1", format!("{robot}_backbone")),
+                peer_link_id: "leader_base".into(),
+            },
+            copy: Some(robot.into()),
+        }
+    }
+
+    // A robot paired into the base slot alone is offered with no hand, its
+    // base read at the clock's time, and none before the clock gives one.
+    #[test]
+    fn a_robot_with_a_base_alone_is_offered_with_no_hand() {
+        let leases = Leases::new(crate::leases::Holder {
+            instance: "waldo_commander_inst".into(),
+            core_node: "cn-1".into(),
+        });
+        let mut stick = Stick::default();
+        stick.follow_pairs(&[base_of("alpha")]);
+        let offering = offer(&[], &stick, Some(0), &leases, &Claims::default());
+        assert_eq!(offering.len(), 1);
+        assert_eq!(offering[0].name, "alpha");
+        assert_eq!(offering[0].hands, []);
+        assert_eq!(offering[0].base, stick.offered("alpha", 0));
+        assert!(offering[0].base.is_some());
+        assert_eq!(
+            offering[0].reason.as_deref(),
+            Some("waiting for the fleet listing")
+        );
+        let before_the_clock = offer(&[], &stick, None, &leases, &Claims::default());
+        assert_eq!(before_the_clock[0].base, None);
+    }
+
+    // A robot is one to drive while the hands or the stick wait to drive it,
+    // else one to keep.
+    #[test]
+    fn a_robot_either_waits_to_drive_is_one_to_drive() {
+        let hands = [
+            ("alpha".to_owned(), Want::Keep),
+            ("bravo".to_owned(), Want::Drive),
+        ];
+        let stick = [
+            ("alpha".to_owned(), Want::Drive),
+            ("charlie".to_owned(), Want::Keep),
+        ];
+        assert_eq!(
+            wanted_by_both(hands.into(), stick.into()),
+            [
+                ("alpha".to_owned(), Want::Drive),
+                ("bravo".to_owned(), Want::Drive),
+                ("charlie".to_owned(), Want::Keep),
+            ]
+            .into()
+        );
+        let both_keep = [("alpha".to_owned(), Want::Keep)];
+        assert_eq!(
+            wanted_by_both(both_keep.clone().into(), both_keep.clone().into()),
+            both_keep.into()
+        );
     }
 
     #[test]

@@ -213,6 +213,20 @@ pub enum Want {
     Drive,
 }
 
+/// `wanted` with `want` of `robot` added: a robot is one to drive while
+/// anything waits to drive it, else one to keep.
+pub fn with_want(
+    mut wanted: BTreeMap<String, Want>,
+    robot: String,
+    want: Want,
+) -> BTreeMap<String, Want> {
+    let kept = wanted.entry(robot).or_insert(want);
+    if want == Want::Drive {
+        *kept = want;
+    }
+    wanted
+}
+
 /// What steps the state.
 #[derive(Debug)]
 pub enum Event {
@@ -1122,7 +1136,7 @@ mod tests {
 
     fn lease_of(holder: Holder, open: bool) -> Lease {
         let name = match holder == me() {
-            true => "driven from the hands",
+            true => "driven by an operator",
             false => DIRECTOR_LEASE,
         };
         Lease {

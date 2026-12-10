@@ -31,9 +31,9 @@ use crate::leases::{
 use crate::node::NODE;
 use crate::robots::robot_of_producer;
 
-/// The name of the hands' leases, which every refusal of another client
-/// gives, and the reason of each stop a take asks.
-const LEASE_NAME: &str = "driven from the hands";
+/// The name of the leases of the hands and the stick, which every refusal
+/// of another client gives, and the reason of each stop a take asks.
+const LEASE_NAME: &str = "driven by an operator";
 
 /// How long a call of the lease handshake may take, to the daemon or to the
 /// stop of a backbone: the 2 s that each caller of a backbone's stop waits,
