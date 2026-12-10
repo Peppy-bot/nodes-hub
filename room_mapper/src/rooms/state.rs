@@ -18,6 +18,8 @@ use mapping_core::{
     Localization, MapName, MapPose, MapStore, MapSummary, Mapping, OccupancyGrid, PlacedScan,
     RoomMap, SearchStep, StoreError,
 };
+use navigation_core::saved_grid::MapExtent;
+use navigation_core::zones::Zone;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -25,6 +27,7 @@ use crate::config::Settings;
 use crate::lidar::{Arrival, MeasuredScan};
 use crate::messages::map_extent;
 use crate::odometry::OdometryStart;
+use crate::rooms::zones::{self, RequestedZone};
 
 /// Why a member is refused or fails, by room_map:v1's failure kinds.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +57,7 @@ enum Loaded {
         name: MapName,
         map: Box<RoomMap>,
         load_unix_ns: i64,
+        zones: Vec<Zone>,
     },
 }
 
@@ -178,15 +182,35 @@ pub enum GridSource {
     Building { graph_scans: usize },
 }
 
-/// The loaded map's grid as map_grids carries it, with what it is drawn from.
+/// What a map_grids message carries anew: the loaded map's grid, or the loaded map's zones
+/// alone, which go out with the grid and the timestamp of the message before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridChange {
+    Grid,
+    Zones,
+}
+
+/// The loaded map's grid and zones as map_grids carries them, with what the grid is drawn
+/// from and what changed.
 pub struct MapGrid {
     pub source: GridSource,
+    pub change: GridChange,
     pub map_name: String,
     /// When the map was loaded (ns, wall clock).
     pub load_unix_ns: i64,
     pub cell_size_m: f64,
     /// None for a new map whose mapping has read no scan, whose grid has no cell.
     pub grid: Option<OccupancyGrid>,
+    /// The loaded map's zones in their order; none while mapping runs.
+    pub zones: Vec<Zone>,
+}
+
+/// What a change of a saved map's zones did: whether it changed the loaded map's zones, which
+/// map_grids then carries, and its error reply, which follows the zones it changed.
+#[derive(Debug)]
+pub struct ZoneChange {
+    pub changed_loaded: bool,
+    pub refusal: Option<Refusal>,
 }
 
 /// get_map_state's answer.
@@ -301,7 +325,7 @@ impl RoomState {
     /// is loaded, and none while the scans of the map being built make no grid, which is
     /// logged.
     pub fn map_grid(&self) -> Option<MapGrid> {
-        let (name, load_unix_ns, grid) = match &self.loaded {
+        let (name, load_unix_ns, grid, zones) = match &self.loaded {
             Loaded::None => return None,
             Loaded::Building {
                 name,
@@ -315,15 +339,18 @@ impl RoomState {
                     .grid()
                     .inspect_err(|e| warn!("mapping: its scans make no grid: {e}"))
                     .ok()?,
+                Vec::new(),
             ),
             Loaded::Saved {
                 name,
                 map,
                 load_unix_ns,
-            } => (name, *load_unix_ns, Some(map.grid().clone())),
+                zones,
+            } => (name, *load_unix_ns, Some(map.grid().clone()), zones.clone()),
         };
         Some(MapGrid {
             source: self.grid_source()?,
+            change: GridChange::Grid,
             map_name: name.to_string(),
             load_unix_ns,
             // The map's cell size as get_map_state gives it: mapping's resolution before the
@@ -334,6 +361,7 @@ impl RoomState {
                     grid.extent().resolution_m
                 }),
             grid,
+            zones,
         })
     }
 
@@ -462,6 +490,7 @@ impl RoomState {
             name,
             map: Box::new(map),
             load_unix_ns,
+            zones: Vec::new(),
         };
         self.estimate = Estimate::Matching(Box::new(localization));
         // The matching holds the estimate from here, which its limits judge.
@@ -516,16 +545,150 @@ impl RoomState {
         self.refuse_mapping()?;
         self.refuse_waiting()?;
         let map = self.store.load(name).map_err(store_failure)?;
-        let object = object_of(name, &map.summary());
+        let summary = map.summary();
+        let zones = self.saved_zones(name, &map_extent(&summary.extent))?;
+        let object = object_of(name, &summary);
         info!("load_map: map {name} loaded");
         self.loaded = Loaded::Saved {
             name: name.clone(),
             map: Box::new(map),
             load_unix_ns: self.load_stamps.next(unix_now_ns()),
+            zones,
         };
         self.forget_estimate();
         self.transform_start.pending = true;
         Ok(object)
+    }
+
+    /// get_map: the grid of the saved map named `name`, as its saved grid holds it.
+    pub fn get_map(&self, name: &MapName) -> Result<OccupancyGrid, Refusal> {
+        self.refuse_unsaved_name(name)?;
+        let map = self.store.load(name).map_err(store_failure)?;
+        Ok(map.grid().clone())
+    }
+
+    /// get_zones: the zones of the saved map named `name`, in their order.
+    pub fn get_zones(&self, name: &MapName) -> Result<Vec<Zone>, Refusal> {
+        let extent = self.zones_extent(name)?;
+        self.saved_zones(name, &extent)
+    }
+
+    /// add_zones, its outlines' frames checked: each of `requested` taken or refused as
+    /// [`zones::add`] takes it, and the zones saved once, so a failed save changes no zone.
+    pub fn add_zones(
+        &mut self,
+        name: &MapName,
+        requested: &[RequestedZone],
+    ) -> Result<ZoneChange, Refusal> {
+        let extent = self.zones_extent(name)?;
+        let added = zones::add(self.saved_zones(name, &extent)?, requested, &extent);
+        let changed_loaded = added.taken > 0 && self.replace_zones(name, added.zones)?;
+        info!(
+            "add_zones: map {name} took {} zones and refused {}",
+            added.taken,
+            added.refused.len()
+        );
+        Ok(ZoneChange {
+            changed_loaded,
+            refusal: (!added.refused.is_empty()).then(|| {
+                Refusal::Rejected(format!(
+                    "the zones of the map {name} took the other zones, and refused {}",
+                    added.refused.join("; ")
+                ))
+            }),
+        })
+    }
+
+    /// remove_zones: each of `names` removes its zone as [`zones::remove`] removes it, and
+    /// the zones are saved once, so a failed save removes no zone.
+    pub fn remove_zones(
+        &mut self,
+        name: &MapName,
+        names: &[String],
+    ) -> Result<ZoneChange, Refusal> {
+        let extent = self.zones_extent(name)?;
+        let removed = zones::remove(self.saved_zones(name, &extent)?, names);
+        let changed_loaded = removed.removed > 0 && self.replace_zones(name, removed.zones)?;
+        info!("remove_zones: map {name} removed {} zones", removed.removed);
+        Ok(ZoneChange {
+            changed_loaded,
+            refusal: (!removed.missing.is_empty()).then(|| {
+                Refusal::Rejected(format!(
+                    "the map {name} holds no zone named {}: the zones of the other names are \
+                     removed, and get_zones gives the names of the map's zones",
+                    removed
+                        .missing
+                        .iter()
+                        .map(|missing| format!("{missing:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }),
+        })
+    }
+
+    /// Saves `zones` as the zones of the saved map named `name`, and takes them as the
+    /// loaded map's when that map is loaded: whether it is.
+    fn replace_zones(&mut self, name: &MapName, zones: Vec<Zone>) -> Result<bool, Refusal> {
+        let saved: Vec<_> = zones.iter().map(zones::saved_of).collect();
+        self.store
+            .replace_zones(name, &saved)
+            .map_err(store_failure)?;
+        match &mut self.loaded {
+            Loaded::Saved {
+                name: loaded,
+                zones: held,
+                ..
+            } if loaded == name => {
+                *held = zones;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The extent of the saved map named `name`, whose zones a member reads or changes:
+    /// refused with rejected for a name no saved map has, the map being built among them,
+    /// and with attempt_failed for a map whose description does not read.
+    fn zones_extent(&self, name: &MapName) -> Result<MapExtent, Refusal> {
+        if matches!(&self.loaded, Loaded::Building { name: building, .. } if building == name) {
+            return Err(Refusal::Rejected(format!(
+                "the map {name} is being built, and holds no zone: add its zones once \
+                 finish_mapping saves it"
+            )));
+        }
+        self.refuse_unsaved_name(name)?;
+        let saved = self.store.list().map_err(store_failure)?;
+        let summary = saved
+            .iter()
+            .find(|map| map.name == *name)
+            .map(|map| map.summary)
+            .ok_or_else(|| {
+                Refusal::AttemptFailed(format!(
+                    "the description of the saved map {name} does not read: the node's log \
+                     names the cause"
+                ))
+            })?;
+        Ok(map_extent(&summary.extent))
+    }
+
+    /// The zones of the saved map named `name`, whose extent is `extent`, as its zones file
+    /// holds them; attempt_failed when the file or a zone of it does not read.
+    fn saved_zones(&self, name: &MapName, extent: &MapExtent) -> Result<Vec<Zone>, Refusal> {
+        self.store
+            .zones(name)
+            .map_err(store_failure)?
+            .iter()
+            .map(|saved| {
+                zones::parse_saved(saved, extent).map_err(|why| {
+                    Refusal::AttemptFailed(format!(
+                        "the zone {:?} of the saved map {name} does not read: {why}; remove \
+                         zones.json from the map's directory, which clears the map's zones",
+                        saved.name
+                    ))
+                })
+            })
+            .collect()
     }
 
     /// Refuses with rejected a `point` (m) of the map frame outside the loaded map, its

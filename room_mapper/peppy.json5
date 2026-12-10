@@ -8,7 +8,7 @@
     name: "room_mapper",
     tag: "v1",
     description: [
-      "Maps the rooms a robot's mobile base drives in with the base's 2-D lidar, saves each map under a name, loads a saved map, and keeps the base localized in the loaded map: it implements room_map on mapping_core, which ports slam_toolbox's mapping and localization and Nav2's AMCL global localization. It publishes the loaded map's grid on map_grids, the base's place in it on map_poses, and the transform map to odom on transforms.",
+      "Maps the rooms a robot's mobile base drives in with the base's 2-D lidar, saves each map under a name, loads a saved map, and keeps the base localized in the loaded map: it implements room_map on mapping_core, which ports slam_toolbox's mapping and localization and Nav2's AMCL global localization. It keeps each saved map's keepout and speed zones in zones.json beside the map, as Nav2's vector object server keeps its shapes, and gives a saved map's grid on get_map. It publishes the loaded map's grid and zones on map_grids, the base's place in it on map_poses, and the transform map to odom on transforms.",
       "It maps and localizes with one 2-D lidar of lidar_2d fixed to the base, whose place in base_footprint it looks up once on transform_lookup, and stops at its first scan from a lidar that a part carries, naming that lidar, while slam_toolbox and AMCL read a laser's pose once and go on. It takes a scan once base_states of one odometry start enclose its whole sweep, each ray placed where the base stood at the ray's time, and leaves out each ray that ends within describe_base's footprint grown by footprint_padding_m.",
     ],
     implements: [
@@ -38,6 +38,10 @@
         { link_id: "room_map", name: "load_map" },
         { link_id: "room_map", name: "set_initial_pose" },
         { link_id: "room_map", name: "reinitialize_global_localization" },
+        { link_id: "room_map", name: "add_zones" },
+        { link_id: "room_map", name: "get_zones" },
+        { link_id: "room_map", name: "remove_zones" },
+        { link_id: "room_map", name: "get_map" },
       ],
       consumes: [
         { link_id: "base", name: "describe_base" },

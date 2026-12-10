@@ -7,13 +7,15 @@ use control_core::serving;
 use mapping_core::MapPose;
 use peppygen::NodeRunner;
 use peppygen::exposed_services::room_map::{
-    finish_mapping, get_map_state, list_maps, load_map, reinitialize_global_localization,
-    remove_map, set_initial_pose, start_mapping,
+    add_zones, finish_mapping, get_map, get_map_state, get_zones, list_maps, load_map,
+    reinitialize_global_localization, remove_map, remove_zones, set_initial_pose, start_mapping,
 };
 
-use crate::messages::{extent_of, ns_of, orientation_of, position_of, time_of};
+use crate::grids::cells_of;
+use crate::messages::{extent_of, ns_of, orientation_of, position_of, time_of, zone_records};
 use crate::rooms::members::{MAP_FRAME, Members, TargetRequest};
 use crate::rooms::state::{Refusal, SavedMap};
+use crate::rooms::zones::{RequestedKind, RequestedZone};
 
 /// The error reply of `refusal`, in the failure kinds of the member `$member`.
 macro_rules! failure_of {
@@ -51,7 +53,47 @@ fn kind_and_message(refusal: Refusal) -> (&'static str, String) {
     }
 }
 
-/// Serves the eight members of room_map.
+/// The zones of an add_zones request, keepout_zones before speed_zones, each list in its
+/// order.
+fn requested_zones(request: add_zones::RequestData) -> Vec<RequestedZone> {
+    let keepout = request
+        .keepout_zones
+        .into_iter()
+        .enumerate()
+        .map(|(index, zone)| RequestedZone {
+            index,
+            name: zone.name,
+            frame: zone.polygon.frame,
+            points: zone
+                .polygon
+                .points
+                .into_iter()
+                .map(|point| point.position)
+                .collect(),
+            kind: RequestedKind::Keepout,
+        });
+    let speed = request
+        .speed_zones
+        .into_iter()
+        .enumerate()
+        .map(|(index, zone)| RequestedZone {
+            index,
+            name: zone.name,
+            frame: zone.polygon.frame,
+            points: zone
+                .polygon
+                .points
+                .into_iter()
+                .map(|point| point.position)
+                .collect(),
+            kind: RequestedKind::Speed {
+                max_speed_m_s: zone.max_speed_m_s,
+            },
+        });
+    keepout.chain(speed).collect()
+}
+
+/// Serves the twelve members of room_map.
 pub fn serve(runner: &Arc<NodeRunner>, members: Members) {
     macro_rules! spawn {
         ($name:literal, $member:ident, $handler:expr) => {{
@@ -153,6 +195,65 @@ pub fn serve(runner: &Arc<NodeRunner>, members: Members) {
                     },
                 })
                 .map_err(|refusal| failure_of!(set_initial_pose, refusal))
+        }
+    );
+    spawn!(
+        "add_zones",
+        add_zones,
+        |members: &Members, request: add_zones::Request| {
+            let map_name = request.data.map_name.clone();
+            members
+                .add_zones(&map_name, &requested_zones(request.data))
+                .map_err(|refusal| failure_of!(add_zones, refusal))
+        }
+    );
+    spawn!(
+        "get_zones",
+        get_zones,
+        |members: &Members, request: get_zones::Request| {
+            members
+                .get_zones(&request.data.map_name)
+                .map(|zones| {
+                    let (keepout_zones, speed_zones) = zone_records!(
+                        &zones,
+                        get_zones::ResponseKeepoutZonesItem,
+                        get_zones::ResponseKeepoutZonesItemPolygon,
+                        get_zones::ResponseKeepoutZonesItemPolygonPointsItem,
+                        get_zones::ResponseSpeedZonesItem,
+                        get_zones::ResponseSpeedZonesItemPolygon,
+                        get_zones::ResponseSpeedZonesItemPolygonPointsItem
+                    );
+                    get_zones::Response {
+                        keepout_zones,
+                        speed_zones,
+                    }
+                })
+                .map_err(|refusal| failure_of!(get_zones, refusal))
+        }
+    );
+    spawn!(
+        "remove_zones",
+        remove_zones,
+        |members: &Members, request: remove_zones::Request| {
+            members
+                .remove_zones(&request.data.map_name, &request.data.names)
+                .map_err(|refusal| failure_of!(remove_zones, refusal))
+        }
+    );
+    spawn!(
+        "get_map",
+        get_map,
+        |members: &Members, request: get_map::Request| {
+            members
+                .get_map(&request.data.map_name)
+                .map(|grid| get_map::Response {
+                    cell_size_m: grid.extent().resolution_m,
+                    extent: extent_of(&grid.extent()),
+                    columns: grid.width(),
+                    rows: grid.height(),
+                    cells: cells_of(&grid),
+                })
+                .map_err(|refusal| failure_of!(get_map, refusal))
         }
     );
     spawn!(

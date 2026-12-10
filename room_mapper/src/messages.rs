@@ -1,7 +1,8 @@
 //! The node's records as room_map:v1 and transforms:v1 carry them, in B4.5's shape: a
 //! frame, a timestamp, a position and a unit quaternion; a grid's extent as
-//! `[x_min, x_max, y_min, y_max]`, and as navigation_core's map extent; and times between
-//! the wire's `SystemTime` and the nanoseconds mapping_core stamps.
+//! `[x_min, x_max, y_min, y_max]`, and as navigation_core's map extent; a map's zones as
+//! the generated records of a member carry them; and times between the wire's
+//! `SystemTime` and the nanoseconds mapping_core stamps.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,3 +54,65 @@ pub fn map_extent(extent: &GridExtent) -> MapExtent {
     MapExtent::parse(extent_of(extent))
         .expect("a grid's extent: finite edges from its corner, its width and height at least 0")
 }
+
+/// `$zones`, navigation_core's zones in their order, as the generated records of a room_map
+/// member: `(keepout_zones, speed_zones)`, each zone a record of `$keepout` or `$speed`,
+/// its outline of the matching polygon in map with its timestamp left out, as the outline
+/// holds at every time, and each point of the matching point record at z 0.
+macro_rules! zone_records {
+    (
+        $zones:expr,
+        $keepout:ty,
+        $keepout_polygon:ty,
+        $keepout_point:ty,
+        $speed:ty,
+        $speed_polygon:ty,
+        $speed_point:ty
+    ) => {{
+        type Keepout = $keepout;
+        type KeepoutPolygon = $keepout_polygon;
+        type KeepoutPoint = $keepout_point;
+        type Speed = $speed;
+        type SpeedPolygon = $speed_polygon;
+        type SpeedPoint = $speed_point;
+        let positions = |zone: &navigation_core::zones::Zone| {
+            zone.polygon
+                .points()
+                .iter()
+                .map(|&[x, y]| [x, y, 0.0])
+                .collect::<Vec<[f64; 3]>>()
+        };
+        let mut keepout = Vec::new();
+        let mut speed = Vec::new();
+        for zone in $zones {
+            match zone.kind {
+                navigation_core::zones::ZoneKind::Keepout => keepout.push(Keepout {
+                    name: zone.name.clone(),
+                    polygon: KeepoutPolygon {
+                        frame: $crate::rooms::members::MAP_FRAME.to_string(),
+                        timestamp: None,
+                        points: positions(zone)
+                            .into_iter()
+                            .map(|position| KeepoutPoint { position })
+                            .collect(),
+                    },
+                }),
+                navigation_core::zones::ZoneKind::Speed { max_speed_m_s } => speed.push(Speed {
+                    name: zone.name.clone(),
+                    polygon: SpeedPolygon {
+                        frame: $crate::rooms::members::MAP_FRAME.to_string(),
+                        timestamp: None,
+                        points: positions(zone)
+                            .into_iter()
+                            .map(|position| SpeedPoint { position })
+                            .collect(),
+                    },
+                    max_speed_m_s: max_speed_m_s.get(),
+                }),
+            }
+        }
+        (keepout, speed)
+    }};
+}
+
+pub(crate) use zone_records;

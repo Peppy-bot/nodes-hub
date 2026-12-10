@@ -4,3 +4,4 @@
 pub mod members;
 pub mod state;
 pub mod worker;
+pub mod zones;
