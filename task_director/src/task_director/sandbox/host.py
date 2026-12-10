@@ -235,8 +235,8 @@ class WorkerHost:
         self._cwd.mkdir(mode=0o700, exist_ok=True)
         if self._log is None:
             self._log = open(self.run_dir / "worker.log", "ab")
-        landlock_abi = confine.landlock_abi()
-        layers = self.layers(landlock_abi)
+        layers = self.layers(confine.landlock_abi())
+        landlock_abi = None if layers["landlock"] is None else layers["landlock"]["abi"]
         began = time.monotonic()
         self._note(
             f"starting worker (memory limit {self.memory_limit_mb} MiB, "

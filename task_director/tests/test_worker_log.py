@@ -1,5 +1,5 @@
 """The worker's stderr in worker.log is bounded: a fake worker process (plain
-Python, no container) floods fd 2 and the log keeps its head and its tail."""
+Python, not confined) floods fd 2 and the log keeps its head and its tail."""
 
 import sys
 
@@ -19,7 +19,7 @@ sys.stdin.read()
 
 
 class FakeWorkerHost(WorkerHost):
-    def command(self, sif, apptainer):
+    def command(self, layers):
         return [sys.executable, "-c", FLOOD]
 
 
@@ -30,7 +30,7 @@ async def no_handler(op, args):
 async def test_the_worker_log_keeps_the_head_and_tail_of_a_flood_of_stderr(tmp_path, monkeypatch):
     monkeypatch.setattr(host_module, "STDERR_HEAD_BYTES", 1000)
     monkeypatch.setattr(host_module, "STDERR_TAIL_BYTES", 200)
-    worker = FakeWorkerHost(no_handler, run_dir=tmp_path, apptainer=sys.executable, sif=tmp_path / "unused.sif")
+    worker = FakeWorkerHost(no_handler, run_dir=tmp_path)
     await worker.start()
     await worker.stop()
     log = (tmp_path / "worker.log").read_bytes()
@@ -44,7 +44,7 @@ async def test_the_worker_log_keeps_the_head_and_tail_of_a_flood_of_stderr(tmp_p
 
 
 async def test_a_short_stderr_is_kept_whole(tmp_path):
-    worker = FakeWorkerHost(no_handler, run_dir=tmp_path, apptainer=sys.executable, sif=tmp_path / "unused.sif")
+    worker = FakeWorkerHost(no_handler, run_dir=tmp_path)
     await worker.start()
     await worker.stop()
     log = (tmp_path / "worker.log").read_bytes()

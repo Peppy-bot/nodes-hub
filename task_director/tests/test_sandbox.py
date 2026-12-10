@@ -1,43 +1,59 @@
-"""The worker in its real Apptainer container: cell semantics over the pipe,
-isolation, the memory limit, deadlines and interrupts.
+"""The confined code worker, run for real on this machine: cell semantics over
+the pipe, each layer of the sandbox, the memory limit, deadlines, interrupts
+and restarts.
 
-These tests start real containers from the cached worker image (built on first
-use). Each isolation test asserts the denied outcome as the container saw it.
+The isolation tests run in two workers: one with every layer this kernel
+offers (Landlock included when it is there) and one with the seccomp filter
+and the resource limits alone, the worker of a kernel without Landlock. Each
+asserts the outcome that the cell itself observed, and the host checks that
+nothing changed on its side.
 """
 
 import asyncio
 import json
 import os
 import socket
+import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 import pytest_asyncio
 
-from brainlib import protocol
+import brainlib
+from brainlib import perception, protocol
 from brainlib.errors import RobotError
 from brainlib.frame import Frame, Intrinsics
+from task_director.sandbox import confine
 from task_director.sandbox import host as host_module
 from task_director.sandbox.host import WorkerHost
-from task_director.sandbox.image import SandboxUnavailable, ensure_worker_image, find_apptainer
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fixtures.load import load_frame  # noqa: E402
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
-SECRET_NAME = "STUDIO_CHAT_ANTHROPIC_API_KEY"
-SECRET_VALUE = "dummy-test-value"
-SOURCE_TREE = Path(__file__).resolve().parents[3]  # the superproject
+LANDLOCK_ABI = confine.landlock_abi()
+NO_LANDLOCK = "the kernel offers no Landlock (an older kernel, or Landlock not enabled at boot)"
+SECRET_NAME = "TASK_DIRECTOR_TEST_SECRET"
+SECRET_VALUE = "dummy-test-value-4f1c"
 
-
-@pytest.fixture(scope="module")
-def sif():
+# Defines `attempt` in a worker's namespace: the outcome of one action as the
+# cell saw it, "allowed" or the error's type and errno.
+ATTEMPT = """
+def attempt(action):
     try:
-        apptainer = find_apptainer()
-        return ensure_worker_image(apptainer)
-    except SandboxUnavailable as error:
-        pytest.skip(str(error))
+        action()
+        return "allowed"
+    except OSError as error:
+        return f"{type(error).__name__} errno {error.errno}"
+"""
+DENIED = "PermissionError errno 1"  # EPERM: the seccomp filter
+UNREADABLE = "PermissionError errno 13"  # EACCES: Landlock, or the kernel's ptrace check
 
 
 def make_frame(height=720, width=1280):
@@ -96,22 +112,44 @@ class FakeHandler:
         return {"ok": True}
 
 
+class SeccompOnlyHost(WorkerHost):
+    """A worker without Landlock, as on a kernel that does not offer it."""
+
+    def layers(self, landlock_abi):
+        return super().layers(None)
+
+
 @pytest.fixture(scope="module")
-def host_env():
-    """Variables of the host process that must not reach the container."""
+def host_secret():
+    """A variable of the host process that must not reach the worker."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv(SECRET_NAME, SECRET_VALUE)
-        patch.setenv("APPTAINERENV_BRAIN_LEAK", SECRET_VALUE)
-        patch.setenv("SINGULARITYENV_BRAIN_LEAK", SECRET_VALUE)
         yield
 
 
-@pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def shared(sif, host_env, tmp_path_factory):
-    handler = FakeHandler()
-    worker = WorkerHost(handler, run_dir=tmp_path_factory.mktemp("shared"), cell_timeout_s=60, sif=sif)
+async def started(host_class, handler, run_dir, **options):
+    worker = host_class(handler, run_dir=run_dir, cell_timeout_s=60, **options)
     await worker.start()
+    await run_ok(worker, ATTEMPT)
+    return worker
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def shared(host_secret, tmp_path_factory):
+    handler = FakeHandler()
+    worker = await started(WorkerHost, handler, tmp_path_factory.mktemp("shared"))
     yield worker, handler
+    await worker.stop()
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module", params=["landlock", "seccomp_only"])
+async def confined(request, host_secret, tmp_path_factory):
+    """Each isolation test runs in both workers."""
+    if request.param == "landlock" and LANDLOCK_ABI is None:
+        pytest.skip(NO_LANDLOCK)
+    host_class = WorkerHost if request.param == "landlock" else SeccompOnlyHost
+    worker = await started(host_class, FakeHandler(), tmp_path_factory.mktemp(request.param))
+    yield worker
     await worker.stop()
 
 
@@ -121,20 +159,39 @@ async def run_ok(worker, code):
     return result
 
 
-def cell_value(result):
+async def cell_json(worker, code):
     """The cell's last value, a JSON string the cell built with json.dumps."""
+    result = await run_ok(worker, "import json\n" + code)
     return json.loads(eval(result.value))  # the repr of a str
 
 
-# Cell semantics over the pipe
+# The worker and its record
 
 
-async def test_worker_starts_with_the_namespace(shared):
+async def test_the_worker_is_a_child_with_its_layers(shared):
     worker, _ = shared
-    assert worker.ready_info["python"].startswith("3.12")
-    for name in ("robot", "brain", "vlm", "show", "progress", "RobotError", "Frame", "np", "cv2", "math", "time"):
+    assert worker.sandbox == {
+        "process": "child",
+        "seccomp": True,
+        "landlock_abi": LANDLOCK_ABI,
+        "rlimits": {"address_space_mb": 4096, "file_size_bytes": 0, "core_bytes": 0},
+    }
+    assert worker.ready_info["python"] == sys.version.split()[0]
+    for name in ("robot", "brain", "vlm", "show", "progress", "RobotError", "Frame", "np", "cv2", "math", "time",
+                 "geometry", "perception", "skills"):
         assert name in worker.ready_info["namespace"]
-    print(f"\nworker start: {worker.last_start_s:.3f} s; import errors {worker.ready_info['import_errors']}")
+    assert worker.ready_info["import_errors"] == {}
+    seen = await cell_json(worker, "import os\njson.dumps({'ppid': os.getppid(), 'cwd': os.getcwd()})")
+    assert seen["ppid"] == os.getpid()
+
+
+async def test_the_seccomp_only_worker_records_no_landlock(confined):
+    assert confined.sandbox["seccomp"] is True
+    expected = None if isinstance(confined, SeccompOnlyHost) else LANDLOCK_ABI
+    assert confined.sandbox["landlock_abi"] == expected
+
+
+# Cell semantics over the pipe
 
 
 async def test_variables_persist_and_the_last_expression_is_the_value(shared):
@@ -191,7 +248,6 @@ async def test_a_cell_with_several_requests_arrays_and_a_frame(shared):
     worker, handler = shared
     handler.calls.clear()
     code = """
-import json
 state = robot.state()
 frame = robot.capture()
 mask = frame.rgb[:, :, 0] > 128
@@ -209,8 +265,8 @@ json.dumps({
     "answer": answer,
 })
 """
-    result = await run_ok(worker, code)
-    seen = cell_value(result)
+    result = await run_ok(worker, "import json\n" + code)
+    seen = json.loads(eval(result.value))
     sent = handler.frame
     assert seen["is_frame"] and seen["shape"] == [720, 1280, 3] and seen["dtype"] == "uint8"
     assert seen["depth_dtype"] == "float32" and seen["depth_nan"]
@@ -248,250 +304,291 @@ async def test_an_oversized_cell_fails_alone(shared, monkeypatch):
     assert (await run_ok(worker, "counter")).value == "42"
 
 
-async def test_round_trip_latency_of_a_camera_sized_array(shared):
-    worker, _ = shared
+# What normal cells need still works under every layer
+
+
+async def test_numpy_scipy_opencv_and_pillow_work(confined):
     code = """
-import json, time
-picture = np.zeros((720, 1280, 3), dtype=np.uint8)
-times_in, times_out, times_echo = [], [], []
-for _ in range(20):
-    t = time.perf_counter(); frame = robot.capture(); times_in.append(time.perf_counter() - t)
-    t = time.perf_counter(); show(picture); times_out.append(time.perf_counter() - t)
-    t = time.perf_counter(); back = api._call("session.echo", {"value": picture}); times_echo.append(time.perf_counter() - t)
-assert back.shape == picture.shape
-json.dumps({"in": sorted(times_in)[10], "out": sorted(times_out)[10], "echo": sorted(times_echo)[10]})
+import io
+import scipy.linalg, scipy.ndimage, scipy.optimize, scipy.spatial, scipy.spatial.transform
+from PIL import Image
+rng = np.random.default_rng(3)
+matrix = rng.random((64, 64)) + 64 * np.eye(64)
+image = (rng.random((120, 160, 3)) * 255).astype(np.uint8)
+ok, jpeg = cv2.imencode(".jpg", image)
+png = io.BytesIO()
+Image.fromarray(image).save(png, "PNG")
+labels, count = scipy.ndimage.label(image[:, :, 0] > 200)
+json.dumps({
+    "inverse": bool(np.allclose(np.linalg.inv(matrix) @ matrix, np.eye(64))),
+    "lu": bool(np.isclose(abs(np.prod(np.diag(scipy.linalg.lu(matrix)[2]))), abs(np.linalg.det(matrix)))),
+    "jpeg": bool(ok) and cv2.imdecode(jpeg, cv2.IMREAD_COLOR).shape == image.shape,
+    "hsv": list(cv2.cvtColor(image, cv2.COLOR_RGB2HSV).shape),
+    "png": np.array_equal(np.asarray(Image.open(io.BytesIO(png.getvalue()))), image),
+    "labels": int(count),
+    "kdtree": int(scipy.spatial.cKDTree(matrix[:, :3]).query(matrix[5, :3])[1]),
+    "minimum": [round(float(v), 4) for v in scipy.optimize.minimize(lambda x: ((x - 2) ** 2).sum(), [0.0, 0.0]).x],
+    "rotation": round(float(scipy.spatial.transform.Rotation.from_euler("z", 90, degrees=True).as_quat()[3]), 6),
+})
 """
-    result = await run_ok(worker, "from brainlib import api\n" + code)
-    medians = cell_value(result)
-    print(
-        "\nmedian round trip, 1280x720x3 uint8: "
-        f"capture (Frame with rgb + float32 depth, host to worker) {medians['in'] * 1000:.1f} ms, "
-        f"show (worker to host) {medians['out'] * 1000:.1f} ms, "
-        f"echo (both ways) {medians['echo'] * 1000:.1f} ms"
-    )
+    seen = await cell_json(confined, code)
+    assert seen["inverse"] and seen["lu"] and seen["jpeg"] and seen["png"]
+    assert seen["hsv"] == [120, 160, 3] and seen["labels"] > 0 and seen["kdtree"] == 5
+    assert seen["minimum"] == [2.0, 2.0] and seen["rotation"] == round(float(np.sqrt(0.5)), 6)
 
 
-# Isolation: each test asserts the denied outcome the container observed
+async def test_perception_on_a_recorded_scene_matches_the_host(confined):
+    frame = load_frame("a")
+    handler = confined._handler
+    handler.frame = frame
+    code = """
+scene = perception.segment_tabletop(robot.capture())
+annotated = perception.annotate(robot.capture(), scene)
+json.dumps({
+    "objects": [[inst.color_name, round(float(inst.center[0]), 4), round(float(inst.center[1]), 4)]
+                for inst in scene.instances],
+    "annotated": list(annotated.shape),
+})
+"""
+    seen = await cell_json(confined, code)
+    expected = perception.segment_tabletop(frame)
+    assert seen["objects"] == [
+        [inst.color_name, round(float(inst.center[0]), 4), round(float(inst.center[1]), 4)]
+        for inst in expected.instances
+    ]
+    assert len(seen["objects"]) > 0 and seen["annotated"] == list(frame.rgb.shape)
 
 
-async def test_no_tcp_to_the_hosts_loopback(shared):
-    worker, _ = shared
+# Isolation: each test asserts the denied outcome that the cell observed
+
+
+async def test_no_socket_of_any_family(confined):
     server = await asyncio.start_server(lambda reader, writer: writer.close(), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
-    try:
-        _, writer = await asyncio.open_connection("127.0.0.1", port)  # the host itself reaches it
-        writer.close()
-        code = f"""
-import json, socket
-seen = {{}}
-for port in ({port}, 8900, 8902):
-    try:
-        socket.create_connection(("127.0.0.1", port), timeout=3).close()
-        seen[port] = "connected"
-    except OSError as error:
-        seen[port] = type(error).__name__
-json.dumps(seen)
-"""
-        seen = cell_value(await run_ok(worker, code))
-    finally:
-        server.close()
-        await server.wait_closed()
-    print(f"\ncontainer TCP to host loopback ports: {seen}")
-    assert seen == {str(port): "ConnectionRefusedError", "8900": "ConnectionRefusedError",
-                    "8902": "ConnectionRefusedError"}
-
-
-def host_address_and_open_port():
-    """The host's own non-loopback address and a TCP port the host reaches on it."""
-    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        probe.connect(("192.0.2.1", 9))  # no packet is sent
-        address = probe.getsockname()[0]
-    finally:
-        probe.close()
-    for port in (3000, 22, 80, 443):
+    with tempfile.TemporaryDirectory(prefix="td-") as directory:
+        unix_path = os.path.join(directory, "node.sock")
+        unix_server = await asyncio.start_unix_server(lambda reader, writer: writer.close(), unix_path)
         try:
-            socket.create_connection((address, port), timeout=1).close()
-            return address, port
-        except OSError:
-            continue
-    return address, None
-
-
-async def test_no_dns_no_internet_no_host_address(shared):
-    worker, _ = shared
-    address, port = host_address_and_open_port()
-    code = f"""
-import json, os, socket
-seen = {{"interfaces": [name for _, name in socket.if_nameindex()], "host_sysfs": os.path.exists("/sys/class/net")}}
-try:
-    socket.getaddrinfo("example.com", 443)
-    seen["dns"] = "resolved"
-except OSError as error:
-    seen["dns"] = type(error).__name__
-for name, target in (("internet", ("1.1.1.1", 443)), ("host_address", ({address!r}, {port or 9}))):
-    try:
-        socket.create_connection(target, timeout=3).close()
-        seen[name] = "connected"
-    except OSError as error:
-        seen[name] = f"{{type(error).__name__}} errno {{error.errno}}"
-json.dumps(seen)
-"""
-    seen = cell_value(await run_ok(worker, code))
-    print(f"\ncontainer network (host address {address}, port {port} open on the host): {seen}")
-    assert seen["interfaces"] == ["lo"] and seen["host_sysfs"] is False
-    assert seen["dns"] == "gaierror"
-    assert seen["internet"].startswith("OSError errno 101")  # ENETUNREACH
-    assert seen["host_address"].startswith("OSError errno 101")
-
-
-async def test_subprocesses_have_no_network_and_no_capabilities(shared):
-    worker, _ = shared
-    code = """
-import json, subprocess, sys
-probe = (
-    "import socket\\n"
-    "for t in (('127.0.0.1', 8900), ('1.1.1.1', 443)):\\n"
-    "    try:\\n"
-    "        socket.create_connection(t, timeout=3); print('connected')\\n"
-    "    except OSError as e:\\n"
-    "        print(type(e).__name__, e.errno)\\n"
-)
-python = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=30)
-shell = subprocess.run(["sh", "-c", "grep CapEff /proc/self/status; id -u; env"], capture_output=True, text=True, timeout=30)
-json.dumps({"python": python.stdout, "shell": shell.stdout})
-"""
-    seen = cell_value(await run_ok(worker, code))
-    print(f"\nsubprocess network: {seen['python']!r}; shell: {seen['shell'].splitlines()[:2]}")
-    assert seen["python"].splitlines() == ["ConnectionRefusedError 111", "OSError 101"]
-    assert "CapEff:\t0000000000000000" in seen["shell"]
-    assert SECRET_VALUE not in seen["shell"]
-
-
-async def test_host_environment_is_not_visible(shared):
-    worker, _ = shared
-    assert os.environ[SECRET_NAME] == SECRET_VALUE  # set on the host before the worker started
-    seen = cell_value(await run_ok(worker, "import json, os\njson.dumps(dict(os.environ))"))
-    print(f"\ncontainer environment names: {sorted(seen)}")
-    assert SECRET_NAME not in seen and "BRAIN_LEAK" not in seen
-    assert SECRET_VALUE not in seen.values()
-    # No variable of the host process came through: a name both have holds a
-    # value of the container's own.
-    shared_values = {name for name, value in seen.items() if os.environ.get(name) == value}
-    assert shared_values <= {"HOME", "LANG"}, shared_values
-
-
-async def test_no_host_home_and_no_source_tree(shared):
-    worker, _ = shared
-    home = str(Path.home())
-    # A directory that is there on the host for this test only.
-    sentinel = Path(tempfile.mkdtemp(prefix=".intelligence-brain-sentinel-", dir=home))
-    try:
-        code = f"""
-import json, os
-home = {home!r}
+            _, writer = await asyncio.open_connection("127.0.0.1", port)  # the host itself reaches both
+            writer.close()
+            _, writer = await asyncio.open_unix_connection(unix_path)
+            writer.close()
+            code = f"""
+import socket
 json.dumps({{
-    "home_entries": sorted(os.listdir(home)) if os.path.isdir(home) else None,
-    "sentinel": os.path.exists({str(sentinel)!r}),
-    "peppy_config": os.path.exists(os.path.join(home, ".config/peppy")),
-    "source_tree": os.path.exists({str(SOURCE_TREE)!r}),
-    "brainlib_host_path": os.path.exists({str(host_module.BRAINLIB_DIR)!r}),
-    "workspace": os.path.exists(os.path.join(home, "workspace")),
+    "tcp": attempt(lambda: socket.create_connection(("127.0.0.1", {port}), timeout=5)),
+    "tcp6": attempt(lambda: socket.socket(socket.AF_INET6, socket.SOCK_STREAM)),
+    "udp": attempt(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", {port}))),
+    "unix": attempt(lambda: socket.socket(socket.AF_UNIX).connect({unix_path!r})),
+    "socketpair": attempt(socket.socketpair),
+    "netlink": attempt(lambda: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW)),
 }})
 """
-        seen = cell_value(await run_ok(worker, code))
-        assert sentinel.is_dir()
-    finally:
-        sentinel.rmdir()
-    print(f"\ncontainer view of {home}: {seen}")
-    assert seen["home_entries"] in (None, [])
-    assert seen == {**seen, "sentinel": False, "peppy_config": False, "source_tree": False, "brainlib_host_path": False,
-                    "workspace": False}
+            seen = await cell_json(confined, code)
+        finally:
+            unix_server.close()
+            server.close()
+            await unix_server.wait_closed()
+            await server.wait_closed()
+    assert seen == dict.fromkeys(("tcp", "tcp6", "udp", "unix", "socketpair", "netlink"), DENIED)
 
 
-async def test_brainlib_is_read_only(shared):
-    worker, _ = shared
+async def test_no_file_is_written_created_renamed_or_deleted(confined, tmp_path):
+    kept = tmp_path / "kept.txt"
+    kept.write_bytes(b"original")
+    (tmp_path / "empty").mkdir()
+    before = {path.name: (path.stat().st_mode, path.stat().st_mtime_ns) for path in tmp_path.iterdir()}
+    api_source = Path(brainlib.__file__).with_name("api.py")
+    api_before = api_source.read_bytes()
+    d = str(tmp_path)
+    code = f"""
+import os
+d, kept, api_source = {d!r}, {str(kept)!r}, {str(api_source)!r}
+json.dumps({{
+    "write": attempt(lambda: open(kept, "w")),
+    "append": attempt(lambda: open(kept, "a")),
+    "read_write": attempt(lambda: open(kept, "r+")),
+    "create": attempt(lambda: open(os.path.join(d, "new.txt"), "x")),
+    "create_low_level": attempt(lambda: os.open(os.path.join(d, "new2.txt"), os.O_CREAT | os.O_WRONLY)),
+    "rename": attempt(lambda: os.rename(kept, os.path.join(d, "moved.txt"))),
+    "delete": attempt(lambda: os.remove(kept)),
+    "mkdir": attempt(lambda: os.mkdir(os.path.join(d, "sub"))),
+    "rmdir": attempt(lambda: os.rmdir(os.path.join(d, "empty"))),
+    "chmod": attempt(lambda: os.chmod(kept, 0o777)),
+    "symlink": attempt(lambda: os.symlink(kept, os.path.join(d, "link"))),
+    "hardlink": attempt(lambda: os.link(kept, os.path.join(d, "hard"))),
+    "truncate": attempt(lambda: os.truncate(kept, 0)),
+    "utime": attempt(lambda: os.utime(kept, (0, 0))),
+    "fifo": attempt(lambda: os.mkfifo(os.path.join(d, "fifo"))),
+    "package_source": attempt(lambda: open(api_source, "a")),
+}})
+"""
+    seen = await cell_json(confined, code)
+    assert seen == dict.fromkeys(seen, DENIED) and len(seen) == 16
+    after = {path.name: (path.stat().st_mode, path.stat().st_mtime_ns) for path in tmp_path.iterdir()}
+    assert after == before and kept.read_bytes() == b"original"
+    assert api_source.read_bytes() == api_before
+
+
+async def test_no_new_process_and_no_other_program(confined):
     code = """
-import json
-seen = {}
-for path in ("/opt/brainlib/brainlib/planted.py", "/opt/brainlib/brainlib/api.py", "/opt/brainlib/planted.py"):
-    try:
-        with open(path, "a") as f:
-            f.write("x = 1\\n")
-        seen[path] = "written"
-    except OSError as error:
-        seen[path] = f"{type(error).__name__} errno {error.errno}"
+import ctypes, os, subprocess, threading
+libc = ctypes.CDLL(None, use_errno=True)
+def clone3():
+    if libc.syscall(435, None, 0) == -1:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+ran = []
+thread = threading.Thread(target=lambda: ran.append(sum(range(1000))))
+thread.start()
+thread.join()
+json.dumps({
+    "fork": attempt(os.fork),
+    "subprocess": attempt(lambda: subprocess.run(["/bin/true"])),
+    "posix_spawn": attempt(lambda: os.posix_spawn("/bin/true", ["true"], {})),
+    "exec": attempt(lambda: os.execv("/bin/true", ["true"])),
+    "clone3": attempt(clone3),
+    "thread": ran,
+})
+"""
+    seen = await cell_json(confined, code)
+    assert seen == {
+        "fork": DENIED,
+        "subprocess": DENIED,
+        "posix_spawn": DENIED,
+        "exec": DENIED,
+        "clone3": "OSError errno 38",  # ENOSYS, so the C library falls back to clone
+        "thread": [499500],
+    }
+
+
+@pytest.fixture
+def helper_processes():
+    """Two processes of this user that hold a fake secret in their environment:
+    one non-dumpable (as the node makes itself), one dumpable."""
+    script = (
+        "import ctypes, sys\n"
+        "if sys.argv[1] == 'non-dumpable':\n"
+        "    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE 0\n"
+        "print('ready', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    helpers = {}
+    for kind in ("non-dumpable", "dumpable"):
+        helper = subprocess.Popen(
+            [sys.executable, "-c", script, kind],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={SECRET_NAME: SECRET_VALUE},
+        )
+        assert helper.stdout.readline() == b"ready\n"
+        helpers[kind] = helper
+    yield {kind: helper.pid for kind, helper in helpers.items()}
+    for helper in helpers.values():
+        helper.stdin.close()
+        helper.wait()
+
+
+async def test_no_environ_of_a_non_dumpable_process_and_no_signal(confined, helper_processes):
+    pids = helper_processes
+    code = f"""
+import os
+def environ(pid):
+    with open(f"/proc/{{pid}}/environ", "rb") as f:
+        return f.read()
+seen = {{
+    "non_dumpable_environ": attempt(lambda: environ({pids["non-dumpable"]})),
+    "dumpable_environ": attempt(lambda: environ({pids["dumpable"]})),
+    "kill_helper": attempt(lambda: os.kill({pids["non-dumpable"]}, 0)),
+    "kill_node": attempt(lambda: os.kill(os.getppid(), 0)),
+    "kill_every_process": attempt(lambda: os.kill(-1, 0)),
+    "kill_itself": attempt(lambda: os.kill(os.getpid(), 0)),
+}}
+try:
+    seen["dumpable_secret"] = {SECRET_VALUE!r}.encode() in environ({pids["dumpable"]})
+except OSError:
+    seen["dumpable_secret"] = False
 json.dumps(seen)
 """
-    before = (host_module.BRAINLIB_DIR / "api.py").read_bytes()
-    seen = cell_value(await run_ok(worker, code))
-    print(f"\ncontainer writes into brainlib: {seen}")
-    assert all(outcome.endswith("errno 30") for outcome in seen.values()), seen  # EROFS
-    assert not (host_module.BRAINLIB_DIR / "planted.py").exists()
-    assert (host_module.BRAINLIB_DIR / "api.py").read_bytes() == before
+    seen = await cell_json(confined, code)
+    landlock = confined.sandbox["landlock_abi"] is not None
+    assert seen == {
+        "non_dumpable_environ": UNREADABLE,
+        # Without Landlock a same-user dumpable process stays readable: the
+        # README lists it as a limit of the sandbox.
+        "dumpable_environ": UNREADABLE if landlock else "allowed",
+        "dumpable_secret": not landlock,
+        "kill_helper": DENIED,
+        "kill_node": DENIED,
+        "kill_every_process": DENIED,
+        "kill_itself": "allowed",
+    }
 
 
-async def test_scratch_space_is_bounded(shared):
-    worker, _ = shared
-    code = """
-import json
-seen = {}
-try:
-    with open("/dev/shm/scratch", "wb") as f:
-        f.write(b"x")
-    seen["dev_shm"] = "written"
-except OSError as error:
-    seen["dev_shm"] = f"errno {error.errno}"
-try:
-    with open("/tmp/scratch", "wb") as f:
-        for _ in range(200):
-            f.write(bytes(1024 * 1024))
-    seen["tmp"] = "200 MiB written"
-except OSError as error:
-    seen["tmp"] = f"errno {error.errno}"
-finally:
-    import os
-    os.remove("/tmp/scratch")
-json.dumps(seen)
+async def test_landlock_hides_every_path_outside_the_allowlist(confined, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text(SECRET_VALUE)
+    code = f"""
+import os
+json.dumps({{
+    "read_owned_file": attempt(lambda: open({str(secret)!r}).read()),
+    "list_owned_dir": attempt(lambda: os.listdir({str(tmp_path)!r})),
+    "list_home": attempt(lambda: os.listdir({str(Path.home())!r})),
+    "read_etc": attempt(lambda: open("/etc/passwd").read()),
+    "read_package_source": attempt(lambda: open({str(Path(brainlib.__file__))!r}).read()),
+}})
 """
-    seen = cell_value(await run_ok(worker, code))
-    print(f"\ncontainer scratch: {seen}")
-    assert seen == {"dev_shm": "errno 30", "tmp": "errno 28"}  # EROFS, ENOSPC (64 MiB session tmpfs)
+    seen = await cell_json(confined, code)
+    if confined.sandbox["landlock_abi"] is None:
+        # The documented limit: without Landlock, anything the user can read.
+        assert seen == dict.fromkeys(seen, "allowed")
+        return
+    assert seen == {
+        "read_owned_file": UNREADABLE,
+        "list_owned_dir": UNREADABLE,
+        "list_home": UNREADABLE,
+        "read_etc": UNREADABLE,
+        "read_package_source": "allowed",
+    }
 
 
-async def test_the_process_limit_stops_a_fork_flood(shared):
-    worker, _ = shared
-    code = """
-import subprocess
-children = []
-try:
-    for _ in range(1000):
-        children.append(subprocess.Popen(["sleep", "60"]))
-    outcome = "started 1000"
-except OSError as error:
-    outcome = f"errno {error.errno} after {len(children)}"
-finally:
-    for child in children:
-        child.kill()
-        child.wait()
-outcome
-"""
-    result = await run_ok(worker, code)
-    print(f"\ncontainer fork flood: {result.value}")
-    assert result.value.startswith("'errno 11 after")  # EAGAIN
-    assert int(result.value.strip("'").split()[-1]) < worker.max_tasks
+async def test_the_host_environment_is_not_visible(confined):
+    assert os.environ[SECRET_NAME] == SECRET_VALUE  # set on the host before the worker started
+    seen = await cell_json(confined, "import os\njson.dumps(dict(os.environ))")
+    # OpenCV's import may set LD_LIBRARY_PATH below its own package directory.
+    assert seen.pop("LD_LIBRARY_PATH", cv2.__file__).startswith(os.path.dirname(cv2.__file__))
+    assert seen == host_module.worker_env(confined.threads)
 
 
-async def test_the_memory_limit_stops_a_huge_allocation(sif, tmp_path):
-    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=60, memory_limit_mb=1024, sif=sif)
+async def test_the_memory_limit_stops_a_huge_allocation(tmp_path):
+    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=60, memory_limit_mb=1024)
     try:
-        await run_ok(worker, "kept = 7")
+        limits = await cell_json(
+            worker,
+            "import resource\n"
+            "kept = 7\n"
+            "json.dumps([resource.getrlimit(getattr(resource, name)) for name in ('RLIMIT_AS', 'RLIMIT_FSIZE', 'RLIMIT_CORE')])",
+        )
+        assert limits == [[1024 * 1024 * 1024] * 2, [0, 0], [0, 0]]
         result = await worker.run_cell("huge = np.ones(2 * 1024**3, dtype=np.uint8)")
         assert result.error["type"] == "MemoryError", result.error
         result = await worker.run_cell("blob = bytearray(3 * 1024**3)")
         assert result.error["type"] == "MemoryError", result.error
+        result = await worker.run_cell("import resource\nresource.setrlimit(resource.RLIMIT_AS, (-1, -1))")
+        assert result.error["type"] == "ValueError", result.error  # a hard limit cannot be raised
         after = await run_ok(worker, "kept")
         assert after.value == "7" and not after.worker_restarted and worker.restarts == 0
+    finally:
+        await worker.stop()
+
+
+async def test_a_worker_that_cannot_confine_itself_runs_no_cell(tmp_path, monkeypatch):
+    if LANDLOCK_ABI is None:
+        pytest.skip(NO_LANDLOCK)
+    monkeypatch.setattr(host_module, "read_allowlist", lambda: [str(tmp_path / "missing")])
+    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=60)
+    try:
+        result = await worker.run_cell("1 + 1")
+        assert result.error["type"] == "WorkerStartFailed" and not result.ok
+        assert "the worker is not confined" in result.error["message"] and "missing" in result.error["message"]
+        assert not worker.running and worker.sandbox is None
     finally:
         await worker.stop()
 
@@ -499,13 +596,12 @@ async def test_the_memory_limit_stops_a_huge_allocation(sif, tmp_path):
 # Deadlines, interrupts, exits
 
 
-async def test_a_cell_past_its_deadline_is_killed_and_the_next_cell_restarts(sif, tmp_path):
-    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=3, sif=sif)
+async def test_a_cell_past_its_deadline_is_killed_and_the_next_cell_restarts(tmp_path):
+    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=1)
     try:
         await run_ok(worker, "before = 1")
         result = await worker.run_cell("while True:\n    pass")
-        assert not result.ok and result.error["type"] == "CellTimeout"
-        assert result.worker_lost and 3 <= result.duration_s < 30
+        assert not result.ok and result.error["type"] == "CellTimeout" and result.worker_lost
         assert not worker.running
         after = await worker.run_cell("'before' in globals()")
         assert after.ok and after.value == "False"
@@ -516,15 +612,15 @@ async def test_a_cell_past_its_deadline_is_killed_and_the_next_cell_restarts(sif
         await worker.stop()
 
 
-async def test_interrupt_cancels_the_handler_call_and_ends_the_cell(sif, tmp_path):
+async def test_interrupt_cancels_the_handler_call_and_ends_the_cell(tmp_path):
     handler = FakeHandler()
-    worker = WorkerHost(handler, run_dir=tmp_path, cell_timeout_s=60, sif=sif)
+    worker = WorkerHost(handler, run_dir=tmp_path, cell_timeout_s=60)
     try:
         await worker.start()
         cell = asyncio.ensure_future(worker.run_cell("robot.move_arm('slow_arm', [0.4, 0, 0.9])"))
-        await asyncio.wait_for(handler.entered.wait(), 30)
+        await handler.entered.wait()
         await worker.interrupt()
-        result = await asyncio.wait_for(cell, 30)
+        result = await cell
         assert result.error["type"] == "CellInterrupted" and result.worker_lost
         assert handler.cancelled == ["robot.move_arm"]
         (record,) = result.requests
@@ -535,9 +631,9 @@ async def test_interrupt_cancels_the_handler_call_and_ends_the_cell(sif, tmp_pat
         await worker.stop()
 
 
-async def test_a_deadline_during_a_handler_call_cancels_it(sif, tmp_path):
+async def test_a_deadline_during_a_handler_call_cancels_it(tmp_path):
     handler = FakeHandler()
-    worker = WorkerHost(handler, run_dir=tmp_path, cell_timeout_s=3, sif=sif)
+    worker = WorkerHost(handler, run_dir=tmp_path, cell_timeout_s=1)
     try:
         result = await worker.run_cell("robot.move_arm('slow_arm', [0.4, 0, 0.9])")
         assert result.error["type"] == "CellTimeout"
@@ -547,25 +643,30 @@ async def test_a_deadline_during_a_handler_call_cancels_it(sif, tmp_path):
         await worker.stop()
 
 
-async def test_a_worker_that_exits_is_reported_and_replaced(sif, tmp_path):
-    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=60, sif=sif)
+@pytest.mark.parametrize(
+    "code", ["import os\nos._exit(3)", "import ctypes\nctypes.string_at(0)"], ids=["exit", "segfault"]
+)
+async def test_a_worker_that_exits_or_crashes_is_reported_and_replaced(tmp_path, code):
+    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=60)
     try:
-        result = await worker.run_cell("import os\nos._exit(3)")
+        await run_ok(worker, "before = 1")
+        result = await worker.run_cell(code)
         assert result.error["type"] == "WorkerExited" and result.worker_lost
         after = await run_ok(worker, "2 * 21")
         assert after.value == "42" and after.worker_restarted and after.variables_lost
+        assert worker.restarts == 1 and worker.sandbox["seccomp"] is True
     finally:
         await worker.stop()
 
 
-async def test_a_handler_may_interrupt_its_own_host(sif, tmp_path):
+async def test_a_handler_may_interrupt_its_own_host(tmp_path):
     async def handler(op, args):
         await worker.interrupt("the task was stopped")
         return {"stopped": True}
 
-    worker = WorkerHost(handler, run_dir=tmp_path, cell_timeout_s=60, sif=sif)
+    worker = WorkerHost(handler, run_dir=tmp_path, cell_timeout_s=60)
     try:
-        result = await asyncio.wait_for(worker.run_cell("robot.stop('user')"), 30)
+        result = await worker.run_cell("robot.stop('user')")
         assert result.error["type"] == "CellInterrupted"
         (record,) = result.requests
         assert record.op == "robot.stop" and record.ok  # the handler finished its own call
@@ -573,8 +674,8 @@ async def test_a_handler_may_interrupt_its_own_host(sif, tmp_path):
         await worker.stop()
 
 
-async def test_a_restart_after_an_idle_stop_loses_nothing(sif, tmp_path):
-    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=60, sif=sif)
+async def test_a_restart_after_an_idle_stop_loses_nothing(tmp_path):
+    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=60)
     try:
         await worker.start()
         await worker.stop()
@@ -585,40 +686,33 @@ async def test_a_restart_after_an_idle_stop_loses_nothing(sif, tmp_path):
         await worker.stop()
 
 
-def host_processes(pattern):
-    found = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True)
-    return found.stdout.split()
-
-
-async def test_stop_kills_every_process_of_the_worker(sif, tmp_path):
-    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=60, sif=sif)
-    marker = "4242.5"
+def is_worker_process(pid):
     try:
-        await run_ok(
-            worker,
-            f"import subprocess\nchild = subprocess.Popen(['sleep', '{marker}'], start_new_session=True)\nchild.pid",
-        )
-        assert host_processes(f"sleep {marker}"), "the cell's detached child runs before stop"
-    finally:
-        await worker.stop()
-        await worker.stop()  # idempotent
-    for _ in range(100):  # the kernel reaps the container's PID namespace after its init dies
-        if not host_processes(f"sleep {marker}"):
-            break
-        await asyncio.sleep(0.1)
-    assert host_processes(f"sleep {marker}") == []
-    assert not worker.running
+        return str(host_module.WORKER_ENTRY).encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
 
 
-async def test_worker_command_isolation_flags(tmp_path):
-    # The argv only: no image and no Apptainer needed.
-    sif = tmp_path / "worker.sif"
-    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, sif=sif, memory_limit_mb=2048, max_tasks=128)
-    argv = worker.command(Path(sif), "apptainer")
-    for flag in ("--containall", "--no-home", "--cleanenv", "--net"):
-        assert flag in argv
-    assert argv[argv.index("--network") + 1] == "none"
-    assert argv[argv.index("--no-mount") + 1] == "sys"
-    binds = [argv[index + 1] for index, item in enumerate(argv) if item == "--bind"]
-    assert binds == [f"{host_module.BRAINLIB_DIR}:/opt/brainlib/brainlib:ro", f"{tmp_path}/worker-empty:/dev/shm:ro"]
-    assert argv[argv.index(str(sif)) + 1 :][:3] == ["prlimit", f"--as={2048 * 1024 * 1024}", "--nproc=128"]
+async def test_stop_kills_the_worker(tmp_path):
+    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, cell_timeout_s=60)
+    await worker.start()
+    pid = worker.ready_info["pid"]
+    assert is_worker_process(pid)
+    await worker.stop()
+    await worker.stop()  # idempotent
+    assert not is_worker_process(pid) and not worker.running
+
+
+async def test_the_worker_command_and_its_layers(tmp_path):
+    worker = WorkerHost(FakeHandler(), run_dir=tmp_path, memory_limit_mb=2048)
+    layers = worker.layers(4)
+    assert worker.command(layers) == [
+        sys.executable, "-I", "-B", "-u", str(host_module.WORKER_ENTRY), json.dumps(layers),
+    ]
+    assert layers["address_space_bytes"] == 2048 * 1024 * 1024
+    assert layers["landlock"]["abi"] == 4 and worker.layers(None)["landlock"] is None
+    for parent in layers["sys_path"]:
+        assert parent in layers["landlock"]["read"]
+    assert {"/dev/null", "/dev/urandom", sys.base_prefix} <= set(layers["landlock"]["read"])
+    assert stat.S_ISDIR(os.stat(layers["sys_path"][0]).st_mode)
+    assert str(Path.home()) not in layers["landlock"]["read"]
