@@ -25,6 +25,7 @@ from conftest import (
     STOP_ANSWER_TIMEOUT_S,
     TREE_TOLERANCE,
     assert_rectangle_inside_reach,
+    fleet_change,
     joint_path_goal,
     path_result_joints,
     place_in_robot_frame,
@@ -85,7 +86,6 @@ from peppygen.paired_topics.arm import joint_states as arm_states_topic
 from peppygen.paired_topics.leader_arm import joint_states as leader_joint_states_topic
 from peppygen.paired_topics.gripper import gripper_states as gripper_states_topic
 from peppygen.paired_topics.leader_arm import joint_setpoints as leader_setpoints_topic
-from peppygen.paired_topics.leader_gripper import gripper_setpoints as leader_gripper_topic
 from peppygen.paired_topics.leader_pose import pose_setpoints as leader_pose_topic
 from peppygen.parameters import Parameters
 from workspace_core_py import REACH_TOLERANCE
@@ -247,29 +247,6 @@ async def serve_tree(h, tree: BaseTree) -> None:
             await responder.respond_failure(failure.kind, failure.message)
             continue
         await responder.respond(answer)
-
-
-def fleet_change(change: str, revision: int, halted_by: str | None):
-    """A feedback of robot_leases' `changes`: `change` at `revision`, and the
-    listing after it, of a stack that `halted_by` halted, or that is not
-    halted for None."""
-    return changes_prod.FeedbackMessage(
-        change=change,
-        robot="",
-        revision=revision,
-        listing=changes_prod.FeedbackMessageListing(
-            version="unknown",
-            core_node="harness",
-            launcher="test",
-            halted=halted_by is not None,
-            halted_by=halted_by or "",
-            robots=[],
-            leases=[],
-            options=[],
-            documents=[],
-            nodes=[],
-        ),
-    )
 
 
 class Fleet:
@@ -2058,31 +2035,26 @@ async def test_a_pose_setpoint_whose_handling_fails_is_dropped_and_the_stream_go
             feeder.cancel()
 
 
-# How long a test watches the wire for a setpoint the node must not send:
-# forty ticks at the control rate of make_parameters.
-QUIET_WINDOW_S = 0.4
+async def a_tick_of_the_control_loop(h) -> None:
+    """Return once the control loop has computed its commands in a tick it
+    started after the call: it takes a robot stop at the start of a tick, and
+    the stop's answer goes out after the commands of that tick are computed."""
+    answer = await robot_stop_fx.poll(
+        h, robot_stop_prod.RequestData(reason="a tick of the test"), TIMEOUT_S
+    )
+    assert answer.stopped == []
 
 
-async def setpoints_for(subscription, window_s: float) -> list:
-    """The messages `subscription` gives over the next `window_s`."""
-    taken = []
-    deadline = time.monotonic() + window_s
-    while (left := deadline - time.monotonic()) > 0.0:
-        try:
-            taken.append(await asyncio.wait_for(subscription.next(), left))
-        except TimeoutError:
-            break
-    return taken
-
-
-async def _stream_leader_gripper(h, opening: float):
-    """Publish `opening` on the leader's gripper stream every 20 ms until
-    cancelled."""
+async def relayed_arm_state(h, positions) -> None:
+    """Return once the node relays the follower's arm state at `positions`:
+    from then on it measures the arm there, while the feeder publishes
+    nothing else."""
     while True:
-        await h.mocks.pairings.leader_gripper.gripper_setpoints.publish(
-            leader_gripper_topic.Message(timestamp=time.time(), opening=opening, max_effort=0.0)
+        state = await asyncio.wait_for(
+            h.mocks.pairings.leader_arm.joint_states.next(), TIMEOUT_S
         )
-        await asyncio.sleep(0.02)
+        if state.positions == pytest.approx(positions):
+            return
 
 
 def joints_goal_data(positions, duration_s=0.0) -> move_arm_joints_prod.GoalRequestData:
@@ -2117,9 +2089,15 @@ def plan_check_of_measured_pose() -> check_arm_move_prod.RequestData:
 
 
 # Where the leader streams the arm in the tests of the fleet hold, away from
-# MEASURED and inside the joint limits, and where it streams it next.
+# MEASURED and inside the joint limits.
 LED = [p + 0.3 for p in MEASURED]
-LED_NEXT = [p + 0.6 for p in MEASURED]
+# Where the arm measures once something pushes it during a halt, away from
+# MEASURED and farther than one step of a stream from LED.
+PUSHED = [p - 0.2 for p in MEASURED]
+# The farthest a stream moves each joint in one tick under make_parameters:
+# the joint velocity limit over the control rate.
+_STREAMED = make_parameters()
+STREAM_STEP_RAD = _STREAMED.max_joint_velocity_rad_s_1 / _STREAMED.control_rate_hz
 
 
 async def test_a_halt_ends_a_planned_move_and_commands_the_arm_where_it_stands():
@@ -2185,19 +2163,26 @@ async def test_a_halt_holds_the_arm_against_its_leader_and_the_clear_lets_it_lea
             await fleet.halt()
 
             # The arm, which the leader led, is commanded where it stands,
-            # once; then the leader leads it nowhere, wherever it streams.
+            # and the control loop runs on while the leader streams.
             await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(MEASURED))
-            streamer.cancel()
-            streamer = asyncio.create_task(_stream_leader_target(h, LED_NEXT, []))
-            assert await setpoints_for(h.mocks.pairings.arm.joint_setpoints, QUIET_WINDOW_S) == []
+            await a_tick_of_the_control_loop(h)
+            # Something pushes the arm, and the node measures it there before
+            # the clear.
+            feeder.cancel()
+            feeder = await feeding_measured(h, positions=PUSHED)
+            await relayed_arm_state(h, PUSHED)
 
             await fleet.clear_halt()
 
-            # The arm follows its leader at once, and a goal on the gripper,
-            # which no leader streams, runs.
-            await next_arm_setpoint_where(
-                h, lambda positions: positions == pytest.approx(LED_NEXT)
+            # The command after the hold steps toward the leader from where
+            # the arm measures at the clear: the leader led the arm nowhere
+            # during the halt. The arm follows its leader at once, and a goal
+            # on the gripper, which no leader streams, runs.
+            after_hold = await asyncio.wait_for(
+                h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S
             )
+            assert after_hold.positions == pytest.approx([p + STREAM_STEP_RAD for p in PUSHED])
+            await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(LED))
             grip = await move_gripper_fx.send_goal(h, gripper_goal_data(0.5), TIMEOUT_S)
             assert grip.accepted
             result = await grip.get_result(TIMEOUT_S)
@@ -2257,6 +2242,9 @@ async def test_a_lease_holders_goal_after_a_clear_the_node_has_not_heard_runs_to
 
 
 async def test_setup_returns_on_a_silent_fleet_and_the_node_serves_from_its_first_listing():
+    # That the node serves no move and follows no leader before the listing
+    # is ordered by the event loop alone in the tests of the start of the
+    # servers (test_fleet) and of a new coordinator (test_coordinator).
     async with booted() as h:
         await asyncio.wait_for(setup_returned(h), TIMEOUT_S)
         # The daemon takes the node's follow and gives no listing yet.
@@ -2264,12 +2252,6 @@ async def test_setup_returns_on_a_silent_fleet_and_the_node_serves_from_its_firs
         feeder = await feeding_measured(h)
         streamer = asyncio.create_task(_stream_leader_target(h, LED, []))
         try:
-            with pytest.raises(TimeoutError):
-                await robot_stop_fx.poll(
-                    h, robot_stop_prod.RequestData(reason="before the listing"), QUIET_WINDOW_S
-                )
-            assert await setpoints_for(h.mocks.pairings.arm.joint_setpoints, QUIET_WINDOW_S) == []
-
             await follow.publish_feedback(fleet_change("listing", FIRST_REVISION, None))
 
             await serving(h)
@@ -2340,30 +2322,37 @@ async def test_a_halt_leaves_the_gripper_where_it_is_commanded():
         fleet,
     ):
         feeder = await feeding_measured(h, opening=on_object)
-        streamer = None
         try:
-            grip = await move_gripper_fx.send_goal(h, gripper_goal_data(0.1), TIMEOUT_S)
-            assert grip.accepted
+            close = await move_gripper_fx.send_goal(h, gripper_goal_data(0.1), TIMEOUT_S)
+            assert close.accepted
             await asyncio.wait_for(h.mocks.pairings.gripper.gripper_setpoints.next(), TIMEOUT_S)
 
             await fleet.halt()
 
-            result = await grip.get_result(TIMEOUT_S)
+            result = await close.get_result(TIMEOUT_S)
             assert result.status == move_gripper_fx.ResultStatus.CANCELLED
             assert result.cancel_reason == HALTED
-            # The leader streams the jaws open through the halt. Every
-            # opening that goes out is one the close commanded, below where
-            # the jaws stand: neither the opening they measure nor the
-            # leader's.
-            streamer = asyncio.create_task(_stream_leader_gripper(h, 0.9))
-            openings = [
-                setpoint.opening
-                for setpoint in await setpoints_for(
-                    h.mocks.pairings.gripper.gripper_setpoints, QUIET_WINDOW_S
+            # The control loop runs on through the halt.
+            await a_tick_of_the_control_loop(h)
+
+            # A goal after a clear the node has not heard opens the jaws from
+            # where they stand.
+            reopen = asyncio.ensure_future(
+                move_gripper_fx.send_goal(h, gripper_goal_data(0.9), TIMEOUT_S)
+            )
+            await fleet.answers_check(fleet.revision + 1)
+            assert (await reopen).accepted
+            # Every opening before the first of the reopening is one the
+            # close commanded, below where the jaws stand: the halt commanded
+            # the gripper nothing.
+            openings = []
+            while not openings or openings[-1] <= on_object:
+                setpoint = await asyncio.wait_for(
+                    h.mocks.pairings.gripper.gripper_setpoints.next(), TIMEOUT_S
                 )
-            ]
-            assert all(opening < on_object for opening in openings), openings
+                openings.append(setpoint.opening)
+            *closing, reopening = openings
+            assert all(opening < on_object for opening in closing), openings
+            assert reopening == pytest.approx(on_object + 0.001)
         finally:
-            if streamer is not None:
-                streamer.cancel()
             feeder.cancel()
