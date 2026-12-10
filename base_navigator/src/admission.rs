@@ -44,7 +44,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use control_core::drive_link::FollowState;
+use control_core::drive_link::{FLEET_HOLD_CAUSES, FollowState};
 use control_core::geometry::{GeometryError, Pose, Stamped, pose_off_the_floor};
 use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
@@ -69,7 +69,7 @@ use crate::failure::{
 use crate::follow::{MAP_FRAME, odometry_frame};
 use crate::following::FollowRequest;
 use crate::grid::GridSlot;
-use crate::link::{FLEET_HOLD_CAUSES, Link, Received};
+use crate::link::{Link, Received};
 use crate::planning::{Path, Sent};
 use crate::recovery::{Direction, SpinRequest, StraightRequest};
 use crate::room_map::{AdmittedMap, LoadedMap, MapRun, MapState, RoomLink};

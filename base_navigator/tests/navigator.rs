@@ -15,7 +15,7 @@ mod helpers;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::time::{Duration, SystemTime};
 
-use control_core::drive_link::FollowState;
+use control_core::drive_link::{FLEET_HOLD_CAUSES, FollowState};
 use control_core::test_support::{keep_the_log, logged_with};
 use helpers::mock_base::{MockBase, ModeReport, Planar};
 use helpers::outcome;
@@ -508,12 +508,9 @@ async fn a_goal_while_a_camera_is_silent_is_refused_resource_unavailable_naming_
 async fn a_goal_while_fleet_hold_follower_goal_or_robot_stop_is_refused_precondition_failed() {
     let mut rig = Rig::start(Scene::open()).await;
     rig.ready().await;
+    let fleet_hold = format!("{FLEET_HOLD_CAUSES}; send the goal again once the base follows");
     for (hold, says) in [
-        (
-            FollowState::FleetHold,
-            "the stack is halted, or the base's node has no fleet listing: peppy fleet list \
-             tells which; send the goal again once the base follows",
-        ),
+        (FollowState::FleetHold, fleet_hold.as_str()),
         (FollowState::FollowerGoal, "once that goal ends"),
         (FollowState::RobotStop, "more than 0.6 s after this refusal"),
     ] {

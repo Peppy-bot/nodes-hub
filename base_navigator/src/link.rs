@@ -81,10 +81,6 @@ impl MeasuredSpeed {
 /// goal and fails the goal in flight.
 const DRIVE_STATES_DEADMAN: StreamWindow<i64> = StreamWindow::new(WINDOW_NS);
 
-/// Why follow_state fleet_hold holds the base, as drive_link gives it.
-pub const FLEET_HOLD_CAUSES: &str =
-    "the stack is halted, or the base's node has no fleet listing: peppy fleet list tells which";
-
 /// What the base can do, as base_state names its modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
