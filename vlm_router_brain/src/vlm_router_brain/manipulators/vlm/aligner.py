@@ -47,9 +47,9 @@ number of the step and the steps of the alignment (`max_steps` for a grab,
 publishes no `align_move`. The words of each report are brain_core's.
 
 The alignment ends `Aligned` with the new points and orientation, `GaveUp`,
-`OutOfSteps` after the last step, or `Stopped` when a stop ended a move; a
-place whose last step was a move that completed ends `Aligned` there, with
-no `ready` after it. A cancel raises `Cancelled` from the loop. `AlignmentFailed` names what the
+`OutOfSteps` after the last step, or `Stopped` when a stop or a halt of the
+stack ended a move (`Moved.stopped`); a place whose last step was a move
+that completed ends `Aligned` there, with no `ready` after it. A cancel raises `Cancelled` from the loop. `AlignmentFailed` names what the
 step could not get: a wrist frame after the move, the chest frame, a
 camera's pose, the limbs.
 
@@ -385,7 +385,7 @@ class _MoveTool:
         await run.reports.align_move(run.step, run.steps)
         moved = await run.moves.move_to(run.arm, pre, orientation)
         cancel.check()
-        if moved.cancelled:
+        if moved.stopped:
             message = moved.message or "the move was stopped"
             return ToolResult(f"the move was stopped: {message}", ends=True, value=Stopped(message))
         if not moved.completed:
