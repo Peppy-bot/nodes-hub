@@ -1,33 +1,23 @@
-"""The existing Peppy brain backend withheld (`brain_backend` "off"): the
-option and its environment, the gateway's refusal, the policy's refusal, the
-Director's manual, the run record, and both Director modes."""
+"""The existing Peppy brain backend withheld (`brain_backend` "off", or a
+robot that implements none of its contracts): the option, the gateway's
+refusal, the policy's refusal, the Director's manual, the run record, and
+both Director modes."""
 
 from __future__ import annotations
 
 import json
 import re
-import sys
-from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from brainlib import api, policies
 from brainlib.errors import REFUSED, RobotError
-from task_director import cli, direct_tools, prompts, runner
+from fakes import FakeFleet, FakeGateway, FakeProvider, Scripted, opener
+from task_director import direct_tools, prompts
+from task_director.events import EventLog
 from task_director.gateway import OPERATIONS, RobotGateway
-from task_director.runner import (
-    DEFAULT_BRAIN_BACKEND_REASON,
-    TaskOptions,
-    TaskRun,
-    TaskSpec,
-    options_from_env,
-)
-from task_director.service import BrainService, service_default_options
-
-sys.path.insert(0, str(Path(__file__).parent))
-from test_gateway import fake_robot, make_gateway, mutating_calls
-from test_runner import FakeGateway, Scripted, _have_apptainer
+from task_director.runner import DEFAULT_BRAIN_BACKEND_REASON, TaskOptions, TaskRun, TaskSpec
+from test_gateway import fake_robot, make_gateway, sent
 
 REASON = "the Gemini key of vlm_router_brain is out of quota (429 RESOURCE_EXHAUSTED)"
 BRAIN_OPS = sorted(op for op in OPERATIONS if op.startswith("brain."))
@@ -40,7 +30,7 @@ def brain_lines(text: str) -> list[str]:
     return [line for line in text.splitlines() if BRAIN_MENTION.search(line)]
 
 
-# --- The option and its environment ---------------------------------------------------
+# --- The option ----------------------------------------------------------------------
 
 
 def test_brain_backend_option_defaults_on_and_validates() -> None:
@@ -53,97 +43,31 @@ def test_brain_backend_option_defaults_on_and_validates() -> None:
         TaskOptions.from_dict({"brain_backend": "maybe"})
 
 
-def test_options_from_env() -> None:
-    assert options_from_env({}) == {}
-    assert options_from_env({"INTELLIGENCE_BRAIN_BACKEND": "", "INTELLIGENCE_BRAIN_BACKEND_REASON": " "}) == {}
-    assert options_from_env({"INTELLIGENCE_BRAIN_BACKEND": " Off", "INTELLIGENCE_BRAIN_BACKEND_REASON": REASON}) == {
-        "brain_backend": "off",
-        "brain_backend_reason": REASON,
-    }
-
-
-def test_service_defaults_take_the_environment_then_the_command_line() -> None:
-    environ = {"INTELLIGENCE_BRAIN_BACKEND": "off", "INTELLIGENCE_BRAIN_BACKEND_REASON": REASON}
-    assert service_default_options({"model": "m"}, environ) == {"brain_backend": "off", "brain_backend_reason": REASON, "model": "m"}
-    assert service_default_options({"brain_backend": "on"}, environ)["brain_backend"] == "on"
-    assert service_default_options(None, {}) == {}
-    with pytest.raises(ValueError, match="brain_backend"):
-        service_default_options(None, {"INTELLIGENCE_BRAIN_BACKEND": "disabled"})
-
-
-async def test_service_tasks_and_health_carry_the_setting(tmp_path) -> None:
-    service = BrainService(runs_root=tmp_path, default_options=service_default_options(None, {"INTELLIGENCE_BRAIN_BACKEND": "off", "INTELLIGENCE_BRAIN_BACKEND_REASON": REASON}))
-    health = json.loads((await service.health(None)).text)
-    assert health["brain_backend"] == "off" and health["brain_backend_reason"] == REASON
-    on = BrainService(runs_root=tmp_path)
-    assert json.loads((await on.health(None)).text)["brain_backend"] == "on"
-    # A task's options start from the service's defaults (see start_task).
-    assert TaskOptions.from_dict({**service.default_options, "model": "m"}).brain_backend_withheld() == REASON
-
-
-async def test_cli_run_takes_the_environment_and_options_override_it(tmp_path, monkeypatch) -> None:
-    built: list[TaskSpec] = []
-
-    class StubRun:
-        def __init__(self, spec, **_kwargs):
-            built.append(spec)
-            self.task_id = "t"
-            self.run_dir = tmp_path
-            self.events = SimpleNamespace(subscribe=lambda _callback: None)
-
-        async def run(self):
-            return {"outcome": "success", "reason": "", "summary": "", "evidence": "", "wall_s": 0.0, "rounds": 0, "model": {}}
-
-        async def stop(self, _reason):
-            return None
-
-    monkeypatch.setattr(runner, "TaskRun", StubRun)
-    monkeypatch.setenv("INTELLIGENCE_BRAIN_BACKEND", "off")
-    monkeypatch.setenv("INTELLIGENCE_BRAIN_BACKEND_REASON", REASON)
-    args = SimpleNamespace(task="look", robot="alpha", context=None, option=[], runs=tmp_path, endpoint="http://127.0.0.1:1/mcp", no_lease=True, lease_url=None)
-    assert await cli.run_one(args) == 0
-    assert built[-1].options.brain_backend == "off" and built[-1].options.brain_backend_withheld() == REASON
-    args.option = ["brain_backend=on"]
-    await cli.run_one(args)
-    assert built[-1].options.brain_backend == "on"
-    monkeypatch.delenv("INTELLIGENCE_BRAIN_BACKEND")
-    monkeypatch.delenv("INTELLIGENCE_BRAIN_BACKEND_REASON")
-    args.option = []
-    await cli.run_one(args)
-    assert built[-1].options.brain_backend == "on"
-
-
 # --- The gateway -------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("op", BRAIN_OPS)
 async def test_gateway_refuses_every_brain_operation_before_sending(tmp_path, op: str) -> None:
-    fake, _ = fake_robot()
-    gateway, events = make_gateway(tmp_path, fake)
+    port, _ = fake_robot()
+    gateway, events = make_gateway(tmp_path, port)
     gateway.brain_backend_withheld = REASON
     with pytest.raises(RobotError) as raised:
         await gateway.execute(op, {"item_id": "i1"} if op == "brain.grab_item" else {})
     assert (raised.value.outcome, raised.value.failure_kind, raised.value.operation) == (REFUSED, "unavailable", op)
     assert "withheld in this deployment" in raised.value.message and REASON in raised.value.message
-    assert fake.requests == []  # not even the tool's schema
+    assert port.calls == []  # not even the member's format
     assert events.recent("op")[-1]["outcome"] == "refused" and gateway.metrics()["robot_actions"] == 0
 
 
 async def test_gateway_brain_method_and_constructor(tmp_path) -> None:
-    from test_mcp import ENDPOINT
-
-    from task_director.events import EventLog
-    from task_director.mcp import McpClient
-
-    fake, _ = fake_robot()
-    client = McpClient(ENDPOINT, transport=fake.transport())
-    gateway = RobotGateway(client, "alpha", EventLog(tmp_path / "events.jsonl", task_id="t"), brain_backend_withheld=REASON)
+    port, _ = fake_robot()
+    gateway = RobotGateway(port, EventLog(tmp_path / "events.jsonl", task_id="t"), brain_backend_withheld=REASON)
     with pytest.raises(RobotError) as raised:
         await gateway.brain("scan_items")
     assert raised.value.failure_kind == "unavailable"
     # The rest of the robot works.
     assert (await gateway.move_gripper("left_gripper", 1.0))["final_opening"] == 1.0
-    assert mutating_calls(fake, "brain.scan_items") == []
+    assert sent(port, "item_perception", "scan_items") == []
     gateway.brain_backend_withheld = None
     assert (await gateway.execute("brain.scan_items", {}))["labels"] == ["apple"]
 
@@ -232,17 +156,22 @@ def test_direct_tools_never_offer_the_backend() -> None:
     assert not any("brain." in cell or "policies" in cell for cell in cells)
 
 
-# --- A task end to end (the Apptainer worker) --------------------------------------------------
+# --- A task end to end (the real worker) ------------------------------------------------------
 
 
 class BrainGateway(FakeGateway):
     """The fake robot, with `brain.*` served by a real RobotGateway over the
-    fake endpoint, so that the runner's setting reaches a real gateway."""
+    fake port, so that the runner's setting reaches a real gateway."""
 
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, *, brain_contracts=True):
+        self.port, _ = fake_robot()
+        if not brain_contracts:
+            del self.port.instances["item_perception"], self.port.instances["item_manipulation"]
+        self.real, _ = make_gateway(tmp_path, self.port)
         super().__init__()
-        self.endpoint, _ = fake_robot()
-        self.real, _ = make_gateway(tmp_path, self.endpoint)
+
+    def brain_backend_absent(self):
+        return self.real.brain_backend_absent()
 
     @property
     def brain_backend_withheld(self):
@@ -259,14 +188,15 @@ class BrainGateway(FakeGateway):
         return await super().execute(op, args)
 
 
-def make_task(tmp_path, rounds, *, mode="cap", **options):
+def make_task(tmp_path, rounds, *, mode="cap", brain_contracts=True, **options):
     model = Scripted(rounds)
-    gateway = BrainGateway(tmp_path)
+    gateway = BrainGateway(tmp_path, brain_contracts=brain_contracts)
     run = TaskRun(
-        TaskSpec(task="count the objects", options=TaskOptions(mode=mode, final_capture=False, **options)),
+        TaskSpec(task="count the objects", robot="alpha", options=TaskOptions(mode=mode, final_capture=False, **options)),
         runs_root=tmp_path,
-        model_factory=lambda provider, name, effort: model,
-        gateway_factory=lambda run: gateway,
+        fleet=FakeFleet(),
+        provider=FakeProvider(model),
+        open_gateway=opener(gateway),
     )
     return run, model, gateway
 
@@ -284,7 +214,6 @@ print("policies:", policies.names())
 """
 
 
-@pytest.mark.skipif(not _have_apptainer(), reason="no apptainer")
 async def test_a_task_with_the_backend_off(tmp_path) -> None:
     run, model, gateway = make_task(
         tmp_path,
@@ -300,7 +229,7 @@ async def test_a_task_with_the_backend_off(tmp_path) -> None:
     assert "scan: refused unavailable the existing Peppy brain backend" in shown and REASON in shown
     assert "policy: peppy_brain.pick_place refused unavailable" in shown
     assert "policies: ['skills.pick_place']" in shown
-    assert gateway.endpoint.requests == []  # the gateway refused before the endpoint
+    assert gateway.port.calls == []  # the gateway refused before the robot
     motions_after_observation = [op for op in gateway.calls[gateway.calls.index("brain.scan_items") :] if op.startswith("robot.move")]
     assert motions_after_observation == []
     record = json.loads((run.run_dir / "result.json").read_text())
@@ -312,7 +241,6 @@ async def test_a_task_with_the_backend_off(tmp_path) -> None:
     assert result["outcome"] == "failed"
 
 
-@pytest.mark.skipif(not _have_apptainer(), reason="no apptainer")
 async def test_a_task_with_the_backend_on_offers_it(tmp_path) -> None:
     run, model, gateway = make_task(
         tmp_path,
@@ -323,12 +251,11 @@ async def test_a_task_with_the_backend_on_offers_it(tmp_path) -> None:
     assert "brain.scan_items" in system and "policies.peppy_brain_pick_place" in system
     shown = model.seen[1][1]["content"][0]["content"][0]["text"]
     assert "['apple'] ['peppy_brain.pick_place', 'skills.pick_place']" in shown
-    assert mutating_calls(gateway.endpoint, "brain.scan_items")
+    assert sent(gateway.port, "item_perception", "scan_items")
     record = json.loads((run.run_dir / "result.json").read_text())
     assert record["brain_backend"] == {"setting": "on", "withheld_reason": None}
 
 
-@pytest.mark.skipif(not _have_apptainer(), reason="no apptainer")
 async def test_direct_tools_task_with_the_backend_off(tmp_path) -> None:
     run, model, gateway = make_task(
         tmp_path,
@@ -343,3 +270,19 @@ async def test_direct_tools_task_with_the_backend_off(tmp_path) -> None:
     assert set(tools) == {tool["name"] for tool in direct_tools.TOOLS} | {"finish"}
     assert not any(op.startswith("brain.") for op in gateway.calls)
     assert result["outcome"] == "success" and result["brain_backend"] == {"setting": "off", "withheld_reason": REASON}
+
+
+async def test_a_task_on_a_robot_without_the_brain_contracts_withholds_the_backend(tmp_path) -> None:
+    run, model, gateway = make_task(
+        tmp_path,
+        [[("python", {"code": CELL})], [("finish", {"outcome": "failed", "summary": "no backend", "evidence": "refused"})]],
+        brain_contracts=False,
+    )
+    result = await run.run()
+    reason = "robot alpha implements neither item_perception nor item_manipulation"
+    assert brain_lines(model.seen[0][0]) == [prompts.brain_backend_unavailable_line(reason)]
+    shown = model.seen[1][1]["content"][0]["content"][0]["text"]
+    assert "scan: refused unavailable" in shown and reason in shown
+    assert "policies: ['skills.pick_place']" in shown
+    assert gateway.port.calls == []
+    assert result["brain_backend"] == {"setting": "on", "withheld_reason": reason}
