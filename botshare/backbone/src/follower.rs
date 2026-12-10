@@ -4,8 +4,11 @@
 //! The leader streams from each setpoint that arrives until more than
 //! [`drive_link::WINDOW_NS`] pass with no setpoint. The base follows the leader's
 //! setpoints while no hold keeps the base from it; a setpoint that arrives
-//! during a hold is dropped, and counts for every rule here. The holds, in
-//! the order drive_states names the first that holds:
+//! during a hold is dropped, and counts for every rule here. The fleet hold
+//! of robot_stop holds the base while the halt gate holds it, and ends with
+//! the gate's hold, with no pause, so a leader that streams through it has
+//! the base again from its next setpoint. The other holds, in the order
+//! drive_states names the first that holds:
 //!
 //! - base silence: the wheels' silence holds the base; when the leader
 //!   streamed as the silence started, the hold lasts on after it ends until
@@ -18,10 +21,13 @@
 //!   caller says whether one does.
 
 use control_core::drive_link::{self, FollowState};
+use control_core::halt::HaltGate;
 
 /// The leader's stream and the holds that wait on it.
 #[derive(Clone, Debug)]
 pub struct Follower {
+    /// The halt gate, which holds the base in robot_stop's fleet hold.
+    gate: HaltGate,
     /// When the leader's newest setpoint arrived (ns on the node's clock).
     last_ns: Option<i64>,
     /// Whether the wheels are silent: before their first measurement and
@@ -34,19 +40,19 @@ pub struct Follower {
     stop_ns: Option<i64>,
 }
 
-impl Default for Follower {
-    /// Before the wheels' first measurement: silent, with no leader heard.
-    fn default() -> Self {
+impl Follower {
+    /// Before the wheels' first measurement: silent, with no leader heard,
+    /// in the fleet hold while `gate` holds the base.
+    pub fn new(gate: HaltGate) -> Self {
         Self {
+            gate,
             last_ns: None,
             silent: true,
             silence_lingers: false,
             stop_ns: None,
         }
     }
-}
 
-impl Follower {
     /// Whether the leader streams at `now_ns`.
     pub fn streams_at(&self, now_ns: i64) -> bool {
         drive_link::LEADER_STREAM.streams(self.last_ns, now_ns)
@@ -87,7 +93,7 @@ impl Follower {
     pub fn setpoint(&mut self, now_ns: i64, goal_holds: bool) -> bool {
         self.release(now_ns);
         self.last_ns = Some(now_ns);
-        self.state(now_ns, goal_holds) == FollowState::Following
+        !self.gate.holds() && self.state(now_ns, goal_holds) == FollowState::Following
     }
 
     /// The wheels fell silent at `now_ns`: the hold lasts on after the

@@ -19,9 +19,11 @@ pub enum FailureKind {
     /// base still comes to rest from one.
     PreconditionFailed,
     /// The wheels deliver no fresh state: before their first state and while
-    /// they are silent; the base's odometry started over; or the base's
-    /// clock went back.
+    /// they are silent; the base's odometry started over; the base's clock
+    /// went back; or the node has no fleet listing.
     ResourceUnavailable,
+    /// The stack is halted.
+    Halted,
     /// A goal did not settle by its settle timeout.
     Timeout,
     /// A leader streams setpoints to the base.
@@ -40,6 +42,7 @@ control_core::member_failure_kinds!(
         Rejected,
         PreconditionFailed,
         ResourceUnavailable,
+        Halted,
         Timeout,
         LeaderStreaming,
     } => drive_base::FailureKind, move_base::FailureKind
@@ -56,6 +59,7 @@ mod tests {
             (FailureKind::Rejected, "rejected"),
             (FailureKind::PreconditionFailed, "precondition_failed"),
             (FailureKind::ResourceUnavailable, "resource_unavailable"),
+            (FailureKind::Halted, "halted"),
             (FailureKind::Timeout, "timeout"),
             (FailureKind::LeaderStreaming, "leader_streaming"),
         ];

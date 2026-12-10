@@ -1,20 +1,28 @@
 use super::*;
 
+use crate::test_rig::clear_gate;
+
 /// `ms` milliseconds on the node's clock, in nanoseconds.
 fn ms(ms: i64) -> i64 {
     ms * 1_000_000
 }
 
-/// A follower whose wheels report from `ms(0)` on.
-fn reporting() -> Follower {
-    let mut follower = Follower::default();
+/// A follower whose wheels report from `ms(0)` on, under `gate`.
+fn reporting_under(gate: HaltGate) -> Follower {
+    let mut follower = Follower::new(gate);
     follower.silence_ends(ms(0));
     follower
 }
 
+/// A follower whose wheels report from `ms(0)` on, in a stack that is not
+/// halted.
+fn reporting() -> Follower {
+    reporting_under(clear_gate())
+}
+
 #[test]
 fn the_silence_holds_the_base_before_the_wheels_report() {
-    let mut follower = Follower::default();
+    let mut follower = Follower::new(clear_gate());
     assert!(
         !follower.setpoint(ms(0), false),
         "dropped before the wheels report"
@@ -121,5 +129,32 @@ fn a_clock_that_went_back_keeps_the_stream_and_the_robot_stop_from_its_time() {
     assert!(
         follower.setpoint(ms(1_101), false),
         "the stop held until 600 ms"
+    );
+}
+
+// The fleet hold drops each setpoint while the halt gate holds the base, each
+// counting for the stream, and ends with the gate's hold: the next setpoint
+// is followed at once, with no pause, though the stream never stopped.
+#[test]
+fn the_fleet_hold_drops_setpoints_while_it_holds_and_ends_with_no_pause() {
+    use control_core::halt::{FeedEvent, HaltReading};
+    let gate = clear_gate();
+    let mut follower = reporting_under(gate.clone());
+    assert!(follower.setpoint(ms(0), false));
+    let halted = |revision, halted_by: Option<&str>| {
+        FeedEvent::Change(HaltReading {
+            revision,
+            halted_by: halted_by.map(str::to_string),
+        })
+    };
+    let _ = gate.follow(halted(2, Some("mcp_inst")));
+    for at in [50, 100, 150] {
+        assert!(!follower.setpoint(ms(at), false), "dropped at {at} ms");
+    }
+    assert!(follower.streams_at(ms(650)), "the dropped setpoints stream");
+    let _ = gate.follow(halted(3, None));
+    assert!(
+        follower.setpoint(ms(200), false),
+        "the first setpoint after the hold"
     );
 }

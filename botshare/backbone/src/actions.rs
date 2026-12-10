@@ -2,8 +2,9 @@
 //! `rejected` for a value the base does not take, placed by the robot's tree
 //! and refused with the lookup's failure kind where the tree cannot place it,
 //! held to the floor plane and the base's limits, then admitted against the
-//! base's state ([`BaseStatus::admit`]), and handed with its claim on the
-//! base to the control loop, which runs it and ends it.
+//! base's state ([`BaseStatus::admit`]), after a check of the daemon while
+//! the halt gate reads the stack halted ([`fleet::confirm_halt`]), and handed
+//! with its claim on the base to the control loop, which runs it and ends it.
 
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use crate::clock;
 use crate::config::BaseConfig;
 use crate::control::{AcceptedGoal, Event};
 use crate::failure::{Failure, FailureKind, TargetFailure};
+use crate::fleet;
 use crate::goal::{
     DriveRequest, MoveRequest, drive_fields, drive_request, move_fields, move_request,
 };
@@ -71,14 +73,18 @@ fn movement(
 /// claimed for it, or the refusal. The odometry the robot's tree places by is
 /// read before the placement, and the goal is admitted on it: the control
 /// loop fails a goal whose odometry started over since
-/// ([`BaseStatus::odometry_start`]).
+/// ([`BaseStatus::odometry_start`]). While the halt gate reads the stack
+/// halted, the daemon is asked on `runner` before the admission reads the
+/// gate.
 fn admit<R>(
     place: impl FnOnce() -> std::result::Result<R, TargetFailure>,
+    runner: &NodeRunner,
     status: &BaseStatus,
     slot: &MoveSlot,
 ) -> std::result::Result<(R, Admitted), TargetFailure> {
     let placed_by = status.odometry_start();
     let request = place()?;
+    fleet::confirm_halt(runner, status.gate());
     let admitted = status.admit(clock::now_ns(), placed_by, slot)?;
     Ok((request, admitted))
 }
@@ -111,7 +117,12 @@ macro_rules! goal_runner {
                 let accepted = handle
                     .handle_goal_next_request(|request| {
                         Ok(
-                            match admit(|| parse(&request.data, &config, &placer), &status, &slot) {
+                            match admit(
+                                || parse(&request.data, &config, &placer),
+                                &runner,
+                                &status,
+                                &slot,
+                            ) {
                                 Ok(goal) => {
                                     *lock_ignoring_poison(&admitted) = Some(goal);
                                     $action::GoalDecision::accept()

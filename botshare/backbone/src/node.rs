@@ -1,13 +1,16 @@
-//! Node composition: parse every parameter up front, start the robot's tree and serve
-//! describe_base; once the robot's initializer names the robot's model on robot_identity
-//! and serves its description, and reports the robot ready on robot_ready, spawn the
-//! control loop, the stream listeners, the action handlers and the robot stop for that
-//! model's base. All motion lives in the sibling modules; this is only the assembly.
+//! Node composition: parse every parameter up front, start the robot's tree and the follow
+//! of the fleet into the halt gate, and serve describe_base; once the robot's initializer
+//! names the robot's model on robot_identity and serves its description, the fleet has
+//! given its first listing, and the initializer reports the robot ready on robot_ready,
+//! spawn the control loop, the stream listeners, the action handlers and the robot stop
+//! for that model's base. All motion lives in the sibling modules; this is only the
+//! assembly.
 
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use control_core::fault::Fault;
+use control_core::halt::HaltGate;
 use control_core::move_slot::MoveSlot;
 use control_core::robot_tree::{Placer, RobotTree};
 use peppygen::{NodeRunner, Parameters, Result};
@@ -20,6 +23,7 @@ use crate::actions;
 use crate::clock;
 use crate::config::{BaseConfig, BaseParameters, ConfigError};
 use crate::control::{self, Base, Publishers};
+use crate::fleet;
 use crate::follow::follow_tree;
 use crate::identity;
 use crate::model::ModelError;
@@ -72,11 +76,12 @@ where
 }
 
 /// The node's whole runtime, in the shape `NodeBuilder::run` and the test harness take
-/// once `fault` is bound: parse the parameters, start the robot's tree and serve
-/// describe_base's design answer, and, on a task of its own, ask the robot's initializer
-/// for the model and run the base for it. The initializer may start after this node, so
-/// `setup` returns without its answer, and a robot this node cannot run raises `fault`,
-/// as does the end of a simulation clock's ticks.
+/// once `fault` is bound: parse the parameters, start the robot's tree and the follow of
+/// the fleet, serve describe_base's design answer, and, on a task of its own, ask the
+/// robot's initializer for the model and run the base for it. The initializer and the
+/// daemon may answer after this node starts, so `setup` returns without their answers,
+/// and a robot this node cannot run raises `fault`, as does the end of a simulation
+/// clock's ticks and a panic of the follow of the fleet.
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     assemble(params, node_runner, fault)
         .await
@@ -102,8 +107,25 @@ async fn assemble(
     );
     follow_tree(&runner, tree.clone()).await?;
     let publishers = Publishers::declare(&runner, tree.clone()).await?;
+    // The halt gate holds the base from the start until the follow of the
+    // fleet gives its first listing.
+    let gate = HaltGate::default();
     let token = runner.cancellation_token().clone();
-    let run = run_once_identified(runner, parameters, tree, publishers, fault.clone(), started);
+    tokio::spawn(fault.clone().raise_on_panic(
+        "the follow of the fleet",
+        fleet::follow(runner.clone(), gate.clone()),
+        move || token.cancel(),
+    ));
+    let token = runner.cancellation_token().clone();
+    let run = run_once_identified(
+        runner,
+        parameters,
+        tree,
+        publishers,
+        gate,
+        fault.clone(),
+        started,
+    );
     tokio::spawn(
         fault.raise_on_panic("the start for the robot's model", run, move || {
             token.cancel()
@@ -113,13 +135,15 @@ async fn assemble(
 }
 
 /// Asks the robot's initializer for the model until it answers, then runs the base for
-/// it. A model whose URDF gives no differential base, or another description of it,
+/// it, held by `gate`, once the fleet has given its first listing and the robot is
+/// ready. A model whose URDF gives no differential base, or another description of it,
 /// raises `fault`. The node `started` on the wall clock.
 async fn run_once_identified(
     runner: Arc<NodeRunner>,
     parameters: BaseParameters,
     tree: Arc<RobotTree>,
     publishers: Publishers,
+    gate: HaltGate,
     fault: Fault,
     started: SystemTime,
 ) {
@@ -146,23 +170,27 @@ async fn run_once_identified(
         runner.clone(),
         config.clone(),
     ));
+    if !startup::wait_for_first_listing(&runner, &gate).await {
+        return;
+    }
     if !startup::wait_until_ready(&runner).await {
         return;
     }
-    run(runner, config, placer, publishers).await;
+    run(runner, config, placer, publishers, gate).await;
 }
 
 /// The control loop, the stream listeners, the action handlers and the robot stop of the
-/// base `config` gives, each meant to run for the life of the node: the first to end
-/// ends the node.
+/// base `config` gives, held by `gate`, each meant to run for the life of the node: the
+/// first to end ends the node.
 async fn run(
     runner: Arc<NodeRunner>,
     config: Arc<BaseConfig>,
     placer: Arc<Placer>,
     publishers: Publishers,
+    gate: HaltGate,
 ) {
     let token = runner.cancellation_token().clone();
-    let status = BaseStatus::default();
+    let status = BaseStatus::new(gate);
     let slot = MoveSlot::default();
     // One event waits for the control loop at a time: each source waits for
     // the loop to take its last event before it hands it the next.

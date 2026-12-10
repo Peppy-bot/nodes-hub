@@ -1,14 +1,16 @@
-//! What the goal handlers place and admit a goal on: whether the wheels
-//! report, when the leader's newest setpoint arrived, whether the base comes
-//! to rest from an earlier goal and the odometry the robot's tree places by,
-//! all written by the control loop, and the base's move slot. A goal handler
-//! claims the slot when it admits a goal, at the time the admission read; the
-//! goal releases it when it ends.
+//! What the goal handlers place and admit a goal on: the halt gate, which
+//! the follow of the fleet and the handlers' checks of the daemon write;
+//! whether the wheels report, when the leader's newest setpoint arrived,
+//! whether the base comes to rest from an earlier goal and the odometry the
+//! robot's tree places by, all written by the control loop; and the base's
+//! move slot. A goal handler claims the slot when it admits a goal, at the
+//! time the admission read; the goal releases it when it ends.
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use control_core::drive_link;
+use control_core::halt::{HaltGate, HaltState, NO_LISTING_REASON, halt_reason};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::sync::lock_ignoring_poison;
 
@@ -37,34 +39,68 @@ struct BaseStatusState {
     resting: bool,
 }
 
-/// The base's state as the goal handlers read it.
-#[derive(Clone, Debug, Default)]
-pub struct BaseStatus(Arc<Mutex<BaseStatusState>>);
+/// The refusal of a goal while `hold` holds the base: `halted` while the
+/// stack is halted, and `resource_unavailable` while the node has no fleet
+/// listing, each with the hold's reason; `None` while the stack is clear.
+fn hold_refusal(hold: HaltState) -> Option<Failure> {
+    match hold {
+        HaltState::Clear => None,
+        HaltState::Halted { by } => Some(Failure::new(FailureKind::Halted, halt_reason(&by))),
+        HaltState::NoListing => Some(Failure::new(
+            FailureKind::ResourceUnavailable,
+            NO_LISTING_REASON,
+        )),
+    }
+}
+
+/// The base's state as the goal handlers read it. Clones share it.
+#[derive(Clone, Debug)]
+pub struct BaseStatus {
+    state: Arc<Mutex<BaseStatusState>>,
+    gate: HaltGate,
+}
 
 impl BaseStatus {
+    /// The status of a base that `gate` holds in robot_stop's fleet hold.
+    pub fn new(gate: HaltGate) -> Self {
+        Self {
+            state: Arc::default(),
+            gate,
+        }
+    }
+
+    /// The halt gate that holds the base in robot_stop's fleet hold.
+    pub fn gate(&self) -> &HaltGate {
+        &self.gate
+    }
+
     /// The odometry_start_timestamp of the odometry the robot's tree places
     /// by now. Read before a goal's placement, it names the odometry that
     /// placement used, or one before it.
     pub fn odometry_start(&self) -> Option<SystemTime> {
-        lock_ignoring_poison(&self.0).odometry_start
+        lock_ignoring_poison(&self.state).odometry_start
     }
 
     /// Admit a goal at `now_ns` (`None` while the clock reads no time),
     /// placed by the odometry `placed_by` names
     /// ([`BaseStatus::odometry_start`]), and claim `slot` for it from then, or
-    /// the refusal, in base_motion's order: the wheels are silent, or
-    /// base_states has reported none of their odometry yet
-    /// (`resource_unavailable`), the leader streams, as drive_link defines it
-    /// (`leader_streaming`), the base comes to rest from an earlier goal, or
-    /// another goal holds the slot, running or coming to rest
-    /// (`precondition_failed`).
+    /// the refusal, in base_motion's order: the halt gate holds the base
+    /// (`halted` while the stack is halted, `resource_unavailable` with no
+    /// fleet listing), the wheels are silent, or base_states has reported
+    /// none of their odometry yet (`resource_unavailable`), the leader
+    /// streams, as drive_link defines it (`leader_streaming`), the base comes
+    /// to rest from an earlier goal, or another goal holds the slot, running
+    /// or coming to rest (`precondition_failed`).
     pub fn admit(
         &self,
         now_ns: Option<i64>,
         placed_by: Option<SystemTime>,
         slot: &MoveSlot,
     ) -> Result<Admitted, Failure> {
-        let state = lock_ignoring_poison(&self.0);
+        if let Some(refusal) = hold_refusal(self.gate.state()) {
+            return Err(refusal);
+        }
+        let state = lock_ignoring_poison(&self.state);
         let Some(now_ns) = now_ns.filter(|_| state.wheels_report) else {
             return Err(Failure::new(
                 FailureKind::ResourceUnavailable,
@@ -93,29 +129,29 @@ impl BaseStatus {
     /// The robot's tree took the transform odom to base_footprint of the
     /// odometry whose odometry_start_timestamp is `start`.
     pub fn set_odometry_start(&self, start: SystemTime) {
-        lock_ignoring_poison(&self.0).odometry_start = Some(start);
+        lock_ignoring_poison(&self.state).odometry_start = Some(start);
     }
 
     pub fn set_wheels_report(&self, report: bool) {
-        lock_ignoring_poison(&self.0).wheels_report = report;
+        lock_ignoring_poison(&self.state).wheels_report = report;
     }
 
     /// A setpoint of the leader arrived at `received_ns`.
     pub fn note_setpoint(&self, received_ns: i64) {
-        lock_ignoring_poison(&self.0).setpoint_ns = Some(received_ns);
+        lock_ignoring_poison(&self.state).setpoint_ns = Some(received_ns);
     }
 
     /// The base's clock went back to `now_ns`: the leader's newest setpoint,
     /// when it came after it, takes `now_ns` as its time, as the follower's
     /// does ([`crate::follower::Follower::clock_went_back`]).
     pub fn clock_went_back(&self, now_ns: i64) {
-        let mut state = lock_ignoring_poison(&self.0);
+        let mut state = lock_ignoring_poison(&self.state);
         state.setpoint_ns = state.setpoint_ns.map(|received_ns| received_ns.min(now_ns));
     }
 
     /// Whether the base comes to rest from an earlier goal.
     pub fn set_resting(&self, resting: bool) {
-        lock_ignoring_poison(&self.0).resting = resting;
+        lock_ignoring_poison(&self.state).resting = resting;
     }
 }
 
@@ -144,6 +180,10 @@ impl Admitted {
 mod tests {
     use super::*;
 
+    use control_core::halt::{FeedEvent, HaltReading};
+
+    use crate::test_rig::clear_gate;
+
     /// The odometry_start_timestamp of an odometry the base reported.
     const REPORTED: Option<SystemTime> = Some(SystemTime::UNIX_EPOCH);
 
@@ -151,9 +191,49 @@ mod tests {
         admitted.err().map(|failure| failure.kind)
     }
 
+    /// The halt gate refuses a goal ahead of every other check, the wheels'
+    /// silence among them: with `resource_unavailable` while the node has no
+    /// fleet listing, and with `halted` while the stack is halted, each
+    /// message saying why and until when.
+    #[test]
+    fn a_goal_is_refused_by_the_fleet_hold_ahead_of_every_other_check() {
+        let gate = control_core::halt::HaltGate::default();
+        let (status, slot) = (BaseStatus::new(gate.clone()), MoveSlot::default());
+        assert_eq!(
+            status.admit(Some(1_000), REPORTED, &slot).err(),
+            Some(Failure::new(
+                FailureKind::ResourceUnavailable,
+                "the backbone has no fleet listing: it holds the robot until the daemon answers"
+            ))
+        );
+        let reading = |revision, halted_by: Option<&str>| HaltReading {
+            revision,
+            halted_by: halted_by.map(str::to_string),
+        };
+        let _ = gate.follow(FeedEvent::Listing(reading(1, Some("mcp_inst"))));
+        assert_eq!(
+            status.admit(Some(1_000), REPORTED, &slot).err(),
+            Some(Failure::new(
+                FailureKind::Halted,
+                "the stack is halted by mcp_inst until peppy fleet clear-halt"
+            ))
+        );
+        let _ = gate.follow(FeedEvent::Change(reading(2, None)));
+        assert_eq!(
+            status.admit(Some(1_000), REPORTED, &slot).err(),
+            Some(Failure::new(
+                FailureKind::ResourceUnavailable,
+                WHEELS_SILENT
+            )),
+            "the wheels come next"
+        );
+        status.set_wheels_report(true);
+        assert!(status.admit(Some(1_000), REPORTED, &slot).is_ok());
+    }
+
     #[test]
     fn a_goal_is_refused_by_the_wheels_first_then_the_leader_then_the_goal() {
-        let (status, slot) = (BaseStatus::default(), MoveSlot::default());
+        let (status, slot) = (BaseStatus::new(clear_gate()), MoveSlot::default());
         let (streaming_ns, free_ns) = (
             1_000 + drive_link::WINDOW_NS,
             1_000 + drive_link::WINDOW_NS + 1,
@@ -193,7 +273,7 @@ mod tests {
     // its admission.
     #[test]
     fn a_goal_is_admitted_on_the_odometry_its_handler_read_before_placing_it() {
-        let (status, slot) = (BaseStatus::default(), MoveSlot::default());
+        let (status, slot) = (BaseStatus::new(clear_gate()), MoveSlot::default());
         assert_eq!(
             status.admit(Some(1_000), None, &slot).err(),
             Some(Failure::new(
@@ -219,7 +299,7 @@ mod tests {
 
     #[test]
     fn a_setpoint_after_a_clock_that_went_back_streams_from_the_new_time() {
-        let (status, slot) = (BaseStatus::default(), MoveSlot::default());
+        let (status, slot) = (BaseStatus::new(clear_gate()), MoveSlot::default());
         status.set_wheels_report(true);
         status.note_setpoint(2_000);
         assert_eq!(
@@ -244,7 +324,7 @@ mod tests {
 
     #[test]
     fn a_base_coming_to_rest_from_an_earlier_goal_refuses_a_goal() {
-        let (status, slot) = (BaseStatus::default(), MoveSlot::default());
+        let (status, slot) = (BaseStatus::new(clear_gate()), MoveSlot::default());
         status.set_wheels_report(true);
         status.set_resting(true);
         assert_eq!(
