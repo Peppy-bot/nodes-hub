@@ -94,6 +94,7 @@ async def until(condition) -> None:
         (goal(options='{"final_capture": "no"}'), "true or false"),
         (goal(options='{"max_wall_s": -5}'), "above 0"),
         (goal(options='{"max_rounds": 1e400}'), "finite"),
+        (goal(options='{"memory_limit_mb": 1e300}'), "from 1024 to 16384"),
     ],
 )
 def test_an_invalid_goal_is_refused_rejected(tmp_path, data, needle) -> None:

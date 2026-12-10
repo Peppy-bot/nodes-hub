@@ -129,6 +129,18 @@ class TaskOptions:
         return options
 
 
+# The range of each numeric option. The worker cannot start its Python and
+# libraries under about 1 GiB of address space.
+OPTION_RANGES = {
+    "max_wall_s": (0, 3600),
+    "max_robot_actions": (1, 1000),
+    "max_model_calls": (1, 500),
+    "max_rounds": (1, 300),
+    "cell_timeout_s": (0, 900),
+    "memory_limit_mb": (1024, 16384),
+}
+
+
 def _option_value(options: TaskOptions, key: str, value: Any) -> Any:
     if key not in {item.name for item in fields(TaskOptions)}:
         raise ValueError(f"unknown task option {key!r}")
@@ -149,6 +161,9 @@ def _option_value(options: TaskOptions, key: str, value: Any) -> Any:
         raise ValueError(f"task option {key} is too large") from None
     if not math.isfinite(number) or number <= 0:
         raise ValueError(f"task option {key} must be a finite number above 0, not {value!r}")
+    low, high = OPTION_RANGES[key]
+    if not low <= number <= high:
+        raise ValueError(f"task option {key} must be from {low} to {high}, not {value!r}")
     if isinstance(current, int):
         if number != int(number):
             raise ValueError(f"task option {key} must be a whole number, not {value!r}")
@@ -707,7 +722,7 @@ class TaskRun:
             f"# task_id: {self.task_id}",
             f"# instruction: {self.spec.task}",
             f"# robot: {self.spec.robot}; mode: {self.options.mode}; model: {self.options.model}",
-            f"# Brain verdict: {self.result['outcome']} ({self.result['reason']}); no independent judgement recorded here.",
+            f"# Task director verdict: {self.result['outcome']} ({self.result['reason']}); no independent judgement recorded here.",
             "",
         ]
         body = []

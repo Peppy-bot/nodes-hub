@@ -29,8 +29,11 @@ works for any robot of the fleet that implements the contracts below.
   stopped it (a cancel, the loss of the sender, or `stop`), and fails
   `task_refused` (the task did not start: no model provider, an unknown
   robot, a lease of another client, a halted stack, a task of the director
-  on the robot), `task_stopped` (a halt, the end of the lease, the wall time,
-  the shutdown of the node) or `task_error` (an internal error).
+  on the robot), `task_stopped` (a halt, the end of the lease, a task still
+  running a minute past its `max_wall_s`, the shutdown of the node) or
+  `task_error` (an internal error). A task that spends a budget, `max_wall_s`
+  among them (checked between rounds), ends with a verdict whose reason names
+  the budget.
 - Service `tasks`: the running tasks and the last 50 ended ones of this
   process, newest first.
 - Service `status`: the state of one task, with its session while it runs
@@ -175,9 +178,13 @@ unavailable and why. `result.json` records it under `brain_backend`.
 `direct_tools`, the ablation with a fixed tool per skill), `model`,
 `effort`, `vlm_model`, `vlm_effort`, the budgets `max_wall_s`,
 `max_robot_actions`, `max_model_calls`, `max_rounds`, `cell_timeout_s` and
-`memory_limit_mb` (each a finite number above 0, a whole one for a count),
+`memory_limit_mb` (a whole number for a count; the ranges: `max_wall_s`
+above 0 and at most 3600, `max_robot_actions` 1 to 1000, `max_model_calls`
+1 to 500, `max_rounds` 1 to 300, `cell_timeout_s` above 0 and at most 900,
+`memory_limit_mb` 1024 to 16384),
 `final_capture` (a boolean), `brain_backend` and `brain_backend_reason`. An
-unknown option or a value of the wrong kind refuses the goal `rejected`.
+unknown option, a value of the wrong kind or one out of its range refuses
+the goal `rejected`.
 
 ## Records
 
