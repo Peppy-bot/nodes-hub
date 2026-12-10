@@ -47,6 +47,13 @@ fn holds_keepout(zones: &[Zone]) -> bool {
     zones.iter().any(|zone| zone.kind == ZoneKind::Keepout)
 }
 
+/// Whether `zones` hold a speed zone.
+fn holds_speed(zones: &[Zone]) -> bool {
+    zones
+        .iter()
+        .any(|zone| matches!(zone.kind, ZoneKind::Speed { .. }))
+}
+
 /// `grid` with `filter` run over every cell, its `mask` placed by `frame` and
 /// the robot frame's origin at `robot` in the grid's frame.
 fn filtered_with(
@@ -68,6 +75,9 @@ pub struct LatticeKeepout {
     filter: KeepoutFilter,
     mask: Arc<Mask<OccupancyValue>>,
     robot_in_map: [f64; 2],
+    /// How many grids the filter ran over, which the tests count.
+    #[cfg(test)]
+    pub(crate) runs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LatticeKeepout {
@@ -87,11 +97,15 @@ impl LatticeKeepout {
             filter: KeepoutFilter::new(params),
             mask: Arc::new(keepout_mask_on(lattice, zones)?),
             robot_in_map,
+            #[cfg(test)]
+            runs: Arc::default(),
         }))
     }
 
     /// `grid`, a grid in map, with the keepout filter run over every cell.
     pub fn filtered(&self, grid: &CostGrid) -> CostGrid {
+        #[cfg(test)]
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         filtered_with(
             &self.filter,
             grid,
@@ -128,12 +142,13 @@ pub fn limited_speed(
     })
 }
 
-/// The masks of one generation of the zones on one lattice.
+/// The masks of one generation of the zones on one lattice, each none while
+/// the zones hold no zone of its kind.
 struct Masks {
     generation: u64,
     lattice: GridGeometry,
     keepout: Option<Arc<Mask<OccupancyValue>>>,
-    speed: Mask<SpeedMaskValue>,
+    speed: Option<Mask<SpeedMaskValue>>,
 }
 
 /// What a step of a goal in map gives its zones: the grid of the floor, the
@@ -211,9 +226,10 @@ impl RunZones {
                     robot_in_odom,
                 ))
             });
-            self.limit = self
+            self.limit = masks
                 .speed
-                .process(&masks.speed, robot_in_map, inputs.speed_m_s);
+                .as_ref()
+                .and_then(|speed| self.speed.process(speed, robot_in_map, inputs.speed_m_s));
             self.built_from = Some(Arc::clone(inputs.floor));
         }
         let grid = self
@@ -224,6 +240,8 @@ impl RunZones {
             filter: self.keepout,
             mask: Arc::clone(mask),
             robot_in_map: [robot_in_map.x(), robot_in_map.y()],
+            #[cfg(test)]
+            runs: Arc::default(),
         });
         Ok((
             grid,
@@ -246,8 +264,12 @@ impl RunZones {
         let keepout = holds_keepout(inputs.zones)
             .then(|| keepout_mask_on(inputs.lattice, inputs.zones).map(Arc::new))
             .transpose()?;
-        let speed = speed_mask(inputs.lattice, inputs.zones)
-            .map_err(|e| format!("the loaded map's zones: {e}"))?;
+        let speed = holds_speed(inputs.zones)
+            .then(|| {
+                speed_mask(inputs.lattice, inputs.zones)
+                    .map_err(|e| format!("the loaded map's zones: {e}"))
+            })
+            .transpose()?;
         self.masks = Some(Masks {
             generation: inputs.generation,
             lattice: inputs.lattice,
@@ -385,6 +407,20 @@ mod tests {
             cost_in_the_zone(keepout_params(false), pose(0.25, 0.25)),
             LETHAL
         );
+    }
+
+    // Zones that hold no speed zone draw no speed mask, and give no limit.
+    #[test]
+    fn zones_with_no_speed_zone_draw_no_speed_mask() {
+        let zones = [square("box", ZoneKind::Keepout, [1.5, 1.5], 0.5)];
+        let floor = floor();
+        let mut run = RunZones::new(keepout_params(true), None);
+        let (_, step) = run
+            .step(&inputs(&floor, &zones, 1, pose(0.05, 0.05)))
+            .expect("a step");
+        let masks = run.masks.as_ref().expect("the masks are drawn");
+        assert!(masks.speed.is_none() && masks.keepout.is_some());
+        assert_eq!(step.speed_limit, None);
     }
 
     // The copy and the limit are rebuilt when the grid of the floor or the
