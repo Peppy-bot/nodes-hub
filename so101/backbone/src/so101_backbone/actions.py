@@ -53,17 +53,13 @@ from typing import TypeVar
 
 from control_core_py.geometry import GeometryError, PoseTarget, Stamped
 from control_core_py.halt import (
-    NO_LISTING_REASON,
-    Clear,
-    FeedEvent,
+    Cleared,
+    Entered,
     HaltGate,
     HaltState,
-    Halted,
     HoldEdge,
-    MoveCheck,
-    NoListing,
-    halt_reason,
     hold_reason,
+    refusal,
 )
 from control_core_py.runtime import Latch, log
 from control_core_py.stop_reason import stop_reason
@@ -447,7 +443,7 @@ class ActionLayer:
         placer: Placer,
         now_s: Callable[[], float],
         gate: HaltGate,
-        ask_move: Callable[[], Awaitable[MoveCheck | None]],
+        confirm: Callable[[], Awaitable[HoldEdge | None]],
     ):
         self._coordinator = coordinator
         self._config = config
@@ -460,32 +456,28 @@ class ActionLayer:
         # The robot stops handed to the control loop that it has not taken
         # yet, in the order they came: each one's reason and its answer.
         self._stops: list[tuple[str, asyncio.Future[list[str]]]] = []
-        # The halt gate, and the ask of the daemon's check_move, which gives
-        # its answer, None when it gives none.
+        # The halt gate, and the confirm of its halt with the daemon's
+        # check_move, which counts the answer in the gate and gives the edge
+        # of the hold it crosses.
         self._gate = gate
-        self._ask_move = ask_move
+        self._confirm = confirm
 
     # ------------------------------------------------------------ fleet hold
 
-    def follow_fleet(self, event: FeedEvent) -> None:
-        """Count `event` of the follow of robot_leases' `changes` in the halt
-        gate, and start or end the fleet hold at the edge it crosses."""
-        self._act_on(self._gate.follow(event))
-
-    def _act_on(self, edge: HoldEdge | None) -> None:
+    def act_on(self, edge: HoldEdge | None) -> None:
         """Start or end the coordinator's fleet hold at `edge`, an edge of the
-        gate's hold: a start ends every goal with the reason of the hold."""
+        gate's hold that a write of the gate crossed: a start ends every goal
+        with the reason of the state it holds in."""
         match edge:
             case None:
                 return
-            case HoldEdge.ENTERED:
-                reason = hold_reason(self._gate.state())
+            case Entered(state=state):
+                reason = hold_reason(state)
                 assert reason is not None, "the gate holds the robot from the start of its hold"
                 stopped = self._coordinator.enter_fleet_hold(reason)
-                log(f"the fleet hold starts: {reason}; goals ended: {', '.join(stopped) or 'none'}")
-            case HoldEdge.CLEARED:
+                log(f"the fleet hold ended these goals: {', '.join(stopped) or 'none'}")
+            case Cleared():
                 self._coordinator.leave_fleet_hold()
-                log("the fleet hold ends: the robot follows its leaders and takes goals")
 
     async def _confirmed(self, step: Callable[[], _Admitted]) -> _Admitted:
         """`step()`, a step of admission that reads the fleet hold. A step
@@ -499,9 +491,7 @@ class ActionLayer:
         except Refusal as refusal:
             if refusal.kind is not FailureKind.HALTED:
                 raise
-        check = await self._ask_move()
-        if check is not None:
-            self._act_on(self._gate.confirm(check))
+        self.act_on(await self._confirm())
         return step()
 
     # -------------------------------------------------------------- admission
@@ -1610,13 +1600,9 @@ def _require_unheld(hold: HaltState) -> None:
     """Refusal while robot_stop's fleet hold holds the robot in `hold`: with
     `halted` while the stack is halted, and with `resource_unavailable` while
     the backbone has no fleet listing."""
-    match hold:
-        case Clear():
-            return
-        case Halted(by=by):
-            raise Refusal(FailureKind.HALTED, halt_reason(by))
-        case NoListing():
-            raise Refusal(FailureKind.RESOURCE_UNAVAILABLE, NO_LISTING_REASON)
+    held = refusal(hold)
+    if held is not None:
+        raise Refusal(FailureKind(held.kind.value), held.message)
 
 
 def _check_limb_free(

@@ -22,6 +22,7 @@ from conftest import (
     START_TOLERANCE_RAD,
     Daemon,
     FakeKinematics,
+    follow,
     gripper_step,
     joint_path_goal,
     make_config,
@@ -2815,7 +2816,7 @@ def halted_layer(*answers):
     coordinator, layer = make_layer(daemon=daemon)
     coordinator.measured_joints.set(MEASURED)
     coordinator.measured_gripper.set(0.5)
-    layer.follow_fleet(Change(HaltReading(HALT_REVISION, HALTER)))
+    follow(layer, Change(HaltReading(HALT_REVISION, HALTER)))
     return coordinator, layer, daemon
 
 
@@ -2904,8 +2905,8 @@ async def test_a_goal_after_a_clear_the_follow_has_not_given_is_admitted_on_the_
         # The follow gives the changes late: the join, made while the stack
         # was halted, at a revision no later than the answer's, ends
         # nothing, and the goal runs to its end.
-        layer.follow_fleet(Change(HaltReading(joined, HALTER)))
-        layer.follow_fleet(Change(HaltReading(cleared, None)))
+        follow(layer, Change(HaltReading(joined, HALTER)))
+        follow(layer, Change(HaltReading(cleared, None)))
         coordinator.arm_published(True, coordinator.arm_tick(0.0))
         assert plan.done.is_set() and not plan.aborted and plan.stopped is None
 
@@ -2914,7 +2915,7 @@ async def test_a_backbone_with_no_fleet_listing_refuses_every_move_without_askin
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     coordinator.measured_gripper.set(0.5)
-    layer.follow_fleet(Lost())
+    follow(layer, Lost())
     for module, decide, request in every_move_goal():
         decision = await decide(layer)(request)
         assert decision.refusal == module.Failure(
@@ -2952,12 +2953,12 @@ async def test_the_fleet_hold_ends_the_goals_in_flight_with_its_reason(follower_
     coordinator.arm_published(True, coordinator.arm_tick(0.0))
     ctx = FakeGoalContext()
     drive = asyncio.create_task(layer.drive_arm(ctx, plan))
-    layer.follow_fleet(Change(HaltReading(HALT_REVISION, HALTER)))
+    follow(layer, Change(HaltReading(HALT_REVISION, HALTER)))
     assert plan.done.is_set() and plan.stopped == HALTED
     await drive
     assert ctx.cancelled is not None and ctx.cancelled[0] == HALTED
     # A loss of the feed during the halt starts no hold again; the listing
     # of the next follow ends it.
-    layer.follow_fleet(Lost())
-    layer.follow_fleet(Listing(HaltReading(FIRST_REVISION, None)))
+    follow(layer, Lost())
+    follow(layer, Listing(HaltReading(FIRST_REVISION, None)))
     assert coordinator.try_claim_arm()

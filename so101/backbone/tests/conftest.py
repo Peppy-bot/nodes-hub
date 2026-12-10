@@ -20,11 +20,20 @@ from __future__ import annotations
 
 import math
 import time
+from weakref import WeakKeyDictionary
 
 import pytest
 from control_core_py.geometry import product, rotate
-from control_core_py.halt import HaltGate, HaltReading, Listing, MoveCheck
-from peppygen.consumed_actions.fleet import changes
+from control_core_py.halt import (
+    NO_LISTING_REASON,
+    FeedEvent,
+    HaltGate,
+    HaltReading,
+    HoldEdge,
+    Listing,
+    MoveCheck,
+    halt_reason,
+)
 from peppygen.exposed_actions.limb_motion import execute_joint_path
 
 from so101_backbone.actions import ActionLayer
@@ -180,16 +189,21 @@ def make_coordinator(kinematics=None, limits=WIDE_LIMITS, reach=WIDE_REACH, **co
 class Daemon:
     """The daemon's answers to the backbone's check_move, scripted: each ask
     takes the next of `answers`, a MoveCheck, or None for an ask the daemon
-    does not answer. An ask past the script fails the test."""
+    does not answer, and the backbone's confirm counts it in `gate` under the
+    ticket read before the ask, as control_core_py's confirm_fleet_halt
+    does. An ask past the script fails the test."""
 
     def __init__(self, *answers: MoveCheck | None):
         self.answers = list(answers)
         self.asks = 0
+        self.gate = HaltGate()
 
-    async def ask_move(self) -> MoveCheck | None:
+    async def confirm(self) -> HoldEdge | None:
+        ticket = self.gate.ticket()
         self.asks += 1
         assert self.answers, "the backbone asked check_move past the daemon's script"
-        return self.answers.pop(0)
+        check = self.answers.pop(0)
+        return None if check is None else self.gate.confirm(ticket, check)
 
 
 # The revision of the first fleet listing in the tests.
@@ -198,31 +212,18 @@ FIRST_REVISION = 1
 # Who halts the stack in the tests, and the reason of the fleet hold while
 # the stack is halted and while the backbone has no fleet listing.
 HALTER = "peppy-cli"
-HALTED = f"the stack is halted by {HALTER} until peppy fleet clear-halt"
-NO_LISTING = "the backbone has no fleet listing: it holds the robot until the daemon answers"
+HALTED = halt_reason(HALTER)
+NO_LISTING = NO_LISTING_REASON
+
+# The halt gate of each layer that make_layer makes, kept as long as the layer lives.
+_GATES: WeakKeyDictionary = WeakKeyDictionary()
 
 
-def fleet_change(change: str, revision: int, halted_by: str | None):
-    """A feedback of robot_leases' `changes`: `change` at `revision`, and the
-    listing after it, of a stack that `halted_by` halted, or that is not
-    halted for None."""
-    return changes.FeedbackMessage(
-        change=change,
-        robot="",
-        revision=revision,
-        listing=changes.FeedbackMessageListing(
-            version="unknown",
-            core_node="harness",
-            launcher="test",
-            halted=halted_by is not None,
-            halted_by=halted_by or "",
-            robots=[],
-            leases=[],
-            options=[],
-            documents=[],
-            nodes=[],
-        ),
-    )
+def follow(layer: ActionLayer, event: FeedEvent) -> None:
+    """Count `event` of the follow of the fleet in the halt gate of `layer`, and
+    let the layer act on the edge of the hold it crosses, as the follow of the
+    node does."""
+    layer.act_on(_GATES[layer].follow(event))
 
 
 def make_layer(
@@ -236,16 +237,12 @@ def make_layer(
     follow of the fleet, at FIRST_REVISION, of a stack that is not halted."""
     config = make_config(**config_overrides)
     coordinator = _coordinator_on(config, kinematics, limits, WIDE_REACH)
+    daemon = daemon if daemon is not None else Daemon()
     layer = ActionLayer(
-        coordinator,
-        config,
-        limits,
-        RobotFramePlacer(),
-        now_s,
-        HaltGate(),
-        (daemon if daemon is not None else Daemon()).ask_move,
+        coordinator, config, limits, RobotFramePlacer(), now_s, daemon.gate, daemon.confirm
     )
-    layer.follow_fleet(Listing(HaltReading(FIRST_REVISION, None)))
+    _GATES[layer] = daemon.gate
+    follow(layer, Listing(HaltReading(FIRST_REVISION, None)))
     return coordinator, layer
 
 

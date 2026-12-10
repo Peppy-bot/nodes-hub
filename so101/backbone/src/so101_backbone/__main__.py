@@ -12,9 +12,10 @@ import asyncio
 import math
 import time
 
+import peppygen
 import peppygen.clock
 from control_core_py import runtime
-from control_core_py.halt import HaltGate
+from control_core_py.halt import HaltGate, HoldEdge, confirm_fleet_halt, follow_fleet_changes
 from control_core_py.runtime import CancellationToken, SetpointError
 from peppygen import NodeBuilder, NodeRunner
 from peppygen.emitted_topics.limb_state import limb_states
@@ -363,8 +364,18 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     placer = Placer(node_runner, ROBOT_FRAME, config.lookup_timeout_s)
     gate = HaltGate()
     layer = ActionLayer(
-        coordinator, config, limits, placer, _now_s, gate, lambda: fleet.ask_move(node_runner)
+        coordinator,
+        config,
+        limits,
+        placer,
+        _now_s,
+        gate,
+        lambda: confirm_fleet_halt(peppygen, node_runner, gate),
     )
+
+    async def act_on(edge: HoldEdge | None) -> None:
+        layer.act_on(edge)
+
     runtime.log(f"upstream_mode={config.upstream_mode.value}")
 
     token = node_runner.cancellation_token()
@@ -386,7 +397,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
 
     tasks = [
         asyncio.create_task(_run_control(node_runner, coordinator, layer, period_s, token)),
-        asyncio.create_task(fleet.follow_fleet(node_runner, layer.follow_fleet)),
+        asyncio.create_task(follow_fleet_changes(peppygen, node_runner, gate, act_on)),
         asyncio.create_task(
             _relay_states(
                 node_runner,
