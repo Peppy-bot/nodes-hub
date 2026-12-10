@@ -266,6 +266,16 @@ mod tests {
         }
     }
 
+    /// get_grid gets each kind of a placement ([`PlaceKind::ALL`]) by the same
+    /// name, as it places its frame in odom.
+    #[test]
+    fn get_grid_gets_each_kind_of_a_placement() {
+        for kind in PlaceKind::ALL {
+            let parsed = get_grid::FailureKind::parse(kind.name());
+            assert_eq!(parsed.map(|parsed| parsed.as_str()), Some(kind.name()));
+        }
+    }
+
     /// A navigation gets each kind of a placement ([`PlaceKind::ALL`]) by the
     /// same name, and the message of the placement.
     #[test]
