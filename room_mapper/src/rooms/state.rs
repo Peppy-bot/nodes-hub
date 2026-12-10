@@ -592,7 +592,8 @@ impl RoomState {
             changed_loaded,
             refusal: (!added.refused.is_empty()).then(|| {
                 Refusal::Rejected(format!(
-                    "the zones of the map {name} took the other zones, and refused {}",
+                    "add_zones took {} zones of the map {name} and refused {}",
+                    added.taken,
                     added.refused.join("; ")
                 ))
             }),
@@ -627,12 +628,31 @@ impl RoomState {
         })
     }
 
+    /// clear_zones: every zone of the saved map named `name` is removed, the map's zones
+    /// file read or not, as RemoveShapes with all_objects clears its shapes.
+    pub fn clear_zones(&mut self, name: &MapName) -> Result<ZoneChange, Refusal> {
+        self.refuse_zoneless(name)?;
+        let held = match &self.loaded {
+            Loaded::Saved {
+                name: loaded,
+                zones,
+                ..
+            } if loaded == name => zones.len(),
+            _ => 0,
+        };
+        let changed_loaded = self.replace_zones(name, Vec::new())? && held > 0;
+        info!("clear_zones: map {name} cleared its zones");
+        Ok(ZoneChange {
+            changed_loaded,
+            refusal: None,
+        })
+    }
+
     /// Saves `zones` as the zones of the saved map named `name`, and takes them as the
     /// loaded map's when that map is loaded: whether it is.
     fn replace_zones(&mut self, name: &MapName, zones: Vec<Zone>) -> Result<bool, Refusal> {
-        let saved: Vec<_> = zones.iter().map(zones::saved_of).collect();
         self.store
-            .replace_zones(name, &saved)
+            .replace_zones(name, &zones)
             .map_err(store_failure)?;
         match &mut self.loaded {
             Loaded::Saved {
@@ -647,17 +667,23 @@ impl RoomState {
         }
     }
 
-    /// The extent of the saved map named `name`, whose zones a member reads or changes:
-    /// refused with rejected for a name no saved map has, the map being built among them,
-    /// and with attempt_failed for a map whose description does not read.
-    fn zones_extent(&self, name: &MapName) -> Result<MapExtent, Refusal> {
+    /// Refuses with rejected a name no saved map has, whose zones a member reads or
+    /// changes, the map being built among them.
+    fn refuse_zoneless(&self, name: &MapName) -> Result<(), Refusal> {
         if matches!(&self.loaded, Loaded::Building { name: building, .. } if building == name) {
             return Err(Refusal::Rejected(format!(
                 "the map {name} is being built, and holds no zone: add its zones once \
                  finish_mapping saves it"
             )));
         }
-        self.refuse_unsaved_name(name)?;
+        self.refuse_unsaved_name(name)
+    }
+
+    /// The extent of the saved map named `name`, whose zones a member reads or changes:
+    /// refused as [`Self::refuse_zoneless`] refuses, and with attempt_failed for a map whose
+    /// description does not read.
+    fn zones_extent(&self, name: &MapName) -> Result<MapExtent, Refusal> {
+        self.refuse_zoneless(name)?;
         let saved = self.store.list().map_err(store_failure)?;
         let summary = saved
             .iter()
@@ -673,22 +699,27 @@ impl RoomState {
     }
 
     /// The zones of the saved map named `name`, whose extent is `extent`, as its zones file
-    /// holds them; attempt_failed when the file or a zone of it does not read.
+    /// holds them; attempt_failed when the file or a zone of it does not read, or a zone
+    /// lies outside the map.
     fn saved_zones(&self, name: &MapName, extent: &MapExtent) -> Result<Vec<Zone>, Refusal> {
-        self.store
-            .zones(name)
-            .map_err(store_failure)?
-            .iter()
-            .map(|saved| {
-                zones::parse_saved(saved, extent).map_err(|why| {
-                    Refusal::AttemptFailed(format!(
-                        "the zone {:?} of the saved map {name} does not read: {why}; remove \
-                         zones.json from the map's directory, which clears the map's zones",
-                        saved.name
-                    ))
-                })
-            })
-            .collect()
+        let saved: Vec<Zone> = self.store.zones(name).map_err(|error| match error {
+            StoreError::Zones { .. } => {
+                Refusal::AttemptFailed(format!("{error}; or clear_zones clears them"))
+            }
+            error => store_failure(error),
+        })?;
+        match saved.iter().find_map(|zone| {
+            zones::refuse_outside(zone, extent)
+                .err()
+                .map(|why| (zone, why))
+        }) {
+            None => Ok(saved),
+            Some((zone, why)) => Err(Refusal::AttemptFailed(format!(
+                "the zone {:?} of the saved map {name} does not read: {why}; clear_zones clears \
+                 the map's zones",
+                zone.name
+            ))),
+        }
     }
 
     /// Refuses with rejected a `point` (m) of the map frame outside the loaded map, its

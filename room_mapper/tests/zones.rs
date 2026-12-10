@@ -3,20 +3,23 @@
 //! grid and the timestamp of the message before, and go with remove_map; add_zones takes
 //! each zone on its own as Nav2's AddShapes takes a shape, replacing a zone of the same
 //! name in its place, refusing the zones it cannot take and naming each; a whole call is
-//! refused for a map no saved map names or an outline in another frame; remove_zones
-//! removes the names it finds as RemoveShapes does and names the others; and get_map
-//! gives a saved map's grid as its saved files hold it.
+//! refused for a map no saved map names, the map being built among them, or an outline in
+//! another frame; a name given twice in one call holds its later zone; remove_zones
+//! removes the names it finds as RemoveShapes does and names the others; clear_zones
+//! removes every zone as RemoveShapes with all_objects does, a zones file that does not
+//! read among them, which fails get_zones and load_map; and get_map gives a saved map's
+//! grid as its saved files hold it.
 
 // The fixture's module re-exports a member's request data alone: the records of its lists
 // are the served member's.
 use peppygen::exposed_services::room_map::add_zones as items;
 use peppygen::fixtures::emitted_topics::room_map::map_grids;
 use peppygen::fixtures::exposed_services::room_map::{
-    add_zones, get_map, get_map_state, get_zones, load_map, remove_map, remove_zones,
+    add_zones, clear_zones, get_map, get_map_state, get_zones, load_map, remove_map, remove_zones,
 };
 
 mod common;
-use common::{Rig, WIRE};
+use common::{Rig, WIRE, mount_answer};
 
 /// A keepout zone `name` over `corners` in `frame`.
 fn keepout_in(name: &str, frame: &str, corners: &[[f64; 3]]) -> items::AddZonesKeepoutZonesItem {
@@ -126,6 +129,19 @@ async fn remove(rig: &Rig, map_name: &str, names: &[&str]) -> Result<(), remove_
     )
     .await
     .map_err(|error| remove_zones::Failure::of(&error).expect("an error reply"))
+}
+
+/// clear_zones' answer for `map_name`.
+async fn clear(rig: &Rig, map_name: &str) -> Result<(), clear_zones::Failure> {
+    clear_zones::poll(
+        &rig.harness,
+        &clear_zones::RequestData {
+            map_name: map_name.into(),
+        },
+        WIRE,
+    )
+    .await
+    .map_err(|error| clear_zones::Failure::of(&error).expect("an error reply"))
 }
 
 /// The loaded map's extent, `[x_min, x_max, y_min, y_max]`.
@@ -496,5 +512,138 @@ async fn get_map_gives_the_cells_of_a_saved_maps_grid() {
     assert_eq!(
         get_map::Failure::of(&unknown).expect("an error reply").kind,
         get_map::FailureKind::Rejected
+    );
+}
+
+// The map being built holds no zone: each zone member refuses it with rejected, naming it
+// as the map being built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_map_being_built_holds_no_zone() {
+    let rig = Rig::start("zones_building", "measured", "").await;
+    rig.mocks
+        .deps
+        .transform_lookup
+        .lookup_transform
+        .enqueue_response(mount_answer())
+        .expect("a lookup answer");
+    rig.start_mapping_unread("draft")
+        .await
+        .expect("mapping starts");
+    let building = "is being built";
+    let added = add(&rig, "draft", vec![keepout("a", [0.0, 0.0], 0.2)], vec![])
+        .await
+        .expect_err("the map being built");
+    assert_eq!(added.kind, add_zones::FailureKind::Rejected);
+    assert!(added.message.contains(building), "{}", added.message);
+    let given = zones_of(&rig, "draft")
+        .await
+        .expect_err("the map being built");
+    assert_eq!(given.kind, get_zones::FailureKind::Rejected);
+    assert!(given.message.contains(building), "{}", given.message);
+    let removed = remove(&rig, "draft", &["a"])
+        .await
+        .expect_err("the map being built");
+    assert_eq!(removed.kind, remove_zones::FailureKind::Rejected);
+    assert!(removed.message.contains(building), "{}", removed.message);
+    let cleared = clear(&rig, "draft").await.expect_err("the map being built");
+    assert_eq!(cleared.kind, clear_zones::FailureKind::Rejected);
+    assert!(cleared.message.contains(building), "{}", cleared.message);
+}
+
+// One name twice in one add_zones call: its later zone replaces the earlier one in its
+// place, of either kind, as the zone of a name the map holds is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_given_twice_in_one_call_holds_its_later_zone() {
+    let rig = Rig::mapped_and_loaded("zones_twice").await;
+    let [x_min, _, y_min, _] = loaded_extent(&rig).await;
+    let at = |offset: f64| [x_min + 0.5 + offset, y_min + 0.5];
+    add(
+        &rig,
+        "lab",
+        vec![
+            keepout("a", at(0.0), 0.2),
+            keepout("b", at(0.5), 0.2),
+            keepout("a", at(1.0), 0.3),
+        ],
+        vec![speed("b", &square(at(1.5), 0.2), 0.2)],
+    )
+    .await
+    .expect("every zone is taken");
+    let given = zones_of(&rig, "lab").await.expect("the map's zones");
+    assert_eq!(
+        given
+            .keepout_zones
+            .iter()
+            .map(|zone| (zone.name.as_str(), zone.polygon.points[0].position))
+            .collect::<Vec<_>>(),
+        [("a", [at(1.0)[0], at(1.0)[1], 0.0])],
+        "the later a in the first a's place"
+    );
+    assert_eq!(
+        given
+            .speed_zones
+            .iter()
+            .map(|zone| (zone.name.as_str(), zone.max_speed_m_s))
+            .collect::<Vec<_>>(),
+        [("b", 0.2)],
+        "the speed zone b in the keepout zone b's place"
+    );
+}
+
+// clear_zones removes every zone of the map, and map_grids carries the loaded map with
+// none, with the grid and the timestamps of the message before; a zones file that does not
+// read fails get_zones and load_map with attempt_failed, and clear_zones removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clear_zones_removes_every_zone_a_zones_file_that_does_not_read_among_them() {
+    let mut rig = Rig::mapped_and_loaded("zones_cleared").await;
+    let [x_min, _, y_min, _] = loaded_extent(&rig).await;
+    let inside = [x_min + 0.5, y_min + 0.5];
+    add(
+        &rig,
+        "lab",
+        vec![keepout("a", inside, 0.2)],
+        vec![speed("b", &square(inside, 0.4), 0.2)],
+    )
+    .await
+    .expect("two zones");
+    let (_, zoned) = grid_whose_zones(&mut rig, |zones| !zones.is_empty()).await;
+    clear(&rig, "lab").await.expect("the zones are cleared");
+    let cleared = next_grid(&mut rig).await;
+    assert!(
+        cleared.keepout_zones.is_empty() && cleared.speed_zones.is_empty(),
+        "no zone"
+    );
+    assert_eq!(
+        (
+            cleared.timestamp,
+            cleared.map_load_timestamp,
+            &cleared.cells
+        ),
+        (zoned.timestamp, zoned.map_load_timestamp, &zoned.cells),
+        "a clear carries the grid and the timestamps of the message before"
+    );
+    assert_eq!(names_of(&rig, "lab").await, (vec![], vec![]));
+    let file = rig.maps.join("lab").join("zones.json");
+    assert!(!file.exists(), "a map with no zones has no zones file");
+
+    std::fs::write(&file, "{\"zones\": [").expect("a torn zones file");
+    let given = zones_of(&rig, "lab")
+        .await
+        .expect_err("the file does not read");
+    assert_eq!(given.kind, get_zones::FailureKind::AttemptFailed);
+    assert!(given.message.contains("clear_zones"), "{}", given.message);
+    let loaded = load_map::poll(&rig.harness, &load("lab"), WIRE)
+        .await
+        .expect_err("the file does not read");
+    assert_eq!(
+        load_map::Failure::of(&loaded).expect("an error reply").kind,
+        load_map::FailureKind::AttemptFailed
+    );
+    clear(&rig, "lab").await.expect("the torn file is removed");
+    assert!(!file.exists());
+    assert_eq!(names_of(&rig, "lab").await, (vec![], vec![]));
+    assert_eq!(
+        clear(&rig, "attic").await.expect_err("no map").kind,
+        clear_zones::FailureKind::Rejected
     );
 }

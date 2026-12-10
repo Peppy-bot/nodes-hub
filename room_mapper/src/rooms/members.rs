@@ -140,8 +140,7 @@ impl Members {
             return Err(Refusal::Rejected(format!(
                 "the outline of {} is in {:?}: give every zone's outline in {MAP_FRAME:?}, the \
                  map frame of its map; add_zones changed no zone",
-                outside.place(),
-                outside.frame
+                outside.place, outside.frame
             )));
         }
         let mut room = self.room();
@@ -157,6 +156,16 @@ impl Members {
         let name = RoomState::name_of(map_name)?;
         let mut room = self.room();
         let change = room.remove_zones(&name, names)?;
+        self.hand_over_changed_zones(&room, &change);
+        change.refusal.map_or(Ok(()), Err)
+    }
+
+    /// clear_zones: every zone of the map is removed, and map_grids carries the loaded
+    /// map's zones when they were not none.
+    pub fn clear_zones(&self, map_name: &str) -> Result<(), Refusal> {
+        let name = RoomState::name_of(map_name)?;
+        let mut room = self.room();
+        let change = room.clear_zones(&name)?;
         self.hand_over_changed_zones(&room, &change);
         change.refusal.map_or(Ok(()), Err)
     }

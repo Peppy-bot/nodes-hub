@@ -1,74 +1,53 @@
-//! The zones of a saved map, as room_map:v1 states them: each zone parsed from its request
-//! or from the map's zones file, its name by the rule of a map name, its outline 3 points or
-//! more, each finite, inside the map's closed extent, and a speed zone's speed above 0; and
-//! the changes add_zones and remove_zones make to a map's zones, in their order, as Nav2's
-//! vector object server's AddShapes and RemoveShapes change its shapes
+//! The zones of a saved map, as room_map:v1 states them: each zone of an add_zones request
+//! parsed into navigation_core's [`Zone`], its name by the rule of a map name, its outline 3
+//! points or more, each finite with a z of 0, and a speed zone's speed above 0; each zone of
+//! a request or of the map's zones file inside the map's closed extent; and the changes
+//! add_zones and remove_zones make to a map's zones, in their order, as Nav2's vector object
+//! server's AddShapes and RemoveShapes change its shapes
 //! (nav2_map_server src/vo_server/vector_object_server.cpp:379-569).
 
-use control_core::positive_finite::PositiveFinite;
-use mapping_core::{MapName, SavedZone, SavedZoneKind};
+use mapping_core::MapName;
 use navigation_core::saved_grid::MapExtent;
-use navigation_core::zones::{Zone, ZoneKind, ZonePolygon};
+use navigation_core::zones::{NotAZoneSpeed, Zone, ZoneKind, ZonePolygon};
 
 /// How far (m) a point's z may lie from 0, as room_map's add_zones takes it.
 const FLAT_Z_M: f64 = 1e-9;
 
-/// A zone of add_zones' request: its place in its list, its name, its outline's frame and
-/// points, and its kind with its speed as the request gives them.
+/// A zone of add_zones' request: its list and its place in it, as `speed_zones[1]`, the
+/// frame of its outline, and the zone, or why it is refused, named by its place and name.
 #[derive(Clone, Debug)]
 pub struct RequestedZone {
-    pub index: usize,
-    pub name: String,
+    pub place: String,
     pub frame: String,
-    pub points: Vec<[f64; 3]>,
-    pub kind: RequestedKind,
-}
-
-/// A requested zone's kind: a keepout zone, or a speed zone with its max_speed_m_s.
-#[derive(Clone, Copy, Debug)]
-pub enum RequestedKind {
-    Keepout,
-    Speed { max_speed_m_s: f64 },
+    pub zone: Result<Zone, String>,
 }
 
 impl RequestedZone {
-    /// The zone's list and its place in it, as add_zones' message names a refused zone.
-    pub fn place(&self) -> String {
-        let list = match self.kind {
-            RequestedKind::Keepout => "keepout_zones",
-            RequestedKind::Speed { .. } => "speed_zones",
-        };
-        format!("{list}[{}]", self.index)
+    /// The zone at `index` of the request's list `list`, of `name`, an outline of `points` in
+    /// `frame`, and `kind`: checked in this order, its name, its outline's points and their
+    /// x and y, each point's z, then its speed. Its outline's frame is checked by the call
+    /// before any zone is taken, and its points against the map by [`add`].
+    pub fn parse(
+        list: &str,
+        index: usize,
+        name: String,
+        frame: String,
+        points: &[[f64; 3]],
+        kind: Result<ZoneKind, NotAZoneSpeed>,
+    ) -> Self {
+        let place = format!("{list}[{index}]");
+        let zone =
+            zone_of(name.clone(), points, kind).map_err(|why| format!("{place} {name:?}: {why}"));
+        Self { place, frame, zone }
     }
 }
 
-/// The zone of `requested`, on a map of `extent`; or why the zone is refused, with what to
-/// send. Its outline's frame is checked by the call before any zone is taken.
-pub fn parse_requested(requested: &RequestedZone, extent: &MapExtent) -> Result<Zone, String> {
-    let kind = match requested.kind {
-        RequestedKind::Keepout => SavedZoneKind::Keepout,
-        RequestedKind::Speed { max_speed_m_s } => SavedZoneKind::Speed { max_speed_m_s },
-    };
-    parse_zone(&requested.name, &requested.points, kind, extent)
-}
-
-/// The zone of `saved`, which the map of `extent` holds in its zones file; or why it does
-/// not read.
-pub fn parse_saved(saved: &SavedZone, extent: &MapExtent) -> Result<Zone, String> {
-    let points: Vec<[f64; 3]> = saved.polygon.iter().map(|&[x, y]| [x, y, 0.0]).collect();
-    parse_zone(&saved.name, &points, saved.kind, extent)
-}
-
-/// The zone of `name`, `points` and `kind` on a map of `extent`, checked in this order: its
-/// name, its outline's points and their x and y, each point's z, each point inside the map,
-/// then its speed.
-fn parse_zone(
-    name: &str,
+fn zone_of(
+    name: String,
     points: &[[f64; 3]],
-    kind: SavedZoneKind,
-    extent: &MapExtent,
+    kind: Result<ZoneKind, NotAZoneSpeed>,
 ) -> Result<Zone, String> {
-    MapName::parse(name)
+    MapName::parse(&name)
         .map_err(|e| format!("a zone's name follows the rule of a map name: {e}"))?;
     let flat: Vec<[f64; 2]> = points.iter().map(|&[x, y, _]| [x, y]).collect();
     let polygon = ZonePolygon::parse(&flat).map_err(|e| e.to_string())?;
@@ -80,48 +59,34 @@ fn parse_zone(
             "the point {point:?} lies off the floor or is not finite: give each point a z of 0"
         ));
     }
-    if let Some(point) = flat.iter().find(|&&point| !extent.contains(point)) {
-        return Err(format!(
-            "the point {point:?} lies outside the map, whose extent [x_min, x_max, y_min, y_max] \
-             is {:?}: give points inside it, as get_map_state gives it",
-            [
-                extent.min()[0],
-                extent.max()[0],
-                extent.min()[1],
-                extent.max()[1]
-            ]
-        ));
-    }
-    let kind = match kind {
-        SavedZoneKind::Keepout => ZoneKind::Keepout,
-        SavedZoneKind::Speed { max_speed_m_s } => ZoneKind::Speed {
-            max_speed_m_s: PositiveFinite::parse(max_speed_m_s).map_err(|_| {
-                format!(
-                    "max_speed_m_s {max_speed_m_s} is no speed: give a finite speed above 0 \
-                     (m/s)"
-                )
-            })?,
-        },
-    };
     Ok(Zone {
-        name: name.to_owned(),
-        kind,
+        name,
+        kind: kind.map_err(|e| e.to_string())?,
         polygon,
     })
 }
 
-/// `zone` as the map's zones file holds it.
-pub fn saved_of(zone: &Zone) -> SavedZone {
-    SavedZone {
-        name: zone.name.clone(),
-        kind: match zone.kind {
-            ZoneKind::Keepout => SavedZoneKind::Keepout,
-            ZoneKind::Speed { max_speed_m_s } => SavedZoneKind::Speed {
-                max_speed_m_s: max_speed_m_s.get(),
-            },
-        },
-        polygon: zone.polygon.points().to_vec(),
-    }
+/// Refuses `zone` when a point of its outline lies outside the map of `extent`, with what to
+/// send.
+pub fn refuse_outside(zone: &Zone, extent: &MapExtent) -> Result<(), String> {
+    let Some(point) = zone
+        .polygon
+        .points()
+        .iter()
+        .find(|&&point| !extent.contains(point))
+    else {
+        return Ok(());
+    };
+    Err(format!(
+        "the point {point:?} lies outside the map, whose extent [x_min, x_max, y_min, y_max] \
+         is {:?}: give points inside it, as get_map_state gives it",
+        [
+            extent.min()[0],
+            extent.max()[0],
+            extent.min()[1],
+            extent.max()[1]
+        ]
+    ))
 }
 
 /// What an add_zones does to a map's zones: the zones after it, how many requested zones
@@ -143,12 +108,15 @@ pub fn add(zones: Vec<Zone>, requested: &[RequestedZone], extent: &MapExtent) ->
         refused: Vec::new(),
     };
     for request in requested {
-        let zone = match parse_requested(request, extent) {
+        let zone = request.zone.clone().and_then(|zone| {
+            refuse_outside(&zone, extent)
+                .map_err(|why| format!("{} {:?}: {why}", request.place, zone.name))
+                .map(|()| zone)
+        });
+        let zone = match zone {
             Ok(zone) => zone,
-            Err(why) => {
-                added
-                    .refused
-                    .push(format!("{} {:?}: {why}", request.place(), request.name));
+            Err(refused) => {
+                added.refused.push(refused);
                 continue;
             }
         };
