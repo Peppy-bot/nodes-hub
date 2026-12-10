@@ -1003,7 +1003,9 @@ impl Director {
         if gated && settings.versions == VersionPolicy::Warn {
             return Err(refuse(
                 base,
-                WARN_ON_A_PHYSICAL_ROBOT.to_owned(),
+                format!(
+                    "{UNATTENDED_NEEDS_THE_LOCK}: give `versions: \"refuse\"`, or no `versions`"
+                ),
                 Vec::new(),
             ));
         }
@@ -1017,7 +1019,8 @@ impl Director {
             if !differences.is_empty() {
                 self.run_event(run, 0, EventKind::Differences, json!(differences));
             }
-            match under_the_policy(settings.versions, differences) {
+            let remedy = LockRemedy::of(request.trial.is_some(), gated);
+            match under_the_policy(settings.versions, differences, remedy) {
                 Ok(differences) => base.differences = differences,
                 Err((message, differences)) => {
                     let mut refused = refuse(base, message, Vec::new());
@@ -1314,9 +1317,55 @@ fn bundle_misfits(validation: Option<&Validation>, settings: &RunConfig) -> Vec<
     work_cell.chain(watch).collect()
 }
 
-/// What an unattended run on a physical robot whose settings give
-/// `versions: "warn"` is told.
-const WARN_ON_A_PHYSICAL_ROBOT: &str = "an unattended run on a physical robot runs only on a stack that matches the lock of its bundle: give `versions: \"refuse\"`, or no `versions`";
+/// Why an unattended run on a physical robot takes no `versions: "warn"`:
+/// what it is told when its settings give `warn`, and when its stack does
+/// not match the lock of its bundle.
+const UNATTENDED_NEEDS_THE_LOCK: &str = "an unattended run on a physical robot runs only on a stack that matches the lock of its bundle";
+
+/// What a trial, and each run of it, on a stack that does not match the
+/// lock of its bundle is told: a trial takes no version policy, and an
+/// unknown peppy version or a node with no commit in the lock matches no
+/// stack.
+pub const TRIAL_NEEDS_THE_LOCK: &str = "a trial takes no version policy: run it on a stack that matches the lock of its bundle, with a bundle whose lock gives a peppy release and a commit for each node";
+
+/// How a run that the lock of its bundle refuses runs on the stack as it
+/// is, which its refusal says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockRemedy {
+    /// The run gives `versions: "warn"`.
+    Warn,
+    /// An unattended run on a physical robot is attended and gives
+    /// `versions: "warn"`.
+    AttendAndWarn,
+    /// A run of a trial, which takes no version policy, runs on a stack
+    /// that matches the lock.
+    Trial,
+}
+
+impl LockRemedy {
+    /// The remedy of a run of a trial (`trial`), or of an unattended run on
+    /// a physical robot (`unattended_on_a_physical_robot`), or of any other
+    /// run.
+    fn of(trial: bool, unattended_on_a_physical_robot: bool) -> Self {
+        match (trial, unattended_on_a_physical_robot) {
+            (true, _) => LockRemedy::Trial,
+            (false, true) => LockRemedy::AttendAndWarn,
+            (false, false) => LockRemedy::Warn,
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            LockRemedy::Warn => {
+                "to run on this stack as it is, give `versions: \"warn\"`".to_owned()
+            }
+            LockRemedy::AttendAndWarn => format!(
+                "{UNATTENDED_NEEDS_THE_LOCK}: to run on this stack as it is, attend the run and give `versions: \"warn\"`"
+            ),
+            LockRemedy::Trial => TRIAL_NEEDS_THE_LOCK.to_owned(),
+        }
+    }
+}
 
 /// The digest of `bundle`, without its trials.
 pub fn digest_of(bundle: &Bundle) -> Sha256 {
@@ -1726,19 +1775,66 @@ pub fn versions(snapshot: &Snapshot, plan: &Plan, nodes: &[RunNode]) -> Result<L
 /// The differences of a run from the lock of its bundle as its versions
 /// policy takes them: with `warn`, or with no difference, the run goes on and
 /// its result names each; with `refuse`, a difference refuses the run, and
-/// the refusal says how many and which setting runs on this stack as it is.
+/// the refusal names each (`unmatched_lock`) and how to run on this stack
+/// as it is (`remedy`).
 fn under_the_policy(
     policy: VersionPolicy,
     differences: Vec<Difference>,
+    remedy: LockRemedy,
 ) -> Result<Vec<Difference>, (String, Vec<Difference>)> {
-    if differences.is_empty() || policy == VersionPolicy::Warn {
+    if policy == VersionPolicy::Warn {
         return Ok(differences);
     }
-    let message = format!(
-        "the stack differs from the lock of the bundle in {} ways; to run on this stack as it is, give `versions: \"warn\"`",
-        differences.len()
-    );
+    let Some(unmatched) = unmatched_lock(&differences) else {
+        return Ok(differences);
+    };
+    let message = format!("{unmatched}; {}", remedy.text());
     Err((message, differences))
+}
+
+/// How the stack does not match the lock of a bundle, for a refusal: how
+/// many differences `differences` holds, then each in words; none when it
+/// holds none, since the stack then matches the lock.
+pub fn unmatched_lock(differences: &[Difference]) -> Option<String> {
+    let count = match differences.len() {
+        0 => return None,
+        1 => "1 way".to_owned(),
+        many => format!("{many} ways"),
+    };
+    let each: Vec<String> = differences.iter().map(difference_text).collect();
+    Some(format!(
+        "the stack does not match the lock of the bundle in {count}: {}",
+        each.join("; ")
+    ))
+}
+
+/// A difference of the stack from the lock of a bundle, in words: what it
+/// concerns, then its value in the lock and on the stack. An unknown peppy
+/// version and a node with no commit match nothing, themselves included, so
+/// a difference whose two sides read the same says that they cannot be
+/// compared.
+fn difference_text(difference: &Difference) -> String {
+    let subject = &difference.subject;
+    let (what, is) = match difference.kind {
+        DifferenceKind::Peppy => ("the peppy version".to_owned(), "is"),
+        DifferenceKind::Contract => (format!("the pin of the contract `{subject}`"), "is"),
+        DifferenceKind::Node => (
+            format!("the tag and the manifest sha256 of the node `{subject}`"),
+            "are",
+        ),
+        DifferenceKind::NodeCommit => (format!("the commit of the node `{subject}`"), "is"),
+        DifferenceKind::UnlockedNode => {
+            return format!("the lock names no node `{subject}`, which a call step calls");
+        }
+    };
+    let side = |value: &Option<String>| value.clone().unwrap_or_else(|| "none".to_owned());
+    let (locked, stack) = (side(&difference.locked), side(&difference.stack));
+    match locked == stack {
+        true => format!(
+            "{what} {is} {locked} in the lock and on the stack, so the two cannot be compared"
+        ),
+        false => format!("{what} {is} {locked} in the lock and {stack} on the stack"),
+    }
 }
 
 /// The differences of a run from the lock of its bundle, and the nodes it
@@ -2477,30 +2573,154 @@ mod tests {
         assert_eq!(compared(&lock, "c1"), (Vec::new(), Vec::new()));
     }
 
-    /// With `refuse`, the differences of a stack from the lock refuse the run, which names how many and what to give
+    /// With `refuse`, the differences of a stack from the lock refuse the run, which names each and what to give
     /// instead, and keeps them; with `warn` the run goes on with them; no difference refuses nothing.
     #[test]
     fn a_difference_refuses_a_run_with_versions_refuse_and_goes_into_the_result_with_warn() {
         let found = differences_of(&lock_of_the_stack(), "c7").0;
-        assert!(!found.is_empty(), "a changed commit is a difference");
-        let Err((message, kept)) = under_the_policy(VersionPolicy::Refuse, found.clone()) else {
+        let Err((message, kept)) =
+            under_the_policy(VersionPolicy::Refuse, found.clone(), LockRemedy::Warn)
+        else {
             panic!("`refuse` refuses a run whose stack differs");
         };
+        let unmatched = "the stack does not match the lock of the bundle in 1 way: the commit of the node \
+                         `test_brain:v1` is c1 in the lock and c7 on the stack";
         assert_eq!(
             message,
-            format!(
-                "the stack differs from the lock of the bundle in {} ways; to run on this stack as it is, give `versions: \"warn\"`",
-                found.len()
-            )
+            format!("{unmatched}; to run on this stack as it is, give `versions: \"warn\"`")
         );
         assert_eq!(kept, found);
+        let Err((unattended, _)) = under_the_policy(
+            VersionPolicy::Refuse,
+            found.clone(),
+            LockRemedy::AttendAndWarn,
+        ) else {
+            panic!("`refuse` refuses an unattended run on a physical robot whose stack differs");
+        };
         assert_eq!(
-            under_the_policy(VersionPolicy::Warn, found.clone()),
-            Ok(found)
+            unattended,
+            format!(
+                "{unmatched}; an unattended run on a physical robot runs only on a stack that matches the lock of its \
+                 bundle: to run on this stack as it is, attend the run and give `versions: \"warn\"`"
+            )
         );
-        for policy in [VersionPolicy::Refuse, VersionPolicy::Warn] {
-            assert_eq!(under_the_policy(policy, Vec::new()), Ok(Vec::new()));
+        let Err((of_a_trial, _)) =
+            under_the_policy(VersionPolicy::Refuse, found.clone(), LockRemedy::Trial)
+        else {
+            panic!("`refuse` refuses a run of a trial whose stack differs");
+        };
+        assert_eq!(of_a_trial, format!("{unmatched}; {TRIAL_NEEDS_THE_LOCK}"));
+        for remedy in [
+            LockRemedy::Warn,
+            LockRemedy::AttendAndWarn,
+            LockRemedy::Trial,
+        ] {
+            assert_eq!(
+                under_the_policy(VersionPolicy::Warn, found.clone(), remedy),
+                Ok(found.clone())
+            );
+            for policy in [VersionPolicy::Refuse, VersionPolicy::Warn] {
+                assert_eq!(under_the_policy(policy, Vec::new(), remedy), Ok(Vec::new()));
+            }
         }
+        assert_eq!(LockRemedy::of(true, true), LockRemedy::Trial);
+        assert_eq!(LockRemedy::of(true, false), LockRemedy::Trial);
+        assert_eq!(LockRemedy::of(false, true), LockRemedy::AttendAndWarn);
+        assert_eq!(LockRemedy::of(false, false), LockRemedy::Warn);
+    }
+
+    /// A stack and a bundle that each ran a peppy build that is not a release differ in one way, which reads as an
+    /// unknown version on both sides.
+    #[test]
+    fn an_unknown_peppy_version_on_both_sides_reads_as_unknown() {
+        let (mut fleet, plan) = stack("c1", true);
+        fleet.fleet.version = UNKNOWN_PEPPY.to_owned();
+        let nodes = run_nodes(&fleet, &plan, &me());
+        let stack = versions(&fleet, &plan, &nodes).unwrap();
+        let (found, _) = differences(&stack, &stack, &nodes);
+        assert_eq!(
+            unmatched_lock(&found).as_deref(),
+            Some(
+                "the stack does not match the lock of the bundle in 1 way: the peppy version is unknown in the lock \
+                 and on the stack, so the two cannot be compared"
+            )
+        );
+    }
+
+    /// Each kind of difference names what it concerns and its value in the lock and on the stack, or says that two
+    /// sides that read the same cannot be compared; the count is singular for one difference.
+    #[test]
+    fn each_difference_reads_what_it_concerns_and_its_two_sides() {
+        let difference =
+            |kind, subject: &str, locked: Option<&str>, stack: Option<&str>| Difference {
+                kind,
+                subject: subject.to_owned(),
+                locked: locked.map(str::to_owned),
+                stack: stack.map(str::to_owned),
+            };
+        let cases = [
+            (
+                difference(DifferenceKind::Peppy, "", Some("0.35.1"), Some("0.36.3")),
+                "the peppy version is 0.35.1 in the lock and 0.36.3 on the stack",
+            ),
+            (
+                difference(
+                    DifferenceKind::Peppy,
+                    "",
+                    Some("0.35.1"),
+                    Some(UNKNOWN_PEPPY),
+                ),
+                "the peppy version is 0.35.1 in the lock and unknown on the stack",
+            ),
+            (
+                difference(
+                    DifferenceKind::Contract,
+                    "alert:v1",
+                    Some(SHA_A),
+                    Some(SHA_B),
+                ),
+                &format!(
+                    "the pin of the contract `alert:v1` is {SHA_A} in the lock and {SHA_B} on the stack"
+                ),
+            ),
+            (
+                difference(
+                    DifferenceKind::Node,
+                    "arm:v2",
+                    Some("arm:v1 a"),
+                    Some("arm:v2 b"),
+                ),
+                "the tag and the manifest sha256 of the node `arm:v2` are arm:v1 a in the lock and arm:v2 b on the stack",
+            ),
+            (
+                difference(DifferenceKind::NodeCommit, "arm:v1", Some("c1"), None),
+                "the commit of the node `arm:v1` is c1 in the lock and none on the stack",
+            ),
+            (
+                difference(DifferenceKind::NodeCommit, "arm:v1", None, None),
+                "the commit of the node `arm:v1` is none in the lock and on the stack, so the two cannot be compared",
+            ),
+            (
+                difference(DifferenceKind::UnlockedNode, "arm:v1", None, Some(SHA_A)),
+                "the lock names no node `arm:v1`, which a call step calls",
+            ),
+        ];
+        for (found, text) in &cases {
+            assert_eq!(difference_text(found), *text);
+        }
+        let two = [cases[0].0.clone(), cases[6].0.clone()];
+        assert_eq!(
+            unmatched_lock(&two).as_deref(),
+            Some(
+                "the stack does not match the lock of the bundle in 2 ways: the peppy version is 0.35.1 in the lock \
+                 and 0.36.3 on the stack; the lock names no node `arm:v1`, which a call step calls"
+            )
+        );
+        assert_eq!(
+            unmatched_lock(&[]),
+            None,
+            "a stack with no difference matches its lock"
+        );
     }
 
     #[test]

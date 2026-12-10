@@ -8,7 +8,7 @@ use peppygen::fixtures::exposed_services::director::{
     forget_robot, judge_checks, judge_ending, runs, status, suspend,
 };
 use serde_json::{Value, json};
-use workflow_documents::lock::{Lock, LockedNode};
+use workflow_documents::lock::{Lock, LockedNode, UNKNOWN_PEPPY};
 use workflow_documents::{Bundle, NameTag, Sha256, Validation, Workflow};
 
 mod common;
@@ -176,6 +176,46 @@ async fn a_run_gives_its_work_cell_and_names_each_value_no_test_covered() -> pep
         serde_json::from_str::<Value>(&uncovered.details).unwrap(),
         result["uncovered"]
     );
+    rig.harness.shutdown().await
+}
+
+/// A bundle that a peppy build that is not a release exported runs on a stack of that build only with
+/// `versions: "warn"`: its lock and the stack each give the peppy version `unknown`, which matches nothing. With the
+/// default `refuse`, the run is refused, naming that one difference; with `warn`, the run completes and its result
+/// names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_of_a_build_that_is_not_a_release_runs_on_that_build_only_with_versions_warn()
+-> peppygen::Result<()> {
+    let rig = Rig::start(Home::AtOnce).await?;
+    rig.fleet.state.send_modify(|state| state.unreleased = true);
+    listed_robots(&rig).await?;
+    let bundle = bundle_of_home(
+        Lock {
+            peppy: UNKNOWN_PEPPY.to_owned(),
+            ..lock_at(ARM_NODE.2)
+        },
+        None,
+    );
+    let attended = || run::GoalRequestData {
+        roles: Some(on_alpha()),
+        ..home_request()
+    };
+    let unknown_on_both =
+        json!([{ "kind": "peppy", "subject": "", "locked": "unknown", "stack": "unknown" }]);
+    let (refused, _) = run_bundle(&rig, bundle.clone(), attended()).await?;
+    assert_eq!(
+        refusal_of(&refused),
+        "the stack does not match the lock of the bundle in 1 way: the peppy version is unknown in the lock and on \
+         the stack, so the two cannot be compared; to run on this stack as it is, give `versions: \"warn\"`"
+    );
+    assert_eq!(refused["differences"], unknown_on_both);
+    let warned = run::GoalRequestData {
+        versions: Some("warn".to_owned()),
+        ..attended()
+    };
+    let (ran, _) = run_bundle(&rig, bundle, warned).await?;
+    assert_eq!(ran["ending"], "completed", "{ran}");
+    assert_eq!(ran["differences"], unknown_on_both);
     rig.harness.shutdown().await
 }
 
@@ -373,8 +413,12 @@ async fn an_unattended_run_on_a_physical_robot_is_refused_naming_each_cause() ->
         unattended(json!({ "arm": ROBOT }), inside.clone()),
     )
     .await?;
-    assert!(
-        refusal_of(&differs).starts_with("the stack differs from the lock of the bundle in 1 ways")
+    assert_eq!(
+        refusal_of(&differs),
+        "the stack does not match the lock of the bundle in 1 way: the commit of the node `test_arm_node:v1` is \
+         7654321 in the lock and 0123456 on the stack; an unattended run on a physical robot runs only on a stack \
+         that matches the lock of its bundle: to run on this stack as it is, attend the run and give \
+         `versions: \"warn\"`"
     );
     let (no_trial, _) = run_bundle(
         &rig,
@@ -742,8 +786,11 @@ async fn a_trial_is_refused_naming_each_cause() -> peppygen::Result<()> {
     assert!(refusal(outcome).contains("the bundle has no envelope"));
     let other_commit = bundle_of_home(lock_at("7654321"), Some(belt_speed_tested()));
     let (_, outcome) = trial_ended(start_trial(&rig, 1, other_commit).await?).await?;
-    assert!(
-        refusal(outcome).starts_with("the stack differs from the lock of the bundle in 1 ways")
+    assert_eq!(
+        refusal(outcome),
+        "the stack does not match the lock of the bundle in 1 way: the commit of the node `test_arm_node:v1` is \
+         7654321 in the lock and 0123456 on the stack; a trial takes no version policy: run it on a stack that \
+         matches the lock of its bundle, with a bundle whose lock gives a peppy release and a commit for each node"
     );
     rig.fleet.state.send_modify(|state| {
         state.leases.push(common::Lease {

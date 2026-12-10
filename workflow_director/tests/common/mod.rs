@@ -43,6 +43,7 @@ use peppylib::testing::{MockActionServerCore, MockServiceCore};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use workflow_director::Fault;
+use workflow_documents::lock::UNKNOWN_PEPPY;
 
 /// How long the wire may take for any one exchange.
 pub const WIRE: Duration = Duration::from_secs(10);
@@ -100,8 +101,9 @@ pub struct Lease {
 }
 
 /// How the scripted fleet stands: its halt, its leases, whether it refuses each close of a lease, whether each
-/// lease ends as it is taken, with no event, as a removal of the robot right after the take ends it, and whether
-/// `alpha` is a physical robot.
+/// lease ends as it is taken, with no event, as a removal of the robot right after the take ends it, whether
+/// `alpha` is a physical robot, and whether the stack runs a peppy build that is not a release, whose version the
+/// listing gives as `unknown`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FleetState {
     pub halted: bool,
@@ -109,6 +111,7 @@ pub struct FleetState {
     pub close_refused: bool,
     pub lease_ends_at_take: bool,
     pub physical: bool,
+    pub unreleased: bool,
 }
 
 /// The fleet of the tests, on the fleet mock of the harness: it lists `alpha` with the arm of the tests, answers
@@ -441,7 +444,10 @@ macro_rules! listing {
         let core_node: &str = $core_node;
         let state: &FleetState = $state;
         $listing {
-            version: "0.36.0".to_owned(),
+            version: match state.unreleased {
+                true => UNKNOWN_PEPPY.to_owned(),
+                false => "0.36.0".to_owned(),
+            },
             core_node: core_node.to_owned(),
             launcher: "tests".to_owned(),
             halted: state.halted,
