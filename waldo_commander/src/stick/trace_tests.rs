@@ -432,7 +432,7 @@ impl Trace {
                 pair.setpoints_in_flight.push(at_ns);
             }
         }
-        self.log.push(Logged::Stepped {
+        self.log.push(Logged::Stepped(StepSeen {
             at_ns: now_ns,
             leap,
             joins,
@@ -440,7 +440,7 @@ impl Trace {
             sent,
             counts,
             wanted,
-        });
+        }));
     }
 }
 
@@ -488,19 +488,22 @@ enum Logged {
     },
     /// The leases admitted, refused or let go of a robot.
     Lease(LeaseSeen, String),
-    /// The drain stepped at `at_ns`, `leap` when the clock leapt there, the
-    /// leases letting a claim join at once while `joins`, with the slot's
-    /// pairs `members`, sent `sent`, offered the bases with `counts`, and
-    /// wanted the robots `wanted`.
-    Stepped {
-        at_ns: i64,
-        leap: bool,
-        joins: bool,
-        members: Vec<PeerMember>,
-        sent: Vec<(PeerInfo, PlanarTwist)>,
-        counts: Vec<(String, Count)>,
-        wanted: BTreeMap<String, Want>,
-    },
+    /// The drain stepped.
+    Stepped(StepSeen),
+}
+
+/// One step of the drain at `at_ns`, `leap` when the clock leapt there, the
+/// leases letting a claim join at once while `joins`, with the slot's pairs
+/// `members`, sent `sent`, offered the bases with `counts`, and wanted the
+/// robots `wanted`.
+struct StepSeen {
+    at_ns: i64,
+    leap: bool,
+    joins: bool,
+    members: Vec<PeerMember>,
+    sent: Vec<(PeerInfo, PlanarTwist)>,
+    counts: Vec<(String, Count)>,
+    wanted: BTreeMap<String, Want>,
 }
 
 /// The newest target of a robot the drain kept.
@@ -648,15 +651,7 @@ impl Checker {
                 self.claims.remove(robot);
                 self.change_count(robot);
             }
-            Logged::Stepped {
-                at_ns,
-                leap,
-                joins,
-                members,
-                sent,
-                counts,
-                wanted,
-            } => self.stepped(*at_ns, *leap, *joins, members, sent, counts, wanted),
+            Logged::Stepped(step) => self.stepped(step),
         }
     }
 
@@ -687,16 +682,17 @@ impl Checker {
         Some(read.limits.setpoint(target.deflection)).filter(|twist| *twist != PlanarTwist::ZERO)
     }
 
-    fn stepped(
-        &mut self,
-        at_ns: i64,
-        leap: bool,
-        joins: bool,
-        members: &[PeerMember],
-        sent: &[(PeerInfo, PlanarTwist)],
-        counts: &[(String, Count)],
-        wanted_by_stick: &BTreeMap<String, Want>,
-    ) {
+    fn stepped(&mut self, seen: &StepSeen) {
+        let StepSeen {
+            at_ns,
+            leap,
+            joins,
+            members,
+            sent,
+            counts,
+            wanted: wanted_by_stick,
+        } = seen;
+        let (at_ns, leap, joins) = (*at_ns, *leap, *joins);
         self.steps += 1;
         let step = self.steps;
         let gap_ns = self.last_step_ns.map_or(0, |last_ns| at_ns - last_ns);
@@ -748,7 +744,7 @@ impl Checker {
             .map(|base| (base.robot.clone(), self.count_of(&base.robot)))
             .collect();
         assert_eq!(
-            counts, offered,
+            *counts, offered,
             "the counts: step {step} offers counts other than the changes of each robot's pairs \
              and leases"
         );

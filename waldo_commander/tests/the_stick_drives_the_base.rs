@@ -28,6 +28,9 @@ const STEP_NS: u64 = 50_000_000;
 /// The velocity a full forward deflection asks of alpha's base: the most
 /// positive of its range along x.
 const FULL_FORWARD: [f64; 3] = [0.5, 0.0, 0.0];
+/// What the stick asks of the operator after a refusal or a let-go, which
+/// ends alpha's reason until a press on the new count.
+const PRESS_AGAIN: &str = "press a control again to drive the base";
 /// The zeros of the release burst: 0.25 s of them at a step's spacing, the
 /// first at the rest.
 const BURST_ZEROS: usize = 6;
@@ -286,11 +289,19 @@ async fn a_take_that_another_lease_refuses_changes_the_count() -> peppygen::Resu
     assert_eq!(takes(&drive.rig), 1, "the refused take");
     assert!(reason.is_some_and(|why| why.contains("director_inst")));
 
+    // Once the lease ends, alpha's reason is the stick's: the refusal's
+    // cause, with what to do, until a press on the new count.
     drive.rig.fleet.change(|state| state.leases.clear());
-    offered_until(&mut drive.rig.harness, |_, reason| reason.is_none()).await?;
+    let (_, kept) = offered_until(&mut drive.rig.harness, |_, reason| {
+        reason.is_some_and(|why| why.ends_with(PRESS_AGAIN))
+    })
+    .await?;
+    let kept = kept.expect("the stick keeps the refusal's cause");
+    assert!(kept.contains("director_inst"), "{kept}");
     drive.step(refused.count, 1.0).await?;
     assert_eq!(drive.next_setpoint().await?.linear_velocity, FULL_FORWARD);
     assert_eq!(takes(&drive.rig), 2);
+    offered_until(&mut drive.rig.harness, |_, reason| reason.is_none()).await?;
     Ok(())
 }
 
@@ -332,7 +343,10 @@ async fn a_halt_changes_the_count_and_bursts_the_base() -> peppygen::Result<()> 
     }
 
     drive.rig.fleet.clear_halt();
-    offered_until(&mut drive.rig.harness, |_, reason| reason.is_none()).await?;
+    offered_until(&mut drive.rig.harness, |_, reason| {
+        reason.is_some_and(|why| why.ends_with(PRESS_AGAIN))
+    })
+    .await?;
     drive.press(refused.count, 1.0).await?;
     until_the_node_holds_alpha(&drive.rig, true).await;
     assert_eq!(takes(&drive.rig), takes_before + 1);
