@@ -1,21 +1,24 @@
-// waldo_commander leads the robots an operator's tracked hands drive. It
-// carries no kinematics and no tracking: the surface that tracks the hands
-// gives each hand's target in the robot frame, and solving a pose into joints
-// is the follower's business.
+// waldo_commander leads the robots an operator's tracked hands and drive
+// controls drive. It carries no kinematics, no tracking and no controls: the
+// surface gives each hand's target in the robot frame and each base's
+// deflection, and solving a pose into joints, or running a base, is the
+// follower's business.
 {
   peppy_schema: "node/v1",
   manifest: {
     name: "waldo_commander",
     tag: "v1",
     description: [
-      "A teleoperation leader driven from an operator's tracked hands, for any robot. It opens no device and serves no page: the surface that tracks the hands, such as Waldo's hand panel, gives it each hand's target on hand_targets.",
+      "A teleoperation leader driven from an operator's tracked hands and stick, for any robot. It opens no device and serves no page: the surface that tracks the hands and holds the stick, such as Waldo's hand panel and drive panel, gives it each hand's target on hand_targets and each base's deflection on drive_targets.",
       "It streams a Cartesian setpoint per hand on pose_link and an opening per hand on gripper_link to the robot each target names, while the surface streams that hand's target. Once more than 0.1 s pass with no target of a hand, it streams the arm's measured pose for a quarter second, then nothing, and the arm's follower holds the arm where the hand left it.",
-      "It publishes the robots paired into its arm slots, with the hands each takes and why it cannot drive each one now, so the surface offers these robots alone.",
-      "The hands hold the robot lease of each robot they drive: a hand's first target for a robot whose lease they do not hold takes the lease and stops the moves in flight on that robot before any setpoint goes to it, the hands release the lease once the release burst of every hand on that robot ended, and they drive only the robots of the fleet listing.",
+      "It leads each base paired into its base slot over drive_link: while the base's newest target is at most 0.25 s old, carries the base's count and is deflected, and the base follows it, it streams the deflection scaled by the velocity ranges of the base's newest drive_states every 0.05 s, on the node's clock. When a base it streamed to gets a target at rest, its target grows older than 0.25 s or carries another count, or the base stops following, it sends control_core's release burst, then nothing.",
+      "It publishes the robots paired into its arm slots and its base slot, with the hands each takes, the base of each with its axes, mode, count and state, and why it cannot drive each one now, so the surface offers these robots alone.",
+      "The hands and the stick hold the robot lease of each robot they drive: a hand's first target, or the first target on a base's count that asks the base for a velocity other than zero, for a robot whose lease they do not hold takes the lease and stops the moves in flight on that robot before any setpoint goes to it. The lease is released once neither the hands nor the stick drive the robot and every release burst on it ended. They drive only the robots of the fleet listing. A base's count changes at each change of its pair, at each let-go of its robot (a halt and a lost lease among them), and at a take refused while the stick waits on the robot, so a control held through it drives again only from a new press; a restarted node starts its counts from a new random 64-bit seed, so a target sent before the restart matches a base's count only by a 1-in-2^64 chance.",
     ],
     labels: [
       "teleop",
       "hands",
+      "base",
       "commander",
     ],
     implements: [
@@ -27,6 +30,9 @@
         // The surface that tracks the hands: each hand's target, naming the
         // robot it drives.
         { name: "hand_targets", tag: "v1", link_id: "hand_targets", cardinality: "zero_or_more" },
+        // The surface that holds the stick: each base's deflection,
+        // naming the robot it drives and the count it read for the base.
+        { name: "drive_targets", tag: "v1", link_id: "drive_targets", cardinality: "zero_or_more" },
         // The robot stop of each robot: a take stops the moves in flight on
         // the robot it takes.
         { name: "robot_stop", tag: "v1", link_id: "robot_stop", cardinality: "zero_or_more" },
@@ -40,9 +46,14 @@
         // The same hand's opening loop.
         { name: "gripper_link", tag: "v1", role: "leader", link_id: "left_gripper", cardinality: "zero_or_more" },
         { name: "gripper_link", tag: "v1", role: "leader", link_id: "right_gripper", cardinality: "zero_or_more" },
+        // The velocity loop of each robot's mobile base. A target drives the
+        // pair of the robot it names, scaled to the limits that the base's
+        // drive_states give.
+        { name: "drive_link", tag: "v1", role: "leader", link_id: "base", cardinality: "zero_or_more" },
       ],
       // The robot leases and the halt of the stack: the fleet listing and
-      // its changes, and the lease of each robot the hands drive.
+      // its changes, and the lease of each robot the hands or the drive
+      // controls drive.
       daemon: [
         { name: "robot_leases", tag: "v1", link_id: "fleet" },
       ],
@@ -56,20 +67,25 @@
         { link_id: "right_arm", name: "pose_setpoints" },
         { link_id: "left_gripper", name: "gripper_setpoints" },
         { link_id: "right_gripper", name: "gripper_setpoints" },
+        { link_id: "base", name: "drive_setpoints" },
       ],
       consumes: [
         { link_id: "hand_targets", name: "targets" },
+        { link_id: "drive_targets", name: "targets" },
         // Measured end-effector pose, which a release burst latches.
         { link_id: "left_arm", name: "pose_states" },
         { link_id: "right_arm", name: "pose_states" },
+        // Each base's state, the limits of its motion, and whether it
+        // follows the commander.
+        { link_id: "base", name: "drive_states" },
       ],
     },
     services: {
       consumes: [
         // Ends the planned moves in flight on the robot a take takes.
         { link_id: "robot_stop", name: "stop" },
-        // The lease of each robot the hands drive, and whether the hands
-        // may move a robot whose lease another client opened, or whose
+        // The lease of each robot the hands or the stick drive, and whether
+        // they may move a robot whose lease another client opened, or whose
         // lease ended.
         { link_id: "fleet", name: "take" },
         { link_id: "fleet", name: "release" },
@@ -79,7 +95,7 @@
     actions: {
       consumes: [
         // The fleet listing and each change of it, and the long goal during
-        // which the hands hold leases.
+        // which the hands and the stick hold leases.
         { link_id: "fleet", name: "changes" },
         { link_id: "fleet", name: "lease" },
       ],

@@ -1,17 +1,18 @@
-//! The hands' side of the fleet: the two long goals of the daemon target
-//! `fleet` that keep the fleet listing and hold the leases, and the calls the
-//! leases ask for, each handed back to the drain as an event of
-//! [`leases`](crate::leases).
+//! The node's side of the fleet, for the hands and the stick: the two long
+//! goals of the daemon target `fleet` that keep the fleet listing and hold
+//! the leases, and the calls the leases ask for, each handed back to the
+//! drain as an event of [`leases`](crate::leases).
 //!
 //! From its start the node keeps `changes`, whose feedback is the fleet
 //! listing and then the listing after each change, and `lease`, during which
-//! the hands hold leases and whose feedback gives the end of each of them.
-//! When either goal ends, the hands let go of every robot at once, the node
-//! cancels both goals, and both start again as soon as the daemon answers,
-//! as xr_commander's goals do (fleet.py:341-350). While the daemon still
-//! ends the last lease goal of the node, it refuses a new one, and the node
-//! asks again after a second. Any other refusal of a start leaves the hands
-//! unable to drive until the next launch.
+//! the hands and the stick hold leases and whose feedback gives the end of
+//! each of them. When either goal ends, the hands and the stick let go of
+//! every robot at once, the node cancels both goals, and both start again as
+//! soon as the daemon answers, as xr_commander's goals do
+//! (fleet.py:341-350). While the daemon still ends the last lease goal of
+//! the node, it refuses a new one, and the node asks again after a second.
+//! Any other refusal of a start leaves the hands and the stick unable to
+//! drive until the next launch.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,9 +32,9 @@ use crate::leases::{
 use crate::node::NODE;
 use crate::robots::robot_of_producer;
 
-/// The name of the hands' leases, which every refusal of another client
-/// gives, and the reason of each stop a take asks.
-const LEASE_NAME: &str = "driven from the hands";
+/// The name of the leases of the hands and the stick, which every refusal
+/// of another client gives, and the reason of each stop a take asks.
+const LEASE_NAME: &str = "driven by an operator";
 
 /// How long a call of the lease handshake may take, to the daemon or to the
 /// stop of a backbone: the 2 s that each caller of a backbone's stop waits,
@@ -189,7 +190,7 @@ async fn release_lease(runner: &NodeRunner, robot: &str) -> Result<(), NoAnswer>
 }
 
 /// Stops the planned moves in flight on every backbone of `robot` at once,
-/// as robot_stop asks of a caller, with the reason that names the hands. The
+/// as robot_stop asks of a caller, with the lease's name as its reason. The
 /// failure of the first backbone that fails is the outcome.
 async fn stop_robot(runner: &Arc<NodeRunner>, robot: &str) -> Result<(), NoAnswer> {
     let backbones: Vec<ProducerRef> = stop::bound_members(runner)
@@ -228,7 +229,7 @@ async fn stop_robot(runner: &Arc<NodeRunner>, robot: &str) -> Result<(), NoAnswe
     first_failure.map_or(Ok(()), Err)
 }
 
-/// Asks the daemon whether the hands may move `robot`.
+/// Asks the daemon whether the hands and the stick may move `robot`.
 async fn check(runner: &NodeRunner, robot: &str) -> Checked {
     let daemon = check_move::bound_producer(runner);
     let asked = check_move::Request::new(None, Some(robot.to_owned()));
@@ -423,8 +424,8 @@ fn goals_down(ended: &str, error: &peppygen::Error) -> Event {
 }
 
 /// The end of the goals of a start, whose goal `ended` ended with `error`:
-/// the goals go down on `events` at once, so the hands let go of every
-/// robot, and then `cancelling` ends them: the goals whose cancel got no
+/// the goals go down on `events` at once, so the hands and the stick let go
+/// of every robot, and then `cancelling` ends them: the goals whose cancel got no
 /// answer, or `None` once the node stops first.
 async fn goals_ended<T>(
     ended: &str,

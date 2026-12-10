@@ -65,6 +65,7 @@ async fn a_left_hand_takes_alpha_stops_it_leads_it_and_releases_it_after_the_bur
         mut gripper,
         fleet,
         stops,
+        ..
     } = start(HarnessClock::Wall, 0, vec![directors_lease(false)]).await?;
     offered_with(&mut harness, Some(LEASED_BY_DIRECTOR)).await?;
     fleet.change(|state| state.leases.clear());
@@ -252,7 +253,7 @@ async fn a_lease_end_the_daemon_does_not_confirm_lets_go_of_the_hand_with_no_rel
     let first = next_pose(&mut arm.pose_setpoints).await?;
 
     let before_the_end = fleet.calls().len();
-    fleet.end_lease_of_the_hands(ALPHA, "a stack reset");
+    fleet.end_lease_of_the_node(ALPHA, "a stack reset");
     let ended = format!("a stack reset; {TAKE_THE_LEFT_HAND_OUT}");
     offered_with(&mut harness, Some(&ended)).await?;
     streaming.send(()).expect("the surface streams");

@@ -1192,8 +1192,7 @@ def _press_while_halted():
 
 
 NOT_LISTED = (
-    "bravo is not in the fleet listing, which holds the copies of the stack:"
-    f" join a robot as a copy with {JOIN_COMMAND}"
+    f"bravo is not in the fleet listing, which holds the copies of the stack: {JOIN_COMMAND}"
 )
 
 

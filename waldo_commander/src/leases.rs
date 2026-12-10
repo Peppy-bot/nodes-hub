@@ -8,7 +8,12 @@
 //! daemon whether it may move it; it then stops the planned moves in flight
 //! on the robot, and only then admits what waits to drive it. A take that is
 //! refused, gets no answer, or whose stop fails refuses the robot to what
-//! wanted it. A robot the leader stops wanting is released.
+//! wanted it. A lease end heard while a take runs, before its stop answers,
+//! admits nothing at that answer: after a take of the lease, the end is
+//! confirmed with the daemon as a lease end of a hold is, and what waits
+//! joins the robot once the hold stands; under another client's open lease,
+//! what waits joins as it joins there. A robot the leader stops wanting is
+//! released.
 //!
 //! What comes to drive a robot the leader holds joins at once under the
 //! leader's own lease, or beside something that drives the robot now. Under
@@ -124,7 +129,7 @@ fn halted_text(by: &str) -> String {
 
 fn not_listed(robot: &str) -> String {
     format!(
-        "{robot} is not in the fleet listing, which holds the copies of the stack: join a robot as a copy with {JOIN_COMMAND}"
+        "{robot} is not in the fleet listing, which holds the copies of the stack: {JOIN_COMMAND}"
     )
 }
 
@@ -181,9 +186,9 @@ pub enum Checked {
     Unanswered(String),
 }
 
-/// What the state asks its caller to do.
+/// A call or a retry the state asks its caller to run.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Effect {
+pub enum Ask {
     /// Run call `call` of `robot`; a move check's outcome comes back as
     /// [`Event::Checked`], every other one as [`Event::Called`].
     Call {
@@ -194,6 +199,13 @@ pub enum Effect {
     /// Step [`Event::RetryDue`] of `robot` and `timer` once the retry's time
     /// passed.
     StartRetry { robot: String, timer: Id },
+}
+
+/// What the state asks its caller to do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Run what `Ask` names.
+    Ask(Ask),
     /// What waits to drive `robot` drives it: its take or its join stopped
     /// it.
     Admit { robot: String },
@@ -211,6 +223,20 @@ pub enum Want {
     Keep,
     /// Drive it: something waits to drive it.
     Drive,
+}
+
+/// `wanted` with `want` of `robot` added: a robot is one to drive while
+/// anything waits to drive it, else one to keep.
+pub fn with_want(
+    mut wanted: BTreeMap<String, Want>,
+    robot: String,
+    want: Want,
+) -> BTreeMap<String, Want> {
+    let kept = wanted.entry(robot).or_insert(want);
+    if want == Want::Drive {
+        *kept = want;
+    }
+    wanted
 }
 
 /// What steps the state.
@@ -632,7 +658,10 @@ impl Leases {
     /// any more, or whose goals ended, ends, and a robot still wanted is
     /// taken again under the goals that run; a lost or failed one refuses
     /// the robot; an admitted one stops the robot; a stopped one holds it
-    /// and admits what waits to drive it.
+    /// and admits what waits to drive it, unless a lease end came while the
+    /// take ran: it then admits nothing, and [`Self::next_op`] confirms that
+    /// end for a hold under the leader's lease, as a lease end of a hold is,
+    /// or joins what waits under another client's open lease.
     fn take_step(&mut self, robot: &str, result: Result<(), String>) -> Vec<Effect> {
         let Some(Op::Take {
             stage,
@@ -667,11 +696,11 @@ impl Leases {
                     generation,
                     took,
                 });
-                vec![Effect::Call {
+                vec![Effect::Ask(Ask::Call {
                     robot: robot.to_owned(),
                     call,
                     request: Request::Stop,
-                }]
+                })]
             }
             Stage::Stop => {
                 let kept = self.robot_mut(robot);
@@ -681,6 +710,9 @@ impl Leases {
                     pending_end: None,
                 });
                 kept.op = None;
+                if kept.confirm.is_some() {
+                    return Vec::new();
+                }
                 self.admit(robot)
             }
         }
@@ -714,11 +746,11 @@ impl Leases {
                     call,
                     stage: Stage::Stop,
                 });
-                vec![Effect::Call {
+                vec![Effect::Ask(Ask::Call {
                     robot: robot.to_owned(),
                     call,
                     request: Request::Stop,
-                }]
+                })]
             }
             Stage::Stop => self.admit(robot),
         }
@@ -753,10 +785,10 @@ impl Leases {
             Outcome::Unanswered(_) if kept.release_owed => {
                 let timer = self.new_id();
                 self.robot_mut(robot).retry = Some(timer);
-                vec![Effect::StartRetry {
+                vec![Effect::Ask(Ask::StartRetry {
                     robot: robot.to_owned(),
                     timer,
-                }]
+                })]
             }
             Outcome::Unanswered(_) => Vec::new(),
         }
@@ -795,11 +827,11 @@ impl Leases {
             generation,
             why,
         });
-        vec![Effect::Call {
+        vec![Effect::Ask(Ask::Call {
             robot: robot.to_owned(),
             call,
             request: Request::CheckMove,
-        }]
+        })]
     }
 
     fn confirmed(
@@ -1014,11 +1046,11 @@ impl Leases {
             let kept = self.robot_mut(robot);
             kept.op = Some(Op::Release { call });
             kept.release_seq = listing_seq;
-            return vec![Effect::Call {
+            return vec![Effect::Ask(Ask::Call {
                 robot: robot.to_owned(),
                 call,
                 request: Request::Release,
-            }];
+            })];
         }
         Vec::new()
     }
@@ -1055,11 +1087,11 @@ impl Leases {
             generation,
             took: false,
         });
-        vec![Effect::Call {
+        vec![Effect::Ask(Ask::Call {
             robot: robot.to_owned(),
             call,
             request,
-        }]
+        })]
     }
 
     /// The join of what waits to drive `robot`, which the leader holds under
@@ -1070,11 +1102,11 @@ impl Leases {
             call,
             stage: Stage::Admit,
         });
-        vec![Effect::Call {
+        vec![Effect::Ask(Ask::Call {
             robot: robot.to_owned(),
             call,
             request: Request::CheckMove,
-        }]
+        })]
     }
 }
 
@@ -1096,10 +1128,32 @@ fn may_move(checked: Checked) -> Result<(), String> {
     }
 }
 
+/// What the tests of the leases and of their callers share.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{Ask, Effect, Id, Request};
+
+    /// The one call of `effects`, of `request`.
+    pub(crate) fn the_call(effects: &[Effect], request: Request) -> Id {
+        let found: Vec<Id> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Ask(Ask::Call {
+                    call, request: r, ..
+                }) if *r == request => Some(*call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "one {request:?} in {effects:?}");
+        found[0]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
 
+    use super::testing::the_call;
     use super::*;
 
     const ALPHA: &str = "alpha";
@@ -1122,7 +1176,7 @@ mod tests {
 
     fn lease_of(holder: Holder, open: bool) -> Lease {
         let name = match holder == me() {
-            true => "driven from the hands",
+            true => "driven by an operator",
             false => DIRECTOR_LEASE,
         };
         Lease {
@@ -1177,25 +1231,10 @@ mod tests {
         effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::Call { robot, request, .. } => Some((robot.as_str(), *request)),
+                Effect::Ask(Ask::Call { robot, request, .. }) => Some((robot.as_str(), *request)),
                 _ => None,
             })
             .collect()
-    }
-
-    /// The one call of `effects`, of `request`.
-    fn the_call(effects: &[Effect], request: Request) -> Id {
-        let found: Vec<Id> = effects
-            .iter()
-            .filter_map(|effect| match effect {
-                Effect::Call {
-                    call, request: r, ..
-                } if *r == request => Some(*call),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(found.len(), 1, "one {request:?} in {effects:?}");
-        found[0]
     }
 
     fn called(robot: &str, call: Id, outcome: Outcome) -> Event {
@@ -1385,7 +1424,7 @@ mod tests {
             the_call(&released, Request::Release),
             Outcome::Unanswered(DAEMON_SILENT.to_owned()),
         ));
-        let [Effect::StartRetry { timer, .. }] = retry.as_slice() else {
+        let [Effect::Ask(Ask::StartRetry { timer, .. })] = retry.as_slice() else {
             panic!("a retry starts: {retry:?}");
         };
         let again = leases.step(Event::RetryDue {
@@ -1409,7 +1448,13 @@ mod tests {
             refused,
             [refuse("alpha_backbone", &not_listed("alpha_backbone"))]
         );
-        assert!(not_listed("alpha_backbone").contains(JOIN_COMMAND));
+        assert_eq!(
+            not_listed("alpha_backbone"),
+            "alpha_backbone is not in the fleet listing, which holds the copies of the stack: \
+             join an OpenArm or an SO-101 with robot_commander=none, or a botshare base with \
+             navigator=none, such as with peppy stack join openarm_sim:bravo --with \
+             robot_commander=none"
+        );
     }
 
     #[test]
@@ -1514,6 +1559,109 @@ mod tests {
             Checked::Refused("the hands hold no lease of alpha".to_owned()),
         ));
         assert_eq!(refused, [let_go(ALPHA, "a new launch")]);
+    }
+
+    /// The property test's counterexample: a stack reset ends the lease the
+    /// hands took while their stop runs. The stop's answer admits nothing;
+    /// the lease end is confirmed, and the daemon's refusal lets go.
+    #[test]
+    fn a_lease_end_during_the_stop_of_a_take_admits_nothing_and_lets_go_once_refused() {
+        let mut leases = following(listing(1, &[]));
+        let take = leases.step(wanted(&[ALPHA]));
+        let stop = leases.step(called(
+            ALPHA,
+            the_call(&take, Request::Take),
+            Outcome::Answered,
+        ));
+        let stopping = the_call(&stop, Request::Stop);
+        let reset = leases.step(Event::LeaseEnded {
+            robot: ALPHA.to_owned(),
+            why: "a stack reset".to_owned(),
+        });
+        assert_eq!(reset, [], "the end waits for the take's stop");
+        assert_eq!(leases.step(Event::Listing(listing(2, &[]))), []);
+        let stopped = leases.step(called(ALPHA, stopping, Outcome::Answered));
+        assert!(
+            !stopped.contains(&admit(ALPHA)),
+            "nothing drives a robot whose lease ended: {stopped:?}"
+        );
+        let check = the_call(&stopped, Request::CheckMove);
+        assert!(
+            !leases.joins_at_once(ALPHA, false),
+            "nothing joins while the end is confirmed"
+        );
+        let refused = leases.step(checked(
+            ALPHA,
+            check,
+            Checked::Refused("the hands hold no lease of alpha".to_owned()),
+        ));
+        assert_eq!(refused, [let_go(ALPHA, "a stack reset")]);
+        assert!(!leases.joins_at_once(ALPHA, false));
+    }
+
+    /// A lease end during the stop of a take that the daemon answers with a
+    /// yes leaves the hold, and what waits joins it at once.
+    #[test]
+    fn a_lease_end_during_the_stop_of_a_take_that_the_daemon_confirms_keeps_the_hold() {
+        let mut leases = following(listing(1, &[]));
+        let take = leases.step(wanted(&[ALPHA]));
+        let stop = leases.step(called(
+            ALPHA,
+            the_call(&take, Request::Take),
+            Outcome::Answered,
+        ));
+        let stopping = the_call(&stop, Request::Stop);
+        leases.step(Event::LeaseEnded {
+            robot: ALPHA.to_owned(),
+            why: String::new(),
+        });
+        let stopped = leases.step(called(ALPHA, stopping, Outcome::Answered));
+        assert!(
+            !stopped.contains(&admit(ALPHA)),
+            "nothing drives a robot whose lease ended: {stopped:?}"
+        );
+        let check = the_call(&stopped, Request::CheckMove);
+        let yes = leases.step(checked(ALPHA, check, Checked::MayMove { revision: 2 }));
+        assert_eq!(yes, []);
+        let mine = listing(2, &[(ALPHA, lease_of(me(), false))]);
+        assert_eq!(leases.step(Event::Listing(mine)), []);
+        assert!(leases.joins_at_once(ALPHA, false), "the hold stands");
+    }
+
+    /// A lease end during the stop of a take under another client's open
+    /// lease admits nothing at the stop's answer: what waits joins as it
+    /// joins under that lease, by a move check and a stop.
+    #[test]
+    fn a_lease_end_during_the_stop_of_a_take_under_an_open_lease_joins_by_check_and_stop() {
+        let mut leases = following(listing(1, &[(ALPHA, lease_of(director(), true))]));
+        let check = leases.step(wanted(&[ALPHA]));
+        let stop = leases.step(checked(
+            ALPHA,
+            the_call(&check, Request::CheckMove),
+            Checked::MayMove { revision: 1 },
+        ));
+        let stopping = the_call(&stop, Request::Stop);
+        leases.step(Event::LeaseEnded {
+            robot: ALPHA.to_owned(),
+            why: String::new(),
+        });
+        let stopped = leases.step(called(ALPHA, stopping, Outcome::Answered));
+        assert_eq!(calls(&stopped), [(ALPHA, Request::CheckMove)]);
+        assert!(
+            !stopped.contains(&admit(ALPHA)),
+            "nothing drives before the join: {stopped:?}"
+        );
+        let join_stop = leases.step(checked(
+            ALPHA,
+            the_call(&stopped, Request::CheckMove),
+            Checked::MayMove { revision: 1 },
+        ));
+        let joined = leases.step(called(
+            ALPHA,
+            the_call(&join_stop, Request::Stop),
+            Outcome::Answered,
+        ));
+        assert_eq!(joined, [admit(ALPHA)]);
     }
 
     #[test]
@@ -1920,11 +2068,11 @@ mod tests {
         fn step(&mut self, event: Event) {
             for effect in self.leases.step(event) {
                 match effect {
-                    Effect::Call {
+                    Effect::Ask(Ask::Call {
                         robot,
                         call,
                         request,
-                    } => {
+                    }) => {
                         assert!(
                             self.in_flight.iter().all(|(r, _, _)| *r != robot),
                             "one call at a time on {robot}"
@@ -1934,7 +2082,9 @@ mod tests {
                         }
                         self.in_flight.push((robot, call, request));
                     }
-                    Effect::StartRetry { robot, timer } => self.retries.push((robot, timer)),
+                    Effect::Ask(Ask::StartRetry { robot, timer }) => {
+                        self.retries.push((robot, timer))
+                    }
                     Effect::Admit { robot } => {
                         self.check_drivable(&robot, "admitted");
                         self.wanted.insert(robot, Want::Keep);
