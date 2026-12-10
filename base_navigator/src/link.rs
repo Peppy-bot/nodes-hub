@@ -6,8 +6,9 @@
 //! clock and the first state that reported the base not following since it
 //! last followed, and the states of the last drive_link window that reported
 //! an ending of a goal, so a goal reads each report once, and the base's
-//! measured speed, its velocity averaged over the drive_states of the newest
-//! 0.3 s as Nav2's odometry smoother averages it ([`MeasuredSpeed`]); [`run_listener`]
+//! measured speed, the magnitude of its velocity along x averaged over the
+//! drive_states of the newest 0.3 s, as Nav2's speed filter reads its odometry
+//! smoother ([`MeasuredSpeed`]); [`run_listener`]
 //! feeds it and, when the odometry starts over, empties the grid of the floor
 //! and hands the new start to describe_base's reader, and reports each
 //! drive_states it took or dropped to a test rig's lockstep.
@@ -41,12 +42,12 @@ use crate::lockstep::{Report, Reporter};
 /// (nav2_costmap_2d plugins/costmap_filters/speed_filter.cpp:143-144).
 const SMOOTHING_NS: u128 = 300_000_000;
 
-/// The velocities of the drive_states whose timestamps lie within
+/// The velocities along x of the drive_states whose timestamps lie within
 /// [`SMOOTHING_NS`] of the newest one's, oldest first, as nav2_util's
 /// `OdomSmoother` keeps its history (src/odometry_utils.cpp:26-80).
 #[derive(Debug, Default)]
 pub struct MeasuredSpeed {
-    history: VecDeque<(SystemTime, PlanarTwist)>,
+    history: VecDeque<(SystemTime, f64)>,
 }
 
 impl MeasuredSpeed {
@@ -61,23 +62,19 @@ impl MeasuredSpeed {
         while self.history.front().is_some_and(|(at, _)| !within(*at)) {
             self.history.pop_front();
         }
-        self.history.push_back((timestamp, velocity));
+        self.history.push_back((timestamp, velocity.linear_x()));
     }
 
-    /// The norm (m/s) of the linear velocity averaged over the velocities
-    /// kept, 0 before the first.
+    /// The magnitude (m/s) of the linear velocity along x averaged over the
+    /// velocities kept, 0 before the first, as Nav2's speed filter reads
+    /// `std::abs(twist.linear.x)` of the smoother (speed_filter.cpp:429-430).
     pub fn m_s(&self) -> f64 {
         let count = self.history.len() as f64;
         if count == 0.0 {
             return 0.0;
         }
-        let [x, y] = self
-            .history
-            .iter()
-            .fold([0.0, 0.0], |[x, y], (_, velocity)| {
-                [x + velocity.linear_x(), y + velocity.linear_y()]
-            });
-        (x / count).hypot(y / count)
+        let along_x: f64 = self.history.iter().map(|(_, along_x)| along_x).sum();
+        (along_x / count).abs()
     }
 }
 
@@ -463,8 +460,9 @@ pub(crate) mod tests {
         }
     }
 
-    // The measured speed is the norm of the linear velocity averaged over the
-    // drive_states stamped within 0.3 s of the newest, as Nav2's odometry
+    // The measured speed is the magnitude of the linear velocity along x,
+    // its y left out, averaged over the drive_states stamped within 0.3 s of
+    // the newest, as Nav2's odometry
     // smoother keeps a velocity exactly 0.3 s older and drops one older still.
     #[test]
     fn the_measured_speed_averages_the_newest_three_tenths_of_a_second() {
@@ -472,15 +470,12 @@ pub(crate) mod tests {
         let moving = |x: f64, y: f64| PlanarTwist::new(x, y, 0.0).expect("a twist");
         let mut speed = MeasuredSpeed::default();
         assert_eq!(speed.m_s(), 0.0, "before the first drive_states");
-        speed.take(at_ms(0), moving(0.9, 0.0));
-        speed.take(at_ms(100), moving(0.3, 0.4));
-        assert!((speed.m_s() - 0.6_f64.hypot(0.2)).abs() < 1e-12);
-        speed.take(at_ms(300), moving(0.3, 0.4));
-        assert!(
-            (speed.m_s() - 0.5_f64.hypot(0.8 / 3.0)).abs() < 1e-12,
-            "0 ms is kept"
-        );
-        speed.take(at_ms(301), moving(0.3, 0.4));
-        assert!((speed.m_s() - 0.5).abs() < 1e-12, "0 ms is dropped");
+        speed.take(at_ms(0), moving(-0.9, 0.0));
+        speed.take(at_ms(100), moving(-0.3, 0.4));
+        assert!((speed.m_s() - 0.6).abs() < 1e-12, "its y is left out");
+        speed.take(at_ms(300), moving(-0.3, 0.4));
+        assert!((speed.m_s() - 0.5).abs() < 1e-12, "0 ms is kept");
+        speed.take(at_ms(301), moving(-0.3, 0.4));
+        assert!((speed.m_s() - 0.3).abs() < 1e-12, "0 ms is dropped");
     }
 }
