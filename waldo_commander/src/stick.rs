@@ -579,18 +579,25 @@ mod tests {
         assert_eq!(rig.run(1_000), []);
     }
 
-    // A hold of the base ends the stream with the burst, which runs through
-    // the hold; a target held through it drives once the base follows.
+    // A hold of the base, the fleet hold or a robot stop, ends the stream
+    // with the burst, which runs through the hold; a target held through it
+    // drives once the base follows.
     #[test]
     fn a_hold_of_the_base_streams_the_burst_and_a_held_target_drives_once_it_follows() {
-        let mut rig = Rig::differential(&["alpha"]);
-        rig.hold("alpha", 1.0, 0.0, 0.0);
-        rig.run(200);
-        rig.says("alpha", FollowState::RobotStop);
-        assert_burst(&rig.run(1_000), "alpha");
-        assert_eq!(rig.stick.wanted(), wants("alpha", Want::Keep), "held");
-        rig.says("alpha", FollowState::Following);
-        assert_eq!(rig.run(50)[0].axes, [0.5, 0.0, 0.0]);
+        for hold in [FollowState::FleetHold, FollowState::RobotStop] {
+            let mut rig = Rig::differential(&["alpha"]);
+            rig.hold("alpha", 1.0, 0.0, 0.0);
+            rig.run(200);
+            rig.says("alpha", hold);
+            assert_burst(&rig.run(1_000), "alpha");
+            assert_eq!(
+                rig.stick.wanted(),
+                wants("alpha", Want::Keep),
+                "held by {hold:?}"
+            );
+            rig.says("alpha", FollowState::Following);
+            assert_eq!(rig.run(50)[0].axes, [0.5, 0.0, 0.0], "{hold:?}");
+        }
     }
 
     // A target that carries a count other than its base's drives nothing,
