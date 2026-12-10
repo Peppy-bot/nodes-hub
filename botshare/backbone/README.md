@@ -126,12 +126,13 @@ setpoint on the node's clock (`follower.rs`). The leader streams from each
 setpoint that arrives until more than 0.5 s pass with no setpoint. The base
 follows the leader's setpoints while no hold keeps the base from it; a
 setpoint that arrives during a hold is dropped, and counts for every 0.5 s
-rule. The fleet hold of robot_stop (see "The fleet hold") drops each
-setpoint while it holds the base, and ends with no pause, so a leader that
-streams through it has the base again from its next setpoint. Three more
-holds keep the base from the leader, and `drive_states` names the first that
-holds in its `follow_state`:
+rule. Four holds keep the base from the leader, and `drive_states` names the
+first that holds in its `follow_state`:
 
+- `fleet_hold`: robot_stop's fleet hold, while the stack is halted, or the
+  base's node has no fleet listing: `peppy fleet list` tells which. It ends
+  with no pause, so a leader that streams through it has the base again from
+  its next setpoint.
 - `base_silence`: the wheels' silence, during which the base comes to rest. When
   the leader streamed as the silence started, the hold lasts on after it ends
   until more than 0.5 s pass with no setpoint.
@@ -174,7 +175,8 @@ While the gate holds the base, each step cancels the goal in flight for the
 hold's reason, `the stack is halted by <client> until peppy fleet clear-halt`
 or `the backbone has no fleet listing: it holds the robot until the daemon
 answers`, and brings the base to rest at its deceleration limits; the
-follower drops the leader's setpoints; and each goal is refused, with
+follower drops the leader's setpoints, and `drive_states` reports
+`fleet_hold`; and each goal is refused, with
 `halted` while the stack is halted and with `resource_unavailable` while the
 node has no fleet listing, the message the hold's reason. Before a handler
 refuses a goal with `halted`, it asks the daemon whether the node's instance

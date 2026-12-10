@@ -4,12 +4,12 @@
 //! The leader streams from each setpoint that arrives until more than
 //! [`drive_link::WINDOW_NS`] pass with no setpoint. The base follows the leader's
 //! setpoints while no hold keeps the base from it; a setpoint that arrives
-//! during a hold is dropped, and counts for every rule here. The fleet hold
-//! of robot_stop holds the base while the halt gate holds it, and ends with
-//! the gate's hold, with no pause, so a leader that streams through it has
-//! the base again from its next setpoint. The other holds, in the order
-//! drive_states names the first that holds:
+//! during a hold is dropped, and counts for every rule here. The holds, in
+//! the order drive_states names the first that holds:
 //!
+//! - fleet hold: robot_stop's fleet hold, while the halt gate holds the base;
+//!   it ends with the gate's hold, with no pause, so a leader that streams
+//!   through it has the base again from its next setpoint.
 //! - base silence: the wheels' silence holds the base; when the leader
 //!   streamed as the silence started, the hold lasts on after it ends until
 //!   more than [`drive_link::WINDOW_NS`] pass with no setpoint. The node
@@ -76,6 +76,9 @@ impl Follower {
     /// whether a goal of the node holds the base.
     pub fn state(&mut self, now_ns: i64, goal_holds: bool) -> FollowState {
         self.release(now_ns);
+        if self.gate.holds() {
+            return FollowState::FleetHold;
+        }
         if self.silent || self.silence_lingers {
             return FollowState::BaseSilence;
         }
@@ -93,7 +96,7 @@ impl Follower {
     pub fn setpoint(&mut self, now_ns: i64, goal_holds: bool) -> bool {
         self.release(now_ns);
         self.last_ns = Some(now_ns);
-        !self.gate.holds() && self.state(now_ns, goal_holds) == FollowState::Following
+        self.state(now_ns, goal_holds) == FollowState::Following
     }
 
     /// The wheels fell silent at `now_ns`: the hold lasts on after the

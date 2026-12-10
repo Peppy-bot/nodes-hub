@@ -2451,9 +2451,10 @@ async fn a_leader_that_streams_through_a_halt_drives_the_base_at_once_after_the_
             &format!("the speed of halted step {step}"),
         );
     }
-    for _ in 0..10 {
+    for step in 1..=10 {
         rig.lead([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
+        assert_eq!(follow_state(&mut rig).await, "fleet_hold", "step {step}");
     }
     rig.fleet.clear_halt();
     let cleared_ns = rig.now_ns;
@@ -2464,6 +2465,7 @@ async fn a_leader_that_streams_through_a_halt_drives_the_base_at_once_after_the_
         rig.lead([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
     }
+    assert_eq!(follow_state(&mut rig).await, "following");
     // The base rested from the halt's second step to the clear, with no
     // setpoint, and speeds up from rest within the leader's stream.
     let resumed = rig.next_wheel_setpoint().await;
@@ -2565,6 +2567,7 @@ async fn a_lost_follow_of_the_fleet_holds_the_base_until_the_listing_of_the_next
         .await;
     assert_eq!(refused.message, NO_LISTING_REASON);
     assert_speeds(&mut rig, &[(0.25, 0.2 - SLOW_DOWN), (0.3, 0.0)]).await;
+    assert_eq!(follow_state(&mut rig).await, "fleet_hold");
     rig.step_to(rig.at(0.5)).await;
     let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
     let drive_base::ResultOutcome::Cancelled { reason, .. } = result.outcome else {
