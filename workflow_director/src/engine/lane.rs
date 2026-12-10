@@ -23,8 +23,8 @@ use workflow_documents::workflow::{Call, Policy, SafeCall, Step, StepKind};
 use workflow_documents::{EventKind, Located, Name, RobotName};
 
 use super::failure::{
-    ATTEMPT_FAILED, Cause, Class, DirectorKind, Failure, LEADER_STREAMING, PRECONDITION_FAILED,
-    RESOURCE_UNAVAILABLE, TIMEOUT,
+    ATTEMPT_FAILED, Cause, Class, DirectorKind, Failure, HALTED, LEADER_STREAMING,
+    PRECONDITION_FAILED, RESOURCE_UNAVAILABLE, TIMEOUT,
 };
 use super::hold::{BranchCommand, Hold, Met};
 use super::host::{CallEnd, Feedback, Host};
@@ -1072,9 +1072,9 @@ impl<'a, H: Host> Lane<'a, H> {
 
     /// Sends a bound call until it ends, again every second of run time
     /// while a leader's stream refuses it, so a call of the safe state of a
-    /// park, whose lane time stands, goes again too. The call of the step
-    /// `step` gives its reports (`StepReports`); a call of the safe state
-    /// gives none.
+    /// park, whose lane time stands, goes again too. A refusal `halted`
+    /// stops the run halted. The call of the step `step` gives its reports
+    /// (`StepReports`); a call of the safe state gives none.
     async fn send(
         &self,
         bound: &BoundCall,
@@ -1119,6 +1119,9 @@ impl<'a, H: Host> Lane<'a, H> {
                         () = self.ctx.host.until(again) => {}
                         _ = cancel.cancelled() => return Err(StepEnd::Cancelled),
                     }
+                }
+                CallEnd::Refused(f) | CallEnd::Failed(f) if f.kind == HALTED => {
+                    return Err(StepEnd::Stopped(self.ctx.stop_for_a_halted_refusal()));
                 }
                 CallEnd::Refused(f) | CallEnd::Failed(f) => return Err(StepEnd::Failed(f)),
                 CallEnd::Cancelled { asked: true, .. } => return Err(StepEnd::Cancelled),

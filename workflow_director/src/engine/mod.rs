@@ -479,6 +479,14 @@ impl<H: Host> RunCtx<'_, H> {
             });
     }
 
+    /// Stops the run halted, as the halt of the stack that the director
+    /// hears on the fleet stops it, for a call that its producer refused
+    /// with `halted`.
+    pub fn stop_for_a_halted_refusal(&self) -> Stop {
+        self.stop_run(Stop::Halted, crate::director::HALTED);
+        Stop::Halted
+    }
+
     /// Reads an observation, once at each instant of the run clock: a
     /// reader at the instant of a read in flight takes its answer, and reads
     /// itself when that read was dropped. The host gives how each read goes,

@@ -10,7 +10,8 @@
 //! forget. A fault of a bound robot that comes during the reset (an alert of
 //! severity 2 or 3, or a stop of the simulation clock) refuses the reset, as
 //! it fails a step of a lane, and a stop of the run ends it: each cancels the
-//! call it meets, which settles before the reset ends.
+//! call it meets, which settles before the reset ends. A call that its robot
+//! refuses with `halted` stops the run halted.
 
 use serde_json::{Value as Json, json};
 use tokio::sync::watch;
@@ -18,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use workflow_documents::{Located, Name};
 
 use super::RunCtx;
-use super::failure::{DirectorKind, Failure, RESOURCE_UNAVAILABLE, TIMEOUT};
+use super::failure::{DirectorKind, Failure, HALTED, RESOURCE_UNAVAILABLE, TIMEOUT};
 use super::host::{CallEnd, Host};
 use super::lane::Stop;
 use super::plan::{MemberKind, Target};
@@ -277,6 +278,9 @@ fn answer_of<H: Host>(
 ) -> Result<Json, ResetEnd> {
     let failure = match end {
         CallEnd::Completed(answer) => return Ok(answer),
+        CallEnd::Refused(failure) | CallEnd::Failed(failure) if failure.kind == HALTED => {
+            return Err(ResetEnd::Stopped(ctx.stop_for_a_halted_refusal()));
+        }
         CallEnd::Refused(failure) | CallEnd::Failed(failure) => failure,
         CallEnd::Cancelled { reason, .. } => Failure::of(
             DirectorKind::Stopped,

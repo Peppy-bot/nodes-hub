@@ -410,6 +410,14 @@ impl Answer {
         }
     }
 
+    /// A call that its producer refuses with `kind`.
+    pub fn refusing(kind: &str) -> Answer {
+        Answer {
+            end: CallEnd::Refused(Failure::new(kind, format!("scripted {kind}"))),
+            ..Answer::failing(kind)
+        }
+    }
+
     /// This answer, with each message of `feedback` given `seconds` after
     /// the call.
     pub fn with_feedback(self, feedback: Vec<(u64, Json)>) -> Answer {

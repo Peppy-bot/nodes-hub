@@ -702,16 +702,33 @@ async fn a_halt_cancels_the_goal_and_sends_nothing_more() {
     );
 }
 
+/// A goal that its robot refuses with `halted` ends the run halted, as a
+/// halt that the director hears on the fleet does: the lane is interrupted,
+/// and nothing more is sent, the goal and the safe state included.
+#[tokio::test(start_paused = true)]
+async fn a_goal_refused_halted_ends_the_run_halted_and_sends_nothing_more() {
+    let plan = plan(
+        &one_arm("alpha", find_then_grab(grab(2, "grabbed.success")), home()),
+        Attendance::Unattended,
+    );
+    let host = arm().answer("grab", vec![Answer::refusing("halted")]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Halted, "{result:#?}");
+    assert_eq!(result.lanes[0].state, LaneState::Interrupted);
+    assert_eq!(result.failed, None);
+    assert!(result.incidents.is_empty(), "{:?}", result.incidents);
+    assert_eq!(host.calls_of("grab").len(), 1);
+    assert!(
+        host.calls_of("home").is_empty(),
+        "no safe state after a halt"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_leader_streaming_refusal_is_sent_again_each_second_within_the_bound() {
     let tree = rest("rest");
     let plan = plan(&one_arm("alpha", tree, json!([])), Attendance::Attended);
-    let refused = Answer {
-        after: Duration::ZERO,
-        end: CallEnd::Refused(Failure::new("leader_streaming", "a leader streams")),
-        on_cancel: None,
-        feedback: Vec::new(),
-    };
+    let refused = Answer::refusing("leader_streaming");
     let host = ScriptedHost::new()
         .answer("find", vec![Answer::now(found())])
         .answer(
@@ -1861,9 +1878,7 @@ async fn an_anomaly_whose_severity_is_none_of_low_medium_and_high_fails_the_step
 fn leader_streams(after: Duration) -> Answer {
     Answer {
         after,
-        end: CallEnd::Refused(Failure::new("leader_streaming", "a leader streams")),
-        on_cancel: None,
-        feedback: Vec::new(),
+        ..Answer::refusing("leader_streaming")
     }
 }
 
@@ -4851,6 +4866,21 @@ async fn an_abort_or_a_halt_during_the_reset_ends_the_run_and_the_move_settles_f
         assert!(stage_events(&host).is_empty(), "{ending:?}");
         assert!(result.duration.run_s < 10.0, "{:?}", result.duration);
     }
+}
+
+/// A move of the reset that its robot refuses with `halted` ends the run
+/// halted, as a halt during the reset does, and the reset calls nothing
+/// more.
+#[tokio::test(start_paused = true)]
+async fn a_reset_move_refused_halted_ends_the_run_halted() {
+    let plan = plan_with_a_reset(&three_stages(), Attendance::Attended, Some("stage_1"));
+    let host =
+        with_a_reset(vec![at_home()]).answer("move_to_ready", vec![Answer::refusing("halted")]);
+    let (result, _) = run(&plan, &host, Vec::new()).await;
+    assert_eq!(result.ending, Ending::Halted, "{result:#?}");
+    assert_eq!(result.refusal, None);
+    assert_eq!(host.members(), ["get_state", "move_to_ready"]);
+    assert!(stage_events(&host).is_empty());
 }
 
 /// The jump of the run to `stage`, with its reply.

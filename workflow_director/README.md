@@ -214,7 +214,9 @@ The calls go through the codec API of peppy, so a workflow can name contracts
 this node was not built with. Before each call of a member with the mark
 `moves_robot`, the node asks `fleet.check_move`. A halt or the end of one of
 its leases stops a run at once: every goal is cancelled and nothing more is
-sent.
+sent. A call that its robot refuses with `halted`, as a backbone does while
+the stack is halted, ends the run `halted` the same way, in a step, in a
+`safe_state` and in the reset.
 
 An incident of an attended run suspends its lane: the lane runs its safe
 state, the lease of its robot opens for a take-over, and `resume` closes it,
