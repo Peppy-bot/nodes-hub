@@ -107,45 +107,55 @@ pub struct LoadedGrid {
     pub zones: Arc<[Zone]>,
 }
 
-/// The zones of one zone record of map_grids, `$zone`, with its polygon, `$kind`
-/// giving its kind: the zone, or why the grid is dropped.
-macro_rules! zone_of {
-    ($zone:expr, $kind:expr, $extent:expr) => {{
+/// A zone record of map_grids as [`zone_of`] reads it: its name, its outline's
+/// frame, and its points on the floor plane. Written once here because the
+/// generated keepout and speed records carry distinct types with identical
+/// fields.
+macro_rules! outline_of {
+    ($zone:expr) => {{
         let zone = $zone;
-        let polygon = &zone.polygon;
-        if polygon.frame != MAP_FRAME {
-            return Err(format!(
-                "the zone {:?} is in the frame {:?}, where room_map gives the loaded map's \
-                 zones in {MAP_FRAME:?}",
-                zone.name, polygon.frame
-            ));
-        }
-        let points: Vec<[f64; 2]> = polygon
+        let points: Vec<[f64; 2]> = zone
+            .polygon
             .points
             .iter()
             .map(|point| [point.position[0], point.position[1]])
             .collect();
-        let polygon =
-            ZonePolygon::parse(&points).map_err(|e| format!("the zone {:?}: {e}", zone.name))?;
-        if let Some(point) = points.iter().find(|&&point| !$extent.contains(point)) {
-            return Err(format!(
-                "the zone {:?} reaches {point:?}, outside the grid's extent {:?}",
-                zone.name, $extent
-            ));
-        }
-        Zone {
-            name: zone.name.clone(),
-            kind: $kind,
-            polygon,
-        }
+        (zone.name.as_str(), zone.polygon.frame.as_str(), points)
     }};
+}
+
+/// The zone `name` of `kind` whose outline in `frame` has `points`, on a grid of
+/// `extent`: its outline in map, 3 points or more, each finite and inside the
+/// grid's closed extent; or why the grid is dropped.
+fn zone_of(
+    (name, frame, points): (&str, &str, Vec<[f64; 2]>),
+    kind: ZoneKind,
+    extent: &MapExtent,
+) -> Result<Zone, String> {
+    if frame != MAP_FRAME {
+        return Err(format!(
+            "the zone {name:?} is in the frame {frame:?}, where room_map gives the loaded map's \
+             zones in {MAP_FRAME:?}"
+        ));
+    }
+    let polygon = ZonePolygon::parse(&points).map_err(|e| format!("the zone {name:?}: {e}"))?;
+    if let Some(point) = points.iter().find(|&&point| !extent.contains(point)) {
+        return Err(format!(
+            "the zone {name:?} reaches {point:?}, outside the grid's extent {extent:?}"
+        ));
+    }
+    Ok(Zone {
+        name: name.to_owned(),
+        kind,
+        polygon,
+    })
 }
 
 /// The zones of `message`, keepout then speed, each in its order, inside `extent`, the
 /// grid's; or why the grid is dropped. A grid with no extent holds no zone.
 fn zones_of(
     message: &map_grids::Message,
-    extent: Option<MapExtent>,
+    extent: Option<&MapExtent>,
 ) -> Result<Arc<[Zone]>, String> {
     let Some(extent) = extent else {
         if message.keepout_zones.is_empty() && message.speed_zones.is_empty() {
@@ -156,16 +166,16 @@ fn zones_of(
                 .to_string(),
         );
     };
-    let mut zones = Vec::new();
-    for zone in &message.keepout_zones {
-        zones.push(zone_of!(zone, ZoneKind::Keepout, extent));
-    }
-    for zone in &message.speed_zones {
+    let keepout = message
+        .keepout_zones
+        .iter()
+        .map(|zone| zone_of(outline_of!(zone), ZoneKind::Keepout, extent));
+    let speed = message.speed_zones.iter().map(|zone| {
         let max_speed_m_s = PositiveFinite::parse_field("max_speed_m_s", zone.max_speed_m_s)
             .map_err(|e| format!("the zone {:?}: {e}", zone.name))?;
-        zones.push(zone_of!(zone, ZoneKind::Speed { max_speed_m_s }, extent));
-    }
-    Ok(zones.into())
+        zone_of(outline_of!(zone), ZoneKind::Speed { max_speed_m_s }, extent)
+    });
+    keepout.chain(speed).collect()
 }
 
 impl LoadedGrid {
@@ -187,8 +197,8 @@ impl LoadedGrid {
             .map(MapExtent::parse)
             .transpose()
             .map_err(|e| e.to_string())?;
-        let zones = zones_of(&message, extent)?;
-        let grid = match message.extent {
+        let zones = zones_of(&message, extent.as_ref())?;
+        let grid = match extent {
             Some(extent) => Some(Arc::new(MapGrid::parse(extent, message)?)),
             None => {
                 refuse_cells_without_extent(&message)?;
@@ -224,8 +234,7 @@ pub struct MapGrid {
 
 impl MapGrid {
     /// The grid of `message`, whose extent is `extent`, or why it is dropped.
-    fn parse(extent: [f64; 4], message: map_grids::Message) -> Result<Self, String> {
-        let extent = MapExtent::parse(extent).map_err(|e| e.to_string())?;
+    fn parse(extent: MapExtent, message: map_grids::Message) -> Result<Self, String> {
         let cell = PositiveFinite::parse_field("cell_size_m", message.cell_size_m)?;
         for (index, axis, cells, given) in [
             (0, "x", "columns", message.columns),
@@ -1244,9 +1253,6 @@ mod tests {
         }
     }
 
-    // The first grid of a load names the map and its size, a later one nothing. A grid
-    // in another frame, with a cell off 0, 100 and 255, whose extent does not hold its
-    // cells, or with cells and no extent, is dropped, and the grid before it stays.
     /// A keepout zone record of map_grids named `name` over `points` in `frame`.
     fn keepout_record(
         name: &str,
@@ -1431,6 +1437,9 @@ mod tests {
         assert_eq!(generation(&room), (2, 0));
     }
 
+    // The first grid of a load names the map and its size, a later one nothing. A grid
+    // in another frame, with a cell off 0, 100 and 255, whose extent does not hold its
+    // cells, or with cells and no extent, is dropped, and the grid before it stays.
     #[test]
     fn a_grid_that_does_not_read_keeps_the_grid_before_it() {
         let room = RoomMap::default();
