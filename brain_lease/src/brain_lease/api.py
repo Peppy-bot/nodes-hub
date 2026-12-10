@@ -20,6 +20,13 @@
 - `GET /health`: the node answers; needs no token.
 
 With a token, every route but `/health` needs `Authorization: Bearer <token>`.
+
+Every route refuses a request that a web page in a browser could send: a
+request with an `Origin` header (403), a request whose `Host` is not a
+loopback name, `127.0.0.1`, `localhost` or `[::1]` with or without a port
+(403, against DNS rebinding), and a POST whose `Content-Type` is not
+`application/json` (415), as a form or a `text/plain` POST of a page needs no
+preflight.
 """
 
 from __future__ import annotations
@@ -42,13 +49,45 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
+
+
+def is_loopback_host_header(host: str | None) -> bool:
+    """Whether a `Host` header names a loopback name, with or without a
+    port."""
+    if not host:
+        return False
+    host = host.lower()
+    for name in LOOPBACK_NAMES:
+        if host == name:
+            return True
+        if host.startswith(f"{name}:"):
+            port = host[len(name) + 1 :]
+            return port.isdigit() and len(port) <= 5
+    return False
+
+
 def build_app(keeper: LeaseKeeper, token: str | None) -> web.Application:
     @web.middleware
     async def auth(request: web.Request, handler):
+        if "Origin" in request.headers:
+            return web.json_response(
+                {"error": "forbidden", "message": "a request from a web page (with an Origin header) is refused"},
+                status=403,
+            )
+        if not is_loopback_host_header(request.headers.get("Host")):
+            return web.json_response(
+                {"error": "forbidden", "message": "the Host header must name a loopback address"}, status=403
+            )
         if token and request.path != "/health":
             expected = f"Bearer {token}".encode()
             if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), expected):
                 return web.json_response({"error": "unauthorized", "message": "a bearer token is required"}, status=401)
+        if request.method == "POST" and request.content_type != "application/json":
+            return web.json_response(
+                {"error": "unsupported_media_type", "message": "the body must be JSON with Content-Type application/json"},
+                status=415,
+            )
         return await handler(request)
 
     async def body_of(request: web.Request) -> dict:

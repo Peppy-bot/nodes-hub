@@ -48,6 +48,12 @@ robot. A token in
 `token_file`, or else in `BRAIN_LEASE_TOKEN` in the environment of the node,
 makes every route but `/health` need `Authorization: Bearer <token>`.
 
+With or without a token, the node refuses what a web page in a browser on
+the machine can send: a request with an `Origin` header (403), a `Host` that
+is not `127.0.0.1`, `localhost` or `[::1]` (with or without a port; 403,
+against DNS rebinding), and a POST whose `Content-Type` is not
+`application/json` (415).
+
 ## In a launcher
 
 The node runs on the coordinator, outside any copy. Its daemon target `fleet`
