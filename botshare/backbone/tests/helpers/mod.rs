@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime};
 
 use control_core::drive_link;
 use control_core::fault::Fault;
-use control_core::test_support::fleet::{FOLLOW_LOST, ScriptedFleet};
+use control_core::test_support::fleet::ScriptedFleet;
 use frame_tree::Stamp;
 use frame_tree::arithmetic::quaternion_of_yaw;
 use peppygen::fixtures::emitted_topics::transforms::transforms;
@@ -29,9 +29,8 @@ use peppygen::fixtures::exposed_services::robot_stop::stop;
 mod parameters;
 pub use parameters::*;
 use peppygen::fixtures::harness::{Config, Harness, Mocks, PairingMocks};
-use peppygen::mock::deps::{fleet, other_transforms, robot_identity};
+use peppygen::mock::deps::{other_transforms, robot_identity};
 use peppygen::mock::pairings::{base, leader_base};
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// One step of the velocity limiter (ns): 20 Hz.
@@ -167,45 +166,6 @@ fn answer_readiness(
 /// The robot the rig's fleet lists: the robot the initializer names.
 pub const ROBOT: &str = "base";
 
-/// The fleet mock's `changes`, on which the rig serves its
-/// [`ScriptedFleet`] ([`control_core::serve_fleet_changes!`]) while the
-/// daemon answers. While the daemon is silent, each goal of the node is
-/// accepted and gets no feedback; once the daemon answers again, each such
-/// goal fails as a lost follow, so the node's next goal gets the listing.
-struct Changes {
-    action: fleet::changes::Action,
-    answers: watch::Receiver<bool>,
-}
-
-impl Changes {
-    /// The next goal of the node that comes while the daemon answers.
-    async fn next_goal(
-        &mut self,
-        timeout: Duration,
-    ) -> peppygen::Result<fleet::changes::PendingGoal> {
-        loop {
-            let pending = self.action.next_goal(timeout).await?;
-            if *self.answers.borrow() {
-                return Ok(pending);
-            }
-            let Ok(goal) = pending.accept().await else {
-                continue;
-            };
-            let mut answers = self.answers.clone();
-            tokio::spawn(async move {
-                if answers.wait_for(|answers| *answers).await.is_ok() {
-                    let _ = goal
-                        .fail(
-                            fleet::changes::FailureKind::ResourceUnavailable,
-                            FOLLOW_LOST,
-                        )
-                        .await;
-                }
-            });
-        }
-    }
-}
-
 /// One base_states message of the node.
 pub type BaseState = peppygen::fixtures::emitted_topics::base_state::base_states::Message;
 
@@ -223,8 +183,6 @@ pub struct Rig {
     pub ready_polls: Arc<AtomicUsize>,
     /// The fleet of the node's stack, as the daemon serves it.
     pub fleet: ScriptedFleet,
-    /// Whether the daemon answers the node's follows of the fleet.
-    fleet_answers: watch::Sender<bool>,
     /// The task that answers the node's check_move.
     check_moves: JoinHandle<()>,
     /// The node's fault, which a robot it cannot run raises.
@@ -250,19 +208,7 @@ impl Rig {
 
     /// [`Rig::boot`] on `fleet`.
     pub async fn boot_on(wheels: [f64; 2], fleet: ScriptedFleet) -> Self {
-        Self::named_and_ready(Self::boot_unnamed_on(wheels, fleet, true).await).await
-    }
-
-    /// [`Rig::boot`] while the daemon is silent: the node's follows of the
-    /// fleet get no feedback until [`Rig::answer_the_fleet`].
-    pub async fn boot_on_a_silent_fleet(wheels: [f64; 2]) -> Self {
-        let rig = Self::boot_unnamed_on(wheels, ScriptedFleet::open(ROBOT), false).await;
-        Self::named_and_ready(rig).await
-    }
-
-    /// `rig` once the robot's initializer named its model, served its
-    /// description and reports the robot ready.
-    async fn named_and_ready(rig: Self) -> Self {
+        let rig = Self::boot_unnamed_on(wheels, fleet).await;
         rig.name_model(MODEL)
             .await
             .expect("the node asks for the robot's model");
@@ -296,12 +242,11 @@ impl Rig {
     /// paired on drive_link, before the robot's initializer answers, in a
     /// stack that is not halted.
     pub async fn boot_unnamed(wheels: [f64; 2]) -> Self {
-        Self::boot_unnamed_on(wheels, ScriptedFleet::open(ROBOT), true).await
+        Self::boot_unnamed_on(wheels, ScriptedFleet::open(ROBOT)).await
     }
 
-    /// [`Rig::boot_unnamed`] on `fleet`, whose daemon answers the node's
-    /// follows when `answers`.
-    async fn boot_unnamed_on(wheels: [f64; 2], fleet: ScriptedFleet, answers: bool) -> Self {
+    /// [`Rig::boot_unnamed`] on `fleet`.
+    async fn boot_unnamed_on(wheels: [f64; 2], fleet: ScriptedFleet) -> Self {
         let fault = Fault::default();
         let raised = fault.clone();
         let (harness, mocks) = Harness::start_with(
@@ -320,12 +265,7 @@ impl Rig {
         answer_readiness(deps.robot_init.is_ready, ready.clone(), ready_polls.clone());
         let [initializer_transforms] = <[_; 1]>::try_from(deps.other_transforms)
             .unwrap_or_else(|_| panic!("the rig binds the initializer alone on other_transforms"));
-        let (fleet_answers, answered) = watch::channel(answers);
-        let changes = Changes {
-            action: deps.fleet.changes,
-            answers: answered,
-        };
-        control_core::serve_fleet_changes!(changes, &fleet);
+        control_core::serve_fleet_changes!(deps.fleet.changes, &fleet);
         let check_moves = control_core::serve_fleet_check_move!(deps.fleet.check_move, &fleet);
         Self {
             harness,
@@ -335,25 +275,12 @@ impl Rig {
             ready,
             ready_polls,
             fleet,
-            fleet_answers,
             check_moves,
             fault,
             now_ns: 0,
             origin_ns: START_NS,
             wheels,
         }
-    }
-
-    /// The daemon falls silent: each later follow of the node gets no
-    /// feedback until [`Rig::answer_the_fleet`].
-    pub fn silence_the_fleet(&self) {
-        self.fleet_answers.send_replace(false);
-    }
-
-    /// The daemon answers again: each follow it kept silent ends as lost,
-    /// and the node's next follow gets the listing.
-    pub fn answer_the_fleet(&self) {
-        self.fleet_answers.send_replace(true);
     }
 
     /// The daemon answers no check_move from now on.

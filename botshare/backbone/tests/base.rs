@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use control_core::drive_link;
 use control_core::halt::{NO_LISTING_REASON, halt_reason};
 use control_core::odometry::{Odometry, WheelGeometry};
-use control_core::test_support::fleet::ScriptedFleet;
+use control_core::test_support::fleet::{MoveAsk, ScriptedFleet};
 use frame_tree::arithmetic::yaw_of_quaternion;
 use frame_tree::{Transform, UnitQuaternion};
 
@@ -2512,6 +2512,15 @@ async fn a_goal_after_a_clear_the_follow_has_not_given_runs_to_its_end_on_the_da
     rig.fleet.clear_halt();
     let goal = rig.send_drive(&drive_goal(0.2, 0.3)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
+    let by_the_node = MoveAsk {
+        instance: Some(rig.harness.instance_id().to_owned()),
+        robot: None,
+    };
+    assert_eq!(
+        rig.fleet.asked(),
+        [by_the_node.clone(), by_the_node],
+        "the node asks the daemon by its own instance before each goal"
+    );
     rig.fleet.release_feed();
     rig.step_to(rig.at(0.8)).await;
     let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
@@ -2546,7 +2555,9 @@ async fn a_goal_whose_check_of_the_daemon_gets_no_answer_is_refused_halted() {
 // once the listing comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn setup_returns_while_the_fleet_is_silent_and_the_base_runs_from_its_first_listing() {
-    let mut rig = Rig::boot_on_a_silent_fleet([0.0, 0.0]).await;
+    let fleet = ScriptedFleet::open(ROBOT);
+    fleet.silence();
+    let mut rig = Rig::boot_on([0.0, 0.0], fleet).await;
     rig.until_setup_returns().await;
     let base = describe_base::poll(&rig.harness, ANSWER_BUDGET)
         .await
@@ -2557,7 +2568,7 @@ async fn setup_returns_while_the_fleet_is_silent_and_the_base_runs_from_its_firs
         0,
         "the base asks nothing of the robot's initializer before its first listing"
     );
-    rig.answer_the_fleet();
+    rig.fleet.answer_again();
     rig.report_first().await;
     assert!(rig.ready_polls.load(Ordering::SeqCst) > 0);
     rig.shutdown().await;
@@ -2574,7 +2585,7 @@ async fn a_lost_follow_of_the_fleet_holds_the_base_until_the_listing_of_the_next
     let goal = rig.send_drive(&drive_goal(0.2, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     assert_speeds(&mut rig, &[(0.2, 0.2)]).await;
-    rig.silence_the_fleet();
+    rig.fleet.silence();
     rig.fleet.lose_follow();
     // The running drive refuses each probe until the node loses the follow.
     let refused = rig
@@ -2592,7 +2603,7 @@ async fn a_lost_follow_of_the_fleet_holds_the_base_until_the_listing_of_the_next
         );
     };
     assert_eq!(reason, NO_LISTING_REASON);
-    rig.answer_the_fleet();
+    rig.fleet.answer_again();
     let _probe = rig.until_a_goal_is_admitted().await;
     rig.fleet.halt(HALTED_BY);
     // The running probe refuses each later one until the node reads the
