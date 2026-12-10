@@ -70,15 +70,17 @@ macro_rules! requested_zone {
 }
 
 /// The zones of an add_zones request, keepout_zones before speed_zones, each list in its
-/// order.
+/// order; an absent list holds no zone.
 fn requested_zones(request: add_zones::RequestData) -> Vec<RequestedZone> {
     let keepout = request
         .keepout_zones
+        .unwrap_or_default()
         .into_iter()
         .enumerate()
         .map(|(index, zone)| requested_zone!("keepout_zones", index, zone, Ok(ZoneKind::Keepout)));
     let speed = request
         .speed_zones
+        .unwrap_or_default()
         .into_iter()
         .enumerate()
         .map(|(index, zone)| {

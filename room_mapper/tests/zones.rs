@@ -74,6 +74,17 @@ async fn add(
     keepout_zones: Vec<items::AddZonesKeepoutZonesItem>,
     speed_zones: Vec<items::AddZonesSpeedZonesItem>,
 ) -> Result<(), add_zones::Failure> {
+    add_lists(rig, map_name, Some(keepout_zones), Some(speed_zones)).await
+}
+
+/// add_zones' answer for the lists `keepout_zones` and `speed_zones`, each left out when
+/// none, on the map `map_name`.
+async fn add_lists(
+    rig: &Rig,
+    map_name: &str,
+    keepout_zones: Option<Vec<items::AddZonesKeepoutZonesItem>>,
+    speed_zones: Option<Vec<items::AddZonesSpeedZonesItem>>,
+) -> Result<(), add_zones::Failure> {
     add_zones::poll(
         &rig.harness,
         &add_zones::RequestData {
@@ -645,5 +656,48 @@ async fn clear_zones_removes_every_zone_a_zones_file_that_does_not_read_among_th
     assert_eq!(
         clear(&rig, "attic").await.expect_err("no map").kind,
         clear_zones::FailureKind::Rejected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn add_zones_takes_a_list_left_out_as_no_zone_and_a_call_with_none_changes_nothing() {
+    let rig = Rig::mapped_and_loaded("zones_lists_left_out").await;
+    let [x_min, _, y_min, _] = loaded_extent(&rig).await;
+    let inside = [x_min + 0.5, y_min + 0.5];
+    add_lists(&rig, "lab", Some(vec![keepout("kept", inside, 0.5)]), None)
+        .await
+        .expect("keepout zones alone");
+    assert_eq!(
+        names_of(&rig, "lab").await,
+        (vec!["kept".to_owned()], vec![]),
+        "speed_zones left out adds no speed zone"
+    );
+    add_lists(
+        &rig,
+        "lab",
+        None,
+        Some(vec![speed("slow", &square(inside, 0.5), 0.1)]),
+    )
+    .await
+    .expect("speed zones alone");
+    assert_eq!(
+        names_of(&rig, "lab").await,
+        (vec!["kept".to_owned()], vec!["slow".to_owned()]),
+        "keepout_zones left out adds no keepout zone"
+    );
+    add_lists(&rig, "lab", None, None)
+        .await
+        .expect("a call with no zone succeeds, as AddShapes with no shape");
+    assert_eq!(
+        names_of(&rig, "lab").await,
+        (vec!["kept".to_owned()], vec!["slow".to_owned()]),
+        "a call with no zone changes no zone"
+    );
+    assert_eq!(
+        add_lists(&rig, "attic", None, None)
+            .await
+            .expect_err("no saved map is named attic")
+            .kind,
+        add_zones::FailureKind::Rejected
     );
 }

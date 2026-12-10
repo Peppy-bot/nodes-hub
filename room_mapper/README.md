@@ -111,22 +111,23 @@ frame is the odometry frame where mapping started. Maps are saved by name in
   whole through `mapping_core`'s `MapStore` and removed with the map; a map with no zones has
   no file. `add_zones`, `get_zones`, `remove_zones` and `clear_zones` change and give them as
   Nav2's vector object server's AddShapes, GetShapes and RemoveShapes, by name and with
-  `all_objects`, change and give its shapes
-  (nav2_map_server src/vo_server/vector_object_server.cpp:379-569), under the room's lock, so
-  they run in order with the saves and removals of maps. `add_zones` refuses a whole call for a
-  map that no saved map names, the map being built among them, and for an outline in a frame
-  other than `map`; then it takes each zone on its own, keepout zones before speed zones: a
-  name the map holds replaces that zone, of either kind, in its place, and a new name comes after
-  the map's zones. It refuses a zone whose name does not follow the rule of a map name, whose
-  outline has fewer than 3 points, a number that is not finite, a z farther than 1e-9 m from 0
-  or a point outside the map's extent, its closed rectangle, as `set_initial_pose` takes a
-  target, and a speed zone whose speed is not above 0; the error reply names each refused zone by
-  its list and place, after the zones it took are saved. `remove_zones` removes, in order, the
-  zone of each name the map holds then, so a name given twice removes its zone once and is named
-  at its second place, and names in its error reply each name it found no zone of.
-  `clear_zones` removes the map's zones file, read or not. A zones file that does not read
-  fails `add_zones`, `get_zones`, `remove_zones` and `load_map` with `attempt_failed`, naming
-  the file and `clear_zones`.
+  `all_objects`, change and give its shapes (nav2_map_server
+  src/vo_server/vector_object_server.cpp:379-569), under the room's lock, so they run in order
+  with the saves and removals of maps. `add_zones` refuses a whole call for a map that no saved
+  map names, the map being built among them, and for an outline in a frame other than `map`;
+  then it takes each zone on its own, keepout zones before speed zones, a list left out holding
+  no zone: a name the map holds replaces that zone, of either kind, in its place, and a new
+  name comes after the map's zones. A call that holds no zone changes nothing and succeeds, as
+  AddShapes with no shape does. It refuses a zone whose name does not follow the rule of a map
+  name, whose outline has fewer than 3 points, a number that is not finite, a z farther than
+  1e-9 m from 0 or a point outside the map's extent, its closed rectangle, as
+  `set_initial_pose` takes a target, and a speed zone whose speed is not above 0; the error
+  reply names each refused zone by its list and place, after the zones it took are saved.
+  `remove_zones` removes, in order, the zone of each name the map holds then, so a name given
+  twice removes its zone once and is named at its second place, and names in its error reply
+  each name it found no zone of. `clear_zones` removes the map's zones file, read or not. A
+  zones file that does not read fails `add_zones`, `get_zones`, `remove_zones` and `load_map`
+  with `attempt_failed`, naming the file and `clear_zones`.
 - `map_grids` carries the loaded map's zones, none while mapping runs, and a change of them
   publishes the grid again at once with the timestamp and the `map_load_timestamp` of the message
   before. A change of a map that is not loaded publishes nothing.
@@ -154,26 +155,25 @@ peppy node build
 
 ## Tests
 
-`cargo test` runs the unit tests and the harness tests: `tests/room_map.rs` (a map built
-while a mock base drives a drawn room, saved, listed and loaded; `start_mapping`'s
-refusals; commanded odometry; start_mapping before the lidar's place is known; a new map's
-grid with no cell until its first scan; each grid's `map_load_timestamp` across loads, a
-mapping and a `remove_map`; a mapping that `remove_map` ends; a lidar that a part carries;
-`describe_base` asked again until it answers), `tests/refusals.rs` (each member's
-refusals: no map, targets no member takes, a waiting set_initial_pose, mapping running,
-commanded odometry, a silent base, a `describe_base` that does not answer after the
-odometry starts over, and a `describe_base` answer the node refuses) and
-`tests/localization.rs` (`set_initial_pose`'s match and refusals, a second call, no scan
-within the source timeout, `get_map_state`'s flags, `map` to `odom` across an odometry
-that starts over, and a node whose timeouts lie past its clock's range) and `tests/zones.rs`
-(zones added to a saved map given again after a restart and a `load_map`, carried on
-`map_grids` with the timestamps of the message before, and gone with `remove_map`; each zone
-`add_zones` refuses named while it takes the others; a whole call refused for a map no saved map
-names, the map being built among them, and for an outline in `odom`; a zone replaced in its
-place, by a later zone of its name in the same call among them; `remove_zones` naming the
-names it holds no zone of; `clear_zones` on `map_grids` and over a zones file that does not
-read, which fails `get_zones` and `load_map`; and `get_map`'s cells equal to the saved
-`map.pgm`), on the rig of
+`cargo test` runs the unit tests and the harness tests: `tests/room_map.rs` (a map built while
+a mock base drives a drawn room, saved, listed and loaded; `start_mapping`'s refusals;
+commanded odometry; start_mapping before the lidar's place is known; a new map's grid with no
+cell until its first scan; each grid's `map_load_timestamp` across loads, a mapping and a
+`remove_map`; a mapping that `remove_map` ends; a lidar that a part carries; `describe_base`
+asked again until it answers), `tests/refusals.rs` (each member's refusals: no map, targets no
+member takes, a waiting set_initial_pose, mapping running, commanded odometry, a silent base, a
+`describe_base` that does not answer after the odometry starts over, and a `describe_base`
+answer the node refuses) and `tests/localization.rs` (`set_initial_pose`'s match and refusals,
+a second call, no scan within the source timeout, `get_map_state`'s flags, `map` to `odom`
+across an odometry that starts over, and a node whose timeouts lie past its clock's range) and
+`tests/zones.rs` (zones added to a saved map given again after a restart and a `load_map`,
+carried on `map_grids` with the timestamps of the message before, and gone with `remove_map`;
+each zone `add_zones` refuses named while it takes the others; a whole call refused for a map
+no saved map names, the map being built among them, and for an outline in `odom`; a zone
+replaced in its place, by a later zone of its name in the same call among them; a list left
+out, each alone and both, as no zone; `remove_zones` naming the names it holds no zone of;
+`clear_zones` on `map_grids` and over a zones file that does not read, which fails `get_zones`
+and `load_map`; and `get_map`'s cells equal to the saved `map.pgm`), on the rig of
 `tests/common`.
 
 `tests/recorded_drives.rs` runs on a developer's machine alone (`cargo test -- --ignored`):
