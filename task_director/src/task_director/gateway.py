@@ -3,17 +3,21 @@
 `RobotGateway` exposes the allowlisted operations of the README's table for
 the one robot it was made for. Every operation validates its arguments, is
 admitted against the task's control state (stopping, motion lock, action
-budget), runs through the robot's `robot_control` MCP endpoint, is recorded
-in the task's event log and counted in its metrics, and either returns plain
-values or raises a `RobotError` that keeps the robot's own outcome.
+budget), runs through the native port of the robot (`robot.RobotPort`), which
+calls the members of the robot's contracts, is recorded in the task's event
+log and counted in its metrics, and either returns plain values or raises a
+`RobotError` that keeps the robot's own outcome.
 
 Control:
 - `cancel()` (callable from any thread) puts the gateway in the stopping
-  state: every in-flight MCP task gets `tasks/cancel`, new operations are
-  blocked `stopping`, and motion stays locked until `reconcile()`.
-- A motion whose end cannot be established (the endpoint went away while it
-  ran) locks motion: motions fail blocked `motion_locked` until
-  `reconcile()` sees the arms hold still.
+  state: every goal in flight gets its cancel, new operations are blocked
+  `stopping`, and motion stays locked until `reconcile()`.
+- A motion whose end cannot be established (its goal was lost) locks motion:
+  motions fail blocked `motion_locked` until `reconcile()` sees the arms hold
+  still.
+- The robot's existing Peppy brain backend (`brain.*`) is withheld when the
+  task's options withhold it, and each `brain.*` operation is refused when
+  the robot implements no contract that serves it.
 """
 
 from __future__ import annotations
@@ -29,14 +33,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
-import cv2
 import numpy as np
 
 from brainlib.errors import BLOCKED, CANCELLED, FAILED, REFUSED, UNAVAILABLE, RobotError, brain_backend_withheld
 from brainlib.frame import Frame, Intrinsics
 
 from .events import EventLog
-from .mcp import McpClient, McpProtocolError, McpTaskLost, McpToolError, McpTransportError, protocol_failure
+from .robot import GoalLost, RobotPort, capture_index, decode_color, decode_depth
 
 log = logging.getLogger(__name__)
 
@@ -149,6 +152,24 @@ PASSTHROUGH_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 # Brain operations whose result reports `success`.
 BRAIN_SUCCESS_OPS = frozenset({"brain.grab_item", "brain.place_item", "brain.drop_item", "brain.abort"})
+# The contract member each passthrough operation calls.
+PASSTHROUGH_MEMBERS: dict[str, tuple[str, str]] = {
+    "planner.get_planning_scene": ("motion_planning", "get_planning_scene"),
+    "planner.apply_collision_objects": ("motion_planning", "apply_collision_objects"),
+    "planner.apply_attached_collision_object": ("motion_planning", "apply_attached_collision_object"),
+    "planner.set_allowed_collision": ("motion_planning", "set_allowed_collision"),
+    "planner.clear_occupancy_map": ("motion_planning", "clear_occupancy_map"),
+    "brain.scan_items": ("item_perception", "scan_items"),
+    "brain.identify_item": ("item_perception", "identify_item"),
+    "brain.grab_item": ("item_manipulation", "grab_item"),
+    "brain.place_item": ("item_manipulation", "place_item"),
+    "brain.drop_item": ("item_manipulation", "drop_item"),
+    "brain.get_state": ("item_manipulation", "get_state"),
+    "brain.forget": ("brain_model", "forget"),
+    "brain.abort": ("item_manipulation", "abort"),
+}
+# The contracts of the robot's existing Peppy brain backend.
+BRAIN_CONTRACTS = ("item_perception", "item_manipulation")
 
 
 # --- Value checks ------------------------------------------------------------
@@ -245,31 +266,55 @@ def transform_matrix(position: list[float], orientation: list[float]) -> np.ndar
     return matrix
 
 
-def decode_color(blob: bytes) -> np.ndarray:
-    """A JPEG or PNG colour picture as H x W x 3 uint8 RGB."""
-    picture = cv2.imdecode(np.frombuffer(blob, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if picture is None:
-        raise ValueError("the colour picture does not decode")
-    return cv2.cvtColor(picture, cv2.COLOR_BGR2RGB)
+# The JSON schema of each scalar type of a contract's message format.
+_SCALAR_SCHEMAS: dict[str, dict] = {
+    "bool": {"type": "boolean"},
+    "string": {"type": "string"},
+    "time": {"type": "string"},
+    "bytes": {"type": "string"},
+    "f32": {"type": "number"},
+    "f64": {"type": "number"},
+    # 64-bit integers travel as decimal strings.
+    "u64": {"type": "string"},
+    "i64": {"type": "string"},
+    **{f"u{bits}": {"type": "integer", "minimum": 0, "maximum": 2**bits - 1} for bits in (8, 16, 32)},
+    **{f"i{bits}": {"type": "integer", "minimum": -(2 ** (bits - 1)), "maximum": 2 ** (bits - 1) - 1} for bits in (8, 16, 32)},
+}
 
 
-def decode_depth(blob: bytes, depth_unit: float) -> np.ndarray:
-    """A 16-bit PNG of depth samples as h x w float32 meters, NaN where the
-    camera measured nothing (sample 0)."""
-    samples = cv2.imdecode(np.frombuffer(blob, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
-    if samples is None:
-        raise ValueError("the depth picture does not decode")
-    if samples.ndim != 2 or samples.dtype != np.uint16:
-        raise ValueError(f"the depth picture is {samples.dtype} with shape {samples.shape}, not single-channel 16-bit")
-    depth = samples.astype(np.float32) * np.float32(depth_unit)
-    depth[samples == 0] = np.nan
-    return depth
+def contract_schema(format: Any) -> dict:
+    """The JSON schema that `validate_schema` reads of a contract's message
+    format: an object of its fields, each required unless `$optional`, and no
+    other field."""
+    if isinstance(format, str):
+        return dict(_SCALAR_SCHEMAS.get(format, {}))
+    if not isinstance(format, dict):
+        return {}
+    kind = format.get("$type", "object")
+    if kind == "array":
+        schema: dict = {"type": "array", "items": contract_schema(format.get("$items"))}
+        if "$length" in format:
+            schema["minItems"] = schema["maxItems"] = format["$length"]
+        return schema
+    if kind != "object":
+        schema = contract_schema(kind)
+        if "$enum" in format:
+            schema["enum"] = list(format["$enum"])
+        return schema
+    fields = {key: value for key, value in format.items() if not key.startswith("$")}
+    return {
+        "type": "object",
+        "properties": {key: contract_schema(value) for key, value in fields.items()},
+        "required": [key for key, value in fields.items() if not (isinstance(value, dict) and value.get("$optional"))],
+        "additionalProperties": False,
+    }
 
 
 def validate_schema(value: Any, schema: dict, path: str) -> Any:
-    """`value` checked against a tool's JSON schema (the subset the endpoint
-    uses: types, properties, required, additionalProperties, items, bounds),
-    numbers finite and orientations normalised. Returns the checked value."""
+    """`value` checked against a JSON schema (the subset `contract_schema`
+    gives: types, properties, required, additionalProperties, items, bounds,
+    enums), numbers finite and orientations normalised. Returns the checked
+    value."""
     kinds = schema.get("type")
     kinds = [kinds] if isinstance(kinds, str) else list(kinds or [])
     if "orientation" in path.rsplit(".", 1)[-1] and isinstance(value, (list, tuple)) and len(value) == 4:
@@ -308,6 +353,8 @@ def validate_schema(value: Any, schema: dict, path: str) -> Any:
             return int(number)
         return number
     if "string" in kinds and isinstance(value, str):
+        if "enum" in schema and value not in schema["enum"]:
+            raise _Invalid(f"`{path}` must be one of {', '.join(schema['enum'])}, not {value!r}")
         return value
     if "boolean" in kinds and isinstance(value, bool):
         return value
@@ -331,15 +378,13 @@ class _Metrics:
 class RobotGateway:
     """The allowlisted robot operations of one robot, governed."""
 
-    def __init__(
-        self, mcp: McpClient, robot: str, events: EventLog, limits: GatewayLimits | None = None, *, brain_backend_withheld: str | None = None
-    ):
-        """`brain_backend_withheld`: the reason this deployment withholds the
-        robot's existing Peppy brain backend; every `brain.*` operation is then
+    def __init__(self, port: RobotPort, events: EventLog, limits: GatewayLimits | None = None, *, brain_backend_withheld: str | None = None):
+        """`brain_backend_withheld`: the reason the task withholds the robot's
+        existing Peppy brain backend; every `brain.*` operation is then
         refused `unavailable` before anything is sent. None offers it."""
-        self.mcp = mcp
+        self.port = port
         self.brain_backend_withheld = brain_backend_withheld
-        self.robot = robot
+        self.robot = port.robot
         self.events = events
         self.limits = limits or GatewayLimits()
         self._info: dict | None = None
@@ -368,7 +413,7 @@ class RobotGateway:
         return self._motion_lock_reason
 
     def cancel(self, reason: str = "stop") -> None:
-        """Stop issuing commands: cancel every in-flight MCP task, block new
+        """Stop issuing commands: cancel every goal in flight, block new
         operations, and lock motion until `reconcile()`. Safe from any thread."""
         with self._state_lock:
             already = self._stopping
@@ -430,10 +475,15 @@ class RobotGateway:
             error = RobotError(op, REFUSED, "rejected", "arguments must be an object")
             self._record(op, {}, error, 0.0)
             raise error
-        if op.startswith("brain.") and self.brain_backend_withheld is not None:
-            error = brain_backend_withheld(op, self.brain_backend_withheld)
-            self._record(op, args, error, 0.0)
-            raise error
+        if op.startswith("brain."):
+            reason = self.brain_backend_withheld
+            contract = PASSTHROUGH_MEMBERS[op][0]
+            if reason is None and not self.port.offers(contract):
+                reason = f"robot {self.robot} implements no {contract}"
+            if reason is not None:
+                error = brain_backend_withheld(op, reason)
+                self._record(op, args, error, 0.0)
+                raise error
         if spec.method == "_passthrough":
             return await self._passthrough(op, args)
         method = getattr(self, spec.method)
@@ -480,20 +530,14 @@ class RobotGateway:
         value: Any = None
         try:
             value = await run(params)
-        except McpTaskLost as lost:
+        except GoalLost as lost:
             if spec.motion:
                 self._lock_motion(f"{op}: {lost.message}")
-                error = RobotError(op, UNAVAILABLE, "task_lost", lost.message)
+                error = RobotError(op, UNAVAILABLE, "goal_lost", lost.message)
             else:
                 error = RobotError(op, UNAVAILABLE, "no_answer", lost.message)
         except RobotError as failure:
             error = failure if failure.operation == op else RobotError(op, failure.outcome, failure.failure_kind, failure.message)
-        except McpTransportError as problem:
-            if spec.motion and problem.maybe_delivered:
-                self._lock_motion(f"{op}: {problem}")
-            error = RobotError(op, UNAVAILABLE, "transport", str(problem))
-        except McpProtocolError as problem:
-            error = protocol_failure(op, problem)
         except asyncio.CancelledError:
             if spec.motion:
                 self._lock_motion(f"{op} was abandoned while it ran")
@@ -554,31 +598,32 @@ class RobotGateway:
 
     async def _limb_stamp(self) -> str | None:
         try:
-            metadata, _ = await self.mcp.read_resource(f"{self.robot}/robot.limb_state")
-            return metadata.get("timestamp")
+            return (await self._limb_state()).get("timestamp")
         except Exception:
             return None
 
-    def _on_task(self, task_id: str) -> None:
-        self._inflight.add(task_id)
-
-    async def _tool(self, name: str, args: dict, *, deadline_s: float | None = None) -> dict:
-        """A tool of the robot, routed to it, followed to its end, cancellable."""
+    async def _tool(self, contract: str, member: str, args: dict, *, deadline_s: float | None = None) -> dict:
+        """A member of the robot, followed to its end, cancellable."""
         if deadline_s is None:
             deadline_s = self.limits.operation_deadline_s
-        task_ids: list[str] = []
+        goal_ids: list[str] = []
 
-        def on_task(task_id: str) -> None:
-            task_ids.append(task_id)
-            self._on_task(task_id)
+        def on_goal(goal_id: str) -> None:
+            goal_ids.append(goal_id)
+            self._inflight.add(goal_id)
 
         try:
-            return await self.mcp.run_tool(
-                name, {**args, "robot": self.robot}, cancel_event=self._cancel, deadline_s=deadline_s, on_task=on_task
-            )
+            return await self.port.call(contract, member, args, cancel=self._cancel, deadline_s=deadline_s, on_goal=on_goal)
         finally:
-            for task_id in task_ids:
-                self._inflight.discard(task_id)
+            for goal_id in goal_ids:
+                self._inflight.discard(goal_id)
+
+    async def _read(self, contract: str, member: str, args: dict, *, instance: str | None = None) -> dict:
+        """A member of the robot that reads, with the deadline of its member."""
+        return await self.port.call(contract, member, args, instance=instance)
+
+    async def close(self) -> None:
+        await self.port.close()
 
     # --- robot.info ----------------------------------------------------
 
@@ -591,29 +636,18 @@ class RobotGateway:
                     self._info, self._internal = await self._read_info()
                 except RobotError as error:
                     raise RobotError("robot.info", error.outcome, error.failure_kind, error.message) from None
-                except McpTransportError as error:
-                    raise RobotError("robot.info", UNAVAILABLE, "transport", str(error)) from None
-                except McpProtocolError as error:
-                    raise protocol_failure("robot.info", error) from None
         return self._info
 
-    async def _read(self, name: str, args: dict) -> dict:
-        return await self.mcp.run_tool(name, {**args, "robot": self.robot}, deadline_s=self.limits.operation_deadline_s)
-
     async def _read_info(self) -> tuple[dict, dict]:
-        listing = await self.mcp.run_tool("robot.list", {})
-        entry = next((item for item in listing.get("robots") or [] if item.get("robot") == self.robot), None)
-        if entry is None:
-            names = ", ".join(item.get("robot", "?") for item in listing.get("robots") or []) or "none"
-            raise RobotError("robot.info", UNAVAILABLE, "unknown_robot", f"the endpoint lists no robot `{self.robot}` (it lists {names})")
-        sensors, arms_answer, guide = await asyncio.gather(
-            self._read("robot.describe_sensors", {}),
-            self._read("planner.describe_arms", {}),
-            self._read("robot.get_guide", {}),
+        identity = await self._read("robot_identity", "get_identity", {}) if self.port.offers("robot_identity") else {}
+        limbs, sensors, arms_answer, guide = await asyncio.gather(
+            self._read("limb_state", "get_limb_names", {}),
+            self._read("sensor_mounts", "describe_sensors", {}),
+            self._read("motion_planning", "describe_arms", {}),
+            self._read("robot_guide", "get_guide", {}),
         )
-        limbs = entry.get("limbs") or {}
-        members = entry.get("members") or {}
-        resources = set(entry.get("resources") or [])
+        color_cameras = set(self.port.implementers("rgb_camera"))
+        depth_cameras = set(self.port.implementers("rgbd_camera"))
         robot_frame = sensors.get("robot_frame", "")
         arm_names = list(limbs.get("arm_names") or [])
         joints_per_arm = list(limbs.get("joints_per_arm") or [])
@@ -642,34 +676,28 @@ class RobotGateway:
         kinds = sensors.get("sensor_kinds") or []
         frames = sensors.get("sensor_frames") or []
         carriers = sensors.get("carried_by") or []
-        depth_members = set(members.get("depth_camera") or [])
         for index, name in enumerate(names):
             kind = kinds[index] if index < len(kinds) else ""
-            if "camera" not in kind and name not in depth_members and name not in set(members.get("camera") or []):
-                continue
-            has_depth = name in depth_members or kind == "rgbd_camera"
-            if has_depth:
-                color_resource = f"{self.robot}/{name}/depth_camera.latest_frame"
-                depth_resource = f"{self.robot}/{name}/depth_camera.latest_depth_samples"
+            # A camera's colour stream is that of the contract it streams on:
+            # rgbd_camera for a depth camera, rgb_camera for any other.
+            if name in depth_cameras:
+                color_stream, depth_stream = ("rgbd_camera", "video_stream"), ("rgbd_camera", "depth_stream")
+            elif name in color_cameras and kind != "rgbd_camera":
+                color_stream, depth_stream = ("rgb_camera", "video_stream"), None
             else:
-                color_resource = f"{self.robot}/{name}/camera.latest_frame"
-                depth_resource = None
-            if color_resource not in resources:
                 continue
-            if depth_resource is not None and depth_resource not in resources:
-                depth_resource = None
-            color = await self._read("camera_geometry.color_intrinsics", {"camera": name})
+            color = await self._read("camera_geometry", "get_color_intrinsics", {}, instance=name)
             depth_intrinsics = None
             depth_unit = None
-            if depth_resource is not None:
+            if depth_stream is not None:
                 depth_intrinsics, depth_info = await asyncio.gather(
-                    self._read("camera_geometry.depth_intrinsics", {"camera": name}),
-                    self._read("depth_camera.depth_info", {"camera": name}),
+                    self._read("camera_geometry", "get_depth_intrinsics", {}, instance=name),
+                    self._read("rgbd_camera", "depth_stream_info", {}, instance=name),
                 )
                 depth_unit = float(depth_info.get("depth_unit") or 0.001)
             camera = {
                 "name": name,
-                "kind": "rgbd" if depth_resource is not None else "rgb",
+                "kind": "rgbd" if depth_stream is not None else "rgb",
                 "frame": frames[index] if index < len(frames) else "",
                 "carried_by": carriers[index] if index < len(carriers) else "",
                 "color_intrinsics": Intrinsics.from_wire(color).to_wire(),
@@ -677,14 +705,13 @@ class RobotGateway:
                 "depth_unit": depth_unit,
             }
             cameras.append(camera)
-            camera_internal[name] = {"color_resource": color_resource, "depth_resource": depth_resource}
+            camera_internal[name] = {"color": color_stream, "depth": depth_stream}
         park = {}
         offset = 0
         park_joints = guide.get("park_joint_positions") or []
         for name, count in zip(guide.get("park_arm_names") or [], guide.get("park_joints_per_arm") or []):
             park[name] = list(park_joints[offset : offset + count])
             offset += count
-        identity = entry.get("identity") or {}
         frames_known = {robot_frame, *(camera["frame"] for camera in cameras)}
         for arm in arms:
             frames_known.update(arm["link_names"])
@@ -740,17 +767,20 @@ class RobotGateway:
     # --- Reads ---------------------------------------------------------
 
     async def _limb_state(self) -> dict:
-        metadata, _ = await self.mcp.read_resource(f"{self.robot}/robot.limb_state")
-        return metadata
+        return await self.port.read("limb_state", "limb_states")
+
+    async def _collision(self) -> dict:
+        """The collision readout; {} for a robot whose governor gives none."""
+        if not self.port.offers("collision_status"):
+            return {}
+        return await self.port.read("collision_status", "collision_status")
 
     async def state(self) -> dict:
         """Timestamp, per arm joints and grasp-point pose, per gripper opening,
         and the collision readout."""
 
         async def run(_: Any) -> dict:
-            limb, (collision, _blob) = await asyncio.gather(
-                self._limb_state(), self.mcp.read_resource(f"{self.robot}/robot.collision_status")
-            )
+            limb, collision = await asyncio.gather(self._limb_state(), self._collision())
             return _state_of(limb, collision)
 
         return await self._governed("robot.state", {}, None, run)
@@ -776,33 +806,36 @@ class RobotGateway:
 
     async def _capture(self, camera: dict, after_ns: int | None) -> Frame:
         op = "robot.capture"
-        resources = self._internal["cameras"][camera["name"]]
-        color_resource, depth_resource = resources["color_resource"], resources["depth_resource"]
+        name = camera["name"]
+        streams = self._internal["cameras"][name]
+        color_stream, depth_stream = streams["color"], streams["depth"]
+
+        async def read(stream: tuple[str, str], min_capture_index: int | None = None) -> dict:
+            return await self.port.read(*stream, instance=name, min_capture_index=min_capture_index)
+
         notes: list[str] = []
         attempts_after = max(1, self.limits.capture_after_attempts)
         for _ in range(attempts_after):
-            if depth_resource is None:
-                color_meta, color_blob = await self.mcp.read_resource(color_resource)
-                depth_meta, depth_blob = None, None
+            if depth_stream is None:
+                color_meta = await read(color_stream)
+                depth_meta = None
             else:
-                (color_meta, color_blob), (depth_meta, depth_blob) = await asyncio.gather(
-                    self.mcp.read_resource(color_resource), self.mcp.read_resource(depth_resource)
-                )
+                color_meta, depth_meta = await asyncio.gather(read(color_stream), read(depth_stream))
                 for _attempt in range(self.limits.capture_sync_attempts):
-                    color_index = _capture_index(color_meta)
-                    depth_index = _capture_index(depth_meta)
+                    color_index = capture_index(color_meta)
+                    depth_index = capture_index(depth_meta)
                     if color_index == depth_index:
                         break
                     if color_index < depth_index:
-                        color_meta, color_blob = await self.mcp.read_resource(color_resource)
+                        color_meta = await read(color_stream, depth_index)
                     else:
-                        depth_meta, depth_blob = await self.mcp.read_resource(depth_resource)
-                if _capture_index(color_meta) != _capture_index(depth_meta):
+                        depth_meta = await read(depth_stream, color_index)
+                if capture_index(color_meta) != capture_index(depth_meta):
                     raise RobotError(
                         op,
                         FAILED,
                         "unsynchronized",
-                        f"colour capture {_capture_index(color_meta)} and depth capture {_capture_index(depth_meta)} "
+                        f"colour capture {capture_index(color_meta)} and depth capture {capture_index(depth_meta)} "
                         f"did not meet in {self.limits.capture_sync_attempts} re-reads",
                     )
             header = color_meta.get("header") or {}
@@ -815,16 +848,10 @@ class RobotGateway:
             except ValueError:
                 raise RobotError(op, FAILED, "bad_header", f"capture timestamp {timestamp!r} is not an RFC 3339 time") from None
         else:
-            raise RobotError(op, FAILED, "stale", f"no capture of {camera['name']} newer than `after` in {attempts_after} reads")
-        if color_blob is None:
-            raise RobotError(op, FAILED, "no_picture", f"{color_resource} carried no picture")
+            raise RobotError(op, FAILED, "stale", f"no capture of {name} newer than `after` in {attempts_after} reads")
         try:
-            rgb = decode_color(color_blob)
-            depth = None
-            if depth_resource is not None:
-                if depth_blob is None:
-                    raise ValueError(f"{depth_resource} carried no depth picture")
-                depth = decode_depth(depth_blob, camera["depth_unit"] or 0.001)
+            rgb = decode_color(color_meta)
+            depth = None if depth_meta is None else decode_depth(depth_meta, camera["depth_unit"] or 0.001)
         except ValueError as problem:
             raise RobotError(op, FAILED, "decode", str(problem)) from None
         color_intrinsics = Intrinsics.from_wire(camera["color_intrinsics"])
@@ -841,7 +868,8 @@ class RobotGateway:
         robot_frame = self._info["robot_frame"]
         try:
             pose = await self._read(
-                "robot.lookup_transform",
+                "transform_lookup",
+                "lookup_transform",
                 {
                     "target_frame": robot_frame,
                     "source_frame": frame_id,
@@ -849,19 +877,19 @@ class RobotGateway:
                     "timeout_s": CAPTURE_TRANSFORM_TIMEOUT_S,
                 },
             )
-        except McpToolError as problem:
+        except RobotError as problem:
             if camera["carried_by"]:
                 raise RobotError(
                     op, problem.outcome, problem.failure_kind, f"no transform of {frame_id} at the capture time: {problem.message}"
                 ) from None
-            pose = await self._read("robot.lookup_transform", {"target_frame": robot_frame, "source_frame": frame_id, "timeout_s": 0.0})
+            pose = await self._read("transform_lookup", "lookup_transform", {"target_frame": robot_frame, "source_frame": frame_id, "timeout_s": 0.0})
             notes.append(f"T_base_camera at the latest time; the lookup at the capture time failed: {problem.message}")
         return Frame(
             camera=camera["name"],
             frame_id=frame_id,
             robot_frame=robot_frame,
             timestamp=timestamp,
-            capture_index=_capture_index(color_meta),
+            capture_index=capture_index(color_meta),
             rgb=rgb,
             color_intrinsics=color_intrinsics,
             T_base_camera=transform_matrix(pose["position"], pose["orientation"]),
@@ -891,7 +919,7 @@ class RobotGateway:
             return request
 
         async def run(request: dict) -> list[list[float]]:
-            pose = await self._read("robot.lookup_transform", request)
+            pose = await self._read("transform_lookup", "lookup_transform", request)
             return transform_matrix(pose["position"], pose["orientation"]).tolist()
 
         return await self._governed("robot.lookup_transform", args, check, run)
@@ -901,7 +929,7 @@ class RobotGateway:
             return {"surface_height": _number("surface_height", surface_height, low=-MAX_COORDINATE_M, high=MAX_COORDINATE_M)}
 
         async def run(request: dict) -> dict:
-            return await self._read("robot.describe_workspace", request)
+            return await self._read("workspace", "describe_workspace", request)
 
         return await self._governed("robot.describe_workspace", {"surface_height": surface_height}, check, run)
 
@@ -931,7 +959,7 @@ class RobotGateway:
             return request
 
         async def run(request: dict) -> dict:
-            return await self._read("robot.check_positions", request)
+            return await self._read("workspace", "check_positions", request)
 
         return await self._governed("robot.check_positions", args, check, run)
 
@@ -958,7 +986,7 @@ class RobotGateway:
             }
 
         async def run(request: dict) -> dict:
-            answer = await self._read("robot.check_arm_move", request)
+            answer = await self._read("limb_motion", "check_arm_move", request)
             return {
                 "reachable": bool(answer.get("reachable")),
                 "reason": answer.get("reason", ""),
@@ -1049,10 +1077,10 @@ class RobotGateway:
             described, plan = params
             started = time.monotonic()
             try:
-                planned = await self._tool("planner.plan_joint_path", plan)
-            except McpTaskLost as error:
+                planned = await self._tool("motion_planning", "plan_joint_path", plan)
+            except GoalLost as error:
                 raise RobotError("robot.plan_arm_move", UNAVAILABLE, "no_answer", error.message) from None
-            except McpToolError as error:
+            except RobotError as error:
                 if error.outcome != FAILED:
                     raise
                 return {
@@ -1141,10 +1169,10 @@ class RobotGateway:
                 "avoid_collisions": avoid,
             }
             try:
-                answer = await self._tool("planner.plan_cartesian_path", request)
-            except McpTaskLost as error:
+                answer = await self._tool("motion_planning", "plan_cartesian_path", request)
+            except GoalLost as error:
                 raise RobotError("robot.check_line", UNAVAILABLE, "no_answer", error.message) from None
-            except McpToolError as error:
+            except RobotError as error:
                 if error.outcome != FAILED:
                     raise
                 return {"fraction": 0.0, "reachable": False, "failure_kind": error.failure_kind, "message": error.message, "waypoints": 0, "final_pose": None}
@@ -1187,7 +1215,7 @@ class RobotGateway:
             return {"arms": [{"arm_name": described["name"], "start_joint_positions": start, "waypoints": points}]}
 
         async def run(request: dict) -> dict:
-            answer = await self._tool("planner.check_joint_path", request)
+            answer = await self._tool("motion_planning", "check_joint_path", request)
             return {"clear": bool(answer.get("clear")), "clear_waypoints": int(answer.get("clear_waypoints") or 0), "reason": answer.get("reason", "")}
 
         return await self._governed("robot.check_joint_path", args, check, run)
@@ -1233,7 +1261,7 @@ class RobotGateway:
             }
 
         async def run(request: dict) -> dict:
-            answer = await self._tool("robot.move_arm", request)
+            answer = await self._tool("limb_motion", "move_arm", request)
             return {"final_pose": answer.get("final_pose"), "ended_on_contact": bool(answer.get("ended_on_contact"))}
 
         return await self._governed("robot.move_arm", args, check, run)
@@ -1356,9 +1384,9 @@ class RobotGateway:
         `robot.execute_joint_path` and read where the arm ended."""
         started = time.monotonic()
         try:
-            planned = await self._tool("planner.plan_joint_path", plan)
-        except McpToolError as error:
-            if isinstance(error, McpTaskLost):
+            planned = await self._tool("motion_planning", "plan_joint_path", plan)
+        except RobotError as error:
+            if isinstance(error, GoalLost):
                 # A plan moves nothing; its lost end leaves the robot where it was.
                 raise RobotError(op, UNAVAILABLE, "no_answer", f"planning: {error.message}") from None
             raise RobotError(op, error.outcome, error.failure_kind, f"planning: {error.message}") from None
@@ -1369,7 +1397,8 @@ class RobotGateway:
         joints = len(path.get("start_joint_positions") or path["waypoints"][0]["joint_positions"])
         remaining = self.limits.operation_deadline_s - (time.monotonic() - started)
         ran = await self._tool(
-            "robot.execute_joint_path",
+            "limb_motion",
+            "execute_joint_path",
             {
                 "arms": [
                     {
@@ -1391,7 +1420,7 @@ class RobotGateway:
             pose = _state_of(limb, {})["arms"].get(described["name"])
             if pose is not None:
                 final_pose = {"frame": limb.get("frame"), "timestamp": limb.get("timestamp"), "position": pose["position"], "orientation": pose["orientation"]}
-        except (McpTransportError, McpProtocolError):
+        except RobotError:
             pass
         return {
             "final_pose": final_pose,
@@ -1448,7 +1477,7 @@ class RobotGateway:
             }
 
         async def run(request: dict) -> dict:
-            answer = await self._tool("robot.move_arm_joints", request)
+            answer = await self._tool("limb_motion", "move_arm_joints", request)
             return {"final_joint_positions": answer.get("final_joint_positions"), "ended_on_contact": bool(answer.get("ended_on_contact"))}
 
         return await self._governed("robot.move_arm_joints", args, check, run)
@@ -1466,74 +1495,67 @@ class RobotGateway:
             }
 
         async def run(request: dict) -> dict:
-            answer = await self._tool("robot.move_gripper", request)
+            answer = await self._tool("limb_motion", "move_gripper", request)
             return {"final_opening": answer.get("final_opening"), "settled": bool(answer.get("settled"))}
 
         return await self._governed("robot.move_gripper", args, check, run)
 
-    async def _posture(self, op: str, tool: str, duration_s: float) -> dict:
+    async def _posture(self, op: str, member: str, duration_s: float) -> dict:
         def check() -> dict:
             return {"duration_s": _number("duration_s", duration_s, low=0.0, high=MAX_DURATION_S)}
 
         async def run(request: dict) -> dict:
-            answer = await self._tool(tool, request)
+            answer = await self._tool("postures", member, request)
             return {"frame": answer.get("frame"), "timestamp": answer.get("timestamp"), "arm_names": answer.get("arm_names"), "grasp_points": answer.get("grasp_points")}
 
         return await self._governed(op, {"duration_s": duration_s}, check, run)
 
     async def move_to_ready(self, duration_s: float = 0.0) -> dict:
         """Every arm to its working posture."""
-        return await self._posture("robot.move_to_ready", "robot.move_to_ready", duration_s)
+        return await self._posture("robot.move_to_ready", "move_to_ready", duration_s)
 
     async def move_to_home(self, duration_s: float = 0.0) -> dict:
         """Every arm to its rest posture (closes the grippers first)."""
-        return await self._posture("robot.move_to_home", "robot.move_to_home", duration_s)
+        return await self._posture("robot.move_to_home", "move_to_home", duration_s)
 
     async def stop_robot(self, reason: str = "") -> dict:
-        """`robot.stop`: end every move in flight on the robot."""
+        """`robot.stop`: end every move in flight on the robot, on each
+        instance that implements robot_stop."""
 
         def check() -> dict:
             return {"reason": _string("reason", reason, allow_empty=True)}
 
         async def run(request: dict) -> dict:
-            return await self.mcp.run_tool("robot.stop", {**request, "robot": self.robot}, deadline_s=self.limits.operation_deadline_s)
+            instances = self.port.implementers("robot_stop")
+            if not instances:
+                raise RobotError("robot.stop", UNAVAILABLE, "not_offered", f"robot {self.robot} implements no robot_stop")
+            stopped: list[str] = []
+            for instance in instances:
+                answer = await self._read("robot_stop", "stop", request, instance=instance)
+                stopped.extend(answer.get("stopped") or [])
+            return {"stopped": stopped}
 
         return await self._governed("robot.stop", {"reason": reason}, check, run)
 
     # --- planner.* and brain.* -------------------------------------------
 
     async def _passthrough(self, op: str, args: dict) -> dict:
-        """A planner or brain tool of the robot with its arguments checked
-        against the tool's own schema; a brain result with `success: false`
-        fails."""
-        schema_holder: dict = {}
-
-        async def load_schema() -> None:
-            schema = await self.mcp.tool_schema(op)
-            if schema is None:
-                raise RobotError(op, UNAVAILABLE, "not_offered", f"the endpoint offers no tool `{op}`")
-            schema_holder["schema"] = schema
-
+        """A planner or brain member of the robot with its arguments checked
+        against the member's message format in the robot's pinned contract;
+        a brain result with `success: false` fails."""
+        contract, member = PASSTHROUGH_MEMBERS[op]
         try:
-            await load_schema()
-        except McpTransportError as problem:
-            error = RobotError(op, UNAVAILABLE, "transport", str(problem))
-            self._record(op, args, error, 0.0)
-            raise error from None
-        except (RobotError, McpProtocolError) as problem:
-            error = problem if isinstance(problem, RobotError) else protocol_failure(op, problem)
+            schema = contract_schema(await self.port.request_format(contract, member))
+        except RobotError as problem:
+            error = RobotError(op, problem.outcome, problem.failure_kind, problem.message)
             self._record(op, args, error, 0.0)
             raise error from None
 
         def check() -> dict:
-            schema = dict(schema_holder["schema"])
-            properties = {key: value for key, value in (schema.get("properties") or {}).items() if key != "robot"}
-            required = [key for key in schema.get("required") or [] if key != "robot"]
-            cell_schema = {**schema, "properties": properties, "required": required, "additionalProperties": False}
             filled = {**PASSTHROUGH_DEFAULTS.get(op, {}), **args}
             if op in ("brain.grab_item", "brain.place_item") and "target" not in filled:
                 filled["target"] = {"position": [0.0, 0.0, 0.0]}
-            checked = validate_schema(filled, cell_schema, "")
+            checked = validate_schema(filled, schema, "")
             for key in ("gripper_name",):
                 if key in checked:
                     self._gripper(checked[key], allow_empty=True)
@@ -1542,9 +1564,9 @@ class RobotGateway:
         async def run(request: dict) -> dict:
             if OPERATIONS[op].kind == "control":
                 # A control operation runs while the task stops: no cancel signal.
-                answer = await self.mcp.run_tool(op, {**request, "robot": self.robot}, deadline_s=self.limits.operation_deadline_s)
+                answer = await self._read(contract, member, request)
             else:
-                answer = await self._tool(op, request)
+                answer = await self._tool(contract, member, request)
             if op in BRAIN_SUCCESS_OPS and answer.get("success") is False:
                 message = str(answer.get("message") or "the brain reported success false")
                 raise RobotError(op, *_brain_failure(message), message)
@@ -1590,7 +1612,7 @@ class RobotGateway:
                 if before.shape == after.shape and before.size:
                     last_change = float(np.max(np.abs(after - before)))
                     if last_change < limits.reconcile_tolerance_rad and current.get("timestamp") != previous.get("timestamp"):
-                        collision, _ = await self.mcp.read_resource(f"{self.robot}/robot.collision_status")
+                        collision = await self._collision()
                         state = _state_of(current, collision)
                         with self._state_lock:
                             self._motion_locked = False
@@ -1600,8 +1622,8 @@ class RobotGateway:
                         )
                         return state
                 previous = current
-        except (McpTransportError, McpProtocolError) as problem:
-            error = RobotError("reconcile", UNAVAILABLE, "transport", f"cannot read the limb state: {problem}")
+        except RobotError as problem:
+            error = RobotError("reconcile", UNAVAILABLE, problem.failure_kind, f"cannot read the limb state: {problem.message}")
             self.events.emit("reconcile_failed", outcome=error.outcome, failure_kind=error.failure_kind, message=error.message)
             raise error from None
         error = RobotError(
@@ -1615,14 +1637,6 @@ class RobotGateway:
 
 
 # --- Helpers ---------------------------------------------------------------------
-
-
-def _capture_index(metadata: dict | None) -> int:
-    header = (metadata or {}).get("header") or {}
-    try:
-        return int(header.get("capture_index"))
-    except (TypeError, ValueError):
-        return -1
 
 
 def _state_of(limb: dict, collision: dict) -> dict:
