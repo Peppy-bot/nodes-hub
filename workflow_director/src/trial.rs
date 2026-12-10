@@ -422,7 +422,7 @@ fn unmet_words(unmet: &[Unmet]) -> String {
 /// What a trial on a stack that does not match the lock of its bundle is
 /// told: a trial takes no version policy, and an unknown peppy version or a
 /// node with no commit in the lock matches no stack.
-const TRIAL_NEEDS_THE_LOCK: &str = "a trial takes no version policy: run it on a stack that matches the lock of its bundle, with a bundle exported from a peppy release whose nodes each have a commit";
+const TRIAL_NEEDS_THE_LOCK: &str = "a trial takes no version policy: run it on a stack that matches the lock of its bundle, with a bundle whose lock gives a peppy release and a commit for each node";
 
 /// A run that a trial started: its id, and where it stands.
 pub type StartedRun = (String, watch::Receiver<Phase>);
