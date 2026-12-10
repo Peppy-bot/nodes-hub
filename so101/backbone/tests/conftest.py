@@ -1,6 +1,9 @@
 """Shared fixtures:
 
-- a config, and a coordinator and an action layer built on one;
+- a config, and a coordinator and an action layer built on one, out of the
+  fleet hold, as after the first listing of a stack that is not halted;
+- the daemon's answers to the backbone's check_move, who halts the stack,
+  and the reasons of the fleet hold;
 - wide limits;
 - the measured joints;
 - a fake kinematics;
@@ -19,6 +22,7 @@ import time
 
 import pytest
 from control_core_py.geometry import product, rotate
+from control_core_py.halt import HaltGate, HaltReading, Listing, MoveCheck
 from peppygen.exposed_actions.limb_motion import execute_joint_path
 
 from so101_backbone.actions import ActionLayer
@@ -155,27 +159,68 @@ def make_config(**overrides) -> Config:
 
 def _coordinator_on(config, kinematics, limits, reach) -> Coordinator:
     """A coordinator on `config`, a FakeKinematics unless `kinematics` is
-    given."""
+    given, in the fleet hold it starts in."""
     return Coordinator(config, kinematics or FakeKinematics(), limits, reach)
 
 
 def make_coordinator(kinematics=None, limits=WIDE_LIMITS, reach=WIDE_REACH, **config_overrides):
     """A coordinator on make_config(**config_overrides), a FakeKinematics
     unless `kinematics` is given, wide limits, an unbounded reach, and joint
-    velocity limits a stream's jump does not reach, unless overridden."""
+    velocity limits a stream's jump does not reach, unless overridden, out of
+    the fleet hold."""
     transparent = {"max_joint_velocity_rad_s": (1e9,) * 5}
     config = make_config(**{**transparent, **config_overrides})
-    return _coordinator_on(config, kinematics, limits, reach)
+    coordinator = _coordinator_on(config, kinematics, limits, reach)
+    coordinator.leave_fleet_hold()
+    return coordinator
 
 
-def make_layer(kinematics=None, limits=WIDE_LIMITS, now_s=time.time, **config_overrides):
+class Daemon:
+    """The daemon's answers to the backbone's check_move, scripted: each ask
+    takes the next of `answers`, a MoveCheck, or None for an ask the daemon
+    does not answer. An ask past the script fails the test."""
+
+    def __init__(self, *answers: MoveCheck | None):
+        self.answers = list(answers)
+        self.asks = 0
+
+    async def ask_move(self) -> MoveCheck | None:
+        self.asks += 1
+        assert self.answers, "the backbone asked check_move past the daemon's script"
+        return self.answers.pop(0)
+
+
+# The revision of the first fleet listing in the tests.
+FIRST_REVISION = 1
+# Who halts the stack in the tests, and the reason of the fleet hold while
+# the stack is halted and while the backbone has no fleet listing.
+HALTER = "peppy-cli"
+HALTED = f"the stack is halted by {HALTER} until peppy fleet clear-halt"
+NO_LISTING = "the backbone has no fleet listing: it holds the robot until the daemon answers"
+
+
+def make_layer(
+    kinematics=None, limits=WIDE_LIMITS, now_s=time.time, daemon=None, **config_overrides
+):
     """A coordinator and the action layer over it, both on one
     make_config(**config_overrides) config, with a FakeKinematics unless
-    `kinematics` is given, wide limits, an unbounded reach, and `now_s` the
-    node's clock."""
+    `kinematics` is given, wide limits, an unbounded reach, `now_s` the
+    node's clock and `daemon` the daemon's answers to check_move, a Daemon
+    with no answer unless given. The layer heard the first listing of a
+    follow of the fleet, at FIRST_REVISION, of a stack that is not halted."""
     config = make_config(**config_overrides)
     coordinator = _coordinator_on(config, kinematics, limits, WIDE_REACH)
-    return coordinator, ActionLayer(coordinator, config, limits, RobotFramePlacer(), now_s)
+    layer = ActionLayer(
+        coordinator,
+        config,
+        limits,
+        RobotFramePlacer(),
+        now_s,
+        HaltGate(),
+        (daemon if daemon is not None else Daemon()).ask_move,
+    )
+    layer.follow_fleet(Listing(HaltReading(FIRST_REVISION, None)))
+    return coordinator, layer
 
 
 def assert_rectangle_inside_reach(answer) -> None:

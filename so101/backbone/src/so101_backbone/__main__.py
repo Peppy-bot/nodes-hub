@@ -1,9 +1,10 @@
 """Wiring: parse parameters, check the description the robot's initializer
 serves, build the kinematics, limits, the placement of commands by the
-robot's tree and the coordinator, and run the control tick, the upstream
-consumers, the state relays, the readouts (limb_states and the joints'
-transforms), the limb name service, the robot stop and the plan check, one
-server per exposed action, and the workspace services."""
+robot's tree, the halt gate and the coordinator, and run the control tick,
+the follow of the fleet, the upstream consumers, the state relays, the
+readouts (limb_states and the joints' transforms), the limb name service and
+the workspace services, and, from the first fleet listing on, the robot
+stop, the plan check and one server per exposed action."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import time
 
 import peppygen.clock
 from control_core_py import runtime
+from control_core_py.halt import HaltGate
 from control_core_py.runtime import CancellationToken, SetpointError
 from peppygen import NodeBuilder, NodeRunner
 from peppygen.emitted_topics.limb_state import limb_states
@@ -45,7 +47,7 @@ from peppygen.parameters import Parameters
 from so101.setpoints import parse_gripper_setpoint, parse_joint_setpoints
 from so101.staleness import WIRE_AGE_LIMIT_S
 
-from so101_backbone import description_check, postures, workspace_service
+from so101_backbone import description_check, fleet, postures, workspace_service
 from so101_backbone import limits as limits_mod
 from so101_backbone import params as params_mod
 from so101_backbone.actions import (
@@ -359,7 +361,10 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     )
     coordinator = Coordinator(config, kinematics, limits, reach)
     placer = Placer(node_runner, ROBOT_FRAME, config.lookup_timeout_s)
-    layer = ActionLayer(coordinator, config, limits, placer, _now_s)
+    gate = HaltGate()
+    layer = ActionLayer(
+        coordinator, config, limits, placer, _now_s, gate, lambda: fleet.ask_move(node_runner)
+    )
     runtime.log(f"upstream_mode={config.upstream_mode.value}")
 
     token = node_runner.cancellation_token()
@@ -381,6 +386,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
 
     tasks = [
         asyncio.create_task(_run_control(node_runner, coordinator, layer, period_s, token)),
+        asyncio.create_task(fleet.follow_fleet(node_runner, layer.follow_fleet)),
         asyncio.create_task(
             _relay_states(
                 node_runner,
@@ -469,13 +475,6 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                lambda p: layer.decide_gripper(move_gripper, p),
                layer.drive_gripper, "move_gripper"),
     ]
-    tasks.extend(
-        asyncio.create_task(
-            serve_action(node_runner, module, token, decide, drive, layer, pending, label)
-        )
-        for module, decide, drive, pending, label in action_servers
-    )
-
     # robot_stop's stop, the robot stop the robot's MCP endpoint calls: the
     # control loop runs it, and a stop the loop does not take and answer in
     # time gets an error reply with `attempt_failed`.
@@ -498,14 +497,20 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             reachable=check.reachable, reason=check.reason, duration_s=check.duration_s
         )
 
-    tasks.append(
-        asyncio.create_task(runtime.serve(node_runner, robot_stop, on_robot_stop, "robot_stop"))
-    )
-    tasks.append(
-        asyncio.create_task(
-            runtime.serve(node_runner, check_arm_move, on_check_arm_move, "check_arm_move")
-        )
-    )
+    # The moves, the robot stop and the plan check serve from the first fleet
+    # listing on: until then the backbone does not know whether the stack is
+    # halted, and robot_stop's fleet hold holds the robot.
+    def moving_servers() -> list:
+        return [
+            *(
+                serve_action(node_runner, module, token, decide, drive, layer, pending, label)
+                for module, decide, drive, pending, label in action_servers
+            ),
+            runtime.serve(node_runner, robot_stop, on_robot_stop, "robot_stop"),
+            runtime.serve(node_runner, check_arm_move, on_check_arm_move, "check_arm_move"),
+        ]
+
+    tasks.append(asyncio.create_task(fleet.serve_once_listed(token, gate, moving_servers)))
     tasks.append(
         asyncio.create_task(
             _publish_readouts(

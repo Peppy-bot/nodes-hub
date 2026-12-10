@@ -32,6 +32,14 @@ by the robot's tree (placement.py), and one the tree cannot place is refused
 with the failure kind of the lookup before the arm is claimed. A result
 gives each grasp-point pose in the robot frame, at the capture time of the
 measured joints it is the pose of.
+robot_stop's fleet hold refuses every goal and every plan check, ahead of
+every other refusal of the state of a limb: with `halted` while the stack is
+halted, and with `resource_unavailable` while the backbone has no fleet
+listing. Before it refuses one with `halted`, the layer asks the daemon
+(check_move), and an answer that reads the stack clear later than the halt
+ends the hold and admits it. The halt gate, which the follow of the fleet and
+those answers feed, starts and ends the coordinator's hold at each edge it
+crosses, at once, as a cancel of a goal lands.
 """
 
 from __future__ import annotations
@@ -44,6 +52,19 @@ from dataclasses import dataclass, field
 from typing import TypeVar
 
 from control_core_py.geometry import GeometryError, PoseTarget, Stamped
+from control_core_py.halt import (
+    NO_LISTING_REASON,
+    Clear,
+    FeedEvent,
+    HaltGate,
+    HaltState,
+    Halted,
+    HoldEdge,
+    MoveCheck,
+    NoListing,
+    halt_reason,
+    hold_reason,
+)
 from control_core_py.runtime import Latch, log
 from control_core_py.stop_reason import stop_reason
 from path_timing_py import JointTrajectory, distinct_joint_waypoints
@@ -171,6 +192,9 @@ _HOME_MOVE_WORDS = _MoveWords(planning="home move planning", goal="move_to_home 
 # Where a drive plans an arm move from: the _PathStart of a joint path, the
 # anchor joints of a pose move.
 _Start = TypeVar("_Start")
+# What a step of admission gives: the plan of a goal, the anchor of a plan
+# check.
+_Admitted = TypeVar("_Admitted")
 
 
 class _PlanRefused(Refusal):
@@ -422,6 +446,8 @@ class ActionLayer:
         limits: JointLimits,
         placer: Placer,
         now_s: Callable[[], float],
+        gate: HaltGate,
+        ask_move: Callable[[], Awaitable[MoveCheck | None]],
     ):
         self._coordinator = coordinator
         self._config = config
@@ -434,6 +460,49 @@ class ActionLayer:
         # The robot stops handed to the control loop that it has not taken
         # yet, in the order they came: each one's reason and its answer.
         self._stops: list[tuple[str, asyncio.Future[list[str]]]] = []
+        # The halt gate, and the ask of the daemon's check_move, which gives
+        # its answer, None when it gives none.
+        self._gate = gate
+        self._ask_move = ask_move
+
+    # ------------------------------------------------------------ fleet hold
+
+    def follow_fleet(self, event: FeedEvent) -> None:
+        """Count `event` of the follow of robot_leases' `changes` in the halt
+        gate, and start or end the fleet hold at the edge it crosses."""
+        self._act_on(self._gate.follow(event))
+
+    def _act_on(self, edge: HoldEdge | None) -> None:
+        """Start or end the coordinator's fleet hold at `edge`, an edge of the
+        gate's hold: a start ends every goal with the reason of the hold."""
+        match edge:
+            case None:
+                return
+            case HoldEdge.ENTERED:
+                reason = hold_reason(self._gate.state())
+                assert reason is not None, "the gate holds the robot from the start of its hold"
+                stopped = self._coordinator.enter_fleet_hold(reason)
+                log(f"the fleet hold starts: {reason}; goals ended: {', '.join(stopped) or 'none'}")
+            case HoldEdge.CLEARED:
+                self._coordinator.leave_fleet_hold()
+                log("the fleet hold ends: the robot follows its leaders and takes goals")
+
+    async def _confirmed(self, step: Callable[[], _Admitted]) -> _Admitted:
+        """`step()`, a step of admission that reads the fleet hold. A step
+        refused with `halted` is taken once more after the daemon answers
+        check_move: an answer that reads the stack clear later than the halt
+        ends the hold (HaltGate.confirm), so a goal sent after a clear that
+        the follow of the fleet has not given yet goes through; an answer
+        refused with `halted`, or none, keeps the refusal."""
+        try:
+            return step()
+        except Refusal as refusal:
+            if refusal.kind is not FailureKind.HALTED:
+                raise
+        check = await self._ask_move()
+        if check is not None:
+            self._act_on(self._gate.confirm(check))
+        return step()
 
     # -------------------------------------------------------------- admission
 
@@ -639,6 +708,7 @@ class ActionLayer:
         streaming the gripper, a gripper goal in flight. A refused goal
         leaves the slot unclaimed."""
         anchor = _admit_limb(
+            self._gate.state(),
             self._coordinator.gripper_anchor(),
             self._coordinator.leader_streams_gripper,
             self._coordinator.try_claim_gripper,
@@ -667,10 +737,14 @@ class ActionLayer:
 
     def _free_arm_anchor(self) -> tuple[float, ...]:
         """Where a move of the arm starts from. Raises Refusal, in the order
-        every arm goal and check is refused: no fresh follower state, a
-        leader streaming the arm, an arm goal in flight. Claims nothing."""
+        every arm goal and check is refused: the fleet hold, no fresh
+        follower state, a leader streaming the arm, an arm goal in flight.
+        Claims nothing."""
         anchor = _check_limb_free(
-            self._coordinator.arm_anchor(), self._coordinator.leader_streams_arm, ARM_WORDS
+            self._gate.state(),
+            self._coordinator.arm_anchor(),
+            self._coordinator.leader_streams_arm,
+            ARM_WORDS,
         )
         if self._coordinator.arm_busy:
             raise Refusal(FailureKind.PRECONDITION_FAILED, ARM_WORDS.busy)
@@ -680,6 +754,7 @@ class ActionLayer:
         """Claim the arm's busy slot: the anchor its move starts from. Raises
         Refusal, and claims nothing, as _free_arm_anchor does."""
         return _admit_limb(
+            self._gate.state(),
             self._coordinator.arm_anchor(),
             self._coordinator.leader_streams_arm,
             self._coordinator.try_claim_arm,
@@ -816,7 +891,9 @@ class ActionLayer:
                 goal = await self._placed_goal(fields.target, fields.duration_s)
             except Exception as e:
                 return _refused(module, e)
-            return self._decide(module, lambda: self._admit_pose_move(fields, goal), pending)
+            return await self._decide(
+                module, lambda: self._admit_pose_move(fields, goal), pending
+            )
 
         return decide
 
@@ -831,9 +908,12 @@ class ActionLayer:
 
         return decide
 
-    def _decide(self, module, admit, pending: PendingSlot):
+    async def _decide(self, module, admit, pending: PendingSlot):
+        """The decision on a goal of `module` that `admit()` admits, confirmed
+        as _confirmed confirms a halt; an accepted goal leaves its plan in
+        `pending`."""
         try:
-            plan = admit()
+            plan = await self._confirmed(admit)
         except Exception as e:
             return _refused(module, e)
         pending.plan = plan
@@ -1147,13 +1227,13 @@ class ActionLayer:
         goal's failure, its target placed as the goal's is placed. Raises
         Refusal with the kind and the message of the goal's refusal, in the
         same order as a goal: a field that move_arm does not take, a target
-        the tree cannot place, no fresh follower state, a leader streaming
-        the arm, an arm goal in flight; and with `attempt_failed` when the
-        solve raises."""
+        the tree cannot place, the fleet hold, confirmed as a goal's is, no
+        fresh follower state, a leader streaming the arm, an arm goal in
+        flight; and with `attempt_failed` when the solve raises."""
         _require_arm_name(arm_name)
         stamped = _stamped_target(target)
         goal = await self._placed_goal(stamped, _require_duration(duration_s, "duration_s"))
-        seed = self._free_arm_anchor()
+        seed = await self._confirmed(self._free_arm_anchor)
         try:
             profile = await self._plan_pose(solver, seed, goal)
         except Refusal as e:
@@ -1526,10 +1606,27 @@ def _ceiling_words(settle) -> tuple[str, str]:
     return "move", _SPLIT_INTO_SHORTER_MOVES
 
 
-def _check_limb_free(anchor, leader_streams: Callable[[], bool], words: _LimbWords):
+def _require_unheld(hold: HaltState) -> None:
+    """Refusal while robot_stop's fleet hold holds the robot in `hold`: with
+    `halted` while the stack is halted, and with `resource_unavailable` while
+    the backbone has no fleet listing."""
+    match hold:
+        case Clear():
+            return
+        case Halted(by=by):
+            raise Refusal(FailureKind.HALTED, halt_reason(by))
+        case NoListing():
+            raise Refusal(FailureKind.RESOURCE_UNAVAILABLE, NO_LISTING_REASON)
+
+
+def _check_limb_free(
+    hold: HaltState, anchor, leader_streams: Callable[[], bool], words: _LimbWords
+):
     """`anchor`, where a move of one limb starts from, or Refusal in this
-    order: no fresh follower state of the limb (`anchor` is None),
-    `resource_unavailable`; a leader streaming the limb, `leader_streaming`."""
+    order: the fleet hold in `hold` (_require_unheld); no fresh follower
+    state of the limb (`anchor` is None), `resource_unavailable`; a leader
+    streaming the limb, `leader_streaming`."""
+    _require_unheld(hold)
     if anchor is None:
         raise Refusal(FailureKind.RESOURCE_UNAVAILABLE, words.no_fresh_state)
     if leader_streams():
@@ -1538,12 +1635,16 @@ def _check_limb_free(anchor, leader_streams: Callable[[], bool], words: _LimbWor
 
 
 def _admit_limb(
-    anchor, leader_streams: Callable[[], bool], try_claim: Callable[[], bool], words: _LimbWords
+    hold: HaltState,
+    anchor,
+    leader_streams: Callable[[], bool],
+    try_claim: Callable[[], bool],
+    words: _LimbWords,
 ):
     """`anchor` once the limb's single-flight slot is claimed for a move:
     _check_limb_free, then the claim, or `precondition_failed` while the limb
     executes another move. The matching release rides the goal's drive."""
-    anchor = _check_limb_free(anchor, leader_streams, words)
+    anchor = _check_limb_free(hold, anchor, leader_streams, words)
     if not try_claim():
         raise Refusal(FailureKind.PRECONDITION_FAILED, words.busy)
     return anchor
