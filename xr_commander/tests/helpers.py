@@ -11,6 +11,7 @@ from types import MappingProxyType, SimpleNamespace
 import numpy as np
 import peppygen.clock
 from control_core_py.geometry import Pose, Quaternion, Stamped
+from control_core_py.halt import halt_reason
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from peppygen.consumed_actions.fleet import changes, lease
@@ -686,7 +687,7 @@ DIRECTOR_LEASE = "tidy the table"
 # Who halts the stack in the tests, and the halt as a refusal and the card
 # give it.
 HALTER = "peppy-cli"
-HALTED = f"the stack is halted by {HALTER} until peppy fleet clear-halt"
+HALTED = halt_reason(HALTER)
 # Why the headset lets go when the changes goal of the fleet ends.
 CHANGES_ENDED = "the changes goal of the fleet ended"
 # The bound of a call that the test answers, and the retry of the headset.
