@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
-use navigation_core::filters::keepout::{CellWindow, KeepoutFilter, KeepoutParams, MaskFrame};
+use navigation_core::filters::keepout::{KeepoutFilter, KeepoutParams, MaskFrame};
 use navigation_core::filters::speed::{PathLookahead, SpeedFilter};
 use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::mask::{Mask, OccupancyValue, SpeedMaskValue, keepout_mask, speed_mask};
@@ -57,8 +57,7 @@ fn filtered_with(
     robot: [f64; 2],
 ) -> CostGrid {
     let mut filtered = grid.clone();
-    let window = CellWindow::whole(&filtered.geometry());
-    filter.process(&mut filtered, window, mask, frame, robot);
+    filter.process(&mut filtered, mask, frame, robot);
     filtered
 }
 
