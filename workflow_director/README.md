@@ -106,10 +106,18 @@ order, among the robots the caller offered to the director when it offered
 any, and simulated in an unattended run; see the sign-off records for the
 physical robots of an unattended run), and checks the workflow with those
 robots. For a bundle it compares
-the stack with the lock of the bundle. Then it takes the lease of each robot
-under the name `run r<N>`, lists the locations of each skill instance the
-workflow gives a location to (`locations:v1`, whatever the allowed
-contracts) and refuses a run that names one the skill does not know. Then it
+the stack with the lock of the bundle: the peppy version, the pin of each
+contract, the tag, the manifest and the commit of each node the run uses,
+and each node that a call step calls and the lock does not name. An
+unknown peppy version (`unknown`, which a build that is not a release
+gives) and a node with no commit match nothing, themselves included. With
+`versions: "refuse"`, the default, a difference refuses the run, and the
+refusal counts the differences and names each, with its value in the lock
+and on the stack; with `versions: "warn"`, the run goes on, and the event
+`differences` and the run result name each. Then it takes the lease of
+each robot under the name `run r<N>`, lists the locations of each skill
+instance the workflow gives a location to (`locations:v1`, whatever the
+allowed contracts) and refuses a run that names one the skill does not know. Then it
 checks the assumptions, refuses an unattended run that does not confirm each
 assumption without a check (naming the first one: no person confirms it),
 waits for the confirmations of an attended run, runs

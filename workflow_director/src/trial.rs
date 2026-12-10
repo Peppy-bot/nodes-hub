@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use workflow_documents::bundle::Bundle;
-use workflow_documents::result::{Difference, Ending, RefusalCause, RunResult};
+use workflow_documents::result::{Ending, RefusalCause, RunResult};
 use workflow_documents::run::{Attendance, WorkflowRef};
 use workflow_documents::sign_off::Unmet;
 use workflow_documents::{
@@ -32,7 +32,7 @@ use workflow_documents::{
 use crate::checker::{self, RunChoices};
 use crate::director::{
     Caller, Director, HALTED, LeaseFollower, LeaseStop, RunRequest, Source, differences, digest_of,
-    run_nodes, trial_lease_name, versions,
+    run_nodes, trial_lease_name, unmatched_lock, versions,
 };
 use crate::engine::plan::Watch;
 use crate::engine::{ChecksJudged, Phase, RunCommand};
@@ -417,20 +417,6 @@ fn unmet_words(unmet: &[Unmet]) -> String {
         })
         .collect();
     words.join(", ")
-}
-
-/// A difference of the stack from the lock of a bundle, in words.
-fn difference_text(difference: &Difference) -> String {
-    let side = |value: &Option<String>| value.clone().unwrap_or_else(|| "none".to_owned());
-    let what = match difference.subject.is_empty() {
-        true => difference.kind.to_string(),
-        false => format!("{} {}", difference.kind, difference.subject),
-    };
-    format!(
-        "{what}: locked {}, on the stack {}",
-        side(&difference.locked),
-        side(&difference.stack)
-    )
 }
 
 /// A run that a trial started: its id, and where it stands.
@@ -901,11 +887,9 @@ impl Director {
         let stack = versions(&snapshot, &plan, &nodes)?;
         let (found, _) = differences(&bundle.document.lock, &stack, &nodes);
         if !found.is_empty() {
-            let found: Vec<String> = found.iter().map(difference_text).collect();
             return Err(format!(
-                "the stack differs from the lock of the bundle in {} ways, and a trial takes no version policy: {}",
-                found.len(),
-                found.join("; ")
+                "{}; a trial takes no version policy",
+                unmatched_lock(&found)
             ));
         }
         let sign_off = SignOff::of_run(digest.clone(), &snapshot, &binding, &stack, &incidents);
