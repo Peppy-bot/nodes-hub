@@ -39,9 +39,11 @@ timeout holds the robot; a frame arriving after a gap of `stale_timeout_s`
 disengages both arms. After a pause, plug the KER back in, then release a
 trigger and squeeze it again to re-engage.
 
-While the stack is halted, the backbone holds the followers and ignores the
-KER's stream, and after `peppy fleet clear-halt` the followers follow the KER
-again at once, chasing its pose at the backbone's rate limits.
+While the stack is halted, and while the backbone has no fleet listing
+(`peppy fleet list` tells which), the backbone holds the followers and
+ignores the KER's stream. Once the halt ends (`peppy fleet clear-halt`) and
+the backbone reads the fleet, the followers follow the KER again at once,
+chasing its pose at the backbone's rate limits.
 
 ## Connect
 
