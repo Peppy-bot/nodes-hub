@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use control_core::drive_link;
-use control_core::halt::{HaltGate, HaltState, NO_LISTING_REASON, halt_reason};
+use control_core::halt::{HaltGate, HaltState, HoldRefusalKind};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::sync::lock_ignoring_poison;
 
@@ -39,18 +39,17 @@ struct BaseStatusState {
     resting: bool,
 }
 
-/// The refusal of a goal while `hold` holds the base: `halted` while the
-/// stack is halted, and `resource_unavailable` while the node has no fleet
-/// listing, each with the hold's reason; `None` while the stack is clear.
+/// The refusal of a goal while `hold` holds the base, control_core's
+/// ([`HaltState::refusal`]) in the base's failure kinds; `None` while the
+/// stack is clear.
 fn hold_refusal(hold: HaltState) -> Option<Failure> {
-    match hold {
-        HaltState::Clear => None,
-        HaltState::Halted { by } => Some(Failure::new(FailureKind::Halted, halt_reason(&by))),
-        HaltState::NoListing => Some(Failure::new(
-            FailureKind::ResourceUnavailable,
-            NO_LISTING_REASON,
-        )),
-    }
+    hold.refusal().map(|refusal| {
+        let kind = match refusal.kind {
+            HoldRefusalKind::Halted => FailureKind::Halted,
+            HoldRefusalKind::ResourceUnavailable => FailureKind::ResourceUnavailable,
+        };
+        Failure::new(kind, refusal.message)
+    })
 }
 
 /// The base's state as the goal handlers read it. Clones share it.
@@ -203,7 +202,7 @@ mod tests {
             status.admit(Some(1_000), REPORTED, &slot).err(),
             Some(Failure::new(
                 FailureKind::ResourceUnavailable,
-                "the backbone has no fleet listing: it holds the robot until the daemon answers"
+                control_core::halt::NO_LISTING_REASON
             ))
         );
         let reading = |revision, halted_by: Option<&str>| HaltReading {
@@ -215,7 +214,7 @@ mod tests {
             status.admit(Some(1_000), REPORTED, &slot).err(),
             Some(Failure::new(
                 FailureKind::Halted,
-                "the stack is halted by mcp_inst until peppy fleet clear-halt"
+                control_core::halt::halt_reason("mcp_inst")
             ))
         );
         let _ = gate.follow(FeedEvent::Change(reading(2, None)));

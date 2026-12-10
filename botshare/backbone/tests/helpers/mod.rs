@@ -13,12 +13,13 @@
 //! test's time is the node's, whatever the host's speed. A silent step ticks
 //! the clock alone and waits for nothing.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use control_core::drive_link;
 use control_core::fault::Fault;
+use control_core::sync::lock_ignoring_poison;
 use control_core::test_support::fleet::ScriptedFleet;
 use frame_tree::Stamp;
 use frame_tree::arithmetic::quaternion_of_yaw;
@@ -144,18 +145,18 @@ pub fn move_to(
 }
 
 /// Answers every robot_init `is_ready` poll of the node with the value of
-/// `ready` at the poll, as the robot's initializer does, counting each in
-/// `polls`, until the mock's session closes.
+/// `ready` at the poll, as the robot's initializer does, keeping each answer
+/// in `answers`, until the mock's session closes.
 fn answer_readiness(
     service: peppygen::mock::deps::robot_init::is_ready::Service,
     ready: Arc<AtomicBool>,
-    polls: Arc<AtomicUsize>,
+    answers: Arc<Mutex<Vec<bool>>>,
 ) {
     use peppygen::mock::deps::robot_init::is_ready::ResponseData;
     tokio::spawn(async move {
         while let Ok(responder) = service.next_request(ANSWER_BUDGET).await {
-            polls.fetch_add(1, Ordering::SeqCst);
             let ready = ready.load(Ordering::SeqCst);
+            lock_ignoring_poison(&answers).push(ready);
             if responder.respond(ResponseData { ready }).await.is_err() {
                 break;
             }
@@ -179,8 +180,9 @@ pub struct Rig {
     /// What the robot's initializer answers to the node's polls of its
     /// readiness.
     pub ready: Arc<AtomicBool>,
-    /// How many times the node polled the robot's readiness.
-    pub ready_polls: Arc<AtomicUsize>,
+    /// The answer the robot's initializer gave each poll of the node's
+    /// readiness, in order.
+    pub ready_answers: Arc<Mutex<Vec<bool>>>,
     /// The fleet of the node's stack, as the daemon serves it.
     pub fleet: ScriptedFleet,
     /// The task that answers the node's check_move.
@@ -246,7 +248,7 @@ impl Rig {
     }
 
     /// [`Rig::boot_unnamed`] on `fleet`.
-    async fn boot_unnamed_on(wheels: [f64; 2], fleet: ScriptedFleet) -> Self {
+    pub async fn boot_unnamed_on(wheels: [f64; 2], fleet: ScriptedFleet) -> Self {
         let fault = Fault::default();
         let raised = fault.clone();
         let (harness, mocks) = Harness::start_with(
@@ -261,8 +263,12 @@ impl Rig {
         .expect("the harness starts the node");
         let Mocks { deps, pairings, .. } = mocks;
         let ready = Arc::new(AtomicBool::new(false));
-        let ready_polls = Arc::new(AtomicUsize::new(0));
-        answer_readiness(deps.robot_init.is_ready, ready.clone(), ready_polls.clone());
+        let ready_answers = Arc::new(Mutex::new(Vec::new()));
+        answer_readiness(
+            deps.robot_init.is_ready,
+            ready.clone(),
+            ready_answers.clone(),
+        );
         let [initializer_transforms] = <[_; 1]>::try_from(deps.other_transforms)
             .unwrap_or_else(|_| panic!("the rig binds the initializer alone on other_transforms"));
         control_core::serve_fleet_changes!(deps.fleet.changes, &fleet);
@@ -273,7 +279,7 @@ impl Rig {
             identity: deps.robot_identity,
             initializer_transforms,
             ready,
-            ready_polls,
+            ready_answers,
             fleet,
             check_moves,
             fault,

@@ -167,14 +167,15 @@ after it into control_core's halt gate (`fleet.rs`). The gate holds the base
 in robot_stop's fleet hold while the newest listing says the stack is halted
 (`peppy fleet halt`), and while the node has no fleet listing: before the
 first, and from each end of a follow until the listing of the next. The node
-follows again at once after a follow ends, and asks again every second while
-a start fails. Until the first listing the node serves nothing: it runs its
-goals, its streams and the robot stop from then on (`startup.rs`).
+follows again a second after a follow ends, and every second while a start
+fails. Until the first listing the node serves nothing: it runs its goals,
+its streams and the robot stop from then on (`startup.rs`).
 
 While the gate holds the base, each step cancels the goal in flight for the
 hold's reason, `the stack is halted by <client> until peppy fleet clear-halt`
-or `the backbone has no fleet listing: it holds the robot until the daemon
-answers`, and brings the base to rest at its deceleration limits; the
+or ``the backbone has no fleet listing: it holds the robot until the daemon
+answers; `peppy fleet list` tells whether the stack is halted or the backbone
+has no fleet listing``, and brings the base to rest at its deceleration limits; the
 follower drops the leader's setpoints, and `drive_states` reports
 `fleet_hold`; and each goal is refused, with
 `halted` while the stack is halted and with `resource_unavailable` while the
