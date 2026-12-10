@@ -1019,7 +1019,8 @@ impl Director {
             if !differences.is_empty() {
                 self.run_event(run, 0, EventKind::Differences, json!(differences));
             }
-            match under_the_policy(settings.versions, differences, gated) {
+            let remedy = LockRemedy::of(request.trial.is_some(), gated);
+            match under_the_policy(settings.versions, differences, remedy) {
                 Ok(differences) => base.differences = differences,
                 Err((message, differences)) => {
                     let mut refused = refuse(base, message, Vec::new());
@@ -1320,6 +1321,51 @@ fn bundle_misfits(validation: Option<&Validation>, settings: &RunConfig) -> Vec<
 /// what it is told when its settings give `warn`, and when its stack does
 /// not match the lock of its bundle.
 const UNATTENDED_NEEDS_THE_LOCK: &str = "an unattended run on a physical robot runs only on a stack that matches the lock of its bundle";
+
+/// What a trial, and each run of it, on a stack that does not match the
+/// lock of its bundle is told: a trial takes no version policy, and an
+/// unknown peppy version or a node with no commit in the lock matches no
+/// stack.
+pub const TRIAL_NEEDS_THE_LOCK: &str = "a trial takes no version policy: run it on a stack that matches the lock of its bundle, with a bundle whose lock gives a peppy release and a commit for each node";
+
+/// How a run that the lock of its bundle refuses runs on the stack as it
+/// is, which its refusal says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockRemedy {
+    /// The run gives `versions: "warn"`.
+    Warn,
+    /// An unattended run on a physical robot is attended and gives
+    /// `versions: "warn"`.
+    AttendAndWarn,
+    /// A run of a trial, which takes no version policy, runs on a stack
+    /// that matches the lock.
+    Trial,
+}
+
+impl LockRemedy {
+    /// The remedy of a run of a trial (`trial`), or of an unattended run on
+    /// a physical robot (`unattended_on_a_physical_robot`), or of any other
+    /// run.
+    fn of(trial: bool, unattended_on_a_physical_robot: bool) -> Self {
+        match (trial, unattended_on_a_physical_robot) {
+            (true, _) => LockRemedy::Trial,
+            (false, true) => LockRemedy::AttendAndWarn,
+            (false, false) => LockRemedy::Warn,
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            LockRemedy::Warn => {
+                "to run on this stack as it is, give `versions: \"warn\"`".to_owned()
+            }
+            LockRemedy::AttendAndWarn => format!(
+                "{UNATTENDED_NEEDS_THE_LOCK}: to run on this stack as it is, attend the run and give `versions: \"warn\"`"
+            ),
+            LockRemedy::Trial => TRIAL_NEEDS_THE_LOCK.to_owned(),
+        }
+    }
+}
 
 /// The digest of `bundle`, without its trials.
 pub fn digest_of(bundle: &Bundle) -> Sha256 {
@@ -1730,12 +1776,11 @@ pub fn versions(snapshot: &Snapshot, plan: &Plan, nodes: &[RunNode]) -> Result<L
 /// policy takes them: with `warn`, or with no difference, the run goes on and
 /// its result names each; with `refuse`, a difference refuses the run, and
 /// the refusal names each (`unmatched_lock`) and how to run on this stack
-/// as it is: with `warn`, which an unattended run on a physical robot
-/// (`unattended_on_a_physical_robot`) gives only once it is attended.
+/// as it is (`remedy`).
 fn under_the_policy(
     policy: VersionPolicy,
     differences: Vec<Difference>,
-    unattended_on_a_physical_robot: bool,
+    remedy: LockRemedy,
 ) -> Result<Vec<Difference>, (String, Vec<Difference>)> {
     if policy == VersionPolicy::Warn {
         return Ok(differences);
@@ -1743,13 +1788,7 @@ fn under_the_policy(
     let Some(unmatched) = unmatched_lock(&differences) else {
         return Ok(differences);
     };
-    let remedy = match unattended_on_a_physical_robot {
-        true => format!(
-            "{UNATTENDED_NEEDS_THE_LOCK}: to run on this stack as it is, attend the run and give `versions: \"warn\"`"
-        ),
-        false => "to run on this stack as it is, give `versions: \"warn\"`".to_owned(),
-    };
-    let message = format!("{unmatched}; {remedy}");
+    let message = format!("{unmatched}; {}", remedy.text());
     Err((message, differences))
 }
 
@@ -2539,7 +2578,8 @@ mod tests {
     #[test]
     fn a_difference_refuses_a_run_with_versions_refuse_and_goes_into_the_result_with_warn() {
         let found = differences_of(&lock_of_the_stack(), "c7").0;
-        let Err((message, kept)) = under_the_policy(VersionPolicy::Refuse, found.clone(), false)
+        let Err((message, kept)) =
+            under_the_policy(VersionPolicy::Refuse, found.clone(), LockRemedy::Warn)
         else {
             panic!("`refuse` refuses a run whose stack differs");
         };
@@ -2550,8 +2590,11 @@ mod tests {
             format!("{unmatched}; to run on this stack as it is, give `versions: \"warn\"`")
         );
         assert_eq!(kept, found);
-        let Err((unattended, _)) = under_the_policy(VersionPolicy::Refuse, found.clone(), true)
-        else {
+        let Err((unattended, _)) = under_the_policy(
+            VersionPolicy::Refuse,
+            found.clone(),
+            LockRemedy::AttendAndWarn,
+        ) else {
             panic!("`refuse` refuses an unattended run on a physical robot whose stack differs");
         };
         assert_eq!(
@@ -2561,15 +2604,29 @@ mod tests {
                  bundle: to run on this stack as it is, attend the run and give `versions: \"warn\"`"
             )
         );
-        for gated in [false, true] {
+        let Err((of_a_trial, _)) =
+            under_the_policy(VersionPolicy::Refuse, found.clone(), LockRemedy::Trial)
+        else {
+            panic!("`refuse` refuses a run of a trial whose stack differs");
+        };
+        assert_eq!(of_a_trial, format!("{unmatched}; {TRIAL_NEEDS_THE_LOCK}"));
+        for remedy in [
+            LockRemedy::Warn,
+            LockRemedy::AttendAndWarn,
+            LockRemedy::Trial,
+        ] {
             assert_eq!(
-                under_the_policy(VersionPolicy::Warn, found.clone(), gated),
+                under_the_policy(VersionPolicy::Warn, found.clone(), remedy),
                 Ok(found.clone())
             );
             for policy in [VersionPolicy::Refuse, VersionPolicy::Warn] {
-                assert_eq!(under_the_policy(policy, Vec::new(), gated), Ok(Vec::new()));
+                assert_eq!(under_the_policy(policy, Vec::new(), remedy), Ok(Vec::new()));
             }
         }
+        assert_eq!(LockRemedy::of(true, true), LockRemedy::Trial);
+        assert_eq!(LockRemedy::of(true, false), LockRemedy::Trial);
+        assert_eq!(LockRemedy::of(false, true), LockRemedy::AttendAndWarn);
+        assert_eq!(LockRemedy::of(false, false), LockRemedy::Warn);
     }
 
     /// A stack and a bundle that each ran a peppy build that is not a release differ in one way, which reads as an

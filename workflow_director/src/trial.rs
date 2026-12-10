@@ -31,8 +31,8 @@ use workflow_documents::{
 
 use crate::checker::{self, RunChoices};
 use crate::director::{
-    Caller, Director, HALTED, LeaseFollower, LeaseStop, RunRequest, Source, differences, digest_of,
-    run_nodes, trial_lease_name, unmatched_lock, versions,
+    Caller, Director, HALTED, LeaseFollower, LeaseStop, RunRequest, Source, TRIAL_NEEDS_THE_LOCK,
+    differences, digest_of, run_nodes, trial_lease_name, unmatched_lock, versions,
 };
 use crate::engine::plan::Watch;
 use crate::engine::{ChecksJudged, Phase, RunCommand};
@@ -418,11 +418,6 @@ fn unmet_words(unmet: &[Unmet]) -> String {
         .collect();
     words.join(", ")
 }
-
-/// What a trial on a stack that does not match the lock of its bundle is
-/// told: a trial takes no version policy, and an unknown peppy version or a
-/// node with no commit in the lock matches no stack.
-const TRIAL_NEEDS_THE_LOCK: &str = "a trial takes no version policy: run it on a stack that matches the lock of its bundle, with a bundle whose lock gives a peppy release and a commit for each node";
 
 /// A run that a trial started: its id, and where it stands.
 pub type StartedRun = (String, watch::Receiver<Phase>);
