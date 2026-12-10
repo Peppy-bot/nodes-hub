@@ -146,14 +146,11 @@ impl From<NavigationKind> for get_grid::FailureKind {
         match kind {
             NavigationKind::Goal(FailureKind::Rejected) => Self::Rejected,
             NavigationKind::Goal(FailureKind::PreconditionFailed) => Self::PreconditionFailed,
-            // get_grid declares no attempt_failed: a grid the navigator cannot
-            // build for it answers resource_unavailable, its message naming the
-            // cause.
-            NavigationKind::Goal(FailureKind::ResourceUnavailable | FailureKind::AttemptFailed) => {
-                Self::ResourceUnavailable
-            }
+            NavigationKind::Goal(FailureKind::ResourceUnavailable) => Self::ResourceUnavailable,
+            NavigationKind::Goal(FailureKind::Timeout) => Self::Timeout,
+            NavigationKind::Goal(FailureKind::AttemptFailed) => Self::AttemptFailed,
             NavigationKind::NotLocalized => Self::NotLocalized,
-            NavigationKind::Goal(FailureKind::Timeout | FailureKind::Blocked)
+            NavigationKind::Goal(FailureKind::Blocked)
             | NavigationKind::Unreachable
             | NavigationKind::StartInCollision
             | NavigationKind::NoPath => {
@@ -211,6 +208,19 @@ mod tests {
     /// The shared kinds as kinds of a navigation.
     fn shared_of_a_navigation() -> [(NavigationKind, &'static str); 6] {
         SHARED.map(|(kind, name)| (NavigationKind::Goal(kind), name))
+    }
+
+    // get_grid gets each kind of a navigation it declares by its own name: the
+    // shared kinds but blocked, and not_localized.
+    #[test]
+    fn get_grid_gets_the_kinds_of_a_navigation_by_name() {
+        let declared = shared_of_a_navigation()
+            .into_iter()
+            .filter(|(kind, _)| *kind != NavigationKind::Goal(FailureKind::Blocked))
+            .chain([(NavigationKind::NotLocalized, "not_localized")]);
+        for (kind, name) in declared {
+            assert_eq!(get_grid::FailureKind::from(kind).as_str(), name);
+        }
     }
 
     #[test]

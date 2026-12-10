@@ -309,18 +309,18 @@ pub struct MapLayers {
     pub robot_in_map: [f64; 2],
 }
 
-/// A plan's grid in map: composed of its layers, and with the keepout filter
-/// run over it, the grid the planner reads.
-pub struct MapCosts {
-    pub composed: Arc<CostGrid>,
-    pub filtered: Arc<CostGrid>,
+/// The costs of a plan: the grid the planner reads, and for a plan in map the
+/// grid composed of its layers before the keepout filter ran over it.
+pub(crate) struct PlanCosts {
+    pub read: Arc<CostGrid>,
+    pub composed_in_map: Option<Arc<CostGrid>>,
 }
 
 impl MapLayers {
     /// The cost grid of the layers, composed as Nav2's global cost map
     /// composes a static, an obstacle and an inflation layer, and that grid
     /// with the keepout filter of the zones run over it.
-    pub fn composed(&self) -> Result<MapCosts, String> {
+    fn composed(&self) -> Result<PlanCosts, String> {
         let saved = self
             .map
             .as_deref()
@@ -340,7 +340,10 @@ impl MapLayers {
             Some(keepout) => Arc::new(keepout.filtered(&composed)),
             None => Arc::clone(&composed),
         };
-        Ok(MapCosts { composed, filtered })
+        Ok(PlanCosts {
+            read: filtered,
+            composed_in_map: Some(composed),
+        })
     }
 }
 
@@ -368,14 +371,14 @@ pub enum PlanGrid {
 }
 
 impl PlanGrid {
-    /// The cost grid the planner reads, and for a plan in map the grid composed
-    /// of its layers before the keepout filter; or why it gives none.
-    pub(crate) fn costs(self) -> Result<(Arc<CostGrid>, Option<Arc<CostGrid>>), String> {
+    /// The costs of the plan, or why it gives none.
+    pub(crate) fn costs(self) -> Result<PlanCosts, String> {
         match self {
-            Self::Floor(grid) => Ok((grid, None)),
-            Self::Map(layers) => layers
-                .composed()
-                .map(|costs| (costs.filtered, Some(costs.composed))),
+            Self::Floor(grid) => Ok(PlanCosts {
+                read: grid,
+                composed_in_map: None,
+            }),
+            Self::Map(layers) => layers.composed(),
         }
     }
 }
@@ -459,7 +462,10 @@ pub(crate) fn planned(
     params: &PlannerParams,
     cancel: &PlanCancel,
 ) -> Outcome {
-    let (costs, map_grid) = match grid.costs() {
+    let PlanCosts {
+        read: costs,
+        composed_in_map: map_grid,
+    } = match grid.costs() {
         Ok(costs) => costs,
         Err(why) => return Outcome::grid_not_built(why),
     };
@@ -725,7 +731,7 @@ impl Planning {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::future::Future;
@@ -936,12 +942,10 @@ mod tests {
             .expect("a grid of cells")
     }
 
-    // A plan of a navigation in map runs on the loaded map's grid, padded out to
-    // the extent the goal was admitted against, over the grid of the floor's
-    // obstacles: its path goes around the map's wall, through the doorway, and
-    // it hands back that grid, on the plan's lattice.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_plan_in_map_goes_around_a_wall_the_map_holds() {
+    /// The layers of a plan in map on [`walled_map`] admitted against its
+    /// extent, over the tests' grid of the floor placed at map's origin, with
+    /// `zones`, the robot frame's origin at (0.5, 0.5) in map.
+    pub(crate) fn walled_layers(zones: Vec<Zone>) -> MapLayers {
         let map = walled_map();
         let run = MapRun {
             map: AdmittedMap {
@@ -952,19 +956,28 @@ mod tests {
             loaded_at: SystemTime::UNIX_EPOCH,
         };
         let lattice = run.plan_lattice(Some(&map)).expect("a lattice");
-        let geometry = lattice.geometry;
         let obstacles = grid()
-            .obstacles_on(PlanarPose::IDENTITY, geometry)
+            .obstacles_on(PlanarPose::IDENTITY, lattice.geometry)
             .expect("the obstacles");
-        let layers = MapLayers {
+        MapLayers {
             lattice,
             map: Some(map),
             obstacles,
             inflation: base(1.0).inflation,
-            zones: Arc::from([]),
+            zones: zones.into(),
             keepout: config().zones.keepout,
             robot_in_map: [0.5, 0.5],
-        };
+        }
+    }
+
+    // A plan of a navigation in map runs on the loaded map's grid, padded out to
+    // the extent the goal was admitted against, over the grid of the floor's
+    // obstacles: its path goes around the map's wall, through the doorway, and
+    // it hands back that grid, on the plan's lattice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_in_map_goes_around_a_wall_the_map_holds() {
+        let layers = walled_layers(Vec::new());
+        let geometry = layers.lattice.geometry;
         let mut planning = Planning::new(Planner::default(), config().planner);
         let across = PlanRequest {
             id: 4,
