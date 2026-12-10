@@ -789,7 +789,8 @@ async fn a_trial_is_refused_naming_each_cause() -> peppygen::Result<()> {
     assert_eq!(
         refusal(outcome),
         "the stack does not match the lock of the bundle in 1 way: the commit of the node `test_arm_node:v1` is \
-         7654321 in the lock and 0123456 on the stack; a trial takes no version policy"
+         7654321 in the lock and 0123456 on the stack; a trial takes no version policy: run it on a stack that \
+         matches the lock of its bundle, with a bundle exported from a peppy release whose nodes each have a commit"
     );
     rig.fleet.state.send_modify(|state| {
         state.leases.push(common::Lease {

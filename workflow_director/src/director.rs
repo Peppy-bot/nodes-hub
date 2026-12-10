@@ -1737,31 +1737,36 @@ fn under_the_policy(
     differences: Vec<Difference>,
     unattended_on_a_physical_robot: bool,
 ) -> Result<Vec<Difference>, (String, Vec<Difference>)> {
-    if differences.is_empty() || policy == VersionPolicy::Warn {
+    if policy == VersionPolicy::Warn {
         return Ok(differences);
     }
+    let Some(unmatched) = unmatched_lock(&differences) else {
+        return Ok(differences);
+    };
     let remedy = match unattended_on_a_physical_robot {
         true => format!(
             "{UNATTENDED_NEEDS_THE_LOCK}: to run on this stack as it is, attend the run and give `versions: \"warn\"`"
         ),
         false => "to run on this stack as it is, give `versions: \"warn\"`".to_owned(),
     };
-    let message = format!("{}; {remedy}", unmatched_lock(&differences));
+    let message = format!("{unmatched}; {remedy}");
     Err((message, differences))
 }
 
 /// How the stack does not match the lock of a bundle, for a refusal: how
-/// many differences `differences` holds, then each in words.
-pub fn unmatched_lock(differences: &[Difference]) -> String {
+/// many differences `differences` holds, then each in words; none when it
+/// holds none, since the stack then matches the lock.
+pub fn unmatched_lock(differences: &[Difference]) -> Option<String> {
     let count = match differences.len() {
+        0 => return None,
         1 => "1 way".to_owned(),
         many => format!("{many} ways"),
     };
     let each: Vec<String> = differences.iter().map(difference_text).collect();
-    format!(
+    Some(format!(
         "the stack does not match the lock of the bundle in {count}: {}",
         each.join("; ")
-    )
+    ))
 }
 
 /// A difference of the stack from the lock of a bundle, in words: what it
@@ -1771,11 +1776,14 @@ pub fn unmatched_lock(differences: &[Difference]) -> String {
 /// compared.
 fn difference_text(difference: &Difference) -> String {
     let subject = &difference.subject;
-    let what = match difference.kind {
-        DifferenceKind::Peppy => "the peppy version".to_owned(),
-        DifferenceKind::Contract => format!("the pin of the contract `{subject}`"),
-        DifferenceKind::Node => format!("the node `{subject}`"),
-        DifferenceKind::NodeCommit => format!("the commit of the node `{subject}`"),
+    let (what, is) = match difference.kind {
+        DifferenceKind::Peppy => ("the peppy version".to_owned(), "is"),
+        DifferenceKind::Contract => (format!("the pin of the contract `{subject}`"), "is"),
+        DifferenceKind::Node => (
+            format!("the tag and the manifest sha256 of the node `{subject}`"),
+            "are",
+        ),
+        DifferenceKind::NodeCommit => (format!("the commit of the node `{subject}`"), "is"),
         DifferenceKind::UnlockedNode => {
             return format!("the lock names no node `{subject}`, which a call step calls");
         }
@@ -1784,9 +1792,9 @@ fn difference_text(difference: &Difference) -> String {
     let (locked, stack) = (side(&difference.locked), side(&difference.stack));
     match locked == stack {
         true => format!(
-            "{what} is {locked} in the lock and on the stack, so the two cannot be compared"
+            "{what} {is} {locked} in the lock and on the stack, so the two cannot be compared"
         ),
-        false => format!("{what} is {locked} in the lock and {stack} on the stack"),
+        false => format!("{what} {is} {locked} in the lock and {stack} on the stack"),
     }
 }
 
@@ -2574,9 +2582,11 @@ mod tests {
         let stack = versions(&fleet, &plan, &nodes).unwrap();
         let (found, _) = differences(&stack, &stack, &nodes);
         assert_eq!(
-            unmatched_lock(&found),
-            "the stack does not match the lock of the bundle in 1 way: the peppy version is unknown in the lock and \
-             on the stack, so the two cannot be compared"
+            unmatched_lock(&found).as_deref(),
+            Some(
+                "the stack does not match the lock of the bundle in 1 way: the peppy version is unknown in the lock \
+                 and on the stack, so the two cannot be compared"
+            )
         );
     }
 
@@ -2623,7 +2633,7 @@ mod tests {
                     Some("arm:v1 a"),
                     Some("arm:v2 b"),
                 ),
-                "the node `arm:v2` is arm:v1 a in the lock and arm:v2 b on the stack",
+                "the tag and the manifest sha256 of the node `arm:v2` are arm:v1 a in the lock and arm:v2 b on the stack",
             ),
             (
                 difference(DifferenceKind::NodeCommit, "arm:v1", Some("c1"), None),
@@ -2643,9 +2653,16 @@ mod tests {
         }
         let two = [cases[0].0.clone(), cases[6].0.clone()];
         assert_eq!(
-            unmatched_lock(&two),
-            "the stack does not match the lock of the bundle in 2 ways: the peppy version is 0.35.1 in the lock and \
-             0.36.3 on the stack; the lock names no node `arm:v1`, which a call step calls"
+            unmatched_lock(&two).as_deref(),
+            Some(
+                "the stack does not match the lock of the bundle in 2 ways: the peppy version is 0.35.1 in the lock \
+                 and 0.36.3 on the stack; the lock names no node `arm:v1`, which a call step calls"
+            )
+        );
+        assert_eq!(
+            unmatched_lock(&[]),
+            None,
+            "a stack with no difference matches its lock"
         );
     }
 

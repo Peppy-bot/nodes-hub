@@ -419,6 +419,11 @@ fn unmet_words(unmet: &[Unmet]) -> String {
     words.join(", ")
 }
 
+/// What a trial on a stack that does not match the lock of its bundle is
+/// told: a trial takes no version policy, and an unknown peppy version or a
+/// node with no commit in the lock matches no stack.
+const TRIAL_NEEDS_THE_LOCK: &str = "a trial takes no version policy: run it on a stack that matches the lock of its bundle, with a bundle exported from a peppy release whose nodes each have a commit";
+
 /// A run that a trial started: its id, and where it stands.
 pub type StartedRun = (String, watch::Receiver<Phase>);
 
@@ -886,11 +891,8 @@ impl Director {
         let nodes = run_nodes(&snapshot, &plan, &self.me());
         let stack = versions(&snapshot, &plan, &nodes)?;
         let (found, _) = differences(&bundle.document.lock, &stack, &nodes);
-        if !found.is_empty() {
-            return Err(format!(
-                "{}; a trial takes no version policy",
-                unmatched_lock(&found)
-            ));
+        if let Some(unmatched) = unmatched_lock(&found) {
+            return Err(format!("{unmatched}; {TRIAL_NEEDS_THE_LOCK}"));
         }
         let sign_off = SignOff::of_run(digest.clone(), &snapshot, &binding, &stack, &incidents);
         self.hold_robots(trial, &binding)?;

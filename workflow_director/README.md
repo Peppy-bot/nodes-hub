@@ -107,8 +107,9 @@ any, and simulated in an unattended run; see the sign-off records for the
 physical robots of an unattended run), and checks the workflow with those
 robots. For a bundle it compares
 the stack with the lock of the bundle: the peppy version, the pin of each
-contract, the tag, the manifest and the commit of each node the run uses,
-and each node that a call step calls and the lock does not name. An
+contract that both name, the tag, the manifest and the commit of each node
+the run uses, and each node that a call step calls and the lock does not
+name. An
 unknown peppy version (`unknown`, which a build that is not a release
 gives) and a node with no commit match nothing, themselves included. With
 `versions: "refuse"`, the default, a difference refuses the run, and the
