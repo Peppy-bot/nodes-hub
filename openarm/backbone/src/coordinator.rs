@@ -13,6 +13,12 @@
 //! re-anchors that setpoint on the measured pose, so a follower that restarts
 //! is never handed a target that drifted while nobody could see the arm.
 //!
+//! While robot_stop's fleet hold holds the robot ([`crate::fleet`]), the loop
+//! takes no goal and follows no leader: at the start of the hold every
+//! planned move in flight ends and each arm holds where it stands, each
+//! gripper where it is commanded; at its end the streamed commands are wiped, and the loop
+//! follows its leaders and takes goals again at once.
+//!
 //! At the start of a tick, the loop also answers the requests of the
 //! actions and services ([`CoordinatorRequest`]):
 //! - a stop ends every move in flight on both arms;
@@ -37,6 +43,7 @@ use tracing::{error, info, warn};
 
 use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
+use control_core::halt::HaltGate;
 use control_core::move_slot::MoveSlot;
 use control_core::pacer::Pacer;
 use control_core::robot_tree::RobotTree;
@@ -45,6 +52,7 @@ use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 
 use crate::failure::{Failure, FailureKind, stale_failure};
+use crate::fleet::{HoldChange, ended_at_take};
 use crate::governor::{GovState, Governor, Guard, GuardAt, PathArms};
 use crate::gripper_move::{
     CommandedOpening, GripperGoal, GripperMove, GripperTerminal, MeasuredOpening, end_gripper_move,
@@ -69,8 +77,9 @@ const SEED_WAIT_WARN_PERIOD: Duration = Duration::from_secs(2);
 
 /// One arm's inbound channels into the coordinator: the leading node's arm
 /// command stream, its gripper opening command stream, the measured arm state,
-/// the measured gripper opening, the accepted-goal queues, and the move slots
-/// (one for arm moves, one for gripper moves).
+/// the measured gripper opening, the accepted-goal queues, the move slots
+/// (one for arm moves, one for gripper moves), and the gate of robot_stop's
+/// fleet hold.
 ///
 /// The two command streams are held as their `watch::Sender`, not a receiver: the
 /// coordinator both reads the latest (`borrow`) and clears it (`send_replace`)
@@ -95,6 +104,10 @@ pub struct ArmChannels {
     /// limb whose follower is stale or has not reported yet.
     pub fresh: Arc<AtomicBool>,
     pub gripper_fresh: Arc<AtomicBool>,
+    /// The gate of the fleet hold, which every arm's channels share: while
+    /// it holds the robot, the loop takes no goal of the arm or its gripper
+    /// and follows neither's leader.
+    pub fleet_hold: HaltGate,
 }
 
 /// The coordinator's run parameters. A *leading node* that stops streaming is
@@ -193,6 +206,7 @@ pub async fn run(
     governor_config: watch::Receiver<GovernorConfig>,
     joint_transforms: JointTransforms,
     tree: Arc<RobotTree>,
+    mut hold_changes: mpsc::UnboundedReceiver<HoldChange>,
     config: RunConfig,
     token: CancellationToken,
 ) -> peppygen::Result<()> {
@@ -211,6 +225,11 @@ pub async fn run(
         return Ok(());
     };
     info!("bimanual backbone: both arms reporting; governed streaming begins");
+    // The loop reads the gate of the fleet hold from its first tick on, and
+    // acts on the changes of the hold made from then: a change made before
+    // it finds no move in flight and each arm held at its seed, and the
+    // command a leader streams then is the one to follow.
+    while hold_changes.try_recv().is_ok() {}
 
     // A gripper's latest measured gripper fraction. `seed_all` gated on each
     // arm's first reading and the watch never reverts to `None`, so the read
@@ -273,7 +292,7 @@ pub async fn run(
         rate_limited(prev_frac, target_frac, rate, dt)
     };
     loop {
-        consume_streams_of_busy_arms(&channels);
+        wipe_streams(&channels, MoveSlot::is_claimed);
         apply_controls(&mut governor, &mut planners, *governor_config.borrow());
         // Re-read every tick: the operator retunes this live, and the chase and
         // the governor's own clamp agree on it within the tick.
@@ -294,6 +313,7 @@ pub async fn run(
             channels: &mut channels,
             planners: &mut planners,
             commanded_grippers: &commanded_grippers,
+            hold_changes: &mut hold_changes,
             requests: &mut requests,
             gripper_moves: &mut gripper_moves,
             path_checks: &mut path_checks,
@@ -338,8 +358,9 @@ pub async fn run(
         .await;
 
         // Resolve each gripper's target for this tick: an in-flight move owns the
-        // opening; otherwise the latest leader command drives it; otherwise the
-        // gripper idles (never commanded, or unpaired), silent on the wire with the
+        // opening; otherwise the latest leader command drives it, while the
+        // fleet hold lets it; otherwise the gripper idles (never commanded,
+        // unpaired, or under the fleet hold), silent on the wire with the
         // governed opening re-anchored on the measured grippers.
         let targets: PerArm<_, ARMS> = PerArm::from_fn(|arm| {
             gripper_target(&gripper_moves[arm], &channels[arm], sent_efforts[arm])
@@ -453,14 +474,16 @@ pub async fn run(
 /// The loop's state that the first half of a tick reads and writes
 /// ([`admit_and_serve`]), borrowed for that half: each arm follower's
 /// delivery watchdog and cadence, both arms' channels and planners, the
-/// openings the last tick commanded, the requests queued for the loop, the
-/// gripper moves in flight, and the judgments of joint paths.
+/// openings the last tick commanded, the changes of the fleet hold, the
+/// requests queued for the loop, the gripper moves in flight, and the
+/// judgments of joint paths.
 struct TickState<'a> {
     arm_liveness: &'a mut PerArm<Liveness, ARMS>,
     arm_cadence: &'a mut PerArm<Cadence, ARMS>,
     channels: &'a mut PerArm<ArmChannels, ARMS>,
     planners: &'a mut PerArm<Planner, ARMS>,
     commanded_grippers: &'a PerArm<CommandedOpening, ARMS>,
+    hold_changes: &'a mut mpsc::UnboundedReceiver<HoldChange>,
     requests: &'a mut mpsc::Receiver<CoordinatorRequest>,
     gripper_moves: &'a mut PerArm<Option<GripperMove>, ARMS>,
     path_checks: &'a mut PathChecks,
@@ -470,6 +493,8 @@ struct TickState<'a> {
 /// advance, on the loop's `state`:
 /// - admit each arm's follower against `stale_limit`, which re-anchors an
 ///   arm whose follower recovered on its measured pose ([`admit_arms`]);
+/// - act on each change of the fleet hold ([`follow_the_hold`]) ahead of the
+///   advance, as on a stop;
 /// - answer the queued requests ([`serve_queued`]) ahead of the advance, so a
 ///   stop ends every move before the planners step it once more, and a plan
 ///   check or a path that starts plans from where a recovered arm stands, as
@@ -495,6 +520,7 @@ async fn admit_and_serve(
         channels,
         planners,
         commanded_grippers,
+        hold_changes,
         requests,
         gripper_moves,
         path_checks,
@@ -508,6 +534,16 @@ async fn admit_and_serve(
         stale_limit,
     );
     let held = last_governed(planners, commanded_grippers);
+    follow_the_hold(
+        hold_changes,
+        channels,
+        planners,
+        arm_admission,
+        gripper_moves,
+        gripper_fraction,
+        now,
+    )
+    .await;
     let judgments = serve_queued(
         requests,
         channels,
@@ -569,19 +605,8 @@ async fn serve_queued(
 }
 
 /// Answer one request:
-/// - A stop ends the moves in flight on both arms and the goals admitted
-///   but not started. The planner ends an arm's move; the gripper's
-///   terminal ends a gripper's move. A goal that holds a limb and that the
-///   loop has not taken yet is marked on its move slot
-///   ([`MoveSlot::stop_unstarted`](control_core::move_slot::MoveSlot::stop_unstarted)),
-///   and ends when the loop takes it.
-/// - Each goal the stop ends is cancelled, for a reason that names the
-///   stop. The answer names each limb whose move in flight, queued goal or
-///   admitted goal the loop has not taken the stop ended, once each, in
-///   ascending byte order. Each arm
-///   whose move had played holds where it stands: its command moves to the
-///   joints it measures. Every other setpoint holds where it was last
-///   governed.
+/// - A stop ends every move ([`stop_every_move`]) for a reason that names
+///   the stop, and its answer names each limb whose move or goal it ended.
 /// - A check asks the named arm's planner and moves nothing.
 /// - A grasp request answers the grasp pose of each arm.
 /// - The path of an execute_joint_path goal starts on every arm it moves, or
@@ -604,44 +629,16 @@ async fn serve_request(
         CoordinatorRequest::Stop { reason, reply } => {
             let reason = stop_reason(&reason);
             info!("stop requested: {reason}");
-            let mut stopped = Vec::new();
-            for arm in PerArm::<(), ARMS>::ids() {
-                let channel = &mut channels[arm];
-                let planner = &mut planners[arm];
-                let measured = seeded_measurement(channel, arm_admission[arm]);
-                if planner.stop_active(&reason, measured, now).await {
-                    stopped.push(LIMBS.arm_name(arm).to_string());
-                }
-                while let Ok(goal) = channel.goals.try_recv() {
-                    goal.stop(&reason, measured, planner).await;
-                    stopped.push(LIMBS.arm_name(arm).to_string());
-                }
-                let measured_frac = gripper_fraction(&channel.gripper);
-                if let Some(m) = gripper_moves[arm].take() {
-                    end_gripper_move(
-                        m,
-                        GripperTerminal::Cancelled(reason.clone()),
-                        measured_frac,
-                        now,
-                    )
-                    .await;
-                    stopped.push(LIMBS.gripper_name(arm).to_string());
-                }
-                while let Ok(goal) = channel.gripper_goals.try_recv() {
-                    goal.stop(&reason, measured_frac).await;
-                    stopped.push(LIMBS.gripper_name(arm).to_string());
-                }
-                // Every goal the loop held is ended and its slot freed, so a
-                // slot still claimed holds a goal the loop has not taken.
-                if channel.move_slot.stop_unstarted(&reason) {
-                    stopped.push(LIMBS.arm_name(arm).to_string());
-                }
-                if channel.gripper_move_slot.stop_unstarted(&reason) {
-                    stopped.push(LIMBS.gripper_name(arm).to_string());
-                }
-            }
-            stopped.sort_unstable();
-            stopped.dedup();
+            let stopped = stop_every_move(
+                &reason,
+                channels,
+                planners,
+                arm_admission,
+                gripper_moves,
+                gripper_fraction,
+                now,
+            )
+            .await;
             let _ = reply.send(stopped);
             None
         }
@@ -679,10 +676,153 @@ async fn serve_request(
     }
 }
 
-/// The reason of the stop that came after the admission of the
-/// execute_joint_path goal of `request` and before the loop took it: the
-/// mark the stop left on the move slot of an arm of the path. `None` for a
-/// path that no stop came before, and for a request that starts no path.
+/// End every planned move for `reason`, which names robot_stop's stop:
+/// each move in flight ([`end_moves_in_flight`]), then each goal admitted and
+/// not started, cancelled for `reason`. A goal queued for the loop ends now; a
+/// goal that holds a limb and that the loop has not taken yet is marked on its
+/// move slot
+/// ([`MoveSlot::stop_unstarted`](control_core::move_slot::MoveSlot::stop_unstarted)),
+/// and ends when the loop takes it.
+///
+/// The names of the limbs whose move in flight, queued goal or admitted goal
+/// the loop has not taken it ended, once each, in ascending byte order.
+async fn stop_every_move(
+    reason: &str,
+    channels: &mut PerArm<ArmChannels, ARMS>,
+    planners: &mut PerArm<Planner, ARMS>,
+    arm_admission: PerArm<Admission, ARMS>,
+    gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
+    gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
+    now: Instant,
+) -> Vec<String> {
+    let mut stopped = end_moves_in_flight(
+        reason,
+        channels,
+        planners,
+        arm_admission,
+        gripper_moves,
+        gripper_fraction,
+        now,
+    )
+    .await;
+    for arm in PerArm::<(), ARMS>::ids() {
+        let channel = &mut channels[arm];
+        let measured = seeded_measurement(channel, arm_admission[arm]);
+        while let Ok(goal) = channel.goals.try_recv() {
+            goal.stop(reason, measured, &planners[arm]).await;
+            stopped.push(LIMBS.arm_name(arm).to_string());
+        }
+        let measured_frac = gripper_fraction(&channel.gripper);
+        while let Ok(goal) = channel.gripper_goals.try_recv() {
+            goal.stop(reason, measured_frac).await;
+            stopped.push(LIMBS.gripper_name(arm).to_string());
+        }
+        // Every goal the loop held is ended and its slot freed, so a
+        // slot still claimed holds a goal the loop has not taken.
+        if channel.move_slot.stop_unstarted(reason) {
+            stopped.push(LIMBS.arm_name(arm).to_string());
+        }
+        if channel.gripper_move_slot.stop_unstarted(reason) {
+            stopped.push(LIMBS.gripper_name(arm).to_string());
+        }
+    }
+    stopped.sort_unstable();
+    stopped.dedup();
+    stopped
+}
+
+/// End every planned move in flight on both arms and both grippers,
+/// cancelled for `reason`: at robot_stop's stop and at the start of its
+/// fleet hold. The planner ends an arm's move; the gripper's terminal ends a
+/// gripper's move. Each arm whose move had played holds where it stands: its
+/// command moves to the joints it measures, its [`seeded_measurement`] under
+/// `arm_admission`. Every other setpoint holds where it was last governed.
+/// The names of the limbs whose move it ended, in the order of the arms.
+async fn end_moves_in_flight(
+    reason: &str,
+    channels: &PerArm<ArmChannels, ARMS>,
+    planners: &mut PerArm<Planner, ARMS>,
+    arm_admission: PerArm<Admission, ARMS>,
+    gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
+    gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
+    now: Instant,
+) -> Vec<String> {
+    let mut ended = Vec::new();
+    for arm in PerArm::<(), ARMS>::ids() {
+        let measured = seeded_measurement(&channels[arm], arm_admission[arm]);
+        if planners[arm].stop_active(reason, measured, now).await {
+            ended.push(LIMBS.arm_name(arm).to_string());
+        }
+        let Some(m) = gripper_moves[arm].take() else {
+            continue;
+        };
+        let measured_frac = gripper_fraction(&channels[arm].gripper);
+        end_gripper_move(
+            m,
+            GripperTerminal::Cancelled(reason.to_string()),
+            measured_frac,
+            now,
+        )
+        .await;
+        ended.push(LIMBS.gripper_name(arm).to_string());
+    }
+    ended
+}
+
+/// Act on each change of robot_stop's fleet hold on `changes`, in order:
+/// - At its start, each arm that runs no move holds where it stands
+///   ([`Planner::hold_unless_moving`]), and every planned move in flight
+///   ends for the hold's reason ([`end_moves_in_flight`]). Each gripper
+///   stays where it is commanded: the loop follows no leader while the hold
+///   lasts, so an idle gripper's wire stays silent. A goal that the loop has
+///   not taken is judged as the loop takes it ([`ended_at_take`]): it ends
+///   while the hold holds the robot, and starts once the stack reads clear,
+///   as a goal does that its admission let through after a clear later than
+///   this start.
+/// - At its end, the streamed command of every arm and gripper is wiped
+///   ([`wipe_streams`]), so the loop follows what each leader streams from
+///   then on.
+async fn follow_the_hold(
+    changes: &mut mpsc::UnboundedReceiver<HoldChange>,
+    channels: &PerArm<ArmChannels, ARMS>,
+    planners: &mut PerArm<Planner, ARMS>,
+    arm_admission: PerArm<Admission, ARMS>,
+    gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
+    gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
+    now: Instant,
+) {
+    while let Ok(change) = changes.try_recv() {
+        match change {
+            HoldChange::Entered(reason) => {
+                for arm in PerArm::<(), ARMS>::ids() {
+                    let measured = seeded_measurement(&channels[arm], arm_admission[arm]);
+                    planners[arm].hold_unless_moving(&measured);
+                }
+                let ended = end_moves_in_flight(
+                    &reason,
+                    channels,
+                    planners,
+                    arm_admission,
+                    gripper_moves,
+                    gripper_fraction,
+                    now,
+                )
+                .await;
+                warn!("fleet hold: {reason}; the moves of {ended:?} end");
+            }
+            HoldChange::Cleared => {
+                info!("fleet hold ended: following the leaders and taking goals again");
+                wipe_streams(channels, |_| true);
+            }
+        }
+    }
+}
+
+/// The reason that ends the path of the execute_joint_path goal of `request`
+/// before it starts, as the loop takes it ([`ended_at_take`]): the mark that
+/// a stop after the goal's admission left on the move slot of an arm of the
+/// path, or the fleet hold's while it holds the robot. `None` for a path that
+/// starts, and for a request that starts no path.
 fn stop_before_path(
     request: &CoordinatorRequest,
     channels: &PerArm<ArmChannels, ARMS>,
@@ -690,11 +830,10 @@ fn stop_before_path(
     let CoordinatorRequest::StartPath { goal, .. } = request else {
         return None;
     };
-    goal.path
-        .arms
-        .ids()
-        .iter()
-        .find_map(|&arm| channels[arm].move_slot.take_stop())
+    goal.path.arms.ids().iter().find_map(|&arm| {
+        let channel = &channels[arm];
+        ended_at_take(&channel.move_slot, &channel.fleet_hold)
+    })
 }
 
 /// End the path of an execute_joint_path goal that a stop came before, for
@@ -717,20 +856,25 @@ fn stop_unstarted_path(
     let _ = started.send(Ok(()));
 }
 
-/// Wipe the streamed command of any arm or gripper running a discrete move.
+/// Wipe the streamed command of each arm and gripper whose move slot
+/// `wiped` picks: every tick, of each limb running a discrete move
+/// ([`MoveSlot::is_claimed`]), and at the end of robot_stop's fleet hold, of
+/// every limb.
 ///
 /// A setpoint still in flight when the move was fired (the leading node streams
 /// at the control rate, so one is almost always queued) would otherwise survive in
 /// the watch and re-target the arm, or snap the grippers, the moment the move ends
 /// and Follow resumes. Streaming and discrete moves are mutually exclusive per
-/// limb, so this never drops a command the operator still wants.
-fn consume_streams_of_busy_arms(channels: &PerArm<ArmChannels, ARMS>) {
+/// limb, so this never drops a command the operator still wants. A command
+/// kept from before the end of the fleet hold leaves the watch the same way,
+/// and the loop follows the leader's next one.
+fn wipe_streams(channels: &PerArm<ArmChannels, ARMS>, wiped: impl Fn(&MoveSlot) -> bool) {
     for arm in PerArm::<(), ARMS>::ids() {
         let ch = &channels[arm];
-        if ch.move_slot.is_claimed() {
+        if wiped(&ch.move_slot) {
             ch.command.send_replace(None);
         }
-        if ch.gripper_move_slot.is_claimed() {
+        if wiped(&ch.gripper_move_slot) {
             ch.gripper_command.send_replace(None);
         }
     }
@@ -936,6 +1080,7 @@ async fn service_gripper_moves(
             commanded[arm],
             measured[arm],
             admission[arm],
+            &channel.fleet_hold,
             now,
         )
         .await;
@@ -1220,11 +1365,10 @@ async fn tick_arm(
         .borrow()
         .expect("seed gated on the first state");
     // Read out so no watch borrow guard is held across the await below. A
-    // leader that has stopped streaming leaves nothing to follow: its last
-    // command is dropped and the limb holds its setpoint.
-    let command = channels
-        .leader
-        .streaming()
+    // leader that has stopped streaming, or that the fleet hold ignores,
+    // leaves nothing to follow: its last command is dropped and the limb
+    // holds its setpoint.
+    let command = follows_leader(&channels.leader, &channels.fleet_hold)
         .then(|| *channels.command.borrow())
         .flatten();
     planner
@@ -1233,9 +1377,17 @@ async fn tick_arm(
             command,
             &mut channels.goals,
             &channels.move_slot,
+            &channels.fleet_hold,
             now,
         )
         .await
+}
+
+/// Whether the loop follows the command of a limb's leader, `leader`: while
+/// the leader streams and robot_stop's fleet hold, `fleet_hold`, does not
+/// hold the robot.
+fn follows_leader(leader: &LeaderActivity, fleet_hold: &HaltGate) -> bool {
+    leader.streaming() && !fleet_hold.holds()
 }
 
 /// One arm's resolved tick command: the opening fraction to chase and the
@@ -1250,8 +1402,9 @@ struct GripperTarget {
 /// The arm's target for this tick: an in-flight backbone-executed
 /// move owns it, through its chase and its settle alike, so a settling gripper
 /// keeps being commanded to the move's target; otherwise the leading node's
-/// streamed command drives it; otherwise `None` (idle: before any command, or
-/// on an unpaired gripper). `sent_effort` is the effort cap of the last setpoint
+/// streamed command drives it, as [`follows_leader`] lets it; otherwise
+/// `None` (idle: before any command, on an unpaired gripper, or while the
+/// fleet hold holds the robot). `sent_effort` is the effort cap of the last setpoint
 /// the gripper got, which a move that keeps the effort of its gripper relays.
 fn gripper_target(
     mv: &Option<GripperMove>,
@@ -1264,9 +1417,7 @@ fn gripper_target(
             max_effort: m.effort().relayed(sent_effort),
         });
     }
-    channels
-        .gripper_leader
-        .streaming()
+    follows_leader(&channels.gripper_leader, &channels.fleet_hold)
         .then(|| follow_gripper_target(&channels.gripper_command.borrow().clone()))
         .flatten()
 }
@@ -1317,9 +1468,9 @@ mod tests {
     use super::*;
     use crate::planner::Outcome;
     use crate::test_support::{
-        ARMS_WOULD_MEET, BOTH_HELD, OpenGuard, Refusing, distance_to_segment, measured_at,
-        measured_at_setpoints, path_goal_through, planner_holding, share_reply, standing_at,
-        test_guard, test_settle,
+        ARMS_WOULD_MEET, BOTH_HELD, HALTED_BY, OpenGuard, Refusing, clear_gate,
+        distance_to_segment, listed_gate, measured_at, measured_at_setpoints, path_goal_through,
+        planner_holding, share_reply, standing_at, test_guard, test_settle,
     };
     use crate::test_support::{LEFT, RIGHT};
 
@@ -1442,7 +1593,7 @@ mod tests {
     #[test]
     fn a_consumed_command_holds_the_move_endpoint_until_a_newer_one() {
         // The gripper twin of the arm handoff: while a move_gripper goal holds
-        // the arm's move slot, `consume_streams_of_busy_arms` clears the
+        // the arm's move slot, `wipe_streams` clears the
         // arm's command watch (`send_replace(None)`) every tick, so the
         // gripper follows nothing new and holds the move's endpoint until a
         // command that arrives after the clear. Locks that contract.
@@ -1497,6 +1648,7 @@ mod tests {
             gripper_move_slot: MoveSlot::default(),
             fresh: Arc::new(AtomicBool::new(false)),
             gripper_fresh: Arc::new(AtomicBool::new(false)),
+            fleet_hold: clear_gate(),
         };
         (channels, measured_tx, goal_tx)
     }
@@ -2043,6 +2195,232 @@ mod tests {
                 report.outcome,
                 Outcome::Cancelled("stopped: the operator asked".to_string())
             );
+        }
+        assert!(channels.iter().all(|arm| !arm.move_slot.is_claimed()));
+    }
+
+    // --- robot_stop's fleet hold -------------------------------------------
+
+    /// The reason of the hold while [`HALTED_BY`] halted the stack.
+    const HALT_REASON: &str = "the stack is halted by mcp_inst until peppy fleet clear-halt";
+
+    /// Halt the stack in the fleet hold that every arm of `channels` reads.
+    fn halt(channels: &mut PerArm<ArmChannels, ARMS>) {
+        let halted = listed_gate(Some(HALTED_BY));
+        for arm in PerArm::<(), ARMS>::ids() {
+            channels[arm].fleet_hold = halted.clone();
+        }
+    }
+
+    /// Act on `changes` of the fleet hold at `now`, alone on its tick, both
+    /// arms live.
+    async fn follow_alone(
+        changes: Vec<HoldChange>,
+        channels: &mut PerArm<ArmChannels, ARMS>,
+        planners: &mut PerArm<Planner, ARMS>,
+        now: Instant,
+    ) {
+        let (sent, mut received) = mpsc::unbounded_channel();
+        for change in changes {
+            sent.send(change).expect("the loop's end is open");
+        }
+        follow_the_hold(
+            &mut received,
+            channels,
+            planners,
+            LIVE,
+            &mut PerArm::new([None, None]),
+            &|_: &watch::Receiver<Option<GripperState>>| 0.0,
+            now,
+        )
+        .await;
+    }
+
+    /// The start of the hold ends a move in flight, cancelled for the hold's
+    /// reason, and frees its arm; an arm that runs no move steps its command
+    /// onto the joints it measures, where it holds.
+    #[tokio::test]
+    async fn the_start_of_the_hold_ends_every_move_and_holds_each_idle_arm_where_it_stands() {
+        let (mut channels, mut planners) = left_lagging();
+        let claim = channels[RIGHT].move_slot.claim().expect("the arm is free");
+        let (goal_tx, goals) = mpsc::channel(1);
+        channels[RIGHT].goals = goals;
+        let (done_tx, mut done_rx) = mpsc::channel(1);
+        let mut target = BOTH_HELD[RIGHT];
+        target[0] += 0.3;
+        goal_tx
+            .try_send(Goal::posture_share(target, done_tx, claim))
+            .expect("queue the goal");
+        let now = Instant::now();
+        tick_arm(
+            &mut channels[RIGHT],
+            &mut planners[RIGHT],
+            Admission::Live,
+            now,
+        )
+        .await;
+        assert!(done_rx.try_recv().is_err(), "the move is in flight");
+
+        halt(&mut channels);
+        let entered = HoldChange::Entered(HALT_REASON.to_string());
+        follow_alone(vec![entered], &mut channels, &mut planners, now).await;
+        assert_eq!(
+            done_rx.try_recv(),
+            Ok(Outcome::Cancelled(HALT_REASON.to_string()))
+        );
+        assert!(!channels[RIGHT].move_slot.is_claimed(), "the arm is freed");
+
+        let lagging = planners[LEFT].setpoint();
+        let tick = tick_arm(
+            &mut channels[LEFT],
+            &mut planners[LEFT],
+            Admission::Live,
+            now + Duration::from_millis(10),
+        )
+        .await;
+        assert!(
+            tick.holds,
+            "the idle arm's command steps onto where it stands"
+        );
+        let off = |q: &JointVec| (q[2] - BOTH_HELD[LEFT][2]).abs();
+        assert!(
+            off(&tick.candidate) < off(&lagging),
+            "{:?} from {lagging:?} toward {:?}",
+            tick.candidate,
+            BOTH_HELD[LEFT]
+        );
+    }
+
+    /// The start of a hold ends no goal that the loop has not taken: the goal
+    /// is judged as the loop takes it, so a goal that arrives before the loop
+    /// acts on the start, once a later reading cleared the stack, starts.
+    #[tokio::test]
+    async fn a_goal_queued_at_the_start_of_a_hold_that_has_ended_starts() {
+        let (mut channels, mut planners) = both_arms();
+        let claim = channels[LEFT].move_slot.claim().expect("the arm is free");
+        let (goal_tx, goals) = mpsc::channel(1);
+        channels[LEFT].goals = goals;
+        let (done_tx, mut done_rx) = mpsc::channel(1);
+        let mut target = BOTH_HELD[LEFT];
+        target[0] += 0.3;
+        goal_tx
+            .try_send(Goal::posture_share(target, done_tx, claim))
+            .expect("queue the goal");
+        let now = Instant::now();
+        let changes = vec![
+            HoldChange::Entered(HALT_REASON.to_string()),
+            HoldChange::Cleared,
+        ];
+        follow_alone(changes, &mut channels, &mut planners, now).await;
+        assert!(done_rx.try_recv().is_err(), "the goal waits for its take");
+
+        tick_arm(
+            &mut channels[LEFT],
+            &mut planners[LEFT],
+            Admission::Live,
+            now + Duration::from_millis(10),
+        )
+        .await;
+        assert!(done_rx.try_recv().is_err(), "the goal runs");
+        assert!(
+            channels[LEFT].move_slot.is_claimed(),
+            "its move holds the arm"
+        );
+    }
+
+    /// The end of the hold wipes the streamed command of every arm and
+    /// gripper, so the loop follows what each leader streams from then on.
+    #[tokio::test]
+    async fn the_end_of_the_hold_wipes_every_streamed_command() {
+        let (mut channels, mut planners) = both_arms();
+        for arm in PerArm::<(), ARMS>::ids() {
+            channels[arm]
+                .command
+                .send_replace(Some(Upstream::Joints(BOTH_HELD[arm])));
+            channels[arm].gripper_command.send_replace(cmd(0.5));
+        }
+        let now = Instant::now();
+        follow_alone(vec![HoldChange::Cleared], &mut channels, &mut planners, now).await;
+        for arm in PerArm::<(), ARMS>::ids() {
+            assert!(channels[arm].command.borrow().is_none(), "{arm:?}");
+            assert!(channels[arm].gripper_command.borrow().is_none(), "{arm:?}");
+        }
+    }
+
+    /// While the hold holds the robot, an arm and a gripper follow no
+    /// leader, and the loop ends a goal it takes, cancelled for the hold's
+    /// reason; once the stack reads clear, both follow their leader.
+    #[tokio::test]
+    async fn a_held_robot_follows_no_leader_and_takes_no_goal() {
+        let (mut channels, mut planners) = both_arms();
+        let mut streamed = BOTH_HELD[LEFT];
+        streamed[0] += 0.3;
+        channels[LEFT].leader = LeaderActivity::streaming_always();
+        channels[LEFT].gripper_leader = LeaderActivity::streaming_always();
+        channels[LEFT]
+            .command
+            .send_replace(Some(Upstream::Joints(streamed)));
+        channels[LEFT].gripper_command.send_replace(cmd(0.2));
+        halt(&mut channels);
+        let claim = channels[LEFT].move_slot.claim().expect("the arm is free");
+        let (goal_tx, goals) = mpsc::channel(1);
+        channels[LEFT].goals = goals;
+        let (done_tx, mut done_rx) = mpsc::channel(1);
+        goal_tx
+            .try_send(Goal::posture_share(streamed, done_tx, claim))
+            .expect("queue the goal");
+
+        let now = Instant::now();
+        let held = tick_arm(
+            &mut channels[LEFT],
+            &mut planners[LEFT],
+            Admission::Live,
+            now,
+        )
+        .await;
+        assert_eq!(
+            done_rx.try_recv(),
+            Ok(Outcome::Cancelled(HALT_REASON.to_string()))
+        );
+        assert_eq!(held.candidate, BOTH_HELD[LEFT], "the arm holds");
+        assert_eq!(gripper_target(&None, &channels[LEFT], None), None);
+
+        channels[LEFT].fleet_hold = clear_gate();
+        let followed = tick_arm(
+            &mut channels[LEFT],
+            &mut planners[LEFT],
+            Admission::Live,
+            now + Duration::from_millis(10),
+        )
+        .await;
+        assert!(
+            followed.candidate[0] > BOTH_HELD[LEFT][0],
+            "the arm follows its leader: {:?}",
+            followed.candidate
+        );
+        assert_eq!(
+            gripper_target(&None, &channels[LEFT], None),
+            target(0.2),
+            "the gripper follows its leader"
+        );
+    }
+
+    /// The hold ends the path of an execute_joint_path goal that the loop
+    /// takes while it holds the robot: each arm cancelled for the hold's
+    /// reason, no path starts, and its arms are freed.
+    #[tokio::test]
+    async fn a_path_taken_while_the_hold_holds_the_robot_ends_before_it_starts() {
+        let (mut channels, mut planners) = both_arms();
+        let (goal, mut done_rx) = path_goal(&channels, &["left_arm", "right_arm"]);
+        halt(&mut channels);
+        let (started, judgment) =
+            start_path_of(goal, &mut channels, &mut planners, LIVE, Instant::now()).await;
+        assert_eq!(started, Ok(()));
+        assert!(judgment.is_none(), "no path starts");
+        for arm in PerArm::<(), ARMS>::ids() {
+            let report = done_rx.try_recv().expect("each arm reports");
+            assert_eq!(report.arm, arm);
+            assert_eq!(report.outcome, Outcome::Cancelled(HALT_REASON.to_string()));
         }
         assert!(channels.iter().all(|arm| !arm.move_slot.is_claimed()));
     }
@@ -2682,6 +3060,7 @@ mod tests {
             channels,
             planners,
             commanded_grippers: &PerArm::from_fn(|_| CommandedOpening::idle(1.0)),
+            hold_changes: &mut mpsc::unbounded_channel().1,
             requests: &mut queued,
             gripper_moves: &mut PerArm::new([None, None]),
             path_checks,

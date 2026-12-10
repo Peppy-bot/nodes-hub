@@ -12,6 +12,7 @@
 
 use std::time::{Duration, Instant};
 
+use control_core::halt::HaltGate;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use peppygen::exposed_actions::limb_motion::move_gripper;
 use robot_description::ArmId;
@@ -19,6 +20,7 @@ use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::failure::{Failure, FailureKind, stale_failure};
+use crate::fleet::ended_at_take;
 use crate::liveness::Admission;
 use crate::planner::{Outcome, POSTURE_SETTLE, PostureShare};
 use crate::robot::LIMBS;
@@ -480,8 +482,10 @@ fn gripper_move_terminal(
 /// of the goal's claim, and end an in-flight move on the terminal
 /// [`gripper_move_terminal`] decides. A queued goal does not start, and frees
 /// the move slot its admission claimed:
-/// - after a stop that came since its admission ([`MoveSlot::take_stop`]):
-///   it ends cancelled for the stop's reason;
+/// - after a stop that came since its admission ([`MoveSlot::take_stop`]),
+///   or while robot_stop's fleet hold holds the robot as the coordinator
+///   takes it (`fleet_hold`): it ends cancelled for the stop's reason or the
+///   hold's;
 /// - while the follower is stale ([`GripperGoal::end_on_stale_follower`]).
 ///
 /// A goal that finds another gripper move in flight fails. `commanded` is
@@ -489,6 +493,10 @@ fn gripper_move_terminal(
 /// it. A terminal with a result reports the opening measured that tick as
 /// `final_opening` and the time since admission as `action_time`. The move
 /// releases the move slot on every end.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the gripper's move, its queue, its slot and its hold, and the tick's readings of it"
+)]
 pub async fn service_gripper_move(
     mv: &mut Option<GripperMove>,
     goals: &mut mpsc::Receiver<GripperGoal>,
@@ -496,11 +504,12 @@ pub async fn service_gripper_move(
     commanded: CommandedOpening,
     measured: MeasuredOpening,
     admission: Admission,
+    fleet_hold: &HaltGate,
     now: Instant,
 ) {
     // Drain fully: every queued goal is answered, never left parked.
     while let Ok(goal) = goals.try_recv() {
-        if let Some(reason) = move_slot.take_stop() {
+        if let Some(reason) = ended_at_take(move_slot, fleet_hold) {
             goal.stop(&reason, measured.frac).await;
         } else if admission == Admission::Stale {
             goal.end_on_stale_follower().await;
@@ -563,7 +572,7 @@ mod tests {
     use peppygen::fixtures::exposed_actions::limb_motion::move_gripper as fixture;
     use peppygen::fixtures::harness::{Config, Harness};
 
-    use crate::test_support::{claimed_move_slot, params};
+    use crate::test_support::{HALTED_BY, claimed_move_slot, clear_gate, listed_gate, params};
 
     // The gripper move's terminal decision. Every instant is handed to the
     // decision as an offset from one anchor, so no test waits on a clock.
@@ -965,6 +974,7 @@ mod tests {
             commanded,
             measured,
             Admission::Live,
+            &clear_gate(),
             now,
         )
         .await;
@@ -1184,6 +1194,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             fresh(1.0),
             Admission::Stale,
+            &clear_gate(),
             Instant::now(),
         )
         .await;
@@ -1213,6 +1224,7 @@ mod tests {
             free(0.94),
             stale_cached(1.0),
             Admission::Stale,
+            &clear_gate(),
             start + ms(10),
         )
         .await;
@@ -1275,6 +1287,55 @@ mod tests {
             ))
         );
         assert!(mv.is_none() && !move_slot.is_claimed());
+    }
+
+    /// A close that the coordinator takes while robot_stop's fleet hold
+    /// holds the robot ends cancelled for the hold's reason: no move starts,
+    /// and the close frees its gripper. The same close taken once the stack
+    /// reads clear starts.
+    #[tokio::test]
+    async fn a_close_taken_while_the_fleet_hold_holds_the_robot_ends_before_it_starts() {
+        let (move_slot, claim) = claimed_move_slot();
+        let (queue, mut goals) = mpsc::channel(1);
+        let (goal, mut ends, _cancelled) = left_close(claim);
+        queue.try_send(goal).expect("queue the close");
+        let mut mv = None;
+        let now = Instant::now();
+
+        service_gripper_move(
+            &mut mv,
+            &mut goals,
+            &move_slot,
+            CommandedOpening::idle(1.0),
+            fresh(1.0),
+            Admission::Live,
+            &listed_gate(Some(HALTED_BY)),
+            now,
+        )
+        .await;
+        assert_eq!(
+            ends.try_recv(),
+            Ok(Outcome::Cancelled(
+                "the stack is halted by mcp_inst until peppy fleet clear-halt".to_string()
+            ))
+        );
+        assert!(mv.is_none() && !move_slot.is_claimed());
+
+        let claim = move_slot.claim().expect("the gripper is free");
+        let (goal, _ends, _cancelled) = left_close(claim);
+        queue.try_send(goal).expect("queue the close");
+        service_gripper_move(
+            &mut mv,
+            &mut goals,
+            &move_slot,
+            CommandedOpening::idle(1.0),
+            fresh(1.0),
+            Admission::Live,
+            &clear_gate(),
+            now + ms(10),
+        )
+        .await;
+        assert!(mv.is_some(), "the close starts");
     }
 
     /// The robot stop ends a close that waits on its queue cancelled, for
@@ -1381,6 +1442,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             fresh(1.0),
             Admission::Stale,
+            &clear_gate(),
             start,
         )
         .await;
@@ -1413,6 +1475,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             fresh(1.0),
             Admission::Live,
+            &clear_gate(),
             start + ms(10),
         )
         .await;

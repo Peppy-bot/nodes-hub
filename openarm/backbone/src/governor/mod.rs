@@ -3718,7 +3718,7 @@ max={} us | over budget {over}/{}",
     #[hegel::test(test_cases = 12, seed = Some(2))]
     fn a_stream_holds_the_linear_cap_and_the_velocity_limits(tc: hegel::TestCase) {
         use crate::planner::{PlanConfig, Planner};
-        use crate::test_support::{claimed_move_slot, plan_config};
+        use crate::test_support::{claimed_move_slot, clear_gate, plan_config};
         use crate::upstream::Upstream;
         use srs_model::JointVec;
         use tokio::sync::mpsc;
@@ -3769,6 +3769,7 @@ max={} us | over budget {over}/{}",
                 Some(command),
                 &mut goals,
                 &move_slot,
+                &clear_gate(),
                 t0 + period * k,
             ));
             let mut candidate = held;
@@ -3809,7 +3810,7 @@ max={} us | over budget {over}/{}",
     #[test]
     fn a_teleop_stream_through_the_straight_arm_steps_within_the_velocity_limits() {
         use crate::planner::{PlanConfig, Planner};
-        use crate::test_support::{claimed_move_slot, plan_config};
+        use crate::test_support::{claimed_move_slot, clear_gate, plan_config};
         use crate::upstream::Upstream;
         use srs_model::chain_kinematics::{PRECISION_M, pose_miss};
         use srs_model::{ELBOW, JointVec};
@@ -3866,6 +3867,7 @@ max={} us | over budget {over}/{}",
                         Some(command),
                         &mut goals,
                         &move_slot,
+                        &clear_gate(),
                         now,
                     ));
                     let mut candidate = held;

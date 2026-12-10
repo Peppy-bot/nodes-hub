@@ -33,8 +33,9 @@ pub enum FailureKind {
     /// stood when the goal was taken, or still moves after the path's last
     /// judgment.
     PreconditionFailed,
-    /// The follower of a limb delivers no fresh state: before its first
-    /// state, or after it stopped reporting.
+    /// The follower of a limb delivers no fresh state, before its first
+    /// state or after it stopped reporting; or the backbone has no fleet
+    /// listing, and robot_stop's fleet hold holds the robot.
     ResourceUnavailable,
     /// The move cannot go on, and no other kind says why.
     AttemptFailed,
@@ -42,6 +43,8 @@ pub enum FailureKind {
     Timeout,
     /// A leader streams a limb of the goal.
     LeaderStreaming,
+    /// The stack is halted: robot_stop's fleet hold holds the robot.
+    Halted,
 }
 
 /// Why a move is refused or failed.
@@ -125,6 +128,7 @@ control_core::member_failure_kinds!(
         AttemptFailed,
         Timeout,
         LeaderStreaming,
+        Halted,
     } => execute_joint_path::FailureKind,
         move_arm::FailureKind,
         move_to_ready::FailureKind,
@@ -153,6 +157,7 @@ mod tests {
             (FailureKind::AttemptFailed, "attempt_failed"),
             (FailureKind::Timeout, "timeout"),
             (FailureKind::LeaderStreaming, "leader_streaming"),
+            (FailureKind::Halted, "halted"),
         ];
         for (kind, name) in kinds {
             let members = [

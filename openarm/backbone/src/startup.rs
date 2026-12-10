@@ -1,6 +1,7 @@
-//! Bringup gate: the backbone waits for the launcher-bound robot_initializer
-//! before exposing actions or streaming, so it never commands an arm whose
-//! driver has not finished coming up.
+//! Bringup gate: before it exposes actions or streams, the backbone waits for
+//! the launcher-bound robot_initializer, so it never commands an arm whose
+//! driver has not finished coming up, and for its first fleet listing, so it
+//! moves no limb before it reads whether the stack is halted.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,6 +10,8 @@ use control_core::asking::ask_until_ready;
 use peppygen::NodeRunner;
 use peppygen::consumed_services::robot_init::is_ready as robot_init_is_ready;
 use tracing::info;
+
+use crate::fleet::FleetHold;
 
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,4 +39,17 @@ pub async fn wait_until_ready(runner: &Arc<NodeRunner>) -> bool {
         info!("robot_initializer reported ready");
     }
     ready
+}
+
+/// Wait until the fleet that `fleet_hold` follows gives its first listing, so
+/// the backbone serves nothing before it; false once the node is cancelled
+/// first.
+pub async fn wait_for_the_fleet(runner: &Arc<NodeRunner>, fleet_hold: &FleetHold) -> bool {
+    tokio::select! {
+        () = runner.cancellation_token().cancelled() => false,
+        () = fleet_hold.first_listing() => {
+            info!("the fleet listed");
+            true
+        }
+    }
 }

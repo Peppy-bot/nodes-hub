@@ -47,34 +47,42 @@ fingers identically.
    silent; the first delivery back re-anchors the setpoint on the measured
    pose, so a restarted follower is never handed the drift it accumulated
    while nobody could see the arm.
-4. **Serve the requests** (`admit_and_serve`) - the stop, the plan checks,
+4. **Follow the fleet hold** (`follow_the_hold`) - at the start of the
+   fleet hold ([The fleet hold](#the-fleet-hold)) every planned move in
+   flight ends, as at a stop, for the hold's reason, and each arm that runs
+   no move holds where it stands; at its end every streamed command is
+   wiped, so the limbs follow what their leaders stream from then on.
+5. **Serve the requests** (`admit_and_serve`) - the stop, the plan checks,
    the grasp measurements and the starts of `execute_joint_path` paths queued
    since the last tick, after the followers are admitted: a plan check, or a
    path that starts, on the tick an arm's follower recovers plans from the
    arm's re-anchored setpoint, where the arm stands, as a `move_arm` goal its
    planner takes that tick does. Each path that starts is handed to its
    judgment, and the shares of each path whose judgment came resume.
-5. **Advance the arms** - each planner turns its inputs (streamed command or an
-   in-flight move) into a rate-limited candidate, and hands out the arm's
+6. **Advance the arms** - each planner turns its inputs (streamed command,
+   which the fleet hold drops, or an in-flight move) into a rate-limited
+   candidate, and hands out the arm's
    end-effector Jacobian when the target came from the operator's stream. An
    arm on an `execute_joint_path` path holds its command until the path
    plays, then proposes the next point of its path, at one pace with the
    other arm of a path of both.
-6. **Service gripper moves** - `move_gripper` goals chase through the same
+7. **Service gripper moves** - `move_gripper` goals chase through the same
    governed configuration as everything else, then hold their target until
    the jaws stand still, or the goal's settle timeout passes, after the
    planned end of the commanded travel, then report where the jaws stand.
-7. **Govern** - one `Governor::govern_along` call over the whole 16-DOF step.
+8. **Govern** - one `Governor::govern_along` call over the whole 16-DOF step.
    The arms of an `execute_joint_path` path are scaled along their step as a
    whole, and their planners play the path's clock on by the share of the
    step they got.
-8. **Publish** - governed setpoints to the follower slots, measured states
+9. **Publish** - governed setpoints to the follower slots, measured states
    relayed up the leader slots (in pose mode each arm's grasp point as
    `pose_states`, in the robot frame at the time its follower stamped the
    joints), and the proximity readout at ~20 Hz.
 
 The action handlers admit goals before the loop runs them, and refuse each
-goal with a failure kind of the limb_motion and postures contracts. A goal on
+goal with a failure kind of the limb_motion and postures contracts. While the
+fleet hold holds the robot, every goal is refused ahead of the checks of its
+limbs ([The fleet hold](#the-fleet-hold)). A goal on
 a limb whose follower delivers no fresh state, before its first state or after
 it stopped reporting, is refused with `resource_unavailable` and `no fresh
 follower state to anchor the move from` (`no fresh gripper state to anchor the
@@ -94,6 +102,40 @@ letting go is refused; a later press goes through.
 A refusal of an `execute_joint_path` goal of both arms leads with the arm's
 name (`right_arm: no fresh follower state to anchor the move from`,
 `right_arm: arm is already executing a motion`).
+
+## The fleet hold
+
+The backbone holds the robot while the stack is halted (`peppy fleet halt`)
+and while it has no fleet listing: robot_stop's fleet hold. From its setup it
+follows robot_leases' `changes` on its daemon target `fleet` into
+control_core's halt gate (`fleet.rs`); it holds no lease. Its readiness gate
+waits for the first listing too: before it, the backbone subscribes to no
+leader, streams to no limb, and serves no move and no `check_arm_move`.
+
+At the start of the hold every planned move in flight ends as at a stop,
+cancelled for `the stack is halted by <client> until peppy fleet
+clear-halt`, or for `the backbone has no fleet listing: it holds the robot
+until the daemon answers`. Each arm holds where it stands: an arm whose move
+ended as after a cancel, and an arm that runs no move, such as one a leader
+streams, at the joints it measures. Each gripper keeps the opening it was
+last commanded, so jaws that closed on an object keep their grip. While the
+hold lasts, the loop follows no leader, and a goal that it takes ends
+cancelled for the hold's reason. The loop acts on the starts and ends of the
+hold from its first tick on.
+
+Each goal is refused, and `check_arm_move` gives an error reply, ahead of
+every check of its limbs: with `halted` and the halt's reason while the
+stack is halted, and with `resource_unavailable` and the no-listing reason
+while the backbone has no listing. Before it refuses one with `halted`, the
+backbone asks the daemon (`check_move`, on the robot of its own instance), and
+an answer that reads the stack clear counts as the newest reading of the
+fleet: a goal sent after a clear that the follow has not given yet runs to its
+end. A check that gets no answer keeps the refusal.
+
+When a follow of `changes` ends, the hold starts for want of a listing, and
+the backbone follows again a second later; each follow starts at its listing.
+At the end of the hold the backbone wipes every streamed command, then
+follows its leaders and takes goals again at once, under the stream limits.
 
 ## The governed pipeline
 
@@ -158,7 +200,7 @@ field pose.
 
 ## Actions
 
-| Action | Goal | Refused when (`rejected`, `leader_streaming`, `precondition_failed` for a busy arm) |
+| Action | Goal | Refused when (`rejected`, `leader_streaming`, `precondition_failed` for a busy arm; every goal also while the fleet hold holds the robot) |
 |---|---|---|
 | `move_arm_joints` | `arm_name`, 7 joint positions (rad), `duration_s`, `settle_tolerances_rad` (one per joint), `settle_timeout_s`, `contact_gap_m` (the limb_motion contract) | non-finite, a duration or timeout outside 0 to 60 s, a joint more than 0.001 rad outside its limits (one closer runs at the limit), a tolerance that is not positive or not one per joint, a negative contact gap, a leader streaming the arm, the arm busy |
 | `execute_joint_path` | `arms` (one arm or both, each once), each with its `arm_name`, one or more `waypoints` of 7 joint positions (rad), `expected_start_joint_positions` (empty, or 7 joint positions) and `settle_tolerances_rad` (one per joint); `duration_s`, `settle_timeout_s`, `contact_gap_m` (the limb_motion contract) | an unknown or repeated arm name, no waypoint, arms with different numbers of waypoints, an array that does not hold 7 values, a non-finite value, a waypoint joint more than 0.001 rad outside its arm's joint limits (one closer runs at the limit), a tolerance that is not positive, a duration or timeout outside 0 to 60 s, a negative contact gap, a leader streaming a named arm, a named arm busy |
@@ -525,12 +567,15 @@ setpoint, without moving: `reachable` and the time the move would take, or
 planned: ...`), with the same validation and the same planner as the goal. A
 request the goal would refuse gets an error reply of the same kind and words:
 `rejected` for a value the goal does not take, the failure kind of the lookup
-for a target the tree cannot place, `resource_unavailable`,
-`leader_streaming`, and `precondition_failed` while the arm executes a move.
+for a target the tree cannot place, `halted` while the stack is halted,
+`resource_unavailable` while the backbone has no fleet listing or the arm's
+follower no fresh state, `leader_streaming`, and `precondition_failed` while
+the arm executes a move.
 It checks no collision with the robot or the room.
 
 Both are answered by the coordinator on the tick after the request, so
-they wait behind the readiness gate with the moves; a stop during the seed
+they wait behind the readiness gate and the first fleet listing with the
+moves; a stop during the seed
 wait stops nothing and a check then gets an error reply with
 `resource_unavailable`, as a goal fails then.
 
@@ -661,7 +706,8 @@ The robot's own body is not checked for hiding a point from the camera.
 | `main.rs` | tracing, then the node runtime running `setup`, and the exit with the fault that ended the node | all node logic lives in the library, so the integration tests boot the same entry point |
 | `node.rs` | bringup: params in `setup`, then, once the robot's initializer names the model, models, channels, task supervision | first task exit is fatal; the daemon restarts a clean process |
 | `identity.rs` | the model the robot's initializer names, held to this backbone's arms, then the digest of the description it serves, held to the one this backbone was built with | the backbone runs only a model it drives, from the description it was built with |
-| `startup.rs` | the robot_initializer gate | nothing streams before the robot is ready |
+| `startup.rs` | the robot_initializer gate, and the wait for the first fleet listing | nothing streams before the robot is ready and the backbone reads the fleet |
+| `fleet.rs` | the follow of robot_leases' `changes` into control_core's halt gate, the `check_move` that confirms a halt before a goal is refused for it, and the changes of the fleet hold that the coordinator acts on | the gate is control_core's, shared with every backbone; the node owns its follow and its calls |
 | `streams.rs` | every subscription + parse-at-the-boundary types (`GripperCommand`, `ArmState`, `GripperState`) | one receive policy (`subscribe_pair` + `accept`); a malformed message is dropped with a reason, never driven |
 | `upstream.rs` | `UpstreamMode` (which upstream slot kind is followed) + `Upstream` (the parsed joint or pose command) | one command authority per arm is unrepresentable, not checked per tick |
 | `publish.rs` | every publisher (`Publishers`), one stamp/build/publish/log path | peppy vocabulary: a publisher on a slot; "wire" means the transport encoding only |
@@ -699,6 +745,10 @@ initializer answers. A model whose arms are not `left_arm` and `right_arm` of
 seven joints, each with its gripper, ends the node with an error that names the
 served model and the models of this shape, as does an initializer that serves
 another build of the model's description.
+
+The daemon target `fleet` of robot_leases takes no scope: the backbone calls
+`changes` and `check_move` alone, which answer every client
+([The fleet hold](#the-fleet-hold)).
 
 The `other_transforms` link takes one or more publishers of `transforms`: bind it to the
 robot's initializer and, where the robot has one, to the base. The backbone

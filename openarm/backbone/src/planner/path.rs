@@ -1165,7 +1165,7 @@ mod tests {
     use crate::planner::Tick;
     use crate::test_support::{
         ARMS_WOULD_MEET, BOTH_HELD, NO_STOP, OpenGuard, Refusing, claimed, claimed_move_slot,
-        distance_to_segment, measured_at_setpoints, path_goal_through, plan_config,
+        clear_gate, distance_to_segment, measured_at_setpoints, path_goal_through, plan_config,
         planner_holding, share_reply, standing_at, test_guard, test_settle,
     };
     use control_core::move_slot::{MoveSlot, SlotRelease};
@@ -1250,6 +1250,7 @@ mod tests {
                         None,
                         &mut goals,
                         &move_slot,
+                        &clear_gate(),
                         now,
                     )
                     .await,
@@ -2258,6 +2259,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                &clear_gate(),
                 Instant::now(),
             )
             .await;
@@ -2497,6 +2499,7 @@ mod tests {
                 None,
                 &mut goals,
                 &MoveSlot::default(),
+                &clear_gate(),
                 at,
             )
             .await

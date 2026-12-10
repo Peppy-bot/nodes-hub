@@ -24,6 +24,7 @@ mod arm_order;
 mod clock;
 mod coordinator;
 mod failure;
+mod fleet;
 mod follow;
 mod governor;
 mod gripper_move;

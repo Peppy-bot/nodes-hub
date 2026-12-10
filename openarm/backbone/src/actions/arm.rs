@@ -5,9 +5,11 @@
 //! joint limits for joint moves), refusing a value it does not take with
 //! `rejected`; a Cartesian goal or check then has its target placed in the
 //! robot frame by the robot's tree ([`Placer`]), refused with the failure of
-//! the lookup when the tree cannot place it. Each refuses it while the arm's
-//! follower delivers no fresh state or a leader streams the arm
-//! ([`admit_limb`]); a move claims the target arm's move slot, then hands
+//! the lookup when the tree cannot place it. Each refuses it while robot_stop's
+//! fleet hold holds the robot, as the daemon confirms it
+//! ([`FleetHold::confirmed`]), and while the arm's follower delivers no fresh
+//! state or a leader streams the arm ([`admit_limb`]); a move claims the
+//! target arm's move slot, then hands
 //! the accepted goal, its target as placed, to that arm's planner over its
 //! goal channel. The planner runs the motion - governed against the other
 //! arm - settles it, ends the goal, and releases the move slot at the
@@ -39,11 +41,12 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
 use crate::actions::{
-    ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, admit_limb, check_limb_free,
-    contact_gap_from_wire,
+    ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, admit_limb, check_fleet_hold,
+    check_limb_free, contact_gap_from_wire,
 };
 use crate::coordinator::CoordinatorRequest;
 use crate::failure::{Failure, FailureKind, TargetFailure};
+use crate::fleet::FleetHold;
 use crate::planner::{ArmMoveRequest, Goal, JointReply, PlanCheck};
 use crate::settle::{ContactGap, PoseTolerance, Settle};
 use crate::streams::LeaderActivity;
@@ -216,6 +219,7 @@ fn joint_move_request(
 /// when the move ends.
 pub async fn run_move_arm_joints(
     runner: Arc<NodeRunner>,
+    fleet: FleetHold,
     goal_txs: PerArm<mpsc::Sender<Goal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
@@ -231,8 +235,13 @@ pub async fn run_move_arm_joints(
                     .map_err(|reason| Failure::new(FailureKind::Rejected, reason))
                     .and_then(|request| {
                         let arm = request.arm;
-                        let move_slot =
-                            admit_limb(&fresh[arm], &activity[arm], &move_slots[arm], &ARM_WORDS)?;
+                        let move_slot = admit_limb(
+                            &fleet.confirmed(&runner),
+                            &fresh[arm],
+                            &activity[arm],
+                            &move_slots[arm],
+                            &ARM_WORDS,
+                        )?;
                         Ok((request, move_slot))
                     });
                 Ok(match admitted {
@@ -272,6 +281,7 @@ pub async fn run_move_arm_joints(
 /// release of its claim.
 pub async fn run_move_arm(
     runner: Arc<NodeRunner>,
+    fleet: FleetHold,
     placer: Arc<Placer>,
     goal_txs: PerArm<mpsc::Sender<Goal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
@@ -285,8 +295,13 @@ pub async fn run_move_arm(
             .handle_goal_next_request(|req| {
                 let admitted = move_arm_goal(&placer, &req.data).and_then(|goal| {
                     let arm = goal.request.arm;
-                    let move_slot =
-                        admit_limb(&fresh[arm], &activity[arm], &move_slots[arm], &ARM_WORDS)?;
+                    let move_slot = admit_limb(
+                        &fleet.confirmed(&runner),
+                        &fresh[arm],
+                        &activity[arm],
+                        &move_slots[arm],
+                        &ARM_WORDS,
+                    )?;
                     Ok((goal, move_slot))
                 });
                 Ok(match admitted {
@@ -328,7 +343,8 @@ pub async fn run_move_arm(
 
 /// Expose `check_arm_move`: validate its fields as `move_arm` does,
 /// give an error reply where `move_arm` refuses (a value it does not take,
-/// no fresh follower state, a streaming leader, the arm busy), then ask the
+/// the fleet hold, no fresh follower state, a streaming leader, the arm
+/// busy), then ask the
 /// coordinator, which asks the arm's planner for a plan from the held
 /// setpoint and moves nothing. The answer is whether a plan exists: the time
 /// the move would take, or the words of the `move_arm` failure. A coordinator
@@ -336,6 +352,7 @@ pub async fn run_move_arm(
 pub async fn run_check_arm_move(
     runner: Arc<NodeRunner>,
     token: CancellationToken,
+    fleet: FleetHold,
     placer: Arc<Placer>,
     requests: mpsc::Sender<CoordinatorRequest>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
@@ -343,7 +360,10 @@ pub async fn run_check_arm_move(
 ) {
     serving::serve("check_arm_move", token.cancelled(), || {
         check_arm_move::handle_requests(&runner, |req| {
-            check_plan(&placer, &requests, &fresh, &activity, &req.data).map_err(|f| {
+            check_plan(
+                &runner, &fleet, &placer, &requests, &fresh, &activity, &req.data,
+            )
+            .map_err(|f| {
                 let (kind, message) = f.for_member(check_arm_move::FailureKind::parse);
                 check_arm_move::Failure::new(kind, message)
             })
@@ -355,6 +375,8 @@ pub async fn run_check_arm_move(
 /// The answer to one plan check, or the refusal a `move_arm` goal with these
 /// fields would get.
 fn check_plan(
+    runner: &NodeRunner,
+    fleet: &FleetHold,
     placer: &Placer,
     requests: &mpsc::Sender<CoordinatorRequest>,
     fresh: &PerArm<Arc<AtomicBool>, ARMS>,
@@ -369,6 +391,7 @@ fn check_plan(
     };
     let request = placed_request(placer, arm_move_fields(&d.arm_name, target, d.duration_s)?)?;
     let arm = request.arm;
+    check_fleet_hold(&fleet.confirmed(runner))?;
     check_limb_free(
         fresh[arm].load(Ordering::Acquire),
         activity[arm].streaming(),

@@ -1,10 +1,10 @@
-//! Node composition: setup parses every parameter and serves the limb names, then,
-//! once the robot's initializer names the model, the node builds the arm models and
-//! the self-collision governor from its description, wires the channels, and spawns
-//! the services answered from bringup (workspace) plus the
-//! readiness-gated coordination loop, every action handler and every stream
-//! listener. All motion and stream logic lives in the sibling modules; this is only
-//! the assembly.
+//! Node composition: setup parses every parameter, serves the limb names and
+//! follows the fleet, then, once the robot's initializer names the model, the node
+//! builds the arm models and the self-collision governor from its description, wires
+//! the channels, and spawns the services answered from bringup (workspace) plus the
+//! coordination loop, every action handler and every stream listener, gated on the
+//! robot's readiness and on the first fleet listing. All motion and stream logic
+//! lives in the sibling modules; this is only the assembly.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,7 @@ use workspace_core::surface_block::ArmBodies;
 use crate::actions;
 use crate::clock;
 use crate::coordinator::{self, ArmChannels};
+use crate::fleet::{self, FleetHold, HoldChange};
 use crate::follow::follow_tree;
 use crate::governor;
 use crate::identity;
@@ -300,10 +301,11 @@ impl Launch {
 
 /// The node's entry point, in the shape `NodeBuilder::run` (and the test harness) take
 /// once `fault` is bound: parse every parameter, serve the limb names, follow the
-/// robot's tree, and, on a task of its own, ask the robot's initializer for the model
-/// and run the node for it. The initializer may start after this node, so `setup`
-/// returns without its answer, and a robot this node cannot run raises `fault`, as
-/// does the end of a simulation clock's ticks.
+/// robot's tree, follow the fleet on a task of its own ([`fleet::follow`]), and, on
+/// another, ask the robot's initializer for the model and run the node for it. The
+/// initializer may start after this node, and the daemon may list the fleet after it,
+/// so `setup` returns without either answer, and a robot this node cannot run raises
+/// `fault`, as does the end of a simulation clock's ticks.
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     let launch = Launch::parse(&params)?;
     // Pairing timestamps read this instance's bound clock, so setpoint
@@ -330,8 +332,23 @@ pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Faul
         info!("no governor_control producer bound; the launch-time band stands");
     }
     serve_limb_names(&node_runner);
+    let (fleet_hold, hold_changes) = FleetHold::new();
     let token = node_runner.cancellation_token().clone();
-    let run = run_once_identified(node_runner, launch, tree, fault.clone());
+    let following = fleet::follow(node_runner.clone(), fleet_hold.clone());
+    tokio::spawn(
+        fault
+            .clone()
+            .raise_on_panic("the follow of the fleet", following, move || token.cancel()),
+    );
+    let token = node_runner.cancellation_token().clone();
+    let run = run_once_identified(
+        node_runner,
+        launch,
+        tree,
+        fleet_hold,
+        hold_changes,
+        fault.clone(),
+    );
     tokio::spawn(
         fault.raise_on_panic("the start for the robot's model", run, move || {
             token.cancel()
@@ -368,13 +385,15 @@ async fn run_once_identified(
     node_runner: Arc<NodeRunner>,
     launch: Launch,
     tree: Arc<RobotTree>,
+    fleet_hold: FleetHold,
+    hold_changes: mpsc::UnboundedReceiver<HoldChange>,
     fault: Fault,
 ) {
     let Some(identified) = identity::identify(&node_runner).await else {
         return;
     };
     let ran = match identified {
-        Ok(driven) => run(&node_runner, launch, tree, driven),
+        Ok(driven) => run(&node_runner, launch, tree, fleet_hold, hold_changes, driven),
         Err(refusal) => Err(refusal),
     };
     if let Err(refusal) = ran {
@@ -384,13 +403,17 @@ async fn run_once_identified(
 }
 
 /// Builds the arm models and the governor from the description of `driven`, wires the
-/// channels, and spawns the services answered from bringup plus the readiness-gated
-/// coordination loop, every action handler and every stream listener. Every command is
-/// placed by `tree` in the robot frame, the root link of the description.
+/// channels, and spawns the services answered from bringup plus the coordination
+/// loop, every action handler and every stream listener, gated on the robot's
+/// readiness and on the first listing of the fleet that `fleet_hold` follows; the
+/// loop acts on `hold_changes`. Every command is placed by `tree` in the robot frame,
+/// the root link of the description.
 fn run(
     node_runner: &Arc<NodeRunner>,
     launch: Launch,
     tree: Arc<RobotTree>,
+    fleet_hold: FleetHold,
+    hold_changes: mpsc::UnboundedReceiver<HoldChange>,
     driven: Driven<ARM_DOF, ARMS>,
 ) -> NodeResult {
     let Launch {
@@ -553,6 +576,7 @@ fn run(
             gripper_move_slot: gripper_move_slots[arm].clone(),
             fresh: fresh[arm].clone(),
             gripper_fresh: gripper_fresh[arm].clone(),
+            fleet_hold: fleet_hold.gate().clone(),
         };
         ((goal_tx, gripper_goal_tx), channels)
     })
@@ -568,12 +592,15 @@ fn run(
         placer.clone(),
     );
 
-    // Gate exposing actions + streaming on the robot being ready, on a task of
-    // its own.
+    // Gate exposing actions + streaming on the robot being ready and on the
+    // first fleet listing, on a task of its own.
     let runner = node_runner.clone();
     let token = node_runner.cancellation_token().clone();
     tokio::spawn(async move {
         if !startup::wait_until_ready(&runner).await {
+            return;
+        }
+        if !startup::wait_for_the_fleet(&runner, &fleet_hold).await {
             return;
         }
 
@@ -591,6 +618,7 @@ fn run(
             config_rx,
             joint_transforms,
             tree,
+            hold_changes,
             coordinator::RunConfig {
                 cycle_period,
                 stale_limit,
@@ -602,6 +630,7 @@ fn run(
         ));
         set.spawn(actions::arm::run_move_arm_joints(
             runner.clone(),
+            fleet_hold.clone(),
             goal_txs.clone(),
             move_slots.clone(),
             fresh.clone(),
@@ -610,6 +639,7 @@ fn run(
         ));
         set.spawn(actions::path::run_execute_joint_path(
             runner.clone(),
+            fleet_hold.clone(),
             move_slots.clone(),
             fresh.clone(),
             arm_activity.clone(),
@@ -618,6 +648,7 @@ fn run(
         ));
         set.spawn(actions::arm::run_move_arm(
             runner.clone(),
+            fleet_hold.clone(),
             placer.clone(),
             goal_txs.clone(),
             move_slots.clone(),
@@ -639,6 +670,7 @@ fn run(
         };
         set.spawn(actions::postures::run_move_to_ready(
             runner.clone(),
+            fleet_hold.clone(),
             posture_arms.clone(),
             ready,
             fresh.clone(),
@@ -648,6 +680,7 @@ fn run(
         ));
         set.spawn(actions::postures::run_move_to_home(
             runner.clone(),
+            fleet_hold.clone(),
             posture_arms,
             home,
             fresh.clone(),
@@ -657,6 +690,7 @@ fn run(
         ));
         set.spawn(actions::gripper::run_move_gripper(
             runner.clone(),
+            fleet_hold.clone(),
             gripper_goal_txs,
             gripper_move_slots,
             gripper_fresh.clone(),
@@ -676,6 +710,7 @@ fn run(
             actions::arm::run_check_arm_move(
                 runner.clone(),
                 token.clone(),
+                fleet_hold,
                 placer.clone(),
                 request_tx,
                 fresh.clone(),

@@ -27,6 +27,7 @@ use peppygen::exposed_actions::limb_motion::{move_arm, move_arm_joints};
 
 use control_core::chase::{chase_along, chase_step};
 use control_core::geometry::pose_arrays;
+use control_core::halt::HaltGate;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use control_core::positive_finite::PositiveFinite;
@@ -41,6 +42,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
+use crate::fleet::ended_at_take;
 use crate::governor::{HandBasis, PathArms};
 use crate::publish::clock_now;
 use crate::robot::LIMBS;
@@ -612,6 +614,17 @@ impl Planner {
         ));
     }
 
+    /// Leave an arm that runs no move where it stands, at the joints
+    /// `measured` gives ([`Planner::hold_where_it_stands`]): the start of
+    /// robot_stop's fleet hold, for an arm a leader may have streamed. An arm
+    /// that runs a move keeps its command until the end of its move decides
+    /// it, and an arm with no fresh measurement keeps its command.
+    pub fn hold_unless_moving(&mut self, measured: &Measurement) {
+        if let (Mode::Follow, Ok(stood)) = (&self.mode, measured) {
+            self.hold_where_it_stands(stood.positions);
+        }
+    }
+
     /// This tick's step of the hold under way, if one is: toward where the
     /// arm stood, until the command stands there or the hold's steps ran out.
     fn hold_step(&mut self) -> Option<Advance> {
@@ -670,8 +683,10 @@ impl Planner {
     /// Produce this tick's candidate setpoint: admit a pending goal, advance the
     /// active mode to a joint target, then chase it under the velocity limits.
     /// A pending goal that a stop came before, after its admission
-    /// ([`MoveSlot::take_stop`]), does not start: it ends cancelled for the
-    /// stop's reason, reporting `measured`, and frees its move slot.
+    /// ([`MoveSlot::take_stop`]), or that the planner takes while
+    /// robot_stop's fleet hold, `fleet_hold`, holds the robot, does not start:
+    /// it ends cancelled for the stop's reason or the hold's, reporting
+    /// `measured`, and frees its move slot.
     ///
     /// A streamed tick also carries the end-effector Jacobians of its step: the
     /// governor's EE-speed limiter caps a streamed hand, and this is the one place
@@ -683,12 +698,13 @@ impl Planner {
         command: Option<Upstream>,
         goals: &mut mpsc::Receiver<Goal>,
         move_slot: &MoveSlot,
+        fleet_hold: &HaltGate,
         now: Instant,
     ) -> Tick {
         let mut mode = std::mem::replace(&mut self.mode, Mode::Follow);
         // Drain fully: every queued goal is answered, never left parked.
         while let Ok(goal) = goals.try_recv() {
-            if let Some(reason) = move_slot.take_stop() {
+            if let Some(reason) = ended_at_take(move_slot, fleet_hold) {
                 goal.stop(&reason, Ok(measured), self).await;
             } else if matches!(mode, Mode::Follow) {
                 mode = self.start_goal(goal, now).await;
@@ -1242,7 +1258,7 @@ mod tests {
 
     use crate::robot::ARMS;
     use crate::test_support::{
-        LEFT, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, claimed_move_slot, plan_config,
+        LEFT, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, claimed_move_slot, clear_gate, plan_config,
         planner_holding, postures, standing_at,
     };
 
@@ -1301,6 +1317,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                &clear_gate(),
                 now,
             )
             .await;
@@ -1338,7 +1355,14 @@ mod tests {
             .expect("queue the goal");
         let now = Instant::now();
         let tick = planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                &clear_gate(),
+                now,
+            )
             .await;
         let outcome = done_rx.recv().await.expect("the stopped goal reports");
         assert_eq!(outcome, Outcome::Cancelled("stopped: operator".to_string()));
@@ -1361,7 +1385,14 @@ mod tests {
             .expect("queue the goal");
         let start = Instant::now();
         planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, start)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                &clear_gate(),
+                start,
+            )
             .await;
         assert!(move_slot.is_claimed(), "move in flight holds the slot");
 
@@ -1395,7 +1426,14 @@ mod tests {
             .await
             .expect("queue the goal");
         planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                &clear_gate(),
+                now,
+            )
             .await;
         assert!(move_slot.is_claimed(), "the later goal runs");
         assert!(
@@ -1434,6 +1472,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                &clear_gate(),
                 Instant::now(),
             )
             .await;
@@ -1472,7 +1511,14 @@ mod tests {
             .expect("queue the goal");
         let now = Instant::now();
         planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                &clear_gate(),
+                now,
+            )
             .await;
         assert!(move_slot.is_claimed(), "the move is in flight");
         let Mode::JointMove(JointMove { traj, .. }) = &planner.mode else {
@@ -1481,7 +1527,14 @@ mod tests {
         let planned_end = planned_end(traj.clock());
         let settling = planned_end + POSTURE_SETTLE.timeout / 2;
         planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, settling)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                &clear_gate(),
+                settling,
+            )
             .await;
         assert!(
             done_rx.try_recv().is_err(),
@@ -1493,6 +1546,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                &clear_gate(),
                 planned_end + POSTURE_SETTLE.timeout,
             )
             .await;
@@ -1519,7 +1573,14 @@ mod tests {
             .expect("queue the goal");
         let now = Instant::now();
         let tick = planner
-            .tick(standing_at(held), None, &mut goals, &move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                &move_slot,
+                &clear_gate(),
+                now,
+            )
             .await;
         planner.commit(tick.candidate);
         let Mode::JointMove(JointMove { traj, .. }) = &planner.mode else {
@@ -1534,6 +1595,7 @@ mod tests {
                     None,
                     &mut goals,
                     &move_slot,
+                    &clear_gate(),
                     motion_start + Duration::from_millis(100 * step),
                 )
                 .await;
@@ -1547,6 +1609,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                &clear_gate(),
                 now + Duration::from_secs(3600),
             )
             .await;
@@ -1586,7 +1649,14 @@ mod tests {
             .expect("queue the goal");
         let held = planner.setpoint();
         let tick = planner
-            .tick(standing_at(held), None, &mut goals, move_slot, now)
+            .tick(
+                standing_at(held),
+                None,
+                &mut goals,
+                move_slot,
+                &clear_gate(),
+                now,
+            )
             .await;
         planner.commit(tick.candidate);
         let Mode::JointMove(JointMove { traj, .. }) = &planner.mode else {
@@ -1623,7 +1693,14 @@ mod tests {
         now: Instant,
     ) -> JointVec {
         let tick = planner
-            .tick(standing_at(measured), None, goals, move_slot, now)
+            .tick(
+                standing_at(measured),
+                None,
+                goals,
+                move_slot,
+                &clear_gate(),
+                now,
+            )
             .await;
         planner.commit(tick.candidate);
         tick.candidate
@@ -1770,6 +1847,7 @@ mod tests {
                     None,
                     &mut goals,
                     &move_slot,
+                    &clear_gate(),
                     at + cycle * k,
                 )
                 .await;
@@ -1855,6 +1933,7 @@ mod tests {
                 Some(joint_cmd(on_the_way)),
                 &mut goals,
                 &move_slot,
+                &clear_gate(),
                 at + cycle,
             )
             .await;
@@ -2154,6 +2233,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                &clear_gate(),
                 Instant::now(),
             )
             .await;
@@ -2252,6 +2332,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
+                &clear_gate(),
                 Instant::now(),
             )
             .await;
@@ -2393,7 +2474,7 @@ mod tests {
     fn a_consumed_command_holds_the_move_endpoint_until_a_newer_one() {
         // The move -> Follow handoff at the command-watch seam. While a move
         // holds the arm's move slot, the coordinator's
-        // `consume_streams_of_busy_arms` clears the arm's command watch
+        // `wipe_streams` clears the arm's command watch
         // (`send_replace(None)`) every tick, so Follow holds at the move's
         // endpoint instead of chasing the pre-move streamed target, until a
         // command that arrives after the clear. This locks the contract Follow
@@ -2522,6 +2603,7 @@ mod tests {
                 None,
                 &mut goals,
                 &MoveSlot::default(),
+                &clear_gate(),
                 Instant::now(),
             )
             .await;
@@ -2823,6 +2905,7 @@ mod tests {
                             None,
                             &mut goals,
                             &move_slot,
+                            &clear_gate(),
                             t0 + period * k,
                         )
                         .await;
