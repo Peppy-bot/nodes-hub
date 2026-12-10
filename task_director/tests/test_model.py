@@ -22,9 +22,16 @@ JPEG = image_block(np.zeros((4, 4, 3), dtype=np.uint8), 64)
 # --- resolve_provider -----------------------------------------------------------
 
 
-def test_both_openai_compatible_variables_name_that_api_even_with_an_anthropic_key():
-    provider = resolve_provider({"OPENAI_COMPATIBLE_API_BASE": f" {BASE} ", "OPENAI_COMPATIBLE_API_KEY": KEY, "ANTHROPIC_API_KEY": "other"})
+def test_both_openai_compatible_variables_name_that_api():
+    provider = resolve_provider({"OPENAI_COMPATIBLE_API_BASE": f" {BASE} ", "OPENAI_COMPATIBLE_API_KEY": KEY})
     assert (provider.name, provider.base, provider.key) == ("openai_compatible", BASE, KEY)
+
+
+def test_an_anthropic_key_wins_over_the_openai_compatible_pair():
+    # A launch can hold the pair for the router brain's models and an
+    # Anthropic key for this node, whose default model names are Anthropic's.
+    provider = resolve_provider({"OPENAI_COMPATIBLE_API_BASE": BASE, "OPENAI_COMPATIBLE_API_KEY": KEY, "ANTHROPIC_API_KEY": "other"})
+    assert (provider.name, provider.key) == ("anthropic", "other")
 
 
 @pytest.mark.parametrize("environ", [{"OPENAI_COMPATIBLE_API_BASE": BASE}, {"OPENAI_COMPATIBLE_API_KEY": KEY, "ANTHROPIC_API_KEY": KEY}])

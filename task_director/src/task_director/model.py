@@ -5,11 +5,13 @@ Director's conversation (system text, messages in the Anthropic Messages shape,
 tool definitions) into one model turn and reports what it cost.
 
 `resolve_provider` reads the node's own environment, and nothing else, once:
+with ANTHROPIC_API_KEY set, every model runs on the Anthropic Messages API
+(`AnthropicModel`), the API that the default model names belong to; else,
 with OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY set, every model
 runs through that OpenAI-compatible API under its own name
-(`openai_compatible.OpenAICompatibleModel`); one of the two alone is an error
-that names both; else, with ANTHROPIC_API_KEY set, every model runs on the
-Anthropic Messages API (`AnthropicModel`); else there is no provider. The
+(`openai_compatible.OpenAICompatibleModel`); else there is no provider. One of
+the two OpenAI-compatible variables alone is an error that names both, with
+or without an Anthropic key, so a half-set pair never goes unnoticed. The
 `Provider` holds the key: no key or base address is logged, in a message or in
 a repr.
 """
@@ -221,15 +223,15 @@ def resolve_provider(environ: Mapping[str, str]) -> Provider | None:
     https:// address with a host."""
     base = environ.get(API_BASE_VARIABLE, "").strip()
     key = environ.get(API_KEY_VARIABLE, "").strip()
-    if base or key:
-        if not (base and key):
-            raise ModelError(f"{API_BASE_VARIABLE} and {API_KEY_VARIABLE} go together: set both, or neither")
-        if not _is_http_address(base):
-            raise ModelError(f"{API_BASE_VARIABLE} must be an http:// or https:// address with a host, such as http://localhost:11434/v1")
-        return Provider(OPENAI_COMPATIBLE, key, base)
+    if (base or key) and not (base and key):
+        raise ModelError(f"{API_BASE_VARIABLE} and {API_KEY_VARIABLE} go together: set both, or neither")
+    if base and not _is_http_address(base):
+        raise ModelError(f"{API_BASE_VARIABLE} must be an http:// or https:// address with a host, such as http://localhost:11434/v1")
     anthropic_key = environ.get(ANTHROPIC_KEY_VARIABLE, "").strip()
     if anthropic_key:
         return Provider(ANTHROPIC, anthropic_key)
+    if base:
+        return Provider(OPENAI_COMPATIBLE, key, base)
     return None
 
 
