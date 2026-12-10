@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 import uuid
@@ -48,6 +49,8 @@ from .fleet import Fleet, Refused
 from .gateway import OPERATIONS
 from .model import NO_PROVIDER, ModelClient, ModelTurn, Provider, Usage
 from .sandbox.host import CellResult, WorkerHost
+
+log = logging.getLogger(__name__)
 
 BRAIN_BACKEND_SETTINGS = ("on", "off")
 DEFAULT_BRAIN_BACKEND_REASON = "the task's options turned it off (brain_backend off)"
@@ -734,11 +737,25 @@ class TaskRun:
         except Refused as refusal:
             self.lease_record["refusal"] = {"kind": refusal.kind, "message": refusal.message}
             self.events.emit("lease_refused", robot=self.spec.robot, name=self.lease_name, failure_kind=refusal.kind, message=refusal.message)
+            if refusal.kind == "unanswered":
+                await self._release_unanswered_take()
             raise TaskRefused(f"the daemon refused the lease of robot {self.spec.robot}: {refusal.kind}: {refusal.message}") from None
         self._lease_held = True
         self.lease_record["acquired"] = True
         self.events.emit("lease_acquired", robot=self.spec.robot, name=self.lease_name)
         self._unwatch_lease = self.fleet.watch(self.spec.robot, self.lease_name, self._on_lease_lost)
+
+    async def _release_unanswered_take(self) -> None:
+        """The daemon may have recorded a take that it did not answer: give
+        the lease back, best effort. `not_leased` says it did not record it."""
+        try:
+            released, why = await self.fleet.release(self.spec.robot)
+        except Exception as error:  # the record must say why
+            released, why = False, f"{type(error).__name__}: {error}"
+        self.lease_record["released"] = released
+        self.events.emit("lease_released", robot=self.spec.robot, name=self.lease_name, released=released, reason=why)
+        if not released and not why.startswith("not_leased"):
+            log.warning("task %s: the release after an unanswered take of robot %s failed: %s", self.task_id, self.spec.robot, why)
 
     def _on_lease_lost(self, reason: str) -> None:
         """The lease ended under the running task, or the stack halted: stop

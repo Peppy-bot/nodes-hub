@@ -10,6 +10,7 @@ import json
 import pytest
 from brainlib.errors import FAILED, UNAVAILABLE, RobotError
 from fakes import FakeFleet, FakeGateway, FakeProvider, Scripted, opener
+from task_director.fleet import Refused
 from task_director.runner import TaskOptions, TaskRun, TaskSpec
 
 FINISH = [("finish", {"outcome": "success", "summary": "done", "evidence": "chest capture"})]
@@ -232,3 +233,32 @@ async def test_motion_locked_at_the_end_stops_the_robot_before_the_release(tmp_p
     assert kinds.index("stopped") < kinds.index("lease_released")
     assert event(run, "stopped")["arms_still"] is False
     assert fleet.held == {}
+
+
+class UnansweredTakeFleet(FakeFleet):
+    """A daemon that records the take but whose answer is lost
+    (`recorded`), or that never saw it."""
+
+    def __init__(self, recorded: bool):
+        super().__init__()
+        self.recorded = recorded
+
+    async def take(self, robot, name):
+        self.calls.append(("take", robot, name))
+        if self.recorded:
+            self.held[robot] = name
+        raise Refused("unanswered", f"the daemon did not answer the take of robot {robot}: TimeoutError()")
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_an_unanswered_take_releases_the_lease_best_effort(tmp_path, recorded):
+    fleet = UnansweredTakeFleet(recorded)
+    run, model, gateway, _ = make_run(tmp_path, [FINISH], fleet=fleet)
+    result = await run.run()
+    assert result["outcome"] == "refused" and "unanswered" in result["reason"]
+    assert fleet.calls == [("take", "alpha", f"task {run.task_id}"), ("release", "alpha")]
+    assert fleet.held == {} and model.seen == [] and not gateway.stopped
+    released = event(run, "lease_released")
+    assert released["released"] is recorded
+    assert recorded or released["reason"].startswith("not_leased")
+    assert result["lease"]["acquired"] is False and result["lease"]["released"] is recorded

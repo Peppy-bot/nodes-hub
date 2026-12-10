@@ -184,7 +184,27 @@ async def test_take_release_and_their_refusals() -> None:
     assert refused.value.kind == "unanswered"
     assert await fleet.release("alpha") == (True, "")
     daemon.answers["release"] = Failure("not_leased", "the node holds no lease of robot alpha")
-    assert await fleet.release("alpha") == (False, "the node holds no lease of robot alpha")
+    assert await fleet.release("alpha") == (False, "not_leased: the node holds no lease of robot alpha")
+
+
+async def test_an_unanswered_release_is_sent_once_more() -> None:
+    daemon = Daemon()
+    fleet = Fleet(runner(), daemon.modules)
+    answers = [TimeoutError(), None]
+    poll = daemon.modules.release.poll
+
+    async def once_unanswered(*args):
+        daemon.answers["release"] = answers.pop(0)
+        return await poll(*args)
+
+    daemon.modules.release.poll = once_unanswered
+    assert await fleet.release("alpha") == (True, "")
+    assert [name for name, _ in daemon.calls] == ["release", "release"]
+    daemon.answers["release"] = TimeoutError()
+    daemon.modules.release.poll = poll
+    released, why = await fleet.release("alpha")
+    assert not released and why.startswith("the daemon did not answer the release")
+    assert [name for name, _ in daemon.calls] == ["release"] * 4
 
 
 async def test_check_move_gives_the_refusal_of_the_daemon() -> None:

@@ -297,12 +297,19 @@ class Fleet:
             raise Refused("unanswered", f"the daemon did not answer the take of robot {robot}: {error}") from None
 
     async def release(self, robot: str) -> tuple[bool, str]:
-        """Release the lease of `robot`: (released, why not)."""
+        """Release the lease of `robot`: (released, why not). A refusal
+        gives `kind: message`; a release the daemon does not answer is sent
+        once more."""
         module = self._modules.release
+        request = module.Request(robot=robot)
         try:
-            await self._poll(module, module.Request(robot=robot))
+            try:
+                await self._poll(module, request)
+            except Unanswered as error:
+                log.warning("the daemon did not answer the release of robot %s (%s); sending it again", robot, error)
+                await self._poll(module, request)
         except Refused as refusal:
-            return False, refusal.message
+            return False, f"{refusal.kind}: {refusal.message}"
         except Unanswered as error:
             return False, f"the daemon did not answer the release: {error}"
         return True, ""

@@ -87,8 +87,9 @@ of the node (peppy's default is 5 s).
    description (`robot.info`): its arms, cameras, frames and park pose.
 2. It takes the closed, exclusive lease of the robot under the name
    `task <id>` (`take`). A refusal ends the task refused before any motion.
-   The end of the lease under the task, or a halt of the stack, stops the
-   task.
+   So does a take that the daemon does not answer, and the director then
+   releases the lease in case the daemon recorded the take. The end of the
+   lease under the task, or a halt of the stack, stops the task.
 3. It starts the worker and runs a first observation cell: the planner's
    scene cleared, the arms out of the view, the chest RGB-D picture, the
    table-top scene.
@@ -97,7 +98,8 @@ of the node (peppy's default is 5 s).
    A `success` must name evidence observed after the last motion.
 5. A last chest capture is kept in the record as evidence (not a
    judgement).
-6. The lease is released on every end, after the robot stopped.
+6. The lease is released on every end, after the robot stopped. A release
+   that the daemon does not answer is sent once more.
 
 Each robot operation of a cell travels over the worker's pipe to the
 gateway of the task (`gateway.py`), which checks its arguments, applies the
