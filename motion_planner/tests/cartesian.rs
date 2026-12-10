@@ -199,7 +199,7 @@ async fn a_start_in_contact_fails_unless_collisions_go_unchecked() -> peppygen::
     };
     assert_eq!(failed.kind, FailureKind::StartInCollision, "{failed}");
     assert!(
-        failed.message.contains("touches the occupancy map")
+        failed.message.contains(" overlaps the occupancy map by ")
             && failed.message.ends_with(CLEAR_OR_ALLOW_WAY_OUT),
         "{failed}"
     );
@@ -228,7 +228,7 @@ async fn a_start_inside_the_clearance_fails_unless_collisions_go_unchecked() -> 
         let start = along(&under_the_table(), &over_the_table(), t);
         let ended = path(&harness, &up_from(&start, true)).await;
         let in_contact =
-            matches!(&ended, Err(Ended::Failed(failure)) if failure.message.contains(" touches "));
+            matches!(&ended, Err(Ended::Failed(failure)) if failure.message.contains(" overlaps "));
         if !in_contact {
             out_of_contact = Some((start, ended));
             break;

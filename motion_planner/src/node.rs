@@ -13,6 +13,7 @@ use camera_core::depth_camera::{
     self, DepthCameraError, DepthExtrinsics, DepthIntrinsics, HeaderMismatch, read_depth_camera,
 };
 use camera_core::encoding::DEPTH_ENCODING;
+use camera_core::pinhole::PixelRays;
 use chain_kinematics::ChainFrame;
 use chain_kinematics::nalgebra::Isometry3;
 use collision_geometry::chain::BodyGeometry;
@@ -780,6 +781,8 @@ struct DepthStream {
     /// names, the depth optical frame in it, the lens, the depth model and the alignment
     /// each depth frame carries.
     geometry: depth_camera::DepthCamera,
+    /// The rays of the lens's pixels, made one time.
+    rays: PixelRays,
     /// Meters per depth count.
     depth_unit: f32,
 }
@@ -787,11 +790,11 @@ struct DepthStream {
 impl DepthStream {
     /// The depth stream of the camera whose color optical frame stands at `color_in_robot`
     /// in the robot frame.
-    fn depth_at(&self, color_in_robot: &Transform) -> DepthCamera {
+    fn depth_at(&self, color_in_robot: &Transform) -> DepthCamera<'_> {
         DepthCamera::new(
             color_in_robot,
             &self.geometry.depth_in_color,
-            self.geometry.lens,
+            &self.rays,
             self.geometry.depth_model,
             self.depth_unit,
         )
@@ -862,6 +865,7 @@ async fn describe_camera(
         geometry.align_mode
     );
     Ok(DepthStream {
+        rays: PixelRays::of(&geometry.lens),
         geometry,
         depth_unit: info.depth_unit,
     })
@@ -2551,7 +2555,7 @@ fn plan<const N: usize, const D: usize, const K: usize>(
 /// `start` names, in contact or inside the clearance, what the caller does to leave it.
 fn with_way_out(message: String, start: Option<&StartFault>) -> String {
     let pair = match start {
-        Some(StartFault::InCollision(contact)) => contact,
+        Some(StartFault::InCollision(overlap)) => &overlap.pair,
         Some(StartFault::InsideClearance { reading, .. }) => &reading.pair,
         Some(StartFault::OutsideLimits { .. }) | None => return message,
     };
@@ -2925,6 +2929,7 @@ mod tests {
     use control_core::geometry::Point;
     use frame_tree::LookupError;
     use motion_planning_core::OCCUPANCY_MAP;
+    use motion_planning_core::Overlap;
     use occupancy_map::Voxel;
     use peppygen::exposed_actions::motion_planning::plan_joint_path::{
         GoalArmsItem, GoalGoalJointConstraintsItem,
@@ -2971,6 +2976,40 @@ mod tests {
         lock(&node.map)
             .voxels
             .occupy_intersecting(&collision_geometry::shapes::PlacedShape::new(&cube, at));
+    }
+
+    // A start refused in contact with the map names the pair, how deep it overlaps and
+    // the way out; one in contact within the robot's own body names its own way out.
+    #[test]
+    fn a_start_in_contact_names_the_pair_its_depth_and_the_way_out() {
+        let refusal = |pair: Contact| {
+            let fault = StartFault::InCollision(Overlap {
+                pair,
+                depth: 0.0123,
+            });
+            with_way_out(fault.to_string(), Some(&fault))
+        };
+        let map = Contact::Map {
+            body: "openarm_left_link4".to_string(),
+        };
+        assert_eq!(
+            refusal(map),
+            format!(
+                "the start is in contact: openarm_left_link4 overlaps the occupancy map by \
+                 0.0123 m; {CLEAR_OR_ALLOW_WAY_OUT}"
+            )
+        );
+        let own = Contact::Own {
+            a: "openarm_left_link3".to_string(),
+            b: "openarm_body_link0".to_string(),
+        };
+        assert_eq!(
+            refusal(own),
+            format!(
+                "the start is in contact: openarm_left_link3 overlaps openarm_body_link0 by \
+                 0.0123 m; {OWN_BODY_WAY_OUT}"
+            )
+        );
     }
 
     #[test]
@@ -3563,6 +3602,7 @@ mod tests {
         Intake::new(
             node,
             DepthStream {
+                rays: PixelRays::of(&lens),
                 geometry: depth_camera::DepthCamera {
                     lens,
                     depth_model: DepthModel::Z,

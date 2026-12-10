@@ -14,6 +14,7 @@ use control_core::time::{
 };
 use navigation_core::controller::{InvertedLookahead, VelocityScaledLookahead};
 use navigation_core::inflation::InflationParams;
+use navigation_core::kept_path::GoalNearbyParams;
 use navigation_core::obstacles::{ObstacleHeights, ObstacleHeightsError, ObstacleHeightsParams};
 use navigation_core::path_handler::PathHandlerParams;
 use navigation_core::planner::{
@@ -98,7 +99,7 @@ pub struct GridSettings {
     pub voxel_m: PositiveFinite,
     pub min_z_m: f64,
     pub heights: ObstacleHeights,
-    /// How far from a camera's origin in the plane a return marks.
+    /// How far from a sensor's origin in the plane a return marks.
     pub obstacle_max_range_m: PositiveFinite,
     pub footprint_padding: NonNegativeFinite,
     pub inflation: InflationParams,
@@ -138,16 +139,41 @@ pub struct ControllerSettings {
     pub controller_frequency_hz: PositiveFinite,
 }
 
-/// How a navigation follows its path: the controller, the path handler, the
-/// goal checker's path length tolerance, the progress checker and the
-/// failure tolerance (ns).
+/// How a goal follows its path: the controller, the path handler, the goal
+/// checker's path length tolerance, the progress checker, the failure
+/// tolerance (s), and how far (m) along the path a follow_path's feedback
+/// searches for the base's segment (Nav2's controller server's
+/// `search_window`).
 #[derive(Clone, Copy, Debug)]
 pub struct FollowSettings {
     pub controller: ControllerSettings,
     pub path_handler: PathHandlerParams,
     pub path_length_tolerance_m: NonNegativeFinite,
     pub progress: ProgressCheckerParams,
-    pub failure_tolerance_ns: i64,
+    pub failure_tolerance_s: NonNegativeFinite,
+    pub search_window_m: NonNegativeFinite,
+}
+
+impl FollowSettings {
+    /// The pose spacing (m): the widest gap between two poses in a row that
+    /// a follow is sure to pass. Within the controller's shortest lookahead
+    /// the lookahead point from a pose lies on the next pose or past it, and
+    /// within the path length tolerance the goal checker reads the base's
+    /// position at the last gap.
+    pub fn pose_spacing_m(&self) -> f64 {
+        self.controller
+            .lookahead
+            .min_m()
+            .min(self.path_length_tolerance_m.get())
+    }
+}
+
+/// A navigate_through_poses: how near (m) the robot frame's origin a pose
+/// counts as passed, and the period (ns) of its plans while it follows.
+#[derive(Clone, Copy, Debug)]
+pub struct ThroughPosesSettings {
+    pub passed_radius_m: NonNegativeFinite,
+    pub replan_period_ns: i64,
 }
 
 /// The stop's settings but its time before a collision, which each
@@ -195,7 +221,13 @@ pub struct NavigatorConfig {
     pub grid: GridSettings,
     pub planner: PlannerParams,
     pub replan_period_ns: i64,
-    pub near_goal_distance_m: NonNegativeFinite,
+    /// The near-goal distance and how far along the path its search reaches,
+    /// which decide whether a navigation keeps its path.
+    pub near_goal: GoalNearbyParams,
+    /// How far (m) along the path a navigation's feedback searches for the
+    /// base's segment (Nav2's navigators' `search_window`).
+    pub feedback_search_window_m: NonNegativeFinite,
+    pub through_poses: ThroughPosesSettings,
     /// The period (ns) of the controller's steps.
     pub step_ns: i64,
     pub follow: FollowSettings,
@@ -223,13 +255,34 @@ impl NavigatorConfig {
             });
         }
         let replan_rate = positive("replan_rate_hz", params.replan_rate_hz)?;
+        let through_poses_replan_rate = positive(
+            "through_poses.replan_rate_hz",
+            params.through_poses.replan_rate_hz,
+        )?;
         Ok(Self {
             planner: parse_planner(params)?,
             replan_period_ns: nanoseconds(1.0 / replan_rate.get()),
-            near_goal_distance_m: non_negative(
-                "near_goal_distance_m",
-                params.near_goal_distance_m,
+            near_goal: GoalNearbyParams {
+                proximity_threshold_m: non_negative(
+                    "near_goal_distance_m",
+                    params.near_goal_distance_m,
+                )?,
+                max_robot_pose_search_dist_m: non_negative(
+                    "near_goal_search_distance_m",
+                    params.near_goal_search_distance_m,
+                )?,
+            },
+            feedback_search_window_m: non_negative(
+                "feedback_search_window_m",
+                params.feedback_search_window_m,
             )?,
+            through_poses: ThroughPosesSettings {
+                passed_radius_m: non_negative(
+                    "through_poses.passed_radius_m",
+                    params.through_poses.passed_radius_m,
+                )?,
+                replan_period_ns: nanoseconds(1.0 / through_poses_replan_rate.get()),
+            },
             step_ns: nanoseconds(1.0 / controller_rate.get()),
             follow: FollowSettings {
                 controller: parse_controller(params, controller_rate)?,
@@ -255,10 +308,11 @@ impl NavigatorConfig {
                         params.movement_time_allowance_s,
                     )?,
                 },
-                failure_tolerance_ns: duration_ns(wait_parameter(
+                failure_tolerance_s: non_negative(
                     "failure_tolerance_s",
                     params.failure_tolerance_s,
-                )?),
+                )?,
+                search_window_m: non_negative("search_window_m", params.search_window_m)?,
             },
             stop: StopSettings {
                 time_before_collision_s: positive(
@@ -341,6 +395,10 @@ fn parse_planner(params: &Parameters) -> Result<PlannerParams, ConfigError> {
             // base_navigation counts a cell never seen as free.
             allow_unknown: true,
             max_iterations: at_least_one("planner.max_iterations", planner.max_iterations)?,
+            terminal_checking_interval: at_least_one(
+                "planner.terminal_checking_interval",
+                planner.terminal_checking_interval,
+            )?,
         },
         use_final_approach_orientation: planner.use_final_approach_orientation,
         smoother: Some(SmootherParams {
@@ -468,6 +526,19 @@ pub(crate) mod tests {
         assert_eq!(config.approach_warning(), None);
     }
 
+    #[test]
+    fn the_pose_spacing_is_the_smaller_of_the_shortest_lookahead_and_the_path_length_tolerance() {
+        let follow = config().follow;
+        assert_eq!(follow.controller.lookahead.min_m(), 0.3);
+        assert_eq!(follow.path_length_tolerance_m.get(), 1.0);
+        assert_eq!(follow.pose_spacing_m(), 0.3);
+        let shorter_tolerance = FollowSettings {
+            path_length_tolerance_m: NonNegativeFinite::parse(0.2).unwrap(),
+            ..follow
+        };
+        assert_eq!(shorter_tolerance.pose_spacing_m(), 0.2);
+    }
+
     // A controller that slows on its approach from farther than half the
     // grid's side gets a setup warning naming both numbers.
     #[test]
@@ -502,6 +573,70 @@ pub(crate) mod tests {
         };
         let error = NavigatorConfig::parse(&wide).expect_err("a map too wide to build");
         assert!(matches!(error, ConfigError::Grid(_)), "{error}");
+    }
+
+    // The near-goal search and the two feedbacks' search windows, a
+    // navigation's and a follow_path's, take the launcher's values, and 0 as
+    // Nav2 takes it; a distance below 0 is refused by its name.
+    #[test]
+    fn the_searches_take_0_and_refuse_a_negative_distance() {
+        let config = config();
+        assert_eq!(config.near_goal.proximity_threshold_m.get(), 4.0);
+        assert_eq!(config.near_goal.max_robot_pose_search_dist_m.get(), 1.5);
+        assert_eq!(config.feedback_search_window_m.get(), 2.0);
+        assert_eq!(config.follow.search_window_m.get(), 2.0);
+        let zero = Parameters {
+            near_goal_search_distance_m: 0.0,
+            feedback_search_window_m: 0.0,
+            search_window_m: 0.0,
+            ..parameters()
+        };
+        assert!(NavigatorConfig::parse(&zero).is_ok());
+        let refused = |parameters: Parameters| {
+            NavigatorConfig::parse(&parameters)
+                .expect_err("a negative distance")
+                .to_string()
+        };
+        assert_eq!(
+            refused(Parameters {
+                near_goal_search_distance_m: -0.5,
+                ..parameters()
+            }),
+            "near_goal_search_distance_m must be a number of at least 0, got -0.5"
+        );
+        assert_eq!(
+            refused(Parameters {
+                feedback_search_window_m: -0.5,
+                ..parameters()
+            }),
+            "feedback_search_window_m must be a number of at least 0, got -0.5"
+        );
+        assert_eq!(
+            refused(Parameters {
+                search_window_m: -0.5,
+                ..parameters()
+            }),
+            "search_window_m must be a number of at least 0, got -0.5"
+        );
+    }
+
+    // The planner reads its cancel every planner.terminal_checking_interval
+    // iterations, the launcher's 5000, and an interval of 0 is refused by its
+    // name.
+    #[test]
+    fn the_planner_reads_its_cancel_every_terminal_checking_interval() {
+        assert_eq!(
+            config().planner.search.terminal_checking_interval.get(),
+            5000
+        );
+        let mut never = parameters();
+        never.planner.terminal_checking_interval = 0;
+        assert_eq!(
+            NavigatorConfig::parse(&never)
+                .expect_err("an interval of 0")
+                .to_string(),
+            "planner.terminal_checking_interval must be at least 1, got 0"
+        );
     }
 
     #[test]

@@ -17,7 +17,9 @@ from peppygen.fixtures import harness
 from peppygen.fixtures.exposed_actions.brain_model import switch_model as switch_fx
 from peppygen.fixtures.exposed_actions.item_perception import identify_item as identify_fx
 from peppygen.fixtures.exposed_services.brain_model import get_model as get_model_fx
-from wire import answer_the_camera, failure_of, once_the_brain_sees, params, publish_a_capture, result_of
+from wire import answer_the_camera, failure_of, once_the_brain_sees, params
+
+from brain_wire_testing import publish_a_capture, result_of
 
 from vlm_router_brain import provider as provider_module
 from vlm_router_brain.__main__ import setup

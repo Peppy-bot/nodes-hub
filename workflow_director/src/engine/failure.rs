@@ -157,8 +157,10 @@ fn class_of(kind: &str) -> Class {
         return director.class();
     }
     match kind {
-        ATTEMPT_FAILED | "unverified" | "provider_failed" => Class::Pass { retryable: true },
-        TIMEOUT | "impossible" | "budget_exhausted" | "unreachable" | "item_lost" | "not_found" => {
+        ATTEMPT_FAILED | TIMEOUT | "unverified" | "provider_failed" | "not_found" => {
+            Class::Pass { retryable: true }
+        }
+        "impossible" | "budget_exhausted" | "unreachable" | "item_lost" => {
             Class::Pass { retryable: false }
         }
         _ => Class::Lane,
@@ -173,8 +175,10 @@ mod tests {
     fn each_kind_takes_the_class_of_its_table() {
         assert_eq!(class_of("attempt_failed"), Class::Pass { retryable: true });
         assert_eq!(class_of("unverified"), Class::Pass { retryable: true });
-        assert_eq!(class_of("timeout"), Class::Pass { retryable: false });
-        assert_eq!(class_of("not_found"), Class::Pass { retryable: false });
+        assert_eq!(class_of("timeout"), Class::Pass { retryable: true });
+        assert_eq!(class_of("not_found"), Class::Pass { retryable: true });
+        assert_eq!(class_of("provider_failed"), Class::Pass { retryable: true });
+        assert_eq!(class_of("unreachable"), Class::Pass { retryable: false });
         assert_eq!(class_of("bound_reached"), Class::Pass { retryable: false });
         assert_eq!(class_of("precondition_failed"), Class::Lane);
         assert_eq!(class_of("leader_streaming"), Class::Lane);

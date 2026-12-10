@@ -4,6 +4,7 @@
 //! its leases, and its run clock.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,7 +56,8 @@ pub struct LiveHost {
     /// The run clock of the run.
     clock: NodeClock,
     leases: Arc<Leases>,
-    events: mpsc::UnboundedSender<Event>,
+    /// Each event of the run, with the time it came on the run clock.
+    events: mpsc::UnboundedSender<(u64, Event)>,
     cancel_timeout: Duration,
     subscriptions: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -70,6 +72,29 @@ impl Drop for LiveHost {
 
 fn key_of(target: &Target) -> (String, String) {
     (target.sha256.clone(), target.member.to_string())
+}
+
+/// The client of the member of `target`, from the document of its contract
+/// in `contracts`.
+fn client_of(
+    contracts: &BTreeMap<String, Arc<ContractShape>>,
+    target: &Target,
+) -> Result<Client, String> {
+    let shape = contracts
+        .get(&target.sha256)
+        .ok_or_else(|| format!("the document of `{}` is gone", target.contract))?;
+    let member = target.member.as_str();
+    let binding = MemberBinding::of_contract(&shape.parsed, member).map_err(|e| e.to_string())?;
+    Ok(match target.kind {
+        MemberKind::Service => Client::Service(
+            ServiceClient::of_contract(&shape.parsed, member).map_err(|e| e.to_string())?,
+            binding,
+        ),
+        MemberKind::Action => Client::Action(
+            ActionClient::of_contract(&shape.parsed, member).map_err(|e| e.to_string())?,
+            binding,
+        ),
+    })
 }
 
 fn producer_of(target: &Target) -> ProducerRef {
@@ -170,14 +195,16 @@ impl Drop for FeedbackReader {
 
 impl LiveHost {
     /// The host of a run of `plan`: a client for each member it calls, laid
-    /// out once, and a subscription for each topic it observes.
+    /// out once, and a subscription for each topic it observes. A call of
+    /// the reset of the robots whose client does not lay out refuses no run:
+    /// that call fails when a reset sends it.
     pub async fn new(
         runner: Arc<NodeRunner>,
         plan: &Plan,
         contracts: &BTreeMap<String, Arc<ContractShape>>,
         leases: Arc<Leases>,
         clock: NodeClock,
-        events: mpsc::UnboundedSender<Event>,
+        events: mpsc::UnboundedSender<(u64, Event)>,
     ) -> Result<LiveHost, String> {
         let processor = runner.processor();
         let identity = ConsumerIdentity {
@@ -194,27 +221,24 @@ impl LiveHost {
         targets.extend(plan.monitor.iter().map(|monitor| &monitor.target));
         let mut clients = BTreeMap::new();
         for target in targets {
-            let key = key_of(target);
-            if clients.contains_key(&key) {
-                continue;
+            if let Entry::Vacant(entry) = clients.entry(key_of(target)) {
+                entry.insert(client_of(contracts, target)?);
             }
-            let shape = contracts
-                .get(&target.sha256)
-                .ok_or_else(|| format!("the document of `{}` is gone", target.contract))?;
-            let member = target.member.as_str();
-            let binding =
-                MemberBinding::of_contract(&shape.parsed, member).map_err(|e| e.to_string())?;
-            let client = match target.kind {
-                MemberKind::Service => Client::Service(
-                    ServiceClient::of_contract(&shape.parsed, member).map_err(|e| e.to_string())?,
-                    binding,
-                ),
-                MemberKind::Action => Client::Action(
-                    ActionClient::of_contract(&shape.parsed, member).map_err(|e| e.to_string())?,
-                    binding,
-                ),
+        }
+        for target in plan.reset.targets() {
+            let Entry::Vacant(entry) = clients.entry(key_of(target)) else {
+                continue;
             };
-            clients.insert(key, client);
+            match client_of(contracts, target) {
+                Ok(client) => {
+                    entry.insert(client);
+                }
+                Err(error) => tracing::warn!(
+                    "the reset call `{}.{}` has no client: {error}",
+                    target.contract,
+                    target.member
+                ),
+            }
         }
         let latest = Arc::new(Mutex::new(BTreeMap::new()));
         let arrivals = Arc::new(watch::Sender::new(0));
@@ -532,7 +556,7 @@ impl Host for LiveHost {
     }
 
     fn event(&self, event: Event) {
-        let _ = self.events.send(event);
+        let _ = self.events.send((self.clock.now_ns(), event));
     }
 }
 

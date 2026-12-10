@@ -10,9 +10,26 @@ from functools import partial
 
 from brain_core.perception import geometry
 from brain_core.ports import Box
+from brain_wire_testing import (
+    ATTEMPTS,
+    ROBOT_FRAME,
+    WAIT,
+    accepted_grip,
+    grab_by_pose,
+    land_move,
+    once_the_brain_has_limbs,
+    once_the_brain_knows_the_robot,
+    plan,
+    publish_a_capture,
+    publish_limbs_until,
+    refusal_of,
+    result_of,
+    stop_grip_at,
+    target,
+    unread_target,
+)
 from conftest import (
-    PARAMS, PLACE_MEASURED_AT, ROBOT_FRAME, FakeDetector, FakeManipulator, answer_the_camera, colour_intrinsics, depth_frame,
-    rgb_frame, sensors_described,
+    PARAMS, PLACE_MEASURED_AT, FakeDetector, FakeManipulator, answer_the_camera, colour_intrinsics, sensors_described,
 )
 from peppygen.consumed_actions.limb_motion import move_gripper
 from peppygen.exposed_actions.brain_model import switch_model as switch_action
@@ -34,27 +51,10 @@ from peppygen.fixtures.exposed_services.brain_model import get_model as get_mode
 from peppygen.fixtures.exposed_services.brain_model import list_models as list_models_fx
 from peppygen.fixtures.exposed_services.item_manipulation import get_state as get_state_fx
 from peppygen.parameters import Parameters
-from wire import (
-    UNREAD_TARGET,
-    WAIT,
-    accepted_grip,
-    grab_by_pose,
-    land_move,
-    once_the_brain_has_limbs,
-    plan,
-    publish_limbs_until,
-    refusal_of,
-    result_of,
-    stop_grip_at,
-    target,
-)
 
 from ai_brain_vla.__main__ import setup
 
 QUAT = [0.0, 0.0, 0.0, 1.0]
-# Searches made before the brain has the capture and the camera's answers,
-# or before a load has ended; each one is a whole goal round trip.
-ATTEMPTS = 1000
 SCAN = scan_action.GoalRequestData(timeout_s=0.0)
 
 
@@ -82,18 +82,10 @@ def with_fake_detector(detector=None):
     return partial(setup, detectors={"sam3_siglip": lambda gallery: detector or FakeDetector()})
 
 
-async def publish_a_capture(h, capture_index: int = 1) -> None:
-    camera = h.mocks.deps.camera
-    assert await camera.video_stream.wait_for_subscriber(WAIT)
-    assert await camera.depth_stream.wait_for_subscriber(WAIT)
-    await camera.video_stream.publish(rgb_frame(16, 12, capture_index=capture_index))
-    await camera.depth_stream.publish(depth_frame(1.0, 16, 12, capture_index=capture_index))
-
-
 def grab_request(gripper_name: str, item_id: str = "", position=(0.5, 0.1, 0.7)):
     """A grab_item goal of `item_id`, or, with none, of the target at
     `position` turned by QUAT in the robot frame at the latest time."""
-    goal_target = UNREAD_TARGET if item_id else target(position, QUAT)
+    goal_target = unread_target() if item_id else target(position, QUAT)
     return grab_action.GoalRequestData(gripper_name=gripper_name, item_id=item_id, target=goal_target, max_effort=0.0)
 
 
@@ -142,6 +134,7 @@ async def test_the_node_answers_every_member_with_the_none_models():
         assert state.holding == [False, False]
         assert state.current_action == ""
 
+        await once_the_brain_knows_the_robot(h)
         # item_manipulation reports refusals in its result.
         grabbed = await result_of(grab_fx, h, grab_request("left_gripper"))
         assert grabbed.success is False
@@ -279,6 +272,7 @@ async def test_a_callers_cancel_over_the_wire_ends_the_goal_cancelled():
     manipulator = FakeManipulator(wait_for_stop=True)
     async with harness.start(with_fakes(manipulator=manipulator), parameters=faked()) as h:
         answer_the_camera(h)
+        await once_the_brain_knows_the_robot(h)
         goal = await grab_fx.send_goal(h, grab_request("left_gripper"), 5.0)
         assert goal.accepted, goal.refusal
         await asyncio.wait_for(manipulator.begun(), WAIT)
@@ -299,6 +293,7 @@ async def test_an_abort_over_the_wire_stops_the_running_sequence():
     manipulator = FakeManipulator(wait_for_stop=True)
     async with harness.start(with_fakes(manipulator=manipulator), parameters=faked()) as h:
         answer_the_camera(h)
+        await once_the_brain_knows_the_robot(h)
         goal = await grab_fx.send_goal(h, grab_request("left_gripper"), 5.0)
         assert goal.accepted, goal.refusal
         await asyncio.wait_for(manipulator.begun(), WAIT)
@@ -373,7 +368,7 @@ async def test_identify_then_a_scripted_grab_holds_the_item():
         await once_the_brain_has_limbs(h)
         plan(h, True, True, True)
         grab = await grab_fx.send_goal(
-            h, grab_action.GoalRequestData(gripper_name="", item_id=found.item_id, target=UNREAD_TARGET, max_effort=15.0),
+            h, grab_action.GoalRequestData(gripper_name="", item_id=found.item_id, target=unread_target(), max_effort=15.0),
             5.0,
         )
         assert grab.accepted, grab.refusal
@@ -405,6 +400,7 @@ async def test_a_gripper_that_closes_on_nothing_retreats_fails_the_grab_and_hold
     async with harness.start(with_fake_detector(), parameters=faked()) as h:
         answer_the_camera(h)
         await once_the_brain_has_limbs(h)
+        await once_the_brain_knows_the_robot(h)
         plan(h, True, True, True)
         grab = await grab_fx.send_goal(h, grab_by_pose([0.5, 0.1, 0.75]), 5.0)
         assert grab.accepted, grab.refusal
@@ -428,6 +424,7 @@ async def test_a_scripted_grab_during_a_grab_is_refused_and_abort_ends_the_first
     async with harness.start(with_fake_detector(), parameters=faked()) as h:
         answer_the_camera(h)
         await once_the_brain_has_limbs(h)
+        await once_the_brain_knows_the_robot(h)
         first = await grab_fx.send_goal(h, grab_by_pose([0.5, 0.1, 0.75]), 5.0)
         assert first.accepted, first.refusal
         # The first grab opens the gripper before its checks; the backbone
@@ -448,3 +445,32 @@ async def test_a_scripted_grab_during_a_grab_is_refused_and_abort_ends_the_first
         assert (stopped.success, stopped.aborted_action) == (True, "grab_item"), stopped.message
         state = await get_state_fx.poll(h, 5.0)
         assert (state.current_action, state.holding) == ("", [False, False])
+
+
+async def test_a_grab_before_the_robot_is_described_ends_at_once_and_one_after_opens_the_gripper(monkeypatch):
+    """The brain asks describe_sensors for the robot's sensors at its start,
+    and the test holds that request: a grab the brain takes meanwhile ends
+    at once with NOT_DESCRIBED. Once the test answers,
+    once_the_brain_knows_the_robot returns, and a grab opens the gripper."""
+    # The brain's wait for the answer it asked, longer than the test holds
+    # it on any host: the test answers the one request the brain sent.
+    monkeypatch.setattr(geometry, "SERVICE_TIMEOUT_S", 3600.0)
+    async with harness.start(with_fake_detector(), parameters=faked()) as h:
+        answer_the_camera(h, sensors=())
+        describing = await h.mocks.deps.sensor_mounts.describe_sensors.next_request(WAIT)
+        early = await result_of(grab_fx, h, grab_by_pose([0.5, 0.1, 0.75]))
+        assert (early.success, early.message) == (False, geometry.NOT_DESCRIBED)
+        await describing.respond(sensors_described())
+        await once_the_brain_has_limbs(h)
+        await once_the_brain_knows_the_robot(h)
+        grab = await grab_fx.send_goal(h, grab_by_pose([0.5, 0.1, 0.75]), 5.0)
+        assert grab.accepted, grab.refusal
+        request, opening = await accepted_grip(h)
+        assert request.opening == 1.0
+        stop = await abort_fx.send_goal(h, abort_action.GoalRequestData(reason="operator"), 5.0)
+        assert stop.accepted, stop.refusal
+        await asyncio.wait_for(opening.cancel_signal(), WAIT)
+        await opening.complete_cancelled(
+            "cancelled by its caller", move_gripper.ResultResponseData(settled=False, final_opening=0.6, action_time=0.2)
+        )
+        assert ((await grab.get_result(WAIT)).data.message, (await stop.get_result(WAIT)).data.success) == ("aborted: operator", True)

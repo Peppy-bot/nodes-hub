@@ -126,6 +126,11 @@
         path: "robot_initializer/peppy.json5"
       }
     },
+    room_mapper: {
+      v1: {
+        path: "room_mapper/peppy.json5"
+      }
+    },
     scene_commander: {
       v1: {
         path: "scene_commander/peppy.json5"
@@ -134,6 +139,11 @@
     sim_isaac: {
       v1: {
         path: "sim_isaac/peppy.json5"
+      }
+    },
+    sim_lidar: {
+      v1: {
+        path: "sim_lidar/peppy.json5"
       }
     },
     sim_mujoco: {
@@ -204,6 +214,11 @@
     vlm_router_brain: {
       v1: {
         path: "vlm_router_brain/peppy.json5"
+      }
+    },
+    waldo_commander: {
+      v1: {
+        path: "waldo_commander/peppy.json5"
       }
     },
     workflow_director: {

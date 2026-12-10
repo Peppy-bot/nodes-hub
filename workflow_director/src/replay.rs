@@ -16,8 +16,9 @@ use serde_json::{Value as Json, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use workflow_documents::result::{Ending, RunResult};
-use workflow_documents::run::RunDocument;
-use workflow_documents::{EventKind, Name, RobotName, Validation, Workflow, uncovered_work_cell};
+use workflow_documents::{
+    EventKind, Name, RobotName, RunConfig, Validation, Workflow, uncovered_work_cell,
+};
 
 use crate::checker::{self, RunChoices};
 use crate::config::AllowedContracts;
@@ -40,7 +41,8 @@ pub struct Planned {
     pub links: BTreeMap<String, RobotLinks>,
     pub allowed: String,
     pub binding: BTreeMap<Name, RobotName>,
-    pub run_document: RunDocument,
+    /// The settings of the run.
+    pub settings: RunConfig,
     pub poll_s: f64,
     pub cancel_timeout_ns: u64,
     /// The run clock and wall time when the engine started.
@@ -142,6 +144,9 @@ enum CommandRecord {
     },
     Suspend,
     Resume,
+    JumpToStage {
+        stage: Name,
+    },
     Abort,
     Stop {
         halted: bool,
@@ -169,6 +174,9 @@ impl CommandRecord {
             },
             RunCommand::Suspend => CommandRecord::Suspend,
             RunCommand::Resume { .. } => CommandRecord::Resume,
+            RunCommand::JumpToStage { stage, .. } => CommandRecord::JumpToStage {
+                stage: stage.clone(),
+            },
             RunCommand::Abort => CommandRecord::Abort,
             RunCommand::Stop { halted, reason } => CommandRecord::Stop {
                 halted: *halted,
@@ -198,6 +206,10 @@ impl CommandRecord {
             CommandRecord::Confirm { assumption } => RunCommand::Confirm { assumption },
             CommandRecord::Suspend => RunCommand::Suspend,
             CommandRecord::Resume => RunCommand::Resume {
+                reply: oneshot::channel().0,
+            },
+            CommandRecord::JumpToStage { stage } => RunCommand::JumpToStage {
+                stage,
                 reply: oneshot::channel().0,
             },
             CommandRecord::Abort => RunCommand::Abort,
@@ -412,7 +424,10 @@ impl std::fmt::Display for Decision {
 /// Whether the replay compares the events of `kind`: the events of the
 /// engine, which its decisions give. The director gives the run's own events
 /// (its start, its differences, its end and its heartbeat), and a step gives
-/// its reports from the feedback of its goal, which decides nothing.
+/// its reports from the feedback of its goal, which decides nothing. The
+/// events of the stages follow from the lane ends, the start stage of the
+/// run and its jumps, which the replay compares or takes from the journal,
+/// so a journal with no event of a stage replays the same.
 fn compared(kind: EventKind) -> bool {
     !matches!(
         kind,
@@ -421,6 +436,9 @@ fn compared(kind: EventKind) -> bool {
             | EventKind::RunEnds
             | EventKind::Progress
             | EventKind::StepReports
+            | EventKind::StageStarts
+            | EventKind::StageEnds
+            | EventKind::StageSkipped
     )
 }
 
@@ -772,16 +790,17 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
         unread_links: BTreeSet::new(),
         ready: true,
     };
-    let document = &planned.run_document;
+    let settings = &planned.settings;
     let choices = RunChoices {
-        attendance: document.attendance,
-        confirmed: document.confirmed.clone(),
-        incidents: &document.incidents,
+        attendance: settings.attendance,
+        confirmed: settings.confirmed.clone(),
+        incidents: &settings.incidents,
         poll: workflow_documents::Bound::from_seconds(planned.poll_s)
             .map_err(|e| format!("poll: {e}"))?,
         cancel_timeout: Duration::from_nanos(planned.cancel_timeout_ns),
-        watch: Watch::of(document, recording.validation.as_ref()),
+        watch: Watch::of(settings, recording.validation.as_ref()),
         of_a_trial: recording.of_a_trial,
+        start_stage: settings.start_stage.clone(),
     };
     let plan = checker::plan(
         Arc::new(recording.workflow.clone()),
@@ -865,7 +884,7 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
                         result: RunResult {
                             uncovered: uncovered_work_cell(
                                 recording.validation.as_ref(),
-                                &document.work_cell,
+                                &settings.work_cell,
                             ),
                             ..crate::director::empty_result()
                         },
@@ -964,14 +983,13 @@ fn compare(
 mod tests {
     use serde_json::json;
     use tokio::sync::{mpsc, watch};
-    use workflow_documents::WorkCell;
-    use workflow_documents::run::{Attendance, RunDocument};
+    use workflow_documents::run::{Attendance, RoleBinding};
 
     use super::*;
     use crate::engine::{Phase, ResultBase, RunCommand, drive};
     use crate::testing::{
-        Answer, ScriptedHost, found, home, name, one_arm, rest, robot, robot_name, snapshot,
-        with_beta,
+        Answer, ScriptedHost, found, home, name, one_arm, plan_starting_at, rest, robot_name,
+        robot_with_a_reset, snapshot, with_beta,
     };
 
     /// The journal of one run of a workflow that looks and grabs, its grab
@@ -1059,11 +1077,21 @@ mod tests {
         stops: impl Fn(&Phase) -> bool,
     ) -> String {
         let workflow = Workflow::parse(&value.to_string()).unwrap();
-        let document = RunDocument {
+        let settings = RunConfig {
             attendance,
-            ..RunDocument::of_roles(&workflow, binding_of(&workflow), WorkCell::new()).unwrap()
+            ..settings_of(&workflow)
         };
-        journal_of_a_document(value, scripted, document, commands, stops).await
+        journal_of_a_run_by(value, scripted, settings, commands, stops).await
+    }
+
+    /// The settings of an attended run of `workflow`, each role on the
+    /// robot of its name.
+    fn settings_of(workflow: &Workflow) -> RunConfig {
+        let roles = binding_of(workflow)
+            .into_iter()
+            .map(|(role, robot)| (role, RoleBinding::Robot(robot)))
+            .collect();
+        RunConfig::of_roles(workflow, roles).unwrap()
     }
 
     /// Each role of `workflow` bound to the robot of its name.
@@ -1075,12 +1103,12 @@ mod tests {
             .collect()
     }
 
-    /// The journal of a run of `value` by `document`, as
+    /// The journal of a run of `value` with `settings`, as
     /// `journal_of_a_run_of` gives it.
-    async fn journal_of_a_document(
+    async fn journal_of_a_run_by(
         value: &Json,
         scripted: ScriptedHost,
-        document: RunDocument,
+        settings: RunConfig,
         commands: Commands,
         stops: impl Fn(&Phase) -> bool,
     ) -> String {
@@ -1090,7 +1118,7 @@ mod tests {
         let fleet = snapshot(
             binding
                 .values()
-                .map(|robot| self::robot(robot.as_str()))
+                .map(|robot| robot_with_a_reset(robot.as_str()))
                 .collect(),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1115,14 +1143,19 @@ mod tests {
             links: fleet.links.clone(),
             allowed: crate::testing::allowed().to_string(),
             binding,
-            run_document: document,
+            settings,
             poll_s: 0.5,
             cancel_timeout_ns: 10_000_000_000,
             run_ns: 0,
             wall_ns: 0,
         };
-        let mut plan = crate::testing::plan(value, planned.run_document.attendance);
-        plan.watch = Watch::of(&planned.run_document, None);
+        let mut plan = plan_starting_at(
+            value,
+            planned.settings.attendance,
+            &fleet,
+            planned.settings.start_stage.clone(),
+        );
+        plan.watch = Watch::of(&planned.settings, None);
         plan.of_a_trial = commands.trial.is_some();
         let host = Recorded::new(scripted, &journals, &run);
         planned.run_ns = host.now();
@@ -1147,7 +1180,7 @@ mod tests {
         let (phase, mut phases) = watch::channel(Phase::Preparing);
         // As the director gives it, the base names each value of the work
         // cell that no test covered: with no bundle, every one.
-        let uncovered = uncovered_work_cell(None, &planned.run_document.work_cell);
+        let uncovered = uncovered_work_cell(None, &planned.settings.work_cell);
         let driven = drive(
             &plan,
             &host,
@@ -1241,16 +1274,15 @@ mod tests {
 
     /// A run whose work cell no test covered gives the event `uncovered`,
     /// and its replay gives it too: the replay reads the work cell of the
-    /// run document, as the director does.
+    /// settings of the run, as the director does.
     #[tokio::test(start_paused = true)]
     async fn the_replay_of_a_run_with_a_work_cell_no_test_covered_gives_its_uncovered_event() {
         use workflow_documents::work_cell::RoleValues;
         let value = picking();
         let workflow = Workflow::parse(&value.to_string()).unwrap();
-        let work_cell = WorkCell::from([(name("belt_speed_mps"), RoleValues::Single(0.3))]);
-        let document = RunDocument {
-            attendance: Attendance::Attended,
-            ..RunDocument::of_roles(&workflow, binding_of(&workflow), work_cell).unwrap()
+        let settings = RunConfig {
+            work_cell: [(name("belt_speed_mps"), RoleValues::Single(0.3))].into(),
+            ..settings_of(&workflow)
         };
         let scripted = ScriptedHost::new()
             .answer("find", vec![Answer::now(found()), Answer::now(found())])
@@ -1260,7 +1292,7 @@ mod tests {
             )
             .answer("home", vec![Answer::now(json!({ "at_home": true }))]);
         let journal =
-            journal_of_a_document(&value, scripted, document, Commands::default(), |_| false).await;
+            journal_of_a_run_by(&value, scripted, settings, Commands::default(), |_| false).await;
         assert!(journal.contains(r#""event":"uncovered""#), "{journal}");
         let outcome = replay(&journal).unwrap();
         assert!(outcome.same, "{outcome:#?}");
@@ -1403,6 +1435,26 @@ mod tests {
         assert!(outcome.same, "{outcome:#?}");
     }
 
+    /// A journal with no event of a stage, as a director that gave none
+    /// wrote it, replays to the decisions of its run.
+    #[tokio::test(start_paused = true)]
+    async fn a_journal_with_no_event_of_a_stage_replays_to_its_decisions() {
+        let journal = journal_of_a_run().await;
+        let of_a_stage = |line: &&str| {
+            ["stage_starts", "stage_ends", "stage_skipped"]
+                .iter()
+                .any(|kind| line.contains(&format!(r#""event":"{kind}""#)))
+        };
+        assert!(journal.lines().any(|line| of_a_stage(&line)), "{journal}");
+        let without: String = journal
+            .lines()
+            .filter(|line| !of_a_stage(line))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let outcome = replay(&without).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_journal_whose_answer_changed_replays_to_other_decisions() {
         let journal = journal_of_a_run().await;
@@ -1472,6 +1524,63 @@ mod tests {
         assert!(journal.contains(r#""type":"lease""#), "{journal}");
         let outcome = replay(&journal).unwrap();
         assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// A run that starts at a stage, then jumps back to it from its
+    /// suspension, replays to its decisions: the journal keeps the calls of
+    /// both resets and the jump.
+    #[tokio::test(start_paused = true)]
+    async fn the_journal_of_a_start_stage_and_a_jump_replays_to_its_decisions() {
+        let grabs = vec![
+            Answer::failing("unreachable"),
+            Answer::now(json!({ "success": true, "item_id": "b1" })),
+        ];
+        let scripted = ScriptedHost::new()
+            .answer("find", vec![Answer::now(found())])
+            .answer("grab", grabs)
+            .answer("home", vec![Answer::now(json!({ "at_home": true }))])
+            .answer(
+                "get_state",
+                vec![Answer::now(
+                    json!({ "gripper_names": ["left"], "holding": [false] }),
+                )],
+            )
+            .answer("move_to_ready", vec![Answer::after(2, json!({}))])
+            .answer("forget", vec![Answer::now(json!({ "item_ids": [] }))]);
+        let (reply, _jumped) = oneshot::channel();
+        let jump = RunCommand::JumpToStage {
+            stage: name("work"),
+            reply,
+        };
+        let commands = Commands {
+            queued: Vec::new(),
+            later: vec![(60, jump)],
+            trial: None,
+        };
+        let value = picking();
+        let workflow = Workflow::parse(&value.to_string()).unwrap();
+        let settings = RunConfig {
+            start_stage: Some(name("work")),
+            ..settings_of(&workflow)
+        };
+        let journal = journal_of_a_run_by(&value, scripted, settings, commands, |_| false).await;
+        for member in ["get_state", "move_to_ready", "forget"] {
+            let calls = journal
+                .lines()
+                .filter(|line| {
+                    line.contains(r#""type":"call""#)
+                        && line.contains(&format!(r#""member":"{member}""#))
+                })
+                .count();
+            assert_eq!(calls, 2, "{member}: {journal}");
+        }
+        assert!(
+            journal.contains(r#""command":"jump_to_stage","stage":"work""#),
+            "{journal}"
+        );
+        let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+        assert!(journal.contains(r#""ending":"completed""#), "{journal}");
     }
 
     /// A topic read replays as old as it was when the run read it, whatever
@@ -1686,9 +1795,8 @@ mod tests {
     async fn the_journal_of_a_run_that_watches_replays_to_its_decisions() {
         let value = picking();
         let workflow = Workflow::parse(&value.to_string()).unwrap();
-        let mut document =
-            RunDocument::of_roles(&workflow, binding_of(&workflow), WorkCell::new()).unwrap();
-        document.watch = serde_json::from_value(
+        let mut settings = settings_of(&workflow);
+        settings.watch = serde_json::from_value(
             json!({ "loose": { "unit": "items", "observation": "target.count" } }),
         )
         .unwrap();
@@ -1700,7 +1808,7 @@ mod tests {
             )
             .answer("home", vec![Answer::now(json!({ "at_home": true }))]);
         let text =
-            journal_of_a_document(&value, scripted, document, Commands::default(), |_| false).await;
+            journal_of_a_run_by(&value, scripted, settings, Commands::default(), |_| false).await;
         assert!(text.contains("\"uncovered\""), "{text}");
         let outcome = replay(&text).unwrap();
         assert!(outcome.same, "{}", outcome.difference);

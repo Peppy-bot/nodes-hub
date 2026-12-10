@@ -148,7 +148,9 @@
       // describe_base answers as angular_limits' rest_rate. move_base drives
       // the base ahead and turns it the shorter way: linear_limits'
       // max_velocity is above 0, and angular_limits' min_rate is below 0 and
-      // its max_rate above 0. A differential base moves along no y:
+      // its max_rate above 0, each past the deadband of its axis, which the
+      // limiter executes as 0, and linear_limits' min_velocity is 0 or below
+      // the negative of its deadband. A differential base moves along no y:
       // describe_base gives its limits along y as 0.
       linear_limits: {
         min_velocity: "f64",
@@ -176,8 +178,25 @@
       // The largest bearing (rad) at which move_base's drive goes on toward
       // its target, whatever the goal's orientation tolerance, as Nav2's regulated
       // pure pursuit turns in place toward its path past its
-      // rotate_to_heading_min_angle. Above 0.
+      // rotate_to_heading_min_angle. At least twice the finest orientation
+      // tolerance, below: a turn toward the target comes to rest within the
+      // finest of it, and the drive holds a bearing of up to twice that.
       rotate_to_heading_min_angle_rad: "f64",
+      // The slowest rate (rad/s) move_base's turn commands, Nav2's Spin's
+      // min_rotational_vel, and the slowest speeds (m/s) its drive commands
+      // ahead and backward, DriveOnHeading's and BackUp's minimum_speed: each
+      // above 0, raised to just above the deadband and held to the limit of
+      // its way. A turn ends once less than 1e-6 rad of it remains, and a
+      // drive once it has covered its distance, each on the odometry, and a
+      // leg at its floor comes past its end by at most a step at the floor
+      // and the limiter's stop from it, the overshoot bound of its axis. The
+      // node refuses a turn's bound past 0.25 rad, Nav2's default goal yaw
+      // tolerance, and move_base refuses a position tolerance below the
+      // drive's bound and an orientation tolerance below the turn's, each by
+      // more than 1e-9 of it, or below 1e-6 rad by any amount.
+      min_turn_rate_rad_s: "f64",
+      min_forward_speed_m_s: "f64",
+      min_backward_speed_m_s: "f64",
       // How long (s) robot_stop's stop waits for the control loop to take
       // and answer it before it answers attempt_failed: below the deadline of
       // the stop's callers. Above 0.

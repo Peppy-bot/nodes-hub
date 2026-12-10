@@ -1,0 +1,115 @@
+{
+  peppy_schema: "contract/v1",
+  manifest: {
+    name: "item_perception",
+    tag: "v1",
+    description: [
+      "Finding items for a multi-limb robot to act on: a scan that reports every item the implementer can see and act on, and a search that reports the one item best matching a description.",
+      "The implementer looks with whatever perception it has and mints an item identifier for each item it reports, the identifier item_manipulation's grab_item accepts, so a caller can hand what was found straight to a grasp without restating where it is. Each action is a whole sequence the implementer carries out and returns a result for when it ends.",
+      "Each result names its frame and its time: scan_items gives one frame and one timestamp for all its points, and identify_item gives the item's point, and its pose where it resolved how the item is turned, each in a record that names its frame and its timestamp. The frame is the robot frame, and the timestamp the capture time of the picture the implementer looked at, at which it gives every point, an item it reports from an earlier look included. An item's pose is the pose the implementer would drive a gripper's grasp point to in order to take it, the same convention item_manipulation commands by.",
+      "The robot frame is the robot frame of transforms: the root link of the robot's URDF.",
+      "Each result also reports where each item is in the picture the implementer looked at: a region in the pixels of the colour picture of the camera the result names, x to the right and y down, at the picture's size, at the capture time of that picture, the time of the result's points. An implementer without a picture reports no region and names no camera.",
+      "A point says where and is always reported. A pose says how the item is turned too and is optional where it appears: absent means the implementer never resolved the turn, which is the honest answer for a symmetric item and for a detector that reports position alone, so a caller can tell a resolved orientation from one that was merely filled in. A scan reports points alone; a caller that needs how an item is turned asks identify_item for it, or hands the item to grab_item and leaves the approach to the implementer.",
+      "An item identifier names that one item for as long as the implementer can still account for it; item_manipulation refuses one the implementer no longer recognises. Identifiers are opaque: callers compare them and pass them back, and read nothing into their text. Both actions mint from one set: an identifier from either is valid wherever an item_id is taken, and a later scan or search that recognises an item it already reported keeps that item's identifier rather than minting another, so the handles a caller holds survive looking again.",
+      "One search at a time, scan and identify alike. A goal that arrives while a search is running is refused with `precondition_failed`, and the running search continues untouched; a goal that meets another search only once it started fails with `precondition_failed`. A goal is refused with `resource_unavailable` when no perception source is available, and a search that finds its source gone when it looks fails with `resource_unavailable`. A search fails with `timeout` when its upper bound passes before it has an answer, and with `attempt_failed` when it cannot look for another reason. A failed goal gives no result.",
+      "The fields that hold an item identifier have the mark `item_id` (marks.json5). The workflow side reads it: a workflow passes an item identifier only from a field with the same mark of a result or an observation of the same node instance, never as a literal.",
+      "scan_items and identify_item report their search in their feedback, as item_manipulation reports its sequences: one message at the start of the search, which names its stage, look, and says in one sentence what the robot does now. A goal refused before it starts gives no feedback. The sentence is in the field activity, which has the mark `activity` (marks.json5).",
+    ],
+  },
+  failure_kinds: {
+    not_found: "No item matches the description",
+  },
+  interfaces: {
+    actions: [
+      {
+        name: "scan_items",
+        description: "Look at the scene and report every item that the implementer can see and act on, with an identifier minted for each. The feedback gives its one stage, look, as it starts. The result gives, for each item, its identifier, label, point, confidence and region in the picture, and the camera and the picture that the scan looked at. A scene with no items completes the scan with empty arrays. A cancelled scan gives the reason of the cancel, its arrays empty, and in timestamp the time of the cancel.",
+        goal_service: {
+          request_message_format: {
+            timeout_s: { $type: "f64", $description: "Upper bound on the scan (s); the implementer returns as soon as it has looked. 0 = the implementer's default." },
+          },
+        },
+        feedback_topic: {
+          qos_profile: "reliable",
+          message_format: {
+            stage: { $type: "string", $enum: ["look"], $description: "The stage that starts now, as the description of the action names it." },
+            activity: { $type: "string", $marks: ["activity"], $description: "One sentence for the person who looks at the robot: what the robot does now, in the words of what that person sees (the robot, its arm, its hand, each item by its label), with no name of a link, a joint, a contract or a model and no term of the motion planner. A stage that repeats ends the sentence with its number and its maximum, as \"(2 of 5)\", so the sentence alone tells one repeat from the next." },
+            number: { $type: "u32", $description: "The number of this repeat of a stage that repeats, from 1. 0 for a stage that does not repeat." },
+            maximum: { $type: "u32", $description: "How many times the stage can repeat in this goal. 0 for a stage that does not repeat." },
+          },
+        },
+        result_service: {
+          response_message_format: {
+            item_ids: { $type: "array", $items: "string", $marks: ["item_id"], $description: "One entry per item found, in the implementer's order; labels, points, confidences and regions are index aligned with this array. Identifiers are the ones identify_item and item_manipulation address." },
+            labels: { $type: "array", $items: "string", $description: "What the implementer recognised each item as, in whatever vocabulary it uses; empty where it has no name for the item. Labels may repeat: two items of one kind get one label each and distinct identifiers, and callers tell them apart by their points." },
+            frame: { $type: "string", $description: "The frame of the record's values, as transforms names frames." },
+            timestamp: { $type: "time", $description: "The time on the clock of transforms at which the values hold." },
+            points: {
+              $type: "array",
+              $description: "The point of each item, in frame at timestamp, in item_ids order.",
+              $items: {
+                $type: "object",
+                position: { $type: "array", $items: "f64", $length: 3, $description: "x, y, z (m)." },
+              },
+            },
+            confidences: { $type: "array", $items: "f64", $description: "How sure the implementer is of each identification, 0 to 1. 0 where the implementer reports no confidence of its own." },
+            regions: { $type: "array", $items: "f64", $description: "Where each item is in the picture: 4 entries (x0, y0, x1, y1, pixels) per item, in item_ids order, the corners of the region that holds the item. Four zeros for an item this scan did not see and reports from an earlier look. Empty when the implementer has no picture." },
+            camera: { $type: "string", $description: "The name the camera the regions belong to runs under; empty when the implementer has no picture." },
+            image_width: { $type: "u32", $description: "The width of that camera's colour picture, pixels; 0 when the implementer has no picture." },
+            image_height: { $type: "u32", $description: "The height of that camera's colour picture, pixels; 0 when the implementer has no picture." },
+            action_time: { $type: "f64", $description: "Wall-clock duration of the action (s)." },
+          },
+        },
+      },
+      {
+        name: "identify_item",
+        description: "Search for the one item that best matches description, and mint an identifier for it. The feedback gives its one stage, look, as it starts. The result gives the identifier, label, point, pose where the implementer resolved how the item is turned, confidence and region of the item, and the camera and the picture that the search looked at. A cancelled search gives the reason of the cancel, and all its fields except action_time are zero, empty or absent.",
+        goal_service: {
+          request_message_format: {
+            description: { $type: "string", $description: "What to look for, in the caller's own words. Empty asks the implementer for the item it judges most prominent among those it can act on. A search that finds no item matching the description, or no item at all for an empty description, fails with `not_found`; it is not refused. When several items match, the implementer reports the one it judges best; one item per result." },
+            timeout_s: { $type: "f64", $description: "Upper bound on the search (s); the implementer returns as soon as it has an answer. 0 = the implementer's default." },
+          },
+        },
+        feedback_topic: {
+          qos_profile: "reliable",
+          message_format: {
+            stage: { $type: "string", $enum: ["look"], $description: "The stage that starts now, as the description of the action names it." },
+            activity: { $type: "string", $marks: ["activity"], $description: "One sentence for the person who looks at the robot: what the robot does now, in the words of what that person sees (the robot, its arm, its hand, each item by its label), with no name of a link, a joint, a contract or a model and no term of the motion planner. A stage that repeats ends the sentence with its number and its maximum, as \"(2 of 5)\", so the sentence alone tells one repeat from the next." },
+            number: { $type: "u32", $description: "The number of this repeat of a stage that repeats, from 1. 0 for a stage that does not repeat." },
+            maximum: { $type: "u32", $description: "How many times the stage can repeat in this goal. 0 for a stage that does not repeat." },
+          },
+        },
+        result_service: {
+          response_message_format: {
+            item_id: { $type: "string", $marks: ["item_id"], $description: "Identifier minted for the item that was found, to be passed to item_manipulation's grab_item." },
+            label: { $type: "string", $description: "What the implementer recognised the item as, in whatever vocabulary it uses. Empty when it has no name for the item." },
+            item_point: {
+              $type: "object",
+              $optional: true,
+              $description: "Where the item is, in the robot frame, at the capture time of the picture the search looked at. Absent when the search holds no item, as after a cancel.",
+              frame: { $type: "string", $description: "The frame of the record's values, as transforms names frames." },
+              timestamp: { $type: "time", $description: "The time on the clock of transforms at which the values hold." },
+              position: { $type: "array", $items: "f64", $length: 3, $description: "x, y, z (m)." },
+            },
+            item_pose: {
+              $type: "object",
+              $optional: true,
+              $description: "Where the item is and how it is turned, the same frame, time and position as item_point. Absent when the implementer located the item without resolving how it is turned. A caller that passes item_id to grab_item leaves the approach to the implementer; one that grasps by pose supplies its own.",
+              frame: { $type: "string", $description: "The frame of the record's values, as transforms names frames." },
+              timestamp: { $type: "time", $description: "The time on the clock of transforms at which the values hold." },
+              position: { $type: "array", $items: "f64", $length: 3, $description: "x, y, z (m)." },
+              orientation: { $type: "array", $items: "f64", $length: 4, $description: "A unit quaternion [x, y, z, w]." },
+            },
+            confidence: { $type: "f64", $description: "How sure the implementer is of this identification, 0 to 1. 0 when the implementer reports no confidence of its own." },
+            region: { $type: "array", $items: "f64", $length: 4, $optional: true, $description: "Where the item is in the picture: x0, y0, x1, y1 (pixels), the corners of the region that holds it. Absent when the implementer has no picture." },
+            camera: { $type: "string", $description: "The name the camera the region belongs to runs under; empty when the implementer has no picture." },
+            image_width: { $type: "u32", $description: "The width of that camera's colour picture, pixels; 0 when the implementer has no picture." },
+            image_height: { $type: "u32", $description: "The height of that camera's colour picture, pixels; 0 when the implementer has no picture." },
+            action_time: { $type: "f64", $description: "Wall-clock duration of the action (s)." },
+          },
+        },
+        failure_kinds: ["not_found"],
+      },
+    ],
+  },
+}

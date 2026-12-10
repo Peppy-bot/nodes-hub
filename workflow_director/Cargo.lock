@@ -606,9 +606,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#8613e2a0d216aafa3e5ece4502819f6c18086c3c"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -965,7 +974,7 @@ dependencies = [
 [[package]]
 name = "documents_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#8613e2a0d216aafa3e5ece4502819f6c18086c3c"
 dependencies = [
  "json5 1.3.7",
  "serde",
@@ -1165,7 +1174,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#8613e2a0d216aafa3e5ece4502819f6c18086c3c"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -1542,7 +1551,7 @@ dependencies = [
 [[package]]
 name = "honez"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1592,7 +1601,7 @@ dependencies = [
 [[package]]
 name = "honez-buffers"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "honez-collections",
 ]
@@ -1600,7 +1609,7 @@ dependencies = [
 [[package]]
 name = "honez-codec"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "honez-buffers",
  "honez-protocol",
@@ -1612,7 +1621,7 @@ dependencies = [
 [[package]]
 name = "honez-collections"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "ahash",
 ]
@@ -1620,7 +1629,7 @@ dependencies = [
 [[package]]
 name = "honez-config"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "honez-core",
  "honez-keyexpr",
@@ -1645,7 +1654,7 @@ dependencies = [
 [[package]]
 name = "honez-core"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "honez-result",
  "honez-runtime",
@@ -1656,7 +1665,7 @@ dependencies = [
 [[package]]
 name = "honez-crypto"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "aes",
  "hmac",
@@ -1669,7 +1678,7 @@ dependencies = [
 [[package]]
 name = "honez-ext"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "bincode",
  "flume 0.11.1",
@@ -1689,7 +1698,7 @@ dependencies = [
 [[package]]
 name = "honez-keyexpr"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "getrandom 0.2.17",
  "hashbrown 0.16.1",
@@ -1704,7 +1713,7 @@ dependencies = [
 [[package]]
 name = "honez-link"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "honez-config",
  "honez-link-commons",
@@ -1722,7 +1731,7 @@ dependencies = [
 [[package]]
 name = "honez-link-commons"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1758,7 +1767,7 @@ dependencies = [
 [[package]]
 name = "honez-link-quic"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "honez-core",
@@ -1774,7 +1783,7 @@ dependencies = [
 [[package]]
 name = "honez-link-quic_datagram"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "honez-core",
@@ -1790,7 +1799,7 @@ dependencies = [
 [[package]]
 name = "honez-link-tcp"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "honez-config",
@@ -1807,7 +1816,7 @@ dependencies = [
 [[package]]
 name = "honez-link-tls"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1835,7 +1844,7 @@ dependencies = [
 [[package]]
 name = "honez-link-udp"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "honez-buffers",
@@ -1857,7 +1866,7 @@ dependencies = [
 [[package]]
 name = "honez-link-unixsock_stream"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "honez-core",
@@ -1865,7 +1874,7 @@ dependencies = [
  "honez-protocol",
  "honez-result",
  "honez-runtime",
- "nix",
+ "nix 0.29.0",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1875,7 +1884,7 @@ dependencies = [
 [[package]]
 name = "honez-link-ws"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1895,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "honez-macros"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "honez-keyexpr",
  "proc-macro2",
@@ -1906,7 +1915,7 @@ dependencies = [
 [[package]]
 name = "honez-plugin-trait"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "git-version",
  "honez-config",
@@ -1923,7 +1932,7 @@ dependencies = [
 [[package]]
 name = "honez-protocol"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "const_format",
  "honez-buffers",
@@ -1938,7 +1947,7 @@ dependencies = [
 [[package]]
 name = "honez-result"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "anyhow",
 ]
@@ -1946,7 +1955,7 @@ dependencies = [
 [[package]]
 name = "honez-runtime"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "honez-macros",
  "honez-result",
@@ -1960,7 +1969,7 @@ dependencies = [
 [[package]]
 name = "honez-sync"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "arc-swap",
  "event-listener",
@@ -1974,7 +1983,7 @@ dependencies = [
 [[package]]
 name = "honez-task"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "futures",
  "honez-core",
@@ -1987,7 +1996,7 @@ dependencies = [
 [[package]]
 name = "honez-transport"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "crossbeam-utils",
@@ -2021,7 +2030,7 @@ dependencies = [
 [[package]]
 name = "honez-util"
 version = "1.10.2"
-source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-4#08bfc51ce3ebfdfaf6014769be9653c75ddd5243"
+source = "git+https://github.com/Peppy-bot/honez?tag=1.10.2-5#c82665ce3a738e5ccf889242d1887b3bd3d77ab9"
 dependencies = [
  "async-trait",
  "const_format",
@@ -2780,6 +2789,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "no-std-net"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3106,6 +3127,7 @@ dependencies = [
  "libc",
  "peppy-config-model",
  "pmi",
+ "rustix",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -3410,7 +3432,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3450,7 +3472,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -4444,7 +4466,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4865,6 +4887,12 @@ name = "typed-arena"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
+
+[[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typeid"
@@ -5415,15 +5443,17 @@ dependencies = [
 [[package]]
 name = "workflow_documents"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#8613e2a0d216aafa3e5ece4502819f6c18086c3c"
 dependencies = [
  "cel",
  "documents_core",
  "frame_tree",
+ "json5 1.3.7",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]
@@ -5535,6 +5565,20 @@ name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
@@ -5567,6 +5611,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "zip"
+version = "9.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+dependencies = [
+ "constant_time_eq",
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.3",
+ "indexmap 2.14.2",
+ "libc",
+ "memchr",
+ "nix 0.32.0",
+ "typed-path",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

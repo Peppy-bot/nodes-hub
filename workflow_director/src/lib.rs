@@ -1,6 +1,6 @@
 //! The workflow director: it checks workflows (`workflow/v1`) against the
-//! contracts of the fleet listing and runs them (`run/v1`) on the robots of
-//! the stack under robot leases.
+//! contracts of the fleet listing and runs them on the robots of the stack
+//! under robot leases.
 //!
 //! The director follows the fleet with one `fleet.changes` goal and holds
 //! its leases with one `fleet.lease` goal, for the life of the node. A run
@@ -8,11 +8,11 @@
 //! and calls the members its workflow names through the codec API, so a
 //! workflow can name contracts this node was not built with. The engine
 //! runs one lane per role on the run clock. The journal of each run keeps
-//! its inputs, its events and its end, and gives its replay. A trial
-//! (`trial/v1`) runs a bundle on physical robots, a person preparing and
-//! judging each run, and keeps a sign-off record when its runs meet the
-//! thresholds of the bundle; an unattended run on physical robots runs only
-//! as such a record admits it.
+//! its inputs, its events and its end, and gives its replay. A trial runs a
+//! bundle on physical robots, a person preparing and judging each run, and
+//! keeps a sign-off record when its runs meet the thresholds of the bundle;
+//! an unattended run on physical robots runs only as such a record admits
+//! it.
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +31,7 @@ mod director;
 mod engine;
 mod fleet;
 mod frames;
+mod hints;
 mod journal;
 mod leases;
 mod live;

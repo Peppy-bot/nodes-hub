@@ -1,18 +1,43 @@
 #!/usr/bin/env python3
-"""Discover the Rust and Python tests a change reaches, and their environments."""
+"""Discover the Rust and Python tests a change reaches, and the shard that runs each."""
 
 from dataclasses import dataclass
 import fnmatch
+import json
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 
+import shard_plan
+from tracked_files import SETTINGS_DIRECTORIES
+
 
 EXCLUDED_DIRECTORIES = {
     ".git", ".github", ".peppy", "target", "node_modules", ".venv", "venv", "dist", "build",
     "__pycache__",
-}
+} | SETTINGS_DIRECTORIES
+
+# The files under .github that .github/workflows/tests.yml runs or reads: the
+# workflow, the lockfile that pins the commits of its actions, its scripts and
+# the local actions. A name that ends with `/` is a directory.
+TEST_HARNESS = (
+    ".github/workflows/tests.yml",
+    ".github/workflows/actions.lock",
+    ".github/scripts/",
+    ".github/actions/",
+)
+
+# The suffixes of the source files that a job reads under .github too:
+# `python-syntax` compiles each tracked Python file, and
+# `javascript-typescript` runs each tracked Node test with the modules that it
+# imports. Such a file under .github is never metadata.
+SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+
+# The files that no build and no test reads, by their lowercase name: the
+# licence, the notice and the MCP settings of the agents. A Markdown file is
+# metadata too. `.gitignore` is not: `peppy repo index` reads it.
+METADATA_FILES = {"license", "license.txt", "notice", "notice.txt", ".mcp.json"}
 
 
 @dataclass(frozen=True)
@@ -32,11 +57,16 @@ class Inventory:
 
 @dataclass(frozen=True)
 class Selection:
-    """What this run tests, and the sentence its summary opens with."""
+    """What this run tests, and the sentence its summary opens with.
+
+    `reaches_code` is false when the change touches metadata alone: then no
+    job of the workflow that builds, tests or indexes the repository runs.
+    """
 
     scope: str
     rust_projects: list[str]
     python_tests: list[str]
+    reaches_code: bool = True
 
 
 def fail_walk(error: OSError) -> None:
@@ -100,6 +130,34 @@ def owning_project(path: str, projects: set[str]) -> str | None:
         candidate = candidate.parent
 
 
+def is_test_harness(path: str) -> bool:
+    """Whether the test workflow runs or reads the file at `path`."""
+    return any(
+        path.startswith(entry) if entry.endswith("/") else path == entry
+        for entry in TEST_HARNESS
+    )
+
+
+def is_metadata(path: str) -> bool:
+    """Whether a path that no project holds is a file that no build and no
+    test reads.
+
+    Under .github, each file is metadata but the test harness and the source
+    files (see `SOURCE_SUFFIXES`): the code owners, the templates and the
+    other workflows. Outside it, documentation, the licence and each file in
+    a directory of settings (see `SETTINGS_DIRECTORIES`), which no job reads,
+    are. Each other file is not, so a file that no rule names puts every
+    project in scope.
+    """
+    if path.startswith(".github/"):
+        return not (is_test_harness(path) or path.lower().endswith(SOURCE_SUFFIXES))
+    parts = PurePosixPath(path).parts
+    if SETTINGS_DIRECTORIES.intersection(parts):
+        return True
+    name = parts[-1].lower()
+    return name.endswith(".md") or name in METADATA_FILES
+
+
 def changed_files() -> list[str] | None:
     """The paths a pull request touches, or `None` when this run covers
     everything.
@@ -107,6 +165,8 @@ def changed_files() -> list[str] | None:
     Only a pull request has a base to compare against; a push to main has none.
     A diff that fails and a diff that comes back empty read the same way, since
     a run that cannot tell what changed is a run that has to cover all of it.
+    With no rename detection, a moved or deleted file counts at its old path
+    too.
     """
     if os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
         return None
@@ -114,7 +174,7 @@ def changed_files() -> list[str] | None:
     if not base:
         return None
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
+        ["git", "diff", "--no-renames", "--name-only", f"{base}...HEAD"],
         capture_output=True,
         text=True,
     )
@@ -135,10 +195,10 @@ def everything(inventory: Inventory, scope: str) -> Selection:
 def select(inventory: Inventory, changed: list[str] | None) -> Selection:
     """Narrow the inventory to the projects a change reaches.
 
-    A path no project holds reaches all of them: the workflow itself, the
-    scripts it runs, anything at the root. Markdown is the exception, since
-    nothing builds or tests it, so documentation outside every project is
-    passed over rather than escalated.
+    A path no project holds reaches all of them: the test workflow, the
+    scripts it runs, anything at the root. Metadata is the exception (see
+    `is_metadata`), since nothing builds or tests it, so it is passed over
+    rather than escalated.
     """
     if changed is None:
         return everything(inventory, "every project")
@@ -150,15 +210,16 @@ def select(inventory: Inventory, changed: list[str] | None) -> Selection:
         if project:
             reached.add(project)
             continue
-        if path.lower().endswith(".md"):
+        if is_metadata(path):
             continue
         return everything(inventory, f"every project ({path} belongs to none of them)")
 
     if not reached:
         return Selection(
-            "nothing: this pull request only changes documentation outside every project",
+            "nothing: this pull request only changes metadata outside every project",
             [],
             [],
+            reaches_code=False,
         )
     return Selection(
         scope="the projects this pull request touches",
@@ -173,70 +234,86 @@ def select(inventory: Inventory, changed: list[str] | None) -> Selection:
     )
 
 
-def main() -> int:
-    output_dir = Path(os.environ["RUNNER_TEMP"])
-    inventory = take_inventory()
-    selection = select(inventory, changed_files())
+class MissingProjectError(ValueError):
+    """A Python suite has no pyproject.toml above it to run pytest from."""
 
-    write_lines(output_dir / "rust-test-dirs.txt", selection.rust_projects)
-    write_lines(output_dir / "python-test-files.txt", selection.python_tests)
-    # The Rust step removes the target dir of every project the checkout no
-    # longer holds, so it needs all of them, not only the ones this run tests.
-    write_lines(output_dir / "all-rust-projects.txt", inventory.rust_projects)
 
-    # A nested project owns its own tests, and a root pyproject.toml may own
-    # tests too. Keeping each file's exact owner avoids running it twice in
-    # different environments.
-    python_projects = set()
-    with (
-        (output_dir / "python-test-projects.txt").open("w") as projects_file,
-        (output_dir / "python-test-project-files.tsv").open("w") as ownership_file,
-    ):
-        for test_file in selection.python_tests:
-            path = Path(test_file)
-            project = path.parent
-            while not (project / "pyproject.toml").is_file():
-                if project == Path("."):
-                    print(
-                        f"::error::{test_file} has no pyproject.toml above it "
-                        "to run pytest from"
-                    )
-                    return 1
-                project = project.parent
-            project_name = project.as_posix()
-            python_projects.add(project_name)
-            projects_file.write(f"{project_name}\n")
-            relative_file = path.relative_to(project).as_posix()
-            ownership_file.write(f"{project_name}\t{relative_file}\n")
-    write_lines(
-        output_dir / "python-test-projects.txt",
-        sorted(python_projects, key=os.fsencode),
+def python_project(test_file: str, root: Path = Path(".")) -> str:
+    """The project pytest runs *test_file* from: the nearest directory above
+    it that holds a pyproject.toml.
+
+    A nested project owns its own tests, and a root pyproject.toml may own
+    tests too. Keeping each file's exact owner avoids running it twice in
+    different environments.
+    """
+    project = PurePosixPath(test_file).parent
+    while not (root / project / "pyproject.toml").is_file():
+        if project == PurePosixPath("."):
+            raise MissingProjectError(
+                f"{test_file} has no pyproject.toml above it to run pytest from"
+            )
+        project = project.parent
+    return project.as_posix()
+
+
+def python_projects(python_tests: list[str], root: Path = Path(".")) -> dict[str, str]:
+    """The project of each Python suite, by its path."""
+    return {test: python_project(test, root) for test in python_tests}
+
+
+def projects_with_tests(inventory: Inventory, owners: dict[str, str]) -> list[str]:
+    """Every project that owns tests: each Rust project, and the project of
+    each Python suite."""
+    return sorted(set(inventory.rust_projects) | set(owners.values()), key=os.fsencode)
+
+
+def shard_selection(
+    selection: Selection, owners: dict[str, str], shards: dict[str, int], shard: int
+) -> Selection:
+    """The part of *selection* that *shard* runs."""
+    return Selection(
+        scope=f"shard {shard} of {shard_plan.SHARD_COUNT}",
+        rust_projects=[
+            project for project in selection.rust_projects if shards[project] == shard
+        ],
+        python_tests=[
+            test for test in selection.python_tests if shards[owners[test]] == shard
+        ],
     )
 
-    # Only tested nodes need generated interfaces. Their node dependencies
-    # resolve through the daemon's registry directly from this checkout.
-    sync_projects = [
-        project
-        for project in sorted(
-            set(selection.rust_projects) | python_projects, key=os.fsencode
-        )
-        if (Path(project) / "peppy.json5").is_file()
-    ]
-    write_lines(output_dir / "sync-dirs.txt", sync_projects)
 
+def selected_shards(
+    selection: Selection, owners: dict[str, str], shards: dict[str, int]
+) -> list[int]:
+    """The shards that run at least one suite of *selection*, in order."""
+    return sorted(
+        {shards[project] for project in selection.rust_projects}
+        | {shards[owners[test]] for test in selection.python_tests}
+    )
+
+
+def write_list(title: str, paths: list[str], summary) -> None:
+    summary.write(f"\n### {title}\n")
+    summary.write("".join(f"- {path}\n" for path in paths) if paths else "_none selected_\n")
+
+
+def write_plan(
+    inventory: Inventory,
+    selection: Selection,
+    owners: dict[str, str],
+    shards: dict[str, int],
+) -> None:
+    """Give the workflow the shards to run and whether the change reaches code
+    and a suite, and name what each shard runs."""
+    planned = selected_shards(selection, owners, shards)
     any_tests = "true" if selection.rust_projects or selection.python_tests else "false"
+    reaches_code = "true" if selection.reaches_code else "false"
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-        output.write(f"any={any_tests}\n")
+        output.write(f"shards={json.dumps(planned)}\nany={any_tests}\ncode={reaches_code}\n")
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
         summary.write(f"Running {selection.scope}.\n")
-        for title, paths in (
-            ("Rust test crates", selection.rust_projects),
-            ("Python test files", selection.python_tests),
-        ):
-            summary.write(f"\n### {title}\n")
-            summary.write(
-                "".join(f"- {path}\n" for path in paths) if paths else "_none selected_\n"
-            )
+        write_list("Rust test crates", selection.rust_projects, summary)
+        write_list("Python test files", selection.python_tests, summary)
         # A scoped run never reads as full coverage: what it left out is named
         # beside what it ran.
         selected_crates = set(selection.rust_projects)
@@ -246,6 +323,87 @@ def main() -> int:
         if skipped:
             summary.write("\n### Skipped crates (untouched by this change)\n")
             summary.write("".join(f"- {project}\n" for project in skipped))
+        summary.write(f"\n### Shards (of {shard_plan.SHARD_COUNT})\n")
+        for shard in planned:
+            part = shard_selection(selection, owners, shards, shard)
+            units = sorted(
+                set(part.rust_projects) | {owners[test] for test in part.python_tests},
+                key=os.fsencode,
+            )
+            summary.write(f"- Shard {shard}: {', '.join(units)}\n")
+        if not planned:
+            summary.write("_no shard runs_\n")
+
+
+def write_shard_lists(
+    output_dir: Path,
+    inventory: Inventory,
+    selection: Selection,
+    owners: dict[str, str],
+    shards: dict[str, int],
+    shard: int,
+) -> None:
+    """Write the lists that the later steps of the shard read."""
+    part = shard_selection(selection, owners, shards, shard)
+    write_lines(output_dir / "rust-test-dirs.txt", part.rust_projects)
+    # The Rust step removes the target dir of every project that is not in
+    # this shard: the sticky disk of the shard keeps the target dirs of its
+    # own projects only, the ones this run tests and the ones it does not.
+    write_lines(
+        output_dir / "shard-rust-projects.txt",
+        [project for project in inventory.rust_projects if shards[project] == shard],
+    )
+
+    projects = sorted({owners[test] for test in part.python_tests}, key=os.fsencode)
+    write_lines(output_dir / "python-test-projects.txt", projects)
+    with (output_dir / "python-test-project-files.tsv").open("w") as ownership_file:
+        for test in part.python_tests:
+            relative_file = PurePosixPath(test).relative_to(owners[test]).as_posix()
+            ownership_file.write(f"{owners[test]}\t{relative_file}\n")
+
+    # Only tested nodes need generated interfaces. Their node dependencies
+    # resolve through the daemon's registry directly from this checkout.
+    write_lines(
+        output_dir / "sync-dirs.txt",
+        [
+            project
+            for project in sorted(set(part.rust_projects) | set(projects), key=os.fsencode)
+            if (Path(project) / "peppy.json5").is_file()
+        ],
+    )
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+        summary.write(f"Running {part.scope}.\n")
+        write_list("Rust test crates", part.rust_projects, summary)
+        write_list("Python test files", part.python_tests, summary)
+
+
+def main() -> int:
+    """Without TEST_SHARD, plan the shards of the run. With TEST_SHARD, write
+    the lists of the suites that this shard runs.
+
+    Both read the same commit and the same base, so a shard runs what the
+    plan gave it.
+    """
+    inventory = take_inventory()
+    selection = select(inventory, changed_files())
+    try:
+        owners = python_projects(inventory.python_tests)
+        shards = shard_plan.assign_shards(
+            projects_with_tests(inventory, owners),
+            shard_plan.SHARD_COUNT,
+            shard_plan.RECORDED_MINUTES,
+        )
+    except (MissingProjectError, shard_plan.StaleRecordError) as error:
+        print(f"::error::{error}", flush=True)
+        return 1
+
+    shard = os.environ.get("TEST_SHARD", "")
+    if not shard:
+        write_plan(inventory, selection, owners, shards)
+        return 0
+    write_shard_lists(
+        Path(os.environ["RUNNER_TEMP"]), inventory, selection, owners, shards, int(shard)
+    )
     return 0
 
 

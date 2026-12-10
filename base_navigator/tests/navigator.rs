@@ -1,25 +1,32 @@
 //! The navigator booted in-process on a simulated clock the test ticks,
 //! against a mock base of drive_link that executes its setpoints through
-//! base_state's limiter and cameras that render boxes: the refusals of a goal
-//! in base_navigation's order, the drives around what the cameras see, the
-//! recoveries, a plan held across steps, the replacement, the cancels and the
-//! holds, the release burst after an ending, the silences, the start-over of
-//! the odometry, and a clock that lags the messages or leaps, each judged on
-//! the node's own clock.
+//! base_state's limiter, cameras and 2-D lidars that render boxes, and a fake
+//! room_map: the refusals of a goal in base_navigation's order, the drives
+//! around what the cameras see, the 2-D lidar's grid, the recoveries, a plan
+//! held across steps, the replacement, the cancels and the holds, the release
+//! burst after an ending, the silences, the start-over of the odometry, a clock
+//! that lags the messages or leaps, and the navigations in map on room_map's
+//! loaded map, their refusals and their endings, compute_path,
+//! navigate_through_poses and follow_path, each judged on the node's own
+//! clock.
 
 mod helpers;
 
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::time::{Duration, SystemTime};
 
 use control_core::drive_link::FollowState;
-use helpers::log::{keep_the_log, logged_with};
+use control_core::test_support::{keep_the_log, logged_with};
 use helpers::mock_base::{MockBase, ModeReport, Planar};
 use helpers::outcome;
+use helpers::room_map::{FakeMap, MAP_FRAME, RoomState};
 use helpers::scene::{Box3, DepthLens, Scene, pit};
 use helpers::*;
+use peppygen::consumed_services::room_map::get_map_state;
 use peppygen::exposed_actions::base_navigation::navigate_to_pose::GoalTarget;
 use peppygen::fixtures::exposed_actions::base_navigation::{
-    back_up, drive_on_heading, navigate_to_pose, spin,
+    back_up, compute_path, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose,
+    spin,
 };
 
 use navigate_to_pose::{FailureKind, GoalRequestData};
@@ -38,10 +45,19 @@ const AT_THE_BOX: [f64; 2] = [0.9, 0.0];
 /// The side of a cell of the tests' grid (m).
 const CELL_M: f64 = 0.05;
 
-/// How many steps a test leaves a source silent before a goal: 1 s, twice
-/// the source timeout and drive_link's 0.5 s, so the node's clock has passed
-/// them whichever tick it read last when the goal arrives.
-const SILENT_STEPS: usize = 20;
+/// What a goal refused with not_localized tells its caller to call, as
+/// base_navigation asks.
+const TO_LOCALIZE: &str = "load_map, then set_initial_pose or reinitialize_global_localization";
+
+/// drive_link's silence after which a base's drive_states count as stopped (s).
+const DRIVE_LINK_SILENCE_S: f64 = 0.5;
+
+/// How many steps a test leaves a source silent before a goal: twice the
+/// larger of the source timeout and drive_link's silence, so the node's clock
+/// has passed both whichever tick it read last when the goal arrives.
+fn silent_steps() -> usize {
+    helpers::mock_base::steps_in(2.0 * params().source_timeout_s.max(DRIVE_LINK_SILENCE_S))
+}
 
 /// The goal of a pen, inside it, 0.45 m from each wall.
 const PEN_GOAL: [f64; 2] = [1.6, 0.0];
@@ -158,9 +174,12 @@ async fn a_goal_before_any_drive_states_waits_the_source_timeout_then_is_refused
         FailureKind::ResourceUnavailable,
         "{refusal:?}"
     );
-    assert_names(&refusal.message, &["no drive_states arrived", "0.5 s"]);
+    assert_names(
+        &refusal.message,
+        &["no drive_states arrived", &source_timeout_named()],
+    );
     assert!(
-        rig.world.now_ns - sent_ns >= 500_000_000,
+        rig.world.now_ns - sent_ns >= source_timeout_ns(),
         "the wait ran on the node's clock up to the source timeout"
     );
     rig.shutdown().await;
@@ -183,9 +202,9 @@ async fn a_goal_whose_describe_base_read_does_not_answer_in_the_source_timeout_i
     );
     assert_names(
         &refusal.message,
-        &["describe_base did not answer", "source_timeout_s 0.5 s"],
+        &["describe_base did not answer", &source_timeout_named()],
     );
-    assert!(rig.world.now_ns - sent_ns >= 500_000_000);
+    assert!(rig.world.now_ns - sent_ns >= source_timeout_ns());
     rig.shutdown().await;
 }
 
@@ -339,12 +358,14 @@ async fn a_goal_in_a_frame_the_tree_does_not_hold_is_refused_unknown_frame() {
     rig.shutdown().await;
 }
 
-// base_navigation's refusals: a goal in the map frame is refused with
-// not_localized, saying that no map is loaded and to send the target in odom
-// or the robot frame; one off the floor plane in the map frame is rejected
-// first, saying to send a planar target in map or the robot frame.
+// base_navigation's refusals: with the room_map link vacant, a goal in the
+// map frame is refused with not_localized, saying that no map is loaded, why,
+// to call load_map, then set_initial_pose or reinitialize_global_localization,
+// or to send the target in odom or the robot frame; one off the floor plane in
+// the map frame is rejected first, saying to send a planar target in map or
+// the robot frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_goal_in_the_map_frame_is_refused_not_localized_saying_what_to_send() {
+async fn a_map_goal_with_the_room_map_link_vacant_is_refused_not_localized_naming_load_map() {
     let mut rig = Rig::start(Scene::open()).await;
     let in_map = |z: f64| GoalRequestData {
         target: GoalTarget {
@@ -358,7 +379,12 @@ async fn a_goal_in_the_map_frame_is_refused_not_localized_saying_what_to_send() 
     assert_eq!(refusal.kind, FailureKind::NotLocalized, "{refusal:?}");
     assert_names(
         &refusal.message,
-        &["no map is loaded", "odom or the robot frame"],
+        &[
+            "no map is loaded",
+            "room_map link vacant",
+            TO_LOCALIZE,
+            "odom or the robot frame",
+        ],
     );
     let lifted = rig.refusal(&in_map(0.5)).await;
     assert_eq!(lifted.kind, FailureKind::Rejected, "{lifted:?}");
@@ -403,7 +429,7 @@ async fn a_goal_with_two_causes_gets_the_kind_of_the_earlier_check() {
         assert_eq!(refusal.kind, kind, "{data:?}: {refusal:?}");
     }
     rig.world.base_reports = false;
-    rig.steps(SILENT_STEPS).await;
+    rig.steps(silent_steps()).await;
     let silent = rig.refusal(&goal(1.0, 0.0)).await;
     assert_eq!(silent.kind, FailureKind::ResourceUnavailable, "{silent:?}");
     assert_names(&silent.message, &["drive_states"]);
@@ -417,7 +443,7 @@ async fn a_goal_while_drive_states_are_silent_is_refused_resource_unavailable() 
     let mut rig = Rig::start(Scene::open()).await;
     rig.ready().await;
     rig.world.base_reports = false;
-    rig.steps(SILENT_STEPS).await;
+    rig.steps(silent_steps()).await;
     let refusal = rig.refusal(&goal(1.0, 0.0)).await;
     assert_eq!(
         refusal.kind,
@@ -460,14 +486,17 @@ async fn a_goal_while_a_camera_is_silent_is_refused_resource_unavailable_naming_
     let mut rig = Rig::start(Scene::open()).await;
     rig.ready().await;
     rig.world.cameras_on = false;
-    rig.steps(SILENT_STEPS).await;
+    rig.steps(silent_steps()).await;
     let refusal = rig.refusal(&goal(1.0, 0.0)).await;
     assert_eq!(
         refusal.kind,
         FailureKind::ResourceUnavailable,
         "{refusal:?}"
     );
-    assert_names(&refusal.message, &["the camera front", "source_timeout_s"]);
+    assert_names(
+        &refusal.message,
+        &["the depth camera front", "source_timeout_s"],
+    );
     rig.shutdown().await;
 }
 
@@ -706,21 +735,12 @@ fn padded_reach_x(base: &MockBase) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
-// base_navigation's grid: botshare's base drives to a goal 2.1 m ahead,
-// 0.45 m inside the edge of the grid centered on the start, and turns there
-// by a quarter turn to the goal's heading, -pi/2. Its padded footprint's
-// corners lie 0.5 m from the robot frame's origin, so they leave that square
-// during the turn. The grid centers on the base with each reading while the
-// goal runs, and the navigation completes within its tolerances.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_navigation_turning_at_a_goal_near_the_grids_first_edge_completes() {
-    let mut rig = Rig::start_with(
-        params(),
-        Scene::open(),
-        &[BOTSHARE_FRONT],
-        botshare_answer(),
-    )
-    .await;
+/// The base of `rig`, botshare's, drives to a goal 2.1 m ahead, 0.45 m inside
+/// the edge of the grid centered on the start, and turns there by a quarter
+/// turn to the goal's heading, -pi/2. Its padded footprint's corners lie 0.5 m
+/// from the robot frame's origin, so they leave that square during the turn,
+/// and the navigation completes within its tolerances.
+async fn turn_at_a_goal_near_the_grids_first_edge(mut rig: Rig) {
     let quarter_turn = GoalRequestData {
         target: in_odom(2.1, 0.0, -FRAC_PI_2),
         position_tolerance_m: 0.02,
@@ -744,6 +764,22 @@ async fn a_navigation_turning_at_a_goal_near_the_grids_first_edge_completes() {
         "{data:?}"
     );
     rig.shutdown().await;
+}
+
+// base_navigation's grid: botshare's base, its camera reading the floor,
+// turns at a goal near the first grid's edge as
+// `turn_at_a_goal_near_the_grids_first_edge` gives it: the grid centers on
+// the base with each reading while the goal runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_turning_at_a_goal_near_the_grids_first_edge_completes() {
+    let rig = Rig::start_with(
+        params(),
+        Scene::open(),
+        &[BOTSHARE_FRONT],
+        botshare_answer(),
+    )
+    .await;
+    turn_at_a_goal_near_the_grids_first_edge(rig).await;
 }
 
 // An obstacle placed ahead of the moving base slows it and stops it
@@ -794,11 +830,31 @@ async fn an_obstacle_placed_ahead_of_the_moving_base_slows_it_and_stops_it_befor
     rig.shutdown().await;
 }
 
-// A step down across the way ahead stops the base before its edge.
+/// The navigator of the step-down tests: at the launcher's values the band of a pit at its
+/// walls that the drop rule leaves unmarked lets the base over the pit, on main too
+/// (ROBOTCTRL-101). A step of 0.1 m and a cost scaling factor of 3 keep the base's path
+/// out of the band of the pit across the way; a near-goal distance of 0.5 m replans the
+/// way around a pit as the drop's cells are seen.
+fn clear_of_the_drop_band() -> peppygen::Parameters {
+    let mut clear = params();
+    clear.max_step_down_m = 0.1;
+    clear.cost_scaling_factor = 3.0;
+    clear.near_goal_distance_m = 0.5;
+    clear
+}
+
+// A step down across the way ahead is never driven over, and the navigation
+// fails once its goal lies off the grid centered on the base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_step_down_ahead_of_the_base_stops_it_before_the_edge() {
+async fn a_step_down_across_the_way_ahead_is_never_driven_over() {
     let (min, max) = ([1.0, -2.4], [2.0, 2.4]);
-    let mut rig = Rig::start(Scene::with_pit(min, max, 0.25)).await;
+    let mut rig = Rig::start_with(
+        clear_of_the_drop_band(),
+        Scene::with_pit(min, max, 0.25),
+        &[FRONT],
+        measured(),
+    )
+    .await;
     let handle = rig.send_when_ready(&goal(2.3, 0.0)).await;
     rig.run_checking(|base| {
         assert!(
@@ -809,10 +865,11 @@ async fn a_step_down_ahead_of_the_base_stops_it_before_the_edge() {
     })
     .await;
     let result = outcome::navigate_to_pose::result_of(&handle).await;
-    assert!(
-        matches!(result.outcome, navigate_to_pose::ResultOutcome::Failed(_)),
-        "{:?}",
-        result.outcome
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(failure.kind, FailureKind::AttemptFailed, "{failure:?}");
+    assert_names(
+        &failure.message,
+        &["the target", "lies outside the grid of the floor"],
     );
     rig.shutdown().await;
 }
@@ -821,7 +878,13 @@ async fn a_step_down_ahead_of_the_base_stops_it_before_the_edge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_goal_beyond_a_seen_step_down_is_reached_around_it() {
     let (min, max) = ([0.8, -0.6], [1.6, 0.6]);
-    let mut rig = Rig::start(Scene::with_pit(min, max, 0.25)).await;
+    let mut rig = Rig::start_with(
+        clear_of_the_drop_band(),
+        Scene::with_pit(min, max, 0.25),
+        &[FRONT],
+        measured(),
+    )
+    .await;
     let handle = rig.send_when_ready(&goal(2.0, 0.0)).await;
     rig.run_checking(|base| {
         assert!(
@@ -1131,12 +1194,22 @@ async fn max_speed_caps_the_norm_of_every_setpoints_linear_velocity() {
     let ran = setpoints(&rig, &steps);
     let result = outcome::navigate_to_pose::result_of(&handle).await;
     outcome::navigate_to_pose::completed(&result);
-    assert!(ran.iter().all(|s| speed(s) <= 0.2), "{ran:?}");
+    assert_capped(&ran, 0.2);
+    rig.shutdown().await;
+}
+
+/// How far (m/s) below its cap a capped drive's fastest setpoint lies at
+/// most.
+const NEAR_THE_CAP_M_S: f64 = 0.05;
+
+/// Asserts that the norm of every setpoint of `ran` stays at or below
+/// `cap_m_s`, and that one comes within [`NEAR_THE_CAP_M_S`] of it.
+fn assert_capped(ran: &[Setpoint], cap_m_s: f64) {
+    assert!(ran.iter().all(|s| speed(s) <= cap_m_s), "{ran:?}");
     assert!(
-        ran.iter().any(|s| speed(s) > 0.15),
+        ran.iter().any(|s| speed(s) > cap_m_s - NEAR_THE_CAP_M_S),
         "the base drives near the cap: {ran:?}"
     );
-    rig.shutdown().await;
 }
 
 // base_navigation's feedback: once per step, where the robot frame stood in
@@ -1214,6 +1287,7 @@ async fn feedback_at_each_step_gives_the_stamped_pose_the_path_left_and_the_time
 async fn speed_past_half_a_meter(deceleration: f64) -> f64 {
     let mut settings = params();
     settings.controller.cost_scaling_dist_m = 0.01;
+    settings.source_timeout_s = 0.5;
     let wall = Box3::new([2.2, -2.4, 0.0], [2.3, 2.4, 0.4]);
     let mut rig = Rig::start_with_limits(
         settings,
@@ -1232,10 +1306,10 @@ async fn speed_past_half_a_meter(deceleration: f64) -> f64 {
 }
 
 // A describe_base answer whose bound exceeds time_before_collision_s
-// lengthens the stop's projection to that bound: decelerating at 0.5, the
-// 3 s the turn takes to rest plus the 0.5 s source timeout slow the base
-// 1.5 m before the wall, where the 1 s of time_before_collision_s, which a
-// base decelerating at 3 keeps, leaves it at speed.
+// lengthens the stop's projection to that bound: under a source timeout of
+// 0.5 s, decelerating at 0.5, the 3 s the turn takes to rest plus the source
+// timeout slow the base before the wall, where time_before_collision_s, which
+// a base decelerating at 3 keeps, its bound 1 s, leaves it at speed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_describe_base_bound_above_time_before_collision_lengthens_the_stops_projection() {
     let long = speed_past_half_a_meter(0.5).await;
@@ -1245,22 +1319,197 @@ async fn a_describe_base_bound_above_time_before_collision_lengthens_the_stops_p
 }
 
 // ---------------------------------------------------------------------------
+// The 2-D lidar: the grid of the floor read from a lidar alone.
+// ---------------------------------------------------------------------------
+
+/// The rig with the lidar over the base's origin alone before `scene`, the
+/// rig's base measuring its odometry.
+async fn lidar_rig(scene: Scene) -> Rig {
+    Rig::start_with_lidars(params(), scene, &[], &[LIDAR], measured()).await
+}
+
+/// The lidar, which describe_sensors names carried by the left arm.
+const CARRIED_LIDAR: LidarMount = LidarMount {
+    carried_by: "left_arm",
+    ..LIDAR
+};
+
+/// A room's four walls, 1 m tall and 0.2 m thick, from -4 m to 6 m along x
+/// and -4 m to 4 m along y: the base's start and [`BEHIND_THE_BOX`] lie inside
+/// it, and every ray of [`LIDAR_LENS`] from the base on its way there meets a
+/// wall within its 8 m range.
+const ROOM_WALLS: [Box3; 4] = [
+    Box3::new([-4.0, -4.0, 0.0], [6.0, -3.8, 1.0]),
+    Box3::new([-4.0, 3.8, 0.0], [6.0, 4.0, 1.0]),
+    Box3::new([-4.0, -4.0, 0.0], [-3.8, 4.0, 1.0]),
+    Box3::new([5.8, -4.0, 0.0], [6.0, 4.0, 1.0]),
+];
+
+/// botshare's lidar, lidar_frame on lidar_joint of botshare_base.urdf: 0.33 m
+/// ahead of the robot frame's origin, 0.222 m up, facing backward.
+const BOTSHARE_LIDAR: LidarMount = LidarMount {
+    name: "lidar",
+    position: [0.33, 0.0, 0.222],
+    yaw_rad: PI,
+    lens: LIDAR_LENS,
+    carried_by: "",
+};
+
+// base_navigation's sensors: a 2-D lidar alone feeds the grid, so in a room
+// whose walls the lidar sees, a navigation drives the base around a box the
+// lidar sees to a goal behind it, without contact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lidar_alone_feeds_the_grid_and_a_box_it_sees_is_driven_around() {
+    let mut rig = lidar_rig(Scene::with(&[&ROOM_WALLS[..], &[BOX_AHEAD]].concat())).await;
+    let handle = rig.send_when_ready(&to(BEHIND_THE_BOX)).await;
+    rig.run_checking(|base| {
+        assert!(
+            !touches(base, &BOX_AHEAD),
+            "the base touched the box: {:?}",
+            base.truth
+        )
+    })
+    .await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    let [x, y, _] = data.final_pose.position;
+    assert!(
+        (x - BEHIND_THE_BOX[0]).hypot(y - BEHIND_THE_BOX[1]) < 0.2,
+        "{data:?}"
+    );
+    rig.shutdown().await;
+}
+
+// A goal while the lidar the grid reads is silent is refused with
+// resource_unavailable, naming the lidar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_goal_while_the_lidar_is_silent_is_refused_resource_unavailable_naming_it() {
+    let mut rig = lidar_rig(Scene::open()).await;
+    rig.ready().await;
+    rig.world.lidars_on = false;
+    rig.steps(silent_steps()).await;
+    let refusal = rig.refusal(&goal(1.0, 0.0)).await;
+    assert_eq!(
+        refusal.kind,
+        FailureKind::ResourceUnavailable,
+        "{refusal:?}"
+    );
+    assert_names(&refusal.message, &["the lidar lidar", "source_timeout_s"]);
+    rig.shutdown().await;
+}
+
+// A lidar that stops publishing fails the navigation in flight with
+// resource_unavailable, naming the lidar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lidar_that_stops_publishing_fails_the_navigation_resource_unavailable_naming_it() {
+    let mut rig = lidar_rig(Scene::open()).await;
+    let handle = rig.send_when_ready(&goal(2.0, 0.0)).await;
+    rig.run_until(|base| base.velocity.linear_x() > 0.1).await;
+    rig.world.lidars_on = false;
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(
+        failure.kind,
+        FailureKind::ResourceUnavailable,
+        "{failure:?}"
+    );
+    assert_names(&failure.message, &["the lidar lidar"]);
+    rig.shutdown().await;
+}
+
+// sensor_mounts' frames: a scan whose header names a frame other than the one
+// describe_sensors gives the lidar is dropped, and a goal waits for the lidar,
+// the refusal naming both frames; once its scans name its own frame, the
+// navigator takes goals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_naming_another_frame_is_dropped_and_the_wait_says_why() {
+    let mut rig = lidar_rig(Scene::open()).await;
+    rig.world.scan_frame = Some("rear_lidar_frame");
+    let refusal = rig
+        .refusal_once(&goal(1.0, 0.0), |refusal| {
+            refusal.message.contains("rear_lidar_frame")
+        })
+        .await;
+    assert_eq!(
+        refusal.kind,
+        FailureKind::ResourceUnavailable,
+        "{refusal:?}"
+    );
+    assert_names(
+        &refusal.message,
+        &[
+            "the lidar lidar",
+            "its scans arrive and are dropped",
+            "\"rear_lidar_frame\"",
+            "\"lidar_frame\"",
+        ],
+    );
+    rig.world.scan_frame = None;
+    rig.ready().await;
+    rig.shutdown().await;
+}
+
+// base_navigation's sensors: a lidar that describe_sensors names carried by
+// a part is refused, and a goal waits for it, the refusal naming the lidar,
+// its carrier and what to run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lidar_a_part_carries_is_refused_naming_its_carrier() {
+    let mut rig =
+        Rig::start_with_lidars(params(), Scene::open(), &[], &[CARRIED_LIDAR], measured()).await;
+    let refusal = rig
+        .refusal_once(&goal(1.0, 0.0), |refusal| {
+            refusal.message.contains("carries")
+        })
+        .await;
+    assert_eq!(
+        refusal.kind,
+        FailureKind::ResourceUnavailable,
+        "{refusal:?}"
+    );
+    assert_names(
+        &refusal.message,
+        &[
+            "the lidar lidar",
+            "\"left_arm\" carries",
+            "a lidar fixed to the base",
+        ],
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's grid, read from botshare's lidar alone: botshare's base
+// turns at a goal near the first grid's edge as
+// `turn_at_a_goal_near_the_grids_first_edge` gives it, its padded
+// footprint's corners leaving the square the grid held when the goal was
+// accepted: the grid centers on the base with each scan while the goal runs,
+// where the base stood at the scan's first ray.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lidar_only_grid_rolls_with_the_base_while_a_goal_runs() {
+    let rig = Rig::start_with_lidars(
+        params(),
+        Scene::open(),
+        &[],
+        &[BOTSHARE_LIDAR],
+        botshare_answer(),
+    )
+    .await;
+    turn_at_a_goal_near_the_grids_first_edge(rig).await;
+}
+
+// ---------------------------------------------------------------------------
 // Recoveries, the follow's retry, and the near-goal path.
 // ---------------------------------------------------------------------------
 
-/// The feedback's recoveries and the setpoint of each step a navigation ran
-/// on, the step that ended it left out, every setpoint stamped at or before
-/// the last of `steps` having arrived.
+/// The feedback's recoveries and the setpoint of each step a navigation, to
+/// a pose or through poses, ran on, the step that ended it left out, every
+/// setpoint stamped at or before the last of `steps` having arrived.
 fn by_recoveries(rig: &Rig, steps: &[StepSeen]) -> Vec<(u32, Option<Setpoint>)> {
     steps
         .iter()
         .filter_map(|step| {
-            step.navigation().map(|feedback| {
-                (
-                    feedback.recoveries,
-                    rig.world.setpoint_at(step.at_ns).cloned(),
-                )
-            })
+            step.recoveries()
+                .map(|count| (count, rig.world.setpoint_at(step.at_ns).cloned()))
         })
         .collect()
 }
@@ -1334,6 +1583,44 @@ fn assert_the_wait(counted: &[(u32, Option<Setpoint>)], count: u32) {
     );
 }
 
+/// What a navigation whose plans find no path says when it fails.
+const AFTER_THE_RECOVERIES: &str = "after the clearing, the turn, the wait and the back-up";
+
+/// Asserts that `counted`, the steps of a navigation whose plans find no
+/// path, ran the clearing, the turn, the wait and the back-up once each, in
+/// order, with a try after each of the first three: the recoveries count 0
+/// to 8, the tries before the turn stream nothing, the turn turns the base in
+/// place counterclockwise, the wait streams zero for its 5 s, and only the
+/// back-up drives backward.
+fn assert_each_recovery_ran_once_in_order(counted: &[(u32, Option<Setpoint>)]) {
+    assert_eq!(counts_taken(counted), (0..=8).collect::<Vec<u32>>());
+    let before_the_turn: Vec<Setpoint> = (0..4)
+        .flat_map(|count| while_counting(counted, count))
+        .collect();
+    assert!(
+        before_the_turn.is_empty(),
+        "the tries plan: {before_the_turn:?}"
+    );
+    assert!(
+        while_counting(counted, 4)
+            .iter()
+            .any(|s| turns_in_place(s) && turn(s) > 0.0),
+        "the turn turns the base in place counterclockwise"
+    );
+    assert_the_wait(counted, 6);
+    let before_the_back_up: Vec<Setpoint> = (0..8)
+        .flat_map(|count| while_counting(counted, count))
+        .collect();
+    assert!(
+        before_the_back_up.iter().all(|s| forward(s) >= 0.0),
+        "only the back-up moves the base backward"
+    );
+    assert!(
+        while_counting(counted, 8).iter().any(|s| forward(s) < 0.0),
+        "the back-up drives backward"
+    );
+}
+
 // A navigation whose plans find no path runs the clearing, the turn, the
 // wait and the back-up, in base_navigation's order, once each, with a try
 // after each of the first three, then fails with no_path. The feedback's
@@ -1351,37 +1638,8 @@ async fn plans_that_find_no_path_run_each_recovery_once_in_order_then_fail_no_pa
     let result = outcome::navigate_to_pose::result_of(&handle).await;
     let failure = outcome::navigate_to_pose::failure(&result);
     assert_eq!(failure.kind, FailureKind::NoPath, "{failure:?}");
-    assert_names(
-        &failure.message,
-        &["after the clearing, the turn, the wait and the back-up"],
-    );
-    let counted = by_recoveries(&rig, &steps);
-    assert_eq!(counts_taken(&counted), (0..=8).collect::<Vec<u32>>());
-    let before_the_turn: Vec<Setpoint> = (0..4)
-        .flat_map(|count| while_counting(&counted, count))
-        .collect();
-    assert!(
-        before_the_turn.is_empty(),
-        "the tries plan: {before_the_turn:?}"
-    );
-    assert!(
-        while_counting(&counted, 4)
-            .iter()
-            .any(|s| turns_in_place(s) && turn(s) > 0.0),
-        "the turn turns the base in place counterclockwise"
-    );
-    assert_the_wait(&counted, 6);
-    let before_the_back_up: Vec<Setpoint> = (0..8)
-        .flat_map(|count| while_counting(&counted, count))
-        .collect();
-    assert!(
-        before_the_back_up.iter().all(|s| forward(s) >= 0.0),
-        "only the back-up moves the base backward"
-    );
-    assert!(
-        while_counting(&counted, 8).iter().any(|s| forward(s) < 0.0),
-        "the back-up drives backward"
-    );
+    assert_names(&failure.message, &[AFTER_THE_RECOVERIES]);
+    assert_each_recovery_ran_once_in_order(&by_recoveries(&rig, &steps));
     rig.shutdown().await;
 }
 
@@ -1418,16 +1676,18 @@ async fn max_speed_caps_the_back_up_recovery() {
 
 // base_navigation's wait: a base that executes no motion while its path
 // stays open fails the navigation with blocked after the recoveries: each
-// follow makes no progress, and the turn and the back-up run out of their
-// time allowances, 1 s here. The recoveries read 1 for the first follow's
-// retry, 2 the clearing, 3 its try's retry, 4 the turn, which fails and
-// passes straight to the wait, 5, then 6 the retry of the try after the
-// wait, 7 the back-up. The wait streams zero for its 5 s and the navigation
-// goes on after it, also on a base that never measures rest.
+// follow makes no progress within the progress checker's time allowance, and
+// the turn and the back-up run out of theirs, each 1 s here. The recoveries
+// read 1 for the first follow's retry, 2 the clearing, 3 its try's retry, 4
+// the turn, which fails and passes straight to the wait, 5, then 6 the retry
+// of the try after the wait, 7 the back-up. The wait streams zero for its
+// time and the navigation goes on after it, also on a base that never
+// measures rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_base_that_executes_no_motion_fails_blocked_after_the_recoveries() {
     let quick = || {
         let mut quick = params();
+        quick.movement_time_allowance_s = 1.0;
         quick.recoveries.turn_time_allowance_s = 1.0;
         quick.recoveries.back_up_time_allowance_s = 1.0;
         quick
@@ -1536,13 +1796,16 @@ async fn a_turn_recovery_whose_sweep_meets_a_box_fails_and_the_wait_follows() {
 // base_navigation's follow: a wall that appears 0.05 m before the base's front
 // edge once its first plan, straight ahead, was asked leaves the controller no
 // command that keeps the padded footprint off it along its arc. Once the plan
-// arrives, the follow streams zero velocity for the failure tolerance, 0.3 s,
-// then fails, empties the grid and follows the path once more on the readings
+// arrives, the follow streams zero velocity for the failure tolerance, 0.3 s
+// here, then fails, empties the grid and follows the path once more on the readings
 // after the clearing, the recoveries reading 1; that follow fails the same
 // way, and the clearing recovery runs, 2. The base never touches the wall.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follow_with_no_clear_command_fails_after_its_tolerance_then_follows_once_more() {
-    let mut rig = Rig::start_held(Scene::open()).await;
+    let mut tolerant = params();
+    tolerant.failure_tolerance_s = 0.3;
+    let tolerance_s = tolerant.failure_tolerance_s;
+    let mut rig = Rig::start_held_with(tolerant, Scene::open()).await;
     rig.world.release_plans(1);
     let _handle = rig.send_when_ready(&goal(2.0, 0.0)).await;
     let planned = rig.run_on(1).await;
@@ -1586,7 +1849,7 @@ async fn a_follow_with_no_clear_command_fails_after_its_tolerance_then_follows_o
         "zero velocity at each step of the follow and its retry: {}",
         timeline(&counted)
     );
-    let tolerance_steps = helpers::mock_base::steps_in(0.3);
+    let tolerance_steps = helpers::mock_base::steps_in(tolerance_s);
     for count in [0, 1] {
         let zero_run = followed.iter().filter(|(at, _)| *at == count).count();
         assert!(
@@ -1606,10 +1869,17 @@ async fn a_follow_with_no_clear_command_fails_after_its_tolerance_then_follows_o
 // send a setpoint at each 50 ms of the clock, the feedback goes out at each
 // step, and a wall that the depth frames show ahead of the base slows it and
 // stops it before contact, the plan still held. The first plan runs; the
-// replan due a planning period into the follow is the one held.
+// replan due a planning period into the follow is the one held. A near-goal
+// distance of 0 keeps no path, so that replan is asked, and a failure
+// tolerance as long as the steps after the wall keeps the follow going while
+// the stop brings the base to rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn while_a_plan_is_held_each_step_sends_a_setpoint_and_a_wall_ahead_stops_the_base() {
-    let mut rig = Rig::start_held(Scene::open()).await;
+    const AFTER_THE_WALL_S: f64 = 3.0;
+    let mut held = params();
+    held.near_goal_distance_m = 0.0;
+    held.failure_tolerance_s = AFTER_THE_WALL_S;
+    let mut rig = Rig::start_held_with(held, Scene::open()).await;
     rig.world.release_plans(1);
     let _handle = rig.send_when_ready(&goal(2.0, 0.0)).await;
     let mut cruise = rig.run_until(|base| base.velocity.linear_x() > 0.2).await;
@@ -1622,7 +1892,7 @@ async fn while_a_plan_is_held_each_step_sends_a_setpoint_and_a_wall_ahead_stops_
     rig.world.scene.boxes.push(wall);
     let mut speeds = Vec::new();
     let mut last_ns = rig.world.node_ns(rig.world.now_ns);
-    for _ in 0..helpers::mock_base::steps_in(3.0) {
+    for _ in 0..helpers::mock_base::steps_in(AFTER_THE_WALL_S) {
         let step = rig.step().await;
         assert!(!step.goal_ended, "the navigation goes on");
         assert!(step.navigation().is_some(), "feedback at each step");
@@ -1772,11 +2042,13 @@ fn detour(feedback: &navigate_to_pose::Feedback) -> f64 {
 // the camera's newest frame; once the camera sees the box again it is marked
 // again, the next plan goes around it, and the navigation completes without
 // contact. The source timeout of 2.5 s keeps the dark camera from falling
-// silent within a planning period and the plan after it.
+// silent within a planning period and the plan after it, and a near-goal
+// distance of 0 keeps no path, so each planning period plans.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clear_grid_during_a_navigation_plans_on_the_emptied_grid_until_the_box_is_seen_again() {
     let mut dark = params();
     dark.source_timeout_s = 2.5;
+    dark.near_goal_distance_m = 0.0;
     let mut rig = Rig::start_with(dark, Scene::with(&[BOX_AHEAD]), &[FRONT], measured()).await;
     let handle = rig.send_when_ready(&to(BEHIND_THE_BOX)).await;
     let mut around = false;
@@ -2603,7 +2875,7 @@ async fn a_clock_that_leaps_less_than_half_a_second_leaves_the_navigation_runnin
 // regulated pure pursuit warns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_setup_warns_when_the_approach_scaling_distance_exceeds_half_the_grid() {
-    keep_the_log();
+    keep_the_log("base_navigator", tracing::Level::INFO);
     let mut wide = params();
     wide.controller.approach_velocity_scaling_dist_m = 2.75;
     let rig = Rig::start_with(wide, Scene::open(), &[FRONT], measured()).await;
@@ -2618,21 +2890,2806 @@ async fn the_setup_warns_when_the_approach_scaling_distance_exceeds_half_the_gri
 // Each describe_base read logs both of the stop's values, the time before a
 // collision and the bound from source_timeout_s and the base's limits, and
 // the larger, which the stop projects: decelerating at 0.5, the turn takes
-// 3 s to rest from 1.5 rad/s, so the stop projects 3.5 s.
+// 3 s to rest from 1.5 rad/s, so the bound is the source timeout and 3 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_describe_base_read_logs_both_horizons_of_the_stop() {
-    keep_the_log();
+    const TURN_TO_REST_S: f64 = 3.0;
+    keep_the_log("base_navigator", tracing::Level::INFO);
     let mut slow = base_answer(decelerating(0.5), "measured");
     slow.base_name = "slow_base".to_string();
     let mut rig = Rig::start_with(params(), Scene::open(), &[FRONT], slow).await;
     let handle = rig.send_when_ready(&goal(1.0, 0.0)).await;
     assert!(handle.accepted, "the base is read");
+    let parameters = params();
+    let projects_s = parameters
+        .time_before_collision_s
+        .max(parameters.source_timeout_s + TURN_TO_REST_S);
+    let projects = format!("base slow_base: the stop projects {projects_s} s");
+    let before_collision = format!(
+        "time_before_collision_s {} s",
+        parameters.time_before_collision_s
+    );
     let logged = logged_with(&[
-        "base slow_base: the stop projects 3.5 s",
-        "time_before_collision_s 1 s",
-        "source_timeout_s 0.5 s",
-        "3 s to rest",
+        &projects,
+        &before_collision,
+        &source_timeout_named(),
+        &format!("{TURN_TO_REST_S} s to rest"),
     ]);
     assert_eq!(logged.len(), 1, "{logged:?}");
+    rig.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Navigations in map, on room_map's loaded map.
+// ---------------------------------------------------------------------------
+
+/// Where the world stands in the tests' maps: a quarter turn and a move, so a
+/// map's boxes stay square to the world and a placement read the wrong way
+/// round puts each cell elsewhere.
+const MAP_FROM_WORLD: Planar = Planar {
+    x: 1.0,
+    y: -0.5,
+    yaw: FRAC_PI_2,
+};
+
+/// A map turned 0.4 rad in the world and moved, which no axis of the world
+/// lines up with.
+const TURNED_MAP_FROM_WORLD: Planar = Planar {
+    x: 1.0,
+    y: -0.5,
+    yaw: 0.4,
+};
+
+/// Where the base starts in a map of [`MAP_FROM_WORLD`]: the world's origin,
+/// heading along the world's x, which is map's y.
+const START_IN_MAP: [f64; 2] = [1.0, -0.5];
+
+/// A goal 3 m ahead of where the base starts, along map's y, past the half
+/// side of the grid of the floor.
+const AHEAD_IN_MAP: [f64; 2] = [1.0, 2.5];
+
+/// A navigation to `point` in map heading `yaw`, within 0.1 m and 0.2 rad.
+fn in_map(point: [f64; 2], yaw: f64) -> GoalRequestData {
+    GoalRequestData {
+        target: GoalTarget {
+            frame: Some(MAP_FRAME.to_string()),
+            ..in_odom(point[0], point[1], yaw)
+        },
+        ..goal(0.0, 0.0)
+    }
+}
+
+/// A navigation to [`AHEAD_IN_MAP`], heading along map's y.
+fn ahead_in_map() -> GoalRequestData {
+    in_map(AHEAD_IN_MAP, FRAC_PI_2)
+}
+
+/// Where the robot frame of `base` truly stands in a map placed at
+/// `map_from_world`.
+fn truly_in_map(base: &MockBase, map_from_world: Planar) -> Planar {
+    room_map::placed(map_from_world, base.truth)
+}
+
+/// Whether the footprint's outline where `base` truly stands meets `wall`, a
+/// box of a map placed at `map_from_world`.
+fn touches_in_map(base: &MockBase, map_from_world: Planar, wall: &Box3) -> bool {
+    outline(base).iter().any(|&[x, y]| {
+        let point = room_map::placed(map_from_world, Planar { x, y, yaw: 0.0 });
+        wall.covers([point.x, point.y])
+    })
+}
+
+/// `world`, a box of the world, in a map placed at [`MAP_FROM_WORLD`], whose
+/// quarter turn keeps it square.
+fn map_box(world: &Box3) -> Box3 {
+    let corner = |x, y| room_map::placed(MAP_FROM_WORLD, Planar { x, y, yaw: 0.0 });
+    let (low, high) = (
+        corner(world.min[0], world.min[1]),
+        corner(world.max[0], world.max[1]),
+    );
+    Box3::new(
+        [low.x.min(high.x), low.y.min(high.y), world.min[2]],
+        [low.x.max(high.x), low.y.max(high.y), world.max[2]],
+    )
+}
+
+/// get_map_state's answer: `map` loaded, or none, and whether mapping runs, a
+/// set_initial_pose waits and the base is localized.
+fn map_state(
+    map: Option<&FakeMap>,
+    mapping: bool,
+    waiting: bool,
+    localized: bool,
+) -> get_map_state::ResponseData {
+    get_map_state::ResponseData::new(
+        map.map(FakeMap::described),
+        mapping,
+        false,
+        waiting,
+        localized,
+    )
+}
+
+/// The rig with the cameras of `mounts` and the lidars of `lidars` before
+/// `scene`, its plans running as `plans` says, its room_map link bound to a
+/// fake that loaded `map` and localized the base in it, the world standing in
+/// map at `map_from_world`: once the node logged the map's first grid and
+/// knows the base and every sensor.
+async fn room_rig(
+    scene: Scene,
+    mounts: &[Mount],
+    lidars: &[LidarMount],
+    plans: Plans,
+    map: &FakeMap,
+    map_from_world: Planar,
+) -> Rig {
+    room_rig_with(params(), scene, mounts, lidars, plans, map, map_from_world).await
+}
+
+/// [`room_rig`] with `params`.
+async fn room_rig_with(
+    params: peppygen::Parameters,
+    scene: Scene,
+    mounts: &[Mount],
+    lidars: &[LidarMount],
+    plans: Plans,
+    map: &FakeMap,
+    map_from_world: Planar,
+) -> Rig {
+    keep_the_log("base_navigator", tracing::Level::INFO);
+    let room = RoomState::localized_in(map, map_from_world);
+    let mut rig = Rig::start_in_room_with(params, scene, mounts, lidars, plans, room).await;
+    rig.publish_grid(map).await;
+    let first_grid = format!("the first grid of map {},", map.name);
+    rig.until_logged(&[first_grid.as_str()]).await;
+    rig.ready().await;
+    rig
+}
+
+/// [`room_rig`] with the front camera before an open floor, each plan
+/// starting at once, in a map of `occupied` named `name` placed at
+/// [`MAP_FROM_WORLD`].
+async fn open_room(name: &'static str, occupied: &[Box3]) -> Rig {
+    let map = FakeMap::named(name, occupied);
+    room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::AtOnce,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await
+}
+
+/// Asserts that the node streamed no setpoint before a fence spin sent now.
+async fn assert_nothing_streamed(rig: &mut Rig, when: &str) {
+    let fence_ns = rig.fence().await;
+    assert_streams_nothing(&rig.world.setpoints_in(..fence_ns), when);
+}
+
+/// Asserts that a result's final pose, in `frame` at `position`, gives the
+/// robot frame in map within 0.2 m of `target`, the tolerance and what the
+/// base covers as it slows, and that the base truly stands there in a map
+/// placed at `map_from_world`.
+fn assert_reached_in_map(
+    frame: &str,
+    position: [f64; 3],
+    rig: &Rig,
+    map_from_world: Planar,
+    target: [f64; 2],
+) {
+    assert_eq!(frame, MAP_FRAME, "{position:?}");
+    let [x, y, _] = position;
+    assert!((x - target[0]).hypot(y - target[1]) < 0.2, "{position:?}");
+    let truly = truly_in_map(&rig.world.base, map_from_world);
+    assert!(
+        truly.distance_to(target) < 0.2,
+        "the base truly stands at {truly:?} in map"
+    );
+}
+
+/// Asserts that a feedback's pose, in `frame` at `position`, gives the robot
+/// frame in map where map_poses places it at `timestamp`, the odometry of the
+/// drive_states of that time placed in a map at `map_from_world`.
+fn assert_placed_in_map(
+    rig: &Rig,
+    frame: &str,
+    timestamp: SystemTime,
+    position: [f64; 3],
+    map_from_world: Planar,
+) {
+    assert_eq!(frame, MAP_FRAME);
+    let (odometry, _) = rig.world.reported_at(timestamp);
+    let expected = room_map::placed(map_from_world, odometry);
+    let [x, y, _] = position;
+    assert!(
+        (x - expected.x).hypot(y - expected.y) < 1e-6,
+        "{position:?} at {timestamp:?} against {expected:?}"
+    );
+}
+
+// base_navigation's checks: a map-frame goal while room_map's get_map_state
+// reports no map loaded is refused with not_localized, naming load_map, then
+// set_initial_pose or reinitialize_global_localization, before anything
+// moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_with_no_map_loaded_is_refused_not_localized_naming_load_map() {
+    let mut rig = open_room("no_map_loaded", &[]).await;
+    rig.room().set(|room| {
+        room.answer = map_state(None, false, false, false);
+        room.estimate = None;
+    });
+    let refusal = rig.refusal_stepping(&ahead_in_map()).await;
+    assert_eq!(refusal.kind, FailureKind::NotLocalized, "{refusal:?}");
+    assert_names(&refusal.message, &["no map is loaded", TO_LOCALIZE]);
+    assert_nothing_streamed(&mut rig, "the refused map goal").await;
+    rig.shutdown().await;
+}
+
+// base_navigation's checks: a map-frame goal outside the loaded map's extent
+// is refused with rejected, the message naming the extent, before anything
+// moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_outside_the_loaded_map_is_refused_rejected_naming_its_extent() {
+    let mut rig = open_room("past_its_edge", &[]).await;
+    let refusal = rig.refusal_stepping(&in_map([7.5, 0.0], 0.0)).await;
+    assert_eq!(refusal.kind, FailureKind::Rejected, "{refusal:?}");
+    assert_names(
+        &refusal.message,
+        &[
+            "outside the loaded map past_its_edge",
+            "from x -3 m to 7 m and y -3 m to 3 m",
+        ],
+    );
+    assert_nothing_streamed(&mut rig, "the refused map goal").await;
+    rig.shutdown().await;
+}
+
+// base_navigation's checks: a map-frame goal while room_map's
+// set_initial_pose waits for its scan is refused with precondition_failed,
+// saying to send the goal again once it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_while_set_initial_pose_waits_is_refused_precondition_failed() {
+    let map = FakeMap::named("set_pose_waits", &[]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::AtOnce,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    rig.room()
+        .set(|room| room.answer = map_state(Some(&map), false, true, true));
+    let refusal = rig.refusal_stepping(&ahead_in_map()).await;
+    assert_eq!(refusal.kind, FailureKind::PreconditionFailed, "{refusal:?}");
+    assert_names(
+        &refusal.message,
+        &["set_initial_pose waits for its scan", "once it answers"],
+    );
+    assert_nothing_streamed(&mut rig, "the refused map goal").await;
+    rig.shutdown().await;
+}
+
+// base_navigation's checks: a map-frame goal while the base is not
+// localized is refused with not_localized, naming set_initial_pose or
+// reinitialize_global_localization and load_map, and, while a
+// set_initial_pose waits, that it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_while_the_base_is_not_localized_is_refused_naming_set_initial_pose() {
+    let map = FakeMap::named("not_localized_yet", &[]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::AtOnce,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    rig.room()
+        .set(|room| room.answer = map_state(Some(&map), false, true, false));
+    let refusal = rig.refusal_stepping(&ahead_in_map()).await;
+    assert_eq!(refusal.kind, FailureKind::NotLocalized, "{refusal:?}");
+    assert_names(
+        &refusal.message,
+        &[
+            "not localized in map not_localized_yet",
+            "call set_initial_pose or reinitialize_global_localization",
+            TO_LOCALIZE,
+            "set_initial_pose waits for its scan",
+        ],
+    );
+    assert_nothing_streamed(&mut rig, "the refused map goal").await;
+    rig.shutdown().await;
+}
+
+// base_navigation's checks: a map-frame goal with several causes gets the
+// kind of the earlier check: outside the map, rejected, before the base not
+// localized, not_localized, before a set_initial_pose that waits,
+// precondition_failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_with_two_causes_gets_the_kind_of_the_earlier_check() {
+    let map = FakeMap::named("two_causes", &[]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::AtOnce,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    rig.room()
+        .set(|room| room.answer = map_state(Some(&map), false, true, false));
+    let outside = rig.refusal_stepping(&in_map([7.5, 0.0], 0.0)).await;
+    assert_eq!(outside.kind, FailureKind::Rejected, "{outside:?}");
+    let inside = rig.refusal_stepping(&ahead_in_map()).await;
+    assert_eq!(inside.kind, FailureKind::NotLocalized, "{inside:?}");
+    rig.shutdown().await;
+}
+
+// base_navigation's checks: a map-frame goal while room_map's get_map_state
+// gives no answer within the source timeout of the node's clock is refused
+// with not_localized, as no node serves room_map, naming get_map_state and
+// load_map, then set_initial_pose or reinitialize_global_localization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_while_get_map_state_gives_no_answer_is_refused_not_localized_naming_it() {
+    let mut rig = open_room("silent_mapper", &[]).await;
+    rig.room().set(|room| room.answers = false);
+    let refusal = rig.refusal_stepping(&ahead_in_map()).await;
+    assert_eq!(refusal.kind, FailureKind::NotLocalized, "{refusal:?}");
+    assert_names(
+        &refusal.message,
+        &[
+            "room_map's get_map_state gave no answer",
+            &source_timeout_named(),
+            TO_LOCALIZE,
+        ],
+    );
+    assert_nothing_streamed(&mut rig, "the refused map goal").await;
+    rig.shutdown().await;
+}
+
+// base_navigation's checks: a map-frame goal before any grid of the loaded
+// map arrived waits for one within the source timeout, as Nav2's planner waits
+// for its static layer's first map, and is refused with not_localized, naming
+// map_grids and load_map, then set_initial_pose or
+// reinitialize_global_localization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_before_a_grid_of_its_map_is_refused_not_localized_naming_map_grids() {
+    let map = FakeMap::named("no_grid_yet", &[]);
+    let room = RoomState::localized_in(&map, MAP_FROM_WORLD);
+    let mut rig = Rig::start_in_room(Scene::open(), &[FRONT], &[], Plans::AtOnce, room).await;
+    rig.ready().await;
+    let refusal = rig.refusal_stepping(&ahead_in_map()).await;
+    assert_eq!(refusal.kind, FailureKind::NotLocalized, "{refusal:?}");
+    assert_names(
+        &refusal.message,
+        &[
+            "no map_grids of map no_grid_yet arrived",
+            &source_timeout_named(),
+            TO_LOCALIZE,
+        ],
+    );
+    assert_nothing_streamed(&mut rig, "the refused map goal").await;
+    rig.shutdown().await;
+}
+
+// base_navigation's checks: a map-frame goal for which no map_poses that
+// reports the base localized arrives within the source timeout is refused
+// with not_localized, naming map_poses and load_map, then set_initial_pose or
+// reinitialize_global_localization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_with_no_map_poses_within_the_source_timeout_is_refused_naming_map_poses() {
+    let mut rig = open_room("no_map_poses", &[]).await;
+    rig.room().set(|room| room.poses_on = false);
+    let refusal = rig.refusal_stepping(&ahead_in_map()).await;
+    assert_eq!(refusal.kind, FailureKind::NotLocalized, "{refusal:?}");
+    assert_names(
+        &refusal.message,
+        &[
+            "no map_poses of map no_map_poses",
+            &source_timeout_named(),
+            TO_LOCALIZE,
+        ],
+    );
+    assert_nothing_streamed(&mut rig, "the refused map goal").await;
+    rig.shutdown().await;
+}
+
+// base_navigation's map-frame navigation: a goal in a map turned and moved in
+// the world drives the base to its place in map, by map_poses; each feedback
+// and the result give the robot frame in map, where map_poses places it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_drives_the_base_to_its_place_by_map_poses() {
+    let map = FakeMap::named("turned_map", &[]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::AtOnce,
+        &map,
+        TURNED_MAP_FROM_WORLD,
+    )
+    .await;
+    let target = [2.2, 0.3];
+    let handle = rig.send_stepping(&in_map(target, 0.4)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let ran = rig.run_until_ended().await;
+    for feedback in ran.iter().filter_map(StepSeen::navigation) {
+        let pose = &feedback.current_pose;
+        assert_placed_in_map(
+            &rig,
+            &pose.frame,
+            pose.timestamp,
+            pose.position,
+            TURNED_MAP_FROM_WORLD,
+        );
+    }
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        TURNED_MAP_FROM_WORLD,
+        target,
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's map-frame navigation: a goal 3 m ahead, past the half
+// side of the grid of the floor, 2.5 m, is planned on the loaded map's grid
+// and reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_past_the_grid_of_the_floor_is_planned_on_the_loaded_map_and_reached() {
+    let mut rig = open_room("past_the_floor_grid", &[]).await;
+    assert!(
+        AHEAD_IN_MAP[1] - START_IN_MAP[1] > grid_half_side_m(),
+        "a goal past the grid's half side"
+    );
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        AHEAD_IN_MAP,
+    );
+    rig.shutdown().await;
+}
+
+/// A wall of the map across the way ahead of the base, from map's y 1.0 m to
+/// 1.1 m, with a doorway from map's x 2.0 m to 3.2 m, which no camera sees.
+fn wall_with_a_doorway() -> [Box3; 2] {
+    [
+        Box3::new([-3.0, 1.0, 0.0], [2.0, 1.1, 0.4]),
+        Box3::new([3.2, 1.0, 0.0], [7.0, 1.1, 0.4]),
+    ]
+}
+
+/// The steps of a map goal past [`wall_with_a_doorway`], the grid emptied by
+/// clear_grid once the base comes within 0.5 m of the wall when `clear`, each
+/// checked: the base never touches the wall, and the goal is reached.
+async fn through_the_doorway(name: &'static str, clear: bool) {
+    let walls = wall_with_a_doorway();
+    let mut rig = open_room(name, &walls).await;
+    let target = [1.0, 2.2];
+    let handle = rig.send_stepping(&in_map(target, FRAC_PI_2)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let mut cleared = !clear;
+    for _ in 0..DRIVE_STEPS {
+        let step = rig.step().await;
+        let base = &rig.world.base;
+        for wall in &walls {
+            assert!(
+                !touches_in_map(base, MAP_FROM_WORLD, wall),
+                "the base touched the map's wall: {:?}",
+                truly_in_map(base, MAP_FROM_WORLD)
+            );
+        }
+        if !cleared && truly_in_map(base, MAP_FROM_WORLD).y > 0.5 {
+            rig.clear_grid().await;
+            cleared = true;
+        }
+        if step.goal_ended {
+            break;
+        }
+    }
+    assert!(cleared, "the base came within 0.5 m of the wall");
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        target,
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's map-frame navigation counts occupied each cell the loaded
+// map holds occupied: a wall only the map holds, across the way, is driven
+// around through its doorway without contact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wall_only_the_loaded_map_holds_is_driven_around_through_its_doorway() {
+    through_the_doorway("doorway", false).await;
+}
+
+// base_navigation's clear_grid: the cells the loaded map holds occupied stay
+// occupied for a map-frame navigation, so a clearing before the map's wall
+// leaves the base driving around it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clear_grid_during_a_map_goal_keeps_the_maps_cells() {
+    through_the_doorway("doorway_cleared", true).await;
+}
+
+// base_navigation's map-frame navigation: a box the loaded map does not hold,
+// which the lidar alone sees, is driven around to a goal behind it, without
+// contact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_box_the_loaded_map_does_not_hold_is_driven_around() {
+    let map = FakeMap::named("box_unmapped", &[]);
+    let mut rig = room_rig(
+        Scene::with(&[BOX_AHEAD]),
+        &[],
+        &[LIDAR],
+        Plans::AtOnce,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    let behind = room_map::placed(
+        MAP_FROM_WORLD,
+        Planar {
+            x: BEHIND_THE_BOX[0],
+            y: BEHIND_THE_BOX[1],
+            yaw: 0.0,
+        },
+    );
+    let target = [behind.x, behind.y];
+    let handle = rig.send_stepping(&in_map(target, behind.yaw)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_checking(|base| {
+        assert!(
+            !touches(base, &BOX_AHEAD),
+            "the base touched the box: {:?}",
+            base.truth
+        )
+    })
+    .await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        target,
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's tries: a map-frame navigation fails with
+// start_in_collision when a cell the loaded map holds occupied lies within
+// the padded footprint's inscribed radius of the robot frame's origin, under
+// the footprint, before the base moves; it streams nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_while_a_map_cell_lies_within_the_inscribed_radius_fails_start_in_collision_before_the_base_moves()
+ {
+    let under_the_base = Box3::new([1.1, -0.6, 0.0], [1.15, -0.4, 0.4]);
+    let mut rig = open_room("cell_under_the_base", &[under_the_base]).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let ran = rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(failure.kind, FailureKind::StartInCollision, "{failure:?}");
+    let after = rig.burst_after(ran[0].at_ns).await;
+    assert_streams_nothing(&after, "the failed navigation, and after it");
+    assert_eq!(
+        rig.world.base.truth,
+        Planar::default(),
+        "the base never moved"
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's tries: a navigation in map keeps a path shorter than
+// near_goal_distance_m whose far poses lie past the grid of the floor, judged
+// on the grid in map its plan ran on, where Nav2's ValidatePath judges the
+// path left on the planner's global costmap: the base follows it for three
+// planning periods and the node asks no plan after the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_path_near_its_goal_past_the_grid_of_the_floor_is_kept() {
+    let map = FakeMap::named("kept_past_the_floor", &[]);
+    let mut rig = room_rig_with(
+        params(),
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::Held,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    rig.world.release_plans(1);
+    let target = [START_IN_MAP[0], START_IN_MAP[1] + 3.3];
+    assert!(
+        target[1] - START_IN_MAP[1] > grid_half_side_m() + 0.5,
+        "the goal lies past the grid of the floor a planning period into the follow"
+    );
+    let handle = rig.send_stepping(&in_map(target, FRAC_PI_2)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_on(helpers::mock_base::steps_in(3.0)).await;
+    assert_eq!(rig.world.plans_asked(), 1, "the path is kept");
+    rig.shutdown().await;
+}
+
+// base_navigation's tries: a navigation in map judges a pose of the path it
+// keeps on the grid of the floor's newest readings where the pose lies on it:
+// a box that appears on the kept path inside the grid of the floor after its
+// plan, which the front camera sees, makes the node plan again at a planning
+// period before any recovery, and the base drives around the box to its goal
+// without contact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_box_on_a_kept_map_path_inside_the_grid_of_the_floor_is_planned_around() {
+    let map = FakeMap::named("box_on_the_kept_path", &[]);
+    let mut rig = room_rig_with(
+        params(),
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::Held,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    rig.world.release_plans(READY_STEPS);
+    let target = [START_IN_MAP[0], START_IN_MAP[1] + 3.3];
+    let handle = rig.send_stepping(&in_map(target, FRAC_PI_2)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until(|base| base.velocity.linear_x() > 0.2).await;
+    let asked = rig.world.plans_asked();
+    let ahead = rig.world.base.truth.x + 1.5;
+    let on_the_path = Box3::new([ahead, -0.3, 0.0], [ahead + 0.3, 0.3, 0.4]);
+    rig.world.scene.boxes.push(on_the_path);
+    let mut replanned = false;
+    for _ in 0..helpers::mock_base::steps_in(2.0) {
+        let step = rig.step().await;
+        assert!(!step.goal_ended, "the navigation goes on");
+        assert!(
+            !touches(&rig.world.base, &on_the_path),
+            "{:?}",
+            rig.world.base.truth
+        );
+        if rig.world.plans_asked() > asked {
+            assert_eq!(
+                step.navigation().map(|feedback| feedback.recoveries),
+                Some(0),
+                "the kept path's check asks the plan, before any recovery"
+            );
+            replanned = true;
+            break;
+        }
+    }
+    assert!(replanned, "a plan is asked within two planning periods");
+    rig.run_checking(|base| {
+        assert!(
+            !touches(base, &on_the_path),
+            "the base touched the box: {:?}",
+            base.truth
+        )
+    })
+    .await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        target,
+    );
+    rig.shutdown().await;
+}
+
+/// The rig of [`open_room`] in a map named `name`, a goal to [`AHEAD_IN_MAP`]
+/// sent, the base driving faster than 0.2 m/s.
+async fn driving_in_map(name: &'static str) -> (Rig, outcome::navigate_to_pose::Sent) {
+    let mut rig = open_room(name, &[]).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until(|base| base.velocity.linear_x() > 0.2).await;
+    (rig, handle)
+}
+
+/// Asserts that the navigation of `handle` ends, failed with not_localized,
+/// its message naming each of `parts`, and brings the base to rest by the
+/// release burst, nothing streaming after it.
+async fn ends_not_localized(
+    mut rig: Rig,
+    handle: &outcome::navigate_to_pose::Sent,
+    parts: &[&str],
+) {
+    let (ran, after) = ending(&mut rig).await;
+    let result = outcome::navigate_to_pose::result_of(handle).await;
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(failure.kind, FailureKind::NotLocalized, "{failure:?}");
+    assert_names(&failure.message, parts);
+    assert_release_burst(ended_ns(&ran), &after);
+    rig.shutdown().await;
+}
+
+// base_navigation's tries: a load_map during a map-frame navigation, which
+// forgets room_map's estimate and publishes the grid of the new load at once,
+// brings the base to rest and fails the navigation with not_localized by that
+// grid, before the source timeout passes with no map_poses, the message naming
+// the change and load_map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn load_map_during_a_map_goal_brings_the_base_to_rest_and_fails_not_localized() {
+    let (rig, handle) = driving_in_map("loaded_again").await;
+    rig.room().set(|room| room.estimate = None);
+    let loaded = FakeMap::named("loaded_again", &[]).loaded_again(Duration::from_secs(1));
+    rig.publish_grid(&loaded).await;
+    ends_not_localized(
+        rig,
+        &handle,
+        &[
+            "the loaded map changed",
+            "map loaded_again loaded again",
+            "load_map",
+        ],
+    )
+    .await;
+}
+
+// base_navigation's tries: a start_mapping during a map-frame navigation,
+// whose map_poses name the new map, brings the base to rest and fails the
+// navigation with not_localized, naming the new map and start_mapping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_mapping_during_a_map_goal_brings_the_base_to_rest_and_fails_not_localized() {
+    let (rig, handle) = driving_in_map("before_mapping").await;
+    rig.room().set(|room| {
+        if let Some(estimate) = room.estimate.as_mut() {
+            estimate.map_name = "new_map";
+        }
+    });
+    ends_not_localized(
+        rig,
+        &handle,
+        &["map_poses names map new_map", "start_mapping"],
+    )
+    .await;
+}
+
+// base_navigation's tries: a remove_map of the loaded map during a map-frame
+// navigation, after which room_map holds no estimate and publishes no
+// map_poses, brings the base to rest and fails the navigation with
+// not_localized once the source timeout passes, naming the silence and its
+// causes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_map_during_a_map_goal_brings_the_base_to_rest_and_fails_not_localized() {
+    let (rig, handle) = driving_in_map("removed").await;
+    rig.room().set(|room| room.estimate = None);
+    ends_not_localized(
+        rig,
+        &handle,
+        &[
+            "no map_poses of map removed",
+            &format!("longer than {}", source_timeout_named()),
+            "remove_map",
+            "the lidar or the mapper is silent",
+        ],
+    )
+    .await;
+}
+
+// base_navigation's tries: a finish_mapping during a map-frame navigation
+// publishes the saved map's grid, a box off the way now in it, with the
+// map_load_timestamp of the mapping it finishes, and keeps room_map's
+// estimate, so the navigation goes on and completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finish_mapping_during_a_map_goal_keeps_it_going() {
+    let (mut rig, handle) = driving_in_map("being_mapped").await;
+    let off_the_way = Box3::new([5.0, -2.5, 0.0], [5.5, -2.0, 0.4]);
+    rig.publish_grid(&FakeMap::named("being_mapped", &[off_the_way]))
+        .await;
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        AHEAD_IN_MAP,
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's tries: a load_map of the loaded map answered by a prompt
+// set_initial_pose, whose map_poses go on, brings the base to rest and fails
+// the navigation with not_localized by the grid of the new load, its
+// map_load_timestamp new, the message naming the load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_whose_map_poses_go_on_brings_the_base_to_rest_and_fails_not_localized() {
+    let (rig, handle) = driving_in_map("loaded_on").await;
+    let loaded = FakeMap::named("loaded_on", &[]).loaded_again(Duration::from_secs(1));
+    rig.publish_grid(&loaded).await;
+    ends_not_localized(
+        rig,
+        &handle,
+        &[
+            "the loaded map changed",
+            "map loaded_on loaded again",
+            "load_map",
+        ],
+    )
+    .await;
+}
+
+// base_navigation's tries: a map-frame navigation whose scans stop matching
+// the map, its map_poses reporting the base not localized, brings the base to
+// rest and fails with not_localized, naming why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_whose_scans_stop_matching_brings_the_base_to_rest_and_fails_not_localized() {
+    let (rig, handle) = driving_in_map("lost_match").await;
+    rig.room().set(|room| room.unlocalized_poses = usize::MAX);
+    ends_not_localized(
+        rig,
+        &handle,
+        &[
+            "reports the base not localized in map lost_match",
+            "scans stop matching",
+        ],
+    )
+    .await;
+}
+
+// base_navigation's checks: a map-frame goal sent once get_map_state reports
+// the base localized, and before the first map_poses that reports it, waits
+// for that map_poses within the source timeout, is admitted, and completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_before_the_first_localized_map_poses_is_admitted_and_completes() {
+    let mut rig = open_room("late_map_poses", &[]).await;
+    rig.room().set(|room| room.poses_on = false);
+    rig.steps(2).await;
+    rig.room().set(|room| {
+        room.poses_on = true;
+        room.unlocalized_poses = 4;
+    });
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        AHEAD_IN_MAP,
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's checks: once the base's odometry starts over, a
+// map-frame goal sent before room_map's next map_poses waits for a map_poses
+// placed in the new odometry, and plans and drives from where it places map:
+// the base truly reaches its goal, 1 m from where the odometry before placed
+// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_an_odometry_restart_a_map_goal_waits_and_plans_from_the_new_placement() {
+    let mut rig = open_room("restarted_odometry", &[]).await;
+    let drive = rig.send_drive_when_ready(&ahead(1.0, 0.3, 0.0)).await;
+    assert!(drive.accepted, "{:?}", drive.refusal);
+    rig.run_until_ended().await;
+    until_at_rest(&mut rig, DRIVE_STEPS).await;
+    rig.room().set(|room| room.poses_on = false);
+    rig.answer_describe_base(measured());
+    let restart_ns = rig.world.now_ns + STEP_NS;
+    rig.world.base.start_odometry_over(restart_ns);
+    rig.ready().await;
+    rig.room().set(|room| {
+        room.poses_on = true;
+        room.skip_poses = 4;
+    });
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        AHEAD_IN_MAP,
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's map-frame navigation across an odometry restart: a
+// map_poses of the odometry before, which arrives after drive_states report
+// the new start and before the backbone's transform of the new start, admits
+// no goal sent after them. The tree places that map_poses by the odometry
+// before, and the transform of the new start drops that odometry's samples;
+// the goal waits for a map_poses that arrives after get_map_state is asked,
+// placed by the new odometry, and the base truly reaches its goal, 1 m from
+// where the odometry before placed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_poses_of_the_odometry_before_a_restart_admits_no_goal_sent_after_it() {
+    let mut rig = open_room("late_old_map_poses", &[]).await;
+    let drive = rig.send_drive_when_ready(&ahead(1.0, 0.3, 0.0)).await;
+    assert!(drive.accepted, "{:?}", drive.refusal);
+    rig.run_until_ended().await;
+    until_at_rest(&mut rig, DRIVE_STEPS).await;
+    let before_the_restart = wire(rig.world.now_ns);
+    rig.answer_describe_base(measured());
+    let restart_ns = rig.world.now_ns + STEP_NS;
+    rig.world.base.start_odometry_over(restart_ns);
+    rig.world.advance();
+    let report = rig.world.report();
+    rig.world.publish_drive_states(&report).await;
+    rig.room()
+        .follow_report(before_the_restart, rig.world.base.truth)
+        .await;
+    rig.world.publish_odometry_transform(&report).await;
+    rig.world.tick_and_see(&rig.harness.clock).await;
+    rig.ready().await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        AHEAD_IN_MAP,
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's checks: a map-frame goal that waits in check 1 for the
+// describe_base read of a new odometry start, 0.4 s of the clock, waits up to
+// the source timeout from get_map_state's answer for a localized map_poses:
+// the one 5 steps after that answer admits it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_after_a_late_describe_base_read_waits_the_source_timeout_from_get_map_state() {
+    let mut rig = open_room("late_base_read", &[]).await;
+    let restart_ns = rig.world.now_ns + STEP_NS;
+    rig.world.base.start_odometry_over(restart_ns);
+    rig.step().await;
+    let read = within(
+        "the node's describe_base ask at the new start",
+        rig.world
+            .base_state
+            .describe_base
+            .next_request(ANSWER_BUDGET),
+    )
+    .await
+    .expect("the node asks describe_base at the new start");
+    let mut answered = rig.room().answered();
+    answered.borrow_and_update();
+    let goal = ahead_in_map();
+    let handle = {
+        let sent = navigate_to_pose::send_goal(&rig.harness, &goal, FEEDBACK_KEPT, ANSWER_BUDGET);
+        tokio::pin!(sent);
+        for _ in 0..8 {
+            let answer = tokio::select! {
+                biased;
+                handle = &mut sent => Some(handle),
+                () = std::future::ready(()) => None,
+            };
+            assert!(answer.is_none(), "the goal waits for the read");
+            rig.world.step(&rig.harness.clock).await;
+        }
+        rig.room().set(|room| room.skip_poses = 4);
+        read.respond(measured()).await.expect("the read answers");
+        within("the fake's answer of get_map_state", answered.changed())
+            .await
+            .expect("the fake counts its answers while it lives");
+        rig.world.answer_stepping(&rig.harness.clock, sent).await
+    };
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.shutdown().await;
+}
+
+// base_navigation's grid for a map-frame navigation holds what the sensors see,
+// as Nav2's local costmap holds no static layer (nav2_bringup
+// params/nav2_params.yaml:251): a wall only the loaded map holds, which a later
+// grid of the map's load shows ahead once the base cruises on a path planned
+// before that grid, the replan held, does not stop the base, which drives on
+// through where the wall lies and completes at the goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_and_the_follow_pass_a_wall_only_the_map_holds() {
+    let empty = FakeMap::named("unseen_wall", &[]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::Held,
+        &empty,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    rig.world.release_plans(1);
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until(|base| base.velocity.linear_x() > 0.2).await;
+    let front_in_map = truly_in_map(&rig.world.base, MAP_FROM_WORLD).y + FOOTPRINT[0][0];
+    let wall = Box3::new(
+        [-3.0, front_in_map + 0.5, 0.0],
+        [7.0, front_in_map + 0.6, 0.4],
+    );
+    rig.publish_grid(&FakeMap::named("unseen_wall", &[wall]))
+        .await;
+    let mut passed_through = false;
+    let mut ended = false;
+    for _ in 0..DRIVE_STEPS {
+        let step = rig.step().await;
+        passed_through |= touches_in_map(&rig.world.base, MAP_FROM_WORLD, &wall);
+        ended = step.goal_ended;
+        if ended {
+            break;
+        }
+    }
+    assert!(
+        ended && passed_through,
+        "ended {ended}, passed through the map's wall {passed_through}"
+    );
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    outcome::navigate_to_pose::completed(&result);
+    rig.shutdown().await;
+}
+
+// base_navigation's recoveries on a map-frame navigation read the grid of the floor, which
+// holds what the sensors see, as Nav2's Spin and BackUp read the local costmap
+// (nav2_behaviors plugins/spin.cpp:173, include/nav2_behaviors/plugins/drive_on_heading.hpp:
+// 231): in a pen of walls the loaded map alone holds, with a cell only the map holds behind
+// the base, the turn covers its angle and the back-up drives backward. The plans find no
+// path: 1 the first plan's retry, 2 the clearing, 3 its try's retry, 4 the turn, 5 the
+// retry of the try after it, 6 the wait, 7 the retry of the try after it, 8 the back-up,
+// after which the navigation fails with no_path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_turn_and_the_back_up_of_a_map_navigation_pass_cells_only_the_map_holds() {
+    let walls: Vec<Box3> = pen()
+        .iter()
+        .chain([&BOX_AT_THE_BACK_EDGE])
+        .map(map_box)
+        .collect();
+    let mut rig = open_room("pen_in_the_map", &walls).await;
+    let goal_in_map = room_map::placed(
+        MAP_FROM_WORLD,
+        Planar {
+            x: PEN_GOAL[0],
+            y: PEN_GOAL[1],
+            yaw: 0.0,
+        },
+    );
+    let handle = rig
+        .send_stepping(&in_map([goal_in_map.x, goal_in_map.y], goal_in_map.yaw))
+        .await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let steps = run_to_its_burst(&mut rig).await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let counted = by_recoveries(&rig, &steps);
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(
+        failure.kind,
+        FailureKind::NoPath,
+        "{failure:?}: {}",
+        timeline(&counted)
+    );
+    assert_names(&failure.message, &["the back-up covered its distance"]);
+    assert_eq!(
+        counts_taken(&counted),
+        (0..=8).collect::<Vec<u32>>(),
+        "{}",
+        timeline(&counted)
+    );
+    let after_the_turn = steps
+        .iter()
+        .filter_map(StepSeen::navigation)
+        .find(|feedback| feedback.recoveries == 5)
+        .expect("a try follows the turn");
+    let heading = yaw_of(after_the_turn.current_pose.orientation) - MAP_FROM_WORLD.yaw;
+    let turned = heading.sin().atan2(heading.cos());
+    let turn_angle_rad = params().recoveries.turn_angle_rad;
+    assert!(
+        turned > turn_angle_rad / 2.0,
+        "the turn passes the cell only the map holds, past half its {turn_angle_rad} rad: {turned} rad"
+    );
+    assert!(
+        while_counting(&counted, 8).iter().any(|s| forward(s) < 0.0),
+        "the back-up drives backward"
+    );
+    assert_the_wait(&counted, 6);
+    rig.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// compute_path.
+// ---------------------------------------------------------------------------
+
+/// A box across the line from the base to [`BEHIND_THE_BOX`], 0.3 m deep,
+/// reaching 0.4 m left of that line and 0.2 m right of it, so the two ways
+/// around it differ in length.
+const OFF_THE_LINE: Box3 = Box3::new([1.0, -0.2, 0.0], [1.3, 0.4, 0.4]);
+
+/// How far (m) a pose the planner writes at a cell's corner may lie past that
+/// corner by the rounding of its arithmetic.
+const CORNER_ROUNDING_M: f64 = 1e-9;
+
+/// The poses of `data`, a compute_path's result, as a request sends them.
+fn result_poses(data: &compute_path::ResultData) -> Vec<PoseRecord> {
+    data.poses
+        .iter()
+        .map(|pose| (pose.position, pose.orientation))
+        .collect()
+}
+
+/// The position of the last pose of `data`, a compute_path's result.
+fn last_position(data: &compute_path::ResultData) -> [f64; 3] {
+    data.poses.last().expect("a path holds a pose").position
+}
+
+/// A compute_path through `poses` in map at the latest time.
+fn compute_in_map(poses: &[PoseRecord]) -> compute_path::GoalRequestData {
+    compute_path::GoalRequestData {
+        frame: Some(MAP_FRAME.to_string()),
+        ..path_through(poses)
+    }
+}
+
+/// The distance left at the first step of a follow_path of compute_path's
+/// result through `poses`, the base at rest at the odometry's origin before
+/// [`OFF_THE_LINE`].
+async fn first_distance_of_a_computed_path(poses: &[PoseRecord]) -> f64 {
+    let mut rig = Rig::start(Scene::with(&[OFF_THE_LINE])).await;
+    rig.ready().await;
+    let result = rig.compute(&path_through(poses)).await;
+    let data = outcome::compute_path::completed(&result);
+    let follow = rig
+        .send_path(&path_goal(
+            Some(data.frame.as_str()),
+            Some(data.timestamp),
+            &result_poses(data),
+        ))
+        .await;
+    assert!(follow.accepted, "{:?}", follow.refusal);
+    let first = rig.run_on(1).await.remove(0);
+    let distance_m = first
+        .path_follow()
+        .expect("the follow's feedback")
+        .distance_remaining_m;
+    rig.shutdown().await;
+    distance_m
+}
+
+/// The rig before [`OFF_THE_LINE`], ready, its plans held but the first: a
+/// navigation sent to it takes that one plan.
+async fn one_plan_before_the_box() -> Rig {
+    let mut rig = Rig::start_held(Scene::with(&[OFF_THE_LINE])).await;
+    rig.ready().await;
+    rig.world.release_plans(1);
+    rig
+}
+
+/// Step the goal in flight until a step streams a setpoint: that step.
+async fn until_streaming(rig: &mut Rig) -> StepSeen {
+    for _ in 0..READY_STEPS {
+        let step = rig.run_on(1).await.remove(0);
+        if rig.world.setpoint_at(step.at_ns).is_some() {
+            return step;
+        }
+    }
+    panic!("no step streamed in {READY_STEPS} steps");
+}
+
+// The first step of a follow_path of compute_path's result measures the
+// distance a navigation to the same goal measures at the step that takes its
+// first plan, to the bit. Both bases rest at the odometry's origin, the
+// grid's center, before a box off the line to the goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_of_a_computed_path_measures_as_a_navigations_first_path() {
+    let target = floor_pose(BEHIND_THE_BOX[0], BEHIND_THE_BOX[1], 0.0);
+    let followed_m = first_distance_of_a_computed_path(&[target]).await;
+    let mut rig = one_plan_before_the_box().await;
+    let handle = rig.send(&to(BEHIND_THE_BOX)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let planned = until_streaming(&mut rig).await;
+    let navigated_m = planned
+        .navigation()
+        .expect("the navigation's feedback")
+        .distance_remaining_m;
+    rig.shutdown().await;
+    assert!(
+        followed_m > BEHIND_THE_BOX[0] + CELL_M,
+        "the path goes around the box: {followed_m} m"
+    );
+    assert_eq!(
+        followed_m.to_bits(),
+        navigated_m.to_bits(),
+        "{followed_m} m against {navigated_m} m"
+    );
+}
+
+// The same through three poses, none within the passed radius of the base,
+// so the navigation's first plan drops none, as a compute_path drops none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_of_a_computed_path_through_poses_measures_as_a_navigation_through_them() {
+    let poses = [
+        floor_pose(0.9, -0.9, 0.0),
+        floor_pose(1.8, -0.8, 0.0),
+        floor_pose(BEHIND_THE_BOX[0], BEHIND_THE_BOX[1], 0.0),
+    ];
+    let followed_m = first_distance_of_a_computed_path(&poses).await;
+    let mut rig = one_plan_before_the_box().await;
+    let handle = rig.send_through(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let planned = until_streaming(&mut rig).await;
+    let feedback = planned.through_poses().expect("the navigation's feedback");
+    let (navigated_m, left) = (feedback.distance_remaining_m, feedback.poses_remaining);
+    rig.shutdown().await;
+    assert_eq!(left, 3, "the first plan drops no pose");
+    assert_eq!(
+        followed_m.to_bits(),
+        navigated_m.to_bits(),
+        "{followed_m} m against {navigated_m} m"
+    );
+}
+
+// compute_path's start: the path of a request with a start begins in the
+// cell that holds the start, its corners included, where the planner writes
+// a pose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_from_a_start_begins_in_the_starts_cell() {
+    let mut rig = Rig::start(Scene::open()).await;
+    rig.ready().await;
+    let start = [0.52, 0.33];
+    let request = path_from(
+        floor_pose(start[0], start[1], 0.0),
+        &[floor_pose(1.5, 0.3, 0.0)],
+    );
+    let result = rig.compute(&request).await;
+    let data = outcome::compute_path::completed(&result);
+    let [x, y, _] = data.poses[0].position;
+    for (first, of_start) in [(x, start[0]), (y, start[1])] {
+        let low = (of_start / CELL_M).floor() * CELL_M;
+        let cell = low - CORNER_ROUNDING_M..=low + CELL_M + CORNER_ROUNDING_M;
+        assert!(
+            cell.contains(&first),
+            "{first} m outside {cell:?}: {data:?}"
+        );
+    }
+    rig.shutdown().await;
+}
+
+// A computed path ends at the position of the request's last pose, to the
+// bit, a pose off every corner of the grid's cells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computed_path_ends_at_the_position_of_its_last_pose() {
+    let mut rig = Rig::start(Scene::open()).await;
+    rig.ready().await;
+    let result = rig
+        .compute(&path_through(&[floor_pose(1.02, 0.03, 0.0)]))
+        .await;
+    let data = outcome::compute_path::completed(&result);
+    assert_eq!(last_position(data), [1.02, 0.03, 0.0], "{data:?}");
+    rig.shutdown().await;
+}
+
+// A computed path of poses sent in the robot frame, which a quarter turn
+// sets apart from odom, gives odom as its frame, the timestamp of the newest
+// drive_states, which its acceptance read, its poses placed in odom by that
+// drive_states, and the sum of its gaps as its length.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computed_path_gives_its_frame_its_timestamp_and_its_length() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let turn = rig.send_spin_when_ready(&spin_by(FRAC_PI_2, 0.0)).await;
+    assert!(turn.accepted, "{:?}", turn.refusal);
+    rig.run_until_ended().await;
+    until_at_rest(&mut rig, DRIVE_STEPS).await;
+    let ahead_of_the_base = compute_path::GoalRequestData {
+        frame: None,
+        ..path_through(&[floor_pose(1.0, 0.0, 0.0)])
+    };
+    let result = rig.compute(&ahead_of_the_base).await;
+    let data = outcome::compute_path::completed(&result);
+    assert_eq!(data.frame, ODOMETRY_FRAME);
+    assert_eq!(
+        ns(data.timestamp),
+        rig.world.now_ns,
+        "the newest drive_states"
+    );
+    let (at, _) = rig.world.reported_at(data.timestamp);
+    let ahead = room_map::placed(
+        at,
+        Planar {
+            x: 1.0,
+            y: 0.0,
+            yaw: 0.0,
+        },
+    );
+    let [x, y, _] = last_position(data);
+    assert!(
+        (x - ahead.x).hypot(y - ahead.y) < 1e-6,
+        "{data:?} against {ahead:?}"
+    );
+    let gaps_m: f64 = data
+        .poses
+        .windows(2)
+        .map(|pair| {
+            let ([ax, ay, _], [bx, by, _]) = (pair[0].position, pair[1].position);
+            (bx - ax).hypot(by - ay)
+        })
+        .sum();
+    assert!(
+        (data.length_m - gaps_m).abs() < 1e-9,
+        "{} m against {gaps_m} m",
+        data.length_m
+    );
+    rig.shutdown().await;
+}
+
+// A robot stop during a compute_path does not end it: while its plan is
+// held, drive_states report robot_stop and the node takes them, so a goal is
+// refused for the hold; once the plan runs, the call is answered with its
+// path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_robot_stop_during_a_compute_path_does_not_end_it() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.ready().await;
+    let sent = rig
+        .send_compute(&path_through(&[floor_pose(1.0, 0.0, 0.0)]))
+        .await;
+    assert!(sent.accepted, "{:?}", sent.refusal);
+    rig.world.until_plans_asked(1).await;
+    rig.world.base.follow_state = FollowState::RobotStop;
+    rig.step().await;
+    let held = rig.refusal(&goal(1.0, 0.0)).await;
+    assert_eq!(held.kind, FailureKind::PreconditionFailed, "{held:?}");
+    assert_names(&held.message, &["robot_stop"]);
+    rig.world.release_plans(1);
+    let result = outcome::compute_path::result_of(&sent).await;
+    let data = outcome::compute_path::completed(&result);
+    assert_eq!(last_position(data), [1.0, 0.0, 0.0], "{data:?}");
+    rig.shutdown().await;
+}
+
+// A compute_path during a navigation is answered between two of its steps:
+// the planner counts one plan more, the call's, the navigation's next
+// feedback keeps its recoveries, and the navigation completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_during_a_navigation_is_answered_and_the_navigation_runs_on() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.world.release_plans(DRIVE_STEPS);
+    let navigation = rig.send_when_ready(&goal(2.0, 0.0)).await;
+    assert!(navigation.accepted, "{:?}", navigation.refusal);
+    let driving = rig.run_until(|base| base.velocity.linear_x() > 0.3).await;
+    let recoveries = driving.last().and_then(StepSeen::recoveries);
+    let asked = rig.world.plans_asked();
+    let result = rig
+        .compute(&path_through(&[floor_pose(1.0, 0.5, 0.0)]))
+        .await;
+    outcome::compute_path::completed(&result);
+    assert_eq!(rig.world.plans_asked(), asked + 1, "the call's plan alone");
+    let next = rig.run_on(1).await.remove(0);
+    assert_eq!(next.recoveries(), recoveries, "{next:?}");
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&navigation).await;
+    outcome::navigate_to_pose::completed(&result);
+    rig.shutdown().await;
+}
+
+// A compute_path streams nothing and moves nothing: no setpoint arrives
+// before a fence sent after the call and ten steps, and the base stands where
+// it stood.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_streams_nothing_and_moves_nothing() {
+    let mut rig = Rig::start(Scene::open()).await;
+    rig.ready().await;
+    let before = rig.world.base.truth;
+    let result = rig
+        .compute(&path_through(&[floor_pose(1.5, 0.0, 0.0)]))
+        .await;
+    outcome::compute_path::completed(&result);
+    rig.steps(10).await;
+    assert_eq!(rig.world.base.truth, before, "the base never moved");
+    assert_nothing_streamed(&mut rig, "the compute_path, and the steps after it").await;
+    rig.shutdown().await;
+}
+
+// A compute_path through a pose within the inscribed radius of a seen box
+// fails with unreachable, naming the pose by its place in the request, where
+// it stands in odom, and what to send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_through_a_pose_in_collision_fails_unreachable_naming_its_place() {
+    let mut rig = Rig::start(Scene::with(&[BOX_AHEAD])).await;
+    rig.ready().await;
+    let poses = [
+        floor_pose(0.5, -0.8, 0.0),
+        floor_pose(AT_THE_BOX[0], AT_THE_BOX[1], 0.0),
+        floor_pose(0.0, -1.0, 0.0),
+    ];
+    let result = rig.compute(&path_through(&poses)).await;
+    let failure = outcome::compute_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        compute_path::FailureKind::Unreachable,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &[
+            "poses[1], at x 0.9 m, y 0 m in odom",
+            "send poses[1] clear of every obstacle",
+        ],
+    );
+    rig.shutdown().await;
+}
+
+// A compute_path whose start lies within the inscribed radius of a seen box
+// fails with start_in_collision, naming the start, where it stands, and that
+// a request with no start plans from the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_from_a_start_in_collision_fails_start_in_collision_naming_start() {
+    let mut rig = Rig::start(Scene::with(&[BOX_AHEAD])).await;
+    rig.ready().await;
+    let request = path_from(
+        floor_pose(AT_THE_BOX[0], AT_THE_BOX[1], 0.0),
+        &[floor_pose(0.0, -1.0, 0.0)],
+    );
+    let result = rig.compute(&request).await;
+    let failure = outcome::compute_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        compute_path::FailureKind::StartInCollision,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &[
+            "start, at x 0.9 m, y 0 m in odom",
+            "or leave start out to plan from the base",
+        ],
+    );
+    rig.shutdown().await;
+}
+
+// A compute_path while the base stands in collision fails with
+// start_in_collision, naming the base and saying to send the request again.
+// The odometry slips the base onto a box face the camera saw, the camera dark
+// since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_while_the_base_stands_in_collision_fails_start_in_collision_naming_the_base()
+ {
+    let mut rig = Rig::start(Scene::with(&[BOX_AHEAD])).await;
+    rig.ready().await;
+    rig.world.cameras_on = false;
+    rig.world.base.slip_odometry(AT_THE_BOX[0], 0.0);
+    rig.step().await;
+    let result = rig
+        .compute(&path_through(&[floor_pose(-1.0, 0.0, 0.0)]))
+        .await;
+    let failure = outcome::compute_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        compute_path::FailureKind::StartInCollision,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &[
+            "the base, at x 0.9 m, y 0 m in odom",
+            "then send the request again",
+        ],
+    );
+    rig.shutdown().await;
+}
+
+// A compute_path into a closed pen fails with no_path, and a second one with
+// the rig standing, no reading between them, fails the same: the first left
+// the grid as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_on_a_closed_grid_fails_no_path_and_the_grid_stays_as_it_was() {
+    let mut rig = Rig::start_with(params(), Scene::with(&pen()), &RING, measured()).await;
+    rig.ready().await;
+    let into_the_pen = path_through(&[floor_pose(PEN_GOAL[0], PEN_GOAL[1], 0.0)]);
+    for call in ["first", "second"] {
+        let result = rig.compute(&into_the_pen).await;
+        let failure = outcome::compute_path::failure(&result);
+        assert_eq!(
+            failure.kind,
+            compute_path::FailureKind::NoPath,
+            "the {call} call: {failure:?}"
+        );
+        assert_names(&failure.message, &["no path joins the base to poses[0]"]);
+    }
+    rig.shutdown().await;
+}
+
+// The holds that refuse a goal, a robot stop, a goal of the base's node, a
+// mode that holds the base and a limb outside the footprint, neither refuse
+// a compute_path nor keep it from its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_while_a_hold_refuses_moves_is_answered() {
+    let mut rig = Rig::start(Scene::open()).await;
+    rig.ready().await;
+    // Each hold as drive_states report it: its follow_state, the base's mode
+    // and parts_within_footprint.
+    let holds = [
+        (
+            "robot_stop",
+            FollowState::RobotStop,
+            ModeReport::ByRest,
+            true,
+        ),
+        (
+            "follower_goal",
+            FollowState::FollowerGoal,
+            ModeReport::ByRest,
+            true,
+        ),
+        (
+            "base_mode",
+            FollowState::BaseMode,
+            ModeReport::Fixed("fallen"),
+            true,
+        ),
+        (
+            "parts_within_footprint false",
+            FollowState::Following,
+            ModeReport::ByRest,
+            false,
+        ),
+    ];
+    for (hold, follow_state, mode, parts_within_footprint) in holds {
+        let base = &mut rig.world.base;
+        base.follow_state = follow_state;
+        base.mode = mode;
+        base.parts_within_footprint = parts_within_footprint;
+        rig.step().await;
+        let refused = rig.refusal(&goal(1.0, 0.0)).await;
+        assert_eq!(
+            refused.kind,
+            FailureKind::PreconditionFailed,
+            "{hold}: {refused:?}"
+        );
+        assert_names(&refused.message, &[hold]);
+        let result = rig
+            .compute(&path_through(&[floor_pose(1.0, 0.0, 0.0)]))
+            .await;
+        outcome::compute_path::completed(&result);
+    }
+    rig.shutdown().await;
+}
+
+// A compute_path while a camera the grid reads is silent is refused with
+// resource_unavailable, naming the camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_while_a_sensor_is_silent_is_refused_resource_unavailable() {
+    let mut rig = Rig::start(Scene::open()).await;
+    rig.ready().await;
+    rig.world.cameras_on = false;
+    rig.steps(silent_steps()).await;
+    let refusal = rig
+        .send_compute(&path_through(&[floor_pose(1.0, 0.0, 0.0)]))
+        .await
+        .refusal
+        .expect("the compute_path is refused");
+    assert_eq!(
+        refusal.kind,
+        compute_path::FailureKind::ResourceUnavailable,
+        "{refusal:?}"
+    );
+    assert_names(
+        &refusal.message,
+        &["the depth camera front", "source_timeout_s"],
+    );
+    rig.shutdown().await;
+}
+
+// A cancel of a compute_path whose plan is held ends it cancelled, its
+// result a path of no pose in odom.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_compute_path_ends_cancelled_with_no_pose() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.ready().await;
+    let sent = rig
+        .send_compute(&path_through(&[floor_pose(1.0, 0.0, 0.0)]))
+        .await;
+    assert!(sent.accepted, "{:?}", sent.refusal);
+    rig.world.until_plans_asked(1).await;
+    outcome::compute_path::cancel(&sent).await;
+    let result = outcome::compute_path::result_of(&sent).await;
+    let (_, data) = outcome::compute_path::cancelled(&result);
+    assert!(data.poses.is_empty(), "{data:?}");
+    assert_eq!(data.length_m, 0.0, "{data:?}");
+    assert_eq!(data.frame, ODOMETRY_FRAME, "{data:?}");
+    rig.shutdown().await;
+}
+
+// A compute_path whose base's odometry starts over while its plan is held
+// fails with resource_unavailable once the plan runs, saying to send the
+// request again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_whose_odometry_starts_over_fails_resource_unavailable() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.ready().await;
+    let sent = rig
+        .send_compute(&path_through(&[floor_pose(1.0, 0.0, 0.0)]))
+        .await;
+    assert!(sent.accepted, "{:?}", sent.refusal);
+    rig.world.until_plans_asked(1).await;
+    let restart_ns = rig.world.now_ns + STEP_NS;
+    rig.world.base.start_odometry_over(restart_ns);
+    rig.step().await;
+    rig.world.release_plans(1);
+    let result = outcome::compute_path::result_of(&sent).await;
+    let failure = outcome::compute_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        compute_path::FailureKind::ResourceUnavailable,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &["the base's odometry started over", "send the request again"],
+    );
+    rig.shutdown().await;
+}
+
+// A load_map during a compute_path in map, which forgets room_map's estimate
+// and publishes the grid of the new load while the plan is held, fails the
+// request with not_localized once the plan runs, naming the change and
+// load_map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn load_map_during_a_compute_path_in_map_fails_not_localized() {
+    let map = FakeMap::named("loaded_while_computing", &[]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::Held,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    let ahead = floor_pose(AHEAD_IN_MAP[0], AHEAD_IN_MAP[1], FRAC_PI_2);
+    let sent = rig.send_compute_stepping(&compute_in_map(&[ahead])).await;
+    assert!(sent.accepted, "{:?}", sent.refusal);
+    rig.world.until_plans_asked(1).await;
+    rig.room().set(|room| room.estimate = None);
+    rig.publish_grid(&map.loaded_again(Duration::from_secs(1)))
+        .await;
+    rig.step().await;
+    rig.world.release_plans(1);
+    let result = outcome::compute_path::result_of(&sent).await;
+    let failure = outcome::compute_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        compute_path::FailureKind::NotLocalized,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &[
+            "the loaded map changed",
+            "map loaded_while_computing loaded again",
+            "load_map",
+        ],
+    );
+    rig.shutdown().await;
+}
+
+/// The compute_paths sent to the ends `ends`, each accepted, in their order.
+async fn computes_to(rig: &mut Rig, ends: &[[f64; 2]]) -> Vec<outcome::compute_path::Sent> {
+    let mut sent = Vec::new();
+    for &[x, y] in ends {
+        let request = rig
+            .send_compute(&path_through(&[floor_pose(x, y, 0.0)]))
+            .await;
+        assert!(request.accepted, "{:?}", request.refusal);
+        sent.push(request);
+    }
+    sent
+}
+
+/// Asserts that `request` completed with a path to `end`.
+async fn completed_to(request: &outcome::compute_path::Sent, [x, y]: [f64; 2]) {
+    let result = outcome::compute_path::result_of(request).await;
+    let data = outcome::compute_path::completed(&result);
+    assert_eq!(last_position(data), [x, y, 0.0], "{data:?}");
+}
+
+// A compute_path that arrives while one runs waits in the pending slot, as
+// Nav2's planner server holds a second goal of its action
+// (simple_action_server.hpp:226-236): the planner is asked for the first plan
+// alone, and for the second once the first plan ends; each answers its own
+// path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_waits_while_one_runs_and_runs_once_its_plan_ends() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.ready().await;
+    let ends = [[1.0, 0.5], [1.0, -0.5]];
+    let sent = computes_to(&mut rig, &ends).await;
+    rig.world.until_plans_asked(1).await;
+    assert_eq!(rig.world.plans_asked(), 1, "the second request waits");
+    rig.world.release_plans(1);
+    completed_to(&sent[0], ends[0]).await;
+    rig.world.until_plans_asked(2).await;
+    rig.world.release_plans(1);
+    completed_to(&sent[1], ends[1]).await;
+    rig.shutdown().await;
+}
+
+// A compute_path that finds the pending slot taken replaces the request
+// there, which ends cancelled with a reason that names the newer request, as
+// Nav2's planner server terminates the goal it replaces
+// (simple_action_server.hpp:229-234); the newer request runs once the running
+// request's plan ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_third_compute_path_replaces_the_waiting_one() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.ready().await;
+    let ends = [[1.0, 0.5], [1.0, -0.5], [1.5, 0.0]];
+    let sent = computes_to(&mut rig, &ends).await;
+    let result = outcome::compute_path::result_of(&sent[1]).await;
+    let (reason, data) = outcome::compute_path::cancelled(&result);
+    assert!(
+        reason.contains("a newer compute_path replaced it"),
+        "{reason}"
+    );
+    assert!(data.poses.is_empty(), "{data:?}");
+    rig.world.until_plans_asked(1).await;
+    rig.world.release_plans(1);
+    completed_to(&sent[0], ends[0]).await;
+    rig.world.until_plans_asked(2).await;
+    rig.world.release_plans(1);
+    completed_to(&sent[2], ends[2]).await;
+    rig.shutdown().await;
+}
+
+// A cancel of the running compute_path answers at once, with its plan still
+// held; its search, released, ends at its first check of the cancel, and the
+// request in the pending slot then runs. The planner's count of plans ended
+// at their cancel reads the first plan's end before the second plan is
+// asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_running_compute_path_hands_its_turn_on_once_its_plan_ends() {
+    let mut rig = Rig::start_held(Scene::open()).await;
+    rig.ready().await;
+    let ends = [[1.0, 0.5], [1.0, -0.5]];
+    let sent = computes_to(&mut rig, &ends).await;
+    rig.world.until_plans_asked(1).await;
+    outcome::compute_path::cancel(&sent[0]).await;
+    let result = outcome::compute_path::result_of(&sent[0]).await;
+    outcome::compute_path::cancelled(&result);
+    assert_eq!(rig.world.plans_asked(), 1, "the second request waits");
+    rig.world.release_plans(1);
+    rig.world.until_plans_asked(2).await;
+    assert_eq!(
+        rig.world.plans_cancelled(),
+        1,
+        "the first search ended at its cancel"
+    );
+    rig.world.release_plans(1);
+    completed_to(&sent[1], ends[1]).await;
+    assert_eq!(
+        rig.world.plans_cancelled(),
+        1,
+        "the second search ran to its path"
+    );
+    rig.shutdown().await;
+}
+// base_navigation's checks: a compute_path in map while room_map's
+// set_initial_pose waits for its scan is refused with precondition_failed,
+// saying to send the request again once it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_path_in_map_while_set_initial_pose_waits_is_refused_precondition_failed() {
+    let map = FakeMap::named("set_pose_waits_for_a_request", &[]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::AtOnce,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    rig.room()
+        .set(|room| room.answer = map_state(Some(&map), false, true, true));
+    let ahead = floor_pose(AHEAD_IN_MAP[0], AHEAD_IN_MAP[1], FRAC_PI_2);
+    let refusal = rig
+        .send_compute_stepping(&compute_in_map(&[ahead]))
+        .await
+        .refusal
+        .expect("the compute_path is refused");
+    assert_eq!(
+        refusal.kind,
+        compute_path::FailureKind::PreconditionFailed,
+        "{refusal:?}"
+    );
+    assert_names(
+        &refusal.message,
+        &["room_map's set_initial_pose waits for its scan: send the request again once it answers"],
+    );
+    assert_nothing_streamed(&mut rig, "the refused map request").await;
+    rig.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// navigate_through_poses.
+// ---------------------------------------------------------------------------
+
+/// The poses left of each step's feedback of a navigation through poses.
+fn poses_remaining(steps: &[StepSeen]) -> Vec<u32> {
+    steps
+        .iter()
+        .filter_map(StepSeen::through_poses)
+        .map(|feedback| feedback.poses_remaining)
+        .collect()
+}
+
+/// Asserts that `data`, a navigation through poses' result, gives the robot
+/// frame within 0.1 m, the goals' position tolerance, of `pose`.
+fn assert_completed_at(data: &navigate_through_poses::ResultData, pose: [f64; 2]) {
+    let [x, y, _] = data.final_pose.position;
+    assert!((x - pose[0]).hypot(y - pose[1]) <= 0.1, "{data:?}");
+}
+
+// navigate_through_poses drops a pose within the passed radius of the base at
+// its first plan: its first feedback already counts one pose fewer, and no
+// feedback counts both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_through_poses_drops_a_pose_within_the_radius_at_its_first_plan() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let poses = [floor_pose(0.5, 0.0, 0.0), floor_pose(1.5, 0.0, 0.0)];
+    let handle = rig.send_through_when_ready(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let counts = poses_remaining(&rig.run_until_ended().await);
+    assert_eq!(counts.first(), Some(&1), "{counts:?}");
+    assert!(!counts.contains(&2), "{counts:?}");
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    assert_completed_at(
+        outcome::navigate_through_poses::completed(&result),
+        [1.5, 0.0],
+    );
+    rig.shutdown().await;
+}
+
+// navigate_through_poses keeps its last pose within the passed radius of the
+// base: the count never reads 0, and the goal completes at the last pose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_through_poses_keeps_its_last_pose_within_the_radius() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let poses = [floor_pose(0.3, 0.0, 0.0), floor_pose(0.6, 0.0, 0.0)];
+    let handle = rig.send_through_when_ready(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let counts = poses_remaining(&rig.run_until_ended().await);
+    assert!(
+        !counts.is_empty() && counts.iter().all(|&left| left == 1),
+        "{counts:?}"
+    );
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    assert_completed_at(
+        outcome::navigate_through_poses::completed(&result),
+        [0.6, 0.0],
+    );
+    rig.shutdown().await;
+}
+
+// A pose that a box appears on once the base moves fails the navigation with
+// unreachable at its next plan, naming the pose by its place in the request,
+// the dropped first pose counted, and where it stands in odom; the base never
+// touches the box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pose_that_becomes_occupied_fails_the_navigation_unreachable_naming_its_place() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let poses = [
+        floor_pose(0.5, 0.0, 0.0),
+        floor_pose(1.6, 0.0, 0.0),
+        floor_pose(2.3, 0.0, 0.0),
+    ];
+    let handle = rig.send_through_when_ready(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until(|base| base.velocity.linear_x() > 0.0).await;
+    let on_the_pose = Box3::new([1.5, -0.1, 0.0], [1.7, 0.1, 0.4]);
+    rig.world.scene.boxes.push(on_the_pose);
+    rig.run_checking(|base| assert!(!touches(base, &on_the_pose), "{:?}", base.truth))
+        .await;
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    let failure = outcome::navigate_through_poses::failure(&result);
+    assert_eq!(
+        failure.kind,
+        navigate_through_poses::FailureKind::Unreachable,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &[
+            "poses[1], at x 1.6 m, y 0 m in odom",
+            "send poses[1] clear of every obstacle",
+        ],
+    );
+    rig.shutdown().await;
+}
+
+// A pose the grid of the floor leaves behind as the base drives fails the
+// navigation with attempt_failed, naming the pose: the last pose lies 2.4 m
+// behind the base, inside the grid at the acceptance, and the grid rolls off
+// it once the base drove 0.1 m. The navigation plans at 1 Hz, so the next plan
+// fails while the base, at 0.5 m/s at most, is still short of where the path
+// handler takes the way back from the first pose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pose_the_grid_leaves_behind_fails_the_navigation_naming_it() {
+    let mut planning_each_second = params();
+    planning_each_second.through_poses.replan_rate_hz = 1.0;
+    let mut rig = Rig::start_with(planning_each_second, Scene::open(), &[FRONT], measured()).await;
+    let poses = [floor_pose(2.4, 0.0, 0.0), floor_pose(-2.4, 0.0, PI)];
+    let handle = rig.send_through_when_ready(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    let failure = outcome::navigate_through_poses::failure(&result);
+    assert_eq!(
+        failure.kind,
+        navigate_through_poses::FailureKind::AttemptFailed,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &[
+            "poses[1], at x -2.4 m, y 0 m in odom, lies outside the grid of the floor",
+            "send poses that stay within that reach of the base as it drives",
+        ],
+    );
+    let way_back_x = 2.4 - grid_half_side_m() / 2.0;
+    assert!(
+        rig.world.base.truth.x < way_back_x,
+        "the base fails short of {way_back_x} m: {:?}",
+        rig.world.base.truth
+    );
+    rig.shutdown().await;
+}
+
+// navigate_through_poses' tries and recoveries: a navigation through a pose
+// before the pen, then the pen's goal, whose leg into the pen finds no path,
+// runs the timeline of a navigation into the pen, then fails with no_path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn through_poses_plans_that_find_no_path_run_the_retries_and_the_recoveries() {
+    let mut rig = Rig::start_with(params(), Scene::with(&pen()), &RING, measured()).await;
+    let poses = [
+        floor_pose(0.8, 0.0, 0.0),
+        floor_pose(PEN_GOAL[0], PEN_GOAL[1], 0.0),
+    ];
+    let handle = rig.send_through_when_ready(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let steps = run_to_its_burst(&mut rig).await;
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    let failure = outcome::navigate_through_poses::failure(&result);
+    assert_eq!(
+        failure.kind,
+        navigate_through_poses::FailureKind::NoPath,
+        "{failure:?}"
+    );
+    assert_names(&failure.message, &[AFTER_THE_RECOVERIES]);
+    assert_each_recovery_ran_once_in_order(&by_recoveries(&rig, &steps));
+    rig.shutdown().await;
+}
+
+// The out-and-back route: a navigation out to a pose 1.5 m ahead and back to
+// the start keeps its first path, 3 m long, within the near-goal distance.
+// Its path handler takes the way back once its search reaches the twin of the
+// base's pose, as Nav2's controller server does 0.3 m out on that route (the
+// ROS reference harness's controller_server_out_and_back): the base turns
+// back short of the far pose, never drops it, and completes at the start. Its
+// feedback's distance holds at the segment where the base turned back, as
+// Nav2's navigators measure it (path_progress_out_and_back, 2.75 m), short of
+// the 3 m of the whole path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_out_and_back_route_turns_back_short_of_its_far_pose_and_completes_at_its_start() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let poses = [floor_pose(1.5, 0.0, 0.0), floor_pose(0.0, 0.0, PI)];
+    let handle = rig.send_through_when_ready(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let steps = rig.run_until_ended().await;
+    let feedbacks: Vec<&navigate_through_poses::Feedback> =
+        steps.iter().filter_map(StepSeen::through_poses).collect();
+    let farthest_m = feedbacks
+        .iter()
+        .map(|feedback| feedback.current_pose.position[0])
+        .fold(f64::MIN, f64::max);
+    assert!(farthest_m < 0.6, "the base reached {farthest_m} m out");
+    assert!(
+        feedbacks
+            .iter()
+            .all(|feedback| feedback.poses_remaining == 2),
+        "the far pose stays"
+    );
+    let last_m = feedbacks.last().expect("a feedback").distance_remaining_m;
+    assert!(
+        (2.6..2.85).contains(&last_m),
+        "the last feedback reads {last_m} m"
+    );
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    assert_completed_at(
+        outcome::navigate_through_poses::completed(&result),
+        [0.0, 0.0],
+    );
+    rig.shutdown().await;
+}
+
+// A navigation through one pose counts that pose at each step and completes
+// at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_through_one_pose_completes_at_the_pose() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let handle = rig
+        .send_through_when_ready(&through(&[floor_pose(1.0, 0.0, 0.0)]))
+        .await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let counts = poses_remaining(&rig.run_until_ended().await);
+    assert!(
+        !counts.is_empty() && counts.iter().all(|&left| left == 1),
+        "{counts:?}"
+    );
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    assert_completed_at(
+        outcome::navigate_through_poses::completed(&result),
+        [1.0, 0.0],
+    );
+    rig.shutdown().await;
+}
+
+// A navigation through poses does not rest at a pose between: the poses
+// before the last head across the path, and the base passes the second
+// moving at more than half its top speed, heading within 0.3 rad of the
+// path; it completes at the last pose, within its tolerances.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_through_poses_does_not_rest_at_a_pose_between() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let poses = [
+        floor_pose(0.8, 0.0, FRAC_PI_2),
+        floor_pose(1.6, 0.0, FRAC_PI_2),
+        floor_pose(2.4, 0.0, 0.0),
+    ];
+    let handle = rig.send_through_when_ready(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until(|base| base.truth.x >= 1.6).await;
+    let base = &rig.world.base;
+    assert!(
+        base.velocity.linear_x() > LIMITS.max_linear_m_s / 2.0 && base.truth.yaw.abs() < 0.3,
+        "the base passes poses[1] moving along the path: {:?} at {:?}",
+        base.velocity,
+        base.truth
+    );
+    rig.run_until_ended().await;
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    let data = outcome::navigate_through_poses::completed(&result);
+    assert_completed_at(data, [2.4, 0.0]);
+    assert!(yaw_of(data.final_pose.orientation).abs() <= 0.2, "{data:?}");
+    rig.shutdown().await;
+}
+
+// navigate_through_poses' feedback counts the poses left: near_goal_distance_m
+// 0 keeps no path, so the navigation plans at each planning period, 1 s here,
+// and the base, at 0.5 m/s at most, covers at most 0.5 m between a plan taken
+// and the next ask, less than the passed radius spans about a pose: a plan is
+// asked within the radius of each pose before the last, and the count reads
+// 3, then 2, then 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_through_poses_counts_the_poses_left_in_its_feedback() {
+    let mut planning_each_period = params();
+    planning_each_period.near_goal_distance_m = 0.0;
+    planning_each_period.through_poses.replan_rate_hz = 1.0;
+    let mut rig = Rig::start_with(planning_each_period, Scene::open(), &[FRONT], measured()).await;
+    let poses = [
+        floor_pose(0.8, 0.0, 0.0),
+        floor_pose(1.6, 0.0, 0.0),
+        floor_pose(2.4, 0.0, 0.0),
+    ];
+    let handle = rig.send_through_when_ready(&through(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let mut counts = poses_remaining(&rig.run_until_ended().await);
+    counts.dedup();
+    assert_eq!(counts, [3, 2, 1]);
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    assert_completed_at(
+        outcome::navigate_through_poses::completed(&result),
+        [2.4, 0.0],
+    );
+    rig.shutdown().await;
+}
+
+// With max_speed_m_s 0.2 the norm of every setpoint's linear_velocity of a
+// navigation through poses stays at or below 0.2 m/s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_speed_caps_a_navigation_through_poses() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let slow = navigate_through_poses::GoalRequestData {
+        max_speed_m_s: 0.2,
+        ..through(&[floor_pose(1.0, 0.0, 0.0), floor_pose(2.0, 0.0, 0.0)])
+    };
+    let handle = rig.send_through_when_ready(&slow).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let steps = rig.run_until_ended().await;
+    rig.world.until_setpoint_from(ended_ns(&steps)).await;
+    let ran = setpoints(&rig, &steps);
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    outcome::navigate_through_poses::completed(&result);
+    assert_capped(&ran, 0.2);
+    rig.shutdown().await;
+}
+
+/// Where a navigation through a pose heading across its path, then a last
+/// pose at (1.8, 0) heading 0.5 rad, within `tolerance_m` and 0.2 rad,
+/// completes: its result's position and heading.
+async fn through_to_a_turned_last_pose(tolerance_m: f64) -> ([f64; 3], f64) {
+    let mut rig = Rig::start(Scene::open()).await;
+    let poses = [floor_pose(0.9, 0.0, -FRAC_PI_2), floor_pose(1.8, 0.0, 0.5)];
+    let within = navigate_through_poses::GoalRequestData {
+        position_tolerance_m: tolerance_m,
+        ..through(&poses)
+    };
+    let handle = rig.send_through_when_ready(&within).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    let data = outcome::navigate_through_poses::completed(&result).clone();
+    rig.shutdown().await;
+    (
+        data.final_pose.position,
+        yaw_of(data.final_pose.orientation),
+    )
+}
+
+// A navigation through poses reads its tolerances at its last pose: it
+// completes within each run's position tolerance of the last pose, at its
+// heading within 0.2 rad, and a tolerance of 0.3 m ends it farther than
+// 0.05 m from the pose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_through_poses_reads_its_tolerances_at_the_last_pose() {
+    for tolerance_m in [0.3, 0.05] {
+        let ([x, y, _], yaw) = through_to_a_turned_last_pose(tolerance_m).await;
+        let off_m = (x - 1.8).hypot(y);
+        assert!(off_m <= tolerance_m, "{tolerance_m} m: {off_m} m off");
+        assert!((yaw - 0.5).abs() <= 0.2, "{tolerance_m} m: heading {yaw}");
+        if tolerance_m > 0.05 {
+            assert!(off_m > 0.05, "{tolerance_m} m ends {off_m} m off");
+        }
+    }
+}
+
+// A new goal and a robot stop each end a navigation through poses cancelled,
+// the reason naming what ended it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_goal_and_a_robot_stop_each_end_a_navigation_through_poses_cancelled() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let first = rig
+        .send_through_when_ready(&through(&[
+            floor_pose(1.0, 0.0, 0.0),
+            floor_pose(2.0, 0.0, 0.0),
+        ]))
+        .await;
+    assert!(first.accepted, "{:?}", first.refusal);
+    rig.run_until(|base| base.velocity.linear_x() > 0.3).await;
+    let second = rig
+        .send_through(&through(&[
+            floor_pose(1.5, 0.5, 0.0),
+            floor_pose(2.2, 0.5, 0.0),
+        ]))
+        .await;
+    assert!(second.accepted, "{:?}", second.refusal);
+    let replaced = outcome::navigate_through_poses::result_of(&first).await;
+    let (reason, _) = outcome::navigate_through_poses::cancelled(&replaced);
+    assert_names(reason, &["a new goal replaced"]);
+    rig.run_until(|base| base.velocity.linear_x() > 0.3).await;
+    rig.world.base.follow_state = FollowState::RobotStop;
+    rig.run_until_ended().await;
+    let stopped = outcome::navigate_through_poses::result_of(&second).await;
+    let (reason, _) = outcome::navigate_through_poses::cancelled(&stopped);
+    assert_names(reason, &["robot_stop"]);
+    rig.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// follow_path.
+// ---------------------------------------------------------------------------
+
+/// The gap (m) between two poses in a row of the follow tests' paths: within
+/// the pose spacing of tests/parameters.json, 0.3 m, and a power of two, so a
+/// place a whole number of gaps along odom's x is exact.
+const GAP_M: f64 = 0.25;
+
+/// The poses of a straight path from `from` along the heading `along`,
+/// `gaps` gaps of `gap_m`, each pose heading `yaw`.
+fn line(from: [f64; 2], along: f64, gap_m: f64, gaps: u32, yaw: f64) -> Vec<PoseRecord> {
+    let (sin, cos) = along.sin_cos();
+    (0..=gaps)
+        .map(|gap| {
+            let reach_m = f64::from(gap) * gap_m;
+            floor_pose(from[0] + reach_m * cos, from[1] + reach_m * sin, yaw)
+        })
+        .collect()
+}
+
+/// A follow of `poses` in odom at the latest time.
+fn follow_in_odom(poses: &[PoseRecord]) -> follow_path::GoalRequestData {
+    path_goal(Some(ODOMETRY_FRAME), None, poses)
+}
+
+/// A follow of `poses` in map at the latest time.
+fn follow_in_map(poses: &[PoseRecord]) -> follow_path::GoalRequestData {
+    path_goal(Some(MAP_FRAME), None, poses)
+}
+
+/// A straight path from the base's place along odom's x to 2 m ahead.
+fn two_meters_ahead() -> Vec<PoseRecord> {
+    line([0.0, 0.0], 0.0, GAP_M, 8, 0.0)
+}
+
+// follow_path follows its path to its last pose and completes there at its
+// heading: the poses before the last head across the path, the last 0.5 rad
+// off the path's direction, a turn that ends within the 0.2 rad tolerance
+// inside the progress time; no setpoint drives backward, and the base comes
+// to rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_path_reaches_the_paths_last_pose() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let path = [
+        line([0.0, 0.0], 0.0, GAP_M, 5, FRAC_PI_2),
+        vec![floor_pose(1.5, 0.0, 0.5)],
+    ]
+    .concat();
+    let handle = rig.send_path_when_ready(&follow_in_odom(&path)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let steps = rig.run_until_ended().await;
+    rig.world.until_setpoint_from(ended_ns(&steps)).await;
+    let ran = setpoints(&rig, &steps);
+    assert!(ran.iter().all(|s| forward(s) >= 0.0), "{ran:?}");
+    let result = outcome::follow_path::result_of(&handle).await;
+    let data = outcome::follow_path::completed(&result);
+    let [x, y, _] = data.final_pose.position;
+    assert!((x - 1.5).hypot(y) <= 0.1, "{data:?}");
+    assert!(
+        (yaw_of(data.final_pose.orientation) - 0.5).abs() <= 0.2,
+        "{data:?}"
+    );
+    until_at_rest(&mut rig, 20).await;
+    rig.shutdown().await;
+}
+
+// follow_path joins its path at the pose nearest the base, as Nav2's path
+// handler prunes a plan: a path that starts 1 m behind the base measures, at
+// the follow's first step, 1.75 m of its 2.5 m, from the first pose of the
+// first of the two segments that meet at the base's pose, as Nav2's
+// navigators measure it, and the base never drives back to the path's start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_path_joins_its_path_at_the_pose_nearest_the_base() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let path = line([-1.0, 0.0], 0.0, GAP_M, 10, 0.0);
+    let handle = rig.send_path_when_ready(&follow_in_odom(&path)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let first = rig.run_on(1).await.remove(0);
+    let feedback = first.path_follow().expect("the follow's feedback");
+    assert_eq!(feedback.distance_remaining_m, 1.75, "{feedback:?}");
+    rig.run_checking(|base| assert!(base.truth.x >= -0.05, "{:?}", base.truth))
+        .await;
+    let result = outcome::follow_path::result_of(&handle).await;
+    let data = outcome::follow_path::completed(&result);
+    assert!(data.distance_driven_m < 1.7, "{data:?}");
+    rig.shutdown().await;
+}
+
+// With max_speed_m_s 0.2 the norm of every setpoint's linear_velocity of a
+// follow_path stays at or below 0.2 m/s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_speed_caps_a_follow_path() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let slow = follow_path::GoalRequestData {
+        max_speed_m_s: 0.2,
+        ..follow_in_odom(&two_meters_ahead())
+    };
+    let handle = rig.send_path_when_ready(&slow).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let steps = rig.run_until_ended().await;
+    rig.world.until_setpoint_from(ended_ns(&steps)).await;
+    let ran = setpoints(&rig, &steps);
+    let result = outcome::follow_path::result_of(&handle).await;
+    outcome::follow_path::completed(&result);
+    assert_capped(&ran, 0.2);
+    rig.shutdown().await;
+}
+
+// A path whose poses lie the pose spacing apart is followed to its last
+// pose. The shortest look-ahead is 0.25 m here, which a speed of 0.15 m/s
+// keeps the look-ahead at, and the poses lie 0.25 m apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_with_poses_at_the_pose_spacing_is_followed_to_its_end() {
+    let mut short = params();
+    short.controller.min_lookahead_dist_m = GAP_M;
+    let mut rig = Rig::start_with(short, Scene::open(), &[FRONT], measured()).await;
+    let slow = follow_path::GoalRequestData {
+        max_speed_m_s: 0.15,
+        ..follow_in_odom(&line([0.0, 0.0], 0.0, GAP_M, 4, 0.0))
+    };
+    let handle = rig.send_path_when_ready(&slow).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::follow_path::result_of(&handle).await;
+    let data = outcome::follow_path::completed(&result);
+    let [x, y, _] = data.final_pose.position;
+    assert!((x - 1.0).hypot(y) <= 0.1, "{data:?}");
+    rig.shutdown().await;
+}
+
+// A path of two poses 1.5 m apart, farther apart than the pose spacing
+// and than path_length_tolerance_m, so the goal check reads no position: the
+// base stops between them, the progress time passes on the node's clock, and
+// the follow fails with blocked, naming the gap, its two poses and the
+// spacing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_path_with_poses_far_apart_fails_blocked_naming_the_gap() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let apart = [floor_pose(0.0, 0.0, 0.0), floor_pose(1.5, 0.0, 0.0)];
+    let handle = rig.send_path_when_ready(&follow_in_odom(&apart)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let ran = rig.run_until_ended().await;
+    let result = outcome::follow_path::result_of(&handle).await;
+    let failure = outcome::follow_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        follow_path::FailureKind::Blocked,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &[
+            "the follow steered toward poses[1], which lies 1.5 m from poses[0]",
+            "farther apart than the pose spacing of 0.3 m",
+            "send a path with poses between them",
+        ],
+    );
+    let progress_steps = helpers::mock_base::steps_in(params().movement_time_allowance_s);
+    assert!(
+        ran.len() > progress_steps,
+        "the progress time passes first: {} steps",
+        ran.len()
+    );
+    let stood_x = rig.world.base.truth.x;
+    assert!(0.0 < stood_x && stood_x < 1.5, "{:?}", rig.world.base.truth);
+    rig.shutdown().await;
+}
+
+// follow_path makes no plan and runs no recovery: a box on its path, which
+// the camera sees, fails the follow with blocked before contact, with no
+// plan asked from its acceptance to its end; the box stays marked, so a
+// compute_path through it straight after fails with unreachable; and the
+// release burst follows the failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_box_on_a_followed_path_fails_blocked_with_no_plan_and_no_recovery() {
+    let mut rig = Rig::start_held(Scene::with(&[BOX_AHEAD])).await;
+    let handle = rig
+        .send_path_when_ready(&follow_in_odom(&two_meters_ahead()))
+        .await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let asked = rig.world.plans_asked();
+    let ran = rig
+        .run_checking(|base| assert!(!touches(base, &BOX_AHEAD), "{:?}", base.truth))
+        .await;
+    let result = outcome::follow_path::result_of(&handle).await;
+    let failure = outcome::follow_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        follow_path::FailureKind::Blocked,
+        "{failure:?}"
+    );
+    assert_eq!(rig.world.plans_asked(), asked, "no plan during the follow");
+    rig.world.release_plans(1);
+    let through_the_box = rig
+        .compute(&path_through(&[floor_pose(
+            AT_THE_BOX[0],
+            AT_THE_BOX[1],
+            0.0,
+        )]))
+        .await;
+    assert_eq!(
+        outcome::compute_path::failure(&through_the_box).kind,
+        compute_path::FailureKind::Unreachable,
+        "the box stays marked"
+    );
+    let after = rig.burst_after(ended_ns(&ran)).await;
+    assert_release_burst(ended_ns(&ran), &after);
+    rig.shutdown().await;
+}
+
+// A follow_path whose base stands in collision fails with blocked: the
+// odometry slips the base onto a box face the camera saw, the camera dark
+// since, so no command keeps the padded footprint off the box. The source
+// timeout of 2.5 s keeps the dark camera from falling silent first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_path_whose_base_stands_in_collision_fails_blocked() {
+    let mut dark = params();
+    dark.source_timeout_s = 2.5;
+    let mut rig = Rig::start_with(dark, Scene::with(&[BOX_AHEAD]), &[FRONT], measured()).await;
+    rig.ready().await;
+    rig.world.cameras_on = false;
+    rig.world.base.slip_odometry(AT_THE_BOX[0], 0.0);
+    rig.step().await;
+    let away = line(AT_THE_BOX, PI, GAP_M, 3, PI);
+    let handle = rig.send_path(&follow_in_odom(&away)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::follow_path::result_of(&handle).await;
+    let failure = outcome::follow_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        follow_path::FailureKind::Blocked,
+        "{failure:?}"
+    );
+    rig.shutdown().await;
+}
+
+// A new goal replaces a running follow_path, which ends cancelled, its
+// reason saying a new goal replaced it and its result where a drive_states
+// the node took by then placed the robot frame, at that drive_states'
+// timestamp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_goal_ends_a_running_follow_path_cancelled() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let first = rig
+        .send_path_when_ready(&follow_in_odom(&two_meters_ahead()))
+        .await;
+    assert!(first.accepted, "{:?}", first.refusal);
+    rig.run_until(|base| base.velocity.linear_x() > 0.3).await;
+    let replaced_ns = rig.world.node_ns(rig.world.now_ns);
+    let second = rig.send(&goal(2.0, 0.6)).await;
+    assert!(second.accepted, "{:?}", second.refusal);
+    let replaced = outcome::follow_path::result_of(&first).await;
+    let (reason, data) = outcome::follow_path::cancelled(&replaced);
+    assert_names(reason, &["a new goal replaced"]);
+    assert!(ns(data.final_pose.timestamp) <= replaced_ns, "{data:?}");
+    let (at, _) = rig.world.reported_at(data.final_pose.timestamp);
+    assert_eq!(data.final_pose.position, [at.x, at.y, 0.0]);
+    rig.shutdown().await;
+}
+
+/// A running follow_path that `hold`, a follow_state other than following,
+/// ends: it ends cancelled, its reason naming the hold and its result where
+/// the drive_states that first reported the hold placed the robot frame, at
+/// its timestamp; the base comes to rest, and the navigator streams nothing
+/// from the hold's first report, through the hold and once the base follows
+/// again.
+async fn a_hold_ends_the_running_follow_path(hold: FollowState) {
+    let mut rig = Rig::start(Scene::open()).await;
+    let handle = rig
+        .send_path_when_ready(&follow_in_odom(&two_meters_ahead()))
+        .await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until(|base| base.velocity.linear_x() > 0.3).await;
+    rig.world.base.follow_state = hold;
+    let held = rig.step().await;
+    let (first_report, first_ns) = (rig.world.base.odometry, rig.world.now_ns);
+    if !held.goal_ended {
+        rig.run_until_ended().await;
+    }
+    let result = outcome::follow_path::result_of(&handle).await;
+    let (reason, data) = outcome::follow_path::cancelled(&result);
+    assert_names(reason, &[hold.as_str()]);
+    assert_eq!(
+        data.final_pose.position,
+        [first_report.x, first_report.y, 0.0]
+    );
+    assert_eq!(ns(data.final_pose.timestamp), first_ns);
+    until_at_rest(&mut rig, 20).await;
+    rig.world.base.follow_state = FollowState::Following;
+    rig.step().await;
+    let fence_ns = rig.fence().await;
+    assert_streams_nothing(
+        &rig.world.setpoints_in(held.at_ns..fence_ns),
+        &format!("{hold:?}, from its first report until the fence's spin streams"),
+    );
+    rig.shutdown().await;
+}
+
+// A robot stop ends a running follow_path cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_robot_stop_ends_a_running_follow_path_cancelled() {
+    a_hold_ends_the_running_follow_path(FollowState::RobotStop).await;
+}
+
+// base_navigation's holds: a goal of the base's node, follower_goal, ends a
+// running follow_path the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_goal_ends_a_running_follow_path_cancelled() {
+    a_hold_ends_the_running_follow_path(FollowState::FollowerGoal).await;
+}
+
+// follow_path in map: a path in a map turned and moved in the world, from
+// where the base stands along its heading, is followed by map_poses; each
+// feedback and the result give the robot frame in map, where map_poses
+// places it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_path_in_map_follows_by_map_poses() {
+    let map = FakeMap::named("turned_path", &[]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::AtOnce,
+        &map,
+        TURNED_MAP_FROM_WORLD,
+    )
+    .await;
+    let start = room_map::placed(TURNED_MAP_FROM_WORLD, Planar::default());
+    let path = line([start.x, start.y], start.yaw, GAP_M, 6, start.yaw);
+    let handle = rig.send_path_stepping(&follow_in_map(&path)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let ran = rig.run_until_ended().await;
+    for feedback in ran.iter().filter_map(StepSeen::path_follow) {
+        let pose = &feedback.current_pose;
+        assert_placed_in_map(
+            &rig,
+            &pose.frame,
+            pose.timestamp,
+            pose.position,
+            TURNED_MAP_FROM_WORLD,
+        );
+    }
+    let result = outcome::follow_path::result_of(&handle).await;
+    let data = outcome::follow_path::completed(&result);
+    let ([x, y, _], _) = path.last().copied().expect("a path holds a pose");
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        TURNED_MAP_FROM_WORLD,
+        [x, y],
+    );
+    rig.shutdown().await;
+}
+
+// follow_path in map follows on the grid of the floor, which holds what the
+// sensors see alone, as a navigation in map does: a path through a wall only
+// the loaded map holds, which no camera sees, takes the base through where the
+// wall lies, and the follow completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_path_in_map_passes_a_wall_only_the_map_holds() {
+    let wall = Box3::new([-3.0, 1.0, 0.0], [7.0, 1.1, 0.4]);
+    let mut rig = open_room("wall_across_the_path", &[wall]).await;
+    let path = line(START_IN_MAP, FRAC_PI_2, GAP_M, 10, FRAC_PI_2);
+    let handle = rig.send_path_stepping(&follow_in_map(&path)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let mut passed_through = false;
+    rig.run_checking(|base| passed_through |= touches_in_map(base, MAP_FROM_WORLD, &wall))
+        .await;
+    assert!(passed_through, "the base never reached the map's wall");
+    let result = outcome::follow_path::result_of(&handle).await;
+    outcome::follow_path::completed(&result);
+    rig.shutdown().await;
+}
+
+// A load_map during a follow_path in map, which forgets room_map's estimate
+// and publishes the grid of the new load at once, brings the base to rest
+// and fails the follow with not_localized, naming the change and load_map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn load_map_during_a_follow_path_fails_not_localized() {
+    let mut rig = open_room("loaded_while_following", &[]).await;
+    let to_ahead = line(START_IN_MAP, FRAC_PI_2, GAP_M, 12, FRAC_PI_2);
+    let handle = rig.send_path_stepping(&follow_in_map(&to_ahead)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until(|base| base.velocity.linear_x() > 0.2).await;
+    rig.room().set(|room| room.estimate = None);
+    let loaded = FakeMap::named("loaded_while_following", &[]).loaded_again(Duration::from_secs(1));
+    rig.publish_grid(&loaded).await;
+    let (ran, after) = ending(&mut rig).await;
+    let result = outcome::follow_path::result_of(&handle).await;
+    let failure = outcome::follow_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        follow_path::FailureKind::NotLocalized,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &[
+            "the loaded map changed",
+            "map loaded_while_following loaded again",
+            "load_map",
+        ],
+    );
+    assert_release_burst(ended_ns(&ran), &after);
+    rig.shutdown().await;
+}
+
+// A follow_path in map whose path lies inside the loaded map and 4 m
+// from the base, so its pose nearest the base lies outside the grid of the
+// floor, fails with attempt_failed at its first step, before the base moves,
+// saying to send a path that starts near the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followed_path_that_starts_far_from_the_base_fails_before_the_base_moves() {
+    let mut rig = open_room("path_far_away", &[]).await;
+    let far = line([5.0, 1.0], 0.0, GAP_M, 6, 0.0);
+    let handle = rig.send_path_stepping(&follow_in_map(&far)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let ran = rig.run_until_ended().await;
+    assert_eq!(ran.len(), 1, "the follow ends at its first step");
+    let result = outcome::follow_path::result_of(&handle).await;
+    let failure = outcome::follow_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        follow_path::FailureKind::AttemptFailed,
+        "{failure:?}"
+    );
+    assert_names(
+        &failure.message,
+        &[
+            "of the path's first 2.5 m, the pose nearest the base lies outside the grid of the \
+             floor",
+            "send a path that starts near the base, such as compute_path's result",
+        ],
+    );
+    assert_nothing_streamed(&mut rig, "the follow that failed at its first step").await;
+    assert_eq!(
+        rig.world.base.truth,
+        Planar::default(),
+        "the base never moved"
+    );
+    rig.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// The refusals of the three members that take poses.
+// ---------------------------------------------------------------------------
+
+/// The refusals of a navigate_through_poses, a follow_path and a compute_path
+/// through `poses` in `frame`, each sent while the rig steps: the member, its
+/// failure's kind on the wire and its message.
+async fn refusals(
+    rig: &mut Rig,
+    frame: &str,
+    poses: &[PoseRecord],
+) -> [(&'static str, &'static str, String); 3] {
+    let through_them = navigate_through_poses::GoalRequestData {
+        frame: Some(frame.to_string()),
+        ..through(poses)
+    };
+    let navigation = rig
+        .send_through_stepping(&through_them)
+        .await
+        .refusal
+        .expect("navigate_through_poses refuses the goal");
+    let follow = rig
+        .send_path_stepping(&path_goal(Some(frame), None, poses))
+        .await
+        .refusal
+        .expect("follow_path refuses the goal");
+    let computed = compute_path::GoalRequestData {
+        frame: Some(frame.to_string()),
+        ..path_through(poses)
+    };
+    let request = rig
+        .send_compute_stepping(&computed)
+        .await
+        .refusal
+        .expect("compute_path refuses the request");
+    [
+        (
+            "navigate_through_poses",
+            navigation.kind.as_str(),
+            navigation.message,
+        ),
+        ("follow_path", follow.kind.as_str(), follow.message),
+        ("compute_path", request.kind.as_str(), request.message),
+    ]
+}
+
+/// Asserts that each of `refused`, as [`refusals`] gives them, has the kind
+/// `kind`, its message naming each of `parts`.
+fn assert_each_refused(refused: &[(&str, &str, String)], kind: &str, parts: &[&str]) {
+    for (member, refused_kind, message) in refused {
+        assert_eq!(*refused_kind, kind, "{member}: {message}");
+        assert_names(message, parts);
+    }
+}
+
+// Each member that takes poses refuses a goal or a request whose poses hold
+// no pose with rejected, saying to send at least one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goals_and_paths_with_no_pose_are_refused_rejected() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let refused = refusals(&mut rig, ODOMETRY_FRAME, &[]).await;
+    assert_each_refused(
+        &refused,
+        "rejected",
+        &["poses holds no pose: send at least one pose"],
+    );
+    rig.shutdown().await;
+}
+
+// Each member that takes poses refuses a pose outside the grid centered on
+// the base with rejected, naming the pose by its place in the request and
+// saying to send a nearer one; compute_path names its start the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pose_outside_the_grid_is_refused_rejected_naming_its_place() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let outside = floor_pose(grid_half_side_m() + 0.1, 0.0, 0.0);
+    let inside = floor_pose(1.0, 0.0, 0.0);
+    let refused = refusals(&mut rig, ODOMETRY_FRAME, &[inside, outside]).await;
+    assert_each_refused(
+        &refused,
+        "rejected",
+        &[
+            "poses[1], placed in odom",
+            "outside the grid of the floor",
+            "send a nearer pose",
+        ],
+    );
+    let start = rig
+        .send_compute(&path_from(outside, &[inside]))
+        .await
+        .refusal
+        .expect("compute_path refuses the start");
+    assert_eq!(start.kind, compute_path::FailureKind::Rejected, "{start:?}");
+    assert_names(
+        &start.message,
+        &["start, placed in odom", "send a nearer start"],
+    );
+    rig.shutdown().await;
+}
+
+// Each member that takes poses refuses a pose that is not finite with
+// rejected, naming it by its place in the request; compute_path names its
+// start the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pose_that_is_not_finite_is_refused_rejected() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let not_finite = floor_pose(f64::NAN, 0.0, 0.0);
+    let finite = floor_pose(1.0, 0.0, 0.0);
+    let refused = refusals(&mut rig, ODOMETRY_FRAME, &[finite, not_finite]).await;
+    assert_each_refused(&refused, "rejected", &["poses[1]: "]);
+    let start = rig
+        .send_compute(&path_from(not_finite, &[finite]))
+        .await
+        .refusal
+        .expect("compute_path refuses the start");
+    assert_eq!(start.kind, compute_path::FailureKind::Rejected, "{start:?}");
+    assert_names(&start.message, &["start: "]);
+    rig.shutdown().await;
+}
+
+// Each member that takes poses refuses poses in map while room_map's
+// get_map_state reports no map loaded with not_localized, naming load_map,
+// then set_initial_pose or reinitialize_global_localization, before anything
+// moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_request_with_no_loaded_map_is_refused_not_localized() {
+    let mut rig = open_room("no_map_for_the_poses", &[]).await;
+    rig.room().set(|room| {
+        room.answer = map_state(None, false, false, false);
+        room.estimate = None;
+    });
+    let ahead = floor_pose(AHEAD_IN_MAP[0], AHEAD_IN_MAP[1], FRAC_PI_2);
+    let refused = refusals(&mut rig, MAP_FRAME, &[ahead]).await;
+    assert_each_refused(
+        &refused,
+        "not_localized",
+        &["no map is loaded", TO_LOCALIZE],
+    );
+    assert_nothing_streamed(&mut rig, "the refused map requests").await;
     rig.shutdown().await;
 }

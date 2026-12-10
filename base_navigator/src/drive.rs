@@ -1,18 +1,60 @@
-//! One navigation of the base to a pose in odom, as base_navigation states it
-//! and as Nav2's NavigateToPose runs its default behavior tree: tries, each a
-//! plan and a follow, and the recoveries between them. A navigation reads
-//! time and the world as arguments and touches no wire: the control loop
-//! hands each step its inputs, runs the plans it asks for on the planner's
-//! task, empties the grid when it asks, and sends what the step gives.
+//! One navigation of the base to a pose, or through several poses in their
+//! order, as base_navigation states it and as Nav2's NavigateToPose and
+//! NavigateThroughPoses run their default behavior trees: tries, each a plan
+//! and a follow, and the recoveries between them. A navigation reads time and
+//! the world as arguments and touches no wire: the control loop hands each
+//! step its inputs, runs the plans it asks for on the planner's task, empties
+//! the grid when it asks, and sends what the step gives.
 //!
-//! A try plans a path, or keeps the one it has while that path, from its pose
-//! nearest the robot frame's origin to the goal, is shorter than the
-//! near-goal distance and has no pose in collision or off the grid, and
-//! follows it, planning again at the planning rate under the same rule. A
-//! plan the planner refuses leaves the navigation no path to keep, as Nav2's
-//! ComputePathToPose writes an empty path when it aborts (nav2_behavior_tree
-//! plugins/action/compute_path_to_pose_action.cpp:71-77) and IsGoalNearby
-//! fails on an empty path
+//! A navigation runs in odom, or in map on room_map's loaded map ([`RunFrame`]).
+//! Its poses, its path and its feedback are in the frame it runs in; it places
+//! the path in odom where it reads the grid of the floor, which is kept there,
+//! as Nav2's controller places its plan in its cost map's frame. Its turns and
+//! back-ups, and the distance it drove, read the odometry.
+//!
+//! A navigation holds one pose or more ([`Goals`]), the last its goal, and
+//! each of its plans passes the poses left in their order
+//! ([`navigation_core::planner::plan_through`]). At each step at which it
+//! asks for a plan and at each step while that plan runs, it drops the first
+//! pose while it lies within the passed radius of the base and a pose after
+//! it is left, up to the first that lies farther, as Nav2's tree ticks
+//! RemovePassedGoals ahead of ComputePathThroughPoses in one ReactiveSequence
+//! (nav2_bt_navigator behavior_trees
+//! navigate_through_poses_w_replanning_and_recovery.xml:26-29).
+//! A pose dropped since the navigation last decided whether to plan makes its
+//! next decision a plan, whatever the path left, as the tree's
+//! GlobalUpdatedGoal fails the keep rule once the goals changed
+//! (nav2_behavior_tree plugins/condition
+//! globally_updated_goal_condition.cpp:41-52, xml:19-21). The feedback counts
+//! the poses left. A navigate_to_pose is the navigation of one pose, which no
+//! step drops (plugins/action/remove_passed_goals_action.cpp:79), and each
+//! action gives its navigation its own planning rate.
+//!
+//! A try plans a path, or keeps the one it has, and follows it, planning
+//! again at the planning rate under the same rule. It keeps the path it has
+//! as Nav2's trees keep theirs ([`navigation_core::kept_path`];
+//! nav2_bt_navigator behavior_trees
+//! navigate_through_poses_w_replanning_and_recovery.xml:22-24,
+//! navigate_to_pose_w_replanning_and_recovery.xml:23-25): while the path from
+//! its pose nearest the robot frame's origin to the goal is shorter than the
+//! near-goal distance, that pose searched along the path within the near-goal
+//! search distance from the pose the decision before found, or from the first
+//! pose of a new path, and while no pose of the path from its pose nearest
+//! the robot frame's origin over the whole path, the last of equally near
+//! poses, to the goal is in collision or off the grid that judges it. That
+//! grid is the grid of the floor, with the newest readings, where a pose lies
+//! on it; for a navigation in map, a pose off the grid of
+//! the floor is judged on the grid in map the plan of its path ran on, which
+//! each plan that finds a path replaces. So the newest readings count near
+//! the base and the map of that plan beyond. Nav2's ValidatePath judges the
+//! path left on the planner's global costmap, whose obstacle layer goes on
+//! marking and whose static layer takes each new map at its next update
+//! (nav2_costmap_2d plugins/static_layer.cpp:301-316, :380-382); the
+//! navigator judges on a newer grid in map once a plan that finds a path has
+//! run on it. A plan the planner refuses leaves the navigation no path to
+//! keep, as Nav2's ComputePathToPose writes an empty path when it aborts
+//! (nav2_behavior_tree plugins/action/compute_path_to_pose_action.cpp:71-77)
+//! and IsGoalNearby fails on an empty path
 //! (plugins/condition/is_goal_nearby_condition.cpp:45-47). The try that the
 //! clearing recovery starts reads that rule on the grid the clearing empties,
 //! where no pose is in collision, as Nav2's tree checks the path on the
@@ -40,57 +82,159 @@
 //! wait, and once the back-up ends the navigation fails, `blocked` when the
 //! newest follow had failed and `no_path` otherwise.
 //!
+//! The feedback's distance runs along the path, as Nav2's navigators measure
+//! it ([`PathProgress`]), and with no path it is the straight distance to the
+//! goal, where Nav2's navigators give none (nav2_bt_navigator
+//! src/navigators/navigate_through_poses.cpp:160).
+//!
 //! The navigation completes at the step the goal checker finds its goal
 //! reached, as Nav2's controller ends FollowPath there (nav2_controller
 //! plugins/simple_goal_checker.cpp:118-130).
+//!
+//! [`Route`] is what the control loop steps for a goal that follows a path: a
+//! navigation, or a follow_path's follow of its caller's path
+//! ([`PathFollow`]).
 
 use std::sync::Arc;
 
-use control_core::planar_pose::PlanarPose;
+use control_core::planar_pose::{PlanarPose, PlanarPoseError};
 use control_core::positive_finite::PositiveFinite;
 use control_core::twist::PlanarTwist;
-use frame_tree::arithmetic::normalize_angle;
 use navigation_core::PaddedFootprint;
+use navigation_core::controller_server::{Follow, Followed};
+use navigation_core::goals::Goals;
 use navigation_core::grid::{CostGrid, INSCRIBED, LETHAL};
-use navigation_core::planner::PlanError;
+use navigation_core::kept_path::{GoalNearby, GoalNearbyParams, checked_poses};
+use navigation_core::path_progress::PathProgress;
 
+use crate::admission::PoseNames;
 use crate::base::Base;
 use crate::config::NavigatorConfig;
 use crate::failure::{Ended, FailureKind, NavigationFailure, NavigationKind};
-use crate::following::{FollowEnd, Followed, Follower};
-use crate::planning::{Path, PlanDone, PlanRequest, Planned};
+use crate::follow::{MAP_FRAME, ODOMETRY_FRAME};
+use crate::following::{
+    self, Driven, FollowEnd, FollowRequest, LEFT_THE_GRID, PathFeedback, PathFollow, PathStep,
+    path_feedback,
+};
+use crate::planning::{Path, PlanDone, PlanRequest, Planned, Sent, refusal_message};
 use crate::recovery::{
     Direction, MotionStep, RECOVERIES, Recovery, SpinRequest, StraightDrive, StraightRequest, Turn,
 };
+use crate::room_map::MapRun;
 
-/// The measured speed (m/s) at or below which the time left is 0.
-const SLOWEST_ESTIMATED_SPEED_M_S: f64 = 0.01;
+/// The frame a navigation runs in: odom, for a target in any frame but map,
+/// or map, on room_map's loaded map.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunFrame {
+    Odometry,
+    Map(MapRun),
+}
 
-/// The distance left (m) at or below which the time left is 0.
-const NEAREST_ESTIMATED_DISTANCE_M: f64 = 0.1;
+impl RunFrame {
+    /// The frame's name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Odometry => ODOMETRY_FRAME,
+            Self::Map(_) => MAP_FRAME,
+        }
+    }
+}
+
+/// A navigation the checks admit: its request, and the frame it runs in,
+/// which the control loop places it by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavigationGoal {
+    pub request: NavigationRequest,
+    pub frame: RunFrame,
+}
+
+/// A follow_path the checks admit: its path in the frame it runs in, the end
+/// its goal gives, and that frame, which the control loop places it by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FollowGoal {
+    pub path: Path,
+    pub follow: FollowRequest,
+    pub frame: RunFrame,
+}
 
 /// A navigation's goal, as the navigation takes it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NavigationRequest {
-    /// The target in odom, its yaw in [-pi, pi].
-    pub target: PlanarPose,
-    pub position_tolerance_m: PositiveFinite,
-    pub orientation_tolerance_rad: PositiveFinite,
+    /// The poses to pass, in the frame the navigation runs in, each yaw in
+    /// [-pi, pi], the last the goal.
+    pub goals: Goals,
+    /// How a refusal or a failure names a pose of `goals`.
+    pub names: PoseNames,
+    pub follow: FollowRequest,
     /// The goal's max_speed_m_s, none for 0: the fastest the base may move,
     /// as the norm of its linear_velocity.
     pub max_speed_m_s: Option<PositiveFinite>,
-    /// The controller's speed: the base's forward limit, at most
-    /// `max_speed_m_s`.
-    pub speed_m_s: PositiveFinite,
+    /// The period (ns) of the plans while it follows: the action's planning
+    /// rate.
+    pub replan_period_ns: i64,
+}
+
+/// Where the robot frame stands at a step: in odom, and in the frame its
+/// navigation runs in, which stands in odom at `odom_from_run`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BasePose {
+    in_odom: PlanarPose,
+    in_run: PlanarPose,
+    odom_from_run: PlanarPose,
+}
+
+impl BasePose {
+    /// The robot frame at `in_odom`, for a navigation that runs in odom.
+    pub fn in_odometry(in_odom: PlanarPose) -> Self {
+        Self {
+            in_odom,
+            in_run: in_odom,
+            odom_from_run: PlanarPose::IDENTITY,
+        }
+    }
+
+    /// The robot frame at `in_odom`, for a navigation that runs in a frame
+    /// that stands in odom at `odom_from_run`; refused for a place in that
+    /// frame that is not finite.
+    pub fn in_frame(
+        in_odom: PlanarPose,
+        odom_from_run: PlanarPose,
+    ) -> Result<Self, PlanarPoseError> {
+        Ok(Self {
+            in_odom,
+            in_run: in_odom.seen_from(odom_from_run)?,
+            odom_from_run,
+        })
+    }
+
+    pub fn in_odom(self) -> PlanarPose {
+        self.in_odom
+    }
+
+    /// Where the robot frame stands in the frame the goal runs in.
+    pub fn in_run(self) -> PlanarPose {
+        self.in_run
+    }
+
+    pub fn odom_from_run(self) -> PlanarPose {
+        self.odom_from_run
+    }
+
+    /// `pose`, a pose in the frame the navigation runs in, in odom; none for
+    /// a place in odom that is not finite.
+    fn to_odom(self, pose: PlanarPose) -> Option<PlanarPose> {
+        self.odom_from_run.compose(pose).ok()
+    }
 }
 
 /// What the base and the grid report at a step, as a navigation reads them.
 #[derive(Clone, Debug)]
 pub struct NavigationInputs<'a> {
     pub now_ns: i64,
-    /// Where the newest drive_states places the robot frame in odom.
-    pub pose: PlanarPose,
+    /// Where the newest drive_states places the robot frame.
+    pub base: BasePose,
     pub velocity: PlanarTwist,
+    /// The grid of the floor's occupancy, in odom.
     pub grid: &'a CostGrid,
     pub footprint: &'a PaddedFootprint,
     /// Whether every sensor's reading went into the grid since its newest
@@ -107,6 +251,8 @@ pub struct NavigationFeedback {
     pub angle_remaining_rad: f64,
     pub estimated_time_remaining_s: f64,
     pub recoveries: u32,
+    /// The poses of the goal not yet dropped, the last among them.
+    pub poses_remaining: u32,
 }
 
 /// What one step of a navigation gives.
@@ -123,16 +269,83 @@ pub struct NavigationStep {
     pub ended: Option<Ended<NavigationKind>>,
 }
 
-/// What the newest plan of a navigation found.
+/// What the control loop runs for a goal that follows a path: a navigation,
+/// to a pose or through poses, or the follow of a caller's path.
+pub enum Route {
+    Navigation(Box<Navigation>),
+    Path(Box<PathFollow>),
+}
+
+/// What a route reports each step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RouteFeedback {
+    Navigation(NavigationFeedback),
+    Path(PathFeedback),
+}
+
+/// What one step of a route gives: a navigation's step, or a path follow's,
+/// which asks for no clearing and no plan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteStep {
+    pub command: Option<PlanarTwist>,
+    pub clear_grid: bool,
+    pub plan: Option<PlanRequest>,
+    pub feedback: RouteFeedback,
+    pub ended: Option<Ended<NavigationKind>>,
+}
+
+impl Route {
+    /// How far (m) the base drove since the goal was accepted, by its
+    /// odometry.
+    pub fn driven_m(&self) -> f64 {
+        match self {
+            Self::Navigation(navigation) => navigation.driven_m(),
+            Self::Path(follow) => follow.driven_m(),
+        }
+    }
+
+    /// The step of `inputs`.
+    pub fn step(&mut self, inputs: NavigationInputs) -> RouteStep {
+        match self {
+            Self::Navigation(navigation) => {
+                let step = navigation.step(inputs);
+                RouteStep {
+                    command: step.command,
+                    clear_grid: step.clear_grid,
+                    plan: step.plan,
+                    feedback: RouteFeedback::Navigation(step.feedback),
+                    ended: step.ended,
+                }
+            }
+            Self::Path(follow) => {
+                let PathStep {
+                    command,
+                    feedback,
+                    ended,
+                } = follow.step(&inputs);
+                RouteStep {
+                    command,
+                    clear_grid: false,
+                    plan: None,
+                    feedback: RouteFeedback::Path(feedback),
+                    ended,
+                }
+            }
+        }
+    }
+}
+
+/// What the newest plan of a navigation found: a path, or a refusal, by the
+/// kind it fails with ([`crate::planning::Refusal::kind`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NewestPlan {
     None,
     Path,
-    NoPath,
-    StartInCollision,
-    GoalInCollision,
-    OffGrid,
+    Refused(NavigationKind),
 }
+
+/// The newest plan of a navigation whose plan found no path.
+const FOUND_NO_PATH: NewestPlan = NewestPlan::Refused(NavigationKind::NoPath);
 
 /// What a step asks of the loop: its command, before the stop, a clearing,
 /// a plan, and the navigation's ending.
@@ -157,7 +370,7 @@ enum Phase {
     /// A try's follow: the follower, whether the follow's one retry ran, and
     /// the replanning while it follows.
     Following {
-        follower: Box<Follower>,
+        follower: Box<Follow>,
         retried: bool,
         replan: Replan,
     },
@@ -191,18 +404,22 @@ enum Replan {
     AwaitingReadings,
 }
 
-/// Whether `pose` is in collision on `grid`: an occupied cell lies within the
-/// padded footprint's inscribed radius of it, which the inflated grid marks
-/// at least inscribed; a pose off the grid counts in collision.
-fn in_collision(grid: &CostGrid, pose: PlanarPose) -> bool {
-    grid.geometry()
-        .cell_of([pose.x(), pose.y()])
+/// Whether `pose`, in `grid`'s frame, is in collision on `grid`: an occupied
+/// cell lies within the padded footprint's inscribed radius of it, which the
+/// inflated grid marks at least inscribed; a pose off the grid counts in
+/// collision, as Nav2's ValidatePath counts a pose off its costmap lethal
+/// (nav2_planner is_path_valid_service.hpp:262-266), and so does one whose
+/// place in that frame is not finite.
+fn in_collision(grid: &CostGrid, pose: Option<PlanarPose>) -> bool {
+    pose.and_then(|pose| grid.geometry().cell_of([pose.x(), pose.y()]))
         .is_none_or(|cell| matches!(grid.cost(cell), INSCRIBED | LETHAL))
 }
 
-/// Whether `pose` lies off `grid`.
-fn off_grid(grid: &CostGrid, pose: PlanarPose) -> bool {
-    grid.geometry().cell_of([pose.x(), pose.y()]).is_none()
+/// Whether `pose`, in `grid`'s frame, lies off `grid`, as one whose place in
+/// that frame is not finite does.
+fn off_grid(grid: &CostGrid, pose: Option<PlanarPose>) -> bool {
+    pose.and_then(|pose| grid.geometry().cell_of([pose.x(), pose.y()]))
+        .is_none()
 }
 
 /// Whether every sensor's reading went into the grid since its newest
@@ -213,6 +430,31 @@ fn read_since_clearing(inputs: &NavigationInputs, step: &StepAsks) -> bool {
     inputs.read_since_clearing && !step.clear_grid
 }
 
+/// The path a navigation has; for a navigation in map, the grid in map its
+/// plan ran on, which judges the poses of the path off the grid of the floor
+/// when the navigation decides whether it keeps the path; and the near-goal
+/// search on the path, which each new path starts over.
+#[derive(Clone, Debug)]
+struct HeldPath {
+    path: Path,
+    map_grid: Option<Arc<CostGrid>>,
+    nearby: GoalNearby,
+}
+
+impl HeldPath {
+    /// `path`, which a plan on `map_grid` found, with its near-goal search of
+    /// `near_goal` from its first pose.
+    fn new(path: Path, map_grid: Option<Arc<CostGrid>>, near_goal: GoalNearbyParams) -> Self {
+        let nearby =
+            GoalNearby::new(path.poses().to_vec(), near_goal).expect("a path holds a pose");
+        Self {
+            path,
+            map_grid,
+            nearby,
+        }
+    }
+}
+
 /// A navigation in flight.
 pub struct Navigation {
     request: NavigationRequest,
@@ -221,7 +463,9 @@ pub struct Navigation {
     phase: Phase,
     /// The path the navigation has, none before its first plan and after a
     /// plan the planner refuses.
-    path: Option<Path>,
+    path: Option<HeldPath>,
+    /// The feedback's distance along the path.
+    progress: PathProgress,
     /// How many of [`RECOVERIES`] have run.
     recoveries_run: usize,
     /// The clearings, turns, waits and back-ups started, the clearing of each
@@ -230,20 +474,33 @@ pub struct Navigation {
     newest_plan: NewestPlan,
     newest_follow_failed: bool,
     next_plan_id: u64,
-    driven_m: f64,
-    last_position: PlanarPose,
+    driven: Driven,
+    /// How many poses of the goal were dropped as passed.
+    dropped: usize,
+    /// Whether a pose was dropped since the navigation last decided whether
+    /// to plan, as Nav2's GlobalUpdatedGoal holds the goals of its last
+    /// tick.
+    goals_changed: bool,
+    /// The name of the frame the navigation runs in.
+    frame_name: &'static str,
 }
 
 impl Navigation {
-    /// The navigation of `request` for `base`, the robot frame at `start`:
-    /// its first try plans at its first step.
+    /// The navigation of `request` for `base`, in the frame named
+    /// `frame_name`, the robot frame at `start` in odom: its first try plans
+    /// at its first step.
     pub fn new(
         request: NavigationRequest,
         base: Arc<Base>,
         config: Arc<NavigatorConfig>,
         start: PlanarPose,
+        frame_name: &'static str,
     ) -> Self {
+        let feedback_search_window_m = config.feedback_search_window_m;
         Self {
+            dropped: 0,
+            goals_changed: false,
+            frame_name,
             request,
             base,
             config,
@@ -253,89 +510,146 @@ impl Navigation {
                 asked: None,
             },
             path: None,
+            progress: PathProgress::new(feedback_search_window_m),
             recoveries_run: 0,
             recoveries: 0,
             newest_plan: NewestPlan::None,
             newest_follow_failed: false,
             next_plan_id: 0,
-            driven_m: 0.0,
-            last_position: start,
+            driven: Driven::starting_at(start),
         }
     }
 
     /// How far (m) the base drove since the navigation was accepted, by its
     /// odometry.
     pub fn driven_m(&self) -> f64 {
-        self.driven_m
+        self.driven.m()
     }
 
-    fn feedback(&self, pose: PlanarPose, speed_m_s: f64) -> NavigationFeedback {
-        let target = self.request.target;
-        let distance_remaining_m = self.path.as_ref().map_or_else(
-            || pose.distance_to(target),
-            |path| path.remaining_from(pose),
+    /// The feedback of a base at `pose` moving at `speed_m_s`: the distance
+    /// along the path the navigation has, or with none the straight distance
+    /// to the goal.
+    fn feedback(&mut self, pose: PlanarPose, speed_m_s: f64) -> NavigationFeedback {
+        let goal = self.request.goals.last();
+        let along_path = self
+            .path
+            .as_ref()
+            .and_then(|held| self.progress.distance_remaining(held.path.poses(), pose));
+        let PathFeedback {
+            distance_remaining_m,
+            angle_remaining_rad,
+            estimated_time_remaining_s,
+        } = path_feedback(
+            along_path.unwrap_or_else(|| pose.distance_to(goal)),
+            goal,
+            pose,
+            speed_m_s,
         );
-        let estimated_time_remaining_s = if speed_m_s <= SLOWEST_ESTIMATED_SPEED_M_S
-            || distance_remaining_m <= NEAREST_ESTIMATED_DISTANCE_M
-        {
-            0.0
-        } else {
-            distance_remaining_m / speed_m_s
-        };
         NavigationFeedback {
             distance_remaining_m,
-            angle_remaining_rad: normalize_angle(target.yaw() - pose.yaw()).abs(),
+            angle_remaining_rad,
             estimated_time_remaining_s,
             recoveries: self.recoveries,
+            poses_remaining: self.request.goals.poses().len() as u32,
         }
     }
 
-    /// The path the navigation keeps at `pose`, if it keeps the one it has:
-    /// shorter than the near-goal distance from its pose nearest the robot
-    /// frame's origin, with no pose from there on in collision on `grid`.
-    fn kept_path(&self, pose: PlanarPose, grid: &CostGrid) -> Option<&Path> {
-        self.kept_path_unless(pose, |on_path| in_collision(grid, on_path))
+    /// The path the navigation keeps with the base at `base`, if it keeps the
+    /// one it has ([`Navigation::kept_path_unless`]), each pose it checks
+    /// judged `blocked` on the grid that judges the pose. That is `floor`, the
+    /// grid of the floor in odom, with the newest readings, where the pose lies
+    /// on it. For a navigation in map, a pose off `floor` is judged on the grid
+    /// in map its plan ran on, which holds the map beyond the grid of the
+    /// floor.
+    ///
+    /// `blocked` is [`in_collision`] at a try's start and at a replan, as
+    /// Nav2's ValidatePath checks the path left on the planner's global
+    /// costmap (nav2_bt_navigator
+    /// navigate_to_pose_w_replanning_and_recovery.xml:23-25), and [`off_grid`]
+    /// once a clearing empties the grid of the floor, where no pose is in
+    /// collision.
+    fn kept_path_judged(
+        &mut self,
+        base: BasePose,
+        floor: &CostGrid,
+        blocked: fn(&CostGrid, Option<PlanarPose>) -> bool,
+    ) -> Option<&Path> {
+        let map = self.path.as_ref()?.map_grid.clone();
+        self.kept_path_unless(base, |on_path| {
+            let in_odom = base.to_odom(on_path);
+            match map.as_deref() {
+                Some(map) if off_grid(floor, in_odom) => blocked(map, Some(on_path)),
+                _ => blocked(floor, in_odom),
+            }
+        })
     }
 
-    /// The path the navigation keeps at `pose` on the grid a clearing
-    /// empties of `grid`, where no pose is in collision, if it keeps the one
-    /// it has: shorter than the near-goal distance from its pose nearest the
-    /// robot frame's origin, with every pose from there on on the grid.
-    fn kept_path_after_clearing(&self, pose: PlanarPose, grid: &CostGrid) -> Option<&Path> {
-        self.kept_path_unless(pose, |on_path| off_grid(grid, on_path))
-    }
-
-    /// The path the navigation has, if it is shorter than the near-goal
-    /// distance from its pose nearest `pose`, with no pose from there on that
+    /// The path the navigation has, if the branch of Nav2's trees keeps it
+    /// for the robot frame's origin at `base`: IsGoalNearby finds the goal near
+    /// on it ([`GoalNearby::tick`]), and then no pose that ValidatePath checks
+    /// of the path TruncatePathLocal cuts at the base ([`checked_poses`])
     /// `blocks`.
     fn kept_path_unless(
-        &self,
-        pose: PlanarPose,
+        &mut self,
+        base: BasePose,
         blocks: impl Fn(PlanarPose) -> bool,
     ) -> Option<&Path> {
-        let path = self.path.as_ref()?;
-        let nearest = path.nearest_index(pose);
-        let kept = path.length_from(nearest) < self.config.near_goal_distance_m.get()
-            && !path.poses()[nearest..]
+        let held = self.path.as_mut()?;
+        let kept = held.nearby.tick(base.in_run)
+            && !checked_poses(held.path.poses(), base.in_run)
                 .iter()
                 .any(|&on_path| blocks(on_path));
-        kept.then_some(path)
+        kept.then_some(&held.path)
     }
 
-    fn ask(&mut self, pose: PlanarPose) -> PlanRequest {
+    /// Drops the poses the base at `base_in_run` has passed, as Nav2's
+    /// RemovePassedGoals drops them at a tick of its planning branch
+    /// (nav2_bt_navigator
+    /// navigate_through_poses_w_replanning_and_recovery.xml:27).
+    fn drop_passed(&mut self, base_in_run: PlanarPose) {
+        let passed = self
+            .request
+            .goals
+            .remove_passed(base_in_run, self.config.through_poses.passed_radius_m);
+        self.dropped += passed;
+        self.goals_changed |= passed > 0;
+    }
+
+    /// A plan from the robot frame at `base` through the poses left, the
+    /// passed ones dropped first, in the frame the navigation runs in.
+    fn ask(&mut self, base: BasePose) -> PlanRequest {
+        self.drop_passed(base.in_run);
         let id = self.next_plan_id;
         self.next_plan_id += 1;
         PlanRequest {
             id,
-            start: pose,
-            goal: self.request.target,
+            start: base.in_run,
+            goals: self.request.goals.clone(),
+            first_place: self.dropped,
         }
+    }
+
+    /// The path the navigation keeps at a decision whether to plan, with the
+    /// base at `base`: none once a pose was dropped since the decision
+    /// before, as Nav2's tree plans once its goals change
+    /// (globally_updated_goal_condition.cpp), and else the path it has while
+    /// [`Navigation::kept_path_judged`] keeps it with `blocked`.
+    fn keeps_path(
+        &mut self,
+        base: BasePose,
+        floor: &CostGrid,
+        blocked: fn(&CostGrid, Option<PlanarPose>) -> bool,
+    ) -> Option<Path> {
+        if std::mem::take(&mut self.goals_changed) {
+            return None;
+        }
+        self.kept_path_judged(base, floor, blocked).cloned()
     }
 
     /// The replan due a planning period after `now_ns`.
     fn replan_due(&self, now_ns: i64) -> Replan {
         Replan::Due {
-            due_ns: now_ns + self.config.replan_period_ns,
+            due_ns: now_ns + self.request.replan_period_ns,
         }
     }
 
@@ -357,9 +671,9 @@ impl Navigation {
     ) -> Phase {
         self.newest_follow_failed = false;
         Phase::Following {
-            follower: Box::new(Follower::new(
+            follower: Box::new(following::follow(
                 path,
-                &self.request,
+                &self.request.follow,
                 &self.config.follow,
                 &self.base.inflation,
                 inputs.now_ns,
@@ -372,7 +686,7 @@ impl Navigation {
     /// The start of a try at `inputs`: the path it keeps, followed at once,
     /// or a plan.
     fn start_try(&mut self, inputs: &NavigationInputs) -> Phase {
-        if let Some(path) = self.kept_path(inputs.pose, inputs.grid).cloned() {
+        if let Some(path) = self.keeps_path(inputs.base, inputs.grid, in_collision) {
             return self.follow(path, inputs);
         }
         Phase::Planning {
@@ -385,9 +699,9 @@ impl Navigation {
     /// The start of the clearing recovery's try at `inputs`, the step that
     /// clears: the path it keeps, followed from the next step on, or a plan
     /// on the readings after the clearing.
-    fn start_try_after_clearing(&self, inputs: &NavigationInputs) -> Phase {
-        if let Some(path) = self.kept_path_after_clearing(inputs.pose, inputs.grid) {
-            return Phase::FollowAfterClearing(path.clone());
+    fn start_try_after_clearing(&mut self, inputs: &NavigationInputs) -> Phase {
+        if let Some(path) = self.keeps_path(inputs.base, inputs.grid, off_grid) {
+            return Phase::FollowAfterClearing(path);
         }
         Phase::Planning {
             retry: false,
@@ -413,11 +727,10 @@ impl Navigation {
         inputs: &NavigationInputs,
         step: &mut StepAsks,
     ) -> Option<Phase> {
-        if !(self.newest_follow_failed || self.newest_plan == NewestPlan::NoPath) {
+        if !(self.newest_follow_failed || self.newest_plan == FOUND_NO_PATH) {
             let kind = match self.newest_plan {
-                NewestPlan::StartInCollision => NavigationKind::StartInCollision,
-                NewestPlan::GoalInCollision => NavigationKind::Unreachable,
-                _ => FailureKind::AttemptFailed.into(),
+                NewestPlan::Refused(kind) => kind,
+                NewestPlan::None | NewestPlan::Path => FailureKind::AttemptFailed.into(),
             };
             step.ended = Some(Self::failed(kind, why));
             return None;
@@ -454,7 +767,7 @@ impl Navigation {
                     turn,
                     &self.base,
                     &self.config,
-                    inputs.pose.yaw(),
+                    inputs.base.in_odom.yaw(),
                     inputs.now_ns,
                 )))
             }
@@ -478,7 +791,7 @@ impl Navigation {
                     back_up,
                     &self.base,
                     &self.config,
-                    inputs.pose,
+                    inputs.base.in_odom,
                     inputs.now_ns,
                 );
                 Some(Phase::BackingUp(
@@ -500,34 +813,42 @@ impl Navigation {
         Self::failed(NavigationKind::NoPath, message)
     }
 
-    /// Take `planned`, a plan of this navigation, as its newest plan: the
-    /// path it found, which becomes the navigation's, or why it gives none. A
+    /// Take `done`, a plan of this navigation, as its newest plan: the path it
+    /// found, which becomes the navigation's with the grid in map it ran on, or
+    /// why it gives none. A
     /// refusal leaves the navigation no path, as Nav2's ComputePathToPose
     /// writes an empty path when it aborts.
-    fn take_plan(&mut self, planned: Planned) -> Result<Path, PlanTaken> {
-        let (newest, why) = match planned {
+    fn take_plan(&mut self, done: PlanDone) -> Result<Path, PlanTaken> {
+        let refusal = match done.planned {
             Planned::Path(path) => {
                 self.newest_plan = NewestPlan::Path;
-                self.path = Some(path.clone());
+                self.path = Some(HeldPath::new(
+                    path.clone(),
+                    done.map_grid,
+                    self.config.near_goal,
+                ));
                 return Ok(path);
             }
-            Planned::Lost => return Err(PlanTaken::Lost),
-            Planned::Refused(e @ PlanError::NoPath) => (NewestPlan::NoPath, e),
-            Planned::Refused(e @ PlanError::StartOccupied(_)) => (NewestPlan::StartInCollision, e),
-            Planned::Refused(e @ PlanError::GoalOccupied(_)) => (NewestPlan::GoalInCollision, e),
-            Planned::Refused(e @ (PlanError::StartOffGrid(_) | PlanError::GoalOffGrid(_))) => {
-                (NewestPlan::OffGrid, e)
+            Planned::CouldNotRun(cause) => {
+                return Err(PlanTaken::Unplanned(cause.message(Sent::Goal)));
             }
+            Planned::Refused(refusal) => refusal,
         };
-        self.newest_plan = newest;
+        self.newest_plan = NewestPlan::Refused(refusal.kind());
         self.path = None;
-        Err(PlanTaken::Refused(why.to_string()))
+        Err(PlanTaken::Refused(refusal_message(
+            &refusal,
+            self.request.names,
+            None,
+            Sent::Goal,
+            self.frame_name,
+            self.config.grid.half_side_m(),
+        )))
     }
 
     /// The step of `inputs`.
     pub fn step(&mut self, inputs: NavigationInputs) -> NavigationStep {
-        self.driven_m += self.last_position.distance_to(inputs.pose);
-        self.last_position = inputs.pose;
+        self.driven.extend_to(inputs.base.in_odom);
         let speed_m_s = inputs.velocity.linear_x().hypot(inputs.velocity.linear_y());
         let mut asks = StepAsks::default();
         let phase = std::mem::replace(&mut self.phase, Phase::Ended);
@@ -541,7 +862,7 @@ impl Navigation {
             plan: asks.plan,
             // The step may have taken a new path, from which the feedback
             // reads the length left.
-            feedback: self.feedback(inputs.pose, speed_m_s),
+            feedback: self.feedback(inputs.base.in_run, speed_m_s),
             ended: asks.ended,
         }
     }
@@ -570,14 +891,21 @@ impl Navigation {
                         });
                     }
                     let Some(id) = asked else {
-                        let request = self.ask(inputs.pose);
+                        // A retry plans whatever the goals: it takes the mark
+                        // of a pose dropped before it.
+                        if retry {
+                            self.goals_changed = false;
+                        }
+                        let request = self.ask(inputs.base);
+                        let id = request.id;
                         step.plan = Some(request);
                         return Some(Phase::Planning {
                             retry,
                             after_clearing: false,
-                            asked: Some(request.id),
+                            asked: Some(id),
                         });
                     };
+                    self.drop_passed(inputs.base.in_run);
                     let Some(done) = inputs.plan.clone().filter(|done| done.id == id) else {
                         return Some(Phase::Planning {
                             retry,
@@ -585,17 +913,14 @@ impl Navigation {
                             asked,
                         });
                     };
-                    match self.take_plan(done.planned) {
+                    match self.take_plan(done) {
                         Ok(path) => self.follow(path, inputs),
-                        Err(PlanTaken::Lost) => {
-                            step.ended = Some(Self::failed(
-                                FailureKind::AttemptFailed,
-                                "the planner's task ended with no plan",
-                            ));
+                        Err(PlanTaken::Unplanned(why)) => {
+                            step.ended = Some(Self::failed(FailureKind::AttemptFailed, why));
                             return None;
                         }
                         Err(PlanTaken::Refused(_))
-                            if self.newest_plan == NewestPlan::NoPath && !retry =>
+                            if self.newest_plan == FOUND_NO_PATH && !retry =>
                         {
                             step.clear_grid = true;
                             self.recoveries += 1;
@@ -624,8 +949,9 @@ impl Navigation {
                 }
                 Phase::Turning(turn) => {
                     let mut turn = turn;
-                    turn.measure(inputs.pose.yaw());
-                    match turn.step(inputs.pose, inputs.now_ns, inputs.grid, inputs.footprint) {
+                    let in_odom = inputs.base.in_odom;
+                    turn.measure(in_odom.yaw());
+                    match turn.step(in_odom, inputs.now_ns, inputs.grid, inputs.footprint) {
                         MotionStep::Command(command) => {
                             step.command = Some(command);
                             return Some(Phase::Turning(turn));
@@ -646,7 +972,8 @@ impl Navigation {
                     self.start_try(inputs)
                 }
                 Phase::BackingUp(mut drive) => {
-                    match drive.step(inputs.pose, inputs.now_ns, inputs.grid, inputs.footprint) {
+                    let in_odom = inputs.base.in_odom;
+                    match drive.step(in_odom, inputs.now_ns, inputs.grid, inputs.footprint) {
                         MotionStep::Command(command) => {
                             step.command = Some(command);
                             return Some(Phase::BackingUp(drive));
@@ -672,7 +999,7 @@ impl Navigation {
     /// follower's command.
     fn following(
         &mut self,
-        mut follower: Box<Follower>,
+        mut follower: Box<Follow>,
         retried: bool,
         replan: Replan,
         inputs: &NavigationInputs,
@@ -681,7 +1008,9 @@ impl Navigation {
         let replan = match self.replanned(replan, inputs, step) {
             Ok((replan, found)) => {
                 if let Some(path) = found {
-                    follower.take_path(path);
+                    follower
+                        .take_plan(path.into_poses())
+                        .expect("a path holds a pose");
                 }
                 replan
             }
@@ -690,11 +1019,27 @@ impl Navigation {
                 return self.advance(phase, inputs, step);
             }
         };
-        match follower.step(inputs.pose, inputs.velocity, inputs.grid, inputs.now_ns) {
+        let base = inputs.base;
+        let followed = follower
+            .step(
+                base.in_odom,
+                inputs.velocity,
+                inputs.grid,
+                inputs.now_ns,
+                base.odom_from_run,
+            )
+            .map_err(FollowEnd::from);
+        match followed {
             Ok(Followed::Command(command)) => step.command = Some(command),
             Ok(Followed::NoCommand) => step.command = Some(PlanarTwist::ZERO),
             Ok(Followed::Reached) => {
                 step.ended = Some(Ended::Completed);
+                return None;
+            }
+            Err(FollowEnd::LeftGrid) => {
+                let why =
+                    format!("{LEFT_THE_GRID}: send the goal again from where the base stands");
+                step.ended = Some(Self::failed(FailureKind::AttemptFailed, why));
                 return None;
             }
             Err(FollowEnd::CannotGoOn(why)) => {
@@ -742,7 +1087,7 @@ impl Navigation {
             return Some(Phase::RetryingFollow { replan });
         }
         let phase = match self.path.clone() {
-            Some(path) => self.follow_with(path, inputs, true, replan),
+            Some(held) => self.follow_with(held.path, inputs, true, replan),
             None => self.try_failed(
                 "the follow's retry has no path: its replan found none".to_string(),
                 inputs,
@@ -765,40 +1110,43 @@ impl Navigation {
         let due = self.replan_due(inputs.now_ns);
         match replan {
             Replan::Due { due_ns } if inputs.now_ns < due_ns => Ok((Replan::Due { due_ns }, None)),
-            Replan::Due { .. } if self.kept_path(inputs.pose, inputs.grid).is_some() => {
-                Ok((due, None))
-            }
             Replan::Due { .. } => {
-                let request = self.ask(inputs.pose);
-                step.plan = Some(request);
+                if self
+                    .keeps_path(inputs.base, inputs.grid, in_collision)
+                    .is_some()
+                {
+                    return Ok((due, None));
+                }
+                let request = self.ask(inputs.base);
                 let asked = Replan::Asked {
                     id: request.id,
                     retry: false,
                 };
+                step.plan = Some(request);
                 Ok((asked, None))
             }
             Replan::AwaitingReadings if !read_since_clearing(inputs, step) => {
                 Ok((Replan::AwaitingReadings, None))
             }
             Replan::AwaitingReadings => {
-                let request = self.ask(inputs.pose);
-                step.plan = Some(request);
+                self.goals_changed = false;
+                let request = self.ask(inputs.base);
                 let asked = Replan::Asked {
                     id: request.id,
                     retry: true,
                 };
+                step.plan = Some(request);
                 Ok((asked, None))
             }
             Replan::Asked { id, retry } => {
+                self.drop_passed(inputs.base.in_run);
                 let Some(done) = inputs.plan.clone().filter(|done| done.id == id) else {
                     return Ok((Replan::Asked { id, retry }, None));
                 };
-                match self.take_plan(done.planned) {
+                match self.take_plan(done) {
                     Ok(path) => Ok((due, Some(path))),
-                    Err(PlanTaken::Lost) => Err("the planner's task ended with no plan".into()),
-                    Err(PlanTaken::Refused(_))
-                        if self.newest_plan == NewestPlan::NoPath && !retry =>
-                    {
+                    Err(PlanTaken::Unplanned(why)) => Err(why),
+                    Err(PlanTaken::Refused(_)) if self.newest_plan == FOUND_NO_PATH && !retry => {
                         step.clear_grid = true;
                         self.recoveries += 1;
                         Ok((Replan::AwaitingReadings, None))
@@ -810,23 +1158,36 @@ impl Navigation {
     }
 }
 
-/// Why a plan gives no path.
+/// Why a plan gives no path: the planner refused it, or no plan ran.
 enum PlanTaken {
     Refused(String),
-    Lost,
+    Unplanned(String),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use control_core::non_negative_finite::NonNegativeFinite;
     use navigation_core::grid::{FREE, GridGeometry};
-    use navigation_core::planner::plan;
+    use navigation_core::path_geometry::calculate_path_length;
+    use navigation_core::planner::PlanError;
 
     use crate::base::tests::base;
-    use crate::config::tests::config;
+    use crate::config::tests::parameters;
+    use crate::planning::{self, PlanGrid, Refusal};
 
     const STEP_NS: i64 = 50_000_000;
+
+    /// The navigator of these tests: the tests' parameters with a near-goal distance of
+    /// 0.5 m, short of [`goal`], so each planning period plans, and a failure tolerance of
+    /// 0.3 s, so a follow streams zero velocity for some steps before it fails.
+    fn config() -> NavigatorConfig {
+        let mut tries = parameters();
+        tries.near_goal_distance_m = 0.5;
+        tries.failure_tolerance_s = 0.3;
+        NavigatorConfig::parse(&tries).expect("the tests' parameters")
+    }
 
     /// The goal of every navigation here, 1.5 m ahead of the start.
     fn goal() -> PlanarPose {
@@ -834,18 +1195,24 @@ mod tests {
     }
 
     fn navigation() -> Navigation {
+        let config = config();
         let request = NavigationRequest {
-            target: goal(),
-            position_tolerance_m: PositiveFinite::parse(0.1).unwrap(),
-            orientation_tolerance_rad: PositiveFinite::parse(0.2).unwrap(),
+            goals: Goals::one(goal()),
+            names: PoseNames::Target,
+            follow: FollowRequest {
+                position_tolerance_m: PositiveFinite::parse(0.1).unwrap(),
+                orientation_tolerance_rad: PositiveFinite::parse(0.2).unwrap(),
+                speed_m_s: PositiveFinite::parse(0.5).unwrap(),
+            },
             max_speed_m_s: None,
-            speed_m_s: PositiveFinite::parse(0.5).unwrap(),
+            replan_period_ns: config.replan_period_ns,
         };
         Navigation::new(
             request,
             Arc::new(base(1.0)),
-            Arc::new(config()),
+            Arc::new(config),
             PlanarPose::IDENTITY,
+            ODOMETRY_FRAME,
         )
     }
 
@@ -940,7 +1307,7 @@ mod tests {
         let footprint = base(1.0).padded_footprint;
         navigation.step(NavigationInputs {
             now_ns,
-            pose,
+            base: BasePose::in_odometry(pose),
             velocity: PlanarTwist::ZERO,
             grid,
             footprint: &footprint,
@@ -953,7 +1320,14 @@ mod tests {
     fn no_path(request: PlanRequest) -> Option<PlanDone> {
         Some(PlanDone {
             id: request.id,
-            planned: Planned::Refused(PlanError::NoPath),
+            planned: Planned::Refused(Refusal {
+                error: PlanError::NoPath,
+                leg: 0,
+                place: request.first_place,
+                from: request.start,
+                to: request.goals.poses()[0],
+            }),
+            map_grid: None,
         })
     }
 
@@ -987,16 +1361,19 @@ mod tests {
 
     /// The plan `request` asks for on `grid`, run here.
     fn planned(request: PlanRequest, grid: &CostGrid) -> PlanDone {
-        let planned = Planned::from(plan(
-            grid,
+        let outcome = planning::planned(
+            PlanGrid::Floor(Arc::new(grid.clone())),
             &base(1.0).padded_footprint,
             request.start,
-            request.goal,
+            &request.goals,
+            request.first_place,
             &config().planner,
-        ));
+            &planning::PlanCancel::default(),
+        );
         PlanDone {
             id: request.id,
-            planned,
+            planned: outcome.planned,
+            map_grid: None,
         }
     }
 
@@ -1045,16 +1422,55 @@ mod tests {
         }
     }
 
-    // A pen around the goal runs the plan's retry with its clearing, then
-    // the recoveries in order, the clearing, the turn, the wait, the
-    // back-up, each once, with no command backward before the back-up, and
-    // fails with no_path once the back-up ends.
+    /// What a step of a navigation starts: a plan, or one of the recoveries.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Started {
+        Plan,
+        Recovery(Recovery),
+    }
+
+    /// The recovery that `taken` started, read from the phase it left
+    /// `navigation` in, for a recovery that runs past the step that starts it:
+    /// none when the step held the recoveries count at `before`, and none for a
+    /// plan's retry, whose clearing raises the count too. A step holds the
+    /// count or raises it by one.
+    fn recovery_started(
+        navigation: &Navigation,
+        taken: &NavigationStep,
+        before: u32,
+    ) -> Option<Recovery> {
+        let after = taken.feedback.recoveries;
+        match after.checked_sub(before) {
+            Some(0) => return None,
+            Some(1) => {}
+            _ => panic!(
+                "a step moved the recoveries count from {before} to {after}: a step holds it or raises it by one: {taken:?}"
+            ),
+        }
+        match (&navigation.phase, taken.clear_grid) {
+            (Phase::Planning { retry: true, .. }, true) => None,
+            (Phase::Planning { .. } | Phase::FollowAfterClearing(_), true) => Some(Recovery::Clear),
+            (Phase::Turning(_), false) => Some(Recovery::Turn),
+            (Phase::Waiting { .. }, false) => Some(Recovery::Wait),
+            (Phase::BackingUp(_), false) => Some(Recovery::BackUp),
+            _ => panic!("a step raised the recoveries count in no recovery's phase: {taken:?}"),
+        }
+    }
+
+    // In a pen around the goal, each try plans and retries its plan, both
+    // finding no path, and the next recovery runs: the clearing, the turn, the
+    // wait and the back-up, in order, each once. The turn, which the base at
+    // rest never completes, fails and passes straight to the wait, with no try
+    // between. The base is commanded backward in the back-up alone, and the
+    // navigation fails with no_path once the back-up ends.
     #[test]
     fn the_recoveries_run_in_order_then_the_navigation_fails_no_path() {
+        use Started::Plan;
         let mut navigation = navigation();
         let pen = penned();
         let mut pending = None;
-        let mut clearings = 0;
+        let mut started = Vec::new();
+        let mut recoveries = 0;
         let mut backward_from = None;
         let mut now_ns = 0;
         let mut read_since_clearing = true;
@@ -1067,8 +1483,13 @@ mod tests {
                 read_since_clearing,
             );
             read_since_clearing = !taken.clear_grid;
-            clearings += u32::from(taken.clear_grid);
-            pending = taken.plan.map(|request| planned(request, &pen));
+            started
+                .extend(recovery_started(&navigation, &taken, recoveries).map(Started::Recovery));
+            recoveries = taken.feedback.recoveries;
+            if let Some(request) = taken.plan {
+                started.push(Plan);
+                pending = Some(planned(request, &pen));
+            }
             if taken.command.is_some_and(|c| c.linear_x() < 0.0) {
                 backward_from.get_or_insert(taken.feedback.recoveries);
             }
@@ -1078,13 +1499,27 @@ mod tests {
             now_ns += STEP_NS;
             assert!(now_ns < 60_000_000_000, "the navigation ends");
         };
+        assert_eq!(
+            started,
+            [
+                Plan,
+                Plan,
+                Started::Recovery(Recovery::Clear),
+                Plan,
+                Plan,
+                Started::Recovery(Recovery::Turn),
+                Started::Recovery(Recovery::Wait),
+                Plan,
+                Plan,
+                Started::Recovery(Recovery::BackUp),
+            ],
+            "the recoveries in order, each once, each after a try's plan and its retry but the wait, straight after the turn"
+        );
         assert!(
             matches!(&ended.0, Ended::Failed(f) if f.kind == NavigationKind::NoPath),
             "{ended:?}"
         );
         assert_eq!(backward_from, Some(ended.1), "backward only in the back-up");
-        // Each plan's retry clears once, and the clearing recovery once.
-        assert!(clearings >= 2, "{clearings}");
     }
 
     // A plan that finds no path empties the grid and plans once more on the
@@ -1139,6 +1574,7 @@ mod tests {
         let mut plan = Some(PlanDone {
             id: request.id,
             planned: Planned::Path(straight_to_the_goal()),
+            map_grid: None,
         });
         let mut now_ns = STEP_NS;
         let mut read_since_clearing = true;
@@ -1190,7 +1626,10 @@ mod tests {
         );
         let read = step(&mut navigation, now_ns + STEP_NS, &walled, None, true);
         let request = read.plan.expect("a plan once the readings arrive");
-        assert_eq!((request.goal, read.feedback.recoveries), (goal(), 2));
+        assert_eq!(
+            (request.goals.last(), read.feedback.recoveries),
+            (goal(), 2)
+        );
     }
 
     // base_navigation's near-goal distance after the clearing recovery: the
@@ -1239,6 +1678,7 @@ mod tests {
         let path = PlanDone {
             id: request.id,
             planned: Planned::Path(straight_to_the_goal()),
+            map_grid: None,
         };
         step_at(navigation, STEP_NS, near(), &free, Some(path), true);
         let replan_due_ns = STEP_NS + config().replan_period_ns;
@@ -1431,6 +1871,7 @@ mod tests {
         let found = PlanDone {
             id: replan.id,
             planned: Planned::Path(by_the_left()),
+            map_grid: None,
         };
         let waiting = step_at(&mut navigation, now_ns, near(), &walled, Some(found), false);
         assert_eq!(waiting.command, Some(PlanarTwist::ZERO));
@@ -1481,6 +1922,7 @@ mod tests {
         let found = PlanDone {
             id: retry.id,
             planned: Planned::Path(straight_to_the_goal()),
+            map_grid: None,
         };
         let waiting = step_at(&mut navigation, now_ns, near(), &walled, Some(found), false);
         assert_eq!(waiting.command, Some(PlanarTwist::ZERO));
@@ -1605,10 +2047,11 @@ mod tests {
         let path = PlanDone {
             id: request.id,
             planned: Planned::Path(straight_to_the_goal()),
+            map_grid: None,
         };
         let at_goal = navigation.step(NavigationInputs {
             now_ns: STEP_NS,
-            pose: goal(),
+            base: BasePose::in_odometry(goal()),
             velocity: PlanarTwist::new(0.1, 0.0, 0.0).unwrap(),
             grid: &free,
             footprint: &footprint,
@@ -1638,12 +2081,13 @@ mod tests {
             let path = PlanDone {
                 id: request.id,
                 planned: Planned::Path(straight_to_the_goal()),
+                map_grid: None,
             };
             step(&mut navigation, STEP_NS, &free, Some(path), true);
             navigation
                 .step(NavigationInputs {
                     now_ns: replan_due_ns,
-                    pose,
+                    base: BasePose::in_odometry(pose),
                     velocity: PlanarTwist::ZERO,
                     grid: &free,
                     footprint: &footprint,
@@ -1652,12 +2096,647 @@ mod tests {
                 })
                 .plan
         };
-        let near_x = goal().x() - config().near_goal_distance_m.get() / 2.0;
+        let near_x = goal().x() - config().near_goal.proximity_threshold_m.get() / 2.0;
         let near = PlanarPose::new(near_x, 0.0, 0.0).unwrap();
         assert_eq!(plan_at_the_replan(near), None, "the near path is kept");
         assert!(
             plan_at_the_replan(PlanarPose::IDENTITY).is_some(),
             "a plan from 1.5 m out"
+        );
+    }
+
+    // A navigation in map keeps its path by the path's poses placed in odom,
+    // where the grid of the floor is: a wall across the placed path makes it
+    // plan again at the planning rate, and one across odom's own y of 0, where
+    // the path's poses lie in the frame they are planned in, does not.
+    #[test]
+    fn a_navigation_in_map_reads_its_path_placed_in_odom() {
+        let footprint = base(1.0).padded_footprint;
+        let odom_from_run = PlanarPose::new(0.0, 1.0, 0.0).unwrap();
+        let base_at = |in_run: PlanarPose| {
+            let in_odom = odom_from_run.compose(in_run).unwrap();
+            BasePose::in_frame(in_odom, odom_from_run).unwrap()
+        };
+        let replan_due_ns = STEP_NS + config().replan_period_ns;
+        let plan_at_the_replan = |grid: &CostGrid| {
+            let mut navigation = navigation();
+            let inputs = |now_ns, in_run, plan| NavigationInputs {
+                now_ns,
+                base: base_at(in_run),
+                velocity: PlanarTwist::ZERO,
+                grid,
+                footprint: &footprint,
+                read_since_clearing: true,
+                plan,
+            };
+            let request = navigation
+                .step(inputs(0, PlanarPose::IDENTITY, None))
+                .plan
+                .expect("the first step asks for a plan");
+            let path = PlanDone {
+                id: request.id,
+                planned: Planned::Path(straight_to_the_goal()),
+                map_grid: None,
+            };
+            navigation.step(inputs(STEP_NS, PlanarPose::IDENTITY, Some(path)));
+            navigation.step(inputs(replan_due_ns, near(), None)).plan
+        };
+        let across_the_placed_path =
+            grid(|[x, y]| (1.3..1.4).contains(&x) && (y - 1.0).abs() < 0.5);
+        let across_the_unplaced_path = grid(wall_ahead);
+        assert!(plan_at_the_replan(&across_the_placed_path).is_some());
+        assert_eq!(plan_at_the_replan(&across_the_unplaced_path), None);
+    }
+
+    /// A navigation through `poses` with `config`, planning again each
+    /// `replan_period_ns`, its poses named by their places.
+    fn navigation_through(
+        poses: &[PlanarPose],
+        config: NavigatorConfig,
+        replan_period_ns: i64,
+    ) -> Navigation {
+        let request = NavigationRequest {
+            goals: Goals::new(poses.to_vec()).expect("at least one pose"),
+            names: PoseNames::Poses,
+            follow: FollowRequest {
+                position_tolerance_m: PositiveFinite::parse(0.1).unwrap(),
+                orientation_tolerance_rad: PositiveFinite::parse(0.2).unwrap(),
+                speed_m_s: PositiveFinite::parse(0.5).unwrap(),
+            },
+            max_speed_m_s: None,
+            replan_period_ns,
+        };
+        Navigation::new(
+            request,
+            Arc::new(base(1.0)),
+            Arc::new(config),
+            PlanarPose::IDENTITY,
+            ODOMETRY_FRAME,
+        )
+    }
+
+    /// A navigation through `poses` with the tests' parameters.
+    fn through(poses: &[PlanarPose]) -> Navigation {
+        let config = config();
+        let period = config.through_poses.replan_period_ns;
+        navigation_through(poses, config, period)
+    }
+
+    fn at(x: f64, y: f64) -> PlanarPose {
+        PlanarPose::new(x, y, 0.0).unwrap()
+    }
+
+    /// [`straight_to_the_goal`] and the same way back to the start, each pose
+    /// of the way back heading back.
+    fn there_and_back_path() -> Path {
+        let back = std::f64::consts::PI;
+        let way_there = straight_to_the_goal().into_poses();
+        let way_back = way_there
+            .iter()
+            .rev()
+            .skip(1)
+            .map(|pose| PlanarPose::new(pose.x(), 0.0, back).unwrap());
+        Path::new(way_there.iter().copied().chain(way_back).collect()).expect("poses")
+    }
+
+    /// The plan of `request` that found [`there_and_back_path`].
+    fn there_and_back(request: &PlanRequest) -> PlanDone {
+        PlanDone {
+            id: request.id,
+            planned: Planned::Path(there_and_back_path()),
+            map_grid: None,
+        }
+    }
+
+    /// The tests' parameters with a near-goal distance of `near_goal_m`.
+    fn near_goal_of(near_goal_m: f64) -> NavigatorConfig {
+        let tries = config();
+        NavigatorConfig {
+            near_goal: GoalNearbyParams {
+                proximity_threshold_m: NonNegativeFinite::parse(near_goal_m).unwrap(),
+                ..tries.near_goal
+            },
+            ..tries
+        }
+    }
+
+    /// A navigation through [`goal`] and back to the start, heading back,
+    /// with `config`, which took the plan [`there_and_back`] at its second
+    /// step, the base at `start` on `grid` at both.
+    fn on_the_way_there_and_back(
+        config: NavigatorConfig,
+        start: PlanarPose,
+        grid: &CostGrid,
+    ) -> Navigation {
+        let period = config.through_poses.replan_period_ns;
+        let last = PlanarPose::new(0.0, 0.0, std::f64::consts::PI).unwrap();
+        let mut navigation = navigation_through(&[goal(), last], config, period);
+        let request = step_at(&mut navigation, 0, start, grid, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        let taken = step_at(
+            &mut navigation,
+            STEP_NS,
+            start,
+            grid,
+            Some(there_and_back(&request)),
+            true,
+        );
+        assert_eq!(taken.plan, None, "{taken:?}");
+        navigation
+    }
+
+    // A path that comes back onto itself, kept by its near-goal distance, is
+    // checked as Nav2's ValidatePath checks the path TruncatePathLocal cuts:
+    // from the last of the poses nearest the base over the whole path, on the
+    // way back. A wall on the way there ahead of the base leaves the path
+    // kept; a wall across the way back to the start makes it plan.
+    #[test]
+    fn a_kept_path_is_checked_from_the_last_nearest_pose_of_the_whole_path() {
+        let config = near_goal_of(4.0);
+        let decision_ns = STEP_NS + config.through_poses.replan_period_ns;
+        let plan_at_the_decision = |wall: fn([f64; 2]) -> bool| {
+            let walled = grid(wall);
+            let base = at(0.31, 0.0);
+            let mut navigation = on_the_way_there_and_back(config.clone(), base, &grid(|_| false));
+            step_at(&mut navigation, decision_ns, base, &walled, None, true).plan
+        };
+        let ahead_on_the_way_there = |[x, y]: [f64; 2]| (1.2..1.3).contains(&x) && y.abs() < 0.5;
+        assert_eq!(plan_at_the_decision(ahead_on_the_way_there), None);
+        let at_the_start = |[x, y]: [f64; 2]| (0.0..0.1).contains(&x) && y.abs() < 0.5;
+        assert!(plan_at_the_decision(at_the_start).is_some());
+    }
+
+    // The near-goal search goes on along a kept path from the pose it found:
+    // with a near-goal distance of 2.8 m, which the 3 m path left from the
+    // start exceeds, a base 0.31 m out keeps the path, and keeps it once back
+    // at the start, where the search stays at the pose it found out there; a
+    // base that decides first at the start plans.
+    #[test]
+    fn a_kept_paths_near_goal_search_goes_on_from_the_pose_it_found() {
+        let config = near_goal_of(2.8);
+        let period = config.through_poses.replan_period_ns;
+        let free = grid(|_| false);
+        let out_there = at(0.31, 0.0);
+        let mut navigation = on_the_way_there_and_back(config.clone(), out_there, &free);
+        let first = step_at(
+            &mut navigation,
+            STEP_NS + period,
+            out_there,
+            &free,
+            None,
+            true,
+        );
+        let back = step_at(
+            &mut navigation,
+            STEP_NS + 2 * period,
+            PlanarPose::IDENTITY,
+            &free,
+            None,
+            true,
+        );
+        assert_eq!((first.plan, back.plan), (None, None));
+        let mut from_the_start = on_the_way_there_and_back(config, PlanarPose::IDENTITY, &free);
+        let decided = step(&mut from_the_start, STEP_NS + period, &free, None, true);
+        assert!(decided.plan.is_some(), "{decided:?}");
+    }
+
+    // The feedback's distance runs along the path from the first pose of the
+    // segment the base stands at, searched forward from the segment found
+    // before: a base back at the start reads the path left from where it
+    // stood out there.
+    #[test]
+    fn the_feedback_runs_along_the_path_from_the_segment_found() {
+        let free = grid(|_| false);
+        let out_there = at(0.31, 0.0);
+        let mut navigation = on_the_way_there_and_back(near_goal_of(4.0), out_there, &free);
+        let from_the_segment = calculate_path_length(there_and_back_path().poses(), 6);
+        let there = step_at(&mut navigation, 2 * STEP_NS, out_there, &free, None, true);
+        let back = step_at(
+            &mut navigation,
+            3 * STEP_NS,
+            PlanarPose::IDENTITY,
+            &free,
+            None,
+            true,
+        );
+        assert_eq!(there.feedback.distance_remaining_m, from_the_segment);
+        assert_eq!(back.feedback.distance_remaining_m, from_the_segment);
+    }
+
+    /// The path of `request` on a free grid, taken at `now_ns` by a base at
+    /// `pose`.
+    fn take_the_plan(
+        navigation: &mut Navigation,
+        request: PlanRequest,
+        now_ns: i64,
+        pose: PlanarPose,
+    ) -> NavigationStep {
+        let free = grid(|_| false);
+        let found = planned(request, &free);
+        assert!(matches!(found.planned, Planned::Path(_)), "{found:?}");
+        step_at(navigation, now_ns, pose, &free, Some(found), true)
+    }
+
+    // A pose within the passed radius when the navigation first plans is
+    // dropped at that plan: the plan runs through the poses left, and names
+    // the place of its first among the poses the caller sent.
+    #[test]
+    fn a_pose_within_the_radius_is_dropped_at_the_first_plan() {
+        let mut navigation = through(&[at(0.5, 0.0), at(1.5, 0.0)]);
+        let asked = step(&mut navigation, 0, &grid(|_| false), None, true);
+        let request = asked.plan.expect("the first step asks for a plan");
+        assert_eq!(request.goals.poses(), [at(1.5, 0.0)]);
+        assert_eq!(request.first_place, 1);
+        assert_eq!(asked.feedback.poses_remaining, 1);
+    }
+
+    #[test]
+    fn the_last_pose_stays_while_the_base_stands_within_the_radius_of_it() {
+        let mut navigation = through(&[at(0.25, 0.0), at(0.5, 0.0)]);
+        let asked = step(&mut navigation, 0, &grid(|_| false), None, true);
+        let request = asked.plan.expect("the first step asks for a plan");
+        assert_eq!(request.goals.poses(), [at(0.5, 0.0)]);
+        assert_eq!(asked.feedback.poses_remaining, 1);
+    }
+
+    // While the navigation keeps its path it asks for no plan, and a pose the
+    // base stands on stays in the goal.
+    #[test]
+    fn a_pose_passed_while_the_path_is_kept_stays() {
+        let mut navigation = through(&[at(1.0, 0.0), at(1.25, 0.0)]);
+        let free = grid(|_| false);
+        let request = step(&mut navigation, 0, &free, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        assert_eq!(request.goals.poses().len(), 2);
+        take_the_plan(&mut navigation, request, STEP_NS, PlanarPose::IDENTITY);
+        let period = config().through_poses.replan_period_ns;
+        for due in 1..=3 {
+            let kept = step_at(
+                &mut navigation,
+                STEP_NS + due * period,
+                at(1.0, 0.0),
+                &free,
+                None,
+                true,
+            );
+            assert_eq!(kept.plan, None, "a path 0.25 m long is kept");
+            assert_eq!(kept.feedback.poses_remaining, 2);
+        }
+    }
+
+    // A pose the base passes between two plans, farther than the radius at
+    // each, stays: the next plan runs through it.
+    #[test]
+    fn a_pose_passed_between_two_plans_stays_and_the_next_plan_leads_to_it() {
+        let poses = [at(1.0, 0.0), at(1.0, 1.75)];
+        let mut navigation = through(&poses);
+        let free = grid(|_| false);
+        let request = step(&mut navigation, 0, &free, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        take_the_plan(&mut navigation, request, STEP_NS, PlanarPose::IDENTITY);
+        let on_the_pose = step_at(&mut navigation, 2 * STEP_NS, poses[0], &free, None, true);
+        assert_eq!(on_the_pose.plan, None, "no plan is due");
+        assert_eq!(on_the_pose.feedback.poses_remaining, 2);
+        let due_ns = STEP_NS + config().through_poses.replan_period_ns;
+        let next = step_at(&mut navigation, due_ns, at(1.0, 0.75), &free, None, true)
+            .plan
+            .expect("a plan is due and the path left is long");
+        assert_eq!(next.goals.poses(), poses);
+        assert_eq!(next.first_place, 0);
+    }
+
+    // A pose dropped at a plan makes the navigation plan at its next decision
+    // whatever the path left, and at the decision after that it keeps a short
+    // path again.
+    #[test]
+    fn a_drop_plans_at_the_next_due_time_whatever_the_path_left() {
+        let mut navigation = through(&[at(0.25, 0.0), at(0.75, 0.0)]);
+        let free = grid(|_| false);
+        let request = step(&mut navigation, 0, &free, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        assert_eq!(request.first_place, 1, "the first pose is dropped");
+        take_the_plan(&mut navigation, request, STEP_NS, PlanarPose::IDENTITY);
+        let period = config().through_poses.replan_period_ns;
+        let near_the_end = at(0.5, 0.0);
+        let forced = step_at(
+            &mut navigation,
+            STEP_NS + period,
+            near_the_end,
+            &free,
+            None,
+            true,
+        )
+        .plan
+        .expect("the goals changed, so the navigation plans with 0.25 m left");
+        let taken_ns = 2 * STEP_NS + period;
+        take_the_plan(&mut navigation, forced, taken_ns, near_the_end);
+        let kept = step_at(
+            &mut navigation,
+            taken_ns + period,
+            near_the_end,
+            &free,
+            None,
+            true,
+        );
+        assert_eq!(
+            kept.plan, None,
+            "no pose was dropped since, and 0.25 m is kept"
+        );
+    }
+
+    // The retry of a plan that finds no path plans whatever the goals, so a
+    // pose dropped before it forces no plan after it.
+    #[test]
+    fn a_drop_before_a_no_path_retry_forces_no_plan_after_it() {
+        let mut navigation = through(&[at(0.25, 0.0), at(0.75, 0.0)]);
+        let free = grid(|_| false);
+        let request = step(&mut navigation, 0, &free, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        assert_eq!(request.first_place, 1, "the first pose is dropped");
+        let cleared = step(&mut navigation, STEP_NS, &free, no_path(request), true);
+        assert!(cleared.clear_grid, "{cleared:?}");
+        let retry = step(&mut navigation, 2 * STEP_NS, &free, None, true)
+            .plan
+            .expect("the retry, on the readings after the clearing");
+        let taken_ns = 3 * STEP_NS;
+        take_the_plan(&mut navigation, retry, taken_ns, PlanarPose::IDENTITY);
+        let period = config().through_poses.replan_period_ns;
+        let kept = step_at(
+            &mut navigation,
+            taken_ns + period,
+            at(0.5, 0.0),
+            &free,
+            None,
+            true,
+        );
+        assert_eq!(kept.plan, None, "the retry took the change of the goals");
+    }
+
+    // While a plan runs, a pose the base comes within the radius of is
+    // dropped at that step.
+    #[test]
+    fn a_pose_passed_while_a_plan_runs_is_dropped_at_that_step() {
+        let mut navigation = through(&[at(1.0, 0.0), at(1.5, 0.0)]);
+        let free = grid(|_| false);
+        let asked = step(&mut navigation, 0, &free, None, true);
+        assert_eq!(asked.feedback.poses_remaining, 2);
+        assert!(asked.plan.is_some());
+        let far = step_at(&mut navigation, STEP_NS, at(0.25, 0.0), &free, None, true);
+        assert_eq!(far.feedback.poses_remaining, 2);
+        let near = step_at(
+            &mut navigation,
+            2 * STEP_NS,
+            at(0.5, 0.0),
+            &free,
+            None,
+            true,
+        );
+        assert_eq!(near.feedback.poses_remaining, 1);
+        assert_eq!(near.plan, None, "the plan asked still runs");
+    }
+
+    // A pose in collision fails the navigation with unreachable, named by its
+    // place among the poses the caller sent, the dropped ones counted.
+    #[test]
+    fn a_pose_in_collision_fails_unreachable_naming_its_place() {
+        let mut navigation = through(&[at(0.25, 0.0), goal()]);
+        let on_the_goal = grid(|[x, y]| (x - goal().x()).hypot(y - goal().y()) < 0.1);
+        let request = step(&mut navigation, 0, &on_the_goal, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        let refused = planned(request, &on_the_goal);
+        let ended = step(&mut navigation, STEP_NS, &on_the_goal, Some(refused), true).ended;
+        let Some(Ended::Failed(failure)) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(failure.kind, NavigationKind::Unreachable);
+        assert_eq!(
+            failure.message,
+            "poses[1], at x 1.5 m, y 0 m in odom, stands in collision with an obstacle: send \
+             poses[1] clear of every obstacle"
+        );
+    }
+
+    // A navigation plans again one period of its own request after it took a
+    // plan, whatever the period of another action. The base drives along the
+    // path, so its follow makes progress and runs on.
+    #[test]
+    fn a_navigation_plans_again_one_period_of_its_request_after_it_took_a_plan() {
+        let config = config();
+        let period = 3 * config.replan_period_ns;
+        let mut navigation = navigation_through(&[goal()], config, period);
+        let free = grid(|_| false);
+        let request = step(&mut navigation, 0, &free, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        take_the_plan(&mut navigation, request, STEP_NS, PlanarPose::IDENTITY);
+        let before = step_at(&mut navigation, period, at(0.5, 0.0), &free, None, true);
+        assert_eq!(before.plan, None, "a step short of the period");
+        assert!(
+            !before.clear_grid && before.ended.is_none(),
+            "the follow runs on: {before:?}"
+        );
+        let due = step_at(
+            &mut navigation,
+            STEP_NS + period,
+            at(0.525, 0.0),
+            &free,
+            None,
+            true,
+        );
+        assert!(
+            due.plan.is_some(),
+            "the path left is longer than the near-goal distance, so a plan is asked"
+        );
+    }
+
+    // Two navigations that differ in the names of their poses alone step the
+    // same, up to a refusal whose words alone differ.
+    #[test]
+    fn a_navigation_steps_the_same_whatever_its_poses_are_named() {
+        let on_the_goal = grid(|[x, y]| (x - goal().x()).hypot(y - goal().y()) < 0.1);
+        let mut by_target = navigation();
+        let mut by_place = navigation_through(&[goal()], config(), config().replan_period_ns);
+        let first = step(&mut by_target, 0, &on_the_goal, None, true);
+        assert_eq!(first, step(&mut by_place, 0, &on_the_goal, None, true));
+        let request = first.plan.expect("the first step asks for a plan");
+        let refused = planned(request, &on_the_goal);
+        let ended = |navigation: &mut Navigation| {
+            let step = step(
+                navigation,
+                STEP_NS,
+                &on_the_goal,
+                Some(refused.clone()),
+                true,
+            );
+            let Some(Ended::Failed(failure)) = step.ended.clone() else {
+                panic!("{step:?}");
+            };
+            (
+                step.command,
+                step.clear_grid,
+                step.plan,
+                step.feedback,
+                failure,
+            )
+        };
+        let (target, place) = (ended(&mut by_target), ended(&mut by_place));
+        assert_eq!(
+            (target.0, target.1, &target.2, target.3, target.4.kind),
+            (place.0, place.1, &place.2, place.3, place.4.kind)
+        );
+        assert_eq!(
+            target.4.message.replace("the target", "poses[0]"),
+            place.4.message
+        );
+        assert!(target.4.message.starts_with("the target, at x 1.5 m"));
+    }
+
+    // A follow whose path's nearest pose lies off the grid of the floor after
+    // its first step fails the navigation with attempt_failed, in the words
+    // of a follow that leaves the grid.
+    #[test]
+    fn a_follow_that_leaves_the_grid_after_its_first_step_fails_attempt_failed() {
+        let mut navigation = navigation();
+        let free = grid(|_| false);
+        let request = step(&mut navigation, 0, &free, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        let followed = take_the_plan(&mut navigation, request, STEP_NS, PlanarPose::IDENTITY);
+        assert!(followed.command.is_some(), "{followed:?}");
+        let elsewhere = grid_from([10.0, 10.0], |_| false);
+        let ended = step(&mut navigation, 2 * STEP_NS, &elsewhere, None, true).ended;
+        assert_eq!(
+            ended,
+            Some(Navigation::failed(
+                FailureKind::AttemptFailed,
+                "the base or the path ahead of it left the grid of the floor: send the goal again \
+                 from where the base stands"
+            ))
+        );
+    }
+
+    // A path that goes to a pose and comes back the same way, kept: where the
+    // base stands 1.2 m before the far pose, the first step finds the path's
+    // pose there, and the second, which searches from that pose, takes its
+    // twin on the way back and turns the base in place. A base then at rest
+    // at the last pose completes the navigation, the far pose never passed
+    // and still counted, with no plan asked after the first.
+    #[test]
+    fn a_kept_path_there_and_back_completes_at_its_last_pose_with_its_far_pose_left() {
+        let config = near_goal_of(4.0);
+        let period = config.through_poses.replan_period_ns;
+        let back = std::f64::consts::PI;
+        let last = PlanarPose::new(0.0, 0.0, back).unwrap();
+        let mut navigation = navigation_through(&[goal(), last], config, period);
+        let free = grid(|_| false);
+        let before_the_far_pose = at(0.3, 0.0);
+        let request = step_at(&mut navigation, 0, before_the_far_pose, &free, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        assert_eq!(request.goals.poses().len(), 2);
+        let ahead = step_at(
+            &mut navigation,
+            STEP_NS,
+            before_the_far_pose,
+            &free,
+            Some(there_and_back(&request)),
+            true,
+        );
+        assert!(
+            ahead
+                .command
+                .is_some_and(|command| command.linear_x() > 0.0),
+            "{ahead:?}"
+        );
+        let turning = step_at(
+            &mut navigation,
+            STEP_NS + period,
+            before_the_far_pose,
+            &free,
+            None,
+            true,
+        );
+        assert!(
+            turning
+                .command
+                .is_some_and(|command| command.linear_x() == 0.0 && command.angular_z() != 0.0),
+            "{turning:?}"
+        );
+        let done = step_at(
+            &mut navigation,
+            STEP_NS + 2 * period,
+            last,
+            &free,
+            None,
+            true,
+        );
+        assert_eq!(done.ended, Some(Ended::Completed));
+        assert_eq!(done.feedback.poses_remaining, 2);
+        assert_eq!((ahead.plan, turning.plan, done.plan), (None, None, None));
+    }
+
+    // A navigation's feedback searches within feedback_search_window_m, the
+    // navigators' search_window, and a follow_path's within search_window_m,
+    // the controller server's. The two windows differ here, 0 and 3 m, so each
+    // route's distance shows the window it read: on the straight path to the
+    // goal with the base 1.21 m along, the window of 0 searches the path's
+    // first segment alone and reads the whole path, and the window of 3 m
+    // finds the base's segment.
+    #[test]
+    fn a_navigation_and_a_follow_path_read_their_own_search_windows() {
+        let mut windows = parameters();
+        windows.feedback_search_window_m = 0.0;
+        windows.search_window_m = 3.0;
+        let config = NavigatorConfig::parse(&windows).expect("the tests' parameters");
+        let free = grid(|_| false);
+        let along = at(1.21, 0.0);
+        let period = config.through_poses.replan_period_ns;
+        let mut navigation = navigation_through(&[goal()], config.clone(), period);
+        let request = step_at(&mut navigation, 0, along, &free, None, true)
+            .plan
+            .expect("the first step asks for a plan");
+        let planned = PlanDone {
+            id: request.id,
+            planned: Planned::Path(straight_to_the_goal()),
+            map_grid: None,
+        };
+        let taken = step_at(&mut navigation, STEP_NS, along, &free, Some(planned), true);
+        assert_eq!(
+            taken.feedback.distance_remaining_m,
+            straight_to_the_goal().length()
+        );
+        let follow_request = FollowRequest {
+            position_tolerance_m: PositiveFinite::parse(0.1).unwrap(),
+            orientation_tolerance_rad: PositiveFinite::parse(0.2).unwrap(),
+            speed_m_s: PositiveFinite::parse(0.5).unwrap(),
+        };
+        let mut follow = PathFollow::new(
+            straight_to_the_goal(),
+            &follow_request,
+            &config.follow,
+            &base(1.0).inflation,
+            PlanarPose::IDENTITY,
+            0,
+        );
+        let footprint = base(1.0).padded_footprint;
+        let followed = follow.step(&NavigationInputs {
+            now_ns: 0,
+            base: BasePose::in_odometry(along),
+            velocity: PlanarTwist::ZERO,
+            grid: &free,
+            footprint: &footprint,
+            read_since_clearing: true,
+            plan: None,
+        });
+        assert_eq!(
+            followed.feedback.distance_remaining_m,
+            calculate_path_length(straight_to_the_goal().poses(), 24)
         );
     }
 }

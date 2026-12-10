@@ -2,16 +2,27 @@
 //! square of `grid.side_m` around its center, from `grid.min_z_m` up to
 //! `max_obstacle_height_m`, with the stop that reads each sensor's newest
 //! reading beside it. Each reading goes in with the sensor's place on the base
-//! and the base's place in odom at its time; the grid drops what lies within
-//! the base's outline, marks only the returns within `obstacle_max_range_m` of
-//! the sensor along the floor, and clears the padded footprint there.
+//! and the base's place in odom at its time: a depth frame's at its timestamp,
+//! a scan's at its first and at its last ray, each ray placed where the sensor
+//! stood at the ray's time. The grid drops what lies within the base's outline,
+//! marks only the returns within `obstacle_max_range_m` of the sensor along the
+//! floor (of the sensor at a scan's first ray), and clears the padded footprint
+//! where the base stood at the reading's time, a scan's first ray.
 //!
 //! The grid answers one occupancy query, [`LiveGrid::occupancy`]: the cost
 //! grid of what the sensors have seen, inflated for the padded footprint,
-//! built once per change. The planner, the collision test, the sweeps of the
-//! turns and the straight drives, and the slowing all read it; the slowing
-//! ([`LiveGrid::slowed`]) checks the padded footprint against each sensor's
-//! newest points and against the cost grid along its outline.
+//! built once per change. The planner of a navigation in odom, the collision
+//! test, the follow's check of its arc, the sweeps of the turns and the
+//! straight drives, and the slowing all read it, for a navigation in map too,
+//! as Nav2's controller, Spin and BackUp read its local costmap, which holds no
+//! static layer (nav2_bringup params/nav2_params.yaml:251; nav2_behaviors
+//! plugins/spin.cpp:173, include/nav2_behaviors/plugins/drive_on_heading.hpp:231).
+//! The slowing ([`LiveGrid::slowed`]) checks the padded footprint against each
+//! sensor's newest points and against the cost grid along its outline. A
+//! navigation in map plans on the obstacles projected onto its map's lattice
+//! ([`LiveGrid::obstacles_on`]), over the loaded map's occupied cells. A
+//! compute_path plans on a copy of what the grid holds on the square centered
+//! on the base ([`LiveGrid::seen_around`]), and the grid stays where it stands.
 //!
 //! [`GridSlot`] holds the grid between the tasks: none from each start of the
 //! odometry until describe_base's answer gives the footprint, then centered on
@@ -21,21 +32,23 @@
 //! params/nav2_params.yaml:246 `rolling_window: true`; nav2_costmap_2d
 //! src/layered_costmap.cpp:144-148): it centers on the base when the goal is
 //! accepted ([`GridSlot::roll_from`]) and with each reading, on where the
-//! base stood at the reading's time, keeping what the square still holds.
+//! base stood at the reading's time, a scan's first ray, keeping what the
+//! square still holds.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use camera_core::laser_scan::{LaserScan, Sweep};
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
 use control_core::twist::PlanarTwist;
 use frame_tree::Transform;
 use navigation_core::costmap::{ComposeError, compose};
-use navigation_core::grid::CostGrid;
+use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
 use navigation_core::obstacles::{
-    GridPoses, LiveObstacles, LiveObstaclesError, PlacementNotFinite,
+    GridPoses, LiveObstacles, LiveObstaclesError, ObstacleLayer, PlacementNotFinite,
 };
 use navigation_core::stop::{Stop, StopCause, StopDecision, StopError, StopParams, UnknownSource};
 use occupancy_map::Bounds;
@@ -43,6 +56,7 @@ use occupancy_map::Bounds;
 use crate::base::Base;
 use crate::config::{GridSettings, NavigatorConfig};
 use crate::follow::odometry_frame;
+use crate::planning::{PlanSource, Sent};
 
 /// Why a describe_base answer gives no grid.
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +74,50 @@ pub enum OccupancyError {
     Placement(#[from] PlacementNotFinite),
     #[error(transparent)]
     Compose(#[from] ComposeError),
+}
+
+/// The occupancy of what `live` holds: its obstacles projected onto the grid
+/// of its columns in odom, inflated by `inflation`.
+fn occupancy_of(live: &LiveObstacles, inflation: &Inflation) -> Result<CostGrid, OccupancyError> {
+    let columns = live.columns();
+    let layer = live.project(PlanarPose::IDENTITY, columns)?;
+    Ok(compose(None, &layer, Some(inflation))?)
+}
+
+/// Why a goal or a request finds no grid of the floor before describe_base's
+/// answer gives the footprint, in words for the caller that `sent` it.
+pub fn waits_for_describe_base(sent: Sent) -> String {
+    format!("the grid of the floor waits for describe_base: send the {sent} again once it answers")
+}
+
+/// Why the grid of the floor gives no obstacles on a map's grid, for `cause`.
+pub fn not_on_the_maps_grid(cause: PlacementNotFinite) -> String {
+    format!("the grid of the floor's obstacles on the map's grid: {cause}")
+}
+
+/// What the grid of the floor holds on a square, in a copy: the grid a
+/// compute_path plans on.
+pub struct SeenAround {
+    live: LiveObstacles,
+    inflation: Inflation,
+}
+
+impl PlanSource for SeenAround {
+    fn floor(&self) -> Result<Arc<CostGrid>, String> {
+        occupancy_of(&self.live, &self.inflation)
+            .map(Arc::new)
+            .map_err(|e| format!("the grid of the floor: {e}"))
+    }
+
+    fn obstacles_on(
+        &self,
+        map_from_odom: PlanarPose,
+        geometry: GridGeometry,
+    ) -> Result<ObstacleLayer, String> {
+        self.live
+            .project(map_from_odom, geometry)
+            .map_err(not_on_the_maps_grid)
+    }
 }
 
 /// The square `grid.side_m` on a side around `center`, from `grid.min_z_m` up
@@ -87,6 +145,7 @@ pub struct LiveGrid {
     /// For each sensor, whether a reading of it went in since the newest
     /// clearing, or since the grid was made.
     read_since_clearing: Vec<bool>,
+    /// The occupancy as built, none until the next query after a change.
     occupancy: Option<Arc<CostGrid>>,
 }
 
@@ -135,6 +194,16 @@ impl LiveGrid {
         Ok(())
     }
 
+    /// What the grid holds on the square centered on `at`, in a copy, as
+    /// [`LiveGrid::center_on`] leaves the grid: the grid stays where it
+    /// stands.
+    pub fn seen_around(&self, at: [f64; 2]) -> Result<SeenAround, LiveObstaclesError> {
+        Ok(SeenAround {
+            live: self.live.recentered(bounds_around(&self.settings, at))?,
+            inflation: self.inflation.clone(),
+        })
+    }
+
     /// Insert the points of a depth frame of `source`, in the sensor's frame,
     /// the base at `base` in odom and the sensor at `sensor_on_base` in the
     /// robot frame at the frame's time, a point farther than `range` clearing
@@ -151,6 +220,33 @@ impl LiveGrid {
     ) -> Result<(), UnknownSource> {
         self.live
             .insert_depth_frame(source, points, base, sensor_on_base, range)?;
+        self.reading_went_in(source, arrived_ns)
+    }
+
+    /// Insert the hits of a scan of `source`, the base at `base`'s poses in
+    /// odom at the scan's first and last rays and the sensor at
+    /// `sensor_on_base` in the robot frame, each hit placed at its ray's time
+    /// and `range`, the scan's farthest range, bounding its rays; the scan
+    /// arrived at `arrived_ns` on the node's clock, the source's newest reading
+    /// for the stop.
+    pub fn insert_laser_scan(
+        &mut self,
+        source: usize,
+        scan: &LaserScan,
+        base: Sweep<PlanarPose>,
+        sensor_on_base: Transform,
+        range: PositiveFinite,
+        arrived_ns: i64,
+    ) -> Result<(), UnknownSource> {
+        self.live
+            .insert_laser_scan(source, scan, base, sensor_on_base, range)?;
+        self.reading_went_in(source, arrived_ns)
+    }
+
+    /// A reading of `source` that arrived at `arrived_ns` went in: the stop's
+    /// newest of the source, read since the newest clearing, and a change of
+    /// the occupancy.
+    fn reading_went_in(&mut self, source: usize, arrived_ns: i64) -> Result<(), UnknownSource> {
         self.stop.reading_arrived(&self.live, source, arrived_ns)?;
         self.read_since_clearing[source] = true;
         self.occupancy = None;
@@ -171,18 +267,26 @@ impl LiveGrid {
     }
 
     /// The occupancy of the grid as it stands: what the sensors have seen,
-    /// projected onto the grid of the map's columns in odom and inflated for
-    /// the padded footprint, built once per change.
+    /// projected onto the grid of the voxel map's columns in odom and inflated
+    /// for the padded footprint; built once per change.
     pub fn occupancy(&mut self) -> Result<Arc<CostGrid>, OccupancyError> {
         if let Some(occupancy) = &self.occupancy {
             return Ok(occupancy.clone());
         }
-        let layer = self
-            .live
-            .project(PlanarPose::IDENTITY, self.live.columns())?;
-        let built = Arc::new(compose(None, &layer, Some(&self.inflation))?);
-        self.occupancy = Some(built.clone());
-        Ok(built)
+        let grid = Arc::new(occupancy_of(&self.live, &self.inflation)?);
+        self.occupancy = Some(grid.clone());
+        Ok(grid)
+    }
+
+    /// The obstacles the sensors have seen on a grid of `geometry` in map, the
+    /// voxel map, in odom, placed in map at `map_from_odom`: the obstacle layer
+    /// of a plan in map.
+    pub fn obstacles_on(
+        &self,
+        map_from_odom: PlanarPose,
+        geometry: GridGeometry,
+    ) -> Result<ObstacleLayer, PlacementNotFinite> {
+        self.live.project(map_from_odom, geometry)
     }
 
     /// What the stop does with `command` at `now_ns`, the base at `base` in
@@ -314,6 +418,8 @@ impl GridSlot {
 pub(crate) mod tests {
     use super::*;
 
+    use std::f64::consts::FRAC_PI_2;
+
     use navigation_core::grid::LETHAL;
 
     use crate::base::tests::base;
@@ -385,8 +491,9 @@ pub(crate) mod tests {
         assert_eq!(grid.silent_sensors(0), [0]);
         grid.insert_depth_frame(0, &[], PlanarPose::IDENTITY, sensor_on_base(), range(), 0)
             .expect("source 0");
-        assert!(grid.silent_sensors(500_000_000).is_empty());
-        assert_eq!(grid.silent_sensors(500_000_001), [0]);
+        let timeout_ns = config().stop.source_timeout_ns();
+        assert!(grid.silent_sensors(timeout_ns).is_empty());
+        assert_eq!(grid.silent_sensors(timeout_ns + 1), [0]);
     }
 
     /// Whether the occupancy of `grid` holds a cell at `point` in odom.
@@ -428,5 +535,92 @@ pub(crate) mod tests {
         slot.rolling().stop();
         read_at(&mut slot, 3.0, &[]);
         assert!(covers(slot.grid_mut().expect("a grid"), [-0.4, 0.0]));
+    }
+
+    /// A grid that saw [`wall_ahead`] from the origin.
+    fn grid_with_a_wall() -> LiveGrid {
+        let mut grid = grid();
+        grid.insert_depth_frame(
+            0,
+            &wall_ahead(),
+            PlanarPose::IDENTITY,
+            sensor_on_base(),
+            range(),
+            0,
+        )
+        .expect("source 0");
+        grid
+    }
+
+    // The view of the grid around a point is a copy: the grid's own occupancy
+    // stays on the square it stood on.
+    #[test]
+    fn a_view_around_the_base_leaves_the_grid_where_it_stands() {
+        let mut grid = grid_with_a_wall();
+        let before = grid.occupancy().expect("an occupancy");
+        let view = grid.seen_around([1.0, 0.5]).expect("a view");
+        let around = view.floor().expect("the view's occupancy").geometry();
+        assert_ne!(around, before.geometry());
+        let after = grid.occupancy().expect("an occupancy");
+        assert_eq!(after, before);
+    }
+
+    // The view around a point holds, cell for cell, what the grid holds once
+    // a goal's acceptance centers it on that point.
+    #[test]
+    fn a_view_around_the_base_equals_the_grid_a_goals_acceptance_centers() {
+        let at = [1.0, 0.5];
+        let view = grid_with_a_wall().seen_around(at).expect("a view");
+        let mut centered = grid_with_a_wall();
+        centered.center_on(at).expect("a center");
+        assert_eq!(
+            view.floor().expect("the view's occupancy"),
+            centered.occupancy().expect("an occupancy")
+        );
+    }
+
+    // On a map's lattice, the view's obstacles are those of the grid centered
+    // on the same point.
+    #[test]
+    fn a_views_obstacles_on_a_maps_lattice_equal_the_centered_grids() {
+        let at = [1.0, 0.5];
+        let view = grid_with_a_wall().seen_around(at).expect("a view");
+        let mut centered = grid_with_a_wall();
+        centered.center_on(at).expect("a center");
+        let lattice =
+            GridGeometry::new(80, 60, PositiveFinite::parse(0.05).unwrap(), [-1.0, -1.5]).unwrap();
+        let map_from_odom = PlanarPose::new(0.2, -0.1, FRAC_PI_2).unwrap();
+        let on_the_lattice = view
+            .obstacles_on(map_from_odom, lattice)
+            .expect("the view's obstacles");
+        assert_eq!(
+            on_the_lattice,
+            centered
+                .obstacles_on(map_from_odom, lattice)
+                .expect("the grid's obstacles")
+        );
+        let layer = on_the_lattice.grid();
+        assert!(
+            layer
+                .geometry()
+                .cells()
+                .any(|cell| layer.cost(cell) == LETHAL),
+            "the lattice holds the wall"
+        );
+    }
+
+    // A view keeps the wall while its square holds the wall's place, and a
+    // view whose square lies past the wall holds no cell there.
+    #[test]
+    fn a_view_keeps_what_the_new_square_still_holds() {
+        let grid = grid_with_a_wall();
+        let wall_at = [1.0, 0.0];
+        let near = grid.seen_around([2.0, 0.0]).expect("a view");
+        let near = near.floor().expect("the view's occupancy");
+        let cell = near.geometry().cell_of(wall_at).expect("the wall's cell");
+        assert_eq!(near.cost(cell), LETHAL);
+        let far = grid.seen_around([4.0, 0.0]).expect("a view");
+        let far = far.floor().expect("the view's occupancy");
+        assert_eq!(far.geometry().cell_of(wall_at), None);
     }
 }

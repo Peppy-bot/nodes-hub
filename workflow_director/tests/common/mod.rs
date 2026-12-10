@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use control_core::robot_leases::MoveRefusalKind;
 use peppy_codec::MessageCodec;
 use peppy_codec::contract::{InterfaceKind, MessageSide, PeppyContractParser};
 use peppygen::Parameters;
@@ -273,7 +274,7 @@ impl ScriptedFleet {
                     calls.lock().unwrap().push(format!("check_move {target}"));
                     let refusal = state.borrow().halted.then(|| {
                         peppygen::consumed_services::fleet::check_move::ResponseDataRefusal {
-                            failure_kind: "halted".to_owned(),
+                            failure_kind: MoveRefusalKind::Halted.as_str().to_owned(),
                             message: "the stack is halted".to_owned(),
                         }
                     });
@@ -1093,14 +1094,41 @@ pub fn home_workflow() -> String {
         "contracts": { "arm": "test_arm:v1" },
         "roles": { "arm": {} },
         "success": "true",
-        "actions": {
-            "arm": {
-                "safe_state": [{ "id": "safe", "timeout_s": 5, "call": { "member": "arm.home", "args": { "duration_s": 0 } } }],
-                "tree": { "id": "home", "timeout_s": 5, "call": { "member": "arm.home", "args": { "duration_s": 0 } } },
-            },
+        "safe_state": {
+            "arm": [{ "id": "safe", "timeout_s": 5, "call": { "member": "arm.home", "args": { "duration_s": 0 } } }],
         },
+        "stages": [{
+            "id": "home",
+            "label": "Move the arm to its home posture",
+            "actions": {
+                "arm": { "tree": { "id": "home", "timeout_s": 5, "call": { "member": "arm.home", "args": { "duration_s": 0 } } } },
+            },
+        }],
     })
     .to_string()
+}
+
+/// A `run` request of `workflow` with no setting, started by `tests`.
+pub fn run_request(workflow: String) -> run::GoalRequestData {
+    run::GoalRequestData {
+        workflow: Some(workflow),
+        bundle: None,
+        roles: None,
+        attendance: None,
+        versions: None,
+        confirmed: None,
+        incidents: None,
+        work_cell: None,
+        watch: None,
+        start_stage: None,
+        started_by: Some("tests".to_owned()),
+        caller_data: None,
+    }
+}
+
+/// The instance of the director of `rig`, as the commands of its events name it.
+pub fn director_instance(rig: &Rig) -> &str {
+    rig.harness.instance_id()
 }
 
 /// The roles of a run of `home_workflow` on `alpha`.

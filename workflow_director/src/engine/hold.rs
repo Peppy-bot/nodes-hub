@@ -16,6 +16,8 @@ pub(crate) enum BranchCommand {
     /// step, and whether the `done_when` of its call holds (`Ok(true)`).
     Check(oneshot::Sender<Result<bool, Located>>),
     Go,
+    /// A jump of the run leaves the stage of the branch.
+    Leave,
     /// The run stopped.
     Stop,
 }
@@ -205,8 +207,9 @@ impl Hold {
             .unwrap_or_default()
     }
 
-    /// Ends the suspension of the lane, and gives the step of its first
-    /// parked branch and the channels of every parked branch.
+    /// Ends the suspension of the lane, at a resume or at a jump of the run,
+    /// and gives the step of its first parked branch and the channels of
+    /// every parked branch.
     pub fn resume(&self) -> (String, Vec<mpsc::UnboundedSender<BranchCommand>>) {
         let mut ended = None;
         self.state.send_modify(|s| ended = s.suspension.take());
