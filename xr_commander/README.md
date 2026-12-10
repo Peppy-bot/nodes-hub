@@ -228,10 +228,10 @@ whatever camera you bind.
   command a velocity other than zero. When every stick rests, or the grip is
   released, the base gets zero velocity for a quarter second and at least
   three setpoints, then nothing, and the base's follower brings it to rest.
-  While the base does not follow (its mode, a silence of its sensing, a robot
-  stop or a goal of the base's node holds it), the headset streams it nothing
-  but that burst, and once it follows again a stick still held drives at
-  once. After each stop of the robot the headset sends, the base drives only
+  While the base does not follow (the fleet hold, its mode, a silence of its
+  sensing, a robot stop or a goal of the base's node holds it), the headset
+  streams it nothing but that burst, and once it follows again a stick still
+  held drives at once. After each stop of the robot the headset sends, the base drives only
   from a `drive_states` that arrives more than 0.5 s after the stop's answer,
   or its refusal.
 - **Changing the robot**: choosing another robot releases both hands and the base. The previous robot stops where it is, and the next squeeze engages the new one. A grip held through the change drives nothing until it is released; the status panel says so.

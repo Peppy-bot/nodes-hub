@@ -84,6 +84,7 @@ class FollowState(StrEnum):
     """Whether the base follows the headset, as drive_states gives it."""
 
     FOLLOWING = "following"
+    FLEET_HOLD = "fleet_hold"
     BASE_MODE = "base_mode"
     BASE_SILENCE = "base_silence"
     ROBOT_STOP = "robot_stop"

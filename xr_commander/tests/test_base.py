@@ -1039,6 +1039,7 @@ async def test_a_refused_take_streams_nothing_and_the_row_says_why():
 @pytest.mark.parametrize(
     ("follow_state", "mode"),
     [
+        ("fleet_hold", "standing"),
         ("base_mode", "damped"),
         ("base_silence", "standing"),
         ("robot_stop", "standing"),

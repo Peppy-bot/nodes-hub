@@ -52,6 +52,7 @@ class FollowerModel(Generic[Limits]):
         self._report_period_ns = report_period_ns
         self._now_ns: int | None = None
         self._last_setpoint_ns: int | None = None
+        self._fleet_holds = False
         self._silent = True
         self._silence_lingers = False
         self._stop_ns: int | None = None
@@ -110,6 +111,16 @@ class FollowerModel(Generic[Limits]):
         self._release(self._now_ns)
         self._stop_ns = self._now_ns
         return True
+
+    def fleet_hold_starts(self) -> None:
+        """The fleet hold starts now: the stack halts, or the follower's
+        node loses its fleet listing (control_core's `HaltGate`)."""
+        self._fleet_holds = True
+
+    def fleet_hold_ends(self) -> None:
+        """The fleet hold ends now, with no pause: the base follows the next
+        setpoint that no other hold drops."""
+        self._fleet_holds = False
 
     def silence_starts(self) -> None:
         """The wheels fall silent now: the hold lingers when the leader
@@ -179,6 +190,8 @@ class FollowerModel(Generic[Limits]):
         """drive_states' follow_state at `now_ns`: the first hold that holds
         (`Follower::state`)."""
         self._release(now_ns)
+        if self._fleet_holds:
+            return "fleet_hold"
         if self._silent or self._silence_lingers:
             return "base_silence"
         if self._stop_ns is not None:
