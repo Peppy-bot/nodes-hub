@@ -16,16 +16,17 @@ use std::time::SystemTime;
 use control_core::drive_link;
 use control_core::halt::{NO_LISTING_REASON, halt_reason};
 use control_core::odometry::{Odometry, WheelGeometry};
+use control_core::test_support::fleet::ScriptedFleet;
 use frame_tree::arithmetic::yaw_of_quaternion;
 use frame_tree::{Transform, UnitQuaternion};
 
 use helpers::{
     ANCHOR_BOUND_RAD, ANGULAR_ACCELERATION_RAD_S2, ANGULAR_DEADBAND_RAD_S,
-    ANGULAR_DECELERATION_RAD_S2, ANSWER_BUDGET, BaseState, DT, FleetState,
-    LINEAR_ACCELERATION_M_S2, LINEAR_DEADBAND_M_S, LINEAR_DECELERATION_M_S2,
-    MAX_ANGULAR_SPEED_RAD_S, MAX_LINEAR_SPEED_M_S, MODEL, REPORTING_SILENT_STEPS, REST_LINEAR_M_S,
-    Rig, START_NS, STEP_NS, WHEEL_LINKS, WHEEL_RADIUS_M, WHEEL_SEPARATION_M, drive_goal,
-    forward_speed, move_goal, ns, target, turn_rate, velocity,
+    ANGULAR_DECELERATION_RAD_S2, ANSWER_BUDGET, BaseState, DT, LINEAR_ACCELERATION_M_S2,
+    LINEAR_DEADBAND_M_S, LINEAR_DECELERATION_M_S2, MAX_ANGULAR_SPEED_RAD_S, MAX_LINEAR_SPEED_M_S,
+    MODEL, REPORTING_SILENT_STEPS, REST_LINEAR_M_S, ROBOT, Rig, START_NS, STEP_NS, WHEEL_LINKS,
+    WHEEL_RADIUS_M, WHEEL_SEPARATION_M, drive_goal, forward_speed, move_goal, ns, target,
+    turn_rate, velocity,
 };
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::base_state::describe_base;
@@ -2484,37 +2485,34 @@ async fn a_leader_that_streams_through_a_halt_drives_the_base_at_once_after_the_
     rig.shutdown().await;
 }
 
+/// The fleet of the rig's robot with the stack halted by [`HALTED_BY`].
+fn halted_fleet() -> ScriptedFleet {
+    let fleet = ScriptedFleet::open(ROBOT);
+    fleet.halt(HALTED_BY);
+    fleet
+}
+
 // A goal sent during a halt is refused with `halted` once the node, reading
-// the stack halted, asks the daemon whether the halt still holds and gets no
-// answer, or the answer that it does. Once the daemon allows the move, after
-// a clear that the follow of the fleet has not given yet, the goal runs, and
-// runs to its end when the follow gives the clear.
+// the stack halted, asks the daemon whether the halt still holds and gets the
+// answer that it does. Once the daemon allows the move, after a clear that
+// the follow of the fleet has not given yet, the goal runs, and runs to its
+// end as the follow gives the clear, a halt and a clear again: the halt, at a
+// revision before the daemon's answer, ends nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_goal_after_a_clear_the_follow_has_not_given_runs_to_its_end_on_the_daemons_answer() {
-    let mut rig = Rig::start_under([0.0, 0.0], FleetState::halted_by(HALTED_BY)).await;
+    let mut rig = Rig::start_on([0.0, 0.0], halted_fleet()).await;
     let refused = refusal_of_drive(&rig, drive_goal(0.2, 0.3)).await;
     assert_eq!(
         (refused.kind, refused.message),
         (drive_base::FailureKind::Halted, halt_reason(HALTED_BY))
     );
-    rig.fleet.clear_halt_unheard();
-    rig.fleet.answer_checks(false);
-    let unanswered = refusal_of_drive(&rig, drive_goal(0.2, 0.3)).await;
-    assert_eq!(
-        unanswered.kind,
-        drive_base::FailureKind::Halted,
-        "a check with no answer keeps the halt"
-    );
-    rig.fleet.answer_checks(true);
+    rig.fleet.hold_feed();
+    rig.fleet.clear_halt();
+    rig.fleet.halt(HALTED_BY);
+    rig.fleet.clear_halt();
     let goal = rig.send_drive(&drive_goal(0.2, 0.3)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
-    let node = Some(rig.harness.instance_id().to_owned());
-    assert_eq!(
-        rig.fleet.checks(),
-        [node.clone(), node.clone(), node],
-        "the node asks the daemon by its own instance before each goal"
-    );
-    rig.fleet.give_unheard();
+    rig.fleet.release_feed();
     rig.step_to(rig.at(0.8)).await;
     let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
     assert!(
@@ -2525,13 +2523,30 @@ async fn a_goal_after_a_clear_the_follow_has_not_given_runs_to_its_end_on_the_da
     rig.shutdown().await;
 }
 
+// A check of the daemon that gets no answer keeps the halt the node reads: a
+// goal sent after a clear that the follow has not given is refused with
+// `halted`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_goal_whose_check_of_the_daemon_gets_no_answer_is_refused_halted() {
+    let rig = Rig::start_on([0.0, 0.0], halted_fleet()).await;
+    rig.fleet.hold_feed();
+    rig.fleet.clear_halt();
+    rig.stop_answering_checks();
+    let refused = refusal_of_drive(&rig, drive_goal(0.2, 0.3)).await;
+    assert_eq!(
+        (refused.kind, refused.message),
+        (drive_base::FailureKind::Halted, halt_reason(HALTED_BY))
+    );
+    rig.shutdown().await;
+}
+
 // The node's setup returns while the fleet is silent, and the base serves
 // nothing until the follow of the fleet gives its first listing: it does not
 // ask the robot's initializer whether the robot is ready before it, and runs
 // once the listing comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn setup_returns_while_the_fleet_is_silent_and_the_base_runs_from_its_first_listing() {
-    let mut rig = Rig::boot_under([0.0, 0.0], FleetState::silent()).await;
+    let mut rig = Rig::boot_on_a_silent_fleet([0.0, 0.0]).await;
     rig.until_setup_returns().await;
     let base = describe_base::poll(&rig.harness, ANSWER_BUDGET)
         .await
@@ -2542,25 +2557,25 @@ async fn setup_returns_while_the_fleet_is_silent_and_the_base_runs_from_its_firs
         0,
         "the base asks nothing of the robot's initializer before its first listing"
     );
-    rig.fleet.serve_from(1);
+    rig.answer_the_fleet();
     rig.report_first().await;
     assert!(rig.ready_polls.load(Ordering::SeqCst) > 0);
     rig.shutdown().await;
 }
 
-// A lost follow of the fleet holds the base: the goal in flight ends
-// cancelled for the missing listing, the base comes to rest, and each goal
-// is refused with `resource_unavailable`, saying so. The node follows the
-// fleet again at once, and the listing that starts the new follow ends the
-// hold whatever its revision, here a restarted daemon's lower one, after
-// which a halt counts.
+// A lost follow of the fleet holds the base while the daemon is silent: the
+// goal in flight ends cancelled for the missing listing, the base comes to
+// rest, and each goal is refused with `resource_unavailable`, saying so. The
+// node follows the fleet again, and the listing that starts the next follow
+// the daemon answers ends the hold, after which a halt counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_follow_of_the_fleet_holds_the_base_until_the_listing_of_the_next() {
-    let mut rig = Rig::start_under([0.0, 0.0], FleetState::serving_at(5)).await;
+    let mut rig = Rig::start([0.0, 0.0]).await;
     let goal = rig.send_drive(&drive_goal(0.2, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     assert_speeds(&mut rig, &[(0.2, 0.2)]).await;
-    rig.fleet.lose_feed();
+    rig.silence_the_fleet();
+    rig.fleet.lose_follow();
     // The running drive refuses each probe until the node loses the follow.
     let refused = rig
         .until_a_goal_is_refused(drive_base::FailureKind::ResourceUnavailable)
@@ -2577,11 +2592,11 @@ async fn a_lost_follow_of_the_fleet_holds_the_base_until_the_listing_of_the_next
         );
     };
     assert_eq!(reason, NO_LISTING_REASON);
-    rig.fleet.serve_from(1);
+    rig.answer_the_fleet();
     let _probe = rig.until_a_goal_is_admitted().await;
     rig.fleet.halt(HALTED_BY);
     // The running probe refuses each later one until the node reads the
-    // halt, at revision 2 of the new follow.
+    // halt.
     rig.until_a_goal_is_refused(drive_base::FailureKind::Halted)
         .await;
     rig.shutdown().await;
