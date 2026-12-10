@@ -199,19 +199,24 @@ class TaskService:
 
     async def _follow(self, ctx: Any, run: TaskRun, job: asyncio.Task, events: asyncio.Queue) -> None:
         """Give each event of the task as feedback until the task ends, and a
-        progress when no feedback went out for `progress_s`."""
+        progress when no feedback went out for `progress_s`. Most events of a
+        task (its robot calls, for one) are no feedback: they do not count as
+        feedback that went out, or a cell that keeps calling the robot would
+        leave the goal silent past the progress window of its MCP caller."""
         last = time.monotonic()
         while True:
             getter = asyncio.ensure_future(events.get())
             left = max(0.0, self.progress_s - (time.monotonic() - last))
             done, _ = await asyncio.wait({getter, job}, timeout=left, return_when=asyncio.FIRST_COMPLETED)
             if getter in done:
-                await self._publish_event(ctx, run, getter.result())
-                last = time.monotonic()
-                continue
-            getter.cancel()
-            if job in done:
-                break
+                if await self._publish_event(ctx, run, getter.result()):
+                    last = time.monotonic()
+                if time.monotonic() - last < self.progress_s:
+                    continue
+            else:
+                getter.cancel()
+                if job in done:
+                    break
             await self._feedback(ctx, run, event="progress", message=f"the task is {state_of(run)}", details=to_json(run.session))
             last = time.monotonic()
         while not events.empty():
@@ -225,10 +230,11 @@ class TaskService:
         except Exception as error:
             log.warning("task %s: the feedback %s did not go out: %r", run.task_id, fields.get("event"), error)
 
-    async def _publish_event(self, ctx: Any, run: TaskRun, event: dict) -> None:
+    async def _publish_event(self, ctx: Any, run: TaskRun, event: dict) -> bool:
+        """Give the event as feedback when it is one; True when it is."""
         name = FEEDBACK_EVENTS.get(event["kind"])
         if name is None:
-            return
+            return False
         if name == "task_starts":
             message = f"task {run.task_id} starts on robot {run.spec.robot}"
         elif name in ("cell_starts", "cell_ends"):
@@ -239,6 +245,7 @@ class TaskService:
             message = str(event.get("reason", ""))
         details = "" if name in ("report", "stopping") else to_json(event)
         await self._feedback(ctx, run, event=name, message=message, details=details)
+        return True
 
     async def _watch_cancel(self, ctx: Any, run: TaskRun) -> None:
         await ctx.cancel_signal()

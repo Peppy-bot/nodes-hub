@@ -15,6 +15,7 @@ from peppygen.exposed_services.director import stop as stop_service
 
 from fakes import FakeFleet, FakeGateway, FakeProvider, Scripted, opener
 from task_director.model import NO_PROVIDER
+from task_director import serve as serve_module
 from task_director.serve import TaskService, goal_spec
 
 FINISH = [("finish", {"outcome": "success", "summary": "four objects", "evidence": "chest capture"})]
@@ -242,6 +243,25 @@ async def test_a_report_of_a_cell_is_feedback(tmp_path) -> None:
     await built.serve_goal(ctx)
     reports = [item for item in ctx.feedback if item["event"] == "report"]
     assert [item["message"] for item in reports] == ["the left arm moves to the cup"]
+
+
+async def test_events_that_are_no_feedback_do_not_hold_back_the_progress(tmp_path, monkeypatch) -> None:
+    # A clock of serve alone that moves 1 s at each read: twelve robot calls
+    # span more than the 5 s window, so a progress goes out among them.
+    ticks = iter(range(10_000))
+    monkeypatch.setattr(serve_module, "time", SimpleNamespace(monotonic=lambda: float(next(ticks))))
+    built, _ = service(tmp_path, progress_s=5.0)
+    ctx = Ctx(goal())
+    run = SimpleNamespace(task_id="t-1", result=None, stop_reason=None, session={"robot": "alpha"}, spec=SimpleNamespace(robot="alpha"))
+    events: asyncio.Queue = asyncio.Queue()
+    for _ in range(12):
+        events.put_nowait({"kind": "robot_call"})
+    job = asyncio.get_running_loop().create_future()
+    follow = asyncio.create_task(built._follow(ctx, run, job, events))
+    await until(events.empty)
+    job.set_result(None)
+    await follow
+    assert "progress" in ctx.events()
 
 
 class BrokenFeedbackCtx(Ctx):
