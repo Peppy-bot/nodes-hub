@@ -993,9 +993,10 @@ impl Base {
     fn stop(&mut self, reason: &str) -> Vec<String> {
         let reason = stop_reason(reason);
         info!("robot stop: {reason}");
-        let ended_goal = match self.goal.is_some() {
-            true => self.cancel_running_goal(reason),
-            false => self.slot.stop_unstarted(&reason),
+        let ended_goal = if self.goal.is_some() {
+            self.cancel_running_goal(reason)
+        } else {
+            self.slot.stop_unstarted(&reason)
         };
         let stream_live = match clock::now_ns() {
             Some(now_ns) => {
