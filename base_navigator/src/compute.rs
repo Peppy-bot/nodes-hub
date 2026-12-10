@@ -218,7 +218,9 @@ fn ending(planned: Planned, start: Option<PoseName>, frame: &str, half_side_m: f
 /// runs on, for a base of `inflation`: where the base stands in `frame`, and
 /// the build of the plan's grid, run on the planner's thread, from a copy of
 /// what the grid of the floor holds on the square centered on the base, in
-/// map with the loaded map's layers and zones. `not_localized` while `frame`
+/// map with the loaded map's layers and zones, their override decided from
+/// where the newest drive_states of `at`'s odometry places the robot frame
+/// now, by the newest placement, as each plan decides it. `not_localized` while `frame`
 /// does not place the base, `attempt_failed` for a base its map cannot place
 /// and for a grid of the floor that gives no view around the base, and
 /// `resource_unavailable` while that grid waits for describe_base.
@@ -263,7 +265,12 @@ pub(crate) fn request_plan_grid(
         RunPlacement::Odometry => None,
         RunPlacement::Map { run, placed } => Some((run.clone(), placed)),
     };
-    let (keepout, robot_in_odom) = (shared.config.zones.keepout, at.pose);
+    let robot_in_odom = lock_ignoring_poison(&shared.link)
+        .newest()
+        .map(|newest| newest.state)
+        .filter(|newest| newest.odometry_start == at.odometry_start)
+        .map_or(at.pose, |newest| newest.pose);
+    let keepout = shared.config.zones.keepout;
     let grid = move || {
         let placement = match &in_map {
             None => RunPlacement::Odometry,

@@ -5862,6 +5862,55 @@ async fn a_keepout_zone_removed_frees_its_cells_from_the_next_plan_and_clear_gri
     rig.shutdown().await;
 }
 
+// base_navigation's override: a compute_path decides it at its plan, from where
+// the robot frame's origin stands then, as each plan decides it. One accepted
+// while the base stands in a keepout zone, which waits while another plans,
+// plans once the base was moved out of the zone: the zone's cells are lethal
+// then, and its start, where the base stood at its acceptance, in the zone,
+// fails it with start_in_collision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_compute_path_decides_the_override_where_the_base_stands_at_its_plan() {
+    let map = FakeMap::named("override_at_the_plan", &[]).with_zones(vec![zone_under_the_base()]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::Held,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    let ahead = floor_pose(AHEAD_IN_MAP[0], AHEAD_IN_MAP[1], FRAC_PI_2);
+    let running = rig.send_compute_stepping(&compute_in_map(&[ahead])).await;
+    assert!(running.accepted, "{:?}", running.refusal);
+    rig.world.until_plans_asked(1).await;
+    let [x, y] = START_IN_MAP;
+    let in_the_zone = floor_pose(x, y + 0.2, FRAC_PI_2);
+    let waiting = rig
+        .send_compute_stepping(&compute_in_map(&[in_the_zone]))
+        .await;
+    assert!(waiting.accepted, "{:?}", waiting.refusal);
+    // The base moved 1 m along the world's x, out of the zone, its odometry
+    // measuring the move.
+    let out = Planar {
+        x: 1.0,
+        y: 0.0,
+        yaw: 0.0,
+    };
+    rig.world.base.truth = out;
+    rig.world.base.odometry = out;
+    rig.steps(READY_STEPS).await;
+    rig.world.release_plans(2);
+    let result = outcome::compute_path::result_of(&waiting).await;
+    let failure = outcome::compute_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        compute_path::FailureKind::StartInCollision,
+        "{failure:?}"
+    );
+    rig.shutdown().await;
+}
+
 // base_navigation's zones: a goal in another frame holds no zone, so a
 // navigation in odom drives the robot frame's origin across the place of a
 // keepout zone of the loaded map to its goal.
