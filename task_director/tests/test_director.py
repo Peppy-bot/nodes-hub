@@ -5,7 +5,7 @@ import asyncio
 import numpy as np
 
 from task_director.director import CellView, Director, DirectorConfig
-from task_director.model import ModelTurn, ToolCall, Usage
+from task_director.model import ModelError, ModelTurn, ToolCall, Usage
 
 
 class ScriptedModel:
@@ -243,3 +243,16 @@ async def test_a_final_report_that_takes_too_long_is_given_up():
     config = DirectorConfig(max_rounds=1, final_report_min_s=0.0)
     result = await run_with_report_time(model, [CellView("a")], 0.05, config)
     assert result.outcome == "failed" and result.reason == "round limit"
+
+
+class FailingModel(ScriptedModel):
+    """A model whose provider refuses every call."""
+
+    async def complete(self, *, system, messages, tools, max_tokens):
+        raise ModelError("no such model")
+
+
+async def test_a_model_error_fails_the_task_and_names_the_task_director():
+    result = await run(FailingModel([]), [])
+    assert result.outcome == "failed" and result.reason.startswith("model: ")
+    assert result.summary == "The model behind the task director could not answer."

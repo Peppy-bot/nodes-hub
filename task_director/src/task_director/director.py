@@ -204,7 +204,7 @@ class Director:
             try:
                 turn = await self._complete(system, messages, tools, cancel)
             except ModelError as error:
-                return DirectorResult("failed", "The model behind the Brain could not answer.", "", round_index - 1, usage, self.model.model, f"model: {error}", round_seconds)
+                return DirectorResult("failed", "The model behind the task director could not answer.", "", round_index - 1, usage, self.model.model, f"model: {error}", round_seconds)
             if turn is None:
                 return DirectorResult("cancelled", "The task was stopped.", "", round_index - 1, usage, self.model.model, "cancelled", round_seconds)
             usage.add(turn.usage)
