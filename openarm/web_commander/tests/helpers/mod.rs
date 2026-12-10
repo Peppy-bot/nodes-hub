@@ -1,9 +1,10 @@
 //! Shared plumbing for the integration tests: launch parameters, the node's
-//! boot with its robot's initializer answering, the fleet each test serves on
-//! the fleet mock (the stack clear unless the test halts it), and a minimal
-//! WebSocket client for the commander's real operator surface (the HTTP+WS
-//! panel). No WS client crate is in the node's dependency set, so this speaks
-//! just enough RFC 6455 for the panel's unfragmented text frames.
+//! boot with its robot's initializer answering, control_core's scripted fleet
+//! of that robot served on the fleet mock (the stack clear unless the test
+//! halts it), and a minimal WebSocket client for the commander's real
+//! operator surface (the HTTP+WS panel). No WS client crate is in the node's
+//! dependency set, so this speaks just enough RFC 6455 for the panel's
+//! unfragmented text frames.
 //!
 //! NOTE: each test binary boots the node at most once. `limits::init_limits`
 //! asserts it runs exactly once per process, so a second `Harness::start` in
@@ -11,14 +12,17 @@
 //! one booting test.
 #![allow(dead_code)]
 
-pub mod fleet;
-
 use std::time::Duration;
 
 use control_core::fault::Fault;
+use control_core::test_support::fleet::ScriptedFleet;
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
+use peppygen::mock::deps::fleet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+/// The tests' robot, as its initializer and the fleet name it.
+pub const ROBOT: &str = "alpha";
 
 /// The model of the tests' robot, as its initializer names it.
 pub const MODEL: &str = "openarm_v2";
@@ -280,11 +284,19 @@ pub async fn answer_identity(mocks: &Mocks, model: &str) -> peppygen::Result<()>
         .next_request(IDENTITY_BUDGET)
         .await?
         .respond(ResponseData {
-            robot: "alpha".to_owned(),
+            robot: ROBOT.to_owned(),
             model: model.to_owned(),
             core_node: "harness".to_owned(),
         })
         .await
+}
+
+/// The scripted fleet of [`ROBOT`], served on `changes`, the action of the
+/// fleet mock: the stack clear unless the test halts it.
+pub fn serve_the_fleet(changes: fleet::changes::Action) -> ScriptedFleet {
+    let fleet = ScriptedFleet::open(ROBOT);
+    control_core::serve_fleet_changes!(changes, &fleet);
+    fleet
 }
 
 /// Boots the node over the harness as `config` binds it, its robot's

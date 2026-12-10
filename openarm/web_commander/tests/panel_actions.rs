@@ -39,7 +39,7 @@ async fn panel_commands_drive_backbone_and_recorder() -> peppygen::Result<()> {
         ..Config::default()
     })
     .await?;
-    let _fleet = helpers::fleet::ScriptedFleet::serve(mocks.deps.fleet);
+    helpers::serve_the_fleet(mocks.deps.fleet.changes);
 
     let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
     let first = ws

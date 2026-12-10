@@ -21,7 +21,7 @@ async fn boots_clean_with_empty_zero_or_more_slots() -> peppygen::Result<()> {
         ..Config::default()
     })
     .await?;
-    let _fleet = helpers::fleet::ScriptedFleet::serve(mocks.deps.fleet);
+    helpers::serve_the_fleet(mocks.deps.fleet.changes);
 
     // The governor stream has no deadman: it re-publishes the launch controls
     // at command_rate_hz from the first tick, so the very next message must

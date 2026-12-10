@@ -91,7 +91,7 @@ async fn a_held_panel_port_moves_the_panel_and_the_log_says_where() -> peppygen:
         ..Config::default()
     })
     .await?;
-    let _fleet = helpers::fleet::ScriptedFleet::serve(mocks.deps.fleet);
+    helpers::serve_the_fleet(mocks.deps.fleet.changes);
 
     let bound = await_announcement(harness.node_runner()).await;
     let log = capture.text();

@@ -30,7 +30,7 @@ async fn every_governor_control_reaches_the_field_it_names() -> peppygen::Result
         ..Config::default()
     })
     .await?;
-    let _fleet = helpers::fleet::ScriptedFleet::serve(mocks.deps.fleet);
+    helpers::serve_the_fleet(mocks.deps.fleet.changes);
 
     let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
     ws.next_snapshot(Duration::from_secs(10), "first snapshot")
