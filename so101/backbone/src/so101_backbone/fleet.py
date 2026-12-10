@@ -5,10 +5,10 @@ for it, and the start of the servers that move or stop the robot at the
 first fleet listing.
 
 The follow keeps one `changes` goal running from setup on. Each feedback
-gives the gate the halt as the listing after its change reads it; an end or
-a failure of the goal, a change robot_leases does not name included, gives
-the gate a loss of the feed, and the follow starts again _RETRY_S later,
-at the listing of its new goal."""
+gives the gate the halt as the listing after its change reads it; a feedback
+whose change robot_leases does not name is logged and changes nothing. An end
+or a failure of the goal gives the gate a loss of the feed, and the follow
+starts again _RETRY_S later, at the listing of its new goal."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 
 from control_core_py.halt import FeedEvent, HaltGate, Lost, MoveCheck, parse_feed_event
-from control_core_py.robot_leases import UnknownMoveRefusalKind
+from control_core_py.robot_leases import UnknownChangeKind, UnknownMoveRefusalKind
 from control_core_py.runtime import CancellationToken, Latch, log
 from peppygen import NodeRunner
 from peppygen.consumed_actions.fleet import changes
@@ -76,22 +76,30 @@ async def _follow_once(node_runner, daemon, follow, ended: Latch) -> str:
         return f"the daemon refused the changes goal: {goal.refusal}"
     try:
         while True:
-            feedback = await goal.on_next_feedback_message()
-            listing = feedback.listing
-            follow(
-                parse_feed_event(
-                    feedback.change, feedback.revision, listing.halted, listing.halted_by
-                )
-            )
+            hand_on(await goal.on_next_feedback_message(), follow)
             ended.clear()
     except Exception as e:
         await _cancel_quietly(goal)
         return f"the changes goal ended: {e!r}"
 
 
+def hand_on(feedback: changes.FeedbackMessage, follow: Callable[[FeedEvent], None]) -> None:
+    """Hand `follow` the event of the halt that `feedback` gives. A feedback
+    whose change robot_leases does not name is logged and changes nothing."""
+    listing = feedback.listing
+    try:
+        event = parse_feed_event(
+            feedback.change, feedback.revision, listing.halted, listing.halted_by
+        )
+    except UnknownChangeKind as unknown:
+        log(f"the follow of the fleet: {unknown}")
+        return
+    follow(event)
+
+
 async def _cancel_quietly(goal) -> None:
-    """Cancel `goal`, which may still run, as after a feedback the backbone
-    cannot read; a goal that ended already has nothing to cancel."""
+    """Cancel `goal` once its follow ended on an error: a goal runs on after
+    an error of `follow`, and a goal that ended has nothing to cancel."""
     try:
         await goal.cancel_goal(_DAEMON_ANSWER_WAIT_S)
     except Exception as e:

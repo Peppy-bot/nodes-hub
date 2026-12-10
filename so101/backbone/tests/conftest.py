@@ -2,8 +2,9 @@
 
 - a config, and a coordinator and an action layer built on one, out of the
   fleet hold, as after the first listing of a stack that is not halted;
-- the daemon's answers to the backbone's check_move, who halts the stack,
-  and the reasons of the fleet hold;
+- the daemon's answers to the backbone's check_move, a feedback of its
+  follow of the fleet, who halts the stack, and the reasons of the fleet
+  hold;
 - wide limits;
 - the measured joints;
 - a fake kinematics;
@@ -23,6 +24,7 @@ import time
 import pytest
 from control_core_py.geometry import product, rotate
 from control_core_py.halt import HaltGate, HaltReading, Listing, MoveCheck
+from peppygen.consumed_actions.fleet import changes
 from peppygen.exposed_actions.limb_motion import execute_joint_path
 
 from so101_backbone.actions import ActionLayer
@@ -192,11 +194,35 @@ class Daemon:
 
 # The revision of the first fleet listing in the tests.
 FIRST_REVISION = 1
+
 # Who halts the stack in the tests, and the reason of the fleet hold while
 # the stack is halted and while the backbone has no fleet listing.
 HALTER = "peppy-cli"
 HALTED = f"the stack is halted by {HALTER} until peppy fleet clear-halt"
 NO_LISTING = "the backbone has no fleet listing: it holds the robot until the daemon answers"
+
+
+def fleet_change(change: str, revision: int, halted_by: str | None):
+    """A feedback of robot_leases' `changes`: `change` at `revision`, and the
+    listing after it, of a stack that `halted_by` halted, or that is not
+    halted for None."""
+    return changes.FeedbackMessage(
+        change=change,
+        robot="",
+        revision=revision,
+        listing=changes.FeedbackMessageListing(
+            version="unknown",
+            core_node="harness",
+            launcher="test",
+            halted=halted_by is not None,
+            halted_by=halted_by or "",
+            robots=[],
+            leases=[],
+            options=[],
+            documents=[],
+            nodes=[],
+        ),
+    )
 
 
 def make_layer(

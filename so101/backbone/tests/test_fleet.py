@@ -1,10 +1,12 @@
 """The start of the servers that move or stop the robot at the first fleet
 listing, ordered by the event loop alone: the harness tests see when a
-server answers, and this sees that none runs before the listing."""
+server answers, and this sees that none runs before the listing. And the
+feedbacks of the follow of the fleet that the backbone hands on."""
 
 import asyncio
 
-from control_core_py.halt import HaltGate, HaltReading, Listing, Lost
+from conftest import HALTER, fleet_change
+from control_core_py.halt import Change, HaltGate, HaltReading, Listing, Lost
 
 from so101_backbone import fleet
 
@@ -80,3 +82,15 @@ async def test_a_node_that_stops_before_its_first_listing_starts_no_server():
     token.cancel()
     await settle()
     assert serving.done() and started == []
+
+
+def test_a_change_robot_leases_does_not_name_is_logged_and_changes_nothing(capsys):
+    followed = []
+    fleet.hand_on(fleet_change("teleport", 2, HALTER), followed.append)
+    assert followed == []
+    logged = capsys.readouterr().out
+    assert "the follow of the fleet: fleet change 'teleport' is none of robot_leases'" in logged
+
+    # The change after it is handed on.
+    fleet.hand_on(fleet_change("halt_start", 3, HALTER), followed.append)
+    assert followed == [Change(HaltReading(3, HALTER))]
