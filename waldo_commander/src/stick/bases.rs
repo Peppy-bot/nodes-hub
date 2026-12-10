@@ -158,14 +158,24 @@ fn same_pairs(before: &[Base], now: &[Base], robot: &str) -> bool {
 }
 
 /// The bases paired into the slot, in the slot's order, and each robot's
-/// count, kept by its name for the node's life.
+/// count, kept by its name for the node's life: the seed the node drew at
+/// its start, moved on once at each change.
 #[derive(Debug, Default)]
 pub struct Bases {
     listed: Vec<Base>,
+    seed: Count,
     counts: BTreeMap<String, Count>,
 }
 
 impl Bases {
+    /// No base yet, each robot's count starting from `seed`.
+    pub fn seeded(seed: Count) -> Self {
+        Self {
+            seed,
+            ..Self::default()
+        }
+    }
+
     /// Follows the slot's pairs `members`: a pair that joined is listed from
     /// then on, and one that left goes with what it reported. Each robot
     /// whose pairs differ from the ones listed before changes its count, so
@@ -204,12 +214,13 @@ impl Bases {
     /// Changes the count of `robot`, so a target on its count before drives
     /// nothing.
     pub fn change_count(&mut self, robot: &str) {
-        *self.counts.entry(robot.to_owned()).or_default() += 1;
+        let count = self.count_of(robot).wrapping_add(1);
+        self.counts.insert(robot.to_owned(), count);
     }
 
-    /// The count of `robot`: 0 before any change.
+    /// The count of `robot`: the seed before any change.
     pub fn count_of(&self, robot: &str) -> Count {
-        self.counts.get(robot).copied().unwrap_or_default()
+        self.counts.get(robot).copied().unwrap_or(self.seed)
     }
 
     /// Reads `message`, the drive_states of `pair` that arrived at

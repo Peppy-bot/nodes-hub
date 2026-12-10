@@ -1,9 +1,15 @@
-//! Traces of the stick: hegel draws what the surface, the bases and the
-//! clock do, the test steps the stick as the drain does, on drive_link's
-//! follower model, with leases that admit each claim at once, and a checker
-//! holds every setpoint and every count the stick offers to the leader rule.
+//! Traces of the stick: hegel draws what the surface, the bases, the robot
+//! leases and the clock do, the test steps the stick as the drain does, on
+//! drive_link's follower model, and a checker holds every setpoint, every
+//! count the stick offers and every robot it claims to the leader rule. The
+//! leases admit a claim at once while they let it join with no call, admit
+//! one that waits later, refuse it, or let go of the robot.
 
+use std::collections::BTreeMap;
+
+use control_core::deflection::Deflection;
 use control_core::drive_link::FollowState;
+use control_core::node_clock::Timeline;
 use control_core::release_burst::{BURST_NS, BURST_SETPOINTS};
 use control_core::twist::PlanarTwist;
 use hegel::TestCase;
@@ -12,14 +18,13 @@ use peppygen::{PeerInfo, PeerMember};
 
 use super::Stick;
 use super::bases::Count;
-use super::deflection::Deflection;
 use super::limits::BaseLimits;
 use super::stream::STEP_NS;
 use super::testing::follower_model::{
     FollowerModel, InOrderDelivery, MAX_DELIVERY_DELAY_NS, Published,
 };
 use super::testing::{MS, Reported, differential, holonomic, member, member_of, states};
-use super::timeline::Timeline;
+use crate::leases::Want;
 
 /// How fresh a robot's newest target is while it drives.
 const TARGET_WITHIN_NS: i64 = 250 * MS;
@@ -66,11 +71,19 @@ enum Happening {
     RobotStop,
     Silence,
     Goal,
+    /// The leases switch whether a claim joins its robot at once.
+    Joins,
+    /// The leases admit what waits to drive a robot.
+    Admit,
+    /// The leases refuse what waits to drive a robot.
+    Refuse,
+    /// The leases let go of a robot.
+    LetGo,
 }
 
 /// What a trace draws next: a step of the clock four times as often as
 /// most, a target and a drive twice as often.
-const HAPPENINGS: [Happening; 16] = [
+const HAPPENINGS: [Happening; 20] = [
     Happening::Poll,
     Happening::Poll,
     Happening::Poll,
@@ -87,6 +100,10 @@ const HAPPENINGS: [Happening; 16] = [
     Happening::RobotStop,
     Happening::Silence,
     Happening::Goal,
+    Happening::Joins,
+    Happening::Admit,
+    Happening::Refuse,
+    Happening::LetGo,
 ];
 
 /// One base's pair in the trace, with its follower and the messages on
@@ -148,6 +165,8 @@ struct Trace {
     /// How many targets carried a count other than the one the stick
     /// offered for a listed base of their robot.
     other_counts: usize,
+    /// Whether the leases let a claim join its robot at once.
+    joins: bool,
     log: Vec<Logged>,
 }
 
@@ -164,6 +183,7 @@ impl Trace {
                 .collect(),
             restarts: 0,
             other_counts: 0,
+            joins: true,
             log: Vec::new(),
         }
     }
@@ -241,6 +261,25 @@ impl Trace {
                         pair.follower.end_goal();
                     }
                 }
+            }
+            Happening::Joins => self.joins = !self.joins,
+            Happening::Admit => {
+                let robot = draw_robot(tc);
+                self.stick.admit(robot);
+                self.log
+                    .push(Logged::Lease(LeaseSeen::Admit, robot.to_owned()));
+            }
+            Happening::Refuse => {
+                let robot = draw_robot(tc);
+                self.stick.refuse(robot, "refused");
+                self.log
+                    .push(Logged::Lease(LeaseSeen::Refuse, robot.to_owned()));
+            }
+            Happening::LetGo => {
+                let robot = draw_robot(tc);
+                self.stick.let_go(robot, "let go");
+                self.log
+                    .push(Logged::Lease(LeaseSeen::LetGo, robot.to_owned()));
             }
         }
     }
@@ -370,7 +409,9 @@ impl Trace {
             .expect("the clock has a reading");
         let members: Vec<PeerMember> = self.pairs.iter().map(|pair| pair.member.clone()).collect();
         self.stick.follow_pairs(&members);
-        let sent = self.stick.step(now_ns, |_| true);
+        let joins = self.joins;
+        let sent = self.stick.step(now_ns, |_| joins);
+        let wanted = self.stick.wanted();
         let counts = self
             .pairs
             .iter()
@@ -394,9 +435,11 @@ impl Trace {
         self.log.push(Logged::Stepped {
             at_ns: now_ns,
             leap,
+            joins,
             members,
             sent,
             counts,
+            wanted,
         });
     }
 }
@@ -419,6 +462,14 @@ fn deliver(tc: &TestCase, delivery: &mut InOrderDelivery, sent_ns: i64) -> Optio
     Some(delivery.arrival_ns(sent_ns, delay_ns))
 }
 
+/// What the leases did to a robot's claim.
+#[derive(Clone, Copy)]
+enum LeaseSeen {
+    Admit,
+    Refuse,
+    LetGo,
+}
+
 /// One entry of a trace, in the order the drain met it.
 enum Logged {
     /// A target of `robot` carrying `count` arrived.
@@ -435,27 +486,21 @@ enum Logged {
         limits: BaseLimits,
         arrived_ns: i64,
     },
-    /// The drain stepped at `at_ns`, `leap` when the clock leapt there, with
-    /// the slot's pairs `members`, sent `sent`, and offered the bases with
-    /// `counts`.
+    /// The leases admitted, refused or let go of a robot.
+    Lease(LeaseSeen, String),
+    /// The drain stepped at `at_ns`, `leap` when the clock leapt there, the
+    /// leases letting a claim join at once while `joins`, with the slot's
+    /// pairs `members`, sent `sent`, offered the bases with `counts`, and
+    /// wanted the robots `wanted`.
     Stepped {
         at_ns: i64,
         leap: bool,
+        joins: bool,
         members: Vec<PeerMember>,
         sent: Vec<(PeerInfo, PlanarTwist)>,
         counts: Vec<(String, Count)>,
+        wanted: BTreeMap<String, Want>,
     },
-}
-
-/// The step after a setpoint due at `due_ns` that left at `sent_ns`: one
-/// step on, or one step after `sent_ns` once the stream fell a step behind.
-fn next(due_ns: i64, sent_ns: i64) -> i64 {
-    let next_ns = due_ns + STEP_NS;
-    if next_ns > sent_ns {
-        next_ns
-    } else {
-        sent_ns + STEP_NS
-    }
 }
 
 /// The newest target of a robot the drain kept.
@@ -506,12 +551,28 @@ impl BaseSeen {
     }
 }
 
+/// A claim of the stick on a robot, as the rule keeps it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaimSeen {
+    Pending { admitted: bool },
+    Driving,
+}
+
+/// A stream under way toward `to`: when it started, how many setpoints it
+/// sent and when it sent the last.
+struct StreamSeen {
+    to: PeerInfo,
+    started_ns: i64,
+    sends: i64,
+    last_send_ns: Option<i64>,
+}
+
 /// A release burst under way toward `to`.
 struct BurstSeen {
     to: PeerInfo,
     started_ns: i64,
     zeros: u32,
-    due_ns: i64,
+    last_zero_ns: Option<i64>,
     /// The longest gap between two steps since the burst started.
     longest_gap_ns: i64,
 }
@@ -529,11 +590,11 @@ struct Checker {
     targets: Vec<TargetSeen>,
     /// The bases listed at the last step, in the slot's order.
     bases: Vec<BaseSeen>,
-    /// Each robot's count of the changes of its pairs, from 0 before any.
+    /// Each robot's count, from 0: one for each change of its pairs, each
+    /// refusal of its waiting claim and each let-go of the robot.
     counts: Vec<(String, Count)>,
-    /// The pairs the stream wanted at the last step, each with the due of
-    /// its next setpoint.
-    streaming: Vec<(PeerInfo, i64)>,
+    claims: BTreeMap<String, ClaimSeen>,
+    streams: Vec<StreamSeen>,
     bursts: Vec<BurstSeen>,
     steps: usize,
     last_step_ns: Option<i64>,
@@ -572,17 +633,34 @@ impl Checker {
                     });
                 }
             }
+            Logged::Lease(LeaseSeen::Admit, robot) => {
+                if let Some(ClaimSeen::Pending { admitted }) = self.claims.get_mut(robot) {
+                    *admitted = true;
+                }
+            }
+            Logged::Lease(LeaseSeen::Refuse, robot) => {
+                if matches!(self.claims.get(robot), Some(ClaimSeen::Pending { .. })) {
+                    self.claims.remove(robot);
+                    self.change_count(robot);
+                }
+            }
+            Logged::Lease(LeaseSeen::LetGo, robot) => {
+                self.claims.remove(robot);
+                self.change_count(robot);
+            }
             Logged::Stepped {
                 at_ns,
                 leap,
+                joins,
                 members,
                 sent,
                 counts,
-            } => self.stepped(*at_ns, *leap, members, sent, counts),
+                wanted,
+            } => self.stepped(*at_ns, *leap, *joins, members, sent, counts, wanted),
         }
     }
 
-    /// The count of `robot` now, 0 before its first pair.
+    /// The count of `robot` now, 0 before any change.
     fn count_of(&self, robot: &str) -> Count {
         self.counts
             .iter()
@@ -590,12 +668,17 @@ impl Checker {
             .map_or(0, |(_, count)| *count)
     }
 
-    /// The setpoint the rule wants streamed to `base` at `at_ns`: what its
-    /// robot's target, at most 0.25 s old and carrying the robot's count,
-    /// commands under its newest limits while it follows now, when that is
-    /// not zero.
-    fn wanted(&self, base: &BaseSeen, at_ns: i64) -> Option<PlanarTwist> {
-        let read = base.read.filter(|_| base.follows_at(at_ns))?;
+    fn change_count(&mut self, robot: &str) {
+        let count = self.count_of(robot) + 1;
+        self.counts.retain(|(of, _)| of != robot);
+        self.counts.push((robot.to_owned(), count));
+    }
+
+    /// The twist `base`'s robot's target asks of it at `at_ns`: what its
+    /// target, at most 0.25 s old and carrying the robot's count, commands
+    /// under the base's newest limits, when that is not zero.
+    fn asked(&self, base: &BaseSeen, at_ns: i64) -> Option<PlanarTwist> {
+        let read = base.read?;
         let target = self.targets.iter().find(|target| {
             target.robot == base.robot
                 && target.count == self.count_of(&base.robot)
@@ -608,9 +691,11 @@ impl Checker {
         &mut self,
         at_ns: i64,
         leap: bool,
+        joins: bool,
         members: &[PeerMember],
         sent: &[(PeerInfo, PlanarTwist)],
         counts: &[(String, Count)],
+        wanted_by_stick: &BTreeMap<String, Want>,
     ) {
         self.steps += 1;
         let step = self.steps;
@@ -654,9 +739,7 @@ impl Checker {
         for robot in robots {
             let (was, is) = (pairs_of(&before, &robot), pairs_of(&self.bases, &robot));
             if was.len() != is.len() || !was.iter().all(|pair| is.contains(pair)) {
-                let count = self.count_of(&robot) + 1;
-                self.counts.retain(|(of, _)| *of != robot);
-                self.counts.push((robot, count));
+                self.change_count(&robot);
             }
         }
         let offered: Vec<(String, Count)> = self
@@ -666,15 +749,48 @@ impl Checker {
             .collect();
         assert_eq!(
             counts, offered,
-            "the counts: step {step} offers counts other than the changes of each robot's pairs"
+            "the counts: step {step} offers counts other than the changes of each robot's pairs \
+             and leases"
         );
-        let wanted: Vec<(PeerInfo, PlanarTwist)> = self
+
+        // The claims: a robot whose target asks a twist of a base is
+        // claimed; a waiting claim whose target asks nothing ends; one the
+        // leases admitted, or that joins at once, drives.
+        let asked: Vec<(PeerInfo, String, PlanarTwist)> = self
             .bases
             .iter()
             .filter_map(|base| {
-                self.wanted(base, at_ns)
-                    .map(|twist| (base.pair.clone(), twist))
+                self.asked(base, at_ns)
+                    .map(|twist| (base.pair.clone(), base.robot.clone(), twist))
             })
+            .collect();
+        let asking = |robot: &str| asked.iter().any(|(_, of, _)| of == robot);
+        for (_, robot, _) in &asked {
+            self.claims
+                .entry(robot.clone())
+                .or_insert(ClaimSeen::Pending { admitted: false });
+        }
+        self.claims.retain(|robot, claim| match claim {
+            ClaimSeen::Pending { .. } => asking(robot),
+            ClaimSeen::Driving => true,
+        });
+        for claim in self.claims.values_mut() {
+            if let ClaimSeen::Pending { admitted } = *claim
+                && (admitted || joins)
+            {
+                *claim = ClaimSeen::Driving;
+            }
+        }
+        let wanted: Vec<(PeerInfo, PlanarTwist)> = asked
+            .iter()
+            .filter(|(pair, robot, _)| {
+                self.claims.get(robot) == Some(&ClaimSeen::Driving)
+                    && self
+                        .bases
+                        .iter()
+                        .any(|base| base.pair == *pair && base.follows_at(at_ns))
+            })
+            .map(|(pair, _, twist)| (pair.clone(), *twist))
             .collect();
         let wants = |to: &PeerInfo| wanted.iter().any(|(pair, _)| pair == to);
 
@@ -691,8 +807,9 @@ impl Checker {
                  {sent:?}"
             );
         }
-        // Each setpoint that is not zero goes to a pair that follows now, and
-        // is the twist its robot's target commands.
+        // Each setpoint that is not zero goes to a pair that follows now,
+        // whose robot's claim drives, and is the twist its robot's target
+        // commands: a robot whose claim waits gets nothing.
         for (to, twist) in sent.iter().filter(|(_, twist)| *twist != PlanarTwist::ZERO) {
             self.drives += 1;
             let commanded = wanted
@@ -707,88 +824,141 @@ impl Checker {
             );
         }
 
-        // Each stream's setpoint at its due times; a stream the rule no
-        // longer wants starts the burst of its pair while that pair is
-        // listed.
-        let mut streamed = Vec::new();
-        let mut streaming = Vec::new();
-        for (to, twist) in &wanted {
-            let due_ns = self
-                .streaming
-                .iter()
-                .find(|(pair, _)| pair == to)
-                .map_or(at_ns, |(_, due_ns)| *due_ns);
-            let due_now = at_ns >= due_ns;
-            if due_now {
-                streamed.push((to.clone(), *twist));
-            }
-            streaming.push((
-                to.clone(),
-                if due_now { next(due_ns, at_ns) } else { due_ns },
-            ));
-        }
-        for (ended, _) in std::mem::replace(&mut self.streaming, streaming) {
-            if !wants(&ended) {
-                self.bursts.push(BurstSeen {
-                    to: ended,
+        // A stream the rule no longer wants starts the burst of its pair;
+        // a burst gives way to a stream to its pair, and ends with its
+        // pair's listing.
+        let (kept, ended): (Vec<StreamSeen>, Vec<StreamSeen>) = std::mem::take(&mut self.streams)
+            .into_iter()
+            .partition(|stream| wants(&stream.to));
+        self.bursts.extend(ended.into_iter().map(|ended| BurstSeen {
+            to: ended.to,
+            started_ns: at_ns,
+            zeros: 0,
+            last_zero_ns: None,
+            longest_gap_ns: 0,
+        }));
+        let bases = &self.bases;
+        self.bursts
+            .retain(|burst| !wants(&burst.to) && bases.iter().any(|base| base.pair == burst.to));
+        self.streams = kept;
+        for (to, _) in &wanted {
+            if !self.streams.iter().any(|stream| stream.to == *to) {
+                self.streams.push(StreamSeen {
+                    to: to.clone(),
                     started_ns: at_ns,
-                    zeros: 0,
-                    due_ns: at_ns,
-                    longest_gap_ns: 0,
+                    sends: 0,
+                    last_send_ns: None,
                 });
             }
         }
 
-        // A burst gives way to a stream to its pair, and ends with its pair's
-        // listing; each sends a zero at its due times, and ends at the first
-        // step at which it has sent its zeros and lasted its time.
-        let bases = &self.bases;
-        self.bursts
-            .retain(|burst| !wants(&burst.to) && bases.iter().any(|base| base.pair == burst.to));
-        // Each zero of a burst leaves within max(2(s + h), BURST_NS + h) of
-        // its start, s the stream's step and h the longest gap between two
-        // steps by then: a zero leaves at the first step at or after its due
-        // time, at most s + h after the zero before it, and a zero after the
-        // third leaves at most h after a step that came before BURST_NS.
-        let mut zeros = Vec::new();
-        for burst in self.bursts.iter_mut().filter(|burst| at_ns >= burst.due_ns) {
-            let gap_ns = burst.longest_gap_ns;
-            let bound_ns = (2 * (STEP_NS + gap_ns)).max(BURST_NS + gap_ns);
+        // A stream sends at its start and then at least once in every step
+        // of 0.05 s, and never more often than one setpoint per 0.05 s
+        // since it started, with one at its start.
+        for stream in &mut self.streams {
+            let sent_now = sent
+                .iter()
+                .any(|(to, twist)| *to == stream.to && *twist != PlanarTwist::ZERO);
+            if sent_now {
+                stream.sends += 1;
+                assert!(
+                    stream.sends <= (at_ns - stream.started_ns) / STEP_NS + 1,
+                    "the stream's rate: step {step} sends {:?} its setpoint {} since the stream \
+                     started at {} ns",
+                    stream.to,
+                    stream.sends,
+                    stream.started_ns
+                );
+                stream.last_send_ns = Some(at_ns);
+            } else {
+                assert!(
+                    stream
+                        .last_send_ns
+                        .is_some_and(|last_ns| at_ns - last_ns < STEP_NS),
+                    "the stream's cadence: step {step} sends {:?} nothing, {:?} ns after its \
+                     last setpoint",
+                    stream.to,
+                    stream.last_send_ns.map(|last_ns| at_ns - last_ns)
+                );
+            }
+        }
+        // Each zero goes to a pair whose burst runs; a burst sends at its
+        // start and then at least once in every step of 0.05 s, never more
+        // often than one zero per 0.05 s since it started, and each zero
+        // leaves within max(2(s + h), BURST_NS + h) of its start, s the
+        // stream's step and h the longest gap between two steps by then.
+        for (to, _) in sent.iter().filter(|(_, twist)| *twist == PlanarTwist::ZERO) {
             assert!(
-                at_ns - burst.started_ns <= bound_ns,
-                "the release burst's end: the burst toward {:?} from {} ns sends a zero at \
-                 {at_ns} ns, past {bound_ns} ns on",
-                burst.to,
-                burst.started_ns
+                self.bursts.iter().any(|burst| burst.to == *to),
+                "the release burst: step {step} sends {to:?} a zero with no burst under way"
             );
-            zeros.push(burst.to.clone());
-            burst.zeros += 1;
-            burst.due_ns = next(burst.due_ns, at_ns);
+        }
+        for burst in &mut self.bursts {
+            let zero_now = sent
+                .iter()
+                .any(|(to, twist)| *to == burst.to && *twist == PlanarTwist::ZERO);
+            if zero_now {
+                burst.zeros += 1;
+                let bound_ns =
+                    (2 * (STEP_NS + burst.longest_gap_ns)).max(BURST_NS + burst.longest_gap_ns);
+                assert!(
+                    at_ns - burst.started_ns <= bound_ns,
+                    "the release burst's end: the burst toward {:?} from {} ns sends a zero at \
+                     {at_ns} ns, past {bound_ns} ns on",
+                    burst.to,
+                    burst.started_ns
+                );
+                assert!(
+                    i64::from(burst.zeros) <= (at_ns - burst.started_ns) / STEP_NS + 1,
+                    "the release burst's rate: step {step} sends {:?} its zero {}",
+                    burst.to,
+                    burst.zeros
+                );
+                burst.last_zero_ns = Some(at_ns);
+            } else {
+                assert!(
+                    burst
+                        .last_zero_ns
+                        .is_some_and(|last_ns| at_ns - last_ns < STEP_NS),
+                    "the release burst's cadence: step {step} sends {:?} no zero, {:?} ns after \
+                     its last",
+                    burst.to,
+                    burst.last_zero_ns.map(|last_ns| at_ns - last_ns)
+                );
+            }
         }
         self.bursts.retain(|burst| !burst.done(at_ns));
 
-        let expected: Vec<(PeerInfo, PlanarTwist)> = streamed
-            .into_iter()
-            .chain(zeros.into_iter().map(|to| (to, PlanarTwist::ZERO)))
+        // A driving claim ends once its target asks nothing and no stream
+        // and no burst goes to a base of its robot; the stick wants each
+        // robot it claims, to drive while the claim waits, else to keep.
+        let streams = &self.streams;
+        let bursts = &self.bursts;
+        let bases = &self.bases;
+        let sending = |robot: &str| {
+            bases.iter().any(|base| {
+                base.robot == robot
+                    && (streams.iter().any(|stream| stream.to == base.pair)
+                        || bursts.iter().any(|burst| burst.to == base.pair))
+            })
+        };
+        self.claims
+            .retain(|robot, claim| *claim != ClaimSeen::Driving || asking(robot) || sending(robot));
+        let claimed: BTreeMap<String, Want> = self
+            .claims
+            .iter()
+            .map(|(robot, claim)| {
+                let want = match claim {
+                    ClaimSeen::Pending { .. } => Want::Drive,
+                    ClaimSeen::Driving => Want::Keep,
+                };
+                (robot.clone(), want)
+            })
             .collect();
-        for wanted_send in &expected {
-            let property = if wanted_send.1 == PlanarTwist::ZERO {
-                "the release burst"
-            } else {
-                "the stream's due times"
-            };
-            assert!(
-                sent.contains(wanted_send),
-                "{property}: step {step} does not send {wanted_send:?}: {sent:?}"
-            );
-        }
-        for send in sent {
-            assert!(
-                expected.contains(send),
-                "the stream's due times and the release burst: step {step} sends {send:?}, \
-                 which the rule does not: {expected:?}"
-            );
-        }
+        assert_eq!(
+            wanted_by_stick, &claimed,
+            "the claims: step {step} wants robots other than the rule's claims"
+        );
     }
 }
 

@@ -8,7 +8,9 @@ mod common;
 
 use std::time::{Duration, SystemTime};
 
-use common::{ALPHA, BUDGET, LEASE_NAME, Rig, directors_lease, start};
+use common::{
+    ALPHA, BUDGET, LEASE_NAME, Rig, TARGET_AT, directors_lease, next_pose, start, stream_targets,
+};
 use peppygen::fixtures::emitted_topics::robots::robots::MessageRobotsItemBase as OfferedBase;
 use peppygen::fixtures::harness::Harness;
 use peppygen::mock::deps::drive_targets::targets::Message as DriveTarget;
@@ -203,13 +205,8 @@ async fn a_deflection_takes_the_lease_stops_the_goal_streams_the_limit_and_rests
 -> peppygen::Result<()> {
     let (mut drive, fresh) = Drive::start(Vec::new(), |reason| reason.is_none()).await?;
     assert_eq!(
-        (
-            fresh.state.as_str(),
-            fresh.axes.len(),
-            fresh.mode,
-            fresh.count
-        ),
-        ("not_reporting", 0, None, 1)
+        (fresh.state.as_str(), fresh.axes.len(), fresh.mode),
+        ("not_reporting", 0, None)
     );
 
     let mut unreadable = states("following");
@@ -285,7 +282,7 @@ async fn a_take_that_another_lease_refuses_changes_the_count() -> peppygen::Resu
     drive.press(leased.count, 1.0).await?;
     let (refused, _) =
         offered_until(&mut drive.rig.harness, |base, _| base.count != leased.count).await?;
-    assert_eq!(refused.count, leased.count + 1);
+    assert_eq!(refused.count, leased.count.wrapping_add(1));
     assert_eq!(takes(&drive.rig), 1, "the refused take");
     assert!(reason.is_some_and(|why| why.contains("director_inst")));
 
@@ -298,8 +295,10 @@ async fn a_take_that_another_lease_refuses_changes_the_count() -> peppygen::Resu
 }
 
 /// AC2: a halt lets go of alpha and changes the count: the base it streamed
-/// to gets the burst, and robots gives the halt in alpha's reason; after the
-/// halt, a press on the new count takes alpha again.
+/// to gets the burst and no velocity after it, and robots gives the halt in
+/// alpha's reason; a press on the new count during the halt takes nothing
+/// and changes the count again; after the halt, a press on the newest count
+/// takes alpha again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_halt_changes_the_count_and_bursts_the_base() -> peppygen::Result<()> {
     let (mut drive, _) = Drive::start(Vec::new(), |reason| reason.is_none()).await?;
@@ -314,22 +313,30 @@ async fn a_halt_changes_the_count_and_bursts_the_base() -> peppygen::Result<()> 
         base.count != following.count
     })
     .await?;
-    assert_eq!(halted.count, following.count + 1);
+    assert_eq!(halted.count, following.count.wrapping_add(1));
     let reason = reason.expect("a halt gives alpha a reason");
     assert!(reason.contains("halted by operator_inst"), "{reason}");
-    drive.step(following.count, 1.0).await?;
-    let mut sent = drive.next_setpoint().await?;
-    while sent.linear_velocity != [0.0; 3] {
-        drive.step(following.count, 1.0).await?;
-        sent = drive.next_setpoint().await?;
+    // The clock stood still since the one setpoint of the press, so the
+    // next setpoint is the first zero of the burst, sent at the let-go.
+    assert_eq!(drive.next_setpoint().await?.linear_velocity, [0.0; 3]);
+
+    let takes_before = takes(&drive.rig);
+    drive.press(halted.count, 1.0).await?;
+    let (refused, _) =
+        offered_until(&mut drive.rig.harness, |base, _| base.count != halted.count).await?;
+    assert_eq!(refused.count, halted.count.wrapping_add(1));
+    assert_eq!(takes(&drive.rig), takes_before, "the halt refuses at once");
+    for _ in 1..BURST_ZEROS {
+        drive.step(halted.count, 1.0).await?;
+        assert_eq!(drive.next_setpoint().await?.linear_velocity, [0.0; 3]);
     }
 
     drive.rig.fleet.clear_halt();
     offered_until(&mut drive.rig.harness, |_, reason| reason.is_none()).await?;
-    let takes_before = takes(&drive.rig);
-    drive.press(halted.count, 1.0).await?;
+    drive.press(refused.count, 1.0).await?;
     until_the_node_holds_alpha(&drive.rig, true).await;
     assert_eq!(takes(&drive.rig), takes_before + 1);
+    assert_eq!(drive.next_setpoint().await?.linear_velocity, FULL_FORWARD);
     Ok(())
 }
 
@@ -348,11 +355,160 @@ async fn a_lease_the_node_loses_changes_the_count() -> peppygen::Result<()> {
     drive
         .rig
         .fleet
-        .end_lease_of_the_hands(ALPHA, "the stack was reset");
+        .end_lease_of_the_node(ALPHA, "the stack was reset");
     let (lost, _) = offered_until(&mut drive.rig.harness, |base, _| {
         base.count != following.count
     })
     .await?;
-    assert_eq!(lost.count, following.count + 1);
+    assert_eq!(lost.count, following.count.wrapping_add(1));
+    // The clock stood still since the one setpoint of the press, so the
+    // next setpoint is the first zero of the burst, sent at the let-go; the
+    // deflection held on the count before takes nothing and drives nothing.
+    assert_eq!(drive.next_setpoint().await?.linear_velocity, [0.0; 3]);
+    for _ in 1..BURST_ZEROS {
+        drive.step(following.count, 1.0).await?;
+        assert_eq!(drive.next_setpoint().await?.linear_velocity, [0.0; 3]);
+    }
+    assert_eq!(takes(&drive.rig), 1);
+    Ok(())
+}
+
+/// AC2: a hand and the stick drive alpha under one lease. The stick joins
+/// the hand that drives alpha at once, with no take and no stop of its own,
+/// and the lease stays while the stick drives once the hand let go; it goes
+/// back once the stick's burst ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stick_joins_a_hand_and_the_lease_goes_back_after_both() -> peppygen::Result<()> {
+    let (mut drive, _) = Drive::start(Vec::new(), |reason| reason.is_none()).await?;
+    drive.report().await?;
+    let (following, _) =
+        offered_until(&mut drive.rig.harness, |base, _| base.state == "following").await?;
+    let hand = stream_targets(drive.rig.surface.clone(), TARGET_AT);
+    assert_eq!(
+        next_pose(&mut drive.rig.arm.pose_setpoints).await?.position,
+        TARGET_AT
+    );
+
+    drive.press(following.count, 1.0).await?;
+    assert_eq!(drive.next_setpoint().await?.linear_velocity, FULL_FORWARD);
+    assert_eq!(takes(&drive.rig), 1, "the stick joins the hand's lease");
+    assert_eq!(drive.rig.stops.reasons(), [LEASE_NAME], "and stops nothing");
+
+    hand.send(()).expect("the surface streams");
+    for _ in 0..10 {
+        drive.step(following.count, 1.0).await?;
+        assert_eq!(drive.next_setpoint().await?.linear_velocity, FULL_FORWARD);
+    }
+    assert!(
+        !drive
+            .rig
+            .fleet
+            .calls()
+            .contains(&format!("release {ALPHA}")),
+        "the lease stays while the stick drives"
+    );
+
+    drive.press(following.count, 0.0).await?;
+    let mut zeros = vec![drive.next_setpoint().await?.linear_velocity];
+    while zeros.len() < BURST_ZEROS {
+        drive.step(following.count, 0.0).await?;
+        zeros.push(drive.next_setpoint().await?.linear_velocity);
+    }
+    assert_eq!(zeros, vec![[0.0; 3]; BURST_ZEROS]);
+    until_the_node_holds_alpha(&drive.rig, false).await;
+    assert_eq!(takes(&drive.rig), 1);
+    Ok(())
+}
+
+/// AC2: a hand joins the stick that drives alpha at once, with no take and
+/// no stop of its own, and the lease stays through the stick's burst while
+/// the hand drives; it goes back once the hand let go too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_joins_the_stick_and_the_lease_stays_through_the_sticks_burst()
+-> peppygen::Result<()> {
+    let (mut drive, _) = Drive::start(Vec::new(), |reason| reason.is_none()).await?;
+    drive.report().await?;
+    let (following, _) =
+        offered_until(&mut drive.rig.harness, |base, _| base.state == "following").await?;
+    drive.press(following.count, 1.0).await?;
+    assert_eq!(drive.next_setpoint().await?.linear_velocity, FULL_FORWARD);
+    until_the_node_holds_alpha(&drive.rig, true).await;
+
+    let hand = stream_targets(drive.rig.surface.clone(), TARGET_AT);
+    assert_eq!(
+        next_pose(&mut drive.rig.arm.pose_setpoints).await?.position,
+        TARGET_AT
+    );
+    assert_eq!(takes(&drive.rig), 1, "the hand joins the stick's lease");
+    assert_eq!(drive.rig.stops.reasons(), [LEASE_NAME], "and stops nothing");
+
+    drive.press(following.count, 0.0).await?;
+    let mut zeros = vec![drive.next_setpoint().await?.linear_velocity];
+    while zeros.len() < BURST_ZEROS {
+        drive.step(following.count, 0.0).await?;
+        zeros.push(drive.next_setpoint().await?.linear_velocity);
+    }
+    assert_eq!(zeros, vec![[0.0; 3]; BURST_ZEROS]);
+    assert_eq!(
+        next_pose(&mut drive.rig.arm.pose_setpoints).await?.position,
+        TARGET_AT
+    );
+    assert!(
+        !drive
+            .rig
+            .fleet
+            .calls()
+            .contains(&format!("release {ALPHA}")),
+        "the lease stays while the hand drives"
+    );
+
+    hand.send(()).expect("the surface streams");
+    until_the_node_holds_alpha(&drive.rig, false).await;
+    assert_eq!(takes(&drive.rig), 1);
+    Ok(())
+}
+
+/// Under another client's open lease, a hand that comes while the stick's
+/// burst alone goes to alpha joins as a hand joins with nothing driving the
+/// robot: it asks check_move and stops alpha before its first setpoint, as
+/// a grip of xr_commander joins beside no engaged grip
+/// (grip_world.py:1511-1523).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn under_an_open_lease_a_hand_beside_the_sticks_burst_checks_and_stops_first()
+-> peppygen::Result<()> {
+    let (mut drive, _) =
+        Drive::start(vec![directors_lease(true)], |reason| reason.is_none()).await?;
+    drive.report().await?;
+    let (following, _) =
+        offered_until(&mut drive.rig.harness, |base, _| base.state == "following").await?;
+    drive.press(following.count, 1.0).await?;
+    assert_eq!(drive.next_setpoint().await?.linear_velocity, FULL_FORWARD);
+    assert_eq!(drive.rig.stops.reasons(), [LEASE_NAME]);
+
+    // The rest starts the burst; the clock stands still, so the burst runs
+    // while the hand comes.
+    drive.press(following.count, 0.0).await?;
+    assert_eq!(drive.next_setpoint().await?.linear_velocity, [0.0; 3]);
+    let _hand = stream_targets(drive.rig.surface.clone(), TARGET_AT);
+    assert_eq!(
+        next_pose(&mut drive.rig.arm.pose_setpoints).await?.position,
+        TARGET_AT
+    );
+    assert_eq!(
+        drive.rig.stops.reasons(),
+        [LEASE_NAME, LEASE_NAME],
+        "the hand's join stopped alpha before its first setpoint"
+    );
+    let checks = drive
+        .rig
+        .fleet
+        .calls()
+        .iter()
+        .filter(|call| *call == &format!("check_move {ALPHA}"))
+        .count();
+    assert_eq!(
+        checks, 2,
+        "the stick's take and the hand's join each checked"
+    );
     Ok(())
 }

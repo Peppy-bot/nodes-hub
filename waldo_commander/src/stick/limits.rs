@@ -3,10 +3,9 @@
 //! base drives, and the velocity a deflection asks for within them. The
 //! other limits a drive_states gives are its follower's to keep.
 
+use control_core::deflection::Deflection;
 use control_core::twist::PlanarTwist;
 use peppygen::paired_topics::base::drive_states::{MessageAngularLimits, MessageLinearLimits};
-
-use super::deflection::Deflection;
 
 /// One axis of a base's motion, as drivable_robots names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -118,6 +118,11 @@ impl Streams {
         sent
     }
 
+    /// Whether `to` gets a stream, its burst left out.
+    pub fn streams_to(&self, to: &PeerInfo) -> bool {
+        self.streaming.iter().any(|streaming| streaming.to == *to)
+    }
+
     /// Whether `to` gets a stream or a burst.
     pub fn sends_to(&self, to: &PeerInfo) -> bool {
         self.streaming.iter().any(|streaming| streaming.to == *to)

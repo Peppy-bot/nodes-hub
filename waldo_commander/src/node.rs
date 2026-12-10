@@ -7,14 +7,18 @@
 //! targets name. The stick steps on the node's clock, read at each tick; a
 //! tick at which the clock gives no time steps the hands alone.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use control_core::deflection::Deflection;
 use control_core::fault::Fault;
 use control_core::geometry::Pose;
 use control_core::latched_log::LatchedLog;
+use control_core::node_clock::Timeline;
 use control_core::receiving;
 use control_core::twist::PlanarTwist;
 use peppygen::consumed_topics::{drive_targets, hand_targets};
@@ -31,7 +35,8 @@ use crate::claims::Claims;
 use crate::fleet::{self, Calls};
 use crate::leases::{Effect, Event, Leases, Want, with_want};
 use crate::robots::{Hand, PairedRobot, Slot, paired_robots};
-use crate::stick::{Count, Deflection, OfferedBase, Stick, Timeline};
+use crate::stick::bases::Count;
+use crate::stick::{OfferedBase, Stick};
 use crate::stream::Setpoints;
 use crate::targets::{self as parsing, Arrival, Fields, Opening};
 
@@ -190,11 +195,26 @@ async fn read_drive_states(
 }
 
 /// The node's clock in ns, none while it gives no time, as a simulation
-/// clock before its first tick.
-fn clock_ns() -> Option<i64> {
-    peppygen::clock::now_ns()
-        .ok()
-        .and_then(|now_ns| i64::try_from(now_ns).ok())
+/// clock before its first tick; a reading that fails for another cause is
+/// logged on `unreadable` and gives none.
+fn clock_ns(unreadable: &LatchedLog) -> Option<i64> {
+    let now_ns = match peppygen::clock::now_ns() {
+        Ok(now_ns) => now_ns,
+        Err(peppygen::Error::ClockNotReady) => return None,
+        Err(e) => {
+            unreadable.failure(e);
+            return None;
+        }
+    };
+    unreadable.success();
+    i64::try_from(now_ns).ok()
+}
+
+/// The seed of this life's counts: a random 64-bit number drawn at the
+/// node's start, so a target of an earlier life matches a count only by a
+/// 1-in-2^64 chance.
+fn count_seed() -> Count {
+    RandomState::new().hash_one(std::process::id())
 }
 
 /// The publishers of the four hand slots and the base slot.
@@ -222,6 +242,7 @@ struct DrainLogs {
     robots: LatchedLog,
     drive_states: LatchedLog,
     base_sends: LatchedLog,
+    clock: LatchedLog,
 }
 
 impl DrainLogs {
@@ -232,6 +253,7 @@ impl DrainLogs {
             robots: LatchedLog::warn(format!("{NODE}: publishing the robots it drives")),
             drive_states: LatchedLog::warn(format!("{NODE}: reading drive_states")),
             base_sends: LatchedLog::warn(format!("{NODE}: sending drive_setpoints")),
+            clock: LatchedLog::warn(format!("{NODE}: reading the node's clock")),
         }
     }
 }
@@ -253,8 +275,9 @@ async fn drain(
     let calls = Calls::new(Arc::clone(&runner), fleet_events);
     let mut leases = Leases::new(fleet::holder(&runner));
     let mut claims = Claims::default();
-    let mut stick = Stick::default();
+    let mut stick = Stick::seeded(count_seed());
     let mut timeline = Timeline::default();
+    let mut paired_now: Vec<PairedRobot> = Vec::new();
     let mut measured: HashMap<PeerInfo, Pose> = HashMap::new();
     let mut offered: Option<Vec<Offered>> = None;
     let logs = DrainLogs::new();
@@ -267,16 +290,13 @@ async fn drain(
             () = token.cancelled() => return Ok(()),
             _ = ticks.tick() => {}
         }
-        let paired_now = match paired(&runner) {
+        match paired(&runner) {
             Ok(robots) => {
                 logs.pairs.success();
-                robots
+                paired_now = robots;
             }
-            Err(e) => {
-                logs.pairs.failure(e);
-                continue;
-            }
-        };
+            Err(e) => logs.pairs.failure(e),
+        }
         match drive_setpoints::peers(&runner) {
             Ok(members) => {
                 logs.base_pairs.success();
@@ -284,7 +304,7 @@ async fn drain(
             }
             Err(e) => logs.base_pairs.failure(e),
         }
-        let stick_now_ns = timeline.at(clock_ns());
+        let stick_now_ns = timeline.at(clock_ns(&logs.clock));
         while let Ok(arrival) = stick_arrivals.try_recv() {
             if let Some(now_ns) = stick_now_ns {
                 take_stick_arrival(&mut stick, &logs, arrival, now_ns);
@@ -403,12 +423,12 @@ fn step(leases: &mut Leases, claims: &mut Claims, stick: &mut Stick, calls: &Cal
             Effect::Refuse { robot, why } => {
                 tracing::info!("{NODE}: does not drive {robot}: {why}");
                 claims.refuse(&robot, &why, &leases.view(&robot));
-                stick.refuse(&robot);
+                stick.refuse(&robot, &why);
             }
             Effect::LetGo { robot, why } => {
                 tracing::info!("{NODE}: lets go of {robot}: {why}");
                 claims.let_go(&robot, &why, &leases.view(&robot));
-                stick.let_go(&robot);
+                stick.let_go(&robot, &why);
             }
         }
     }
@@ -419,8 +439,8 @@ fn step(leases: &mut Leases, claims: &mut Claims, stick: &mut Stick, calls: &Cal
 /// with the hands whose arm slot it holds a pair in, its base at
 /// `stick_now_ns` while the stick's slot holds one and the clock gives a
 /// time, and why it cannot be driven now: the fleet's reason, else that a
-/// hand's claim on it stood down, with what the operator does to drive
-/// again.
+/// hand's claim on it stood down, else why the stick could not drive it,
+/// each with what the operator does to drive again.
 fn offer(
     paired_now: &[PairedRobot],
     stick: &Stick,
@@ -445,7 +465,10 @@ fn offer(
             name: name.to_owned(),
             hands,
             base: stick_now_ns.and_then(|now_ns| stick.offered(name, now_ns)),
-            reason: leases.reason(name).or_else(|| claims.reason(name)),
+            reason: leases
+                .reason(name)
+                .or_else(|| claims.reason(name))
+                .or_else(|| stick.reason(name)),
         })
         .collect()
 }

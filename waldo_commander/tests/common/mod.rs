@@ -1,5 +1,5 @@
 //! The rig the harness tests drive: waldo_commander with one surface of the
-//! hands and one of the drive controls, one robot, alpha, whose backbone
+//! hands and one of the stick, one robot, alpha, whose backbone
 //! pairs into its left arm, left gripper and base slots and serves its robot
 //! stop, a fleet that a test scripts on the fleet
 //! mock of the harness, and alpha's stop on its robot_stop mock. The
@@ -337,16 +337,16 @@ pub struct ScriptedFleet {
     state: watch::Sender<FleetState>,
     calls: Arc<Mutex<Vec<String>>>,
     lease_ends: mpsc::UnboundedSender<fleet::lease::FeedbackMessage>,
-    hands: String,
+    node: String,
 }
 
 impl ScriptedFleet {
-    /// Serves `mock` for a stack on `core_node`, whose node is `hands`, its
+    /// Serves `mock` for a stack on `core_node`, whose node is `node`, its
     /// listing at the first revision holding `robots` and `leases`.
     pub fn serve(
         mock: fleet::Mock,
         core_node: &str,
-        hands: &str,
+        node: &str,
         robots: Vec<String>,
         leases: Vec<Lease>,
     ) -> ScriptedFleet {
@@ -366,14 +366,14 @@ impl ScriptedFleet {
             ..
         } = mock;
         {
-            let (state, calls, hands) = (state.clone(), calls.clone(), hands.to_owned());
+            let (state, calls, node) = (state.clone(), calls.clone(), node.to_owned());
             tokio::spawn(async move {
                 while let Ok((request, responder)) = take.next_request(IDLE).await {
                     calls
                         .lock()
                         .unwrap()
                         .push(format!("take {} {}", request.robot, request.name));
-                    let refusal = take_refusal(&state.borrow(), &request.robot, &hands);
+                    let refusal = take_refusal(&state.borrow(), &request.robot, &node);
                     if let Some((kind, message)) = refusal {
                         let _ = responder.respond_failure(kind, message).await;
                         continue;
@@ -382,7 +382,7 @@ impl ScriptedFleet {
                         state.leases.retain(|lease| lease.robot != request.robot);
                         state.leases.push(Lease {
                             robot: request.robot.clone(),
-                            holder: hands.clone(),
+                            holder: node.clone(),
                             name: request.name.clone(),
                             open: false,
                         });
@@ -392,7 +392,7 @@ impl ScriptedFleet {
             });
         }
         {
-            let (state, calls, hands) = (state.clone(), calls.clone(), hands.to_owned());
+            let (state, calls, node) = (state.clone(), calls.clone(), node.to_owned());
             tokio::spawn(async move {
                 while let Ok((request, responder)) = release.next_request(IDLE).await {
                     calls
@@ -402,19 +402,19 @@ impl ScriptedFleet {
                     change(&state, |state| {
                         state
                             .leases
-                            .retain(|lease| lease.robot != request.robot || lease.holder != hands)
+                            .retain(|lease| lease.robot != request.robot || lease.holder != node)
                     });
                     let _ = responder.respond().await;
                 }
             });
         }
         {
-            let (state, calls, hands) = (state.clone(), calls.clone(), hands.to_owned());
+            let (state, calls, node) = (state.clone(), calls.clone(), node.to_owned());
             tokio::spawn(async move {
                 while let Ok((request, responder)) = check_move.next_request(IDLE).await {
                     let robot = request.robot.unwrap_or_default();
                     calls.lock().unwrap().push(format!("check_move {robot}"));
-                    let answer = move_check(&state.borrow(), &robot, &hands);
+                    let answer = move_check(&state.borrow(), &robot, &node);
                     let _ = responder.respond(answer).await;
                 }
             });
@@ -470,7 +470,7 @@ impl ScriptedFleet {
             state,
             calls,
             lease_ends,
-            hands: hands.to_owned(),
+            node: node.to_owned(),
         }
     }
 
@@ -493,7 +493,7 @@ impl ScriptedFleet {
             ended = state
                 .leases
                 .drain(..)
-                .filter(|lease| lease.holder == self.hands)
+                .filter(|lease| lease.holder == self.node)
                 .map(|lease| lease.robot)
                 .collect();
         });
@@ -509,11 +509,11 @@ impl ScriptedFleet {
 
     /// Ends the node's lease of `robot` for `cause`, as a stack reset does,
     /// and the `lease` goal gives its end.
-    pub fn end_lease_of_the_hands(&self, robot: &str, cause: &str) {
+    pub fn end_lease_of_the_node(&self, robot: &str, cause: &str) {
         self.change(|state| {
             state
                 .leases
-                .retain(|lease| lease.robot != robot || lease.holder != self.hands)
+                .retain(|lease| lease.robot != robot || lease.holder != self.node)
         });
         self.give_lease_end(robot, cause);
     }
@@ -539,19 +539,17 @@ impl ScriptedFleet {
     }
 }
 
-/// Why the daemon refuses a take of `robot` by the node `hands` in `state`:
+/// Why the daemon refuses a take of `robot` by the node `node` in `state`:
 /// a halt, or the lease of another client.
 fn take_refusal(
     state: &FleetState,
     robot: &str,
-    hands: &str,
+    node: &str,
 ) -> Option<(fleet::take::FailureKind, String)> {
     if state.halted_by.is_some() {
         return Some((fleet::take::FailureKind::Halted, HALTED.to_owned()));
     }
-    let lease = state
-        .lease_of(robot)
-        .filter(|lease| lease.holder != hands)?;
+    let lease = state.lease_of(robot).filter(|lease| lease.holder != node)?;
     Some((
         fleet::take::FailureKind::Leased,
         format!(
@@ -561,11 +559,11 @@ fn take_refusal(
     ))
 }
 
-/// The answer to the node `hands`, a lease holder, of whether it may move
+/// The answer to the node `node`, a lease holder, of whether it may move
 /// `robot` in `state`: never during a halt; on a robot whose lease is open,
 /// or that it leases; and on no other robot, leased by another client or
 /// with no lease.
-fn move_check(state: &FleetState, robot: &str, hands: &str) -> fleet::check_move::ResponseData {
+fn move_check(state: &FleetState, robot: &str, node: &str) -> fleet::check_move::ResponseData {
     let refusal = |failure_kind: &str, message: String| {
         Some(check_move::ResponseDataRefusal {
             failure_kind: failure_kind.to_owned(),
@@ -574,7 +572,7 @@ fn move_check(state: &FleetState, robot: &str, hands: &str) -> fleet::check_move
     };
     let refused = match (&state.halted_by, state.lease_of(robot)) {
         (Some(by), _) => refusal("halted", format!("the stack is halted by {by}")),
-        (None, Some(lease)) if lease.open || lease.holder == hands => None,
+        (None, Some(lease)) if lease.open || lease.holder == node => None,
         (None, Some(lease)) => refusal(
             "leased",
             format!(
@@ -584,7 +582,7 @@ fn move_check(state: &FleetState, robot: &str, hands: &str) -> fleet::check_move
         ),
         (None, None) => refusal(
             "not_leased",
-            format!("{hands} holds no lease of `{robot}`; take it first"),
+            format!("{node} holds no lease of `{robot}`; take it first"),
         ),
     };
     fleet::check_move::ResponseData::new(refused, state.revision)

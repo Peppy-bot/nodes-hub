@@ -1,11 +1,11 @@
 # waldo_commander
 
-The teleoperation leader of an operator's tracked hands and drive controls,
-one per stack, for any robot. It opens no device and serves no page: the
-surface that tracks the hands, such as Waldo's hand panel, publishes each
-driving hand's target on `hand_targets`, the surface that holds the drive
-controls, such as Waldo's drive panel, publishes each base's deflection on
-`drive_targets`, and waldo_commander leads the robot that target names.
+The teleoperation leader of an operator's tracked hands and stick, one per
+stack, for any robot. It opens no device and serves no page: the surface that
+tracks the hands, such as Waldo's hand panel, publishes each driving hand's
+target on `hand_targets`, the surface that holds the stick, such as Waldo's
+drive panel, publishes each base's deflection on `drive_targets`, and
+waldo_commander leads the robot that target names.
 
 - **Targets in.** Each target names the robot, the hand (`left` or `right`),
   the pose of the arm's grasp point in the robot frame as it stands, and the
@@ -72,18 +72,23 @@ controls, such as Waldo's drive panel, publishes each base's deflection on
 - **The stick's lease.** The first target of a base the node does not drive
   yet that asks a twist other than zero on the base's count takes the
   robot's lease as a hand's first target does, and stops the robot through
-  `robot_stop`, before the first setpoint; a stick that comes to a robot the
-  hands drive joins at once, as a second hand does. The lease goes back once
+  `robot_stop`, before the first setpoint; a stick that comes to a robot a
+  hand drives now joins at once, as a second hand does, and a hand that comes
+  to a robot the stick streams to now joins at once too (the stick's release
+  burst drives nothing). The lease goes back once
   neither the hands nor the stick drive the robot and every release burst on
   it ended. The count of a base changes each time its pair changes, at each
   let-go of its robot (a halt and a lost lease among them), and at a take
   that is refused while the stick waits on the robot, so a control held
   through it drives again only from a new press. The node keeps each count
-  by the robot's name for its life, so a base that pairs again carries a
-  count it never carried.
-- **Robots offered.** The node publishes the robots paired into its arm slots,
-  then those paired into its base slot alone, on `drivable_robots`, each by the copy its backbone runs in (or the
-  backbone's instance id outside any copy, as xr_commander names robots) with
+  by the robot's name for its life, so a base that pairs again carries a new
+  count. A restarted node starts its counts from a new random 64-bit seed, so
+  a target sent before the restart matches a base's count only by a
+  1-in-2^64 chance.
+- **Robots offered.** The node publishes the robots paired into its arm
+  slots, then those paired into its base slot alone, on `drivable_robots`,
+  each by the copy its backbone runs in (or the backbone's instance id
+  outside any copy, as xr_commander names robots) with
   the hands whose arm slot it holds a pair in (none for a robot with no arm
   paired), its `base` while the base slot holds one (the axes it drives, its
   mode, its count, and its state: `unreadable` with the reason,
@@ -95,7 +100,10 @@ controls, such as Waldo's drive panel, publishes each base's deflection on
   that client releases it or opens it for a take-over); else, while a hand's
   targets count for nothing, `take the left hand out of view, then bring it
   back` (or the right), after the cause that stopped the hand while it still
-  holds. It is absent while they can. The topic retains the newest list, so
+  holds; else, after the stick's take was refused or its lease ended for
+  another cause (a stop that failed, a daemon that did not answer), that
+  cause and `press a control again to drive the base`, until a press on the
+  new count. It is absent while they can. The topic retains the newest list, so
   the surface offers these robots alone.
 
 ## Launching it
@@ -112,8 +120,8 @@ peppy stack launch simulation_mcp --with waldo_commander --join openarm_sim:alph
 ```
 
 Each deploys `waldo_commander_inst`, links Waldo's hand panel and drive panel
-to it, pairs the pose and gripper leader slots of each robot's backbone into
-it, and the `leader_base` slot of each base that runs no navigator, binds
+to it, pairs the pose and gripper leader slots of each robot's backbone and
+the `leader_base` slot of each base that runs no navigator into it, binds
 each robot's `robot_stop` to it, and scopes its fleet target to `changes` and
 `lease`. An OpenArm's own commander gives way to it with
 `alpha.robot_commander=none`; the SO-101 copies of so101_simulation and the

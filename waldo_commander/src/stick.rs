@@ -1,10 +1,11 @@
 //! The stick: how waldo_commander leads each robot's mobile base from the
-//! drive controls of the operator's surface. It keeps the newest target of
+//! stick of the operator's surface. It keeps the newest target of
 //! each robot, the bases paired into the `base` slot with their counts
 //! (`bases`), the streams toward them (`stream`), and its claim on each
 //! robot, which the robot's leases admit, refuse or let go of, as a hand's
-//! claim is. Every time is on the node's clock (`timeline`, ns): an arrival
-//! counts from the step that reads it, never by a message's timestamp.
+//! claim is. Every time is on the node's clock (control_core's `Timeline`,
+//! ns): an arrival counts from the step that reads it, never by a message's
+//! timestamp.
 //!
 //! A target on its base's count whose deflection asks the base for a twist
 //! other than zero, under the base's newest limits, claims the robot: the
@@ -13,31 +14,30 @@
 //! the base follows and its target asks, and ends once its target asks
 //! nothing and its release burst ran out. Each refusal and each let-go of
 //! the robot changes the base's count, so a control held through it drives
-//! again only from a new press.
+//! again only from a new press; the stick keeps the cause until that press.
+//! A restarted node starts its counts from a new random 64-bit seed, so a
+//! target sent before the restart matches a base's count only by a
+//! 1-in-2^64 chance.
 
-mod bases;
-mod deflection;
+pub(crate) mod bases;
 mod limits;
 mod stream;
 #[cfg(test)]
 mod testing;
-mod timeline;
 #[cfg(test)]
 mod trace_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use control_core::deflection::Deflection;
 use control_core::stream_window::StreamWindow;
 use control_core::twist::PlanarTwist;
 use peppygen::paired_topics::base::drive_states;
 use peppygen::{PeerInfo, PeerMember};
 
-use bases::{Base, Bases};
-pub use bases::{BaseState, Count};
-pub use deflection::Deflection;
-pub use limits::Axis;
+use bases::{Base, BaseState, Bases, Count};
+use limits::Axis;
 use stream::Streams;
-pub use timeline::Timeline;
 
 use crate::leases::Want;
 
@@ -76,15 +76,31 @@ pub struct OfferedBase {
     pub state: BaseState,
 }
 
+/// What the operator does to drive a base again once the stick could not
+/// drive it: the count changed, so the panel rested every control.
+const TO_DRIVE_AGAIN: &str = "press a control again to drive the base";
+
 #[derive(Debug, Default)]
 pub struct Stick {
     bases: Bases,
     targets: Vec<Target>,
     streams: Streams,
     claims: BTreeMap<String, Claim>,
+    /// Why the stick could not drive each robot, kept from a refusal or a
+    /// let-go until a target on the robot's new count claims it again.
+    causes: BTreeMap<String, String>,
 }
 
 impl Stick {
+    /// The stick of a node whose counts start from `seed`, a number the node
+    /// draws at its start.
+    pub fn seeded(seed: Count) -> Self {
+        Self {
+            bases: Bases::seeded(seed),
+            ..Self::default()
+        }
+    }
+
     /// Follows the slot's pairs ([`Bases::follow_pairs`]).
     pub fn follow_pairs(&mut self, members: &[PeerMember]) {
         self.bases.follow_pairs(members);
@@ -152,9 +168,10 @@ impl Stick {
             .map(|(base, _)| base.robot().to_owned())
             .collect();
         for robot in &asking {
-            self.claims
-                .entry(robot.clone())
-                .or_insert(Claim::Pending { admitted: false });
+            self.claims.entry(robot.clone()).or_insert_with(|| {
+                self.causes.remove(robot);
+                Claim::Pending { admitted: false }
+            });
         }
         self.claims.retain(|robot, claim| match claim {
             Claim::Pending { .. } => asking.contains(robot),
@@ -197,21 +214,34 @@ impl Stick {
         }
     }
 
-    /// The leases refused what waits to drive `robot`: a pending claim on it
-    /// ends, and its base's count changes. A driving claim stays.
-    pub fn refuse(&mut self, robot: &str) {
+    /// The leases refused what waits to drive `robot`, for the cause `why`:
+    /// a pending claim on it ends, its base's count changes, and the stick
+    /// keeps the cause. A driving claim stays.
+    pub fn refuse(&mut self, robot: &str, why: &str) {
         if !matches!(self.claims.get(robot), Some(Claim::Pending { .. })) {
             return;
         }
         self.claims.remove(robot);
         self.bases.change_count(robot);
+        self.causes.insert(robot.to_owned(), why.to_owned());
     }
 
-    /// The leases let go of `robot`: the claim on it ends, and its base's
-    /// count changes. A base that got the stream gets its burst.
-    pub fn let_go(&mut self, robot: &str) {
-        self.claims.remove(robot);
+    /// The leases let go of `robot`, for the cause `why`: the claim on it
+    /// ends, its base's count changes, and the stick keeps the cause of a
+    /// claim it ended. A base that got the stream gets its burst.
+    pub fn let_go(&mut self, robot: &str, why: &str) {
+        if self.claims.remove(robot).is_some() {
+            self.causes.insert(robot.to_owned(), why.to_owned());
+        }
         self.bases.change_count(robot);
+    }
+
+    /// Why the stick could not drive `robot`, with what the operator does to
+    /// drive it again, until a target on its new count claims it.
+    pub fn reason(&self, robot: &str) -> Option<String> {
+        self.causes
+            .get(robot)
+            .map(|why| format!("{why}; {TO_DRIVE_AGAIN}"))
     }
 
     /// The robots the stick claims, each to drive while its claim waits,
@@ -229,9 +259,14 @@ impl Stick {
             .collect()
     }
 
-    /// Whether the stick leads `robot`'s base.
+    /// Whether the stick drives `robot` now: a stream, not a release burst,
+    /// goes to one of its bases, as an engaged grip of xr_commander drives
+    /// its robot (grip_world.py:1511-1523).
     pub fn drives(&self, robot: &str) -> bool {
-        self.claims.get(robot) == Some(&Claim::Driving)
+        self.bases
+            .listed()
+            .iter()
+            .any(|base| base.robot() == robot && self.streams.streams_to(base.pair()))
     }
 
     /// The robots of the slot's bases, in the slot's order, each once.
@@ -628,10 +663,29 @@ mod tests {
         assert!(!rig.stick.drives("alpha"));
         rig.stick.admit("alpha");
         assert_eq!(rig.run(200), [], "nothing while the goal holds the base");
-        assert!(rig.stick.drives("alpha"));
+        assert!(!rig.stick.drives("alpha"), "admitted, and nothing streams");
         assert_eq!(rig.stick.wanted(), wants("alpha", Want::Keep));
         rig.says("alpha", FollowState::Following);
         assert_eq!(rig.run(50)[0].axes, [0.5, 0.0, 0.0]);
+        assert!(rig.stick.drives("alpha"));
+    }
+
+    // The stick drives a robot while a stream goes to its base, and not
+    // while the release burst alone goes there.
+    #[test]
+    fn the_stick_drives_a_robot_while_it_streams_and_not_through_its_burst() {
+        let mut rig = Rig::differential(&["alpha"]);
+        rig.hold("alpha", 1.0, 0.0, 0.0);
+        rig.run(100);
+        assert!(rig.stick.drives("alpha"));
+        rig.hold("alpha", 0.0, 0.0, 0.0);
+        assert!(!rig.run(50).is_empty(), "the burst runs");
+        assert!(!rig.stick.drives("alpha"), "a burst drives nothing");
+        assert_eq!(
+            rig.stick.wanted(),
+            wants("alpha", Want::Keep),
+            "the claim keeps the robot through the burst"
+        );
     }
 
     // A pending claim whose target rests before the leases admit it ends
@@ -657,14 +711,20 @@ mod tests {
         let before = rig.count_of("alpha");
         rig.hold("alpha", 1.0, 0.0, 0.0);
         rig.run(100);
-        rig.stick.refuse("alpha");
+        rig.stick.refuse("alpha", "stop failed: the base is busy");
         assert_eq!(rig.count_of("alpha"), before + 1);
         assert_eq!(rig.stick.wanted(), BTreeMap::new());
         rig.granted = true;
         assert_eq!(rig.run(500), [], "the held target carries the count before");
         assert_eq!(rig.stick.wanted(), BTreeMap::new());
+        assert_eq!(
+            rig.stick.reason("alpha").as_deref(),
+            Some("stop failed: the base is busy; press a control again to drive the base"),
+            "the cause stands until a new press"
+        );
         rig.hold("alpha", 1.0, 0.0, 0.0);
         assert_eq!(rig.run(50)[0].axes, [0.5, 0.0, 0.0]);
+        assert_eq!(rig.stick.reason("alpha"), None, "the new press claims it");
     }
 
     // A refusal while the stick drives the robot, which a failed join of a
@@ -675,9 +735,10 @@ mod tests {
         let count = rig.count_of("alpha");
         rig.hold("alpha", 1.0, 0.0, 0.0);
         rig.run(100);
-        rig.stick.refuse("alpha");
+        rig.stick.refuse("alpha", "stop failed: the arm is busy");
         assert!(rig.stick.drives("alpha"));
         assert_eq!(rig.count_of("alpha"), count);
+        assert_eq!(rig.stick.reason("alpha"), None);
         assert_eq!(axes(&rig.run(100)), vec![[0.5, 0.0, 0.0]; 2]);
     }
 
@@ -689,9 +750,14 @@ mod tests {
         let before = rig.count_of("alpha");
         rig.hold("alpha", 1.0, 0.0, 0.0);
         rig.run(200);
-        rig.stick.let_go("alpha");
+        rig.stick.let_go("alpha", "the stack is halted");
         assert_eq!(rig.count_of("alpha"), before + 1);
         assert_eq!(rig.stick.wanted(), BTreeMap::new());
+        assert!(
+            rig.stick
+                .reason("alpha")
+                .is_some_and(|why| why.starts_with("the stack is halted; "))
+        );
         assert_burst(&rig.run(1_000), "alpha");
         assert_eq!(
             rig.stick.wanted(),
@@ -757,16 +823,17 @@ mod tests {
         );
         assert_eq!(rig.stick.offered("charlie", now_ns), None);
 
-        let mut fresh = Stick::default();
+        let mut fresh = Stick::seeded(41);
         fresh.follow_pairs(&[member("delta")]);
         assert_eq!(
             fresh.offered("delta", 0),
             Some(OfferedBase {
                 axes: Vec::new(),
                 mode: None,
-                count: 1,
+                count: 42,
                 state: BaseState::NotReporting,
-            })
+            }),
+            "the count starts from the seed"
         );
     }
 }
