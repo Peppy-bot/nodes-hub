@@ -26,6 +26,7 @@ use common::{
     assert_burst_after, directors_lease, next_pose, offered_with, positions_until, start,
     stream_measured, stream_targets, take_of_alpha,
 };
+use control_core::halt::halt_reason;
 use peppylib::testing::HarnessClock;
 use tokio::time::timeout;
 
@@ -168,8 +169,8 @@ async fn a_halt_lets_go_of_the_hand_and_after_its_clear_the_hand_drives_from_its
 
     let before_the_halt = fleet.calls().len();
     fleet.halt("mcp_inst");
-    let halted = "the stack is halted by mcp_inst until peppy fleet clear-halt";
-    offered_with(&mut harness, Some(halted)).await?;
+    let halted = halt_reason("mcp_inst");
+    offered_with(&mut harness, Some(&halted)).await?;
     fleet.clear_halt();
     offered_with(&mut harness, Some(TAKE_THE_LEFT_HAND_OUT)).await?;
     streaming.send(()).expect("the surface streams");
