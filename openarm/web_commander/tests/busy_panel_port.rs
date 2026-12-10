@@ -86,11 +86,12 @@ async fn a_held_panel_port_moves_the_panel_and_the_log_says_where() -> peppygen:
 
     // The launch names the held port. Booting at all is the first assertion:
     // the node binds during setup, so a port it cannot take would refuse here.
-    let (harness, _mocks) = helpers::start(Config {
+    let (harness, mocks) = helpers::start(Config {
         parameters: Some(helpers::test_parameters(taken.port())),
         ..Config::default()
     })
     .await?;
+    let _fleet = helpers::fleet::ScriptedFleet::serve(mocks.deps.fleet);
 
     let bound = await_announcement(harness.node_runner()).await;
     let log = capture.text();

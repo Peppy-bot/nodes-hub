@@ -1,0 +1,60 @@
+//! The halt of the stack on the panel's status line, over the panel's
+//! WebSocket: the line shows the halt above the status while the stack is
+//! halted, the reason the backbone has no fleet listing while the panel's
+//! follow of the fleet is lost, and nothing more once the stack is clear and
+//! the panel follows the fleet again.
+//!
+//! One booting test per binary: `limits::init_limits` is once-per-process.
+
+mod helpers;
+
+use std::time::Duration;
+
+use control_core::halt::{NO_LISTING_REASON, halt_reason};
+use peppygen::fixtures::harness::Config;
+
+const PANEL_PORT: u16 = 18639;
+
+/// How long a test waits for the status line it expects.
+const BUDGET: Duration = Duration::from_secs(20);
+
+/// The status of a panel nothing has happened on.
+const READY: &str = "ready";
+
+/// The client that halts the stack.
+const BY: &str = "mcp_inst";
+
+/// Reads snapshots until the status line reads `line`.
+async fn status_until(ws: &mut helpers::WsClient, what: &str, line: &str) {
+    ws.snapshot_until(BUDGET, what, |s| s["status"] == line)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_line_shows_the_halt_while_the_stack_is_halted() -> peppygen::Result<()> {
+    let (harness, mocks) = helpers::start(Config {
+        parameters: Some(helpers::test_parameters(PANEL_PORT)),
+        ..Config::default()
+    })
+    .await?;
+    let fleet = helpers::fleet::ScriptedFleet::serve(mocks.deps.fleet);
+    let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
+    let halted = format!("{}\n{READY}", halt_reason(BY));
+    let no_listing = format!("{NO_LISTING_REASON}\n{READY}");
+
+    status_until(&mut ws, "the clear listing", READY).await;
+    fleet.halt(BY);
+    status_until(&mut ws, "the halt", &halted).await;
+    fleet.clear_halt();
+    status_until(&mut ws, "the clear", READY).await;
+
+    fleet.end_the_follow();
+    status_until(&mut ws, "the lost follow", &no_listing).await;
+    fleet.halt(BY);
+    fleet.list_again();
+    status_until(&mut ws, "the halted listing of the next follow", &halted).await;
+    fleet.clear_halt();
+    status_until(&mut ws, "the clear of the next follow", READY).await;
+
+    harness.shutdown().await
+}

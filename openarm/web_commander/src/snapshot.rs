@@ -303,7 +303,7 @@ impl Snapshot {
             health,
             alerts: alert_views(s, now),
             alerts_bound: s.alerts_bound,
-            status: s.status.clone(),
+            status: s.status_line(),
         }
     }
 }

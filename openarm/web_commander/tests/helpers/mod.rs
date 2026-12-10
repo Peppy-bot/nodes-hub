@@ -1,7 +1,8 @@
 //! Shared plumbing for the integration tests: launch parameters, the node's
-//! boot with its robot's initializer answering, and a minimal WebSocket
-//! client for the commander's real operator surface (the HTTP+WS panel). No
-//! WS client crate is in the node's dependency set, so this speaks
+//! boot with its robot's initializer answering, the fleet each test serves on
+//! the fleet mock (the stack clear unless the test halts it), and a minimal
+//! WebSocket client for the commander's real operator surface (the HTTP+WS
+//! panel). No WS client crate is in the node's dependency set, so this speaks
 //! just enough RFC 6455 for the panel's unfragmented text frames.
 //!
 //! NOTE: each test binary boots the node at most once. `limits::init_limits`
@@ -9,6 +10,8 @@
 //! the same binary would panic; every tests/*.rs file therefore holds exactly
 //! one booting test.
 #![allow(dead_code)]
+
+pub mod fleet;
 
 use std::time::Duration;
 

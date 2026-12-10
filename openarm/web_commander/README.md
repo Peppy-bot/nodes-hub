@@ -64,6 +64,18 @@ and the models of the panel's shape. The UI won't let you ask for an
 angle the arm can't physically reach, and closing the page drops every deadman
 and stops any playing gesture.
 
+The status line shows the halt of the stack. The panel follows the fleet
+listing on its `fleet` target, robot_leases' `changes`, and while the stack is
+halted it shows `the stack is halted by <client> until peppy fleet clear-halt`
+on a line of its own above the status. The backbone holds the robot while the
+stack is halted: it ignores the panel's streamed setpoints and refuses each
+move with `halted`, which the status line shows as the move's failure. After
+`peppy fleet clear-halt` the halt line goes and the arms follow the panel
+again. While the panel has no fleet listing, from its start until the daemon
+answers and after it loses the follow until the daemon answers again, the line
+above the status says `the backbone has no fleet listing: it holds the robot
+until the daemon answers`.
+
 ## Build
 
 ```sh
@@ -87,8 +99,9 @@ must be linked at start: the `robot_identity` slot to the robot's initializer,
 the `limb_motion` and `collision_status` slots to the backbone instance (the
 discrete moves and the proximity feed), and each per-arm
 state slot to that arm's or gripper's instance (sim followers here, the
-drivers on real hardware). The required parameters have no defaults, so they
-are supplied too:
+drivers on real hardware). The `fleet` target takes no link: the daemon binds
+it to itself. The required parameters have no defaults, so they are supplied
+too:
 
 ```sh
 peppy node run openarm_web_commander:v1 \
@@ -129,6 +142,11 @@ hide it.
 **The page loads but nothing moves**
 Backbone isn't up or isn't healthy. Check `peppy stack list`, then
 `peppy node info openarm_backbone:v1`.
+
+**The status line says the stack is halted**
+A client halted the stack (`peppy fleet halt` is one), and the line names it.
+The backbone holds the arms until `peppy fleet clear-halt`; `peppy fleet list`
+shows the halt.
 
 **The status line says a move or gesture is still in flight**
 Each arm takes one discrete move at a time and one gesture plays at a time; wait

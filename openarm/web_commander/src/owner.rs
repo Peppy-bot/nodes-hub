@@ -3,8 +3,9 @@
 //!
 //!   - the WS server sends operator input as `UiMsg` (a wire `Command` or a
 //!     disconnect) on the command channel;
-//!   - the state streams (arm/gripper/collision/motor health/alerts) and the
-//!     discrete goal tasks send measured state and goal outcomes as `Feedback`;
+//!   - the state streams (arm/gripper/collision/motor health/alerts), the
+//!     follow of the fleet's changes and the discrete goal tasks send measured
+//!     state, the halt of the stack and goal outcomes as `Feedback`;
 //!   - the owner publishes the browser snapshot (pre-serialized) and the per-tick
 //!     `CommandFrame` (the setpoints to stream) on two watch channels.
 //!
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use control_core::geometry::Pose;
+use control_core::halt::HaltState;
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
 use peppygen::NodeRunner;
 use peppylib::runtime::CancellationToken;
@@ -52,9 +54,9 @@ pub enum UiMsg {
     Disconnect,
 }
 
-/// State reported back to the owner from the always-on streams and the discrete goal
-/// tasks. The owner is the only writer, so these are the sole way measured state and
-/// goal outcomes reach `UiState`.
+/// State reported back to the owner from the always-on streams, the follow of the
+/// fleet's changes and the discrete goal tasks. The owner is the only writer, so these
+/// are the sole way measured state, the halt and goal outcomes reach `UiState`.
 pub enum Feedback {
     ArmMeasured {
         arm: ArmId,
@@ -106,6 +108,9 @@ pub enum Feedback {
     SessionFinished {
         summary: String,
     },
+    /// The halt of the stack after a feedback of the fleet's changes, or
+    /// after an end of their follow.
+    Halt(HaltState),
 }
 
 /// A discrete arm move, resolved to what the goal task needs. A move that preempts an
@@ -702,6 +707,9 @@ impl Owner {
             Feedback::SessionFinished { summary } => {
                 self.state.recorder.finishing = false;
                 self.state.set_status(summary);
+            }
+            Feedback::Halt(halt) => {
+                self.state.halt = halt;
             }
         }
     }

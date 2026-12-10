@@ -25,11 +25,12 @@ const MAX_GRIPPER_RATE_FRAC_S: f64 = 5.555;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_governor_control_reaches_the_field_it_names() -> peppygen::Result<()> {
-    let (mut harness, _mocks) = helpers::start(Config {
+    let (mut harness, mocks) = helpers::start(Config {
         parameters: Some(helpers::test_parameters(PANEL_PORT)),
         ..Config::default()
     })
     .await?;
+    let _fleet = helpers::fleet::ScriptedFleet::serve(mocks.deps.fleet);
 
     let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
     ws.next_snapshot(Duration::from_secs(10), "first snapshot")

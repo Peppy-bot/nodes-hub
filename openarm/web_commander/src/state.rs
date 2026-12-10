@@ -16,6 +16,7 @@ use crate::gestures::BakedGesture;
 use crate::pose::{JogCaps, JointJog};
 use crate::robot::{self, ARMS};
 
+use control_core::halt::HaltState;
 pub use control_core::motor_health::{AlertSeverity, HealthLevel};
 use peppylib::messaging::ProducerRef;
 // The gripper axis is the unitless opening fraction (0 = closed, 1 = open);
@@ -227,6 +228,9 @@ pub struct UiState {
     // set replaces its whole entry, one that leaves the slot takes its
     // entry with it, and one that stops refreshing ages out.
     pub alerts: BTreeMap<ProducerRef, AlertSet>,
+    // The halt of the stack as the panel's follow of the fleet reads it:
+    // no listing until the follow gives the first one.
+    pub halt: HaltState,
     pub status: String,
 }
 
@@ -411,6 +415,7 @@ impl UiState {
             health_bound: false,
             alerts_bound: false,
             alerts: BTreeMap::new(),
+            halt: HaltState::NoListing,
             status: "ready".to_string(),
         }
     }
@@ -432,6 +437,16 @@ impl UiState {
         self.status = message.into();
     }
 
+    /// The status line: while the halt gate holds the robot, the reason it
+    /// gives on the first line and the status on the second; the status
+    /// alone while the stack is clear.
+    pub fn status_line(&self) -> String {
+        match self.halt.hold_reason() {
+            Some(reason) => format!("{reason}\n{}", self.status),
+            None => self.status.clone(),
+        }
+    }
+
     /// Whether a playing gesture owns this arm's targets.
     pub fn gesture_holds(&self, arm: ArmId) -> bool {
         self.gesture
@@ -448,9 +463,32 @@ impl UiState {
 
 #[cfg(test)]
 mod tests {
+    use control_core::halt::{NO_LISTING_REASON, halt_reason};
+
     use super::*;
     use crate::consumer::HEALTH_STALE_AFTER;
-    use crate::test_support::reading;
+    use crate::test_support::{reading, ui_state};
+
+    #[test]
+    fn the_status_line_shows_the_hold_above_the_status_while_the_gate_holds() {
+        let firing = "left_arm: firing move_arm_joints";
+        let mut s = ui_state();
+        s.set_status(firing);
+        assert_eq!(
+            s.status_line(),
+            format!("{NO_LISTING_REASON}\n{firing}"),
+            "a new panel has no fleet listing"
+        );
+        s.halt = HaltState::Halted {
+            by: "mcp_inst".to_owned(),
+        };
+        assert_eq!(
+            s.status_line(),
+            format!("{}\n{firing}", halt_reason("mcp_inst"))
+        );
+        s.halt = HaltState::Clear;
+        assert_eq!(s.status_line(), firing, "a clear stack adds nothing");
+    }
 
     #[test]
     fn every_defined_level_survives_the_wire_round_trip() {

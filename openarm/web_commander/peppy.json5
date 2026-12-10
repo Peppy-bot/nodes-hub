@@ -62,7 +62,12 @@
         { name: "joint_link", tag: "v1", role: "follower", link_id: "observed_right_arm" },
         { name: "gripper_link", tag: "v1", role: "follower", link_id: "observed_left_gripper" },
         { name: "gripper_link", tag: "v1", role: "follower", link_id: "observed_right_gripper" },
-      ]
+      ],
+      // The halt of the stack, which the status line shows: the fleet
+      // listing and each change of it.
+      daemon: [
+        { name: "robot_leases", tag: "v1", link_id: "fleet" },
+      ],
     }
   },
   interfaces: {
@@ -103,7 +108,10 @@
         { link_id: "limb_motion", name: "move_gripper" },
         // One dataset episode per goal: fired by the panel's record button,
         // frame-count feedback while running, cancel = stop and save.
-        { link_id: "recorder", name: "record_episode" }
+        { link_id: "recorder", name: "record_episode" },
+        // The fleet listing and each change of it, whose halt the status
+        // line shows.
+        { link_id: "fleet", name: "changes" }
       ]
     },
     topics: {

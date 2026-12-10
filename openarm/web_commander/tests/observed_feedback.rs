@@ -36,6 +36,7 @@ async fn observed_states_feed_the_panel_and_gate_streaming() -> peppygen::Result
         ..Config::default()
     })
     .await?;
+    let _fleet = helpers::fleet::ScriptedFleet::serve(mocks.deps.fleet);
 
     // The observed sources publish the followers' measured state. The first
     // publish waits for the node's observation subscription, so nothing races.

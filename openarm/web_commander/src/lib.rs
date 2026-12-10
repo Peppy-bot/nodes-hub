@@ -11,6 +11,7 @@ mod command_stream;
 mod consumer;
 mod gestures;
 mod gripper_states;
+mod halt;
 mod identity;
 mod joint_states;
 mod limits;
