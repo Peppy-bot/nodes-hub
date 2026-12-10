@@ -2532,6 +2532,35 @@ async fn a_goal_after_a_clear_the_follow_has_not_given_runs_to_its_end_on_the_da
     rig.shutdown().await;
 }
 
+// A lease holder's goal after a clear that the follow of the fleet has not
+// given yet: the node, reading the stack halted, asks the daemon, which
+// refuses the move with `leased`, for the lease the holder took after the
+// clear. A refusal for a lease reads the stack clear, so the goal runs, and
+// runs to its end as the follow gives the clear and the lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_holders_goal_after_a_clear_the_follow_has_not_given_runs_to_its_end() {
+    let mut rig = Rig::start_on([0.0, 0.0], halted_fleet()).await;
+    rig.fleet.hold_feed();
+    rig.fleet.clear_halt();
+    rig.fleet.start_lease("director_inst", "run 7");
+    let goal = rig.send_drive(&drive_goal(0.2, 0.3)).await;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    let by_the_node = MoveAsk {
+        instance: Some(rig.harness.instance_id().to_owned()),
+        robot: None,
+    };
+    assert_eq!(rig.fleet.asked(), [by_the_node]);
+    rig.fleet.release_feed();
+    rig.step_to(rig.at(0.8)).await;
+    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+    assert!(
+        matches!(result.outcome, drive_base::ResultOutcome::Completed(_)),
+        "{:?}",
+        result.outcome
+    );
+    rig.shutdown().await;
+}
+
 // A check of the daemon that gets no answer keeps the halt the node reads: a
 // goal sent after a clear that the follow has not given is refused with
 // `halted`.
