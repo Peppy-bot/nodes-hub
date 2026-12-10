@@ -501,14 +501,19 @@ async fn a_goal_while_a_camera_is_silent_is_refused_resource_unavailable_naming_
     rig.shutdown().await;
 }
 
-// A goal while follow_state is follower_goal or robot_stop is refused
-// with precondition_failed, saying what to do, and accepted once the base
-// follows again.
+// A goal while follow_state is fleet_hold, follower_goal or robot_stop is
+// refused with precondition_failed, saying what to do, and accepted once the
+// base follows again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_goal_while_follower_goal_or_robot_stop_holds_the_base_is_refused_precondition_failed() {
+async fn a_goal_while_fleet_hold_follower_goal_or_robot_stop_is_refused_precondition_failed() {
     let mut rig = Rig::start(Scene::open()).await;
     rig.ready().await;
     for (hold, says) in [
+        (
+            FollowState::FleetHold,
+            "the stack is halted, or the base's node has no fleet listing: peppy fleet list \
+             tells which; send the goal again once the base follows",
+        ),
         (FollowState::FollowerGoal, "once that goal ends"),
         (FollowState::RobotStop, "more than 0.6 s after this refusal"),
     ] {
@@ -2205,6 +2210,13 @@ async fn a_hold_cancels_the_navigation(hold: FollowState) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_robot_stop_cancels_the_navigation_and_nothing_streams_until_the_base_follows() {
     a_hold_cancels_the_navigation(FollowState::RobotStop).await;
+}
+
+// base_navigation's holds: the fleet hold, a halt of the stack or a base's
+// node with no fleet listing, ends the navigation the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_hold_cancels_the_navigation_and_nothing_streams_until_the_base_follows() {
+    a_hold_cancels_the_navigation(FollowState::FleetHold).await;
 }
 
 // base_navigation's holds: a goal of the base's node, follower_goal, ends the
@@ -4422,9 +4434,9 @@ async fn a_compute_path_on_a_closed_grid_fails_no_path_and_the_grid_stays_as_it_
     rig.shutdown().await;
 }
 
-// The holds that refuse a goal, a robot stop, a goal of the base's node, a
-// mode that holds the base and a limb outside the footprint, neither refuse
-// a compute_path nor keep it from its answer.
+// The holds that refuse a goal, the fleet hold, a robot stop, a goal of the
+// base's node, a mode that holds the base and a limb outside the footprint,
+// neither refuse a compute_path nor keep it from its answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compute_path_while_a_hold_refuses_moves_is_answered() {
     let mut rig = Rig::start(Scene::open()).await;
@@ -4432,6 +4444,12 @@ async fn a_compute_path_while_a_hold_refuses_moves_is_answered() {
     // Each hold as drive_states report it: its follow_state, the base's mode
     // and parts_within_footprint.
     let holds = [
+        (
+            "fleet_hold",
+            FollowState::FleetHold,
+            ModeReport::ByRest,
+            true,
+        ),
         (
             "robot_stop",
             FollowState::RobotStop,
