@@ -283,19 +283,19 @@ edge stays on the mask.
   cells written in, each cell's center placed in map by the newest map_poses, as the keepout filter
   places a cost map in another frame (keepout_filter.cpp:274-276, :366-373). The copy, the override
   and the speed limit are rebuilt at a step when the grid of the floor changed (a reading, a
-  recentering or a clearing) or the zones' generation did, as Nav2's filters run at each update of
-  their cost map. The grid of the floor itself, which the stop reads, holds no zone, and clear_grid
+  recentering or a clearing), the zones' generation did or the plan's lattice did, as Nav2's filters
+  run at each update of their cost map. The grid of the floor itself, which the stop reads, holds no zone, and clear_grid
   leaves the zones.
 - A kept path's poses past the grid of the floor are judged on the grid its plan composed, with the
   newest zones' keepout filter run over it, as Nav2's ValidatePath reads the live global cost map.
 - The speed filter gives the limit of the speed zone under the robot frame's origin, none outside
   every zone, and with `speed_filter.enable_path_lookahead` the lowest along the path ahead within
   the distance in which `max_decel_m_s2` stops the base from its measured speed, held within
-  `min_lookahead_m` and `max_lookahead_m` (speed_filter.cpp:251-471). It looks along each path a
-  plan of the navigation finds, as Nav2's filter takes each path its planner server publishes; a
-  follow_path, which plans nothing, reads the limit under the origin. The measured speed is the norm
-  of drive_states' linear velocity averaged over the drive_states of the newest 0.3 s, as Nav2's
-  odometry smoother averages it. The controller's fastest forward speed is the limit, at most the
+  `min_lookahead_m` and `max_lookahead_m` (speed_filter.cpp:251-471). It looks along each path the
+  navigation takes from its plans, as Nav2's filter takes each path its planner server publishes; a
+  follow_path, which plans nothing, reads the limit under the origin. The measured speed is the
+  magnitude of drive_states' linear velocity along x averaged over the drive_states of the newest
+  0.3 s, as Nav2's speed filter reads its odometry smoother. The controller's fastest forward speed is the limit, at most the
   goal's own speed, as regulated pure pursuit's `setSpeedLimit` takes an absolute limit; the back-up
   of a recovery keeps to the goal's max_speed_m_s alone.
 
@@ -311,8 +311,8 @@ node's clock with that time, as Nav2's GetCostmap stamps its cost map (src/costm
 the loaded map's cells, the grid of the floor's obstacles, the inflation and the keepout cells; in
 any other frame, placed in odom at the latest time or refused with the lookup's kind, the grid of the
 floor on the square centered on the base, as a compute_path in odom plans on it. The grid is built
-on the service's task, off the control loop. A grid the navigator cannot build answers
-`resource_unavailable`, the member having no `attempt_failed`.
+on the service's task, off the control loop. A grid the navigator cannot build gets an error reply
+with `attempt_failed`, the message naming the cause.
 
 ### The moves
 

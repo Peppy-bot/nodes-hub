@@ -15,9 +15,11 @@ use std::time::{Duration, SystemTime};
 use control_core::sync::lock_ignoring_poison;
 use frame_tree::arithmetic::quaternion_of_yaw;
 use peppygen::consumed_services::room_map::get_map_state;
-// The mock's module re-exports a topic's message alone: the records of its
-// lists are the consumed topic's.
-use peppygen::consumed_topics::room_map::map_grids as zone_records;
+use peppygen::consumed_topics::room_map::map_grids::{
+    MessageKeepoutZonesItem, MessageKeepoutZonesItemPolygon,
+    MessageKeepoutZonesItemPolygonPointsItem, MessageSpeedZonesItem, MessageSpeedZonesItemPolygon,
+    MessageSpeedZonesItemPolygonPointsItem,
+};
 use peppygen::mock::deps::room_map::{self, map_grids, map_poses};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -37,13 +39,22 @@ const NEXT_ASK: Duration = Duration::from_secs(3600);
 /// When room_map loaded the tests' maps, unless a test loads one again.
 const LOADED_AT: Duration = Duration::from_secs(7);
 
-/// A zone of a map: its name, its outline's corners in map, and a speed
-/// zone's speed (m/s), none for a keepout zone.
+/// What a zone of a map does: the base keeps out of a keepout zone, and keeps
+/// at or below a speed zone's speed (m/s).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FakeZoneKind {
+    Keepout,
+    Speed(f64),
+}
+
+/// A zone of a map: its name, its kind, and the rectangle from `min` to `max`
+/// in map its outline draws.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FakeZone {
     pub name: &'static str,
-    pub corners: Vec<[f64; 2]>,
-    pub max_speed_m_s: Option<f64>,
+    pub kind: FakeZoneKind,
+    pub min: [f64; 2],
+    pub max: [f64; 2],
 }
 
 impl FakeZone {
@@ -51,8 +62,9 @@ impl FakeZone {
     pub fn keepout(name: &'static str, min: [f64; 2], max: [f64; 2]) -> Self {
         Self {
             name,
-            corners: rectangle(min, max),
-            max_speed_m_s: None,
+            kind: FakeZoneKind::Keepout,
+            min,
+            max,
         }
     }
 
@@ -61,20 +73,23 @@ impl FakeZone {
     pub fn speed(name: &'static str, min: [f64; 2], max: [f64; 2], max_speed_m_s: f64) -> Self {
         Self {
             name,
-            corners: rectangle(min, max),
-            max_speed_m_s: Some(max_speed_m_s),
+            kind: FakeZoneKind::Speed(max_speed_m_s),
+            min,
+            max,
         }
     }
 
-    /// The outline's points as map_grids gives them, z 0.
-    fn points(&self) -> Vec<[f64; 3]> {
-        self.corners.iter().map(|&[x, y]| [x, y, 0.0]).collect()
+    /// Whether `[x, y]`, in map, lies in the zone's rectangle.
+    pub fn holds(&self, [x, y]: [f64; 2]) -> bool {
+        (self.min[0]..=self.max[0]).contains(&x) && (self.min[1]..=self.max[1]).contains(&y)
     }
-}
 
-/// The corners of the rectangle from `min` to `max`, counterclockwise.
-fn rectangle([x0, y0]: [f64; 2], [x1, y1]: [f64; 2]) -> Vec<[f64; 2]> {
-    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    /// The outline's points as map_grids gives them, the rectangle's corners
+    /// counterclockwise, z 0.
+    fn points(&self) -> Vec<[f64; 3]> {
+        let ([x0, y0], [x1, y1]) = (self.min, self.max);
+        vec![[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]]
+    }
 }
 
 /// A map of boxes: its name, when room_map loaded it, its cells' side, the
@@ -166,18 +181,16 @@ impl FakeMap {
             keepout_zones: self
                 .zones
                 .iter()
-                .filter(|zone| zone.max_speed_m_s.is_none())
-                .map(|zone| zone_records::MessageKeepoutZonesItem {
+                .filter(|zone| zone.kind == FakeZoneKind::Keepout)
+                .map(|zone| MessageKeepoutZonesItem {
                     name: zone.name.to_string(),
-                    polygon: zone_records::MessageKeepoutZonesItemPolygon {
+                    polygon: MessageKeepoutZonesItemPolygon {
                         frame: MAP_FRAME.to_string(),
                         timestamp: None,
                         points: zone
                             .points()
                             .into_iter()
-                            .map(|position| {
-                                zone_records::MessageKeepoutZonesItemPolygonPointsItem { position }
-                            })
+                            .map(|position| MessageKeepoutZonesItemPolygonPointsItem { position })
                             .collect(),
                     },
                 })
@@ -185,26 +198,23 @@ impl FakeMap {
             speed_zones: self
                 .zones
                 .iter()
-                .filter_map(|zone| Some((zone, zone.max_speed_m_s?)))
-                .map(
-                    |(zone, max_speed_m_s)| zone_records::MessageSpeedZonesItem {
-                        name: zone.name.to_string(),
-                        polygon: zone_records::MessageSpeedZonesItemPolygon {
-                            frame: MAP_FRAME.to_string(),
-                            timestamp: None,
-                            points: zone
-                                .points()
-                                .into_iter()
-                                .map(|position| {
-                                    zone_records::MessageSpeedZonesItemPolygonPointsItem {
-                                        position,
-                                    }
-                                })
-                                .collect(),
-                        },
-                        max_speed_m_s,
+                .filter_map(|zone| match zone.kind {
+                    FakeZoneKind::Speed(max_speed_m_s) => Some((zone, max_speed_m_s)),
+                    FakeZoneKind::Keepout => None,
+                })
+                .map(|(zone, max_speed_m_s)| MessageSpeedZonesItem {
+                    name: zone.name.to_string(),
+                    polygon: MessageSpeedZonesItemPolygon {
+                        frame: MAP_FRAME.to_string(),
+                        timestamp: None,
+                        points: zone
+                            .points()
+                            .into_iter()
+                            .map(|position| MessageSpeedZonesItemPolygonPointsItem { position })
+                            .collect(),
                     },
-                )
+                    max_speed_m_s,
+                })
                 .collect(),
         }
     }
