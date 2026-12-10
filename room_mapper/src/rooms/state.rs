@@ -709,7 +709,8 @@ impl RoomState {
             error => store_failure(error),
         })?;
         match saved.iter().find_map(|zone| {
-            zones::refuse_outside(zone, extent)
+            zone.polygon
+                .refuse_outside(extent)
                 .err()
                 .map(|why| (zone, why))
         }) {

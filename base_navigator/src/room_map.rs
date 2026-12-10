@@ -108,9 +108,8 @@ pub struct LoadedGrid {
 }
 
 /// A zone record of map_grids as [`zone_of`] reads it: its name, its outline's
-/// frame, and its points on the floor plane. Written once here because the
-/// generated keepout and speed records carry distinct types with identical
-/// fields.
+/// frame, and its points on the floor plane. It reads a keepout record and a
+/// speed record alike, the generated types holding the same fields.
 macro_rules! outline_of {
     ($zone:expr) => {{
         let zone = $zone;
@@ -139,11 +138,9 @@ fn zone_of(
         ));
     }
     let polygon = ZonePolygon::parse(&points).map_err(|e| format!("the zone {name:?}: {e}"))?;
-    if let Some(point) = points.iter().find(|&&point| !extent.contains(point)) {
-        return Err(format!(
-            "the zone {name:?} reaches {point:?}, outside the grid's extent {extent:?}"
-        ));
-    }
+    polygon
+        .refuse_outside(extent)
+        .map_err(|e| format!("the zone {name:?}: {e}"))?;
     Ok(Zone {
         name: name.to_owned(),
         kind,
@@ -1356,7 +1353,7 @@ mod tests {
                     )],
                     ..grid_message("lab")
                 },
-                "outside the grid's extent",
+                "lies outside the map",
             ),
             (
                 map_grids::Message {

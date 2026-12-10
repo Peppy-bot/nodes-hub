@@ -66,29 +66,6 @@ fn zone_of(
     })
 }
 
-/// Refuses `zone` when a point of its outline lies outside the map of `extent`, with what to
-/// send.
-pub fn refuse_outside(zone: &Zone, extent: &MapExtent) -> Result<(), String> {
-    let Some(point) = zone
-        .polygon
-        .points()
-        .iter()
-        .find(|&&point| !extent.contains(point))
-    else {
-        return Ok(());
-    };
-    Err(format!(
-        "the point {point:?} lies outside the map, whose extent [x_min, x_max, y_min, y_max] \
-         is {:?}: give points inside it, as get_map_state gives it",
-        [
-            extent.min()[0],
-            extent.max()[0],
-            extent.min()[1],
-            extent.max()[1]
-        ]
-    ))
-}
-
 /// What an add_zones does to a map's zones: the zones after it, how many requested zones
 /// it took, and each one it refused with why, named by its list and its place in it.
 #[derive(Debug)]
@@ -109,7 +86,8 @@ pub fn add(zones: Vec<Zone>, requested: &[RequestedZone], extent: &MapExtent) ->
     };
     for request in requested {
         let zone = request.zone.clone().and_then(|zone| {
-            refuse_outside(&zone, extent)
+            zone.polygon
+                .refuse_outside(extent)
                 .map_err(|why| format!("{} {:?}: {why}", request.place, zone.name))
                 .map(|()| zone)
         });
