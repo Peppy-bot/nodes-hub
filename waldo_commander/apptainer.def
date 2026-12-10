@@ -1,0 +1,14 @@
+Bootstrap: docker
+From: peppybot/rust-cargo-base:latest
+
+%files
+    . /opt/waldo_commander
+
+%post
+    set -eux
+    cd /opt/waldo_commander
+    cargo build --release
+
+%runscript
+    cd /opt/waldo_commander
+    exec ./target/release/waldo_commander "$@"

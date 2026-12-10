@@ -16,7 +16,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::time::{Duration, SystemTime};
 
 use control_core::drive_link::FollowState;
-use helpers::log::{keep_the_log, logged_with};
+use control_core::test_support::{keep_the_log, logged_with};
 use helpers::mock_base::{MockBase, ModeReport, Planar};
 use helpers::outcome;
 use helpers::room_map::{FakeMap, MAP_FRAME, RoomState};
@@ -2875,7 +2875,7 @@ async fn a_clock_that_leaps_less_than_half_a_second_leaves_the_navigation_runnin
 // regulated pure pursuit warns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_setup_warns_when_the_approach_scaling_distance_exceeds_half_the_grid() {
-    keep_the_log();
+    keep_the_log("base_navigator", tracing::Level::INFO);
     let mut wide = params();
     wide.controller.approach_velocity_scaling_dist_m = 2.75;
     let rig = Rig::start_with(wide, Scene::open(), &[FRONT], measured()).await;
@@ -2894,7 +2894,7 @@ async fn the_setup_warns_when_the_approach_scaling_distance_exceeds_half_the_gri
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_describe_base_read_logs_both_horizons_of_the_stop() {
     const TURN_TO_REST_S: f64 = 3.0;
-    keep_the_log();
+    keep_the_log("base_navigator", tracing::Level::INFO);
     let mut slow = base_answer(decelerating(0.5), "measured");
     slow.base_name = "slow_base".to_string();
     let mut rig = Rig::start_with(params(), Scene::open(), &[FRONT], slow).await;
@@ -3036,7 +3036,7 @@ async fn room_rig_with(
     map: &FakeMap,
     map_from_world: Planar,
 ) -> Rig {
-    keep_the_log();
+    keep_the_log("base_navigator", tracing::Level::INFO);
     let room = RoomState::localized_in(map, map_from_world);
     let mut rig = Rig::start_in_room_with(params, scene, mounts, lidars, plans, room).await;
     rig.publish_grid(map).await;

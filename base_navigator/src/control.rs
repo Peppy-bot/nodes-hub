@@ -58,6 +58,7 @@ use std::time::{Instant, SystemTime};
 use control_core::drive_link::{FollowState, LEADER_STREAM};
 use control_core::node_clock::wire_from_ns;
 use control_core::planar_pose::PlanarPose;
+use control_core::release_burst::ReleaseBurst;
 use control_core::robot_tree;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
@@ -93,14 +94,6 @@ use crate::moves::{Move, MoveFeedback, MoveInputs, MoveStep};
 use crate::planning::{MapLayers, PlanGrid, PlanSource, Planning, Sent};
 use crate::recovery::{Direction, SpinRequest, StraightRequest};
 use crate::room_map::{MapPlacement, MapRun};
-
-/// How long (ns) the release burst streams zero velocity at least:
-/// base_navigation's 0.25 s.
-const BURST_NS: i64 = 250_000_000;
-
-/// How many zero setpoints the release burst streams at least, so that one
-/// lost setpoint cannot lose the stop.
-const BURST_SETPOINTS: u32 = 3;
 
 /// A goal the action handlers admitted, with its context.
 pub enum AcceptedGoal {
@@ -487,35 +480,15 @@ where
     }
 }
 
-/// The release burst after a goal's end: zero velocity at each step
-/// until it has streamed [`BURST_SETPOINTS`] setpoints and [`BURST_NS`] have
-/// passed since that ending, the count checked after each send.
-#[derive(Clone, Copy)]
-struct ReleaseBurst {
-    since_ns: i64,
-    sent: u32,
-}
-
-impl ReleaseBurst {
-    fn new(since_ns: i64) -> Self {
-        Self { since_ns, sent: 0 }
-    }
-
-    /// The burst after it streams one zero setpoint at `now_ns`: none once
-    /// that setpoint completes it.
-    fn after_send(self, now_ns: i64) -> Option<Self> {
-        let sent = self.sent + 1;
-        let done = sent >= BURST_SETPOINTS && now_ns - self.since_ns >= BURST_NS;
-        (!done).then_some(Self { sent, ..self })
-    }
-}
-
 /// The navigator's stream on drive_link: when its newest setpoint went out
-/// (ns on the node's clock), and the release burst while one runs.
+/// (ns on the node's clock), and the release burst after a goal's end while
+/// one runs: zero velocity at each step, from that ending, for
+/// base_navigation's 0.25 s and at least 3 setpoints (control_core's
+/// `release_burst`).
 #[derive(Default)]
 struct SetpointStream {
     newest_setpoint_ns: Option<i64>,
-    burst: Option<ReleaseBurst>,
+    burst: Option<ReleaseBurst<i64>>,
 }
 
 impl SetpointStream {
@@ -533,7 +506,7 @@ impl SetpointStream {
     fn goal_ended(&mut self, now_ns: i64, follow: Option<FollowState>) {
         self.burst = self
             .bursts_at(now_ns, follow)
-            .then(|| ReleaseBurst::new(now_ns));
+            .then(|| ReleaseBurst::starting_at(now_ns));
     }
 
     /// Whether a release burst runs.
@@ -1454,6 +1427,7 @@ mod tests {
     use crate::link::tests::state;
     use crate::sensors::tests::{camera_slot, sensors_of};
     use control_core::drive_link::WINDOW_NS;
+    use control_core::release_burst::BURST_NS;
 
     use crate::link::Link;
     use crate::lockstep::Lockstep;
