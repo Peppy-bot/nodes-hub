@@ -217,7 +217,7 @@ class Clock:
 
 def keeper_with_clock(daemon: FakeDaemon) -> tuple[LeaseKeeper, Clock]:
     clock = Clock()
-    keeper = LeaseKeeper(daemon.port(), instance=ME, core_node="cn-test", clock=clock)
+    keeper = LeaseKeeper(daemon.port(), instance=ME, core_node="cn-test", clock=clock, monotonic=clock)
     keeper.goal_started()
     return keeper, clock
 
@@ -342,3 +342,33 @@ async def test_a_lease_end_of_a_robot_not_held_asks_nothing():
     keeper = keeper_of(daemon)
     await keeper.lease_ended("alpha", "`brain_lease_inst` on `cn-test` released it")
     assert daemon.calls == [] and keeper.held == {}
+
+
+async def test_the_time_to_live_follows_the_monotonic_clock_not_the_wall_clock():
+    daemon = FakeDaemon()
+    wall, monotonic = Clock(), Clock()
+    keeper = LeaseKeeper(daemon.port(), instance=ME, core_node="cn-test", clock=wall, monotonic=monotonic)
+    keeper.goal_started()
+    lease = await keeper.hold("alpha", "t1", ttl_s=10)
+    assert lease.expires_unix == 1010.0
+    wall.now += 86400.0  # the wall clock steps forward
+    assert await keeper.expire_due() == []
+    wall.now -= 2 * 86400.0  # and back
+    monotonic.now += 9.9
+    assert await keeper.expire_due() == []
+    monotonic.now += 0.1
+    assert await keeper.expire_due() == ["alpha"]
+
+
+async def test_a_hold_of_the_lease_held_with_no_time_to_live_keeps_its_time_to_live():
+    daemon = FakeDaemon()
+    keeper, clock = keeper_with_clock(daemon)
+    await keeper.hold("alpha", "t1", ttl_s=10)
+    clock.now += 5
+    again = await keeper.hold("alpha", "t1")
+    assert again.ttl_s == 10.0 and again.expires_unix == clock.now + 10
+    clock.now += 9.9
+    assert await keeper.expire_due() == []
+    clock.now += 0.1
+    assert await keeper.expire_due() == ["alpha"]
+    assert daemon.leases == {}

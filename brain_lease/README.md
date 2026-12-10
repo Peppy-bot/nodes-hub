@@ -40,9 +40,10 @@ address that is not a loopback address stops the node at its start.
 | `GET /status` | | The holder, the state of the `lease` goal, the leases held, how the last lease of each robot ended, and the fleet listing (the halt and every lease). |
 | `GET /health` | | 200 while the node answers. |
 
-A hold under the name of the lease held answers that lease again. A hold with
-`ttl_s` gives the lease a time to live: the client renews it with `POST /renew`
-before that time passes, and the node releases a lease whose client stopped
+A hold under the name of the lease held answers that lease again, and with no
+`ttl_s` it keeps the time to live of the lease. A hold with `ttl_s` gives the
+lease a time to live: the client renews it with `POST /renew` before that time
+passes, and the node releases a lease whose client stopped
 renewing it, so that a client that dies before its release does not keep the
 robot. A token in
 `token_file`, or else in `BRAIN_LEASE_TOKEN` in the environment of the node,

@@ -13,7 +13,8 @@ the daemon, and every client that takes a lease of its own is refused with
 before that time passes, and the node releases a lease whose client stopped
 renewing it, so that a client that dies without its release does not keep the
 robot. A hold under the name of the lease that the node holds already
-answers that lease again. A hold under another name is refused: one task at a
+answers that lease again, and its time to live starts again; with no `ttl_s`
+it keeps the time to live of the lease. A hold under another name is refused: one task at a
 time holds a robot through this node. A release names the robot, and may name
 the lease: a release that names another lease than the one held is refused, so
 that a task that ended late cannot end the lease of the next task.
@@ -89,6 +90,9 @@ class HeldLease:
     # lasts until its release.
     ttl_s: float | None = None
     expires_unix: float | None = None
+    # The end of the time to live on the monotonic clock of the keeper, which
+    # a step of the wall clock does not move.
+    deadline: float | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -127,7 +131,10 @@ class LeaseKeeper:
     # listing names for each lease of the node.
     instance: str
     core_node: str
+    # The wall clock of the times that the node reports, and the monotonic
+    # clock of the times to live.
     clock: Callable[[], float] = time.time
+    monotonic: Callable[[], float] = time.monotonic
     held: dict[str, HeldLease] = field(default_factory=dict)
     endings: dict[str, Ending] = field(default_factory=dict)
     goal: str = GOAL_STARTING
@@ -187,7 +194,8 @@ class LeaseKeeper:
 
     async def hold(self, robot: str, name: str, ttl_s: object = None) -> HeldLease:
         """Take the lease of `robot` under `name` and open it; with `ttl_s`,
-        the lease ends unless a renewal comes within `ttl_s`."""
+        the lease ends unless a renewal comes within `ttl_s`. A hold of the
+        lease held, with no `ttl_s`, keeps its time to live."""
         robot, name, ttl_s = parse_robot(robot), parse_lease_name(name), parse_ttl(ttl_s)
         async with self._lock:
             if self.goal != GOAL_HOLDING:
@@ -212,7 +220,7 @@ class LeaseKeeper:
                     await self._release_quietly(robot, "its open was refused")
                     raise
                 current.open = True
-            self._extend(current, ttl_s)
+            self._extend(current, ttl_s if ttl_s is not None else current.ttl_s)
             return current
 
     async def renew(self, robot: str, name: str, ttl_s: object = None) -> HeldLease:
@@ -239,8 +247,8 @@ class LeaseKeeper:
         """Release each lease whose time to live passed with no renewal: the
         robots released."""
         async with self._lock:
-            now = self.clock()
-            due = [lease for lease in self.held.values() if lease.expires_unix is not None and lease.expires_unix <= now]
+            now = self.monotonic()
+            due = [lease for lease in self.held.values() if lease.deadline is not None and lease.deadline <= now]
             for lease in due:
                 await self._release_quietly(
                     lease.robot, f"{lease.name} did not renew it within {lease.ttl_s:g} s, so the node released it"
@@ -250,6 +258,7 @@ class LeaseKeeper:
     def _extend(self, lease: HeldLease, ttl_s: float | None) -> None:
         lease.ttl_s = ttl_s
         lease.expires_unix = None if ttl_s is None else self.clock() + ttl_s
+        lease.deadline = None if ttl_s is None else self.monotonic() + ttl_s
 
     async def release(self, robot: str, name: str | None) -> dict:
         """Release the lease of `robot`; with `name`, only the lease of that

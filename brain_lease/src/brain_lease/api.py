@@ -6,7 +6,8 @@
   another client holds the lease (`kind` `leased`, the message names the
   holder and its lease name), during a halt (`kind` `halted`), or when this
   node holds the lease for another name; 503 while the node has no running
-  lease goal or the daemon is silent.
+  lease goal or the daemon is silent. A hold of the lease held with no
+  `ttl_s` keeps its time to live.
 - `POST /renew` `{"robot", "name", "ttl_s"?}`: the time to live of the lease
   held under the name starts again. 200 with the lease; 410 when the node
   holds no lease of the robot, with how its last lease ended; 409 when the
