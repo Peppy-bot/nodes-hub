@@ -16,11 +16,6 @@
         path: "botshare/backbone/peppy.json5"
       }
     },
-    brain_lease: {
-      v1: {
-        path: "brain_lease/peppy.json5"
-      }
-    },
     camera_geometry_check: {
       v1: {
         path: "camera_geometry_check/peppy.json5"
@@ -174,6 +169,11 @@
     so101_leader: {
       v1: {
         path: "so101/leader/peppy.json5"
+      }
+    },
+    task_director: {
+      v1: {
+        path: "task_director/peppy.json5"
       }
     },
     transform_server: {

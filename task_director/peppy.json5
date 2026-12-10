@@ -1,0 +1,95 @@
+// task_director runs natural-language tasks on the robots of the stack. It
+// finds the robots and their pinned contracts in the fleet listing of the
+// daemon (robot_leases) and calls the members of those contracts natively,
+// through the codec API, so it needs no launcher link to a robot.
+//
+// The model credentials come from the node's environment, never from a
+// parameter, and the node logs none of them and gives none to its worker:
+// OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY together send every
+// model call through that OpenAI-compatible API under the model's own name;
+// one of the two alone stops the node at its start; else ANTHROPIC_API_KEY
+// sends them to Anthropic. With no credentials the node runs and refuses each
+// task with task_refused.
+{
+  peppy_schema: "node/v1",
+  manifest: {
+    name: "task_director",
+    tag: "v1",
+    description: [
+      "The task director: it runs a task given in words on one robot of the stack, in a closed loop. It observes the surroundings of the robot through the robot's own sensors, has a model write Python code as policy, runs that code in an isolated worker process that reaches the robot only through the director, checks the result from fresh observations, and reports a verified outcome.",
+      "It calls the members of the robot's contracts natively, through the codec API of peppy, and finds the robots in the fleet listing. A task holds the closed lease of its robot from before its first motion to its end, and the director asks the daemon before each call that moves the robot. It keeps the record of each task (events, images, session and result) on the disk of its machine, in the directory that runs_root names.",
+      "It needs the API key of a model provider in its environment: ANTHROPIC_API_KEY, or OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY for an OpenAI-compatible API.",
+    ],
+    implements: [
+      { name: "task_director", tag: "v1", link_id: "director" },
+    ],
+    depends_on: {
+      daemon: [
+        // The fleet listing, the pinned contract documents, the robot leases
+        // and the move check of the daemon.
+        { name: "robot_leases", tag: "v1", link_id: "fleet" },
+      ],
+    },
+  },
+  interfaces: {
+    services: {
+      exposes: [
+        { link_id: "director", name: "tasks" },
+        { link_id: "director", name: "status" },
+        { link_id: "director", name: "stop" },
+      ],
+      consumes: [
+        // The robots, their instances and the pins of their contracts.
+        { link_id: "fleet", name: "list" },
+        // The pinned documents of the contracts that a task calls.
+        { link_id: "fleet", name: "contract" },
+        // The lease of the robot of a task, and its release.
+        { link_id: "fleet", name: "take" },
+        { link_id: "fleet", name: "release" },
+        // Asked before each call of a member with the mark moves_robot.
+        { link_id: "fleet", name: "check_move" },
+      ],
+    },
+    actions: {
+      exposes: [
+        { link_id: "director", name: "run" },
+      ],
+      consumes: [
+        // The latest fleet listing, and the halts of the stack.
+        { link_id: "fleet", name: "changes" },
+        // The goal during which the node holds leases, for the node's life.
+        { link_id: "fleet", name: "lease" },
+      ],
+    },
+  },
+  framework: {
+    // The node exits when its lease goal ends, so that a new process holds
+    // leases again under a new lease goal.
+    restart: "on_failure",
+  },
+  execution: {
+    language: "python",
+    codec_api: true,
+    // The models run at their providers: the container needs the network.
+    container: {
+      def_file: "apptainer.def",
+      // The records of the tasks outlive the container and each launch, so
+      // the directory is bound explicitly.
+      mount_paths: [
+        "${parameters:runs_root}",
+      ],
+    },
+    setup_timeout_secs: 60,
+    parameters: {
+      // Absolute host directory of the task records, one directory per task
+      // named by its id, bind-mounted same-path above. Not a top-level system directory
+      // (peppy refuses those as mount sources).
+      runs_root: "string",
+      // The model that writes the code of a task, and the model that answers
+      // the questions of the code about camera pictures. A task's options
+      // can name others.
+      model: { $type: "string", $default: "claude-opus-5-5" },
+      vlm_model: { $type: "string", $default: "claude-sonnet-5-5" },
+    },
+  },
+}
