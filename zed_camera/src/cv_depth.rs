@@ -121,12 +121,8 @@ impl CvDepth {
             96,
             63,
             // uniquenessRatio: a match counts only when its cost beats the
-            // second best by this percent; below it the pixel has no depth.
-            // On the real ZED Mini, black untextured surfaces (the OpenArm's
-            // gripper and wrist) match ambiguously and read 8 to 11 cm too
-            // deep. On a captured frame of the hand, 25 leaves 5 voxels of
-            // such depth, zed-open-capture's demo value of 5 leaves 83, and
-            // the table keeps 83% of its points and a bowl 91%.
+            // second best by this percent, so black, untextured surfaces such
+            // as the OpenArm's gripper get no depth.
             25,
             255,
             1,
@@ -451,18 +447,21 @@ mod tests {
         )
     }
 
+    /// The next value of a xorshift32 sequence, the same for every run.
+    fn xorshift(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
     /// Luma noise in YUYV's limited range, the same for every run.
     fn noise_rows(width: usize, height: usize) -> Vec<Vec<u8>> {
         let mut state = 0x2545_f491_u32;
         (0..height)
             .map(|_| {
                 (0..width)
-                    .map(|_| {
-                        state ^= state << 13;
-                        state ^= state >> 17;
-                        state ^= state << 5;
-                        16 + (state % 220) as u8
-                    })
+                    .map(|_| 16 + (xorshift(&mut state) % 220) as u8)
                     .collect()
             })
             .collect()
@@ -548,12 +547,7 @@ mod tests {
         let (width, height) = (eye.width as usize, eye.height as usize);
         let texture = noise_rows(width + WALL_SHIFT, height);
         let mut state = 0x9e37_79b9_u32;
-        let mut dark = move || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            20 + (state % 21) as u8
-        };
+        let mut dark = move || 20 + (xorshift(&mut state) % 21) as u8;
         let mut frame = Vec::with_capacity(2 * width * height * 2);
         for (y, row) in texture.iter().enumerate() {
             let mut left = row[..width].to_vec();

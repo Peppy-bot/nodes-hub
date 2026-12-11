@@ -3176,7 +3176,13 @@ mod tests {
     // map empty.
     #[test]
     fn a_path_keeps_clear_of_the_other_arm_where_it_was_measured() {
-        let node = started(&parameters(), false);
+        let node = started(
+            &Parameters {
+                min_clearance_m: 0.04,
+                ..parameters()
+            },
+            false,
+        );
         measure_at(&node, after(0), still());
         let across = path_of(LEFT, &[[-0.35, -0.2, 1.38, 1.3, 0.0, 0.0, 0.0]]);
         let passing = check(&node, &across, an_hour_on()).expect("an answer");
