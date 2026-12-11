@@ -211,12 +211,12 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#ef32b7e24354d3d8948ac92c85e2beb133de3050" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#ac4c9f4f0c421f4ebb911d3817ae9cc26a2ffc38" }
 
 [[package]]
 name = "control-core-py-testing"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py_testing#ef32b7e24354d3d8948ac92c85e2beb133de3050" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py_testing#ac4c9f4f0c421f4ebb911d3817ae9cc26a2ffc38" }
 dependencies = [
     { name = "control-core-py" },
 ]
