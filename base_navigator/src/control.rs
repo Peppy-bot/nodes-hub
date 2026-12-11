@@ -64,6 +64,7 @@ use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::quaternion_of_yaw;
+use navigation_core::filters::keepout::KeepoutParams;
 use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
 use navigation_core::obstacles::ObstacleLayer;
@@ -78,6 +79,7 @@ use tracing::{error, info, warn};
 use crate::admission::{Admitted, Shared};
 use crate::base::Base;
 use crate::clock;
+use crate::config::ZoneSettings;
 use crate::drive::{
     BasePose, FollowGoal, Navigation, NavigationGoal, NavigationInputs, Route, RouteFeedback,
     RouteStep, RunFrame,
@@ -94,6 +96,7 @@ use crate::moves::{Move, MoveFeedback, MoveInputs, MoveStep};
 use crate::planning::{MapLayers, PlanGrid, PlanSource, Planning, Sent};
 use crate::recovery::{Direction, SpinRequest, StraightRequest};
 use crate::room_map::{MapPlacement, MapRun};
+use crate::zones::{RunZones, StepZones, ZoneInputs};
 
 /// A goal the action handlers admitted, with its context.
 pub enum AcceptedGoal {
@@ -562,11 +565,39 @@ enum RouteContext {
     FollowPath(Box<follow_path::GoalContext>),
 }
 
+/// The frame a route runs in: odom, or map with the run it is admitted on and
+/// the zones it holds.
+enum RouteFrame {
+    Odometry,
+    Map { run: MapRun, zones: Box<RunZones> },
+}
+
+impl RouteFrame {
+    /// The route frame of `frame`, a route in map holding zones of `settings`.
+    fn of(frame: RunFrame, settings: ZoneSettings) -> Self {
+        match frame {
+            RunFrame::Odometry => Self::Odometry,
+            RunFrame::Map(run) => Self::Map {
+                run,
+                zones: Box::new(RunZones::new(settings.keepout, settings.lookahead)),
+            },
+        }
+    }
+
+    /// The run of a route in map and its zones; none in odom.
+    fn parts(&mut self) -> (Option<&MapRun>, Option<&mut RunZones>) {
+        match self {
+            Self::Odometry => (None, None),
+            Self::Map { run, zones } => (Some(run), Some(zones)),
+        }
+    }
+}
+
 /// What a goal in flight runs, with its action's context.
 enum Motion {
     Route {
         route: Route,
-        frame: RunFrame,
+        frame: RouteFrame,
         ctx: RouteContext,
     },
     Move {
@@ -823,16 +854,17 @@ pub(crate) enum RunPlacement<'r> {
     },
 }
 
-/// Where `frame`, the frame of a goal or a request whose odometry started at
-/// `odometry_start`, stands at `now_ns`; or, for one in map that room_map's
-/// loaded map does not place, its failure with not_localized.
+/// Where the frame of a goal or a request whose odometry started at
+/// `odometry_start` stands at `now_ns`: odom with no `run`, and map for one
+/// that runs in map on `run`; or, for one in map that room_map's loaded map
+/// does not place, its failure with not_localized.
 pub(crate) fn placement<'r>(
     shared: &Shared,
-    frame: &'r RunFrame,
+    run: Option<&'r MapRun>,
     odometry_start: SystemTime,
     now_ns: i64,
 ) -> Result<RunPlacement<'r>, NavigationFailure> {
-    let RunFrame::Map(run) = frame else {
+    let Some(run) = run else {
         return Ok(RunPlacement::Odometry);
     };
     let source_timeout_ns = shared.config.stop.source_timeout_ns();
@@ -874,23 +906,70 @@ impl RunPlacement<'_> {
     /// The grid a plan in the run's frame runs on, read from `source`: the
     /// grid of the floor's occupancy for a plan in odom; for one in map, its
     /// map's layers, the grid of the floor's obstacles projected onto the
-    /// map's lattice, inflated by `inflation`. Or why no grid is built.
+    /// map's lattice, inflated by `inflation`, with the map's zones under
+    /// `keepout`'s override, the robot frame at `robot_in_odom` in odom. Or why
+    /// no grid is built.
     pub(crate) fn plan_grid(
         &self,
         source: &impl PlanSource,
         inflation: &Inflation,
+        keepout: KeepoutParams,
+        robot_in_odom: PlanarPose,
     ) -> Result<PlanGrid, String> {
         let Self::Map { run, placed } = self else {
             return Ok(PlanGrid::Floor(source.floor()?));
         };
         let lattice = run.plan_lattice(placed.grid.as_deref())?;
         let obstacles = source.obstacles_on(placed.map_from_odom, lattice.geometry)?;
+        let robot_in_map = placed
+            .map_from_odom
+            .compose(robot_in_odom)
+            .map_err(|e| format!("the base in map: {e}"))?;
         Ok(PlanGrid::Map(Box::new(MapLayers {
             lattice,
             map: placed.grid.clone(),
             obstacles,
             inflation: inflation.clone(),
+            zones: Arc::clone(&placed.zones),
+            keepout,
+            robot_in_map: [robot_in_map.x(), robot_in_map.y()],
         })))
+    }
+
+    /// The zones a step of a goal that runs here reads, with `floor`, the
+    /// grid of the floor, the robot frame at `state` in odom, the measured
+    /// speed `speed_m_s`, and `zones`, the goal's own, which a goal in map
+    /// holds and one in odom does not: for a goal in map, the grid of the floor
+    /// with the loaded map's keepout cells written in and what it reads of the
+    /// zones; for one in odom, `floor` and no zone.
+    fn zones_at(
+        &self,
+        zones: Option<&mut RunZones>,
+        floor: &Arc<CostGrid>,
+        state: &DriveState,
+        speed_m_s: f64,
+    ) -> Result<(Arc<CostGrid>, Option<StepZones>), Failure> {
+        let (run, placed, zones) = match (self, zones) {
+            (Self::Odometry, None) => return Ok((Arc::clone(floor), None)),
+            (Self::Map { run, placed }, Some(zones)) => (run, placed, zones),
+            (Self::Odometry, Some(_)) | (Self::Map { .. }, None) => {
+                unreachable!("a route in map holds its zones and is placed in map")
+            }
+        };
+        let failure = |why: String| Failure::new(FailureKind::AttemptFailed, why);
+        let lattice = run.plan_lattice(placed.grid.as_deref()).map_err(failure)?;
+        let (grid, step) = zones
+            .step(&ZoneInputs {
+                floor,
+                map_from_odom: placed.map_from_odom,
+                lattice: lattice.geometry,
+                zones: &placed.zones,
+                generation: placed.zone_generation,
+                robot_in_odom: state.pose,
+                speed_m_s,
+            })
+            .map_err(failure)?;
+        Ok((grid, Some(step)))
     }
 }
 
@@ -1014,7 +1093,7 @@ impl Navigator {
                 );
                 let route = Motion::Route {
                     route: Route::Path(Box::new(follow)),
-                    frame: request.frame,
+                    frame: RouteFrame::of(request.frame, self.shared.config.zones),
                     ctx: RouteContext::FollowPath(ctx),
                 };
                 (route, results_in)
@@ -1163,7 +1242,7 @@ impl Navigator {
     /// The frame a goal's feedback and results give the robot frame's pose
     /// in, for a goal that runs in `frame` and starts at `now_ns`.
     fn results_in(&self, frame: &RunFrame, odometry_start: SystemTime, now_ns: i64) -> ResultFrame {
-        placement(&self.shared, frame, odometry_start, now_ns)
+        placement(&self.shared, frame.map_run(), odometry_start, now_ns)
             .map_or(ResultFrame::Odometry, |placement| placement.results_in())
     }
 
@@ -1187,7 +1266,7 @@ impl Navigator {
         );
         let route = Motion::Route {
             route: Route::Navigation(Box::new(navigation)),
-            frame: request.frame,
+            frame: RouteFrame::of(request.frame, self.shared.config.zones),
             ctx,
         };
         (route, results_in)
@@ -1260,10 +1339,11 @@ impl Navigator {
         let (motion, setpoint, results_in) = match motion {
             Motion::Route {
                 mut route,
-                frame,
+                mut frame,
                 ctx,
             } => {
-                let placement = match placement(&self.shared, &frame, odometry_start, now_ns) {
+                let (map_run, mut zones) = frame.parts();
+                let placement = match placement(&self.shared, map_run, odometry_start, now_ns) {
                     Ok(placement) => placement,
                     Err(not_localized) => {
                         let ending = unplaced(shared, not_localized);
@@ -1274,18 +1354,29 @@ impl Navigator {
                     }
                 };
                 let results_in = placement.results_in();
+                let plan = self.planning.finished();
+                let speed_m_s = lock_ignoring_poison(&self.shared.link).measured_speed_m_s();
                 let own = self
                     .step_grid()
-                    .and_then(|grid| Ok((grid, placement.base_pose(state.pose)?)))
-                    .map(|(grid, base_pose)| {
+                    .and_then(|grid| {
+                        let (floor, step_zones) = placement.zones_at(
+                            zones.as_deref_mut(),
+                            &grid.occupancy,
+                            &state,
+                            speed_m_s,
+                        )?;
+                        Ok((grid, floor, step_zones, placement.base_pose(state.pose)?))
+                    })
+                    .map(|(grid, floor, step_zones, base_pose)| {
                         let step = route.step(NavigationInputs {
                             now_ns,
                             base: base_pose,
                             velocity: state.velocity,
-                            grid: &grid.occupancy,
+                            grid: &floor,
                             footprint: &footprint,
                             read_since_clearing: grid.read_since_clearing,
-                            plan: self.planning.finished(),
+                            plan,
+                            zones: step_zones,
                         });
                         (step, grid.occupancy)
                     });
@@ -1299,6 +1390,9 @@ impl Navigator {
                         return GoalStep::Ended;
                     }
                 };
+                if let (Some(zones), Some(path)) = (zones, &step.new_path) {
+                    zones.take_path(path.poses().to_vec());
+                }
                 if step.clear_grid {
                     lock_ignoring_poison(&self.shared.grid).clear();
                 }
@@ -1307,7 +1401,12 @@ impl Navigator {
                         occupancy,
                         grid: &self.shared.grid,
                     };
-                    let grid = placement.plan_grid(&source, &base.inflation);
+                    let grid = placement.plan_grid(
+                        &source,
+                        &base.inflation,
+                        self.shared.config.zones.keepout,
+                        state.pose,
+                    );
                     match grid {
                         Ok(grid) => self.planning.start(request, grid, footprint.clone()),
                         Err(why) => self.planning.refuse(request, why),

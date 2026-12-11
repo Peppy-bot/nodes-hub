@@ -19,7 +19,7 @@ use control_core::drive_link::FollowState;
 use control_core::test_support::{keep_the_log, logged_with};
 use helpers::mock_base::{MockBase, ModeReport, Planar};
 use helpers::outcome;
-use helpers::room_map::{FakeMap, MAP_FRAME, RoomState};
+use helpers::room_map::{FakeMap, FakeZone, MAP_FRAME, RoomState};
 use helpers::scene::{Box3, DepthLens, Scene, pit};
 use helpers::*;
 use peppygen::consumed_services::room_map::get_map_state;
@@ -28,6 +28,7 @@ use peppygen::fixtures::exposed_actions::base_navigation::{
     back_up, compute_path, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose,
     spin,
 };
+use peppygen::fixtures::exposed_services::base_navigation::get_grid;
 
 use navigate_to_pose::{FailureKind, GoalRequestData};
 
@@ -5691,5 +5692,695 @@ async fn a_map_request_with_no_loaded_map_is_refused_not_localized() {
         &["no map is loaded", TO_LOCALIZE],
     );
     assert_nothing_streamed(&mut rig, "the refused map requests").await;
+    rig.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// The zones of the loaded map.
+// ---------------------------------------------------------------------------
+
+/// The position of `pose`.
+fn placed_xy(pose: Planar) -> [f64; 2] {
+    [pose.x, pose.y]
+}
+
+/// A keepout zone around [`AHEAD_IN_MAP`], 0.6 m on a side.
+fn zone_on_the_goal() -> FakeZone {
+    let [x, y] = AHEAD_IN_MAP;
+    FakeZone::keepout("goal_zone", [x - 0.3, y - 0.3], [x + 0.3, y + 0.3])
+}
+
+/// A keepout zone around [`START_IN_MAP`], 0.8 m on a side: the robot frame's
+/// origin stands in it where the base starts.
+fn zone_under_the_base() -> FakeZone {
+    let [x, y] = START_IN_MAP;
+    FakeZone::keepout("under_the_base", [x - 0.4, y - 0.4], [x + 0.4, y + 0.4])
+}
+
+/// The rig of [`open_room`] whose map, named `name`, holds `zones`, under
+/// `params`.
+async fn zoned_room_with(
+    params: peppygen::Parameters,
+    name: &'static str,
+    zones: Vec<FakeZone>,
+) -> (Rig, FakeMap) {
+    let map = FakeMap::named(name, &[]).with_zones(zones);
+    let rig = room_rig_with(
+        params,
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::AtOnce,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    (rig, map)
+}
+
+/// [`zoned_room_with`] the tests' parameters.
+async fn zoned_room(name: &'static str, zones: Vec<FakeZone>) -> (Rig, FakeMap) {
+    zoned_room_with(params(), name, zones).await
+}
+
+/// Publishes `map`'s grid and steps until the node took it.
+async fn publish_zones(rig: &mut Rig, map: &FakeMap) {
+    rig.publish_grid(map).await;
+    rig.step().await;
+}
+
+// base_navigation's zones: a map-frame goal whose pose lies in a keepout zone
+// fails with unreachable before the base moves, while the base stands outside
+// every keepout zone, streaming nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_goal_inside_a_keepout_zone_fails_unreachable_before_the_base_moves() {
+    let (mut rig, _) = zoned_room("goal_in_a_zone", vec![zone_on_the_goal()]).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let ran = rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(failure.kind, FailureKind::Unreachable, "{failure:?}");
+    let after = rig.burst_after(ran[0].at_ns).await;
+    assert_streams_nothing(&after, "the failed navigation, and after it");
+    assert_eq!(
+        rig.world.base.truth,
+        Planar::default(),
+        "the base never moved"
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's override: with override_lethal_cost on and the robot
+// frame's origin in a keepout zone, the zone's cells hold the lethal override
+// cost, so the navigation plans its way out and the base moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_in_a_keepout_zone_plans_its_way_out_with_the_override_on() {
+    let (mut rig, _) = zoned_room("override_on", vec![zone_under_the_base()]).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until(|base| base.truth.distance_to([0.0, 0.0]) > 0.1)
+        .await;
+    rig.shutdown().await;
+}
+
+// base_navigation's override: with override_lethal_cost off, a map-frame
+// navigation whose base stands in a keepout zone fails with
+// start_in_collision before the base moves. The tests' parameters hold Nav2
+// bringup's override on: this test turns it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_in_a_keepout_zone_fails_start_in_collision_with_the_override_off() {
+    let mut off = params();
+    off.keepout_filter.override_lethal_cost = false;
+    let (mut rig, _) = zoned_room_with(off, "override_off", vec![zone_under_the_base()]).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(failure.kind, FailureKind::StartInCollision, "{failure:?}");
+    assert_eq!(
+        rig.world.base.truth,
+        Planar::default(),
+        "the base never moved"
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's zones: a keepout zone added while a map-frame navigation
+// runs holds from its next plan: once map_grids carries a zone over the goal,
+// the navigation's next replan finds the goal in collision and the
+// navigation fails with unreachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keepout_zone_added_during_a_map_goal_holds_from_its_next_plan() {
+    let (mut rig, map) = zoned_room("zone_added", Vec::new()).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until(|base| base.velocity.linear_x() > 0.2).await;
+    publish_zones(&mut rig, &map.with_zones(vec![zone_on_the_goal()])).await;
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(failure.kind, FailureKind::Unreachable, "{failure:?}");
+    assert_names(&failure.message, &["target", "stands in collision"]);
+    rig.shutdown().await;
+}
+
+// base_navigation's zones: a compute_path to a pose in a keepout zone fails
+// with unreachable; clear_grid leaves the zone, and once map_grids carries the
+// zone removed, the next compute_path to that pose finds a path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keepout_zone_removed_frees_its_cells_from_the_next_plan_and_clear_grid_leaves_it() {
+    let (mut rig, map) = zoned_room("zone_removed", vec![zone_on_the_goal()]).await;
+    let goal = floor_pose(AHEAD_IN_MAP[0], AHEAD_IN_MAP[1], FRAC_PI_2);
+    let kind_of = async |rig: &mut Rig| {
+        let sent = rig.send_compute_stepping(&compute_in_map(&[goal])).await;
+        assert!(sent.accepted, "{:?}", sent.refusal);
+        let result = outcome::compute_path::result_of(&sent).await;
+        match result.outcome {
+            compute_path::ResultOutcome::Failed(failure) => Some(failure.kind),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        kind_of(&mut rig).await,
+        Some(compute_path::FailureKind::Unreachable)
+    );
+    rig.clear_grid().await;
+    rig.step().await;
+    assert_eq!(
+        kind_of(&mut rig).await,
+        Some(compute_path::FailureKind::Unreachable),
+        "clear_grid leaves the zones"
+    );
+    publish_zones(&mut rig, &map.with_zones(Vec::new())).await;
+    assert_eq!(
+        kind_of(&mut rig).await,
+        None,
+        "a path once the zone is removed"
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's override: a compute_path decides it at its plan, from where
+// the robot frame's origin stands then, as each plan decides it. One accepted
+// while the base stands in a keepout zone, which waits while another plans,
+// plans once the base was moved out of the zone: the zone's cells are lethal
+// then, and its start, where the base stood at its acceptance, in the zone,
+// fails it with start_in_collision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_compute_path_decides_the_override_where_the_base_stands_at_its_plan() {
+    let map = FakeMap::named("override_at_the_plan", &[]).with_zones(vec![zone_under_the_base()]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::Held,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    let ahead = floor_pose(AHEAD_IN_MAP[0], AHEAD_IN_MAP[1], FRAC_PI_2);
+    let running = rig.send_compute_stepping(&compute_in_map(&[ahead])).await;
+    assert!(running.accepted, "{:?}", running.refusal);
+    rig.world.until_plans_asked(1).await;
+    let [x, y] = START_IN_MAP;
+    let in_the_zone = floor_pose(x, y + 0.2, FRAC_PI_2);
+    let waiting = rig
+        .send_compute_stepping(&compute_in_map(&[in_the_zone]))
+        .await;
+    assert!(waiting.accepted, "{:?}", waiting.refusal);
+    // The base moved 1 m along the world's x, out of the zone, its odometry
+    // measuring the move.
+    let out = Planar {
+        x: 1.0,
+        y: 0.0,
+        yaw: 0.0,
+    };
+    rig.world.base.truth = out;
+    rig.world.base.odometry = out;
+    rig.steps(READY_STEPS).await;
+    rig.world.release_plans(2);
+    let result = outcome::compute_path::result_of(&waiting).await;
+    let failure = outcome::compute_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        compute_path::FailureKind::StartInCollision,
+        "{failure:?}"
+    );
+    rig.shutdown().await;
+}
+
+/// Steps a navigation to 2 m ahead of the base, its target in `frame`,
+/// across the place of a keepout zone of the loaded map to its goal, and
+/// asserts that the robot frame's origin crossed that place.
+async fn crosses_the_place_of_a_keepout_zone(name: &'static str, frame: &str) {
+    let across = FakeZone::keepout("across", [0.4, 0.3], [1.6, 0.7]);
+    let (mut rig, _) = zoned_room(name, vec![across.clone()]).await;
+    let ahead = GoalRequestData {
+        target: GoalTarget {
+            frame: Some(frame.to_string()),
+            ..in_odom(2.0, 0.0, 0.0)
+        },
+        ..goal(0.0, 0.0)
+    };
+    let handle = rig.send_stepping(&ahead).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let mut crossed = false;
+    rig.run_checking(|base| {
+        crossed |= across.holds(placed_xy(truly_in_map(base, MAP_FROM_WORLD)));
+    })
+    .await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    outcome::navigate_to_pose::completed(&result);
+    assert!(crossed, "the robot frame's origin crossed the zone's place");
+    rig.shutdown().await;
+}
+
+// base_navigation's zones: a goal in another frame holds no zone, so a
+// navigation in odom drives the robot frame's origin across the place of a
+// keepout zone of the loaded map to its goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_in_odom_crosses_the_place_of_a_keepout_zone() {
+    crosses_the_place_of_a_keepout_zone("odom_crosses", ODOMETRY_FRAME).await;
+}
+
+// base_navigation's zones: a navigation whose target is in the robot frame,
+// placed in odom at its acceptance, holds no zone either, and crosses the
+// place of a keepout zone to its goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_in_the_robot_frame_crosses_the_place_of_a_keepout_zone() {
+    crosses_the_place_of_a_keepout_zone("robot_frame_crosses", ROBOT_FRAME).await;
+}
+
+/// A navigation through `poses` in map, within 0.1 m and 0.2 rad of the last.
+fn through_in_map(poses: &[PoseRecord]) -> navigate_through_poses::GoalRequestData {
+    navigate_through_poses::GoalRequestData {
+        frame: Some(MAP_FRAME.to_string()),
+        ..through(poses)
+    }
+}
+
+// base_navigation's zones: a navigate_through_poses in map whose later pose
+// lies in a keepout zone fails with unreachable before the base moves, while
+// the base stands outside every keepout zone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_through_poses_with_a_pose_in_a_keepout_zone_fails_unreachable() {
+    let (mut rig, _) = zoned_room("through_a_zone", vec![zone_on_the_goal()]).await;
+    let [x, y] = START_IN_MAP;
+    let poses = [
+        floor_pose(x, y + 1.0, FRAC_PI_2),
+        floor_pose(AHEAD_IN_MAP[0], AHEAD_IN_MAP[1], FRAC_PI_2),
+    ];
+    let handle = rig.send_through_stepping(&through_in_map(&poses)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_ended().await;
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    let failure = outcome::navigate_through_poses::failure(&result);
+    assert_eq!(
+        failure.kind,
+        navigate_through_poses::FailureKind::Unreachable,
+        "{failure:?}"
+    );
+    assert_names(&failure.message, &["poses[1]", "keepout zone"]);
+    assert_eq!(
+        rig.world.base.truth,
+        Planar::default(),
+        "the base never moved"
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's zones: the plan of a navigation through poses in map, as
+// compute_path gives it through the same poses, goes around a keepout zone
+// across the straight line between two poses, no pose of the path in the
+// zone, and reaches the last pose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_through_poses_in_map_goes_around_a_keepout_zone() {
+    let [x, y] = START_IN_MAP;
+    let across = FakeZone::keepout("across", [x - 0.4, y + 1.2], [x + 0.4, y + 1.6]);
+    let (mut rig, _) = zoned_room("plan_around_a_zone", vec![across.clone()]).await;
+    let poses = [
+        floor_pose(x, y + 0.8, FRAC_PI_2),
+        floor_pose(x, y + 2.4, FRAC_PI_2),
+    ];
+    let sent = rig.send_compute_stepping(&compute_in_map(&poses)).await;
+    assert!(sent.accepted, "{:?}", sent.refusal);
+    let result = outcome::compute_path::result_of(&sent).await;
+    let data = outcome::compute_path::completed(&result);
+    assert!(
+        data.poses
+            .iter()
+            .all(|pose| !across.holds([pose.position[0], pose.position[1]])),
+        "no pose of the path lies in the zone"
+    );
+    assert_eq!(last_position(data), [x, y + 2.4, 0.0]);
+    rig.shutdown().await;
+}
+
+// base_navigation's zones: a keepout zone removed while a map-frame
+// navigation runs frees its cells from the navigation's next plan. A zone
+// across the whole map between the base and its goal leaves no path, and the
+// navigation runs its recoveries; once map_grids carries the zone removed, the
+// next plan finds the path, and the base reaches the goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keepout_zone_removed_during_a_map_goal_frees_its_cells_from_its_next_plan() {
+    let wall = FakeZone::keepout("wall", [-2.9, 0.9], [6.9, 1.2]);
+    let (mut rig, map) = zoned_room("zone_removed_running", vec![wall]).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_until_feedback(|feedback| feedback.recoveries > 0)
+        .await;
+    publish_zones(&mut rig, &map.with_zones(Vec::new())).await;
+    rig.run_until_ended().await;
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let data = outcome::navigate_to_pose::completed(&result);
+    assert_reached_in_map(
+        &data.final_pose.frame,
+        data.final_pose.position,
+        &rig,
+        MAP_FROM_WORLD,
+        AHEAD_IN_MAP,
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's follow_path: a follow_path in map checks no pose against
+// the zones and meets a keepout zone across its path through the controller's
+// check of the padded footprint: it fails with blocked, the robot frame's
+// origin entering no cell of the zone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_path_in_map_through_a_keepout_zone_fails_blocked_outside_it() {
+    let across = FakeZone::keepout("across", [0.0, 0.6], [2.0, 0.9]);
+    let (mut rig, _) = zoned_room("follow_through_a_zone", vec![across.clone()]).await;
+    let [x, y] = START_IN_MAP;
+    let path = line([x, y], FRAC_PI_2, GAP_M, 12, FRAC_PI_2);
+    let handle = rig.send_path_stepping(&follow_in_map(&path)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_checking(|base| {
+        let truly = truly_in_map(base, MAP_FROM_WORLD);
+        assert!(
+            !across.holds(placed_xy(truly)),
+            "the origin entered the zone: {truly:?}"
+        );
+    })
+    .await;
+    let result = outcome::follow_path::result_of(&handle).await;
+    let failure = outcome::follow_path::failure(&result);
+    assert_eq!(
+        failure.kind,
+        follow_path::FailureKind::Blocked,
+        "{failure:?}"
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's kept path: a path a navigation in map keeps is judged,
+// where its poses lie past the grid of the floor, on the grid its plan ran on
+// with the newest zones' keepout cells: a zone added across the kept path past
+// the grid of the floor makes the navigation ask a plan at its next decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_map_path_the_newest_zones_block_past_the_grid_of_the_floor_is_planned_again() {
+    let map = FakeMap::named("kept_path_zoned", &[]);
+    let mut rig = room_rig(
+        Scene::open(),
+        &[FRONT],
+        &[],
+        Plans::Held,
+        &map,
+        MAP_FROM_WORLD,
+    )
+    .await;
+    rig.world.release_plans(1);
+    let target = [START_IN_MAP[0], START_IN_MAP[1] + 3.3];
+    let handle = rig.send_stepping(&in_map(target, FRAC_PI_2)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_on(helpers::mock_base::steps_in(0.3)).await;
+    assert_eq!(rig.world.plans_asked(), 1, "the first plan");
+    // The zone lies past the grid of the floor at the next decision, a
+    // planning period into the follow: the base drives less than 0.5 m by then.
+    let far = START_IN_MAP[1] + grid_half_side_m() + 0.5;
+    assert!(far + 0.15 < target[1], "the goal lies past the zone");
+    let across = FakeZone::keepout("far_across", [0.0, far], [2.0, far + 0.15]);
+    publish_zones(&mut rig, &map.with_zones(vec![across])).await;
+    rig.run_on(helpers::mock_base::steps_in(1.0)).await;
+    assert_eq!(rig.world.plans_asked(), 2, "the zone blocks the kept path");
+    rig.shutdown().await;
+}
+
+/// The speed (m/s) of [`slow_corridor`], below the base's 0.5 m/s.
+const ZONE_SPEED: f64 = 0.15;
+
+/// How far (m) inside [`slow_corridor`]'s edges the robot frame's origin
+/// stands for its setpoints to be held, and past its far edge for them to be
+/// free again: the limit takes the zone at the rebuild after the origin enters
+/// it and releases it at the rebuild after the origin leaves it, a step later,
+/// which a base at 0.5 m/s covers in 0.025 m.
+const INSIDE_M: f64 = 0.1;
+
+/// A speed zone across the way ahead of the base, from map's y 0.5 m to 1.5 m,
+/// whose far edge lies short of the approach to [`AHEAD_IN_MAP`] that the
+/// controller slows on.
+fn slow_corridor() -> FakeZone {
+    FakeZone::speed("corridor", [-3.0, 0.5], [7.0, 1.5], ZONE_SPEED)
+}
+
+/// What a goal through [`slow_corridor`] did: how many steps the robot frame's
+/// origin stood well inside it, whether a setpoint before it and one past it
+/// exceeded its speed, and the base's speed when its origin entered it.
+struct ThroughTheCorridor {
+    steps_inside: usize,
+    faster_before: bool,
+    faster_after: bool,
+    entry_speed_m_s: f64,
+}
+
+/// Steps the goal in flight to [`AHEAD_IN_MAP`] to its end, asserting that
+/// each setpoint while the robot frame's origin stands [`INSIDE_M`] inside
+/// [`slow_corridor`] is at or below its speed. A setpoint past the corridor
+/// counts while the origin stands short of the controller's approach to the
+/// goal.
+async fn through_the_corridor(rig: &mut Rig) -> ThroughTheCorridor {
+    let slow = slow_corridor();
+    let [low, high] = [slow.min[1], slow.max[1]];
+    let approach_starts = AHEAD_IN_MAP[1] - params().controller.approach_velocity_scaling_dist_m;
+    assert!(
+        high + INSIDE_M < approach_starts,
+        "the base speeds up past the corridor"
+    );
+    let mut seen = ThroughTheCorridor {
+        steps_inside: 0,
+        faster_before: false,
+        faster_after: false,
+        entry_speed_m_s: f64::NAN,
+    };
+    for _ in 0..DRIVE_STEPS {
+        let truly = truly_in_map(&rig.world.base, MAP_FROM_WORLD);
+        if slow.holds(placed_xy(truly)) && seen.entry_speed_m_s.is_nan() {
+            seen.entry_speed_m_s = rig.world.base.velocity.linear_x().abs();
+        }
+        let step = rig.step().await;
+        let speed_m_s = rig.world.setpoint_at(step.at_ns).map_or(0.0, speed);
+        if truly.y > low + INSIDE_M && truly.y < high - INSIDE_M {
+            seen.steps_inside += 1;
+            assert!(
+                speed_m_s <= ZONE_SPEED + 1e-9,
+                "{speed_m_s} m/s in the zone at {truly:?}"
+            );
+        }
+        seen.faster_before |= truly.y < low && speed_m_s > ZONE_SPEED;
+        seen.faster_after |=
+            truly.y > high + INSIDE_M && truly.y < approach_starts && speed_m_s > ZONE_SPEED;
+        if step.goal_ended {
+            break;
+        }
+    }
+    assert!(seen.steps_inside > 0, "the origin stood in the zone");
+    seen
+}
+
+// base_navigation's speed zones: while the robot frame's origin stands in a
+// speed zone, each setpoint's linear velocity is at or below the zone's speed,
+// and before the zone the setpoints exceed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_speed_zone_holds_the_setpoints_at_its_speed_while_the_origin_stands_in_it() {
+    let (mut rig, _) = zoned_room("speed_zone", vec![slow_corridor()]).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let seen = through_the_corridor(&mut rig).await;
+    assert!(
+        seen.faster_before && seen.faster_after,
+        "the base exceeds the zone's speed before it and past it"
+    );
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    outcome::navigate_to_pose::completed(&result);
+    rig.shutdown().await;
+}
+
+// base_navigation's speed zones: a follow_path in map keeps its setpoints at
+// or below a speed zone's speed while the robot frame's origin stands in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_path_in_map_keeps_to_a_speed_zones_speed() {
+    let (mut rig, _) = zoned_room("speed_zone_follow", vec![slow_corridor()]).await;
+    let path = line(START_IN_MAP, FRAC_PI_2, GAP_M, 12, FRAC_PI_2);
+    let handle = rig.send_path_stepping(&follow_in_map(&path)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let seen = through_the_corridor(&mut rig).await;
+    assert!(
+        seen.faster_before && seen.faster_after,
+        "the base exceeds the zone's speed before it and past it"
+    );
+    let result = outcome::follow_path::result_of(&handle).await;
+    outcome::follow_path::completed(&result);
+    rig.shutdown().await;
+}
+
+// base_navigation's speed zones: with the path lookahead on, the base slows
+// before it enters a speed zone along its path: its speed when the robot
+// frame's origin enters the zone is at or below the zone's speed, plus
+// describe_base's rest velocity along x. The tests' parameters hold the
+// lookahead off, the speed filter's default: this test turns it on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_the_lookahead_the_base_slows_before_it_enters_a_speed_zone() {
+    let mut ahead = params();
+    ahead.speed_filter.enable_path_lookahead = true;
+    let (mut rig, _) = zoned_room_with(ahead, "speed_zone_ahead", vec![slow_corridor()]).await;
+    let handle = rig.send_stepping(&ahead_in_map()).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    let seen = through_the_corridor(&mut rig).await;
+    assert!(
+        seen.entry_speed_m_s <= ZONE_SPEED + LIMITS.rest_velocity_m_s,
+        "{} m/s at the zone's edge",
+        seen.entry_speed_m_s
+    );
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    outcome::navigate_to_pose::completed(&result);
+    rig.shutdown().await;
+}
+
+/// The cost get_grid gives at `point` of its frame.
+fn cost_at(grid: &get_grid::Response, point: [f64; 2]) -> u8 {
+    let [x_min, _, y_min, _] = grid.extent;
+    let column = ((point[0] - x_min) / grid.cell_size_m) as u32;
+    let row = ((point[1] - y_min) / grid.cell_size_m) as u32;
+    grid.costs[(row * grid.columns + column) as usize]
+}
+
+// base_navigation's get_grid: in map it gives the costs the next plan reads,
+// the keepout cells lethal, the loaded map's extent held, at the time of the
+// answer on the node's clock; a compute_path through a cell it gives lethal
+// fails unreachable, and one to a free cell finds a path. In odom the grid of
+// the floor holds no zone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_grid_gives_the_costs_the_next_plan_reads_the_keepout_cells_lethal_in_map() {
+    // A keepout zone beside the base, within the grid of the floor's reach of
+    // it and clear of its footprint: 1 m along the world's x and 0.8 m to its
+    // right.
+    let beside_in_world = Planar {
+        x: 1.0,
+        y: -0.8,
+        yaw: 0.0,
+    };
+    let beside = placed_xy(room_map::placed(MAP_FROM_WORLD, beside_in_world));
+    let zone_beside = FakeZone::keepout(
+        "beside",
+        [beside[0] - 0.2, beside[1] - 0.2],
+        [beside[0] + 0.2, beside[1] + 0.2],
+    );
+    let (mut rig, map) =
+        zoned_room("grid_of_the_plan", vec![zone_on_the_goal(), zone_beside]).await;
+    let before = wire(rig.world.now_ns);
+    let grid = rig
+        .get_grid(Some(MAP_FRAME))
+        .await
+        .expect("the grid in map");
+    let after = wire(rig.world.now_ns);
+    assert_eq!(grid.frame, MAP_FRAME);
+    assert!(
+        (before..=after).contains(&grid.timestamp),
+        "{:?} within the answer",
+        grid.timestamp
+    );
+    let [x_min, x_max, y_min, y_max] = grid.extent;
+    let [mx_min, mx_max, my_min, my_max] = map.extent();
+    assert!(
+        x_min <= mx_min && x_max >= mx_max && y_min <= my_min && y_max >= my_max,
+        "{:?} holds the map's extent",
+        grid.extent
+    );
+    assert_eq!(grid.costs.len(), (grid.columns * grid.rows) as usize);
+    assert_eq!(
+        cost_at(&grid, AHEAD_IN_MAP),
+        254,
+        "a keepout cell is lethal"
+    );
+    assert_eq!(cost_at(&grid, beside), 254, "the zone beside the base");
+    let free = [AHEAD_IN_MAP[0] + 1.5, AHEAD_IN_MAP[1]];
+    assert_eq!(cost_at(&grid, free), 0, "a cell far from every obstacle");
+    let kind_of = async |rig: &mut Rig, [x, y]: [f64; 2]| {
+        let sent = rig
+            .send_compute_stepping(&compute_in_map(&[floor_pose(x, y, 0.0)]))
+            .await;
+        let result = outcome::compute_path::result_of(&sent).await;
+        match result.outcome {
+            compute_path::ResultOutcome::Failed(failure) => Some(failure.kind),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        kind_of(&mut rig, AHEAD_IN_MAP).await,
+        Some(compute_path::FailureKind::Unreachable)
+    );
+    assert_eq!(kind_of(&mut rig, free).await, None);
+    let in_odom = rig.get_grid(None).await.expect("the grid in odom");
+    assert_eq!(in_odom.frame, ODOMETRY_FRAME);
+    assert!(
+        in_odom.costs.iter().all(|&cost| cost == 0 || cost == 255),
+        "the grid of the floor holds no zone and sees no obstacle on an open floor"
+    );
+    assert_ne!(
+        cost_at(&in_odom, placed_xy(beside_in_world)),
+        254,
+        "the zone's place in odom, where the base's odometry started at the world's origin"
+    );
+    rig.shutdown().await;
+}
+
+// base_navigation's get_grid: one in map while no map is loaded is refused
+// with not_localized, naming load_map, one while the loaded map has no extent
+// with rejected, saying to ask for the grid in odom, and one while
+// set_initial_pose waits with precondition_failed; one in a frame the tree
+// does not hold with unknown_frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_grid_in_map_with_no_map_loaded_is_refused_not_localized() {
+    let (mut rig, _) = zoned_room("grid_with_no_map", Vec::new()).await;
+    let unknown = rig
+        .get_grid(Some("nowhere"))
+        .await
+        .expect_err("no such frame");
+    assert_eq!(
+        unknown.kind,
+        get_grid::FailureKind::UnknownFrame,
+        "{unknown:?}"
+    );
+    rig.room().set(|room| {
+        room.answer = map_state(None, false, false, false);
+        room.estimate = None;
+    });
+    let refused = rig
+        .get_grid(Some(MAP_FRAME))
+        .await
+        .expect_err("no map loaded");
+    assert_eq!(
+        refused.kind,
+        get_grid::FailureKind::NotLocalized,
+        "{refused:?}"
+    );
+    assert_names(&refused.message, &["no map is loaded", "load_map"]);
+    let map = FakeMap::named("grid_with_no_map", &[]);
+    let no_extent = get_map_state::ResponseDataMap {
+        extent: None,
+        ..map.described()
+    };
+    rig.room().set(|room| {
+        room.answer = get_map_state::ResponseData::new(Some(no_extent), true, false, false, true);
+    });
+    let refused = rig.get_grid(Some(MAP_FRAME)).await.expect_err("no extent");
+    assert_eq!(refused.kind, get_grid::FailureKind::Rejected, "{refused:?}");
+    assert_names(
+        &refused.message,
+        &["no extent", "ask for the grid with frame odom"],
+    );
+    rig.room()
+        .set(|room| room.answer = map_state(Some(&map), false, true, true));
+    let refused = rig
+        .get_grid(Some(MAP_FRAME))
+        .await
+        .expect_err("set_initial_pose waits");
+    assert_eq!(
+        refused.kind,
+        get_grid::FailureKind::PreconditionFailed,
+        "{refused:?}"
+    );
     rig.shutdown().await;
 }

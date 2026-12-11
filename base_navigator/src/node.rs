@@ -305,10 +305,14 @@ async fn assemble(
     ));
     set.spawn(actions::run_back_up(
         runner.clone(),
-        admission,
+        admission.clone(),
         events_tx.clone(),
         starts,
     ));
+    spawn_supervised(
+        &mut set,
+        services::serve_get_grid(runner.clone(), admission),
+    );
     spawn_supervised(&mut set, services::serve_clear_grid(runner, events_tx));
 
     // The first task to end ends the node, and the daemon starts a clean

@@ -20,6 +20,7 @@ use peppygen::exposed_actions::base_navigation::{
     back_up, compute_path, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose,
     spin,
 };
+use peppygen::exposed_services::base_navigation::get_grid;
 
 /// A failure kind of every goal of base_navigation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +141,25 @@ impl From<NavigationKind> for compute_path::FailureKind {
     }
 }
 
+impl From<NavigationKind> for get_grid::FailureKind {
+    fn from(kind: NavigationKind) -> Self {
+        match kind {
+            NavigationKind::Goal(FailureKind::Rejected) => Self::Rejected,
+            NavigationKind::Goal(FailureKind::PreconditionFailed) => Self::PreconditionFailed,
+            NavigationKind::Goal(FailureKind::ResourceUnavailable) => Self::ResourceUnavailable,
+            NavigationKind::Goal(FailureKind::Timeout) => Self::Timeout,
+            NavigationKind::Goal(FailureKind::AttemptFailed) => Self::AttemptFailed,
+            NavigationKind::NotLocalized => Self::NotLocalized,
+            NavigationKind::Goal(FailureKind::Blocked)
+            | NavigationKind::Unreachable
+            | NavigationKind::StartInCollision
+            | NavigationKind::NoPath => {
+                unreachable!("a get_grid plans nothing and moves nothing: {kind:?}")
+            }
+        }
+    }
+}
+
 /// Why a goal that follows a path, or a compute_path, is refused or fails.
 pub type NavigationFailure = robot_tree::Failure<NavigationKind>;
 
@@ -190,6 +210,19 @@ mod tests {
         SHARED.map(|(kind, name)| (NavigationKind::Goal(kind), name))
     }
 
+    // get_grid gets each kind of a navigation it declares by its own name: the
+    // shared kinds but blocked, and not_localized.
+    #[test]
+    fn get_grid_gets_the_kinds_of_a_navigation_by_name() {
+        let declared = shared_of_a_navigation()
+            .into_iter()
+            .filter(|(kind, _)| *kind != NavigationKind::Goal(FailureKind::Blocked))
+            .chain([(NavigationKind::NotLocalized, "not_localized")]);
+        for (kind, name) in declared {
+            assert_eq!(get_grid::FailureKind::from(kind).as_str(), name);
+        }
+    }
+
     #[test]
     fn each_member_gets_the_shared_kind_of_the_same_name() {
         for (kind, name) in SHARED {
@@ -230,6 +263,16 @@ mod tests {
             .filter(|&(kind, _)| kind != NavigationKind::Goal(FailureKind::Blocked));
         for (kind, name) in computed {
             assert_eq!(compute_path::FailureKind::from(kind).as_str(), name);
+        }
+    }
+
+    /// get_grid gets each kind of a placement ([`PlaceKind::ALL`]) by the same
+    /// name, as it places its frame in odom.
+    #[test]
+    fn get_grid_gets_each_kind_of_a_placement() {
+        for kind in PlaceKind::ALL {
+            let parsed = get_grid::FailureKind::parse(kind.name());
+            assert_eq!(parsed.map(|parsed| parsed.as_str()), Some(kind.name()));
         }
     }
 

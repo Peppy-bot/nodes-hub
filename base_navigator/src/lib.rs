@@ -66,6 +66,7 @@ mod recovery;
 mod room_map;
 mod sensors;
 mod services;
+mod zones;
 
 pub use lockstep::{Lockstep, LockstepRig, Report};
 pub use node::{NodeError, setup, setup_with};
