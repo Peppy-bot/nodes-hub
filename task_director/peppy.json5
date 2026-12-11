@@ -154,7 +154,8 @@
       model: { $type: "string", $default: "claude-opus-5-5" },
       vlm_model: { $type: "string", $default: "claude-sonnet-5-5" },
       // Whether the worker that runs a task's code must be confined by
-      // Landlock (no file outside its allowlist, no TCP). True refuses each
+      // Landlock (no file outside its allowlist; from Landlock ABI 4, no TCP
+      // either, beside the seccomp filter that refuses sockets). True refuses each
       // task with task_refused on a kernel without Landlock, before any
       // motion; false runs the worker with seccomp and rlimits alone there.
       // Keep it true wherever the node's environment holds provider keys
