@@ -39,7 +39,8 @@ use peppygen::mock::deps::perception_geometry::{get_color_intrinsics, get_depth_
 use tokio::sync::{mpsc, oneshot, watch};
 
 mod helpers;
-use control_core::test_support::fleet::ScriptedFleet;
+use control_core::halt::NO_LISTING_REASON;
+use control_core::test_support::fleet::{MoveAsk, ScriptedFleet};
 use helpers::MODEL;
 use helpers::fixtures::{contract_pose, description, posture};
 use helpers::params::params;
@@ -843,26 +844,33 @@ struct LeftRig {
 }
 
 /// Start the node with the robot ready on a stack that is not halted, and
-/// wait until streaming begins ([`left_rig_of`]).
+/// wait until streaming begins ([`left_rig_of`]), the left arm a perfect
+/// follower.
 async fn start_left_rig(object_at: f64) -> peppygen::Result<(Harness, LeftRig)> {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    let rig = left_rig_of(mocks, object_at).await?;
+    let rig = left_rig_of(mocks, object_at, NO_STANDING_ERROR).await?;
     Ok((harness, rig))
 }
 
 /// The robot of the node that `mocks` serve, ready, once streaming begins:
-/// - The left arm is a perfect follower (see [`spawn_left_arm_follower`]).
+/// - The left arm is a follower that stands `standing_error` off each
+///   setpoint (see [`spawn_left_arm_follower_off_by`]).
 /// - The left gripper lags its commands, and an object stops its jaws at
 ///   `object_at` (see [`spawn_left_gripper_follower`]).
 /// - The right arm stands at [`home`] and the right gripper is half open.
-async fn left_rig_of(mocks: helpers::Mocks, object_at: f64) -> peppygen::Result<LeftRig> {
+async fn left_rig_of(
+    mocks: helpers::Mocks,
+    object_at: f64,
+    standing_error: [f64; 7],
+) -> peppygen::Result<LeftRig> {
     pump_is_ready(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
-    let arm = spawn_left_arm_follower(
+    let arm = spawn_left_arm_follower_off_by(
         mocks.pairings.left_arm.joint_states,
         mocks.pairings.left_arm.joint_setpoints,
+        standing_error,
     );
     pump_arm_at_home!(
         mocks.pairings.right_arm.joint_states,
@@ -2319,10 +2327,6 @@ const HALTED_BY: &str = "mcp_inst";
 /// Why the node holds the robot while [`HALTED_BY`] halted the stack.
 const HALT_REASON: &str = "the stack is halted by mcp_inst until peppy fleet clear-halt";
 
-/// Why the node holds the robot while it has no fleet listing.
-const NO_LISTING_REASON: &str =
-    "the backbone has no fleet listing: it holds the robot until the daemon answers";
-
 /// The left arm at Home with its elbow at `elbow`.
 fn left_elbow_at(elbow: f64) -> [f64; 7] {
     let mut bent = left_home();
@@ -2582,6 +2586,33 @@ async fn every_move_and_the_plan_check_are_refused_halted_while_the_stack_is_hal
     harness.shutdown().await
 }
 
+/// An arm that settled on a goal's target keeps that command through a halt:
+/// no leader streams it, so the start of the hold leaves it as the end of
+/// its move did. Here the arm stands a little off each setpoint, as a servo
+/// held against gravity does, and the node keeps commanding the target, not
+/// where the arm stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arm_settled_on_a_target_keeps_that_command_through_a_halt() -> peppygen::Result<()> {
+    let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
+    let mut sagging = NO_STANDING_ERROR;
+    sagging[3] = 0.02;
+    let rig = left_rig_of(mocks, 0.0, sagging).await?;
+    let target = left_elbow_bent();
+    complete_left_arm_joint_move(&harness, target, 1.0).await?;
+
+    rig.fleet.halt(HALTED_BY);
+    await_hold(&harness, check_arm_move::FailureKind::Halted).await;
+    let held_from = rig.arm.received().len();
+    rig.arm.received_up_to(held_from + 25).await;
+    for setpoint in &rig.arm.received()[held_from..] {
+        assert_eq!(
+            *setpoint, target,
+            "the halt moved the settled arm's command"
+        );
+    }
+    harness.shutdown().await
+}
+
 /// A halt holds an arm that a leader streams where it stands, and the node
 /// follows none of the leader's commands while the stack is halted: here an
 /// object holds the arm partway while the leader's command goes on, and a
@@ -2668,13 +2699,11 @@ async fn a_goal_after_a_clear_the_node_has_not_heard_runs_to_its_end() -> peppyg
             move_arm_joints::ResultOutcome::Completed(_) => {}
             other => panic!("the goal after the clear did not run to its end: {other:?}"),
         }
-        rig.fleet.end_lease();
     }
     let asked = rig.fleet.asked();
     assert!(!asked.is_empty(), "the node asks before it admits");
     for ask in asked {
-        assert_eq!(ask.instance.as_deref(), Some(harness.instance_id()));
-        assert_eq!(ask.robot, None);
+        assert_eq!(ask, MoveAsk::Instance(harness.instance_id().to_owned()));
     }
     harness.shutdown().await
 }
@@ -2688,7 +2717,7 @@ async fn a_halt_holds_while_the_daemon_gives_no_answer_to_a_move_check() -> pepp
     control_core::serve_fleet_changes!(fleet_mock.changes, &mocks.fleet);
     let _unanswered = fleet_mock.check_move;
     answer_robot_identity(&mocks, MODEL).await?;
-    let rig = left_rig_of(mocks, 0.0).await?;
+    let rig = left_rig_of(mocks, 0.0, NO_STANDING_ERROR).await?;
     rig.fleet.halt(HALTED_BY);
     await_hold(&harness, check_arm_move::FailureKind::Halted).await;
     rig.fleet.hold_feed();
@@ -2708,54 +2737,35 @@ async fn a_halt_holds_while_the_daemon_gives_no_answer_to_a_move_check() -> pepp
     harness.shutdown().await
 }
 
-/// The node's setup returns while the fleet is silent, and the node serves
-/// nothing until its first listing: the robot is ready, the node's first
-/// follow ends with no listing, and by the time it follows again, a second
-/// later, still no leader stream has a subscriber and no arm a setpoint.
-/// Once the fleet answers, the node subscribes and streams.
+/// The node's setup returns while the fleet is silent, and once the fleet
+/// answers, the node subscribes to its leaders and streams: it serves from
+/// its first listing, which the startup gate waits for
+/// (`startup::once_listed`, whose unit tests prove that nothing starts
+/// before it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setup_returns_and_the_node_serves_nothing_until_its_first_fleet_listing()
+async fn setup_returns_while_the_fleet_is_silent_and_the_node_serves_from_its_first_listing()
 -> peppygen::Result<()> {
-    use peppygen::mock::deps::robot_init::is_ready::ResponseData;
-
     let (harness, mocks, _fault, fleet_mock) = helpers::start_unserved(vacant(params())).await?;
     mocks.fleet.silence();
     control_core::serve_fleet_changes!(fleet_mock.changes, &mocks.fleet);
     control_core::serve_fleet_check_move!(fleet_mock.check_move, &mocks.fleet);
     answer_robot_identity(&mocks, MODEL).await?;
-    mocks
-        .deps
-        .robot_init
-        .is_ready
-        .next_request(DEADLINE)
-        .await?
-        .respond(ResponseData { ready: true })
-        .await?;
+    pump_is_ready(
+        mocks.deps.robot_init.is_ready,
+        Arc::new(AtomicBool::new(true)),
+    );
     let arm = spawn_left_arm_follower(
         mocks.pairings.left_arm.joint_states,
         mocks.pairings.left_arm.joint_setpoints,
     );
     pump_right_arm_and_grippers!(mocks);
     helpers::await_setup_return(&harness).await;
-
     tokio::time::timeout(DEADLINE, mocks.fleet.followed(1))
         .await
         .expect("the node never followed the fleet");
-    mocks.fleet.lose_follow();
-    tokio::time::timeout(DEADLINE, mocks.fleet.followed(2))
-        .await
-        .expect("the node never followed the fleet again");
-    let leader = mocks.pairings.leader_left_arm.joint_setpoints;
-    assert!(
-        !leader.wait_for_subscriber(Duration::ZERO).await?,
-        "the node subscribed to the leader before its first fleet listing"
-    );
-    assert!(
-        arm.received().is_empty(),
-        "a governed setpoint escaped before the first fleet listing"
-    );
 
     mocks.fleet.answer_again();
+    let leader = mocks.pairings.leader_left_arm.joint_setpoints;
     assert!(
         leader.wait_for_subscriber(DEADLINE).await?,
         "the node never subscribed to the leader after its first fleet listing"

@@ -21,7 +21,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use control_core::halt::{HaltState, NO_LISTING_REASON, halt_reason};
+use control_core::halt::HaltState;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::positive_finite::PositiveFinite;
 use robot_description::{ArmId, PerArm};
@@ -83,18 +83,14 @@ const GRIPPER_WORDS: LimbWords = LimbWords {
 
 /// Whether robot_stop's fleet hold lets a goal or a plan check through, by
 /// `hold`, the state of the hold as the daemon confirmed it
-/// ([`FleetHold::confirmed`](crate::fleet::FleetHold::confirmed)):
-/// - the stack is halted: `halted`, naming who halted it;
-/// - the backbone has no fleet listing: `resource_unavailable`.
+/// ([`FleetHold::confirmed`](crate::fleet::FleetHold::confirmed)): the
+/// refusal of a holding state ([`HaltState::refusal`]), `halted` while the
+/// stack is halted and `resource_unavailable` while the backbone has no
+/// fleet listing.
 fn check_fleet_hold(hold: &HaltState) -> Result<(), Failure> {
-    match hold {
-        HaltState::Clear => Ok(()),
-        HaltState::Halted { by } => Err(Failure::new(FailureKind::Halted, halt_reason(by))),
-        HaltState::NoListing => Err(Failure::new(
-            FailureKind::ResourceUnavailable,
-            NO_LISTING_REASON,
-        )),
-    }
+    hold.refusal().map_or(Ok(()), |refusal| {
+        Err(Failure::new(refusal.kind.into(), refusal.message))
+    })
 }
 
 /// Whether a limb can take a move now, by its follower's freshness and its
@@ -255,7 +251,7 @@ mod tests {
             .err(),
             Some(Failure::new(
                 FailureKind::ResourceUnavailable,
-                NO_LISTING_REASON
+                control_core::halt::NO_LISTING_REASON
             ))
         );
         assert!(!move_slot.is_claimed(), "a refusal claims nothing");

@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use workspace_core::surface_block::ArmBodies;
 
 use crate::arm_order::ArmOrder;
+use crate::fleet::HoldReader;
 use crate::governor::{GovState, GuardAt, PathArms};
 use crate::planner::{
     JointPath, Measurement, PathGoal, PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
@@ -148,10 +149,16 @@ pub(crate) fn listed_gate(halted_by: Option<&str>) -> HaltGate {
     gate
 }
 
-/// A gate of the fleet hold whose listing reads the stack clear: the hold of
-/// the tests that do not halt the stack.
-pub(crate) fn clear_gate() -> HaltGate {
-    listed_gate(None)
+/// The fleet hold as the loop reads it, its gate listed as [`listed_gate`]
+/// gives it and no change counted.
+pub(crate) fn listed_hold(halted_by: Option<&str>) -> HoldReader {
+    HoldReader::counted(listed_gate(halted_by), 0)
+}
+
+/// The fleet hold of the tests that do not halt the stack: its listing
+/// reads the stack clear.
+pub(crate) fn clear_hold() -> HoldReader {
+    listed_hold(None)
 }
 
 /// When the arms of the unit tests are measured: a time of its own, apart

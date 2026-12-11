@@ -576,7 +576,7 @@ fn run(
             gripper_move_slot: gripper_move_slots[arm].clone(),
             fresh: fresh[arm].clone(),
             gripper_fresh: gripper_fresh[arm].clone(),
-            fleet_hold: fleet_hold.gate().clone(),
+            fleet_hold: fleet_hold.reader(),
         };
         ((goal_tx, gripper_goal_tx), channels)
     })
@@ -596,170 +596,173 @@ fn run(
     // first fleet listing, on a task of its own.
     let runner = node_runner.clone();
     let token = node_runner.cancellation_token().clone();
+    let gate = fleet_hold.gate().clone();
     tokio::spawn(async move {
         if !startup::wait_until_ready(&runner).await {
             return;
         }
-        if !startup::wait_for_the_fleet(&runner, &fleet_hold).await {
-            return;
-        }
-
-        // The coordination loop (owns the governor, both planners, the channels;
-        // streams governed setpoints once both arms report) and the action
-        // handlers are all meant to run for the life of the node.
-        let mut set = JoinSet::new();
-        set.spawn(coordinator::run(
-            runner.clone(),
-            governor,
-            planners,
-            channels,
-            request_rx,
-            PathChecks::new(path_checker),
-            config_rx,
-            joint_transforms,
-            tree,
-            hold_changes,
-            coordinator::RunConfig {
-                cycle_period,
-                stale_limit,
-                follower_state_rate_hz,
-                velocity_filter_cutoff_hz,
-                upstream_mode,
-            },
-            token.clone(),
-        ));
-        set.spawn(actions::arm::run_move_arm_joints(
-            runner.clone(),
-            fleet_hold.clone(),
-            goal_txs.clone(),
-            move_slots.clone(),
-            fresh.clone(),
-            arm_activity.clone(),
-            limits,
-        ));
-        set.spawn(actions::path::run_execute_joint_path(
-            runner.clone(),
-            fleet_hold.clone(),
-            move_slots.clone(),
-            fresh.clone(),
-            arm_activity.clone(),
-            limits,
-            request_tx.clone(),
-        ));
-        set.spawn(actions::arm::run_move_arm(
-            runner.clone(),
-            fleet_hold.clone(),
-            placer.clone(),
-            goal_txs.clone(),
-            move_slots.clone(),
-            fresh.clone(),
-            arm_activity.clone(),
-        ));
-        // The limbs the posture moves claim and command: move_to_ready the
-        // arms alone, and move_to_home the grippers, which it closes, then
-        // the arms.
-        let posture_arms = actions::postures::Limbs {
-            goal_txs,
-            move_slots,
-            activity: arm_activity.clone(),
-        };
-        let posture_grippers = actions::postures::Limbs {
-            goal_txs: gripper_goal_txs.clone(),
-            move_slots: gripper_move_slots.clone(),
-            activity: gripper_activity.clone(),
-        };
-        set.spawn(actions::postures::run_move_to_ready(
-            runner.clone(),
-            fleet_hold.clone(),
-            posture_arms.clone(),
-            ready,
-            fresh.clone(),
-            None,
-            request_tx.clone(),
-            robot_frame,
-        ));
-        set.spawn(actions::postures::run_move_to_home(
-            runner.clone(),
-            fleet_hold.clone(),
-            posture_arms,
-            home,
-            fresh.clone(),
-            Some(posture_grippers),
-            request_tx.clone(),
-            robot_frame,
-        ));
-        set.spawn(actions::gripper::run_move_gripper(
-            runner.clone(),
-            fleet_hold.clone(),
-            gripper_goal_txs,
-            gripper_move_slots,
-            gripper_fresh.clone(),
-            gripper_activity.clone(),
-        ));
-        spawn_supervised(
-            &mut set,
-            actions::stop::run_robot_stop(
+        let started = startup::once_listed(&token, &gate, || {
+            // The coordination loop (owns the governor, both planners, the channels;
+            // streams governed setpoints once both arms report) and the action
+            // handlers are all meant to run for the life of the node.
+            let mut set = JoinSet::new();
+            set.spawn(coordinator::run(
                 runner.clone(),
+                governor,
+                planners,
+                channels,
+                request_rx,
+                PathChecks::new(path_checker),
+                config_rx,
+                joint_transforms,
+                tree,
+                hold_changes,
+                coordinator::RunConfig {
+                    cycle_period,
+                    stale_limit,
+                    follower_state_rate_hz,
+                    velocity_filter_cutoff_hz,
+                    upstream_mode,
+                },
                 token.clone(),
-                request_tx.clone(),
-                stop_answer_timeout,
-            ),
-        );
-        spawn_supervised(
-            &mut set,
-            actions::arm::run_check_arm_move(
+            ));
+            set.spawn(actions::arm::run_move_arm_joints(
                 runner.clone(),
-                token.clone(),
-                fleet_hold,
-                placer.clone(),
-                request_tx,
+                fleet_hold.clone(),
+                goal_txs.clone(),
+                move_slots.clone(),
                 fresh.clone(),
                 arm_activity.clone(),
-            ),
-        );
-
-        // Inbound listeners buffer the latest message into the watch slots. They
-        // run under the same fatal-first-exit supervision as the rest of the backbone,
-        // so a listener that dies takes the node down instead of leaving the
-        // coordinator streaming on stale measured state or governor controls while
-        // the node still reports healthy.
-        // Exactly one upstream listener; the other slot kind is never
-        // subscribed.
-        match upstream_mode {
-            UpstreamMode::Joints => spawn_supervised(
-                &mut set,
-                streams::run_joint_command_listener(runner.clone(), command_txs, arm_activity),
-            ),
-            UpstreamMode::Pose => spawn_supervised(
-                &mut set,
-                streams::run_pose_command_listener(
-                    runner.clone(),
-                    placer,
-                    command_txs,
-                    arm_activity,
-                ),
-            ),
-        }
-        spawn_supervised(
-            &mut set,
-            streams::run_gripper_command_listener(
+                limits,
+            ));
+            set.spawn(actions::path::run_execute_joint_path(
                 runner.clone(),
-                gripper_command_txs,
-                gripper_activity,
-            ),
-        );
-        spawn_supervised(
-            &mut set,
-            streams::run_joint_state_listener(runner.clone(), measured_txs),
-        );
-        spawn_supervised(
-            &mut set,
-            streams::run_gripper_state_listener(runner.clone(), gripper_state_txs),
-        );
-        spawn_supervised(
-            &mut set,
-            streams::run_governor_config_listener(runner.clone(), config_tx),
-        );
+                fleet_hold.clone(),
+                move_slots.clone(),
+                fresh.clone(),
+                arm_activity.clone(),
+                limits,
+                request_tx.clone(),
+            ));
+            set.spawn(actions::arm::run_move_arm(
+                runner.clone(),
+                fleet_hold.clone(),
+                placer.clone(),
+                goal_txs.clone(),
+                move_slots.clone(),
+                fresh.clone(),
+                arm_activity.clone(),
+            ));
+            // The limbs the posture moves claim and command: move_to_ready the
+            // arms alone, and move_to_home the grippers, which it closes, then
+            // the arms.
+            let posture_arms = actions::postures::Limbs {
+                goal_txs,
+                move_slots,
+                activity: arm_activity.clone(),
+            };
+            let posture_grippers = actions::postures::Limbs {
+                goal_txs: gripper_goal_txs.clone(),
+                move_slots: gripper_move_slots.clone(),
+                activity: gripper_activity.clone(),
+            };
+            set.spawn(actions::postures::run_move_to_ready(
+                runner.clone(),
+                fleet_hold.clone(),
+                posture_arms.clone(),
+                ready,
+                fresh.clone(),
+                None,
+                request_tx.clone(),
+                robot_frame,
+            ));
+            set.spawn(actions::postures::run_move_to_home(
+                runner.clone(),
+                fleet_hold.clone(),
+                posture_arms,
+                home,
+                fresh.clone(),
+                Some(posture_grippers),
+                request_tx.clone(),
+                robot_frame,
+            ));
+            set.spawn(actions::gripper::run_move_gripper(
+                runner.clone(),
+                fleet_hold.clone(),
+                gripper_goal_txs,
+                gripper_move_slots,
+                gripper_fresh.clone(),
+                gripper_activity.clone(),
+            ));
+            spawn_supervised(
+                &mut set,
+                actions::stop::run_robot_stop(
+                    runner.clone(),
+                    token.clone(),
+                    request_tx.clone(),
+                    stop_answer_timeout,
+                ),
+            );
+            spawn_supervised(
+                &mut set,
+                actions::arm::run_check_arm_move(
+                    runner.clone(),
+                    token.clone(),
+                    fleet_hold,
+                    placer.clone(),
+                    request_tx,
+                    fresh.clone(),
+                    arm_activity.clone(),
+                ),
+            );
+
+            // Inbound listeners buffer the latest message into the watch slots. They
+            // run under the same fatal-first-exit supervision as the rest of the backbone,
+            // so a listener that dies takes the node down instead of leaving the
+            // coordinator streaming on stale measured state or governor controls while
+            // the node still reports healthy.
+            // Exactly one upstream listener; the other slot kind is never
+            // subscribed.
+            match upstream_mode {
+                UpstreamMode::Joints => spawn_supervised(
+                    &mut set,
+                    streams::run_joint_command_listener(runner.clone(), command_txs, arm_activity),
+                ),
+                UpstreamMode::Pose => spawn_supervised(
+                    &mut set,
+                    streams::run_pose_command_listener(
+                        runner.clone(),
+                        placer,
+                        command_txs,
+                        arm_activity,
+                    ),
+                ),
+            }
+            spawn_supervised(
+                &mut set,
+                streams::run_gripper_command_listener(
+                    runner.clone(),
+                    gripper_command_txs,
+                    gripper_activity,
+                ),
+            );
+            spawn_supervised(
+                &mut set,
+                streams::run_joint_state_listener(runner.clone(), measured_txs),
+            );
+            spawn_supervised(
+                &mut set,
+                streams::run_gripper_state_listener(runner.clone(), gripper_state_txs),
+            );
+            spawn_supervised(
+                &mut set,
+                streams::run_governor_config_listener(runner.clone(), config_tx),
+            );
+            set
+        });
+        let Some(mut set) = started.await else {
+            return;
+        };
 
         // The first task to finish ends the node: it cancels the node, every
         // other task stops and the process exits.

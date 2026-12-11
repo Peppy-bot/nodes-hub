@@ -27,7 +27,6 @@ use peppygen::exposed_actions::limb_motion::{move_arm, move_arm_joints};
 
 use control_core::chase::{chase_along, chase_step};
 use control_core::geometry::pose_arrays;
-use control_core::halt::HaltGate;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::path_timing::{JointTrajectory, distinct_joint_waypoints};
 use control_core::positive_finite::PositiveFinite;
@@ -42,7 +41,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
-use crate::fleet::ended_at_take;
+use crate::fleet::{HoldReader, take_goal};
 use crate::governor::{HandBasis, PathArms};
 use crate::publish::clock_now;
 use crate::robot::LIMBS;
@@ -530,6 +529,10 @@ pub struct Planner {
     /// The smoother a streamed pose's steps pass through; reset whenever the
     /// stream is not a pose, so a resumed stream seeds on the setpoint.
     stream_smoothing: StreamSmoothing,
+    /// The count of the changes of robot_stop's fleet hold made before the
+    /// loop took the move the arm runs ([`crate::fleet::take_goal`]): the
+    /// start of a hold of a later count ends the move.
+    taken: u64,
 }
 
 impl Planner {
@@ -546,6 +549,7 @@ impl Planner {
             setpoint: [0.0; ARM_DOF],
             proposed: None,
             hold: None,
+            taken: 0,
         }
     }
 
@@ -614,15 +618,28 @@ impl Planner {
         ));
     }
 
-    /// Leave an arm that runs no move where it stands, at the joints
+    /// Leave an arm that a leader streams where it stands, at the joints
     /// `measured` gives ([`Planner::hold_where_it_stands`]): the start of
-    /// robot_stop's fleet hold, for an arm a leader may have streamed. An arm
-    /// that runs a move keeps its command until the end of its move decides
-    /// it, and an arm with no fresh measurement keeps its command.
-    pub fn hold_unless_moving(&mut self, measured: &Measurement) {
+    /// robot_stop's fleet hold. An arm that runs a move keeps its command
+    /// until the end of its move decides it, and an arm with no fresh
+    /// measurement keeps its command.
+    pub fn hold_streamed(&mut self, measured: &Measurement) {
         if let (Mode::Follow, Ok(stood)) = (&self.mode, measured) {
             self.hold_where_it_stands(stood.positions);
         }
+    }
+
+    /// Whether the arm runs a move that the loop took before the change of
+    /// robot_stop's fleet hold of the count `made`.
+    pub fn runs_a_move_taken_before(&self, made: u64) -> bool {
+        !matches!(self.mode, Mode::Follow) && self.taken < made
+    }
+
+    /// Marks the move the arm runs as taken after `made` changes of the
+    /// fleet hold: a share of a path, which the loop starts on its arms
+    /// together.
+    pub fn mark_taken(&mut self, made: u64) {
+        self.taken = made;
     }
 
     /// This tick's step of the hold under way, if one is: toward where the
@@ -686,7 +703,8 @@ impl Planner {
     /// ([`MoveSlot::take_stop`]), or that the planner takes while
     /// robot_stop's fleet hold, `fleet_hold`, holds the robot, does not start:
     /// it ends cancelled for the stop's reason or the hold's, reporting
-    /// `measured`, and frees its move slot.
+    /// `measured`, and frees its move slot ([`take_goal`]). A goal that starts
+    /// keeps the count of the hold's changes made before its take.
     ///
     /// A streamed tick also carries the end-effector Jacobians of its step: the
     /// governor's EE-speed limiter caps a streamed hand, and this is the one place
@@ -698,19 +716,23 @@ impl Planner {
         command: Option<Upstream>,
         goals: &mut mpsc::Receiver<Goal>,
         move_slot: &MoveSlot,
-        fleet_hold: &HaltGate,
+        fleet_hold: &HoldReader,
         now: Instant,
     ) -> Tick {
         let mut mode = std::mem::replace(&mut self.mode, Mode::Follow);
         // Drain fully: every queued goal is answered, never left parked.
         while let Ok(goal) = goals.try_recv() {
-            if let Some(reason) = ended_at_take(move_slot, fleet_hold) {
-                goal.stop(&reason, Ok(measured), self).await;
-            } else if matches!(mode, Mode::Follow) {
-                mode = self.start_goal(goal, now).await;
-            } else {
-                let failure = Failure::new(FailureKind::PreconditionFailed, ANOTHER_MOVE_IN_FLIGHT);
-                goal.fail(failure, self).await;
+            match take_goal(move_slot, fleet_hold) {
+                Err(reason) => goal.stop(&reason, Ok(measured), self).await,
+                Ok(made) if matches!(mode, Mode::Follow) => {
+                    self.taken = made;
+                    mode = self.start_goal(goal, now).await;
+                }
+                Ok(_) => {
+                    let failure =
+                        Failure::new(FailureKind::PreconditionFailed, ANOTHER_MOVE_IN_FLIGHT);
+                    goal.fail(failure, self).await;
+                }
             }
         }
 
@@ -1258,7 +1280,7 @@ mod tests {
 
     use crate::robot::ARMS;
     use crate::test_support::{
-        LEFT, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, claimed_move_slot, clear_gate, plan_config,
+        LEFT, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, claimed_move_slot, clear_hold, plan_config,
         planner_holding, postures, standing_at,
     };
 
@@ -1317,7 +1339,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 now,
             )
             .await;
@@ -1360,7 +1382,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 now,
             )
             .await;
@@ -1390,7 +1412,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 start,
             )
             .await;
@@ -1431,7 +1453,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 now,
             )
             .await;
@@ -1472,7 +1494,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 Instant::now(),
             )
             .await;
@@ -1516,7 +1538,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 now,
             )
             .await;
@@ -1532,7 +1554,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 settling,
             )
             .await;
@@ -1546,7 +1568,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 planned_end + POSTURE_SETTLE.timeout,
             )
             .await;
@@ -1578,7 +1600,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 now,
             )
             .await;
@@ -1595,7 +1617,7 @@ mod tests {
                     None,
                     &mut goals,
                     &move_slot,
-                    &clear_gate(),
+                    &clear_hold(),
                     motion_start + Duration::from_millis(100 * step),
                 )
                 .await;
@@ -1609,7 +1631,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 now + Duration::from_secs(3600),
             )
             .await;
@@ -1654,7 +1676,7 @@ mod tests {
                 None,
                 &mut goals,
                 move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 now,
             )
             .await;
@@ -1698,7 +1720,7 @@ mod tests {
                 None,
                 goals,
                 move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 now,
             )
             .await;
@@ -1847,7 +1869,7 @@ mod tests {
                     None,
                     &mut goals,
                     &move_slot,
-                    &clear_gate(),
+                    &clear_hold(),
                     at + cycle * k,
                 )
                 .await;
@@ -1933,7 +1955,7 @@ mod tests {
                 Some(joint_cmd(on_the_way)),
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 at + cycle,
             )
             .await;
@@ -2233,7 +2255,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 Instant::now(),
             )
             .await;
@@ -2332,7 +2354,7 @@ mod tests {
                 None,
                 &mut goals,
                 &move_slot,
-                &clear_gate(),
+                &clear_hold(),
                 Instant::now(),
             )
             .await;
@@ -2603,7 +2625,7 @@ mod tests {
                 None,
                 &mut goals,
                 &MoveSlot::default(),
-                &clear_gate(),
+                &clear_hold(),
                 Instant::now(),
             )
             .await;
@@ -2905,7 +2927,7 @@ mod tests {
                             None,
                             &mut goals,
                             &move_slot,
-                            &clear_gate(),
+                            &clear_hold(),
                             t0 + period * k,
                         )
                         .await;

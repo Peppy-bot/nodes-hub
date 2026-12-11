@@ -49,9 +49,10 @@ fingers identically.
    while nobody could see the arm.
 4. **Follow the fleet hold** (`follow_the_hold`) - at the start of the
    fleet hold ([The fleet hold](#the-fleet-hold)) every planned move in
-   flight ends, as at a stop, for the hold's reason, and each arm that runs
-   no move holds where it stands; at its end every streamed command is
-   wiped, so the limbs follow what their leaders stream from then on.
+   flight that the loop took before it ends, as at a stop, for the hold's
+   reason, and each arm a leader streams holds where it stands; at its end
+   every streamed command is wiped, so the limbs follow what their leaders
+   stream from then on.
 5. **Serve the requests** (`admit_and_serve`) - the stop, the plan checks,
    the grasp measurements and the starts of `execute_joint_path` paths queued
    since the last tick, after the followers are admitted: a plan check, or a
@@ -108,29 +109,34 @@ name (`right_arm: no fresh follower state to anchor the move from`,
 The backbone holds the robot while the stack is halted (`peppy fleet halt`)
 and while it has no fleet listing: robot_stop's fleet hold. From its setup it
 follows robot_leases' `changes` on its daemon target `fleet` into
-control_core's halt gate (`fleet.rs`); it holds no lease. Its readiness gate
-waits for the first listing too: before it, the backbone subscribes to no
-leader, streams to no limb, and serves no move and no `check_arm_move`.
+control_core's halt gate (`control_core::follow_fleet_changes!`, run in
+`fleet.rs`); it holds no lease. Its readiness gate waits for the first
+listing too (`startup::once_listed`): before it, the backbone subscribes to
+no leader, streams to no limb, and serves no move and no `check_arm_move`.
 
 At the start of the hold every planned move in flight ends as at a stop,
-cancelled for `the stack is halted by <client> until peppy fleet
-clear-halt`, or for `the backbone has no fleet listing: it holds the robot
-until the daemon answers`. Each arm holds where it stands: an arm whose move
-ended as after a cancel, and an arm that runs no move, such as one a leader
-streams, at the joints it measures. Each gripper keeps the opening it was
-last commanded, so jaws that closed on an object keep their grip. While the
-hold lasts, the loop follows no leader, and a goal that it takes ends
-cancelled for the hold's reason. The loop acts on the starts and ends of the
-hold from its first tick on.
+cancelled for the hold's reason, control_core's text of the halt and of the
+missing listing. An arm whose move ended holds as after a cancel; an arm a
+leader streams holds where it stands, at the joints it measures; an arm
+that runs no move keeps its command, on the target its last move settled
+on. Each gripper keeps the opening it was last commanded, so jaws that
+closed on an object keep their grip. While the hold lasts, the loop
+follows no leader, and a goal that it takes ends cancelled for the hold's
+reason. The loop acts on each start and end of the hold at its next tick,
+from its first tick on: each start and end is counted, the move of each
+goal the loop takes keeps the count made before its take, and a start ends
+only the moves taken before it, so a goal that a later clear let through
+runs on.
 
 Each goal is refused, and `check_arm_move` gives an error reply, ahead of
 every check of its limbs: with `halted` and the halt's reason while the
 stack is halted, and with `resource_unavailable` and the no-listing reason
-while the backbone has no listing. Before it refuses one with `halted`, the
-backbone asks the daemon (`check_move`, on the robot of its own instance), and
-an answer that reads the stack clear counts as the newest reading of the
-fleet: a goal sent after a clear that the follow has not given yet runs to its
-end. A check that gets no answer keeps the refusal.
+while the backbone has no listing (`HaltState::refusal`). Before it refuses
+one with `halted`, the backbone asks the daemon (`check_move`, on the robot
+of its own instance, `control_core::confirm_fleet_halt!`), and an answer
+that reads the stack clear counts as the newest reading of the fleet: a goal
+sent after a clear that the follow has not given yet runs to its end. A
+check that gets no answer keeps the refusal.
 
 When a follow of `changes` ends, the hold starts for want of a listing, and
 the backbone follows again a second later; each follow starts at its listing.
@@ -706,8 +712,8 @@ The robot's own body is not checked for hiding a point from the camera.
 | `main.rs` | tracing, then the node runtime running `setup`, and the exit with the fault that ended the node | all node logic lives in the library, so the integration tests boot the same entry point |
 | `node.rs` | bringup: params in `setup`, then, once the robot's initializer names the model, models, channels, task supervision | first task exit is fatal; the daemon restarts a clean process |
 | `identity.rs` | the model the robot's initializer names, held to this backbone's arms, then the digest of the description it serves, held to the one this backbone was built with | the backbone runs only a model it drives, from the description it was built with |
-| `startup.rs` | the robot_initializer gate, and the wait for the first fleet listing | nothing streams before the robot is ready and the backbone reads the fleet |
-| `fleet.rs` | the follow of robot_leases' `changes` into control_core's halt gate, the `check_move` that confirms a halt before a goal is refused for it, and the changes of the fleet hold that the coordinator acts on | the gate is control_core's, shared with every backbone; the node owns its follow and its calls |
+| `startup.rs` | the robot_initializer gate, and the start of the servers at the first fleet listing | nothing streams before the robot is ready and the backbone reads the fleet |
+| `fleet.rs` | control_core's follow of robot_leases' `changes` and its `check_move` confirm on this node's `fleet` target, the counted changes of the fleet hold that the coordinator acts on, and the take of a goal by the hold | the gate, its follow and its confirm are control_core's, shared with every backbone; the node counts the changes its loop acts on |
 | `streams.rs` | every subscription + parse-at-the-boundary types (`GripperCommand`, `ArmState`, `GripperState`) | one receive policy (`subscribe_pair` + `accept`); a malformed message is dropped with a reason, never driven |
 | `upstream.rs` | `UpstreamMode` (which upstream slot kind is followed) + `Upstream` (the parsed joint or pose command) | one command authority per arm is unrepresentable, not checked per tick |
 | `publish.rs` | every publisher (`Publishers`), one stamp/build/publish/log path | peppy vocabulary: a publisher on a slot; "wire" means the transport encoding only |

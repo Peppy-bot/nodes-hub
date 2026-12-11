@@ -12,7 +12,6 @@
 
 use std::time::{Duration, Instant};
 
-use control_core::halt::HaltGate;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use peppygen::exposed_actions::limb_motion::move_gripper;
 use robot_description::ArmId;
@@ -20,7 +19,7 @@ use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::failure::{Failure, FailureKind, stale_failure};
-use crate::fleet::ended_at_take;
+use crate::fleet::{HoldReader, take_goal};
 use crate::liveness::Admission;
 use crate::planner::{Outcome, POSTURE_SETTLE, PostureShare};
 use crate::robot::LIMBS;
@@ -246,6 +245,10 @@ pub struct GripperMove {
     motion: GripperMotion,
     effort: EffortCap,
     reply: GripperReply,
+    /// The count of the changes of robot_stop's fleet hold made before the
+    /// coordinator took the move's goal: the start of a hold of a later count
+    /// ends the move.
+    taken: u64,
     _move_slot: SlotRelease,
 }
 
@@ -253,6 +256,12 @@ impl GripperMove {
     /// The opening the move commands.
     pub fn target_frac(&self) -> f64 {
         self.motion.target_frac
+    }
+
+    /// Whether the coordinator took the move's goal before the change of
+    /// robot_stop's fleet hold of the count `made`.
+    pub fn taken_before(&self, made: u64) -> bool {
+        self.taken < made
     }
 
     /// The effort cap the move relays.
@@ -504,31 +513,33 @@ pub async fn service_gripper_move(
     commanded: CommandedOpening,
     measured: MeasuredOpening,
     admission: Admission,
-    fleet_hold: &HaltGate,
+    fleet_hold: &HoldReader,
     now: Instant,
 ) {
     // Drain fully: every queued goal is answered, never left parked.
     while let Ok(goal) = goals.try_recv() {
-        if let Some(reason) = ended_at_take(move_slot, fleet_hold) {
-            goal.stop(&reason, measured.frac).await;
-        } else if admission == Admission::Stale {
-            goal.end_on_stale_follower().await;
-        } else if mv.is_none() {
-            *mv = Some(GripperMove {
-                motion: GripperMotion {
-                    travel_timeout: goal.travel_timeout,
-                    ..GripperMotion::new(goal.opening, goal.settle_timeout, now)
-                },
-                effort: goal.effort,
-                reply: goal.reply,
-                _move_slot: goal.move_slot,
-            });
-        } else {
-            let failure = Failure::new(
-                FailureKind::PreconditionFailed,
-                "another gripper move is in flight",
-            );
-            goal.fail(failure).await;
+        match take_goal(move_slot, fleet_hold) {
+            Err(reason) => goal.stop(&reason, measured.frac).await,
+            Ok(_) if admission == Admission::Stale => goal.end_on_stale_follower().await,
+            Ok(made) if mv.is_none() => {
+                *mv = Some(GripperMove {
+                    motion: GripperMotion {
+                        travel_timeout: goal.travel_timeout,
+                        ..GripperMotion::new(goal.opening, goal.settle_timeout, now)
+                    },
+                    effort: goal.effort,
+                    reply: goal.reply,
+                    taken: made,
+                    _move_slot: goal.move_slot,
+                });
+            }
+            Ok(_) => {
+                let failure = Failure::new(
+                    FailureKind::PreconditionFailed,
+                    "another gripper move is in flight",
+                );
+                goal.fail(failure).await;
+            }
         }
     }
     let Some(m) = mv.as_mut() else { return };
@@ -572,7 +583,10 @@ mod tests {
     use peppygen::fixtures::exposed_actions::limb_motion::move_gripper as fixture;
     use peppygen::fixtures::harness::{Config, Harness};
 
-    use crate::test_support::{HALTED_BY, claimed_move_slot, clear_gate, listed_gate, params};
+    use crate::fleet::HoldReader;
+    use crate::test_support::{
+        HALTED_BY, claimed_move_slot, clear_hold, listed_gate, listed_hold, params,
+    };
 
     // The gripper move's terminal decision. Every instant is handed to the
     // decision as an offset from one anchor, so no test waits on a clock.
@@ -974,7 +988,7 @@ mod tests {
             commanded,
             measured,
             Admission::Live,
-            &clear_gate(),
+            &clear_hold(),
             now,
         )
         .await;
@@ -1194,7 +1208,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             fresh(1.0),
             Admission::Stale,
-            &clear_gate(),
+            &clear_hold(),
             Instant::now(),
         )
         .await;
@@ -1224,7 +1238,7 @@ mod tests {
             free(0.94),
             stale_cached(1.0),
             Admission::Stale,
-            &clear_gate(),
+            &clear_hold(),
             start + ms(10),
         )
         .await;
@@ -1292,7 +1306,9 @@ mod tests {
     /// A close that the coordinator takes while robot_stop's fleet hold
     /// holds the robot ends cancelled for the hold's reason: no move starts,
     /// and the close frees its gripper. The same close taken once the stack
-    /// reads clear starts.
+    /// reads clear starts, and keeps the count of the hold's changes made
+    /// before its take: a start of the hold counted after it ends it, and one
+    /// counted before does not.
     #[tokio::test]
     async fn a_close_taken_while_the_fleet_hold_holds_the_robot_ends_before_it_starts() {
         let (move_slot, claim) = claimed_move_slot();
@@ -1309,7 +1325,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             fresh(1.0),
             Admission::Live,
-            &listed_gate(Some(HALTED_BY)),
+            &listed_hold(Some(HALTED_BY)),
             now,
         )
         .await;
@@ -1331,11 +1347,13 @@ mod tests {
             CommandedOpening::idle(1.0),
             fresh(1.0),
             Admission::Live,
-            &clear_gate(),
+            &HoldReader::counted(listed_gate(None), 5),
             now + ms(10),
         )
         .await;
-        assert!(mv.is_some(), "the close starts");
+        let close = mv.as_ref().expect("the close starts");
+        assert!(close.taken_before(6));
+        assert!(!close.taken_before(5));
     }
 
     /// The robot stop ends a close that waits on its queue cancelled, for
@@ -1442,7 +1460,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             fresh(1.0),
             Admission::Stale,
-            &clear_gate(),
+            &clear_hold(),
             start,
         )
         .await;
@@ -1475,7 +1493,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             fresh(1.0),
             Admission::Live,
-            &clear_gate(),
+            &clear_hold(),
             start + ms(10),
         )
         .await;

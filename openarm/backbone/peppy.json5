@@ -12,7 +12,7 @@
       "The motion authority of an OpenArm robot: it plans, governs and streams every move of both arms and both grippers against one self-collision model. It opens no device: it drives the arm and gripper nodes, or a simulation, over their pairings, so the same node runs on the real robot and in MuJoCo, Isaac Sim or Waldo.",
       "It plays the follower role toward the one leading node (the web panel, the KER leader arm or a headset): raw setpoints stream in on those pairs and the measured state relays back up them. It plays the leader role toward each arm and each gripper: governed setpoints stream down each pair and the measured state streams back on it. It runs the joint, Cartesian, gripper and posture moves itself, and publishes the collision status and, at each limb_states, the transform of every arm and finger joint it measures.",
       "Every end-effector pose here, commanded or reported, is the grasp point of the gripper: on the jaw closing axis midway between the pads, not the wrist flange they mount on. Commanding the centre of an object puts the pads around it.",
-      "While the stack is halted (`peppy fleet halt`), and while it has no fleet listing, it holds the robot: it ends every planned move, holds each arm where it stands and each gripper where it is commanded, ignores its leaders and refuses every move.",
+      "While the stack is halted (`peppy fleet halt`), and while it has no fleet listing, it holds the robot: it ends every planned move, holds an arm a leader streams where it stands and every other arm and each gripper where it is commanded, ignores its leaders and refuses every move.",
     ],
     implements: [
       // Whole-robot state snapshots for consumers that hold no pairing:

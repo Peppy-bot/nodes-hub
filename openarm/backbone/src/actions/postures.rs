@@ -116,7 +116,8 @@ struct PostureClaims<'g> {
 /// grippers in each, so both postures refuse a robot whose arms cannot move
 /// in the same words:
 /// - a duration the robot does not take: `rejected`;
-/// - robot_stop's fleet hold, `hold` its state ([`check_fleet_hold`]);
+/// - robot_stop's fleet hold, its state as `hold` gives it once the duration
+///   is taken ([`check_fleet_hold`]);
 /// - an arm that cannot take a move ([`check_limb_free`] over both arms,
 ///   `arms_fresh` telling whether their followers deliver fresh state);
 /// - a leader that streams a gripper the goal closes: `leader_streaming`.
@@ -129,14 +130,14 @@ struct PostureClaims<'g> {
 /// A refusal leaves no slot held.
 fn admit_posture<'g>(
     duration_s: f64,
-    hold: &HaltState,
+    hold: impl FnOnce() -> HaltState,
     arms: &Limbs<Goal>,
     arms_fresh: &PerArm<Arc<AtomicBool>, ARMS>,
     grippers: Option<&'g Limbs<GripperGoal>>,
 ) -> std::result::Result<PostureClaims<'g>, Failure> {
     MoveSeconds::from_wire("duration_s", duration_s)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
-    check_fleet_hold(hold)?;
+    check_fleet_hold(&hold())?;
     let fresh = arms_fresh.iter().all(|fresh| fresh.load(Ordering::Acquire));
     check_limb_free(fresh, arms.leader_streams(), &ARM_WORDS)?;
     let Some(grippers) = grippers else {
@@ -469,7 +470,7 @@ macro_rules! posture_runner {
                     .handle_goal_next_request(|req| {
                         let admitted = admit_posture(
                             req.data.duration_s,
-                            &fleet.confirmed(&runner),
+                            || fleet.confirmed(&runner),
                             &arms,
                             &arms_fresh,
                             grippers.as_ref(),
@@ -581,7 +582,13 @@ mod tests {
         arms: &Limbs<Goal>,
         grippers: Option<&'g Limbs<GripperGoal>>,
     ) -> std::result::Result<PostureClaims<'g>, Failure> {
-        admit_posture(duration_s, &HaltState::Clear, arms, &fresh_arms(), grippers)
+        admit_posture(
+            duration_s,
+            || HaltState::Clear,
+            arms,
+            &fresh_arms(),
+            grippers,
+        )
     }
 
     /// The claims of a goal [`admit`] admits.
@@ -701,7 +708,7 @@ mod tests {
             assert_eq!(
                 admit_posture(
                     1.0,
-                    &HaltState::Clear,
+                    || HaltState::Clear,
                     &arms,
                     &arms_fresh,
                     grippers.as_ref()
@@ -716,7 +723,8 @@ mod tests {
 
     /// The fleet hold refuses a goal after its duration and ahead of its
     /// limbs, with or without a close of the grippers, and the goal claims
-    /// no limb.
+    /// no limb; a duration the robot does not take is refused before the
+    /// hold is asked for its state.
     #[test]
     fn the_fleet_hold_refuses_the_goal_after_its_duration_and_ahead_of_its_limbs() {
         let arms_fresh = fresh_arms();
@@ -726,7 +734,7 @@ mod tests {
             assert_eq!(
                 admit_posture(
                     1.0,
-                    &HaltState::NoListing,
+                    || HaltState::NoListing,
                     &arms,
                     &arms_fresh,
                     grippers.as_ref()
@@ -740,7 +748,7 @@ mod tests {
             assert_eq!(
                 admit_posture(
                     -1.0,
-                    &HaltState::NoListing,
+                    || -> HaltState { panic!("a refused duration asks the hold nothing") },
                     &arms,
                     &arms_fresh,
                     grippers.as_ref()

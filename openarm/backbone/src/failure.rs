@@ -14,6 +14,7 @@
 //! members that run such a path take: `move_arm` and `execute_joint_path`
 //! through [`PathFailure`].
 
+use control_core::halt::HoldRefusalKind;
 use control_core::robot_tree;
 use peppygen::exposed_actions::limb_motion::{
     execute_joint_path, move_arm, move_arm_joints, move_gripper,
@@ -49,6 +50,16 @@ pub enum FailureKind {
 
 /// Why a move is refused or failed.
 pub type Failure = robot_tree::Failure<FailureKind>;
+
+impl From<HoldRefusalKind> for FailureKind {
+    /// The kind of a refusal while robot_stop's fleet hold holds the robot.
+    fn from(kind: HoldRefusalKind) -> Self {
+        match kind {
+            HoldRefusalKind::Halted => Self::Halted,
+            HoldRefusalKind::ResourceUnavailable => Self::ResourceUnavailable,
+        }
+    }
+}
 
 /// Why the backbone refuses a `move_arm` goal or gives an error reply on a
 /// `check_arm_move` request, the moves that place a target: a failure of the
