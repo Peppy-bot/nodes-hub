@@ -57,6 +57,62 @@ async def test_a_task_runs_observation_cells_and_finish(tmp_path):
     assert json.loads(index[0])["task_id"] == run.task_id
 
 
+class PlannerGateway(FakeGateway):
+    """A fake robot with hand links and a planner's scene that holds `objects`
+    (attached ones and those allowed to touch links) of earlier tasks."""
+
+    def __init__(self, scene):
+        super().__init__()
+        self.scene = scene
+
+    async def execute(self, op, args):
+        if op == "robot.info":
+            info = await super().execute(op, args)
+            for arm in info["arms"]:
+                side = arm["name"].split("_")[0]
+                arm["grasp_link"] = f"openarm_{side}_tcp"
+                arm["gripper_links"] = [f"openarm_{side}_ee_link1", f"openarm_{side}_ee_link2"]
+            return info
+        if op == "planner.get_planning_scene":
+            self.calls.append(op)
+            return self.scene
+        if op in ("planner.apply_attached_collision_object", "planner.apply_collision_objects"):
+            self.calls.append(op)
+            self.scene = {"objects": [], "attached_objects": [], "allowed_pairs": []}
+            return {}
+        return await super().execute(op, args)
+
+
+STOPPED_PICK = "brainlib/0a1b2c3d-1"
+
+
+@pytest.mark.parametrize(
+    "scene, left_at",
+    [
+        # A pick stopped after its grasp: the object attached to the right hand.
+        ({"objects": [], "attached_objects": [{"id": STOPPED_PICK, "frame": "openarm_right_tcp"}], "allowed_pairs": []}, "right_arm"),
+        # A pick stopped while the left jaws closed: the object allowed to touch them.
+        ({"objects": [{"id": STOPPED_PICK}], "attached_objects": [], "allowed_pairs": [{"name_a": STOPPED_PICK, "name_b": "openarm_left_ee_link1"}]}, "left_arm"),
+        # An obstacle box of an earlier task, at no hand, and another client's object at a hand.
+        ({"objects": [{"id": STOPPED_PICK}], "attached_objects": [{"id": "other/box", "frame": "openarm_left_tcp"}], "allowed_pairs": [{"name_a": STOPPED_PICK, "name_b": "occupancy_map"}]}, None),
+    ],
+)
+async def test_a_hand_that_a_stopped_pick_left_at_an_object_keeps_the_arms_still(tmp_path, scene, left_at):
+    gateway = PlannerGateway(scene)
+    run, model, _ = make_run(tmp_path, [[("finish", {"outcome": "success", "summary": "looked", "evidence": "chest capture"})]], gateway=gateway)
+    result = await run.run()
+    assert result["outcome"] == "success"
+    text = model.seen[0][1]["content"][0]["text"]
+    if left_at:
+        assert "robot.move_to_ready" not in gateway.calls
+        assert f"An earlier task stopped while the hand of {left_at} was at an object" in text
+        assert "if the task allows no motion, move nothing" in text
+    else:
+        assert "robot.move_to_ready" in gateway.calls
+        assert "An earlier task stopped" not in text
+    assert "4 object(s) on it" in text
+
+
 async def test_a_cell_error_reaches_the_model_with_its_traceback(tmp_path):
     run, model, _ = make_run(
         tmp_path,

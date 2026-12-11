@@ -8,7 +8,10 @@ robot), the isolated code worker, the Director and the run record. The order:
    any motion), open the robot's gateway, read the robot's description and
    start the worker;
 2. a first observation cell (arms out of the view, chest RGB-D, the table-top
-   scene) whose picture and table open the Director's conversation;
+   scene) whose picture and table open the Director's conversation; when the
+   planner's scene shows that an earlier task stopped with a hand at an
+   object (grasping or holding it), the arms stay where they are and the
+   Director is told, since a move to ready would carry the object;
 3. the Director's loop of cells until it finishes, a budget is spent, or a
    stop arrives;
 4. a last chest capture kept as evidence in the record (not a judgement);
@@ -66,16 +69,36 @@ NO_LANDLOCK = (
     "the task director runs no code of a task without it"
 )
 
+# The object of a pick stays in the planner's scene, allowed to touch the
+# hand or attached to it, until the pick fails or the object is set down: a
+# task that stopped mid-pick (its worker killed) leaves it there. Such a hand
+# may hold the object, so the first observation does not move the arms to
+# ready, which would carry it, and tells the Director.
 FIRST_OBSERVATION_CELL = """\
 from brainlib import policies
+_left_at = []
 try:
+    _scene = robot.planner.get_planning_scene()
+    _links = [(entry.get("frame"), entry.get("id")) for entry in _scene.get("attached_objects") or []]
+    _links += [(pair.get("name_b"), pair.get("name_a")) for pair in _scene.get("allowed_pairs") or []]
+    for _arm in skills.arm_names():
+        _hand = {_arm["grasp_link"], *_arm["gripper_links"]} - {""}
+        if any(link in _hand and str(name).startswith(skills.SCENE_PREFIX) for link, name in _links):
+            _left_at.append(_arm["name"])
     _stale = skills.clear_planning_scene()
     if _stale:
         print(f"removed {len(_stale)} object(s) an earlier task left in the planner's scene")
 except Exception as error:
     print(f"could not clear the planner's scene: {type(error).__name__}: {error}")
+if _left_at:
+    print(
+        f"An earlier task stopped while the hand of {' and '.join(_left_at)} was at an object, grasping or holding it, so the arms "
+        "were not moved to the ready pose: that hand may still hold the object, and any motion of its arm carries it. Check the hand "
+        "(a wrist picture) before you move that arm. If it holds the object, set it down (where the task wants it, else on the table "
+        "where it is) and say so in your report; if the task allows no motion, move nothing and report what the hand holds."
+    )
 try:
-    obs = skills.observe(caption="chest camera at the start of the task")
+    obs = skills.observe(clear_view=not _left_at, caption="chest camera at the start of the task")
 except Exception as error:
     print(f"table-top perception failed: {type(error).__name__}: {error}")
     frame = robot.capture("chest")
