@@ -112,25 +112,33 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   naming it. A clock that goes back drops the stamps of every moving transform of the
   tree. The end of the ticks of the planner's simulation clock ends the node with an
   error for its restart policy.
-- A depth frame clears the space along each ray up to its point and marks the voxel
-  at the point occupied, as MoveIt's occupancy map does. A point past `max_range_m`
-  clears its ray up to that range and marks nothing.
-- The robot is cut out of each frame: both arms at the joint positions, and their
-  fingers at the grippers' openings, they stood at when the camera took it, read from a
-  history of `limb_states` that spans 2 s and interpolated at the frame's stamp, and the
-  body fixed around them. Each collision piece is grown to `padding_scale` about the
-  mean of its vertices (a box, a cylinder or a sphere about its origin), and holds every
-  point within `padding_offset_m` of the scaled piece. MoveIt's robot filter takes the
-  same two numbers and grows a body by sharp planes (`collision_geometry`'s README, The
-  robot filter). So is each shape of the planning scene's objects, by the same two
-  numbers and the same rule: within `padding_offset_m` of the shape scaled about its
-  center, a mesh's the center of its bounds; an object an arm holds stands where its
-  grasp link stood at the frame's stamp, and every other object where it stood in the
-  robot frame at that stamp, placed from the root of its frame's chain, where the node
-  holds it (a frame whose objects the tree cannot place then is skipped). A point inside
-  the grown pieces or shapes is the robot or an object seen: its voxel takes the lowest
-  log-odds and reads free, as MoveIt sets its model cells, though another point of the
-  same frame ends in it, and its ray clears the space before it.
+- The robot and the planning scene's objects are drawn into the camera's image at each
+  frame, as MoveIt's mesh filter draws them for its depth image updater: each arm's
+  collision meshes at the joint positions, and its fingers' at the gripper's opening, it
+  stood at when the camera took it, read from a history of `limb_states` that spans 2 s
+  and interpolated at the frame's stamp, and the body's fixed around them; each object an
+  arm holds where its grasp link stood at the frame's stamp, and every other object where
+  it stood in the robot frame at that stamp, placed from the root of its frame's chain,
+  where the node holds it (a frame whose objects the tree cannot place then is skipped).
+  Each vertex of each mesh moves out along its normal by `padding_offset_m` plus
+  `padding_scale` times 0.125 / (525 * 0.075) times the square of its depth (m), so a
+  box's faces move out by that over the square root of 3. The triangles that face the
+  camera are drawn along the camera's axis from `padding_offset_m` short of the least
+  depth its depth stream reports, the `min_depth_m` of the geometry's
+  `get_depth_intrinsics`, to the most, its `max_depth_m`, the nearest kept at each pixel:
+  a mesh that holds the camera shows it no face.
+- Each point of the frame is labeled by its depth along the camera's axis, taken at the
+  far plane past it, against the depth drawn at its pixel, a pixel where no mesh is drawn
+  standing at the far plane:
+  - No deeper than the near plane: the point marks and clears nothing.
+  - In front of the drawn depth and short of the far plane: the point marks its voxel
+    occupied, and its ray clears the space before it. Past `max_range_m`, it clears its
+    ray up to that range and marks nothing.
+  - More than `shadow_threshold_m` behind the drawn depth: the point lies in the shadow
+    of the robot or an object, and marks and clears nothing.
+  - Else, at or past the far plane, or where a mesh is drawn: the robot or an object
+    seen, cut out. Its voxel takes the lowest log-odds and reads free, though another
+    point of the same frame ends in it, and its ray clears the space before it.
 - Adding, moving or attaching an object clears every voxel it intersects where it then
   stands: a call of `apply_collision_objects` clears where it leaves each object it adds
   or moves, and nothing for one it then removes.
@@ -146,7 +154,7 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   frame, a frame stamped at or before the restart marks nothing, and the frames that
   wait for joint positions on the clock before it are dropped.
 - The deprojection, the history and the cut-out are `motion_planning_core`'s
-  (`DepthCamera`, `JointHistory`, `RobotMask`, `insert_cut_out`, and the planning
+  (`DepthCamera`, `JointHistory`, `RobotMeshes`, `insert_cut_out`, and the planning
   scene's `PlanningScene::riders` and `PlanningScene::standing_shapes`), so a replay of
   recorded frames, joint positions and scenes through them gives the map of each frame
   the node takes. Which frames the map takes (the rate, the wait for the joint
@@ -171,8 +179,9 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   waiting on a camera it cannot read, and every plan and check is refused, the message
   naming the slots to bind or leave vacant.
 - While the map holds no frame, a refused plan or check names what the map waits on:
-  the camera's description and the call that failed or the answer that gives no lens
-  or depth model, or a frame skipped and why.
+  the camera's description and the call that failed or the answer that gives no lens,
+  no depth model, or a `min_depth_m` at or below 0 or `padding_offset_m`, or at or past
+  `max_depth_m`, naming its values, or a frame skipped and why.
 - `occupancy_map` publishes the map `occupancy_map_rate_hz` times a second, whether or
   not it changed: the center of each occupied voxel in `frame`, the robot frame, the side
   of the voxels, and, while the map holds no frame of a camera it reads, what it waits on,
@@ -180,6 +189,23 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   tree when the node read the map, or, where no moving transform places the robot frame,
   the time the node read it on its clock. A read waits on a frame's intake, which holds the
   map.
+
+The cut-out step by step beside MoveIt's depth image updater (moveit2 2.15.2, paths
+under `moveit_ros/perception`; geometric_shapes 2.3.4), and the parameters that set each
+step here:
+
+| Step | MoveIt | Here |
+|---|---|---|
+| Padding | Each vertex moves along its normal, weighted by the angles of its triangles, by `padding_offset` plus `padding_scale` times 0.125 / (525 * 0.075) times its depth squared (`mesh_filter/src/stereo_camera_model.cpp`, lines 51, 111 and 122-124; `mesh_filter/src/mesh_filter_base.cpp`, lines 326-328; geometric_shapes `src/shapes.cpp`, lines 511-559). A shape is drawn as its mesh, a box of 8 corners (`depth_image_octomap_updater/src/depth_image_octomap_updater.cpp`, lines 205-217; geometric_shapes `src/mesh_operations.cpp`, lines 393-438). | The same; `padding_offset_m`, `padding_scale`. |
+| Drawing | The triangles that face the camera, between the near and the far clipping plane, the nearest at each pixel (`mesh_filter_base.cpp`, lines 314-337; `depth_image_octomap_updater.cpp`, line 145). | The same, from `padding_offset_m` short of the camera's `min_depth_m` to its `max_depth_m`. |
+| Pixel | The filter labels each pixel of the depth image in place: the drawing is sampled at the pixel's center, half a pixel past its index along each axis, where the frustum's edges put it (`mesh_filter/src/gl_renderer.cpp`, lines 112-127), and the pixel's point stands on the ray of its index (`depth_image_octomap_updater.cpp`, lines 446-450). | Each point is projected through the lens and takes the nearest pixel, the one it was read from; the drawing is sampled there as MoveIt samples it. |
+| Near | The near plane, the updater's `near_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 100), "The minimum distance before lack of visibility" (MoveIt's perception tutorial, https://moveit.picknik.ai/main/doc/examples/perception_pipeline/perception_pipeline_tutorial.html). A depth no deeper than it: `NEAR_CLIP`, skipped (`stereo_camera_model.cpp`, lines 159-163; `mesh_filter_base.cpp`, lines 362-380; `mesh_filter/include/moveit/mesh_filter/mesh_filter_base.hpp`, line 76). | The near plane lies `padding_offset_m` short of the least depth the camera's depth stream reports, camera_geometry:v1's `min_depth_m`, so the robot padded where the camera first reads it is drawn whole. A depth no deeper than it marks and clears nothing. |
+| In front | In front of the drawn depth, short of the far plane: `BACKGROUND`, an occupied cell (`stereo_camera_model.cpp`, lines 168-170; `mesh_filter_base.hpp`, line 74; `depth_image_octomap_updater.cpp`, lines 551-558). | Marks its voxel; its ray clears. |
+| Shadow | More than `shadow_threshold` behind the drawn depth: `SHADOW`, skipped (`stereo_camera_model.cpp`, lines 171-173; `mesh_filter_base.hpp`, line 75). | Marks and clears nothing; `shadow_threshold_m`. |
+| Far | The far plane, the updater's `far_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 101), "The maximum distance before lack of visibility" (the same tutorial). At or past it, the depth taken at it (`mesh_filter_base.cpp`, lines 362-380): `FAR_CLIP`, a model cell (`stereo_camera_model.cpp`, lines 174-176; `mesh_filter_base.hpp`, line 77). | The far plane is the most depth the camera's depth stream reports, camera_geometry:v1's `max_depth_m`. At or past it: cut out. |
+| Seen | Else the label of the mesh drawn at the pixel, a model cell (`stereo_camera_model.cpp`, lines 177-179; `depth_image_octomap_updater.cpp`, lines 561-569). | Cut out. |
+| Model cells | Kept out of the occupied cells, set to the lowest log-odds, and their rays cleared (`depth_image_octomap_updater.cpp`, lines 613-615; `lazy_free_space_updater/src/lazy_free_space_updater.cpp`, lines 152-161 and 186-188). | The same. |
+| Values | Near 0.3 m, far 5.0 m, shadow 0.04 m, padding scale 0.0 and offset 0.02 m by default (`depth_image_octomap_updater.cpp`, lines 68-72); the near plane above 0 and nearer than the far one (`mesh_filter/src/sensor_model.cpp`, lines 59-68). | The launchers give MoveIt's shadow threshold and padding scale. OpenArm v2's padding offset is 0.06 m, since the arm's external cables read up to 7 cm off its collision model; launchers-hub's `openarm/README.md` says how to route them. SO-101's is 0. A camera whose `min_depth_m` lies at or below 0 or `padding_offset_m`, or at or past its `max_depth_m`, is described again a second later, and a refused plan or check names its values. |
 
 ## Frames
 
@@ -513,18 +539,11 @@ geometric_shapes 2.3.4:
   triangles it is given (geometric_shapes `createMeshFromVertices`,
   `src/mesh_operations.cpp`, line 112). A link wholly inside a closed mesh collides with
   it (`motion_planning_core`'s README, A valid state).
-- The depth cut-out: an object's shape grows as a link's piece does, within
-  `padding_offset_m` of the scaled shape, and a mesh as itself. MoveIt's shape mask
-  grows the same two numbers by sharp planes, a box's half sides and a cylinder's radius
-  and half length each by the padding, and cuts out a mesh's convex hull
-  (geometric_shapes `bodies::Box`, `bodies::Cylinder` and `bodies::ConvexMesh`,
-  `src/bodies.cpp`; the mask's `ShapeMask::addShape`,
-  `point_containment_filter/src/shape_mask.cpp`).
 - The map at an add: adding, moving or attaching an object clears every voxel it
   intersects. MoveIt's `PlanningSceneMonitor::excludeWorldObjectFromOctree` adds the
-  object to the shape mask of the scans to come, and its octomap keeps each voxel until
-  a scan updates it (`planning_scene_monitor/src/planning_scene_monitor.cpp`, lines
-  1038-1059).
+  object to the shapes its octomap updaters cut out of the scans to come, and its
+  octomap keeps each voxel until a scan updates it
+  (`planning_scene_monitor/src/planning_scene_monitor.cpp`, lines 1038-1059).
 
 ## Departures from MoveIt
 
@@ -550,6 +569,33 @@ sampling, which departs too, is in "The robot".
   before MoveIt's at the same padding: over the 27 drawn cases where it does, MoveIt's last state
   stood 0 to 39 mm from the obstacle, 21 mm at the median, and no state here after the start comes
   nearer than the clearance.
+- The depth frame's points: MoveIt places each point of a depth image by `fx`, `fy`, `cx`
+  and `cy` alone (moveit2 2.15.2, `moveit_ros/perception`,
+  `depth_image_octomap_updater/src/depth_image_octomap_updater.cpp`, lines 421-450 and
+  551-558), as it draws the robot (`mesh_filter/src/stereo_camera_model.cpp`, line 106).
+  Here the robot is drawn the same way, and each point stands along the ray the camera's
+  lens gives its pixel, the lens's distortion included. The ZED's depth stream has none.
+- The near clipping plane: MoveIt's depth image updater takes it as one parameter,
+  `near_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 100), set in
+  practice shorter than the camera's minimum range. Here it is the camera's
+  `min_depth_m` less `padding_offset_m`, so the robot padded where the camera first reads
+  it is drawn whole at any padding, and a camera whose `min_depth_m` is at or below
+  `padding_offset_m` is refused.
+- A mirrored mesh: a `<collision>` element whose scale has a negative determinant, as
+  OpenArm v2's left arm's (`scale="1 -1 1"`), has its triangles rewound to face outward,
+  so its padding moves it out and the camera sees its near faces. geometric_shapes
+  scales the vertices and keeps each triangle in the file's order (geometric_shapes
+  2.3.4 `src/mesh_operations.cpp`, lines 319-340), and takes each triangle's normal from
+  that order (`src/shapes.cpp`, lines 488-509): MoveIt draws a mirrored mesh inside out,
+  its normals pointing in.
+- The depth frame's insert: MoveIt's depth image updater skips a border of 4 rows and 6
+  columns of the image (`depth_image_octomap_updater.cpp`, lines 74-75 and 539-548),
+  casts one ray from the camera to each cell a frame marks or cuts out and counts a miss
+  in a cell for each ray that crosses it
+  (`lazy_free_space_updater/src/lazy_free_space_updater.cpp`, lines 141-160 and 190-194),
+  and bounds no ray by a range. Here the map inserts the labeled points by the rules of
+  MoveIt's point cloud updater (`occupancy_map`'s README): every pixel is read, each
+  voxel takes one update per frame, and a ray past `max_range_m` clears up to that range.
 - Clearance: MoveIt checks contact alone by default (`CollisionEnv` padding 0.0), and
   pads links against the world only (`pad_self_collisions` false). Here every state keeps
   `min_clearance_m` from the map, the objects, an object an arm the plan does
@@ -620,15 +666,17 @@ sampling, which departs too, is in "The robot".
 
 ## Parameters and links
 
-See `peppy.json5` for the commented list. Every parameter but `occupancy_map_rate_hz`
-(1.0 by default) is required, and the launcher sets each one. `min_clearance_m` stands at or above the backbone's
+See `peppy.json5` for the commented list. Every parameter but `cache_window_s` (10 s by
+default) and `occupancy_map_rate_hz` (1.0) is required, and the launcher sets each one. `min_clearance_m` stands at or above the backbone's
 `d_safe_m`, so the backbone's guard does not slow the arm on a planned path. A
 parameter outside its range stops the node with a message that names it.
 
 The node reads `identity` (`robot_identity:v1`) from the robot's initializer, `limb_state`
 from the backbone, `transforms` from every publisher of the robot's tree (the initializer
 and the backbone), and `camera` (`rgbd_camera:v1`) and `geometry` (`camera_geometry:v1`)
-from the depth camera. The camera slots are optional, and bind as the map section says.
+from the depth camera; the geometry's `get_depth_intrinsics` gives the lens and the depths
+the mesh filter draws between. The camera slots are optional, and bind as the map section
+says.
 Without a publisher bound to `transforms`, the tree is empty and places the robot frame
 alone, and a value in any other frame is refused with `unknown_frame` at once.
 
