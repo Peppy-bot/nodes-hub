@@ -16,7 +16,7 @@ from brainlib.errors import FAILED, RobotError
 from fakes import FakeGateway, FakeProvider, Scripted, opener
 from task_director import serve as serve_module
 from task_director.model import NO_PROVIDER
-from task_director.runner import NO_LANDLOCK
+from task_director.runner import NO_LANDLOCK, TaskRun
 from task_director.sandbox import confine
 from task_director.serve import FIRST_ACTIVITY, REFUSED_ACTIVITY, TaskService, goal_spec
 
@@ -401,6 +401,9 @@ async def test_an_error_in_the_goal_stops_its_task_and_fails_task_error(tmp_path
     run = built.current
     assert run.result["outcome"] == "cancelled" and "the goal failed: RuntimeError: the follower broke" in run.result["reason"]
     assert parts.gateway.stopped
+    assert ctx.events()[-1] == "task_ends"
+    record = json.loads(ctx.feedback[-1]["details"])
+    assert (record["task_id"], record["outcome"], record["reason"]) == (run.task_id, "error", "RuntimeError: the follower broke")
 
 
 async def test_an_error_before_the_task_starts_fails_task_error(tmp_path) -> None:
@@ -409,9 +412,39 @@ async def test_an_error_before_the_task_starts_fails_task_error(tmp_path) -> Non
     built, parts = service(root)
     ctx = Ctx(goal())
     await built.serve_goal(ctx)
-    kind, failure, _ = ctx.ended
+    kind, failure, reason = ctx.ended
     assert (kind, failure) == ("failed", "task_error")
     assert built.current is None and parts.gateway.calls == []
+    assert ctx.events() == ["task_ends"] and ctx.feedback[0]["task"] == ""
+    assert json.loads(ctx.feedback[0]["details"]) == {"task_id": "", "task": "", "outcome": "error", "reason": reason, "summary": f"The director could not run the task: {reason}"}
+
+
+async def test_a_task_that_ends_with_an_error_gives_task_ends_with_the_reason(tmp_path, monkeypatch) -> None:
+    def broken(self, *args):
+        raise RuntimeError("no result")
+
+    monkeypatch.setattr(TaskRun, "_result", broken)
+    built, _ = service(tmp_path)
+    ctx = Ctx(goal())
+    await built.serve_goal(ctx)
+    assert ctx.ended == ("failed", "task_error", "RuntimeError: no result")
+    assert ctx.events()[-1] == "task_ends" and ctx.events().count("task_ends") == 1
+    record = json.loads(ctx.feedback[-1]["details"])
+    assert (record["task_id"], record["outcome"], record["reason"]) == (ctx.feedback[0]["task"], "error", "RuntimeError: no result")
+
+
+async def test_a_record_that_cannot_be_written_keeps_the_verdict_of_the_goal(tmp_path, monkeypatch) -> None:
+    def full(self):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(TaskRun, "_write_record", full)
+    built, _ = service(tmp_path)
+    ctx = Ctx(goal())
+    await built.serve_goal(ctx)
+    kind, fields = ctx.ended
+    assert (kind, fields["outcome"]) == ("completed", "success")
+    assert "No space left on device" in json.loads(fields["result"])["record_error"]
+    assert json.loads(ctx.feedback[-1]["details"])["record_error"] == json.loads(fields["result"])["record_error"]
 
 
 async def test_the_shutdown_stops_the_running_task(tmp_path) -> None:

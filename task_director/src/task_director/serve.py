@@ -11,7 +11,8 @@ success, failed with the kind of any other verdict (`task_partial`,
 caller cancelled it or its sender went away, and failed `task_refused`,
 `task_stopped` (an abort, the wall-time watchdog, the shutdown) or
 `task_error` otherwise. Each goal ends with the feedback `task_ends`, whose
-details hold the record.
+details hold the record (for an internal error, the best record there is,
+with the outcome error and its reason).
 
 The feedback's `activity` is one sentence for the person who looks at the
 robot: a first one at `task_starts`, then the last sentence the task
@@ -109,6 +110,21 @@ def stop_activity(reason: str) -> str:
     return f"The robot stops: {reason.rstrip('.')}."
 
 
+def error_record(run: TaskRun | None, reason: str) -> dict:
+    """The record of a goal that an internal error ended: the task's own
+    record where it has one, else what is known of the task, with the
+    outcome error and the reason."""
+    if run is not None and run.result is not None:
+        return {**run.result, "outcome": "error", "reason": reason}
+    return {
+        "task_id": "" if run is None else run.task_id,
+        "task": "" if run is None else run.spec.task,
+        "outcome": "error",
+        "reason": reason,
+        "summary": f"The director could not run the task: {reason}",
+    }
+
+
 class TaskService:
     """The tasks of the director in this process, one at a time."""
 
@@ -160,23 +176,31 @@ class TaskService:
 
     async def serve_goal(self, ctx: Any) -> None:
         """Run the task of an accepted goal and end the goal. An unexpected
-        error stops the task and fails the goal `task_error`: it never
-        leaves this goal's asyncio task, whose exception no one reads."""
-        started: list[TaskRun] = []
+        error stops the task, gives `task_ends` with the best record there
+        is (unless it went out already) and fails the goal `task_error`: it
+        never leaves this goal's asyncio task, whose exception no one reads."""
+        goal: dict[str, Any] = {"run": None, "task_ends": False}
         try:
-            await self._serve_goal(ctx, started)
+            await self._serve_goal(ctx, goal)
         except Exception as error:
             log.exception("the goal %s failed", ctx.goal_id())
             reason = f"{type(error).__name__}: {error}"
+            run: TaskRun | None = goal["run"]
             try:
-                for run in started:
+                if run is not None:
                     run.stop_later(f"the goal failed: {reason}")
-                    await run.wait()
+                    try:
+                        await run.wait()
+                    except Exception:
+                        log.exception("task %s has no result", run.task_id)
+                if not goal["task_ends"]:
+                    activity = stop_activity(f"an internal error ended the task ({reason})")
+                    await self._feedback(ctx, "" if run is None else run.task_id, event="task_ends", activity=activity, details=to_json(error_record(run, reason)))
                 await ctx.fail(run_action.FailureKind.TASK_ERROR, reason)
             except Exception:
                 log.exception("the goal %s could not end", ctx.goal_id())
 
-    async def _serve_goal(self, ctx: Any, started: list[TaskRun]) -> None:
+    async def _serve_goal(self, ctx: Any, goal: dict[str, Any]) -> None:
         try:
             spec = goal_spec(ctx.request().data, self.robot, self.defaults)
         except ValueError as error:
@@ -198,20 +222,17 @@ class TaskService:
             watcher = asyncio.create_task(self._watch_cancel(ctx, run))
             refused = self.provider is None or (self.require_landlock and confine.landlock_abi() is None)
             activity = [REFUSED_ACTIVITY if refused else FIRST_ACTIVITY]
-        started.append(run)
+        goal["run"] = run
         try:
             await self._follow(ctx, run, job, events, activity)
         finally:
             unsubscribe()
             if watcher is not None:
                 watcher.cancel()
-        try:
-            result = job.result()
-        except Exception as error:
-            log.exception("task %s ended with an error", run.task_id)
-            await ctx.fail(run_action.FailureKind.TASK_ERROR, f"{type(error).__name__}: {error}")
-            return
-        await self._feedback(ctx, run, event="task_ends", activity=activity[0], details=to_json(result))
+        # A task that ended with an error leaves it to serve_goal.
+        result = job.result()
+        await self._feedback(ctx, run.task_id, event="task_ends", activity=activity[0], details=to_json(result))
+        goal["task_ends"] = True
         await self._end_goal(ctx, run, result)
         log.info("task %s ended: %s", run.task_id, result["outcome"])
 
@@ -237,18 +258,18 @@ class TaskService:
                 getter.cancel()
                 if job in done:
                     break
-            await self._feedback(ctx, run, event="progress", activity=activity[0], details=to_json(run.session))
+            await self._feedback(ctx, run.task_id, event="progress", activity=activity[0], details=to_json(run.session))
             last = time.monotonic()
         while not events.empty():
             await self._publish_event(ctx, run, events.get_nowait(), activity)
 
-    async def _feedback(self, ctx: Any, run: TaskRun, **fields: Any) -> None:
+    async def _feedback(self, ctx: Any, task_id: str, **fields: Any) -> None:
         """One feedback of the goal; one that does not go out is logged, and
         the task and its goal go on."""
         try:
-            await ctx.publish_feedback(task=run.task_id, **fields)
+            await ctx.publish_feedback(task=task_id, **fields)
         except Exception as error:
-            log.warning("task %s: the feedback %s did not go out: %r", run.task_id, fields.get("event"), error)
+            log.warning("task %s: the feedback %s did not go out: %r", task_id or "-", fields.get("event"), error)
 
     async def _publish_event(self, ctx: Any, run: TaskRun, event: dict, activity: list[str]) -> bool:
         """Give the event as feedback when it is one; True when it is."""
@@ -262,7 +283,7 @@ class TaskService:
         elif name == "stopping":
             activity[0] = stop_activity(str(event.get("reason", "")))
         details = "" if name in ("report", "stopping") else to_json(event)
-        await self._feedback(ctx, run, event=name, activity=activity[0], details=details)
+        await self._feedback(ctx, run.task_id, event=name, activity=activity[0], details=details)
         return True
 
     async def _watch_cancel(self, ctx: Any, run: TaskRun) -> None:

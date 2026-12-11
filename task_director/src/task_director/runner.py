@@ -29,6 +29,7 @@ task is ending (closing) only waits for its end.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -687,22 +688,29 @@ class TaskRun:
         return self._finish(None, None, reason)
 
     def _finish(self, director_result: DirectorResult | None, failure: str | None, refusal: str | None) -> dict:
-        """Set the result and write the record. `_done` is set even when the
-        record cannot be written, so that no waiter hangs. An ended task
-        keeps its spec, result, session and times and drops the rest: the robot gateway and its
-        port, the worker, the model client, the pictures, the cells and the
-        events in memory (the run directory keeps the record)."""
+        """Set the result and write the record. A record that cannot be
+        written (a full disk) keeps the verdict: the result names the
+        problem in `record_error`. `_done` is set in any case, so that no
+        waiter hangs. An ended task keeps its spec, result, session and
+        times and drops the rest: the robot gateway and its port, the
+        worker, the model client, the pictures, the cells and the events in
+        memory (the run directory keeps the record)."""
         try:
             self.result = self._result(director_result, failure, refusal)
-            (self.run_dir / "result.json").write_text(json.dumps(self.result, indent=2, default=str))
-            self.session["status"] = "finished"
-            self.session["outcome"] = {key: self.result[key] for key in ("outcome", "reason", "summary", "evidence")}
-            self._write_session()
-            self._save_candidate_policy()
-            self.events.emit("task_end", **{key: self.result[key] for key in ("outcome", "reason", "summary", "wall_s")})
-            self.events.close()
+            try:
+                self._write_record()
+            except Exception as error:
+                problem = f"{type(error).__name__}: {error}"
+                log.error("task %s: the record was not written: %s", self.task_id, problem)
+                self.result["record_error"] = problem
+                with contextlib.suppress(Exception):
+                    self.events.emit("record_failed", message=problem)
+            try:
+                self.events.emit("task_end", **{key: self.result[key] for key in ("outcome", "reason", "summary", "wall_s")})
+                self.events.close()
+            except Exception as error:
+                log.error("task %s: the events were not closed: %r", self.task_id, error)
         finally:
-            self.status = "finished"
             self._gateway = None
             self._worker = None
             self._vlm = None
@@ -710,6 +718,14 @@ class TaskRun:
             self.cells = []
             self._done.set()
         return self.result
+
+    def _write_record(self) -> None:
+        assert self.result is not None
+        (self.run_dir / "result.json").write_text(json.dumps(self.result, indent=2, default=str))
+        self.session["status"] = "finished"
+        self.session["outcome"] = {key: self.result[key] for key in ("outcome", "reason", "summary", "evidence")}
+        self._write_session()
+        self._save_candidate_policy()
 
     def _save_candidate_policy(self) -> None:
         """Keep the cells of a task that ended in success as a candidate
