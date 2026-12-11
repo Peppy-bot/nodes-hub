@@ -9,8 +9,10 @@
 //! `fisheye_init_undistort_rectify_map`. Per frame it decodes the
 //! side-by-side YUYV, remaps both eyes, and runs `StereoSGBM`
 //! (`MODE_SGBM_3WAY`, smoothness penalties 24 * block² and 96 * block²),
-//! converting fixed-point disparity to millimetres. Every heavy step is a
-//! maintained OpenCV call.
+//! converting fixed-point disparity to millimetres, then clears each depth
+//! sample that stands sparse in its window (`drop_sparse_depth`, a
+//! summed-area count). The rectification and the matching are maintained
+//! OpenCV calls.
 
 use opencv::calib3d::{self, StereoMatcherTrait, StereoSGBM, StereoSGBM_MODE_SGBM_3WAY};
 use opencv::core::{
