@@ -105,12 +105,28 @@ async def test_a_hand_that_a_stopped_pick_left_at_an_object_keeps_the_arms_still
     text = model.seen[0][1]["content"][0]["text"]
     if left_at:
         assert "robot.move_to_ready" not in gateway.calls
-        assert f"An earlier task stopped while the hand of {left_at} was at an object" in text
+        assert f"An earlier task left the hand of {left_at} at an object" in text
         assert "if the task allows no motion, move nothing" in text
     else:
         assert "robot.move_to_ready" in gateway.calls
-        assert "An earlier task stopped" not in text
+        assert "An earlier task left" not in text and "The arms were not moved" not in text
     assert "4 object(s) on it" in text
+
+
+async def test_after_a_stopped_task_the_first_observation_keeps_the_arms_still(tmp_path):
+    gateway = FakeGateway()
+    model = Scripted([[("finish", {"outcome": "success", "summary": "looked", "evidence": "chest capture"})]])
+    run = TaskRun(
+        TaskSpec(task="say what is on the table", robot="alpha", options=TaskOptions(final_capture=False)),
+        runs_root=tmp_path,
+        provider=FakeProvider(model),
+        open_gateway=opener(gateway),
+        after_stop=True,
+    )
+    assert (await run.run())["outcome"] == "success"
+    text = model.seen[0][1]["content"][0]["text"]
+    assert "robot.move_to_ready" not in gateway.calls
+    assert "The previous task on this robot was stopped before it ended" in text and "4 object(s) on it" in text
 
 
 async def test_a_cell_error_reaches_the_model_with_its_traceback(tmp_path):

@@ -8,10 +8,10 @@ robot), the isolated code worker, the Director and the run record. The order:
    any motion), open the robot's gateway, read the robot's description and
    start the worker;
 2. a first observation cell (arms out of the view, chest RGB-D, the table-top
-   scene) whose picture and table open the Director's conversation; when the
-   planner's scene shows that an earlier task stopped with a hand at an
-   object (grasping or holding it), the arms stay where they are and the
-   Director is told, since a move to ready would carry the object;
+   scene) whose picture and table open the Director's conversation; after a
+   stopped task, or when the planner's scene shows a hand that an earlier
+   task left at an object, the arms stay where they are and the Director is
+   told, since a hand may hold an object that a move to ready would carry;
 3. the Director's loop of cells until it finishes, a budget is spent, or a
    stop arrives;
 4. a last chest capture kept as evidence in the record (not a judgement);
@@ -69,11 +69,12 @@ NO_LANDLOCK = (
     "the task director runs no code of a task without it"
 )
 
-# The object of a pick stays in the planner's scene, allowed to touch the
-# hand or attached to it, until the pick fails or the object is set down: a
-# task that stopped mid-pick (its worker killed) leaves it there. Such a hand
-# may hold the object, so the first observation does not move the arms to
-# ready, which would carry it, and tells the Director.
+# A hand may hold an object when the previous task on the robot was stopped
+# (`_after_stop`, set before the cell), whatever grasped it, or when the
+# planner's scene still holds the object of a pick, allowed to touch the
+# hand or attached to it (a pick keeps it there until it fails or the object
+# is set down). Then the first observation does not move the arms to ready,
+# which would carry the object, and tells the Director.
 FIRST_OBSERVATION_CELL = """\
 from brainlib import policies
 _left_at = []
@@ -90,15 +91,17 @@ try:
         print(f"removed {len(_stale)} object(s) an earlier task left in the planner's scene")
 except Exception as error:
     print(f"could not clear the planner's scene: {type(error).__name__}: {error}")
-if _left_at:
+_keep_still = bool(_left_at) or _after_stop
+if _keep_still:
     print(
-        f"An earlier task stopped while the hand of {' and '.join(_left_at)} was at an object, grasping or holding it, so the arms "
-        "were not moved to the ready pose: that hand may still hold the object, and any motion of its arm carries it. Check the hand "
-        "(a wrist picture) before you move that arm. If it holds the object, set it down (where the task wants it, else on the table "
-        "where it is) and say so in your report; if the task allows no motion, move nothing and report what the hand holds."
+        (f"An earlier task left the hand of {' and '.join(_left_at)} at an object, grasping or holding it" if _left_at
+         else "The previous task on this robot was stopped before it ended: a hand may hold an object or stand at one")
+        + ". The arms were not moved to the ready pose: any motion of an arm carries what its hand holds. Check the hands (a wrist "
+        "picture) before you move an arm. If a hand holds an object, set it down (where the task wants it, else on the table where "
+        "it is) and say so in your report; if the task allows no motion, move nothing and report what the hand holds."
     )
 try:
-    obs = skills.observe(clear_view=not _left_at, caption="chest camera at the start of the task")
+    obs = skills.observe(clear_view=not _keep_still, caption="chest camera at the start of the task")
 except Exception as error:
     print(f"table-top perception failed: {type(error).__name__}: {error}")
     frame = robot.capture("chest")
@@ -261,11 +264,14 @@ class TaskRun:
         open_gateway: Callable[["TaskRun"], Awaitable[Any]],
         task_id: str | None = None,
         require_landlock: bool = True,
+        after_stop: bool = False,
     ):
         """`open_gateway(run)` opens the robot gateway of the task (a
         `RobotGateway` on the robot's port; tests pass a fake). `provider`
         makes the model clients; None refuses the task. `require_landlock`
-        refuses the task where Landlock is not available."""
+        refuses the task where Landlock is not available. `after_stop` says
+        that the previous task on the robot was stopped: the first
+        observation then leaves the arms where they are."""
         self.spec = spec
         self.options = spec.options
         self.task_id = task_id or new_task_id()
@@ -276,6 +282,7 @@ class TaskRun:
         self.provider = provider
         self.open_gateway = open_gateway
         self.require_landlock = require_landlock
+        self.after_stop = after_stop
         self.result: dict | None = None
         self.started_at = now_iso()
         self.started_monotonic: float | None = None
@@ -645,7 +652,7 @@ class TaskRun:
             self.session["sandbox"] = self._worker.sandbox
             self.events.emit("sandbox", **(self._worker.sandbox or {}))
             self.events.set_step("observe")
-            first = await self.run_cell(FIRST_OBSERVATION_CELL, label="first observation")
+            first = await self.run_cell(f"_after_stop = {self.after_stop!r}\n" + FIRST_OBSERVATION_CELL, label="first observation")
             if self.cancel_event.is_set():
                 raise asyncio.CancelledError
             model = CountingModel(self.provider.make(self.options.model, self.options.effort), self.director_usage, self._count_call)

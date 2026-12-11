@@ -205,7 +205,11 @@ class TaskService:
             await ctx.fail(run_action.FailureKind.REJECTED, str(error))
             return
         busy = self.running()
-        run = TaskRun(spec, runs_root=self.runs_root, provider=self.provider, open_gateway=self.open_gateway, require_landlock=self.require_landlock)
+        # A stopped task may leave an object in a hand: the next one is told.
+        after_stop = self.current is not None and self.current.stop_reason is not None
+        run = TaskRun(
+            spec, runs_root=self.runs_root, provider=self.provider, open_gateway=self.open_gateway, require_landlock=self.require_landlock, after_stop=after_stop
+        )
         log.info("task %s, started by %s", run.task_id, spec.started_by or "-")
         loop = asyncio.get_running_loop()
         events: asyncio.Queue[dict] = asyncio.Queue()

@@ -224,6 +224,21 @@ async def test_a_cancel_of_the_goal_stops_the_task_and_ends_it_cancelled(tmp_pat
     assert parts.gateway.stopped
 
 
+async def test_the_task_after_a_stopped_one_is_told_and_keeps_the_arms_still(tmp_path) -> None:
+    built, parts = service(tmp_path, ["wait", FINISH, FINISH])
+    ctx, running = await running_goal(built)
+    assert built.current.after_stop is False
+    ctx.cancel()
+    await running
+    parts.gateway.cancelled = False
+    for after_stop in (True, False):
+        moves = parts.gateway.calls.count("robot.move_to_ready")
+        nxt = Ctx(goal())
+        await built.serve_goal(nxt)
+        assert nxt.ended[0] == "completed" and built.current.after_stop is after_stop
+        assert parts.gateway.calls.count("robot.move_to_ready") == moves + (0 if after_stop else 1)
+
+
 async def test_an_abort_fails_the_run_task_stopped_and_completes_once_it_ended(tmp_path) -> None:
     built, parts = service(tmp_path, ["wait"])
     ctx, running = await running_goal(built)
