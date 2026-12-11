@@ -21,7 +21,7 @@ pub fn parameters() -> Parameters {
         max_update_rate_hz: 5.0,
         min_clearance_m: 0.02,
         occupancy_map_rate_hz: 1.0,
-        padding_offset_m: 0.04,
+        padding_offset_m: 0.02,
         padding_scale: 1.0,
         planning_attempts: 1,
         shadow_threshold_m: 0.04,

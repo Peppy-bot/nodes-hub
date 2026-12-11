@@ -285,7 +285,7 @@ pub(crate) mod tests {
         assert_eq!(
             refused(unscaled),
             "padding_scale and padding_offset_m: padding needs a positive finite scale and a \
-             non-negative finite offset, got scale 0 and offset 0.04"
+             non-negative finite offset, got scale 0 and offset 0.02"
         );
         let none = Parameters {
             goal_samples: 0,
