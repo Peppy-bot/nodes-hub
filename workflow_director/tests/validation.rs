@@ -763,8 +763,8 @@ async fn a_trial_whose_runs_meet_the_thresholds_signs_off_its_bundle() -> peppyg
 }
 
 /// The director refuses a trial before its first run, naming each cause: a simulated robot, a bundle with no
-/// envelope, a stack that differs from the lock, a robot that another client leases, and a halted stack. A refused
-/// trial takes no lease it keeps.
+/// envelope, a stack that differs from the lock, a robot that another client leases, and a halted stack, which the
+/// listing refuses before any call to the daemon. A refused trial takes no lease it keeps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trial_is_refused_naming_each_cause() -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
@@ -803,8 +803,15 @@ async fn a_trial_is_refused_naming_each_cause() -> peppygen::Result<()> {
     assert_eq!(report["state"], "refused");
     rig.fleet.end_lease(ROBOT, "headset released it");
     rig.fleet.halt("tests");
+    let calls_before_the_halted_trial = rig.fleet.calls().len();
     let (_, outcome) = trial_ended(start_trial(&rig, 1, signed_off()).await?).await?;
     assert!(refusal(outcome).starts_with("the stack is halted"));
+    let calls = rig.fleet.calls();
+    let calls_of_the_halted_trial = &calls[calls_before_the_halted_trial..];
+    assert!(
+        calls_of_the_halted_trial.is_empty(),
+        "the listing refuses a trial in a halt before any call to the daemon: {calls_of_the_halted_trial:?}"
+    );
     rig.harness.shutdown().await
 }
 

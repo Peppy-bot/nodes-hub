@@ -965,7 +965,7 @@ async fn a_run_waits_for_the_first_message_of_a_topic_it_reads() -> peppygen::Re
 }
 
 /// A lease that ends between its take and the start of the run, with no event of it, stops the run before its
-/// first step: the run ends interrupted, and the arm gets no goal.
+/// first step: the run ends interrupted, the arm gets no goal, and the director checks no move with the daemon.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lease_that_ends_before_the_run_starts_interrupts_it() -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
@@ -978,6 +978,11 @@ async fn a_lease_that_ends_before_the_run_starts_interrupts_it() -> peppygen::Re
     };
     assert_eq!(failure.kind.to_string(), "run_interrupted");
     assert_eq!(*rig.arm.goals.lock().unwrap(), 0);
+    let calls = rig.fleet.calls();
+    assert!(
+        !calls.iter().any(|call| call.starts_with("check_move")),
+        "{calls:?}"
+    );
     rig.harness.shutdown().await
 }
 
