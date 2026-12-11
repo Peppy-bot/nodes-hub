@@ -356,7 +356,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "camera_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#2d1804275cdb8114f385ace18768388a2eae009b"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -550,7 +550,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#2d1804275cdb8114f385ace18768388a2eae009b"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -1063,7 +1063,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#0eb26e91b92cbbf19d146063b9a8b7f19d074765"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#2d1804275cdb8114f385ace18768388a2eae009b"
 dependencies = [
  "thiserror 2.0.21",
 ]

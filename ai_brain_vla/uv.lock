@@ -32,7 +32,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "brain-core", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_core&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7" },
+    { name = "brain-core", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_core&rev=2d1804275cdb8114f385ace18768388a2eae009b" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "peppygen", directory = ".peppy/libs/peppygen" },
     { name = "peppylib", directory = ".peppy/libs/peppylib" },
@@ -47,7 +47,7 @@ provides-extras = ["sam3-siglip"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "brain-wire-testing", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_wire_testing&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7" },
+    { name = "brain-wire-testing", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_wire_testing&rev=2d1804275cdb8114f385ace18768388a2eae009b" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-asyncio", specifier = ">=0.25" },
 ]
@@ -77,7 +77,7 @@ wheels = [
 [[package]]
 name = "brain-core"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_core&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7#419ad07356a0efd9c38e40008f159ca1123a6ad7" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_core&rev=2d1804275cdb8114f385ace18768388a2eae009b#2d1804275cdb8114f385ace18768388a2eae009b" }
 dependencies = [
     { name = "control-core-py" },
     { name = "numpy" },
@@ -87,7 +87,7 @@ dependencies = [
 [[package]]
 name = "brain-wire-testing"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_wire_testing&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7#419ad07356a0efd9c38e40008f159ca1123a6ad7" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brain_wire_testing&rev=2d1804275cdb8114f385ace18768388a2eae009b#2d1804275cdb8114f385ace18768388a2eae009b" }
 dependencies = [
     { name = "brain-core" },
     { name = "numpy" },
@@ -114,7 +114,7 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py&rev=419ad07356a0efd9c38e40008f159ca1123a6ad7#419ad07356a0efd9c38e40008f159ca1123a6ad7" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py&rev=2d1804275cdb8114f385ace18768388a2eae009b#2d1804275cdb8114f385ace18768388a2eae009b" }
 
 [[package]]
 name = "cuda-bindings"

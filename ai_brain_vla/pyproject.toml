@@ -52,5 +52,5 @@ peppylib = { path = ".peppy/libs/peppylib" }
 # brain_core, and brain_wire_testing for the tests, live in the
 # public-peppy-libs repository, pinned to one commit of it: the node image
 # holds the node's own directory alone.
-brain_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brain_core", rev = "419ad07356a0efd9c38e40008f159ca1123a6ad7" }
-brain_wire_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brain_wire_testing", rev = "419ad07356a0efd9c38e40008f159ca1123a6ad7" }
+brain_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brain_core", rev = "2d1804275cdb8114f385ace18768388a2eae009b" }
+brain_wire_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brain_wire_testing", rev = "2d1804275cdb8114f385ace18768388a2eae009b" }
