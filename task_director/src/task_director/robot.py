@@ -434,8 +434,17 @@ class TopicCache:
             raise RobotError(label, UNAVAILABLE, "no_stream", f"{label}: {self._closed}")
 
     async def close(self) -> None:
-        self._task.cancel()
-        await asyncio.gather(self._task, return_exceptions=True)
+        """End the reader and let the subscription go at once. The cancelled
+        reader's task keeps its CancelledError, whose traceback holds this
+        cache and the subscription: while the cache holds the task, only the
+        cyclic collector frees them, and until then the subscription's
+        queue fills on the wire. A full queue (peppylib's Backpressure
+        buffer) holds up every message of the node's session, its health
+        checks included, and the daemon kills the node."""
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def capture_index(message: dict | None) -> int:

@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 import re
 from pathlib import Path
+import weakref
 from types import SimpleNamespace
 
 import capnp
@@ -633,3 +635,31 @@ async def test_the_port_reaches_the_robot_through_the_generated_slots(tmp_path) 
         message = await reading
         assert message["header"]["capture_index"] == 2 and decode_color(message)[0, 0].tolist() == [2, 0, 0]
         await port.close()
+
+
+async def test_a_closed_stream_lets_its_subscription_go_without_the_cyclic_collector() -> None:
+    # A subscription that outlives its reader fills its queue on the wire, and a full queue holds up every message
+    # of the node's session: the node stops answering its health checks and the daemon kills it.
+    class Inner:
+        pass
+
+    class Waiting:
+        def __init__(self) -> None:
+            self._inner = Inner()
+
+        async def next(self):
+            await asyncio.get_running_loop().create_future()
+
+    gc.disable()
+    try:
+        subscription = Waiting()
+        inner = weakref.ref(subscription._inner)
+        stream = TopicCache(subscription, "limb_states", lambda producer: "alpha")
+        del subscription
+        await asyncio.sleep(0.01)
+        await stream.close()
+        del stream
+        await asyncio.sleep(0.01)
+        assert inner() is None
+    finally:
+        gc.enable()
