@@ -10,11 +10,20 @@ from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
 import peppygen.clock
+import peppygen.consumed_actions.fleet.changes
 from control_core_py.geometry import Pose, Quaternion, Stamped
 from control_core_py.halt import halt_reason
+from control_core_py.robot_leases import ChangeKind
+from control_core_py_testing.fleet import (
+    FleetState,
+    FleetStep,
+    ScriptedLease,
+    ScriptedRobot,
+    ScriptedStack,
+    changes_feedback,
+)
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-from peppygen.consumed_actions.fleet import changes, lease
 from peppygen.consumed_services.fleet import check_move, release, take
 from peppygen.consumed_services.robot_stop import stop
 from peppygen.consumed_topics.color_cameras import video_stream as color_video_stream
@@ -1004,61 +1013,26 @@ async def daemon_answers_release(daemon, robot: str) -> None:
     await responder.respond()
 
 
-# The fleet listing and the lease events as the daemon sends them.
+# The stack that the daemon of the tests lists: every client on the machine of
+# HEADSET, DIRECTOR and OTHER.
+STACK = ScriptedStack(core_node=HEADSET.core_node)
 
 
-def listing(robots=(), leases=(), halted_by=None):
-    """A fleet listing as the daemon sends it in a `changes` feedback."""
-    return changes.FeedbackMessageListing(
-        version="unknown",
-        core_node="fixture-core",
-        launcher="test",
-        halted=halted_by is not None,
-        halted_by=halted_by or "",
-        robots=[
-            changes.FeedbackMessageListingRobotsItem(
-                name=name,
-                option="openarm_sim",
-                core_node="fixture-core",
-                kind="simulated",
-                clock="simulation",
-                software="running",
-                robot_commander="",
-                instances=[],
-                contracts=[],
-            )
-            for name in robots
-        ],
-        leases=[
-            changes.FeedbackMessageListingLeasesItem(
-                robot=robot,
-                holder=holder.instance,
-                holder_core_node=holder.core_node,
-                name=name,
-                open=is_open,
-                giver="",
-                giver_core_node="",
-                receiver="",
-                receiver_core_node="",
-            )
-            for robot, holder, name, is_open in leases
-        ],
-        options=[],
-        documents=[],
-        nodes=[],
+def fleet_feedback(
+    *robots: str,
+    change: ChangeKind = ChangeKind.LISTING,
+    robot: str = "",
+    revision: int = FIRST_REVISION,
+    leases: tuple[ScriptedLease, ...] = (),
+    halted_by: str | None = None,
+):
+    """The `changes` feedback of `change` to `robot` at `revision` as the
+    daemon of the tests sends it: its listing gives `robots`, simulated, with
+    `leases`, and the stack halted by `halted_by`, if anyone."""
+    state = FleetState(
+        revision, halted_by, tuple(map(ScriptedRobot.named, robots)), leases
     )
-
-
-def change(kind, robot="", revision=1, **listed):
-    return changes.FeedbackMessage(
-        change=kind, robot=robot, revision=revision, listing=listing(**listed)
-    )
-
-
-def lease_event(event, robot="alpha", cause=""):
-    return lease.FeedbackMessage(
-        event=event, robot=robot, giver="", giver_core_node="", cause=cause
-    )
+    return changes_feedback(peppygen, STACK, FleetStep(change, robot, state))
 
 
 async def accept_both(mock):

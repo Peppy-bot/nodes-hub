@@ -17,6 +17,8 @@ from itertools import groupby
 
 import peppygen.clock
 import pytest
+from control_core_py.robot_leases import ChangeKind, LeaseEventKind
+from control_core_py_testing.fleet import ScriptedLease, lease_feedback
 from peppygen.consumed_actions.fleet import changes, lease
 from peppygen.consumed_actions.postures import move_to_home
 from peppygen.consumed_services.fleet import check_move
@@ -49,14 +51,13 @@ from tests.helpers import (
     accept_both,
     backbone_answers_stop,
     boot_clocked,
-    change,
     daemon_answers_check_move,
     daemon_answers_release,
     daemon_answers_take,
     driver_on_the_wire,
     eventually,
+    fleet_feedback,
     fleet_view,
-    lease_event,
     listed,
     pose_at,
     posture_done,
@@ -609,7 +610,7 @@ async def test_a_press_during_a_posture_move_does_nothing_and_says_why():
 async def test_a_lease_end_that_a_listing_settles_against_the_headset_lets_go():
     async with rig("pose_stream", follows_fleet=True) as r, running(r.follow):
         follow, hold = await accept_both(r.daemon)
-        await follow.publish_feedback(change("listing", robots=[ROBOT]))
+        await follow.publish_feedback(fleet_feedback(ROBOT))
         # The rig's driver follows the fleet from its start: wait for the
         # listing of the goals just started.
         await eventually(
@@ -619,7 +620,9 @@ async def test_a_lease_end_that_a_listing_settles_against_the_headset_lets_go():
         )
         await r.squeeze_and_take()
         await hold.publish_feedback(
-            lease_event("lease_end", robot=ROBOT, cause="the stack was reset")
+            lease_feedback(
+                peppygen, LeaseEventKind.LEASE_END, ROBOT, "the stack was reset"
+            )
         )
         # The daemon allows the move, at the revision where the director took
         # the robot and opened its lease.
@@ -627,10 +630,16 @@ async def test_a_lease_end_that_a_listing_settles_against_the_headset_lets_go():
         assert (request.instance, request.robot) == (None, ROBOT)
         await responder.respond(check_move.ResponseData(refusal=None, revision=3))
         assert r.holds()
-        director_open = [(ROBOT, DIRECTOR, DIRECTOR_LEASE, True)]
+        director_open = ScriptedLease(
+            ROBOT, DIRECTOR.instance, DIRECTOR_LEASE, open=True
+        )
         await follow.publish_feedback(
-            change(
-                "lease_open", ROBOT, revision=3, robots=[ROBOT], leases=director_open
+            fleet_feedback(
+                ROBOT,
+                change=ChangeKind.LEASE_OPEN,
+                robot=ROBOT,
+                revision=3,
+                leases=(director_open,),
             )
         )
         await eventually(lambda: not r.holds())
