@@ -272,7 +272,6 @@ class Director:
                             continue
                     else:
                         code = call.input.get("code", "")
-                    self.on_event("cell_start", {"round": round_index, "code": code})
                     view = await run_cell(code)
                     if view.observed_after_motion:
                         moved_since_observation = False
