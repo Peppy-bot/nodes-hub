@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,8 @@ from peppylib import FailureError
 
 from brainlib.errors import CANCELLED, FAILED, REFUSED, UNAVAILABLE, RobotError
 from task_director.robot import (
+    DEADLINES_S,
+    MOVES_ROBOT,
     SLOTS,
     TIME_FIELDS,
     GoalLost,
@@ -254,6 +257,28 @@ def test_an_instance_is_named_by_its_id_in_the_copy() -> None:
 
 
 # --- Services -----------------------------------------------------------------------------
+
+
+MANIFEST = Path(__file__).resolve().parents[1] / "peppy.json5"
+# The comments, the strings, the bare keys and the trailing commas of JSON5.
+JSON5_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
+JSON5_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[A-Za-z_$][\w$]*(?=\s*:)|,(?=\s*[}\]])')
+
+
+def read_json5(text: str) -> dict:
+    """The JSON5 of a manifest: comments, bare keys and trailing commas."""
+    text = JSON5_COMMENT.sub(lambda match: match[0] if match[0].startswith('"') else "", text)
+    return json.loads(JSON5_TOKEN.sub(lambda match: match[0] if match[0].startswith('"') else ("" if match[0] == "," else json.dumps(match[0])), text))
+
+
+def test_every_consumed_action_moves_the_robot_or_has_a_deadline() -> None:
+    # A consumed action that moves the robot runs to the caller's deadline;
+    # any other gets its own, not the default 30 s, by an entry of DEADLINES_S.
+    contract_of = {link: contract for contract, link in SLOTS.items()}
+    consumed = read_json5(MANIFEST.read_text())["interfaces"]["actions"]["consumes"]
+    members = {(contract_of.get(item["link_id"], item["link_id"]), item["name"]) for item in consumed}
+    assert ("limb_motion", "move_arm") in members and len(members) == len(consumed)
+    assert sorted(member for member in members if member not in MOVES_ROBOT and member not in DEADLINES_S) == []
 
 
 async def test_a_service_runs_with_the_deadline_of_its_member() -> None:

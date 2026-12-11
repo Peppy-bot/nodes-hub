@@ -42,7 +42,7 @@ log = logging.getLogger(__name__)
 
 MAX_TASK_CHARS = 2000
 # The earlier turns of a conversation that a task keeps, and their length.
-CONTEXT_LINES = 20
+CONTEXT_LINES = 12
 CONTEXT_LINE_CHARS = 1000
 STARTED_BY_CHARS = 40
 PROGRESS_S = 5.0
@@ -96,12 +96,6 @@ def goal_spec(data: Any, robot: str, defaults: dict) -> TaskSpec:
         options=TaskOptions.from_dict(options, defaults),
         started_by=(data.started_by or "")[:STARTED_BY_CHARS],
     )
-
-
-def state_of(run: TaskRun) -> str:
-    if run.result is not None:
-        return "ended"
-    return "stopping" if run.stop_reason is not None else "running"
 
 
 def to_json(value: Any) -> str:

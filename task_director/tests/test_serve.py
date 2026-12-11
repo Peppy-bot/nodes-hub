@@ -120,7 +120,7 @@ def test_a_valid_goal_is_accepted_with_the_node_defaults(tmp_path) -> None:
     assert built.decide(SimpleNamespace(data=goal(options='{"vlm_model": "task-vlm"}'))).refusal is None
     spec = goal_spec(goal(context=[f"turn {index} " + "x" * 2000 for index in range(30)], options='{"vlm_model": "task-vlm"}', started_by="s" * 60), "alpha", DEFAULTS)
     assert (spec.robot, spec.options.model, spec.options.vlm_model) == ("alpha", "node-model", "task-vlm")
-    assert len(spec.context) == 20 and spec.context[0].startswith("turn 10 ") and len(spec.context[0]) == 1000
+    assert len(spec.context) == 12 and spec.context[0].startswith("turn 18 ") and len(spec.context[0]) == 1000
     assert spec.started_by == "s" * 40
     assert goal_spec(goal(options=" "), "alpha", DEFAULTS).options.model == "node-model"
 

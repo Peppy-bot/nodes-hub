@@ -253,7 +253,6 @@ class TaskRun:
         self.provider = provider
         self.open_gateway = open_gateway
         self.require_landlock = require_landlock
-        self.status = "pending"
         self.result: dict | None = None
         self.started_at = now_iso()
         self.started_monotonic: float | None = None
@@ -315,7 +314,6 @@ class TaskRun:
             return
         self.stop_reason = reason
         self.stopped_by_caller = by_caller
-        self.status = "stopping"
         try:
             self.events.emit("stop_requested", reason=reason, by_caller=by_caller)
             await self._bring_to_rest(reason)
@@ -593,7 +591,6 @@ class TaskRun:
     # --- the task ----------------------------------------------------------
 
     async def run(self) -> dict:
-        self.status = "running"
         self.session["status"] = "running"
         self.started_monotonic = time.monotonic()
         director_result: DirectorResult | None = None
