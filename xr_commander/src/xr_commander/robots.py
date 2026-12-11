@@ -17,10 +17,15 @@ from types import ModuleType
 
 from xr_commander.devices import Hand
 
-# How a robot joins the stack as a copy, which the fleet listing names and the
-# headset leads.
-JOIN_COMMAND = "peppy stack join OPTION:NAME --with robot_commander=none"
-JOIN_HINT = f"Join one with robot_commander=none: {JOIN_COMMAND}"
+# How the operator joins a robot the headset leads, as a copy the fleet
+# listing names: an arm robot with robot_commander=none pairs its arms, and a
+# botshare base with navigator=none pairs its base.
+JOIN_COMMAND = (
+    "join an OpenArm or an SO-101 with robot_commander=none, or a botshare"
+    " base with navigator=none, such as with peppy stack join openarm_sim:bravo"
+    " --with robot_commander=none"
+)
+JOIN_HINT = f"To pair one, {JOIN_COMMAND}."
 
 
 def robot_of_peer(member) -> str:

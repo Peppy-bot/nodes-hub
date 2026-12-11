@@ -1554,7 +1554,7 @@ def _start_acquisition(
 def _not_listed(r: str) -> str:
     return (
         f"{r} is not in the fleet listing, which holds the copies of"
-        f" the stack: join a robot as a copy with {JOIN_COMMAND}"
+        f" the stack: {JOIN_COMMAND}"
     )
 
 

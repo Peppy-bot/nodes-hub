@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use crate::leases::{RobotView, Want};
+use crate::leases::{RobotView, Want, with_want};
 use crate::robots::Hand;
 use crate::stream::{HandStream, TARGETS};
 use crate::targets::{Arrival, Target};
@@ -126,11 +126,9 @@ impl Claims {
     ) {
         let driven_now: BTreeSet<String> = self
             .0
-            .iter()
-            .filter(|(_, claimed)| {
-                matches!(claimed.claim, Claim::Driving { .. }) && claimed.stream.driving(now)
-            })
-            .map(|((robot, _), _)| robot.clone())
+            .keys()
+            .filter(|(robot, _)| self.drives(robot, now))
+            .map(|(robot, _)| robot.clone())
             .collect();
         for ((robot, hand), claimed) in &mut self.0 {
             if !paired(robot, *hand) {
@@ -142,6 +140,16 @@ impl Claims {
             }
             claimed.join(now, || joins_at_once(robot, driven_now.contains(robot)));
         }
+    }
+
+    /// Whether a hand drives `robot` at `now`: its claim drives and its
+    /// hand streams.
+    pub fn drives(&self, robot: &str, now: Instant) -> bool {
+        self.0.iter().any(|((claimed_robot, _), claimed)| {
+            claimed_robot == robot
+                && matches!(claimed.claim, Claim::Driving { .. })
+                && claimed.stream.driving(now)
+        })
     }
 
     /// Drops each claim that ended by the tick at `now`: a pending claim
@@ -192,12 +200,8 @@ impl Claims {
                 Claim::Driving { .. } => Some((robot, Want::Keep)),
                 Claim::StoodDown { .. } => None,
             })
-            .fold(BTreeMap::new(), |mut wanted, (robot, want)| {
-                let kept = wanted.entry(robot.clone()).or_insert(want);
-                if want == Want::Drive {
-                    *kept = want;
-                }
-                wanted
+            .fold(BTreeMap::new(), |wanted, (robot, want)| {
+                with_want(wanted, robot.clone(), want)
             })
     }
 

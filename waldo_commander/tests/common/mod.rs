@@ -1,6 +1,7 @@
-//! The rig the harness tests drive: waldo_commander with one surface, one
-//! robot, alpha, whose backbone pairs into its left arm and left gripper
-//! slots and serves its robot stop, a fleet that a test scripts on the fleet
+//! The rig the harness tests drive: waldo_commander with one surface of the
+//! hands and one of the stick, one robot, alpha, whose backbone
+//! pairs into its left arm, left gripper and base slots and serves its robot
+//! stop, a fleet that a test scripts on the fleet
 //! mock of the harness, and alpha's stop on its robot_stop mock. The
 //! generated harness binds each robot_stop mock outside any copy, so alpha
 //! is the backbone's instance id, as a robot launched outside any copy is
@@ -22,14 +23,14 @@ use peppygen::consumed_services::fleet::check_move;
 use peppygen::fixtures::emitted_topics::robots::robots::Message as Robots;
 use peppygen::fixtures::harness::{Config, DepMocks, Harness, Mocks, PairingMocks, PeerMemberSpec};
 use peppygen::mock::deps::hand_targets::targets::Message as Target;
-use peppygen::mock::deps::{fleet, hand_targets, robot_stop};
+use peppygen::mock::deps::{drive_targets, fleet, hand_targets, robot_stop};
 use peppygen::mock::pairings::left_arm::pose_setpoints::{
     Message as PoseSetpoint, Subscription as PoseSetpoints,
 };
 use peppygen::mock::pairings::left_arm::pose_states::{
     Message as PoseState, Publisher as PoseStates,
 };
-use peppygen::mock::pairings::{left_arm, left_gripper};
+use peppygen::mock::pairings::{base, left_arm, left_gripper};
 use peppylib::testing::HarnessClock;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
@@ -44,8 +45,9 @@ const PERIOD: Duration = Duration::from_millis(10);
 
 /// The robot, as the node names a backbone outside any copy.
 pub const ALPHA: &str = "alpha";
-/// The name of the hands' leases and the reason of their stops.
-pub const LEASE_NAME: &str = "driven from the hands";
+/// The name of the leases of the hands and the stick, and the reason of
+/// their stops.
+pub const LEASE_NAME: &str = "driven by an operator";
 /// The measured position of alpha's grasp point, which a release burst
 /// streams.
 pub const MEASURED: [f64; 3] = [0.25, 0.1, 0.2];
@@ -58,13 +60,15 @@ pub const ELSEWHERE: [f64; 3] = [0.2, 0.1, 0.2];
 /// counts for nothing.
 pub const TAKE_THE_LEFT_HAND_OUT: &str = "take the left hand out of view, then bring it back";
 
-/// The node with its surface, alpha's arm and gripper pairs, the scripted
-/// fleet and alpha's stop.
+/// The node with its surfaces, alpha's arm, gripper and base pairs, the
+/// scripted fleet and alpha's stop.
 pub struct Rig {
     pub harness: Harness,
     pub surface: Arc<hand_targets::Mock>,
+    pub drive_surface: drive_targets::Mock,
     pub arm: left_arm::Mock,
     pub gripper: left_gripper::Mock,
+    pub base: base::Mock,
     pub fleet: ScriptedFleet,
     pub stops: ScriptedStops,
 }
@@ -76,7 +80,7 @@ fn alpha() -> Vec<PeerMemberSpec> {
     }]
 }
 
-/// The node on `clock` with one surface and alpha, against a fleet that
+/// The node on `clock` with its two surfaces and alpha, against a fleet that
 /// lists alpha with `leases` and alpha's stop, which fails its first
 /// `failing` stops.
 pub async fn start(
@@ -88,9 +92,11 @@ pub async fn start(
         Config {
             clock,
             hand_targets_instances: 1,
+            drive_targets_instances: 1,
             robot_stop_instance_ids: vec![ALPHA.into()],
             left_arm_members: alpha(),
             left_gripper_members: alpha(),
+            base_members: alpha(),
             ..Config::default()
         },
         |params, runner| waldo_commander::setup(params, runner, Fault::default()),
@@ -100,6 +106,7 @@ pub async fn start(
         deps:
             DepMocks {
                 mut hand_targets,
+                mut drive_targets,
                 mut robot_stop,
                 fleet,
             },
@@ -107,6 +114,7 @@ pub async fn start(
             PairingMocks {
                 mut left_arm,
                 mut left_gripper,
+                mut base,
                 ..
             },
         ..
@@ -126,11 +134,17 @@ pub async fn start(
     let stops = ScriptedStops::serve(robot_stop.remove(0), failing);
     let surface = Arc::new(hand_targets.remove(0));
     assert!(surface.targets.wait_for_subscriber(BUDGET).await?);
+    let drive_surface = drive_targets.remove(0);
+    assert!(drive_surface.targets.wait_for_subscriber(BUDGET).await?);
+    let base = base.remove(0);
+    assert!(base.drive_states.wait_for_subscriber(BUDGET).await?);
     Ok(Rig {
         harness,
         surface,
+        drive_surface,
         arm: left_arm.remove(0),
         gripper: left_gripper.remove(0),
+        base,
         fleet,
         stops,
     })
@@ -323,16 +337,16 @@ pub struct ScriptedFleet {
     state: watch::Sender<FleetState>,
     calls: Arc<Mutex<Vec<String>>>,
     lease_ends: mpsc::UnboundedSender<fleet::lease::FeedbackMessage>,
-    hands: String,
+    node: String,
 }
 
 impl ScriptedFleet {
-    /// Serves `mock` for a stack on `core_node`, whose node is `hands`, its
+    /// Serves `mock` for a stack on `core_node`, whose node is `node`, its
     /// listing at the first revision holding `robots` and `leases`.
     pub fn serve(
         mock: fleet::Mock,
         core_node: &str,
-        hands: &str,
+        node: &str,
         robots: Vec<String>,
         leases: Vec<Lease>,
     ) -> ScriptedFleet {
@@ -352,14 +366,14 @@ impl ScriptedFleet {
             ..
         } = mock;
         {
-            let (state, calls, hands) = (state.clone(), calls.clone(), hands.to_owned());
+            let (state, calls, node) = (state.clone(), calls.clone(), node.to_owned());
             tokio::spawn(async move {
                 while let Ok((request, responder)) = take.next_request(IDLE).await {
                     calls
                         .lock()
                         .unwrap()
                         .push(format!("take {} {}", request.robot, request.name));
-                    let refusal = take_refusal(&state.borrow(), &request.robot, &hands);
+                    let refusal = take_refusal(&state.borrow(), &request.robot, &node);
                     if let Some((kind, message)) = refusal {
                         let _ = responder.respond_failure(kind, message).await;
                         continue;
@@ -368,7 +382,7 @@ impl ScriptedFleet {
                         state.leases.retain(|lease| lease.robot != request.robot);
                         state.leases.push(Lease {
                             robot: request.robot.clone(),
-                            holder: hands.clone(),
+                            holder: node.clone(),
                             name: request.name.clone(),
                             open: false,
                         });
@@ -378,7 +392,7 @@ impl ScriptedFleet {
             });
         }
         {
-            let (state, calls, hands) = (state.clone(), calls.clone(), hands.to_owned());
+            let (state, calls, node) = (state.clone(), calls.clone(), node.to_owned());
             tokio::spawn(async move {
                 while let Ok((request, responder)) = release.next_request(IDLE).await {
                     calls
@@ -388,19 +402,19 @@ impl ScriptedFleet {
                     change(&state, |state| {
                         state
                             .leases
-                            .retain(|lease| lease.robot != request.robot || lease.holder != hands)
+                            .retain(|lease| lease.robot != request.robot || lease.holder != node)
                     });
                     let _ = responder.respond().await;
                 }
             });
         }
         {
-            let (state, calls, hands) = (state.clone(), calls.clone(), hands.to_owned());
+            let (state, calls, node) = (state.clone(), calls.clone(), node.to_owned());
             tokio::spawn(async move {
                 while let Ok((request, responder)) = check_move.next_request(IDLE).await {
                     let robot = request.robot.unwrap_or_default();
                     calls.lock().unwrap().push(format!("check_move {robot}"));
-                    let answer = move_check(&state.borrow(), &robot, &hands);
+                    let answer = move_check(&state.borrow(), &robot, &node);
                     let _ = responder.respond(answer).await;
                 }
             });
@@ -456,7 +470,7 @@ impl ScriptedFleet {
             state,
             calls,
             lease_ends,
-            hands: hands.to_owned(),
+            node: node.to_owned(),
         }
     }
 
@@ -479,7 +493,7 @@ impl ScriptedFleet {
             ended = state
                 .leases
                 .drain(..)
-                .filter(|lease| lease.holder == self.hands)
+                .filter(|lease| lease.holder == self.node)
                 .map(|lease| lease.robot)
                 .collect();
         });
@@ -495,11 +509,11 @@ impl ScriptedFleet {
 
     /// Ends the node's lease of `robot` for `cause`, as a stack reset does,
     /// and the `lease` goal gives its end.
-    pub fn end_lease_of_the_hands(&self, robot: &str, cause: &str) {
+    pub fn end_lease_of_the_node(&self, robot: &str, cause: &str) {
         self.change(|state| {
             state
                 .leases
-                .retain(|lease| lease.robot != robot || lease.holder != self.hands)
+                .retain(|lease| lease.robot != robot || lease.holder != self.node)
         });
         self.give_lease_end(robot, cause);
     }
@@ -525,19 +539,17 @@ impl ScriptedFleet {
     }
 }
 
-/// Why the daemon refuses a take of `robot` by the node `hands` in `state`:
+/// Why the daemon refuses a take of `robot` by the node `node` in `state`:
 /// a halt, or the lease of another client.
 fn take_refusal(
     state: &FleetState,
     robot: &str,
-    hands: &str,
+    node: &str,
 ) -> Option<(fleet::take::FailureKind, String)> {
     if state.halted_by.is_some() {
         return Some((fleet::take::FailureKind::Halted, HALTED.to_owned()));
     }
-    let lease = state
-        .lease_of(robot)
-        .filter(|lease| lease.holder != hands)?;
+    let lease = state.lease_of(robot).filter(|lease| lease.holder != node)?;
     Some((
         fleet::take::FailureKind::Leased,
         format!(
@@ -547,11 +559,11 @@ fn take_refusal(
     ))
 }
 
-/// The answer to the node `hands`, a lease holder, of whether it may move
+/// The answer to the node `node`, a lease holder, of whether it may move
 /// `robot` in `state`: never during a halt; on a robot whose lease is open,
 /// or that it leases; and on no other robot, leased by another client or
 /// with no lease.
-fn move_check(state: &FleetState, robot: &str, hands: &str) -> fleet::check_move::ResponseData {
+fn move_check(state: &FleetState, robot: &str, node: &str) -> fleet::check_move::ResponseData {
     let refusal = |failure_kind: &str, message: String| {
         Some(check_move::ResponseDataRefusal {
             failure_kind: failure_kind.to_owned(),
@@ -560,7 +572,7 @@ fn move_check(state: &FleetState, robot: &str, hands: &str) -> fleet::check_move
     };
     let refused = match (&state.halted_by, state.lease_of(robot)) {
         (Some(by), _) => refusal("halted", format!("the stack is halted by {by}")),
-        (None, Some(lease)) if lease.open || lease.holder == hands => None,
+        (None, Some(lease)) if lease.open || lease.holder == node => None,
         (None, Some(lease)) => refusal(
             "leased",
             format!(
@@ -570,7 +582,7 @@ fn move_check(state: &FleetState, robot: &str, hands: &str) -> fleet::check_move
         ),
         (None, None) => refusal(
             "not_leased",
-            format!("{hands} holds no lease of `{robot}`; take it first"),
+            format!("{node} holds no lease of `{robot}`; take it first"),
         ),
     };
     fleet::check_move::ResponseData::new(refused, state.revision)

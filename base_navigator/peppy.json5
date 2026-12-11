@@ -8,7 +8,7 @@
       "Drives a robot's mobile base to a pose, or through poses in their order, around what its 2-D lidars and depth cameras see, follows a path a caller gives, plans the path of a navigation with nothing moved, turns the base in place, and drives it straight ahead or back clear of the same, as Nav2's NavigateToPose, NavigateThroughPoses, FollowPath, ComputePathToPose, ComputePathThroughPoses, Spin, DriveOnHeading and BackUp do: it implements base_navigation on navigation_core and leads the base over drive_link.",
       "The grid of the floor reads every depth camera of its cameras slot, an rgbd_camera bound with its camera_geometry under the same name, and every 2-D lidar of its lidars slot, a lidar_2d, each a sensor that sensor_mounts' describe_sensors names fixed to the base, one or more sensors in all. Every depth camera sees the floor: a reading's rays that read the floor deeper than max_step_down_m, within obstacle_max_range_m of the camera along the floor, mark a drop. A 2-D lidar marks what its scan plane meets, each ray from where the lidar stood at the ray's time, and sees the floor only where its rays cross the floor's plane, its rays there voting for a drop as a camera's do: a lidar whose scan plane is level marks no drop. It keeps the grid in the base's odometry frame, plans a navigation in odom on it with Smac 2D when the navigation starts and again at replan_rate_hz, a navigate_through_poses at through_poses.replan_rate_hz, follows the path with regulated pure pursuit, and slows and stops the base before an obstacle the grid or a sensor's newest reading holds.",
       "It reads what the base is from base_state's describe_base, again at each start of the base's odometry, the odometry, the mode and whether the base follows it from drive_link's drive_states, and places each goal in odom or the robot frame, each depth frame and each scan by the robot's tree, which transforms and static_transforms fill.",
-      "A navigation whose target is in map, a follow_path whose path is in map and a compute_path whose poses are in map run in map on room_map's loaded map: the node reads the map's grid from map_grids, the robot frame's place in it from map_poses, and the map state from get_map_state at each such goal and request. It plans in map with Smac 2D over the loaded map's whole grid, its occupied cells and the grid of the floor's obstacles in one cost grid, and follows, stops and turns on the grid of the floor, which holds what the sensors see alone, as Nav2's local costmap holds no static layer; a kept path's poses beyond the grid of the floor are judged on the grid in map its plan ran on. With its room_map link vacant, no map is loaded.",
+      "A navigation whose target is in map, a follow_path whose path is in map and a compute_path whose poses are in map run in map on room_map's loaded map: the node reads the map's grid from map_grids, the robot frame's place in it from map_poses, and the map state from get_map_state at each such goal and request. It plans in map with Smac 2D over the loaded map's whole grid, its occupied cells and the grid of the floor's obstacles in one cost grid, and follows, stops and turns on the grid of the floor, which holds what the sensors see alone, as Nav2's local costmap holds no static layer; a kept path's poses beyond the grid of the floor are judged on the grid in map its plan ran on. It holds the loaded map's zones from map_grids in a goal in map, as Nav2's keepout filter and speed filter hold their masks: the keepout cells over the plan's grid and over a copy of the grid of the floor that the follow, the turns and the back-ups read, and the speed limit under the base for the controller. get_grid gives the cost grid a plan in its frame reads. With its room_map link vacant, no map is loaded.",
     ],
     implements: [
       { name: "base_navigation", tag: "v1", link_id: "base_navigation" },
@@ -67,6 +67,7 @@
     services: {
       exposes: [
         { link_id: "base_navigation", name: "clear_grid" },
+        { link_id: "base_navigation", name: "get_grid" },
       ],
       consumes: [
         { link_id: "base_state", name: "describe_base" },
@@ -275,6 +276,27 @@
         back_up_distance_m: "f64",
         back_up_speed_m_s: "f64",
         back_up_time_allowance_s: "f64",
+      },
+      // Nav2's keepout filter over the cost grids of a goal in map
+      // (nav2_costmap_2d plugins/costmap_filters/keepout_filter.cpp:82-89):
+      // while override_lethal_cost holds and the robot frame's origin stands
+      // in a keepout cell, the keepout cells take lethal_override_cost, from 0
+      // to 252, so the base plans its way out.
+      keepout_filter: {
+        override_lethal_cost: "bool",
+        lethal_override_cost: "u32",
+      },
+      // Nav2's speed filter in its absolute mode
+      // (plugins/costmap_filters/speed_filter.cpp:75-82): with
+      // enable_path_lookahead, the limit is the lowest along the path ahead
+      // within the distance in which max_decel_m_s2, below 0, stops the base
+      // from its measured speed, held from min_lookahead_m to max_lookahead_m,
+      // 0 <= min_lookahead_m <= max_lookahead_m.
+      speed_filter: {
+        enable_path_lookahead: "bool",
+        max_decel_m_s2: "f64",
+        min_lookahead_m: "f64",
+        max_lookahead_m: "f64",
       },
       // How long (s) the navigator keeps each moving transform of the robot's
       // tree, counted back from the newest stamp of its child frame: finite
