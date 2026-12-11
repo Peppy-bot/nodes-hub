@@ -41,7 +41,7 @@ COORDINATES = ("yx_0_1000",)
 REASONING_EFFORTS = get_args(ReasoningEffort)
 # The names of the models built into the node, never a catalog model's:
 # "none", a role's missing model, "scripted", the scripted manipulator, and
-# "graspgenx", the grab straight to a grasp of a GraspGenX server.
+# "graspgenx", the grab straight to a grasp of the GraspGenX grasp service.
 NONE = "none"
 SCRIPTED = "scripted"
 GRASPGENX = "graspgenx"

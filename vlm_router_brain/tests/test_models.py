@@ -197,12 +197,13 @@ async def test_graspgenx_builds_the_graspgenx_manipulator_with_no_aligner_and_no
     assert provider.calls == []
 
 
-async def test_a_graspgenx_address_it_cannot_take_stops_the_node_at_the_start_and_refuses_a_switch(monkeypatch):
-    monkeypatch.setenv("GRASPGENX_ADDRESS", "localhost:5556")
+async def test_a_grasp_service_base_it_cannot_take_stops_the_node_at_the_start_and_refuses_a_switch(monkeypatch):
+    monkeypatch.setenv("GRASP_SERVICE_API_BASE", "localhost:8600")
+    words = "GRASP_SERVICE_API_BASE must be an http:// or https:// address with a host, such as http://localhost:8600"
     models = Models(router(), Sequencer(), Senses(None, LimbStateStore(), None, None, None))
-    with pytest.raises(ValueError, match="^GRASPGENX_ADDRESS 'localhost:5556' is not tcp://<host>:<port>"):
+    with pytest.raises(ValueError, match=f"^{words}$"):
         await models.start({Role.PERCEPTION: "none", Role.MANIPULATION: "graspgenx"})
-    with pytest.raises(Refusal, match="^'graspgenx': GRASPGENX_ADDRESS 'localhost:5556' is not tcp://<host>:<port>") as raised:
+    with pytest.raises(Refusal, match=f"^'graspgenx': {words}$") as raised:
         await router().prepare(router().offered(Role.MANIPULATION, "graspgenx"))
     assert raised.value.kind is FailureKind.RESOURCE_UNAVAILABLE
 

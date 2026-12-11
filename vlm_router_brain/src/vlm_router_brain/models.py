@@ -4,7 +4,8 @@ models built into the node and the catalog.
 Each role accepts the models built into the node (`BUILT_IN`): "none",
 the role's missing model, for both, and for manipulation "scripted", the
 scripted manipulator with no model call, and "graspgenx", the grab at a
-grasp of a GraspGenX server at GRASPGENX_ADDRESS. Each role also accepts
+grasp of the GraspGenX grasp service that GRASP_SERVICE_API_BASE and
+GRASP_SERVICE_API_KEY name. Each role also accepts
 every catalog model that serves it: for perception the model is the
 detector; for manipulation it is the model that aligns the gripper above
 the item in the scripted grab and above the spot in the scripted place
@@ -20,12 +21,12 @@ always has it. Without one it is the first of the model's routes whose key
 is set in the node's environment, and a model may have none.
 
 A built-in model makes no model call, so a start and a switch build it
-alike. "graspgenx" checks only that GRASPGENX_ADDRESS parses when it is
-built, and sends its server a warm-up call once it starts: a switch to it
-does not tell whether the server answers, the first grab does.
-At the node's start (`start`) a catalog model makes no call either: the
-first search or the first grab is its first call, and a provider failure
-fails that goal alone. A switch to a catalog model (`prepare`) probes the
+alike. "graspgenx" reads its two variables when it is built: a value it
+cannot take stops the node at the start and refuses a switch with
+`resource_unavailable`. A switch to it does not tell whether the grasp
+service answers; the first grab does. At the node's start (`start`) a catalog model makes no call
+either: the first search or the first grab is its first call, and a
+provider failure fails that goal alone. A switch to a catalog model (`prepare`) probes the
 route once, with the probe of the role (`PROBES`), before brain_core hands
 the role its new model, so a model that cannot be reached, or that does
 not answer the role's question, fails the switch and the role keeps its
@@ -138,7 +139,7 @@ class RouterModels:
                 return _built_in(entry)
             except ValueError as error:
                 # A built-in model whose setting it cannot take, such as
-                # the GRASPGENX_ADDRESS of graspgenx.
+                # the GRASP_SERVICE_API_BASE of graspgenx.
                 raise Refusal(FailureKind.RESOURCE_UNAVAILABLE, f"'{entry.name}': {error}") from None
         model = entry.catalog_entry
         route = self._route(model)

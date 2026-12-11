@@ -118,18 +118,27 @@ item is down; `get_state`'s gripper opening shows the open jaws.
 ## The GraspGenX manipulator
 
 `graspgenx` is brain_core's `GraspGenXManipulator` and makes no model call of
-the node's own: a `grab_item` sends the item's depth points to a GraspGenX
-server and moves the arm straight to one of its grasps, with no roll search,
-no alignment step and no line down. The server runs outside the node, at
-`GRASPGENX_ADDRESS` (`tcp://localhost:5556` when unset), with the gripper
-`openarm_v2`. brain_core's README ("A GraspGenX grab") gives the steps. A
-grab with no grasp, such as when the server does not answer, fails, and its
-message gives the cause. A `GRASPGENX_ADDRESS` that is not
-`tcp://<host>:<port>` or `ipc://<path>` stops the node when `graspgenx` is
-its starting model, and refuses a `switch_model` to it as
-`resource_unavailable`. `drop_item` and `place_item` are the scripted ones
-with no alignment step: they go from above, so an item that the hand took
-from the side turns with the hand.
+the node's own: a `grab_item` sends the item's depth points to the GraspGenX
+grasp service (`grasp_service/` of Peppy-bot/GraspGenX) over HTTP and moves
+the arm straight to one of its grasps, with no roll search, no alignment
+step and no line down. The service runs outside the node, with the gripper
+`openarm_v2`. Two variables of the node's environment name it:
+
+- `GRASP_SERVICE_API_BASE`: its base address, `http://` or `https://` with
+  a host (`http://localhost:8600` when unset);
+- `GRASP_SERVICE_API_KEY`: its token, the `GRASP_SERVICE_API_TOKEN` that
+  the service is started with (no `Authorization` header when unset).
+
+Neither value is in a message or a log line. brain_core's README ("A
+GraspGenX grab") gives the steps. A grab with no grasp, such as when the
+service does not answer or refuses the key, fails, and its message gives the
+cause. A key with no base, or a base that is not such an address or that
+holds a user or a password, stops the node when `graspgenx` is its starting
+model, and refuses a `switch_model` to it as `resource_unavailable`. At the
+start the node does not wait for the service: the manipulator asks its
+`GET /health` in the background and logs the answer. `drop_item` and
+`place_item` are the scripted ones with no alignment step: they go from
+above, so an item that the hand took from the side turns with the hand.
 
 ## The motion planner
 
