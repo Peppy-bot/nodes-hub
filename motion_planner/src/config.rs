@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use collision_geometry::GeometryError;
 use collision_geometry::chain::Padding;
+use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use control_core::time::{DurationError, duration_from_secs, wait_from_secs};
 use occupancy_map::Bounds;
@@ -21,6 +22,9 @@ pub struct Config {
     pub min_clearance_m: f64,
     pub start_tolerance: PositiveFinite,
     pub padding: Padding,
+    /// How far a depth point may lie behind the robot or an object drawn into the camera's
+    /// image and still be the robot or the object seen.
+    pub shadow_threshold_m: NonNegativeFinite,
     pub voxel_size: PositiveFinite,
     pub bounds: Bounds,
     pub max_range_m: PositiveFinite,
@@ -71,11 +75,9 @@ fn refuse<T>(
     })
 }
 
-fn distance(name: &'static str, value: f64) -> Result<f64, ConfigError> {
-    if value.is_finite() && value >= 0.0 {
-        return Ok(value);
-    }
-    refuse(name, value, "it is a finite distance of 0 or more (m)")
+fn distance(name: &'static str, value: f64) -> Result<NonNegativeFinite, ConfigError> {
+    NonNegativeFinite::parse(value)
+        .or_else(|_| refuse(name, value, "it is a finite distance of 0 or more (m)"))
 }
 
 fn positive(name: &'static str, value: f64) -> Result<PositiveFinite, ConfigError> {
@@ -141,9 +143,10 @@ impl Config {
         let frame_interval = interval("max_update_rate_hz", params.max_update_rate_hz)?;
         let map_interval = interval("occupancy_map_rate_hz", params.occupancy_map_rate_hz)?;
         Ok(Self {
-            min_clearance_m: distance("min_clearance_m", params.min_clearance_m)?,
+            min_clearance_m: distance("min_clearance_m", params.min_clearance_m)?.get(),
             start_tolerance: positive("start_tolerance_rad", params.start_tolerance_rad)?,
             padding,
+            shadow_threshold_m: distance("shadow_threshold_m", params.shadow_threshold_m)?,
             voxel_size: positive("voxel_size_m", params.voxel_size_m)?,
             bounds,
             max_range_m: positive("max_range_m", params.max_range_m)?,
@@ -195,6 +198,7 @@ pub(crate) mod tests {
         assert_eq!(config.map_interval, Duration::from_secs(1));
         assert_eq!(config.planning_attempts.get(), 1);
         assert_eq!(config.start_tolerance.get(), 0.05);
+        assert_eq!(config.shadow_threshold_m.get(), 0.04);
         assert_eq!(config.cache_window, Duration::from_secs(10));
         assert_eq!(config.lookup_timeout, Duration::from_millis(100));
     }
@@ -234,6 +238,24 @@ pub(crate) mod tests {
         };
         assert_eq!(wait(0.0), Duration::ZERO);
         assert_eq!(wait(f64::MAX), Duration::MAX);
+    }
+
+    // The shadow threshold is a finite distance of 0 or more, and each refusal names the
+    // parameter and the range.
+    #[test]
+    fn the_shadow_threshold_is_0_or_more() {
+        let at = |shadow_threshold_m| Parameters {
+            shadow_threshold_m,
+            ..parameters()
+        };
+        let config = Config::parse(&at(0.0)).expect("a threshold of 0");
+        assert_eq!(config.shadow_threshold_m.get(), 0.0);
+        for value in [-0.01, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                refused(at(value)),
+                format!("shadow_threshold_m is {value}; it is a finite distance of 0 or more (m)")
+            );
+        }
     }
 
     // Each parameter outside its range stops the node with a message that names it and
