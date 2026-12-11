@@ -480,17 +480,13 @@ class ActionLayer:
                 self._coordinator.leave_fleet_hold()
 
     async def _confirmed(self, step: Callable[[], _Admitted]) -> _Admitted:
-        """`step()`, a step of admission that reads the fleet hold. A step
-        refused with `halted` is taken once more after the daemon answers
-        check_move: an answer that reads the stack clear later than the halt
-        ends the hold (HaltGate.confirm), so a goal sent after a clear that
-        the follow of the fleet has not given yet goes through; an answer
-        refused with `halted`, or none, keeps the refusal."""
-        try:
-            return step()
-        except Refusal as refusal:
-            if refusal.kind is not FailureKind.HALTED:
-                raise
+        """`step()`, a step of admission that reads the fleet hold, taken
+        after the confirm of the halt (control_core_py's confirm_fleet_halt),
+        which asks the daemon's check_move while the gate reads the stack
+        halted: an answer that reads the stack clear later than the halt ends
+        the hold, so a goal sent after a clear that the follow of the fleet
+        has not given yet goes through; an answer refused with `halted`, or
+        none, keeps the refusal."""
         self.act_on(await self._confirm())
         return step()
 

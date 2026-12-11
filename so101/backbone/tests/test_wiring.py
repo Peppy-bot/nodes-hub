@@ -4,6 +4,7 @@ surface, the fleet hold and the workspace services end to end."""
 
 import asyncio
 import contextlib
+import inspect
 import math
 import re
 import time
@@ -35,6 +36,7 @@ from control_core_py_testing.fleet import (
     serve_fleet_changes,
     serve_fleet_check_move,
 )
+from control_core_py import runtime
 from control_core_py.geometry import (
     angle_shortest_path,
     inverse,
@@ -95,6 +97,7 @@ from workspace_core_py import REACH_TOLERANCE
 
 from so101.staleness import WIRE_AGE_LIMIT_S
 
+from so101_backbone import __main__ as backbone
 from so101_backbone import description_check, placement, postures
 from so101_backbone.__main__ import setup
 from so101_backbone.coordinator import GRIPPER_STILL_WINDOW_S
@@ -2200,10 +2203,44 @@ async def test_a_lease_holders_goal_after_a_clear_the_node_has_not_heard_runs_to
             assert result.status == move_arm_joints_fx.ResultStatus.COMPLETED
 
 
-async def test_setup_returns_on_a_silent_fleet_and_the_node_serves_from_its_first_listing():
-    # That the node serves no move and follows no leader before the listing
-    # is ordered by the event loop alone in the tests of the start of the
-    # servers (test_fleet) and of a new coordinator (test_coordinator).
+# The labels of the servers that move or stop the robot: one per exposed
+# action, the robot stop and the plan check.
+MOVING_SERVERS = {
+    "move_arm_joints",
+    "execute_joint_path",
+    "move_to_ready",
+    "move_to_home",
+    "move_arm",
+    "move_gripper",
+    "robot_stop",
+    "check_arm_move",
+}
+
+
+def record_servers(monkeypatch) -> list[str]:
+    """The labels of the servers the node starts from here on with
+    serve_action or control_core_py's runtime.serve, in the order it starts
+    them."""
+    started: list[str] = []
+
+    def recording(serve):
+        def record(*args, **kwargs):
+            started.append(inspect.signature(serve).bind(*args, **kwargs).arguments["label"])
+            return serve(*args, **kwargs)
+
+        return record
+
+    monkeypatch.setattr(backbone, "serve_action", recording(backbone.serve_action))
+    monkeypatch.setattr(runtime, "serve", recording(runtime.serve))
+    return started
+
+
+async def test_setup_returns_on_a_silent_fleet_and_the_node_serves_from_its_first_listing(
+    monkeypatch,
+):
+    # That the node follows no leader before the listing is ordered by the
+    # event loop alone in the tests of a new coordinator (test_coordinator).
+    started = record_servers(monkeypatch)
     fleet = ScriptedFleet(ROBOT)
     fleet.silence()
     async with booted() as h:
@@ -2214,12 +2251,16 @@ async def test_setup_returns_on_a_silent_fleet_and_the_node_serves_from_its_firs
             # The daemon took the node's follow and gives it nothing.
             await asyncio.wait_for(fleet.followed(1), TIMEOUT_S)
             await asyncio.wait_for(setup_returned(h), TIMEOUT_S)
+            # The daemon holds the listing back until the test lets it go: the
+            # node has started no server that moves or stops the robot.
+            assert MOVING_SERVERS.isdisjoint(started), started
 
             # The daemon answers again: the silent follow ends as lost, and
             # the node's next follow lists the fleet.
             fleet.answer_again()
 
             await serving(h)
+            assert MOVING_SERVERS <= set(started), started
             await next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(LED))
         finally:
             for task in (streamer, feeder, *servers):

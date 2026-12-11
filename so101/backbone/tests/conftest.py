@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import time
+from types import SimpleNamespace
 from weakref import WeakKeyDictionary
 
 import pytest
@@ -32,6 +33,7 @@ from control_core_py.halt import (
     HoldEdge,
     Listing,
     MoveCheck,
+    confirm_fleet_halt,
     halt_reason,
 )
 from peppygen.exposed_actions.limb_motion import execute_joint_path
@@ -189,21 +191,35 @@ def make_coordinator(kinematics=None, limits=WIDE_LIMITS, reach=WIDE_REACH, **co
 class Daemon:
     """The daemon's answers to the backbone's check_move, scripted: each ask
     takes the next of `answers`, a MoveCheck, or None for an ask the daemon
-    does not answer, and the backbone's confirm counts it in `gate` under the
-    ticket read before the ask, as control_core_py's confirm_fleet_halt
-    does. An ask past the script fails the test."""
+    does not answer. The backbone's confirm is control_core_py's
+    confirm_fleet_halt on this daemon, which asks while `gate` reads the
+    stack halted. An ask past the script fails the test."""
 
     def __init__(self, *answers: MoveCheck | None):
         self.answers = list(answers)
         self.asks = 0
         self.gate = HaltGate()
+        check_move = SimpleNamespace(
+            Request=lambda instance, robot: (instance, robot),
+            bound_producer=lambda node_runner: "fleet",
+            poll=self._answer,
+        )
+        self._package = SimpleNamespace(
+            consumed_services=SimpleNamespace(fleet=SimpleNamespace(check_move=check_move))
+        )
+        self._node_runner = SimpleNamespace(bound_instance_id=lambda: "so101_backbone")
 
-    async def confirm(self) -> HoldEdge | None:
-        ticket = self.gate.ticket()
+    async def _answer(self, node_runner, daemon, request, timeout_s: float) -> SimpleNamespace:
         self.asks += 1
         assert self.answers, "the backbone asked check_move past the daemon's script"
         check = self.answers.pop(0)
-        return None if check is None else self.gate.confirm(ticket, check)
+        if check is None:
+            raise TimeoutError("the daemon does not answer")
+        refusal = None if check.refusal is None else SimpleNamespace(failure_kind=check.refusal.value)
+        return SimpleNamespace(data=SimpleNamespace(revision=check.revision, refusal=refusal))
+
+    async def confirm(self) -> HoldEdge | None:
+        return await confirm_fleet_halt(self._package, self._node_runner, self.gate)
 
 
 # The revision of the first fleet listing in the tests.
