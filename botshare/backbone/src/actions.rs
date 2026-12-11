@@ -3,14 +3,15 @@
 //! and refused with the lookup's failure kind where the tree cannot place it,
 //! held to the floor plane and the base's limits, then admitted against the
 //! base's state ([`BaseStatus::admit`]), after a check of the daemon while
-//! the halt gate reads the stack halted ([`fleet::confirm_halt`]), and handed
-//! with its claim on the base to the control loop, which runs it and ends it.
+//! the halt gate reads the stack halted (`control_core::confirm_fleet_halt!`),
+//! and handed with its claim on the base to the control loop, which runs it
+//! and ends it.
 
 use std::sync::Arc;
 
 use control_core::move_slot::MoveSlot;
 use control_core::robot_tree::{Placer, Unplaced};
-use control_core::sync::lock_ignoring_poison;
+use control_core::sync::{lock_ignoring_poison, wait_for};
 use peppygen::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::{NodeRunner, Result};
 use tokio::sync::mpsc;
@@ -20,7 +21,6 @@ use crate::clock;
 use crate::config::BaseConfig;
 use crate::control::{AcceptedGoal, Event};
 use crate::failure::{Failure, FailureKind, TargetFailure};
-use crate::fleet;
 use crate::goal::{
     DriveRequest, MoveRequest, drive_fields, drive_request, move_fields, move_request,
 };
@@ -84,7 +84,7 @@ fn admit<R>(
 ) -> std::result::Result<(R, Admitted), TargetFailure> {
     let placed_by = status.odometry_start();
     let request = place()?;
-    fleet::confirm_halt(runner, status.gate());
+    let _edge = wait_for(control_core::confirm_fleet_halt!(*runner, status.gate()));
     let admitted = status.admit(clock::now_ns(), placed_by, slot)?;
     Ok((request, admitted))
 }

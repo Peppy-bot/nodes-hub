@@ -169,7 +169,8 @@ in robot_stop's fleet hold while the newest listing says the stack is halted
 first, and from each end of a follow until the listing of the next. The node
 follows again a second after a follow ends, and every second while a start
 fails. Until the first listing the node serves nothing: it runs its goals,
-its streams and the robot stop from then on (`startup.rs`).
+its streams and the robot stop from then on
+(`control_core::halt::serve_once_listed`, run in `node.rs`).
 
 While the gate holds the base, each step cancels the goal in flight for the
 hold's reason, `the stack is halted by <client> until peppy fleet clear-halt`
@@ -376,8 +377,8 @@ its footprint, counterclockwise, in base_footprint at every time. Each
 | `main.rs` | tracing, then the node runtime running `setup` |
 | `node.rs` | bringup: the parameters, the robot's tree, the follow of the fleet, the channels once the model is named, the fleet listed and the robot ready, task supervision; the first task to exit takes the node down |
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer |
-| `startup.rs` | the waits for the first fleet listing and for the robot's initializer to report the robot ready |
-| `fleet.rs` | the follow of the fleet into the halt gate, and the check of the daemon before a goal is refused with `halted` |
+| `startup.rs` | the wait for the robot's initializer to report the robot ready |
+| `fleet.rs` | the follow of the fleet into the halt gate |
 | `follow.rs` | the other publishers of the robot's tree, taken into it |
 | `config.rs` | every parameter parsed once, refused by name, and with the model's base, what the node runs on |
 | `model.rs` | the base a model's URDF gives: its wheels and its outline |

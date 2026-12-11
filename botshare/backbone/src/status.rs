@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use control_core::drive_link;
-use control_core::halt::{HaltGate, HaltState, HoldRefusalKind};
+use control_core::halt::HaltGate;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::sync::lock_ignoring_poison;
 
@@ -37,19 +37,6 @@ struct BaseStatusState {
     /// cancelled or failed, until the command reaches 0 or the odometry
     /// starts over, whose hold stops the base.
     resting: bool,
-}
-
-/// The refusal of a goal while `hold` holds the base, control_core's
-/// ([`HaltState::refusal`]) in the base's failure kinds; `None` while the
-/// stack is clear.
-fn hold_refusal(hold: HaltState) -> Option<Failure> {
-    hold.refusal().map(|refusal| {
-        let kind = match refusal.kind {
-            HoldRefusalKind::Halted => FailureKind::Halted,
-            HoldRefusalKind::ResourceUnavailable => FailureKind::ResourceUnavailable,
-        };
-        Failure::new(kind, refusal.message)
-    })
 }
 
 /// The base's state as the goal handlers read it. Clones share it.
@@ -96,8 +83,8 @@ impl BaseStatus {
         placed_by: Option<SystemTime>,
         slot: &MoveSlot,
     ) -> Result<Admitted, Failure> {
-        if let Some(refusal) = hold_refusal(self.gate.state()) {
-            return Err(refusal);
+        if let Some(refusal) = self.gate.state().refusal() {
+            return Err(Failure::new(refusal.kind.into(), refusal.message));
         }
         let state = lock_ignoring_poison(&self.state);
         let Some(now_ns) = now_ns.filter(|_| state.wheels_report) else {

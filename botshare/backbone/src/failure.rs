@@ -7,6 +7,7 @@
 //! (control_core's [`Unplaced`](control_core::robot_tree::Unplaced)), through
 //! [`TargetFailure`].
 
+use control_core::halt::HoldRefusalKind;
 use control_core::robot_tree;
 use peppygen::exposed_actions::base_motion::{drive_base, move_base};
 
@@ -36,6 +37,16 @@ pub type Failure = robot_tree::Failure<FailureKind>;
 /// Why the base refuses a goal: a failure of the goals, or a goal the robot's
 /// tree cannot place.
 pub type TargetFailure = robot_tree::TargetFailure<FailureKind>;
+
+impl From<HoldRefusalKind> for FailureKind {
+    /// The kind of a refusal while robot_stop's fleet hold holds the base.
+    fn from(kind: HoldRefusalKind) -> Self {
+        match kind {
+            HoldRefusalKind::Halted => Self::Halted,
+            HoldRefusalKind::ResourceUnavailable => Self::ResourceUnavailable,
+        }
+    }
+}
 
 control_core::member_failure_kinds!(
     FailureKind {

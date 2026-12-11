@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use control_core::fault::Fault;
-use control_core::halt::HaltGate;
+use control_core::halt::{HaltGate, serve_once_listed};
 use control_core::move_slot::MoveSlot;
 use control_core::robot_tree::{Placer, RobotTree};
 use peppygen::{NodeRunner, Parameters, Result};
@@ -113,7 +113,7 @@ async fn assemble(
     let token = runner.cancellation_token().clone();
     tokio::spawn(fault.clone().raise_on_panic(
         "the follow of the fleet",
-        fleet::follow(runner.clone(), gate.clone()),
+        fleet::follow(runner.clone(), gate.clone())?,
         move || token.cancel(),
     ));
     let token = runner.cancellation_token().clone();
@@ -170,13 +170,13 @@ async fn run_once_identified(
         runner.clone(),
         config.clone(),
     ));
-    if !startup::wait_for_first_listing(&runner, &gate).await {
-        return;
-    }
-    if !startup::wait_until_ready(&runner).await {
-        return;
-    }
-    run(runner, config, placer, publishers, gate).await;
+    let listed = gate.clone();
+    serve_once_listed(token.cancelled(), &listed, move || async move {
+        if startup::wait_until_ready(&runner).await {
+            run(runner, config, placer, publishers, gate).await;
+        }
+    })
+    .await;
 }
 
 /// The control loop, the stream listeners, the action handlers and the robot stop of the
