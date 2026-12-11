@@ -552,7 +552,7 @@ sampling, which departs too, is in "The robot".
   nearer than the clearance.
 - Clearance: MoveIt checks contact alone by default (`CollisionEnv` padding 0.0), and
   pads links against the world only (`pad_self_collisions` false). Here every state keeps
-  `min_clearance_m` (0.04 m) from the map, the objects, an object an arm the plan does
+  `min_clearance_m` (0.01 m in the OpenArm launcher) from the map, the objects, an object an arm the plan does
   not move holds among them, which MoveIt checks as that arm's attached body unpadded,
   and between each pair of links the self-collision model checks, the two arms' and an
   object one arm carries against the other arm and its objects included, and a checked
@@ -621,8 +621,9 @@ sampling, which departs too, is in "The robot".
 ## Parameters and links
 
 See `peppy.json5` for the commented list. Every parameter but `occupancy_map_rate_hz`
-(1.0 by default) is required, and the launcher sets each one. `min_clearance_m` stands at or above the backbone's
-`d_safe_m`, so the backbone's guard does not slow the arm on a planned path. A
+(1.0 by default) is required, and the launcher sets each one. The OpenArm launcher sets `min_clearance_m` to
+0.01 m, below the backbone's `d_safe_m` (0.02), so the backbone's guard can slow the arm
+on a planned path near the robot's own body. A
 parameter outside its range stops the node with a message that names it.
 
 The node reads `identity` (`robot_identity:v1`) from the robot's initializer, `limb_state`

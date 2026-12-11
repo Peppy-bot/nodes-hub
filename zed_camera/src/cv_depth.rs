@@ -120,7 +120,14 @@ impl CvDepth {
             4 * p1_penalty,
             96,
             63,
-            5,
+            // uniquenessRatio: a match counts only when its cost beats the
+            // second best by this percent; below it the pixel has no depth.
+            // On the real ZED Mini, black untextured surfaces (the OpenArm's
+            // gripper and wrist) match ambiguously and read 8 to 11 cm too
+            // deep. On a captured frame of the hand, 25 leaves 5 voxels of
+            // such depth, zed-open-capture's demo value of 5 leaves 83, and
+            // the table keeps 83% of its points and a bowl 91%.
+            25,
             255,
             1,
             StereoSGBM_MODE_SGBM_3WAY,
@@ -520,6 +527,103 @@ mod tests {
         assert!(
             (median - expected).abs() <= expected * 0.01,
             "median depth {median} mm, expected {expected} mm"
+        );
+    }
+
+    /// The disparities of the scene `wall_with_dark_patch_yuyv` draws: a
+    /// textured wall, and nearer, a dark patch with no texture of its own.
+    const WALL_SHIFT: usize = 20;
+    const PATCH_SHIFT: usize = 34;
+    /// The patch's rows and its columns in the left eye.
+    const PATCH_ROWS: std::ops::Range<usize> = 120..256;
+    const PATCH_COLUMNS: std::ops::Range<usize> = 300..460;
+
+    /// A side-by-side YUYV frame of the ideal VGA rig: the textured wall of
+    /// `side_by_side_yuyv` at WALL_SHIFT, and in front of it a dark patch at
+    /// PATCH_SHIFT whose luma is its level plus sensor noise drawn apart for
+    /// each eye, as a black surface reads on the ZED: nothing in it matches
+    /// between the eyes.
+    fn wall_with_dark_patch_yuyv() -> Vec<u8> {
+        let eye = RESOLUTION.eye_size();
+        let (width, height) = (eye.width as usize, eye.height as usize);
+        let texture = noise_rows(width + WALL_SHIFT, height);
+        let mut state = 0x9e37_79b9_u32;
+        let mut dark = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            20 + (state % 21) as u8
+        };
+        let mut frame = Vec::with_capacity(2 * width * height * 2);
+        for (y, row) in texture.iter().enumerate() {
+            let mut left = row[..width].to_vec();
+            let mut right = row[WALL_SHIFT..WALL_SHIFT + width].to_vec();
+            if PATCH_ROWS.contains(&y) {
+                for x in PATCH_COLUMNS {
+                    left[x] = dark();
+                    right[x - PATCH_SHIFT] = dark();
+                }
+            }
+            let lumas: Vec<u8> = left.into_iter().chain(right).collect();
+            let (pairs, _) = lumas.as_chunks::<2>();
+            for &[y0, y1] in pairs {
+                frame.extend([y0, 128, y1, 128]);
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn a_dark_untextured_surface_gets_no_wrong_depth_and_the_wall_keeps_its_own() {
+        let settings = DepthSettings::new(0.5, 3, 1).unwrap();
+        let mut depth = CvDepth::create(&ideal_vga_conf(), RESOLUTION, settings)
+            .expect("an ideal calibration rectifies");
+        let Size { width, height } = depth.out_size();
+        let eye = RESOLUTION.eye_size();
+        let mut left_rgb = vec![0; (eye.width * eye.height * 3) as usize];
+        let mut depth_mm = vec![0; (width * height) as usize];
+        depth
+            .process(&wall_with_dark_patch_yuyv(), &mut left_rgb, &mut depth_mm)
+            .unwrap();
+        let at = |y: usize, x: usize| f64::from(depth_mm[y * width as usize + x]);
+        let depth_of = |shift: usize| FOCAL_PX * BASELINE_MM / shift as f64;
+
+        // A depth inside the patch is wrong when it lies more than 2 pixels
+        // of disparity from the patch's own.
+        let (near, far) = (depth_of(PATCH_SHIFT + 2), depth_of(PATCH_SHIFT - 2));
+        let margin = 8;
+        let patch: Vec<f64> = (PATCH_ROWS.start + margin..PATCH_ROWS.end - margin)
+            .flat_map(|y| {
+                (PATCH_COLUMNS.start + margin..PATCH_COLUMNS.end - margin).map(move |x| (y, x))
+            })
+            .map(|(y, x)| at(y, x))
+            .collect();
+        let wrong = patch
+            .iter()
+            .filter(|&&mm| mm > 0.0 && !(near..=far).contains(&mm))
+            .count();
+        assert!(
+            wrong * 100 <= patch.len(),
+            "{wrong} of {} patch pixels read a depth that is not the patch's",
+            patch.len()
+        );
+
+        // The wall above the patch, right of the columns the search cannot
+        // reach, keeps its depth.
+        let first_column = depth.num_disparities() as usize + margin;
+        let wall: Vec<f64> = (margin..PATCH_ROWS.start - margin)
+            .flat_map(|y| (first_column..width as usize - margin).map(move |x| (y, x)))
+            .map(|(y, x)| at(y, x))
+            .collect();
+        let expected = depth_of(WALL_SHIFT);
+        let right = wall
+            .iter()
+            .filter(|&&mm| (mm - expected).abs() <= expected * 0.02)
+            .count();
+        assert!(
+            right * 10 >= wall.len() * 9,
+            "only {right} of {} wall pixels read the wall's {expected} mm",
+            wall.len()
         );
     }
 

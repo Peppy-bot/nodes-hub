@@ -19,6 +19,10 @@ pub fn parameters() -> Parameters {
         max_iterations: 20_000,
         max_range_m: 1.36,
         max_update_rate_hz: 5.0,
+        // The OpenArm launcher ships 0.01. These cases are drawn at 0.04: node.rs's
+        // a_path_keeps_clear_of_the_other_arm_where_it_was_measured and
+        // an_arm_that_stays_at_its_start_beside_a_moving_one_is_not_checked stand the
+        // arms between 0.01 and 0.04 apart, which a check at 0.01 passes.
         min_clearance_m: 0.04,
         occupancy_map_rate_hz: 1.0,
         padding_offset_m: 0.04,
