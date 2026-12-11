@@ -136,9 +136,12 @@ cause. A key with no base, or a base that is not such an address or that
 holds a user or a password, stops the node when `graspgenx` is its starting
 model, and refuses a `switch_model` to it as `resource_unavailable`. At the
 start the node does not wait for the service: the manipulator asks its
-`GET /health` in the background and logs the answer. `drop_item` and
-`place_item` are the scripted ones with no alignment step: they go from
-above, so an item that the hand took from the side turns with the hand.
+`GET /health` in the background and logs the answer. A `switch_model` to
+`graspgenx` asks `GET /health` and is refused as `resource_unavailable`
+when the service does not answer or does not serve `openarm_v2`; the role
+keeps its model. `drop_item` and `place_item` are the scripted ones with no
+alignment step: they go from above, so an item that the hand took from the
+side turns with the hand.
 
 ## The motion planner
 
@@ -376,6 +379,7 @@ sequenceDiagram
     participant M as Models
     participant RM as RouterModels
     participant P as Provider
+    participant S as grasp service
     C->>H: goal with role and model
     H->>H: decide: the checks made before the goal is accepted
     alt the node is shutting down
@@ -394,12 +398,27 @@ sequenceDiagram
         H->>M: switch(role, model, job): the checks of the decision again
         M->>M: mark the role as switching
         M->>RM: await prepare(entry), cut short by the job's cancel
-        alt a model built into the node: none, or scripted or graspgenx for manipulation
+        alt a model built into the node: none, or scripted for manipulation
             RM-->>M: its backend, no call made
             M->>M: the job's cancel is checked, then the lane, with no await before the set
             M->>M: the role's model is the new backend
             M-->>H: the model's name
             H-->>B: role and model
+        else graspgenx, for manipulation
+            alt GRASP_SERVICE_API_BASE or GRASP_SERVICE_API_KEY it cannot take
+                RM-->>B: Refusal, resource_unavailable, no call made
+            else
+                RM->>S: GET /health, in a thread of its own, at most 5 s
+                alt no answer, an error, or no openarm_v2 among the grippers
+                    S-->>B: Refusal, resource_unavailable, the role keeps its model
+                else the service serves openarm_v2
+                    RM-->>M: the GraspGenXManipulator
+                    M->>M: the job's cancel is checked, then the lane, with no await before the set
+                    M->>M: the role's model is the new backend
+                    M-->>H: the model's name
+                    H-->>B: role and model
+                end
+            end
         else no OpenAI-compatible API, and no route of the model has a key
             RM-->>B: Refusal, resource_unavailable, naming every key variable, no call made
         else the route through the API, or else the first route with a key

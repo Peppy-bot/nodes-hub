@@ -1,11 +1,13 @@
 """The router's models for brain_core: the names each role accepts, the
-built-in models, the start that makes no call, the switch that probes, and
-the keys that pick a route."""
+built-in models, the start that makes no call, the switch that probes or
+checks the grasp service, and the keys that pick a route."""
 
 import logging
+import socket
 
 import pytest
 from conftest import BOTH_KEYS, TEST_CATALOG, FakeProvider, catalog_of, model, records_of
+from fake_grasp_service import FakeGraspService
 
 from brain_core.limb_state import LimbStateStore
 from brain_core.manipulators.graspgenx import GraspGenXManipulator
@@ -186,7 +188,17 @@ async def test_scripted_builds_a_scripted_manipulator_on_the_centre_proposer_at_
     assert provider.calls == []
 
 
-async def test_graspgenx_builds_the_graspgenx_manipulator_with_no_aligner_and_no_provider_call():
+@pytest.fixture
+def grasp_service(monkeypatch):
+    """A grasp service that serves openarm_v2, named by the environment."""
+    service = FakeGraspService()
+    monkeypatch.setenv("GRASP_SERVICE_API_BASE", service.base)
+    monkeypatch.delenv("GRASP_SERVICE_API_KEY", raising=False)
+    yield service
+    service.close()
+
+
+async def test_graspgenx_builds_the_graspgenx_manipulator_with_no_aligner_and_no_provider_call(grasp_service):
     provider = FakeProvider()
     models = router(provider=provider)
     started = models.start(BuiltIn(Role.MANIPULATION, "graspgenx"))
@@ -195,6 +207,33 @@ async def test_graspgenx_builds_the_graspgenx_manipulator_with_no_aligner_and_no
         assert isinstance(manipulator, GraspGenXManipulator) and manipulator.aligner is None
         assert manipulator.name == "graspgenx"
     assert provider.calls == []
+    # The switch asked the grasp service once.
+    assert grasp_service.paths == ["/health"]
+
+
+def test_the_start_on_graspgenx_makes_no_call_to_the_grasp_service(grasp_service):
+    manipulator = router().start(BuiltIn(Role.MANIPULATION, "graspgenx"))
+    assert isinstance(manipulator, GraspGenXManipulator)
+    assert grasp_service.paths == []
+
+
+async def test_a_switch_to_graspgenx_with_no_answer_is_refused_as_resource_unavailable(monkeypatch):
+    with socket.socket() as bound:
+        # A port the test holds bound and that does not listen.
+        bound.bind(("127.0.0.1", 0))
+        monkeypatch.setenv("GRASP_SERVICE_API_BASE", f"http://127.0.0.1:{bound.getsockname()[1]}")
+        with pytest.raises(Refusal) as raised:
+            await router().prepare(router().offered(Role.MANIPULATION, "graspgenx"))
+    assert raised.value.kind is FailureKind.RESOURCE_UNAVAILABLE
+    assert raised.value.message == "'graspgenx': the grasp service refused the connection: it does not run at its address"
+
+
+async def test_a_switch_to_graspgenx_whose_service_does_not_serve_openarm_v2_is_refused(grasp_service):
+    grasp_service.grippers = ["franka"]
+    with pytest.raises(Refusal) as raised:
+        await router().prepare(router().offered(Role.MANIPULATION, "graspgenx"))
+    assert raised.value.kind is FailureKind.RESOURCE_UNAVAILABLE
+    assert raised.value.message == "'graspgenx': the grasp service does not serve the gripper 'openarm_v2': it serves 'franka'"
 
 
 async def test_a_grasp_service_base_it_cannot_take_stops_the_node_at_the_start_and_refuses_a_switch(monkeypatch):

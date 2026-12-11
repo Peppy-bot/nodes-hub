@@ -20,11 +20,14 @@ is the one through the API, under the model's catalog name, and a model
 always has it. Without one it is the first of the model's routes whose key
 is set in the node's environment, and a model may have none.
 
-A built-in model makes no model call, so a start and a switch build it
-alike. "graspgenx" reads its two variables when it is built: a value it
-cannot take stops the node at the start and refuses a switch with
-`resource_unavailable`. A switch to it does not tell whether the grasp
-service answers; the first grab does. At the node's start (`start`) a catalog model makes no call
+A built-in model makes no model call, so a start builds it with no call.
+"graspgenx" reads its two variables when it is built, and a value it
+cannot take stops the node at the start. A switch to a built-in model
+builds it, then runs its check (`BUILT_IN_CHECKS`) when it has one: for
+"graspgenx", `GET /health` of the grasp service, which must answer and
+serve the gripper openarm_v2. A value it cannot take, or a check that
+fails, fails the switch with `resource_unavailable`, and the role keeps
+its model. At the node's start (`start`) a catalog model makes no call
 either: the first search or the first grab is its first call, and a
 provider failure fails that goal alone. A switch to a catalog model (`prepare`) probes the
 route once, with the probe of the role (`PROBES`), before brain_core hands
@@ -42,7 +45,7 @@ import os
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Mapping, Optional, Sequence, Union
 
-from brain_core.manipulators.graspgenx import GraspGenXManipulator
+from brain_core.manipulators.graspgenx import GraspGenXError, GraspGenXManipulator
 from brain_core.manipulators.none import NoneManipulator
 from brain_core.manipulators.scripted import CentreProposer, ScriptedManipulator
 from brain_core.perception.none import NoneDetector
@@ -84,6 +87,12 @@ BUILT_IN: Mapping[Role, Mapping[str, Callable[[], object]]] = {
         SCRIPTED: lambda: ScriptedManipulator(CentreProposer()),
         GRASPGENX: GraspGenXManipulator,
     },
+}
+# The check a switch to a built-in model runs on the model it built, by
+# name: it raises the GraspGenXError of a grasp service that does not
+# answer or does not serve the gripper.
+BUILT_IN_CHECKS: Mapping[str, Callable[[object], Awaitable[object]]] = {
+    GRASPGENX: GraspGenXManipulator.check_service,
 }
 
 
@@ -135,12 +144,7 @@ class RouterModels:
 
     async def prepare(self, entry: Entry):
         if isinstance(entry, BuiltIn):
-            try:
-                return _built_in(entry)
-            except ValueError as error:
-                # A built-in model whose setting it cannot take, such as
-                # the GRASP_SERVICE_API_BASE of graspgenx.
-                raise Refusal(FailureKind.RESOURCE_UNAVAILABLE, f"'{entry.name}': {error}") from None
+            return await _checked_built_in(entry)
         model = entry.catalog_entry
         route = self._route(model)
         if route is None:
@@ -162,3 +166,18 @@ class RouterModels:
 
 def _built_in(entry: BuiltIn):
     return BUILT_IN[entry.role][entry.name]()
+
+
+async def _checked_built_in(entry: BuiltIn):
+    """The built-in model of `entry` for a switch, built and checked. A
+    `resource_unavailable` refusal when the model cannot take a setting of
+    the environment, such as the GRASP_SERVICE_API_BASE of graspgenx, or
+    when its check fails."""
+    try:
+        backend = _built_in(entry)
+        check = BUILT_IN_CHECKS.get(entry.name)
+        if check is not None:
+            await check(backend)
+    except (ValueError, GraspGenXError) as error:
+        raise Refusal(FailureKind.RESOURCE_UNAVAILABLE, f"'{entry.name}': {error}") from None
+    return backend
