@@ -111,8 +111,9 @@ and while it has no fleet listing: robot_stop's fleet hold. From its setup it
 follows robot_leases' `changes` on its daemon target `fleet` into
 control_core's halt gate (`control_core::follow_fleet_changes!`, run in
 `fleet.rs`); it holds no lease. Its readiness gate waits for the first
-listing too (`startup::once_listed`): before it, the backbone subscribes to
-no leader, streams to no limb, and serves no move and no `check_arm_move`.
+listing too (`control_core::halt::serve_once_listed`): before it, the
+backbone subscribes to no leader, streams to no limb, and serves no move and
+no `check_arm_move`.
 
 At the start of the hold every planned move in flight ends as at a stop,
 cancelled for the hold's reason, control_core's text of the halt and of the
@@ -712,7 +713,7 @@ The robot's own body is not checked for hiding a point from the camera.
 | `main.rs` | tracing, then the node runtime running `setup`, and the exit with the fault that ended the node | all node logic lives in the library, so the integration tests boot the same entry point |
 | `node.rs` | bringup: params in `setup`, then, once the robot's initializer names the model, models, channels, task supervision | first task exit is fatal; the daemon restarts a clean process |
 | `identity.rs` | the model the robot's initializer names, held to this backbone's arms, then the digest of the description it serves, held to the one this backbone was built with | the backbone runs only a model it drives, from the description it was built with |
-| `startup.rs` | the robot_initializer gate, and the start of the servers at the first fleet listing | nothing streams before the robot is ready and the backbone reads the fleet |
+| `startup.rs` | the robot_initializer gate | nothing streams before the robot is ready; the servers start at the first fleet listing (`control_core::halt::serve_once_listed`, in `node.rs`) |
 | `fleet.rs` | control_core's follow of robot_leases' `changes` and its `check_move` confirm on this node's `fleet` target, the counted changes of the fleet hold that the coordinator acts on, and the take of a goal by the hold | the gate, its follow and its confirm are control_core's, shared with every backbone; the node counts the changes its loop acts on |
 | `streams.rs` | every subscription + parse-at-the-boundary types (`GripperCommand`, `ArmState`, `GripperState`) | one receive policy (`subscribe_pair` + `accept`); a malformed message is dropped with a reason, never driven |
 | `upstream.rs` | `UpstreamMode` (which upstream slot kind is followed) + `Upstream` (the parsed joint or pose command) | one command authority per arm is unrepresentable, not checked per tick |

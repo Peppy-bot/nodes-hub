@@ -1512,7 +1512,7 @@ mod tests {
     use super::*;
     use crate::planner::Outcome;
     use crate::test_support::{
-        ARMS_WOULD_MEET, BOTH_HELD, HALTED_BY, OpenGuard, Refusing, clear_hold,
+        ARMS_WOULD_MEET, BOTH_HELD, HALTED_BY, OpenGuard, Refusing, clear_hold, counted_hold,
         distance_to_segment, listed_gate, listed_hold, measured_at, measured_at_setpoints,
         path_goal_through, planner_holding, share_reply, standing_at, test_guard, test_settle,
     };
@@ -1526,7 +1526,6 @@ mod tests {
 
     use crate::arm_order::ArmOrder;
     use crate::failure::PathFailure;
-    use crate::fleet::HoldReader;
     use crate::gripper_move::service_gripper_move;
     use crate::planner::PostureShare;
     use crate::planner::{PathGuard, ShareReport};
@@ -2392,7 +2391,7 @@ mod tests {
     async fn the_start_of_a_hold_ends_the_moves_taken_before_it_and_no_later_one() {
         for (made, ends) in [(6, true), (5, false)] {
             let (mut channels, mut planners) = both_arms();
-            channels[LEFT].fleet_hold = HoldReader::counted(listed_gate(None), 5);
+            channels[LEFT].fleet_hold = counted_hold(listed_gate(None), 5);
             let mut target = BOTH_HELD[LEFT];
             target[0] += 0.3;
             let mut arm_done = queue_share(&mut channels, LEFT, target);
@@ -2466,7 +2465,7 @@ mod tests {
         for (made, ends) in [(6, true), (5, false)] {
             let (mut channels, mut planners) = both_arms();
             for arm in PerArm::<(), ARMS>::ids() {
-                channels[arm].fleet_hold = HoldReader::counted(listed_gate(None), 5);
+                channels[arm].fleet_hold = counted_hold(listed_gate(None), 5);
             }
             let (goal, mut done_rx) = path_goal(&channels, &["left_arm"]);
             let now = Instant::now();

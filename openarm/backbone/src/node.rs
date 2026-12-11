@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use control_core::fault::Fault;
+use control_core::halt::serve_once_listed;
 use control_core::move_slot::MoveSlot;
 use control_core::positive_finite::{NotPositiveFinite, PositiveFinite};
 use control_core::robot_tree::{Placer, RobotTree};
@@ -334,7 +335,7 @@ pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Faul
     serve_limb_names(&node_runner);
     let (fleet_hold, hold_changes) = FleetHold::new();
     let token = node_runner.cancellation_token().clone();
-    let following = fleet::follow(node_runner.clone(), fleet_hold.clone());
+    let following = fleet::follow(node_runner.clone(), fleet_hold.clone())?;
     tokio::spawn(
         fault
             .clone()
@@ -593,7 +594,7 @@ fn run(
     );
 
     // Gate exposing actions + streaming on the robot being ready and on the
-    // first fleet listing, on a task of its own.
+    // first fleet listing (`serve_once_listed`), on a task of its own.
     let runner = node_runner.clone();
     let token = node_runner.cancellation_token().clone();
     let gate = fleet_hold.gate().clone();
@@ -601,7 +602,8 @@ fn run(
         if !startup::wait_until_ready(&runner).await {
             return;
         }
-        let started = startup::once_listed(&token, &gate, || {
+        let stopping = token.clone();
+        serve_once_listed(stopping.cancelled(), &gate, move || async move {
             // The coordination loop (owns the governor, both planners, the channels;
             // streams governed setpoints once both arms report) and the action
             // handlers are all meant to run for the life of the node.
@@ -717,10 +719,9 @@ fn run(
             );
 
             // Inbound listeners buffer the latest message into the watch slots. They
-            // run under the same fatal-first-exit supervision as the rest of the backbone,
-            // so a listener that dies takes the node down instead of leaving the
-            // coordinator streaming on stale measured state or governor controls while
-            // the node still reports healthy.
+            // run under the same fatal-first-exit supervision as the rest of the
+            // backbone: a listener that ends takes the node down, the coordinator
+            // with it.
             // Exactly one upstream listener; the other slot kind is never
             // subscribed.
             match upstream_mode {
@@ -758,26 +759,23 @@ fn run(
                 &mut set,
                 streams::run_governor_config_listener(runner.clone(), config_tx),
             );
-            set
-        });
-        let Some(mut set) = started.await else {
-            return;
-        };
 
-        // The first task to finish ends the node: it cancels the node, every
-        // other task stops and the process exits.
-        if let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(Ok(())) => error!("backbone task exited; shutting node down"),
-                Ok(Err(e)) => error!(error = %e, "backbone task failed; shutting node down"),
-                Err(e) if e.is_panic() => {
-                    error!(error = %e, "backbone task panicked; shutting node down")
+            // The first task to finish ends the node: it cancels the node, every
+            // other task stops and the process exits.
+            if let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(())) => error!("backbone task exited; shutting node down"),
+                    Ok(Err(e)) => error!(error = %e, "backbone task failed; shutting node down"),
+                    Err(e) if e.is_panic() => {
+                        error!(error = %e, "backbone task panicked; shutting node down")
+                    }
+                    Err(e) => error!(error = %e, "backbone task join failed; shutting node down"),
                 }
-                Err(e) => error!(error = %e, "backbone task join failed; shutting node down"),
             }
-        }
-        token.cancel();
-        set.shutdown().await;
+            token.cancel();
+            set.shutdown().await;
+        })
+        .await;
     });
 
     Ok(())

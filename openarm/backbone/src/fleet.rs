@@ -11,6 +11,7 @@
 //! the changes made before the take, so the start of a hold ends only the
 //! moves taken before it.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -62,22 +63,15 @@ impl FleetHold {
 
     /// What the coordination loop reads of the hold.
     pub fn reader(&self) -> HoldReader {
-        HoldReader {
-            gate: self.gate.clone(),
-            made: self.made.clone(),
-        }
+        HoldReader::new(self.gate.clone(), self.made.clone())
     }
 
-    /// The state of the hold that admits or refuses a goal: while the gate
-    /// reads the stack halted, the state after the daemon's move check
+    /// The state of the hold that admits or refuses a goal: the gate's state
+    /// after the daemon's move check while it reads the stack halted
     /// (`control_core::confirm_fleet_halt!`), so a goal sent after a clear
-    /// that the follow has not given yet is admitted; else the gate's state.
-    /// Waits for the daemon from synchronous code, as a goal decider is.
+    /// that the follow has not given yet is admitted. Waits for the daemon
+    /// from synchronous code, as a goal decider is.
     pub fn confirmed(&self, runner: &NodeRunner) -> HaltState {
-        let state = self.gate.state();
-        if !matches!(state, HaltState::Halted { .. }) {
-            return state;
-        }
         self.send(wait_for(control_core::confirm_fleet_halt!(
             runner, self.gate
         )));
@@ -107,14 +101,9 @@ pub struct HoldReader {
 }
 
 impl HoldReader {
-    /// A reader of `gate` that `made` changes of the hold were counted on:
-    /// the hold of the unit tests.
-    #[cfg(test)]
-    pub fn counted(gate: HaltGate, made: u64) -> Self {
-        Self {
-            gate,
-            made: Arc::new(AtomicU64::new(made)),
-        }
+    /// A reader of `gate`, whose changes `made` counts.
+    pub fn new(gate: HaltGate, made: Arc<AtomicU64>) -> Self {
+        Self { gate, made }
     }
 
     /// Whether the hold holds the robot now.
@@ -142,16 +131,18 @@ pub fn take_goal(move_slot: &MoveSlot, hold: &HoldReader) -> Result<u64, String>
     move_slot.take_stop().map_or_else(|| hold.take(), Err)
 }
 
-/// Follows the fleet into `hold`'s gate until the node stops
-/// (`control_core::follow_fleet_changes!`), sending each start and end of
-/// the hold to the loop.
-pub async fn follow(runner: Arc<NodeRunner>, hold: FleetHold) {
+/// The follow of the fleet into `hold`'s gate until the node stops
+/// (`control_core::follow_fleet_changes!`), which sends each start and end
+/// of the hold to the loop, or the refusal of a second follow of the gate.
+pub fn follow(
+    runner: Arc<NodeRunner>,
+    hold: FleetHold,
+) -> peppygen::Result<impl Future<Output = ()> + Send + use<>> {
     let gate = hold.gate.clone();
     control_core::follow_fleet_changes!(runner, gate, move |edge| {
         hold.send(edge);
         std::future::ready(())
     })
-    .await;
 }
 
 #[cfg(test)]

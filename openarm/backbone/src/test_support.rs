@@ -10,7 +10,7 @@
 //! end, the paths of a step no joint path moves, the gates of the fleet hold,
 //! and the node's parameter set the integration tests boot the harness with.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
@@ -149,10 +149,16 @@ pub(crate) fn listed_gate(halted_by: Option<&str>) -> HaltGate {
     gate
 }
 
+/// The fleet hold as the loop reads it, of `gate`, with `made` changes of
+/// the hold counted on it.
+pub(crate) fn counted_hold(gate: HaltGate, made: u64) -> HoldReader {
+    HoldReader::new(gate, Arc::new(AtomicU64::new(made)))
+}
+
 /// The fleet hold as the loop reads it, its gate listed as [`listed_gate`]
 /// gives it and no change counted.
 pub(crate) fn listed_hold(halted_by: Option<&str>) -> HoldReader {
-    HoldReader::counted(listed_gate(halted_by), 0)
+    counted_hold(listed_gate(halted_by), 0)
 }
 
 /// The fleet hold of the tests that do not halt the stack: its listing

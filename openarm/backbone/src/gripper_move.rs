@@ -583,9 +583,8 @@ mod tests {
     use peppygen::fixtures::exposed_actions::limb_motion::move_gripper as fixture;
     use peppygen::fixtures::harness::{Config, Harness};
 
-    use crate::fleet::HoldReader;
     use crate::test_support::{
-        HALTED_BY, claimed_move_slot, clear_hold, listed_gate, listed_hold, params,
+        HALTED_BY, claimed_move_slot, clear_hold, counted_hold, listed_gate, listed_hold, params,
     };
 
     // The gripper move's terminal decision. Every instant is handed to the
@@ -1347,7 +1346,7 @@ mod tests {
             CommandedOpening::idle(1.0),
             fresh(1.0),
             Admission::Live,
-            &HoldReader::counted(listed_gate(None), 5),
+            &counted_hold(listed_gate(None), 5),
             now + ms(10),
         )
         .await;

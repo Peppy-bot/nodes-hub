@@ -2740,8 +2740,8 @@ async fn a_halt_holds_while_the_daemon_gives_no_answer_to_a_move_check() -> pepp
 /// The node's setup returns while the fleet is silent, and once the fleet
 /// answers, the node subscribes to its leaders and streams: it serves from
 /// its first listing, which the startup gate waits for
-/// (`startup::once_listed`, whose unit tests prove that nothing starts
-/// before it).
+/// (`control_core::halt::serve_once_listed`, whose unit tests prove that
+/// nothing starts before it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn setup_returns_while_the_fleet_is_silent_and_the_node_serves_from_its_first_listing()
 -> peppygen::Result<()> {
