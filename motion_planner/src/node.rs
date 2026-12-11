@@ -21,6 +21,7 @@ use control_core::fault::Fault;
 use control_core::geometry::{Placed, Pose, Stamped, pose_arrays};
 use control_core::latched_log::LatchedLog;
 use control_core::node_clock::NodeClock;
+use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{PlaceError, RobotTree};
 use control_core::sync::wait_for;
 use control_core::{asking, receiving, serving};
@@ -32,7 +33,7 @@ use motion_planning_core::{
     RobotLinks, RobotPart, Scene, SceneError, SelfModel, StartFault, cartesian_path, check_path,
     insert_cut_out, iteration_bound, plan_path, start_inside_limits,
 };
-use occupancy_map::{DistanceField, Scan, VoxelMap};
+use occupancy_map::{DistanceField, MeshFilterSettings, Scan, VoxelMap};
 use ompl_bridge::PLANNING_THREADS;
 use peppygen::consumed_services::camera::depth_stream_info;
 use peppygen::consumed_services::geometry::{get_depth_intrinsics, get_depth_to_color_extrinsics};
@@ -59,11 +60,11 @@ use tokio::time::MissedTickBehavior;
 use tracing::{error, info};
 
 use crate::clock::node_clock;
-use crate::config::Config;
+use crate::config::{Config, MeshFilterParameters};
 use crate::fingers::{FingerFault, riders_of_the_arms, with_held_objects};
 use crate::follow::follow_tree;
 use crate::history::{ArmJoints, History, Measured};
-use crate::intake::robot_mask;
+use crate::intake::robot_meshes;
 use crate::own_body::OwnBody;
 use crate::request::{
     ArmGoals, ArmStarts, CartesianQuery, CheckQuery, PlanQuery, RequestError, listed,
@@ -785,6 +786,9 @@ struct DepthStream {
     rays: PixelRays,
     /// Meters per depth count.
     depth_unit: f32,
+    /// The mesh filter of the node's parameters, drawing between the depths the depth
+    /// stream reports.
+    mesh_filter: MeshFilterSettings,
 }
 
 impl DepthStream {
@@ -821,7 +825,7 @@ async fn discover_camera<const N: usize, const D: usize, const K: usize>(
     let token = runner.cancellation_token().clone();
     let passing = LatchedLog::warn("depth camera");
     loop {
-        match describe_camera(runner, links).await {
+        match describe_camera(runner, links, &node.config.mesh_filter).await {
             Ok(camera) => {
                 passing.success();
                 node.wait_on(AWAITING_FRAME);
@@ -839,10 +843,12 @@ async fn discover_camera<const N: usize, const D: usize, const K: usize>(
     }
 }
 
-/// The depth stream of the camera that geometry and camera describe.
+/// The depth stream of the camera that geometry and camera describe, its mesh filter that
+/// of `mesh_filter`.
 async fn describe_camera(
     runner: &Arc<NodeRunner>,
     links: &CameraLinks,
+    mesh_filter: &MeshFilterParameters,
 ) -> std::result::Result<DepthStream, String> {
     let intrinsics = get_depth_intrinsics::poll(runner, &links.geometry, SERVICE_TIMEOUT)
         .await
@@ -853,6 +859,11 @@ async fn describe_camera(
         .map_err(|e| format!("get_depth_to_color_extrinsics: {e}"))?
         .data;
     let geometry = parse_depth_camera(&intrinsics, &extrinsics).map_err(|e| e.to_string())?;
+    let mesh_filter = mesh_filter_between_the_depths(
+        mesh_filter,
+        intrinsics.min_depth_m,
+        intrinsics.max_depth_m,
+    )?;
     let info = depth_stream_info::poll(runner, &links.camera, SERVICE_TIMEOUT)
         .await
         .map_err(|e| format!("depth_stream_info: {e}"))?
@@ -868,7 +879,46 @@ async fn describe_camera(
         rays: PixelRays::of(&geometry.lens),
         geometry,
         depth_unit: info.depth_unit,
+        mesh_filter,
     })
+}
+
+/// The mesh filter of `parameters` for a depth stream that reports the depths from
+/// `min_depth_m` to `max_depth_m`, the minimum and the maximum distance before lack of
+/// visibility, as MoveIt's perception tutorial defines the clipping planes. The far plane is
+/// `max_depth_m`. The near plane lies `padding_offset_m` short of `min_depth_m`, so the
+/// robot, padded where the camera first reads it, is drawn whole, as MoveIt's practice sets
+/// the near clipping plane shorter than the camera's minimum range. Refused, naming the
+/// values, for a depth that is not a finite number above 0, a `min_depth_m` at or past
+/// `max_depth_m`, and a `min_depth_m` at or below `padding_offset_m`.
+fn mesh_filter_between_the_depths(
+    parameters: &MeshFilterParameters,
+    min_depth_m: f64,
+    max_depth_m: f64,
+) -> std::result::Result<MeshFilterSettings, String> {
+    let depth = |name: &str, value: f64| {
+        PositiveFinite::parse(value).map_err(|_| {
+            format!("get_depth_intrinsics: {name} is {value}; it is a finite number more than 0")
+        })
+    };
+    let least = depth("min_depth_m", min_depth_m)?.get();
+    let far = depth("max_depth_m", max_depth_m)?;
+    if least >= far.get() {
+        return Err(format!(
+            "get_depth_intrinsics: min_depth_m is {least}; it is below max_depth_m, {far} (m)",
+            far = far.get()
+        ));
+    }
+    let padding = parameters.padding_offset.get();
+    let near = PositiveFinite::parse(least - padding).map_err(|_| {
+        format!(
+            "get_depth_intrinsics: min_depth_m is {least}; it is above padding_offset_m, \
+             {padding} (m)"
+        )
+    })?;
+    Ok(parameters
+        .between(near, far)
+        .expect("the near plane lies at or short of the least depth, below the most"))
 }
 
 /// The depth camera `intrinsics` and `extrinsics` describe, read by camera_core.
@@ -1254,13 +1304,14 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
     }
 
     /// Takes `frame`, its camera's color optical frame at `color_in_robot` in the robot
-    /// frame at `stamp`, the frame's stamp, into the map, with the robot cut out where it
-    /// stood then, its grippers at their openings then and the objects attached to its grasp
-    /// links held there, and the planning scene's other objects where the robot's tree places
-    /// them in the robot frame then (`placements`), unless the camera took it at or before
-    /// the newest joint positions measured when the map was last cleared, whenever it
-    /// arrives. A frame of another encoding than `DEPTH_ENCODING`, or whose objects the tree
-    /// cannot place, is skipped. The caller leaves out a frame the intake `took_recently`.
+    /// frame at `stamp`, the frame's stamp, into the map, with the robot cut out by MoveIt's
+    /// mesh filter where it stood then, its grippers at their openings then and the objects
+    /// attached to its grasp links held there, and the planning scene's other objects where
+    /// the robot's tree places them in the robot frame then (`placements`), unless the camera
+    /// took it at or before the newest joint positions measured when the map was last
+    /// cleared, whenever it arrives. A frame of another encoding than `DEPTH_ENCODING`, or
+    /// whose objects the tree cannot place, is skipped. The caller leaves out a frame the
+    /// intake `took_recently`.
     fn take(&mut self, frame: &depth_stream::Message, color_in_robot: &Transform, stamp: Stamp) {
         let node = &self.node;
         if frame.encoding != DEPTH_ENCODING {
@@ -1302,14 +1353,7 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
         let scene = &held.scene;
         let carried =
             fingers.map(|arm, fingers| with_held_objects(fingers, &node.arms[arm], scene));
-        let robot = robot_mask(
-            &node.arms,
-            &node.body,
-            &measured.arms,
-            &carried,
-            scene,
-            node.config.padding,
-        );
+        let robot = robot_meshes(&node.arms, &node.body, &measured.arms, &carried, scene);
         insert_cut_out(
             &mut map.voxels,
             &Scan {
@@ -1318,7 +1362,9 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
                 points: &points,
                 max_range_m: node.config.max_range_m,
             },
+            &self.camera.geometry.lens,
             &robot,
+            self.camera.mesh_filter,
         )
         .expect("the map and every scan stand in the robot frame");
         map.stamp = Some(at);
@@ -2910,7 +2956,7 @@ fn result_arm<const N: usize>(
 mod tests {
     use super::{Node as ANode, *};
 
-    use crate::robot::tests::{ARM_DOF, ARMS, BOTH, DUAL_DOF, Described, LEFT, RIGHT, ready};
+    use crate::robot::tests::{ARM_DOF, ARMS, DUAL_DOF, Described, LEFT, RIGHT, ready};
 
     /// The node of OpenArm v2, which these tests run.
     type Node = ANode<ARM_DOF, DUAL_DOF, ARMS>;
@@ -2924,8 +2970,8 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use crate::request::{Named, Planner, Refiner};
-    use chain_kinematics::nalgebra::{Point3, Translation3, UnitQuaternion, Vector3};
-    use collision_geometry::chain::{Padding, RiderBody};
+    use chain_kinematics::nalgebra::{Translation3, UnitQuaternion, Vector3};
+    use collision_geometry::chain::RiderBody;
     use control_core::geometry::Point;
     use frame_tree::LookupError;
     use motion_planning_core::OCCUPANCY_MAP;
@@ -3594,19 +3640,34 @@ mod tests {
     /// The frame of the one-pixel camera of `intake`.
     const CAMERA_FRAME: &str = "chest_optical_frame";
 
+    /// The focal length (px) of the one pixel of `intake`'s lens: its point stands on the
+    /// optical axis, and the mesh filter draws the robot along the ray through the pixel's
+    /// center, half a pixel, 0.5 mm a meter, off that axis.
+    const ONE_PIXEL_FOCAL_PX: f64 = 1000.0;
+
+    /// The least and the most depth (m) the one-pixel camera of `intake` reports.
+    const ONE_PIXEL_MIN_DEPTH_M: f64 = 0.3;
+    const ONE_PIXEL_MAX_DEPTH_M: f64 = 5.0;
+
     /// The intake of `node` from a camera of one pixel, which sees along its optical axis.
     fn intake(node: Arc<Node>) -> Intake<ARM_DOF, DUAL_DOF, ARMS> {
         let lens = Pinhole::parse(&Intrinsics {
             width: 1,
             height: 1,
-            fx: 1.0,
-            fy: 1.0,
+            fx: ONE_PIXEL_FOCAL_PX,
+            fy: ONE_PIXEL_FOCAL_PX,
             cx: 0.0,
             cy: 0.0,
             distortion_model: "none",
             distortion: &[],
         })
         .expect("a pinhole model");
+        let mesh_filter = mesh_filter_between_the_depths(
+            &node.config.mesh_filter,
+            ONE_PIXEL_MIN_DEPTH_M,
+            ONE_PIXEL_MAX_DEPTH_M,
+        )
+        .expect("a range past the padding");
         Intake::new(
             node,
             DepthStream {
@@ -3619,6 +3680,7 @@ mod tests {
                     align_mode: "depth_to_color".to_string(),
                 },
                 depth_unit: 0.001,
+                mesh_filter,
             },
         )
     }
@@ -4289,71 +4351,53 @@ mod tests {
     }
 
     // With the grippers measured closed, the map cuts the fingers out where they hang
-    // closed: a point at the middle of a piece of a closed finger, a point outside the
-    // robot with its fingers open, marks nothing. The robot is grown by nothing, so only
-    // the fingers' openings decide.
+    // closed: a frame whose one pixel reads the middle of a piece of the left arm's first
+    // finger, closed, from 0.5 m out along the robot's x, marks nothing. The same frame
+    // with the grippers measured open, the finger moved off the pixel's ray, marks the
+    // point's voxel. The robot is padded by nothing, so only the openings decide.
     #[test]
     fn a_frame_cuts_the_fingers_out_where_the_measured_openings_put_them() {
         let params = Parameters {
             padding_offset_m: 0.0,
             ..parameters()
         };
-        let node = Arc::new(started(&params, true));
-        let closed = Measured {
-            openings: PerArm::new([0.0, 0.0]),
+        let measured = |opening: f64| Measured {
+            openings: PerArm::new([opening; ARMS]),
             ..still()
         };
-        measure_at(&node, after(1_000), closed.clone());
-        measure_at(&node, after(1_100), closed.clone());
-        let mut shut = node.own.clone();
-        shut.set_openings(&closed.openings);
-        let unpadded = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
-        let robot_holds = |own: &OwnBody<ARM_DOF, ARMS>, point: &Point3<f64>| {
-            let fingers = riders_of_the_arms(own, &node.arms).expect("the arms' fingers");
-            let held = lock(&node.scene);
-            robot_mask(
-                &node.arms,
-                &node.body,
-                &closed.arms,
-                &fingers,
-                &held.scene,
-                unpadded,
-            )
-            .placed()
-            .iter()
-            .any(|part| part.contains(point))
+        let closed = measured(0.0);
+        let point = {
+            let node = started(&params, true);
+            let mut shut = node.own.clone();
+            shut.set_openings(&closed.openings);
+            let fingers = riders_of_the_arms(&shut, &node.arms).expect("the arms' fingers");
+            let finger = &fingers[LEFT][0];
+            let RiderBody::Part(part) = finger.body else {
+                panic!("a finger is a part of the robot");
+            };
+            let posed = node.arms[LEFT].geometry.chain().at(&closed.arms[LEFT]);
+            posed.link_pose_root(finger.segment) * finger.offset * part.pieces()[0].center()
         };
-        let shut_fingers = riders_of_the_arms(&shut, &node.arms).expect("the arms' fingers");
-        let point = BOTH
-            .into_iter()
-            .flat_map(|arm| {
-                let posed = node.arms[arm].geometry.chain().at(&closed.arms[arm]);
-                shut_fingers[arm]
-                    .iter()
-                    .flat_map(move |finger| {
-                        let placed = posed.link_pose_root(finger.segment) * finger.offset;
-                        let RiderBody::Part(part) = finger.body else {
-                            panic!("a finger is a part of the robot");
-                        };
-                        part.pieces()
-                            .iter()
-                            .map(move |piece| placed * piece.center())
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .find(|point| !robot_holds(&node.own, point))
-            .expect("a closed finger's piece the open fingers leave outside the robot");
-        assert!(robot_holds(&shut, &point), "{point}");
-
-        let eye = point + Vector3::new(0.3, 0.0, 0.0);
+        let eye = point + Vector3::new(look_from_m(), 0.0, 0.0);
         let facing = UnitQuaternion::rotation_between(&Vector3::z(), &-Vector3::x())
             .expect("a turn from +z to -x");
         let camera = Transform::try_from(&Isometry3::from_parts(eye.coords.into(), facing))
             .expect("a finite pose");
-        let mut intake = intake(node.clone());
-        take_frame(&mut intake, &frame_seeing(after(1_050), 300), &camera);
-        assert_eq!(map_stamp(&node), Some(after(1_050)));
-        assert_eq!(lock(&node.map).voxels.occupied().count(), 0);
+        let occupied_after_a_frame = |openings: &Measured<ARM_DOF, ARMS>| {
+            let node = Arc::new(started(&params, true));
+            measure_at(&node, after(1_000), openings.clone());
+            measure_at(&node, after(1_100), openings.clone());
+            let mut intake = intake(node.clone());
+            take_frame(
+                &mut intake,
+                &frame_seeing(after(1_050), LOOK_FROM_MM),
+                &camera,
+            );
+            assert_eq!(map_stamp(&node), Some(after(1_050)));
+            lock(&node.map).voxels.occupied().count()
+        };
+        assert_eq!(occupied_after_a_frame(&closed), 0, "closed at {point}");
+        assert_eq!(occupied_after_a_frame(&measured(1.0)), 1, "open at {point}");
     }
 
     /// A point to the right of the robot and in front of it, about 0.2 m above the floor,
@@ -4361,11 +4405,21 @@ mod tests {
     /// on it lands in that voxel whatever the rounding.
     const BESIDE: [f64; 3] = [0.51, -0.61, 0.21];
 
-    /// A camera 0.3 m above `point`, looking down at it.
+    /// How far (mm) the one-pixel camera of a test stands from the point its frames read:
+    /// past its least depth, [`ONE_PIXEL_MIN_DEPTH_M`], and so past the mesh filter's near
+    /// plane, before which it draws nothing and a point marks nothing.
+    const LOOK_FROM_MM: u16 = 500;
+
+    /// [`LOOK_FROM_MM`] in meters.
+    fn look_from_m() -> f64 {
+        f64::from(LOOK_FROM_MM) / 1000.0
+    }
+
+    /// A camera [`LOOK_FROM_MM`] above `point`, looking down at it.
     fn above(point: [f64; 3]) -> Transform {
         let down = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f64::consts::PI);
         Transform::try_from(&Isometry3::from_parts(
-            Translation3::new(point[0], point[1], point[2] + 0.3),
+            Translation3::new(point[0], point[1], point[2] + look_from_m()),
             down,
         ))
         .expect("a finite pose")
@@ -4456,12 +4510,12 @@ mod tests {
         let scan = Scan {
             frame: &node.frame,
             sensor: above(point),
-            points: &[[0.0, 0.0, 0.3]],
+            points: &[[0.0, 0.0, look_from_m() as f32]],
             max_range_m: node.config.max_range_m,
         };
         for _ in 0..3 {
             map.voxels
-                .insert(&scan, &[])
+                .insert(&scan, None)
                 .expect("the scan stands in the map's frame");
         }
     }
@@ -4730,7 +4784,11 @@ mod tests {
         let mut intake = intake(node.clone());
         let three_frames = |intake: &mut Intake<ARM_DOF, DUAL_DOF, ARMS>, from_ms: u64| {
             for ms in [from_ms, from_ms + 200, from_ms + 400] {
-                take_frame(intake, &frame_seeing(after(ms), 300), &above(BESIDE));
+                take_frame(
+                    intake,
+                    &frame_seeing(after(ms), LOOK_FROM_MM),
+                    &above(BESIDE),
+                );
                 assert_eq!(map_stamp(&node), Some(after(ms)));
             }
         };

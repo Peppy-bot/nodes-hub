@@ -13,7 +13,7 @@
 //! refusal comes with rejected, or with precondition_failed before the arms are measured, and
 //! changes nothing; an object clears the map where it is added or moved to, and the depth
 //! points inside an object or an attached item mark nothing; and the depth points within
-//! padding_offset_m in front of an object mark nothing, those farther in front mark the map.
+//! the padding in front of a box mark nothing, those farther in front mark the map.
 
 mod common;
 
@@ -1583,15 +1583,16 @@ async fn objects_clear_the_map_and_their_points_mark_nothing() -> peppygen::Resu
     harness.shutdown().await
 }
 
-// A camera above the table across the left arm's motion sees its top alone. Frames
-// taken while a slab inside the table stands 1 cm less than the launcher's
-// padding_offset_m below the top mark nothing: once the slab is removed the straight path
-// passes. Frames taken while it stands 1 cm more than padding_offset_m below the top mark
-// the table: the straight path fails on the map. The renderer's samples lie at most 4 mm
-// inside the top, within either centimeter.
+// A camera above the table across the left arm's motion sees its top alone. A box's mesh
+// pads each of its 8 corners along its diagonal by the launcher's padding_offset_m, so
+// its top face rises by padding_offset_m over the square root of 3. Frames taken while a
+// slab inside the table stands 5 mm less than that below the top mark nothing: once the
+// slab is removed the straight path passes. Frames taken while it stands 1 cm more than
+// that below the top mark the table: the straight path fails on the map. The renderer's
+// samples lie at most 4 mm inside the top, within either margin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn depth_points_within_the_padding_of_an_object_mark_nothing() -> peppygen::Result<()> {
-    let offset = parameters().padding_offset_m;
+    let face_moved = parameters().padding_offset_m / 3.0_f64.sqrt();
     let (table, _) = table_across(&under_the_table(), &over_the_table());
     let ([x0, y0, _], [x1, y1, top]) = table;
     let (x, y) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -1600,7 +1601,10 @@ async fn depth_points_within_the_padding_of_an_object_mark_nothing() -> peppygen
     let start = arms(under_the_table(), right_ready());
     let seen = render(&camera, None, &[table]);
     let straight = left_path(&[], &[over_the_table()]);
-    for (gap, from_ms, marked) in [(offset - 0.01, 0, false), (offset + 0.01, 1_000, true)] {
+    for (gap, from_ms, marked) in [
+        (face_moved - 0.005, 0, false),
+        (face_moved + 0.01, 1_000, true),
+    ] {
         apply(
             &harness,
             vec![add(
