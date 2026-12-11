@@ -40,10 +40,10 @@ def make_non_dumpable() -> None:
 
 
 def robot_name(node_runner: NodeRunner) -> str:
-    """The name of the node's robot: the copy the node runs in, as
-    robot_identity names a robot, else the node's own instance id."""
-    copy = node_runner.copy()
-    return getattr(copy, "name", None) or node_runner.bound_instance_id()
+    """The name of the node's robot: the copy the node runs in (peppylib
+    gives its name), as robot_identity names a robot, else the node's own
+    instance id."""
+    return node_runner.copy() or node_runner.bound_instance_id()
 
 
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:

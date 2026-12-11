@@ -8,6 +8,8 @@ import asyncio
 import json
 from importlib.resources import files
 
+from types import SimpleNamespace
+
 import capnp
 import peppylib
 from peppygen.fixtures import harness
@@ -57,3 +59,9 @@ async def test_the_node_serves_its_members_without_a_provider(tmp_path, monkeypa
         assert json.loads(events[-1][1])["outcome"] == "refused"
         result = await peppylib.ActionMessenger.request_result(fixture.session, handle, 30.0)
         assert (result.failure_kind, result.failure_message) == ("task_refused", NO_PROVIDER)
+
+
+def test_the_robot_is_named_by_the_copy_else_by_the_instance_id() -> None:
+    # NodeRunner.copy() gives the name of the copy as text, or None.
+    assert main.robot_name(SimpleNamespace(copy=lambda: "alpha", bound_instance_id=lambda: "alpha_task_director")) == "alpha"
+    assert main.robot_name(SimpleNamespace(copy=lambda: None, bound_instance_id=lambda: "task_director")) == "task_director"
