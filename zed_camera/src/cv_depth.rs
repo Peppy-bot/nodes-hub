@@ -121,8 +121,10 @@ impl CvDepth {
             96,
             63,
             // uniquenessRatio: a match counts only when its cost beats the
-            // second best by this percent, so black, untextured surfaces such
-            // as the OpenArm's gripper get no depth.
+            // second best by this percent, so most pixels of black, untextured
+            // surfaces such as the OpenArm's gripper get no depth. On a captured
+            // frame of the hand, 25 leaves 5 voxels of wrong depth against 83 at
+            // zed-open-capture's demo value of 5, and keeps 83% of a table's points.
             25,
             255,
             1,
@@ -256,7 +258,57 @@ impl CvDepth {
         for (out, &d) in depth_mm.iter_mut().zip(disp.iter()) {
             *out = depth_mm_of(self.numerator, d);
         }
+        drop_sparse_depth(depth_mm, self.out_size().width as usize);
         Ok(())
+    }
+}
+
+/// The half side, in pixels, of the window `drop_sparse_depth` counts in.
+const DENSITY_RADIUS: usize = 3;
+/// The share of its window, in percent, that must hold depth for a pixel to
+/// keep its own. On the real ZED Mini, specks of depth in the holes the matcher
+/// leaves at the OpenArm's gripper outline marked voxels 1.6 cm from a held
+/// item; 50% of a 7x7 window drops them and keeps 99% of a table's and a bowl's
+/// points.
+const DENSITY_MIN_PERCENT: usize = 50;
+
+/// Clears each depth sample whose square window of side 2 * DENSITY_RADIUS + 1,
+/// clipped to the image, holds depth in fewer than DENSITY_MIN_PERCENT of its
+/// pixels: a speck inside a hole the matcher left is no surface. The counts come
+/// from a summed-area table of the samples with depth, taken before any is
+/// cleared.
+fn drop_sparse_depth(depth_mm: &mut [u16], width: usize) {
+    let height = depth_mm.len() / width;
+    let stride = width + 1;
+    let mut sums = vec![0_u32; stride * (height + 1)];
+    for y in 0..height {
+        let mut row = 0;
+        for x in 0..width {
+            row += u32::from(depth_mm[y * width + x] > 0);
+            sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + row;
+        }
+    }
+    let sparse: Vec<usize> = (0..depth_mm.len())
+        .filter(|&i| depth_mm[i] > 0)
+        .filter(|&i| {
+            let (x, y) = (i % width, i / width);
+            let (x0, x1) = (
+                x.saturating_sub(DENSITY_RADIUS),
+                (x + DENSITY_RADIUS + 1).min(width),
+            );
+            let (y0, y1) = (
+                y.saturating_sub(DENSITY_RADIUS),
+                (y + DENSITY_RADIUS + 1).min(height),
+            );
+            let with_depth = sums[y1 * stride + x1] + sums[y0 * stride + x0]
+                - sums[y0 * stride + x1]
+                - sums[y1 * stride + x0];
+            let window = (x1 - x0) * (y1 - y0);
+            (with_depth as usize) * 100 < window * DENSITY_MIN_PERCENT
+        })
+        .collect();
+    for i in sparse {
+        depth_mm[i] = 0;
     }
 }
 
@@ -527,6 +579,38 @@ mod tests {
             (median - expected).abs() <= expected * 0.01,
             "median depth {median} mm, expected {expected} mm"
         );
+    }
+
+    #[test]
+    fn a_speck_of_depth_in_a_hole_is_cleared_and_a_surface_keeps_its_depth() {
+        let (width, height) = (40, 30);
+        // A surface fills the left half; the right half is a hole the matcher
+        // left, with a 3x2 speck of depth in it.
+        let mut depth_mm: Vec<u16> = (0..width * height)
+            .map(|i| if i % width < width / 2 { 600 } else { 0 })
+            .collect();
+        for (x, y) in [(30, 14), (31, 14), (32, 14), (30, 15), (31, 15), (32, 15)] {
+            depth_mm[y * width + x] = 560;
+        }
+        drop_sparse_depth(&mut depth_mm, width);
+        for y in 0..height {
+            for x in 0..width {
+                let mm = depth_mm[y * width + x];
+                if x < width / 2 {
+                    assert_eq!(mm, 600, "the surface lost ({x}, {y})");
+                } else {
+                    assert_eq!(mm, 0, "({x}, {y}) in the hole kept {mm} mm");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_full_of_depth_keeps_every_sample_up_to_its_corners() {
+        let (width, height) = (12, 9);
+        let mut depth_mm = vec![450_u16; width * height];
+        drop_sparse_depth(&mut depth_mm, width);
+        assert!(depth_mm.iter().all(|&mm| mm == 450), "{depth_mm:?}");
     }
 
     /// The disparities of the scene `wall_with_dark_patch_yuyv` draws: a
