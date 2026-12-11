@@ -76,7 +76,10 @@ reads the fleet, the halt line goes and the arms follow the panel again. While
 the panel has no fleet listing, from its start until the daemon answers and
 after it loses the follow until the daemon answers again, the line above the
 status says `the panel has no fleet listing to tell whether the stack is
-halted: run peppy fleet list`.
+halted: run peppy fleet list`. After a restart of the coordinator's daemon, the
+panel has no fleet listing until a launch on the coordinator places the robot
+on its machine again (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or
+`--join OPTION:NAME@CORE_NODE` for a robot that joined).
 
 ## Build
 
@@ -153,7 +156,10 @@ shows the halt.
 **The arms hold while the status line shows no halt**
 The backbone holds the arms while the stack is halted and while the backbone
 has no fleet listing, and refuses each move then with ``the backbone has no
-fleet listing: it holds the robot until the daemon answers; `peppy fleet list`
+fleet listing: it holds the robot until the daemon answers; after a restart of
+the coordinator's daemon, launch the robot on its machine again from the
+coordinator (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or
+`--join OPTION:NAME@CORE_NODE` for a robot that joined); `peppy fleet list`
 tells whether the stack is halted or the backbone has no fleet listing``. With
 the stack not halted, the backbone has no listing, and its hold ends once it
 reads the fleet.
@@ -162,6 +168,10 @@ reads the fleet.
 The panel cannot read the fleet from its daemon, so it cannot tell whether the
 stack is halted. `peppy fleet list` shows whether it is. The panel follows the
 fleet again a second after each loss, and the line goes at the first listing.
+After a restart of the coordinator's daemon, the line stays until a launch on
+the coordinator places the robot on its machine again (`peppy stack launch
+LAUNCHER --place NAME@CORE_NODE`, or `--join OPTION:NAME@CORE_NODE` for a robot
+that joined).
 
 **The status line says a move or gesture is still in flight**
 Each arm takes one discrete move at a time and one gesture plays at a time; wait

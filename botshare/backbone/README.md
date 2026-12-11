@@ -174,8 +174,11 @@ its streams and the robot stop from then on (`startup.rs`).
 While the gate holds the base, each step cancels the goal in flight for the
 hold's reason, `the stack is halted by <client> until peppy fleet clear-halt`
 or ``the backbone has no fleet listing: it holds the robot until the daemon
-answers; `peppy fleet list` tells whether the stack is halted or the backbone
-has no fleet listing``, and brings the base to rest at its deceleration limits; the
+answers; after a restart of the coordinator's daemon, launch the robot on its
+machine again from the coordinator (`peppy stack launch LAUNCHER --place
+NAME@CORE_NODE`, or `--join OPTION:NAME@CORE_NODE` for a robot that joined);
+`peppy fleet list` tells whether the stack is halted or the backbone has no
+fleet listing``, and brings the base to rest at its deceleration limits; the
 follower drops the leader's setpoints, and `drive_states` reports
 `fleet_hold`; and each goal is refused, with
 `halted` while the stack is halted and with `resource_unavailable` while the
