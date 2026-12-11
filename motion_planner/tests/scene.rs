@@ -13,7 +13,7 @@
 //! refusal comes with rejected, or with precondition_failed before the arms are measured, and
 //! changes nothing; an object clears the map where it is added or moved to, and the depth
 //! points inside an object or an attached item mark nothing; and the depth points within
-//! padding_offset_m of an object mark nothing, those beyond it mark the map.
+//! padding_offset_m in front of an object mark nothing, those farther in front mark the map.
 
 mod common;
 
@@ -1584,11 +1584,11 @@ async fn objects_clear_the_map_and_their_points_mark_nothing() -> peppygen::Resu
 }
 
 // A camera above the table across the left arm's motion sees its top alone. Frames
-// taken while a lid stands 1 cm less than the launcher's padding_offset_m above the top
-// mark nothing: once the lid is removed the straight path passes. Frames taken while it
-// stands 1 cm more than padding_offset_m above it mark the table: the straight path fails
-// on the map. The renderer's samples lie at most 4 mm inside the top, within either
-// centimeter.
+// taken while a slab inside the table stands 1 cm less than the launcher's
+// padding_offset_m below the top mark nothing: once the slab is removed the straight path
+// passes. Frames taken while it stands 1 cm more than padding_offset_m below the top mark
+// the table: the straight path fails on the map. The renderer's samples lie at most 4 mm
+// inside the top, within either centimeter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn depth_points_within_the_padding_of_an_object_mark_nothing() -> peppygen::Result<()> {
     let offset = parameters().padding_offset_m;
@@ -1604,26 +1604,26 @@ async fn depth_points_within_the_padding_of_an_object_mark_nothing() -> peppygen
         apply(
             &harness,
             vec![add(
-                "lid",
-                &Isometry3::translation(x, y, top + gap + 0.005),
+                "slab",
+                &Isometry3::translation(x, y, top - gap - 0.005),
                 vec![primitive("box", &[0.3, 0.3, 0.01], &Isometry3::identity())],
             )],
         )
         .await
-        .expect("the lid is added");
+        .expect("the slab is added");
         // Three frames mark a voxel from the floor of its log-odds.
         for at in [from_ms, from_ms + 200, from_ms + 400].map(at_ms) {
             publish_arms(&mocks, at, &start).await?;
             take_frame(&harness, &mocks, at, &seen, under_the_table()).await?;
         }
-        apply(&harness, vec![remove("lid")])
+        apply(&harness, vec![remove("slab")])
             .await
-            .expect("the lid is removed");
+            .expect("the slab is removed");
         let answer = check(&harness, &straight).await.expect("an answer");
         assert_eq!(
             !answer.clear && answer.reason.contains(" from the map and the objects, "),
             marked,
-            "frames under a lid {gap} m above the table: {answer:?}"
+            "frames over a slab {gap} m below the table's top: {answer:?}"
         );
     }
     harness.shutdown().await
