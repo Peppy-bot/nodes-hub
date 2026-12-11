@@ -158,10 +158,9 @@
       // GraspGenX grasp service gives for the item's depth points, and
       // places and drops as "scripted" does: GRASP_SERVICE_API_BASE names
       // the service (http://localhost:8600 when unset) and
-      // GRASP_SERVICE_API_KEY its token (none when unset), and a switch to
-      // it is refused when the service does not answer its /health or does
-      // not serve openarm_v2; "none" refuses every sequence naming the missing
-      // model, while abort and get_state work.
+      // GRASP_SERVICE_API_KEY its token (none when unset); "none" refuses
+      // every sequence naming the missing model, while abort and get_state
+      // work.
       manipulation_model: { $type: "string", $default: "scripted" },
       // Each arm with the wrist camera it carries, comma separated, by the
       // instance id the camera runs under in the stack:
