@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "task_director"
+version = "0.1.0"
+description = "task_director peppy node"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "peppygen",
+    "peppylib",
+    # The library the code of a task imports in the worker, with the
+    # perception, the skills and the worker's entry.
+    "brainlib",
+    # The model providers: Anthropic's API, and an OpenAI-compatible API over HTTP.
+    "anthropic>=2.16",
+    "httpx>=0.28",
+    # Frames, geometry and perception, in the node and in the worker. Pinned
+    # to the versions the cells of the director were measured with.
+    "numpy==2.2.6",
+    "scipy==1.15.3",
+    "opencv-python-headless==4.11.0.86",
+    "pillow==11.2.1",
+]
+
+[project.scripts]
+task_director = "task_director.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/task_director"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.25",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.uv.sources]
+peppygen = { path = ".peppy/libs/peppygen" }
+peppylib = { path = ".peppy/libs/peppylib" }
+# brainlib lives in the public-peppy-libs repository, pinned to a commit.
+brainlib = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brainlib", rev = "6c15336783d9d45bde360475c5a830f7fca399b7" }

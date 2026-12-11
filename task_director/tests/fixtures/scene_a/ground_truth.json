@@ -1,0 +1,156 @@
+{
+ "objects": {
+  "frame": "world",
+  "timestamp": "1970-01-01T01:41:56.550000329Z",
+  "objects": [
+   {
+    "object_id": "obj_34b2ce658ab9",
+    "name": "apple",
+    "asset_id": "object/polyhaven_food_apple_01",
+    "category": "produce",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.2,
+    "scale": 1.0,
+    "position": [
+     1.120148204031339,
+     -0.12016736735118198,
+     0.7995620738835857
+    ],
+    "orientation": [
+     -0.0081705358835637,
+     -0.008592250752365433,
+     5.7988066153313866e-05,
+     0.9999297036330946
+    ]
+   },
+   {
+    "object_id": "obj_39169991f4c0",
+    "name": "plate",
+    "asset_id": "object/ycb_plate",
+    "category": "kitchen",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.3,
+    "scale": 1.0,
+    "position": [
+     1.1799999867488546,
+     0.13999998836899283,
+     0.7995216508221208
+    ],
+    "orientation": [
+     -1.871020585011773e-06,
+     1.8177463683786543e-06,
+     9.879664586431858e-09,
+     0.9999999999965969
+    ]
+   },
+   {
+    "object_id": "obj_5b101b0609f7",
+    "name": "cube",
+    "asset_id": "object/cube",
+    "category": "primitives",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.05,
+    "scale": 1.0,
+    "position": [
+     1.2370493577608541,
+     -0.05454949388537677,
+     0.824449485391588
+    ],
+    "orientation": [
+     4.1205840048375584e-05,
+     -0.00023609987213720523,
+     0.057858239430893174,
+     0.9983247801636932
+    ]
+   },
+   {
+    "object_id": "obj_816ec9242b0c",
+    "name": "table",
+    "asset_id": "object/polyhaven_wooden_table_02",
+    "category": "tables and desks",
+    "source": "spawned",
+    "physics": "static",
+    "mass": 18.0,
+    "scale": 1.0,
+    "position": [
+     1.5,
+     0.0,
+     0.0
+    ],
+    "orientation": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   },
+   {
+    "object_id": "obj_a165c9e2e80d",
+    "name": "alpha_riser",
+    "asset_id": "",
+    "category": "fixtures",
+    "source": "riser",
+    "physics": "static",
+    "mass": 11.956079999999998,
+    "scale": 1.0,
+    "position": [
+     0.842749998925914,
+     2.5032267925162444e-11,
+     0.0
+    ],
+    "orientation": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   },
+   {
+    "object_id": "obj_e47823ee84ea",
+    "name": "can",
+    "asset_id": "object/ycb_tomato_soup_can",
+    "category": "pantry",
+    "source": "spawned",
+    "physics": "dynamic",
+    "mass": 0.349,
+    "scale": 1.0,
+    "position": [
+     1.060000413549666,
+     0.02000022137288759,
+     0.7993928905356972
+    ],
+    "orientation": [
+     -0.00043529671311084983,
+     0.0017866494959445367,
+     0.2474035441146341,
+     0.9689107826626082
+    ]
+   }
+  ]
+ },
+ "robots": {
+  "frame": "world",
+  "timestamp": "1970-01-01T01:41:56.560000329Z",
+  "robots": [
+   {
+    "robot": "alpha",
+    "model": "openarm_v2",
+    "position": [
+     0.8977499999999999,
+     0.0,
+     0.4699977226876051
+    ],
+    "orientation": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ],
+    "attached": true
+   }
+  ]
+ }
+}

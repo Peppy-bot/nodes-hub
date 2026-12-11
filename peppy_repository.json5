@@ -171,6 +171,11 @@
         path: "so101/leader/peppy.json5"
       }
     },
+    task_director: {
+      v1: {
+        path: "task_director/peppy.json5"
+      }
+    },
     transform_server: {
       v1: {
         path: "transform_server/peppy.json5"
