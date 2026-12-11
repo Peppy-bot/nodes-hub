@@ -16,6 +16,7 @@ from functools import lru_cache
 
 import cv2
 import numpy as np
+from control_core_py.drive_link import FLEET_HOLD_CAUSES
 
 from xr_commander import motor_health
 from xr_commander.alerts import ActiveAlerts, Alert
@@ -306,10 +307,7 @@ _BASE_LABEL = "BASE"
 
 # Why the base does not follow, by each follow_state other than following.
 _HOLD_TEXTS = {
-    FollowState.FLEET_HOLD: (
-        "the stack is halted, or the base's node has no fleet listing: peppy fleet"
-        " list tells which"
-    ),
+    FollowState.FLEET_HOLD: FLEET_HOLD_CAUSES,
     FollowState.BASE_SILENCE: (
         "the base's motion sensing is silent: it rests until it reports and"
         " 0.5 s pass with no setpoint"

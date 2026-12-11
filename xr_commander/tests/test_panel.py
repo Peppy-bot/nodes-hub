@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 import pytest
+from control_core_py.drive_link import FLEET_HOLD_CAUSES
 from peppygen.consumed_topics.alerts import alerts as alerts_topic
 
 from tests.helpers import (
@@ -870,8 +871,7 @@ BASE_ROWS = {
     ),
     4: (
         {"report": holding(FollowState.FLEET_HOLD)},
-        "the stack is halted, or the base's node has no fleet listing: peppy fleet list"
-        " tells which",
+        FLEET_HOLD_CAUSES,
         panel._WAITING,
     ),
     5: (
@@ -919,10 +919,7 @@ def test_each_hold_of_the_base_says_why():
         if follow_state is not FollowState.FOLLOWING
     }
     assert texts == {
-        FollowState.FLEET_HOLD: (
-            "the stack is halted, or the base's node has no fleet listing: peppy fleet"
-            " list tells which"
-        ),
+        FollowState.FLEET_HOLD: FLEET_HOLD_CAUSES,
         FollowState.BASE_MODE: (
             "base damped, no velocity: release its hold, such as its e-stop"
         ),
