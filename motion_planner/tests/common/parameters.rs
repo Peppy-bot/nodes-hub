@@ -1,6 +1,6 @@
 //! The parameters the OpenArm v2 launchers give the planner, as their motion_planner
-//! fragment sets them, and the default of the one they leave out. The harness tests reach this file as `common::parameters`, and the
-//! node's own tests as `config::launched`.
+//! fragment sets them, and the defaults of those they leave out. The harness tests reach
+//! this file as `common::parameters`, and the node's own tests as `config::launched`.
 
 use peppygen::Parameters;
 
@@ -24,6 +24,7 @@ pub fn parameters() -> Parameters {
         padding_offset_m: 0.04,
         padding_scale: 1.0,
         planning_attempts: 1,
+        shadow_threshold_m: 0.04,
         start_tolerance_rad: 0.05,
         voxel_size_m: 0.02,
     }
