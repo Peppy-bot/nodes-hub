@@ -5,8 +5,8 @@
 //! the journal; the director writes each command. A
 //! replay rebuilds the plan from the journal and drives the engine again on
 //! a clock of its own, with each call answered as the journal says, and
-//! compares the decisions of each lane: the calls it sends and the events it
-//! gives.
+//! compares the decisions of each lane: the calls it sends, the halt checks
+//! it asks and the events it gives.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -386,17 +386,19 @@ pub struct Outcome {
     pub difference: String,
 }
 
-/// The decisions of a run, in order: the calls of each role, and the
-/// events of each role and of the run (the empty role).
+/// The decisions of a run, in order: the calls and the halt checks of each
+/// role, and the events of each role and of the run (the empty role).
 type Decisions = BTreeMap<(String, Stream), Vec<Decision>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Stream {
     Calls,
+    HaltChecks,
     Events,
 }
 
-/// A decision of a lane: a call it sent, or an event it gave.
+/// A decision of a lane: a call it sent, a halt check it asked after a goal
+/// that another client cancelled, or an event it gave.
 #[derive(Clone, Debug, PartialEq)]
 enum Decision {
     Call {
@@ -405,6 +407,7 @@ enum Decision {
         instance: String,
         request: Json,
     },
+    HaltCheck,
     Event {
         kind: String,
         step: String,
@@ -432,6 +435,7 @@ impl std::fmt::Display for Decision {
                 instance,
                 request,
             } => write!(f, "call {contract}.{member} on {instance} with {request}"),
+            Decision::HaltCheck => write!(f, "halt check"),
             Decision::Event {
                 kind,
                 step,
@@ -572,6 +576,11 @@ impl Recording {
                 }
                 journal::HALT_CHECK => {
                     let check: HaltCheckRecord = body(record)?;
+                    recording
+                        .decisions
+                        .entry((check.role.clone(), Stream::HaltChecks))
+                        .or_default()
+                        .push(Decision::HaltCheck);
                     recording
                         .halt_checks
                         .entry(check.role)
@@ -774,13 +783,18 @@ impl Host for ReplayHost {
     fn joined(&self, _name: &Name, _nth: u64, _join: &Join) {}
 
     /// The next recorded answer of the halt check of the role of `target`,
-    /// at the run time it came; a check with no record reads as not halted.
+    /// at the run time it came. Each check is a decision of its lane, so a
+    /// check that the journal holds no record of makes the replay differ
+    /// from the run; that check gets no answer, which reads as not halted,
+    /// as the host's checks read.
     async fn stack_halted(&self, target: &Target) -> bool {
+        let role = target.role.to_string();
+        self.decide(&role, Stream::HaltChecks, Decision::HaltCheck);
         let answer = self
             .halt_checks
             .lock()
             .expect("no replay panics")
-            .get_mut(target.role.as_str())
+            .get_mut(&role)
             .and_then(VecDeque::pop_front);
         let Some((at, halted)) = answer else {
             return false;
@@ -986,6 +1000,7 @@ fn compare(
         let lane = match (role.is_empty(), stream) {
             (true, _) => "the run".to_owned(),
             (false, Stream::Calls) => format!("the calls of {role}"),
+            (false, Stream::HaltChecks) => format!("the halt checks of {role}"),
             (false, Stream::Events) => format!("the events of {role}"),
         };
         let compared = match interrupted {
@@ -1425,12 +1440,11 @@ mod tests {
         assert!(outcome.same, "{outcome:#?}");
     }
 
-    /// A journal with no answer of the halt check, as a director with no
-    /// halt check wrote it, replays a goal that another client cancelled as
-    /// that director decided: the step fails `stopped` and the safe state
-    /// runs.
+    /// A journal that holds no record of a halt check that its run asked
+    /// after a goal that another client cancelled replays to a difference at
+    /// that check.
     #[tokio::test(start_paused = true)]
-    async fn a_journal_with_no_halt_check_replays_a_cancel_as_not_halted() {
+    async fn a_journal_missing_its_halt_check_differs_at_the_check() {
         let scripted = ScriptedHost::new()
             .answer("find", vec![Answer::now(found())])
             .answer(
@@ -1447,9 +1461,21 @@ mod tests {
         .await;
         let checks = r#""type":"halt_check""#;
         assert!(journal.contains(checks), "{journal}");
-        assert!(journal.contains(r#""member":"home""#), "{journal}");
+        assert!(
+            replay(&journal).unwrap().same,
+            "the whole journal replays the same"
+        );
         let outcome = replay(&without_lines(&journal, |line| line.contains(checks))).unwrap();
-        assert!(outcome.same, "{outcome:#?}");
+        assert!(!outcome.same, "{outcome:#?}");
+        let difference: Json = serde_json::from_str(&outcome.difference).unwrap();
+        assert_eq!(difference["journal"], "nothing", "{outcome:#?}");
+        assert_eq!(difference["replay"], "halt check", "{outcome:#?}");
+        assert!(
+            difference["at"]
+                .as_str()
+                .is_some_and(|at| at.starts_with("the halt checks of ")),
+            "{outcome:#?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

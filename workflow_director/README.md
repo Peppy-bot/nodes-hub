@@ -219,7 +219,8 @@ the stack is halted, ends the run `halted` the same way, in a step, in a
 `safe_state` and in the reset. So does a goal that another client cancelled
 while `fleet.check_move` answers that the stack is halted: the fleet hold of
 a backbone cancels each goal in flight when the stack halts. The journal
-keeps each such answer, so a replay decides as the run did.
+keeps each such answer, so a replay decides as the run did, and a replay of
+a journal that holds no record of such a check differs at that check.
 
 An incident of an attended run suspends its lane: the lane runs its safe
 state, the lease of its robot opens for a take-over, and `resume` closes it,
