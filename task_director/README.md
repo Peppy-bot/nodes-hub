@@ -43,8 +43,12 @@ and a halt or an abort reaches the node as a cancel of its goal.
   `max_wall_s` among them (checked between rounds), ends with a verdict whose
   reason names the budget.
 - Action `abort`: stops the running task, whoever started it, as a cancel
-  does (its run fails `task_stopped`), and completes once the robot is at
-  rest, naming the task; with no task running it succeeds and names none.
+  does (its run fails `task_stopped`), and completes once the task has
+  ended, naming the task. It answers success false, naming what failed
+  (`robot.stop` not answered, the arms not seen still), when the stop did
+  not bring the robot to rest. A task already ending with its own verdict
+  keeps it, and the abort names no task; with no task running it succeeds
+  and names none.
 - Service `get_state`: the running task's id, its words and how long it has
   run, and the model provider (`anthropic`, `openai_compatible`, or empty).
 

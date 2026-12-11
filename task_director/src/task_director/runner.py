@@ -262,6 +262,9 @@ class TaskRun:
         # Whether the caller of the task stopped it (a cancel of its goal),
         # rather than an abort, its wall time or the end of the director.
         self.stopped_by_caller = False
+        # Why a stop did not bring the robot to rest (the arms not seen
+        # still), or None.
+        self.rest_failure: str | None = None
         self.brain_backend_withheld = spec.options.brain_backend_withheld()
         self.director_usage = Usage()
         self.vlm_usage = Usage()
@@ -331,7 +334,9 @@ class TaskRun:
         worker's end, which can take seconds (a shutdown has only its
         grace); the cancel already blocks every new operation but a stop.
         Before the gateway opened nothing goes to the robot: the task has not
-        moved it."""
+        moved it. Unless the arms are seen still at the end, `rest_failure`
+        says what failed."""
+        problems: list[str] = []
         try:
             self.cancel_event.set()
             gateway = self._gateway
@@ -343,16 +348,22 @@ class TaskRun:
                     await gateway.stop_robot(reason)
                 except RobotError as error:
                     self.events.emit("stop_robot_failed", outcome=error.outcome, failure_kind=error.failure_kind, message=error.message)
+                    problems.append(f"robot.stop was not answered ({error.message})")
             if self._worker is not None:
                 await self._worker.interrupt(reason)
             if held:
                 try:
                     state = await gateway.reconcile()
                     self.events.emit("stopped", arms_still=True, state_timestamp=state.get("timestamp"))
+                    problems = []
                 except RobotError as error:
                     self.events.emit("stopped", arms_still=False, message=error.message)
+                    problems.append(f"the arms were not seen still ({error.message})")
+                    self.rest_failure = "; ".join(problems)
         except Exception as error:
             self.events.emit("stop_error", message=f"{type(error).__name__}: {error}")
+            problems.append(f"the stop failed ({type(error).__name__}: {error})")
+            self.rest_failure = "; ".join(problems)
 
     async def wait(self) -> dict:
         await self._done.wait()
@@ -792,6 +803,7 @@ class TaskRun:
             "summary": summary,
             "evidence": director.evidence if director else "",
             "stopped_by_caller": self.stopped_by_caller if self.stop_reason is not None else None,
+            "rest_failure": self.rest_failure,
             "started_at": self.started_at,
             "ended_at": now_iso(),
             "wall_s": round(wall_s, 3),

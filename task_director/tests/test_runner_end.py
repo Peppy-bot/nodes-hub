@@ -179,3 +179,24 @@ async def test_motion_locked_at_the_end_stops_the_robot_before_the_task_ends(tmp
     kinds = kinds_of(run)
     assert kinds.index("stopped") < kinds.index("task_end")
     assert event(run, "stopped")["arms_still"] is False
+
+
+class RestlessGateway(FakeGateway):
+    """A robot whose stop goes unanswered and whose arms do not settle."""
+
+    async def stop_robot(self, reason=""):
+        raise RobotError("robot.stop", "unavailable", "unreachable", "the backbone does not answer")
+
+    async def reconcile(self):
+        raise RobotError("reconcile", FAILED, "not_still", "the arms did not hold still")
+
+
+async def test_a_stop_that_does_not_bring_the_robot_to_rest_says_what_failed(tmp_path):
+    run, _, _ = make_run(tmp_path, ["wait"], gateway=RestlessGateway())
+    task = asyncio.create_task(run.run())
+    while not run.cells:
+        await asyncio.sleep(0.01)
+    await run.stop("aborted")
+    result = await task
+    assert run.rest_failure == "robot.stop was not answered (the backbone does not answer); the arms were not seen still (the arms did not hold still)"
+    assert result["rest_failure"] == run.rest_failure

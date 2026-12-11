@@ -300,7 +300,9 @@ class TaskService:
 
     async def abort(self, ctx: Any) -> None:
         """Stop the running task (its run fails task_stopped) and complete
-        once it ended."""
+        once it ended: success false when the stop did not bring the robot
+        to rest. A task that was already ending with its own verdict keeps
+        it, and the abort names no task."""
         run = self.running()
         if run is None:
             await ctx.complete(success=True, message="no task was running", aborted_task="")
@@ -308,12 +310,19 @@ class TaskService:
         reason = (ctx.request().data.reason or "").strip()
         try:
             await run.stop(f"aborted: {reason}" if reason else "aborted", by_caller=False)
-            await run.wait()
+            result = await run.wait()
         except Exception as error:
             log.exception("the abort of task %s failed", run.task_id)
             await ctx.complete(success=False, message=f"the abort failed: {type(error).__name__}: {error}", aborted_task=run.task_id)
             return
-        await ctx.complete(success=True, message=f"task {run.task_id} stopped; the robot is at rest", aborted_task=run.task_id)
+        if run.stop_reason is None:
+            message = f"task {run.task_id} ended on its own ({result['outcome']}) before the abort could stop it"
+            await ctx.complete(success=True, message=message, aborted_task="")
+        elif run.rest_failure is not None:
+            message = f"task {run.task_id} stopped, but the robot was not brought to rest: {run.rest_failure}"
+            await ctx.complete(success=False, message=message, aborted_task=run.task_id)
+        else:
+            await ctx.complete(success=True, message=f"task {run.task_id} stopped; the robot is at rest", aborted_task=run.task_id)
 
     # --- get_state -------------------------------------------------------------
 

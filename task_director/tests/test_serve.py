@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 from peppygen.exposed_actions.task_director import run as run_action
 
+from brainlib.errors import FAILED, RobotError
 from fakes import FakeGateway, FakeProvider, Scripted, opener
 from task_director import serve as serve_module
 from task_director.model import NO_PROVIDER
@@ -238,6 +239,65 @@ async def test_an_abort_fails_the_run_task_stopped_and_completes_once_it_ended(t
     idle = Ctx(SimpleNamespace(reason=""))
     await built.abort(idle)
     assert idle.ended == ("completed", {"success": True, "message": "no task was running", "aborted_task": ""})
+
+
+class RestlessGateway(FakeGateway):
+    """A robot whose stop goes unanswered and whose arms do not settle."""
+
+    async def stop_robot(self, reason=""):
+        raise RobotError("robot.stop", "unavailable", "unreachable", "the backbone does not answer")
+
+    async def reconcile(self):
+        raise RobotError("reconcile", FAILED, "not_still", "the arms did not hold still")
+
+
+async def test_an_abort_that_does_not_bring_the_robot_to_rest_fails_naming_why(tmp_path) -> None:
+    built, _ = service(tmp_path, ["wait"], gateway=RestlessGateway())
+    ctx, running = await running_goal(built)
+    task_id = ctx.feedback[0]["task"]
+    abort = Ctx(SimpleNamespace(reason="the operator pressed stop"))
+    await built.abort(abort)
+    await running
+    kind, fields = abort.ended
+    assert (kind, fields["success"], fields["aborted_task"]) == ("completed", False, task_id)
+    assert fields["message"] == (
+        f"task {task_id} stopped, but the robot was not brought to rest: "
+        "robot.stop was not answered (the backbone does not answer); the arms were not seen still (the arms did not hold still)"
+    )
+    assert ctx.ended[:2] == ("failed", "task_stopped")
+
+
+class SlowCloseGateway(FakeGateway):
+    """A gateway whose close waits for `gate`: the task is ending meanwhile."""
+
+    def __init__(self):
+        super().__init__()
+        self.closing = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def close(self):
+        self.closing.set()
+        await self.gate.wait()
+        await super().close()
+
+
+async def test_an_abort_while_the_task_ends_on_its_own_names_no_task(tmp_path) -> None:
+    gateway = SlowCloseGateway()
+    built, _ = service(tmp_path, gateway=gateway)
+    ctx = Ctx(goal())
+    running = asyncio.create_task(built.serve_goal(ctx))
+    await gateway.closing.wait()
+    abort = Ctx(SimpleNamespace(reason="late"))
+    aborting = asyncio.create_task(built.abort(abort))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not aborting.done()
+    gateway.gate.set()
+    await aborting
+    await running
+    task_id = ctx.feedback[0]["task"]
+    assert abort.ended == ("completed", {"success": True, "message": f"task {task_id} ended on its own (success) before the abort could stop it", "aborted_task": ""})
+    assert ctx.ended[0] == "completed" and ctx.ended[1]["outcome"] == "success"
 
 
 async def test_get_state_gives_the_running_task_and_the_provider(tmp_path) -> None:
