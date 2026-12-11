@@ -3,7 +3,7 @@
 `RobotGateway` exposes the allowlisted operations of the README's table for
 the one robot it was made for. Every operation validates its arguments, is
 admitted against the task's control state (stopping, motion lock, action
-budget), runs through the native port of the robot (`robot.RobotPort`), which
+budget), runs through the port of the robot (`robot.RobotPort`), which
 calls the members of the robot's contracts, is recorded in the task's event
 log and counted in its metrics, and either returns plain values or raises a
 `RobotError` that keeps the robot's own outcome.

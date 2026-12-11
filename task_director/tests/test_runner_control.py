@@ -4,7 +4,7 @@ reconciliation raises, and a cell that ends with the gateway's motion locked."""
 import asyncio
 
 from brainlib.errors import FAILED, RobotError
-from fakes import FakeFleet, opener
+from fakes import opener
 from task_director.runner import TaskRun, TaskSpec
 from task_director.sandbox.host import CELL_TIMEOUT, CellResult
 
@@ -71,10 +71,9 @@ def timed_out_cell() -> CellResult:
 
 
 def make_run(tmp_path, gateway, worker=None) -> TaskRun:
-    run = TaskRun(TaskSpec(task="move the cup", robot="alpha"), runs_root=tmp_path, fleet=FakeFleet(), provider=None, open_gateway=opener(gateway))
+    run = TaskRun(TaskSpec(task="move the cup", robot="alpha"), runs_root=tmp_path, provider=None, open_gateway=opener(gateway))
     run._gateway = gateway
     run._worker = worker
-    run._lease_held = True
     return run
 
 

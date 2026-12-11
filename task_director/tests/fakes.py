@@ -1,6 +1,6 @@
-"""Fakes that the runner and service tests share: the fleet, the model
-provider, a scripted model and a robot gateway that serves the recorded
-scene_a frames."""
+"""Fakes that the runner and service tests share: the model provider, a
+scripted model and a robot gateway that serves the recorded scene_a
+frames."""
 
 from __future__ import annotations
 
@@ -9,51 +9,10 @@ import sys
 from pathlib import Path
 
 from brainlib.errors import RobotError
-from task_director.fleet import Refused
 from task_director.model import ModelTurn, ToolCall, Usage
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fixtures.load import load_frame, load_meta  # noqa: E402
-
-
-class FakeFleet:
-    """The leases of the daemon, as `Fleet` gives them to a task."""
-
-    def __init__(self):
-        self.calls: list[tuple] = []
-        self.held: dict[str, str] = {}
-        # robot -> (kind, message) of the refusal of a take.
-        self.refusals: dict[str, tuple[str, str]] = {}
-        self.watches: list[tuple[str, str, object]] = []
-
-    async def take(self, robot: str, name: str) -> None:
-        self.calls.append(("take", robot, name))
-        if robot in self.refusals:
-            raise Refused(*self.refusals[robot])
-        self.held[robot] = name
-
-    async def release(self, robot: str) -> tuple[bool, str]:
-        self.calls.append(("release", robot))
-        if self.held.pop(robot, None) is None:
-            return False, f"not_leased: the node holds no lease of robot {robot}"
-        return True, ""
-
-    def watch(self, robot, lease_name, on_lost):
-        entry = (robot, lease_name, on_lost)
-        self.watches.append(entry)
-
-        def unwatch():
-            if entry in self.watches:
-                self.watches.remove(entry)
-
-        return unwatch
-
-    def end(self, robot: str, reason: str) -> None:
-        """The lease of `robot` ends under the node."""
-        self.held.pop(robot, None)
-        for watched, _, on_lost in list(self.watches):
-            if watched == robot:
-                on_lost(reason)
 
 
 class Scripted:

@@ -1,7 +1,10 @@
-// task_director runs natural-language tasks on the robots of the stack. It
-// finds the robots and their pinned contracts in the fleet listing of the
-// daemon (robot_leases) and calls the members of those contracts natively,
-// through the codec API, so it needs no launcher link to a robot.
+// task_director runs a task given in words on the robot it is launched
+// beside, one copy per robot, as vlm_router_brain is. It calls the robot's
+// contracts through the slots below, which the launcher binds to the
+// robot's own instances. It takes no lease: run has the mark moves_robot,
+// so its caller (workflow_director, an MCP server, `peppy node call`) checks
+// the move under its own lease, and a halt or an abort reaches the node as a
+// cancel of its goal.
 //
 // The model credentials come from the node's environment, never from a
 // parameter, and the node logs none of them and gives none to its worker:
@@ -17,60 +20,119 @@
     name: "task_director",
     tag: "v1",
     description: [
-      "The task director: it runs a task given in words on one robot of the stack, in a closed loop. It observes the surroundings of the robot through the robot's own sensors, has a model write Python code as policy, runs that code in an isolated worker process that reaches the robot only through the director, checks the result from fresh observations, and reports a verified outcome.",
-      "It calls the members of the robot's contracts natively, through the codec API of peppy, and finds the robots in the fleet listing. A task holds the closed lease of its robot from before its first motion to its end, and the director asks the daemon before each call that moves the robot. It keeps the record of each task (events, images, session and result) on the disk of its machine, in the directory that runs_root names.",
-      "It needs the API key of a model provider in its environment: ANTHROPIC_API_KEY, or else OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY for an OpenAI-compatible API.",
+      "The task director: it runs a task given in words on its robot, in a closed loop. It observes the surroundings of the robot through the robot's own sensors, has a model write Python code as policy, runs that code in an isolated worker process that reaches the robot only through the director, checks the result from fresh observations, and reports a verified outcome.",
+      "One copy serves one robot and calls that robot's contracts, one task at a time. It keeps the record of each task (events, images, session and result) on the disk of its machine, in the directory that runs_root names.",
+      "It needs the API key of a model provider in its environment: ANTHROPIC_API_KEY, or else OPENAI_COMPATIBLE_API_BASE and OPENAI_COMPATIBLE_API_KEY for an OpenAI-compatible API. Without Landlock in the kernel it refuses each task, unless require_landlock is false.",
     ],
     implements: [
-      { name: "task_director", tag: "v1", link_id: "director" },
+      { name: "task_director", tag: "v1", link_id: "task_director" },
     ],
     depends_on: {
-      daemon: [
-        // The fleet listing, the pinned contract documents, the robot leases
-        // and the move check of the daemon.
-        { name: "robot_leases", tag: "v1", link_id: "fleet" },
+      contracts: [
+        // The arm and gripper moves, and the check of a straight-line move.
+        { name: "limb_motion", tag: "v1", link_id: "limb_motion" },
+        // The arms, joints and grippers of the robot, and their measured state.
+        { name: "limb_state", tag: "v1", link_id: "limb_state" },
+        // The working and the rest posture of the arms.
+        { name: "postures", tag: "v1", link_id: "postures" },
+        // The stop of every move in flight, at the end of a cancelled task.
+        { name: "robot_stop", tag: "v1", link_id: "robot_stop" },
+        // The robot frame and the frame and carrier of each camera.
+        { name: "sensor_mounts", tag: "v1", link_id: "sensor_mounts" },
+        // Where a frame stood in another at a time: a camera at its capture.
+        { name: "transform_lookup", tag: "v1", link_id: "transform_lookup" },
+        // The park pose of the arms.
+        { name: "robot_guide", tag: "v1", link_id: "robot_guide" },
+        // The reach of the arms over a surface, and the check of points.
+        { name: "workspace", tag: "v1", link_id: "workspace" },
+        // The name of the robot's model, for the prompt. Optional: without
+        // it the model is left unnamed.
+        { name: "robot_identity", tag: "v1", link_id: "robot_identity", cardinality: "zero_or_one" },
+        // The collision readout in the robot's state. Optional: without it
+        // the state gives none.
+        { name: "collision_status", tag: "v1", link_id: "collision_status", cardinality: "zero_or_one" },
+        // The planned moves and the planning scene. Optional for the
+        // launcher, but each task reads the arms from it: without it a task
+        // fails at its start, naming the slot.
+        { name: "motion_planning", tag: "v1", link_id: "motion_planning", cardinality: "zero_or_one" },
+        // The cameras, each named by the instance id it runs under (chest,
+        // wrist_left, ...), as sensor_mounts names it: the colour cameras,
+        // the RGB-D cameras, and the geometry of each.
+        { name: "rgb_camera", tag: "v1", link_id: "color_cameras", cardinality: "zero_or_more" },
+        { name: "rgbd_camera", tag: "v1", link_id: "rgbd_cameras", cardinality: "zero_or_more" },
+        { name: "camera_geometry", tag: "v1", link_id: "camera_geometry", cardinality: "zero_or_more" },
+        // The robot's brain, vlm_router_brain, which a task may call as
+        // brain.*. Optional: without them each brain.* call is refused,
+        // naming the contract, and the prompt leaves the brain out.
+        { name: "item_perception", tag: "v1", link_id: "item_perception", cardinality: "zero_or_one" },
+        { name: "item_manipulation", tag: "v1", link_id: "item_manipulation", cardinality: "zero_or_one" },
+        { name: "brain_model", tag: "v1", link_id: "brain_model", cardinality: "zero_or_one" },
       ],
     },
   },
   interfaces: {
-    services: {
-      exposes: [
-        { link_id: "director", name: "tasks" },
-        { link_id: "director", name: "status" },
-        { link_id: "director", name: "stop" },
-      ],
-      consumes: [
-        // The robots, their instances and the pins of their contracts.
-        { link_id: "fleet", name: "list" },
-        // The pinned documents of the contracts that a task calls.
-        { link_id: "fleet", name: "contract" },
-        // The lease of the robot of a task, and its release.
-        { link_id: "fleet", name: "take" },
-        { link_id: "fleet", name: "release" },
-        // Asked before each call of a member with the mark moves_robot.
-        { link_id: "fleet", name: "check_move" },
-      ],
-    },
     actions: {
       exposes: [
-        { link_id: "director", name: "run" },
+        { link_id: "task_director", name: "run" },
+        { link_id: "task_director", name: "abort" },
       ],
       consumes: [
-        // The latest fleet listing, and the halts of the stack.
-        { link_id: "fleet", name: "changes" },
-        // The goal during which the node holds leases, for the node's life.
-        { link_id: "fleet", name: "lease" },
+        { link_id: "limb_motion", name: "move_arm" },
+        { link_id: "limb_motion", name: "move_arm_joints" },
+        { link_id: "limb_motion", name: "move_gripper" },
+        { link_id: "limb_motion", name: "execute_joint_path" },
+        { link_id: "postures", name: "move_to_ready" },
+        { link_id: "postures", name: "move_to_home" },
+        { link_id: "motion_planning", name: "plan_joint_path" },
+        { link_id: "motion_planning", name: "plan_cartesian_path" },
+        { link_id: "item_perception", name: "scan_items" },
+        { link_id: "item_perception", name: "identify_item" },
+        { link_id: "item_manipulation", name: "grab_item" },
+        { link_id: "item_manipulation", name: "place_item" },
+        { link_id: "item_manipulation", name: "drop_item" },
+        { link_id: "item_manipulation", name: "abort" },
       ],
     },
-  },
-  framework: {
-    // The node exits when its lease goal ends, so that a new process holds
-    // leases again under a new lease goal.
-    restart: "on_failure",
+    services: {
+      exposes: [
+        { link_id: "task_director", name: "get_state" },
+      ],
+      consumes: [
+        { link_id: "limb_motion", name: "check_arm_move" },
+        { link_id: "limb_state", name: "get_limb_names" },
+        { link_id: "robot_stop", name: "stop" },
+        { link_id: "sensor_mounts", name: "describe_sensors" },
+        { link_id: "transform_lookup", name: "lookup_transform" },
+        { link_id: "robot_guide", name: "get_guide" },
+        { link_id: "workspace", name: "describe_workspace" },
+        { link_id: "workspace", name: "check_positions" },
+        { link_id: "robot_identity", name: "get_identity" },
+        { link_id: "motion_planning", name: "check_joint_path" },
+        { link_id: "motion_planning", name: "describe_arms" },
+        { link_id: "motion_planning", name: "get_planning_scene" },
+        { link_id: "motion_planning", name: "apply_collision_objects" },
+        { link_id: "motion_planning", name: "apply_attached_collision_object" },
+        { link_id: "motion_planning", name: "set_allowed_collision" },
+        { link_id: "motion_planning", name: "clear_occupancy_map" },
+        { link_id: "rgbd_cameras", name: "depth_stream_info" },
+        { link_id: "camera_geometry", name: "get_color_intrinsics" },
+        { link_id: "camera_geometry", name: "get_depth_intrinsics" },
+        { link_id: "item_manipulation", name: "get_state" },
+        { link_id: "brain_model", name: "forget" },
+      ],
+    },
+    topics: {
+      consumes: [
+        { link_id: "limb_state", name: "limb_states" },
+        { link_id: "collision_status", name: "collision_status" },
+        { link_id: "color_cameras", name: "video_stream" },
+        { link_id: "rgbd_cameras", name: "video_stream" },
+        { link_id: "rgbd_cameras", name: "depth_stream" },
+      ],
+    },
   },
   execution: {
     language: "python",
-    codec_api: true,
     // The models run at their providers: the container needs the network.
     container: {
       def_file: "apptainer.def",
@@ -83,14 +145,21 @@
     setup_timeout_secs: 60,
     parameters: {
       // Absolute host directory of the task records, one directory per task
-      // named by its id, bind-mounted same-path above. Not a top-level system directory
-      // (peppy refuses those as mount sources).
+      // named by its id, bind-mounted same-path above. Not a top-level
+      // system directory (peppy refuses those as mount sources).
       runs_root: "string",
       // The model that writes the code of a task, and the model that answers
       // the questions of the code about camera pictures. A task's options
       // can name others.
       model: { $type: "string", $default: "claude-opus-5-5" },
       vlm_model: { $type: "string", $default: "claude-sonnet-5-5" },
+      // Whether the worker that runs a task's code must be confined by
+      // Landlock (no file outside its allowlist, no TCP). True refuses each
+      // task with task_refused on a kernel without Landlock, before any
+      // motion; false runs the worker with seccomp and rlimits alone there.
+      // Keep it true wherever the node's environment holds provider keys
+      // that other code must not read, as in a cluster session pod.
+      require_landlock: { $type: "bool", $default: true },
     },
   },
 }

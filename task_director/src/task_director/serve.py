@@ -1,14 +1,22 @@
-"""The members of task_director:v1: the action `run` and the services
-`tasks`, `status` and `stop`.
+"""The members of task_director:v1: the actions `run` and `abort` and the
+service `get_state`.
 
 `TaskService` admits each goal of `run` (an invalid request is refused
-`rejected`), runs one `TaskRun` for it, one task at a time on a robot, gives
-the events of the task as feedback (and a `progress` at least every
-`PROGRESS_S` of wall time), and ends the goal with the record of the result:
-completed for a verdict, cancelled when its caller stopped it, failed
-`task_refused`, `task_stopped` or `task_error` otherwise. Each goal ends with
-the feedback `task_ends`. A cancel of the goal, or the loss of its sender,
-stops the task as the `stop` service does.
+`rejected`), runs one `TaskRun` for it, one task at a time (a goal that
+arrives while a task runs fails `task_refused`), gives the events of the task
+as feedback (and a `progress` at least every `PROGRESS_S` of wall time), and
+ends the goal with the record of the result: completed for the verdict
+success, failed with the kind of any other verdict (`task_partial`,
+`task_failed`, `task_infeasible`, `task_uncertain`), cancelled when its
+caller cancelled it or its sender went away, and failed `task_refused`,
+`task_stopped` (an abort, the wall-time watchdog, the shutdown) or
+`task_error` otherwise. Each goal ends with the feedback `task_ends`, whose
+details hold the record.
+
+The feedback's `activity` is one sentence for the person who looks at the
+robot: a first one at `task_starts`, then the last sentence the task
+reported (a cell's `progress(...)`), and the reason of the stop from
+`stopping` on, repeated in each message until it changes.
 """
 
 from __future__ import annotations
@@ -16,21 +24,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import time
-from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from peppygen.exposed_actions.director import run as run_action
-from peppygen.exposed_services.director import status as status_service
-from peppygen.exposed_services.director import stop as stop_service
-from peppygen.exposed_services.director import tasks as tasks_service
+from peppygen.exposed_actions.task_director import abort as abort_action
+from peppygen.exposed_actions.task_director import run as run_action
+from peppygen.exposed_services.task_director import get_state as get_state_service
 
-from .director import FINISH_OUTCOMES
-from .fleet import Fleet
 from .model import Provider
 from .runner import TaskOptions, TaskRun, TaskSpec
+from .sandbox import confine
 
 log = logging.getLogger(__name__)
 
@@ -39,9 +43,6 @@ MAX_TASK_CHARS = 2000
 CONTEXT_LINES = 20
 CONTEXT_LINE_CHARS = 1000
 STARTED_BY_CHARS = 40
-ROBOT_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
-# The ended tasks that `tasks` and `status` keep.
-KEEP_ENDED = 50
 PROGRESS_S = 5.0
 SERVICE_RETRY_S = 1.0
 # The feedback event of each event of the run record that the caller sees.
@@ -52,20 +53,28 @@ FEEDBACK_EVENTS = {
     "progress": "report",
     "stop_requested": "stopping",
 }
+# The first activity of a task, while its first cell observes the table, and
+# that of a task refused before it ran.
+FIRST_ACTIVITY = "The robot looks at the table."
+REFUSED_ACTIVITY = "The robot stays still: the task director does not run this task."
 SHUTDOWN_REASON = "the director shuts down"
+# The kind of the failure of each verdict other than success.
+VERDICT_KINDS = {
+    "partial": run_action.FailureKind.TASK_PARTIAL,
+    "failed": run_action.FailureKind.TASK_FAILED,
+    "infeasible": run_action.FailureKind.TASK_INFEASIBLE,
+    "uncertain": run_action.FailureKind.TASK_UNCERTAIN,
+}
 
 
-def goal_spec(data: Any, defaults: dict) -> TaskSpec:
-    """The task of a goal of `run`; raises ValueError for an invalid one.
-    `defaults` are the node's task options (its models)."""
+def goal_spec(data: Any, robot: str, defaults: dict) -> TaskSpec:
+    """The task of a goal of `run` on `robot`; raises ValueError for an
+    invalid one. `defaults` are the node's task options (its models)."""
     task = (data.task or "").strip()
     if not task:
         raise ValueError("the task is empty")
     if len(task) > MAX_TASK_CHARS:
         raise ValueError(f"the task has {len(task)} characters; at most {MAX_TASK_CHARS}")
-    robot = data.robot or ""
-    if not ROBOT_NAME.fullmatch(robot):
-        raise ValueError(f"robot {robot!r} is not a robot name (letters, digits, _ and -)")
     context = list(data.context or [])
     if not all(isinstance(line, str) for line in context):
         raise ValueError("each line of the context must be text")
@@ -96,34 +105,40 @@ def to_json(value: Any) -> str:
     return json.dumps(value, default=str)
 
 
+def stop_activity(reason: str) -> str:
+    return f"The robot stops: {reason.rstrip('.')}."
+
+
 class TaskService:
-    """The tasks of the director in this process."""
+    """The tasks of the director in this process, one at a time."""
 
     def __init__(
         self,
         *,
         runs_root: str | Path,
-        fleet: Fleet,
+        robot: str,
         provider: Provider | None,
         open_gateway: Callable[[TaskRun], Awaitable[Any]],
         defaults: dict,
+        require_landlock: bool = True,
         progress_s: float = PROGRESS_S,
     ):
         self.runs_root = Path(runs_root)
-        self.fleet = fleet
+        self.robot = robot
         self.provider = provider
         self.open_gateway = open_gateway
         self.defaults = dict(defaults)
+        self.require_landlock = require_landlock
         self.progress_s = progress_s
-        # Every task kept, oldest first: the running ones and the last ended ones.
-        self.runs: OrderedDict[str, TaskRun] = OrderedDict()
+        # The task that runs now, if any.
+        self.current: TaskRun | None = None
         self._goals: set[asyncio.Task] = set()
 
     # --- run ---------------------------------------------------------------
 
     def decide(self, request: Any) -> run_action.GoalDecision:
         try:
-            goal_spec(request.data, self.defaults)
+            goal_spec(request.data, self.robot, self.defaults)
         except ValueError as error:
             return run_action.GoalDecision.refuse(run_action.FailureKind.REJECTED, str(error))
         return run_action.GoalDecision.accept()
@@ -139,8 +154,9 @@ class TaskService:
             self._goals.add(goal)
             goal.add_done_callback(self._goals.discard)
 
-    def running_on(self, robot: str) -> TaskRun | None:
-        return next((run for run in self.runs.values() if run.spec.robot == robot and run.result is None), None)
+    def running(self) -> TaskRun | None:
+        run = self.current
+        return run if run is not None and run.result is None else None
 
     async def serve_goal(self, ctx: Any) -> None:
         """Run the task of an accepted goal and end the goal. An unexpected
@@ -162,54 +178,58 @@ class TaskService:
 
     async def _serve_goal(self, ctx: Any, started: list[TaskRun]) -> None:
         try:
-            spec = goal_spec(ctx.request().data, self.defaults)
+            spec = goal_spec(ctx.request().data, self.robot, self.defaults)
         except ValueError as error:
             await ctx.fail(run_action.FailureKind.REJECTED, str(error))
             return
-        busy = self.running_on(spec.robot)
-        run = TaskRun(spec, runs_root=self.runs_root, fleet=self.fleet, provider=self.provider, open_gateway=self.open_gateway)
-        self.runs[run.task_id] = run
-        log.info("task %s on robot %s, started by %s", run.task_id, spec.robot, spec.started_by or "-")
+        busy = self.running()
+        run = TaskRun(spec, runs_root=self.runs_root, provider=self.provider, open_gateway=self.open_gateway, require_landlock=self.require_landlock)
+        log.info("task %s, started by %s", run.task_id, spec.started_by or "-")
         loop = asyncio.get_running_loop()
         events: asyncio.Queue[dict] = asyncio.Queue()
         unsubscribe = run.events.subscribe(lambda event: loop.call_soon_threadsafe(events.put_nowait, event))
         if busy is not None:
-            job = asyncio.create_task(run.refuse(f"task {busy.task_id} of the director runs on robot {spec.robot}"))
+            job = asyncio.create_task(run.refuse(f"task {busy.task_id} runs on robot {self.robot}; abort it first"))
             watcher = None
+            activity = [REFUSED_ACTIVITY]
         else:
+            self.current = run
             job = asyncio.create_task(run.run())
             watcher = asyncio.create_task(self._watch_cancel(ctx, run))
+            refused = self.provider is None or (self.require_landlock and confine.landlock_abi() is None)
+            activity = [REFUSED_ACTIVITY if refused else FIRST_ACTIVITY]
         started.append(run)
         try:
-            await self._follow(ctx, run, job, events)
+            await self._follow(ctx, run, job, events, activity)
         finally:
             unsubscribe()
             if watcher is not None:
                 watcher.cancel()
-            self._forget_ended()
         try:
             result = job.result()
         except Exception as error:
             log.exception("task %s ended with an error", run.task_id)
             await ctx.fail(run_action.FailureKind.TASK_ERROR, f"{type(error).__name__}: {error}")
             return
-        await self._feedback(ctx, run, event="task_ends", message=result["summary"], details=to_json(result))
+        await self._feedback(ctx, run, event="task_ends", activity=activity[0], details=to_json(result))
         await self._end_goal(ctx, run, result)
         log.info("task %s ended: %s", run.task_id, result["outcome"])
 
-    async def _follow(self, ctx: Any, run: TaskRun, job: asyncio.Task, events: asyncio.Queue) -> None:
+    async def _follow(self, ctx: Any, run: TaskRun, job: asyncio.Task, events: asyncio.Queue, activity: list[str]) -> None:
         """Give each event of the task as feedback until the task ends, and a
         progress when no feedback went out for `progress_s`. Most events of a
         task (its robot calls, for one) are no feedback: they do not count as
         feedback that went out, or a cell that keeps calling the robot would
-        leave the goal silent past the progress window of its MCP caller."""
+        leave the goal silent past the progress window of its MCP caller.
+        `activity` holds the sentence of the feedback, which the events
+        `report` and `stopping` change."""
         last = time.monotonic()
         while True:
             getter = asyncio.ensure_future(events.get())
             left = max(0.0, self.progress_s - (time.monotonic() - last))
             done, _ = await asyncio.wait({getter, job}, timeout=left, return_when=asyncio.FIRST_COMPLETED)
             if getter in done:
-                if await self._publish_event(ctx, run, getter.result()):
+                if await self._publish_event(ctx, run, getter.result(), activity):
                     last = time.monotonic()
                 if time.monotonic() - last < self.progress_s:
                     continue
@@ -217,10 +237,10 @@ class TaskService:
                 getter.cancel()
                 if job in done:
                     break
-            await self._feedback(ctx, run, event="progress", message=f"the task is {state_of(run)}", details=to_json(run.session))
+            await self._feedback(ctx, run, event="progress", activity=activity[0], details=to_json(run.session))
             last = time.monotonic()
         while not events.empty():
-            await self._publish_event(ctx, run, events.get_nowait())
+            await self._publish_event(ctx, run, events.get_nowait(), activity)
 
     async def _feedback(self, ctx: Any, run: TaskRun, **fields: Any) -> None:
         """One feedback of the goal; one that does not go out is logged, and
@@ -230,21 +250,19 @@ class TaskService:
         except Exception as error:
             log.warning("task %s: the feedback %s did not go out: %r", run.task_id, fields.get("event"), error)
 
-    async def _publish_event(self, ctx: Any, run: TaskRun, event: dict) -> bool:
+    async def _publish_event(self, ctx: Any, run: TaskRun, event: dict, activity: list[str]) -> bool:
         """Give the event as feedback when it is one; True when it is."""
         name = FEEDBACK_EVENTS.get(event["kind"])
         if name is None:
             return False
-        if name == "task_starts":
-            message = f"task {run.task_id} starts on robot {run.spec.robot}"
-        elif name in ("cell_starts", "cell_ends"):
-            message = str(event.get("label", "cell"))
-        elif name == "report":
-            message = str(event.get("message", ""))
-        else:
-            message = str(event.get("reason", ""))
+        if name == "report":
+            sentence = str(event.get("message", "")).strip()
+            if sentence:
+                activity[0] = sentence
+        elif name == "stopping":
+            activity[0] = stop_activity(str(event.get("reason", "")))
         details = "" if name in ("report", "stopping") else to_json(event)
-        await self._feedback(ctx, run, event=name, message=message, details=details)
+        await self._feedback(ctx, run, event=name, activity=activity[0], details=details)
         return True
 
     async def _watch_cancel(self, ctx: Any, run: TaskRun) -> None:
@@ -254,8 +272,10 @@ class TaskService:
     async def _end_goal(self, ctx: Any, run: TaskRun, result: dict) -> None:
         outcome, reason, summary, text = result["outcome"], result["reason"], result["summary"], to_json(result)
         kinds = run_action.FailureKind
-        if outcome in FINISH_OUTCOMES:
+        if outcome == "success":
             await ctx.complete(task=run.task_id, outcome=outcome, summary=summary, result=text)
+        elif outcome in VERDICT_KINDS:
+            await ctx.fail(VERDICT_KINDS[outcome], f"{summary} (verdict {outcome}: {reason})")
         elif outcome == "cancelled" and run.stopped_by_caller:
             await ctx.complete_cancelled(run.stop_reason or reason, task=run.task_id, outcome="cancelled", summary=summary, result=text)
         elif outcome == "cancelled":
@@ -265,66 +285,69 @@ class TaskService:
         else:
             await ctx.fail(kinds.TASK_ERROR, reason)
 
-    def _forget_ended(self) -> None:
-        ended = [task_id for task_id, run in self.runs.items() if run.result is not None]
-        for task_id in ended[: max(0, len(ended) - KEEP_ENDED)]:
-            del self.runs[task_id]
+    # --- abort ---------------------------------------------------------------
 
-    # --- the services --------------------------------------------------------
+    async def serve_abort(self, node_runner: Any) -> None:
+        """Answer the goals of `abort` until the goal stream closes."""
+        action = await abort_action.ActionHandle.expose(node_runner)
+        while True:
+            ctx = await action.handle_goal_next_request(lambda _request: abort_action.GoalDecision.accept())
+            if ctx is None:
+                return
+            goal = asyncio.create_task(self.abort(ctx), name=f"abort {ctx.goal_id()}")
+            self._goals.add(goal)
+            goal.add_done_callback(self._goals.discard)
 
-    def _known(self, task_id: str, module: Any) -> TaskRun:
-        run = self.runs.get(task_id)
+    async def abort(self, ctx: Any) -> None:
+        """Stop the running task (its run fails task_stopped) and complete
+        once it ended."""
+        run = self.running()
         if run is None:
-            raise module.Failure(module.FailureKind.REJECTED, f"the director knows no task {task_id!r}")
-        return run
+            await ctx.complete(success=True, message="no task was running", aborted_task="")
+            return
+        reason = (ctx.request().data.reason or "").strip()
+        try:
+            await run.stop(f"aborted: {reason}" if reason else "aborted", by_caller=False)
+            await run.wait()
+        except Exception as error:
+            log.exception("the abort of task %s failed", run.task_id)
+            await ctx.complete(success=False, message=f"the abort failed: {type(error).__name__}: {error}", aborted_task=run.task_id)
+            return
+        await ctx.complete(success=True, message=f"task {run.task_id} stopped; the robot is at rest", aborted_task=run.task_id)
 
-    def tasks(self, _request: Any) -> tasks_service.Response:
-        items = [
-            tasks_service.ResponseTasksItem(
-                task=run.task_id,
-                robot=run.spec.robot,
-                instruction=run.spec.task,
-                state=state_of(run),
-                outcome="" if run.result is None else run.result["outcome"],
-                started_by=run.spec.started_by,
-                started_at=run.started_at,
-            )
-            for run in reversed(self.runs.values())
-        ]
-        return tasks_service.Response(tasks=items)
+    # --- get_state -------------------------------------------------------------
 
-    def status(self, request: Any) -> status_service.Response:
-        run = self._known(request.data.task, status_service)
-        details = run.session if run.result is None else run.result
-        return status_service.Response(state=state_of(run), details=to_json(details))
-
-    async def stop(self, request: Any) -> stop_service.Response:
-        run = self._known(request.data.task, stop_service)
-        if run.result is not None:
-            return stop_service.Response(stopped=False, state="ended")
-        await run.stop((request.data.reason or "").strip() or "stopped by the user", by_caller=True)
-        await run.wait()
-        return stop_service.Response(stopped=True, state=state_of(run))
+    def get_state(self, _request: Any) -> get_state_service.Response:
+        run = self.running()
+        elapsed = 0.0
+        if run is not None and run.started_monotonic is not None:
+            elapsed = round(time.monotonic() - run.started_monotonic, 3)
+        return get_state_service.Response(
+            current_task="" if run is None else run.task_id,
+            instruction="" if run is None else run.spec.task,
+            elapsed_s=elapsed,
+            model_provider="" if self.provider is None else self.provider.name,
+        )
 
     def serve_services(self, node_runner: Any) -> list[asyncio.Task]:
         return [
-            asyncio.create_task(_serve(module, node_runner, handler), name=f"service {module.__name__}")
-            for module, handler in ((tasks_service, self.tasks), (status_service, self.status), (stop_service, self.stop))
+            asyncio.create_task(self.serve_abort(node_runner), name="abort"),
+            asyncio.create_task(_serve(get_state_service, node_runner, self.get_state), name="service get_state"),
         ]
 
     # --- shutdown ------------------------------------------------------------
 
     async def shutdown(self, wait_s: float) -> None:
-        """Stop every running task (task_stopped) and wait up to `wait_s`
-        for their goals to end."""
-        for run in list(self.runs.values()):
-            if run.result is None:
-                run.stop_later(SHUTDOWN_REASON)
+        """Stop the running task (task_stopped) and wait up to `wait_s` for
+        the goals to end."""
+        run = self.running()
+        if run is not None:
+            run.stop_later(SHUTDOWN_REASON)
         goals = list(self._goals)
         if goals:
             _, pending = await asyncio.wait(goals, timeout=wait_s)
             if pending:
-                log.warning("%d task(s) did not end in %.0f s of the shutdown", len(pending), wait_s)
+                log.warning("%d goal(s) did not end in %.0f s of the shutdown", len(pending), wait_s)
 
 
 async def _serve(module: Any, node_runner: Any, handler: Callable) -> None:

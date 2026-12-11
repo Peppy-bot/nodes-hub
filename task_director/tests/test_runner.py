@@ -1,12 +1,12 @@
 """TaskRun end to end offline: the real confined worker, a scripted model,
-a fake fleet and a fake robot that serves the recorded scene_a frames."""
+and a fake robot that serves the recorded scene_a frames."""
 
 import asyncio
 import json
 
 import pytest
 
-from fakes import FakeFleet, FakeGateway, FakeProvider, Scripted, opener
+from fakes import FakeGateway, FakeProvider, Scripted, opener
 from task_director import direct_tools
 from task_director.runner import TaskOptions, TaskRun, TaskSpec
 
@@ -17,7 +17,6 @@ def make_run(tmp_path, rounds, *, mode="cap", gateway=None, **options):
     run = TaskRun(
         TaskSpec(task="count the objects", robot="alpha", options=TaskOptions(mode=mode, final_capture=False, **options)),
         runs_root=tmp_path,
-        fleet=FakeFleet(),
         provider=FakeProvider(model),
         open_gateway=opener(gateway),
     )
@@ -179,7 +178,7 @@ async def test_the_result_records_the_provider_and_the_sandbox(tmp_path):
 
 async def test_without_a_provider_the_task_is_refused_before_the_robot(tmp_path):
     gateway = FakeGateway()
-    run = TaskRun(TaskSpec(task="count the objects", robot="alpha"), runs_root=tmp_path, fleet=FakeFleet(), provider=None, open_gateway=opener(gateway))
+    run = TaskRun(TaskSpec(task="count the objects", robot="alpha"), runs_root=tmp_path, provider=None, open_gateway=opener(gateway))
     result = await run.run()
     assert result["outcome"] == "refused" and "no model provider" in result["reason"]
     assert gateway.calls == [] and result["model"]["provider"] is None

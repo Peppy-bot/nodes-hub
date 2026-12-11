@@ -12,7 +12,7 @@ import pytest
 
 from brainlib import api, policies
 from brainlib.errors import REFUSED, RobotError
-from fakes import FakeFleet, FakeGateway, FakeProvider, Scripted, opener
+from fakes import FakeGateway, FakeProvider, Scripted, opener
 from task_director import direct_tools, prompts
 from task_director.events import EventLog
 from task_director.gateway import OPERATIONS, RobotGateway
@@ -194,7 +194,6 @@ def make_task(tmp_path, rounds, *, mode="cap", brain_contracts=True, **options):
     run = TaskRun(
         TaskSpec(task="count the objects", robot="alpha", options=TaskOptions(mode=mode, final_capture=False, **options)),
         runs_root=tmp_path,
-        fleet=FakeFleet(),
         provider=FakeProvider(model),
         open_gateway=opener(gateway),
     )

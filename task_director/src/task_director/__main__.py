@@ -1,4 +1,4 @@
-"""Start of the node: the model provider, the fleet, the members of
+"""Start of the node: the model provider, the robot's slots, the members of
 task_director:v1."""
 
 from __future__ import annotations
@@ -13,11 +13,11 @@ from pathlib import Path
 from peppygen import NodeBuilder, NodeRunner
 from peppygen.parameters import Parameters
 
-from .fleet import Fleet
 from .gateway import GatewayLimits, RobotGateway
 from .model import NO_PROVIDER, resolve_provider
-from .robot import Contracts, NodeIdentity, RobotPort
-from .runner import TaskRun
+from .robot import RobotPort, Slots
+from .runner import NO_LANDLOCK, TaskRun
+from .sandbox import confine
 from .serve import TaskService
 
 log = logging.getLogger("task_director")
@@ -39,6 +39,13 @@ def make_non_dumpable() -> None:
         raise OSError(error, f"prctl(PR_SET_DUMPABLE, 0) failed: {os.strerror(error)}")
 
 
+def robot_name(node_runner: NodeRunner) -> str:
+    """The name of the node's robot: the copy the node runs in, as
+    robot_identity names a robot, else the node's own instance id."""
+    copy = node_runner.copy()
+    return getattr(copy, "name", None) or node_runner.bound_instance_id()
+
+
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
     make_non_dumpable()
     # A ModelError (one OpenAI-compatible variable alone, a bad base) stops the node here.
@@ -51,22 +58,22 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     if not runs_root.is_absolute():
         raise ValueError(f"runs_root must be an absolute directory, not {params.runs_root!r}")
     runs_root.mkdir(parents=True, exist_ok=True)
+    if params.require_landlock and confine.landlock_abi() is None:
+        log.warning("%s: the node refuses each task", NO_LANDLOCK)
 
-    fleet = Fleet(node_runner)
-    fleet_tasks = await fleet.start()
-    identity = NodeIdentity.of(node_runner)
-    contracts = Contracts(fleet)
+    robot = robot_name(node_runner)
+    slots = Slots(node_runner)
 
     async def open_gateway(run: TaskRun) -> RobotGateway:
-        port = await RobotPort.open(identity, fleet, contracts, run.spec.robot)
-        return RobotGateway(port, run.events, GatewayLimits(max_robot_actions=run.options.max_robot_actions))
+        return RobotGateway(RobotPort(slots, robot), run.events, GatewayLimits(max_robot_actions=run.options.max_robot_actions))
 
     service = TaskService(
         runs_root=runs_root,
-        fleet=fleet,
+        robot=robot,
         provider=provider,
         open_gateway=open_gateway,
         defaults={"model": params.model, "vlm_model": params.vlm_model},
+        require_landlock=params.require_landlock,
     )
 
     async def stop_at_shutdown() -> None:
@@ -76,11 +83,10 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         # longer (a cancelled goal gets 15 s to end), so each stop sends
         # robot.stop before it waits on the worker or the arms.
         await service.shutdown(max(0.0, node_runner.shutdown_grace_secs() - SHUTDOWN_MARGIN_S))
-        await fleet.close()
 
     node_runner.on_shutdown(stop_at_shutdown)
-    log.info("the director serves task_director:v1; records in %s", runs_root)
-    return [*fleet_tasks, asyncio.create_task(service.serve_run(node_runner), name="run"), *service.serve_services(node_runner)]
+    log.info("the director serves task_director:v1 on robot %s; records in %s", robot, runs_root)
+    return [asyncio.create_task(service.serve_run(node_runner), name="run"), *service.serve_services(node_runner)]
 
 
 def main() -> None:
