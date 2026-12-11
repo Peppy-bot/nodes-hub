@@ -130,7 +130,6 @@ fn the_stack(core_node: String, director: &str, version: &str) -> ScriptedStack 
 fn serve_the_fleet(mock: fleet::Mock, scripted: &ScriptedFleet) {
     let fleet::Mock {
         list,
-        contract,
         take,
         release,
         open,
@@ -141,7 +140,6 @@ fn serve_the_fleet(mock: fleet::Mock, scripted: &ScriptedFleet) {
         ..
     } = mock;
     control_core::serve_fleet_list!(list, scripted);
-    control_core::serve_fleet_contract!(contract, scripted);
     control_core::serve_fleet_take!(take, scripted);
     control_core::serve_fleet_release!(release, scripted);
     control_core::serve_fleet_open!(open, scripted);

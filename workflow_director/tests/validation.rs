@@ -538,17 +538,22 @@ async fn start_trial(rig: &Rig, runs: u32, bundle: Vec<u8>) -> peppygen::Result<
     Ok(goal)
 }
 
-/// The next feedback of the trial `goal` whose event is `event`.
+/// The next feedback of the trial `goal` whose event is `event`, which the trial gives within [`WIRE`].
 async fn until_trial(
     goal: &mut trial::GoalHandle,
     event: &str,
 ) -> peppygen::Result<trial::Feedback> {
-    loop {
-        let feedback = goal.on_next_feedback().await?;
-        if feedback.event == event {
-            return Ok(feedback);
+    let next = async {
+        loop {
+            let feedback = goal.on_next_feedback().await?;
+            if feedback.event == event {
+                return Ok(feedback);
+            }
         }
-    }
+    };
+    tokio::time::timeout(WIRE, next)
+        .await
+        .unwrap_or_else(|_| panic!("the trial gives `{event}` within {WIRE:?}"))
 }
 
 /// The goal of the next run of the trial `trial`, once its run waits for the judgement of its checks, with the run.
