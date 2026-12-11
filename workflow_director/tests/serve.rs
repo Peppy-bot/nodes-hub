@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 
 mod common;
 use common::{
-    ARM_INSTANCE, ARM_PIN, FOUND_AT, GRAB_REPORTS, Home, LATE_REPORT, Lease, ROBOT, ROBOT_FRAME,
-    Rig, SETTLE, WIRE, director_instance, feedback_messages_of, feedback_of, grab_report,
-    home_workflow, listed_robots, on_alpha, run_request,
+    ARM_INSTANCE, ARM_PIN, FOUND_AT, GRAB_REPORTS, Home, LATE_REPORT, ROBOT, ROBOT_FRAME, Rig,
+    SETTLE, WIRE, director_instance, feedback_messages_of, feedback_of, grab_report, home_workflow,
+    listed_robots, on_alpha, run_request,
 };
 
 /// The goal of a run of `home_workflow` on `alpha`, once the director lists `alpha`.
@@ -281,7 +281,7 @@ async fn a_run_takes_its_lease_moves_after_the_move_check_and_gives_the_lease_ba
         "{calls:?}"
     );
     assert_eq!(*rig.arm.goals.lock().unwrap(), 1);
-    assert!(rig.fleet.state.borrow().leases.is_empty());
+    assert!(rig.fleet.now().leases.is_empty());
     rig.harness.shutdown().await
 }
 
@@ -292,7 +292,7 @@ async fn a_halt_during_a_move_ends_the_run_halted() -> peppygen::Result<()> {
     let rig = Rig::start(Home::Never).await?;
     let mut goal = run_home(&rig).await?;
     rig.arm.arrived.notified().await;
-    rig.fleet.halt();
+    rig.fleet.halt("tests");
     feedback_of(&mut goal).await;
     let ended = goal.get_result(WIRE).await?;
     let run::ResultOutcome::Failed(failure) = ended.outcome else {
@@ -390,12 +390,7 @@ async fn a_stopped_step_suspends_the_run_and_a_resume_closes_the_lease_and_runs_
         "the step, then the safe state"
     );
     assert_eq!(
-        rig.fleet
-            .state
-            .borrow()
-            .leases
-            .first()
-            .map(|lease| lease.open),
+        rig.fleet.now().leases.first().map(|lease| lease.open),
         Some(true)
     );
     let request = resume::GoalRequestData {
@@ -430,7 +425,7 @@ async fn a_stopped_step_suspends_the_run_and_a_resume_closes_the_lease_and_runs_
         .collect();
     assert_eq!(lease_calls, ["open alpha", "close alpha"]);
     assert_eq!(*rig.arm.goals.lock().unwrap(), 3);
-    assert!(rig.fleet.state.borrow().leases.is_empty());
+    assert!(rig.fleet.now().leases.is_empty());
     rig.harness.shutdown().await
 }
 
@@ -586,9 +581,7 @@ async fn a_refused_jump_fails_run_suspended_and_the_run_stays_suspended() -> pep
     let mut goal = run_home(&rig).await?;
     feedback_of(&mut goal).await;
     goal.get_result(WIRE).await?;
-    rig.fleet
-        .state
-        .send_modify(|state| state.close_refused = true);
+    rig.fleet.refuse_closes();
     let mut jumping = jump(&rig, "r1", "home").await?;
     assert!(jumping.accepted, "{:?}", jumping.refusal);
     while jumping.on_next_feedback().await.is_ok() {}
@@ -627,15 +620,7 @@ async fn a_refused_jump_fails_run_suspended_and_the_run_stays_suspended() -> pep
 async fn a_run_on_a_robot_that_another_client_leases_is_refused_naming_the_holder()
 -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
-    rig.fleet.state.send_modify(|state| {
-        state.leases.push(Lease {
-            robot: ROBOT.to_owned(),
-            holder: "headset_inst".to_owned(),
-            holder_core_node: "cn-desk".to_owned(),
-            name: "teleop".to_owned(),
-            open: false,
-        })
-    });
+    rig.fleet.start_lease_of(ROBOT, "headset_inst", "teleop");
     let mut goal = run_home(&rig).await?;
     feedback_of(&mut goal).await;
     let ended = goal.get_result(WIRE).await?;
@@ -768,9 +753,7 @@ async fn a_refused_resume_gives_its_caller_the_suspension_that_names_the_refusal
     let mut goal = run_home(&rig).await?;
     feedback_of(&mut goal).await;
     goal.get_result(WIRE).await?;
-    rig.fleet
-        .state
-        .send_modify(|state| state.close_refused = true);
+    rig.fleet.refuse_closes();
 
     let request = resume::GoalRequestData {
         run: "r1".to_owned(),
@@ -986,9 +969,7 @@ async fn a_run_waits_for_the_first_message_of_a_topic_it_reads() -> peppygen::Re
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lease_that_ends_before_the_run_starts_interrupts_it() -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
-    rig.fleet
-        .state
-        .send_modify(|state| state.lease_ends_at_take = true);
+    rig.fleet.end_leases_at_take();
     let mut goal = run_home(&rig).await?;
     feedback_of(&mut goal).await;
     let ended = goal.get_result(WIRE).await?;
@@ -1064,15 +1045,7 @@ async fn locations_teaches_the_skills_of_a_robot_and_lists_what_they_know() -> p
     };
     assert_eq!(result.skills[0].locations.len(), 2);
 
-    rig.fleet.state.send_modify(|state| {
-        state.leases.push(Lease {
-            robot: ROBOT.to_owned(),
-            holder: "headset_inst".to_owned(),
-            holder_core_node: "cn-desk".to_owned(),
-            name: "teleop".to_owned(),
-            open: false,
-        })
-    });
+    rig.fleet.start_lease_of(ROBOT, "headset_inst", "teleop");
     loop {
         let listed = robots::poll(&rig.harness, WIRE).await?;
         if listed

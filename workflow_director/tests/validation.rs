@@ -186,8 +186,7 @@ async fn a_run_gives_its_work_cell_and_names_each_value_no_test_covered() -> pep
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bundle_of_a_build_that_is_not_a_release_runs_on_that_build_only_with_versions_warn()
 -> peppygen::Result<()> {
-    let rig = Rig::start(Home::AtOnce).await?;
-    rig.fleet.state.send_modify(|state| state.unreleased = true);
+    let rig = Rig::start_on_unreleased_build(Home::AtOnce).await?;
     listed_robots(&rig).await?;
     let bundle = bundle_of_home(
         Lock {
@@ -346,8 +345,7 @@ async fn a_setting_that_does_not_fit_or_bytes_that_are_no_archive_refuse_the_run
 async fn an_unattended_run_on_a_physical_robot_is_refused_naming_each_cause() -> peppygen::Result<()>
 {
     let rig = Rig::start(Home::AtOnce).await?;
-    rig.fleet.state.send_modify(|state| state.physical = true);
-    listed_robots(&rig).await?;
+    common::alpha_becomes_physical(&rig).await?;
     let inside = json!({ "belt_speed_mps": 0.2 });
     let signed_off = bundle_of_home(lock_at(ARM_NODE.2), Some(belt_speed_tested()));
     let request = unattended(json!({ "arm": ROBOT }), inside.clone());
@@ -476,8 +474,7 @@ async fn a_sign_off_record_admits_an_unattended_run_until_forget_robot_removes_i
     std::fs::write(records.join("t1.json"), record.to_string()).unwrap();
 
     let rig = Rig::start_on(Home::AtOnce, &[], journals).await?;
-    rig.fleet.state.send_modify(|state| state.physical = true);
-    listed_robots(&rig).await?;
+    common::alpha_becomes_physical(&rig).await?;
     let settings = || unattended(json!({ "arm": "auto" }), json!({ "belt_speed_mps": 0.2 }));
     let (admitted, _) = run_bundle(&rig, bundle.clone(), settings()).await?;
     assert_eq!(admitted["ending"], "completed", "{admitted}");
@@ -614,8 +611,7 @@ async fn trial_ended(
 /// A rig over a physical `alpha`, which the director lists.
 async fn physical_rig() -> peppygen::Result<Rig> {
     let rig = Rig::start(Home::AtOnce).await?;
-    rig.fleet.state.send_modify(|state| state.physical = true);
-    listed_robots(&rig).await?;
+    common::alpha_becomes_physical(&rig).await?;
     Ok(rig)
 }
 
@@ -780,7 +776,7 @@ async fn a_trial_is_refused_naming_each_cause() -> peppygen::Result<()> {
     assert!(
         refusal(simulated).contains("`alpha` is simulated; a trial binds only physical robots")
     );
-    rig.fleet.state.send_modify(|state| state.physical = true);
+    common::alpha_becomes_physical(&rig).await?;
     let no_envelope = bundle_of_home(lock_at(ARM_NODE.2), None);
     let (_, outcome) = trial_ended(start_trial(&rig, 1, no_envelope).await?).await?;
     assert!(refusal(outcome).contains("the bundle has no envelope"));
@@ -792,15 +788,7 @@ async fn a_trial_is_refused_naming_each_cause() -> peppygen::Result<()> {
          7654321 in the lock and 0123456 on the stack; a trial takes no version policy: run it on a stack that \
          matches the lock of its bundle, with a bundle whose lock gives a peppy release and a commit for each node"
     );
-    rig.fleet.state.send_modify(|state| {
-        state.leases.push(common::Lease {
-            robot: ROBOT.to_owned(),
-            holder: "headset".to_owned(),
-            holder_core_node: "elsewhere".to_owned(),
-            name: "teleop".to_owned(),
-            open: false,
-        })
-    });
+    rig.fleet.start_lease_of(ROBOT, "headset", "teleop");
     let (report, outcome) = trial_ended(start_trial(&rig, 1, signed_off()).await?).await?;
     let leased = refusal(outcome);
     assert!(
@@ -808,8 +796,8 @@ async fn a_trial_is_refused_naming_each_cause() -> peppygen::Result<()> {
         "{leased}"
     );
     assert_eq!(report["state"], "refused");
-    rig.fleet.state.send_modify(|state| state.leases.clear());
-    rig.fleet.halt();
+    rig.fleet.end_lease(ROBOT, "headset released it");
+    rig.fleet.halt("tests");
     let (_, outcome) = trial_ended(start_trial(&rig, 1, signed_off()).await?).await?;
     assert!(refusal(outcome).starts_with("the stack is halted"));
     rig.harness.shutdown().await
@@ -1008,7 +996,7 @@ async fn a_halt_ends_a_running_trial_halted_and_refuses_a_new_one() -> peppygen:
     let bundle = bundle_of_home(lock_at(ARM_NODE.2), Some(belt_speed_tested()));
     let mut goal = start_trial(&rig, 1, bundle.clone()).await?;
     until_trial(&mut goal, "prepares").await?;
-    rig.fleet.halt();
+    rig.fleet.halt("tests");
     let (report, outcome) = trial_ended(goal).await?;
     assert_eq!(failed(outcome).0, "trial_halted");
     assert_eq!(report["state"], "halted");
