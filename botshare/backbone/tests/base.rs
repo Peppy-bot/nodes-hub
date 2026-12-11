@@ -2607,9 +2607,10 @@ async fn setup_returns_while_the_fleet_is_silent_and_the_base_runs_from_its_firs
 
 // A lost follow of the fleet holds the base while the daemon is silent: the
 // goal in flight ends cancelled for the missing listing, the base comes to
-// rest, and each goal is refused with `resource_unavailable`, saying so. The
-// node follows the fleet again, and the listing that starts the next follow
-// the daemon answers ends the hold, after which a halt counts.
+// rest, and each goal is refused with `resource_unavailable`, saying so,
+// with no move check asked of the daemon. The node follows the fleet again,
+// and the listing that starts the next follow the daemon answers ends the
+// hold, after which a halt counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_follow_of_the_fleet_holds_the_base_until_the_listing_of_the_next() {
     let mut rig = Rig::start([0.0, 0.0]).await;
@@ -2623,6 +2624,10 @@ async fn a_lost_follow_of_the_fleet_holds_the_base_until_the_listing_of_the_next
         .until_a_goal_is_refused(drive_base::FailureKind::ResourceUnavailable)
         .await;
     assert_eq!(refused.message, NO_LISTING_REASON);
+    assert!(
+        rig.fleet.asked().is_empty(),
+        "the node admits in a clear stack, and refuses with no listing, without asking the daemon"
+    );
     assert_speeds(&mut rig, &[(0.25, 0.2 - SLOW_DOWN), (0.3, 0.0)]).await;
     assert_eq!(follow_state(&mut rig).await, "fleet_hold");
     rig.step_to(rig.at(0.5)).await;
