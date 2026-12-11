@@ -3174,9 +3174,17 @@ mod tests {
     // in, 0.1 rad in place of Ready's 0.4, the right forearm stands in the way, and the
     // path fails on its run from the start, through the robot's own body alone, the
     // map empty.
+    const CLEARANCE_THE_SWUNG_SHOULDER_IS_DRAWN_AT_M: f64 = 0.04;
+
     #[test]
     fn a_path_keeps_clear_of_the_other_arm_where_it_was_measured() {
-        let node = started(&parameters(), false);
+        let node = started(
+            &Parameters {
+                min_clearance_m: CLEARANCE_THE_SWUNG_SHOULDER_IS_DRAWN_AT_M,
+                ..parameters()
+            },
+            false,
+        );
         measure_at(&node, after(0), still());
         let across = path_of(LEFT, &[[-0.35, -0.2, 1.38, 1.3, 0.0, 0.0, 0.0]]);
         let passing = check(&node, &across, an_hour_on()).expect("an answer");

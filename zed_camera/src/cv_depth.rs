@@ -9,8 +9,10 @@
 //! `fisheye_init_undistort_rectify_map`. Per frame it decodes the
 //! side-by-side YUYV, remaps both eyes, and runs `StereoSGBM`
 //! (`MODE_SGBM_3WAY`, smoothness penalties 24 * block² and 96 * block²),
-//! converting fixed-point disparity to millimetres. Every heavy step is a
-//! maintained OpenCV call.
+//! converting fixed-point disparity to millimetres, then clears each depth
+//! sample that stands sparse in its window (`drop_sparse_depth`, a
+//! summed-area count). The rectification and the matching are maintained
+//! OpenCV calls.
 
 use opencv::calib3d::{self, StereoMatcherTrait, StereoSGBM, StereoSGBM_MODE_SGBM_3WAY};
 use opencv::core::{
@@ -120,7 +122,12 @@ impl CvDepth {
             4 * p1_penalty,
             96,
             63,
-            5,
+            // uniquenessRatio: a match counts only when its cost beats the
+            // second best by this percent, so most pixels of black, untextured
+            // surfaces such as the OpenArm's gripper get no depth. On a captured
+            // frame of the hand, 25 leaves 5 voxels of wrong depth against 83 at
+            // zed-open-capture's demo value of 5, and keeps 83% of a table's points.
+            25,
             255,
             1,
             StereoSGBM_MODE_SGBM_3WAY,
@@ -253,7 +260,57 @@ impl CvDepth {
         for (out, &d) in depth_mm.iter_mut().zip(disp.iter()) {
             *out = depth_mm_of(self.numerator, d);
         }
+        drop_sparse_depth(depth_mm, self.out_size().width as usize);
         Ok(())
+    }
+}
+
+/// The half side, in pixels, of the window `drop_sparse_depth` counts in.
+const DENSITY_RADIUS: usize = 3;
+/// The share of its window, in percent, that must hold depth for a pixel to
+/// keep its own. On the real ZED Mini, specks of depth in the holes the matcher
+/// leaves at the OpenArm's gripper outline marked voxels 1.6 cm from a held
+/// item; 50% of a 7x7 window drops them and keeps 99% of a table's and a bowl's
+/// points.
+const DENSITY_MIN_PERCENT: usize = 50;
+
+/// Clears each depth sample whose square window of side 2 * DENSITY_RADIUS + 1,
+/// clipped to the image, holds depth in fewer than DENSITY_MIN_PERCENT of its
+/// pixels: a speck inside a hole the matcher left is no surface. The counts come
+/// from a summed-area table of the samples with depth, taken before any is
+/// cleared.
+fn drop_sparse_depth(depth_mm: &mut [u16], width: usize) {
+    let height = depth_mm.len() / width;
+    let stride = width + 1;
+    let mut sums = vec![0_u32; stride * (height + 1)];
+    for y in 0..height {
+        let mut row = 0;
+        for x in 0..width {
+            row += u32::from(depth_mm[y * width + x] > 0);
+            sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + row;
+        }
+    }
+    let sparse: Vec<usize> = (0..depth_mm.len())
+        .filter(|&i| depth_mm[i] > 0)
+        .filter(|&i| {
+            let (x, y) = (i % width, i / width);
+            let (x0, x1) = (
+                x.saturating_sub(DENSITY_RADIUS),
+                (x + DENSITY_RADIUS + 1).min(width),
+            );
+            let (y0, y1) = (
+                y.saturating_sub(DENSITY_RADIUS),
+                (y + DENSITY_RADIUS + 1).min(height),
+            );
+            let with_depth = sums[y1 * stride + x1] + sums[y0 * stride + x0]
+                - sums[y0 * stride + x1]
+                - sums[y1 * stride + x0];
+            let window = (x1 - x0) * (y1 - y0);
+            (with_depth as usize) * 100 < window * DENSITY_MIN_PERCENT
+        })
+        .collect();
+    for i in sparse {
+        depth_mm[i] = 0;
     }
 }
 
@@ -444,18 +501,21 @@ mod tests {
         )
     }
 
+    /// The next value of a xorshift32 sequence, the same for every run.
+    fn xorshift(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
     /// Luma noise in YUYV's limited range, the same for every run.
     fn noise_rows(width: usize, height: usize) -> Vec<Vec<u8>> {
         let mut state = 0x2545_f491_u32;
         (0..height)
             .map(|_| {
                 (0..width)
-                    .map(|_| {
-                        state ^= state << 13;
-                        state ^= state >> 17;
-                        state ^= state << 5;
-                        16 + (state % 220) as u8
-                    })
+                    .map(|_| 16 + (xorshift(&mut state) % 220) as u8)
                     .collect()
             })
             .collect()
@@ -520,6 +580,130 @@ mod tests {
         assert!(
             (median - expected).abs() <= expected * 0.01,
             "median depth {median} mm, expected {expected} mm"
+        );
+    }
+
+    #[test]
+    fn a_speck_of_depth_in_a_hole_is_cleared_and_a_surface_keeps_its_depth() {
+        let (width, height) = (40, 30);
+        // A surface fills the left half; the right half is a hole the matcher
+        // left, with a 3x2 speck of depth in it.
+        let mut depth_mm: Vec<u16> = (0..width * height)
+            .map(|i| if i % width < width / 2 { 600 } else { 0 })
+            .collect();
+        for (x, y) in [(30, 14), (31, 14), (32, 14), (30, 15), (31, 15), (32, 15)] {
+            depth_mm[y * width + x] = 560;
+        }
+        drop_sparse_depth(&mut depth_mm, width);
+        for y in 0..height {
+            for x in 0..width {
+                let mm = depth_mm[y * width + x];
+                if x < width / 2 {
+                    assert_eq!(mm, 600, "the surface lost ({x}, {y})");
+                } else {
+                    assert_eq!(mm, 0, "({x}, {y}) in the hole kept {mm} mm");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_full_of_depth_keeps_every_sample_up_to_its_corners() {
+        let (width, height) = (12, 9);
+        let mut depth_mm = vec![450_u16; width * height];
+        drop_sparse_depth(&mut depth_mm, width);
+        assert!(depth_mm.iter().all(|&mm| mm == 450), "{depth_mm:?}");
+    }
+
+    /// The disparities of the scene `wall_with_dark_patch_yuyv` draws: a
+    /// textured wall, and nearer, a dark patch with no texture of its own.
+    const WALL_SHIFT: usize = 20;
+    const PATCH_SHIFT: usize = 34;
+    /// The patch's rows and its columns in the left eye.
+    const PATCH_ROWS: std::ops::Range<usize> = 120..256;
+    const PATCH_COLUMNS: std::ops::Range<usize> = 300..460;
+
+    /// A side-by-side YUYV frame of the ideal VGA rig: the textured wall of
+    /// `side_by_side_yuyv` at WALL_SHIFT, and in front of it a dark patch at
+    /// PATCH_SHIFT whose luma is its level plus sensor noise drawn apart for
+    /// each eye, as a black surface reads on the ZED: nothing in it matches
+    /// between the eyes.
+    fn wall_with_dark_patch_yuyv() -> Vec<u8> {
+        let eye = RESOLUTION.eye_size();
+        let (width, height) = (eye.width as usize, eye.height as usize);
+        let texture = noise_rows(width + WALL_SHIFT, height);
+        let mut state = 0x9e37_79b9_u32;
+        let mut dark = move || 20 + (xorshift(&mut state) % 21) as u8;
+        let mut frame = Vec::with_capacity(2 * width * height * 2);
+        for (y, row) in texture.iter().enumerate() {
+            let mut left = row[..width].to_vec();
+            let mut right = row[WALL_SHIFT..WALL_SHIFT + width].to_vec();
+            if PATCH_ROWS.contains(&y) {
+                for x in PATCH_COLUMNS {
+                    left[x] = dark();
+                    right[x - PATCH_SHIFT] = dark();
+                }
+            }
+            let lumas: Vec<u8> = left.into_iter().chain(right).collect();
+            let (pairs, _) = lumas.as_chunks::<2>();
+            for &[y0, y1] in pairs {
+                frame.extend([y0, 128, y1, 128]);
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn a_dark_untextured_surface_gets_no_wrong_depth_and_the_wall_keeps_its_own() {
+        let settings = DepthSettings::new(0.5, 3, 1).unwrap();
+        let mut depth = CvDepth::create(&ideal_vga_conf(), RESOLUTION, settings)
+            .expect("an ideal calibration rectifies");
+        let Size { width, height } = depth.out_size();
+        let eye = RESOLUTION.eye_size();
+        let mut left_rgb = vec![0; (eye.width * eye.height * 3) as usize];
+        let mut depth_mm = vec![0; (width * height) as usize];
+        depth
+            .process(&wall_with_dark_patch_yuyv(), &mut left_rgb, &mut depth_mm)
+            .unwrap();
+        let at = |y: usize, x: usize| f64::from(depth_mm[y * width as usize + x]);
+        let depth_of = |shift: usize| FOCAL_PX * BASELINE_MM / shift as f64;
+
+        // A depth inside the patch is wrong when it lies more than 2 pixels
+        // of disparity from the patch's own.
+        let (near, far) = (depth_of(PATCH_SHIFT + 2), depth_of(PATCH_SHIFT - 2));
+        let margin = 8;
+        let patch: Vec<f64> = (PATCH_ROWS.start + margin..PATCH_ROWS.end - margin)
+            .flat_map(|y| {
+                (PATCH_COLUMNS.start + margin..PATCH_COLUMNS.end - margin).map(move |x| (y, x))
+            })
+            .map(|(y, x)| at(y, x))
+            .collect();
+        let wrong = patch
+            .iter()
+            .filter(|&&mm| mm > 0.0 && !(near..=far).contains(&mm))
+            .count();
+        assert!(
+            wrong * 100 <= patch.len(),
+            "{wrong} of {} patch pixels read a depth that is not the patch's",
+            patch.len()
+        );
+
+        // The wall above the patch, right of the columns the search cannot
+        // reach, keeps its depth.
+        let first_column = depth.num_disparities() as usize + margin;
+        let wall: Vec<f64> = (margin..PATCH_ROWS.start - margin)
+            .flat_map(|y| (first_column..width as usize - margin).map(move |x| (y, x)))
+            .map(|(y, x)| at(y, x))
+            .collect();
+        let expected = depth_of(WALL_SHIFT);
+        let right = wall
+            .iter()
+            .filter(|&&mm| (mm - expected).abs() <= expected * 0.02)
+            .count();
+        assert!(
+            right * 10 >= wall.len() * 9,
+            "only {right} of {} wall pixels read the wall's {expected} mm",
+            wall.len()
         );
     }
 

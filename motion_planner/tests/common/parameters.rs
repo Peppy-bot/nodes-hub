@@ -19,7 +19,7 @@ pub fn parameters() -> Parameters {
         max_iterations: 20_000,
         max_range_m: 1.36,
         max_update_rate_hz: 5.0,
-        min_clearance_m: 0.04,
+        min_clearance_m: 0.02,
         occupancy_map_rate_hz: 1.0,
         padding_offset_m: 0.04,
         padding_scale: 1.0,
