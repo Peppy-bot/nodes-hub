@@ -456,3 +456,12 @@ async def test_the_shutdown_stops_the_running_task(tmp_path) -> None:
     kind, failure, message = ctx.ended
     assert (kind, failure) == ("failed", "task_stopped") and "the director shuts down" in message
     assert parts.gateway.stopped
+
+
+async def test_once_the_shutdown_starts_a_new_goal_is_refused(tmp_path) -> None:
+    built, parts = service(tmp_path)
+    await built.shutdown(1.0)
+    ctx = Ctx(goal())
+    await built.serve_goal(ctx)
+    assert ctx.ended == ("failed", "task_refused", "the task director is stopping")
+    assert ctx.events() == ["task_starts", "task_ends"] and parts.gateway.calls == [] and built.running() is None

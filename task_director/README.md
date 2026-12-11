@@ -37,11 +37,11 @@ and a halt or an abort reaches the node as a cancel of its goal.
   `task_infeasible` or `task_uncertain`, the message giving the summary and
   the reason; it ends cancelled when its caller cancelled it or its sender
   went away; and it fails `task_refused` (the task did not start: a task
-  runs already, no model provider, no Landlock), `task_stopped` (an abort, a
-  task still running a minute past its `max_wall_s`, the shutdown of the
-  node) or `task_error` (an internal error). A task that spends a budget,
-  `max_wall_s` among them (checked between rounds), ends with a verdict whose
-  reason names the budget.
+  runs already, the node shuts down, no model provider, no Landlock),
+  `task_stopped` (an abort, a task still running a minute past its
+  `max_wall_s`, the shutdown of the node) or `task_error` (an internal
+  error). A task that spends a budget, `max_wall_s` among them (checked
+  between rounds), ends with a verdict whose reason names the budget.
 - Action `abort`: stops the running task, whoever started it, as a cancel
   does (its run fails `task_stopped`), and completes once the task has
   ended, naming the task. It answers success false, naming what failed
@@ -109,11 +109,12 @@ parameter. The node logs none of them and gives none to its worker:
 
 At its start the node makes itself non-dumpable (`prctl(PR_SET_DUMPABLE,
 0)`), so that a process of the same user, the worker included, cannot read
-its environment or its memory. At its shutdown the node stops the running
-task (`task_stopped`) and waits for it up to the shutdown grace of the node:
-the daemon's `lifecycle.shutdown_grace_secs` in its `peppy_config.json5`,
-the same for every node (peppy's default is 5 s). A whole stop can take
-longer (a cancelled goal gets 15 s to end), so each stop sends `robot.stop`
+its environment or its memory. At its shutdown the node refuses each new
+task (`task_refused`), stops the running task (`task_stopped`) and waits
+for it up to the shutdown grace of the node: the daemon's
+`lifecycle.shutdown_grace_secs` in its `peppy_config.json5`, the same for
+every node (peppy's default is 5 s). A whole stop can take longer (a
+cancelled goal gets 15 s to end), so each stop sends `robot.stop`
 before it waits on the worker or the arms.
 
 ## A task

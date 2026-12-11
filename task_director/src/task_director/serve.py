@@ -12,7 +12,8 @@ caller cancelled it or its sender went away, and failed `task_refused`,
 `task_stopped` (an abort, the wall-time watchdog, the shutdown) or
 `task_error` otherwise. Each goal ends with the feedback `task_ends`, whose
 details hold the record (for an internal error, the best record there is,
-with the outcome error and its reason).
+with the outcome error and its reason). Once the shutdown starts, each new
+goal is refused `task_refused`.
 
 The feedback's `activity` is one sentence for the person who looks at the
 robot: a first one at `task_starts`, then the last sentence the task
@@ -59,6 +60,7 @@ FEEDBACK_EVENTS = {
 FIRST_ACTIVITY = "The robot looks at the table."
 REFUSED_ACTIVITY = "The robot stays still: the task director does not run this task."
 SHUTDOWN_REASON = "the director shuts down"
+STOPPING_REFUSAL = "the task director is stopping"
 # The kind of the failure of each verdict other than success.
 VERDICT_KINDS = {
     "partial": run_action.FailureKind.TASK_PARTIAL,
@@ -148,6 +150,8 @@ class TaskService:
         self.progress_s = progress_s
         # The task that runs now, if any.
         self.current: TaskRun | None = None
+        # Set when the shutdown starts: each new goal is refused.
+        self.stopping = False
         self._goals: set[asyncio.Task] = set()
 
     # --- run ---------------------------------------------------------------
@@ -212,8 +216,11 @@ class TaskService:
         loop = asyncio.get_running_loop()
         events: asyncio.Queue[dict] = asyncio.Queue()
         unsubscribe = run.events.subscribe(lambda event: loop.call_soon_threadsafe(events.put_nowait, event))
-        if busy is not None:
-            job = asyncio.create_task(run.refuse(f"task {busy.task_id} runs on robot {self.robot}; abort it first"))
+        refusal = STOPPING_REFUSAL if self.stopping else None
+        if refusal is None and busy is not None:
+            refusal = f"task {busy.task_id} runs on robot {self.robot}; abort it first"
+        if refusal is not None:
+            job = asyncio.create_task(run.refuse(refusal))
             watcher = None
             activity = [REFUSED_ACTIVITY]
         else:
@@ -368,8 +375,9 @@ class TaskService:
     # --- shutdown ------------------------------------------------------------
 
     async def shutdown(self, wait_s: float) -> None:
-        """Stop the running task (task_stopped) and wait up to `wait_s` for
-        the goals to end."""
+        """Refuse each new goal, stop the running task (task_stopped) and
+        wait up to `wait_s` for the goals to end."""
+        self.stopping = True
         run = self.running()
         if run is not None:
             run.stop_later(SHUTDOWN_REASON)
