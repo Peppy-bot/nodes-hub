@@ -1519,6 +1519,27 @@ mod tests {
     }
 
     #[test]
+    fn a_take_answered_during_the_halt_is_refused_with_the_halt() {
+        let mut leases = following(listing(1, &[]));
+        let take = leases.step(wanted(&[ALPHA]));
+        let halted = Listing {
+            halted_by: Some("mcp_inst".to_owned()),
+            ..listing(2, &[])
+        };
+        leases.step(Event::Listing(halted));
+        leases.step(wanted(&[ALPHA]));
+        let answered = leases.step(called(
+            ALPHA,
+            the_call(&take, Request::Take),
+            Outcome::Answered,
+        ));
+        assert!(
+            answered.contains(&refuse(ALPHA, &halt_reason("mcp_inst"))),
+            "{answered:?}"
+        );
+    }
+
+    #[test]
     fn a_halt_lets_go_of_every_robot_and_refuses_takes_until_it_clears() {
         let mut leases = holding_alpha();
         let halted = Listing {
