@@ -139,7 +139,7 @@ fn so101_parameters() -> Parameters {
         min_clearance_m: 0.0,
         occupancy_map_rate_hz: 1.0,
         padding_offset_m: 0.0,
-        padding_scale: 1.0,
+        padding_scale: 0.0,
         planning_attempts: 1,
         shadow_threshold_m: 0.04,
         start_tolerance_rad: 0.05,

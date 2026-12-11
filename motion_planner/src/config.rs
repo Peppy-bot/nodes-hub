@@ -4,12 +4,10 @@
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
-use collision_geometry::GeometryError;
-use collision_geometry::chain::Padding;
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use control_core::time::{DurationError, duration_from_secs, wait_from_secs};
-use occupancy_map::Bounds;
+use occupancy_map::{Bounds, ClippingPlanesError, MeshFilterSettings};
 use peppygen::Parameters;
 
 /// The parameters of the lowest and of the highest corner of the map's box, along x, y
@@ -17,14 +15,42 @@ use peppygen::Parameters;
 const MAP_MIN: [&str; 3] = ["map_min_x_m", "map_min_y_m", "map_min_z_m"];
 const MAP_MAX: [&str; 3] = ["map_max_x_m", "map_max_y_m", "map_max_z_m"];
 
+/// The settings of the mesh filter that the node's parameters give: the shadow threshold,
+/// and the padding's offset and scale, in meters, the scale in units of
+/// 0.125 / (525 * 0.075) per square meter of depth. The clipping planes are the depths the
+/// depth camera reports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshFilterParameters {
+    pub shadow_threshold: NonNegativeFinite,
+    pub padding_offset: NonNegativeFinite,
+    pub padding_scale: NonNegativeFinite,
+}
+
+impl MeshFilterParameters {
+    /// The mesh filter of these settings that draws between the near plane `near` and the
+    /// far plane `far`; refused for a near plane at or past the far one.
+    pub fn between(
+        &self,
+        near: PositiveFinite,
+        far: PositiveFinite,
+    ) -> Result<MeshFilterSettings, ClippingPlanesError> {
+        MeshFilterSettings::new(
+            near,
+            far,
+            self.shadow_threshold,
+            self.padding_offset,
+            self.padding_scale,
+        )
+    }
+}
+
 /// The planner's settings, from the node's parameters.
 pub struct Config {
     pub min_clearance_m: f64,
     pub start_tolerance: PositiveFinite,
-    pub padding: Padding,
-    /// How far a depth point may lie behind the robot or an object drawn into the camera's
-    /// image and still be the robot or the object seen.
-    pub shadow_threshold_m: NonNegativeFinite,
+    /// How the map draws the robot and the objects into a depth frame's image, and labels
+    /// the frame's points against them, between the depths the depth camera reports.
+    pub mesh_filter: MeshFilterParameters,
     pub voxel_size: PositiveFinite,
     pub bounds: Bounds,
     pub max_range_m: PositiveFinite,
@@ -53,8 +79,6 @@ pub enum ConfigError {
         value: String,
         rule: String,
     },
-    #[error("padding_scale and padding_offset_m: {0}")]
-    Padding(GeometryError),
     /// A duration parameter refused by control_core's parse of seconds.
     #[error("{name} {error}")]
     Duration {
@@ -78,6 +102,11 @@ fn refuse<T>(
 fn distance(name: &'static str, value: f64) -> Result<NonNegativeFinite, ConfigError> {
     NonNegativeFinite::parse(value)
         .or_else(|_| refuse(name, value, "it is a finite distance of 0 or more (m)"))
+}
+
+fn non_negative(name: &'static str, value: f64) -> Result<NonNegativeFinite, ConfigError> {
+    NonNegativeFinite::parse(value)
+        .or_else(|_| refuse(name, value, "it is a finite number of 0 or more"))
 }
 
 fn positive(name: &'static str, value: f64) -> Result<PositiveFinite, ConfigError> {
@@ -134,8 +163,11 @@ fn map_bounds(min: [f64; 3], max: [f64; 3]) -> Result<Bounds, ConfigError> {
 
 impl Config {
     pub fn parse(params: &Parameters) -> Result<Self, ConfigError> {
-        let padding = Padding::new(params.padding_scale, params.padding_offset_m)
-            .map_err(ConfigError::Padding)?;
+        let mesh_filter = MeshFilterParameters {
+            shadow_threshold: distance("shadow_threshold_m", params.shadow_threshold_m)?,
+            padding_offset: distance("padding_offset_m", params.padding_offset_m)?,
+            padding_scale: non_negative("padding_scale", params.padding_scale)?,
+        };
         let bounds = map_bounds(
             [params.map_min_x_m, params.map_min_y_m, params.map_min_z_m],
             [params.map_max_x_m, params.map_max_y_m, params.map_max_z_m],
@@ -145,8 +177,7 @@ impl Config {
         Ok(Self {
             min_clearance_m: distance("min_clearance_m", params.min_clearance_m)?.get(),
             start_tolerance: positive("start_tolerance_rad", params.start_tolerance_rad)?,
-            padding,
-            shadow_threshold_m: distance("shadow_threshold_m", params.shadow_threshold_m)?,
+            mesh_filter,
             voxel_size: positive("voxel_size_m", params.voxel_size_m)?,
             bounds,
             max_range_m: positive("max_range_m", params.max_range_m)?,
@@ -187,8 +218,21 @@ pub(crate) mod tests {
         Config::parse(&params).err().expect("a refusal").to_string()
     }
 
+    /// The mesh filter's settings of the shadow threshold `shadow`, and the padding's
+    /// `offset` and `scale`.
+    fn mesh_filter(shadow: f64, offset: f64, scale: f64) -> MeshFilterParameters {
+        let non_negative = |value| NonNegativeFinite::parse(value).expect("0 or more");
+        MeshFilterParameters {
+            shadow_threshold: non_negative(shadow),
+            padding_offset: non_negative(offset),
+            padding_scale: non_negative(scale),
+        }
+    }
+
     // The launchers' parameters parse: the map's box, a frame interval of a fifth of a
-    // second, a second between two messages of the map, and the attempts.
+    // second, a second between two messages of the map, the attempts, and the mesh
+    // filter's settings: MoveIt's depth image updater's shadow threshold and padding
+    // scale, and the launchers' padding offset.
     #[test]
     fn the_launchers_parameters_parse() {
         let config = Config::parse(&parameters()).expect("a config");
@@ -198,9 +242,9 @@ pub(crate) mod tests {
         assert_eq!(config.map_interval, Duration::from_secs(1));
         assert_eq!(config.planning_attempts.get(), 1);
         assert_eq!(config.start_tolerance.get(), 0.05);
-        assert_eq!(config.shadow_threshold_m.get(), 0.04);
         assert_eq!(config.cache_window, Duration::from_secs(10));
         assert_eq!(config.lookup_timeout, Duration::from_millis(100));
+        assert_eq!(config.mesh_filter, mesh_filter(0.04, 0.06, 0.0));
     }
 
     // The cache window is above 0, and a depth frame's wait for the robot's tree 0 or
@@ -240,20 +284,42 @@ pub(crate) mod tests {
         assert_eq!(wait(f64::MAX), Duration::MAX);
     }
 
-    // The shadow threshold is a finite distance of 0 or more, and each refusal names the
-    // parameter and the range.
+    // The mesh filter takes the shadow threshold and the padding's offset and scale at 0 or
+    // more; each refusal names the parameter and what to give.
     #[test]
-    fn the_shadow_threshold_is_0_or_more() {
-        let at = |shadow_threshold_m| Parameters {
-            shadow_threshold_m,
+    fn the_mesh_filter_takes_its_threshold_and_padding_in_range() {
+        let none = Parameters {
+            shadow_threshold_m: 0.0,
+            padding_offset_m: 0.0,
+            padding_scale: 0.0,
             ..parameters()
         };
-        let config = Config::parse(&at(0.0)).expect("a threshold of 0");
-        assert_eq!(config.shadow_threshold_m.get(), 0.0);
+        let config = Config::parse(&none).expect("a filter that grows nothing");
+        assert_eq!(config.mesh_filter, mesh_filter(0.0, 0.0, 0.0));
         for value in [-0.01, f64::NAN, f64::INFINITY] {
+            let shadow = Parameters {
+                shadow_threshold_m: value,
+                ..parameters()
+            };
             assert_eq!(
-                refused(at(value)),
+                refused(shadow),
                 format!("shadow_threshold_m is {value}; it is a finite distance of 0 or more (m)")
+            );
+            let offset = Parameters {
+                padding_offset_m: value,
+                ..parameters()
+            };
+            assert_eq!(
+                refused(offset),
+                format!("padding_offset_m is {value}; it is a finite distance of 0 or more (m)")
+            );
+            let scale = Parameters {
+                padding_scale: value,
+                ..parameters()
+            };
+            assert_eq!(
+                refused(scale),
+                format!("padding_scale is {value}; it is a finite number of 0 or more")
             );
         }
     }
@@ -277,15 +343,6 @@ pub(crate) mod tests {
         assert_eq!(
             refused(endless),
             "map_max_x_m is inf; it is a finite number (m)"
-        );
-        let unscaled = Parameters {
-            padding_scale: 0.0,
-            ..parameters()
-        };
-        assert_eq!(
-            refused(unscaled),
-            "padding_scale and padding_offset_m: padding needs a positive finite scale and a \
-             non-negative finite offset, got scale 0 and offset 0.02"
         );
         let none = Parameters {
             goal_samples: 0,

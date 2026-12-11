@@ -11,13 +11,15 @@
 
 mod parameters;
 
+use std::ops::RangeInclusive;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chain_kinematics::nalgebra::{
     Isometry3, Matrix3, Point3, Rotation3, Translation3, UnitQuaternion, Vector3,
 };
-use collision_geometry::chain::{BodyMask, Padding, PlacedMask, RiderBody};
+use collision_geometry::chain::RiderBody;
+use collision_geometry::filter_mesh::FilterMesh;
 use control_core::fault::Fault;
 use control_core::geometry::pose_arrays;
 use motion_planner::history::ArmJoints;
@@ -44,10 +46,18 @@ use robot_description::{ArmId, PerArm};
 /// assertions are about the answers, never about how fast they come.
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The rendered image's pixels across and down, and its focal length in pixels.
-pub const WIDTH: u32 = 48;
-pub const HEIGHT: u32 = 36;
-pub const FOCAL_PX: f64 = 30.0;
+/// The rendered image's pixels across and down, and its focal length in pixels. The mesh
+/// filter samples its drawing at each pixel's center, half a pixel past the pixel's index
+/// along each axis, as MoveIt's renderer does, and this renderer casts each pixel's ray
+/// through its index: the two rays lie up to 0.71 px apart, 11.8 mm per meter of depth,
+/// 18 mm at 1.53 m, the farthest point of the robot a test's camera sees. The robot drawn
+/// at the launcher's padding still covers each pixel that sees it: in the frames the tests
+/// render of the robot where it stands, the filter labels none of its points a hit, and
+/// labels the ones that lie behind the padded drawing by more than shadow_threshold_m its
+/// shadow.
+pub const WIDTH: u32 = 96;
+pub const HEIGHT: u32 = 72;
+pub const FOCAL_PX: f64 = 60.0;
 /// Meters per count of a rendered depth frame.
 pub const DEPTH_UNIT: f32 = 0.001;
 /// The depths a ray is sampled over, and the step between samples (m).
@@ -140,56 +150,157 @@ pub fn facing_the_robot() -> Isometry3<f64> {
 /// A box of the robot frame: its lowest and its highest corner.
 pub type Solid = ([f64; 3], [f64; 3]);
 
-/// What a depth camera at `camera` sees, pixel by pixel in rows: along each pixel's ray,
-/// the point in its optical frame of the first sample inside the robot, its arms at
-/// `arms` with their fingers open and its body, when given, or inside one of `boxes`. The
-/// renderer places the robot from its pieces itself.
+/// What the ray of a rendered pixel meets first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// The collision mesh of an arm's link, a finger's among them, by the link's name.
+    Link(&'static str),
+    /// A collision mesh of the robot's body.
+    Body,
+    /// One of the render's boxes.
+    Box,
+}
+
+/// A collision mesh of the robot as the renderer sees it: the part of the robot it is,
+/// its vertices placed in the robot frame, its triangles, and the center and the radius
+/// of a sphere that holds it.
+struct Surface {
+    seen: Seen,
+    vertices: Vec<Point3<f64>>,
+    triangles: &'static [[u32; 3]],
+    center: Point3<f64>,
+    radius: f64,
+}
+
+impl Surface {
+    /// `mesh` of the part `seen`, in its own frame, placed at `pose` in the robot frame.
+    fn placed(seen: Seen, mesh: &'static FilterMesh, pose: &Isometry3<f64>) -> Self {
+        let vertices: Vec<Point3<f64>> = mesh.vertices().iter().map(|v| pose * v).collect();
+        let mean = vertices.iter().map(|v| v.coords).sum::<Vector3<f64>>() / vertices.len() as f64;
+        let center = Point3::from(mean);
+        let radius = vertices
+            .iter()
+            .map(|v| (v - center).norm())
+            .fold(0.0, f64::max);
+        Self {
+            seen,
+            vertices,
+            triangles: mesh.triangles(),
+            center,
+            radius,
+        }
+    }
+
+    /// How far within `range` along the unit vector `direction` from `origin` the ray first
+    /// meets a triangle of the surface; none for a ray that passes the surface's sphere.
+    fn first_hit(
+        &self,
+        origin: &Point3<f64>,
+        direction: &Vector3<f64>,
+        range: &RangeInclusive<f64>,
+    ) -> Option<f64> {
+        let to_center = self.center - origin;
+        let off_the_ray = to_center - direction * to_center.dot(direction);
+        if off_the_ray.norm() > self.radius {
+            return None;
+        }
+        self.triangles
+            .iter()
+            .filter_map(|triangle| {
+                let [a, b, c] = triangle.map(|i| self.vertices[i as usize]);
+                ray_meets_triangle(origin, direction, [a, b, c])
+            })
+            .filter(|t| range.contains(t))
+            .min_by(f64::total_cmp)
+    }
+}
+
+/// How far along `direction` from `origin` the ray meets the triangle `[a, b, c]`, by the
+/// Moller-Trumbore test; none for a ray parallel to its plane or one that misses it.
+fn ray_meets_triangle(
+    origin: &Point3<f64>,
+    direction: &Vector3<f64>,
+    [a, b, c]: [Point3<f64>; 3],
+) -> Option<f64> {
+    let (ab, ac) = (b - a, c - a);
+    let p = direction.cross(&ac);
+    let det = ab.dot(&p);
+    if det.abs() < PARALLEL_DET {
+        return None;
+    }
+    let from_a = origin - a;
+    let u = from_a.dot(&p) / det;
+    let q = from_a.cross(&ab);
+    let v = direction.dot(&q) / det;
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0).then(|| ac.dot(&q) / det)
+}
+
+/// The determinant under which a ray runs parallel to a triangle's plane.
+const PARALLEL_DET: f64 = 1e-12;
+
+/// The collision meshes of OpenArm v2 as the mesh filter draws them, unpadded, its arms at
+/// `arms` with their fingers open, and its body.
+fn robot_surfaces(arms: &ArmJoints<ARM_DOF, ARMS>) -> Vec<Surface> {
+    let arm_surfaces = BOTH.into_iter().flat_map(|side| {
+        let arm = &OPENARM_V2.arms[side].geometry;
+        let posed = arm.chain().at(&arms[side]);
+        let placed = arm.place_at(&posed);
+        let links = placed.links().flat_map(|(link, pose)| {
+            link.pieces()
+                .iter()
+                .map(|piece| Surface::placed(Seen::Link(link.name()), piece.filter_mesh(), pose))
+        });
+        let fingers = OPENARM_V2
+            .own
+            .fingers(side, arm)
+            .expect("the arm's fingers")
+            .into_iter()
+            .flat_map(|finger| {
+                let pose = posed.link_pose_root(finger.segment) * finger.offset;
+                let RiderBody::Part(part) = finger.body else {
+                    panic!("a finger is a part of the robot");
+                };
+                part.filter_meshes()
+                    .iter()
+                    .map(move |mesh| Surface::placed(Seen::Link(finger.name), mesh, &pose))
+            });
+        links.chain(fingers).collect::<Vec<_>>()
+    });
+    let body = OPENARM_V2
+        .body
+        .filter_meshes()
+        .map(|(mesh, frame)| Surface::placed(Seen::Body, mesh, &frame));
+    arm_surfaces.chain(body).collect()
+}
+
+/// The points of `render_seen`.
 pub fn render(
     camera: &Isometry3<f64>,
     arms: Option<&ArmJoints<ARM_DOF, ARMS>>,
     boxes: &[Solid],
 ) -> Vec<Option<[f64; 3]>> {
-    let none = Padding::new(1.0, 0.0).expect("the padding that grows nothing");
-    let chains: Vec<_> = OPENARM_V2
-        .arms
-        .iter()
-        .map(|arm| (arm.id, arm.geometry.mask(none)))
-        .collect();
-    let body = OPENARM_V2.body.mask(none);
-    let fingers = arms.map(|arms| {
-        BodyMask::of(
-            BOTH.into_iter().flat_map(|side| {
-                let arm = &OPENARM_V2.arms[side].geometry;
-                let posed = arm.chain().at(&arms[side]);
-                OPENARM_V2
-                    .own
-                    .fingers(side, arm)
-                    .expect("the arm's fingers")
-                    .into_iter()
-                    .map(move |finger| {
-                        let hand = posed.link_pose_root(finger.segment);
-                        let RiderBody::Part(part) = finger.body else {
-                            panic!("a finger is a part of the robot");
-                        };
-                        (finger.name, part.pieces(), hand * finger.offset)
-                    })
-            }),
-            none,
-        )
-    });
-    let parts: Vec<PlacedMask> = match (arms, &fingers) {
-        (Some(arms), Some(fingers)) => chains
+    render_seen(camera, arms, boxes)
+        .into_iter()
+        .map(|pixel| pixel.map(|(point, _)| point))
+        .collect()
+}
+
+/// What a depth camera at `camera` sees, pixel by pixel in rows: along each pixel's ray,
+/// the point in its optical frame where the ray first meets the robot's collision meshes,
+/// its arms at `arms` with their fingers open and its body, when given, or the first
+/// sample inside one of `boxes`, whichever is nearer, and what it meets there. The
+/// renderer places the robot from its meshes itself.
+pub fn render_seen(
+    camera: &Isometry3<f64>,
+    arms: Option<&ArmJoints<ARM_DOF, ARMS>>,
+    boxes: &[Solid],
+) -> Vec<Option<([f64; 3], Seen)>> {
+    let surfaces = arms.map(robot_surfaces).unwrap_or_default();
+    let origin = Point3::from(camera.translation.vector);
+    let in_a_box = |point: &Point3<f64>| {
+        boxes
             .iter()
-            .map(|(side, mask)| mask.at(&arms[*side]))
-            .chain([fingers.placed(), body.placed()])
-            .collect(),
-        _ => Vec::new(),
-    };
-    let inside = |point: &Point3<f64>| {
-        parts.iter().any(|part| part.contains(point))
-            || boxes
-                .iter()
-                .any(|(low, high)| (0..3).all(|i| low[i] <= point[i] && point[i] <= high[i]))
+            .any(|(low, high)| (0..3).all(|i| low[i] <= point[i] && point[i] <= high[i]))
     };
     let samples = ((FARTHEST_M - NEAREST_M) / STEP_M) as usize;
     (0..HEIGHT)
@@ -198,10 +309,23 @@ pub fn render(
             let x = (f64::from(u) - f64::from(WIDTH) / 2.0) / FOCAL_PX;
             let y = (f64::from(v) - f64::from(HEIGHT) / 2.0) / FOCAL_PX;
             let ray = Vector3::new(x, y, 1.0).normalize();
-            (0..=samples)
-                .map(|k| ray * (NEAREST_M + STEP_M * k as f64))
-                .find(|seen| inside(&(camera * Point3::from(*seen))))
-                .map(|seen| [seen.x, seen.y, seen.z])
+            let direction = camera.rotation * ray;
+            let on_the_robot = surfaces.iter().filter_map(|surface| {
+                surface
+                    .first_hit(&origin, &direction, &(NEAREST_M..=FARTHEST_M))
+                    .map(|along| (along, surface.seen))
+            });
+            let in_a_box_at = (0..=samples)
+                .map(|k| NEAREST_M + STEP_M * k as f64)
+                .find(|along| in_a_box(&(camera * Point3::from(ray * *along))))
+                .map(|along| (along, Seen::Box));
+            on_the_robot
+                .chain(in_a_box_at)
+                .min_by(|(a, _), (b, _)| a.total_cmp(b))
+                .map(|(along, seen)| {
+                    let point = ray * along;
+                    ([point.x, point.y, point.z], seen)
+                })
         })
         .collect()
 }
@@ -517,8 +641,17 @@ pub const ALIGNED: &str = "depth_to_color";
 /// description, its frames `ALIGNED`, is scripted, the robot's tree holds the camera's
 /// frame fixed at `camera` in the robot frame, and the node subscribes to its depth frames.
 pub async fn start_with_camera(camera: &Isometry3<f64>) -> peppygen::Result<(Harness, Mocks)> {
+    start_with_camera_reporting(camera, RENDERED_DEPTHS_M).await
+}
+
+/// `start_with_camera`, its depth stream reporting the depths from the first of `depths` to
+/// the second (m).
+pub async fn start_with_camera_reporting(
+    camera: &Isometry3<f64>,
+    depths: [f64; 2],
+) -> peppygen::Result<(Harness, Mocks)> {
     let (harness, mocks) = start(camera_rig(parameters())).await?;
-    describe_camera(&mocks, ALIGNED)?;
+    describe_camera_reporting(&mocks, depths)?;
     fix_the_camera(&mocks, camera).await?;
     let stream = mocks
         .deps
@@ -549,10 +682,17 @@ pub fn robot_frame() -> String {
 /// The depth camera's color optical frame in OpenArm v2's tree, which its pictures name.
 pub const CAMERA_FRAME: &str = "chest_optical_frame";
 
+/// The depths (m) the rendered frames' depth stream reports, the least and the most: those
+/// the renderer samples.
+pub const RENDERED_DEPTHS_M: [f64; 2] = [NEAREST_M, FARTHEST_M];
+
+/// The orientation [x, y, z, w] that turns nothing.
+const UNTURNED: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+
 /// Scripts one description of the depth camera, its geometry describing `align_mode`: the
 /// answer to each call the node makes once to describe it.
 pub fn describe_camera(mocks: &Mocks, align_mode: &str) -> peppygen::Result<()> {
-    describe_camera_with_depth_turned(mocks, align_mode, [0.0, 0.0, 0.0, 1.0])
+    describe_camera_with_depth_turned(mocks, align_mode, UNTURNED)
 }
 
 /// `describe_camera`, its geometry placing the depth optical frame at the color one's origin,
@@ -561,6 +701,23 @@ pub fn describe_camera_with_depth_turned(
     mocks: &Mocks,
     align_mode: &str,
     orientation: [f64; 4],
+) -> peppygen::Result<()> {
+    describe_camera_as(mocks, align_mode, orientation, RENDERED_DEPTHS_M)
+}
+
+/// `describe_camera` of `ALIGNED` frames, its depth stream reporting the depths from the
+/// first of `depths` to the second (m).
+pub fn describe_camera_reporting(mocks: &Mocks, depths: [f64; 2]) -> peppygen::Result<()> {
+    describe_camera_as(mocks, ALIGNED, UNTURNED, depths)
+}
+
+/// `describe_camera_with_depth_turned`, its depth stream reporting the depths from
+/// `min_depth_m` to `max_depth_m`.
+fn describe_camera_as(
+    mocks: &Mocks,
+    align_mode: &str,
+    orientation: [f64; 4],
+    [min_depth_m, max_depth_m]: [f64; 2],
 ) -> peppygen::Result<()> {
     let lens = mocks
         .deps
@@ -578,8 +735,8 @@ pub fn describe_camera_with_depth_turned(
             distortion_model: "none".to_string(),
             distortion: Vec::new(),
             depth_model: "z".to_string(),
-            min_depth_m: NEAREST_M,
-            max_depth_m: FARTHEST_M,
+            min_depth_m,
+            max_depth_m,
             align_mode: align_mode.to_string(),
         })?;
     lens.get_depth_to_color_extrinsics.enqueue_response(
