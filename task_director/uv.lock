@@ -51,7 +51,7 @@ wheels = [
 [[package]]
 name = "brainlib"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brainlib&rev=86db67ec9c6d0e185b168341a3580178d5ba02a2#86db67ec9c6d0e185b168341a3580178d5ba02a2" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brainlib&rev=6c15336783d9d45bde360475c5a830f7fca399b7#6c15336783d9d45bde360475c5a830f7fca399b7" }
 dependencies = [
     { name = "numpy" },
     { name = "opencv-python-headless" },
@@ -636,7 +636,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=2.16" },
-    { name = "brainlib", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brainlib&rev=86db67ec9c6d0e185b168341a3580178d5ba02a2" },
+    { name = "brainlib", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=brainlib&rev=6c15336783d9d45bde360475c5a830f7fca399b7" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "numpy", specifier = "==2.2.6" },
     { name = "opencv-python-headless", specifier = "==4.11.0.86" },
