@@ -33,12 +33,14 @@ wrist_left, ...), as sensor_mounts names the cameras; `decode_color` and
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import contextlib
 import dataclasses
 import importlib
 import logging
+import re
 import time
 import types
 import typing
@@ -46,6 +48,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
+import capnp
 import cv2
 import numpy as np
 
@@ -146,6 +149,10 @@ POLL_S = 0.02
 FRESHNESS_S = 2.0
 # The latest messages a stream keeps per instance.
 KEEP_MESSAGES = 8
+
+# The text of the ValueError of a generated module for a failure kind that its
+# member does not declare.
+UNDECLARED_KIND = re.compile(r"^(?P<kind>'[^']*'|\"[^\"]*\") is not a failure kind of \S+ \(message: (?P<message>.*)\)$", re.S)
 
 # The raw encodings of the frames the port decodes.
 COLOR_ENCODINGS = ("rgb8", "bgr8", "jpeg", "mjpeg")
@@ -372,7 +379,7 @@ class TopicCache:
             while True:
                 try:
                     item = await subscription.next()
-                except ValueError as error:  # a message that does not decode
+                except (ValueError, TypeError, capnp.KjException) as error:  # a message that does not decode
                     log.warning("%s: a message does not decode: %s", self.label, error)
                     continue
                 if item is None:
@@ -578,6 +585,10 @@ class RobotPort:
             raise RobotError(operation, FAILED, "timeout", f"no answer within {deadline_s:g} s") from None
         except ConnectionError as error:
             raise RobotError(operation, UNAVAILABLE, "unreachable", f"the instance does not answer: {error}") from None
+        except (ValueError, TypeError) as error:
+            if UNDECLARED_KIND.match(str(error)):
+                raise _failure(operation, error) from None
+            raise _unsent(operation, error) from None
         except Exception as error:
             raise _failure(operation, error) from None
         return {} if response is None else to_plain(response.data)
@@ -601,6 +612,8 @@ class RobotPort:
             raise GoalLost(operation, f"the goal got no admission within {ADMISSION_S:g} s and was cancelled") from None
         except ConnectionError as error:
             raise RobotError(operation, UNAVAILABLE, "unreachable", f"the instance does not answer: {error}") from None
+        except (ValueError, TypeError) as error:
+            raise _refused(operation, error) from None
         except Exception as error:
             raise _failure(operation, error) from None
         if not handle.accepted:
@@ -691,6 +704,26 @@ def _kind_of(failure: Any) -> str:
         return str(getattr(kind, "value", kind))
     args = list(getattr(failure, "args", ())) + [""]
     return str(args[0]) or "rejected"
+
+
+def _unsent(operation: str, error: Exception) -> RobotError:
+    """The RobotError of a request that the generated module refused while
+    it built it, before anything was sent: refused `rejected`."""
+    return RobotError(operation, REFUSED, "rejected", f"the request does not fit {operation}: {error}")
+
+
+def _refused(operation: str, error: Exception) -> RobotError:
+    """The RobotError of a ValueError or TypeError of `fire_goal`: the
+    producer refused the goal with a kind that its member does not declare
+    (refused with that kind), or the request was refused before it was sent
+    (`rejected`). The robot ran nothing either way."""
+    match = UNDECLARED_KIND.match(str(error))
+    if match is None:
+        return _unsent(operation, error)
+    kind, message = ast.literal_eval(match["kind"]), match["message"]
+    with contextlib.suppress(ValueError, SyntaxError):
+        message = ast.literal_eval(message)
+    return RobotError(operation, REFUSED, str(kind) or "rejected", str(message))
 
 
 def _failure(operation: str, error: Exception) -> RobotError:

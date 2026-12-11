@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import capnp
 import cv2
 import numpy as np
 import peppygen
@@ -294,6 +295,15 @@ async def test_a_request_that_does_not_fit_is_refused_before_it_is_sent() -> Non
     assert slots.fake("limb_motion", "check_arm_move").calls == []
 
 
+@pytest.mark.parametrize("error", [ValueError("invalid fixed list length for field 'position': expected 3, got 2"), TypeError("bad value")])
+async def test_a_request_the_generated_module_refuses_is_rejected(error) -> None:
+    port, slots = make_port()
+    slots.fake("limb_motion", "check_arm_move").answer = error
+    with pytest.raises(RobotError) as raised:
+        await port.call("limb_motion", "check_arm_move", CHECK)
+    assert (raised.value.outcome, raised.value.failure_kind) == (REFUSED, "rejected") and str(error) in raised.value.message
+
+
 async def test_an_unbound_slot_is_not_offered_and_named() -> None:
     port, _ = make_port()
     for contract, member, instance in [
@@ -362,6 +372,22 @@ async def test_a_refused_goal() -> None:
     with pytest.raises(RobotError) as raised:
         await port.call("limb_motion", "move_arm", MOVE)
     assert (raised.value.outcome, raised.value.failure_kind, raised.value.message) == (REFUSED, "unreachable", "no plan to the target")
+
+
+async def test_a_goal_the_generated_module_refuses_to_build_is_rejected() -> None:
+    port, action, _ = goal_port()
+    action.error = ValueError("invalid fixed list length for field 'position': expected 3, got 2")
+    with pytest.raises(RobotError) as raised:
+        await port.call("limb_motion", "move_arm", MOVE)
+    assert (raised.value.outcome, raised.value.failure_kind) == (REFUSED, "rejected") and "expected 3, got 2" in raised.value.message
+
+
+async def test_a_goal_refused_with_an_undeclared_kind_is_refused_with_that_kind() -> None:
+    port, action, _ = goal_port()
+    action.error = ValueError("'busy' is not a failure kind of move_arm (message: \"the arm's planner is busy\")")
+    with pytest.raises(RobotError) as raised:
+        await port.call("limb_motion", "move_arm", MOVE)
+    assert (raised.value.outcome, raised.value.failure_kind, raised.value.message) == (REFUSED, "busy", "the arm's planner is busy")
 
 
 async def test_a_cancel_cancels_the_goal() -> None:
@@ -489,6 +515,10 @@ async def test_a_stream_with_no_new_message_is_stale() -> None:
         await cache.read("chest", wait_s=0.0)
     assert raised.value.failure_kind == "stale"
     subscription.queue.put_nowait(ValueError("does not decode"))
+    subscription.queue.put_nowait(capnp.KjException("a malformed message"))
+    subscription.queue.put_nowait(("chest", colour(2)))
+    await settle()
+    assert (await cache.read("chest", min_capture_index=2))["header"]["capture_index"] == 2
     subscription.queue.put_nowait(None)
     await settle()
     with pytest.raises(RobotError) as raised:

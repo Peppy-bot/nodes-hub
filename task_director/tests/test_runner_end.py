@@ -8,9 +8,10 @@ import asyncio
 import json
 
 import pytest
-from brainlib.errors import FAILED, RobotError
+from brainlib.errors import BLOCKED, FAILED, REFUSED, RobotError
 from fakes import FakeGateway, FakeProvider, Scripted, opener
 from task_director.runner import NO_LANDLOCK, TaskOptions, TaskRun, TaskSpec
+from task_director.sandbox.host import CellResult, RequestRecord
 from task_director.sandbox import confine
 
 FINISH = [("finish", {"outcome": "success", "summary": "done", "evidence": "chest capture"})]
@@ -180,6 +181,20 @@ async def test_motion_locked_at_the_end_stops_the_robot_before_the_task_ends(tmp
     kinds = kinds_of(run)
     assert kinds.index("stopped") < kinds.index("task_end")
     assert event(run, "stopped")["arms_still"] is False
+
+
+def cell_with(*requests) -> CellResult:
+    return CellResult(cell_id=1, ok=False, stdout="", stderr="", error=None, value=None, duration_s=0.1, worker_duration_s=0.1, requests=list(requests))
+
+
+def request(op: str, outcome: str, kind: str = "") -> RequestRecord:
+    return RequestRecord(id=1, op=op, ok=outcome == "ok", outcome=outcome, failure_kind=kind, message="", elapsed_s=0.0)
+
+
+def test_a_motion_the_robot_never_received_is_no_motion(tmp_path):
+    run, _, _ = make_run(tmp_path, [FINISH])
+    assert not run._view(cell_with(request("robot.move_arm", REFUSED, "rejected"), request("brain.grab_item", REFUSED, "rejected"), request("robot.move_gripper", BLOCKED, "motion_locked"))).moved_robot
+    assert run._view(cell_with(request("robot.move_arm", FAILED, "unreachable"))).moved_robot
 
 
 class RestlessGateway(FakeGateway):
