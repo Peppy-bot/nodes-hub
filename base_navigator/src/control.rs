@@ -1754,12 +1754,13 @@ mod tests {
         let draw = || tc.draw(gs::booleans());
         let follows = [
             FollowState::Following,
+            FollowState::FleetHold,
             FollowState::BaseMode,
             FollowState::BaseSilence,
             FollowState::RobotStop,
             FollowState::FollowerGoal,
         ];
-        let follow: usize = tc.draw(gs::integers().min_value(0).max_value(4));
+        let follow: usize = tc.draw(gs::integers().min_value(0).max_value(5));
         let own: usize = tc.draw(gs::integers().min_value(0).max_value(3));
         let met = Met {
             follow: follows[follow],

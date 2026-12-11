@@ -5428,6 +5428,13 @@ async fn a_robot_stop_ends_a_running_follow_path_cancelled() {
     a_hold_ends_the_running_follow_path(FollowState::RobotStop).await;
 }
 
+// base_navigation's holds: the fleet hold, a halt of the stack or a base's
+// node with no fleet listing, ends a running follow_path the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_hold_ends_a_running_follow_path_cancelled() {
+    a_hold_ends_the_running_follow_path(FollowState::FleetHold).await;
+}
+
 // base_navigation's holds: a goal of the base's node, follower_goal, ends a
 // running follow_path the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
