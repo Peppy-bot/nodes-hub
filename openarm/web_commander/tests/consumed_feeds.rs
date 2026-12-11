@@ -103,7 +103,6 @@ async fn consumed_topics_surface_on_the_panel() -> peppygen::Result<()> {
         ..Config::default()
     })
     .await?;
-    helpers::serve_the_fleet(mocks.deps.fleet.changes);
 
     // Slot binding is resolved once at owner start, so the very first
     // snapshot must already report both contract slots as wired.

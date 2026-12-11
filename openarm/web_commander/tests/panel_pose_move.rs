@@ -54,7 +54,6 @@ async fn firing_a_pose_carries_the_settle_fields_and_reports_the_backbone_verdic
         ..Config::default()
     })
     .await?;
-    helpers::serve_the_fleet(mocks.deps.fleet.changes);
 
     let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
     ws.next_snapshot(Duration::from_secs(10), "first snapshot")
