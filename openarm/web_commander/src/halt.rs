@@ -7,6 +7,7 @@
 //! while the stack is halted and refuses each move with `halted`, which
 //! reaches the status line as the move's failure.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use control_core::halt::HaltGate;
@@ -15,9 +16,13 @@ use tokio::sync::mpsc;
 
 use crate::owner::Feedback;
 
-/// Follows `changes` until the node stops, handing the owner the state of
-/// the halt gate after each feedback and after each end of a follow.
-pub async fn run(runner: Arc<NodeRunner>, feedback: mpsc::Sender<Feedback>) {
+/// The follow of `changes` until the node stops, which hands the owner the
+/// state of the halt gate after each feedback and after each end of a
+/// follow.
+pub fn run(
+    runner: Arc<NodeRunner>,
+    feedback: mpsc::Sender<Feedback>,
+) -> peppygen::Result<impl Future<Output = ()> + Send + use<>> {
     let gate = HaltGate::default();
     let shown = gate.clone();
     control_core::follow_fleet_changes!(runner, gate, move |_edge| {
@@ -27,5 +32,4 @@ pub async fn run(runner: Arc<NodeRunner>, feedback: mpsc::Sender<Feedback>) {
             let _ = feedback.send(Feedback::Halt(state)).await;
         }
     })
-    .await;
 }
