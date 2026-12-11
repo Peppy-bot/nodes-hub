@@ -33,11 +33,14 @@ use peppygen::exposed_services::workspace::check_positions::{
 };
 use peppygen::fixtures::exposed_actions::limb_motion::execute_joint_path;
 use peppygen::fixtures::exposed_actions::limb_motion::{move_arm_joints, move_gripper};
+use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 use peppygen::fixtures::harness::{Config, Harness};
 use peppygen::mock::deps::perception_geometry::{get_color_intrinsics, get_depth_intrinsics};
 use tokio::sync::{mpsc, oneshot, watch};
 
 mod helpers;
+use control_core::halt::NO_LISTING_REASON;
+use control_core::test_support::fleet::{MoveAsk, ScriptedFleet};
 use helpers::MODEL;
 use helpers::fixtures::{contract_pose, description, posture};
 use helpers::params::params;
@@ -194,10 +197,7 @@ fn v2_camera_names() -> Vec<String> {
 
 /// Answers the `robot_identity/get_identity` call the node makes at start with
 /// `model` as the robot's model, and returns once it answered.
-async fn answer_identity(
-    mocks: &peppygen::fixtures::harness::Mocks,
-    model: &str,
-) -> peppygen::Result<()> {
+async fn answer_identity(mocks: &helpers::Mocks, model: &str) -> peppygen::Result<()> {
     use peppygen::mock::deps::robot_identity::get_identity::ResponseData;
     mocks
         .deps
@@ -217,7 +217,7 @@ async fn answer_identity(
 /// with the description of `model` as robot_description bundles it, or with
 /// `digest` in place of its digest, and returns once it answered.
 async fn answer_description(
-    mocks: &peppygen::fixtures::harness::Mocks,
+    mocks: &helpers::Mocks,
     model: &str,
     digest: Option<&str>,
 ) -> peppygen::Result<()> {
@@ -240,10 +240,7 @@ async fn answer_description(
 
 /// Answers the node's questions of robot_identity at start as the initializer of a
 /// robot of the model `model` built with this backbone's libraries answers them.
-async fn answer_robot_identity(
-    mocks: &peppygen::fixtures::harness::Mocks,
-    model: &str,
-) -> peppygen::Result<()> {
+async fn answer_robot_identity(mocks: &helpers::Mocks, model: &str) -> peppygen::Result<()> {
     answer_identity(mocks, model).await?;
     answer_description(mocks, model, None).await
 }
@@ -398,6 +395,19 @@ impl ArmFollower {
             tokio::time::timeout_at(deadline, commanded.changed())
                 .await
                 .expect("the node never commanded the arm back to where it stands")
+                .expect("the follower runs");
+        }
+    }
+
+    /// Wait until the arm has received `count` setpoints in all: the ticks of
+    /// the node's loop that stream to it.
+    async fn received_up_to(&self, count: usize) {
+        let mut commanded = self.commanded.clone();
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        while self.received().len() < count {
+            tokio::time::timeout_at(deadline, commanded.changed())
+                .await
+                .expect("the node stopped streaming to the arm")
                 .expect("the follower runs");
         }
     }
@@ -777,14 +787,8 @@ fn spawn_lagging_left_gripper_follower(
 async fn start_ready_vacant(
     parameters: peppygen::Parameters,
     model: &str,
-) -> peppygen::Result<(Harness, peppygen::fixtures::harness::Mocks)> {
-    let (harness, mocks, _fault) = helpers::start(Config {
-        parameters: Some(parameters),
-        collision_ctrl_vacant: true,
-        perception_geometry_vacant: true,
-        ..Default::default()
-    })
-    .await?;
+) -> peppygen::Result<(Harness, helpers::Mocks)> {
+    let (harness, mocks, _fault) = helpers::start(vacant(parameters)).await?;
     assert!(
         mocks.deps.collision_ctrl.is_none(),
         "a vacant collision_ctrl slot must start no mock"
@@ -795,6 +799,17 @@ async fn start_ready_vacant(
     );
     answer_robot_identity(&mocks, model).await?;
     Ok((harness, mocks))
+}
+
+/// The harness's config of a node of `parameters` with both dependency
+/// slots vacant.
+fn vacant(parameters: peppygen::Parameters) -> Config {
+    Config {
+        parameters: Some(parameters),
+        collision_ctrl_vacant: true,
+        perception_geometry_vacant: true,
+        ..Default::default()
+    }
 }
 
 /// Wait for the first governed setpoint on the right arm's wire. The
@@ -818,22 +833,45 @@ struct LeftFollowers {
     gripper: GripperFollower,
 }
 
-/// Start the node with the robot ready and wait until streaming begins.
-/// - The left arm is a perfect follower (see [`spawn_left_arm_follower`]).
+/// A node that [`start_left_rig`] started: its left arm and left gripper,
+/// the leaders of both, and the fleet of its stack.
+struct LeftRig {
+    arm: ArmFollower,
+    gripper: GripperFollower,
+    arm_leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
+    gripper_leader: peppygen::mock::pairings::leader_left_gripper::gripper_setpoints::Publisher,
+    fleet: ScriptedFleet,
+}
+
+/// Start the node with the robot ready on a stack that is not halted, and
+/// wait until streaming begins ([`left_rig_of`]), the left arm a perfect
+/// follower.
+async fn start_left_rig(object_at: f64) -> peppygen::Result<(Harness, LeftRig)> {
+    let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
+    let rig = left_rig_of(mocks, object_at, NO_STANDING_ERROR).await?;
+    Ok((harness, rig))
+}
+
+/// The robot of the node that `mocks` serve, ready, once streaming begins:
+/// - The left arm is a follower that stands `standing_error` off each
+///   setpoint (see [`spawn_left_arm_follower_off_by`]).
 /// - The left gripper lags its commands, and an object stops its jaws at
 ///   `object_at` (see [`spawn_left_gripper_follower`]).
 /// - The right arm stands at [`home`] and the right gripper is half open.
-async fn start_with_left_followers(object_at: f64) -> peppygen::Result<(Harness, LeftFollowers)> {
-    let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
+async fn left_rig_of(
+    mocks: helpers::Mocks,
+    object_at: f64,
+    standing_error: [f64; 7],
+) -> peppygen::Result<LeftRig> {
     pump_is_ready(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
-    let arm = spawn_left_arm_follower(
+    let arm = spawn_left_arm_follower_off_by(
         mocks.pairings.left_arm.joint_states,
         mocks.pairings.left_arm.joint_setpoints,
-    )
-    .followed;
+        standing_error,
+    );
     pump_arm_at_home!(
         mocks.pairings.right_arm.joint_states,
         peppygen::paired_topics::right_arm::joint_states,
@@ -849,7 +887,24 @@ async fn start_with_left_followers(object_at: f64) -> peppygen::Result<(Harness,
         object_at,
     );
     await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
-    Ok((harness, LeftFollowers { arm, gripper }))
+    Ok(LeftRig {
+        arm,
+        gripper,
+        arm_leader: mocks.pairings.leader_left_arm.joint_setpoints,
+        gripper_leader: mocks.pairings.leader_left_gripper.gripper_setpoints,
+        fleet: mocks.fleet,
+    })
+}
+
+/// The node of [`start_left_rig`], with the left arm's adopted position and
+/// the left gripper.
+async fn start_with_left_followers(object_at: f64) -> peppygen::Result<(Harness, LeftFollowers)> {
+    let (harness, rig) = start_left_rig(object_at).await?;
+    let followers = LeftFollowers {
+        arm: rig.arm.followed,
+        gripper: rig.gripper,
+    };
+    Ok((harness, followers))
 }
 
 /// The first limb_states snapshot the node emits with each arm at its posture
@@ -1259,8 +1314,6 @@ async fn a_leader_command_fans_through_to_the_governed_arm_wire() -> peppygen::R
 /// window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_goal_on_an_arm_a_leader_streams_waits_for_the_stream_to_stop() -> peppygen::Result<()> {
-    use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
-
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
     pump_is_ready(
         mocks.deps.robot_init.is_ready,
@@ -1538,7 +1591,6 @@ async fn a_joint_move_the_governor_holds_fails_its_settle_with_timeout() -> pepp
 async fn a_pose_move_that_cannot_settle_fails_and_a_cancelled_one_reports_the_measured_grasp_point()
 -> peppygen::Result<()> {
     use peppygen::fixtures::exposed_actions::limb_motion::move_arm;
-    use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
     pump_is_ready(
@@ -2267,6 +2319,525 @@ async fn a_stop_leaves_a_settled_gripper_closed() -> peppygen::Result<()> {
     harness.shutdown().await
 }
 
+// --- robot_stop's fleet hold ------------------------------------------------
+
+/// The client that halts the stack in these tests.
+const HALTED_BY: &str = "mcp_inst";
+
+/// Why the node holds the robot while [`HALTED_BY`] halted the stack.
+const HALT_REASON: &str = "the stack is halted by mcp_inst until peppy fleet clear-halt";
+
+/// The left arm at Home with its elbow at `elbow`.
+fn left_elbow_at(elbow: f64) -> [f64; 7] {
+    let mut bent = left_home();
+    bent[3] = elbow;
+    bent
+}
+
+/// Where the left arm's moves in these tests go: its elbow bent to 0.4 rad.
+fn left_elbow_bent() -> [f64; 7] {
+    left_elbow_at(0.4)
+}
+
+/// A plan check of the left arm, which moves nothing: a probe of whether the
+/// node takes a move now.
+fn probe() -> check_arm_move::RequestData {
+    check_arm_move::RequestData {
+        arm_name: "left_arm".to_string(),
+        target: robot_frame_target!(CheckArmMoveTarget, [0.3, 0.2, 0.3], None),
+        duration_s: 0.0,
+    }
+}
+
+/// Probe the node ([`probe`]) until it gives an error reply of `kind`, the
+/// node holding the robot, and give the reply.
+async fn await_hold(
+    harness: &Harness,
+    kind: check_arm_move::FailureKind,
+) -> check_arm_move::Failure {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let answer = check_arm_move::poll(harness, &probe(), DEADLINE).await;
+        if let Some(reply) = answer.as_ref().err().and_then(check_arm_move::Failure::of)
+            && reply.kind == kind
+        {
+            return reply;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the node never held the robot with {kind:?}: {answer:?}"
+        );
+    }
+}
+
+/// Probe the node ([`probe`]) until it answers: it takes moves again.
+async fn await_no_hold(harness: &Harness) {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let answer = check_arm_move::poll(harness, &probe(), DEADLINE).await;
+        if answer.is_ok() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the node never took a move again: {answer:?}"
+        );
+    }
+}
+
+/// Send a `move_arm_joints` goal that takes the left arm to `target` over
+/// `duration_s`, and give the node's answer to it.
+async fn send_left_arm_move(
+    harness: &Harness,
+    target: [f64; 7],
+    duration_s: f64,
+) -> peppygen::Result<move_arm_joints::GoalHandle> {
+    move_arm_joints::send_goal(
+        harness,
+        &move_arm_joints::GoalRequestData {
+            arm_name: "left_arm".to_string(),
+            joint_positions: target,
+            duration_s,
+            settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
+            settle_timeout_s: SETTLE_TIMEOUT_S,
+            contact_gap_m: NO_CONTACT_CHECK_M,
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await
+}
+
+/// Start a 30 s move of the left arm to [`left_elbow_bent`], and wait until
+/// the arm has moved: a planned move in flight.
+async fn start_long_left_arm_move(
+    harness: &Harness,
+    arm: &ArmFollower,
+) -> peppygen::Result<move_arm_joints::GoalHandle> {
+    let goal = send_left_arm_move(harness, left_elbow_bent(), 30.0).await?;
+    assert!(goal.accepted, "goal refused: {:?}", goal.refusal);
+    let mut followed = arm.followed.clone();
+    tokio::time::timeout(
+        DEADLINE,
+        followed.wait_for(|q| q[3] - left_home()[3] > 0.01),
+    )
+    .await
+    .expect("the arm never started moving")
+    .expect("the follower runs");
+    Ok(goal)
+}
+
+/// The reason a goal of `move_arm_joints` ended cancelled for.
+async fn cancel_reason(goal: move_arm_joints::GoalHandle) -> peppygen::Result<String> {
+    match goal.get_result(DEADLINE).await?.outcome {
+        move_arm_joints::ResultOutcome::Cancelled { reason, .. } => Ok(reason),
+        other => panic!("the move did not end cancelled: {other:?}"),
+    }
+}
+
+/// Stream the left arm's leader command at the latest joints `target`
+/// holds, every [`STATE_PUMP_PERIOD`], as a leader arm does, until the
+/// returned sender fires or drops.
+fn stream_left_arm(
+    leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
+    target: watch::Receiver<[f64; 7]>,
+) -> oneshot::Sender<()> {
+    let (let_go, mut released) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
+        loop {
+            tokio::select! {
+                _ = &mut released => return,
+                _ = ticker.tick() => {
+                    let command = leader_command(*target.borrow());
+                    if leader.publish(&command).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let_go
+}
+
+/// Stream the left gripper's leader command to `opening`, every
+/// [`STATE_PUMP_PERIOD`], until the returned sender fires or drops.
+fn stream_left_gripper(
+    leader: peppygen::mock::pairings::leader_left_gripper::gripper_setpoints::Publisher,
+    opening: f64,
+) -> oneshot::Sender<()> {
+    use peppygen::paired_topics::leader_left_gripper::gripper_setpoints::Message;
+    let (let_go, mut released) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
+        loop {
+            tokio::select! {
+                _ = &mut released => return,
+                _ = ticker.tick() => {
+                    let command = Message {
+                        timestamp: SystemTime::now(),
+                        opening,
+                        max_effort: 0.0,
+                    };
+                    if leader.publish(&command).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let_go
+}
+
+/// A halt ends the planned move in flight, cancelled for a reason that
+/// names the halt and who made it, and holds the arm where it stands: here
+/// an object holds the arm partway while the move's command goes on, and
+/// the command comes back onto the joints the arm measures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_halt_ends_a_planned_move_and_holds_the_arm_where_it_stands() -> peppygen::Result<()> {
+    let (harness, rig) = start_left_rig(0.0).await?;
+    let before = rig.arm.received().len();
+    let goal = start_long_left_arm_move(&harness, &rig.arm).await?;
+    let stood = rig.arm.brake().await;
+    let mut commanded = rig.arm.commanded.clone();
+    tokio::time::timeout(DEADLINE, commanded.wait_for(|q| *q != stood))
+        .await
+        .expect("the move's command never went on past the held arm")
+        .expect("the follower runs");
+
+    rig.fleet.halt(HALTED_BY);
+    assert_eq!(cancel_reason(goal).await?, HALT_REASON);
+    rig.arm.held_again_at(stood, before).await;
+    harness.shutdown().await
+}
+
+/// While the stack is halted, each move of limb_motion and postures is
+/// refused with `halted`, and the plan check gives an error reply of that
+/// kind, each naming who halted the stack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_move_and_the_plan_check_are_refused_halted_while_the_stack_is_halted()
+-> peppygen::Result<()> {
+    use peppygen::fixtures::exposed_actions::limb_motion::move_arm;
+
+    let (harness, rig) = start_left_rig(0.0).await?;
+    rig.fleet.halt(HALTED_BY);
+    let reply = await_hold(&harness, check_arm_move::FailureKind::Halted).await;
+    assert_eq!(reply.message, HALT_REASON);
+
+    let goal = send_left_arm_move(&harness, left_elbow_bent(), 1.0).await?;
+    assert_eq!(
+        goal.refusal,
+        Some(move_arm_joints::Failure::new(
+            move_arm_joints::FailureKind::Halted,
+            HALT_REASON
+        ))
+    );
+    let goal = move_arm::send_goal(
+        &harness,
+        &move_arm::GoalRequestData {
+            arm_name: "left_arm".to_string(),
+            target: robot_frame_target!(MoveArmTarget, [0.3, 0.2, 0.3], None),
+            duration_s: 0.0,
+            settle_position_tolerance_m: SETTLE_POSITION_TOLERANCE_M,
+            settle_orientation_tolerance_rad: SETTLE_ORIENTATION_TOLERANCE_RAD,
+            settle_timeout_s: SETTLE_TIMEOUT_S,
+            contact_gap_m: NO_CONTACT_CHECK_M,
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
+    assert_eq!(
+        goal.refusal,
+        Some(move_arm::Failure::new(
+            move_arm::FailureKind::Halted,
+            HALT_REASON
+        ))
+    );
+    let goal = send_path_goal(&harness, &left_joint_path(&[left_elbow_bent()], 1.0)).await?;
+    assert_eq!(
+        goal.refusal,
+        Some(execute_joint_path::Failure::new(
+            execute_joint_path::FailureKind::Halted,
+            HALT_REASON
+        ))
+    );
+    let goal = move_gripper::send_goal(
+        &harness,
+        &move_gripper::GoalRequestData {
+            gripper_name: "left_gripper".to_string(),
+            opening: 0.1,
+            max_effort: 0.0,
+            settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
+    assert_eq!(
+        goal.refusal,
+        Some(move_gripper::Failure::new(
+            move_gripper::FailureKind::Halted,
+            HALT_REASON
+        ))
+    );
+    assert_posture_refused!(harness, move_to_ready, 1.0, Halted, HALT_REASON);
+    assert_posture_refused!(harness, move_to_home, 1.0, Halted, HALT_REASON);
+    harness.shutdown().await
+}
+
+/// An arm that settled on a goal's target keeps that command through a halt:
+/// no leader streams it, so the start of the hold leaves it as the end of
+/// its move did. Here the arm stands a little off each setpoint, as a servo
+/// held against gravity does, and the node keeps commanding the target, not
+/// where the arm stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arm_settled_on_a_target_keeps_that_command_through_a_halt() -> peppygen::Result<()> {
+    let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
+    let mut sagging = NO_STANDING_ERROR;
+    sagging[3] = 0.02;
+    let rig = left_rig_of(mocks, 0.0, sagging).await?;
+    let target = left_elbow_bent();
+    complete_left_arm_joint_move(&harness, target, 1.0).await?;
+
+    rig.fleet.halt(HALTED_BY);
+    await_hold(&harness, check_arm_move::FailureKind::Halted).await;
+    let held_from = rig.arm.received().len();
+    rig.arm.received_up_to(held_from + 25).await;
+    for setpoint in &rig.arm.received()[held_from..] {
+        assert_eq!(
+            *setpoint, target,
+            "the halt moved the settled arm's command"
+        );
+    }
+    harness.shutdown().await
+}
+
+/// A halt holds an arm that a leader streams where it stands, and the node
+/// follows none of the leader's commands while the stack is halted: here an
+/// object holds the arm partway while the leader's command goes on, and a
+/// goal is refused with `halted` ahead of `leader_streaming`. At the clear
+/// the arm follows the leader again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_halt_holds_a_streamed_arm_where_it_stands_and_the_clear_follows_the_leader_again()
+-> peppygen::Result<()> {
+    let (harness, rig) = start_left_rig(0.0).await?;
+    let LeftRig {
+        arm,
+        arm_leader,
+        fleet,
+        ..
+    } = rig;
+    let (target, toward) = watch::channel(left_elbow_bent());
+    let _streaming = stream_left_arm(arm_leader, toward);
+    let mut followed = arm.followed.clone();
+    tokio::time::timeout(
+        DEADLINE,
+        followed.wait_for(|q| q[3] - left_home()[3] > 0.01),
+    )
+    .await
+    .expect("the arm never followed its leader")
+    .expect("the follower runs");
+    let before = arm.received().len();
+    let stood = arm.brake().await;
+    let mut commanded = arm.commanded.clone();
+    tokio::time::timeout(DEADLINE, commanded.wait_for(|q| *q != stood))
+        .await
+        .expect("the leader's command never went on past the held arm")
+        .expect("the follower runs");
+
+    fleet.halt(HALTED_BY);
+    arm.held_again_at(stood, before).await;
+
+    // The leader streams farther through the halt: the arm holds.
+    target.send_replace(left_elbow_at(0.8));
+    let held_from = arm.received().len();
+    arm.received_up_to(held_from + 25).await;
+    for setpoint in &arm.received()[held_from..] {
+        assert_eq!(
+            *setpoint, stood,
+            "the node followed the leader through the halt"
+        );
+    }
+    let goal = send_left_arm_move(&harness, left_elbow_bent(), 1.0).await?;
+    assert_eq!(
+        goal.refusal.map(|refusal| refusal.kind),
+        Some(move_arm_joints::FailureKind::Halted)
+    );
+
+    fleet.clear_halt();
+    tokio::time::timeout(DEADLINE, commanded.wait_for(|q| q[3] > stood[3] + 0.05))
+        .await
+        .expect("the arm never followed its leader after the clear")
+        .expect("the follower runs");
+    harness.shutdown().await
+}
+
+/// A goal sent after a clear of the halt that the node's follow has not
+/// given yet goes through: the node asks the daemon, which reads the stack
+/// clear, and the goal runs to its end, the clear that the follow gives
+/// later ending nothing. So does a goal sent while another client, a lease
+/// holder, holds the robot's lease after the clear, for which the daemon
+/// answers the node, which holds no lease, with `leased`. The node asks on
+/// the robot of its own instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_goal_after_a_clear_the_node_has_not_heard_runs_to_its_end() -> peppygen::Result<()> {
+    let (harness, rig) = start_left_rig(0.0).await?;
+    let leases = [None, Some(("director_inst", "run 7"))];
+    for (lease, target) in leases.into_iter().zip([left_elbow_bent(), left_home()]) {
+        rig.fleet.halt(HALTED_BY);
+        await_hold(&harness, check_arm_move::FailureKind::Halted).await;
+        rig.fleet.hold_feed();
+        rig.fleet.clear_halt();
+        if let Some((holder, name)) = lease {
+            rig.fleet.start_lease(holder, name);
+        }
+        let goal = send_left_arm_move(&harness, target, 1.0).await?;
+        assert!(goal.accepted, "goal refused: {:?}", goal.refusal);
+        rig.fleet.release_feed();
+        match goal.get_result(DEADLINE).await?.outcome {
+            move_arm_joints::ResultOutcome::Completed(_) => {}
+            other => panic!("the goal after the clear did not run to its end: {other:?}"),
+        }
+    }
+    let asked = rig.fleet.asked();
+    assert!(!asked.is_empty(), "the node asks before it admits");
+    for ask in asked {
+        assert_eq!(ask, MoveAsk::Instance(harness.instance_id().to_owned()));
+    }
+    harness.shutdown().await
+}
+
+/// A move check that the daemon does not answer keeps the halt: a goal sent
+/// after a clear that the node's follow has not given yet is refused with
+/// `halted`. Once the follow gives the clear, the node takes moves again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_halt_holds_while_the_daemon_gives_no_answer_to_a_move_check() -> peppygen::Result<()> {
+    let (harness, mocks, _fault, fleet_mock) = helpers::start_unserved(vacant(params())).await?;
+    control_core::serve_fleet_changes!(fleet_mock.changes, &mocks.fleet);
+    let _unanswered = fleet_mock.check_move;
+    answer_robot_identity(&mocks, MODEL).await?;
+    let rig = left_rig_of(mocks, 0.0, NO_STANDING_ERROR).await?;
+    rig.fleet.halt(HALTED_BY);
+    await_hold(&harness, check_arm_move::FailureKind::Halted).await;
+    rig.fleet.hold_feed();
+    rig.fleet.clear_halt();
+
+    let goal = send_left_arm_move(&harness, left_elbow_bent(), 1.0).await?;
+    assert_eq!(
+        goal.refusal,
+        Some(move_arm_joints::Failure::new(
+            move_arm_joints::FailureKind::Halted,
+            HALT_REASON
+        ))
+    );
+    rig.fleet.release_feed();
+    await_no_hold(&harness).await;
+    complete_left_arm_joint_move(&harness, left_elbow_bent(), 1.0).await?;
+    harness.shutdown().await
+}
+
+/// The node's setup returns while the fleet is silent, and once the fleet
+/// answers, the node subscribes to its leaders and streams: it serves from
+/// its first listing, which the startup gate waits for
+/// (`control_core::halt::serve_once_listed`, whose unit tests prove that
+/// nothing starts before it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_returns_while_the_fleet_is_silent_and_the_node_serves_from_its_first_listing()
+-> peppygen::Result<()> {
+    let (harness, mocks, _fault, fleet_mock) = helpers::start_unserved(vacant(params())).await?;
+    mocks.fleet.silence();
+    control_core::serve_fleet_changes!(fleet_mock.changes, &mocks.fleet);
+    control_core::serve_fleet_check_move!(fleet_mock.check_move, &mocks.fleet);
+    answer_robot_identity(&mocks, MODEL).await?;
+    pump_is_ready(
+        mocks.deps.robot_init.is_ready,
+        Arc::new(AtomicBool::new(true)),
+    );
+    let arm = spawn_left_arm_follower(
+        mocks.pairings.left_arm.joint_states,
+        mocks.pairings.left_arm.joint_setpoints,
+    );
+    pump_right_arm_and_grippers!(mocks);
+    helpers::await_setup_return(&harness).await;
+    tokio::time::timeout(DEADLINE, mocks.fleet.followed(1))
+        .await
+        .expect("the node never followed the fleet");
+
+    mocks.fleet.answer_again();
+    let leader = mocks.pairings.leader_left_arm.joint_setpoints;
+    assert!(
+        leader.wait_for_subscriber(DEADLINE).await?,
+        "the node never subscribed to the leader after its first fleet listing"
+    );
+    arm.first_setpoint().await;
+    harness.shutdown().await
+}
+
+/// A follow of the fleet that ends holds the robot: the move in flight ends
+/// cancelled for the missing listing, and while the fleet stays silent each
+/// goal is refused with `resource_unavailable`. The listing of the node's
+/// next follow ends the hold: the node takes moves again, and the changes
+/// after that listing count, a halt among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_follow_holds_the_robot_until_the_listing_of_the_next_follow() -> peppygen::Result<()>
+{
+    let (harness, rig) = start_left_rig(0.0).await?;
+    let goal = start_long_left_arm_move(&harness, &rig.arm).await?;
+    rig.fleet.silence();
+    rig.fleet.lose_follow();
+    assert_eq!(cancel_reason(goal).await?, NO_LISTING_REASON);
+
+    let goal = send_left_arm_move(&harness, left_home(), 1.0).await?;
+    assert_eq!(
+        goal.refusal,
+        Some(move_arm_joints::Failure::new(
+            move_arm_joints::FailureKind::ResourceUnavailable,
+            NO_LISTING_REASON
+        ))
+    );
+    let reply = await_hold(&harness, check_arm_move::FailureKind::ResourceUnavailable).await;
+    assert_eq!(reply.message, NO_LISTING_REASON);
+
+    rig.fleet.answer_again();
+    await_no_hold(&harness).await;
+    complete_left_arm_joint_move(&harness, left_home(), 1.0).await?;
+    rig.fleet.halt(HALTED_BY);
+    let reply = await_hold(&harness, check_arm_move::FailureKind::Halted).await;
+    assert_eq!(reply.message, HALT_REASON);
+    harness.shutdown().await
+}
+
+/// A gripper keeps its commanded opening through a halt: jaws that closed
+/// on an object keep their grip, as the gripper gets no new opening while
+/// its leader streams an open gripper. At the clear it follows the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gripper_keeps_its_commanded_opening_through_a_halt() -> peppygen::Result<()> {
+    let (harness, rig) = start_left_rig(0.3).await?;
+    complete_left_gripper_move(&harness, 0.1, 0.0).await?;
+    assert_eq!(*rig.gripper.jaws.borrow(), 0.3, "an object stops the jaws");
+
+    let before = rig.gripper.received_count();
+    rig.fleet.halt(HALTED_BY);
+    await_hold(&harness, check_arm_move::FailureKind::Halted).await;
+    let _streaming = stream_left_gripper(rig.gripper_leader, 0.9);
+    let ticks = rig.arm.received().len();
+    rig.arm.received_up_to(ticks + 25).await;
+    for setpoint in rig.gripper.received_since(before) {
+        assert_eq!(setpoint.opening, 0.1, "the gripper got a new opening");
+    }
+    assert_eq!(rig.gripper.last_received().map(|s| s.opening), Some(0.1));
+    assert_eq!(*rig.gripper.jaws.borrow(), 0.3, "the jaws keep their grip");
+
+    rig.fleet.clear_halt();
+    let mut commanded = rig.gripper.commanded.clone();
+    tokio::time::timeout(DEADLINE, commanded.wait_for(|opening| *opening > 0.5))
+        .await
+        .expect("the gripper never followed its leader after the clear")
+        .expect("the follower runs");
+    harness.shutdown().await
+}
+
 /// A posture result gives arm_names and, in that order, the grasp pose of
 /// each arm measured when the goal completes. limb_state gives the same
 /// pose for the same joints. Here both arms follow their setpoints, so each
@@ -2804,7 +3375,6 @@ async fn a_stop_during_the_close_of_move_to_home_ends_it_before_the_arms_move()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plan_check_answers_without_moving_the_arm() -> peppygen::Result<()> {
     use peppygen::fixtures::exposed_actions::limb_motion::move_arm;
-    use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 
     let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
     pump_is_ready(
@@ -3109,8 +3679,7 @@ macro_rules! answer_as_the_chest_camera {
 /// The v2 boot with the `perception_geometry` slot bound to its mock, which
 /// a test plays as the chest camera's camera_geometry, and `collision_ctrl`
 /// vacant.
-async fn start_v2_with_camera_geometry()
--> peppygen::Result<(Harness, peppygen::fixtures::harness::Mocks)> {
+async fn start_v2_with_camera_geometry() -> peppygen::Result<(Harness, helpers::Mocks)> {
     let (harness, mocks, _fault) = helpers::start(Config {
         parameters: Some(params()),
         collision_ctrl_vacant: true,
@@ -5161,7 +5730,6 @@ async fn a_goal_is_placed_where_its_frame_stood_at_its_time_as_the_base_moves()
 async fn a_goal_the_tree_cannot_place_is_refused_before_the_arm_moves() -> peppygen::Result<()> {
     use helpers::params::CACHE_WINDOW_S;
     use peppygen::fixtures::exposed_actions::limb_motion::move_arm;
-    use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
     use peppygen::fixtures::exposed_services::workspace::check_positions;
 
     let now = SystemTime::now() - Duration::from_secs(1);

@@ -1,6 +1,10 @@
 """Shared fixtures:
 
-- a config, and a coordinator and an action layer built on one;
+- a config, and a coordinator and an action layer built on one, out of the
+  fleet hold, as after the first listing of a stack that is not halted;
+- the daemon's answers to the backbone's check_move, a feedback of its
+  follow of the fleet, who halts the stack, and the reasons of the fleet
+  hold;
 - wide limits;
 - the measured joints;
 - a fake kinematics;
@@ -16,9 +20,22 @@ from __future__ import annotations
 
 import math
 import time
+from types import SimpleNamespace
+from weakref import WeakKeyDictionary
 
 import pytest
 from control_core_py.geometry import product, rotate
+from control_core_py.halt import (
+    NO_LISTING_REASON,
+    FeedEvent,
+    HaltGate,
+    HaltReading,
+    HoldEdge,
+    Listing,
+    MoveCheck,
+    confirm_fleet_halt,
+    halt_reason,
+)
 from peppygen.exposed_actions.limb_motion import execute_joint_path
 
 from so101_backbone.actions import ActionLayer
@@ -155,27 +172,94 @@ def make_config(**overrides) -> Config:
 
 def _coordinator_on(config, kinematics, limits, reach) -> Coordinator:
     """A coordinator on `config`, a FakeKinematics unless `kinematics` is
-    given."""
+    given, in the fleet hold it starts in."""
     return Coordinator(config, kinematics or FakeKinematics(), limits, reach)
 
 
 def make_coordinator(kinematics=None, limits=WIDE_LIMITS, reach=WIDE_REACH, **config_overrides):
     """A coordinator on make_config(**config_overrides), a FakeKinematics
     unless `kinematics` is given, wide limits, an unbounded reach, and joint
-    velocity limits a stream's jump does not reach, unless overridden."""
+    velocity limits a stream's jump does not reach, unless overridden, out of
+    the fleet hold."""
     transparent = {"max_joint_velocity_rad_s": (1e9,) * 5}
     config = make_config(**{**transparent, **config_overrides})
-    return _coordinator_on(config, kinematics, limits, reach)
+    coordinator = _coordinator_on(config, kinematics, limits, reach)
+    coordinator.leave_fleet_hold()
+    return coordinator
 
 
-def make_layer(kinematics=None, limits=WIDE_LIMITS, now_s=time.time, **config_overrides):
+class Daemon:
+    """The daemon's answers to the backbone's check_move, scripted: each ask
+    takes the next of `answers`, a MoveCheck, or None for an ask the daemon
+    does not answer. The backbone's confirm is control_core_py's
+    confirm_fleet_halt on this daemon, which asks while `gate` reads the
+    stack halted. An ask past the script fails the test."""
+
+    def __init__(self, *answers: MoveCheck | None):
+        self.answers = list(answers)
+        self.asks = 0
+        self.gate = HaltGate()
+        check_move = SimpleNamespace(
+            Request=lambda instance, robot: (instance, robot),
+            bound_producer=lambda node_runner: "fleet",
+            poll=self._answer,
+        )
+        self._package = SimpleNamespace(
+            consumed_services=SimpleNamespace(fleet=SimpleNamespace(check_move=check_move))
+        )
+        self._node_runner = SimpleNamespace(bound_instance_id=lambda: "so101_backbone")
+
+    async def _answer(self, node_runner, daemon, request, timeout_s: float) -> SimpleNamespace:
+        self.asks += 1
+        assert self.answers, "the backbone asked check_move past the daemon's script"
+        check = self.answers.pop(0)
+        if check is None:
+            raise TimeoutError("the daemon does not answer")
+        refusal = None if check.refusal is None else SimpleNamespace(failure_kind=check.refusal.value)
+        return SimpleNamespace(data=SimpleNamespace(revision=check.revision, refusal=refusal))
+
+    async def confirm(self) -> HoldEdge | None:
+        return await confirm_fleet_halt(self._package, self._node_runner, self.gate)
+
+
+# The revision of the first fleet listing in the tests.
+FIRST_REVISION = 1
+
+# Who halts the stack in the tests, and the reason of the fleet hold while
+# the stack is halted and while the backbone has no fleet listing.
+HALTER = "peppy-cli"
+HALTED = halt_reason(HALTER)
+NO_LISTING = NO_LISTING_REASON
+
+# The halt gate of each layer that make_layer makes, kept as long as the layer lives.
+_GATES: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def follow(layer: ActionLayer, event: FeedEvent) -> None:
+    """Count `event` of the follow of the fleet in the halt gate of `layer`, and
+    let the layer act on the edge of the hold it crosses, as the follow of the
+    node does."""
+    layer.act_on(_GATES[layer].follow(event))
+
+
+def make_layer(
+    kinematics=None, limits=WIDE_LIMITS, now_s=time.time, daemon=None, **config_overrides
+):
     """A coordinator and the action layer over it, both on one
     make_config(**config_overrides) config, with a FakeKinematics unless
-    `kinematics` is given, wide limits, an unbounded reach, and `now_s` the
-    node's clock."""
+    `kinematics` is given, wide limits, an unbounded reach, `now_s` the
+    node's clock and `daemon` the daemon's answers to check_move, a Daemon
+    with no answer unless given. The layer heard the first listing of a
+    follow of the fleet, at FIRST_REVISION, of a stack that is not halted."""
     config = make_config(**config_overrides)
     coordinator = _coordinator_on(config, kinematics, limits, WIDE_REACH)
-    return coordinator, ActionLayer(coordinator, config, limits, RobotFramePlacer(), now_s)
+    daemon = daemon if daemon is not None else Daemon()
+    layer = ActionLayer(
+        coordinator, config, limits, RobotFramePlacer(), now_s, daemon.gate, daemon.confirm
+    )
+    _GATES[layer] = daemon.gate
+    follow(layer, Listing(HaltReading(FIRST_REVISION, None)))
+    return coordinator, layer
 
 
 def assert_rectangle_inside_reach(answer) -> None:

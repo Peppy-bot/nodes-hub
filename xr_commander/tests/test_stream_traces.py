@@ -1276,6 +1276,17 @@ class BaseTraces(DriverTraces):
 
     @precondition(lambda self: self.pairs)
     @rule(data=st.data(), on=st.booleans())
+    def fleet_hold(self, data: st.DataObject, on: bool) -> None:
+        """A robot's followers start the fleet hold, or end it."""
+        robot = data.draw(st.sampled_from(self.paired_robots()), label="robot")
+        for follower in self.followers_of(robot):
+            if on:
+                follower.fleet_hold_starts()
+            else:
+                follower.fleet_hold_ends()
+
+    @precondition(lambda self: self.pairs)
+    @rule(data=st.data(), on=st.booleans())
     def silence(self, data: st.DataObject, on: bool) -> None:
         """A robot's wheels fall silent, or report again."""
         robot = data.draw(st.sampled_from(self.paired_robots()), label="robot")

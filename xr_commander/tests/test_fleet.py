@@ -5,6 +5,9 @@ the daemon target."""
 import asyncio
 import contextlib
 
+import peppygen
+from control_core_py.robot_leases import LeaseEventKind
+from control_core_py_testing.fleet import ScriptedLease, lease_feedback
 from peppygen.consumed_actions.fleet import changes, lease
 from peppygen.consumed_services.fleet import check_move, release, take
 from peppygen.consumed_services.robot_stop import stop
@@ -20,11 +23,9 @@ from tests.helpers import (
     ManualClock,
     accept_both,
     boot,
-    change,
     eventually,
+    fleet_feedback,
     fleet_view,
-    lease_event,
-    listing,
     robots_of,
     running,
 )
@@ -56,18 +57,15 @@ SILENT_CALL_S = 0.2
 
 
 def test_a_listing_parses_into_the_robots_their_leases_and_the_halt():
+    directors = ScriptedLease("alpha", DIRECTOR.instance, DIRECTOR_LEASE, open=False)
     view = FleetView.parse(
-        listing(
-            robots=["alpha", "bravo"],
-            leases=[("alpha", DIRECTOR, DIRECTOR_LEASE, False)],
-        ),
-        revision=7,
+        fleet_feedback("alpha", "bravo", leases=(directors,)).listing, revision=7
     )
     assert view.revision == 7
     assert view.robots == {"alpha", "bravo"}
     assert view.leases["alpha"] == Lease(DIRECTOR, DIRECTOR_LEASE, open=False)
     assert view.halted_by is None
-    halted = FleetView.parse(listing(robots=["alpha"], halted_by=HALTER), 8)
+    halted = FleetView.parse(fleet_feedback("alpha", halted_by=HALTER).listing, 8)
     assert halted.halted_by == HALTER
 
 
@@ -184,16 +182,22 @@ async def test_the_headset_follows_the_listing_and_hears_the_end_of_its_leases()
         follow, hold = await accept_both(h.mocks.deps.fleet)
         await eventually(lambda: listener.starts == [1])
         assert listener.unavailable() == "waiting for the fleet listing"
-        await follow.publish_feedback(change("listing", revision=3, robots=["alpha"]))
+        await follow.publish_feedback(fleet_feedback("alpha", revision=3))
         assert await listener.next() == ("changed", 3)
         assert listener.unavailable() is None
         assert listener.views[-1].robots == {"alpha"}
         # Only the end of a lease reaches the listener: the headset gives
         # and receives no lease.
-        await hold.publish_feedback(lease_event("offer"))
-        await hold.publish_feedback(lease_event("lease_back"))
         await hold.publish_feedback(
-            lease_event("lease_end", cause="the stack is halted")
+            lease_feedback(peppygen, LeaseEventKind.OFFER, "alpha")
+        )
+        await hold.publish_feedback(
+            lease_feedback(peppygen, LeaseEventKind.LEASE_BACK, "alpha")
+        )
+        await hold.publish_feedback(
+            lease_feedback(
+                peppygen, LeaseEventKind.LEASE_END, "alpha", "the stack is halted"
+            )
         )
         assert await listener.next() == ("lease_end", "alpha", "the stack is halted")
 
@@ -205,7 +209,7 @@ async def test_an_ended_changes_goal_reports_the_goals_end_and_both_goals_start_
     ):
         mock = h.mocks.deps.fleet
         follow, hold = await accept_both(mock)
-        await follow.publish_feedback(change("listing", robots=["alpha"]))
+        await follow.publish_feedback(fleet_feedback("alpha"))
         assert await listener.next() == ("changed", 1)
         await follow.complete()
         assert await listener.next() == (
@@ -219,7 +223,7 @@ async def test_an_ended_changes_goal_reports_the_goals_end_and_both_goals_start_
         # Both start again at once: the daemon answers.
         follow, hold = await accept_both(mock)
         await eventually(lambda: listener.starts == [1, 2])
-        await follow.publish_feedback(change("listing", revision=2, robots=["alpha"]))
+        await follow.publish_feedback(fleet_feedback("alpha", revision=2))
         assert await listener.next() == ("changed", 2)
         assert listener.unavailable() is None
 
@@ -231,7 +235,7 @@ async def test_an_ended_lease_goal_reports_the_goals_end_and_both_goals_start_ag
     ):
         mock = h.mocks.deps.fleet
         follow, hold = await accept_both(mock)
-        await follow.publish_feedback(change("listing", robots=["alpha"]))
+        await follow.publish_feedback(fleet_feedback("alpha"))
         assert await listener.next() == ("changed", 1)
         await hold.complete()
         assert await listener.next() == (
@@ -291,7 +295,7 @@ async def test_a_lost_daemon_reports_the_goals_end_and_says_so():
     ):
         mock = h.mocks.deps.fleet
         follow, _ = await accept_both(mock)
-        await follow.publish_feedback(change("listing", robots=["alpha"]))
+        await follow.publish_feedback(fleet_feedback("alpha"))
         assert await listener.next() == ("changed", 1)
         # The daemon process dies.
         await mock.stop()

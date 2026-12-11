@@ -31,6 +31,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use control_core::halt::halt_reason;
+
 use crate::robots::JOIN_COMMAND;
 
 /// Why a call met no answer in its time.
@@ -120,11 +122,6 @@ pub enum RobotView {
         others_lease: Option<Lease>,
         halted_by: Option<String>,
     },
-}
-
-/// How the leader says a halt by `by`.
-fn halted_text(by: &str) -> String {
-    format!("the stack is halted by {by} until peppy fleet clear-halt")
 }
 
 fn not_listed(robot: &str) -> String {
@@ -521,7 +518,7 @@ impl Leases {
             Fleet::Following(listing) => listing,
         };
         if let Some(by) = &listing.halted_by {
-            return Err(halted_text(by));
+            return Err(halt_reason(by));
         }
         if !listing.robots.contains(robot) {
             return Err(not_listed(robot));
@@ -541,7 +538,7 @@ impl Leases {
             return Some(GOALS_ENDED.to_owned());
         }
         if let Some(by) = &listing.halted_by {
-            return Some(halted_text(by));
+            return Some(halt_reason(by));
         }
         if !listing.robots.contains(robot) {
             return Some(not_listed(robot));
@@ -916,7 +913,7 @@ impl Leases {
         self.fleet = Fleet::Following(listing);
         self.listing_seq += 1;
         if let (true, Some(by)) = (halt_starts, halted_by) {
-            return self.let_go_of_every_robot(&halted_text(&by));
+            return self.let_go_of_every_robot(&halt_reason(&by));
         }
         held.into_iter()
             .flat_map(|(robot, let_go)| match let_go {
@@ -1522,6 +1519,27 @@ mod tests {
     }
 
     #[test]
+    fn a_take_answered_during_the_halt_is_refused_with_the_halt() {
+        let mut leases = following(listing(1, &[]));
+        let take = leases.step(wanted(&[ALPHA]));
+        let halted = Listing {
+            halted_by: Some("mcp_inst".to_owned()),
+            ..listing(2, &[])
+        };
+        leases.step(Event::Listing(halted));
+        leases.step(wanted(&[ALPHA]));
+        let answered = leases.step(called(
+            ALPHA,
+            the_call(&take, Request::Take),
+            Outcome::Answered,
+        ));
+        assert!(
+            answered.contains(&refuse(ALPHA, &halt_reason("mcp_inst"))),
+            "{answered:?}"
+        );
+    }
+
+    #[test]
     fn a_halt_lets_go_of_every_robot_and_refuses_takes_until_it_clears() {
         let mut leases = holding_alpha();
         let halted = Listing {
@@ -1529,13 +1547,13 @@ mod tests {
             ..listing(2, &[])
         };
         let let_go_at_halt = leases.step(Event::Listing(halted.clone()));
-        assert_eq!(let_go_at_halt, [let_go(ALPHA, &halted_text("mcp_inst"))]);
+        assert_eq!(let_go_at_halt, [let_go(ALPHA, &halt_reason("mcp_inst"))]);
         assert!(
             calls(&let_go_at_halt).is_empty(),
             "the halt ended the lease"
         );
         let refused = leases.step(wanted(&[ALPHA]));
-        assert_eq!(refused, [refuse(ALPHA, &halted_text("mcp_inst"))]);
+        assert_eq!(refused, [refuse(ALPHA, &halt_reason("mcp_inst"))]);
         assert_eq!(leases.step(Event::Listing(listing(3, &[]))), []);
         let again = leases.step(wanted(&[ALPHA]));
         assert_eq!(calls(&again), [(ALPHA, Request::Take)]);
@@ -1802,7 +1820,7 @@ mod tests {
             halted_by: Some("mcp_inst".to_owned()),
             ..listing(2, &[])
         }));
-        assert_eq!(leases.reason(BRAVO), Some(halted_text("mcp_inst")));
+        assert_eq!(leases.reason(BRAVO), Some(halt_reason("mcp_inst")));
         leases.step(Event::Listing(listing(
             3,
             &[(ALPHA, lease_of(me(), false))],

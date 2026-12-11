@@ -69,6 +69,7 @@ enum Happening {
     /// A second pair of a robot replaces its first between two steps.
     PairRestarts,
     RobotStop,
+    FleetHold,
     Silence,
     Goal,
     /// The leases switch whether a claim joins its robot at once.
@@ -83,7 +84,7 @@ enum Happening {
 
 /// What a trace draws next: a step of the clock four times as often as
 /// most, a target, a drive and an admit of the leases twice as often.
-const HAPPENINGS: [Happening; 21] = [
+const HAPPENINGS: [Happening; 22] = [
     Happening::Poll,
     Happening::Poll,
     Happening::Poll,
@@ -98,6 +99,7 @@ const HAPPENINGS: [Happening; 21] = [
     Happening::PairJoins,
     Happening::PairRestarts,
     Happening::RobotStop,
+    Happening::FleetHold,
     Happening::Silence,
     Happening::Goal,
     Happening::Joins,
@@ -243,6 +245,15 @@ impl Trace {
             Happening::RobotStop => {
                 if let Some(pair) = self.pair_of(draw_robot(tc)) {
                     pair.follower.stop();
+                }
+            }
+            Happening::FleetHold => {
+                if let Some(pair) = self.pair_of(draw_robot(tc)) {
+                    if tc.draw(gs::booleans()) {
+                        pair.follower.fleet_hold_starts();
+                    } else {
+                        pair.follower.fleet_hold_ends();
+                    }
                 }
             }
             Happening::Silence => {

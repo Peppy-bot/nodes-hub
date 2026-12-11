@@ -39,6 +39,16 @@ yet (an UnstartedGoal), which carries the message of the first robot stop
 that ended it and ends with it before any plan of it is installed. A plan
 the coordinator fails carries the failure kind and the message its goal
 fails with.
+
+robot_stop's fleet hold holds the robot from the start until the first fleet
+listing of a stack that is not halted, and from each start of the hold until
+its end: every leader stream stays ignored, and each limb's follower holds
+the command it got last. The start of the hold ends every goal as the robot
+stop does, with the hold's reason, and owes the arm a hold where it stands
+when a leader's stream commanded it, so the arm stops where it stands; the
+gripper keeps the opening it is commanded, so jaws that closed on an object
+keep their grip. The end of the hold drops the leader inputs that came
+during it, and each leader leads again from its next sample.
 """
 
 from __future__ import annotations
@@ -426,6 +436,8 @@ class Coordinator:
         self._out_of_reach = Latch()
         # The arm goal admitted with its plan not installed yet, or None.
         self._unstarted_arm_goal: UnstartedGoal | None = None
+        # Whether robot_stop's fleet hold holds the robot.
+        self._fleet_held = True
 
     # -------------------------------------------------------------- busy slots
 
@@ -603,6 +615,29 @@ class Coordinator:
             stopped.append(ARM.gripper.name)
         return sorted(stopped)
 
+    def enter_fleet_hold(self, message: str) -> list[str]:
+        """Start robot_stop's fleet hold: end every goal as stop_all does,
+        each carrying `message`, and owe the arm a hold where it stands when
+        its last command came from a leader's stream. The names of the limbs
+        whose goal it ended, sorted by name."""
+        assert not self._fleet_held, "the fleet hold starts on a robot it does not hold"
+        streamed = (
+            self._arm.plan is None and not self._arm.busy and self._arm.commanded is not None
+        )
+        self._fleet_held = True
+        stopped = self.stop_all(message)
+        if streamed:
+            self._arm.owes_hold = True
+        return stopped
+
+    def leave_fleet_hold(self) -> None:
+        """End robot_stop's fleet hold: the leader inputs that came during it
+        are dropped, so each leader leads again from its next sample."""
+        assert self._fleet_held, "the fleet hold ends on a robot it holds"
+        self._fleet_held = False
+        self._drop_arm_leader_input()
+        self.leader_gripper.clear()
+
     def arm_published(self, delivered: bool, command: tuple[float, ...] | None) -> None:
         """The outcome of publishing this tick's arm setpoint, and the value
         that went out. A plan completes only once its final sample is
@@ -735,6 +770,12 @@ class Coordinator:
                 return None
             self._arm.commanded = self._arm.held
             return self._arm.commanded
+        if self._fleet_held:
+            # Every leader stream stays ignored, and the follower holds the
+            # command it got last; the next stream anchors on the measured
+            # joints.
+            self._arm.reset_command()
+            return None
         anchor = self.arm_anchor()
         desired = self._streamed_arm_target(anchor)
         if desired is None or anchor is None:
@@ -856,6 +897,10 @@ class Coordinator:
 
         if self._gripper.busy:
             # See arm_tick: goals own the wire until release resets anchors.
+            return None
+        if self._fleet_held:
+            # As in arm_tick: the gripper holds the opening it got last.
+            self._gripper.reset_command()
             return None
         desired = self.leader_gripper.fresh(COMMAND_SILENCE_LIMIT_S)
         anchor = self.gripper_anchor()

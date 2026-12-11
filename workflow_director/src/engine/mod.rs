@@ -43,7 +43,7 @@ use failure::{
 use host::{CallEnd, Event, Host, Join, Joining};
 pub(crate) use lane::Stop;
 use lane::{Lane, ParkCommand, Scope, StepEnd};
-use plan::{ObservationRead, Plan, request};
+use plan::{ObservationRead, Plan, Target, request};
 use reset::ResetEnd;
 use state::Shared;
 
@@ -477,6 +477,26 @@ impl<H: Host> RunCtx<'_, H> {
                 }
                 _ => false,
             });
+    }
+
+    /// Stops the run halted, as the halt of the stack that the director
+    /// hears on the fleet stops it, for a call that its producer refused
+    /// with `halted` or a goal that the fleet hold of its backbone ended.
+    pub fn stop_for_the_halt(&self) -> Stop {
+        self.stop_run(Stop::Halted, crate::director::HALTED);
+        Stop::Halted
+    }
+
+    /// The halt of the run for a goal on `target` that a client other than
+    /// the director cancelled: the fleet hold of a backbone cancels each goal
+    /// in flight when the stack halts, so the goal ends the run halted when
+    /// `fleet.check_move` answers that the stack is halted, and gives no stop
+    /// otherwise.
+    pub async fn halt_of_a_cancel(&self, target: &Target) -> Option<Stop> {
+        match self.host.stack_halted(target).await {
+            true => Some(self.stop_for_the_halt()),
+            false => None,
+        }
     }
 
     /// Reads an observation, once at each instant of the run clock: a

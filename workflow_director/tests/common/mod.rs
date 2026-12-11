@@ -1,36 +1,19 @@
-//! What the tests of the director run it against: the generated harness, a fleet that a test scripts on the fleet
-//! mock of the harness, and one simulated robot `alpha` whose instance `alpha_arm` implements `test_arm:v1` and
-//! answers its `home` action. Each test binary compiles its own copy, so a helper that only one of them calls is
-//! unused in the others.
+//! What the tests of the director run it against: the generated harness, control_core's scripted fleet served on
+//! the fleet mock of the harness, the director its client, and one simulated robot `alpha` whose instance
+//! `alpha_arm` implements `test_arm:v1` and answers its `home` action. Each test binary compiles its own copy, so
+//! a helper that only one of them calls is unused in the others.
 #![allow(dead_code)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use control_core::robot_leases::MoveRefusalKind;
+use control_core::test_support::fleet::{
+    RobotKind, ScriptedContract, ScriptedDocument, ScriptedFleet, ScriptedInstance, ScriptedNode,
+    ScriptedRobot, ScriptedStack,
+};
 use peppy_codec::MessageCodec;
 use peppy_codec::contract::{InterfaceKind, MessageSide, PeppyContractParser};
 use peppygen::Parameters;
-use peppygen::consumed_actions::fleet::changes::{
-    FeedbackMessage as ChangesFeedback, RobotLeasesChangesActionFeedbackMessageListing,
-    RobotLeasesChangesActionFeedbackMessageListingDocumentsItem,
-    RobotLeasesChangesActionFeedbackMessageListingLeasesItem,
-    RobotLeasesChangesActionFeedbackMessageListingNodesItem,
-    RobotLeasesChangesActionFeedbackMessageListingNodesItemInstancesItem,
-    RobotLeasesChangesActionFeedbackMessageListingNodesItemMachinesItem,
-    RobotLeasesChangesActionFeedbackMessageListingRobotsItem,
-    RobotLeasesChangesActionFeedbackMessageListingRobotsItemContractsItem,
-    RobotLeasesChangesActionFeedbackMessageListingRobotsItemInstancesItem,
-};
-use peppygen::consumed_actions::fleet::lease::FeedbackMessage as LeaseFeedback;
-use peppygen::consumed_services::fleet::check_move::ResponseData as CheckMove;
-use peppygen::consumed_services::fleet::contract::ResponseData as ContractDocument;
-use peppygen::consumed_services::fleet::list::{
-    ResponseData as ListResponse, ResponseDataDocumentsItem, ResponseDataLeasesItem,
-    ResponseDataNodesItem, ResponseDataNodesItemInstancesItem, ResponseDataNodesItemMachinesItem,
-    ResponseDataRobotsItem, ResponseDataRobotsItemContractsItem,
-    ResponseDataRobotsItemInstancesItem,
-};
 use peppygen::fixtures::exposed_actions::director::run;
 use peppygen::fixtures::exposed_services::director::robots;
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
@@ -41,7 +24,6 @@ use peppylib::messaging::{Failure, FailureKindName};
 use peppylib::messaging::{SenderTarget, TopicMessenger};
 use peppylib::testing::{MockActionServerCore, MockServiceCore};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
 use workflow_director::Fault;
 use workflow_documents::lock::UNKNOWN_PEPPY;
 
@@ -90,484 +72,98 @@ pub fn parameters(journal_root: &std::path::Path, journal_max_runs: u32) -> Para
     }
 }
 
-/// A lease of the listing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Lease {
-    pub robot: String,
-    pub holder: String,
-    pub holder_core_node: String,
-    pub name: String,
-    pub open: bool,
-}
+/// The peppy release that the stack of the tests runs, unless a rig names
+/// another build.
+const RELEASE: &str = "0.36.0";
 
-/// How the scripted fleet stands: its halt, its leases, whether it refuses each close of a lease, whether each
-/// lease ends as it is taken, with no event, as a removal of the robot right after the take ends it, whether
-/// `alpha` is a physical robot, and whether the stack runs a peppy build that is not a release, whose version the
-/// listing gives as `unknown`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FleetState {
-    pub halted: bool,
-    pub leases: Vec<Lease>,
-    pub close_refused: bool,
-    pub lease_ends_at_take: bool,
-    pub physical: bool,
-    pub unreleased: bool,
-}
-
-/// The fleet of the tests, on the fleet mock of the harness: it lists `alpha` with the arm of the tests, answers
-/// each member that the director calls from its state, keeps each call as `<member> <robot> <name>` in order, and
-/// sends each change of its state as a feedback of the `changes` goal of the director. A take is refused while the
-/// stack is halted, and while another client leases the robot.
-pub struct ScriptedFleet {
-    pub state: watch::Sender<FleetState>,
-    pub calls: Arc<Mutex<Vec<String>>>,
-    lease_goal: mpsc::UnboundedSender<OnLeaseGoal>,
-    core_node: String,
-}
-
-/// What the scripted daemon does next on the lease goal of the director.
-enum OnLeaseGoal {
-    Send(LeaseFeedback),
-    End,
-}
-
-impl ScriptedFleet {
-    /// Serve `mock` for a stack on `core_node`, whose daemon answers the director as `director`.
-    pub fn serve(mock: fleet::Mock, core_node: &str, director: &str) -> ScriptedFleet {
-        let (state, _) = watch::channel(FleetState::default());
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let (lease_goal, mut lease_goal_rx) = mpsc::unbounded_channel::<OnLeaseGoal>();
-        let fleet::Mock {
-            list,
-            contract,
-            take,
-            release,
-            open,
-            close,
-            check_move,
-            mut changes,
-            mut lease,
-            ..
-        } = mock;
-        let core = core_node.to_owned();
-        let director = director.to_owned();
-        {
-            let state = state.clone();
-            let core = core.clone();
-            tokio::spawn(async move {
-                while let Ok(responder) = list.next_request(IDLE).await {
-                    let listing = list_response(&core, &state.borrow());
-                    let _ = responder.respond(listing).await;
-                }
-            });
-        }
-        tokio::spawn(async move {
-            while let Ok((_, responder)) = contract.next_request(IDLE).await {
-                let _ = responder
-                    .respond(ContractDocument {
-                        document: TEST_ARM.to_owned(),
-                    })
-                    .await;
-            }
-        });
-        {
-            let (state, calls, core, director) =
-                (state.clone(), calls.clone(), core.clone(), director.clone());
-            tokio::spawn(async move {
-                while let Ok((request, responder)) = take.next_request(IDLE).await {
-                    calls
-                        .lock()
-                        .unwrap()
-                        .push(format!("take {} {}", request.robot, request.name));
-                    let refusal = {
-                        let state = state.borrow();
-                        let other = state
-                            .leases
-                            .iter()
-                            .find(|lease| lease.robot == request.robot && lease.holder != director);
-                        match (state.halted, other) {
-                            (true, _) => Some((
-                                fleet::take::FailureKind::Halted,
-                                "the stack is halted".to_owned(),
-                            )),
-                            (false, Some(lease)) => Some((
-                                fleet::take::FailureKind::Leased,
-                                format!(
-                                    "`{}` is leased by {} under `{}`",
-                                    lease.robot, lease.holder, lease.name
-                                ),
-                            )),
-                            (false, None) => None,
-                        }
-                    };
-                    if let Some((kind, message)) = refusal {
-                        let _ = responder.respond_failure(kind, message).await;
-                        continue;
-                    }
-                    state.send_modify(|state| {
-                        state.leases.retain(|lease| lease.robot != request.robot);
-                        if state.lease_ends_at_take {
-                            return;
-                        }
-                        state.leases.push(Lease {
-                            robot: request.robot.clone(),
-                            holder: director.clone(),
-                            holder_core_node: core.clone(),
-                            name: request.name.clone(),
-                            open: false,
-                        });
-                    });
-                    let _ = responder.respond().await;
-                }
-            });
-        }
-        {
-            let (state, calls) = (state.clone(), calls.clone());
-            tokio::spawn(async move {
-                while let Ok((request, responder)) = release.next_request(IDLE).await {
-                    calls
-                        .lock()
-                        .unwrap()
-                        .push(format!("release {}", request.robot));
-                    state.send_modify(|state| {
-                        state.leases.retain(|lease| lease.robot != request.robot)
-                    });
-                    let _ = responder.respond().await;
-                }
-            });
-        }
-        for (member, service, opens) in [
-            ("open", OpenOrClose::Open(open), true),
-            ("close", OpenOrClose::Close(close), false),
-        ] {
-            let (state, calls) = (state.clone(), calls.clone());
-            tokio::spawn(async move {
-                loop {
-                    let (robot, responder) = match service.next(IDLE).await {
-                        Some(next) => next,
-                        None => return,
-                    };
-                    calls.lock().unwrap().push(format!("{member} {robot}"));
-                    if !opens && state.borrow().close_refused {
-                        responder
-                            .refuse_close("the daemon did not close the lease")
-                            .await;
-                        continue;
-                    }
-                    state.send_modify(|state| {
-                        state
-                            .leases
-                            .iter_mut()
-                            .filter(|lease| lease.robot == robot)
-                            .for_each(|lease| lease.open = opens)
-                    });
-                    responder.respond().await;
-                }
-            });
-        }
-        {
-            let (state, calls) = (state.clone(), calls.clone());
-            tokio::spawn(async move {
-                while let Ok((request, responder)) = check_move.next_request(IDLE).await {
-                    let target = request
-                        .instance
-                        .clone()
-                        .or(request.robot.clone())
-                        .unwrap_or_default();
-                    calls.lock().unwrap().push(format!("check_move {target}"));
-                    let refusal = state.borrow().halted.then(|| {
-                        peppygen::consumed_services::fleet::check_move::ResponseDataRefusal {
-                            failure_kind: MoveRefusalKind::Halted.as_str().to_owned(),
-                            message: "the stack is halted".to_owned(),
-                        }
-                    });
-                    let _ = responder
-                        .respond(CheckMove {
-                            refusal,
-                            revision: 1,
-                        })
-                        .await;
-                }
-            });
-        }
-        {
-            let mut watched = state.subscribe();
-            let core = core.clone();
-            tokio::spawn(async move {
-                let Ok(goal) = changes.next_goal(IDLE).await else {
-                    return;
-                };
-                let Ok(goal) = goal.accept().await else {
-                    return;
-                };
-                let mut revision = 1;
-                loop {
-                    let listing = changes_listing(&core, &watched.borrow_and_update());
-                    let feedback = ChangesFeedback {
-                        change: "listing".to_owned(),
-                        robot: String::new(),
-                        revision,
-                        listing,
-                    };
-                    if goal.publish_feedback(&feedback).await.is_err()
-                        || watched.changed().await.is_err()
-                    {
-                        return;
-                    }
-                    revision += 1;
-                }
-            });
-        }
-        tokio::spawn(async move {
-            let Ok(goal) = lease.next_goal(IDLE).await else {
-                return;
-            };
-            let Ok(goal) = goal.accept().await else {
-                return;
-            };
-            while let Some(next) = lease_goal_rx.recv().await {
-                let OnLeaseGoal::Send(event) = next else {
-                    let _ = goal
-                        .complete_cancelled("the daemon ended the lease goal (by tests)")
-                        .await;
-                    return;
-                };
-                if goal.publish_feedback(&event).await.is_err() {
-                    return;
-                }
-            }
-        });
-        ScriptedFleet {
-            state,
-            calls,
-            lease_goal,
-            core_node: core,
-        }
+/// `alpha`, of `kind`, whose instance `alpha_arm` serves the arm of the tests and the locations it knows.
+fn alpha(kind: RobotKind) -> ScriptedRobot {
+    let contract = |name: &str, sha256: &str| ScriptedContract {
+        name: name.to_owned(),
+        tag: "v1".to_owned(),
+        sha256: sha256.to_owned(),
+        instances: vec![ARM_NAME.to_owned()],
+    };
+    ScriptedRobot {
+        kind,
+        instances: vec![ScriptedInstance {
+            name: ARM_NAME.to_owned(),
+            id: ARM_INSTANCE.to_owned(),
+            node: ARM_NODE.to_owned(),
+            node_tag: "v1".to_owned(),
+        }],
+        contracts: vec![
+            contract("test_arm", ARM_PIN),
+            contract("locations", LOCATIONS_PIN),
+        ],
+        ..ScriptedRobot::named(ROBOT)
     }
+}
 
-    /// Halt the fleet, as `fleet.halt` does: the stack is halted, every lease ends with a `lease_end` on the lease
-    /// goal of its holder, and the listing of the halt follows.
-    pub fn halt(&self) {
-        let ended: Vec<String> = self
-            .state
-            .borrow()
-            .leases
+/// The stack of the tests on `core_node`, running the peppy build `version`, whose client is the director
+/// `director`: the documents of the arm and of its locations, and the node of `alpha_arm`.
+fn the_stack(core_node: String, director: &str, version: &str) -> ScriptedStack {
+    let document = |name: &str, sha256: &str, document: &str| ScriptedDocument {
+        name: name.to_owned(),
+        tag: "v1".to_owned(),
+        sha256: sha256.to_owned(),
+        document: document.to_owned(),
+    };
+    ScriptedStack {
+        core_node,
+        version: version.to_owned(),
+        client: Some(director.to_owned()),
+        documents: vec![
+            document("test_arm", ARM_PIN, TEST_ARM),
+            document("locations", LOCATIONS_PIN, LOCATIONS),
+        ],
+        nodes: vec![ScriptedNode {
+            name: ARM_NODE.to_owned(),
+            tag: "v1".to_owned(),
+            manifest_sha256: "a".repeat(64),
+            commit: "0123456".to_owned(),
+        }],
+    }
+}
+
+/// Serves `scripted` on every member of `mock`, the fleet mock of the harness.
+fn serve_the_fleet(mock: fleet::Mock, scripted: &ScriptedFleet) {
+    let fleet::Mock {
+        list,
+        take,
+        release,
+        open,
+        close,
+        check_move,
+        changes,
+        lease,
+        ..
+    } = mock;
+    control_core::serve_fleet_list!(list, scripted);
+    control_core::serve_fleet_take!(take, scripted);
+    control_core::serve_fleet_release!(release, scripted);
+    control_core::serve_fleet_open!(open, scripted);
+    control_core::serve_fleet_close!(close, scripted);
+    control_core::serve_fleet_check_move!(check_move, scripted);
+    control_core::serve_fleet_changes!(changes, scripted);
+    control_core::serve_fleet_lease!(lease, scripted);
+}
+
+/// `alpha` leaves the stack and joins it again as a physical robot, once the director lists it so.
+pub async fn alpha_becomes_physical(rig: &Rig) -> peppygen::Result<()> {
+    rig.fleet.leave(ROBOT);
+    rig.fleet.join(alpha(RobotKind::Physical));
+    loop {
+        let listed = listed_robots(rig).await?;
+        if listed
+            .robots
             .iter()
-            .map(|lease| lease.robot.clone())
-            .collect();
-        self.state.send_modify(|state| {
-            state.halted = true;
-            state.leases.clear();
-        });
-        for robot in ended {
-            self.lease_event("lease_end", &robot, "the stack is halted (by tests)");
+            .any(|robot| robot.name == ROBOT && robot.kind == RobotKind::Physical.as_str())
+        {
+            return Ok(());
         }
+        tokio::time::sleep(SETTLE).await;
     }
-
-    /// The calls of the director so far, in order.
-    pub fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
-    }
-
-    /// Send `event` of `robot` on the lease goal of the director, as the daemon does.
-    pub fn lease_event(&self, event: &str, robot: &str, cause: &str) {
-        let _ = self.lease_goal.send(OnLeaseGoal::Send(LeaseFeedback {
-            event: event.to_owned(),
-            robot: robot.to_owned(),
-            giver: String::new(),
-            giver_core_node: String::new(),
-            cause: cause.to_owned(),
-        }));
-    }
-
-    /// End the lease goal of the director, as a daemon that starts again ends the goals of its clients.
-    pub fn end_lease_goal(&self) {
-        let _ = self.lease_goal.send(OnLeaseGoal::End);
-    }
-}
-
-/// `open` or `close` of the fleet mock, which answer the same way.
-enum OpenOrClose {
-    Open(fleet::open::Service),
-    Close(fleet::close::Service),
-}
-
-impl OpenOrClose {
-    /// The robot of the next request, with its answer; none once the mock ends.
-    async fn next(&self, timeout: Duration) -> Option<(String, LeaseAnswer)> {
-        match self {
-            OpenOrClose::Open(service) => {
-                let (request, responder) = service.next_request(timeout).await.ok()?;
-                Some((request.robot, LeaseAnswer::Open(responder)))
-            }
-            OpenOrClose::Close(service) => {
-                let (request, responder) = service.next_request(timeout).await.ok()?;
-                Some((request.robot, LeaseAnswer::Close(responder)))
-            }
-        }
-    }
-}
-
-/// The answer to a request of `open` or of `close`.
-enum LeaseAnswer {
-    Open(fleet::open::Responder),
-    Close(fleet::close::Responder),
-}
-
-impl LeaseAnswer {
-    async fn respond(self) {
-        let _ = match self {
-            LeaseAnswer::Open(responder) => responder.respond().await,
-            LeaseAnswer::Close(responder) => responder.respond().await,
-        };
-    }
-
-    /// Refuses a close with `message`; an open is answered as it is.
-    async fn refuse_close(self, message: &str) {
-        match self {
-            LeaseAnswer::Close(responder) => {
-                let _ = responder
-                    .respond_failure(fleet::close::FailureKind::AttemptFailed, message)
-                    .await;
-            }
-            open => open.respond().await,
-        }
-    }
-}
-
-/// The listing of `state` on `core_node`, as the generated type of the member that `$root` names: `alpha`, physical
-/// or simulated as `state` says, on wall time, whose instance `alpha_arm` serves the arm of the tests, the document of that arm, the node of that
-/// instance, and the leases of `state`.
-macro_rules! listing {
-    ($core_node:expr, $state:expr, $listing:ident, $robot:ident, $instance:ident, $contract:ident, $lease:ident,
-     $document:ident, $node:ident, $machine:ident, $node_instance:ident) => {{
-        let core_node: &str = $core_node;
-        let state: &FleetState = $state;
-        $listing {
-            version: match state.unreleased {
-                true => UNKNOWN_PEPPY.to_owned(),
-                false => "0.36.0".to_owned(),
-            },
-            core_node: core_node.to_owned(),
-            launcher: "tests".to_owned(),
-            halted: state.halted,
-            halted_by: String::new(),
-            robots: vec![$robot {
-                name: ROBOT.to_owned(),
-                option: "test_sim".to_owned(),
-                core_node: core_node.to_owned(),
-                kind: match state.physical {
-                    true => "physical".to_owned(),
-                    false => "simulated".to_owned(),
-                },
-                clock: "wall".to_owned(),
-                software: "running".to_owned(),
-                robot_commander: String::new(),
-                instances: vec![$instance {
-                    name: ARM_NAME.to_owned(),
-                    instance: ARM_INSTANCE.to_owned(),
-                    core_node: core_node.to_owned(),
-                    node: ARM_NODE.to_owned(),
-                    node_tag: "v1".to_owned(),
-                }],
-                contracts: vec![
-                    $contract {
-                        name: "test_arm".to_owned(),
-                        tag: "v1".to_owned(),
-                        sha256: ARM_PIN.to_owned(),
-                        instances: vec![ARM_NAME.to_owned()],
-                    },
-                    $contract {
-                        name: "locations".to_owned(),
-                        tag: "v1".to_owned(),
-                        sha256: LOCATIONS_PIN.to_owned(),
-                        instances: vec![ARM_NAME.to_owned()],
-                    },
-                ],
-            }],
-            leases: state
-                .leases
-                .iter()
-                .map(|lease| $lease {
-                    robot: lease.robot.clone(),
-                    holder: lease.holder.clone(),
-                    holder_core_node: lease.holder_core_node.clone(),
-                    name: lease.name.clone(),
-                    open: lease.open,
-                    giver: String::new(),
-                    giver_core_node: String::new(),
-                    receiver: String::new(),
-                    receiver_core_node: String::new(),
-                })
-                .collect(),
-            options: Vec::new(),
-            documents: vec![
-                $document {
-                    name: "test_arm".to_owned(),
-                    tag: "v1".to_owned(),
-                    sha256: ARM_PIN.to_owned(),
-                    document: TEST_ARM.to_owned(),
-                },
-                $document {
-                    name: "locations".to_owned(),
-                    tag: "v1".to_owned(),
-                    sha256: LOCATIONS_PIN.to_owned(),
-                    document: LOCATIONS.to_owned(),
-                },
-            ],
-            nodes: vec![$node {
-                name: ARM_NODE.to_owned(),
-                tag: "v1".to_owned(),
-                machines: vec![$machine {
-                    core_node: core_node.to_owned(),
-                    manifest_sha256: "a".repeat(64),
-                    commit: "0123456".to_owned(),
-                }],
-                instances: vec![$node_instance {
-                    instance: ARM_INSTANCE.to_owned(),
-                    core_node: core_node.to_owned(),
-                    robot: ROBOT.to_owned(),
-                }],
-            }],
-        }
-    }};
-}
-
-/// The answer of `fleet.list` over `state`.
-fn list_response(core_node: &str, state: &FleetState) -> ListResponse {
-    listing!(
-        core_node,
-        state,
-        ListResponse,
-        ResponseDataRobotsItem,
-        ResponseDataRobotsItemInstancesItem,
-        ResponseDataRobotsItemContractsItem,
-        ResponseDataLeasesItem,
-        ResponseDataDocumentsItem,
-        ResponseDataNodesItem,
-        ResponseDataNodesItemMachinesItem,
-        ResponseDataNodesItemInstancesItem
-    )
-}
-
-/// The listing of a feedback of `fleet.changes` over `state`.
-fn changes_listing(
-    core_node: &str,
-    state: &FleetState,
-) -> RobotLeasesChangesActionFeedbackMessageListing {
-    listing!(
-        core_node,
-        state,
-        RobotLeasesChangesActionFeedbackMessageListing,
-        RobotLeasesChangesActionFeedbackMessageListingRobotsItem,
-        RobotLeasesChangesActionFeedbackMessageListingRobotsItemInstancesItem,
-        RobotLeasesChangesActionFeedbackMessageListingRobotsItemContractsItem,
-        RobotLeasesChangesActionFeedbackMessageListingLeasesItem,
-        RobotLeasesChangesActionFeedbackMessageListingDocumentsItem,
-        RobotLeasesChangesActionFeedbackMessageListingNodesItem,
-        RobotLeasesChangesActionFeedbackMessageListingNodesItemMachinesItem,
-        RobotLeasesChangesActionFeedbackMessageListingNodesItemInstancesItem
-    )
 }
 
 /// How the `home` goals of the arm end.
@@ -1016,6 +612,25 @@ impl Rig {
         journals: tempfile::TempDir,
         journal_max_runs: u32,
     ) -> peppygen::Result<Rig> {
+        Rig::start_on_build(home, known, journals, journal_max_runs, RELEASE).await
+    }
+
+    /// A director over a stack that runs a peppy build that is not a release, whose version the listing gives
+    /// as `unknown`.
+    pub async fn start_on_unreleased_build(home: Home) -> peppygen::Result<Rig> {
+        let journals = tempfile::tempdir().expect("a temporary directory");
+        Rig::start_on_build(home, &[], journals, JOURNAL_MAX_RUNS, UNKNOWN_PEPPY).await
+    }
+
+    /// A director over the journals in `journals` that keeps those of `journal_max_runs` ended runs, on a stack
+    /// that runs the peppy build `version`.
+    async fn start_on_build(
+        home: Home,
+        known: &[&str],
+        journals: tempfile::TempDir,
+        journal_max_runs: u32,
+        version: &str,
+    ) -> peppygen::Result<Rig> {
         // The codec writes the Cap'n Proto compiler the process carries into
         // this directory, once per process.
         let compilers = std::env::temp_dir().join("workflow_director_tests");
@@ -1036,7 +651,9 @@ impl Rig {
             .processor()
             .bound_core_node()
             .to_owned();
-        let fleet = ScriptedFleet::serve(deps.fleet, &core_node, harness.instance_id());
+        let stack = the_stack(core_node.clone(), harness.instance_id(), version);
+        let fleet = ScriptedFleet::launch(stack, vec![alpha(RobotKind::Simulated)]);
+        serve_the_fleet(deps.fleet, &fleet);
         let arm = ScriptedArm::serve(&harness, &core_node, home, known).await?;
         Ok(Rig {
             harness,

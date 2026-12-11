@@ -34,8 +34,8 @@
 //!    drive_states arrived, while it reports base_silence, and while a sensor
 //!    the grid reads is silent, the refusal naming each that holds;
 //! 6. `precondition_failed` while the newest drive_states reports base_mode,
-//!    parts_within_footprint false, robot_stop or follower_goal. A
-//!    compute_path moves no base and passes this check.
+//!    parts_within_footprint false, fleet_hold, robot_stop or follower_goal.
+//!    A compute_path moves no base and passes this check.
 //!
 //! base_navigation's `leader_streaming` holds while a leader that the
 //! navigator follows streams; this navigator follows no leader.
@@ -44,7 +44,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use control_core::drive_link::FollowState;
+use control_core::drive_link::{FLEET_HOLD_CAUSES, FollowState};
 use control_core::geometry::{GeometryError, Pose, Stamped, pose_off_the_floor};
 use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
@@ -587,7 +587,8 @@ impl Admission {
 
     /// Check 6: whether the base may move, by the drive_states `at`: refused
     /// with `precondition_failed` under a hold of the base's mode, a limb
-    /// outside the footprint, a robot stop, or a goal of the base's node.
+    /// outside the footprint, the fleet hold, a robot stop, or a goal of the
+    /// base's node.
     fn holds(at: &Received) -> Result<(), Failure> {
         let state = at.state;
         if state.follow == FollowState::BaseMode {
@@ -612,6 +613,10 @@ impl Admission {
             ));
         }
         match state.follow {
+            FollowState::FleetHold => Err(precondition_failed(format!(
+                "drive_states reports follow_state fleet_hold: {FLEET_HOLD_CAUSES}; send the goal \
+                 again once the base follows"
+            ))),
             FollowState::RobotStop => Err(precondition_failed(format!(
                 "drive_states reports follow_state robot_stop, a robot stop that holds the base: \
                  {}",
@@ -1014,6 +1019,7 @@ mod tests {
         None,
         BaseSilence,
         BaseMode,
+        Fleet,
         RobotStop,
     }
 
@@ -1043,6 +1049,7 @@ mod tests {
             (c.silent_sensor, K::ResourceUnavailable),
             (c.hold == Hold::BaseMode, K::PreconditionFailed),
             (c.parts_outside, K::PreconditionFailed),
+            (c.hold == Hold::Fleet, K::PreconditionFailed),
             (c.hold == Hold::RobotStop, K::PreconditionFailed),
         ]
         .into_iter()
@@ -1090,6 +1097,7 @@ mod tests {
             Hold::None => FollowState::Following,
             Hold::BaseSilence => FollowState::BaseSilence,
             Hold::BaseMode => FollowState::BaseMode,
+            Hold::Fleet => FollowState::FleetHold,
             Hold::RobotStop => FollowState::RobotStop,
         };
         if c.hold == Hold::BaseMode {
@@ -1172,11 +1180,12 @@ mod tests {
     #[hegel::test]
     fn a_goal_with_several_causes_gets_the_kind_of_the_earliest(tc: TestCase) {
         let draw = || tc.draw(gs::booleans());
-        let index: usize = tc.draw(gs::integers().min_value(0).max_value(3));
+        let index: usize = tc.draw(gs::integers().min_value(0).max_value(4));
         let hold = [
             Hold::None,
             Hold::BaseSilence,
             Hold::BaseMode,
+            Hold::Fleet,
             Hold::RobotStop,
         ][index];
         let causes = Causes {
@@ -1248,6 +1257,18 @@ mod tests {
             None,
         );
         assert!(stop.ends_with(&after_a_hold(Sent::Goal)), "{stop}");
+        let fleet = message(
+            Causes {
+                hold: Hold::Fleet,
+                ..no_cause
+            },
+            None,
+        );
+        assert!(
+            fleet.contains(FLEET_HOLD_CAUSES)
+                && fleet.ends_with("send the goal again once the base follows"),
+            "{fleet}"
+        );
         let silence = message(
             Causes {
                 hold: Hold::BaseSilence,
@@ -1753,6 +1774,10 @@ mod tests {
         let holds = [
             Causes {
                 hold: Hold::BaseMode,
+                ..NO_CAUSE
+            },
+            Causes {
+                hold: Hold::Fleet,
                 ..NO_CAUSE
             },
             Causes {

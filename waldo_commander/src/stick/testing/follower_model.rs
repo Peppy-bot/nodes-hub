@@ -26,6 +26,7 @@ pub struct FollowerModel {
     report_period_ns: i64,
     now_ns: Option<i64>,
     last_setpoint_ns: Option<i64>,
+    fleet_holds: bool,
     silent: bool,
     silence_lingers: bool,
     stop_ns: Option<i64>,
@@ -47,6 +48,7 @@ impl FollowerModel {
             report_period_ns,
             now_ns: None,
             last_setpoint_ns: None,
+            fleet_holds: false,
             silent: true,
             silence_lingers: false,
             stop_ns: None,
@@ -121,6 +123,18 @@ impl FollowerModel {
         true
     }
 
+    /// The fleet hold starts now: the stack halts, or the follower's node
+    /// loses its fleet listing (control_core's `HaltGate`).
+    pub fn fleet_hold_starts(&mut self) {
+        self.fleet_holds = true;
+    }
+
+    /// The fleet hold ends now, with no pause: the base follows the next
+    /// setpoint that no other hold drops.
+    pub fn fleet_hold_ends(&mut self) {
+        self.fleet_holds = false;
+    }
+
     /// The wheels fall silent now: the hold lingers when the leader streams
     /// (`Follower::silence_starts`), the goal fails (`Base::step`), and no
     /// drive_states goes out (`Base::publish_reports`).
@@ -192,6 +206,9 @@ impl FollowerModel {
     /// (`Follower::state`).
     fn state_at(&mut self, now_ns: i64) -> FollowState {
         self.release(now_ns);
+        if self.fleet_holds {
+            return FollowState::FleetHold;
+        }
         if self.silent || self.silence_lingers {
             return FollowState::BaseSilence;
         }

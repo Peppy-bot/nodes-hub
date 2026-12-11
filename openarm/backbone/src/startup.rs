@@ -1,5 +1,5 @@
-//! Bringup gate: the backbone waits for the launcher-bound robot_initializer
-//! before exposing actions or streaming, so it never commands an arm whose
+//! Bringup gate: before it exposes actions or streams, the backbone waits for
+//! the launcher-bound robot_initializer, so it never commands an arm whose
 //! driver has not finished coming up.
 
 use std::sync::Arc;

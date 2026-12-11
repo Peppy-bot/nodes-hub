@@ -14,6 +14,7 @@
 //! members that run such a path take: `move_arm` and `execute_joint_path`
 //! through [`PathFailure`].
 
+use control_core::halt::HoldRefusalKind;
 use control_core::robot_tree;
 use peppygen::exposed_actions::limb_motion::{
     execute_joint_path, move_arm, move_arm_joints, move_gripper,
@@ -33,8 +34,9 @@ pub enum FailureKind {
     /// stood when the goal was taken, or still moves after the path's last
     /// judgment.
     PreconditionFailed,
-    /// The follower of a limb delivers no fresh state: before its first
-    /// state, or after it stopped reporting.
+    /// The follower of a limb delivers no fresh state, before its first
+    /// state or after it stopped reporting; or the backbone has no fleet
+    /// listing, and robot_stop's fleet hold holds the robot.
     ResourceUnavailable,
     /// The move cannot go on, and no other kind says why.
     AttemptFailed,
@@ -42,10 +44,22 @@ pub enum FailureKind {
     Timeout,
     /// A leader streams a limb of the goal.
     LeaderStreaming,
+    /// The stack is halted: robot_stop's fleet hold holds the robot.
+    Halted,
 }
 
 /// Why a move is refused or failed.
 pub type Failure = robot_tree::Failure<FailureKind>;
+
+impl From<HoldRefusalKind> for FailureKind {
+    /// The kind of a refusal while robot_stop's fleet hold holds the robot.
+    fn from(kind: HoldRefusalKind) -> Self {
+        match kind {
+            HoldRefusalKind::Halted => Self::Halted,
+            HoldRefusalKind::ResourceUnavailable => Self::ResourceUnavailable,
+        }
+    }
+}
 
 /// Why the backbone refuses a `move_arm` goal or gives an error reply on a
 /// `check_arm_move` request, the moves that place a target: a failure of the
@@ -125,6 +139,7 @@ control_core::member_failure_kinds!(
         AttemptFailed,
         Timeout,
         LeaderStreaming,
+        Halted,
     } => execute_joint_path::FailureKind,
         move_arm::FailureKind,
         move_to_ready::FailureKind,
@@ -153,6 +168,7 @@ mod tests {
             (FailureKind::AttemptFailed, "attempt_failed"),
             (FailureKind::Timeout, "timeout"),
             (FailureKind::LeaderStreaming, "leader_streaming"),
+            (FailureKind::Halted, "halted"),
         ];
         for (kind, name) in kinds {
             let members = [

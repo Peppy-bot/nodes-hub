@@ -149,6 +149,10 @@ pub const REJECTED: &str = "rejected";
 /// The kind a backbone refuses a goal with while a leader streams its limb.
 pub const LEADER_STREAMING: &str = "leader_streaming";
 
+/// The failure kind a backbone refuses a goal or a check_arm_move request
+/// with while the stack is halted.
+pub const HALTED_KIND: &str = "halted";
+
 /// The class of a failure kind: the kinds of peppy, of the robot contracts
 /// and of the director by their tables, and every other kind a contract
 /// declares as a lane failure.
@@ -182,6 +186,7 @@ mod tests {
         assert_eq!(class_of("bound_reached"), Class::Pass { retryable: false });
         assert_eq!(class_of("precondition_failed"), Class::Lane);
         assert_eq!(class_of("leader_streaming"), Class::Lane);
+        assert_eq!(class_of("resource_unavailable"), Class::Lane);
         assert_eq!(class_of("breaker_open"), Class::Lane);
         assert_eq!(class_of("a_kind_no_table_names"), Class::Lane);
     }

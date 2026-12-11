@@ -28,6 +28,7 @@ mod clock;
 mod config;
 mod control;
 mod failure;
+mod fleet;
 mod follow;
 mod follower;
 mod goal;

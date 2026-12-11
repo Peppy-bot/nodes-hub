@@ -1,5 +1,6 @@
 //! The base the unit tests run on: the parameters of the harness rig's base
-//! (tests/helpers/parameters.rs), and its axes; and botshare_sim's axes.
+//! (tests/helpers/parameters.rs), and its axes; botshare_sim's axes; and the
+//! halt gate of a stack that is not halted.
 
 #[path = "../tests/helpers/parameters.rs"]
 mod parameters;
@@ -8,12 +9,24 @@ pub use parameters::*;
 use std::sync::Arc;
 use std::time::Duration;
 
+use control_core::halt::{FeedEvent, HaltGate, HaltReading};
 use control_core::node_clock::NodeClock;
 use control_core::robot_tree::{Placer, RobotTree};
 
 use crate::config::{AxisSpec, BaseAxes, SlowestSpeeds};
 use crate::move_control::MoveAxes;
 use crate::transforms::robot_frame;
+
+/// A halt gate that read a listing of the fleet at revision 1, the stack
+/// not halted: the base moves.
+pub fn clear_gate() -> HaltGate {
+    let gate = HaltGate::default();
+    let _ = gate.follow(FeedEvent::Listing(HaltReading {
+        revision: 1,
+        halted_by: None,
+    }));
+    gate
+}
 
 /// A placer in the robot frame on an empty robot's tree on the wall clock,
 /// which places a value in the robot frame as it is given.

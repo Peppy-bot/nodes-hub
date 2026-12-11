@@ -20,6 +20,7 @@ use crate::collision_status;
 use crate::command_stream;
 use crate::gestures;
 use crate::gripper_states;
+use crate::halt;
 use crate::identity;
 use crate::joint_states;
 use crate::limits;
@@ -290,6 +291,8 @@ fn run(
         feedback_tx.clone(),
         token.clone(),
     ));
+    // The halt of the stack, for the status line.
+    tokio::spawn(halt::run(node_runner.clone(), feedback_tx.clone())?);
 
     // The always-on publisher: streams each enabled arm's governed setpoint from
     // the owner's command frame at command_rate_hz. A disabled arm has None in the
