@@ -181,6 +181,7 @@ class WorkerHost:
         memory_limit_mb: int = 4096,
         start_timeout_s: float = 60.0,
         threads: int = 4,
+        require_landlock: bool = True,
     ):
         self._handler = handler
         self.run_dir = Path(run_dir)
@@ -188,6 +189,7 @@ class WorkerHost:
         self.memory_limit_mb = int(memory_limit_mb)
         self.start_timeout_s = float(start_timeout_s)
         self.threads = int(threads)
+        self.require_landlock = require_landlock
         self._cwd = self.run_dir / "worker-cwd"
 
         self.restarts = 0
@@ -229,15 +231,19 @@ class WorkerHost:
         """Start a worker and wait for its `ready` (idempotent while one runs).
 
         Raises `RuntimeError` when the worker does not come up, a worker that
-        cannot confine itself included.
+        cannot confine itself included, and, with `require_landlock`, when
+        the kernel has no Landlock: no worker starts without it then.
         """
         if self.running:
             return
+        abi = confine.landlock_abi()
+        if abi is None and self.require_landlock:
+            raise RuntimeError("Landlock is not available in this kernel and require_landlock is set: the worker does not start without it")
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self._cwd.mkdir(mode=0o700, exist_ok=True)
         if self._log is None:
             self._log = open(self.run_dir / "worker.log", "ab")
-        layers = self.layers(confine.landlock_abi())
+        layers = self.layers(abi)
         landlock_abi = None if layers["landlock"] is None else layers["landlock"]["abi"]
         began = time.monotonic()
         self._note(

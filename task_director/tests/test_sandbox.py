@@ -716,3 +716,11 @@ async def test_the_worker_command_and_its_layers(tmp_path):
     assert {"/dev/null", "/dev/urandom", sys.base_prefix} <= set(layers["landlock"]["read"])
     assert stat.S_ISDIR(os.stat(layers["sys_path"][0]).st_mode)
     assert str(Path.home()) not in layers["landlock"]["read"]
+
+
+async def test_a_worker_that_requires_landlock_does_not_start_without_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(confine, "landlock_abi", lambda: None)
+    worker = WorkerHost(FakeHandler(), run_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="Landlock is not available"):
+        await worker.start()
+    assert not worker.running and worker.sandbox is None
