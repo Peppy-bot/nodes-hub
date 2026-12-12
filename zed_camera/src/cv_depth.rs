@@ -8,11 +8,11 @@
 //! term) through `fisheye_stereo_rectify` and
 //! `fisheye_init_undistort_rectify_map`. Per frame it decodes the
 //! side-by-side YUYV, remaps both eyes, and runs `StereoSGBM`
-//! (`MODE_SGBM_3WAY`, smoothness penalties 24 * block² and 96 * block²),
-//! converting fixed-point disparity to millimetres, then clears each depth
-//! sample that stands sparse in its window (`drop_sparse_depth`, a
-//! summed-area count). The rectification and the matching are maintained
-//! OpenCV calls.
+//! (`MODE_SGBM_3WAY`, smoothness penalties 24 * block² and 96 * block², a
+//! left-right check at 1 pixel), converting fixed-point disparity to
+//! millimetres, then clears each depth sample that stands sparse in its
+//! window (`drop_sparse_depth`, a summed-area count). The rectification and
+//! the matching are maintained OpenCV calls.
 
 use opencv::calib3d::{self, StereoMatcherTrait, StereoSGBM, StereoSGBM_MODE_SGBM_3WAY};
 use opencv::core::{
@@ -120,7 +120,15 @@ impl CvDepth {
             block,
             p1_penalty,
             4 * p1_penalty,
-            96,
+            // disp12MaxDiff: the left-right check clears a pixel whose
+            // disparity differs by more than this many pixels from the one the
+            // right eye finds at its match, as at a band of background only
+            // the left eye sees beside a near edge. OpenCV 4.6 runs any value
+            // of 0 or less as 1, so ROS 2 stereo_image_proc's default of 0
+            // checks at 1 pixel too. On 5 raw chest frames of the OpenArm v2
+            // scene it clears about 1,450 pixels a frame, 62% of them within
+            // 2 pixels of a depth edge.
+            1,
             63,
             // uniquenessRatio: a match counts only when its cost beats the
             // second best by this percent, so most pixels of black, untextured
@@ -521,6 +529,15 @@ mod tests {
             .collect()
     }
 
+    /// Appends to `frame` one row of a side-by-side YUYV frame of gray eyes:
+    /// `lumas` holds the left eye's row, then the right eye's.
+    fn push_gray_yuyv_row(frame: &mut Vec<u8>, lumas: &[u8]) {
+        let (pairs, _) = lumas.as_chunks::<2>();
+        for &[y0, y1] in pairs {
+            frame.extend([y0, 128, y1, 128]);
+        }
+    }
+
     /// A side-by-side YUYV frame whose right eye sees the left eye's texture
     /// moved `shift` pixels to the left: a disparity of `shift` everywhere.
     fn side_by_side_yuyv(shift: usize) -> Vec<u8> {
@@ -531,10 +548,7 @@ mod tests {
         for row in &texture {
             let eyes = row[..width].iter().chain(&row[shift..shift + width]);
             let lumas: Vec<u8> = eyes.copied().collect();
-            let (pairs, _) = lumas.as_chunks::<2>();
-            for &[y0, y1] in pairs {
-                frame.extend([y0, 128, y1, 128]);
-            }
+            push_gray_yuyv_row(&mut frame, &lumas);
         }
         frame
     }
@@ -615,8 +629,9 @@ mod tests {
         assert!(depth_mm.iter().all(|&mm| mm == 450), "{depth_mm:?}");
     }
 
-    /// The disparities of the scene `wall_with_dark_patch_yuyv` draws: a
-    /// textured wall, and nearer, a dark patch with no texture of its own.
+    /// The disparities of the scenes `wall_with_dark_patch_yuyv` and
+    /// `wall_with_textured_plate_yuyv` draw: a textured wall, and nearer, a
+    /// patch.
     const WALL_SHIFT: usize = 20;
     const PATCH_SHIFT: usize = 34;
     /// The patch's rows and its columns in the left eye.
@@ -645,10 +660,7 @@ mod tests {
                 }
             }
             let lumas: Vec<u8> = left.into_iter().chain(right).collect();
-            let (pairs, _) = lumas.as_chunks::<2>();
-            for &[y0, y1] in pairs {
-                frame.extend([y0, 128, y1, 128]);
-            }
+            push_gray_yuyv_row(&mut frame, &lumas);
         }
         frame
     }
@@ -695,15 +707,21 @@ mod tests {
             .flat_map(|y| (first_column..width as usize - margin).map(move |x| (y, x)))
             .map(|(y, x)| at(y, x))
             .collect();
-        let expected = depth_of(WALL_SHIFT);
-        let right = wall
+        assert_most_read_the_depth_of("wall", &wall, WALL_SHIFT);
+    }
+
+    /// Asserts that at least 90% of the `surface`'s `samples` read, within
+    /// 2%, the depth of a disparity of `shift` pixels.
+    fn assert_most_read_the_depth_of(surface: &str, samples: &[f64], shift: usize) {
+        let expected = FOCAL_PX * BASELINE_MM / shift as f64;
+        let right = samples
             .iter()
             .filter(|&&mm| (mm - expected).abs() <= expected * 0.02)
             .count();
         assert!(
-            right * 10 >= wall.len() * 9,
-            "only {right} of {} wall pixels read the wall's {expected} mm",
-            wall.len()
+            right * 10 >= samples.len() * 9,
+            "only {right} of {} {surface} pixels read the {surface}'s {expected} mm",
+            samples.len()
         );
     }
 
@@ -767,10 +785,7 @@ mod tests {
                     })
                 })
                 .collect();
-            let (pairs, _) = lumas.as_chunks::<2>();
-            for &[y0, y1] in pairs {
-                frame.extend([y0, 128, y1, 128]);
-            }
+            push_gray_yuyv_row(&mut frame, &lumas);
         }
         frame
     }
@@ -828,5 +843,90 @@ mod tests {
                 "a pinhole rectification read {mm} mm at a side"
             );
         }
+    }
+
+    /// The span of `wall_luma`, in mm, that one pixel of
+    /// `wall_with_textured_plate_yuyv` covers: a texture cell of 4 pixels.
+    const TEXTURE_MM_PER_PIXEL: f64 = WALL_CELL_MM / 4.0;
+    /// Where on `wall_luma` the plate's texture starts, far from the wall's.
+    const PLATE_TEXTURE_OFFSET_MM: f64 = 100_000.0;
+
+    /// A side-by-side YUYV frame of the ideal VGA rig: a wall textured with
+    /// `wall_luma` at WALL_SHIFT, and in front of it, in the patch's place, a
+    /// plate at PATCH_SHIFT with a texture of its own. The plate hides from
+    /// the right eye the PATCH_SHIFT - WALL_SHIFT columns of wall just left of
+    /// it in the left eye.
+    fn wall_with_textured_plate_yuyv() -> Vec<u8> {
+        let eye = RESOLUTION.eye_size();
+        let (width, height) = (eye.width as usize, eye.height as usize);
+        let luma = |x: usize, y: usize, offset_mm: f64| {
+            wall_luma(
+                offset_mm + x as f64 * TEXTURE_MM_PER_PIXEL,
+                y as f64 * TEXTURE_MM_PER_PIXEL,
+            )
+        };
+        let on_plate = |x: usize, y: usize| PATCH_ROWS.contains(&y) && PATCH_COLUMNS.contains(&x);
+        // The right eye's column x sees the surface at shift s where the left
+        // eye sees it at column x + s.
+        let seen = |x: usize, y: usize, plate_shift: usize, wall_shift: usize| {
+            if on_plate(x + plate_shift, y) {
+                luma(x + plate_shift, y, PLATE_TEXTURE_OFFSET_MM)
+            } else {
+                luma(x + wall_shift, y, 0.0)
+            }
+        };
+        let mut frame = Vec::with_capacity(2 * width * height * 2);
+        for y in 0..height {
+            let left = (0..width).map(|x| seen(x, y, 0, 0));
+            let right = (0..width).map(|x| seen(x, y, PATCH_SHIFT, WALL_SHIFT));
+            let lumas: Vec<u8> = left.chain(right).collect();
+            push_gray_yuyv_row(&mut frame, &lumas);
+        }
+        frame
+    }
+
+    #[test]
+    fn the_wall_only_the_left_eye_sees_beside_a_near_plate_gets_little_depth() {
+        let settings = DepthSettings::new(0.5, 3, 1).unwrap();
+        let mut depth = CvDepth::create(&ideal_vga_conf(), RESOLUTION, settings)
+            .expect("an ideal calibration rectifies");
+        let Size { width, height } = depth.out_size();
+        let eye = RESOLUTION.eye_size();
+        let mut left_rgb = vec![0; (eye.width * eye.height * 3) as usize];
+        let mut depth_mm = vec![0; (width * height) as usize];
+        depth
+            .process(
+                &wall_with_textured_plate_yuyv(),
+                &mut left_rgb,
+                &mut depth_mm,
+            )
+            .unwrap();
+        let margin = 8;
+        let samples = |columns: std::ops::Range<usize>| -> Vec<f64> {
+            (PATCH_ROWS.start + margin..PATCH_ROWS.end - margin)
+                .flat_map(|y| columns.clone().map(move |x| (y, x)))
+                .map(|(y, x)| f64::from(depth_mm[y * width as usize + x]))
+                .collect()
+        };
+
+        // The left-right check clears the band: the right eye sees the plate
+        // where the left eye sees the band's wall. 9% of the band keeps a
+        // depth on this frame.
+        let band_start = PATCH_COLUMNS.start - (PATCH_SHIFT - WALL_SHIFT);
+        let band = samples(band_start..PATCH_COLUMNS.start);
+        let with_depth = band.iter().filter(|&&mm| mm > 0.0).count();
+        assert!(
+            with_depth * 5 <= band.len(),
+            "{with_depth} of {} band pixels read a depth",
+            band.len()
+        );
+
+        // The plate, and the wall left of the band and right of the columns
+        // the search cannot reach, keep their depths.
+        let plate = samples(PATCH_COLUMNS.start + margin..PATCH_COLUMNS.end - margin);
+        assert_most_read_the_depth_of("plate", &plate, PATCH_SHIFT);
+        let first_column = depth.num_disparities() as usize + margin;
+        let wall = samples(first_column..band_start - margin);
+        assert_most_read_the_depth_of("wall", &wall, WALL_SHIFT);
     }
 }
