@@ -3,8 +3,8 @@
 //! cube; once the camera has seen a table, the cubes stand on the table, in the robot frame;
 //! depth read in an arm link's shadow leaves its cube as it was, depth read inside the
 //! link's padding frees its cube, and depth read in front of the link marks its cube; depth
-//! read nearer than padding_offset_m short of the least depth the camera reports marks
-//! nothing; a planner that reads no camera waits on nothing.
+//! read nearer than padding_offset_m short of the least depth the camera reports, or
+//! nearer than 1 cm, marks nothing; a planner that reads no camera waits on nothing.
 
 mod common;
 
@@ -37,13 +37,18 @@ const SHORT_OF_THE_PADDING_M: f64 = 0.01;
 /// The angle (rad) of the left arm's first joint that swings it out of the view of that
 /// test's camera.
 const SWUNG_AWAY_RAD: f64 = -2.5;
-/// The least depth (m) the camera of
-/// `the_near_plane_lies_the_padding_short_of_the_least_depth_the_camera_reports` reports.
+/// The least depths (m) the cameras of
+/// `the_near_plane_lies_the_padding_short_of_the_least_depth_and_1_cm_out_at_the_nearest`
+/// report, and their near planes (m): one past padding_offset_m, its near plane
+/// padding_offset_m short of it, and a RealSense's, one depth step, 1 mm, whose near plane
+/// lies 1 cm out.
 const LEAST_DEPTH_M: f64 = 0.5;
-/// How far (m) short of the near plane that test reads one pixel, and past it another: the
-/// first lies past MoveIt's default near clipping plane, 0.3 m
+const ONE_DEPTH_STEP_M: f64 = 0.001;
+const NEAREST_NEAR_PLANE_M: f64 = 0.01;
+/// How far (m) short of the near plane that test reads one pixel, and past it another: for
+/// the first camera, the first lies past MoveIt's default near clipping plane, 0.3 m
 /// (depth_image_octomap_updater.cpp:68), and the second short of the least depth.
-const AROUND_THE_NEAR_PLANE_M: f64 = 0.02;
+const AROUND_THE_NEAR_PLANE_M: f64 = 0.005;
 /// How many pixels right of the middle one that test reads its second pixel.
 const BESIDE_PX: usize = 10;
 
@@ -306,14 +311,15 @@ async fn depth_behind_an_arm_link_is_ignored_inside_its_padding_cut_out_and_in_f
 
 // A camera above the left of the map's box looks down where no part of the robot stands,
 // and answers that its depth stream reports depths from 0.5 m: the mesh filter's near plane
-// lies padding_offset_m short of that. A frame that reads its middle pixel 2 cm short of
-// the near plane and a pixel beside it 2 cm past it, short of the least depth, marks the
-// cube of the second point alone.
+// lies padding_offset_m short of that. Answering that it reports depths from 1 mm, within
+// padding_offset_m of its lens, the near plane lies 1 cm out. A frame that reads its middle
+// pixel 5 mm short of the near plane and a pixel beside it 5 mm past it, short of the least
+// depth for the first answer, marks the cube of the second point alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_near_plane_lies_the_padding_short_of_the_least_depth_the_camera_reports()
+async fn the_near_plane_lies_the_padding_short_of_the_least_depth_and_1_cm_out_at_the_nearest()
 -> peppygen::Result<()> {
-    let near = LEAST_DEPTH_M - parameters().padding_offset_m;
-    assert!(AROUND_THE_NEAR_PLANE_M < parameters().padding_offset_m);
+    let padding = parameters().padding_offset_m;
+    assert!(AROUND_THE_NEAR_PLANE_M < padding);
     let camera = looking_at(Vector3::new(0.6, 0.65, 1.3), Vector3::new(0.6, 0.65, 0.3));
     let standing = arms(left_ready(), right_ready());
     let seen = render_seen(&camera, Some(&standing), &[]);
@@ -329,30 +335,38 @@ async fn the_near_plane_lies_the_padding_short_of_the_least_depth_the_camera_rep
         !sees_the_robot_near(middle) && !sees_the_robot_near(beside),
         "the camera sees no part of the robot within 3 pixels of the pixels it reads"
     );
-    let short = on_the_ray_of(middle, near - AROUND_THE_NEAR_PLANE_M);
-    let past = on_the_ray_of(beside, near + AROUND_THE_NEAR_PLANE_M);
-    let frame: Vec<Option<[f64; 3]>> = (0..seen.len())
-        .map(|index| {
-            if index == middle {
-                Some(short)
-            } else if index == beside {
-                Some(past)
-            } else {
-                None
-            }
-        })
-        .collect();
+    for (least, near) in [
+        (LEAST_DEPTH_M, LEAST_DEPTH_M - padding),
+        (ONE_DEPTH_STEP_M, NEAREST_NEAR_PLANE_M),
+    ] {
+        let short = on_the_ray_of(middle, near - AROUND_THE_NEAR_PLANE_M);
+        let past = on_the_ray_of(beside, near + AROUND_THE_NEAR_PLANE_M);
+        let frame: Vec<Option<[f64; 3]>> = (0..seen.len())
+            .map(|index| {
+                if index == middle {
+                    Some(short)
+                } else if index == beside {
+                    Some(past)
+                } else {
+                    None
+                }
+            })
+            .collect();
 
-    let (mut harness, mocks) =
-        start_with_camera_reporting(&camera, [LEAST_DEPTH_M, RENDERED_DEPTHS_M[1]]).await?;
-    publish_arms(&mocks, at_ms(0), &standing).await?;
-    let centers = centers_once_taken(&mut harness, &mocks, at_ms(0), &frame, left_ready()).await?;
-    let past = camera * Point3::from(past);
-    assert!(
-        matches!(centers.as_slice(), [center] if holds(center, &past)),
-        "the point read past the near plane, {past}, marks its cube alone: {centers:?}"
-    );
-    harness.shutdown().await
+        let (mut harness, mocks) =
+            start_with_camera_reporting(&camera, [least, RENDERED_DEPTHS_M[1]]).await?;
+        publish_arms(&mocks, at_ms(0), &standing).await?;
+        let centers =
+            centers_once_taken(&mut harness, &mocks, at_ms(0), &frame, left_ready()).await?;
+        let past = camera * Point3::from(past);
+        assert!(
+            matches!(centers.as_slice(), [center] if holds(center, &past)),
+            "a least depth of {least} m: the point read past the near plane, {past}, marks \
+             its cube alone: {centers:?}"
+        );
+        harness.shutdown().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -112,11 +112,12 @@
       // clipping planes of MoveIt's mesh filter: the near plane lies
       // padding_offset_m short of the least depth the camera's
       // get_depth_intrinsics answers, min_depth_m, so the robot padded where
-      // the camera first reads it is drawn whole, and the far plane is the
-      // most, max_depth_m. A depth point no deeper than the near plane marks
-      // and clears nothing, and one at or past the far plane is cut out unless
-      // the shadow rule below takes it first. A camera whose min_depth_m is
-      // at or below padding_offset_m is refused. MoveIt's depth image updater
+      // the camera first reads it is drawn whole, and 1 cm from the lens at
+      // the nearest, and the far plane is the most, max_depth_m. A depth point
+      // no deeper than the near plane marks and clears nothing, and one at or
+      // past the far plane is cut out unless the shadow rule below takes it
+      // first. A camera whose max_depth_m lies at or short of the near plane
+      // is refused. MoveIt's depth image updater
       // defaults padding_scale to 0.0 and padding_offset to 0.02 (moveit2
       // 2.15.2 depth_image_octomap_updater.cpp:71-72).
       padding_scale: "f64",

@@ -7,7 +7,7 @@ use std::time::Duration;
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use control_core::time::{DurationError, duration_from_secs, wait_from_secs};
-use occupancy_map::{Bounds, ClippingPlanesError, MeshFilterSettings};
+use occupancy_map::Bounds;
 use peppygen::Parameters;
 
 /// The parameters of the lowest and of the highest corner of the map's box, along x, y
@@ -17,31 +17,13 @@ const MAP_MAX: [&str; 3] = ["map_max_x_m", "map_max_y_m", "map_max_z_m"];
 
 /// The settings of the mesh filter that the node's parameters give: the shadow threshold,
 /// and the padding's offset and scale, in meters, the scale in units of
-/// 0.125 / (525 * 0.075) per square meter of depth. The clipping planes are the depths the
-/// depth camera reports.
+/// 0.125 / (525 * 0.075) per square meter of depth. The clipping planes come from the
+/// depths the depth camera reports (`MeshFilterSettings::for_depth_range`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshFilterParameters {
     pub shadow_threshold: NonNegativeFinite,
     pub padding_offset: NonNegativeFinite,
     pub padding_scale: NonNegativeFinite,
-}
-
-impl MeshFilterParameters {
-    /// The mesh filter of these settings that draws between the near plane `near` and the
-    /// far plane `far`; refused for a near plane at or past the far one.
-    pub fn between(
-        &self,
-        near: PositiveFinite,
-        far: PositiveFinite,
-    ) -> Result<MeshFilterSettings, ClippingPlanesError> {
-        MeshFilterSettings::new(
-            near,
-            far,
-            self.shadow_threshold,
-            self.padding_offset,
-            self.padding_scale,
-        )
-    }
 }
 
 /// The planner's settings, from the node's parameters.
