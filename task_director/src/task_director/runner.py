@@ -74,7 +74,8 @@ NO_LANDLOCK = (
 # whatever grasped it, or when the
 # planner's scene still holds the object of a pick, allowed to touch the
 # hand or attached to it (a pick keeps it there until it fails or the object
-# is set down). Then the first observation does not move the arms to ready,
+# is set down), or the item that the robot's brain holds (a grab of a cell
+# or of a workflow step keeps it attached until a place). Then the first observation does not move the arms to ready,
 # which would carry the object, and tells the Director.
 FIRST_OBSERVATION_CELL = """\
 from brainlib import policies
@@ -86,7 +87,8 @@ try:
     _links += [link for pair in _scene.get("allowed_pairs") or [] for link in ((pair.get("name_b"), pair.get("name_a")), (pair.get("name_a"), pair.get("name_b")))]
     for _arm in skills.arm_names():
         _hand = {_arm["grasp_link"], *_arm["gripper_links"]} - {""}
-        if any(link in _hand and str(name).startswith(skills.SCENE_PREFIX) for link, name in _links):
+        # The skills' objects, and the item the robot's brain holds (`brain/<item_id>`).
+        if any(link in _hand and str(name).startswith((skills.SCENE_PREFIX, "brain/")) for link, name in _links):
             _left_at.append(_arm["name"])
     _stale = skills.clear_planning_scene()
     if _stale:

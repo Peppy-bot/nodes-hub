@@ -124,7 +124,10 @@ before it waits on the worker or the arms.
    (`robot.info`): its arms, cameras, frames and park pose.
 2. It starts the worker and runs a first observation cell: the planner's
    scene cleared, the arms out of the view, the chest RGB-D picture, the
-   table-top scene.
+   table-top scene. The arms stay still, and the Director is told to check
+   the hands, when a hand may hold an object: after a task that was stopped,
+   for the first task since the node started, and when the planner's scene
+   has an object of a pick or the item the robot's brain holds at a hand.
 3. The Director's loop: the model answers with one tool call at a time,
    `python(code)` to run a cell, or `finish(outcome, summary, evidence)`.
    A `success` must name evidence observed after the last motion.

@@ -95,6 +95,8 @@ STOPPED_PICK = "brainlib/0a1b2c3d-1"
         ({"objects": [{"id": STOPPED_PICK}], "attached_objects": [], "allowed_pairs": [{"name_a": STOPPED_PICK, "name_b": "openarm_left_ee_link1"}]}, "left_arm"),
         # The same, on a robot whose gripper link sorts before the object.
         ({"objects": [{"id": STOPPED_PICK}], "attached_objects": [], "allowed_pairs": [{"name_a": "openarm_left_ee_link1", "name_b": STOPPED_PICK}]}, "left_arm"),
+        # An item that the robot's brain grabbed and holds (a workflow step, or a cell).
+        ({"objects": [], "attached_objects": [{"id": "brain/red_apple_1", "frame": "openarm_left_tcp"}], "allowed_pairs": []}, "left_arm"),
         # An obstacle box of an earlier task, at no hand, and another client's object at a hand.
         ({"objects": [{"id": STOPPED_PICK}], "attached_objects": [{"id": "other/box", "frame": "openarm_left_tcp"}], "allowed_pairs": [{"name_a": STOPPED_PICK, "name_b": "occupancy_map"}]}, None),
     ],
