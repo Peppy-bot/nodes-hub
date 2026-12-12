@@ -213,8 +213,8 @@ pub(crate) mod tests {
 
     // The launchers' parameters parse: the map's box, a frame interval of a fifth of a
     // second, a second between two messages of the map, the attempts, and the mesh
-    // filter's settings: MoveIt's depth image updater's shadow threshold and padding
-    // scale, and the launchers' padding offset.
+    // filter's settings: the launchers' padding offset, a shadow threshold of that offset
+    // plus MoveIt's depth image updater's 0.04 m, and MoveIt's padding scale.
     #[test]
     fn the_launchers_parameters_parse() {
         let config = Config::parse(&parameters()).expect("a config");
@@ -226,7 +226,7 @@ pub(crate) mod tests {
         assert_eq!(config.start_tolerance.get(), 0.05);
         assert_eq!(config.cache_window, Duration::from_secs(10));
         assert_eq!(config.lookup_timeout, Duration::from_millis(100));
-        assert_eq!(config.mesh_filter, mesh_filter(0.04, 0.06, 0.0));
+        assert_eq!(config.mesh_filter, mesh_filter(0.1, 0.06, 0.0));
     }
 
     // The cache window is above 0, and a depth frame's wait for the robot's tree 0 or

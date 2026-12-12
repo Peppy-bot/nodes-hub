@@ -24,7 +24,7 @@ pub fn parameters() -> Parameters {
         padding_offset_m: 0.06,
         padding_scale: 0.0,
         planning_attempts: 1,
-        shadow_threshold_m: 0.04,
+        shadow_threshold_m: 0.1,
         start_tolerance_rad: 0.05,
         voxel_size_m: 0.02,
     }

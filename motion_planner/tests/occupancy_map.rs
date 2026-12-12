@@ -27,7 +27,7 @@ use peppygen::fixtures::harness::{Harness, Mocks};
 const UPPER_ARM: &str = "openarm_left_link3";
 /// How far (m) that test reads the pixels on the upper arm's outline behind it, and its
 /// middle pixel in front of it.
-const MISREAD_M: f64 = 0.1;
+const MISREAD_M: f64 = 0.12;
 /// How far (px) inside the upper arm's outline a pixel of that test lies when every pixel
 /// within that many of it sees the upper arm: the arm's faces there turn toward the camera.
 const INSIDE_THE_OUTLINE_PX: i64 = 2;
@@ -141,16 +141,16 @@ async fn once_the_camera_has_seen_a_table_the_cubes_stand_on_it() -> peppygen::R
 // A camera half a meter out from the left arm's upper arm sees it at the middle of its
 // image. A frame, the arm at Ready, reads the pixels inside the upper arm's outline in front
 // of its mesh by 1 cm less than padding_offset_m, the other pixels of the upper arm but the
-// middle one 10 cm behind it, and the middle pixel 10 cm in front of it, past
-// padding_offset_m: on an empty map it marks the middle pixel's cube alone. Once the map
-// is cleared, a first frame, taken while the left arm stands swung out of the camera's
-// view at its first joint, reads the same points where they stand: nothing drawn hides the
-// points inside the outline, nor most of those behind, and they mark their cubes. A second
-// frame, the arm at Ready, reads them as the first: the points inside the outline lie
+// middle one 12 cm behind it, and the middle pixel 12 cm in front of it, past
+// padding_offset_m and shadow_threshold_m: on an empty map it marks the middle pixel's cube
+// alone. Once the map is cleared, a first frame, taken while the left arm stands swung out
+// of the camera's view at its first joint, reads the same points where they stand: nothing
+// drawn hides the points inside the outline, nor most of those behind, and they mark their
+// cubes. A second frame, the arm at Ready, reads them as the first: the points inside the outline lie
 // within padding_offset_m of the upper arm's mesh, behind the arm drawn into the image by
-// less than shadow_threshold_m, the robot seen, and their cubes read free; the points 10
+// less than shadow_threshold_m, the robot seen, and their cubes read free; the points 12
 // cm behind lie in its shadow, which MoveIt's depth image updater skips, and leave their
-// cubes marked; the middle pixel, read 10 cm in front of the upper arm, marks its cube.
+// cubes marked; the middle pixel, read 12 cm in front of the upper arm, marks its cube.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn depth_behind_an_arm_link_is_ignored_inside_its_padding_cut_out_and_in_front_marked()
 -> peppygen::Result<()> {
