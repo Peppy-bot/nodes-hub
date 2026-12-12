@@ -129,7 +129,9 @@
       // and its ray clears the space before it. A point farther behind lies
       // in their shadow and marks and clears nothing. MoveIt's depth image
       // updater defaults its shadow_threshold to 0.04 (moveit2 2.15.2
-      // depth_image_octomap_updater.cpp:70).
+      // depth_image_octomap_updater.cpp:70). The robot's own surface lies up
+      // to padding_offset_m behind its padded drawing, so a shadow_threshold_m
+      // of padding_offset_m plus 0.04 cuts it out.
       shadow_threshold_m: "f64",
       // The edge of a voxel (m), which get_planning_scene reports as
       // voxel_size_m: above 0.
