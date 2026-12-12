@@ -33,6 +33,7 @@ dev = [
     "pytest>=8",
     "pytest-asyncio>=0.25",
     "hypothesis>=6.100",
+    "control_core_py_testing",
 ]
 
 [tool.pytest.ini_options]
@@ -46,6 +47,7 @@ peppylib = { path = ".peppy/libs/peppylib" }
 # The shared libs live in the public-peppy-libs repository, followed on its
 # default branch like the Rust nodes' control_core.
 control_core_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "control_core_py" }
+control_core_py_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "control_core_py_testing" }
 # The WebXR server and its page come from Peppy's fork of teleop_xr, as the
 # wheel its release attaches: the page is built into the wheel, so uv
 # installs it as any wheel.

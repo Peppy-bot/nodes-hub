@@ -17,6 +17,9 @@ use peppygen::fixtures::harness::{Config, Harness, Mocks};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// The tests' robot, as its initializer and the fleet name it.
+pub const ROBOT: &str = "alpha";
+
 /// The model of the tests' robot, as its initializer names it.
 pub const MODEL: &str = "openarm_v2";
 
@@ -277,7 +280,7 @@ pub async fn answer_identity(mocks: &Mocks, model: &str) -> peppygen::Result<()>
         .next_request(IDENTITY_BUDGET)
         .await?
         .respond(ResponseData {
-            robot: "alpha".to_owned(),
+            robot: ROBOT.to_owned(),
             model: model.to_owned(),
             core_node: "harness".to_owned(),
         })

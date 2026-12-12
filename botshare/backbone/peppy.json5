@@ -9,6 +9,7 @@
       "Every velocity it executes, streamed by its leader of drive_link or planned for a base_motion goal, passes base_state's limiter, control_core's, at the base's limits, stepped on the node's clock (the simulation clock in a simulation), and becomes two wheel rates. Each wheel setpoint is a wheel angle plus the wheel rate over one step, with the rate as its feedforward velocity. The measured wheel angles give the base's odometry, which base_state and drive_link report, transforms places as odom to base_footprint, and base_motion's moves steer by, and they place the wheels' links on transforms.",
       "It asks the robot's initializer for the robot's model on robot_identity and drives the bundled model the initializer names, holding the digest of the description the initializer serves to the one it was built with; the model's URDF in robot_description gives the base: its two wheels, their radius and the distance between them, and the outline of its parts on the floor. It runs its goals once the initializer reports the robot ready on robot_ready.",
       "It places each goal by the robot's tree, as base_motion states: the transforms of the robot's initializer (the model's fixed joints) and of the other publishers bound to other_transforms, and the transforms it publishes itself, odom to base_footprint and its wheel joints, taken into the tree as it publishes them.",
+      "It holds the base in robot_stop's fleet hold: it follows the fleet with robot_leases' changes and serves nothing until its first listing, and while the stack is halted (`peppy fleet halt`) or it has no fleet listing it ends the goal in flight, brings the base to rest, drops the leader's setpoints and refuses goals; once the stack is not halted (`peppy fleet clear-halt`) and it reads the fleet, it follows the leader and takes goals again at once.",
     ],
     implements: [
       // The measured motion of the base and what the base is: its odometry
@@ -58,6 +59,13 @@
         // the link on this side.
         { name: "joint_link", tag: "v1", role: "leader", link_id: "base" },
       ],
+      // The fleet of the stack, read for robot_stop's fleet hold: its
+      // listing and each change of it, which say whether the stack is
+      // halted, and whether a move is allowed, asked before a goal is
+      // refused for a halt.
+      daemon: [
+        { name: "robot_leases", tag: "v1", link_id: "fleet" },
+      ],
     },
   },
   interfaces: {
@@ -66,6 +74,11 @@
       exposes: [
         { link_id: "base_motion", name: "drive_base" },
         { link_id: "base_motion", name: "move_base" },
+      ],
+      consumes: [
+        // The fleet listing and each change of it, followed for the life of
+        // the node and again after each end of the follow.
+        { link_id: "fleet", name: "changes" },
       ],
     },
     topics: {
@@ -122,6 +135,9 @@
         { link_id: "robot_init", name: "is_ready" },
         { link_id: "robot_identity", name: "get_identity" },
         { link_id: "robot_identity", name: "get_description" },
+        // Whether the stack still halts a move, asked before a goal is
+        // refused with halted.
+        { link_id: "fleet", name: "check_move" },
       ],
     },
   },

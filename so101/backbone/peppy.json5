@@ -11,6 +11,7 @@
     description: [
       "The motion authority of an SO-101 robot, one arm with a gripper: it plans and streams every move of the arm and its gripper. It opens no device: it drives so101_follower, or a simulation, over the downstream pairings.",
       "\"Leader\" and \"follower\" here name pairing roles, not the lerobot arms. The node plays the follower role toward the commander (so101_leader, xr_commander, a policy runner): raw setpoints stream in on the leader_* slots and the measured state relays back up them. It plays the leader role toward the arm and the gripper. It runs the joint, Cartesian and gripper moves itself, and answers where the robot can work (workspace) from its design alone. Everything the follower executes leaves through the arm and gripper slots, so a recorder that observes those slots captures teleoperation and moves identically.",
+      "The backbone follows the fleet of the stack: while the stack is halted (`peppy fleet halt`), and while it has no fleet listing, it ends every move, holds the arm where it stands and the gripper where it is commanded, drops every setpoint its leader streams and refuses every move, as robot_stop states; at `peppy fleet clear-halt` it follows its leader and takes goals again at once.",
       "Every pose this node reports or takes is the fixed gripper_frame_link TCP of the URDF: the limb_state poses, the limb_motion goal and result poses, the postures result poses and the grasp point of the workspace answers. On this gripper, with one moving jaw, the midpoint of the pads shifts with the opening, so no static frame is exactly the grasp point of the contracts.",
     ],
     implements: [
@@ -70,6 +71,12 @@
         // check_arm_move request, check_positions point and pose setpoint
         // given in another frame into the robot frame, at its timestamp.
         { name: "transform_lookup", tag: "v1", link_id: "transform_lookup" },
+      ],
+      // The fleet of the stack and the halt of it: the listing and each
+      // change of it, and whether the robot may move, which the backbone asks
+      // before it refuses a goal because the stack is halted.
+      daemon: [
+        { name: "robot_leases", tag: "v1", link_id: "fleet" },
       ],
     },
   },
@@ -142,7 +149,11 @@
         // out is a position alone. See so101/README.md.
         { link_id: "limb_motion", name: "move_arm" },
         { link_id: "limb_motion", name: "move_gripper" },
-      ]
+      ],
+      consumes: [
+        // The fleet listing and each change of it, followed from setup on.
+        { link_id: "fleet", name: "changes" },
+      ],
     },
     topics: {
       emits: [
@@ -193,6 +204,9 @@
         { link_id: "robot_identity", name: "get_identity" },
         { link_id: "robot_identity", name: "get_description" },
         { link_id: "transform_lookup", name: "lookup_transform" },
+        // Whether the robot may move, asked before a goal or a plan check is
+        // refused because the stack is halted.
+        { link_id: "fleet", name: "check_move" },
       ],
     },
   },

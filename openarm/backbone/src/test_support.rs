@@ -7,13 +7,14 @@
 //! goals of joint paths and where their shares report, a path guard that
 //! lets every path through and one that holds every path short, the guard
 //! the tests judge paths against, the stop of a judgment that runs to its
-//! end, the paths of a step no joint path moves, and the node's parameter set
-//! the integration tests boot the harness with.
+//! end, the paths of a step no joint path moves, the gates of the fleet hold,
+//! and the node's parameter set the integration tests boot the harness with.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
+use control_core::halt::{FeedEvent, HaltGate, HaltReading};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::path_timing::RoundedPath;
 use robot_description::{ArmId, Driven, PerArm, RobotDescription};
@@ -22,6 +23,7 @@ use tokio::sync::mpsc;
 use workspace_core::surface_block::ArmBodies;
 
 use crate::arm_order::ArmOrder;
+use crate::fleet::HoldReader;
 use crate::governor::{GovState, GuardAt, PathArms};
 use crate::planner::{
     JointPath, Measurement, PathGoal, PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
@@ -131,6 +133,38 @@ pub(crate) fn planner_holding(arm: ArmId, held: JointVec) -> Planner {
     let mut planner = Planner::new(arm, model, cfg);
     planner.commit(held);
     planner
+}
+
+/// The client that halts the stack in the unit tests.
+pub(crate) const HALTED_BY: &str = "mcp_inst";
+
+/// A gate of the fleet hold that followed a listing at revision 1, halted by
+/// `halted_by`, or clear for `None`.
+pub(crate) fn listed_gate(halted_by: Option<&str>) -> HaltGate {
+    let gate = HaltGate::default();
+    let _ = gate.follow(FeedEvent::Listing(HaltReading {
+        revision: 1,
+        halted_by: halted_by.map(str::to_string),
+    }));
+    gate
+}
+
+/// The fleet hold as the loop reads it, of `gate`, with `made` changes of
+/// the hold counted on it.
+pub(crate) fn counted_hold(gate: HaltGate, made: u64) -> HoldReader {
+    HoldReader::new(gate, Arc::new(AtomicU64::new(made)))
+}
+
+/// The fleet hold as the loop reads it, its gate listed as [`listed_gate`]
+/// gives it and no change counted.
+pub(crate) fn listed_hold(halted_by: Option<&str>) -> HoldReader {
+    counted_hold(listed_gate(halted_by), 0)
+}
+
+/// The fleet hold of the tests that do not halt the stack: its listing
+/// reads the stack clear.
+pub(crate) fn clear_hold() -> HoldReader {
+    listed_hold(None)
 }
 
 /// When the arms of the unit tests are measured: a time of its own, apart

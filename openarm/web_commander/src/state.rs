@@ -16,8 +16,16 @@ use crate::gestures::BakedGesture;
 use crate::pose::{JogCaps, JointJog};
 use crate::robot::{self, ARMS};
 
+use control_core::halt::{HaltState, halt_reason};
 pub use control_core::motor_health::{AlertSeverity, HealthLevel};
 use peppylib::messaging::ProducerRef;
+
+/// What the status line says above the status while the panel has no fleet
+/// listing: from its start until its follow of the fleet gives one, and from
+/// each end of that follow until the next one gives one.
+const NO_LISTING_LINE: &str =
+    "the panel has no fleet listing to tell whether the stack is halted: run peppy fleet list";
+
 // The gripper axis is the unitless opening fraction (0 = closed, 1 = open);
 // this is only the startup default for the gripper target.
 const GRIPPER_CLOSED: f64 = 0.0;
@@ -227,6 +235,9 @@ pub struct UiState {
     // set replaces its whole entry, one that leaves the slot takes its
     // entry with it, and one that stops refreshing ages out.
     pub alerts: BTreeMap<ProducerRef, AlertSet>,
+    // The halt of the stack as the panel's follow of the fleet reads it:
+    // no listing until the follow gives the first one.
+    pub halt: HaltState,
     pub status: String,
 }
 
@@ -411,6 +422,7 @@ impl UiState {
             health_bound: false,
             alerts_bound: false,
             alerts: BTreeMap::new(),
+            halt: HaltState::NoListing,
             status: "ready".to_string(),
         }
     }
@@ -432,6 +444,18 @@ impl UiState {
         self.status = message.into();
     }
 
+    /// The status line: the halt on the first line and the status on the
+    /// second while the stack is halted, [`NO_LISTING_LINE`] on the first
+    /// line while the panel has no fleet listing, and the status alone while
+    /// the stack is clear.
+    pub fn status_line(&self) -> String {
+        match &self.halt {
+            HaltState::Clear => self.status.clone(),
+            HaltState::Halted { by } => format!("{}\n{}", halt_reason(by), self.status),
+            HaltState::NoListing => format!("{NO_LISTING_LINE}\n{}", self.status),
+        }
+    }
+
     /// Whether a playing gesture owns this arm's targets.
     pub fn gesture_holds(&self, arm: ArmId) -> bool {
         self.gesture
@@ -450,7 +474,30 @@ impl UiState {
 mod tests {
     use super::*;
     use crate::consumer::HEALTH_STALE_AFTER;
-    use crate::test_support::reading;
+    use crate::test_support::{reading, ui_state};
+
+    #[test]
+    fn the_status_line_shows_the_halt_or_the_want_of_a_listing_above_the_status() {
+        let firing = "left_arm: firing move_arm_joints";
+        let mut s = ui_state();
+        s.set_status(firing);
+        assert_eq!(
+            s.status_line(),
+            format!(
+                "the panel has no fleet listing to tell whether the stack is halted: run peppy fleet list\n{firing}"
+            ),
+            "a new panel has no fleet listing"
+        );
+        s.halt = HaltState::Halted {
+            by: "mcp_inst".to_owned(),
+        };
+        assert_eq!(
+            s.status_line(),
+            format!("{}\n{firing}", halt_reason("mcp_inst"))
+        );
+        s.halt = HaltState::Clear;
+        assert_eq!(s.status_line(), firing, "a clear stack adds nothing");
+    }
 
     #[test]
     fn every_defined_level_survives_the_wire_round_trip() {

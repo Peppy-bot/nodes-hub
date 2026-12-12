@@ -123,19 +123,20 @@ goal runs on the load of its map's newest grid. Each `not_localized` names load_
 set_initial_pose or reinitialize_global_localization. Poses in another frame are placed in odom
 by the tree at the goal's timestamp, refused with the lookup's kind, then with `rejected` for a
 pose outside the grid of the floor centered on the base. Then drive_states' silence,
-base_silence and each silent sensor; base_mode, parts_within_footprint, robot_stop and
-follower_goal. A check that several poses fail names the first of them, `poses[i]` by its place in
-the list as sent. A compute_path is a request and moves no base: it is checked in the same order
-up to and including the silences, and base_mode, parts_within_footprint, robot_stop and
-follower_goal do not refuse it.
+base_silence and each silent sensor; base_mode, parts_within_footprint, fleet_hold, robot_stop
+and follower_goal. A goal refused for fleet_hold says that the stack is halted, or the base's
+node has no fleet listing: `peppy fleet list` tells which. A check that several poses fail names
+the first of them, `poses[i]` by its place in the list as sent. A compute_path is a request and
+moves no base: it is checked in the same order up to and including the silences, and base_mode,
+parts_within_footprint, fleet_hold, robot_stop and follower_goal do not refuse it.
 
 A new goal replaces the goal in flight, which ends cancelled at once: by its caller's cancel when
 one came, its result where the newest drive_states placed the robot frame, and otherwise with its
 result where the robot frame stood at the newest drive_states when the new goal was accepted.
 Each step ends the goal in flight by the first of its endings (`control.rs`'s `Cause`), in this
 order: the caller's cancel, its result where the newest drive_states placed the robot frame; a
-follow_state other than following, robot_stop and follower_goal cancelling it with the result
-where drive_states first reported it, base_mode and base_silence failing it; the odometry
+follow_state other than following, fleet_hold, robot_stop and follower_goal cancelling it with the
+result where drive_states first reported it, base_mode and base_silence failing it; the odometry
 starting over; more than 0.5 s with no drive_states; a silent sensor; a limb outside the
 footprint; the passing of the goal's `timeout_s`; the `not_localized` of a navigation or a
 follow_path in `map`, its map changed (the newest map_grids is of another map or another load, a

@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use common::{
     ALPHA, BUDGET, LEASE_NAME, Rig, TARGET_AT, directors_lease, next_pose, start, stream_targets,
 };
+use control_core::test_support::fleet::ScriptedLease;
 use peppygen::fixtures::emitted_topics::robots::robots::MessageRobotsItemBase as OfferedBase;
 use peppygen::fixtures::harness::Harness;
 use peppygen::mock::deps::drive_targets::targets::Message as DriveTarget;
@@ -49,7 +50,7 @@ impl Drive {
     /// read the clock's first tick and the fleet listing, and reads what the
     /// base and the surface send from then on. Gives the base offered.
     async fn start(
-        leases: Vec<common::Lease>,
+        leases: Vec<ScriptedLease>,
         settled: impl Fn(Option<&str>) -> bool,
     ) -> peppygen::Result<(Drive, OfferedBase)> {
         let mut rig = start(HarnessClock::Consumer, 0, leases).await?;
@@ -171,10 +172,9 @@ async fn offered_until(
 /// Whether the node holds alpha's lease, as the fleet keeps it.
 async fn until_the_node_holds_alpha(rig: &Rig, holds: bool) {
     let node = rig.harness.instance_id().to_owned();
-    let mut watched = rig.fleet.watch();
     timeout(
         BUDGET,
-        watched.wait_for(|state| {
+        rig.fleet.stands(|state| {
             state
                 .leases
                 .iter()
@@ -183,8 +183,7 @@ async fn until_the_node_holds_alpha(rig: &Rig, holds: bool) {
         }),
     )
     .await
-    .expect("the fleet's lease of alpha is as the test waits for")
-    .expect("the fleet runs");
+    .expect("the fleet's lease of alpha is as the test waits for");
 }
 
 /// The takes of alpha the node asked of the fleet so far.
@@ -291,7 +290,10 @@ async fn a_take_that_another_lease_refuses_changes_the_count() -> peppygen::Resu
 
     // Once the lease ends, alpha's reason is the stick's: the refusal's
     // cause, with what to do, until a press on the new count.
-    drive.rig.fleet.change(|state| state.leases.clear());
+    drive
+        .rig
+        .fleet
+        .end_lease(ALPHA, "director_inst released it");
     let (_, kept) = offered_until(&mut drive.rig.harness, |_, reason| {
         reason.is_some_and(|why| why.ends_with(PRESS_AGAIN))
     })
@@ -366,10 +368,7 @@ async fn a_lease_the_node_loses_changes_the_count() -> peppygen::Result<()> {
     drive.press(following.count, 1.0).await?;
     assert_eq!(drive.next_setpoint().await?.linear_velocity, FULL_FORWARD);
 
-    drive
-        .rig
-        .fleet
-        .end_lease_of_the_node(ALPHA, "the stack was reset");
+    drive.rig.fleet.end_lease(ALPHA, "the stack was reset");
     let (lost, _) = offered_until(&mut drive.rig.harness, |base, _| {
         base.count != following.count
     })

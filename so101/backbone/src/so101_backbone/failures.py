@@ -20,7 +20,8 @@ class FailureKind(StrEnum):
     # of a joint path, or moves away from the path's start while the path is
     # planned.
     PRECONDITION_FAILED = "precondition_failed"
-    # The follower of a limb delivers no fresh state, or the node stops.
+    # The follower of a limb delivers no fresh state, the backbone has no
+    # fleet listing, or the node stops.
     RESOURCE_UNAVAILABLE = "resource_unavailable"
     # The goal or the request cannot go on, and no other kind says why.
     ATTEMPT_FAILED = "attempt_failed"
@@ -30,6 +31,8 @@ class FailureKind(StrEnum):
     UNREACHABLE = "unreachable"
     # A leader streams a limb of the goal.
     LEADER_STREAMING = "leader_streaming"
+    # The stack is halted.
+    HALTED = "halted"
     # The robot's tree cannot place a frame of the goal or the request, each
     # kind as transform_lookup names the failures of a lookup.
     UNKNOWN_FRAME = "unknown_frame"

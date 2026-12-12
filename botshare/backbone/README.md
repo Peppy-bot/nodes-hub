@@ -14,7 +14,8 @@ serves on `get_description`, as openarm_backbone does (`identity.rs`): the
 model's URDF in robot_description gives the base (`model.rs`), and the node
 holds the served digest to the one of the bundled description it was built
 with. It answers `describe_base` from then, and runs its goals, its streams
-and the robot stop once the initializer reports the robot ready on
+and the robot stop once the follow of the fleet has given its first listing
+(see "The fleet hold") and the initializer reports the robot ready on
 robot_ready's `is_ready` (`startup.rs`). The URDF's root link is the robot
 frame, base_footprint. The wheels are the URDF's two continuous joints, each
 on a link that fixed joints alone join to its root link, each turning about
@@ -44,6 +45,7 @@ drive_link setpoint in the robot frame, by the place of their frame there at
 their own time, so a velocity in the robot frame stands in it at any time.
 
 ```text
+   fleet (robot_leases): changes in, check_move asked: the fleet hold
    leader_base (drive_link, follower, one leader)         base_motion: drive_base, move_base
    drive_setpoints in, drive_states out                   robot_stop: stop
                  |                                                  |
@@ -76,6 +78,8 @@ that catches up several steps runs each at its own time. Each step, in order:
    hands it zero. While they are silent, a goal in flight fails at once with
    `resource_unavailable`, and the limiter takes a zero setpoint already past
    drive_link's 0.5 s, so the leader drives no base whose wheels are silent.
+   While the fleet hold holds the base, the goal in flight ends cancelled for
+   the hold's reason, and the limiter takes such a zero setpoint too.
 3. **The limiter**: control_core's `Limiter` moves the executed
    velocity toward the setpoint by at most an acceleration limit over the
    step, the axes scaled together so the base keeps the curvature it was asked
@@ -122,9 +126,13 @@ setpoint on the node's clock (`follower.rs`). The leader streams from each
 setpoint that arrives until more than 0.5 s pass with no setpoint. The base
 follows the leader's setpoints while no hold keeps the base from it; a
 setpoint that arrives during a hold is dropped, and counts for every 0.5 s
-rule. Three holds keep the base from the leader, and `drive_states` names the
+rule. Four holds keep the base from the leader, and `drive_states` names the
 first that holds in its `follow_state`:
 
+- `fleet_hold`: robot_stop's fleet hold, while the stack is halted, or the
+  base's node has no fleet listing: `peppy fleet list` tells which. It ends
+  with no pause, so a leader that streams through it has the base again from
+  its next setpoint.
 - `base_silence`: the wheels' silence, during which the base comes to rest. When
   the leader streamed as the silence started, the hold lasts on after it ends
   until more than 0.5 s pass with no setpoint.
@@ -150,6 +158,40 @@ reason. A goal admitted but not yet in the loop when the robot stop arrives
 ends cancelled for it as it arrives. A robot stop that the loop does not take
 and answer within `stop_answer_timeout_s`, or that finds the loop gone, gives
 an error reply with `attempt_failed`.
+
+## The fleet hold
+
+The node follows the fleet from its start with robot_leases' `changes` on its
+`fleet` target, and folds the listing that starts each follow and each change
+after it into control_core's halt gate (`fleet.rs`). The gate holds the base
+in robot_stop's fleet hold while the newest listing says the stack is halted
+(`peppy fleet halt`), and while the node has no fleet listing: before the
+first, and from each end of a follow until the listing of the next. The node
+follows again a second after a follow ends, and every second while a start
+fails. Until the first listing the node serves nothing: it runs its goals,
+its streams and the robot stop from then on
+(`control_core::halt::serve_once_listed`, run in `node.rs`).
+
+While the gate holds the base, each step cancels the goal in flight for the
+hold's reason, `the stack is halted by <client> until peppy fleet clear-halt`
+or ``the backbone has no fleet listing: it holds the robot until the daemon
+answers; after a restart of the coordinator's daemon, launch the robot on its
+machine again from the coordinator (`peppy stack launch LAUNCHER --place
+NAME@CORE_NODE`, or `--join OPTION:NAME@CORE_NODE` for a robot that joined);
+`peppy fleet list` tells whether the stack is halted or the backbone has no
+fleet listing``, and brings the base to rest at its deceleration limits; the
+follower drops the leader's setpoints, and `drive_states` reports
+`fleet_hold`; and each goal is refused, with
+`halted` while the stack is halted and with `resource_unavailable` while the
+node has no fleet listing, the message the hold's reason. Before a handler
+refuses a goal with `halted`, it asks the daemon whether the node's instance
+may move (`check_move`): an answer that allows the move, or that refuses it
+for a lease, reads the stack clear at the answer's revision, so a goal sent
+after a `peppy fleet clear-halt` that the follow has not given yet is
+admitted, and a halt that the follow gives at that revision or earlier ends
+nothing. A check with no answer keeps the refusal. The hold ends once the
+stack is not halted and the node reads the fleet: the follower follows the
+leader's next setpoint, and goals are admitted, at once.
 
 ## The odometry and the reports
 
@@ -214,6 +256,8 @@ about x or y, each past 1e-9 of 0, and a velocity outside describe_base's
 limits, each message naming the value as placed and what to send; then admit
 it, claiming the base's move slot (control_core's `MoveSlot`):
 
+- `halted` while the stack is halted, and `resource_unavailable` while the
+  node has no fleet listing (see "The fleet hold");
 - `resource_unavailable` while the wheels are silent, and before
   `base_states` reports their odometry;
 - `leader_streaming` while the leader streams, followed or held;
@@ -306,15 +350,15 @@ base_state's 0.2 s of rest, as an obstacle holds it; a longer
 tolerances for one at rest.
 
 Each result gives `final_pose`, the robot frame's pose in odom at the time of
-the newest wheel measurement when the goal ended. A goal that a robot stop or
-its caller's cancel ends comes to rest and ends cancelled with its result, the
-reason the robot stop's or the cancel's. When the base has not come to rest by
-the goal's settle timeout after the first step that found the robot stop or
-the cancel, as on a slope or with a measurement noisier than the rest
-velocity, the goal ends cancelled then, where the base stands. A robot stop
-and a cancel each turn a goal that runs, or a drive that completed and still
-comes to rest, into a cancelled one, and leave a goal already cancelled as it
-was. The goal's move slot is freed before the outcome goes out, so a client
+the newest wheel measurement when the goal ended. A goal that a robot stop,
+the fleet hold or its caller's cancel ends comes to rest and ends cancelled
+with its result, the reason the robot stop's, the hold's or the cancel's.
+When the base has not come to rest by the goal's settle timeout after the
+first step that found the robot stop, the hold or the cancel, as on a slope
+or with a measurement noisier than the rest velocity, the goal ends cancelled
+then, where the base stands. A robot stop, the fleet hold and a cancel each
+turn a goal that runs, or a drive that completed and still comes to rest,
+into a cancelled one, and leave a goal already cancelled as it was. The goal's move slot is freed before the outcome goes out, so a client
 that sends its next goal on the result is admitted.
 
 `describe_base` answers the base's name, `base`, the name of its wheels'
@@ -331,9 +375,10 @@ its footprint, counterclockwise, in base_footprint at every time. Each
 | Module | Owns |
 |---|---|
 | `main.rs` | tracing, then the node runtime running `setup` |
-| `node.rs` | bringup: the parameters, the robot's tree, the channels once the model is named and the robot ready, task supervision; the first task to exit takes the node down |
+| `node.rs` | bringup: the parameters, the robot's tree, the follow of the fleet, the channels once the model is named, the fleet listed and the robot ready, task supervision; the first task to exit takes the node down |
 | `identity.rs` | the robot's model and the digest of its description, asked of the robot's initializer |
 | `startup.rs` | the wait for the robot's initializer to report the robot ready |
+| `fleet.rs` | the follow of the fleet into the halt gate |
 | `follow.rs` | the other publishers of the robot's tree, taken into it |
 | `config.rs` | every parameter parsed once, refused by name, and with the model's base, what the node runs on |
 | `model.rs` | the base a model's URDF gives: its wheels and its outline |
@@ -344,7 +389,7 @@ its footprint, counterclockwise, in base_footprint at every time. Each
 | `rest.rs` | base_state's rest over the last 0.2 s of base_states |
 | `move_control.rs` | move_base's plan and its steering, pure |
 | `goal.rs` | the base_motion goals parsed off the wire, and their placed values held to the floor plane and the base's limits |
-| `status.rs` | what a goal is admitted on |
+| `status.rs` | what a goal is admitted on, the halt gate among it |
 | `actions.rs` | the drive_base and move_base handlers |
 | `streams.rs` | the wheel and setpoint subscriptions |
 | `services.rs` | describe_base and the robot stop |
@@ -366,7 +411,8 @@ how long a placement waits for the robot's tree.
 `cache_window_s` keeps tf2's 10 s by default. The `base` slot is required and
 names the wheels' follower; the `leader_base` slot holds one leader or none.
 `robot_init`, `robot_identity` and `other_transforms` bind to the robot's
-initializer.
+initializer. `fleet` is the daemon's robot_leases target, whose `changes` and
+`check_move` the node reads.
 
 ## Build, run, test
 

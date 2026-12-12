@@ -3,7 +3,16 @@ import random
 import time
 
 import pytest
-from conftest import MEASURED, FakeKinematics, gripper_step, make_coordinator
+from conftest import (
+    HALTED,
+    MEASURED,
+    WIDE_LIMITS,
+    WIDE_REACH,
+    FakeKinematics,
+    gripper_step,
+    make_config,
+    make_coordinator,
+)
 from path_timing_py import JointTrajectory
 
 from so101_backbone import limits as limits_mod
@@ -18,6 +27,7 @@ from so101_backbone.coordinator import (
     StillRun,
     JointSettle,
     PoseSettle,
+    Coordinator,
     UnstartedGoal,
 )
 from so101_backbone.failures import FailureKind
@@ -1200,3 +1210,90 @@ def test_a_stream_holds_the_linear_cap_and_the_velocity_limit_on_the_real_arm(
         q = commanded
     assert fastest <= cap * 1.05, f"the grasp point reached {fastest} m/s"
     assert fastest >= cap * 0.5, f"the stream never pressed against the cap: {fastest} m/s"
+
+
+# A target of the leader's stream, away from MEASURED.
+STREAMED = (0.5, 0.6, 0.7, 0.8, 0.9)
+
+
+def test_a_new_coordinator_holds_every_stream_until_its_fleet_hold_ends(fake_kinematics):
+    transparent = {"max_joint_velocity_rad_s": (1e9,) * 5}
+    c = Coordinator(make_config(**transparent), fake_kinematics, WIDE_LIMITS, WIDE_REACH)
+    c.measured_joints.set(MEASURED)
+    c.measured_gripper.set(0.2)
+    c.leader_joints.set(STREAMED)
+    c.leader_gripper.set(0.6)
+    assert c.arm_tick(0.0) is None
+    assert c.gripper_tick(0.0) is None
+
+    # The end of the hold drops the inputs that came during it: each leader
+    # leads again from its next sample.
+    c.leave_fleet_hold()
+    assert c.arm_tick(0.01) is None
+    assert c.gripper_tick(0.01) is None
+    c.leader_joints.set(STREAMED)
+    c.leader_gripper.set(0.6)
+    assert c.arm_tick(0.02) is STREAMED
+    assert c.gripper_tick(0.02) == 0.6
+
+
+def test_the_fleet_hold_stops_a_streamed_arm_where_it_stands_and_the_gripper_where_it_is_commanded(
+    fake_kinematics, follower_never_stale
+):
+    c = make_coordinator(fake_kinematics)
+    c.measured_joints.set(MEASURED)
+    c.measured_gripper.set(0.2)
+    c.leader_joints.set(STREAMED)
+    c.leader_gripper.set(0.6)
+    c.arm_published(True, c.arm_tick(0.0))
+    c.gripper_published(True, c.gripper_tick(0.0))
+
+    assert c.enter_fleet_hold(HALTED) == []
+
+    # The arm is commanded where it stands once; the gripper keeps the
+    # opening it was commanded, whatever the jaws measure. The leaders
+    # stream on and lead nothing.
+    c.leader_joints.set(STREAMED)
+    c.leader_gripper.set(0.9)
+    assert c.arm_tick(0.01) == MEASURED
+    c.arm_published(True, MEASURED)
+    assert c.gripper_tick(0.01) is None
+    c.leader_joints.set(STREAMED)
+    c.leader_gripper.set(0.9)
+    assert c.arm_tick(0.02) is None
+    assert c.gripper_tick(0.02) is None
+
+
+def test_the_fleet_hold_owes_a_silent_arm_no_hold(fake_kinematics, follower_never_stale):
+    c = make_coordinator(fake_kinematics)
+    c.measured_joints.set(MEASURED)
+    assert c.arm_tick(0.0) is None
+    c.enter_fleet_hold(HALTED)
+    assert c.arm_tick(0.01) is None
+
+
+def test_the_fleet_hold_ends_every_goal_with_its_reason(fake_kinematics, follower_never_stale):
+    c = make_coordinator(fake_kinematics)
+    c.measured_joints.set(MEASURED)
+    c.measured_gripper.set(0.0)
+    assert c.try_claim_arm() and c.try_claim_gripper()
+    arm_plan = c.adopt_arm_plan(
+        plan(MEASURED, FAR_TARGET, 1.0, (100.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M
+    )
+    gripper_plan = adopt_gripper(c, 1.0)
+    c.arm_published(True, c.arm_tick(0.0))
+    c.gripper_published(True, c.gripper_tick(0.0))
+
+    assert c.enter_fleet_hold(HALTED) == ["arm", "gripper"]
+
+    assert (arm_plan.stopped, gripper_plan.stopped) == (HALTED, HALTED)
+    assert arm_plan.done.is_set() and gripper_plan.done.is_set()
+    # The arm, whose plan had started, is commanded where it stands once,
+    # and the gripper's wire goes silent.
+    assert c.arm_tick(0.01) == MEASURED
+    c.arm_published(True, MEASURED)
+    assert c.gripper_tick(0.01) is None
+    c.release_arm()
+    c.release_gripper()
+    c.leader_joints.set(STREAMED)
+    assert c.arm_tick(0.02) is None

@@ -16,8 +16,8 @@
 //! the goal by the earliest in [`Cause`]'s order ([`first_ending`]),
 //! base_navigation's: the caller's cancel, cancelled with the result where
 //! the newest drive_states placed the robot frame; a follow_state other than
-//! following, robot_stop and follower_goal cancelling it with the result
-//! where drive_states first reported it, base_mode `attempt_failed`,
+//! following, fleet_hold, robot_stop and follower_goal cancelling it with the
+//! result where drive_states first reported it, base_mode `attempt_failed`,
 //! base_silence `resource_unavailable`; the odometry starting over,
 //! `resource_unavailable`; more than 0.5 s with no drive_states,
 //! `resource_unavailable`; a silent sensor, `resource_unavailable`;
@@ -55,7 +55,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use control_core::drive_link::{FollowState, LEADER_STREAM};
+use control_core::drive_link::{FLEET_HOLD_CAUSES, FollowState, LEADER_STREAM};
 use control_core::node_clock::wire_from_ns;
 use control_core::planar_pose::PlanarPose;
 use control_core::release_burst::ReleaseBurst;
@@ -403,10 +403,9 @@ fn shared_endings(
 }
 
 /// The ending that a follow_state other than following in `at` gives the
-/// goal in flight: robot_stop and follower_goal
-/// cancel it, its result where drive_states first reported the hold;
-/// base_mode fails it with `attempt_failed` and base_silence with
-/// `resource_unavailable`.
+/// goal in flight: fleet_hold, robot_stop and follower_goal cancel it, its
+/// result where drive_states first reported the hold; base_mode fails it with
+/// `attempt_failed` and base_silence with `resource_unavailable`.
 fn hold_ending(at: &Received) -> Option<Ending<FailureKind>> {
     let state = at.state;
     let first_report = Located::of(&at.left_following.unwrap_or(state));
@@ -416,6 +415,9 @@ fn hold_ending(at: &Received) -> Option<Ending<FailureKind>> {
     );
     let finish = match state.follow {
         FollowState::Following => return None,
+        FollowState::FleetHold => {
+            Finish::Cancelled(format!("{reported}: {FLEET_HOLD_CAUSES}"), first_report)
+        }
         FollowState::RobotStop => Finish::Cancelled(
             format!("{reported}: a robot stop holds the base"),
             first_report,
@@ -1567,10 +1569,10 @@ mod tests {
     }
 
     // drive_states that report base_silence fail the goal with
-    // resource_unavailable, base_mode with attempt_failed, and robot_stop and
-    // follower_goal cancel it with the result where they were first reported;
-    // a cancel's result is where the newest drive_states placed the robot
-    // frame.
+    // resource_unavailable, base_mode with attempt_failed, and fleet_hold,
+    // robot_stop and follower_goal cancel it with the result where they were
+    // first reported; a cancel's result is where the newest drive_states placed
+    // the robot frame.
     #[test]
     fn each_follow_state_ends_the_goal_by_its_own_rule() {
         let ending = |follow, cancel| {
@@ -1592,7 +1594,14 @@ mod tests {
             failure_of(FollowState::BaseMode),
             Some(FailureKind::AttemptFailed)
         );
-        for follow in [FollowState::RobotStop, FollowState::FollowerGoal] {
+        for (follow, why) in [
+            (FollowState::FleetHold, FLEET_HOLD_CAUSES),
+            (FollowState::RobotStop, "a robot stop holds the base"),
+            (
+                FollowState::FollowerGoal,
+                "a goal of the base's node holds the base",
+            ),
+        ] {
             let Some(Ending {
                 cause: Cause::Hold,
                 finish: Finish::Cancelled(reason, located),
@@ -1600,7 +1609,13 @@ mod tests {
             else {
                 panic!("{follow:?} cancels");
             };
-            assert!(reason.contains(follow.as_str()), "{reason}");
+            assert_eq!(
+                reason,
+                format!(
+                    "drive_states reports follow_state {}: {why}",
+                    follow.as_str()
+                )
+            );
             assert_eq!(
                 (located.pose.x(), located.timestamp),
                 (2.0, stamp(9)),
@@ -1739,12 +1754,13 @@ mod tests {
         let draw = || tc.draw(gs::booleans());
         let follows = [
             FollowState::Following,
+            FollowState::FleetHold,
             FollowState::BaseMode,
             FollowState::BaseSilence,
             FollowState::RobotStop,
             FollowState::FollowerGoal,
         ];
-        let follow: usize = tc.draw(gs::integers().min_value(0).max_value(4));
+        let follow: usize = tc.draw(gs::integers().min_value(0).max_value(5));
         let own: usize = tc.draw(gs::integers().min_value(0).max_value(3));
         let met = Met {
             follow: follows[follow],

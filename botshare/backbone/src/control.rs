@@ -695,7 +695,7 @@ impl Base {
     ) -> Self {
         Self {
             limits: config.limiter.start(),
-            follower: Follower::default(),
+            follower: Follower::new(status.gate().clone()),
             odometry: config.odometry.clone(),
             config,
             status,
@@ -797,16 +797,36 @@ impl Base {
         goal.finish(outcome, self.located()).await;
     }
 
+    /// Bring the base to rest from `at_ns`: the limiter takes a zero
+    /// setpoint past drive_link's 0.5 s at that time.
+    fn bring_to_rest(&mut self, at_ns: i64) {
+        self.limits
+            .take_setpoint(PlanarTwist::ZERO, expired_at(at_ns));
+    }
+
     /// Fail the goal in flight with `failure` at once, and bring the base to
-    /// rest from it: the limiter takes a zero setpoint past drive_link's
-    /// 0.5 s at `at_ns`.
+    /// rest from it at `at_ns`.
     async fn fail_goal_now(&mut self, failure: Failure, at_ns: i64) {
         if self.goal.is_none() {
             return;
         }
         self.end_goal_now(Outcome::Failed(failure)).await;
-        self.limits
-            .take_setpoint(PlanarTwist::ZERO, expired_at(at_ns));
+        self.bring_to_rest(at_ns);
+    }
+
+    /// Cancel the goal in flight for `reason`, after a cancel its caller sent
+    /// first, which keeps its reason: whether this changed how the goal
+    /// ends, false with no goal in flight. A goal that runs, or that
+    /// completed and still comes to rest, then comes to rest and ends
+    /// cancelled.
+    fn cancel_running_goal(&mut self, reason: String) -> bool {
+        let Some(goal) = &mut self.goal else {
+            return false;
+        };
+        if let Some(cancel) = goal.cancel_reason() {
+            goal.cancel(cancel);
+        }
+        goal.cancel(reason)
     }
 
     pub async fn handle(&mut self, event: Event) {
@@ -973,20 +993,14 @@ impl Base {
     fn stop(&mut self, reason: &str) -> Vec<String> {
         let reason = stop_reason(reason);
         info!("robot stop: {reason}");
-        let ended_goal = match &mut self.goal {
-            Some(goal) => {
-                // A cancel its caller sent before the stop keeps its reason.
-                if let Some(cancel) = goal.cancel_reason() {
-                    goal.cancel(cancel);
-                }
-                goal.cancel(reason)
-            }
-            None => self.slot.stop_unstarted(&reason),
+        let ended_goal = if self.goal.is_some() {
+            self.cancel_running_goal(reason)
+        } else {
+            self.slot.stop_unstarted(&reason)
         };
         let stream_live = match clock::now_ns() {
             Some(now_ns) => {
-                self.limits
-                    .take_setpoint(PlanarTwist::ZERO, expired_at(now_ns));
+                self.bring_to_rest(now_ns);
                 self.follower.stop(now_ns)
             }
             None => false,
@@ -1032,8 +1046,7 @@ impl Base {
         warn!("the base's clock went back to {now_ns} ns: its timing starts over");
         let failure = Failure::new(FailureKind::ResourceUnavailable, CLOCK_WENT_BACK);
         self.fail_goal_now(failure, now_ns).await;
-        self.limits
-            .take_setpoint(PlanarTwist::ZERO, expired_at(now_ns));
+        self.bring_to_rest(now_ns);
         self.last_step_ns = None;
         self.executing_since_ns = None;
         self.follower.clock_went_back(now_ns);
@@ -1064,8 +1077,14 @@ impl Base {
             self.fail_goal_now(failure, now_ns).await;
             // A base on silent wheels takes no setpoint, the leader's
             // included.
-            self.limits
-                .take_setpoint(PlanarTwist::ZERO, expired_at(now_ns));
+            self.bring_to_rest(now_ns);
+        }
+        // robot_stop's fleet hold: the goal in flight ends cancelled for the
+        // hold's reason and the base comes to rest, at each step while the
+        // halt gate holds it, as the follower drops the leader's setpoints.
+        if let Some(reason) = self.status.gate().state().hold_reason() {
+            self.cancel_running_goal(reason);
+            self.bring_to_rest(now_ns);
         }
         let dt = seconds(self.config.step_ns);
         let pose = self.pose();

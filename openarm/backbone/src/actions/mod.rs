@@ -1,5 +1,6 @@
 //! The actions and services a caller reaches the limbs through. Each move
-//! goal is admitted here (validated, then its limb claimed) and handed to the
+//! goal is admitted here (validated, held to robot_stop's fleet hold, then
+//! its limb claimed) and handed to the
 //! planner or the coordinator that runs it; a posture goal also waits for the
 //! shares of the limbs it moves and ends with their one result, and an
 //! execute_joint_path goal for the share of each of its arms
@@ -20,6 +21,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use control_core::halt::HaltState;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::positive_finite::PositiveFinite;
 use robot_description::{ArmId, PerArm};
@@ -79,6 +81,18 @@ const GRIPPER_WORDS: LimbWords = LimbWords {
     busy: GRIPPER_BUSY,
 };
 
+/// Whether robot_stop's fleet hold lets a goal or a plan check through, by
+/// `hold`, the state of the hold as the daemon confirmed it
+/// ([`FleetHold::confirmed`](crate::fleet::FleetHold::confirmed)): the
+/// refusal of a holding state ([`HaltState::refusal`]), `halted` while the
+/// stack is halted and `resource_unavailable` while the backbone has no
+/// fleet listing.
+fn check_fleet_hold(hold: &HaltState) -> Result<(), Failure> {
+    hold.refusal().map_or(Ok(()), |refusal| {
+        Err(Failure::new(refusal.kind.into(), refusal.message))
+    })
+}
+
 /// Whether a limb can take a move now, by its follower's freshness and its
 /// leader's stream:
 /// - its follower delivers no fresh state: `resource_unavailable`;
@@ -113,15 +127,18 @@ fn claim_slots(
         .collect()
 }
 
-/// Admit a move on one limb: [`check_limb_free`], then claim the limb's
-/// move slot, or `precondition_failed` while the limb executes another move.
-/// The goal carries the release of the claim, and the move that runs it then.
+/// Admit a move on one limb: [`check_fleet_hold`] of `hold`, then
+/// [`check_limb_free`], then claim the limb's move slot, or
+/// `precondition_failed` while the limb executes another move. The goal
+/// carries the release of the claim, and the move that runs it then.
 fn admit_limb(
+    hold: &HaltState,
     fresh: &AtomicBool,
     leader: &LeaderActivity,
     move_slot: &MoveSlot,
     words: &LimbWords,
 ) -> Result<SlotRelease, Failure> {
+    check_fleet_hold(hold)?;
     check_limb_free(fresh.load(Ordering::Acquire), leader.streaming(), words)?;
     move_slot
         .claim()
@@ -183,10 +200,11 @@ mod tests {
         let fresh = AtomicBool::new(true);
         let idle = LeaderActivity::default();
         let move_slot = MoveSlot::default();
-        let release = admit_limb(&fresh, &idle, &move_slot, &ARM_WORDS).expect("a free limb");
+        let release = admit_limb(&HaltState::Clear, &fresh, &idle, &move_slot, &ARM_WORDS)
+            .expect("a free limb");
         assert!(move_slot.is_claimed(), "the move holds the limb");
         assert_eq!(
-            admit_limb(&fresh, &idle, &move_slot, &ARM_WORDS).err(),
+            admit_limb(&HaltState::Clear, &fresh, &idle, &move_slot, &ARM_WORDS).err(),
             Some(Failure::new(FailureKind::PreconditionFailed, ARM_BUSY))
         );
         drop(release);
@@ -195,12 +213,49 @@ mod tests {
         let stale = AtomicBool::new(false);
         let free = MoveSlot::default();
         assert_eq!(
-            admit_limb(&stale, &idle, &free, &ARM_WORDS)
+            admit_limb(&HaltState::Clear, &stale, &idle, &free, &ARM_WORDS)
                 .err()
                 .map(|f| f.kind),
             Some(FailureKind::ResourceUnavailable)
         );
         assert!(!free.is_claimed(), "a refusal claims nothing");
+    }
+
+    /// The fleet hold refuses a goal ahead of every check of its limb: with
+    /// `halted`, naming who halted the stack, and with
+    /// `resource_unavailable` while the backbone has no fleet listing; a
+    /// refused goal claims nothing.
+    #[test]
+    fn the_fleet_hold_refuses_a_goal_before_its_limb_is_checked() {
+        let stale = AtomicBool::new(false);
+        let streamed = LeaderActivity::streaming_always();
+        let move_slot = MoveSlot::default();
+        let halted = HaltState::Halted {
+            by: "mcp_inst".to_string(),
+        };
+        assert_eq!(
+            admit_limb(&halted, &stale, &streamed, &move_slot, &ARM_WORDS).err(),
+            Some(Failure::new(
+                FailureKind::Halted,
+                "the stack is halted by mcp_inst until peppy fleet clear-halt"
+            ))
+        );
+        assert_eq!(
+            admit_limb(
+                &HaltState::NoListing,
+                &stale,
+                &streamed,
+                &move_slot,
+                &GRIPPER_WORDS
+            )
+            .err(),
+            Some(Failure::new(
+                FailureKind::ResourceUnavailable,
+                control_core::halt::NO_LISTING_REASON
+            ))
+        );
+        assert!(!move_slot.is_claimed(), "a refusal claims nothing");
+        assert_eq!(check_fleet_hold(&HaltState::Clear), Ok(()));
     }
 
     /// The claims of a goal on several limbs come back in their order; a busy

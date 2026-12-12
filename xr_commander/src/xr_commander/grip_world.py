@@ -31,6 +31,8 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Generic, Literal, TypeVar
 
+from control_core_py.halt import halt_reason
+
 from xr_commander.bus import Answered, Failed, Unanswered
 from xr_commander.devices import Hand
 from xr_commander.fleet import (
@@ -40,7 +42,6 @@ from xr_commander.fleet import (
     GoalsStatus,
     Holder,
     Starting,
-    halted_text,
     status_text,
 )
 from xr_commander.robots import JOIN_COMMAND, SlotPairs
@@ -566,7 +567,7 @@ class FleetFacts:
             assert text is not None, "a status other than following has a text"
             return text
         if self.halted:
-            return halted_text(self.view.halted_by)
+            return halt_reason(self.view.halted_by)
         return None
 
     def listed(self) -> FleetView:
@@ -1247,7 +1248,7 @@ def _lost(world: World, r: str, op: Take | Join | PostureStart | Confirm) -> str
         return GOALS_ENDED
     view = fleet.listed()
     if view.halted_by is not None:
-        return halted_text(view.halted_by)
+        return halt_reason(view.halted_by)
     match _op_mode(op):
         case UnderOpen(holder=holder) if not _open_by(view, r, holder):
             return _open_lease_closed(holder)
@@ -1995,7 +1996,7 @@ def _listing(world: World, view: FleetView) -> tuple[World, Effects]:
     )
     if starts:
         world, effects = _let_go_of_every_robot(
-            world, halted_text(view.halted_by), cancel_goal=True
+            world, halt_reason(view.halted_by), cancel_goal=True
         )
         return _interrupt(world, Hand), effects
     effects: Effects = ()

@@ -26,6 +26,7 @@ use common::{
     assert_burst_after, directors_lease, next_pose, offered_with, positions_until, start,
     stream_measured, stream_targets, take_of_alpha,
 };
+use control_core::halt::halt_reason;
 use peppylib::testing::HarnessClock;
 use tokio::time::timeout;
 
@@ -68,7 +69,7 @@ async fn a_left_hand_takes_alpha_stops_it_leads_it_and_releases_it_after_the_bur
         ..
     } = start(HarnessClock::Wall, 0, vec![directors_lease(false)]).await?;
     offered_with(&mut harness, Some(LEASED_BY_DIRECTOR)).await?;
-    fleet.change(|state| state.leases.clear());
+    fleet.end_lease(ALPHA, "director_inst released it");
     let robots = offered_with(&mut harness, None).await?;
     let offered: Vec<(&str, Vec<&str>)> = robots
         .robots
@@ -101,11 +102,10 @@ async fn a_left_hand_takes_alpha_stops_it_leads_it_and_releases_it_after_the_bur
     streaming.send(()).expect("the surface streams");
     timeout(
         common::BUDGET,
-        fleet.watch().wait_for(|state| state.leases.is_empty()),
+        fleet.stands(|state| state.leases.is_empty()),
     )
     .await
-    .expect("the lease goes back once the burst ran out")
-    .expect("the fleet runs");
+    .expect("the lease goes back once the burst ran out");
     let _streaming_again = stream_targets(surface, ELSEWHERE);
     let positions = positions_until(&mut arm.pose_setpoints, ELSEWHERE).await?;
     assert_burst_after(
@@ -168,8 +168,8 @@ async fn a_halt_lets_go_of_the_hand_and_after_its_clear_the_hand_drives_from_its
 
     let before_the_halt = fleet.calls().len();
     fleet.halt("mcp_inst");
-    let halted = "the stack is halted by mcp_inst until peppy fleet clear-halt";
-    offered_with(&mut harness, Some(halted)).await?;
+    let halted = halt_reason("mcp_inst");
+    offered_with(&mut harness, Some(&halted)).await?;
     fleet.clear_halt();
     offered_with(&mut harness, Some(TAKE_THE_LEFT_HAND_OUT)).await?;
     streaming.send(()).expect("the surface streams");
@@ -217,10 +217,10 @@ async fn under_an_open_lease_the_hand_checks_the_move_stops_alpha_and_lets_go_wi
     );
     assert_stopped_for_the_hands(&stops.reasons());
 
-    fleet.change(|state| state.leases[0].open = false);
+    fleet.close_lease(ALPHA);
     offered_with(&mut harness, Some(LEASED_BY_DIRECTOR)).await?;
     streaming.send(()).expect("the surface streams");
-    fleet.change(|state| state.leases[0].open = true);
+    fleet.open_lease(ALPHA);
     offered_with(&mut harness, None).await?;
 
     let _streaming_again = stream_targets(surface, ELSEWHERE);
@@ -253,7 +253,7 @@ async fn a_lease_end_the_daemon_does_not_confirm_lets_go_of_the_hand_with_no_rel
     let first = next_pose(&mut arm.pose_setpoints).await?;
 
     let before_the_end = fleet.calls().len();
-    fleet.end_lease_of_the_node(ALPHA, "a stack reset");
+    fleet.end_lease(ALPHA, "a stack reset");
     let ended = format!("a stack reset; {TAKE_THE_LEFT_HAND_OUT}");
     offered_with(&mut harness, Some(&ended)).await?;
     streaming.send(()).expect("the surface streams");

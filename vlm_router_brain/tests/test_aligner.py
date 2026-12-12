@@ -288,12 +288,18 @@ async def test_a_move_that_fails_keeps_the_points_and_tells_the_model_where_the_
     assert end == Aligned(PRE, POINT, lifted(POINT, LIFT_M), DOWN_0, steps=2)
 
 
-async def test_a_move_a_stop_ended_ends_the_alignment_stopped():
+@pytest.mark.parametrize("ended", [
+    MoveResult(MoveEnd.CANCELLED, "stopped: operator"),
+    MoveResult(MoveEnd.REFUSED, "the stack is halted until peppy fleet clear-halt", "halted"),
+])
+async def test_a_move_a_stop_or_a_halt_ended_ends_the_alignment_stopped(ended):
+    """A stop cancels a move, and the backbone refuses one with `halted`
+    while the stack is halted."""
     a, model = aligner('{"action": "move", "dx": 1, "dy": 0, "roll_deg": 0}', '{"action": "ready"}')
     moves = FakeMoves()
-    moves.results.append(MoveResult(MoveEnd.CANCELLED, "stopped: operator"))
+    moves.results.append(ended)
     end = await a.align(request(), moves, CancelToken(), QUIET)
-    assert end == Stopped("stopped: operator", steps=1)
+    assert end == Stopped(ended.message, steps=1)
     assert len(model.turns) == 1
 
 
@@ -434,7 +440,11 @@ refusals_st = st.dictionaries(
 results_st = st.lists(
     st.one_of(
         st.none(),
-        st.sampled_from([MoveResult(MoveEnd.FAILED, "did not settle", "timeout"), MoveResult(MoveEnd.CANCELLED, "stopped")]),
+        st.sampled_from([
+            MoveResult(MoveEnd.FAILED, "did not settle", "timeout"),
+            MoveResult(MoveEnd.CANCELLED, "stopped"),
+            MoveResult(MoveEnd.REFUSED, "halted", "halted"),
+        ]),
     ),
     max_size=8,
 )

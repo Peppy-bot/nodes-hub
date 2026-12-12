@@ -27,7 +27,11 @@ so101_backbone = "so101_backbone.__main__:main"
 packages = ["src/so101_backbone"]
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "control_core_py_testing",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -43,6 +47,7 @@ peppylib = { path = ".peppy/libs/peppylib" }
 # extensions that uv builds from their source, so the build needs cargo (see
 # apptainer.def).
 control_core_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "control_core_py" }
+control_core_py_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "control_core_py_testing" }
 path_timing_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "path_timing_py" }
 robot_description_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "robot_description_py" }
 so101 = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "so101" }

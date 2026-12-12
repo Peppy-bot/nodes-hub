@@ -12,6 +12,7 @@
       "The motion authority of an OpenArm robot: it plans, governs and streams every move of both arms and both grippers against one self-collision model. It opens no device: it drives the arm and gripper nodes, or a simulation, over their pairings, so the same node runs on the real robot and in MuJoCo, Isaac Sim or Waldo.",
       "It plays the follower role toward the one leading node (the web panel, the KER leader arm or a headset): raw setpoints stream in on those pairs and the measured state relays back up them. It plays the leader role toward each arm and each gripper: governed setpoints stream down each pair and the measured state streams back on it. It runs the joint, Cartesian, gripper and posture moves itself, and publishes the collision status and, at each limb_states, the transform of every arm and finger joint it measures.",
       "Every end-effector pose here, commanded or reported, is the grasp point of the gripper: on the jaw closing axis midway between the pads, not the wrist flange they mount on. Commanding the centre of an object puts the pads around it.",
+      "While the stack is halted (`peppy fleet halt`), and while it has no fleet listing, it holds the robot: it ends every planned move, holds an arm a leader streams where it stands and every other arm and each gripper where it is commanded, ignores its leaders and refuses every move.",
     ],
     implements: [
       // Whole-robot state snapshots for consumers that hold no pairing:
@@ -117,7 +118,14 @@
         // (launcher `links:`).
         { name: "gripper_link", tag: "v1", role: "leader", link_id: "left_gripper", cardinality: "zero_or_one" },
         { name: "gripper_link", tag: "v1", role: "leader", link_id: "right_gripper", cardinality: "zero_or_one" }
-      ]
+      ],
+      // The halt of the stack: the fleet listing and its changes, by which
+      // the backbone holds the robot while the stack is halted, and the move
+      // check that confirms a halt before a goal is refused for it. The
+      // backbone holds no lease.
+      daemon: [
+        { name: "robot_leases", tag: "v1", link_id: "fleet" },
+      ],
     }
   },
   interfaces: {
@@ -175,7 +183,12 @@
         },
         { link_id: "limb_motion", name: "move_arm" },
         { link_id: "limb_motion", name: "move_gripper" },
-      ]
+      ],
+      // The fleet listing and each change of it, followed from the node's
+      // start.
+      consumes: [
+        { link_id: "fleet", name: "changes" },
+      ],
     },
     topics: {
       emits: [
@@ -256,7 +269,10 @@
         // The perception camera's field of view, depth model and depth
         // range, asked at each workspace request when a camera is linked.
         { link_id: "perception_geometry", name: "get_color_intrinsics" },
-        { link_id: "perception_geometry", name: "get_depth_intrinsics" }
+        { link_id: "perception_geometry", name: "get_depth_intrinsics" },
+        // Whether the stack is still halted, asked before a goal is refused
+        // with halted.
+        { link_id: "fleet", name: "check_move" }
       ]
     }
   },

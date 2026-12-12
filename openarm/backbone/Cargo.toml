@@ -40,6 +40,7 @@ opt-level = 3
 opt-level = 3
 
 [dev-dependencies]
+control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core", features = ["test_support"] }
 hegeltest = { version = "0.51", features = ["static-engine"] }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
 tokio = { version = "1", features = ["test-util"] }

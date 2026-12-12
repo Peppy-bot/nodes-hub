@@ -410,6 +410,25 @@ impl Answer {
         }
     }
 
+    /// A call that its producer refuses with `kind`.
+    pub fn refusing(kind: &str) -> Answer {
+        Answer {
+            end: CallEnd::Refused(Failure::new(kind, format!("scripted {kind}"))),
+            ..Answer::failing(kind)
+        }
+    }
+
+    /// A goal that a client other than the director cancels, for `reason`.
+    pub fn cancelled_by_another_client(reason: &str) -> Answer {
+        Answer {
+            end: CallEnd::Cancelled {
+                asked: false,
+                reason: reason.to_owned(),
+            },
+            ..Answer::now(Json::Null)
+        }
+    }
+
     /// This answer, with each message of `feedback` given `seconds` after
     /// the call.
     pub fn with_feedback(self, feedback: Vec<(u64, Json)>) -> Answer {
@@ -473,6 +492,8 @@ pub struct ScriptedHost {
     pub events_before_lease: Mutex<Vec<usize>>,
     /// Why the daemon refuses each close of a lease, when it does.
     pub close_refusal: Mutex<Option<String>>,
+    /// Whether `fleet.check_move` answers that the stack is halted.
+    stack_halted: bool,
     /// How long the daemon takes to open a lease.
     opening: Duration,
     /// How long the daemon takes to close a lease.
@@ -496,6 +517,7 @@ impl ScriptedHost {
             leases: Mutex::new(Vec::new()),
             events_before_lease: Mutex::new(Vec::new()),
             close_refusal: Mutex::new(None),
+            stack_halted: false,
             opening: Duration::ZERO,
             closing: Duration::ZERO,
         }
@@ -506,6 +528,14 @@ impl ScriptedHost {
     pub fn moving_at_each_reading(self) -> ScriptedHost {
         ScriptedHost {
             readings: Some(AtomicU64::new(0)),
+            ..self
+        }
+    }
+
+    /// A host whose `fleet.check_move` answers that the stack is halted.
+    pub fn with_the_stack_halted(self) -> ScriptedHost {
+        ScriptedHost {
+            stack_halted: true,
             ..self
         }
     }
@@ -718,6 +748,10 @@ impl Host for ScriptedHost {
     }
 
     fn joined(&self, _name: &Name, _nth: u64, _join: &Join) {}
+
+    async fn stack_halted(&self, _target: &Target) -> bool {
+        self.stack_halted
+    }
 
     async fn set_lease_open(&self, robot: &RobotName, open: bool) -> Result<(), String> {
         if let Some(refusal) = self.close_refusal.lock().unwrap().clone()

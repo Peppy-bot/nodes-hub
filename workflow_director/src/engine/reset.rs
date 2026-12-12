@@ -10,7 +10,9 @@
 //! forget. A fault of a bound robot that comes during the reset (an alert of
 //! severity 2 or 3, or a stop of the simulation clock) refuses the reset, as
 //! it fails a step of a lane, and a stop of the run ends it: each cancels the
-//! call it meets, which settles before the reset ends.
+//! call it meets, which settles before the reset ends. A call that its robot
+//! refuses with `halted`, and a goal that another client cancelled while the
+//! stack is halted, stop the run halted.
 
 use serde_json::{Value as Json, json};
 use tokio::sync::watch;
@@ -18,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use workflow_documents::{Located, Name};
 
 use super::RunCtx;
-use super::failure::{DirectorKind, Failure, RESOURCE_UNAVAILABLE, TIMEOUT};
+use super::failure::{DirectorKind, Failure, HALTED_KIND, RESOURCE_UNAVAILABLE, TIMEOUT};
 use super::host::{CallEnd, Host};
 use super::lane::Stop;
 use super::plan::{MemberKind, Target};
@@ -236,7 +238,7 @@ async fn reset_call<H: Host>(
     let call = ctx.host.call(target, request, cancel.clone(), None);
     tokio::pin!(call);
     let interrupted = tokio::select! {
-        end = &mut call => return answer_of(ctx, target, end),
+        end = &mut call => return answer_of(ctx, target, end).await,
         () = ctx.host.until(deadline) => Interruption::Bound,
         stop = ctx.until_stopped() => Interruption::Stop(stop),
         (role, failure) = faults.next() => Interruption::Fault(role, failure),
@@ -254,7 +256,7 @@ async fn reset_call<H: Host>(
         Interruption::Bound => {}
     }
     match settled {
-        Some(CallEnd::Unknown) => answer_of(ctx, target, CallEnd::Unknown),
+        Some(CallEnd::Unknown) => answer_of(ctx, target, CallEnd::Unknown).await,
         _ => Err(refused(
             ctx,
             target,
@@ -270,18 +272,26 @@ async fn reset_call<H: Host>(
 }
 
 /// The answer of a call of the reset that ended `end`.
-fn answer_of<H: Host>(
+async fn answer_of<H: Host>(
     ctx: &RunCtx<'_, H>,
     target: &Target,
     end: CallEnd,
 ) -> Result<Json, ResetEnd> {
     let failure = match end {
         CallEnd::Completed(answer) => return Ok(answer),
+        CallEnd::Refused(failure) | CallEnd::Failed(failure) if failure.kind == HALTED_KIND => {
+            return Err(ResetEnd::Stopped(ctx.stop_for_the_halt()));
+        }
         CallEnd::Refused(failure) | CallEnd::Failed(failure) => failure,
-        CallEnd::Cancelled { reason, .. } => Failure::of(
-            DirectorKind::Stopped,
-            format!("another client stopped the goal: {reason}"),
-        ),
+        CallEnd::Cancelled { asked, reason } => {
+            if !asked && let Some(stop) = ctx.halt_of_a_cancel(target).await {
+                return Err(ResetEnd::Stopped(stop));
+            }
+            Failure::of(
+                DirectorKind::Stopped,
+                format!("another client stopped the goal: {reason}"),
+            )
+        }
         CallEnd::Unknown => Failure::new(
             RESOURCE_UNAVAILABLE,
             "the goal did not end within the cancel timeout; the robot is in an unknown state",

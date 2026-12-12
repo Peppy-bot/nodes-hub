@@ -52,6 +52,9 @@ pub const LEASE: &str = "lease";
 /// flight: `{ name, nth, join }`, where `join` waits, took its answer, or
 /// reads itself.
 pub const SHARED: &str = "shared";
+/// The answer of `fleet.check_move` for the producer of a goal of the run
+/// that another client cancelled: `{ role, halted }`.
+pub const HALT_CHECK: &str = "halt_check";
 
 /// The journal store of the director.
 pub struct Journals {

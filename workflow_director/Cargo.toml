@@ -20,6 +20,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 urdf-rs = "0.10"
 
 [dev-dependencies]
+control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core", features = ["test_support"] }
 hegeltest = { version = "0.51", features = ["static-engine"] }
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
 tempfile = "3"
