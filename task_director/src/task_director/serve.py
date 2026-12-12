@@ -205,8 +205,10 @@ class TaskService:
             await ctx.fail(run_action.FailureKind.REJECTED, str(error))
             return
         busy = self.running()
-        # A stopped task may leave an object in a hand: the next one is told.
-        after_stop = self.current is not None and self.current.stop_reason is not None
+        # A stopped task may leave an object in a hand: the tasks after it are
+        # told, until one of them ends in success.
+        last = self.current
+        after_stop = last is not None and (last.stop_reason is not None or (last.after_stop and (last.result or {}).get("outcome") != "success"))
         run = TaskRun(
             spec, runs_root=self.runs_root, provider=self.provider, open_gateway=self.open_gateway, require_landlock=self.require_landlock, after_stop=after_stop
         )
