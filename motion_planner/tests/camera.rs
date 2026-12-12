@@ -130,26 +130,30 @@ async fn a_depth_frame_in_a_frame_the_tree_does_not_hold_is_dropped_as_unknown_f
 }
 
 // The depths a camera reports set the mesh filter's clipping planes: a camera whose least
-// depth is not above 0, lies at its most, or lies at or within padding_offset_m, which the
-// near plane lies short of it, is described again a second later, and the refusal of a
-// check names the answer and its values. Each ask the node makes while the test waits, one
-// a second, takes a scripted answer.
+// depth is below 0 or lies at its most, or whose most depth lies at or short of the near
+// plane, 1 cm from the lens at the nearest, is described again a second later, and the
+// refusal of a check names the answer and its values. Each ask the node makes while the
+// test waits, one a second, takes a scripted answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn depths_that_make_no_clipping_planes_are_refused_naming_them() -> peppygen::Result<()> {
     let most = RENDERED_DEPTHS_M[1];
-    let padding = parameters().padding_offset_m;
     for (depths, named) in [
         (
-            [0.0, most],
-            "min_depth_m is 0; it is a finite number more than 0".to_string(),
+            [-0.001, most],
+            "min_depth_m is -0.001; it is a finite number of 0 or more".to_string(),
         ),
         (
             [most, most],
-            format!("min_depth_m is {most}; it is below max_depth_m, {most} (m)"),
+            format!(
+                "the least depth, {most} m, lies at or past the most, {most} m: give a least \
+                 depth below the most"
+            ),
         ),
         (
-            [padding, most],
-            format!("min_depth_m is {padding}; it is above padding_offset_m, {padding} (m)"),
+            [0.0, 0.01],
+            "the near clipping plane, 0.01 m, lies at or past the far one, 0.01 m: give a near \
+             plane nearer than the far one"
+                .to_string(),
         ),
     ] {
         let (harness, mocks) = start(camera_rig(parameters())).await?;

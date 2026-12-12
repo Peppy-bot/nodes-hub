@@ -21,6 +21,7 @@ use control_core::fault::Fault;
 use control_core::geometry::{Placed, Pose, Stamped, pose_arrays};
 use control_core::latched_log::LatchedLog;
 use control_core::node_clock::NodeClock;
+use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{PlaceError, RobotTree};
 use control_core::sync::wait_for;
@@ -884,41 +885,37 @@ async fn describe_camera(
 }
 
 /// The mesh filter of `parameters` for a depth stream that reports the depths from
-/// `min_depth_m` to `max_depth_m`, the minimum and the maximum distance before lack of
-/// visibility, as MoveIt's perception tutorial defines the clipping planes. The far plane is
-/// `max_depth_m`. The near plane lies `padding_offset_m` short of `min_depth_m`, so the
-/// robot, padded where the camera first reads it, is drawn whole, as MoveIt's practice sets
-/// the near clipping plane shorter than the camera's minimum range. Refused, naming the
-/// values, for a depth that is not a finite number above 0, a `min_depth_m` at or past
-/// `max_depth_m`, and a `min_depth_m` at or below `padding_offset_m`.
+/// `min_depth_m` to `max_depth_m`, its clipping planes drawn from that range by
+/// [`MeshFilterSettings::for_depth_range`]: the far plane at `max_depth_m`, the near plane
+/// `padding_offset_m` short of `min_depth_m`, 1 cm from the lens at the nearest. Refused,
+/// naming the values, for a `min_depth_m` that is not a finite number of 0 or more, a
+/// `max_depth_m` that is not a finite number above 0, a `min_depth_m` at or past
+/// `max_depth_m`, and a `max_depth_m` at or short of the near plane.
 fn mesh_filter_between_the_depths(
     parameters: &MeshFilterParameters,
     min_depth_m: f64,
     max_depth_m: f64,
 ) -> std::result::Result<MeshFilterSettings, String> {
-    let depth = |name: &str, value: f64| {
-        PositiveFinite::parse(value).map_err(|_| {
-            format!("get_depth_intrinsics: {name} is {value}; it is a finite number more than 0")
-        })
-    };
-    let least = depth("min_depth_m", min_depth_m)?.get();
-    let far = depth("max_depth_m", max_depth_m)?;
-    if least >= far.get() {
-        return Err(format!(
-            "get_depth_intrinsics: min_depth_m is {least}; it is below max_depth_m, {far} (m)",
-            far = far.get()
-        ));
-    }
-    let padding = parameters.padding_offset.get();
-    let near = PositiveFinite::parse(least - padding).map_err(|_| {
+    let least = NonNegativeFinite::parse(min_depth_m).map_err(|_| {
         format!(
-            "get_depth_intrinsics: min_depth_m is {least}; it is above padding_offset_m, \
-             {padding} (m)"
+            "get_depth_intrinsics: min_depth_m is {min_depth_m}; it is a finite number of 0 or \
+             more"
         )
     })?;
-    Ok(parameters
-        .between(near, far)
-        .expect("the near plane lies at or short of the least depth, below the most"))
+    let most = PositiveFinite::parse(max_depth_m).map_err(|_| {
+        format!(
+            "get_depth_intrinsics: max_depth_m is {max_depth_m}; it is a finite number more \
+             than 0"
+        )
+    })?;
+    MeshFilterSettings::for_depth_range(
+        least,
+        most,
+        parameters.shadow_threshold,
+        parameters.padding_offset,
+        parameters.padding_scale,
+    )
+    .map_err(|e| format!("get_depth_intrinsics: {e}"))
 }
 
 /// The depth camera `intrinsics` and `extrinsics` describe, read by camera_core.
@@ -3667,7 +3664,7 @@ mod tests {
             ONE_PIXEL_MIN_DEPTH_M,
             ONE_PIXEL_MAX_DEPTH_M,
         )
-        .expect("a range past the padding");
+        .expect("a depth range past 1 cm");
         Intake::new(
             node,
             DepthStream {
