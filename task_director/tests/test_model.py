@@ -117,6 +117,12 @@ def call(call_id, name, arguments):
 TOOL = {"name": "python", "description": "Run a cell.", "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}, "strict": True}
 
 
+async def test_aclose_closes_the_connections():
+    model = client(Server([]))
+    await model.aclose()
+    assert model._client.is_closed
+
+
 async def test_the_conversation_becomes_chat_messages():
     server = Server([answer("ok")])
     messages = [

@@ -24,6 +24,7 @@ class Scripted:
     def __init__(self, rounds):
         self.rounds = list(rounds)
         self.seen = []
+        self.closed = 0
 
     async def complete(self, *, system, messages, tools, max_tokens):
         self.seen.append((system, messages[-1], [tool["name"] for tool in tools]))
@@ -32,6 +33,9 @@ class Scripted:
             await asyncio.Event().wait()
         content = [{"type": "tool_use", "id": f"t{len(self.seen)}_{n}", "name": name, "input": args} for n, (name, args) in enumerate(calls)]
         return ModelTurn(content, "", [ToolCall(f"t{len(self.seen)}_{n}", name, args) for n, (name, args) in enumerate(calls)], "tool_use", Usage(calls=1, input_tokens=100, output_tokens=10), "scripted")
+
+    async def aclose(self):
+        self.closed += 1
 
 
 class FakeProvider:

@@ -93,6 +93,8 @@ STOPPED_PICK = "brainlib/0a1b2c3d-1"
         ({"objects": [], "attached_objects": [{"id": STOPPED_PICK, "frame": "openarm_right_tcp"}], "allowed_pairs": []}, "right_arm"),
         # A pick stopped while the left jaws closed: the object allowed to touch them.
         ({"objects": [{"id": STOPPED_PICK}], "attached_objects": [], "allowed_pairs": [{"name_a": STOPPED_PICK, "name_b": "openarm_left_ee_link1"}]}, "left_arm"),
+        # The same, on a robot whose gripper link sorts before the object.
+        ({"objects": [{"id": STOPPED_PICK}], "attached_objects": [], "allowed_pairs": [{"name_a": "openarm_left_ee_link1", "name_b": STOPPED_PICK}]}, "left_arm"),
         # An obstacle box of an earlier task, at no hand, and another client's object at a hand.
         ({"objects": [{"id": STOPPED_PICK}], "attached_objects": [{"id": "other/box", "frame": "openarm_left_tcp"}], "allowed_pairs": [{"name_a": STOPPED_PICK, "name_b": "occupancy_map"}]}, None),
     ],
@@ -127,6 +129,20 @@ async def test_after_a_stopped_task_the_first_observation_keeps_the_arms_still(t
     text = model.seen[0][1]["content"][0]["text"]
     assert "robot.move_to_ready" not in gateway.calls
     assert "The previous task on this robot was stopped before it ended, or ran before the director started" in text and "4 object(s) on it" in text
+
+
+async def test_a_task_closes_its_model_clients_when_it_ends(tmp_path):
+    # The Director's model, then the VLM that a cell asks (the same fake model).
+    run, model, _ = make_run(
+        tmp_path,
+        [
+            [("python", {"code": "print(vlm.ask('what is on the table?', []))"})],
+            [],
+            [("finish", {"outcome": "success", "summary": "asked", "evidence": "the answer"})],
+        ],
+    )
+    assert (await run.run())["outcome"] == "success"
+    assert model.closed == 2 and run._model is None and run._vlm is None
 
 
 async def test_a_cell_error_reaches_the_model_with_its_traceback(tmp_path):

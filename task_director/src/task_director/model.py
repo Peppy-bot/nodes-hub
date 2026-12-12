@@ -106,6 +106,10 @@ class ModelClient(Protocol):
 
     async def complete(self, *, system: str, messages: list[dict], tools: list[dict], max_tokens: int) -> ModelTurn: ...
 
+    async def aclose(self) -> None:
+        """Close the client's connections; a task closes its clients when it ends."""
+        ...
+
 
 class AnthropicModel:
     """Claude through the Anthropic Messages API, with the key `api_key`.
@@ -130,6 +134,9 @@ class AnthropicModel:
         self.fallback = fallback
         self._anthropic = anthropic
         self._client = anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout_s, max_retries=2)
+
+    async def aclose(self) -> None:
+        await self._client.close()
 
     async def complete(self, *, system: str, messages: list[dict], tools: list[dict], max_tokens: int = 16000) -> ModelTurn:
         anthropic = self._anthropic

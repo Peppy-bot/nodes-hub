@@ -71,6 +71,9 @@ class OpenAICompatibleModel:
     def __repr__(self) -> str:
         return f"OpenAICompatibleModel(model={self.model!r})"
 
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
     async def complete(self, *, system: str, messages: list[dict], tools: list[dict], max_tokens: int = 16000) -> ModelTurn:
         body: dict[str, Any] = {"model": self.model, "max_tokens": max_tokens, "messages": to_chat_messages(system, messages)}
         if tools:

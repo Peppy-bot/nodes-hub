@@ -82,7 +82,8 @@ _left_at = []
 try:
     _scene = robot.planner.get_planning_scene()
     _links = [(entry.get("frame"), entry.get("id")) for entry in _scene.get("attached_objects") or []]
-    _links += [(pair.get("name_b"), pair.get("name_a")) for pair in _scene.get("allowed_pairs") or []]
+    # A pair comes in sort order: the object is either name.
+    _links += [link for pair in _scene.get("allowed_pairs") or [] for link in ((pair.get("name_b"), pair.get("name_a")), (pair.get("name_a"), pair.get("name_b")))]
     for _arm in skills.arm_names():
         _hand = {_arm["grasp_link"], *_arm["gripper_links"]} - {""}
         if any(link in _hand and str(name).startswith(skills.SCENE_PREFIX) for link, name in _links):
@@ -233,6 +234,9 @@ class CountingModel:
         self.usage.add(turn.usage)
         return turn
 
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -306,6 +310,7 @@ class TaskRun:
         self._image_count = 0
         self._gateway: Any = None
         self._worker: WorkerHost | None = None
+        self._model: ModelClient | None = None
         self._vlm: ModelClient | None = None
         self._stopped = asyncio.Event()
         self._done = asyncio.Event()
@@ -656,7 +661,7 @@ class TaskRun:
             first = await self.run_cell(f"_after_stop = {self.after_stop!r}\n" + FIRST_OBSERVATION_CELL, label="first observation")
             if self.cancel_event.is_set():
                 raise asyncio.CancelledError
-            model = CountingModel(self.provider.make(self.options.model, self.options.effort), self.director_usage, self._count_call)
+            model = self._model = CountingModel(self.provider.make(self.options.model, self.options.effort), self.director_usage, self._count_call)
             if self.options.mode == "direct_tools":
                 director = Director(model, DirectorConfig(max_rounds=self.options.max_rounds), on_event=self._director_event, tools=direct_tools.TOOLS, translate=direct_tools.translate)
                 system = direct_tools.SYSTEM
@@ -724,7 +729,7 @@ class TaskRun:
         problem in `record_error`. `_done` is set in any case, so that no
         waiter hangs. An ended task keeps its spec, result, session and
         times and drops the rest: the robot gateway and its port, the
-        worker, the model client, the pictures, the cells and the events in
+        worker, the model clients, the pictures, the cells and the events in
         memory (the run directory keeps the record)."""
         try:
             self.result = self._result(director_result, failure, refusal)
@@ -744,6 +749,7 @@ class TaskRun:
         finally:
             self._gateway = None
             self._worker = None
+            self._model = None
             self._vlm = None
             self._cell_images = []
             self.cells = []
@@ -821,6 +827,12 @@ class TaskRun:
                 await self._gateway.close()
             except Exception as error:
                 self.events.emit("gateway_close_failed", message=str(error))
+        for client in (self._model, self._vlm):
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception as error:
+                    self.events.emit("model_close_failed", message=str(error))
 
     def _result(self, director: DirectorResult | None, failure: str | None, refusal: str | None = None) -> dict:
         wall_s = time.monotonic() - (self.started_monotonic or time.monotonic())
