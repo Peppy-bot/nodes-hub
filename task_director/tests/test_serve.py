@@ -100,6 +100,7 @@ async def running_goal(built: TaskService) -> tuple[Ctx, asyncio.Task]:
         (goal(task="  "), "empty"),
         (goal(task="x" * 2001), "at most 2000"),
         (goal(options="{not json"), "not JSON"),
+        (goal(options="[" * 100000), "not JSON"),
         (goal(options="[1, 2]"), "JSON object"),
         (goal(options='{"nonsense": 1}'), "unknown task option"),
         (goal(options='{"final_capture": "no"}'), "true or false"),

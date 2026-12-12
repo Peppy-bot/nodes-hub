@@ -85,7 +85,7 @@ def goal_spec(data: Any, robot: str, defaults: dict) -> TaskSpec:
     if data.options is not None and data.options.strip():
         try:
             options = json.loads(data.options)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"options is not JSON: {error}") from None
         if not isinstance(options, dict):
             raise ValueError("options must be a JSON object")
