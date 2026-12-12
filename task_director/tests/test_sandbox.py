@@ -549,6 +549,27 @@ json.dumps(seen)
     }
 
 
+
+async def test_no_file_sends_its_signals_to_the_node(confined):
+    # The owner of a file with O_ASYNC gets SIGIO, or the signal F_SETSIG
+    # names, when the file is ready. No O_ASYNC is set here, so nothing is
+    # sent should the filter let a call through.
+    code = """
+import fcntl, os, struct
+node = os.getppid()
+r, w = os.pipe()
+seen = {
+    "owner_node": attempt(lambda: fcntl.fcntl(r, fcntl.F_SETOWN, node)),
+    "owner_node_ex": attempt(lambda: fcntl.fcntl(r, 15, struct.pack("ii", 1, node))),
+    "signal": attempt(lambda: fcntl.fcntl(r, 10, 0)),
+    "flags": attempt(lambda: fcntl.fcntl(r, fcntl.F_GETFL)),
+}
+json.dumps(seen)
+"""
+    seen = await cell_json(confined, code)
+    assert seen == {"owner_node": DENIED, "owner_node_ex": DENIED, "signal": DENIED, "flags": "allowed"}
+
+
 async def test_landlock_hides_every_path_outside_the_allowlist(confined, tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text(SECRET_VALUE)

@@ -287,6 +287,9 @@ cannot be lifted from inside:
      at another process, group or user: no limit (a CPU limit kills a
      process as a signal does), priority, affinity or policy of the node or
      of any other process of the user;
+   - `fcntl` with `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG`: no file sends its
+     signals (SIGIO, or the one `F_SETSIG` names) to the node or to any other
+     process;
    - `io_uring_*` (it runs operations outside the filter), mount and
      namespace calls (`mount`, `umount2`, `pivot_root`, `chroot`, `unshare`,
      `setns`, the new mount API), `bpf`, `perf_event_open`, `userfaultfd`,
@@ -350,8 +353,8 @@ Landlock.
   alone, and asserts what the cell observed: no socket of any family, no
   file written, created, renamed or deleted, no fork, exec or spawn, no read
   outside the allowlist (with Landlock), no environ of a non-dumpable
-  process, no signal to another process and no change to its limits or
-  scheduling, no host environment variable. It
+  process, no signal to another process, sent or through a file's owner,
+  and no change to its limits or scheduling, no host environment variable. It
   also checks that numpy, SciPy, OpenCV, Pillow and `brainlib.perception`
   on a recorded scene work as on the node, and the memory limit, the cell
   deadline, interrupts, restarts after an exit or a crash, and a worker that

@@ -150,6 +150,7 @@ def _allow_reading(ruleset: int, path: str) -> None:
 
 SCMP_ACT_ALLOW = 0x7FFF0000
 SCMP_CMP_NE = 1
+SCMP_CMP_EQ = 4
 SCMP_CMP_MASKED_EQ = 7
 SCMP_FLTATR_CTL_TSYNC = 4
 CLONE_THREAD = 0x00010000
@@ -171,6 +172,10 @@ class _ArgCmp(ctypes.Structure):
 # System calls that fail with EPERM whatever their arguments.
 # ioprio_set's `which` for one process (linux/ioprio.h).
 IOPRIO_WHO_PROCESS = 1
+# The fcntl commands that make a process the owner of a file's signals, and
+# set which signal it gets (asm-generic/fcntl.h, the same on x86_64 and
+# aarch64): F_SETOWN, F_SETSIG, F_SETOWN_EX.
+FCNTL_SIGNAL_OWNER_COMMANDS = (8, 10, 15)
 
 DENIED_SYSCALLS = (
     # No network and no local socket: no TCP, UDP, UNIX (the node's or any
@@ -232,7 +237,9 @@ def apply_seccomp() -> None:
     signal to the node or to every process of the user); prlimit64, the
     sched_set* calls, setpriority and ioprio_set aimed at another process,
     group or user (a CPU limit kills the node as a signal does, and a
-    priority, an affinity or a policy starves it). A call from another
+    priority, an affinity or a policy starves it); fcntl with F_SETOWN,
+    F_SETOWN_EX or F_SETSIG (the owner of a file with O_ASYNC gets its
+    signals). A call from another
     architecture (a 32-bit call on x86_64) kills the worker: libseccomp's
     default for a foreign architecture.
     """
@@ -293,6 +300,12 @@ def apply_seccomp() -> None:
         deny("ioprio_set", eperm, (0, SCMP_CMP_NE, IOPRIO_WHO_PROCESS, 0))
         for name in ("setpriority", "ioprio_set"):
             deny(name, eperm, (1, SCMP_CMP_NE, 0, 0))
+        # No owner of a file's signals: with fcntl(F_SETOWN or F_SETOWN_EX)
+        # aimed at the node and O_ASYNC, the kernel sends the node SIGIO,
+        # whose default action ends it, or the signal F_SETSIG names, SIGKILL
+        # among them, past the signal rules above and Landlock.
+        for command in FCNTL_SIGNAL_OWNER_COMMANDS:
+            deny("fcntl", eperm, (1, SCMP_CMP_EQ, command, 0))
         _seccomp_check(lib.seccomp_load(context), "seccomp_load")
     finally:
         lib.seccomp_release(context)
