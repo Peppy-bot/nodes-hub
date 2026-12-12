@@ -136,6 +136,44 @@ async def test_a_record_that_cannot_be_written_keeps_the_verdict(tmp_path):
     assert kinds_of(run) == ["task_start", "record_failed", "task_end"]
 
 
+class HeldCaptureGateway(FakeGateway):
+    """A gateway whose captures wait for `gate` (or a cancel) once `hold` is set."""
+
+    def __init__(self):
+        super().__init__()
+        self.hold = False
+        self.held = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def execute(self, op, args):
+        if op == "robot.capture" and self.hold:
+            self.held.set()
+            gate, cancel = asyncio.create_task(self.gate.wait()), asyncio.create_task(self._cancel.wait())
+            await asyncio.wait([gate, cancel], return_when=asyncio.FIRST_COMPLETED)
+            gate.cancel(), cancel.cancel()
+        return await super().execute(op, args)
+
+
+async def test_a_stop_during_the_final_capture_keeps_the_verdict(tmp_path):
+    gateway = HeldCaptureGateway()
+    run = TaskRun(
+        TaskSpec(task="count the objects", robot="alpha", options=TaskOptions(final_capture=True)),
+        runs_root=tmp_path,
+        provider=FakeProvider(Scripted([FINISH])),
+        open_gateway=opener(gateway),
+    )
+    run.events.subscribe(lambda event: setattr(gateway, "hold", True) if event.get("label") == "final record capture" else None)
+    task = asyncio.create_task(run.run())
+    await asyncio.wait_for(gateway.held.wait(), 60)
+    stopper = asyncio.create_task(run.stop("test stop"))
+    await asyncio.sleep(0.05)
+    assert not stopper.done()
+    gateway.gate.set()
+    result = await asyncio.wait_for(task, 60)
+    await asyncio.wait_for(stopper, 10)
+    assert result["outcome"] == "success" and run.stop_reason is None
+
+
 class SlowCloseGateway(FakeGateway):
     """A gateway whose close waits for `gate`; `closing` tells that it waits."""
 

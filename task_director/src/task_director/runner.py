@@ -675,6 +675,9 @@ class TaskRun:
                 budget_left=self.budget_left,
                 report_time_left=self.report_time_left,
             )
+            # The Director gave its verdict: a stop from here on only waits for
+            # the end, as the record capture moves nothing.
+            self._ending = True
             if self.options.final_capture and not self.cancel_event.is_set() and director_result.outcome != "cancelled":
                 self.events.set_step("record")
                 try:
@@ -848,6 +851,8 @@ class TaskRun:
             "evidence": director.evidence if director else "",
             "stopped_by_caller": self.stopped_by_caller if self.stop_reason is not None else None,
             "rest_failure": self.rest_failure,
+            # Whether the task got the after-stop warning at its first look.
+            "after_stop": self.after_stop,
             "started_at": self.started_at,
             "ended_at": now_iso(),
             "wall_s": round(wall_s, 3),

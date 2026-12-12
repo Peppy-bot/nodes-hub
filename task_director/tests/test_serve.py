@@ -239,6 +239,7 @@ async def test_the_first_task_and_the_tasks_after_a_stopped_one_are_told_until_o
         nxt = Ctx(goal())
         await built.serve_goal(nxt)
         assert (nxt.ended[0] == "completed") is (ended == "completed") and built.current.after_stop is after_stop
+        assert json.loads(nxt.feedback[-1]["details"])["after_stop"] is after_stop
         assert parts.gateway.calls.count("robot.move_to_ready") == moves + (0 if after_stop else 1)
 
 
