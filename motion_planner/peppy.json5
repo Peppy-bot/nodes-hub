@@ -103,14 +103,36 @@
       // How far (rad, or m for a prismatic joint) a start may lie outside a
       // joint limit and still be moved onto it: above 0.
       start_tolerance_rad: "f64",
-      // How the map cuts the robot and the planning scene's objects out of a
-      // depth frame: each collision piece grown to padding_scale (above 0), a
-      // mesh's about the mean of its vertices and a box, a cylinder or a
-      // sphere about its origin, each shape of an object as well, a mesh
-      // about the center of its bounds, and each holding every point within
-      // padding_offset_m (m, 0 or more) of the scaled piece or shape.
+      // How far (m) the map moves each vertex of the robot's collision meshes
+      // and of the planning scene's objects' meshes along its normal before it
+      // draws them into the camera's image to cut them out of a depth frame:
+      // padding_offset_m (0 or more), plus padding_scale (0 or more) times
+      // 0.125 / (525 * 0.075) times the square of the vertex's depth (m), the
+      // stereo term of MoveIt's mesh filter. The map draws them between the
+      // clipping planes of MoveIt's mesh filter: the near plane lies
+      // padding_offset_m short of the least depth the camera's
+      // get_depth_intrinsics answers, min_depth_m, so the robot padded where
+      // the camera first reads it is drawn whole, and 1 cm from the lens at
+      // the nearest, and the far plane is the most, max_depth_m. A depth point
+      // no deeper than the near plane marks and clears nothing, and one at or
+      // past the far plane is cut out unless the shadow rule below takes it
+      // first. A camera whose max_depth_m lies at or short of the near plane
+      // is refused. MoveIt's depth image updater
+      // defaults padding_scale to 0.0 and padding_offset to 0.02 (moveit2
+      // 2.15.2 depth_image_octomap_updater.cpp:71-72).
       padding_scale: "f64",
       padding_offset_m: "f64",
+      // How far (m) a depth point may lie behind the robot or an object drawn
+      // into the camera's image and still be the robot or the object seen: 0
+      // or more. Such a point is cut out: its voxel takes the lowest log-odds
+      // and reads free, though another point of the same frame ends in it,
+      // and its ray clears the space before it. A point farther behind lies
+      // in their shadow and marks and clears nothing. MoveIt's depth image
+      // updater defaults its shadow_threshold to 0.04 (moveit2 2.15.2
+      // depth_image_octomap_updater.cpp:70). The robot's own surface lies up
+      // to padding_offset_m behind its padded drawing, so a shadow_threshold_m
+      // of padding_offset_m plus 0.04 cuts it out.
+      shadow_threshold_m: "f64",
       // The edge of a voxel (m), which get_planning_scene reports as
       // voxel_size_m: above 0.
       voxel_size_m: "f64",

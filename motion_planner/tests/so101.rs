@@ -121,7 +121,7 @@ fn tool_point(q: &[f64; ARM_DOF]) -> [f64; 3] {
 }
 
 /// The parameters SO-101's launchers give the planner, as its motion_planner fragment sets
-/// them, and the default of the one they leave out.
+/// them, and the defaults of those they leave out.
 fn so101_parameters() -> Parameters {
     Parameters {
         cache_window_s: 10.0,
@@ -139,8 +139,9 @@ fn so101_parameters() -> Parameters {
         min_clearance_m: 0.0,
         occupancy_map_rate_hz: 1.0,
         padding_offset_m: 0.0,
-        padding_scale: 1.0,
+        padding_scale: 0.0,
         planning_attempts: 1,
+        shadow_threshold_m: 0.04,
         start_tolerance_rad: 0.05,
         voxel_size_m: 0.02,
     }
