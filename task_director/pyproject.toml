@@ -46,4 +46,4 @@ asyncio_default_fixture_loop_scope = "function"
 peppygen = { path = ".peppy/libs/peppygen" }
 peppylib = { path = ".peppy/libs/peppylib" }
 # brainlib lives in the public-peppy-libs repository, pinned to a commit.
-brainlib = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brainlib", rev = "6c15336783d9d45bde360475c5a830f7fca399b7" }
+brainlib = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "brainlib", rev = "8f5e67cc838c786c0371d4943a6d798776cc734d" }
