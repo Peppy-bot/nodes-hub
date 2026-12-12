@@ -521,6 +521,34 @@ json.dumps(seen)
     }
 
 
+async def test_no_change_to_the_limits_or_the_scheduling_of_another_process(confined):
+    # Each call that would change the node sets what it reads, so nothing
+    # changes should the filter let it through.
+    code = """
+import os, resource
+node = os.getppid()
+nice = os.getpriority(os.PRIO_PROCESS, node)
+seen = {
+    "node_limit": attempt(lambda: resource.prlimit(node, resource.RLIMIT_NOFILE)),
+    "node_nice": attempt(lambda: os.setpriority(os.PRIO_PROCESS, node, nice)),
+    "node_affinity": attempt(lambda: os.sched_setaffinity(node, os.sched_getaffinity(node))),
+    "own_limit": attempt(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, resource.getrlimit(resource.RLIMIT_NOFILE))),
+    "own_nice": attempt(lambda: os.setpriority(os.PRIO_PROCESS, 0, os.getpriority(os.PRIO_PROCESS, 0))),
+    "own_affinity": attempt(lambda: os.sched_setaffinity(0, os.sched_getaffinity(0))),
+}
+json.dumps(seen)
+"""
+    seen = await cell_json(confined, code)
+    assert seen == {
+        "node_limit": DENIED,
+        "node_nice": DENIED,
+        "node_affinity": DENIED,
+        "own_limit": "allowed",
+        "own_nice": "allowed",
+        "own_affinity": "allowed",
+    }
+
+
 async def test_landlock_hides_every_path_outside_the_allowlist(confined, tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text(SECRET_VALUE)

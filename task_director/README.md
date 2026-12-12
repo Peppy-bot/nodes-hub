@@ -275,6 +275,11 @@ cannot be lifted from inside:
    - `kill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` aimed at
      another process than the worker, `tkill` and `pidfd_send_signal`: no
      signal to the node or to any other process of the user;
+   - `prlimit64`, `sched_setaffinity`, `sched_setscheduler`,
+     `sched_setparam`, `sched_setattr`, `setpriority` and `ioprio_set` aimed
+     at another process, group or user: no limit (a CPU limit kills a
+     process as a signal does), priority, affinity or policy of the node or
+     of any other process of the user;
    - `io_uring_*` (it runs operations outside the filter), mount and
      namespace calls (`mount`, `umount2`, `pivot_root`, `chroot`, `unshare`,
      `setns`, the new mount API), `bpf`, `perf_event_open`, `userfaultfd`,
@@ -338,7 +343,8 @@ Landlock.
   alone, and asserts what the cell observed: no socket of any family, no
   file written, created, renamed or deleted, no fork, exec or spawn, no read
   outside the allowlist (with Landlock), no environ of a non-dumpable
-  process, no signal to another process, no host environment variable. It
+  process, no signal to another process and no change to its limits or
+  scheduling, no host environment variable. It
   also checks that numpy, SciPy, OpenCV, Pillow and `brainlib.perception`
   on a recorded scene work as on the node, and the memory limit, the cell
   deadline, interrupts, restarts after an exit or a crash, and a worker that

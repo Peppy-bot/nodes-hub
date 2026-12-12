@@ -169,6 +169,9 @@ class _ArgCmp(ctypes.Structure):
 
 
 # System calls that fail with EPERM whatever their arguments.
+# ioprio_set's `which` for one process (linux/ioprio.h).
+IOPRIO_WHO_PROCESS = 1
+
 DENIED_SYSCALLS = (
     # No network and no local socket: no TCP, UDP, UNIX (the node's or any
     # daemon's socket), netlink or raw socket.
@@ -226,7 +229,10 @@ def apply_seccomp() -> None:
     CLONE_THREAD (a new process; threads stay allowed); open and openat with
     any flag of `WRITE_OPEN_FLAGS`; kill, tgkill, rt_sigqueueinfo and
     rt_tgsigqueueinfo aimed at another process than the worker itself (a
-    signal to the node or to every process of the user). A call from another
+    signal to the node or to every process of the user); prlimit64, the
+    sched_set* calls, setpriority and ioprio_set aimed at another process,
+    group or user (a CPU limit kills the node as a signal does, and a
+    priority, an affinity or a policy starves it). A call from another
     architecture (a 32-bit call on x86_64) kills the worker: libseccomp's
     default for a foreign architecture.
     """
@@ -275,6 +281,18 @@ def apply_seccomp() -> None:
         own = os.getpid()
         for name in ("kill", "tgkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo"):
             deny(name, eperm, (0, SCMP_CMP_NE, own, 0))
+        # No change to the limits or the scheduling of another process: an
+        # RLIMIT_CPU of 1 s on the node (os.getppid()) kills it. The C library
+        # passes pid 0 for the worker itself, whose own limits are set before
+        # this filter.
+        for name in ("prlimit64", "sched_setaffinity", "sched_setscheduler", "sched_setparam", "sched_setattr"):
+            deny(name, eperm, (0, SCMP_CMP_NE, 0, 0))
+        # setpriority(which, who) and ioprio_set(which, who): only the worker
+        # itself (who 0, which the one of a process), not a group or the user.
+        deny("setpriority", eperm, (0, SCMP_CMP_NE, os.PRIO_PROCESS, 0))
+        deny("ioprio_set", eperm, (0, SCMP_CMP_NE, IOPRIO_WHO_PROCESS, 0))
+        for name in ("setpriority", "ioprio_set"):
+            deny(name, eperm, (1, SCMP_CMP_NE, 0, 0))
         _seccomp_check(lib.seccomp_load(context), "seccomp_load")
     finally:
         lib.seccomp_release(context)
