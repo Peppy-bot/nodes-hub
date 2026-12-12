@@ -224,8 +224,11 @@ async def test_a_cancel_of_the_goal_stops_the_task_and_ends_it_cancelled(tmp_pat
     assert parts.gateway.stopped
 
 
-async def test_the_tasks_after_a_stopped_one_are_told_until_one_succeeds(tmp_path) -> None:
-    built, parts = service(tmp_path, ["wait", finish("failed"), FINISH, FINISH])
+async def test_the_first_task_and_the_tasks_after_a_stopped_one_are_told_until_one_succeeds(tmp_path) -> None:
+    built, parts = service(tmp_path, [FINISH, "wait", finish("failed"), FINISH, FINISH])
+    first = Ctx(goal())
+    await built.serve_goal(first)
+    assert first.ended[0] == "completed" and built.current.after_stop is True
     ctx, running = await running_goal(built)
     assert built.current.after_stop is False
     ctx.cancel()

@@ -69,8 +69,9 @@ NO_LANDLOCK = (
     "the task director runs no code of a task without it"
 )
 
-# A hand may hold an object when the previous task on the robot was stopped
-# (`_after_stop`, set before the cell), whatever grasped it, or when the
+# A hand may hold an object when the previous task on the robot was stopped,
+# or ran before the node started (`_after_stop`, set before the cell),
+# whatever grasped it, or when the
 # planner's scene still holds the object of a pick, allowed to touch the
 # hand or attached to it (a pick keeps it there until it fails or the object
 # is set down). Then the first observation does not move the arms to ready,
@@ -95,7 +96,7 @@ _keep_still = bool(_left_at) or _after_stop
 if _keep_still:
     print(
         (f"An earlier task left the hand of {' and '.join(_left_at)} at an object, grasping or holding it" if _left_at
-         else "The previous task on this robot was stopped before it ended: a hand may hold an object or stand at one")
+         else "The previous task on this robot was stopped before it ended, or ran before the director started: a hand may hold an object or stand at one")
         + ". The arms were not moved to the ready pose: any motion of an arm carries what its hand holds. Check the hands (a wrist "
         "picture) before you move an arm. If a hand holds an object, set it down (where the task wants it, else on the table where "
         "it is) and say so in your report; if the task allows no motion, move nothing and report what the hand holds."

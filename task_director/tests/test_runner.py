@@ -126,7 +126,7 @@ async def test_after_a_stopped_task_the_first_observation_keeps_the_arms_still(t
     assert (await run.run())["outcome"] == "success"
     text = model.seen[0][1]["content"][0]["text"]
     assert "robot.move_to_ready" not in gateway.calls
-    assert "The previous task on this robot was stopped before it ended" in text and "4 object(s) on it" in text
+    assert "The previous task on this robot was stopped before it ended, or ran before the director started" in text and "4 object(s) on it" in text
 
 
 async def test_a_cell_error_reaches_the_model_with_its_traceback(tmp_path):

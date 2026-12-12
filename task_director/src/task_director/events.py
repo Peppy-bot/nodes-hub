@@ -10,6 +10,7 @@ each event as it is written, so a service can stream them.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
@@ -119,8 +120,16 @@ class EventLog:
                 event[key] = summarize(value)
             line = json.dumps(event, ensure_ascii=False, allow_nan=False)
             if self._file is not None:
-                self._file.write(line + "\n")
-                self._file.flush()
+                try:
+                    self._file.write(line + "\n")
+                    self._file.flush()
+                except OSError as error:
+                    # The record never holds up the task, its stop above all:
+                    # the events go on to the subscribers without the file.
+                    log.error("the run record %s ends here: %r", self.path, error)
+                    file, self._file = self._file, None
+                    with contextlib.suppress(OSError):
+                        file.close()
             self._recent.append(event)
             if len(self._recent) > self._keep:
                 del self._recent[: len(self._recent) - self._keep]

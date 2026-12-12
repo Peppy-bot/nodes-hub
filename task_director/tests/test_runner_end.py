@@ -87,6 +87,25 @@ async def test_a_stop_mid_task_stops_the_robot(tmp_path):
     assert kinds.index("stopped") < kinds.index("task_end")
 
 
+class FullDisk:
+    """A record file on a full disk."""
+
+    def write(self, text=""):
+        raise OSError(28, "No space left on device")
+
+    flush = close = write
+
+
+async def test_a_record_that_cannot_be_written_does_not_hold_up_the_stop(tmp_path):
+    run, _, gateway = make_run(tmp_path, ["wait"])
+    task = asyncio.create_task(run.run())
+    await wait_for_event(run, "cell_end")
+    run.events._file = FullDisk()
+    await run.stop("test stop")
+    result = await asyncio.wait_for(task, 60)
+    assert result["outcome"] == "cancelled" and gateway.stopped and gateway.closed
+
+
 async def test_an_internal_error_stops_the_robot(tmp_path):
     run, _, gateway = make_run(tmp_path, [], provider=FakeProvider(error=RuntimeError("no model")))
     result = await run.run()
