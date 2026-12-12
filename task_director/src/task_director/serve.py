@@ -206,10 +206,12 @@ class TaskService:
             return
         busy = self.running()
         # A stopped task may leave an object in a hand: the tasks after it are
-        # told, until one of them ends in success. The first task since the
-        # node started is told too, as no one knows how the one before ended.
+        # told, until one of them ends in success. So is the task after an
+        # internal error, which stops the robot as a stop does, and the first
+        # task since the node started, as no one knows how the one before ended.
         last = self.current
-        after_stop = last is None or last.stop_reason is not None or (last.after_stop and (last.result or {}).get("outcome") != "success")
+        outcome = None if last is None else (last.result or {}).get("outcome")
+        after_stop = last is None or last.stop_reason is not None or outcome == "error" or (last.after_stop and outcome != "success")
         run = TaskRun(
             spec, runs_root=self.runs_root, provider=self.provider, open_gateway=self.open_gateway, require_landlock=self.require_landlock, after_stop=after_stop
         )

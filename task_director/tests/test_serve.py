@@ -242,6 +242,20 @@ async def test_the_first_task_and_the_tasks_after_a_stopped_one_are_told_until_o
         assert parts.gateway.calls.count("robot.move_to_ready") == moves + (0 if after_stop else 1)
 
 
+async def test_the_task_after_an_internal_error_is_told(tmp_path) -> None:
+    built, parts = service(tmp_path, [FINISH, FINISH])
+    await built.serve_goal(Ctx(goal()))
+    working = built.provider
+    built.provider = FakeProvider(error=RuntimeError("the model client broke"))
+    broken = Ctx(goal())
+    await built.serve_goal(broken)
+    assert broken.ended[1] == "task_error" and built.current.after_stop is False
+    built.provider, parts.gateway.cancelled = working, False
+    nxt = Ctx(goal())
+    await built.serve_goal(nxt)
+    assert nxt.ended[0] == "completed" and built.current.after_stop is True
+
+
 async def test_an_abort_fails_the_run_task_stopped_and_completes_once_it_ended(tmp_path) -> None:
     built, parts = service(tmp_path, ["wait"])
     ctx, running = await running_goal(built)
