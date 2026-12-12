@@ -38,7 +38,8 @@ and a halt or an abort reaches the node as a cancel of its goal.
   the reason; it ends cancelled when its caller cancelled it or its sender
   went away; and it fails `task_refused` (the task did not start: a task
   runs already, the node shuts down, no model provider, no Landlock),
-  `task_stopped` (an abort, a task still running a minute past its
+  `task_stopped` (an abort, a robot stop that the task did not send and
+  that cancelled one of its moves, a task still running a minute past its
   `max_wall_s`, the shutdown of the node) or `task_error` (an internal
   error). A task that spends a budget, `max_wall_s` among them (checked
   between rounds), ends with a verdict whose reason names the budget.
@@ -54,7 +55,10 @@ and a halt or an abort reaches the node as a cancel of its goal.
 
 A stop (a cancel, an abort, the shutdown) sends no new call to the robot,
 cancels each call in flight, sends `robot_stop`, ends the worker and waits
-until the arms hold still.
+until the arms hold still. A robot stop of another client, or of a headset
+or the Waldo commander taking the robot over, ends the task the same way
+when it cancels a move of the task; one that comes while the task sends no
+move does not reach it, so `abort` is the way to end a task.
 
 ## How a launcher runs it
 

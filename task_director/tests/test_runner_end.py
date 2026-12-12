@@ -273,3 +273,28 @@ async def test_a_stop_that_does_not_bring_the_robot_to_rest_says_what_failed(tmp
     result = await task
     assert run.rest_failure == "robot.stop was not answered (the backbone does not answer); the arms were not seen still (the arms did not hold still)"
     assert result["rest_failure"] == run.rest_failure
+
+
+class TakenOverGateway(FakeGateway):
+    """A robot that another party stops while the task moves its gripper:
+    the move ends cancelled, and the next move would run."""
+
+    async def execute(self, op, args):
+        if op == "robot.move_gripper" and not self.cancelled:
+            self.calls.append(op)
+            raise RobotError(op, "cancelled", "cancelled", "robot stop: the headset took the robot over")
+        return await super().execute(op, args)
+
+
+async def test_a_stop_that_the_task_did_not_send_ends_the_task(tmp_path):
+    # The cell would move the arms again after the cancelled move.
+    cell = "try:\n    robot.move_gripper('left_gripper', 0.5)\nexcept RobotError as error:\n    print(error)\nrobot.move_to_ready()\n"
+    run, _, gateway = make_run(tmp_path, [[("python", {"code": cell})], FINISH], gateway=TakenOverGateway())
+    result = await run.run()
+    assert result["outcome"] == "cancelled"
+    assert "a stop that the task did not send cancelled robot.move_gripper: robot stop: the headset took the robot over" in result["reason"]
+    assert gateway.stopped
+    # The first look moved the arms to ready once; the cell's later move never went out.
+    assert gateway.calls.count("robot.move_to_ready") == 1
+    assert event(run, "stop_requested")["by_caller"] is False
+

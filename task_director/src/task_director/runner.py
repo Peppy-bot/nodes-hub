@@ -46,7 +46,7 @@ from typing import Any, Awaitable, Callable
 import numpy as np
 from PIL import Image
 
-from brainlib.errors import BLOCKED, REFUSED, RobotError
+from brainlib.errors import BLOCKED, CANCELLED, REFUSED, RobotError
 
 from . import direct_tools, prompts
 from .director import CellView, Director, DirectorConfig, DirectorResult, image_block
@@ -459,7 +459,16 @@ class TaskRun:
             raise RobotError(op, BLOCKED, "not_ready", "the robot gateway is not ready")
         if is_motion(op) and self.first_motion_s is None and self.started_monotonic is not None:
             self.first_motion_s = time.monotonic() - self.started_monotonic
-        return await self._gateway.execute(op, args)
+        try:
+            return await self._gateway.execute(op, args)
+        except RobotError as error:
+            # A stop that this task did not send (robot.stop of another
+            # client, a headset or Waldo take-over) cancelled a move of it:
+            # the task ends, as a brain sequence does. The task's own stop
+            # sets cancel_event first, and a cell sends one call at a time.
+            if is_motion(op) and error.outcome == CANCELLED and not self.cancel_event.is_set():
+                self.stop_later(f"a stop that the task did not send cancelled {op}: {error.message}")
+            raise
 
     def _on_show(self, args: dict) -> None:
         image = np.asarray(args.get("image"))
