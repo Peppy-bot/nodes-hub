@@ -287,7 +287,8 @@ cannot be lifted from inside:
      at another process, group or user: no limit (a CPU limit kills a
      process as a signal does), priority, affinity or policy of the node or
      of any other process of the user;
-   - `fcntl` with `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG`: no file sends its
+   - `fcntl` with `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG` in the lower 32
+     bits of its command, which are all the kernel reads: no file sends its
      signals (SIGIO, or the one `F_SETSIG` names) to the node or to any other
      process;
    - `io_uring_*` (it runs operations outside the filter), mount and

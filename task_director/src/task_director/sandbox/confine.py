@@ -150,7 +150,6 @@ def _allow_reading(ruleset: int, path: str) -> None:
 
 SCMP_ACT_ALLOW = 0x7FFF0000
 SCMP_CMP_NE = 1
-SCMP_CMP_EQ = 4
 SCMP_CMP_MASKED_EQ = 7
 SCMP_FLTATR_CTL_TSYNC = 4
 CLONE_THREAD = 0x00010000
@@ -303,9 +302,11 @@ def apply_seccomp() -> None:
         # No owner of a file's signals: with fcntl(F_SETOWN or F_SETOWN_EX)
         # aimed at the node and O_ASYNC, the kernel sends the node SIGIO,
         # whose default action ends it, or the signal F_SETSIG names, SIGKILL
-        # among them, past the signal rules above and Landlock.
+        # among them, past the signal rules above and Landlock. cmd is an
+        # unsigned int, so the kernel drops the upper 32 bits of the register:
+        # the rule compares the lower 32 bits alone.
         for command in FCNTL_SIGNAL_OWNER_COMMANDS:
-            deny("fcntl", eperm, (1, SCMP_CMP_EQ, command, 0))
+            deny("fcntl", eperm, (1, SCMP_CMP_MASKED_EQ, 0xFFFFFFFF, command))
         _seccomp_check(lib.seccomp_load(context), "seccomp_load")
     finally:
         lib.seccomp_release(context)

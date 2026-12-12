@@ -553,21 +553,41 @@ json.dumps(seen)
 async def test_no_file_sends_its_signals_to_the_node(confined):
     # The owner of a file with O_ASYNC gets SIGIO, or the signal F_SETSIG
     # names, when the file is ready. No O_ASYNC is set here, so nothing is
-    # sent should the filter let a call through.
+    # sent should the filter let a call through. The raw calls set the upper
+    # 32 bits of cmd, which the kernel drops.
     code = """
-import fcntl, os, struct
+import ctypes, fcntl, os, platform, struct
 node = os.getppid()
 r, w = os.pipe()
+libc = ctypes.CDLL(None, use_errno=True)
+fcntl_number = {"x86_64": 72, "aarch64": 25}[platform.machine()]
+
+def raw(command, argument):
+    if libc.syscall(fcntl_number, r, ctypes.c_long(command), ctypes.c_long(argument)) == -1:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
 seen = {
     "owner_node": attempt(lambda: fcntl.fcntl(r, fcntl.F_SETOWN, node)),
     "owner_node_ex": attempt(lambda: fcntl.fcntl(r, 15, struct.pack("ii", 1, node))),
     "signal": attempt(lambda: fcntl.fcntl(r, 10, 0)),
+    "owner_node_upper_bits": attempt(lambda: raw((1 << 32) | 8, node)),
+    "signal_upper_bits": attempt(lambda: raw((1 << 32) | 10, 0)),
     "flags": attempt(lambda: fcntl.fcntl(r, fcntl.F_GETFL)),
+    "flags_upper_bits": attempt(lambda: raw((1 << 32) | fcntl.F_GETFL, 0)),
 }
 json.dumps(seen)
 """
     seen = await cell_json(confined, code)
-    assert seen == {"owner_node": DENIED, "owner_node_ex": DENIED, "signal": DENIED, "flags": "allowed"}
+    assert seen == {
+        "owner_node": DENIED,
+        "owner_node_ex": DENIED,
+        "signal": DENIED,
+        "owner_node_upper_bits": DENIED,
+        "signal_upper_bits": DENIED,
+        "flags": "allowed",
+        "flags_upper_bits": "allowed",
+    }
 
 
 async def test_landlock_hides_every_path_outside_the_allowlist(confined, tmp_path):
