@@ -1,11 +1,6 @@
 {
   peppy_schema: "repository/v1",
   nodes: {
-    ai_brain_vla: {
-      v1: {
-        path: "ai_brain_vla/peppy.json5"
-      }
-    },
     base_navigator: {
       v1: {
         path: "base_navigator/peppy.json5"
@@ -204,11 +199,6 @@
     uvc_camera_video_reconstruction_rust: {
       v1: {
         path: "uvc_camera_video_reconstruction/rust/peppy.json5"
-      }
-    },
-    vlm_router_brain: {
-      v1: {
-        path: "vlm_router_brain/peppy.json5"
       }
     },
     waldo_commander: {
