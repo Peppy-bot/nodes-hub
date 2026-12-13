@@ -628,7 +628,7 @@ mod tests {
             admit_arms(&both, &halted, &stale, &idle, &move_slots).err(),
             Some(Failure::new(
                 FailureKind::Halted,
-                "the stack is halted by mcp_inst until peppy fleet clear-halt"
+                "the stack is halted by mcp_inst until peppy stack clear-halt"
             ))
         );
         assert!(move_slots.iter().all(|slot| !slot.is_claimed()));

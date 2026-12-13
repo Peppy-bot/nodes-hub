@@ -2325,7 +2325,7 @@ async fn a_stop_leaves_a_settled_gripper_closed() -> peppygen::Result<()> {
 const HALTED_BY: &str = "mcp_inst";
 
 /// Why the node holds the robot while [`HALTED_BY`] halted the stack.
-const HALT_REASON: &str = "the stack is halted by mcp_inst until peppy fleet clear-halt";
+const HALT_REASON: &str = "the stack is halted by mcp_inst until peppy stack clear-halt";
 
 /// The left arm at Home with its elbow at `elbow`.
 fn left_elbow_at(elbow: f64) -> [f64; 7] {

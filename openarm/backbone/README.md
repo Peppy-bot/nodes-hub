@@ -106,7 +106,7 @@ name (`right_arm: no fresh follower state to anchor the move from`,
 
 ## The fleet hold
 
-The backbone holds the robot while the stack is halted (`peppy fleet halt`)
+The backbone holds the robot while the stack is halted (`peppy stack halt`)
 and while it has no fleet listing: robot_stop's fleet hold. From its setup it
 follows robot_leases' `changes` on its daemon target `fleet` into
 control_core's halt gate (`control_core::follow_fleet_changes!`, run in

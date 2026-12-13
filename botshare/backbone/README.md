@@ -130,7 +130,7 @@ rule. Four holds keep the base from the leader, and `drive_states` names the
 first that holds in its `follow_state`:
 
 - `fleet_hold`: robot_stop's fleet hold, while the stack is halted, or the
-  base's node has no fleet listing: `peppy fleet list` tells which. It ends
+  base's node has no fleet listing: `peppy stack list` tells which. It ends
   with no pause, so a leader that streams through it has the base again from
   its next setpoint.
 - `base_silence`: the wheels' silence, during which the base comes to rest. When
@@ -165,7 +165,7 @@ The node follows the fleet from its start with robot_leases' `changes` on its
 `fleet` target, and folds the listing that starts each follow and each change
 after it into control_core's halt gate (`fleet.rs`). The gate holds the base
 in robot_stop's fleet hold while the newest listing says the stack is halted
-(`peppy fleet halt`), and while the node has no fleet listing: before the
+(`peppy stack halt`), and while the node has no fleet listing: before the
 first, and from each end of a follow until the listing of the next. The node
 follows again a second after a follow ends, and every second while a start
 fails. Until the first listing the node serves nothing: it runs its goals,
@@ -173,12 +173,12 @@ its streams and the robot stop from then on
 (`control_core::halt::serve_once_listed`, run in `node.rs`).
 
 While the gate holds the base, each step cancels the goal in flight for the
-hold's reason, `the stack is halted by <client> until peppy fleet clear-halt`
+hold's reason, `the stack is halted by <client> until peppy stack clear-halt`
 or ``the backbone has no fleet listing: it holds the robot until the daemon
 answers; after a restart of the coordinator's daemon, launch the robot on its
 machine again from the coordinator (`peppy stack launch LAUNCHER --place
 NAME@CORE_NODE`, or `--join OPTION:NAME@CORE_NODE` for a robot that joined);
-`peppy fleet list` tells whether the stack is halted or the backbone has no
+`peppy stack list` tells whether the stack is halted or the backbone has no
 fleet listing``, and brings the base to rest at its deceleration limits; the
 follower drops the leader's setpoints, and `drive_states` reports
 `fleet_hold`; and each goal is refused, with
@@ -187,7 +187,7 @@ node has no fleet listing, the message the hold's reason. Before a handler
 refuses a goal with `halted`, it asks the daemon whether the node's instance
 may move (`check_move`): an answer that allows the move, or that refuses it
 for a lease, reads the stack clear at the answer's revision, so a goal sent
-after a `peppy fleet clear-halt` that the follow has not given yet is
+after a `peppy stack clear-halt` that the follow has not given yet is
 admitted, and a halt that the follow gives at that revision or earlier ends
 nothing. A check with no answer keeps the refusal. The hold ends once the
 stack is not halted and the node reads the fleet: the follower follows the

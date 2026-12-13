@@ -66,17 +66,17 @@ and stops any playing gesture.
 
 The status line shows the halt of the stack. The panel follows the fleet
 listing on its `fleet` target, robot_leases' `changes`, and while the stack is
-halted it shows `the stack is halted by <client> until peppy fleet clear-halt`
+halted it shows `the stack is halted by <client> until peppy stack clear-halt`
 on a line of its own above the status. The backbone holds the robot while the
-stack is halted and while the backbone has no fleet listing (`peppy fleet list`
+stack is halted and while the backbone has no fleet listing (`peppy stack list`
 tells which): it ignores the panel's streamed setpoints and refuses its moves,
 each refusal showing on the status line as the move's failure, `halted`
-during a halt. Once the halt ends (`peppy fleet clear-halt`) and the backbone
+during a halt. Once the halt ends (`peppy stack clear-halt`) and the backbone
 reads the fleet, the halt line goes and the arms follow the panel again. While
 the panel has no fleet listing, from its start until the daemon answers and
 after it loses the follow until the daemon answers again, the line above the
 status says `the panel has no fleet listing to tell whether the stack is
-halted: run peppy fleet list`. After a restart of the coordinator's daemon, the
+halted: run peppy stack list`. After a restart of the coordinator's daemon, the
 panel has no fleet listing until a launch on the coordinator places the robot
 on its machine again (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or
 `--join OPTION:NAME@CORE_NODE` for a robot that joined).
@@ -149,8 +149,8 @@ Backbone isn't up or isn't healthy. Check `peppy stack list`, then
 `peppy node info openarm_backbone:v1`.
 
 **The status line says the stack is halted**
-A client halted the stack (`peppy fleet halt` is one), and the line names it.
-The backbone holds the arms until `peppy fleet clear-halt`; `peppy fleet list`
+A client halted the stack (`peppy stack halt` is one), and the line names it.
+The backbone holds the arms until `peppy stack clear-halt`; `peppy stack list`
 shows the halt.
 
 **The arms hold while the status line shows no halt**
@@ -159,14 +159,14 @@ has no fleet listing, and refuses each move then with ``the backbone has no
 fleet listing: it holds the robot until the daemon answers; after a restart of
 the coordinator's daemon, launch the robot on its machine again from the
 coordinator (`peppy stack launch LAUNCHER --place NAME@CORE_NODE`, or
-`--join OPTION:NAME@CORE_NODE` for a robot that joined); `peppy fleet list`
+`--join OPTION:NAME@CORE_NODE` for a robot that joined); `peppy stack list`
 tells whether the stack is halted or the backbone has no fleet listing``. With
 the stack not halted, the backbone has no listing, and its hold ends once it
 reads the fleet.
 
 **The status line says the panel has no fleet listing**
 The panel cannot read the fleet from its daemon, so it cannot tell whether the
-stack is halted. `peppy fleet list` shows whether it is. The panel follows the
+stack is halted. `peppy stack list` shows whether it is. The panel follows the
 fleet again a second after each loss, and the line goes at the first listing.
 After a restart of the coordinator's daemon, the line stays until a launch on
 the coordinator places the robot on its machine again (`peppy stack launch

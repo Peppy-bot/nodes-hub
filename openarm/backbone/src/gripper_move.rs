@@ -1331,7 +1331,7 @@ mod tests {
         assert_eq!(
             ends.try_recv(),
             Ok(Outcome::Cancelled(
-                "the stack is halted by mcp_inst until peppy fleet clear-halt".to_string()
+                "the stack is halted by mcp_inst until peppy stack clear-halt".to_string()
             ))
         );
         assert!(mv.is_none() && !move_slot.is_claimed());
