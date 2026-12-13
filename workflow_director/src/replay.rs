@@ -5,10 +5,10 @@
 //! the journal, and each command with the reads of the observations that
 //! the run has started. A
 //! replay rebuilds the plan from the journal and drives the engine again on
-//! a clock of its own, with each call answered as the journal says and each
-//! read of an observation started after the commands that came before it in
-//! the run, and compares the decisions of each lane: the calls it sends, the
-//! halt checks it asks and the events it gives.
+//! a clock of its own, with each call answered as the journal says, and with
+//! its commands and its reads of the observations that services give in the
+//! order of the run, and compares the decisions of each lane: the calls it
+//! sends, the halt checks it asks and the events it gives.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,7 @@ use crate::config::AllowedContracts;
 use crate::contract::ContractShape;
 use crate::engine::failure::Failure;
 use crate::engine::host::{CallEnd, Event, Feedback, Host, Join, Joining};
-use crate::engine::plan::{Target, TopicKey, Watch};
+use crate::engine::plan::{ObservationRead, Target, TopicKey, Watch};
 use crate::engine::{self, ChecksJudged, Phase, ResultBase, RunCommand};
 use crate::fleet::{Fleet, RobotLinks, Snapshot};
 use crate::journal::{self, Journals, Record};
@@ -128,9 +128,10 @@ type Observed = BTreeMap<Name, u64>;
 /// the engine started, which takes it before its first step, and `observed`,
 /// the reads that the run had started when it came. A lane wakes for a read
 /// after the time the read was due, so a command with a run time past that
-/// time can come before the read: a replay starts each later read once it
-/// gave the command to its engine. A command with no `observed` holds no
-/// read of its replay back.
+/// time can come before the read: a replay starts each later read of an
+/// observation that a service gives once it gave the command to its engine,
+/// and gives the command once it started each earlier one. A command with
+/// no `observed` holds no read of its replay back and waits for none.
 #[derive(Clone, Serialize, Deserialize)]
 struct CommandEntry {
     queued: bool,
@@ -655,8 +656,8 @@ impl Recording {
 
 /// The host of a replay: a clock that starts where the run's started and
 /// moves only while every task waits, each call answered as the journal
-/// says, at the run time it ended, and each read of an observation started
-/// after the commands that came before it in the run.
+/// says, at the run time it ended, and the commands and the reads of the
+/// observations that services give in the order of the run.
 struct ReplayHost {
     base_ns: u64,
     wall_base_ns: u64,
@@ -666,13 +667,22 @@ struct ReplayHost {
     leases: Mutex<Leases>,
     halt_checks: Mutex<HaltChecks>,
     shares: Mutex<Shares>,
+    /// The observations that a service gives. A read of one is a call, which
+    /// the replay compares, so a replay on the path of its journal starts as
+    /// many of them as its run did, and the replay holds one back by its
+    /// place among them. A read of a topic is no decision: a replay reads a
+    /// topic once more than its run did when its lane takes the tick of an
+    /// invariant that the lane of the run took after the end of its step, so
+    /// the reads of a topic have no sure place and the replay holds none
+    /// back.
+    services: BTreeSet<Name>,
     /// The reads that the run had started at each command that the replay
     /// gives at its run time, in the order of the commands.
     commands: Vec<Option<Observed>>,
     /// How many of those commands the replay gave to its engine.
     given: watch::Sender<usize>,
-    /// The reads of each observation that the replay started.
-    observed: Mutex<Observed>,
+    /// The reads of each observation of `services` that the replay started.
+    observed: watch::Sender<Observed>,
     decisions: Mutex<Decisions>,
 }
 
@@ -702,31 +712,71 @@ impl ReplayHost {
             .rposition(|observed| {
                 observed
                     .as_ref()
-                    .is_some_and(|observed| observed.get(name).copied().unwrap_or(0) <= place)
+                    .is_some_and(|observed| reads_of(observed, name) <= place)
             })
             .map_or(0, |last| last + 1)
     }
 
-    /// Starts a read of `name` once the replay gave its engine each command
-    /// that came before that read in the run, and gives its place among the
-    /// reads of `name` that the replay started. A read that the engine drops
-    /// while it waits here takes no place, as the run started no such read.
-    async fn start_read(&self, name: &Name) -> u64 {
+    /// Starts a read of `name`, the read `nth` of it that the engine asks,
+    /// and gives its place among the reads of `name`. A read of a service
+    /// starts once the replay gave its engine each command that came before
+    /// that read in the run, at its place among the reads of `name` that the
+    /// replay started: a read that the engine drops while it waits here
+    /// takes no place, as the run started no such read. A read of a topic
+    /// starts at once, at the place that the engine gives it.
+    async fn start_read(&self, name: &Name, nth: u64) -> u64 {
+        if !self.services.contains(name) {
+            return nth;
+        }
         let mut given = self.given.subscribe();
         loop {
-            {
-                let mut observed = self.observed.lock().expect("no replay panics");
-                let place = observed.entry(name.clone()).or_default();
-                if *given.borrow_and_update() >= self.commands_before(name, *place) {
-                    *place += 1;
-                    return *place - 1;
+            let given_so_far = *given.borrow_and_update();
+            let mut place = None;
+            self.observed.send_if_modified(|observed| {
+                let next = observed.entry(name.clone()).or_default();
+                if given_so_far < self.commands_before(name, *next) {
+                    return false;
                 }
+                place = Some(*next);
+                *next += 1;
+                true
+            });
+            if let Some(place) = place {
+                return place;
             }
             if given.changed().await.is_err() {
                 return std::future::pending().await;
             }
         }
     }
+
+    /// Waits until the replay started each read of a service that its run
+    /// had started when a command with `observed` came, so the command comes
+    /// after them, as it did in the run. The clock of a replay moves only
+    /// while every task waits, so it passes [`READS_START_WITHIN`] only when
+    /// the replay starts no such read: it left the path of its journal, and
+    /// the command comes.
+    async fn reads_before_a_command(&self, observed: Option<&Observed>) {
+        let Some(observed) = observed else {
+            return;
+        };
+        let mut started = self.observed.subscribe();
+        let all_started = started.wait_for(|started| {
+            self.services
+                .iter()
+                .all(|name| reads_of(started, name) >= reads_of(observed, name))
+        });
+        tokio::select! {
+            biased;
+            _ = all_started => {}
+            () = tokio::time::sleep(READS_START_WITHIN) => {}
+        }
+    }
+}
+
+/// How many reads of `name` `observed` holds.
+fn reads_of(observed: &Observed, name: &Name) -> u64 {
+    observed.get(name).copied().unwrap_or(0)
 }
 
 impl Host for ReplayHost {
@@ -810,16 +860,16 @@ impl Host for ReplayHost {
         }
     }
 
-    /// A read starts after the commands that came before it in the run
-    /// ([`ReplayHost::start_read`]), at its place among the reads that the
-    /// replay started: the engine also counts a read that it dropped before
-    /// its start. A read that joined another reader's read in the run then
-    /// goes on as it did: it takes the answer it took, at the run time it
-    /// took it; it reads itself from the run time the read it joined was
-    /// dropped; and it waits with no end when the run dropped it before an
-    /// answer. Every other read goes on its own.
-    async fn joining(&self, name: &Name, _nth: u64) -> Joining {
-        let nth = self.start_read(name).await;
+    /// A read of a service starts after the commands that came before it in
+    /// the run, at its place among the reads that the replay started
+    /// ([`ReplayHost::start_read`]): the engine also counts a read that it
+    /// dropped before its start. A read that joined another reader's read in
+    /// the run then goes on as it did: it takes the answer it took, at the
+    /// run time it took it; it reads itself from the run time the read it
+    /// joined was dropped; and it waits with no end when the run dropped it
+    /// before an answer. Every other read goes on its own.
+    async fn joining(&self, name: &Name, nth: u64) -> Joining {
+        let nth = self.start_read(name, nth).await;
         let shared = self
             .shares
             .lock()
@@ -961,12 +1011,18 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
         leases: Mutex::new(recording.leases.clone()),
         halt_checks: Mutex::new(recording.halt_checks.clone()),
         shares: Mutex::new(recording.shares.clone()),
+        services: plan
+            .observations
+            .iter()
+            .filter(|(_, observation)| matches!(observation.read, ObservationRead::Service { .. }))
+            .map(|(name, _)| name.clone())
+            .collect(),
         commands: later
             .iter()
             .map(|(_, entry)| entry.observed.clone())
             .collect(),
         given: watch::Sender::new(0),
-        observed: Mutex::new(BTreeMap::new()),
+        observed: watch::Sender::new(BTreeMap::new()),
         decisions: Mutex::new(BTreeMap::new()),
     };
     // The replay runs on a runtime of its own whose clock moves only while
@@ -989,11 +1045,15 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
                     for (_, entry) in queued {
                         let _ = commands_tx.send(entry.command.command());
                     }
-                    // Each later command comes at its run time, and the
-                    // reads that waited for it start.
+                    // Each later command comes at its run time, after the
+                    // reads that the run had started before it, and the
+                    // reads that waited for it start: the commands and the
+                    // reads of services of one instant come in the order of
+                    // the run.
                     let commands = async {
                         for (at, entry) in later {
                             tokio::time::sleep_until(host.instant_of(at)).await;
+                            host.reads_before_a_command(entry.observed.as_ref()).await;
                             let _ = commands_tx.send(entry.command.command());
                             host.given.send_modify(|given| *given += 1);
                         }
@@ -1018,9 +1078,7 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
                             ..crate::director::empty_result()
                         },
                     };
-                    // At one instant, the lanes go before the command: a
-                    // read that its run started before a command with the
-                    // run time of the read starts before it.
+                    // At one instant, the lanes go before the command.
                     let result = tokio::select! {
                         biased;
                         result = engine::drive(&plan, &host, base, commands_rx, phase, planned.run_ns) => result,
@@ -1040,6 +1098,10 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
         replayed.1,
     ))
 }
+
+/// How long a command of a replay waits, past its run time, for the reads
+/// that its run had started before it: one step of the timers of the replay.
+const READS_START_WITHIN: Duration = Duration::from_millis(1);
 
 /// How long a replay waits after the last command of its journal, on its
 /// paused clock: a year of run time, longer than a run of the director
@@ -1816,9 +1878,10 @@ mod tests {
             leases: Mutex::new(BTreeMap::new()),
             halt_checks: Mutex::new(BTreeMap::new()),
             shares: Mutex::new(BTreeMap::new()),
+            services: BTreeSet::new(),
             commands: Vec::new(),
             given: watch::Sender::new(0),
-            observed: Mutex::new(BTreeMap::new()),
+            observed: watch::Sender::new(BTreeMap::new()),
             decisions: Mutex::new(BTreeMap::new()),
         };
         assert_eq!(host.latest(&target), Some((message, 9_400_000_000)));
@@ -2067,37 +2130,6 @@ mod tests {
         );
     }
 
-    /// A suspend before a due read of a wait on a topic: the run reads the
-    /// topic again at its resume alone, by when its message changed, and the
-    /// replay holds its read back until then too, so its wait ends where the
-    /// wait of the run ended.
-    #[tokio::test(start_paused = true)]
-    async fn a_suspend_before_a_due_read_of_a_topic_replays_before_that_read() {
-        let state = |busy: bool| json!({ "busy": busy, "holding": false });
-        let scripted = arm_waking_late_by(WAKES_LATE_S, vec![Answer::now(found())])
-            .publishes_at(0, "state", state(true))
-            .publishes_at(5, "state", state(false));
-        let (reply, _resumed) = oneshot::channel();
-        let journal = journal_of_a_run_suspended_at(
-            &with_the_state(polling("!state.busy")),
-            scripted,
-            POLL_S + 1,
-            vec![(10, RunCommand::Resume { reply })],
-        )
-        .await;
-        let reads = journal
-            .lines()
-            .filter(|line| line.contains(r#""type":"read""#))
-            .count();
-        assert_eq!(
-            reads, 2,
-            "at the start of the wait and at its resume: {journal}"
-        );
-        assert!(journal.contains(r#""ending":"completed""#), "{journal}");
-        let outcome = replay(&journal).unwrap();
-        assert!(outcome.same, "{outcome:#?}");
-    }
-
     /// A read that the replay held back until a suspend, and that the
     /// suspend ended, takes no place among the reads of its observation: the
     /// run resumes, reads twice and suspends again before its next read was
@@ -2151,25 +2183,156 @@ mod tests {
         })
     }
 
-    /// A suspend with the run time at which a read was due, as a clock that
-    /// ticks gives one time to a command and to the read of a lane, replays
-    /// on the side of the read that it took in the run: before a read that
-    /// the run did not start, and after a read that it started.
+    /// `journal` with the run time of its last suspend `seconds` earlier, as
+    /// a clock that ticks gives one run time to what came within one tick.
+    fn with_its_last_suspend_earlier_by(journal: &str, seconds: u64) -> String {
+        let is_a_suspend = |record: &Record| {
+            record.kind == journal::COMMAND && record.body["command"] == "suspend"
+        };
+        let last = journal
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<Record>(line).unwrap())
+            .find(is_a_suspend)
+            .unwrap()
+            .seq;
+        with_its_commands_changed(journal, |record| {
+            if record.seq == last {
+                record.run_ns -= Duration::from_secs(seconds).as_nanos() as u64;
+            }
+        })
+    }
+
+    /// A suspend with the run time at which a read was due replays on the
+    /// side of the read that it took in the run: before a read that the run
+    /// did not start, and after a read that it started.
     #[tokio::test(start_paused = true)]
     async fn a_suspend_at_the_run_time_of_a_due_read_replays_on_its_side_of_that_read() {
-        let suspended_earlier_by = |journal: &str, seconds: u64| {
-            with_its_commands_changed(journal, |record| {
-                if record.body["command"] == "suspend" {
-                    record.run_ns -= Duration::from_secs(seconds).as_nanos() as u64;
-                }
-            })
-        };
         let before = journal_of_a_suspend_before_a_due_read().await;
-        let outcome = replay(&suspended_earlier_by(&before, 1)).unwrap();
+        let outcome = replay(&with_its_last_suspend_earlier_by(&before, 1)).unwrap();
         assert!(outcome.same, "{outcome:#?}");
 
         let after = journal_of_a_suspend_after_a_due_read().await;
-        let outcome = replay(&suspended_earlier_by(&after, WAKES_LATE_S + 1)).unwrap();
+        let at_the_due_time = with_its_last_suspend_earlier_by(&after, WAKES_LATE_S + 1);
+        let outcome = replay(&at_the_due_time).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// Two commands with one run time and a read that the run started between
+    /// them: alerts came once the read was due, the lane then sent the read,
+    /// and a suspend dropped it in flight. The replay holds the read back
+    /// until the alerts, and the suspend until the read, so it sends the read
+    /// and drops it too.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_between_two_commands_of_one_run_time_replays_between_them() {
+        let finds = vec![
+            Answer::now(found()),
+            Answer::now(found()),
+            Answer::after(2, found()),
+        ];
+        let alerts = RunCommand::Alerts {
+            role: name("alpha"),
+            source: "test".to_owned(),
+            standing: Vec::new(),
+        };
+        let commands = Commands {
+            later: vec![
+                (POLL_S + 1, alerts),
+                (POLL_S + WAKES_LATE_S + 1, RunCommand::Suspend),
+                (10, RunCommand::Abort),
+            ],
+            ..Commands::default()
+        };
+        let journal = journal_of_a_run_of(
+            &with_again(polling("!again.found")),
+            arm_waking_late_by(WAKES_LATE_S, finds),
+            Attendance::Attended,
+            commands,
+            |_| false,
+        )
+        .await;
+        let finds = calls_of(&journal, "find");
+        assert_eq!(finds.len(), 3, "{journal}");
+        assert!(finds[2].contains(r#""end":null"#), "{journal}");
+        let at_the_alerts = with_its_last_suspend_earlier_by(&journal, WAKES_LATE_S);
+        let outcome = replay(&at_the_alerts).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// A resume and a suspend with one run time, and the reads that the run
+    /// started between them: the check of the assumption and the first read
+    /// of the wait. The replay gives the suspend once it started those
+    /// reads, so its run suspends again where the run did.
+    #[tokio::test(start_paused = true)]
+    async fn the_reads_after_a_resume_replay_before_a_suspend_of_its_run_time() {
+        let (reply, _resumed) = oneshot::channel();
+        // The lane reads at the resume, at 11 s, and would wake at 15 s for
+        // the read due at 13 s.
+        let then = vec![
+            (11, RunCommand::Resume { reply }),
+            (14, RunCommand::Suspend),
+            (21, RunCommand::Abort),
+        ];
+        let journal = journal_of_a_run_suspended_at(
+            &with_again(polling("!again.found")),
+            arm_waking_late_by(WAKES_LATE_S, vec![Answer::now(found())]),
+            POLL_S + 1,
+            then,
+        )
+        .await;
+        assert_eq!(
+            calls_of(&journal, "find").len(),
+            4,
+            "the check of the assumption and a read of the wait, at the start and at the \
+             resume: {journal}"
+        );
+        assert_eq!(calls_of(&journal, "home").len(), 2, "{journal}");
+        let at_the_resume = with_its_last_suspend_earlier_by(&journal, 3);
+        let outcome = replay(&at_the_resume).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// The lane of a run that wakes late takes the end of its step before
+    /// the tick of the invariant of the step, which was due before that end.
+    /// The lane of the replay wakes on time and reads the topic of the
+    /// invariant at that tick, a read that the run did not make. The replay
+    /// holds no read of a topic back, so its lane goes on to the next step
+    /// before the suspend, as the lane of the run did.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_a_topic_that_its_run_did_not_make_holds_no_replay_back() {
+        let mut resting = rest("rest");
+        resting["invariant"] = json!("!state.busy");
+        let wait = json!({ "id": "idle", "wait_until": "!again.found", "poll_s": POLL_S, "timeout_s": 60 });
+        let tree = json!({ "id": "both", "sequence": [resting, wait] });
+        // The tick of the invariant is due once the poll of the plan passed,
+        // before the end of the rest at 2 s, and the lane wakes for it after.
+        let at_home = || json!({ "at_home": true });
+        let scripted = ScriptedHost::new()
+            .answer("find", vec![Answer::now(found())])
+            .answer(
+                "home",
+                vec![Answer::after(2, at_home()), Answer::now(at_home())],
+            )
+            .publishes_at(0, "state", json!({ "busy": false, "holding": false }))
+            .waking_late_by(Duration::from_secs(WAKES_LATE_S));
+        let journal = journal_of_a_run_suspended_at(
+            &with_the_state(with_again(one_arm("alpha", tree, home()))),
+            scripted,
+            3,
+            vec![(10, RunCommand::Abort)],
+        )
+        .await;
+        let reads = journal
+            .lines()
+            .filter(|line| line.contains(r#""type":"read""#))
+            .count();
+        assert_eq!(reads, 1, "at the start of the rest alone: {journal}");
+        assert_eq!(
+            calls_of(&journal, "find").len(),
+            2,
+            "the check of the assumption and the first read of the wait: {journal}"
+        );
+        let outcome = replay(&journal).unwrap();
         assert!(outcome.same, "{outcome:#?}");
     }
 

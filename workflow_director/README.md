@@ -418,8 +418,10 @@ the journal of a run, and `replay` drives the engine again from a journal and
 compares its decisions with those of the run. A lane wakes for a read of an
 observation after the time the read was due, so a command with a run time
 past that time, as a suspend, can come before the read: the replay starts
-each read after the commands that came before it in the run, and a journal
-whose commands hold no reads replays each command at its run time alone. The
+each read of an observation that a service gives after the commands that
+came before it in the run, and gives each command after the reads that came
+before it. It holds no read of a topic back, and a journal whose commands
+hold no reads replays each command at its run time alone. The
 replay does not compare the events
 of the stages, which follow from the lane ends, the start stage and the
 jumps: a journal with no such event replays the same. The journal of a run
