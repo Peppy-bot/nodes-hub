@@ -39,7 +39,7 @@ use crate::hints;
 use crate::journal::{self, Journals, Record, wall_ns};
 use crate::leases::Leases;
 use crate::live::LiveHost;
-use crate::replay::{Planned, Recorded, journal_command};
+use crate::replay::{Planned, Recorded};
 use crate::sign_off::{SignOff, SignOffRecord, SignOffs, refusal_of_no_record};
 use crate::trial::{TrialEntry, Trials, robots_of_trials};
 
@@ -561,7 +561,7 @@ impl Director {
         let (engine_tx, engine_rx) = mpsc::unbounded_channel();
         let pass_on = |command: RunCommand, queued: bool| {
             let at = if queued { planned.run_ns } else { host.now() };
-            journal_command(&self.journals, run, at, queued, &command);
+            host.command(at, queued, &command);
             engine_tx.send(command).is_ok()
         };
         // The commands that came during the preparation reach the engine
