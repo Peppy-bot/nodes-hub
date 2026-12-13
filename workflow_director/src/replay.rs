@@ -2,11 +2,13 @@
 //! [`Recorded`] host writes each call with how it ended, each topic read,
 //! each answer to an open or a close of a lease, each answer of the halt
 //! check after a goal that another client cancelled and the plan's inputs to
-//! the journal; the director writes each command. A
+//! the journal, and each command with the reads of the observations that
+//! the run has started. A
 //! replay rebuilds the plan from the journal and drives the engine again on
-//! a clock of its own, with each call answered as the journal says, and
-//! compares the decisions of each lane: the calls it sends, the halt checks
-//! it asks and the events it gives.
+//! a clock of its own, with each call answered as the journal says and each
+//! read of an observation started after the commands that came before it in
+//! the run, and compares the decisions of each lane: the calls it sends, the
+//! halt checks it asks and the events it gives.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -119,30 +121,22 @@ struct SharedRecord {
     join: Join,
 }
 
+/// How many reads of each observation a run started.
+type Observed = BTreeMap<Name, u64>;
+
 /// A command to a run as its journal keeps it: `queued` when it came before
-/// the engine started, which takes it before its first step.
+/// the engine started, which takes it before its first step, and `observed`,
+/// the reads that the run had started when it came. A lane wakes for a read
+/// after the time the read was due, so a command with a run time past that
+/// time can come before the read: a replay starts each later read once it
+/// gave the command to its engine. A command with no `observed` holds no
+/// read of its replay back.
 #[derive(Clone, Serialize, Deserialize)]
 struct CommandEntry {
     queued: bool,
+    observed: Option<Observed>,
     #[serde(flatten)]
     command: CommandRecord,
-}
-
-/// Writes `command` of `run` to its journal at `run_ns`.
-pub fn journal_command(
-    journals: &Journals,
-    run: &str,
-    run_ns: u64,
-    queued: bool,
-    command: &RunCommand,
-) {
-    let entry = CommandEntry {
-        queued,
-        command: CommandRecord::of(command),
-    };
-    if let Err(error) = journals.append(run, run_ns, journal::COMMAND, json!(entry)) {
-        tracing::error!("the journal of {run} lost a record: {error}");
-    }
 }
 
 /// A command to a run, as its journal keeps it.
@@ -247,6 +241,8 @@ pub struct Recorded<'a, H: Host> {
     run: String,
     /// The calls each role has sent.
     sent: Mutex<BTreeMap<String, u64>>,
+    /// The reads of each observation that the run has started.
+    observed: Mutex<Observed>,
 }
 
 impl<'a, H: Host> Recorded<'a, H> {
@@ -256,14 +252,29 @@ impl<'a, H: Host> Recorded<'a, H> {
             journals,
             run: run.to_owned(),
             sent: Mutex::new(BTreeMap::new()),
+            observed: Mutex::new(BTreeMap::new()),
         }
     }
 
+    /// Writes `command`, which came to the run at `run_ns`, to the journal,
+    /// with the reads that the run has started; `queued` when it came before
+    /// the engine started.
+    pub fn command(&self, run_ns: u64, queued: bool, command: &RunCommand) {
+        let observed = self.observed.lock().expect("no recorder panics").clone();
+        let entry = CommandEntry {
+            queued,
+            observed: Some(observed),
+            command: CommandRecord::of(command),
+        };
+        self.write_at(run_ns, journal::COMMAND, json!(entry));
+    }
+
     fn write(&self, kind: &str, body: Json) {
-        if let Err(error) = self
-            .journals
-            .append(&self.run, self.inner.now(), kind, body)
-        {
+        self.write_at(self.inner.now(), kind, body);
+    }
+
+    fn write_at(&self, run_ns: u64, kind: &str, body: Json) {
+        if let Err(error) = self.journals.append(&self.run, run_ns, kind, body) {
             tracing::error!("the journal of {} lost a record: {error}", self.run);
         }
     }
@@ -336,6 +347,10 @@ impl<H: Host> Host for Recorded<'_, H> {
     }
 
     async fn joining(&self, name: &Name, nth: u64) -> Joining {
+        self.observed
+            .lock()
+            .expect("no recorder panics")
+            .insert(name.clone(), nth + 1);
         self.inner.joining(name, nth).await
     }
 
@@ -639,8 +654,9 @@ impl Recording {
 }
 
 /// The host of a replay: a clock that starts where the run's started and
-/// moves only while every task waits, and each call answered as the
-/// journal says, at the run time it ended.
+/// moves only while every task waits, each call answered as the journal
+/// says, at the run time it ended, and each read of an observation started
+/// after the commands that came before it in the run.
 struct ReplayHost {
     base_ns: u64,
     wall_base_ns: u64,
@@ -650,6 +666,13 @@ struct ReplayHost {
     leases: Mutex<Leases>,
     halt_checks: Mutex<HaltChecks>,
     shares: Mutex<Shares>,
+    /// The reads that the run had started at each command that the replay
+    /// gives at its run time, in the order of the commands.
+    commands: Vec<Option<Observed>>,
+    /// How many of those commands the replay gave to its engine.
+    given: watch::Sender<usize>,
+    /// The reads of each observation that the replay started.
+    observed: Mutex<Observed>,
     decisions: Mutex<Decisions>,
 }
 
@@ -669,6 +692,40 @@ impl ReplayHost {
             .entry((role.to_owned(), stream))
             .or_default()
             .push(decision);
+    }
+
+    /// How many of the commands that the replay gives at their run time
+    /// came, in the run, before the read `place` of `name`.
+    fn commands_before(&self, name: &Name, place: u64) -> usize {
+        self.commands
+            .iter()
+            .rposition(|observed| {
+                observed
+                    .as_ref()
+                    .is_some_and(|observed| observed.get(name).copied().unwrap_or(0) <= place)
+            })
+            .map_or(0, |last| last + 1)
+    }
+
+    /// Starts a read of `name` once the replay gave its engine each command
+    /// that came before that read in the run, and gives its place among the
+    /// reads of `name` that the replay started. A read that the engine drops
+    /// while it waits here takes no place, as the run started no such read.
+    async fn start_read(&self, name: &Name) -> u64 {
+        let mut given = self.given.subscribe();
+        loop {
+            {
+                let mut observed = self.observed.lock().expect("no replay panics");
+                let place = observed.entry(name.clone()).or_default();
+                if *given.borrow_and_update() >= self.commands_before(name, *place) {
+                    *place += 1;
+                    return *place - 1;
+                }
+            }
+            if given.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
 }
 
@@ -753,12 +810,16 @@ impl Host for ReplayHost {
         }
     }
 
-    /// A read that joined another reader's read in the run goes on as it
-    /// did: it takes the answer it took, at the run time it took it; it reads
-    /// itself from the run time the read it joined was dropped; and it waits
-    /// with no end when the run dropped it before an answer. Every other read
-    /// goes on its own.
-    async fn joining(&self, name: &Name, nth: u64) -> Joining {
+    /// A read starts after the commands that came before it in the run
+    /// ([`ReplayHost::start_read`]), at its place among the reads that the
+    /// replay started: the engine also counts a read that it dropped before
+    /// its start. A read that joined another reader's read in the run then
+    /// goes on as it did: it takes the answer it took, at the run time it
+    /// took it; it reads itself from the run time the read it joined was
+    /// dropped; and it waits with no end when the run dropped it before an
+    /// answer. Every other read goes on its own.
+    async fn joining(&self, name: &Name, _nth: u64) -> Joining {
+        let nth = self.start_read(name).await;
         let shared = self
             .shares
             .lock()
@@ -884,6 +945,13 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
                 .join("; ")
         )
     })?;
+    // The commands that came before the engine started wait for it in its
+    // channel, as they did in the run; the others come at their run time.
+    let (queued, later): (Vec<_>, Vec<_>) = recording
+        .commands
+        .iter()
+        .cloned()
+        .partition(|(_, entry)| entry.queued);
     let host = ReplayHost {
         base_ns: planned.run_ns,
         wall_base_ns: planned.wall_ns,
@@ -893,15 +961,14 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
         leases: Mutex::new(recording.leases.clone()),
         halt_checks: Mutex::new(recording.halt_checks.clone()),
         shares: Mutex::new(recording.shares.clone()),
+        commands: later
+            .iter()
+            .map(|(_, entry)| entry.observed.clone())
+            .collect(),
+        given: watch::Sender::new(0),
+        observed: Mutex::new(BTreeMap::new()),
         decisions: Mutex::new(BTreeMap::new()),
     };
-    // The commands that came before the engine started wait for it in its
-    // channel, as they did in the run; the others come at their run time.
-    let (queued, later): (Vec<_>, Vec<_>) = recording
-        .commands
-        .iter()
-        .cloned()
-        .partition(|(_, entry)| entry.queued);
     // The replay runs on a runtime of its own whose clock moves only while
     // every task waits, on a thread of its own, since the service that asks
     // for it answers on a thread of the node's runtime.
@@ -922,25 +989,21 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
                     for (_, entry) in queued {
                         let _ = commands_tx.send(entry.command.command());
                     }
-                    let feeder = {
-                        let base = tokio::time::Instant::now();
-                        let run_ns = planned.run_ns;
-                        tokio::spawn(async move {
-                            for (at, entry) in later {
-                                tokio::time::sleep_until(
-                                    base + Duration::from_nanos(at.saturating_sub(run_ns)),
-                                )
-                                .await;
-                                if commands_tx.send(entry.command.command()).is_err() {
-                                    return;
-                                }
-                            }
-                            // The paused clock reaches the horizon once only a
-                            // command can move the run; the commands then
-                            // close, which ends the run interrupted, as its
-                            // director ended it.
-                            tokio::time::sleep(REPLAY_HORIZON).await;
-                        })
+                    // Each later command comes at its run time, and the
+                    // reads that waited for it start.
+                    let commands = async {
+                        for (at, entry) in later {
+                            tokio::time::sleep_until(host.instant_of(at)).await;
+                            let _ = commands_tx.send(entry.command.command());
+                            host.given.send_modify(|given| *given += 1);
+                        }
+                        // The paused clock reaches the horizon once only a
+                        // command can move the run; the commands then close,
+                        // which ends the run interrupted, as its director
+                        // ended it.
+                        tokio::time::sleep(REPLAY_HORIZON).await;
+                        drop(commands_tx);
+                        std::future::pending::<std::convert::Infallible>().await
                     };
                     let (phase, _) = watch::channel(Phase::Preparing);
                     // The base of the result gives the engine the values of
@@ -955,9 +1018,14 @@ pub fn replay(text: &str) -> Result<Outcome, String> {
                             ..crate::director::empty_result()
                         },
                     };
-                    let result =
-                        engine::drive(&plan, &host, base, commands_rx, phase, planned.run_ns).await;
-                    feeder.abort();
+                    // At one instant, the lanes go before the command: a
+                    // read that its run started before a command with the
+                    // run time of the read starts before it.
+                    let result = tokio::select! {
+                        biased;
+                        result = engine::drive(&plan, &host, base, commands_rx, phase, planned.run_ns) => result,
+                        never = commands => match never {},
+                    };
                     let decisions = host.decisions.into_inner().expect("no replay panics");
                     Ok::<_, String>((decisions, result.ending))
                 })
@@ -1232,14 +1300,14 @@ mod tests {
             .unwrap();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         for command in commands.queued {
-            journal_command(&journals, &run, planned.run_ns, true, &command);
+            host.command(planned.run_ns, true, &command);
             commands_tx.send(command).unwrap();
         }
         let sender = async {
             let start = tokio::time::Instant::now();
             for (at, command) in commands.later {
                 tokio::time::sleep_until(start + Duration::from_secs(at)).await;
-                journal_command(&journals, &run, host.now(), false, &command);
+                host.command(host.now(), false, &command);
                 let _ = commands_tx.send(command);
             }
             std::future::pending::<()>().await
@@ -1486,6 +1554,16 @@ mod tests {
         assert!(outcome.decisions > 10, "{outcome:#?}");
     }
 
+    /// A runtime whose clock moves only while every task waits, for a test
+    /// that draws its run.
+    fn paused_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+
     /// Whatever the grabs answer, and whenever within the bound of their
     /// step they answer, the journal of the run replays to the decisions of
     /// the run. The run is unattended, so a step that fails ends it, where an
@@ -1500,11 +1578,7 @@ mod tests {
                 Answer::after(after, json!({ "success": success, "item_id": "b1" }))
             })
             .collect();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
+        let runtime = paused_runtime();
         let journal = runtime.block_on(journal_of_a_run_with(grabs, Attendance::Unattended));
         let outcome = replay(&journal).unwrap();
         assert!(outcome.same, "{outcome:#?}");
@@ -1525,11 +1599,7 @@ mod tests {
             .answer("find", vec![Answer::now(found())])
             .publishes_at(at, "state", json!({ "busy": busy, "holding": false }))
             .moving_at_each_reading();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
+        let runtime = paused_runtime();
         let journal = runtime.block_on(journal_unattended(
             &waiting_for_the_state(true),
             scripted,
@@ -1549,11 +1619,7 @@ mod tests {
 
     #[test]
     fn the_replay_of_an_interrupted_run_ends_where_its_journal_ends() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
+        let runtime = paused_runtime();
         // The director stops while the lane waits, suspended, for a person.
         let journal = runtime.block_on(journal_of_a_run_until(
             Answer::now(found()),
@@ -1750,6 +1816,9 @@ mod tests {
             leases: Mutex::new(BTreeMap::new()),
             halt_checks: Mutex::new(BTreeMap::new()),
             shares: Mutex::new(BTreeMap::new()),
+            commands: Vec::new(),
+            given: watch::Sender::new(0),
+            observed: Mutex::new(BTreeMap::new()),
             decisions: Mutex::new(BTreeMap::new()),
         };
         assert_eq!(host.latest(&target), Some((message, 9_400_000_000)));
@@ -1759,7 +1828,11 @@ mod tests {
     /// observation `again` of `find` beside the observations of `one_arm`.
     fn two_lanes_waiting_until(until: &str) -> Json {
         let wait = json!({ "id": "idle", "wait_until": until, "poll_s": 0.5, "timeout_s": 20 });
-        let mut value = with_beta(one_arm("alpha", wait.clone(), json!([])), wait);
+        with_again(with_beta(one_arm("alpha", wait.clone(), json!([])), wait))
+    }
+
+    /// `value` with the observation `again` of `find` beside its own.
+    fn with_again(mut value: Json) -> Json {
         value["observations"]["again"] =
             json!({ "member": "arm.find", "role": "alpha", "args": { "description": "block" } });
         value
@@ -1837,6 +1910,331 @@ mod tests {
         assert!(outcome.same, "{outcome:#?}");
     }
 
+    /// The poll of the wait of `polling`, in seconds: the wait reads at the
+    /// start of its step, at 0 s, and its next read is due at this time.
+    const POLL_S: u64 = 2;
+
+    /// How late the arm of the tests of one suspend wakes a lane, in seconds:
+    /// the lane of `polling` wakes for its second read at 4 s.
+    const WAKES_LATE_S: u64 = 2;
+
+    /// `alpha` waiting until `until`, which it reads every [`POLL_S`], with
+    /// `home` as its safe state.
+    fn polling(until: &str) -> Json {
+        let wait = json!({ "id": "idle", "wait_until": until, "poll_s": POLL_S, "timeout_s": 60 });
+        one_arm("alpha", wait, home())
+    }
+
+    /// A scripted arm that wakes each lane `late_s` after its time, as a
+    /// loaded runtime does, and whose `find` answers `finds`.
+    fn arm_waking_late_by(late_s: u64, finds: Vec<Answer>) -> ScriptedHost {
+        ScriptedHost::new()
+            .answer("find", finds)
+            .answer("home", vec![Answer::now(json!({ "at_home": true }))])
+            .waking_late_by(Duration::from_secs(late_s))
+    }
+
+    /// The journal of an attended run of `value` on `scripted` that a
+    /// suspend at `suspend_s` suspends, and that the commands of `then` go on
+    /// with, each at its second.
+    async fn journal_of_a_run_suspended_at(
+        value: &Json,
+        scripted: ScriptedHost,
+        suspend_s: u64,
+        then: Vec<(u64, RunCommand)>,
+    ) -> String {
+        let mut later = vec![(suspend_s, RunCommand::Suspend)];
+        later.extend(then);
+        let commands = Commands {
+            later,
+            ..Commands::default()
+        };
+        journal_of_a_run_of(value, scripted, Attendance::Attended, commands, |_| false).await
+    }
+
+    /// The lines of the calls of `member` in `journal`.
+    fn calls_of<'j>(journal: &'j str, member: &str) -> Vec<&'j str> {
+        let of_member = format!(r#""member":"{member}""#);
+        journal
+            .lines()
+            .filter(|line| line.contains(r#""type":"call""#) && line.contains(&of_member))
+            .collect()
+    }
+
+    /// The journal of a run of `polling` on `again`, a service, that a
+    /// suspend 1 s after the second read of the wait was due suspends, before
+    /// its lane woke for that read: the run sends no second read.
+    async fn journal_of_a_suspend_before_a_due_read() -> String {
+        let journal = journal_of_a_run_suspended_at(
+            &with_again(polling("!again.found")),
+            arm_waking_late_by(WAKES_LATE_S, vec![Answer::now(found())]),
+            POLL_S + 1,
+            vec![(10, RunCommand::Abort)],
+        )
+        .await;
+        assert_eq!(
+            calls_of(&journal, "find").len(),
+            2,
+            "the check of the assumption and the first read: {journal}"
+        );
+        assert_eq!(calls_of(&journal, "home").len(), 1, "{journal}");
+        journal
+    }
+
+    /// The journal of a run of `polling` on `again`, a service, that a
+    /// suspend 1 s after its lane woke for the second read of the wait
+    /// suspends: the run drops that read in flight.
+    async fn journal_of_a_suspend_after_a_due_read() -> String {
+        let finds = vec![
+            Answer::now(found()),
+            Answer::now(found()),
+            Answer::after(2, found()),
+        ];
+        let journal = journal_of_a_run_suspended_at(
+            &with_again(polling("!again.found")),
+            arm_waking_late_by(WAKES_LATE_S, finds),
+            POLL_S + WAKES_LATE_S + 1,
+            vec![(10, RunCommand::Abort)],
+        )
+        .await;
+        let finds = calls_of(&journal, "find");
+        assert_eq!(finds.len(), 3, "{journal}");
+        assert!(finds[2].contains(r#""end":null"#), "{journal}");
+        assert_eq!(calls_of(&journal, "home").len(), 1, "{journal}");
+        journal
+    }
+
+    /// A suspend that comes once the next read of a wait is due, before its
+    /// lane wakes for it, suspends the lane with no second read. The lane of
+    /// the replay wakes at the time of the read: the replay holds the read
+    /// back until the suspend, so it sends none either.
+    #[tokio::test(start_paused = true)]
+    async fn a_suspend_before_a_due_read_replays_before_that_read() {
+        let journal = journal_of_a_suspend_before_a_due_read().await;
+        let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// A suspend that comes once the lane sent the next read of its wait
+    /// drops that read in flight, and the replay sends it and drops it too.
+    #[tokio::test(start_paused = true)]
+    async fn a_suspend_after_a_due_read_replays_after_that_read() {
+        let journal = journal_of_a_suspend_after_a_due_read().await;
+        let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// The place and the two sides of the difference that `outcome` found.
+    fn difference_of(outcome: &Outcome) -> (String, String, String) {
+        assert!(!outcome.same, "{outcome:#?}");
+        let difference: Json = serde_json::from_str(&outcome.difference).unwrap();
+        let text = |side: &str| difference[side].as_str().unwrap_or_default().to_owned();
+        (text("at"), text("journal"), text("replay"))
+    }
+
+    /// A journal that holds no record of the read that its run sent before
+    /// its suspension replays to a difference at that read, and a journal
+    /// whose safe state call holds another argument replays to a difference
+    /// at that call: a replay holds no call back that its run sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_differs_around_a_suspended_wait_replays_to_a_difference() {
+        let journal = journal_of_a_suspend_after_a_due_read().await;
+        let dropped = |line: &str| line.contains(r#""end":null"#);
+        let (at, run, again) = difference_of(&replay(&without_lines(&journal, dropped)).unwrap());
+        assert_eq!(at, "the calls of alpha");
+        assert!(
+            run.contains(".home ") && again.contains(".find "),
+            "{run}: {again}"
+        );
+
+        let journal = journal_of_a_suspend_before_a_due_read().await;
+        let slower: String = journal
+            .lines()
+            .map(|line| match calls_of(line, "home").is_empty() {
+                true => format!("{line}\n"),
+                false => format!(
+                    "{}\n",
+                    line.replace(r#""duration_s":2"#, r#""duration_s":3"#)
+                ),
+            })
+            .collect();
+        assert_ne!(slower, journal);
+        let (at, run, again) = difference_of(&replay(&slower).unwrap());
+        assert_eq!(at, "the calls of alpha");
+        assert!(
+            run.contains(r#""duration_s":3"#) && again.contains(r#""duration_s":2"#),
+            "{run}: {again}"
+        );
+    }
+
+    /// A suspend before a due read of a wait on a topic: the run reads the
+    /// topic again at its resume alone, by when its message changed, and the
+    /// replay holds its read back until then too, so its wait ends where the
+    /// wait of the run ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_suspend_before_a_due_read_of_a_topic_replays_before_that_read() {
+        let state = |busy: bool| json!({ "busy": busy, "holding": false });
+        let scripted = arm_waking_late_by(WAKES_LATE_S, vec![Answer::now(found())])
+            .publishes_at(0, "state", state(true))
+            .publishes_at(5, "state", state(false));
+        let (reply, _resumed) = oneshot::channel();
+        let journal = journal_of_a_run_suspended_at(
+            &with_the_state(polling("!state.busy")),
+            scripted,
+            POLL_S + 1,
+            vec![(10, RunCommand::Resume { reply })],
+        )
+        .await;
+        let reads = journal
+            .lines()
+            .filter(|line| line.contains(r#""type":"read""#))
+            .count();
+        assert_eq!(
+            reads, 2,
+            "at the start of the wait and at its resume: {journal}"
+        );
+        assert!(journal.contains(r#""ending":"completed""#), "{journal}");
+        let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// A read that the replay held back until a suspend, and that the
+    /// suspend ended, takes no place among the reads of its observation: the
+    /// run resumes, reads twice and suspends again before its next read was
+    /// due, and the replay holds back that read alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_a_suspend_ended_before_its_start_takes_no_place_among_the_reads() {
+        let (reply, _resumed) = oneshot::channel();
+        // The lane reads at the resume, at 11 s, wakes at 15 s for the read
+        // due at 13 s, and would wake at 17 s for the read due at 15 s.
+        let then = vec![
+            (11, RunCommand::Resume { reply }),
+            (16, RunCommand::Suspend),
+            (21, RunCommand::Abort),
+        ];
+        let journal = journal_of_a_run_suspended_at(
+            &with_again(polling("!again.found")),
+            arm_waking_late_by(WAKES_LATE_S, vec![Answer::now(found())]),
+            POLL_S + 1,
+            then,
+        )
+        .await;
+        assert_eq!(
+            calls_of(&journal, "find").len(),
+            5,
+            "the check of the assumption at the start and at the resume, a read before the \
+             first suspend and two after the resume: {journal}"
+        );
+        assert_eq!(calls_of(&journal, "home").len(), 2, "{journal}");
+        let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// `journal` with `change` made to the record of each of its commands.
+    fn with_its_commands_changed(journal: &str, change: impl Fn(&mut Record)) -> String {
+        journal
+            .lines()
+            .map(|line| {
+                let mut record: Record = serde_json::from_str(line).unwrap();
+                if record.kind == journal::COMMAND {
+                    change(&mut record);
+                }
+                format!("{}\n", serde_json::to_string(&record).unwrap())
+            })
+            .collect()
+    }
+
+    /// `journal` whose commands hold no reads of the run.
+    fn without_the_reads_of_its_commands(journal: &str) -> String {
+        with_its_commands_changed(journal, |record| {
+            record.body.as_object_mut().unwrap().remove("observed");
+        })
+    }
+
+    /// A suspend with the run time at which a read was due, as a clock that
+    /// ticks gives one time to a command and to the read of a lane, replays
+    /// on the side of the read that it took in the run: before a read that
+    /// the run did not start, and after a read that it started.
+    #[tokio::test(start_paused = true)]
+    async fn a_suspend_at_the_run_time_of_a_due_read_replays_on_its_side_of_that_read() {
+        let suspended_earlier_by = |journal: &str, seconds: u64| {
+            with_its_commands_changed(journal, |record| {
+                if record.body["command"] == "suspend" {
+                    record.run_ns -= Duration::from_secs(seconds).as_nanos() as u64;
+                }
+            })
+        };
+        let before = journal_of_a_suspend_before_a_due_read().await;
+        let outcome = replay(&suspended_earlier_by(&before, 1)).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+
+        let after = journal_of_a_suspend_after_a_due_read().await;
+        let outcome = replay(&suspended_earlier_by(&after, WAKES_LATE_S + 1)).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
+    /// A journal whose commands hold no reads of the run replays each command
+    /// at its run time and holds no read back: the read that its run sent
+    /// before the suspend replays the same, and the read that the suspend
+    /// came before replays at the time it was due.
+    #[tokio::test(start_paused = true)]
+    async fn a_journal_whose_commands_hold_no_reads_replays_each_at_its_run_time() {
+        let journal = journal_of_a_suspend_after_a_due_read().await;
+        let bare = without_the_reads_of_its_commands(&journal);
+        assert_ne!(bare, journal);
+        let outcome = replay(&bare).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+
+        let journal = journal_of_a_suspend_before_a_due_read().await;
+        let outcome = replay(&without_the_reads_of_its_commands(&journal)).unwrap();
+        let (at, run, again) = difference_of(&outcome);
+        assert_eq!(at, "the calls of alpha");
+        assert!(
+            run.contains(".home ") && again.contains(".find "),
+            "{run}: {again}"
+        );
+    }
+
+    /// Whenever two suspends come around the reads of a wait, however late
+    /// its lane wakes for a read and however long a read takes, the journal
+    /// of the run replays to its decisions. The lane acts at even seconds of
+    /// the run up to its resume, which comes at an odd one, and at odd
+    /// seconds from there; the first suspend comes at an odd second, and the
+    /// second suspend and the abort at even ones, so each command comes at
+    /// an instant at which the lane does nothing, and the run takes one order.
+    #[hegel::test]
+    fn the_journal_of_suspends_around_the_reads_of_a_wait_replays_to_its_decisions(
+        tc: hegel::TestCase,
+    ) {
+        use hegel::generators as gs;
+        let up_to = |max: u64| tc.draw(gs::integers::<u64>().max_value(max));
+        let late_s = 2 * up_to(2);
+        let read_takes_s = 2 * up_to(2);
+        let first_suspend_s = 2 * up_to(4) + 1;
+        let resume_s = first_suspend_s + 2 * up_to(2) + 2;
+        let second_suspend_s = resume_s + 2 * up_to(5) + 1;
+        let (reply, _resumed) = oneshot::channel();
+        let then = vec![
+            (resume_s, RunCommand::Resume { reply }),
+            (second_suspend_s, RunCommand::Suspend),
+            (second_suspend_s + 2, RunCommand::Abort),
+        ];
+        let finds = vec![Answer::now(found()), Answer::after(read_takes_s, found())];
+        // The clock of the arm starts with the clock of the runtime, so the
+        // times of the run are whole seconds.
+        let journal = paused_runtime().block_on(async {
+            journal_of_a_run_suspended_at(
+                &with_again(polling("!again.found")),
+                arm_waking_late_by(late_s, finds),
+                first_suspend_s,
+                then,
+            )
+            .await
+        });
+        let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
+    }
+
     /// `alpha` waiting until `state` is not busy, with the topic `state` of a
     /// max_age of 600 s, and beside it `beta` when `two` says.
     fn waiting_for_the_state(two: bool) -> Json {
@@ -1845,6 +2243,12 @@ mod tests {
         if two {
             value = with_beta(value, wait);
         }
+        with_the_state(value)
+    }
+
+    /// `value` with the topic `state` of a max_age of 600 s beside its own
+    /// observations.
+    fn with_the_state(mut value: Json) -> Json {
         value["observations"]["state"] =
             json!({ "topic": "arm.state", "role": "alpha", "max_age_s": 600 });
         value

@@ -498,6 +498,8 @@ pub struct ScriptedHost {
     opening: Duration,
     /// How long the daemon takes to close a lease.
     closing: Duration,
+    /// How long after its time each wait wakes.
+    waking_late: Duration,
 }
 
 /// The run clock starts at 1 s, so 0 never reads as a time.
@@ -520,6 +522,7 @@ impl ScriptedHost {
             stack_halted: false,
             opening: Duration::ZERO,
             closing: Duration::ZERO,
+            waking_late: Duration::ZERO,
         }
     }
 
@@ -528,6 +531,15 @@ impl ScriptedHost {
     pub fn moving_at_each_reading(self) -> ScriptedHost {
         ScriptedHost {
             readings: Some(AtomicU64::new(0)),
+            ..self
+        }
+    }
+
+    /// Wakes each wait `late` after its time, as a loaded runtime polls a
+    /// lane after its clock passed the time.
+    pub fn waking_late_by(self, late: Duration) -> ScriptedHost {
+        ScriptedHost {
+            waking_late: late,
             ..self
         }
     }
@@ -668,8 +680,8 @@ impl Host for ScriptedHost {
     }
 
     async fn until(&self, at: u64) {
-        tokio::time::sleep_until(self.start + Duration::from_nanos(at.saturating_sub(START_NS)))
-            .await
+        let due = self.start + Duration::from_nanos(at.saturating_sub(START_NS));
+        tokio::time::sleep_until(due + self.waking_late).await
     }
 
     async fn call(
