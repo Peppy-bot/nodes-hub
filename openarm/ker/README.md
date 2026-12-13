@@ -40,8 +40,8 @@ disengages both arms. After a pause, plug the KER back in, then release a
 trigger and squeeze it again to re-engage.
 
 While the stack is halted, and while the backbone has no fleet listing
-(`peppy fleet list` tells which), the backbone holds the followers and
-ignores the KER's stream. Once the halt ends (`peppy fleet clear-halt`) and
+(`peppy stack list` tells which), the backbone holds the followers and
+ignores the KER's stream. Once the halt ends (`peppy stack clear-halt`) and
 the backbone reads the fleet, the followers follow the KER again at once,
 chasing its pose at the backbone's rate limits.
 

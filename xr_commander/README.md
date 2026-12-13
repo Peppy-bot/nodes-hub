@@ -126,10 +126,10 @@ outside any copy:
   suspended run, a squeeze asks the daemon whether the headset may move the
   robot (`check_move`), stops the moves in flight and drives, with no lease
   of its own. When the holder closes the lease, the headset lets go.
-- **The halt.** At `peppy fleet halt` the lease ends, and the headset lets go
+- **The halt.** At `peppy stack halt` the lease ends, and the headset lets go
   as at a grip release: the release burst holds the arm where it is
   measured. Each squeeze and press then does nothing, and its row says why.
-  After `peppy fleet clear-halt` nothing starts by itself: a squeeze held
+  After `peppy stack clear-halt` nothing starts by itself: a squeeze held
   through the halt drives nothing until it is released, and a new squeeze
   takes the lease again.
 - **Letting go.** The headset also lets go when its lease ends, and at once
@@ -229,7 +229,7 @@ whatever camera you bind.
   released, the base gets zero velocity for a quarter second and at least
   three setpoints, then nothing, and the base's follower brings it to rest.
   While the base does not follow (the fleet hold, while the stack is halted or
-  the base's node has no fleet listing, which `peppy fleet list` tells apart;
+  the base's node has no fleet listing, which `peppy stack list` tells apart;
   or its mode, a silence of its sensing, a robot stop or a goal of the base's
   node holds it), the headset streams it nothing but that burst, and once it
   follows again a stick still held drives at once. After each stop of the

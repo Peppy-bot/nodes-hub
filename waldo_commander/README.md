@@ -100,7 +100,7 @@ waldo_commander leads the robot that target names.
   `not_reporting`, or the newest `follow_state`), and its `reason`: why it
   cannot be driven now, in the words of the headset's page where it has them,
   with what the operator does about it. That is the fleet goals' status, a
-  halt (`until peppy fleet clear-halt`), not in the fleet listing (with the
+  halt (`until peppy stack clear-halt`), not in the fleet listing (with the
   `peppy stack join` that adds a copy), or another client's lease (until
   that client releases it or opens it for a take-over); else, while a hand's
   targets count for nothing, `take the left hand out of view, then bring it

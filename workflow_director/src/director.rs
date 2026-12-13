@@ -254,7 +254,7 @@ fn located(refusals: &Refusals) -> Vec<Located> {
 pub const EVENTS_KEPT: usize = 4096;
 
 /// What a run refused or ended by a halt of the stack tells its caller to do.
-pub const HALTED: &str = "the stack is halted; run `peppy fleet clear-halt`, then run again";
+pub const HALTED: &str = "the stack is halted; run `peppy stack clear-halt`, then run again";
 
 impl Director {
     fn journal(&self, run: &str, run_ns: u64, kind: &str, body: Json) {

@@ -290,7 +290,7 @@ async def test_a_move_that_fails_keeps_the_points_and_tells_the_model_where_the_
 
 @pytest.mark.parametrize("ended", [
     MoveResult(MoveEnd.CANCELLED, "stopped: operator"),
-    MoveResult(MoveEnd.REFUSED, "the stack is halted until peppy fleet clear-halt", "halted"),
+    MoveResult(MoveEnd.REFUSED, "the stack is halted until peppy stack clear-halt", "halted"),
 ])
 async def test_a_move_a_stop_or_a_halt_ended_ends_the_alignment_stopped(ended):
     """A stop cancels a move, and the backbone refuses one with `halted`

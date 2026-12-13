@@ -2249,7 +2249,7 @@ mod tests {
     // --- robot_stop's fleet hold -------------------------------------------
 
     /// The reason of the hold while [`HALTED_BY`] halted the stack.
-    const HALT_REASON: &str = "the stack is halted by mcp_inst until peppy fleet clear-halt";
+    const HALT_REASON: &str = "the stack is halted by mcp_inst until peppy stack clear-halt";
 
     /// The start of the hold of the stack halted by [`HALTED_BY`], counted
     /// `made`.

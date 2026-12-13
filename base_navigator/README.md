@@ -125,7 +125,7 @@ by the tree at the goal's timestamp, refused with the lookup's kind, then with `
 pose outside the grid of the floor centered on the base. Then drive_states' silence,
 base_silence and each silent sensor; base_mode, parts_within_footprint, fleet_hold, robot_stop
 and follower_goal. A goal refused for fleet_hold says that the stack is halted, or the base's
-node has no fleet listing: `peppy fleet list` tells which. A check that several poses fail names
+node has no fleet listing: `peppy stack list` tells which. A check that several poses fail names
 the first of them, `poses[i]` by its place in the list as sent. A compute_path is a request and
 moves no base: it is checked in the same order up to and including the silences, and base_mode,
 parts_within_footprint, fleet_hold, robot_stop and follower_goal do not refuse it.

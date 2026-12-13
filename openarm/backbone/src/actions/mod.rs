@@ -237,7 +237,7 @@ mod tests {
             admit_limb(&halted, &stale, &streamed, &move_slot, &ARM_WORDS).err(),
             Some(Failure::new(
                 FailureKind::Halted,
-                "the stack is halted by mcp_inst until peppy fleet clear-halt"
+                "the stack is halted by mcp_inst until peppy stack clear-halt"
             ))
         );
         assert_eq!(
