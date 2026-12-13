@@ -553,9 +553,12 @@ impl Director {
                     .await;
             }
         };
+        let stopper = self.follow_leases(run, &leased, commands_tx).await;
+        // The run clock of the engine starts with its recorder and stands
+        // until the engine takes its first input, so the recorder starts
+        // last, with nothing to wait for between it and the engine.
         let host = Recorded::new(live, &self.journals, run);
         host.planned(planned);
-        let stopper = self.follow_leases(run, &leased, commands_tx).await;
         let (engine_tx, engine_rx) = mpsc::unbounded_channel();
         // The commands that came during the preparation reach the engine
         // before its first step.

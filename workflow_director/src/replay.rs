@@ -1050,10 +1050,9 @@ impl Recording {
 
 /// The host of a replay: each call, each wait, each ask for a lease and
 /// each halt check of the engine waits until the replay gives it
-/// ([`Schedule`]), and is answered as the journal says; a call or an ask for
-/// a lease that the journal holds no answer of gets none. The run clock
-/// starts where the run's started and moves to the run time of each input
-/// given.
+/// ([`Schedule`]), and is answered as the journal says; a call that the
+/// journal holds no answer of gets none. The run clock starts where the
+/// run's started and moves to the run time of each input given.
 struct ReplayHost {
     base_ns: u64,
     wall_base_ns: u64,
@@ -1349,15 +1348,21 @@ impl Host for ReplayHost {
         }
     }
 
-    /// The next recorded answer to an open or a close of the lease of
-    /// `robot`.
+    /// The recorded answer to the next open or close of the lease of
+    /// `robot`. An ask that a journal in order holds no answer of is one
+    /// that its run dropped, and gets none. A journal that keeps no order
+    /// names no ask, so its answers shift past an ask that its run dropped
+    /// and its last ask finds none: that ask is answered as done.
     async fn set_lease_open(&self, robot: &RobotName, _open: bool) -> Result<(), String> {
         let (nth, answer) = {
             let state = &mut *self.state();
             next_answer(&mut state.leases, &mut state.answers.leases, robot.as_str())
         };
         let Some((at, answer)) = answer else {
-            return std::future::pending().await;
+            return match self.in_order {
+                true => std::future::pending().await,
+                false => Ok(()),
+            };
         };
         let robot = robot.to_string();
         self.given(Input::Lease { robot, nth }, at).await;
@@ -3006,6 +3011,26 @@ mod tests {
             assert!(outcome.same, "{run}: {outcome:#?}");
             assert_eq!(outcome.decisions, decisions, "{run}");
         }
+    }
+
+    /// A journal that keeps no order of its inputs names no ask for a
+    /// lease, so it holds no trace of an ask that its run dropped, and its
+    /// last ask finds no answer: the replay answers that ask as done. Here
+    /// the journal lacks the answer to the close of the lease as its lane
+    /// leaves.
+    #[test]
+    fn an_ask_for_a_lease_with_no_answer_in_a_journal_with_no_order_is_answered_as_done() {
+        let (_, journal) = JOURNALS_WITH_NO_ORDER[3];
+        let journal = with_its_records(&with_its_documents(journal), |records| {
+            let last = records
+                .iter()
+                .rposition(|record| record.kind == journal::LEASE)
+                .expect("the run asked for its lease");
+            assert_eq!(records[last].body["open"], false);
+            records.remove(last);
+        });
+        let outcome = replay(&journal).unwrap();
+        assert!(outcome.same, "{outcome:#?}");
     }
 
     /// A journal that keeps no order of its inputs and holds a changed
