@@ -171,8 +171,8 @@ async def test_get_model_and_list_models_name_the_catalog_models_never_a_provide
         ]
         offered = await list_models_fx.poll(h, 5.0)
         catalog = [ER, "gemini-4-argon", OPUS, "gpt-6-astra"]
-        assert offered.roles == ["perception"] * 5 + ["manipulation"] * 6
-        assert offered.models == ["none", *catalog, "none", "scripted", *catalog]
+        assert offered.roles == ["perception"] * 5 + ["manipulation"] * 7
+        assert offered.models == ["none", *catalog, "none", "scripted", "graspgenx", *catalog]
         assert not any(":" in name or "/" in name for name in current.models + offered.models)
 
 
