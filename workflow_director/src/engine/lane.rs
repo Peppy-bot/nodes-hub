@@ -266,7 +266,8 @@ impl<'a, H: Host> Lane<'a, H> {
             }
             match self.clock.run_time_of(lane_at) {
                 Some(run_at) => tokio::select! {
-                    _ = self.ctx.host.until(run_at) => {}
+                    biased;
+                    _ = self.ctx.host.until(self.role.as_str(), run_at) => {}
                     _ = changes.changed() => {}
                 },
                 None => {
@@ -509,6 +510,7 @@ impl<'a, H: Host> Lane<'a, H> {
                     (None, None) => u64::MAX,
                 };
                 tokio::select! {
+                    biased;
                     end = &mut work => break end,
                     _ = self.lane_until(wake), if wake != u64::MAX => {}
                 }
@@ -1100,6 +1102,7 @@ impl<'a, H: Host> Lane<'a, H> {
             }
             let end = match bound.target.kind {
                 MemberKind::Service => tokio::select! {
+                    biased;
                     end = self.ctx.host.call(&bound.target, request.clone(), cancel.clone(), None) => end,
                     _ = cancel.cancelled() => return Err(StepEnd::Cancelled),
                 },
@@ -1117,7 +1120,8 @@ impl<'a, H: Host> Lane<'a, H> {
                 CallEnd::Refused(f) | CallEnd::Failed(f) if f.kind == LEADER_STREAMING => {
                     let again = self.ctx.host.now() + LEADER_RETRY_NS;
                     tokio::select! {
-                        () = self.ctx.host.until(again) => {}
+                        biased;
+                        () = self.ctx.host.until(self.role.as_str(), again) => {}
                         _ = cancel.cancelled() => return Err(StepEnd::Cancelled),
                     }
                 }
@@ -1280,6 +1284,7 @@ impl<'a, H: Host> Lane<'a, H> {
             return self.holds(invariant, scope, cancel).await;
         };
         tokio::select! {
+            biased;
             held = self.holds(invariant, scope, cancel) => held,
             () = self.lane_until(deadline) => Err(timed_out(&step.id)),
         }
@@ -1497,8 +1502,9 @@ impl<'a, H: Host> Lane<'a, H> {
             let sent = self.send(bound, &literals, &cancel, None);
             tokio::pin!(sent);
             let interrupted = tokio::select! {
+                biased;
                 end = &mut sent => Err(end),
-                () = self.ctx.host.until(deadline) => Ok(timed_out(&call.id)),
+                () = self.ctx.host.until(self.role.as_str(), deadline) => Ok(timed_out(&call.id)),
                 stop = self.ctx.until_cut_off() => Ok(StepEnd::Stopped(stop)),
             };
             let end = match interrupted {

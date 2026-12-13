@@ -33,7 +33,7 @@ use crate::clock::{self, ClockSource};
 use crate::config::Config;
 use crate::engine::host::{Event, Host};
 use crate::engine::plan::{Plan, Watch};
-use crate::engine::{self, Phase, ResultBase, RunCommand, outside_the_envelope};
+use crate::engine::{Phase, ResultBase, RunCommand, outside_the_envelope};
 use crate::fleet::{self, Fleet, Snapshot};
 use crate::hints;
 use crate::journal::{self, Journals, Record, wall_ns};
@@ -488,7 +488,7 @@ impl Director {
             base,
             taken,
             leased,
-            mut planned,
+            planned,
             snapshot,
         } = prepared;
         let refuse = |message: String| refused_result(base.result.clone(), &message, started);
@@ -554,24 +554,20 @@ impl Director {
             }
         };
         let host = Recorded::new(live, &self.journals, run);
-        planned.run_ns = host.now();
-        planned.wall_ns = host.wall_now();
-        self.journal(run, planned.run_ns, journal::PLANNED, json!(planned));
+        host.planned(planned);
         let stopper = self.follow_leases(run, &leased, commands_tx).await;
         let (engine_tx, engine_rx) = mpsc::unbounded_channel();
-        let pass_on = |command: RunCommand, queued: bool| {
-            let at = if queued { planned.run_ns } else { host.now() };
-            host.command(at, queued, &command);
-            engine_tx.send(command).is_ok()
-        };
         // The commands that came during the preparation reach the engine
         // before its first step.
         while let Ok(command) = commands.try_recv() {
-            pass_on(command, true);
+            host.queued(&command);
+            let _ = engine_tx.send(command);
         }
+        // Each later command takes its turn among the inputs of the engine.
         let forward = async {
             while let Some(command) = commands.recv().await {
-                if !pass_on(command, false) {
+                host.command(&command).await;
+                if engine_tx.send(command).is_err() {
                     break;
                 }
             }
@@ -583,15 +579,20 @@ impl Director {
             }
             std::future::pending::<()>().await
         };
+        // At one instant the engine goes on first, and a command takes the
+        // turn as soon as the engine waits, before an answer that came.
         let result = tokio::select! {
-            result = engine::drive(&plan, &host, base, engine_rx, phase.clone(), planned.run_ns) => result,
+            biased;
+            result = host.drive(&plan, base, engine_rx, phase.clone()) => result,
             _ = forward => unreachable!("the forward of commands never ends"),
             _ = events => unreachable!("the forward of events never ends"),
         };
         stopper.abort();
         stops.iter().for_each(tokio::task::JoinHandle::abort);
         drop(alerts);
-        let ended_ns = host.now();
+        // The run ends at the run clock of now, the clock of its events: the
+        // clock of the recorder is the run time of the last input.
+        let ended_ns = host.inner.now();
         drop(host);
         while let Ok((run_ns, event)) = events_rx.try_recv() {
             self.event(run, run_ns, event);
@@ -1087,8 +1088,6 @@ impl Director {
             settings,
             poll_s: self.config.poll.seconds(),
             cancel_timeout_ns: self.config.cancel_timeout.as_nanos() as u64,
-            run_ns: 0,
-            wall_ns: 0,
         };
         Ok(Prepared {
             plan,

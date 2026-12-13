@@ -18,7 +18,7 @@ use crate::config::AllowedContracts;
 use crate::contract::ContractShape;
 use crate::contract::tests::TEST_ARM;
 use crate::engine::failure::Failure;
-use crate::engine::host::{CallEnd, Event, Feedback, Host, Join, Joining};
+use crate::engine::host::{CallEnd, Event, Feedback, Host, Joining};
 use crate::engine::plan::{Plan, Target};
 use crate::fleet::{Fleet, Instance, Robot, RobotContract, RobotLinks, Snapshot};
 
@@ -503,7 +503,7 @@ pub struct ScriptedHost {
 }
 
 /// The run clock starts at 1 s, so 0 never reads as a time.
-const START_NS: u64 = 1_000_000_000;
+pub const START_NS: u64 = 1_000_000_000;
 
 impl ScriptedHost {
     pub fn new() -> ScriptedHost {
@@ -679,7 +679,7 @@ impl Host for ScriptedHost {
         self.now()
     }
 
-    async fn until(&self, at: u64) {
+    async fn until(&self, _role: &str, at: u64) {
         let due = self.start + Duration::from_nanos(at.saturating_sub(START_NS));
         tokio::time::sleep_until(due + self.waking_late).await
     }
@@ -758,8 +758,6 @@ impl Host for ScriptedHost {
     async fn joining(&self, _name: &Name, _nth: u64) -> Joining {
         Joining::AsFound
     }
-
-    fn joined(&self, _name: &Name, _nth: u64, _join: &Join) {}
 
     async fn stack_halted(&self, _target: &Target) -> bool {
         self.stack_halted
