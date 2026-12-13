@@ -34,8 +34,8 @@
 //!    drive_states arrived, while it reports base_silence, and while a sensor
 //!    the grid reads is silent, the refusal naming each that holds;
 //! 6. `precondition_failed` while the newest drive_states reports base_mode,
-//!    parts_within_footprint false, robot_stop or follower_goal. A
-//!    compute_path moves no base and passes this check.
+//!    parts_within_footprint false, fleet_hold, robot_stop or follower_goal.
+//!    A compute_path moves no base and passes this check.
 //!
 //! base_navigation's `leader_streaming` holds while a leader that the
 //! navigator follows streams; this navigator follows no leader.
@@ -44,7 +44,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use control_core::drive_link::FollowState;
+use control_core::drive_link::{FLEET_HOLD_CAUSES, FollowState};
 use control_core::geometry::{GeometryError, Pose, Stamped, pose_off_the_floor};
 use control_core::node_clock::NodeClock;
 use control_core::planar_pose::PlanarPose;
@@ -292,30 +292,38 @@ fn noun_of_all(poses: &[(PoseName, PlanarPose)]) -> &'static str {
     }
 }
 
-/// The refusal of a map-frame goal or request, whose poses a message calls
-/// `noun`, while the room_map link is vacant.
-fn no_room_map(noun: &str) -> NavigationFailure {
+/// What a refusal of `poses` in map says to send outside map.
+fn send_outside_map(poses: &[(PoseName, PlanarPose)]) -> String {
+    format!("send the {} in odom or the robot frame", noun_of_all(poses))
+}
+
+/// What a refusal of a get_grid in map says to ask outside map.
+const GRID_OUTSIDE_MAP: &str = "ask for the grid with frame odom";
+
+/// The refusal of a map-frame goal, request or get_grid while the room_map
+/// link is vacant, saying `outside_map`, what to send outside map.
+fn no_room_map(outside_map: &str) -> NavigationFailure {
     not_localized(format!(
         "no map is loaded: no node serves room_map to the navigator, its room_map link vacant: \
-         launch the navigator with a room mapper bound to room_map, {TO_LOCALIZE}; or send the \
-         {noun} in odom or the robot frame"
+         launch the navigator with a room mapper bound to room_map, {TO_LOCALIZE}; or \
+         {outside_map}"
     ))
 }
 
 /// The loaded map `map` that `poses` in map run on: refused with `rejected`
-/// while the map has no extent, its mapping having read no scan, and for the
-/// first pose outside its extent, a closed rectangle.
+/// while the map has no extent, its mapping having read no scan, saying
+/// `outside_map`, what to send outside map, and for the first pose outside
+/// its extent, a closed rectangle.
 fn on_the_map(
     poses: &[(PoseName, PlanarPose)],
     map: &LoadedMap,
+    outside_map: &str,
 ) -> Result<AdmittedMap, NavigationFailure> {
     let name = &map.name;
     let Some(extent) = map.extent else {
-        let noun = noun_of_all(poses);
         return Err(of_navigation(rejected(format!(
             "the loaded map {name} has no extent yet: its mapping has read no scan: drive the \
-             base until get_map_state gives the map's extent, or send the {noun} in odom or the \
-             robot frame"
+             base until get_map_state gives the map's extent, or {outside_map}"
         ))));
     };
     let outside = poses
@@ -347,11 +355,12 @@ pub fn map_admission(
     poses: &[(PoseName, PlanarPose)],
     state: &MapState,
     sent: Sent,
+    outside_map: &str,
 ) -> Result<AdmittedMap, NavigationFailure> {
     let map = state
         .map
         .as_ref()
-        .map(|map| on_the_map(poses, map))
+        .map(|map| on_the_map(poses, map, outside_map))
         .transpose()?;
     let waits = if state.waiting {
         format!("; {}", set_initial_pose_waits(sent))
@@ -437,6 +446,16 @@ impl PathGoal {
     }
 }
 
+/// A get_grid the checks admit: the frame of the goal whose grid it gives,
+/// map or odom, the base whose footprint that grid inflates around, and the
+/// newest drive_states when it was answered.
+#[derive(Debug)]
+pub struct GridRequest {
+    pub frame: RunFrame,
+    pub base: Arc<Base>,
+    pub at: Received,
+}
+
 /// A compute_path the checks admit: its start, when the request gives one,
 /// and its poses, in the frame they run in, that frame, the base it plans
 /// for, and the newest drive_states when it was accepted.
@@ -458,16 +477,17 @@ impl Admission {
         &self,
         poses: &[(PoseName, PlanarPose)],
         sent: Sent,
+        outside_map: &str,
     ) -> Result<MapRun, NavigationFailure> {
         let Some(room) = &self.shared.room else {
-            return Err(no_room_map(noun_of_all(poses)));
+            return Err(no_room_map(outside_map));
         };
         let clock = &self.shared.clock;
         let source_timeout_ns = self.shared.config.stop.source_timeout_ns();
         let (state, arrivals) = wait_for(room.state(clock, source_timeout_ns))
             .map_err(|why| not_localized(format!("{why}; then {TO_LOCALIZE}")))?;
         let answered_ns = clock::now_ns(clock);
-        let map = map_admission(poses, &state, sent)?;
+        let map = map_admission(poses, &state, sent, outside_map)?;
         let deadline_ns = answered_ns.saturating_add(source_timeout_ns);
         let loaded_at = wait_for(room.map.admitted_load(
             &map.name,
@@ -490,18 +510,29 @@ impl Admission {
     /// and the newest drive_states, for the caller that `sent` a goal or a
     /// request.
     fn base(&self, sent: Sent) -> Result<(Arc<Base>, Received), Failure> {
-        let mut reads = self.base_reads.clone();
-        let base = wait_for(reads.newest(self.shared.config.stop.source_timeout_ns()))?;
+        let (base, newest) = self.base_read()?;
         if base.odometry == OdometrySource::Commanded {
             return Err(precondition_failed(format!(
                 "describe_base names commanded odometry: a {sent} of base_navigation needs a \
                  base that measures its motion"
             )));
         }
-        let newest = lock_ignoring_poison(&self.shared.link)
-            .newest()
-            .expect("describe_base is read once drive_states arrived");
         Ok((base, newest))
+    }
+
+    /// describe_base's read for the newest start of the odometry, waited for
+    /// within the source timeout, and the newest drive_states.
+    fn base_read(&self) -> Result<(Arc<Base>, Received), Failure> {
+        let mut reads = self.base_reads.clone();
+        let base = wait_for(reads.newest(self.shared.config.stop.source_timeout_ns()))?;
+        Ok((base, self.newest_drive_states()))
+    }
+
+    /// The newest drive_states, which arrived before describe_base was read.
+    fn newest_drive_states(&self) -> Received {
+        lock_ignoring_poison(&self.shared.link)
+            .newest()
+            .expect("describe_base is read once drive_states arrived")
     }
 
     /// Checks 5 and 6: drive_states, the sensors, and the holds, with the
@@ -518,9 +549,7 @@ impl Admission {
     /// or a request.
     fn fresh(&self, sent: Sent) -> Result<Received, Failure> {
         let now_ns = clock::now_ns(&self.shared.clock);
-        let at = lock_ignoring_poison(&self.shared.link)
-            .newest()
-            .expect("describe_base is read once drive_states arrived");
+        let at = self.newest_drive_states();
         let state = at.state;
         let silent = lock_ignoring_poison(&self.shared.grid)
             .silent_sensors(now_ns, self.shared.sensors.count().get());
@@ -558,7 +587,8 @@ impl Admission {
 
     /// Check 6: whether the base may move, by the drive_states `at`: refused
     /// with `precondition_failed` under a hold of the base's mode, a limb
-    /// outside the footprint, a robot stop, or a goal of the base's node.
+    /// outside the footprint, the fleet hold, a robot stop, or a goal of the
+    /// base's node.
     fn holds(at: &Received) -> Result<(), Failure> {
         let state = at.state;
         if state.follow == FollowState::BaseMode {
@@ -583,6 +613,10 @@ impl Admission {
             ));
         }
         match state.follow {
+            FollowState::FleetHold => Err(precondition_failed(format!(
+                "drive_states reports follow_state fleet_hold: {FLEET_HOLD_CAUSES}; send the goal \
+                 again once the base follows"
+            ))),
             FollowState::RobotStop => Err(precondition_failed(format!(
                 "drive_states reports follow_state robot_stop, a robot stop that holds the base: \
                  {}",
@@ -654,7 +688,7 @@ impl Admission {
             let start = start.map(on_the_floor).transpose().map_err(navigation)?;
             let every: Vec<(PoseName, PlanarPose)> =
                 goals.poses().iter().copied().chain(start).collect();
-            let run = self.map_run(&every, sent)?;
+            let run = self.map_run(&every, sent, &send_outside_map(&every))?;
             return Ok(PlacedPoses::of(goals, start, RunFrame::Map(run)));
         }
         let odom = odometry_frame();
@@ -827,6 +861,33 @@ impl Admission {
         })
     }
 
+    /// A get_grid, checked as base_navigation states: the read of describe_base
+    /// waited for as a goal waits for it; for the map frame, the checks of a
+    /// navigation in map ([`map_admission`]) with no pose; for any other frame,
+    /// the frame placed in odom by the robot's tree at the latest time,
+    /// refused with the lookup's kind.
+    pub fn get_grid(&self, frame: Option<&str>) -> Result<GridRequest, TargetFailure> {
+        let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
+        let (base, _) = self.base_read().map_err(navigation)?;
+        let frame = self.placer.frame_of(frame);
+        let run = if frame == MAP_FRAME {
+            RunFrame::Map(self.map_run(&[], Sent::Request, GRID_OUTSIDE_MAP)?)
+        } else {
+            let origin = Pose::parse([0.0; 3], [0.0, 0.0, 0.0, 1.0])
+                .and_then(|origin| Stamped::parse(frame, None, origin))
+                .map_err(|e| navigation(rejected(format!("frame {frame:?}: {e}"))))?;
+            self.placer
+                .place_in_now(&origin, &odometry_frame())
+                .map_err(|e| Unplaced::of(format!("frame {frame:?}"), &e))?;
+            RunFrame::Odometry
+        };
+        Ok(GridRequest {
+            frame: run,
+            base,
+            at: self.newest_drive_states(),
+        })
+    }
+
     /// A spin goal, checked in base_navigation's order.
     pub fn spin(&self, data: &spin::GoalRequestData) -> Result<(SpinRequest, Admitted), Failure> {
         let (base, _) = self.base(Sent::Goal)?;
@@ -958,6 +1019,7 @@ mod tests {
         None,
         BaseSilence,
         BaseMode,
+        Fleet,
         RobotStop,
     }
 
@@ -987,6 +1049,7 @@ mod tests {
             (c.silent_sensor, K::ResourceUnavailable),
             (c.hold == Hold::BaseMode, K::PreconditionFailed),
             (c.parts_outside, K::PreconditionFailed),
+            (c.hold == Hold::Fleet, K::PreconditionFailed),
             (c.hold == Hold::RobotStop, K::PreconditionFailed),
         ]
         .into_iter()
@@ -1034,6 +1097,7 @@ mod tests {
             Hold::None => FollowState::Following,
             Hold::BaseSilence => FollowState::BaseSilence,
             Hold::BaseMode => FollowState::BaseMode,
+            Hold::Fleet => FollowState::FleetHold,
             Hold::RobotStop => FollowState::RobotStop,
         };
         if c.hold == Hold::BaseMode {
@@ -1116,11 +1180,12 @@ mod tests {
     #[hegel::test]
     fn a_goal_with_several_causes_gets_the_kind_of_the_earliest(tc: TestCase) {
         let draw = || tc.draw(gs::booleans());
-        let index: usize = tc.draw(gs::integers().min_value(0).max_value(3));
+        let index: usize = tc.draw(gs::integers().min_value(0).max_value(4));
         let hold = [
             Hold::None,
             Hold::BaseSilence,
             Hold::BaseMode,
+            Hold::Fleet,
             Hold::RobotStop,
         ][index];
         let causes = Causes {
@@ -1192,6 +1257,18 @@ mod tests {
             None,
         );
         assert!(stop.ends_with(&after_a_hold(Sent::Goal)), "{stop}");
+        let fleet = message(
+            Causes {
+                hold: Hold::Fleet,
+                ..no_cause
+            },
+            None,
+        );
+        assert!(
+            fleet.contains(FLEET_HOLD_CAUSES)
+                && fleet.ends_with("send the goal again once the base follows"),
+            "{fleet}"
+        );
         let silence = message(
             Causes {
                 hold: Hold::BaseSilence,
@@ -1305,7 +1382,7 @@ mod tests {
             localized: c.localized,
         };
         let target = [(PoseName::Target, PlanarPose::new(x, y, 0.0).unwrap())];
-        let admitted = map_admission(&target, &state, Sent::Goal);
+        let admitted = map_admission(&target, &state, Sent::Goal, &send_outside_map(&target));
         let refused = admitted
             .as_ref()
             .err()
@@ -1366,7 +1443,8 @@ mod tests {
             .enumerate()
             .map(|(place, &(x, y))| (PoseName::Pose(place), PlanarPose::new(x, y, 0.0).unwrap()))
             .collect::<Vec<_>>();
-        let refused = map_admission(&poses, &state, Sent::Goal).expect_err("a refusal");
+        let refused = map_admission(&poses, &state, Sent::Goal, &send_outside_map(&poses))
+            .expect_err("a refusal");
         assert_eq!(refused.kind, NavigationKind::Goal(FailureKind::Rejected));
         assert_eq!(
             refused.message,
@@ -1388,9 +1466,9 @@ mod tests {
         for (name, noun) in [(PoseName::Target, "target"), (PoseName::Pose(0), "poses")] {
             let poses = [(name, pose)];
             let what_to_send = format!("send the {noun} in odom or the robot frame");
-            let vacant = no_room_map(noun_of_all(&poses)).message;
+            let vacant = no_room_map(&send_outside_map(&poses)).message;
             assert!(vacant.ends_with(&what_to_send), "{vacant}");
-            let unmapped = on_the_map(&poses, &no_extent)
+            let unmapped = on_the_map(&poses, &no_extent, &send_outside_map(&poses))
                 .expect_err("a refusal")
                 .message;
             assert!(unmapped.ends_with(&what_to_send), "{unmapped}");
@@ -1696,6 +1774,10 @@ mod tests {
         let holds = [
             Causes {
                 hold: Hold::BaseMode,
+                ..NO_CAUSE
+            },
+            Causes {
+                hold: Hold::Fleet,
                 ..NO_CAUSE
             },
             Causes {

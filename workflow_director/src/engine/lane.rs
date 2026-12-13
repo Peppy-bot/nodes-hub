@@ -23,8 +23,8 @@ use workflow_documents::workflow::{Call, Policy, SafeCall, Step, StepKind};
 use workflow_documents::{EventKind, Located, Name, RobotName};
 
 use super::failure::{
-    ATTEMPT_FAILED, Cause, Class, DirectorKind, Failure, LEADER_STREAMING, PRECONDITION_FAILED,
-    RESOURCE_UNAVAILABLE, TIMEOUT,
+    ATTEMPT_FAILED, Cause, Class, DirectorKind, Failure, HALTED_KIND, LEADER_STREAMING,
+    PRECONDITION_FAILED, RESOURCE_UNAVAILABLE, TIMEOUT,
 };
 use super::hold::{BranchCommand, Hold, Met};
 use super::host::{CallEnd, Feedback, Host};
@@ -266,7 +266,8 @@ impl<'a, H: Host> Lane<'a, H> {
             }
             match self.clock.run_time_of(lane_at) {
                 Some(run_at) => tokio::select! {
-                    _ = self.ctx.host.until(run_at) => {}
+                    biased;
+                    _ = self.ctx.host.until(self.role.as_str(), run_at) => {}
                     _ = changes.changed() => {}
                 },
                 None => {
@@ -509,6 +510,7 @@ impl<'a, H: Host> Lane<'a, H> {
                     (None, None) => u64::MAX,
                 };
                 tokio::select! {
+                    biased;
                     end = &mut work => break end,
                     _ = self.lane_until(wake), if wake != u64::MAX => {}
                 }
@@ -1072,9 +1074,10 @@ impl<'a, H: Host> Lane<'a, H> {
 
     /// Sends a bound call until it ends, again every second of run time
     /// while a leader's stream refuses it, so a call of the safe state of a
-    /// park, whose lane time stands, goes again too. The call of the step
-    /// `step` gives its reports (`StepReports`); a call of the safe state
-    /// gives none.
+    /// park, whose lane time stands, goes again too. A refusal `halted`, and
+    /// a goal that another client cancelled while the stack is halted, stop
+    /// the run halted. The call of the step `step` gives its reports
+    /// (`StepReports`); a call of the safe state gives none.
     async fn send(
         &self,
         bound: &BoundCall,
@@ -1099,6 +1102,7 @@ impl<'a, H: Host> Lane<'a, H> {
             }
             let end = match bound.target.kind {
                 MemberKind::Service => tokio::select! {
+                    biased;
                     end = self.ctx.host.call(&bound.target, request.clone(), cancel.clone(), None) => end,
                     _ = cancel.cancelled() => return Err(StepEnd::Cancelled),
                 },
@@ -1116,9 +1120,13 @@ impl<'a, H: Host> Lane<'a, H> {
                 CallEnd::Refused(f) | CallEnd::Failed(f) if f.kind == LEADER_STREAMING => {
                     let again = self.ctx.host.now() + LEADER_RETRY_NS;
                     tokio::select! {
-                        () = self.ctx.host.until(again) => {}
+                        biased;
+                        () = self.ctx.host.until(self.role.as_str(), again) => {}
                         _ = cancel.cancelled() => return Err(StepEnd::Cancelled),
                     }
+                }
+                CallEnd::Refused(f) | CallEnd::Failed(f) if f.kind == HALTED_KIND => {
+                    return Err(StepEnd::Stopped(self.ctx.stop_for_the_halt()));
                 }
                 CallEnd::Refused(f) | CallEnd::Failed(f) => return Err(StepEnd::Failed(f)),
                 CallEnd::Cancelled { asked: true, .. } => return Err(StepEnd::Cancelled),
@@ -1126,6 +1134,9 @@ impl<'a, H: Host> Lane<'a, H> {
                     asked: false,
                     reason,
                 } => {
+                    if let Some(stop) = self.ctx.halt_of_a_cancel(&bound.target).await {
+                        return Err(StepEnd::Stopped(stop));
+                    }
                     return Err(StepEnd::Failed(Failure::of(
                         DirectorKind::Stopped,
                         format!("another client stopped the goal: {reason}"),
@@ -1273,6 +1284,7 @@ impl<'a, H: Host> Lane<'a, H> {
             return self.holds(invariant, scope, cancel).await;
         };
         tokio::select! {
+            biased;
             held = self.holds(invariant, scope, cancel) => held,
             () = self.lane_until(deadline) => Err(timed_out(&step.id)),
         }
@@ -1490,8 +1502,9 @@ impl<'a, H: Host> Lane<'a, H> {
             let sent = self.send(bound, &literals, &cancel, None);
             tokio::pin!(sent);
             let interrupted = tokio::select! {
+                biased;
                 end = &mut sent => Err(end),
-                () = self.ctx.host.until(deadline) => Ok(timed_out(&call.id)),
+                () = self.ctx.host.until(self.role.as_str(), deadline) => Ok(timed_out(&call.id)),
                 stop = self.ctx.until_cut_off() => Ok(StepEnd::Stopped(stop)),
             };
             let end = match interrupted {

@@ -8,13 +8,17 @@ use std::time::Duration;
 
 use control_core::geometry::Pose;
 use control_core::sync::{lock_ignoring_poison, wait_for};
-use mapping_core::{InitialPose, MapPose};
+use mapping_core::{InitialPose, MapPose, OccupancyGrid};
 use tokio::sync::mpsc;
 
 use crate::geometry::on_floor;
 use crate::inputs::{BaseFacts, FactsRead, Inputs, Mount};
 use crate::messages::duration_ns;
-use crate::rooms::state::{MapGrid, MapState, OdometryNow, Refusal, RoomState, SavedMap};
+use crate::rooms::state::{
+    GridChange, MapGrid, MapState, OdometryNow, Refusal, RoomState, SavedMap, ZoneChange,
+};
+use crate::rooms::zones::RequestedZone;
+use navigation_core::zones::Zone;
 
 /// How long (ns) after the newest base_states arrived the base still counts as heard,
 /// as room_map's members name it: 0.5 s.
@@ -39,8 +43,8 @@ pub struct Members {
     room: Arc<Mutex<RoomState>>,
     inputs: Arc<Inputs>,
     source_timeout: Duration,
-    /// Takes the loaded map's grid at each load_map, start_mapping and finish_mapping,
-    /// which map_grids publishes at once.
+    /// Takes the loaded map's grid at each load_map, start_mapping and finish_mapping, and
+    /// at each change of its zones, which map_grids publishes at once.
     grids: mpsc::UnboundedSender<MapGrid>,
 }
 
@@ -59,14 +63,15 @@ impl Members {
         }
     }
 
-    /// Hands map_grids the loaded map's grid, drawn while the member that changed the map
-    /// still holds `room`, so grids of the loaded map go out in the order of its changes.
-    fn hand_over_grid(&self, room: &RoomState) {
+    /// Hands map_grids the loaded map's grid and zones, drawn while the member that changed
+    /// the map still holds `room`, so grids of the loaded map go out in the order of its
+    /// changes; `change` names what changed.
+    fn hand_over_grid(&self, room: &RoomState, change: GridChange) {
         let Some(grid) = room.map_grid() else {
             return;
         };
         // A send fails only once the grid's publisher has ended, which stops the node.
-        let _ = self.grids.send(grid);
+        let _ = self.grids.send(MapGrid { change, ..grid });
     }
 
     /// The room, waited for off the runtime's threads while the worker takes a scan.
@@ -89,14 +94,14 @@ impl Members {
         let now = self.odometry_now()?;
         self.lidar_heard()?;
         room.start_mapping(name, now);
-        self.hand_over_grid(&room);
+        self.hand_over_grid(&room, GridChange::Grid);
         Ok(())
     }
 
     pub fn finish_mapping(&self) -> Result<SavedMap, Refusal> {
         let mut room = self.room();
         let finished = room.finish_mapping()?;
-        self.hand_over_grid(&room);
+        self.hand_over_grid(&room, GridChange::Grid);
         Ok(finished)
     }
 
@@ -113,8 +118,63 @@ impl Members {
         let name = RoomState::name_of(map_name)?;
         let mut room = self.room();
         let loaded = room.load_map(&name)?;
-        self.hand_over_grid(&room);
+        self.hand_over_grid(&room, GridChange::Grid);
         Ok(loaded)
+    }
+
+    pub fn get_map(&self, map_name: &str) -> Result<OccupancyGrid, Refusal> {
+        let name = RoomState::name_of(map_name)?;
+        self.room().get_map(&name)
+    }
+
+    pub fn get_zones(&self, map_name: &str) -> Result<Vec<Zone>, Refusal> {
+        let name = RoomState::name_of(map_name)?;
+        self.room().get_zones(&name)
+    }
+
+    /// add_zones: the zones it takes are saved, and map_grids carries them when the map is
+    /// loaded, before the call's error reply for the zones it refused.
+    pub fn add_zones(&self, map_name: &str, requested: &[RequestedZone]) -> Result<(), Refusal> {
+        let name = RoomState::name_of(map_name)?;
+        if let Some(outside) = requested.iter().find(|zone| zone.frame != MAP_FRAME) {
+            return Err(Refusal::Rejected(format!(
+                "the outline of {} is in {:?}: give every zone's outline in {MAP_FRAME:?}, the \
+                 map frame of its map; add_zones changed no zone",
+                outside.place, outside.frame
+            )));
+        }
+        let mut room = self.room();
+        let change = room.add_zones(&name, requested)?;
+        self.hand_over_changed_zones(&room, &change);
+        change.refusal.map_or(Ok(()), Err)
+    }
+
+    /// remove_zones: the zones of the names the map holds are removed, and map_grids carries
+    /// the zones left when the map is loaded, before the call's error reply for the names it
+    /// holds no zone of.
+    pub fn remove_zones(&self, map_name: &str, names: &[String]) -> Result<(), Refusal> {
+        let name = RoomState::name_of(map_name)?;
+        let mut room = self.room();
+        let change = room.remove_zones(&name, names)?;
+        self.hand_over_changed_zones(&room, &change);
+        change.refusal.map_or(Ok(()), Err)
+    }
+
+    /// clear_zones: every zone of the map is removed, and map_grids carries the loaded
+    /// map's zones when they were not none.
+    pub fn clear_zones(&self, map_name: &str) -> Result<(), Refusal> {
+        let name = RoomState::name_of(map_name)?;
+        let mut room = self.room();
+        let change = room.clear_zones(&name)?;
+        self.hand_over_changed_zones(&room, &change);
+        change.refusal.map_or(Ok(()), Err)
+    }
+
+    /// Hands map_grids the loaded map's zones when `change` changed them.
+    fn hand_over_changed_zones(&self, room: &RoomState, change: &ZoneChange) {
+        if change.changed_loaded {
+            self.hand_over_grid(room, GridChange::Zones);
+        }
     }
 
     /// set_initial_pose: the matched pose once the first scan after the call answers it.

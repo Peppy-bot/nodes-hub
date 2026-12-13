@@ -171,10 +171,6 @@ def state_text(state: RobotState) -> str:
             return "not in the fleet listing"
 
 
-def halted_text(halted_by: str) -> str:
-    return f"the stack is halted by {halted_by} until peppy fleet clear-halt"
-
-
 @dataclass(frozen=True)
 class Starting:
     """The goals are starting, or starting again, and no listing came yet."""

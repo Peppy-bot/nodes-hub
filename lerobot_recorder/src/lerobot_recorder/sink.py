@@ -32,6 +32,11 @@ _STATE_KEY = "observation.state"
 _ACTION_KEY = "action"
 _VELOCITIES_KEY = "observation.velocities"
 _EFFORTS_KEY = "observation.efforts"
+# The dataset's video decoder. The recorder decodes no video, and PyAV reads
+# with the FFmpeg libraries its wheel bundles, the ones that encode the
+# videos. Left unset, create() and resume() probe torchcodec, which needs
+# the system's FFmpeg libraries, and log a warning on a host without them.
+_DECODE_BACKEND = "pyav"
 
 
 def _image_key(name: str) -> str:
@@ -309,6 +314,7 @@ class Sink:
                 # last chunk rotation; the videos survive.
                 metadata_buffer_size=1,
                 streaming_encoding=self._streaming_encoding,
+                video_backend=_DECODE_BACKEND,
             )
 
         self._dataset = await asyncio.to_thread(_create)
@@ -352,6 +358,7 @@ class Sink:
                 # staged-PNG path, so omitting this would silently make a
                 # resumed session slower than the one it continues.
                 streaming_encoding=self._streaming_encoding,
+                video_backend=_DECODE_BACKEND,
             )
             # resume() exposes no metadata_buffer_size knob and defaults to
             # buffering 10 episodes; create() flushes per save so info.json

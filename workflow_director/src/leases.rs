@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use control_core::robot_leases::{LeaseEventKind, MoveRefusalKind};
 use peppygen::NodeRunner;
 use peppygen::consumed_actions::fleet::lease;
 use peppygen::consumed_services::fleet::{check_move, close, open, release, take};
@@ -13,28 +14,6 @@ use tokio::sync::broadcast;
 use crate::Fault;
 use crate::engine::failure::RESOURCE_UNAVAILABLE;
 use crate::fleet::DAEMON_TIMEOUT;
-
-/// What an event of the lease goal tells: an offer to the director and its
-/// end, and the end or the give-back of a lease of the director.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LeaseEventKind {
-    Offer,
-    OfferEnd,
-    LeaseEnd,
-    LeaseBack,
-}
-
-impl LeaseEventKind {
-    fn parse(event: &str) -> Option<LeaseEventKind> {
-        match event {
-            "offer" => Some(LeaseEventKind::Offer),
-            "offer_end" => Some(LeaseEventKind::OfferEnd),
-            "lease_end" => Some(LeaseEventKind::LeaseEnd),
-            "lease_back" => Some(LeaseEventKind::LeaseBack),
-            _ => None,
-        }
-    }
-}
 
 /// An event of the lease goal, of `robot`, with its cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,9 +31,6 @@ pub struct Refused {
     pub halted: bool,
     pub message: String,
 }
-
-/// The kind of failure the daemon gives while the stack is halted.
-const HALTED: &str = "halted";
 
 /// The lease holder of the director.
 pub struct Leases {
@@ -87,12 +63,12 @@ impl Leases {
         });
         tokio::spawn(async move {
             while let Ok(feedback) = goal.on_next_feedback_message().await {
-                let Some(kind) = LeaseEventKind::parse(&feedback.event) else {
-                    tracing::warn!(
-                        "the lease goal gave the event `{}`, which the director does not know",
-                        feedback.event
-                    );
-                    continue;
+                let kind = match LeaseEventKind::parse(&feedback.event) {
+                    Ok(kind) => kind,
+                    Err(unknown) => {
+                        tracing::warn!("the lease goal of the director: {unknown}");
+                        continue;
+                    }
                 };
                 let _ = events.send(LeaseEvent {
                     kind,
@@ -175,17 +151,64 @@ impl Leases {
 
     /// Asks the daemon whether the director may call a member with the mark
     /// moves_robot on `instance`: `Ok(None)` when it may, else the kind and
-    /// the message of the refusal.
+    /// the message of the refusal; an error when the daemon does not answer
+    /// or names a refusal kind robot_leases does not declare.
     pub async fn check_move(&self, instance: &str) -> Result<Option<Refused>, String> {
         let daemon = check_move::bound_producer(&self.runner);
         let request = check_move::Request::new(Some(instance.to_owned()), None);
         let response = check_move::poll(&self.runner, daemon, DAEMON_TIMEOUT, request)
             .await
             .map_err(|error| error.to_string())?;
-        Ok(response.data.refusal.map(|refusal| Refused {
-            halted: refusal.failure_kind == HALTED,
-            kind: refusal.failure_kind,
-            message: refusal.message,
-        }))
+        response.data.refusal.map(move_refused).transpose()
+    }
+}
+
+/// The refusal a `check_move` answer gives, its kind parsed: the halt when
+/// that kind is halted; an error names a kind robot_leases does not declare.
+fn move_refused(refusal: check_move::ResponseDataRefusal) -> Result<Refused, String> {
+    let kind =
+        MoveRefusalKind::parse(&refusal.failure_kind).map_err(|unknown| unknown.to_string())?;
+    Ok(Refused {
+        kind: kind.as_str().to_owned(),
+        halted: kind == MoveRefusalKind::Halted,
+        message: refusal.message,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(kind: &str) -> check_move::ResponseDataRefusal {
+        check_move::ResponseDataRefusal {
+            failure_kind: kind.to_owned(),
+            message: "the daemon's reason".to_owned(),
+        }
+    }
+
+    // A check_move refusal is the halt by its kind alone, and a kind
+    // robot_leases does not declare is an answer that does not read.
+    #[test]
+    fn a_move_refusal_is_the_halt_when_its_kind_is_halted() {
+        assert_eq!(
+            move_refused(refusal("halted")),
+            Ok(Refused {
+                kind: "halted".to_owned(),
+                halted: true,
+                message: "the daemon's reason".to_owned(),
+            })
+        );
+        for kind in ["leased", "not_leased"] {
+            let refused = move_refused(refusal(kind)).expect("a declared kind");
+            assert_eq!((refused.kind.as_str(), refused.halted), (kind, false));
+        }
+        assert_eq!(
+            move_refused(refusal("rejected")),
+            Err(
+                "check_move refusal kind 'rejected' is none of robot_leases': halted, leased, \
+                 not_leased"
+                    .to_owned()
+            )
+        );
     }
 }

@@ -16,8 +16,8 @@
 //! the goal by the earliest in [`Cause`]'s order ([`first_ending`]),
 //! base_navigation's: the caller's cancel, cancelled with the result where
 //! the newest drive_states placed the robot frame; a follow_state other than
-//! following, robot_stop and follower_goal cancelling it with the result
-//! where drive_states first reported it, base_mode `attempt_failed`,
+//! following, fleet_hold, robot_stop and follower_goal cancelling it with the
+//! result where drive_states first reported it, base_mode `attempt_failed`,
 //! base_silence `resource_unavailable`; the odometry starting over,
 //! `resource_unavailable`; more than 0.5 s with no drive_states,
 //! `resource_unavailable`; a silent sensor, `resource_unavailable`;
@@ -55,14 +55,16 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use control_core::drive_link::{FollowState, LEADER_STREAM};
+use control_core::drive_link::{FLEET_HOLD_CAUSES, FollowState, LEADER_STREAM};
 use control_core::node_clock::wire_from_ns;
 use control_core::planar_pose::PlanarPose;
+use control_core::release_burst::ReleaseBurst;
 use control_core::robot_tree;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::quaternion_of_yaw;
+use navigation_core::filters::keepout::KeepoutParams;
 use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
 use navigation_core::obstacles::ObstacleLayer;
@@ -77,6 +79,7 @@ use tracing::{error, info, warn};
 use crate::admission::{Admitted, Shared};
 use crate::base::Base;
 use crate::clock;
+use crate::config::ZoneSettings;
 use crate::drive::{
     BasePose, FollowGoal, Navigation, NavigationGoal, NavigationInputs, Route, RouteFeedback,
     RouteStep, RunFrame,
@@ -93,14 +96,7 @@ use crate::moves::{Move, MoveFeedback, MoveInputs, MoveStep};
 use crate::planning::{MapLayers, PlanGrid, PlanSource, Planning, Sent};
 use crate::recovery::{Direction, SpinRequest, StraightRequest};
 use crate::room_map::{MapPlacement, MapRun};
-
-/// How long (ns) the release burst streams zero velocity at least:
-/// base_navigation's 0.25 s.
-const BURST_NS: i64 = 250_000_000;
-
-/// How many zero setpoints the release burst streams at least, so that one
-/// lost setpoint cannot lose the stop.
-const BURST_SETPOINTS: u32 = 3;
+use crate::zones::{RunZones, StepZones, ZoneInputs};
 
 /// A goal the action handlers admitted, with its context.
 pub enum AcceptedGoal {
@@ -407,10 +403,9 @@ fn shared_endings(
 }
 
 /// The ending that a follow_state other than following in `at` gives the
-/// goal in flight: robot_stop and follower_goal
-/// cancel it, its result where drive_states first reported the hold;
-/// base_mode fails it with `attempt_failed` and base_silence with
-/// `resource_unavailable`.
+/// goal in flight: fleet_hold, robot_stop and follower_goal cancel it, its
+/// result where drive_states first reported the hold; base_mode fails it with
+/// `attempt_failed` and base_silence with `resource_unavailable`.
 fn hold_ending(at: &Received) -> Option<Ending<FailureKind>> {
     let state = at.state;
     let first_report = Located::of(&at.left_following.unwrap_or(state));
@@ -420,6 +415,9 @@ fn hold_ending(at: &Received) -> Option<Ending<FailureKind>> {
     );
     let finish = match state.follow {
         FollowState::Following => return None,
+        FollowState::FleetHold => {
+            Finish::Cancelled(format!("{reported}: {FLEET_HOLD_CAUSES}"), first_report)
+        }
         FollowState::RobotStop => Finish::Cancelled(
             format!("{reported}: a robot stop holds the base"),
             first_report,
@@ -487,35 +485,15 @@ where
     }
 }
 
-/// The release burst after a goal's end: zero velocity at each step
-/// until it has streamed [`BURST_SETPOINTS`] setpoints and [`BURST_NS`] have
-/// passed since that ending, the count checked after each send.
-#[derive(Clone, Copy)]
-struct ReleaseBurst {
-    since_ns: i64,
-    sent: u32,
-}
-
-impl ReleaseBurst {
-    fn new(since_ns: i64) -> Self {
-        Self { since_ns, sent: 0 }
-    }
-
-    /// The burst after it streams one zero setpoint at `now_ns`: none once
-    /// that setpoint completes it.
-    fn after_send(self, now_ns: i64) -> Option<Self> {
-        let sent = self.sent + 1;
-        let done = sent >= BURST_SETPOINTS && now_ns - self.since_ns >= BURST_NS;
-        (!done).then_some(Self { sent, ..self })
-    }
-}
-
 /// The navigator's stream on drive_link: when its newest setpoint went out
-/// (ns on the node's clock), and the release burst while one runs.
+/// (ns on the node's clock), and the release burst after a goal's end while
+/// one runs: zero velocity at each step, from that ending, for
+/// base_navigation's 0.25 s and at least 3 setpoints (control_core's
+/// `release_burst`).
 #[derive(Default)]
 struct SetpointStream {
     newest_setpoint_ns: Option<i64>,
-    burst: Option<ReleaseBurst>,
+    burst: Option<ReleaseBurst<i64>>,
 }
 
 impl SetpointStream {
@@ -533,7 +511,7 @@ impl SetpointStream {
     fn goal_ended(&mut self, now_ns: i64, follow: Option<FollowState>) {
         self.burst = self
             .bursts_at(now_ns, follow)
-            .then(|| ReleaseBurst::new(now_ns));
+            .then(|| ReleaseBurst::starting_at(now_ns));
     }
 
     /// Whether a release burst runs.
@@ -589,11 +567,39 @@ enum RouteContext {
     FollowPath(Box<follow_path::GoalContext>),
 }
 
+/// The frame a route runs in: odom, or map with the run it is admitted on and
+/// the zones it holds.
+enum RouteFrame {
+    Odometry,
+    Map { run: MapRun, zones: Box<RunZones> },
+}
+
+impl RouteFrame {
+    /// The route frame of `frame`, a route in map holding zones of `settings`.
+    fn of(frame: RunFrame, settings: ZoneSettings) -> Self {
+        match frame {
+            RunFrame::Odometry => Self::Odometry,
+            RunFrame::Map(run) => Self::Map {
+                run,
+                zones: Box::new(RunZones::new(settings.keepout, settings.lookahead)),
+            },
+        }
+    }
+
+    /// The run of a route in map and its zones; none in odom.
+    fn parts(&mut self) -> (Option<&MapRun>, Option<&mut RunZones>) {
+        match self {
+            Self::Odometry => (None, None),
+            Self::Map { run, zones } => (Some(run), Some(zones)),
+        }
+    }
+}
+
 /// What a goal in flight runs, with its action's context.
 enum Motion {
     Route {
         route: Route,
-        frame: RunFrame,
+        frame: RouteFrame,
         ctx: RouteContext,
     },
     Move {
@@ -850,16 +856,17 @@ pub(crate) enum RunPlacement<'r> {
     },
 }
 
-/// Where `frame`, the frame of a goal or a request whose odometry started at
-/// `odometry_start`, stands at `now_ns`; or, for one in map that room_map's
-/// loaded map does not place, its failure with not_localized.
+/// Where the frame of a goal or a request whose odometry started at
+/// `odometry_start` stands at `now_ns`: odom with no `run`, and map for one
+/// that runs in map on `run`; or, for one in map that room_map's loaded map
+/// does not place, its failure with not_localized.
 pub(crate) fn placement<'r>(
     shared: &Shared,
-    frame: &'r RunFrame,
+    run: Option<&'r MapRun>,
     odometry_start: SystemTime,
     now_ns: i64,
 ) -> Result<RunPlacement<'r>, NavigationFailure> {
-    let RunFrame::Map(run) = frame else {
+    let Some(run) = run else {
         return Ok(RunPlacement::Odometry);
     };
     let source_timeout_ns = shared.config.stop.source_timeout_ns();
@@ -901,23 +908,70 @@ impl RunPlacement<'_> {
     /// The grid a plan in the run's frame runs on, read from `source`: the
     /// grid of the floor's occupancy for a plan in odom; for one in map, its
     /// map's layers, the grid of the floor's obstacles projected onto the
-    /// map's lattice, inflated by `inflation`. Or why no grid is built.
+    /// map's lattice, inflated by `inflation`, with the map's zones under
+    /// `keepout`'s override, the robot frame at `robot_in_odom` in odom. Or why
+    /// no grid is built.
     pub(crate) fn plan_grid(
         &self,
         source: &impl PlanSource,
         inflation: &Inflation,
+        keepout: KeepoutParams,
+        robot_in_odom: PlanarPose,
     ) -> Result<PlanGrid, String> {
         let Self::Map { run, placed } = self else {
             return Ok(PlanGrid::Floor(source.floor()?));
         };
         let lattice = run.plan_lattice(placed.grid.as_deref())?;
         let obstacles = source.obstacles_on(placed.map_from_odom, lattice.geometry)?;
+        let robot_in_map = placed
+            .map_from_odom
+            .compose(robot_in_odom)
+            .map_err(|e| format!("the base in map: {e}"))?;
         Ok(PlanGrid::Map(Box::new(MapLayers {
             lattice,
             map: placed.grid.clone(),
             obstacles,
             inflation: inflation.clone(),
+            zones: Arc::clone(&placed.zones),
+            keepout,
+            robot_in_map: [robot_in_map.x(), robot_in_map.y()],
         })))
+    }
+
+    /// The zones a step of a goal that runs here reads, with `floor`, the
+    /// grid of the floor, the robot frame at `state` in odom, the measured
+    /// speed `speed_m_s`, and `zones`, the goal's own, which a goal in map
+    /// holds and one in odom does not: for a goal in map, the grid of the floor
+    /// with the loaded map's keepout cells written in and what it reads of the
+    /// zones; for one in odom, `floor` and no zone.
+    fn zones_at(
+        &self,
+        zones: Option<&mut RunZones>,
+        floor: &Arc<CostGrid>,
+        state: &DriveState,
+        speed_m_s: f64,
+    ) -> Result<(Arc<CostGrid>, Option<StepZones>), Failure> {
+        let (run, placed, zones) = match (self, zones) {
+            (Self::Odometry, None) => return Ok((Arc::clone(floor), None)),
+            (Self::Map { run, placed }, Some(zones)) => (run, placed, zones),
+            (Self::Odometry, Some(_)) | (Self::Map { .. }, None) => {
+                unreachable!("a route in map holds its zones and is placed in map")
+            }
+        };
+        let failure = |why: String| Failure::new(FailureKind::AttemptFailed, why);
+        let lattice = run.plan_lattice(placed.grid.as_deref()).map_err(failure)?;
+        let (grid, step) = zones
+            .step(&ZoneInputs {
+                floor,
+                map_from_odom: placed.map_from_odom,
+                lattice: lattice.geometry,
+                zones: &placed.zones,
+                generation: placed.zone_generation,
+                robot_in_odom: state.pose,
+                speed_m_s,
+            })
+            .map_err(failure)?;
+        Ok((grid, Some(step)))
     }
 }
 
@@ -1041,7 +1095,7 @@ impl Navigator {
                 );
                 let route = Motion::Route {
                     route: Route::Path(Box::new(follow)),
-                    frame: request.frame,
+                    frame: RouteFrame::of(request.frame, self.shared.config.zones),
                     ctx: RouteContext::FollowPath(ctx),
                 };
                 (route, results_in)
@@ -1190,7 +1244,7 @@ impl Navigator {
     /// The frame a goal's feedback and results give the robot frame's pose
     /// in, for a goal that runs in `frame` and starts at `now_ns`.
     fn results_in(&self, frame: &RunFrame, odometry_start: SystemTime, now_ns: i64) -> ResultFrame {
-        placement(&self.shared, frame, odometry_start, now_ns)
+        placement(&self.shared, frame.map_run(), odometry_start, now_ns)
             .map_or(ResultFrame::Odometry, |placement| placement.results_in())
     }
 
@@ -1214,7 +1268,7 @@ impl Navigator {
         );
         let route = Motion::Route {
             route: Route::Navigation(Box::new(navigation)),
-            frame: request.frame,
+            frame: RouteFrame::of(request.frame, self.shared.config.zones),
             ctx,
         };
         (route, results_in)
@@ -1287,10 +1341,11 @@ impl Navigator {
         let (motion, setpoint, results_in) = match motion {
             Motion::Route {
                 mut route,
-                frame,
+                mut frame,
                 ctx,
             } => {
-                let placement = match placement(&self.shared, &frame, odometry_start, now_ns) {
+                let (map_run, mut zones) = frame.parts();
+                let placement = match placement(&self.shared, map_run, odometry_start, now_ns) {
                     Ok(placement) => placement,
                     Err(not_localized) => {
                         let ending = unplaced(shared, not_localized);
@@ -1301,18 +1356,29 @@ impl Navigator {
                     }
                 };
                 let results_in = placement.results_in();
+                let plan = self.planning.finished();
+                let speed_m_s = lock_ignoring_poison(&self.shared.link).measured_speed_m_s();
                 let own = self
                     .step_grid()
-                    .and_then(|grid| Ok((grid, placement.base_pose(state.pose)?)))
-                    .map(|(grid, base_pose)| {
+                    .and_then(|grid| {
+                        let (floor, step_zones) = placement.zones_at(
+                            zones.as_deref_mut(),
+                            &grid.occupancy,
+                            &state,
+                            speed_m_s,
+                        )?;
+                        Ok((grid, floor, step_zones, placement.base_pose(state.pose)?))
+                    })
+                    .map(|(grid, floor, step_zones, base_pose)| {
                         let step = route.step(NavigationInputs {
                             now_ns,
                             base: base_pose,
                             velocity: state.velocity,
-                            grid: &grid.occupancy,
+                            grid: &floor,
                             footprint: &footprint,
                             read_since_clearing: grid.read_since_clearing,
-                            plan: self.planning.finished(),
+                            plan,
+                            zones: step_zones,
                         });
                         (step, grid.occupancy)
                     });
@@ -1326,6 +1392,9 @@ impl Navigator {
                         return GoalStep::Ended;
                     }
                 };
+                if let (Some(zones), Some(path)) = (zones, &step.new_path) {
+                    zones.take_path(path.poses().to_vec());
+                }
                 if step.clear_grid {
                     lock_ignoring_poison(&self.shared.grid).clear();
                 }
@@ -1334,7 +1403,12 @@ impl Navigator {
                         occupancy,
                         grid: &self.shared.grid,
                     };
-                    let grid = placement.plan_grid(&source, &base.inflation);
+                    let grid = placement.plan_grid(
+                        &source,
+                        &base.inflation,
+                        self.shared.config.zones.keepout,
+                        state.pose,
+                    );
                     match grid {
                         Ok(grid) => self.planning.start(request, grid, footprint.clone()),
                         Err(why) => self.planning.refuse(request, why),
@@ -1454,6 +1528,7 @@ mod tests {
     use crate::link::tests::state;
     use crate::sensors::tests::{camera_slot, sensors_of};
     use control_core::drive_link::WINDOW_NS;
+    use control_core::release_burst::BURST_NS;
 
     use crate::link::Link;
     use crate::lockstep::Lockstep;
@@ -1494,10 +1569,10 @@ mod tests {
     }
 
     // drive_states that report base_silence fail the goal with
-    // resource_unavailable, base_mode with attempt_failed, and robot_stop and
-    // follower_goal cancel it with the result where they were first reported;
-    // a cancel's result is where the newest drive_states placed the robot
-    // frame.
+    // resource_unavailable, base_mode with attempt_failed, and fleet_hold,
+    // robot_stop and follower_goal cancel it with the result where they were
+    // first reported; a cancel's result is where the newest drive_states placed
+    // the robot frame.
     #[test]
     fn each_follow_state_ends_the_goal_by_its_own_rule() {
         let ending = |follow, cancel| {
@@ -1519,7 +1594,14 @@ mod tests {
             failure_of(FollowState::BaseMode),
             Some(FailureKind::AttemptFailed)
         );
-        for follow in [FollowState::RobotStop, FollowState::FollowerGoal] {
+        for (follow, why) in [
+            (FollowState::FleetHold, FLEET_HOLD_CAUSES),
+            (FollowState::RobotStop, "a robot stop holds the base"),
+            (
+                FollowState::FollowerGoal,
+                "a goal of the base's node holds the base",
+            ),
+        ] {
             let Some(Ending {
                 cause: Cause::Hold,
                 finish: Finish::Cancelled(reason, located),
@@ -1527,7 +1609,13 @@ mod tests {
             else {
                 panic!("{follow:?} cancels");
             };
-            assert!(reason.contains(follow.as_str()), "{reason}");
+            assert_eq!(
+                reason,
+                format!(
+                    "drive_states reports follow_state {}: {why}",
+                    follow.as_str()
+                )
+            );
             assert_eq!(
                 (located.pose.x(), located.timestamp),
                 (2.0, stamp(9)),
@@ -1666,12 +1754,13 @@ mod tests {
         let draw = || tc.draw(gs::booleans());
         let follows = [
             FollowState::Following,
+            FollowState::FleetHold,
             FollowState::BaseMode,
             FollowState::BaseSilence,
             FollowState::RobotStop,
             FollowState::FollowerGoal,
         ];
-        let follow: usize = tc.draw(gs::integers().min_value(0).max_value(4));
+        let follow: usize = tc.draw(gs::integers().min_value(0).max_value(5));
         let own: usize = tc.draw(gs::integers().min_value(0).max_value(3));
         let met = Met {
             follow: follows[follow],

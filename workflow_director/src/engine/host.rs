@@ -61,19 +61,6 @@ pub enum Joining {
     Took(Result<Json, Failure>),
 }
 
-/// How a read that joined another reader's read in flight goes on, as the
-/// journal keeps it.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Join {
-    /// It waits for the answer of that read.
-    Waits,
-    /// It took the answer.
-    Took(Result<Json, Failure>),
-    /// The read it joined was dropped, and it reads itself.
-    ReadsItself,
-}
-
 /// The world as the engine of one run sees it. Every future a host gives
 /// can be dropped: the engine drops the call of a service it no longer
 /// waits for, and drops a timer it no longer needs.
@@ -84,8 +71,9 @@ pub trait Host: Send + Sync {
     /// Wall time, in nanoseconds.
     fn wall_now(&self) -> u64;
 
-    /// Resolves at the first instant of the run clock at or after `at`.
-    fn until(&self, at: u64) -> impl Future<Output = ()> + Send;
+    /// Resolves at the first instant of the run clock at or after `at`, for
+    /// a wait of `role`, the empty role for a wait of the run.
+    fn until(&self, role: &str, at: u64) -> impl Future<Output = ()> + Send;
 
     /// Sends a call and gives how it ended. A goal that `cancel` cancels
     /// gets its cancel, and the host waits for its end up to the cancel
@@ -111,9 +99,9 @@ pub trait Host: Send + Sync {
     /// How the read `nth` of the observation `name` in the run goes.
     fn joining(&self, name: &Name, nth: u64) -> impl Future<Output = Joining> + Send;
 
-    /// The read `nth` of the observation `name`, which joined another
-    /// reader's read in flight, goes on as `join` says.
-    fn joined(&self, name: &Name, nth: u64, join: &Join);
+    /// Whether `fleet.check_move` answers that the stack is halted for the
+    /// producer of `target`; a check that gets no answer reads as not halted.
+    fn stack_halted(&self, target: &Target) -> impl Future<Output = bool> + Send;
 
     /// Opens or closes the lease of a robot of the run for a take-over, or
     /// gives why the daemon did not.

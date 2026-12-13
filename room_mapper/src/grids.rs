@@ -1,10 +1,11 @@
-//! map_grids: the loaded map's grid, published at once when a map is loaded, mapping starts
-//! or mapping finishes, and while mapping runs at most once per grid period once the grid
-//! changes. Each carries the stamp of its map's load; a new map's grid before its first
-//! scan has no extent and no cell.
+//! map_grids: the loaded map's grid and zones, published at once when a map is loaded,
+//! mapping starts or mapping finishes, and while mapping runs at most once per grid period
+//! once the grid changes; and at once when the loaded map's zones change, with the grid and
+//! the timestamp of the message before. Each carries the stamp of its map's load; a new
+//! map's grid before its first scan has no extent and no cell.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use control_core::sync::lock_ignoring_poison;
 use mapping_core::OccupancyGrid;
@@ -14,9 +15,10 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::inputs::Inputs;
+use crate::messages::zone_records;
 use crate::messages::{duration_ns, extent_of, time_of};
 use crate::rooms::members::MAP_FRAME;
-use crate::rooms::state::{GridSource, MapGrid, RoomState};
+use crate::rooms::state::{GridChange, GridSource, MapGrid, RoomState};
 
 /// Runs the grid's publisher until the members' grids end: each grid a member hands over at
 /// a change of the loaded map, and while mapping runs, at most one each grid period once the
@@ -31,6 +33,7 @@ pub async fn run(
     let publisher = map_grids::declare_publisher(&runner).await?;
     let period_ns = duration_ns(period);
     let mut published: Option<GridSource> = None;
+    let mut stamped: Option<SystemTime> = None;
     loop {
         let next = inputs.clock.now_ns().saturating_add(period_ns);
         // A member's grid first: the period draws none while one waits.
@@ -57,7 +60,20 @@ pub async fn run(
             ),
             None => (None, 0, 0, Vec::new()),
         };
-        let timestamp = time_of(i64::try_from(inputs.clock.now_ns()).unwrap_or(i64::MAX));
+        let timestamp = match (grid.change, stamped) {
+            (GridChange::Zones, Some(before)) => before,
+            _ => time_of(i64::try_from(inputs.clock.now_ns()).unwrap_or(i64::MAX)),
+        };
+        stamped = Some(timestamp);
+        let (keepout_zones, speed_zones) = zone_records!(
+            &grid.zones,
+            map_grids::MessageKeepoutZonesItem,
+            map_grids::MessageKeepoutZonesItemPolygon,
+            map_grids::MessageKeepoutZonesItemPolygonPointsItem,
+            map_grids::MessageSpeedZonesItem,
+            map_grids::MessageSpeedZonesItemPolygon,
+            map_grids::MessageSpeedZonesItemPolygonPointsItem
+        );
         let message = map_grids::build_message(
             MAP_FRAME.to_string(),
             timestamp,
@@ -68,6 +84,8 @@ pub async fn run(
             columns,
             rows,
             cells,
+            keepout_zones,
+            speed_zones,
         );
         let sent = match message {
             Ok(payload) => publisher.publish(payload).await,
@@ -102,7 +120,7 @@ fn draw_building(
 
 /// The cells of `grid`, row by row from y_min, each row from x_min: 0 free, 100 occupied
 /// and 255 unknown, Nav2's map server's values for a trinary map, its -1 as 255.
-fn cells_of(grid: &OccupancyGrid) -> Vec<u8> {
+pub fn cells_of(grid: &OccupancyGrid) -> Vec<u8> {
     (0..grid.height())
         .flat_map(|y| (0..grid.width()).map(move |x| (x, y)))
         .map(|(x, y)| {

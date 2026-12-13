@@ -208,7 +208,15 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#0eb26e91b92cbbf19d146063b9a8b7f19d074765" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#5ae4e8f59354dcea007199b48e0cfed819a3b138" }
+
+[[package]]
+name = "control-core-py-testing"
+version = "0.1.0"
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py_testing#5ae4e8f59354dcea007199b48e0cfed819a3b138" }
+dependencies = [
+    { name = "control-core-py" },
+]
 
 [[package]]
 name = "eigenpy"
@@ -446,7 +454,7 @@ wheels = [
 [[package]]
 name = "path-timing-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=path_timing_py#0eb26e91b92cbbf19d146063b9a8b7f19d074765" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=path_timing_py#5ae4e8f59354dcea007199b48e0cfed819a3b138" }
 
 [[package]]
 name = "peppygen"
@@ -698,12 +706,12 @@ wheels = [
 [[package]]
 name = "robot-description-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=robot_description_py#0eb26e91b92cbbf19d146063b9a8b7f19d074765" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=robot_description_py#5ae4e8f59354dcea007199b48e0cfed819a3b138" }
 
 [[package]]
 name = "so101"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=so101#0eb26e91b92cbbf19d146063b9a8b7f19d074765" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=so101#5ae4e8f59354dcea007199b48e0cfed819a3b138" }
 dependencies = [
     { name = "control-core-py" },
 ]
@@ -725,6 +733,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "control-core-py-testing" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
@@ -743,6 +752,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "control-core-py-testing", git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py_testing" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
 ]
@@ -865,7 +875,7 @@ wheels = [
 [[package]]
 name = "workspace-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=workspace_core_py#0eb26e91b92cbbf19d146063b9a8b7f19d074765" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=workspace_core_py#5ae4e8f59354dcea007199b48e0cfed819a3b138" }
 
 [[package]]
 name = "zstandard"

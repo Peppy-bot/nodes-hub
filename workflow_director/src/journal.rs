@@ -46,12 +46,22 @@ pub const ALERT: &str = "alert";
 /// assumptions: `{ role, instance, locations }`.
 pub const LOCATIONS: &str = "locations";
 /// The answer of the daemon to an open or a close of a lease of the run:
-/// `{ robot, open, refusal }`.
+/// `{ robot, ask, open, refusal }`, for the ask `ask` for the lease of
+/// `robot`.
 pub const LEASE: &str = "lease";
 /// A step of a read of an observation that joined another reader's read in
-/// flight: `{ name, nth, join }`, where `join` waits, took its answer, or
-/// reads itself.
+/// flight, in a journal that keeps no order of its inputs:
+/// `{ name, nth, join }`, where `join` waits, took its answer, or reads
+/// itself.
 pub const SHARED: &str = "shared";
+/// The wake of a wait of the run: `{ role, wait, until }` for the wait
+/// `wait` of `role` for a run time, and `{ role, wait, message }` for a wait
+/// for the first message of a topic.
+pub const WAKE: &str = "wake";
+/// The answer of `fleet.check_move` for the producer of a goal of the run
+/// that another client cancelled: `{ role, ask, halted }`, for the halt
+/// check `ask` of `role`, with no answer when the engine dropped the check.
+pub const HALT_CHECK: &str = "halt_check";
 
 /// The journal store of the director.
 pub struct Journals {

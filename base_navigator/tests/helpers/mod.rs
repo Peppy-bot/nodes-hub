@@ -51,7 +51,6 @@
 //! stands still.
 
 pub mod lockstep;
-pub mod log;
 pub mod mock_base;
 pub mod room_map;
 pub mod scene;
@@ -85,7 +84,7 @@ use peppygen::fixtures::exposed_actions::base_navigation::{
     back_up, compute_path, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose,
     spin,
 };
-use peppygen::fixtures::exposed_services::base_navigation::clear_grid;
+use peppygen::fixtures::exposed_services::base_navigation::{clear_grid, get_grid};
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
 use peppygen::mock::deps::{base_state, cameras, geometry, lidars, sensor_mounts, transforms};
 use peppygen::mock::pairings::base;
@@ -96,8 +95,8 @@ use peppylib::testing::{HarnessClock, MockClock};
 use tokio::sync::Mutex;
 
 use self::lockstep::{Awaited, NodeLock, Reading, Stream};
-use self::log::logged_with;
 use control_core::drive_link::FollowState;
+use control_core::test_support::logged_with;
 use mock_base::{Limits, MockBase, Planar};
 use room_map::{FakeMap, FakeRoomMap, MAP_FRAME, RoomState};
 use scene::{DepthLens, LidarLens, Pose3, Scene, TurnedBox};
@@ -1827,7 +1826,8 @@ impl Rig {
     }
 
     /// Step until the node logged a message that holds each of `parts`:
-    /// a test reads the node's log from [`log::keep_the_log`] on.
+    /// a test reads the node's log from
+    /// [`keep_the_log`](control_core::test_support::keep_the_log) on.
     pub async fn until_logged(&mut self, parts: &[&str]) {
         for _ in 0..READY_STEPS {
             if !logged_with(parts).is_empty() {
@@ -2071,6 +2071,29 @@ impl Rig {
         let first = self.step().await;
         assert!(first.feedback.is_some(), "the fence spin turns");
         first.at_ns
+    }
+
+    /// get_grid's answer for `frame`, stepping the rig while the node has not
+    /// answered, as [`Rig::send_compute_stepping`] does: one for the map frame
+    /// waits first for the fake room_map's answer of get_map_state.
+    pub async fn get_grid(
+        &mut self,
+        frame: Option<&str>,
+    ) -> Result<get_grid::Response, get_grid::Failure> {
+        let request = get_grid::RequestData {
+            frame: frame.map(str::to_string),
+        };
+        let asked = get_grid::poll(&self.harness, &request, ANSWER_BUDGET);
+        let answer = self
+            .world
+            .answered_in_room(
+                &self.harness.clock,
+                "get_grid",
+                frame == Some(MAP_FRAME),
+                async { Ok(asked.await) },
+            )
+            .await;
+        answer.map_err(|error| get_grid::Failure::of(&error).expect("an error reply"))
     }
 
     pub async fn clear_grid(&self) {

@@ -71,7 +71,12 @@ def test_the_offer_says_what_to_type_while_nothing_is_paired():
     served = json.loads(asgi_request(app_over(FakeRobots()), "GET", ROBOT_PATH).body)
     assert served["robots"] == [] and served["chosen"] is None
     assert served["empty"] == NO_ROBOT_TEXT
-    assert "peppy stack join OPTION:NAME --with robot_commander=none" in NO_ROBOT_TEXT
+    assert NO_ROBOT_TEXT == (
+        "No robot is paired with the headset. To pair one, join an OpenArm or an"
+        " SO-101 with robot_commander=none, or a botshare base with"
+        " navigator=none, such as with peppy stack join openarm_sim:bravo --with"
+        " robot_commander=none."
+    )
 
 
 def test_the_offer_is_the_robots_as_they_stand_at_each_request():

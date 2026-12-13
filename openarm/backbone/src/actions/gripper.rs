@@ -2,8 +2,9 @@
 //! exposes. Mirrors the arm move admission exactly: validate the goal
 //! (gripper_name, finiteness, the [0, 1] opening range, a non-negative effort
 //! cap, a settle timeout from 0 to 60 s), refusing a value it does not take
-//! with `rejected`, refuse it while the gripper's follower delivers no fresh
-//! state or a leader streams the gripper, claim the arm's move slot, and
+//! with `rejected`, refuse it while robot_stop's fleet hold holds the robot,
+//! while the gripper's follower delivers no fresh state or while a leader
+//! streams the gripper, claim the arm's move slot, and
 //! hand the accepted goal to the coordinator over its gripper goal channel.
 //! The coordinator runs the motion through the same per-tick governing as
 //! every other DOF, completes the goal once the jaws stand still after the
@@ -28,6 +29,7 @@ use tracing::error;
 
 use crate::actions::{GRIPPER_WORDS, admit_limb};
 use crate::failure::{Failure, FailureKind};
+use crate::fleet::FleetHold;
 use crate::gripper_move::{EffortCap, GripperGoal, GripperReply};
 use crate::streams::LeaderActivity;
 
@@ -70,6 +72,7 @@ fn gripper_goal_request(d: &GoalRequestData) -> std::result::Result<GripperGoalR
 /// move slot when the move ends.
 pub async fn run_move_gripper(
     runner: Arc<NodeRunner>,
+    fleet: FleetHold,
     goal_txs: PerArm<mpsc::Sender<GripperGoal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
@@ -85,6 +88,7 @@ pub async fn run_move_gripper(
                     .and_then(|request| {
                         let arm = request.arm;
                         let move_slot = admit_limb(
+                            &fleet.confirmed(&runner),
                             &fresh[arm],
                             &activity[arm],
                             &move_slots[arm],

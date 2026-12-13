@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 import pytest
+from control_core_py.drive_link import FLEET_HOLD_CAUSES
 from peppygen.consumed_topics.alerts import alerts as alerts_topic
 
 from tests.helpers import (
@@ -869,40 +870,45 @@ BASE_ROWS = {
         panel._NOT_REPORTING_MAGENTA,
     ),
     4: (
+        {"report": holding(FollowState.FLEET_HOLD)},
+        FLEET_HOLD_CAUSES,
+        panel._WAITING,
+    ),
+    5: (
         {"report": holding(FollowState.BASE_SILENCE)},
         "the base's motion sensing is silent: it rests until it reports and 0.5 s"
         " pass with no setpoint",
         panel._WAITING,
     ),
-    5: (
+    6: (
         {"report": holding(FollowState.ROBOT_STOP)},
         "a robot stop holds the base",
         panel._WAITING,
     ),
-    6: (
+    7: (
         {"report": holding(FollowState.FOLLOWER_GOAL)},
         "a goal of the base's node holds it: cancel it or let it end",
         panel._WAITING,
     ),
-    7: (
+    8: (
         {"report": holding(FollowState.BASE_MODE, mode="damped")},
         "base damped, no velocity: release its hold, such as its e-stop",
         panel._WAITING,
     ),
-    8: ({"tracked": False, "squeezing": False}, "no controller", panel._RESTING),
-    9: ({"squeezing": False}, "grip released", panel._RESTING),
-    10: (
+    9: ({"tracked": False, "squeezing": False}, "no controller", panel._RESTING),
+    10: ({"squeezing": False}, "grip released", panel._RESTING),
+    11: (
         {"must_release": True},
         "release the grip, then squeeze again",
         panel._WAITING,
     ),
-    11: (
+    12: (
         {"engaged": False, "following": False},
         "taking the robot",
         panel._WAITING,
     ),
-    12: ({"following": False}, "waiting for the base", panel._WAITING),
-    13: ({}, "driving", panel._DRIVING),
+    13: ({"following": False}, "waiting for the base", panel._WAITING),
+    14: ({}, "driving", panel._DRIVING),
 }
 
 
@@ -913,6 +919,7 @@ def test_each_hold_of_the_base_says_why():
         if follow_state is not FollowState.FOLLOWING
     }
     assert texts == {
+        FollowState.FLEET_HOLD: FLEET_HOLD_CAUSES,
         FollowState.BASE_MODE: (
             "base damped, no velocity: release its hold, such as its e-stop"
         ),
@@ -930,11 +937,11 @@ def test_each_hold_of_the_base_says_why():
     } == {panel._WAITING}
 
 
-@pytest.mark.parametrize("row", range(3, 14))
+@pytest.mark.parametrize("row", range(3, 15))
 def test_every_fixed_base_text_fits_the_row_whole_in_the_longest_mode(row):
     width = panel._WIDTH - panel._MARGIN_X - panel._STATE_X
     conditions, _text, _colour = BASE_ROWS[row]
-    if row == 7:
+    if row == 8:
         conditions = {"report": holding(FollowState.BASE_MODE, mode="transition")}
     text = base_state_of(**conditions)
     fitted, _scale = fit_text(
@@ -954,16 +961,17 @@ def test_each_base_row_gives_its_text_and_colour(row):
     [
         (1, 2),
         (2, 3),
-        (3, 8),
-        (4, 8),
-        (5, 8),
-        (6, 8),
-        (7, 8),
+        (3, 9),
+        (4, 9),
+        (5, 9),
+        (6, 9),
+        (7, 9),
         (8, 9),
         (9, 10),
         (10, 11),
         (11, 12),
         (12, 13),
+        (13, 14),
     ],
 )
 def test_the_earliest_base_row_wins(earlier, later):

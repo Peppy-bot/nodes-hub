@@ -238,6 +238,8 @@ pub struct PathFollow {
     /// base from the path's first pose.
     search_m: f64,
     pose_spacing_m: f64,
+    /// The goal's own speed, which a speed zone's limit lowers.
+    speed_m_s: PositiveFinite,
 }
 
 impl PathFollow {
@@ -262,6 +264,7 @@ impl PathFollow {
             progress: PathProgress::new(settings.search_window_m),
             search_m: settings.path_handler.max_robot_pose_search_dist_m.get(),
             pose_spacing_m: settings.pose_spacing_m(),
+            speed_m_s: request.speed_m_s,
         }
     }
 
@@ -284,6 +287,8 @@ impl PathFollow {
             .distance_remaining(self.path.poses(), base.in_run())
             .expect("a path holds a pose");
         let feedback = path_feedback(distance_remaining_m, self.goal, base.in_run(), speed_m_s);
+        self.follow
+            .set_speed_limit(inputs.speed_limit(self.speed_m_s));
         let followed = self.follow.step(
             base.in_odom(),
             inputs.velocity,
@@ -467,6 +472,7 @@ mod tests {
     ) -> PathStep {
         let footprint = base(1.0).padded_footprint;
         follow.step(&NavigationInputs {
+            zones: None,
             now_ns,
             base: BasePose::in_odometry(pose),
             velocity: PlanarTwist::ZERO,

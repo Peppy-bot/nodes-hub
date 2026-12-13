@@ -13,10 +13,16 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import (
+    FIRST_REVISION,
+    HALTED,
+    HALTER,
     MAX_JOINT_ACCELERATION_RAD_S2,
     MEASURED,
+    NO_LISTING,
     START_TOLERANCE_RAD,
+    Daemon,
     FakeKinematics,
+    follow,
     gripper_step,
     joint_path_goal,
     make_config,
@@ -24,6 +30,8 @@ from conftest import (
     path_result_joints,
 )
 from control_core_py.geometry import angle_shortest_path
+from control_core_py.halt import Change, HaltReading, Listing, Lost, MoveCheck
+from control_core_py.robot_leases import MoveRefusalKind
 from path_timing_py import JOINT_PATH_CORNER_DEVIATION, MIN_JOINT_CHANGE_RAD, JointTrajectory
 from peppygen.exposed_actions.limb_motion import execute_joint_path
 from peppygen.exposed_actions.postures import move_to_ready
@@ -1637,7 +1645,7 @@ def test_pose_admission_refuses_busy_before_solving():
     assert kinematics.solve_calls == []
 
 
-def test_unknown_limb_names_are_refused():
+async def test_unknown_limb_names_are_refused():
     from peppygen.exposed_actions.limb_motion import move_arm_joints as module
 
     coordinator, layer = make_layer()
@@ -1652,7 +1660,7 @@ def test_unknown_limb_names_are_refused():
             contact_gap_m=0.0,
         )
     )
-    decision = layer.decide_arm_joints(module, PendingSlot())(request)
+    decision = await layer.decide_arm_joints(module, PendingSlot())(request)
     assert decision.refusal.kind is module.FailureKind.REJECTED
     assert "unknown arm_name" in decision.refusal.message
     assert coordinator.try_claim_arm()
@@ -1665,7 +1673,7 @@ async def test_a_decided_joint_path_runs_from_where_the_arm_stands_through_its_w
     coordinator.measured_joints.set(MEASURED)
     pending = PendingSlot()
     request = SimpleNamespace(data=joint_path_goal(*CORNERED, expected_start=MEASURED))
-    decision = layer.decide_joint_path(pending)(request)
+    decision = await layer.decide_joint_path(pending)(request)
     assert decision.refusal is None
     _ctx, task, plan = await driving_path(coordinator, layer, pending.take())
     assert (plan.profile.start, plan.profile.end) == (MEASURED, CORNERED[-1])
@@ -1674,7 +1682,7 @@ async def test_a_decided_joint_path_runs_from_where_the_arm_stands_through_its_w
     await task
 
 
-def test_decide_refuses_any_admission_surprise_without_holding_the_slot():
+async def test_decide_refuses_any_admission_surprise_without_holding_the_slot():
     from peppygen.exposed_actions.limb_motion import move_arm_joints as module
 
     coordinator, layer = make_layer()
@@ -1685,7 +1693,7 @@ def test_decide_refuses_any_admission_surprise_without_holding_the_slot():
         def data(self):
             raise RuntimeError("admission surprise")
 
-    decision = layer.decide_arm_joints(module, PendingSlot())(Boom())
+    decision = await layer.decide_arm_joints(module, PendingSlot())(Boom())
     assert decision.refusal.kind is module.FailureKind.ATTEMPT_FAILED
     assert "admission failed" in decision.refusal.message
     assert coordinator.try_claim_arm(), "no surprise may leave the slot held"
@@ -1715,17 +1723,17 @@ async def test_a_goal_on_a_limb_a_leader_streams_is_refused_with_leader_streamin
             ARM_WORDS.leader_streaming,
         ),
         (
-            layer.decide_gripper(move_gripper, PendingSlot())(gripper),
+            await layer.decide_gripper(move_gripper, PendingSlot())(gripper),
             move_gripper,
             GRIPPER_WORDS.leader_streaming,
         ),
         (
-            layer.decide_posture(move_to_ready, READY_POSITIONS_RAD, PendingSlot())(posture),
+            await layer.decide_posture(move_to_ready, READY_POSITIONS_RAD, PendingSlot())(posture),
             move_to_ready,
             ARM_WORDS.leader_streaming,
         ),
         (
-            layer.decide_home(move_to_home, HOME_POSITIONS_RAD, PendingSlot())(posture),
+            await layer.decide_home(move_to_home, HOME_POSITIONS_RAD, PendingSlot())(posture),
             move_to_home,
             ARM_WORDS.leader_streaming,
         ),
@@ -1735,12 +1743,12 @@ async def test_a_goal_on_a_limb_a_leader_streams_is_refused_with_leader_streamin
     assert coordinator.try_claim_arm() and coordinator.try_claim_gripper()
 
 
-def test_a_joint_path_on_an_arm_a_leader_streams_is_refused_with_leader_streaming():
+async def test_a_joint_path_on_an_arm_a_leader_streams_is_refused_with_leader_streaming():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     coordinator.leader_joints.set((0.0,) * 5)
     request = SimpleNamespace(data=joint_path_goal((0.1,) * 5))
-    decision = layer.decide_joint_path(PendingSlot())(request)
+    decision = await layer.decide_joint_path(PendingSlot())(request)
     assert decision.refusal == execute_joint_path.Failure(
         execute_joint_path.FailureKind.LEADER_STREAMING, ARM_WORDS.leader_streaming
     )
@@ -2793,3 +2801,164 @@ async def test_a_position_alone_with_no_plan_is_not_told_to_leave_orientation_ou
     assert str(refused.value) == NOT_PLANNED
     assert "leave orientation out" in NOT_PLANNED_NAMING_ORIENTATION
     assert "leave orientation out" not in NOT_PLANNED
+
+
+# The revision of the halt the tests of the fleet hold give, after the first
+# listing.
+HALT_REVISION = FIRST_REVISION + 1
+
+
+def halted_layer(*answers):
+    """A coordinator and its action layer, fed the follower's state, that
+    heard the stack halted at HALT_REVISION, and whose daemon answers
+    check_move with `answers`, as Daemon scripts them."""
+    daemon = Daemon(*answers)
+    coordinator, layer = make_layer(daemon=daemon)
+    coordinator.measured_joints.set(MEASURED)
+    coordinator.measured_gripper.set(0.5)
+    follow(layer, Change(HaltReading(HALT_REVISION, HALTER)))
+    return coordinator, layer, daemon
+
+
+def joints_goal(positions):
+    """A move_arm_joints goal to `positions`, as the decide takes it."""
+    return SimpleNamespace(
+        data=SimpleNamespace(
+            arm_name="arm",
+            joint_positions=list(positions),
+            duration_s=0.0,
+            settle_tolerances_rad=list(JOINT_TOLERANCES),
+            settle_timeout_s=2.0,
+            contact_gap_m=0.0,
+        )
+    )
+
+
+def every_move_goal():
+    """Each member that moves the robot: its module, its decide on a layer
+    with a fresh pending slot, and a goal of it."""
+    from peppygen.exposed_actions.limb_motion import move_arm, move_arm_joints, move_gripper
+    from peppygen.exposed_actions.postures import move_to_home
+
+    joints = joints_goal((0.0,) * 5)
+    gripper = SimpleNamespace(
+        data=SimpleNamespace(
+            gripper_name="gripper", opening=0.2, max_effort=0.0, settle_timeout_s=2.0
+        )
+    )
+    posture = SimpleNamespace(data=SimpleNamespace(duration_s=0.0))
+    pose = SimpleNamespace(data=pose_goal_data([0.1, 0.0, 0.2], [0.0, 0.0, 0.0, 1.0]))
+    path = SimpleNamespace(data=joint_path_goal((0.1,) * 5))
+    return (
+        (
+            move_arm_joints,
+            lambda layer: layer.decide_arm_joints(move_arm_joints, PendingSlot()),
+            joints,
+        ),
+        (execute_joint_path, lambda layer: layer.decide_joint_path(PendingSlot()), path),
+        (move_arm, lambda layer: layer.decide_pose(move_arm, PendingSlot()), pose),
+        (move_gripper, lambda layer: layer.decide_gripper(move_gripper, PendingSlot()), gripper),
+        (
+            move_to_ready,
+            lambda layer: layer.decide_posture(move_to_ready, READY_POSITIONS_RAD, PendingSlot()),
+            posture,
+        ),
+        (
+            move_to_home,
+            lambda layer: layer.decide_home(move_to_home, HOME_POSITIONS_RAD, PendingSlot()),
+            posture,
+        ),
+    )
+
+
+async def test_every_move_is_refused_halted_while_the_daemon_confirms_the_halt():
+    for module, decide, request in every_move_goal():
+        # The daemon answers the first ask with the halt, and none the second.
+        coordinator, layer, daemon = halted_layer(
+            MoveCheck(HALT_REVISION, MoveRefusalKind.HALTED), None
+        )
+        for _answer in range(2):
+            decision = await decide(layer)(request)
+            assert decision.refusal == module.Failure(module.FailureKind.HALTED, HALTED)
+        assert daemon.asks == 2
+        assert coordinator.try_claim_arm() and coordinator.try_claim_gripper(), (
+            "the refusals held no slot"
+        )
+
+
+async def test_a_goal_after_a_clear_the_follow_has_not_given_is_admitted_on_the_daemons_answer(
+    follower_never_stale,
+):
+    from peppygen.exposed_actions.limb_motion import move_arm_joints
+
+    # A robot joins at the revision after the halt, and the stack is cleared
+    # at the next, both unheard. The daemon reads the stack clear at the
+    # clear: a yes, and a refusal of the robot's lease, which a lease holder
+    # took, alike.
+    joined, cleared = HALT_REVISION + 1, HALT_REVISION + 2
+    for refusal in (None, MoveRefusalKind.LEASED):
+        coordinator, layer, _daemon = halted_layer(MoveCheck(cleared, refusal))
+        pending = PendingSlot()
+        decision = await layer.decide_arm_joints(move_arm_joints, pending)(joints_goal(MEASURED))
+        assert decision.refusal is None
+        plan = pending.take()
+        # The follow gives the changes late: the join, made while the stack
+        # was halted, at a revision no later than the answer's, ends
+        # nothing, and the goal runs to its end.
+        follow(layer, Change(HaltReading(joined, HALTER)))
+        follow(layer, Change(HaltReading(cleared, None)))
+        coordinator.arm_published(True, coordinator.arm_tick(0.0))
+        assert plan.done.is_set() and not plan.aborted and plan.stopped is None
+
+
+async def test_a_backbone_with_no_fleet_listing_refuses_every_move_without_asking_the_daemon():
+    coordinator, layer = make_layer()
+    coordinator.measured_joints.set(MEASURED)
+    coordinator.measured_gripper.set(0.5)
+    follow(layer, Lost())
+    for module, decide, request in every_move_goal():
+        decision = await decide(layer)(request)
+        assert decision.refusal == module.Failure(
+            module.FailureKind.RESOURCE_UNAVAILABLE, NO_LISTING
+        )
+    with pytest.raises(Refusal) as raised:
+        await layer.check_arm_move(
+            "arm", check_target((0.2, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)), 0.0, FakeKinematics()
+        )
+    assert (raised.value.kind, str(raised.value)) == (FailureKind.RESOURCE_UNAVAILABLE, NO_LISTING)
+
+
+async def test_the_plan_check_is_refused_halted_while_the_daemon_confirms_the_halt():
+    _coordinator, layer, daemon = halted_layer(MoveCheck(HALT_REVISION, MoveRefusalKind.HALTED))
+    with pytest.raises(Refusal) as raised:
+        await layer.check_arm_move(
+            "arm", check_target((0.2, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)), 0.0, FakeKinematics()
+        )
+    assert (raised.value.kind, str(raised.value)) == (FailureKind.HALTED, HALTED)
+    assert daemon.asks == 1
+
+
+async def test_a_plan_check_after_a_clear_the_follow_has_not_given_answers_on_the_daemons_answer():
+    _coordinator, layer, _daemon = halted_layer(MoveCheck(HALT_REVISION + 1, None))
+    check = await layer.check_arm_move(
+        "arm", check_target((0.2, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)), 0.0, FakeKinematics()
+    )
+    assert check.reachable
+
+
+async def test_the_fleet_hold_ends_the_goals_in_flight_with_its_reason(follower_never_stale):
+    coordinator, layer = make_layer()
+    coordinator.measured_joints.set(MEASURED)
+    plan = admit_joints(layer, (0.5,) * 5, 1.0)
+    coordinator.arm_published(True, coordinator.arm_tick(0.0))
+    ctx = FakeGoalContext()
+    drive = asyncio.create_task(layer.drive_arm(ctx, plan))
+    follow(layer, Change(HaltReading(HALT_REVISION, HALTER)))
+    assert plan.done.is_set() and plan.stopped == HALTED
+    await drive
+    assert ctx.cancelled is not None and ctx.cancelled[0] == HALTED
+    # A loss of the feed during the halt starts no hold again; the listing
+    # of the next follow ends it.
+    follow(layer, Lost())
+    follow(layer, Listing(HaltReading(FIRST_REVISION, None)))
+    assert coordinator.try_claim_arm()

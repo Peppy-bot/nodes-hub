@@ -1,0 +1,19 @@
+[package]
+name = "waldo_commander"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+peppygen = { path = ".peppy/libs/peppygen" }
+peppylib = { path = ".peppy/libs/peppylib" }
+control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core" }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core", features = ["test_support"] }
+hegeltest = { version = "0.51", features = ["static-engine"] }
+peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
+tokio = { version = "1", features = ["test-util"] }

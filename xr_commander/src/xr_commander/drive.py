@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from types import ModuleType
 from typing import Literal, Protocol
 
+from control_core_py.halt import halt_reason
+
 from xr_commander import grip_world
 from xr_commander.bus import (
     REAL_CLOCK,
@@ -36,7 +38,6 @@ from xr_commander.fleet import (
     GoalsStatus,
     Holder,
     Timing,
-    halted_text,
     robot_state,
     state_text,
     status_text,
@@ -331,7 +332,7 @@ class Driver:
         fleet = self._world.fleet
         view = fleet.listed()
         if view.halted_by is not None:
-            return halted_text(view.halted_by), "waiting"
+            return halt_reason(view.halted_by), "waiting"
         hold = self._world.robot(robot).hold
         driven_under_open = hold is not None and isinstance(hold.mode, UnderOpen)
         state = robot_state(view, robot, fleet.me, driven_under_open=driven_under_open)

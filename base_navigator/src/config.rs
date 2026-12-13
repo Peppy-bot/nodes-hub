@@ -13,6 +13,8 @@ use control_core::time::{
     SecondsParameterError, duration_parameter, nanoseconds, seconds, wait_parameter,
 };
 use navigation_core::controller::{InvertedLookahead, VelocityScaledLookahead};
+use navigation_core::filters::keepout::{KeepoutParams, NonObstacleCost, NotNonObstacleCost};
+use navigation_core::filters::speed::{PathLookahead, PathLookaheadError};
 use navigation_core::inflation::InflationParams;
 use navigation_core::kept_path::GoalNearbyParams;
 use navigation_core::obstacles::{ObstacleHeights, ObstacleHeightsError, ObstacleHeightsParams};
@@ -67,6 +69,18 @@ pub enum ConfigError {
          max_obstacle_height_m in voxels of grid.voxel_size_m"
     )]
     Grid(#[from] MapError),
+
+    #[error("keepout_filter.lethal_override_cost")]
+    LethalOverrideCost(#[from] NotNonObstacleCost),
+
+    #[error("speed_filter.max_decel_m_s2")]
+    MaxDecel(#[source] PathLookaheadError),
+
+    #[error("speed_filter.min_lookahead_m")]
+    MinLookahead(#[source] PathLookaheadError),
+
+    #[error("speed_filter.max_lookahead_m")]
+    MaxLookahead(#[source] PathLookaheadError),
 }
 
 fn positive(name: &'static str, value: f64) -> Result<PositiveFinite, ConfigError> {
@@ -203,6 +217,15 @@ pub struct MoveSettings {
     pub simulate_ahead_time_s: NonNegativeFinite,
 }
 
+/// What the zones of a goal in map do, as Nav2's keepout filter and speed
+/// filter take them: the keepout filter's override, and the speed filter's
+/// path lookahead, none while `enable_path_lookahead` is off.
+#[derive(Clone, Copy, Debug)]
+pub struct ZoneSettings {
+    pub keepout: KeepoutParams,
+    pub lookahead: Option<PathLookahead>,
+}
+
 /// The recoveries of a navigation: the turn's angle (rad) and time allowance
 /// (ns), the wait (ns), and the back-up's distance (m), speed (m/s) and time
 /// allowance (ns).
@@ -234,6 +257,7 @@ pub struct NavigatorConfig {
     pub stop: StopSettings,
     pub moves: MoveSettings,
     pub recoveries: RecoverySettings,
+    pub zones: ZoneSettings,
     /// How long the robot's tree keeps each moving transform.
     pub cache_window: Duration,
     /// How long a placement waits for the robot's tree.
@@ -327,6 +351,7 @@ impl NavigatorConfig {
             },
             moves: parse_moves(params)?,
             recoveries: parse_recoveries(params)?,
+            zones: parse_zones(params)?,
             cache_window: duration_parameter("cache_window_s", params.cache_window_s)?,
             lookup_timeout: wait_parameter("lookup_timeout_s", params.lookup_timeout_s)?,
             grid,
@@ -493,6 +518,32 @@ fn parse_recoveries(params: &Parameters) -> Result<RecoverySettings, ConfigError
     })
 }
 
+/// The two filters' values, each refused at the setup as the other
+/// parameters are, where Nav2 warns and clamps (keepout_filter.cpp:87-89,
+/// speed_filter.cpp:89-111): the lookahead's three values are parsed while
+/// `enable_path_lookahead` is off too.
+fn parse_zones(params: &Parameters) -> Result<ZoneSettings, ConfigError> {
+    let keepout = &params.keepout_filter;
+    let speed = &params.speed_filter;
+    let lookahead = PathLookahead::parse(
+        speed.max_decel_m_s2,
+        speed.min_lookahead_m,
+        speed.max_lookahead_m,
+    )
+    .map_err(|error| match error {
+        PathLookaheadError::Decel(_) => ConfigError::MaxDecel(error),
+        PathLookaheadError::MinLookahead(_) => ConfigError::MinLookahead(error),
+        PathLookaheadError::MaxLookahead { .. } => ConfigError::MaxLookahead(error),
+    })?;
+    Ok(ZoneSettings {
+        keepout: KeepoutParams {
+            override_lethal_cost: keepout.override_lethal_cost,
+            lethal_override_cost: NonObstacleCost::parse(i64::from(keepout.lethal_override_cost))?,
+        },
+        lookahead: speed.enable_path_lookahead.then_some(lookahead),
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -649,5 +700,62 @@ pub(crate) mod tests {
             NavigatorConfig::parse(&slow),
             Err(ConfigError::ControllerTooSlow { .. })
         ));
+    }
+
+    // The filters' values are refused at the setup: a lethal override cost
+    // past 252, a deceleration that is not below 0, a negative shortest
+    // lookahead, and a longest lookahead below the shortest, the lookahead's
+    // values while enable_path_lookahead is off too. The tests' values are
+    // Nav2's bringup override and the speed filter's defaults, lookahead off.
+    #[test]
+    fn the_filters_values_are_refused_at_the_setup() {
+        let zones = config().zones;
+        assert!(zones.keepout.override_lethal_cost);
+        assert_eq!(zones.keepout.lethal_override_cost.get(), 200);
+        assert_eq!(zones.lookahead, None);
+        // The key the launcher writes, and the cause with what to give.
+        let refused = |tune: fn(&mut Parameters)| {
+            let mut params = parameters();
+            tune(&mut params);
+            let error = NavigatorConfig::parse(&params).expect_err("a refused value");
+            let cause = std::error::Error::source(&error)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            (error.to_string(), cause)
+        };
+        for (key, cause, tune) in [
+            (
+                "keepout_filter.lethal_override_cost",
+                "253",
+                (|p| p.keepout_filter.lethal_override_cost = 253) as fn(&mut Parameters),
+            ),
+            ("speed_filter.max_decel_m_s2", "0", |p| {
+                p.speed_filter.max_decel_m_s2 = 0.0
+            }),
+            ("speed_filter.min_lookahead_m", "-0.1", |p| {
+                p.speed_filter.min_lookahead_m = -0.1
+            }),
+            ("speed_filter.max_lookahead_m", "0.2", |p| {
+                p.speed_filter.max_lookahead_m = 0.2
+            }),
+        ] {
+            let (said, why) = refused(tune);
+            assert_eq!(said, key);
+            assert!(why.contains(cause) && why.contains("give"), "{key}: {why}");
+        }
+        let mut looking = parameters();
+        looking.speed_filter.enable_path_lookahead = true;
+        assert!(
+            NavigatorConfig::parse(&looking)
+                .expect("the lookahead on")
+                .zones
+                .lookahead
+                .is_some()
+        );
+        looking.keepout_filter.lethal_override_cost = 252;
+        assert!(
+            NavigatorConfig::parse(&looking).is_ok(),
+            "252 is the highest"
+        );
     }
 }

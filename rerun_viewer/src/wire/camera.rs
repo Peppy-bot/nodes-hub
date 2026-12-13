@@ -28,7 +28,7 @@ use tracing::{error, info};
 
 use crate::canvas::Canvas;
 use crate::draw::camera::{draw_cloud, draw_color_image, draw_depth_image};
-use crate::model::camera::{ColorImage, DepthImage, strided_points};
+use crate::model::camera::{CloudCamera, ColorImage, DepthImage, strided_points};
 use crate::wire::{SERVICE_TIMEOUT, Shared, sendable, stopped};
 
 /// What the depth follower draws, and how often.
@@ -406,7 +406,7 @@ struct CloudMaker {
     canvas: Arc<dyn Canvas>,
     tree: Arc<RobotTree>,
     settings: DepthSettings,
-    camera: Option<DepthCamera>,
+    camera: Option<CloudCamera>,
     /// What the followers share, the robot frame among it.
     shared: Arc<Shared>,
     failures: LatchedLog,
@@ -420,21 +420,22 @@ impl CloudMaker {
     async fn learn(&mut self, depth: &CloudFrame) -> Result<CloudFrames, String> {
         let stale = self.camera.as_ref().is_none_or(|camera| {
             camera
+                .geometry
                 .admits_frame(&depth.align_mode, &depth.frame)
                 .is_err()
-                || !depth.image.fits(&camera.lens)
+                || !depth.image.fits(&camera.geometry.lens)
         });
         if stale {
             let asked = self.ask_depth_camera().await?;
             asked
                 .admits_frame(&depth.align_mode, &depth.frame)
                 .map_err(|e| e.to_string())?;
-            self.camera = Some(asked);
+            self.camera = Some(CloudCamera::of(asked));
         }
         let camera_frame = self
             .camera
             .as_ref()
-            .map(|camera| camera.frame.clone())
+            .map(|camera| camera.geometry.frame.clone())
             .ok_or("the camera's geometry is not known")?;
         let robot_frame = self.shared.robot_frame(&self.runner)?;
         Ok(CloudFrames {
@@ -452,7 +453,7 @@ impl CloudMaker {
             .ok_or("the camera's geometry is not known")?;
         let color_in_robot = Transform::new(placement.position(), placement.orientation())
             .map_err(|e| format!("the camera's place in the robot frame: {e}"))?;
-        let depth_in_robot = camera.depth_in_robot(&color_in_robot);
+        let depth_in_robot = camera.geometry.depth_in_robot(&color_in_robot);
         let points = strided_points(
             &frame.image,
             camera,

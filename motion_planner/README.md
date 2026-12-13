@@ -552,7 +552,7 @@ sampling, which departs too, is in "The robot".
   nearer than the clearance.
 - Clearance: MoveIt checks contact alone by default (`CollisionEnv` padding 0.0), and
   pads links against the world only (`pad_self_collisions` false). Here every state keeps
-  `min_clearance_m` (0.04 m) from the map, the objects, an object an arm the plan does
+  `min_clearance_m` from the map, the objects, an object an arm the plan does
   not move holds among them, which MoveIt checks as that arm's attached body unpadded,
   and between each pair of links the self-collision model checks, the two arms' and an
   object one arm carries against the other arm and its objects included, and a checked

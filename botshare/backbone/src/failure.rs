@@ -7,6 +7,7 @@
 //! (control_core's [`Unplaced`](control_core::robot_tree::Unplaced)), through
 //! [`TargetFailure`].
 
+use control_core::halt::HoldRefusalKind;
 use control_core::robot_tree;
 use peppygen::exposed_actions::base_motion::{drive_base, move_base};
 
@@ -19,9 +20,11 @@ pub enum FailureKind {
     /// base still comes to rest from one.
     PreconditionFailed,
     /// The wheels deliver no fresh state: before their first state and while
-    /// they are silent; the base's odometry started over; or the base's
-    /// clock went back.
+    /// they are silent; the base's odometry started over; the base's clock
+    /// went back; or the node has no fleet listing.
     ResourceUnavailable,
+    /// The stack is halted.
+    Halted,
     /// A goal did not settle by its settle timeout.
     Timeout,
     /// A leader streams setpoints to the base.
@@ -35,11 +38,22 @@ pub type Failure = robot_tree::Failure<FailureKind>;
 /// tree cannot place.
 pub type TargetFailure = robot_tree::TargetFailure<FailureKind>;
 
+impl From<HoldRefusalKind> for FailureKind {
+    /// The kind of a refusal while robot_stop's fleet hold holds the base.
+    fn from(kind: HoldRefusalKind) -> Self {
+        match kind {
+            HoldRefusalKind::Halted => Self::Halted,
+            HoldRefusalKind::ResourceUnavailable => Self::ResourceUnavailable,
+        }
+    }
+}
+
 control_core::member_failure_kinds!(
     FailureKind {
         Rejected,
         PreconditionFailed,
         ResourceUnavailable,
+        Halted,
         Timeout,
         LeaderStreaming,
     } => drive_base::FailureKind, move_base::FailureKind
@@ -56,6 +70,7 @@ mod tests {
             (FailureKind::Rejected, "rejected"),
             (FailureKind::PreconditionFailed, "precondition_failed"),
             (FailureKind::ResourceUnavailable, "resource_unavailable"),
+            (FailureKind::Halted, "halted"),
             (FailureKind::Timeout, "timeout"),
             (FailureKind::LeaderStreaming, "leader_streaming"),
         ];

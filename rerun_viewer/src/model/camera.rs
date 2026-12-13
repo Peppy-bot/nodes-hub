@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 
 use camera_core::depth_camera::DepthCamera;
 use camera_core::encoding::{ColorEncoding, DEPTH_ENCODING, DepthFrame};
-use camera_core::pinhole::Pinhole;
+use camera_core::pinhole::{Pinhole, PixelRays};
 use control_core::positive_finite::PositiveFinite;
 use frame_tree::Transform;
 
@@ -261,21 +261,41 @@ pub struct LensSizeError {
     pub lens_height: u32,
 }
 
+/// A depth camera as the viewer reads its depth frames: its geometry, and the rays of
+/// its depth lens's pixels, made one time.
+#[derive(Debug, Clone)]
+pub struct CloudCamera {
+    pub geometry: DepthCamera,
+    pub rays: PixelRays,
+}
+
+impl CloudCamera {
+    /// The camera of `geometry`, with the rays of its lens.
+    pub fn of(geometry: DepthCamera) -> Self {
+        Self {
+            rays: PixelRays::of(&geometry.lens),
+            geometry,
+        }
+    }
+}
+
 /// The points that every `stride`-th sample across and down of `image` reads, starting
-/// at the first pixel, in the robot frame: the depth optical frame stands at
-/// `depth_in_robot`. A sample of 0 reads nothing and makes no point.
+/// at the first pixel, through the rays of `camera`'s pixels, in the robot frame: the
+/// depth optical frame stands at `depth_in_robot`. A sample of 0 reads nothing and makes
+/// no point.
 pub fn strided_points(
     image: &DepthImage,
-    camera: &DepthCamera,
+    camera: &CloudCamera,
     depth_in_robot: &Transform,
     stride: NonZeroU32,
 ) -> Result<Vec<[f32; 3]>, LensSizeError> {
-    if !image.fits(&camera.lens) {
+    let lens = &camera.geometry.lens;
+    if !image.fits(lens) {
         return Err(LensSizeError {
             image_width: image.width,
             image_height: image.height,
-            lens_width: camera.lens.width(),
-            lens_height: camera.lens.height(),
+            lens_width: lens.width(),
+            lens_height: lens.height(),
         });
     }
     let depth = image.depth_frame();
@@ -288,10 +308,8 @@ pub fn strided_points(
                 continue;
             }
             let reading_m = f64::from(sample) * image.depth_unit.get();
-            let in_depth_frame =
-                camera
-                    .lens
-                    .deproject(f64::from(u), f64::from(v), reading_m, camera.depth_model);
+            let ray = camera.rays.ray(u, v).expect("u and v lie inside the lens");
+            let in_depth_frame = ray.point(reading_m, camera.geometry.depth_model);
             points.push(depth_in_robot.apply(in_depth_frame).map(|c| c as f32));
         }
     }
@@ -308,8 +326,8 @@ mod tests {
 
     /// A 4 by 3 depth camera with a focal length of 2 pixels and its principal point at
     /// (1.5, 1), its depth frame on its color frame.
-    fn camera() -> DepthCamera {
-        DepthCamera {
+    fn camera() -> CloudCamera {
+        CloudCamera::of(DepthCamera {
             lens: Pinhole::parse(&Intrinsics {
                 width: 4,
                 height: 3,
@@ -325,7 +343,7 @@ mod tests {
             frame: FrameName::parse("chest_color_optical_frame").unwrap(),
             depth_in_color: translation([0.0; 3]),
             align_mode: "depth_to_color".to_string(),
-        }
+        })
     }
 
     /// A 4 by 3 image of `samples`, half a meter a count.
@@ -402,7 +420,7 @@ mod tests {
     fn an_image_of_another_size_than_the_lens_is_refused() {
         let unit = PositiveFinite::parse(0.5).unwrap();
         let small = DepthImage::parse("z16", 2, 1, vec![0; 4], unit).unwrap();
-        assert!(!small.fits(&camera().lens));
+        assert!(!small.fits(&camera().geometry.lens));
         assert_eq!(
             strided_points(
                 &small,

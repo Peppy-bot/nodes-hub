@@ -20,4 +20,5 @@ tokio-util = "0.7"
 
 [dev-dependencies]
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
+control_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "control_core", features = ["test_support"] }
 tokio = { version = "1", features = ["test-util"] }

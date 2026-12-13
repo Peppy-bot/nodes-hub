@@ -71,13 +71,14 @@ after the lift, which it waits up to 1 s for; below 0.05, or more than 0.05
 below the close's opening (jaws that lose the item close further), the grab
 fails with `slipped while lifting`. A grab
 that fails once the descent was sent first opens the gripper and moves the
-arm straight back up to the pre-grasp point, unless a stop ended the step.
+arm straight back up to the pre-grasp point, unless a stop or a halt of the
+stack ended the step.
 `drop_item` opens the gripper where it is; `place_item` carries the item to
 15 cm above the pose (7.5 cm where the backbone has no plan that high), lowers
 it to the pose on a line down that stops on contact, so the arm does not press
 the item on what it is set on, opens where the line down ended, at the pose or
 where the item came to rest on something on the way, and climbs back. A line
-down that fails or that a stop ended fails the place, and the gripper still
+down that fails or that a stop or a halt ended fails the place, and the gripper still
 holds the item. A `place_item` or a `drop_item` with `target_item_id` names
 the item to put the held item in or on, such as a bowl, from what the brain
 knows of it: an unknown id, the held item itself and an item the other

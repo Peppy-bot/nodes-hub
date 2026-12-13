@@ -65,6 +65,16 @@
     "back_up_speed_m_s": 0.15,
     "back_up_time_allowance_s": 10.0
   },
+  "keepout_filter": {
+    "override_lethal_cost": true,
+    "lethal_override_cost": 200
+  },
+  "speed_filter": {
+    "enable_path_lookahead": false,
+    "max_decel_m_s2": -0.5,
+    "min_lookahead_m": 0.3,
+    "max_lookahead_m": 5.0
+  },
   "cache_window_s": 10.0,
   "lookup_timeout_s": 0.1
 }
