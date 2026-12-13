@@ -238,8 +238,9 @@ async fn reset_call<H: Host>(
     let call = ctx.host.call(target, request, cancel.clone(), None);
     tokio::pin!(call);
     let interrupted = tokio::select! {
+        biased;
         end = &mut call => return answer_of(ctx, target, end).await,
-        () = ctx.host.until(deadline) => Interruption::Bound,
+        () = ctx.host.until("", deadline) => Interruption::Bound,
         stop = ctx.until_stopped() => Interruption::Stop(stop),
         (role, failure) = faults.next() => Interruption::Fault(role, failure),
     };

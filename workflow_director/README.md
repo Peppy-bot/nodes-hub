@@ -402,31 +402,23 @@ gives; once the trial ended, with the journal of each run.
 
 ## Journals
 
-Each run has a journal, `<journal_root>/workflow_director/journals/r<N>.jsonl`:
-the request with its settings (of a bundle, the bundle document and the
-workflow alone: the bundle document names each other file by its digest), the
-inputs of its plan, the locations each skill knows, each
-call with how it ended, each topic read with how old its message was, each
-read that took the answer of another reader's read, each answer of the
-daemon to an open or a close of a lease with when it came, each command
-(a jump with its stage) with the reads of each observation that the run had
-started when it came, and each event, and its end. Each record has the run
-clock of its time: the events before the engine starts (`run_starts`,
-`differences` and `uncovered`) have 0. A run that the node did not
-end when it stopped ends `interrupted` when it starts again. `journal` gives
-the journal of a run, and `replay` drives the engine again from a journal and
-compares its decisions with those of the run. A lane wakes for a read of an
-observation after the time the read was due, so a command with a run time
-past that time, as a suspend, can come before the read: the replay starts
-each read of an observation that a service gives after the commands that
-came before it in the run, and gives each command after the reads that came
-before it. It holds no read of a topic back, and a journal whose commands
-hold no reads replays each command at its run time alone. The
-replay does not compare the events
-of the stages, which follow from the lane ends, the start stage and the
-jumps: a journal with no such event replays the same. The journal of a run
-of a trial stays with the report of its trial: the bounds of the journals
-neither count nor remove it.
+Each run has a journal, `<journal_root>/workflow_director/journals/r<N>.jsonl`: the request with its settings (of a bundle, the bundle document and the workflow alone: the bundle document names each other file by its digest), the inputs of its plan, the locations each skill knows, each call with how it ended, each topic read with how old its message was, each wake of a wait, each answer of the daemon to an open or a close of a lease, each halt check with its answer, each command (a jump with its stage), each event, and its end. A run that the node did not end when it stopped ends `interrupted` when it starts again. `journal` gives the journal of a run. The journal of a run of a trial stays with the report of its trial: the bounds of the journals neither count nor remove it.
+
+The engine of a run takes its inputs one at a time: the end of a call, the wake of a wait, an answer of the daemon about a lease, the answer of a halt check, or a command. It does all that follows from an input before it takes the next, so what a run does follows from the order of its inputs alone. Its run clock is the run time of the last input it took: lanes that read one observation after one input share its read, and a lane that wakes late for a read reads at the run time of its wake. The journal holds a record of each input in the order the engine took them, with that run time:
+
+| Record | Body | What the engine took |
+| --- | --- | --- |
+| `call` | `{ index, role, contract, member, instance, request, end }` | The end of the call `index` of `role`. A call with no `end` is one that the engine dropped, at the run time of its record. |
+| `wake` | `{ role, wait, until }` or `{ role, wait, message }` | The wake of the wait `wait` of `role`: for the run time `until`, as the next read of a `wait_until` or the time bound of a step, or for the first message of the topic `message`. The waits of the run that belong to no lane count under the empty role. |
+| `lease` | `{ robot, ask, open, refusal }` | The answer of the daemon to the ask `ask` for an open or a close of the lease of `robot`. |
+| `halt_check` | `{ role, ask, halted }` | The answer of the halt check `ask` of `role`. A check with no answer is one that the engine dropped. |
+| `command` | `{ queued, command }`, with the fields of the command | A command. One that came before the engine started is `queued`. |
+
+`index`, `wait` and `ask` count from 0 for their role or their robot. A wait that the engine dropped before its wake and an ask for a lease that it dropped before its answer have no record, and keep their place in the count. A `read` record, `{ instance, contract, member, latest, read_ns }`, is a topic read, which the engine makes with no wait. Each event has the run clock at which the engine gave it: the events before the engine starts (`run_starts`, `differences` and `uncovered`) have 0.
+
+`replay` drives the engine again from a journal and compares its decisions with those of the run. It gives the engine each input of the journal in the order of the journal, on a clock that moves to the run time of each record, so the replay decides as the run did however late a lane of the run woke and whichever inputs came at one run time. A replay always ends: when its engine waits for an input that the journal does not hold, the replay left the path of its run, and it ends there with a difference. It gives a decision that differs before a decision that the journal or the replay lacks. It does not compare the events of the stages, which follow from the lane ends, the start stage and the jumps: a journal with no such event replays the same.
+
+The plan record of a journal says `in_order` when the journal keeps the order of its inputs. A journal that does not say so holds no wake: its replay gives each input at the run time of its record and each wait at the time it waited for, a command after the inputs of its run time, and each read that joined another reader's read as the `shared` records of the journal say. Its `lease` records name no ask, so an ask for a lease that finds no record is answered as done. Such a replay can differ from its run where a lane woke late around a command.
 
 ## Tests
 

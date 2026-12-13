@@ -4,8 +4,10 @@
 //! lane for each of its roles, on the run clock of its host, and the jumps
 //! of a suspended run to another stage. It decides each step from the
 //! workflow and from the results and observations of its calls, with no
-//! language model; the host carries out every call and read, so a run
-//! replays against a journal as it ran.
+//! language model; the host carries out every call and read, and each race
+//! of the engine takes the first of its branches that is ready, in the order
+//! they are written, so the engine takes one path for one order of its
+//! inputs and a run replays against a journal as it ran.
 
 pub mod failure;
 mod hold;
@@ -40,7 +42,7 @@ use failure::{
     Cause, DirectorKind, Failure, LEADER_STREAMING, PRECONDITION_FAILED, RESOURCE_UNAVAILABLE,
     TIMEOUT,
 };
-use host::{CallEnd, Event, Host, Join, Joining};
+use host::{CallEnd, Event, Host, Joining};
 pub(crate) use lane::Stop;
 use lane::{Lane, ParkCommand, Scope, StepEnd};
 use plan::{ObservationRead, Plan, Target, request};
@@ -501,8 +503,9 @@ impl<H: Host> RunCtx<'_, H> {
 
     /// Reads an observation, once at each instant of the run clock: a
     /// reader at the instant of a read in flight takes its answer, and reads
-    /// itself when that read was dropped. The host gives how each read goes,
-    /// so a replay joins the reads that its run joined.
+    /// itself when that read was dropped. The host says how each read goes:
+    /// as the engine finds it, or as a journal that keeps the joins of its
+    /// run says.
     pub async fn observe<W: Interrupt>(
         &self,
         name: &Name,
@@ -540,7 +543,6 @@ impl<H: Host> RunCtx<'_, H> {
         let answer = match reading {
             Reading::Mine(answer) => answer,
             Reading::Theirs(mut read) => {
-                self.host.joined(name, nth, &Join::Waits);
                 let taken = waiting(long, wait, async {
                     read.wait_for(Option::is_some)
                         .await
@@ -549,10 +551,8 @@ impl<H: Host> RunCtx<'_, H> {
                 })
                 .await?;
                 if let Some(answer) = taken {
-                    self.host.joined(name, nth, &Join::Took(answer.clone()));
                     return Ok(answer);
                 }
-                self.host.joined(name, nth, &Join::ReadsItself);
                 return self.read_now(name, wait).await;
             }
         };
@@ -620,7 +620,7 @@ impl<H: Host> RunCtx<'_, H> {
                     None => tokio::select! {
                         biased;
                         () = self.host.message_arrives(&observation.target) => {}
-                        () = self.host.until(first_due) => {}
+                        () = self.host.until("", first_due) => {}
                         end = wait.interrupted() => return Err(end),
                     },
                 }
@@ -748,15 +748,16 @@ impl<H: Host> RunCtx<'_, H> {
             loop {
                 match check().await {
                     Err(failure) if failure.kind == LEADER_STREAMING => {
-                        self.host.until(self.host.now() + LEADER_RETRY_NS).await;
+                        self.host.until("", self.host.now() + LEADER_RETRY_NS).await;
                     }
                     answer => return answer,
                 }
             }
         };
         tokio::select! {
+            biased;
             answer = answer => answer,
-            () = self.host.until(deadline) => Err(Failure::new(
+            () = self.host.until("", deadline) => Err(Failure::new(
                 TIMEOUT,
                 format!(
                     "{what} gave no answer within its bound of {} s",
