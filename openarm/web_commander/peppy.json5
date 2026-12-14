@@ -162,7 +162,8 @@
       http_host: { $type: "string", $default: "0.0.0.0" },
       http_port: { $type: "u16", $default: 8765 },
       // Rate (Hz) at which enabled targets are re-published on the arm and
-      // gripper pairing slots, which the backbone consumes.
+      // gripper pairing slots, which the backbone consumes. The jog and the
+      // gestures step at this rate on the instance's clock.
       command_rate_hz: "u32",
       // Operator's launch end-effector speed cap (m/s), streamed live to the backbone on
       // governor_control and retunable from the UI. Require > 0. The sim launchers

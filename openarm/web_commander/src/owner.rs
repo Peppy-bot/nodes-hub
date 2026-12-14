@@ -6,13 +6,15 @@
 //!   - the state streams (arm/gripper/collision/motor health/alerts), the
 //!     follow of the fleet's changes and the discrete goal tasks send measured
 //!     state, the halt of the stack and goal outcomes as `Feedback`;
-//!   - the owner publishes the browser snapshot (pre-serialized) and the per-tick
-//!     `CommandFrame` (the setpoints to stream) on two watch channels.
+//!   - the owner publishes the browser snapshot (pre-serialized) and the
+//!     `CommandFrame` (the setpoints to stream), after each step and each operator
+//!     command, on two watch channels.
 //!
-//! The owner is also the single motion authority: once per tick it advances each
-//! arm's joint jog and republishes the frame. Because it is the only writer, the
-//! tick decision and every reducer are ordinary synchronous functions on owned
-//! state, with no lock discipline to reason about.
+//! The owner is also the single motion authority: once per step of the command
+//! period on the node's clock it advances the playing gesture and each arm's joint
+//! jog and republishes the frame. Because it is the only writer, the step and every
+//! reducer are ordinary synchronous functions on owned state, with no lock
+//! discipline to reason about.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +23,7 @@ use control_core::geometry::Pose;
 use control_core::halt::HaltState;
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
 use peppygen::NodeRunner;
+use peppygen::clock::{PeppyClock, Steps};
 use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec};
@@ -165,6 +168,24 @@ pub struct Channels {
     pub snapshot_tx: watch::Sender<String>,
 }
 
+/// The steps of the command period on the node's clock, with that period: each
+/// step advances the playing gesture and the jogs by exactly the period the steps
+/// lie apart.
+pub struct CommandSteps {
+    period: Duration,
+    steps: Steps,
+}
+
+impl CommandSteps {
+    /// The steps of `period` on `clock`, from now.
+    pub fn new(clock: &PeppyClock, period: Duration) -> peppygen::Result<Self> {
+        Ok(Self {
+            period,
+            steps: clock.steps(period)?,
+        })
+    }
+}
+
 /// Run the owner until shutdown. Owns `state`; every other task holds only a channel
 /// end, so this is the one place `UiState` is read or written.
 pub async fn run(
@@ -172,7 +193,7 @@ pub async fn run(
     models: ArmModels,
     registry: Registry,
     runner: Arc<NodeRunner>,
-    command_period: Duration,
+    command_steps: CommandSteps,
     token: CancellationToken,
     channels: Channels,
 ) {
@@ -209,11 +230,11 @@ pub async fn run(
         let _ = snapshot_tx.send(json);
     }
 
-    // The jog integrator steps by exactly the tick it is driven at, so both come
-    // from the one period parsed at startup rather than from the rate twice.
-    let tick_dt_s = command_period.as_secs_f64();
-    let mut command_tick = interval(command_period);
-    command_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let CommandSteps {
+        period,
+        steps: mut command_steps,
+    } = command_steps;
+    let tick_dt_s = period.as_secs_f64();
     let mut snapshot_tick = interval(SNAPSHOT_INTERVAL);
     snapshot_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -221,11 +242,16 @@ pub async fn run(
         tokio::select! {
             _ = token.cancelled() => return,
             msg = command_rx.recv() => match msg {
-                Some(msg) => owner.reduce_ui(msg),
+                Some(msg) => {
+                    owner.reduce_ui(msg);
+                    // A command reaches the stream at once, also while the clock
+                    // stands still.
+                    let _ = frame_tx.send(CommandFrame::from_state(&owner.state));
+                }
                 None => return, // the WS server is gone; nothing left to command
             },
             Some(fb) = feedback_rx.recv() => owner.reduce_feedback(fb),
-            _ = command_tick.tick() => {
+            _ = command_steps.next_step() => {
                 let gesture_finished = owner.advance_gesture(tick_dt_s);
                 owner.advance_jogs(tick_dt_s);
                 let _ = frame_tx.send(CommandFrame::from_state(&owner.state));
