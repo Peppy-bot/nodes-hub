@@ -8,7 +8,9 @@ pair runs drive_link's follower (`follower_model`), and each message on its
 way arrives after a drawn delay of at most 0.5 s, in order, or not at all.
 The daemon keeps its book by `daemon_book`, each change listed while the goals
 run, and each stream's sends keep the rule of `stream_model`. The host's clock
-is a `ManualClock` and the instance's clock a count of ns that the rules move.
+is a `ManualClock`, the instance's clock a count of ns that the rules move,
+and the headset times the bases' reports and its stops on the instance's
+monotonic reading, which a step back of the instance's clock leaves standing.
 Each machine that drives the driver runs every rule on an event loop of its
 own, so each task the driver spawns runs at the rule's end, as on the node's
 loop. Every run draws the same traces.
@@ -141,9 +143,10 @@ TRACES = settings(
 ROBOTS = ("alpha", "bravo")
 LIMITS = MappingProxyType({"alpha": DIFFERENTIAL, "bravo": HOLONOMIC})
 NS_PER_S = 1_000_000_000
-# drive_link's half second: a report counts this long after its arrival, and
-# a following starts the stream only this long after the newest stop ended.
-HALF_SECOND_NS = 500_000_000
+# drive_link's half second (s): a report counts this long after its arrival,
+# and a following starts the stream only this long after the newest stop
+# ended.
+HALF_SECOND_S = 0.5
 # How far `advance` moves both clocks, below drive_link's half second, and
 # how far a `leap` moves them (ns); a step back of the instance's clock goes
 # back at most as far as a leap goes on.
@@ -484,11 +487,11 @@ class OnTheWay:
 
 @dataclass(frozen=True)
 class Arrival:
-    """A drive_states as the headset's drain took it: when, on the elapsed
-    instance clock, its place among its pair's publications, its
-    follow_state and its limits."""
+    """A drive_states as the headset's drain took it: when, on the
+    instance's monotonic reading (s), its place among its pair's
+    publications, its follow_state and its limits."""
 
-    elapsed_ns: int
+    arrived_s: float
     index: int
     follow_state: str
     limits: SimpleNamespace
@@ -496,14 +499,14 @@ class Arrival:
 
 @dataclass(frozen=True)
 class StopNoted:
-    """A stop the driver sent: its robot, when it went out on the elapsed
-    instance clock, how many drive_states each pair had published by then,
-    and when it was answered or refused, None while in flight."""
+    """A stop the driver sent: its robot, when it went out on the instance's
+    monotonic reading (s), how many drive_states each pair had published by
+    then, and when it was answered or refused, None while in flight."""
 
     robot: str
-    sent_ns: int
+    sent_s: float
     published: Mapping[Peer, int]
-    ended_ns: int | None = None
+    ended_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -821,9 +824,10 @@ class BaseTraces(DriverTraces):
     def __init__(self) -> None:
         super().__init__()
         self.instance_ns = START_NS
-        self.reports = BaseReports(lambda: self.instance_ns)
-        # The elapsed instance clock, on which a step back counts as no time.
-        self.elapsed_ns = self.reports.mark()
+        # The instance's monotonic reading (ns), on which a step back of its
+        # clock passes no time.
+        self.elapsed_ns = 0
+        self.reports = BaseReports(self.monotonic)
         self.noted = NotedStops(self.stops, self.reports)
         self.driver = self.listed_driver(self.noted)
         self.robots = PairedRobots(None, arms={}, grippers={}, base=self.slot)
@@ -945,6 +949,7 @@ class BaseTraces(DriverTraces):
         drive_states due reaches the headset at its arrival, and the host's
         sleepers due wake."""
         start_ns, end_ns = self.instance_ns, self.instance_ns + dt_ns
+        start_elapsed_ns = self.elapsed_ns
         for message in self.arriving(Twist, end_ns):
             pair = self.base_pairs[message.peer]
             if pair.peer not in self.unread_clocks:
@@ -956,18 +961,18 @@ class BaseTraces(DriverTraces):
         for message in self.arriving(StatesSent, end_ns):
             published = message.message.published
             self.instance_ns = message.arrival_ns
+            self.elapsed_ns = start_elapsed_ns + message.arrival_ns - start_ns
             self.reports.record(
                 message.peer, states(published.follow_state, published.limits)
             )
             self.newest_arrival[message.peer] = Arrival(
-                self.elapsed_ns + message.arrival_ns - start_ns,
+                self.monotonic(),
                 message.message.index,
                 published.follow_state,
                 published.limits,
             )
         self.instance_ns = end_ns
-        self.elapsed_ns += dt_ns
-        assert self.reports.mark() == self.elapsed_ns, "the elapsed clock drifted"
+        self.elapsed_ns = start_elapsed_ns + dt_ns
         await self.clock.advance(dt_ns / NS_PER_S)
 
     def send_setpoint(self, data: st.DataObject, peer: Peer, twist: Twist) -> None:
@@ -982,6 +987,10 @@ class BaseTraces(DriverTraces):
         self.on_the_way += (OnTheWay(arrival_ns, peer, twist),)
 
     # What the checks read.
+
+    def monotonic(self) -> float:
+        """The instance's monotonic reading (s), as the headset reads it."""
+        return self.elapsed_ns / NS_PER_S
 
     @property
     def down(self) -> bool:
@@ -1000,7 +1009,7 @@ class BaseTraces(DriverTraces):
         """`pin`'s newest drive_states by arrival, while it counts: within
         drive_link's half second of its arrival."""
         arrival = self.newest_arrival.get(pin)
-        if arrival is None or self.elapsed_ns - arrival.elapsed_ns > HALF_SECOND_NS:
+        if arrival is None or self.monotonic() - arrival.arrived_s > HALF_SECOND_S:
             return None
         return arrival
 
@@ -1023,12 +1032,10 @@ class BaseTraces(DriverTraces):
         if report is None or report.follow_state != FOLLOWING:
             return False
         notes = (note for note in self.stop_notes if note.robot == robot)
-        if any(note.ended_ns is None for note in notes):
+        if any(note.ended_s is None for note in notes):
             return False
         newest = self.newest_stop(robot)
-        return (
-            newest is not None and report.elapsed_ns - newest.ended_ns > HALF_SECOND_NS
-        )
+        return newest is not None and report.arrived_s - newest.ended_s > HALF_SECOND_S
 
     def slot_pins(self, chosen: str | None) -> tuple[Pins, Pins]:
         """Every pair of the base slot, and the chosen robot's first pair on
@@ -1159,12 +1166,12 @@ class BaseTraces(DriverTraces):
         answered = None
         for robot, _stopped in self.stops.calls[len(self.stop_notes) :]:
             published = MappingProxyType(dict(self.published))
-            self.stop_notes.append(StopNoted(robot, self.elapsed_ns, published))
+            self.stop_notes.append(StopNoted(robot, self.monotonic(), published))
         for index, note in enumerate(self.stop_notes):
             stopped = self.stops.calls[index][1]
-            if note.ended_ns is not None or not stopped.done():
+            if note.ended_s is not None or not stopped.done():
                 continue
-            self.stop_notes[index] = replace(note, ended_ns=self.elapsed_ns)
+            self.stop_notes[index] = replace(note, ended_s=self.monotonic())
             self.stops_ended.append(index)
             if stopped.cancelled() or stopped.exception() is not None:
                 continue
@@ -1246,7 +1253,6 @@ class BaseTraces(DriverTraces):
             pair.states.clock_went_back()
             pair.setpoints.clock_went_back()
         self.on_the_way = ()
-        assert self.reports.mark() == self.elapsed_ns, "a step back took time"
 
     @rule(data=st.data())
     def tick(self, data: st.DataObject) -> None:
@@ -1540,7 +1546,7 @@ class PoseTraces(DriverTraces):
             grippers={HAND: self.gripper},
             base=NoWireSlot(),
         )
-        self.measured = MeasuredPoses(self.clock)
+        self.measured = MeasuredPoses(self.clock.monotonic)
         self.clutch = HandClutch(SETTINGS.motion_scale)
         self.driver = self.listed_driver(self.stops)
         self.pose_tick = pose_tick(
@@ -1599,7 +1605,7 @@ class PoseTraces(DriverTraces):
         peers = self.slot_peers()
         pin = pin_on(driven_pins(after), Slot.ARM)
         stale_s = SETTINGS.stale_timeout_s
-        measured = self.measured.fresh(pin, stale_s, now_s) if pin in peers else None
+        measured = self.measured.fresh(pin, stale_s) if pin in peers else None
         held = (
             None
             if measured is None

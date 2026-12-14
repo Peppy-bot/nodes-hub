@@ -383,7 +383,7 @@ def _row_of_base(base: BaseSource, chosen_pair, frame: XrFrame | None) -> Row:
         and follows_now(
             report,
             stops_in_flight=base.stops.in_flight(status.phase.robot),
-            stop_ended_ns=base.stops.ended_at(status.phase.robot),
+            stop_ended_s=base.stops.ended_at(status.phase.robot),
         ),
         note=status.note or None,
     )

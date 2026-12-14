@@ -93,6 +93,10 @@ from xr_commander.robots import PairedRobots
 
 # When the base's odometry started, on the wall clock of its machine (s).
 ODOMETRY_START_S = 500.0
+# drive_link's half second in the ns the harness's domain ticks in, and one
+# ns in seconds.
+HALF_SECOND_NS = 500_000_000
+NS = 1e-9
 # A full deflection, and half a deflection past joy's 0.05 rest band:
 # 0.05 + 0.5 * 0.95.
 FULL = 1.0
@@ -125,15 +129,21 @@ def setpoint_of(message) -> tuple[float, float, float]:
 class Rig(TickedRig):
     """The headset's base stream toward the bases of the fleet listing, with
     the daemon, each robot's robot_stop and each base's follower played by
-    the mocks."""
+    the mocks, and the bases' reports timed on `instance`, the node's
+    clock."""
 
     def __init__(
-        self, h, clock: ManualClock, robots: list[str], goals: Goals | None = None
+        self,
+        h,
+        instance: peppygen.clock.PeppyClock,
+        clock: ManualClock,
+        robots: list[str],
+        goals: Goals | None = None,
     ) -> None:
         super().__init__(clock)
         self.h = h
         self.robots = robots_of(h)
-        self.reports = BaseReports()
+        self.reports = BaseReports(instance.monotonic)
         self.noted = base.NotedStops(wire_stops(h, self.robots), self.reports)
         self.driver = listed(driver_on_the_wire(h, self.noted, clock, goals), *robots)
         self.session = ScriptedHeadset(clock)
@@ -243,7 +253,7 @@ class Rig(TickedRig):
         return isinstance(self.phase(), Engaged) and base.follows_now(
             self.reports.newest(self.peer(robot)),
             stops_in_flight=self.noted.in_flight(robot),
-            stop_ended_ns=self.noted.ended_at(robot),
+            stop_ended_s=self.noted.ended_at(robot),
         )
 
     async def until_engaged(self) -> None:
@@ -276,7 +286,7 @@ class Rig(TickedRig):
         await self.answer_stop(robot)
         await self.until_engaged()
         await self.report("robot_stop", robot=robot)
-        await self.clock_by(base.STOP_HOLD_NS + 1)
+        await self.clock_by(HALF_SECOND_NS + 1)
         await self.report(robot=robot)
         await self.ticks_until(lambda: self.follows(robot))
 
@@ -330,7 +340,9 @@ async def rig(*robots: str):
         base_members=dict.fromkeys(robots),
     ) as h:
         await instance_clock_at(h, START_NS)
-        the_rig = Rig(h, ManualClock(), robots)
+        the_rig = Rig(
+            h, await peppygen.clock.init(h.node_runner), ManualClock(), robots
+        )
         async with running(the_rig.drain), running(the_rig.base_stream) as tasks:
             the_rig.loops = tasks
             for follower in the_rig.followers.values():
@@ -352,7 +364,9 @@ async def test_a_stop_before_the_instance_clock_ticks_takes_holds_and_releases()
         goals = postures.PostureGoals(
             h.node_runner, {"home": move_to_home}, SETTINGS.posture_move_duration_s
         )
-        r = Rig(h, ManualClock(), [ROBOT], goals)
+        r = Rig(
+            h, await peppygen.clock.init(h.node_runner), ManualClock(), [ROBOT], goals
+        )
 
         def posture_button(token):
             return postures.run_posture_button(
@@ -446,20 +460,19 @@ def test_limits_that_base_state_does_not_allow_are_refused_by_name(limits, messa
 
 
 def test_a_base_reports_by_arrival_on_the_instances_clock_and_its_newest_goes_stale():
-    now = {"ns": 7_000}
-    reports = BaseReports(lambda: now["ns"])
+    now = {"s": 7.0}
+    reports = BaseReports(lambda: now["s"])
     assert reports.newest("peer") is None
     assert reports.newest(None) is None
     reports.record("peer", states("robot_stop"))
-    now["ns"] += 100
+    now["s"] += 0.25
     reports.record("peer", states("robot_stop", HOLONOMIC))
     newest = reports.newest("peer")
     assert newest.follow_state is FollowState.ROBOT_STOP
-    # Arrival counts from the clock's first reading.
-    assert (newest.arrived_ns, newest.limits) == (100, limits_of(HOLONOMIC))
-    now["ns"] += base.REPORT_SILENCE_NS
+    assert (newest.arrived_s, newest.limits) == (7.25, limits_of(HOLONOMIC))
+    now["s"] += base.REPORT_SILENCE_S
     assert reports.newest("peer") is newest
-    now["ns"] += 1
+    now["s"] += NS
     assert reports.newest("peer") is None
 
 
@@ -468,7 +481,7 @@ def test_a_base_reports_by_arrival_on_the_instances_clock_and_its_newest_goes_st
     [states("resting"), states(limits=OUTSIDE_THE_CONTRACT[0][0])],
 )
 def test_a_drive_states_that_drive_link_does_not_allow_is_dropped_and_named(dropped):
-    reports = BaseReports(lambda: 0)
+    reports = BaseReports(lambda: 0.0)
     reports.record("peer", states())
     kept = reports.newest("peer")
     with pytest.raises(ValueError) as refused:
@@ -480,9 +493,8 @@ def test_a_drive_states_that_drive_link_does_not_allow_is_dropped_and_named(drop
 
 
 async def test_a_stop_is_noted_in_flight_and_at_its_answer_or_its_refusal():
-    now = {"ns": 0}
-    reports = BaseReports(lambda: now["ns"])
-    assert reports.mark() == 0
+    now = {"s": 0.0}
+    reports = BaseReports(lambda: now["s"])
     stops = StopsOnCue()
     noted = base.NotedStops(stops, reports)
     first = asyncio.create_task(noted.stop("alpha"))
@@ -491,51 +503,50 @@ async def test_a_stop_is_noted_in_flight_and_at_its_answer_or_its_refusal():
     assert noted.in_flight("alpha") == 2
     assert noted.in_flight("bravo") == 0
     assert noted.ended_at("alpha") is None
-    now["ns"] = 300
+    now["s"] = 0.3
     stops.answer(0)
     stops.answer(1)
     assert await first is None
     assert await second is None
     assert noted.in_flight("alpha") == 0
-    assert noted.ended_at("alpha") == 300
+    assert noted.ended_at("alpha") == 0.3
     # A refused stop counts too: the backbone runs a stop it took.
-    now["ns"] = 700
+    now["s"] = 0.7
     refused = asyncio.create_task(noted.stop("alpha"))
     await settle()
     assert noted.in_flight("alpha") == 1
     stops.answer(2, "alpha did not answer")
     assert await refused == "alpha did not answer"
     assert noted.in_flight("alpha") == 0
-    assert noted.ended_at("alpha") == 700
+    assert noted.ended_at("alpha") == 0.7
     assert noted.ended_at("bravo") is None
 
 
 async def test_a_stop_cut_short_is_noted_at_its_end():
-    now = {"ns": 0}
-    reports = BaseReports(lambda: now["ns"])
-    assert reports.mark() == 0
+    now = {"s": 0.0}
+    reports = BaseReports(lambda: now["s"])
     noted = base.NotedStops(StopsOnCue(), reports)
     stopping = asyncio.create_task(noted.stop("alpha"))
     await settle()
-    now["ns"] = 400
+    now["s"] = 0.4
     stopping.cancel()
     with pytest.raises(asyncio.CancelledError):
         await stopping
     assert noted.in_flight("alpha") == 0
-    assert noted.ended_at("alpha") == 400
+    assert noted.ended_at("alpha") == 0.4
 
 
 def test_a_following_more_than_half_a_second_after_the_answer_follows():
-    reported = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0)
-    assert not reported.follows_after(-base.STOP_HOLD_NS)
-    assert reported.follows_after(-base.STOP_HOLD_NS - 1)
-    held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0)
-    assert not held.follows_after(-base.STOP_HOLD_NS - 1)
+    reported = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0.0)
+    assert not reported.follows_after(-base.STOP_HOLD_S)
+    assert reported.follows_after(-base.STOP_HOLD_S - NS)
+    held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0.0)
+    assert not held.follows_after(-base.STOP_HOLD_S - NS)
 
 
 def test_a_follow_state_outside_drive_link_is_named():
     with pytest.raises(ValueError) as refused:
-        BaseReports(lambda: 0).record("peer", states("resting"))
+        BaseReports(lambda: 0.0).record("peer", states("resting"))
     assert str(refused.value) == "follow_state 'resting' is none of drive_link's"
 
 
@@ -544,61 +555,15 @@ def test_the_limits_the_follower_owns_are_not_judged():
     owned = limits_given()
     owned.linear_limits.max_acceleration = [-1.0, float("nan")]
     owned.angular_limits.deadband = -1.0
-    reports = BaseReports(lambda: 0)
+    reports = BaseReports(lambda: 0.0)
     reports.record("peer", states(limits=owned))
     assert reports.newest("peer").limits == limits_of()
     assert reports.dropped("peer") is None
 
 
-def test_a_stop_before_the_clocks_first_reading_stands_at_its_start():
-    reading = {"ns": None}
-
-    def now_ns() -> int:
-        if reading["ns"] is None:
-            raise RuntimeError("peppygen.clock: no tick of the domain yet")
-        return reading["ns"]
-
-    reports = BaseReports(now_ns)
-    assert reports.mark() == 0
-    reading["ns"] = 5_000_000_000
-    reports.record("peer", states())
-    assert reports.newest("peer").arrived_ns == 0
-    reading["ns"] += 1
-    assert reports.mark() == 1
-    # A clock that read once and then fails is a fault, never a start.
-    reading["ns"] = None
-    with pytest.raises(RuntimeError):
-        reports.mark()
-
-
-def test_a_clock_that_goes_back_counts_as_no_time_passing():
-    now = {"ns": 10_000_000_000}
-    reports = BaseReports(lambda: now["ns"])
-    reports.record("peer", states())
-    now["ns"] += 400_000_000
-    assert reports.newest("peer") is not None
-    # The instance's clock steps back 8 s: the report keeps the 0.4 s it had.
-    now["ns"] = 2_000_000_000
-    assert reports.newest("peer") is not None
-    now["ns"] += 100_000_000
-    assert reports.newest("peer") is not None
-    now["ns"] += 1
-    assert reports.newest("peer") is None
-    # A report after the step back arrives 0.5 s and 1 ns after the first on
-    # the clock that counts the step as no time and starts at its first
-    # reading, and the base reports again.
-    reports.record("peer", states())
-    report = reports.newest("peer")
-    assert report.arrived_ns == 500_000_001
-    now["ns"] += base.REPORT_SILENCE_NS
-    assert reports.newest("peer") is report
-    now["ns"] += 1
-    assert reports.newest("peer") is None
-
-
-# When the robot's stop of `test_follows_now_...` ends, on the elapsed
-# instance clock (ns).
-STOP_ENDED_NS = 1_000_000_000
+# When the robot's stop of `test_follows_now_...` ends, on the instance's
+# monotonic reading (s).
+STOP_ENDED_S = 1.0
 
 
 def follow_case(
@@ -606,18 +571,18 @@ def follow_case(
     follows: bool,
     *,
     state: FollowState | None = FollowState.FOLLOWING,
-    after_ns: int = base.STOP_HOLD_NS + 1,
+    after_s: float = base.STOP_HOLD_S + NS,
     refused: bool = False,
     in_flight: int = 0,
 ):
     """A case of `test_follows_now_...`: a report of `state`, None for none,
-    arriving `after_ns` after the robot's stop ended, answered or refused,
+    arriving `after_s` after the robot's stop ended, answered or refused,
     with `in_flight` more stops of the robot sent and not answered."""
-    return pytest.param(state, after_ns, refused, in_flight, follows, id=case_id)
+    return pytest.param(state, after_s, refused, in_flight, follows, id=case_id)
 
 
 @pytest.mark.parametrize(
-    ("state", "after_ns", "refused", "in_flight", "follows"),
+    ("state", "after_s", "refused", "in_flight", "follows"),
     [
         follow_case("following", True),
         *(
@@ -627,23 +592,22 @@ def follow_case(
         ),
         follow_case("no report", False, state=None),
         follow_case("in flight", False, in_flight=1),
-        follow_case("0.25 s", False, after_ns=base.STOP_HOLD_NS // 2),
-        follow_case("exactly 0.5 s", False, after_ns=base.STOP_HOLD_NS),
-        follow_case("refused", False, after_ns=base.STOP_HOLD_NS, refused=True),
+        follow_case("0.25 s", False, after_s=base.STOP_HOLD_S / 2),
+        follow_case("exactly 0.5 s", False, after_s=base.STOP_HOLD_S),
+        follow_case("refused", False, after_s=base.STOP_HOLD_S, refused=True),
         follow_case("refused, then 0.5 s and 1 ns", True, refused=True),
     ],
 )
 async def test_follows_now_by_its_report_its_stops_and_half_a_second(
-    state, after_ns, refused, in_flight, follows
+    state, after_s, refused, in_flight, follows
 ):
-    now = {"ns": 0}
-    reports = BaseReports(lambda: now["ns"])
-    assert reports.mark() == 0
+    now = {"s": 0.0}
+    reports = BaseReports(lambda: now["s"])
     stops = StopsOnCue()
     noted = base.NotedStops(stops, reports)
     stopping = asyncio.create_task(noted.stop(ROBOT))
     await settle()
-    now["ns"] = STOP_ENDED_NS
+    now["s"] = STOP_ENDED_S
     stops.answer(0, f"{ROBOT} did not answer" if refused else None)
     await stopping
     pending = [asyncio.create_task(noted.stop(ROBOT)) for _ in range(in_flight)]
@@ -651,12 +615,12 @@ async def test_follows_now_by_its_report_its_stops_and_half_a_second(
     report = (
         None
         if state is None
-        else BaseReport(state, "standing", limits_of(), STOP_ENDED_NS + after_ns)
+        else BaseReport(state, "standing", limits_of(), STOP_ENDED_S + after_s)
     )
     following = base.follows_now(
         report,
         stops_in_flight=noted.in_flight(ROBOT),
-        stop_ended_ns=noted.ended_at(ROBOT),
+        stop_ended_s=noted.ended_at(ROBOT),
     )
     assert following is follows
     for index, task in enumerate(pending, start=1):
@@ -665,8 +629,8 @@ async def test_follows_now_by_its_report_its_stops_and_half_a_second(
 
 
 def test_base_ready_needs_a_pin_and_a_report():
-    following = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0)
-    held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0)
+    following = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0.0)
+    held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0.0)
     assert base.base_ready(None, following) == NotReady("no base pair")
     assert base.base_ready("peer", None) == NotReady("the base does not report")
     assert base.base_ready("peer", following) == Ready()
@@ -687,8 +651,8 @@ class TickRig:
     def __init__(self) -> None:
         self.log: list = []
         self.clock = ManualClock()
-        self.now = {"ns": 0}
-        self.reports = BaseReports(lambda: self.now["ns"])
+        self.now = {"s": 0.0}
+        self.reports = BaseReports(lambda: self.now["s"])
         self.noted = base.NotedStops(FakeStops(self.log), self.reports)
         self.driver = scripted_driver(
             "alpha", "bravo", clock=self.clock, log=self.log, stops=self.noted
@@ -736,7 +700,7 @@ class TickRig:
         await settle()
         assert isinstance(self.driver.world.grips.base.phase, Engaged)
         assert self.log == [("take", "alpha"), ("stop", "alpha")]
-        self.now["ns"] += base.STOP_HOLD_NS + 1
+        self.now["s"] += base.STOP_HOLD_S + NS
         self.report()
 
 
@@ -839,7 +803,7 @@ async def test_the_first_setpoint_comes_after_the_lease_the_stop_and_a_late_foll
         # and a report of the hold past 0.5 s starts nothing either.
         await r.tick(HELD_TICKS)
         await r.report("robot_stop")
-        await r.clock_by(base.STOP_HOLD_NS + 1)
+        await r.clock_by(HALF_SECOND_NS + 1)
         await r.report("robot_stop")
         await r.tick(HELD_TICKS)
         assert r.row() == "a robot stop holds the base"
@@ -855,13 +819,13 @@ async def test_the_first_setpoint_comes_after_the_lease_the_stop_and_a_late_foll
 @pytest.mark.parametrize(
     ("answered_ns", "arrives_ns", "drives"),
     [
-        (0, base.STOP_HOLD_NS, False),
-        (0, base.STOP_HOLD_NS + 1, True),
+        (0, HALF_SECOND_NS, False),
+        (0, HALF_SECOND_NS + 1, True),
         # A following the base published before the stop, arriving 0.2 s
         # after the answer.
         (400_000_000, 600_000_000, False),
-        (400_000_000, 400_000_000 + base.STOP_HOLD_NS, False),
-        (400_000_000, 400_000_001 + base.STOP_HOLD_NS, True),
+        (400_000_000, 400_000_000 + HALF_SECOND_NS, False),
+        (400_000_000, 400_000_001 + HALF_SECOND_NS, True),
     ],
 )
 async def test_a_following_more_than_half_a_second_after_the_answer_starts_the_grip(
@@ -890,7 +854,7 @@ async def test_a_following_more_than_half_a_second_after_the_answer_starts_the_g
         await r.tick(HELD_TICKS)
         # Nothing went out: the first setpoint is the stick held at the next
         # following past 0.5 s.
-        await r.clock_by(base.STOP_HOLD_NS + 1)
+        await r.clock_by(HALF_SECOND_NS + 1)
         r.hold(squeeze=True, forward=FULL)
         await r.report()
         assert setpoint_of(await r.next_setpoint()) == pytest.approx((0.8, 0.0, 0.0))
@@ -910,7 +874,7 @@ async def test_hold_reports_before_the_answer_then_a_late_following_starts_the_g
         await r.until_engaged()
         await r.report()
         await r.tick(HELD_TICKS)
-        await r.clock_by(base.STOP_HOLD_NS)
+        await r.clock_by(HALF_SECOND_NS)
         await r.report()
         await r.tick(HELD_TICKS)
         assert not r.follows()
@@ -936,7 +900,7 @@ async def test_each_take_waits_past_the_answer_of_its_own_stop():
         await r.until_engaged()
         await r.report()
         await r.tick(HELD_TICKS)
-        await r.clock_by(base.STOP_HOLD_NS + 1)
+        await r.clock_by(HALF_SECOND_NS + 1)
         r.hold(squeeze=True, forward=FULL)
         await r.report()
         assert setpoint_of(await r.next_setpoint()) == pytest.approx((0.8, 0.0, 0.0))
@@ -1104,12 +1068,13 @@ async def a_drive_stamped(stamp_offset_s: float) -> list:
         await r.report()
         r.hold(squeeze=True, turn=HALF)
         seen.append(setpoint_of(await r.next_setpoint()))
-        # 0.5 s of the instance's clock since the last report: it reports.
-        await r.clock_by(base.REPORT_SILENCE_NS)
+        # 1 ns short of 0.5 s of the instance's clock since the last report:
+        # it reports.
+        await r.clock_by(HALF_SECOND_NS - 1)
         seen.append(r.row())
         seen.append(setpoint_of(await r.next_setpoint()))
-        # 1 ns more: it does not report, and the burst's zeros go out.
-        await r.clock_by(1)
+        # 1 ns past 0.5 s: it does not report, and the burst's zeros go out.
+        await r.clock_by(2)
         seen.append(r.row())
         seen.append(setpoint_of(await r.next_setpoint()))
         r.hold()

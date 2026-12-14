@@ -96,7 +96,7 @@ class Rig(TickedRig):
             listed(self.driver, ROBOT)
         self.robots = robots
         self.session = ScriptedHeadset(clock)
-        self.measured = publish.MeasuredPoses(clock)
+        self.measured = publish.MeasuredPoses(clock.monotonic)
         self.peer = robots.peer_of(right_arm_pose_setpoints, robots.chosen())
         # Where the follower measures the arm, and the frame it reports it
         # in; it reports at every tick.

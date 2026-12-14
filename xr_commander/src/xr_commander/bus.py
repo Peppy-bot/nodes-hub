@@ -11,10 +11,11 @@ from typing import Any, Protocol
 
 
 class Clock(Protocol):
-    """Where the node reads time: the ticks of its loops, the freshness of a
-    frame and of a measured pose, the release burst, the panel notes and the
-    retries toward the daemon. Tests inject their own. The alert, motor
-    health and sensor hold stores read the time through a `monotonic`
+    """Where the node reads the machine's time: the ticks of its loops, the
+    freshness of a frame, the release burst, the panel notes and the retries
+    toward the daemon. Tests inject their own. The measured poses and the
+    bases' reports read the instance's clock, and the alert, motor health
+    and sensor hold stores the machine's, each through a `monotonic`
     callable of their own."""
 
     def monotonic(self) -> float: ...

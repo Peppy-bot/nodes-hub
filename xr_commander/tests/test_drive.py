@@ -341,7 +341,7 @@ async def test_a_raise_after_a_step_still_runs_its_call():
     )
     session = ScriptedHeadset(clock)
     session.press(right=(False, False, True))
-    measured = MeasuredPoses(clock)
+    measured = MeasuredPoses(clock.monotonic)
     measured.set(pair, reported(POSE))
     tick = pose_tick(
         topic_module=arm,
@@ -365,8 +365,8 @@ async def test_a_raise_after_a_step_still_runs_its_call():
 async def test_a_slow_call_holds_no_tick():
     clock = ManualClock()
     log = []
-    instance_ns = {"now": 0}
-    reports = BaseReports(lambda: instance_ns["now"])
+    instance_s = {"now": 0.0}
+    reports = BaseReports(lambda: instance_s["now"])
     stops = NotedStops(FakeStops(log), reports)
     calls = FakeCalls(log)
     driver = scripted_driver(
@@ -385,7 +385,7 @@ async def test_a_slow_call_holds_no_tick():
         base=base_slot,
     )
     session = ScriptedHeadset(clock)
-    measured = MeasuredPoses(clock)
+    measured = MeasuredPoses(clock.monotonic)
     measured.set(alpha_left, reported(POSE))
     measured.set(bravo_right, reported(POSE))
 
@@ -426,7 +426,7 @@ async def test_a_slow_call_holds_no_tick():
     base()
     await settle()
     # The base follows once a report arrives more than 0.5 s after the stop.
-    instance_ns["now"] = 600_000_000
+    instance_s["now"] = 0.6
     reports.record(alpha_base, FOLLOWING)
     left()
     assert base() == (alpha_base, (None, None, [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]))

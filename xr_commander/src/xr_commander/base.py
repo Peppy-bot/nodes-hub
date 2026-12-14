@@ -20,9 +20,9 @@ the grip holds the robot through that burst; a hold the base reports does
 not end the burst. A change of robot sends the burst to the base left
 behind; the new base engages on the next squeeze.
 
-The times of drive_states count by their arrival on the instance's clock,
-the clock of transforms, never by their timestamps; a step back of that
-clock counts as no time passing.
+The times of drive_states count by their arrival on the monotonic reading
+of the instance's clock, the clock of transforms, never by their
+timestamps; a step back of that clock passes no time on that reading.
 """
 
 from __future__ import annotations
@@ -32,8 +32,6 @@ from collections import Counter
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-
-import peppygen.clock
 
 from xr_commander.bus import REAL_CLOCK, CancellationToken, Clock
 from xr_commander.config import Settings
@@ -71,13 +69,13 @@ from xr_commander.robots import PairedRobots
 LINEAR_HAND = Hand.LEFT
 TURN_HAND = Hand.RIGHT
 
-# A base that has sent no drive_states for longer than this (ns) on the
+# A base that has sent no drive_states for longer than this (s) on the
 # instance's clock does not report: base_state's bound of silence, 0.5 s.
-REPORT_SILENCE_NS = 500_000_000
+REPORT_SILENCE_S = 0.5
 # How long after a stop's answer or refusal a following starts the stream
-# (ns): a robot stop holds the base until more than 0.5 s pass, from the stop
+# (s): a robot stop holds the base until more than 0.5 s pass, from the stop
 # on, with no setpoint, as drive_link states.
-STOP_HOLD_NS = 500_000_000
+STOP_HOLD_S = 0.5
 
 
 class FollowState(StrEnum):
@@ -172,37 +170,26 @@ class BaseReport:
     # The base's mode, which the panel names while the mode holds the base.
     mode: str
     limits: BaseLimits
-    # When it arrived, on the elapsed instance clock of `BaseReports` (ns).
-    arrived_ns: int
+    # When it arrived, on the monotonic reading of `BaseReports` (s).
+    arrived_s: float
 
-    def follows_after(self, answered_ns: int) -> bool:
+    def follows_after(self, answered_s: float) -> bool:
         """Whether the base follows after a stop answered or refused at
-        `answered_ns`: this report gives following and arrived more than
-        `STOP_HOLD_NS` after it."""
+        `answered_s`: this report gives following and arrived more than
+        `STOP_HOLD_S` after it."""
         return (
             self.follow_state is FollowState.FOLLOWING
-            and self.arrived_ns - answered_ns > STOP_HOLD_NS
+            and self.arrived_s - answered_s > STOP_HOLD_S
         )
 
 
-def _instance_now_ns() -> int:
-    """This instance's bound clock, the clock of transforms."""
-    return peppygen.clock.now_ns()
-
-
 class BaseReports:
-    """Each paired base's newest drive_states, by the peer that reported it.
-    Every call runs on the loop: the drain records, the stream and the panel
-    read, and each call that reads the instance's clock keeps count of how
-    far it went back."""
+    """Each paired base's newest drive_states, by the peer that reported it,
+    timed on `monotonic`, the instance's monotonic reading. Every call runs
+    on the loop: the drain records, the stream and the panel read."""
 
-    def __init__(self, now_ns: Callable[[], int] = _instance_now_ns) -> None:
-        self._now_ns = now_ns
-        # The first and the newest reading of the instance's clock, and how
-        # far the clock went back in all before the newest (ns).
-        self._first_ns: int | None = None
-        self._read_ns: int | None = None
-        self._back_ns = 0
+    def __init__(self, monotonic: Callable[[], float]) -> None:
+        self._monotonic = monotonic
         self._newest: dict[object, BaseReport] = {}
         # Why the newest drive_states of each base was dropped, until one is
         # kept.
@@ -223,42 +210,22 @@ class BaseReports:
             follow_state=follow_state,
             mode=message.mode,
             limits=limits,
-            arrived_ns=self._elapsed_ns(),
+            arrived_s=self._monotonic(),
         )
         self._dropped.pop(peer, None)
 
-    def _elapsed_ns(self) -> int:
-        """The time since the instance's clock was first read, each step back
-        of the clock counted as no time passing."""
-        now = self._now_ns()
-        if self._read_ns is None:
-            self._first_ns = now
-        elif now < self._read_ns:
-            self._back_ns += self._read_ns - now
-        self._read_ns = now
-        return now - self._first_ns + self._back_ns
-
-    def mark(self) -> int:
-        """Now on the elapsed instance clock (ns). Before the instance's clock
-        gives its first reading, as peppygen's clock of a simulation before
-        its first tick, now is that clock's start: no report arrives before
-        that reading, so a time after the start counts at least as long after
-        now on the shared clock."""
-        try:
-            return self._elapsed_ns()
-        except RuntimeError:
-            if self._read_ns is not None:
-                raise
-            return 0
+    def mark(self) -> float:
+        """Now on the monotonic reading the reports arrive on (s)."""
+        return self._monotonic()
 
     def newest(self, peer) -> BaseReport | None:
         """`peer`'s newest report while the base reports: None before its
-        first, for no peer, and once more than `REPORT_SILENCE_NS` passed
+        first, for no peer, and once more than `REPORT_SILENCE_S` passed
         since it arrived."""
         report = self._newest.get(peer) if peer is not None else None
         if report is None:
             return None
-        if self._elapsed_ns() - report.arrived_ns > REPORT_SILENCE_NS:
+        if self._monotonic() - report.arrived_s > REPORT_SILENCE_S:
             return None
         return report
 
@@ -269,16 +236,16 @@ class BaseReports:
 
 
 class NotedStops:
-    """The robot stops of the headset, each noted on the elapsed instance
-    clock of `BaseReports`: how many stops of a robot are in flight, and when
-    the newest that was answered or refused ended. A refused stop counts: a
+    """The robot stops of the headset, each noted on the monotonic reading of
+    `BaseReports`: how many stops of a robot are in flight, and when the
+    newest that was answered or refused ended. A refused stop counts: a
     backbone runs a stop it took, whatever its answer (robot_stop)."""
 
     def __init__(self, stops: Stops, reports: BaseReports) -> None:
         self._stops = stops
         self._reports = reports
         self._in_flight: Counter[str] = Counter()
-        self._ended: dict[str, int] = {}
+        self._ended: dict[str, float] = {}
 
     async def stop(self, robot: str) -> str | None:
         self._in_flight[robot] += 1
@@ -293,9 +260,9 @@ class NotedStops:
         nor a refusal yet."""
         return self._in_flight[robot]
 
-    def ended_at(self, robot: str) -> int | None:
+    def ended_at(self, robot: str) -> float | None:
         """When the newest stop of `robot` that was answered or refused
-        ended (ns), None before its first."""
+        ended (s), None before its first."""
         return self._ended.get(robot)
 
 
@@ -357,16 +324,16 @@ def base_ready(pin: Hashable | None, report: BaseReport | None) -> Readiness:
 
 
 def follows_now(
-    report: BaseReport | None, *, stops_in_flight: int, stop_ended_ns: int | None
+    report: BaseReport | None, *, stops_in_flight: int, stop_ended_s: float | None
 ) -> bool:
     """Whether the base of `report` follows now: `report` is its newest
-    report within `REPORT_SILENCE_NS` and gives following, no stop of its
-    robot is in flight, and the report arrived more than `STOP_HOLD_NS`
+    report within `REPORT_SILENCE_S` and gives following, no stop of its
+    robot is in flight, and the report arrived more than `STOP_HOLD_S`
     after the newest stop of the robot that was answered or refused."""
     if report is None or stops_in_flight:
         return False
-    assert stop_ended_ns is not None, "an engaged base was taken with a stop"
-    return report.follows_after(stop_ended_ns)
+    assert stop_ended_s is not None, "an engaged base was taken with a stop"
+    return report.follows_after(stop_ended_s)
 
 
 async def stream_base(
@@ -425,7 +392,7 @@ def base_tick(
         base = robots.pairs(topic_module)
         reported = {peer: reports.newest(peer) for peer in base.peers}
         stops_in_flight = stops.in_flight(chosen) if chosen is not None else 0
-        stop_ended_ns = stops.ended_at(chosen) if chosen is not None else None
+        stop_ended_s = stops.ended_at(chosen) if chosen is not None else None
         now_s = clock.monotonic()
         peers, pins = slot_pins({Slot.BASE: base}, chosen)
         pin = pin_on(pins, Slot.BASE)
@@ -440,7 +407,7 @@ def base_tick(
             base_ready(phase_pin, reported.get(phase_pin)),
         )
         phase = driver.step(Tick(BASE, inputs)).grips.base.phase
-        target = _target(phase, frame, reported, stops_in_flight, stop_ended_ns)
+        target = _target(phase, frame, reported, stops_in_flight, stop_ended_s)
         streamed = stream.step(
             phase, target=target, held=STILL, peers=base.peers, now_s=now_s
         )
@@ -458,14 +425,14 @@ def _target(
     frame: XrFrame | None,
     reported: Mapping[Hashable, BaseReport | None],
     stops_in_flight: int,
-    stop_ended_ns: int | None,
+    stop_ended_s: float | None,
 ) -> Twist | None:
     """The twist the engaged base streams this tick, None for none."""
     if not isinstance(phase, Engaged):
         return None
     report = reported.get(pin_on(phase.pins, Slot.BASE))
     if not follows_now(
-        report, stops_in_flight=stops_in_flight, stop_ended_ns=stop_ended_ns
+        report, stops_in_flight=stops_in_flight, stop_ended_s=stop_ended_s
     ):
         return None
     left, right = _stick(frame, LINEAR_HAND), _stick(frame, TURN_HAND)

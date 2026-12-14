@@ -367,14 +367,15 @@ travel scale) and `gripper_open_fraction` (where a released trigger rests).
 `stale_timeout_s` is the deadman on a frozen or disconnected headset, at most
 0.5 s: the base drives on a frozen headset's last thumbsticks until its frames
 are that old, and `drive_link` brings a silent leader's base to rest after
-0.5 s. `view_max_width` bounds what the headset encoder is fed, and
-`status_panel_enabled: false` hides the status panel. See `peppy.json5` for the
-full list and defaults.
+0.5 s. A follower's measured pose stays fresh for as long on the instance's
+clock, simulated time in a simulation. `view_max_width` bounds what the
+headset encoder is fed, and `status_panel_enabled: false` hides the status
+panel. See `peppy.json5` for the full list and defaults.
 
 ## Development
 
-`__main__`, `publish`, `base` and `page` import the generated modules, `panel`
-imports them through `publish` and `base`, and `sensor_hold` imports peppylib;
+`__main__`, `publish` and `page` import the generated modules, `base` and
+`panel` import them through `publish`, and `sensor_hold` imports peppylib;
 every other module is pure of peppy. The tests drive the generated modules through
 the peppygen harness, so the full suite needs the synced environment (and
 nothing served):

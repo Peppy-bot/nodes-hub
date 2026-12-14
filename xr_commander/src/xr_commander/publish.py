@@ -68,26 +68,25 @@ Held = TypeVar("Held")
 
 class MeasuredPoses:
     """Each paired follower's most recent measured pose, by the peer that
-    reported it; one writer, one reader, both on the loop."""
+    reported it, aged by its arrival on `monotonic`, the instance's
+    monotonic reading: simulated time in a simulation. One writer, one
+    reader, both on the loop."""
 
-    def __init__(self, clock: Clock = REAL_CLOCK) -> None:
-        self._clock = clock
+    def __init__(self, monotonic: Callable[[], float]) -> None:
+        self._monotonic = monotonic
         self._latest: dict[object, tuple[Stamped[Pose], float]] = {}
 
     def set(self, peer, pose: Stamped[Pose]) -> None:
-        self._latest[peer] = (pose, self._clock.monotonic())
+        self._latest[peer] = (pose, self._monotonic())
 
-    def fresh(
-        self, peer, stale_timeout_s: float, now_monotonic: float | None = None
-    ) -> Stamped[Pose] | None:
+    def fresh(self, peer, stale_timeout_s: float) -> Stamped[Pose] | None:
         """`peer`'s measured pose, or None when it has reported none
         recently: a dead follower's last report is not a pose the arm is
         still at, and no peer has no pose."""
         if peer is None or peer not in self._latest:
             return None
         pose, received_monotonic_s = self._latest[peer]
-        now = self._clock.monotonic() if now_monotonic is None else now_monotonic
-        if now - received_monotonic_s > stale_timeout_s:
+        if self._monotonic() - received_monotonic_s > stale_timeout_s:
             return None
         return pose
 
@@ -394,8 +393,7 @@ def pose_tick(
         )
         now_s = clock.monotonic()
         poses = {
-            peer: measured.fresh(peer, settings.stale_timeout_s, now_s)
-            for peer in arms.peers
+            peer: measured.fresh(peer, settings.stale_timeout_s) for peer in arms.peers
         }
         squeezing = None if sample is None else sample.squeezing
         readings = {handedness: reading_of(squeezing)}
