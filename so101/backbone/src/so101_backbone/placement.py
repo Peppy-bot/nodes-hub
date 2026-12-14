@@ -15,11 +15,13 @@ contracts place a command:
 
 Each lookup waits up to `lookup_timeout_s` in the server for the tree to
 answer, and the node waits for the server's answer that long plus
-ANSWER_WAIT_S, so a lookup the server refuses once its wait has passed
+ANSWER_WAIT_S, on the wire and on the instance's clock alike, until the first
+of the two passes, so a lookup the server refuses once its wait has passed
 reaches the command with its kind. A lookup that fails gives a Refusal with
 the failure kind of the lookup, its message naming the command, then the
 lookup's cause; a lookup that gets no answer, which peppylib raises as one of
-_NO_ANSWER_ERRORS, gives one with `resource_unavailable`; a call that gives
+_NO_ANSWER_ERRORS and the node raises as TimeoutError once its clock passes
+the wait, gives one with `resource_unavailable`; a call that gives
 nothing the node can use, which the generated client and peppylib raise as
 ValueError, gives one with `attempt_failed`; a placement that carries a value
 past the finite numbers gives one with `rejected`. A placed value carries the time of the robot
@@ -29,10 +31,13 @@ at every time.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from control_core_py.geometry import GeometryError, Placement, Point, Pose, PoseTarget, Stamped, UnitQuaternion
+import peppygen.clock
 from peppygen import NodeRunner
 from peppygen.consumed_services.transform_lookup import lookup_transform
 
@@ -49,6 +54,7 @@ MAX_LOOKUP_TIMEOUT_S = 1.0
 _NO_ANSWER_ERRORS = (TimeoutError, ConnectionError, RuntimeError)
 
 T = TypeVar("T", Point, Pose, PoseTarget, tuple[Point, ...])
+T_ANSWER = TypeVar("T_ANSWER")
 
 
 @dataclass(frozen=True)
@@ -62,11 +68,19 @@ class Placed(Generic[T]):
 
 
 class Placer:
-    """The robot's tree as transform_lookup answers it, the robot frame every
-    command is placed in, and how long a lookup waits."""
+    """The robot's tree as transform_lookup answers it, the instance's clock
+    a lookup's wait counts on, the robot frame every command is placed in,
+    and how long a lookup waits."""
 
-    def __init__(self, node_runner: NodeRunner, robot_frame: str, timeout_s: float) -> None:
+    def __init__(
+        self,
+        node_runner: NodeRunner,
+        clock: peppygen.clock.PeppyClock,
+        robot_frame: str,
+        timeout_s: float,
+    ) -> None:
         self._node_runner = node_runner
+        self._clock = clock
         self.robot_frame = robot_frame
         self._timeout_s = timeout_s
 
@@ -98,12 +112,17 @@ class Placer:
             target_timestamp=None,
             timeout_s=self._timeout_s,
         )
+        wait_s = self._timeout_s + ANSWER_WAIT_S
         try:
-            answer = await lookup_transform.poll(
-                self._node_runner,
-                lookup_transform.bound_producer(self._node_runner),
-                request,
-                self._timeout_s + ANSWER_WAIT_S,
+            answer = await _within(
+                self._clock,
+                self._clock.monotonic() + wait_s,
+                lookup_transform.poll(
+                    self._node_runner,
+                    lookup_transform.bound_producer(self._node_runner),
+                    request,
+                    wait_s,
+                ),
             )
         except lookup_transform.Failure as failure:
             raise Refusal(FailureKind(failure.kind.value), f"{what}: {failure.message}") from None
@@ -122,6 +141,24 @@ class Placer:
                 f"{what}: the robot's transform lookup gave nothing this node can use ({error!r})",
             ) from error
         return answer.data
+
+
+async def _within(
+    clock: peppygen.clock.PeppyClock, deadline_s: float, call: Awaitable[T_ANSWER]
+) -> T_ANSWER:
+    """What `call` gives, or TimeoutError once `clock`'s monotonic reading
+    passes `deadline_s` first; an answer and the deadline that come together
+    give the answer."""
+    answer = asyncio.ensure_future(call)
+    deadline = asyncio.ensure_future(clock.sleep_until(deadline_s))
+    try:
+        await asyncio.wait([answer, deadline], return_when=asyncio.FIRST_COMPLETED)
+        if answer.done():
+            return answer.result()
+        raise TimeoutError(f"no answer before the clock passed {deadline_s:.3f} s")
+    finally:
+        answer.cancel()
+        deadline.cancel()
 
 
 def _placed_by(answer: lookup_transform.ResponseData, value: T, what: str) -> T:

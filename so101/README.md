@@ -160,7 +160,8 @@ cost falls on scripted `move_arm` goals.
 The backbone holds no tree of its own: it asks the robot's `transform_lookup`
 (the `transform_lookup` link, one transform_server per robot) to place each
 command, waiting up to its `lookup_timeout_s` parameter, from 0 to 1 s, for
-the tree to answer.
+the tree to answer, and for the answer that long plus 10 s, on the wire and on
+the clock its instance reads alike, until the first of the two passes.
 
 - A `move_arm` goal, a `check_arm_move` request and each point of
   `check_positions` ask for their frame, the robot frame for a command with no

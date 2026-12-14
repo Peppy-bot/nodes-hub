@@ -429,7 +429,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         f"{reach.center[2]:.3f}) radius={reach.radius:.3f}"
     )
     coordinator = Coordinator(config, kinematics, limits, reach, clock.monotonic)
-    placer = Placer(node_runner, ROBOT_FRAME, config.lookup_timeout_s)
+    placer = Placer(node_runner, clock, ROBOT_FRAME, config.lookup_timeout_s)
     gate = HaltGate()
     layer = ActionLayer(
         coordinator,

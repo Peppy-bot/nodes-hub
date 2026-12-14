@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
@@ -140,18 +141,27 @@ class FakeKinematics:
 
 
 class ManualClock:
-    """The monotonic reading a coordinator times its behavior on, in the
-    tests: it stands at `now_s` until a test moves it."""
+    """The instance's clock in the tests, as the coordinator and the placer
+    read it: its monotonic reading stands at `now_s` until a test moves it."""
 
     def __init__(self, now_s: float = 0.0) -> None:
         self.now_s = now_s
+        # Set at each move of the reading, then replaced.
+        self._moved = asyncio.Event()
 
     def monotonic(self) -> float:
         return self.now_s
 
+    async def sleep_until(self, deadline_s: float) -> None:
+        """Return once a test moves the reading to `deadline_s` or past it."""
+        while self.now_s < deadline_s:
+            await self._moved.wait()
+
     def advance(self, by_s: float) -> float:
         """Move the reading on by `by_s`, and give the new reading."""
         self.now_s += by_s
+        self._moved.set()
+        self._moved = asyncio.Event()
         return self.now_s
 
 

@@ -9,9 +9,11 @@ that carries a value past the finite numbers refuses the command with
 rejected. A pose setpoint is placed by the same lookup, but one in the robot
 frame with no timestamp, which is taken as it comes."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
+from conftest import ManualClock
 from control_core_py.geometry import Point, Pose, Stamped
 from peppygen.consumed_services.transform_lookup import lookup_transform
 
@@ -23,12 +25,15 @@ from so101_backbone.wire import ANSWER_WAIT_S
 TARGET = Stamped("odom", None, Point((0.1, 0.0, 0.2)))
 
 
-def placer_with_lookup(monkeypatch, poll, timeout_s: float = 0.1) -> placement.Placer:
-    """A placer whose calls of lookup_transform go to `poll`, each asking the
-    server to wait `timeout_s` for the tree."""
+def placer_with_lookup(
+    monkeypatch, poll, timeout_s: float = 0.1, clock=None
+) -> placement.Placer:
+    """A placer on `clock`, a ManualClock standing at 0 unless given, whose
+    calls of lookup_transform go to `poll`, each asking the server to wait
+    `timeout_s` for the tree."""
     monkeypatch.setattr(placement.lookup_transform, "poll", poll)
     monkeypatch.setattr(placement.lookup_transform, "bound_producer", lambda _runner: None)
-    return placement.Placer(object(), ROBOT_FRAME, timeout_s)
+    return placement.Placer(object(), clock or ManualClock(), ROBOT_FRAME, timeout_s)
 
 
 def placer_whose_lookup_raises(monkeypatch, error: Exception) -> placement.Placer:
@@ -71,6 +76,38 @@ async def test_a_refusal_the_server_gives_once_its_wait_has_passed_reaches_the_c
     assert refused.value.kind is refused_kind
     assert str(refused.value) == "the target: the tree cannot place odom"
     assert waits == [6.0 + ANSWER_WAIT_S]
+
+
+async def test_a_lookup_the_tree_holds_is_waited_for_until_the_clock_passes_its_timeout(
+    monkeypatch,
+):
+    # The server holds the lookup and never answers. The node waits the
+    # request's timeout_s plus ANSWER_WAIT_S of its clock for it, however
+    # little time the wire took, then refuses the command with
+    # resource_unavailable.
+    asked = asyncio.Event()
+
+    async def poll(*_arguments):
+        asked.set()
+        await asyncio.Event().wait()
+
+    clock = ManualClock()
+    placer = placer_with_lookup(monkeypatch, poll, clock=clock)
+    placing = asyncio.create_task(placer.place(TARGET, "the target"))
+    await asked.wait()
+
+    clock.advance(0.1 + ANSWER_WAIT_S - 0.001)
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not placing.done(), "the node stopped waiting before its clock passed the wait"
+
+    clock.advance(0.002)
+    with pytest.raises(Refusal) as refused:
+        await asyncio.wait_for(placing, timeout=2.0)
+    assert refused.value.kind is FailureKind.RESOURCE_UNAVAILABLE
+    assert str(refused.value).startswith(
+        "the target: the robot's transform lookup is not answered (TimeoutError("
+    )
 
 
 @pytest.mark.parametrize(
@@ -169,7 +206,7 @@ async def test_the_points_of_one_frame_and_time_are_placed_together_by_one_looku
 
     monkeypatch.setattr(placement.lookup_transform, "poll", poll)
     monkeypatch.setattr(placement.lookup_transform, "bound_producer", lambda _runner: None)
-    placer = placement.Placer(object(), ROBOT_FRAME, 0.1)
+    placer = placement.Placer(object(), ManualClock(), ROBOT_FRAME, 0.1)
     points = (Point((0.1, 0.0, 0.2)), Point((0.0, 0.3, 0.0)))
 
     placed = await placer.place(Stamped("odom", None, points), "the points")
