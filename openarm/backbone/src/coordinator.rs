@@ -49,6 +49,7 @@ use control_core::move_slot::MoveSlot;
 use control_core::pacer::Pacer;
 use control_core::robot_tree::RobotTree;
 use control_core::stop_reason::stop_reason;
+use control_core::stream_window::StreamWindow;
 use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 
@@ -59,7 +60,7 @@ use crate::gripper_move::{
     CommandedOpening, GripperGoal, GripperMove, GripperTerminal, MeasuredOpening, end_gripper_move,
     service_gripper_move,
 };
-use crate::liveness::{Admission, Cadence, CadenceChange, Liveness};
+use crate::liveness::{Admission, Liveness};
 use crate::path_checks::PathChecks;
 use crate::planner::{
     self, ArmMoveRequest, Goal, Measurement, PathGoal, PathJudgment, PlanCheck, Planner,
@@ -114,15 +115,12 @@ pub struct ArmChannels {
 /// The coordinator's run parameters. A *leading node* that stops streaming is
 /// held off by the leader window ([`crate::streams::LEADER_STREAMING_WINDOW`]):
 /// its last command is dropped and the limb holds its governed setpoint. A
-/// *follower* that stops delivering has its own limit, `stale_limit` (see
+/// *follower* that stops delivering has its own window, `follower_window` (see
 /// [`crate::liveness`]).
 pub struct RunConfig {
     pub cycle_period: Duration,
-    /// Silence a follower is allowed before its limb is frozen.
-    pub stale_limit: Duration,
-    /// The rate the followers were launched to report at; a follower running
-    /// well under it is warned about ahead of the stale limit.
-    pub follower_state_rate_hz: u32,
+    /// The window a follower's newest delivery keeps its limb live within.
+    pub follower_window: StreamWindow<Duration>,
     /// Cutoff (Hz) for the low-pass on each published desired velocity. `dq` is a
     /// per-tick position difference scaled by `1/dt`, so it amplifies any setpoint noise
     /// by the control rate; filtering it keeps the arm's Kd term from buzzing on a noisy
@@ -213,8 +211,7 @@ pub async fn run(
 ) -> peppygen::Result<()> {
     let RunConfig {
         cycle_period,
-        stale_limit,
-        follower_state_rate_hz,
+        follower_window,
         velocity_filter_cutoff_hz,
         upstream_mode,
     } = config;
@@ -271,15 +268,10 @@ pub async fn run(
     let mut pacer = Pacer::new(cycle_period).expect("control_rate_hz is asserted > 0 at startup");
     // Both arms are seeded from their first measurement above, which is the
     // anchor a recovery would re-establish, so they start live.
-    let (mut arm_liveness, mut gripper_liveness, mut arm_cadence, mut gripper_cadence) = {
+    let (mut arm_liveness, mut gripper_liveness) = {
         let seeded = Instant::now();
-        let cadence = || Cadence::new(follower_state_rate_hz, seeded);
-        (
-            PerArm::from_fn(|_| Liveness::seeded(seeded)),
-            PerArm::from_fn(|_| Liveness::seeded(seeded)),
-            PerArm::from_fn(|_| cadence()),
-            PerArm::from_fn(|_| cadence()),
-        )
+        let liveness = || PerArm::from_fn(|_| Liveness::seeded(follower_window, seeded));
+        (liveness(), liveness())
     };
     // The grippers chase their target at the gripper rate exactly as the planner
     // velocity-limits the arm candidates; an idle arm chases nowhere.
@@ -301,16 +293,9 @@ pub async fn run(
         let now = Instant::now();
 
         let gripper_delivered = take_gripper_deliveries(&mut channels);
-        let gripper_admission = admit_grippers(
-            &mut gripper_liveness,
-            &mut gripper_cadence,
-            gripper_delivered,
-            now,
-            stale_limit,
-        );
+        let gripper_admission = admit_grippers(&mut gripper_liveness, gripper_delivered, now);
         let tick_state = TickState {
             arm_liveness: &mut arm_liveness,
-            arm_cadence: &mut arm_cadence,
             channels: &mut channels,
             planners: &mut planners,
             commanded_grippers: &commanded_grippers,
@@ -324,7 +309,6 @@ pub async fn run(
             &gripper_fraction,
             |held| governor.guard_at(held),
             now,
-            stale_limit,
         )
         .await;
         for arm in PerArm::<(), ARMS>::ids() {
@@ -474,13 +458,12 @@ pub async fn run(
 
 /// The loop's state that the first half of a tick reads and writes
 /// ([`admit_and_serve`]), borrowed for that half: each arm follower's
-/// delivery watchdog and cadence, both arms' channels and planners, the
+/// delivery watchdog, both arms' channels and planners, the
 /// openings the last tick commanded, the changes of the fleet hold, the
 /// requests queued for the loop, the gripper moves in flight, and the
 /// judgments of joint paths.
 struct TickState<'a> {
     arm_liveness: &'a mut PerArm<Liveness, ARMS>,
-    arm_cadence: &'a mut PerArm<Cadence, ARMS>,
     channels: &'a mut PerArm<ArmChannels, ARMS>,
     planners: &'a mut PerArm<Planner, ARMS>,
     commanded_grippers: &'a PerArm<CommandedOpening, ARMS>,
@@ -492,7 +475,7 @@ struct TickState<'a> {
 
 /// The first half of a tick at `now`, in its order, ahead of the arms'
 /// advance, on the loop's `state`:
-/// - admit each arm's follower against `stale_limit`, which re-anchors an
+/// - admit each arm's follower against its window, which re-anchors an
 ///   arm whose follower recovered on its measured pose ([`admit_arms`]);
 /// - act on each change of the fleet hold ([`follow_the_hold`]) ahead of the
 ///   advance, as on a stop;
@@ -513,11 +496,9 @@ async fn admit_and_serve(
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
     guard_at: impl Fn(GovState) -> GuardAt,
     now: Instant,
-    stale_limit: Duration,
 ) -> PerArm<Admission, ARMS> {
     let TickState {
         arm_liveness,
-        arm_cadence,
         channels,
         planners,
         commanded_grippers,
@@ -526,14 +507,7 @@ async fn admit_and_serve(
         gripper_moves,
         path_checks,
     } = state;
-    let arm_admission = admit_arms(
-        arm_liveness,
-        arm_cadence,
-        channels,
-        planners,
-        now,
-        stale_limit,
-    );
+    let arm_admission = admit_arms(arm_liveness, channels, planners, now);
     let held = last_governed(planners, commanded_grippers);
     follow_the_hold(
         hold_changes,
@@ -961,16 +935,13 @@ fn apply_controls(
 /// the next one.
 fn admit_arms(
     liveness: &mut PerArm<Liveness, ARMS>,
-    cadence: &mut PerArm<Cadence, ARMS>,
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     now: Instant,
-    stale_limit: Duration,
 ) -> PerArm<Admission, ARMS> {
     PerArm::from_fn(|arm| {
         let delivered = take_arm_delivery(&mut channels[arm].measured);
-        report_cadence(arm, "arm", cadence[arm].observe(delivered, now));
-        let admission = liveness[arm].admit(delivered, now, stale_limit);
+        let admission = liveness[arm].admit(delivered, now);
         if admission == Admission::Reanchor {
             warn!("arm follower stream recovered; re-anchoring on the measured pose");
             let measured = channels[arm]
@@ -993,33 +964,6 @@ fn last_governed(
         PerArm::from_fn(|arm| planners[arm].setpoint()),
         PerArm::from_fn(|arm| grippers[arm].frac),
     )
-}
-
-/// Log the delivery cadence of the follower of `arm`'s `limb` crossing the
-/// threshold under its declared rate: the signal that the launcher's
-/// follower_state_rate_hz is a promise the follower is not keeping, ahead of
-/// the stale limit freezing the limb.
-fn report_cadence(arm: ArmId, limb: &str, change: Option<CadenceChange>) {
-    match change {
-        Some(CadenceChange::Degraded {
-            delivered,
-            expected,
-        }) => warn!(
-            "{} {limb} follower delivered {delivered} states in the last second, under its \
-             declared {expected}",
-            LIMBS.arm_name(arm)
-        ),
-        Some(CadenceChange::Recovered {
-            delivered,
-            expected,
-        }) => {
-            info!(
-                "{} {limb} follower delivery back to {delivered} of its declared {expected}",
-                LIMBS.arm_name(arm)
-            )
-        }
-        None => {}
-    }
 }
 
 /// Whether the arm follower of `measured` delivered a state since the tick
@@ -1054,15 +998,10 @@ fn take_gripper_deliveries(channels: &mut PerArm<ArmChannels, ARMS>) -> PerArm<b
 /// put it rather than drifting away unseen the way an uncommanded arm does.
 fn admit_grippers(
     liveness: &mut PerArm<Liveness, ARMS>,
-    cadence: &mut PerArm<Cadence, ARMS>,
     delivered: PerArm<bool, ARMS>,
     now: Instant,
-    stale_limit: Duration,
 ) -> PerArm<Admission, ARMS> {
-    PerArm::from_fn(|arm| {
-        report_cadence(arm, "gripper", cadence[arm].observe(delivered[arm], now));
-        liveness[arm].admit(delivered[arm], now, stale_limit)
-    })
+    PerArm::from_fn(|arm| liveness[arm].admit(delivered[arm], now))
 }
 
 /// The paths the arms step along this tick, from what each arm's tick
@@ -3199,7 +3138,7 @@ mod tests {
     }
 
     /// The silence after which a test follower's arm freezes.
-    const STALE_LIMIT: Duration = Duration::from_millis(100);
+    const STALE_TIMEOUT: Duration = Duration::from_millis(100);
 
     /// Run the first half of the tick ([`admit_and_serve`]) on which the
     /// right arm's follower delivers again after a silence that froze its
@@ -3216,21 +3155,14 @@ mod tests {
         path_checks: &mut PathChecks,
     ) -> (PerArm<Admission, ARMS>, Instant) {
         let start = Instant::now();
-        let mut liveness = PerArm::from_fn(|_| Liveness::seeded(start));
-        let mut cadence = PerArm::from_fn(|_| Cadence::new(100, start));
+        let window = StreamWindow::new(STALE_TIMEOUT);
+        let mut liveness = PerArm::from_fn(|_| Liveness::seeded(window, start));
         for arm in PerArm::<(), ARMS>::ids() {
             let _ = channels[arm].measured.borrow_and_update();
         }
-        let silent = start + 2 * STALE_LIMIT;
+        let silent = start + 2 * STALE_TIMEOUT;
         followers[LEFT].send_replace(Some(standing_at(measuring[LEFT])));
-        let frozen = admit_arms(
-            &mut liveness,
-            &mut cadence,
-            channels,
-            planners,
-            silent,
-            STALE_LIMIT,
-        );
+        let frozen = admit_arms(&mut liveness, channels, planners, silent);
         assert_eq!(frozen, PerArm::new([Admission::Live, Admission::Stale]));
         let _ = channels[LEFT].measured.borrow_and_update();
         for arm in PerArm::<(), ARMS>::ids() {
@@ -3243,7 +3175,6 @@ mod tests {
         let back = silent + Duration::from_millis(10);
         let state = TickState {
             arm_liveness: &mut liveness,
-            arm_cadence: &mut cadence,
             channels,
             planners,
             commanded_grippers: &PerArm::from_fn(|_| CommandedOpening::idle(1.0)),
@@ -3257,7 +3188,6 @@ mod tests {
             &|_: &watch::Receiver<Option<GripperState>>| 0.0,
             GuardAt::disabled,
             back,
-            STALE_LIMIT,
         )
         .await;
         assert_eq!(

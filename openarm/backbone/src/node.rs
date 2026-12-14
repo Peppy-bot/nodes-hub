@@ -16,6 +16,7 @@ use control_core::move_slot::MoveSlot;
 use control_core::positive_finite::{NotPositiveFinite, PositiveFinite};
 use control_core::robot_tree::{Placer, RobotTree};
 use control_core::serving;
+use control_core::stream_window::StreamWindow;
 use control_core::time::{
     RateOutOfRange, SecondsParameterError, duration_parameter, period_from_hz, wait_parameter,
 };
@@ -69,8 +70,8 @@ pub enum NodeError {
     #[error("parameter control_rate_hz")]
     ControlRate(#[source] RateOutOfRange),
 
-    #[error("parameter follower_state_rate_hz")]
-    FollowerStateRate(#[source] liveness::StaleLimitOutOfRange),
+    #[error("parameter follower_stale_timeout_s")]
+    FollowerStaleTimeout(#[source] liveness::StaleTimeoutOutOfRange),
 
     #[error("parameter max_stream_ee_velocity_m_s")]
     EeVelocity(#[source] NotPositiveFinite),
@@ -203,8 +204,7 @@ fn joint_caps(
 /// model is known.
 struct Launch {
     cycle_period: Duration,
-    stale_limit: Duration,
-    follower_state_rate_hz: u32,
+    follower_window: StreamWindow<Duration>,
     max_joint_velocity_rad_s: JointVec,
     max_joint_acceleration_rad_s2: JointVec,
     max_stream_ee_velocity: PositiveFinite,
@@ -223,8 +223,9 @@ impl Launch {
     fn parse(params: &Parameters) -> NodeResult<Self> {
         let cycle_period =
             period_from_hz(params.control_rate_hz, MAX_RATE_HZ).map_err(NodeError::ControlRate)?;
-        let stale_limit = liveness::stale_limit(params.follower_state_rate_hz, cycle_period)
-            .map_err(NodeError::FollowerStateRate)?;
+        let follower_window =
+            liveness::follower_window(params.follower_stale_timeout_s, cycle_period)
+                .map_err(NodeError::FollowerStaleTimeout)?;
         let max_joint_velocity_rad_s = joint_caps(
             [
                 params.max_joint_velocity_rad_s_1,
@@ -284,8 +285,7 @@ impl Launch {
         .map_err(NodeError::GovernorSettings)?;
         Ok(Self {
             cycle_period,
-            stale_limit,
-            follower_state_rate_hz: params.follower_state_rate_hz,
+            follower_window,
             max_joint_velocity_rad_s,
             max_joint_acceleration_rad_s2,
             max_stream_ee_velocity,
@@ -321,8 +321,8 @@ pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Faul
     );
     follow_tree(&node_runner, tree.clone()).await?;
     info!(
-        "a follower silent for over {:?} is frozen (followers report at {} Hz, control loop {} Hz)",
-        launch.stale_limit, launch.follower_state_rate_hz, params.control_rate_hz
+        "a follower silent for over {} s is frozen (control loop {} Hz)",
+        params.follower_stale_timeout_s, params.control_rate_hz
     );
     info!("following upstream {} commands", launch.upstream_mode);
     // Governor controls are optional and exclusive: zero producers leaves
@@ -419,8 +419,7 @@ fn run(
 ) -> NodeResult {
     let Launch {
         cycle_period,
-        stale_limit,
-        follower_state_rate_hz,
+        follower_window,
         max_joint_velocity_rad_s,
         max_joint_acceleration_rad_s2,
         max_stream_ee_velocity,
@@ -621,8 +620,7 @@ fn run(
                 hold_changes,
                 coordinator::RunConfig {
                     cycle_period,
-                    stale_limit,
-                    follower_state_rate_hz,
+                    follower_window,
                     velocity_filter_cutoff_hz,
                     upstream_mode,
                 },

@@ -17,126 +17,43 @@
 
 use std::time::{Duration, Instant};
 
-/// How many follower state periods of silence before a limb is declared
-/// stale. A healthy follower delivers every period, so this tolerates four
-/// consecutive missed deliveries plus scheduler jitter; a stream that quiet is
-/// broken rather than jittery.
-const STALE_PERIODS: u32 = 4;
+use control_core::stream_window::StreamWindow;
 
-/// The longest silence any follower rate may buy. Past this the watchdog no
+/// The longest silence a follower may be allowed. Past this the watchdog no
 /// longer bounds the divergence it exists to catch; the relays' motor_health
 /// gate sits at the same 500 ms.
-const MAX_STALE_LIMIT: Duration = Duration::from_millis(500);
+const MAX_STALE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How long each delivery-cadence sample runs before it is judged.
-const CADENCE_WINDOW: Duration = Duration::from_secs(1);
-
-/// The fraction of the declared follower rate a follower must actually
-/// deliver at. A quarter of its deliveries missing is a follower running
-/// under the rate it was launched with, not jitter.
-const MIN_DELIVERY_FRACTION: f64 = 0.75;
-
-/// A `follower_state_rate_hz` whose four-period window the backbone cannot
-/// honour.
+/// A `follower_stale_timeout_s` the backbone cannot honor.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error(
-    "four deliveries at {rate_hz} Hz span {window_s} s, outside \
-     [one control period = {min_s} s, {max_s} s]"
+    "must be from one control period (1 / control_rate_hz), {min_s} s, to {max_s} s, \
+     got {got_s}"
 )]
-pub struct StaleLimitOutOfRange {
-    pub rate_hz: u32,
-    pub window_s: f64,
+pub struct StaleTimeoutOutOfRange {
+    pub got_s: f64,
     pub min_s: f64,
     pub max_s: f64,
 }
 
-/// The silence a limb is allowed before it must not be acted on: four periods
-/// of the follower's declared state rate. Deliveries are observed once per
-/// control tick, so a window under one period can never be met; the ceiling
-/// is [`MAX_STALE_LIMIT`]. The launcher declares the rate because followers
-/// report on their own cadence: the real arms deliver every control period,
-/// a rendered simulator only once per frame.
-pub fn stale_limit(
-    follower_state_rate_hz: u32,
+/// The window within which a follower's newest delivery keeps its limb live:
+/// `stale_timeout_s` seconds, from one `cycle_period` to [`MAX_STALE_TIMEOUT`],
+/// both included. Deliveries are observed once per control tick, so a window
+/// under one period can never be met.
+pub fn follower_window(
+    stale_timeout_s: f64,
     cycle_period: Duration,
-) -> Result<Duration, StaleLimitOutOfRange> {
-    let window_s = f64::from(STALE_PERIODS) / f64::from(follower_state_rate_hz);
-    let out_of_range = || StaleLimitOutOfRange {
-        rate_hz: follower_state_rate_hz,
-        window_s,
+) -> Result<StreamWindow<Duration>, StaleTimeoutOutOfRange> {
+    let out_of_range = || StaleTimeoutOutOfRange {
+        got_s: stale_timeout_s,
         min_s: cycle_period.as_secs_f64(),
-        max_s: MAX_STALE_LIMIT.as_secs_f64(),
+        max_s: MAX_STALE_TIMEOUT.as_secs_f64(),
     };
-    let limit = Duration::try_from_secs_f64(window_s).map_err(|_| out_of_range())?;
-    if limit < cycle_period || limit > MAX_STALE_LIMIT {
+    let timeout = Duration::try_from_secs_f64(stale_timeout_s).map_err(|_| out_of_range())?;
+    if timeout < cycle_period || timeout > MAX_STALE_TIMEOUT {
         return Err(out_of_range());
     }
-    Ok(limit)
-}
-
-/// A follower's delivery cadence crossed [`MIN_DELIVERY_FRACTION`] of its
-/// declared rate, in either direction, over the last [`CADENCE_WINDOW`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CadenceChange {
-    Degraded { delivered: u32, expected: u32 },
-    Recovered { delivered: u32, expected: u32 },
-}
-
-/// Per-limb delivery-rate watch against the launcher's declared follower
-/// rate. The stale limit fires only once a single gap has grown to several
-/// periods; this reports a follower that delivers too little overall, so a
-/// declared rate the follower cannot keep is visible before it freezes a
-/// limb.
-#[derive(Debug)]
-pub struct Cadence {
-    /// Deliveries a window should bring: the declared rate over one window.
-    declared: u32,
-    window_start: Instant,
-    ticks: u32,
-    delivered: u32,
-    degraded: bool,
-}
-
-impl Cadence {
-    pub fn new(follower_state_rate_hz: u32, now: Instant) -> Self {
-        Self {
-            declared: follower_state_rate_hz * CADENCE_WINDOW.as_secs() as u32,
-            window_start: now,
-            ticks: 0,
-            delivered: 0,
-            degraded: false,
-        }
-    }
-
-    /// Count this tick's delivery; at the end of each window, report whether
-    /// the follower crossed the cadence threshold. A delivery is observed at
-    /// most once per tick, so a follower faster than the control loop is
-    /// judged against the ticks instead.
-    pub fn observe(&mut self, delivered: bool, now: Instant) -> Option<CadenceChange> {
-        self.ticks += 1;
-        self.delivered += u32::from(delivered);
-        if now.saturating_duration_since(self.window_start) < CADENCE_WINDOW {
-            return None;
-        }
-        let (delivered, expected) = (self.delivered, self.declared.min(self.ticks));
-        let degraded = f64::from(delivered) < f64::from(expected) * MIN_DELIVERY_FRACTION;
-        let change = match (self.degraded, degraded) {
-            (false, true) => Some(CadenceChange::Degraded {
-                delivered,
-                expected,
-            }),
-            (true, false) => Some(CadenceChange::Recovered {
-                delivered,
-                expected,
-            }),
-            _ => None,
-        };
-        *self = Self {
-            degraded,
-            ..Self::new(self.declared, now)
-        };
-        change
-    }
+    Ok(StreamWindow::new(timeout))
 }
 
 /// What the backbone may do with a limb this tick.
@@ -156,30 +73,30 @@ pub enum Admission {
 /// Per-limb delivery watchdog.
 #[derive(Debug)]
 pub struct Liveness {
+    window: StreamWindow<Duration>,
     last_delivery: Instant,
     live: bool,
 }
 
 impl Liveness {
-    /// Start live: the caller seeds a limb from its first measurement before
-    /// the loop runs, which is the anchor a `Reanchor` would establish.
-    pub fn seeded(now: Instant) -> Self {
+    /// Start live, judged against `window`: the caller seeds a limb from its
+    /// first measurement before the loop runs, which is the anchor a
+    /// `Reanchor` would establish.
+    pub fn seeded(window: StreamWindow<Duration>, now: Instant) -> Self {
         Self {
+            window,
             last_delivery: now,
             live: true,
         }
     }
 
     /// Judge the limb, given whether it delivered since the last tick.
-    pub fn admit(&mut self, delivered: bool, now: Instant, limit: Duration) -> Admission {
+    pub fn admit(&mut self, delivered: bool, now: Instant) -> Admission {
         if delivered {
             self.last_delivery = now;
         }
-        // Saturating: a `now` behind `last_delivery` cannot happen on a
-        // monotonic clock, and reading it as infinitely stale would be a
-        // spurious freeze.
         match (
-            now.saturating_duration_since(self.last_delivery) <= limit,
+            self.window.streams(Some(self.last_delivery), now),
             self.live,
         ) {
             (true, true) => Admission::Live,
@@ -201,35 +118,32 @@ mod tests {
 
     const PERIOD: Duration = Duration::from_millis(10);
 
-    /// A follower delivering every control period, as the real arms do.
-    fn limit() -> Duration {
-        stale_limit(100, PERIOD).expect("four periods is inside the bounds")
+    /// The launchers' stale timeout.
+    const TIMEOUT: Duration = Duration::from_millis(100);
+
+    fn window() -> StreamWindow<Duration> {
+        follower_window(TIMEOUT.as_secs_f64(), PERIOD).expect("0.1 s is inside the bounds")
     }
 
     #[test]
-    fn a_follower_at_the_control_rate_gets_four_control_periods() {
-        assert_eq!(limit(), Duration::from_millis(40));
-    }
-
-    #[test]
-    fn a_slower_follower_gets_four_of_its_own_periods() {
-        assert_eq!(
-            stale_limit(60, PERIOD),
-            Ok(Duration::from_secs_f64(4.0 / 60.0))
-        );
+    fn the_window_is_the_stale_timeout() {
+        assert_eq!(window(), StreamWindow::new(TIMEOUT));
     }
 
     #[test]
     fn both_bounds_are_inclusive() {
-        assert_eq!(stale_limit(400, PERIOD), Ok(PERIOD));
-        assert_eq!(stale_limit(8, PERIOD), Ok(MAX_STALE_LIMIT));
+        assert_eq!(follower_window(0.01, PERIOD), Ok(StreamWindow::new(PERIOD)));
+        assert_eq!(
+            follower_window(0.5, PERIOD),
+            Ok(StreamWindow::new(MAX_STALE_TIMEOUT))
+        );
     }
 
     #[test]
-    fn rates_outside_the_bounds_are_refused_with_the_bounds_named() {
-        for rate_hz in [401, 7, 1, 0, u32::MAX] {
-            let refused = stale_limit(rate_hz, PERIOD).expect_err("must be refused");
-            assert_eq!(refused.rate_hz, rate_hz);
+    fn timeouts_outside_the_bounds_are_refused_with_the_bounds_named() {
+        for stale_timeout_s in [0.0099, 0.5001, 0.0, -0.1, f64::NAN, f64::INFINITY] {
+            let refused = follower_window(stale_timeout_s, PERIOD).expect_err("must be refused");
+            assert_eq!(refused.got_s.to_bits(), stale_timeout_s.to_bits());
             assert_eq!(refused.min_s, 0.01);
             assert_eq!(refused.max_s, 0.5);
         }
@@ -238,33 +152,27 @@ mod tests {
     #[test]
     fn a_delivering_limb_stays_live() {
         let start = Instant::now();
-        let mut l = Liveness::seeded(start);
+        let mut l = Liveness::seeded(window(), start);
         for tick in 1..=100 {
             let now = start + PERIOD * tick;
-            assert_eq!(l.admit(true, now, limit()), Admission::Live);
+            assert_eq!(l.admit(true, now), Admission::Live);
         }
     }
 
     #[test]
-    fn silence_past_the_limit_goes_stale_and_the_first_delivery_back_re_anchors() {
+    fn silence_past_the_timeout_goes_stale_and_the_first_delivery_back_re_anchors() {
         let start = Instant::now();
-        let mut l = Liveness::seeded(start);
+        let mut l = Liveness::seeded(window(), start);
 
-        // Inside the limit, silence is tolerated: jitter is not a fault.
-        assert_eq!(l.admit(false, start + PERIOD * 4, limit()), Admission::Live);
+        // Up to the timeout, silence is tolerated: jitter is not a fault.
+        assert_eq!(l.admit(false, start + TIMEOUT), Admission::Live);
         // Past it, the limb is stale.
-        assert_eq!(
-            l.admit(false, start + PERIOD * 5, limit()),
-            Admission::Stale
-        );
-        assert_eq!(
-            l.admit(false, start + PERIOD * 50, limit()),
-            Admission::Stale
-        );
+        assert_eq!(l.admit(false, start + TIMEOUT + PERIOD), Admission::Stale);
+        assert_eq!(l.admit(false, start + PERIOD * 50), Admission::Stale);
         // The follower returns: exactly one Reanchor, then ordinary Live.
         let back = start + PERIOD * 51;
-        assert_eq!(l.admit(true, back, limit()), Admission::Reanchor);
-        assert_eq!(l.admit(true, back + PERIOD, limit()), Admission::Live);
+        assert_eq!(l.admit(true, back), Admission::Reanchor);
+        assert_eq!(l.admit(true, back + PERIOD), Admission::Live);
     }
 
     #[test]
@@ -273,75 +181,21 @@ mod tests {
         // restart from the measured pose, which under normal tracking lag is a
         // step backwards. Only a real gap may trigger it.
         let start = Instant::now();
-        let mut l = Liveness::seeded(start);
-        assert_eq!(l.admit(false, start + PERIOD, limit()), Admission::Live);
-        assert_eq!(l.admit(true, start + PERIOD * 2, limit()), Admission::Live);
-    }
-
-    /// Drive one window of 100 ticks, delivering on the first `delivered`.
-    fn window(cadence: &mut Cadence, start: Instant, delivered: u32) -> Option<CadenceChange> {
-        const TICKS: u32 = 100;
-        (1..=TICKS)
-            .filter_map(|tick| cadence.observe(tick <= delivered, start + PERIOD * tick))
-            .next()
-    }
-
-    #[test]
-    fn a_follower_keeping_its_declared_rate_reports_nothing() {
-        let start = Instant::now();
-        let mut cadence = Cadence::new(60, start);
-        assert_eq!(window(&mut cadence, start, 60), None);
-        assert_eq!(window(&mut cadence, start + PERIOD * 100, 46), None);
-    }
-
-    #[test]
-    fn a_follower_faster_than_the_loop_is_judged_against_the_ticks() {
-        let start = Instant::now();
-        let mut cadence = Cadence::new(1_000, start);
-        assert_eq!(window(&mut cadence, start, 100), None);
-    }
-
-    #[test]
-    fn nothing_is_judged_before_a_window_has_elapsed() {
-        let start = Instant::now();
-        let mut cadence = Cadence::new(100, start);
-        for tick in 1..100 {
-            assert_eq!(cadence.observe(false, start + PERIOD * tick), None);
-        }
-    }
-
-    #[test]
-    fn falling_under_the_declared_rate_reports_once_and_recovering_reports_once() {
-        let start = Instant::now();
-        let mut cadence = Cadence::new(60, start);
-        assert_eq!(
-            window(&mut cadence, start, 40),
-            Some(CadenceChange::Degraded {
-                delivered: 40,
-                expected: 60
-            })
-        );
-        assert_eq!(window(&mut cadence, start + PERIOD * 100, 30), None);
-        assert_eq!(
-            window(&mut cadence, start + PERIOD * 200, 60),
-            Some(CadenceChange::Recovered {
-                delivered: 60,
-                expected: 60
-            })
-        );
-        assert_eq!(window(&mut cadence, start + PERIOD * 300, 60), None);
+        let mut l = Liveness::seeded(window(), start);
+        assert_eq!(l.admit(false, start + PERIOD), Admission::Live);
+        assert_eq!(l.admit(true, start + PERIOD * 2), Admission::Live);
     }
 
     #[test]
     fn repeated_gaps_each_re_anchor() {
         let start = Instant::now();
-        let mut l = Liveness::seeded(start);
+        let mut l = Liveness::seeded(window(), start);
         let mut now = start;
         for _ in 0..3 {
-            now += PERIOD * 5;
-            assert_eq!(l.admit(false, now, limit()), Admission::Stale);
+            now += TIMEOUT + PERIOD;
+            assert_eq!(l.admit(false, now), Admission::Stale);
             now += PERIOD;
-            assert_eq!(l.admit(true, now, limit()), Admission::Reanchor);
+            assert_eq!(l.admit(true, now), Admission::Reanchor);
         }
     }
 }

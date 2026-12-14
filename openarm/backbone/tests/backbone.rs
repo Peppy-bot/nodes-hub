@@ -10,7 +10,7 @@
 //!   services stand outside that gate and answer from bringup.
 //! - `coordinator::seed_all` then gates streaming on a first measured state
 //!   from BOTH arms and BOTH grippers, and `liveness` freezes a limb that goes
-//!   silent for four periods of `follower_state_rate_hz`. The harness pins every pairing slot to a
+//!   silent for `follower_stale_timeout_s`. The harness pins every pairing slot to a
 //!   mock (only the `collision_ctrl` and `perception_geometry` dependency
 //!   slots have a `_vacant` knob), so
 //!   each test pumps all four follower back-channels at a rate inside the
@@ -156,8 +156,8 @@ fn launched_posture(arm_name: &str, state: &str) -> [f64; 7] {
 /// node's subscription to appear; only expires once the harness is gone.
 const PUMP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Follower back-channel period; must stay well inside the 80 ms follower
-/// stale window or the coordinator freezes that limb.
+/// Follower back-channel period; must stay well inside the 100 ms follower
+/// stale timeout or the coordinator freezes that limb.
 const STATE_PUMP_PERIOD: Duration = Duration::from_millis(10);
 
 /// The Home posture of the arm `arm_name` of the launched model, where the
@@ -2293,8 +2293,14 @@ async fn assert_announced(harness: &mut Harness, reason: &str) -> peppygen::Resu
         .expect("the stop was not announced")?
         .expect("stops subscription open");
     assert_eq!(announced.reason, reason);
-    assert_eq!(announced.sender_core_node, peppygen::fixtures::harness::FIXTURE_CORE_NODE);
-    assert_eq!(announced.sender_instance, peppygen::fixtures::harness::FIXTURE_INSTANCE_ID);
+    assert_eq!(
+        announced.sender_core_node,
+        peppygen::fixtures::harness::FIXTURE_CORE_NODE
+    );
+    assert_eq!(
+        announced.sender_instance,
+        peppygen::fixtures::harness::FIXTURE_INSTANCE_ID
+    );
     Ok(())
 }
 
