@@ -25,7 +25,14 @@ from lerobot_recorder.recording import (
     SourceSchema,
 )
 from lerobot_recorder.sink import ResumeManifest, VideoShortfall
-from tests.support import ARM0, STALENESS_S, joint_entry, make_plan
+from tests.support import (
+    ARM0,
+    STALENESS_S,
+    TickedClock,
+    WallClock,
+    joint_entry,
+    make_plan,
+)
 
 
 async def no_depth_units(_node_runner, _plan):
@@ -226,7 +233,7 @@ class FakeToken:
 
 def recorder_with(plan, sink, tmp_path, mirror=None, **overrides) -> tuple[Recorder, Cache]:
     cache = Cache.for_plan(plan)
-    overrides.setdefault("now_ns", time.time_ns)
+    overrides.setdefault("clock", WallClock())
     overrides.setdefault("depth_probe", no_depth_units)
     session = Session(directory=tmp_path, sink=sink, mirror=mirror)
     recorder = Recorder(plan, cache, session, STALENESS_S, 1 << 30, **overrides)
@@ -291,24 +298,18 @@ def test_a_too_short_failure_reports_the_shortfall_and_what_ended_it():
 def test_a_one_frame_episode_fails_and_is_discarded(tmp_path):
     # The library's episode stats change dtype below two samples, so saving
     # this would write a schema every later episode is rejected against.
-    plan = arm_plan()
-    sink = FakeSink(fps=1)
-    recorder, cache = recorder_with(plan, sink, tmp_path)
+    sink = FakeSink(fps=100)
+    recorder = recorder_on_a_still_clock(tmp_path, sink)
+    ctx = StopAtFrame(1, lambda ctx: ctx.request_cancel())
 
-    async def run():
-        cache.links[ARM0] = fresh_joints()
-        recorder._schema = capture_now(cache, plan)
-        ctx = FakeCtx()
-        await recorder._record(ctx, FakeToken())
-        ending, kind, message = ctx.ending()
-        assert (ending, kind) == ("failed", ATTEMPT_FAILED)
-        assert "too short to save: 1 frame(s), need 3" in message
-        # What ended it survives alongside the shortfall.
-        assert "stale" in message
-        assert sink.saves == 0
-        assert sink.discards == 1
-
-    asyncio.run(run())
+    asyncio.run(recorder._record(ctx, FakeToken()))
+    ending, kind, message = ctx.ending()
+    assert (ending, kind) == ("failed", ATTEMPT_FAILED)
+    assert "too short to save: 1 frame(s), need 3" in message
+    # What ended it survives alongside the shortfall.
+    assert "cancelled by its caller" in message
+    assert sink.saves == 0
+    assert sink.discards == 1
 
 
 def test_a_too_short_episode_leaves_the_session_recordable(tmp_path):
@@ -503,7 +504,9 @@ def test_goal_refused_before_the_clock_is_ready(tmp_path):
     def unstarted_clock():
         raise RuntimeError("peppy clock not initialized")
 
-    recorder, _ = recorder_with(arm_plan(), FakeSink(), tmp_path, now_ns=unstarted_clock)
+    recorder, _ = recorder_with(
+        arm_plan(), FakeSink(), tmp_path, clock=WallClock(now_ns=unstarted_clock)
+    )
     decision = recorder._decide(goal_request())
     assert decision.refusal.kind is PRECONDITION_FAILED
     assert "clock not ready" in decision.refusal.message
@@ -626,14 +629,18 @@ class StopAtFrame(FakeCtx):
             self._stop(self)
 
 
-def recorder_on_a_still_clock(tmp_path, sink):
-    """A recorder whose clock stands at the stamp of its one fresh sample, so
-    no source goes stale whatever the host's speed: only the test ends the
-    episode, before its 100-frame bound."""
+def recorder_on_a_still_clock(tmp_path, sink, clock=None):
+    """A recorder on `clock`, by default the machine's time standing where
+    it is now, with one sample fresh at the clock's reading, so no source
+    goes stale whatever the host's speed: only the test ends the episode,
+    before its 100-frame bound."""
     plan = arm_plan()
-    stamp = time.time_ns()
+    if clock is None:
+        now_ns = time.time_ns()
+        clock = WallClock(now_ns=lambda: now_ns)
+    stamp = clock.now_ns()
     recorder, cache = recorder_with(
-        plan, sink, tmp_path, now_ns=lambda: stamp, timing=Timing(max_episode_s=1.0)
+        plan, sink, tmp_path, clock=clock, timing=Timing(max_episode_s=1.0)
     )
     cache.links[ARM0] = JointSample(
         positions=(0.0, 0.0), velocities=(0.0, 0.0), efforts=(), timestamp_ns=stamp
@@ -676,6 +683,29 @@ def test_a_shutdown_saves_the_episode_and_ends_the_goal_cancelled(tmp_path):
         0,
     )
     assert sink.saves == 1
+
+
+def test_a_recording_takes_one_frame_per_period_of_simulated_time(tmp_path):
+    """On a simulated clock the recorder takes one frame per period the
+    clock ticks and none while it stands: once it waits on the clock again,
+    a cancel saves the ticked frames alone."""
+    ticked_frames = 5
+    sink = FakeSink(fps=100)
+    clock = TickedClock(time.time_ns())
+    recorder = recorder_on_a_still_clock(tmp_path, sink, clock)
+    ctx = FakeCtx()
+
+    async def run():
+        recording_task = asyncio.create_task(recorder._record(ctx, FakeToken()))
+        for _ in range(ticked_frames):
+            await clock.tick()
+        await clock.waiting()
+        ctx.request_cancel()
+        await recording_task
+
+    asyncio.run(asyncio.wait_for(run(), 10.0))
+    assert [frames for frames, _free in ctx.feedbacks] == list(range(1, ticked_frames + 1))
+    assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, ticked_frames, 0)
 
 
 def test_a_cancel_before_any_frame_fails_the_goal_with_nothing_saved(tmp_path):

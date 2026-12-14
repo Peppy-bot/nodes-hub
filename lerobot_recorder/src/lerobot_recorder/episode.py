@@ -176,7 +176,7 @@ class Recorder:
         open_session: Callable[[], Session] | None = None,
         open_existing: Callable[[str], Session] | None = None,
         *,
-        now_ns=peppygen.clock.now_ns,
+        clock: peppygen.clock.PeppyClock,
         disk_usage=shutil.disk_usage,
         depth_probe=_poll_depth_units,
         timing: Timing = Timing(),
@@ -195,7 +195,7 @@ class Recorder:
         # sources differ from the ones this launch binds. None disables
         # resume_session.
         self._open_existing = open_existing
-        self._now_ns = now_ns
+        self._clock = clock
         self._disk_usage = disk_usage
         self._depth_probe = depth_probe
         self._timing = timing
@@ -500,7 +500,7 @@ class Recorder:
 
     def _refuse_reason(self) -> str | None:
         try:
-            now_ns = self._now_ns()
+            now_ns = self._clock.now_ns()
         except RuntimeError as e:
             return f"recorder clock not ready: {e}"
         free = self._disk_usage(self._session.directory).free
@@ -558,7 +558,7 @@ class Recorder:
             self._cache,
             self._plan,
             await self._depth_probe(node_runner, self._plan),
-            self._now_ns(),
+            self._clock.now_ns(),
             self._max_staleness_s,
         )
 
@@ -566,11 +566,16 @@ class Recorder:
         assert self._schema is not None
         task = ctx.request().data.task
         episode_index = self._session.sink.episodes_saved
-        period = 1.0 / self._session.sink.fps
-        max_frames = self._timing.max_episode_s * self._session.sink.fps
+        fps = self._session.sink.fps
+        period = 1.0 / fps
+        max_frames = self._timing.max_episode_s * fps
         frames = 0
+        # Each frame waits for its step on the instance's clock, simulated
+        # time in a simulation; `behind_s` sums how late the steps came.
+        steps = self._clock.steps(period)
+        step = None
+        behind_s = 0.0
         loop = asyncio.get_running_loop()
-        next_tick = loop.time()
         # Due immediately: the first frame both seeds disk_free and checks the
         # floor, so a disk that filled since goal-accept trips at frame one.
         next_disk_check = loop.time()
@@ -582,11 +587,21 @@ class Recorder:
         ended_because: str
         try:
             while True:
+                # The wait yields, so the drains run even on an overdue step; a
+                # cancel or a shutdown ends it while the clock stands.
+                step = asyncio.ensure_future(steps.next_step())
+                await asyncio.wait(
+                    [step, cancel, shutdown], return_when=asyncio.FIRST_COMPLETED
+                )
                 if cancel.done() or ctx.is_cancelled():
                     ended_because = ctx.cancel_reason()
                     break
                 if shutdown.done():
                     ended_because = "recorder shutting down"
+                    break
+                behind_s += step.result().late
+                if behind_s > self._timing.max_schedule_lag_s:
+                    ended_because = f"cannot sustain {fps} fps (sampling {behind_s:.2f}s behind)"
                     break
                 tick_started = loop.time()
                 try:
@@ -594,7 +609,7 @@ class Recorder:
                         self._cache,
                         self._schema,
                         self._plan,
-                        self._now_ns(),
+                        self._clock.now_ns(),
                         self._max_staleness_s,
                     )
                 except (SampleGap, RuntimeError) as e:
@@ -635,18 +650,10 @@ class Recorder:
                 if frames >= max_frames:
                     ended_because = "max episode length reached"
                     break
-                next_tick += period
-                delay = next_tick - loop.time()
-                if delay < -self._timing.max_schedule_lag_s:
-                    ended_because = (
-                        f"cannot sustain {self._session.sink.fps} fps "
-                        f"(sampling {-delay:.2f}s behind)"
-                    )
-                    break
-                # Always yields, so the drain tasks run even on an overrun tick.
-                await asyncio.sleep(max(delay, 0.0))
         finally:
             report.flush()
+            if step is not None:
+                step.cancel()
             cancel.cancel()
             shutdown.cancel()
 

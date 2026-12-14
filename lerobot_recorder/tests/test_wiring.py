@@ -24,6 +24,7 @@ from lerobot_recorder.plan import LinkKind, PairingEnd, SourceEntry, SourceKey
 from lerobot_recorder.recording import Cache, GripperSample, JointSample
 from tests.support import (
     NOW_NS,
+    WallClock,
     action_entry,
     joint_entry,
     key,
@@ -374,7 +375,7 @@ def one_arm_sources(_runner):
 
 
 async def clock_ready(_runner):
-    return None
+    return WallClock()
 
 
 def test_setup_discovers_the_seeded_membership_inline(tmp_path):

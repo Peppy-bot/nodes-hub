@@ -238,8 +238,9 @@ async def setup(
         )
 
     # Staleness ages producer timestamps against this daemon-resolved clock (sim
-    # time under a simulated clock); producers stamp from the same clock.
-    await clock_init(node_runner)
+    # time under a simulated clock); producers stamp from the same clock, and
+    # the frame grid steps on it.
+    clock = await clock_init(node_runner)
 
     # The boot config seeds every observer slot with the launch's membership,
     # so the robot's shape is readable right here in setup.
@@ -288,6 +289,7 @@ async def setup(
         params.min_remaining_disk_bytes,
         open_session,
         open_existing,
+        clock=clock,
     )
     recorder_task = asyncio.create_task(recorder.run(node_runner))
     warmup_task = asyncio.create_task(recorder.warm_up(node_runner))

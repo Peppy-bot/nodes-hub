@@ -179,7 +179,9 @@ The streaming encoder drops video frames on a host that cannot encode at the
 capture rate (`streaming_encoding`). An episode with missing frames should
 not be trained on; the log names each camera whose video came up short.
 Feedback carries one message per recorded frame with `disk_free_bytes`
-riding along about once per second.
+riding along about once per second. The frames step on the instance's clock:
+in a simulation one frame per `1/fps` of simulated time, and none while the
+simulation stands.
 
 An episode that cannot be written or saved fails its goal with
 `attempt_failed`, and its frames are dropped. So does an episode of fewer
