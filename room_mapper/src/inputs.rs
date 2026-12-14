@@ -37,14 +37,29 @@ pub enum FactsRead {
 /// Where the lidar stands on the base.
 #[derive(Debug, Clone)]
 pub enum Mount {
-    /// No scan has named its frame yet.
-    Unknown,
-    /// The lookup of the frame in base_footprint failed; the text names its failure.
-    Failing(String),
+    /// No placement result for the current frame. The first scan starts the lookup.
+    Unresolved,
+    /// The latest failed placement of this frame, including while the next lookup runs.
+    Failing { frame: String, why: String },
     Placed {
         frame: String,
         base_from_lidar: Transform,
     },
+}
+
+impl Mount {
+    /// A scan of the same frame reuses its placement or keeps its failure visible
+    /// while looking it up again. A different frame has no result yet.
+    pub fn begin_lookup(&mut self, frame: &str) -> bool {
+        match self {
+            Self::Placed { frame: placed, .. } if placed == frame => false,
+            Self::Failing { frame: failed, .. } if failed == frame => true,
+            _ => {
+                *self = Self::Unresolved;
+                true
+            }
+        }
+    }
 }
 
 /// The node's inputs.
@@ -78,7 +93,7 @@ impl Inputs {
             facts: watch::Sender::new(FactsRead::NoOdometry),
             scan_arrived_ns: Mutex::default(),
             scans_arrived: Mutex::default(),
-            mount: Mutex::new(Mount::Unknown),
+            mount: Mutex::new(Mount::Unresolved),
             changed: Notify::new(),
         }
     }
@@ -127,6 +142,26 @@ impl Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scan_reuses_only_a_successful_lookup_of_its_frame() {
+        let mut mount = Mount::Placed {
+            frame: "lidar".into(),
+            base_from_lidar: Transform::IDENTITY,
+        };
+        assert!(!mount.begin_lookup("lidar"));
+        assert!(mount.begin_lookup("other"));
+        assert!(matches!(mount, Mount::Unresolved));
+
+        let mut mount = Mount::Failing {
+            frame: "lidar".into(),
+            why: "unknown_frame".into(),
+        };
+        assert!(mount.begin_lookup("lidar"));
+        assert!(matches!(&mount, Mount::Failing { why, .. } if why == "unknown_frame"));
+        assert!(mount.begin_lookup("other"));
+        assert!(matches!(mount, Mount::Unresolved));
+    }
 
     #[test]
     fn a_message_arrives_at_the_clock_or_at_its_own_time_when_the_clock_lags_it() {
