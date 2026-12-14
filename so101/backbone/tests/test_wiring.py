@@ -16,6 +16,7 @@ from conftest import (
     CLOSE,
     FAR,
     FAR_SHORT_BY_MORE_THAN,
+    FOLLOWER_STALE_TIMEOUT_S,
     HALTED,
     HALTER,
     MAX_JOINT_ACCELERATION_RAD_S2,
@@ -103,6 +104,7 @@ from so101_backbone.__main__ import setup
 from so101_backbone.coordinator import GRIPPER_STILL_WINDOW_S
 from so101_backbone.kinematics import LINE_POSITION_BAR_M, Kinematics
 from so101_backbone.model import ARM, DESCRIPTION, MODEL, ROBOT_FRAME, urdf_path
+from so101_backbone.params import MAX_FOLLOWER_STALE_TIMEOUT_S
 
 TIMEOUT_S = 10.0
 # The bound of an answer that measures reach: the first starts the worker
@@ -134,8 +136,16 @@ def make_parameters(**overrides) -> Parameters:
         "start_tolerance_rad": START_TOLERANCE_RAD,
         "lookup_timeout_s": 0.1,
         "stop_answer_timeout_s": STOP_ANSWER_TIMEOUT_S,
+        "follower_stale_timeout_s": FOLLOWER_STALE_TIMEOUT_S,
     }
     return Parameters(**{**base, **overrides})
+
+
+def pause_tolerant_parameters() -> Parameters:
+    """make_parameters() with the longest follower_stale_timeout_s the node
+    takes: the follower's state stays fresh through a pause of the event loop
+    under a solve."""
+    return make_parameters(follower_stale_timeout_s=MAX_FOLLOWER_STALE_TIMEOUT_S)
 
 
 # The robot that the initializer of the tests names, and their fleet lists.
@@ -814,7 +824,7 @@ async def test_a_joint_path_outside_its_tolerances_fails_with_timeout():
 
 async def test_second_goal_is_refused_while_busy_and_a_cancel_ends_the_first():
     async with started() as h:
-        # The in-flight goal outlives STALE_FOLLOWER_TIMEOUT_S, and a plan
+        # The in-flight goal outlives follower_stale_timeout_s, and a plan
         # failed for staleness would cancel before cancel_goal ever runs.
         feeder = await feeding_measured(h)
         try:
@@ -960,17 +970,14 @@ async def test_posture_and_gripper_actions():
             feeder.cancel()
 
 
-async def test_a_posture_result_names_the_arm_and_its_measured_grasp_point(
-    follower_never_stale,
-):
+async def test_a_posture_result_names_the_arm_and_its_measured_grasp_point():
     # One scenario for two facts of the result of each posture move:
     # - the result names the arm;
     # - it gives the grasp point of the measured joints, not of the posture.
     # The mocked follower measures the arm 0.05 rad off the posture in every
-    # joint, inside the posture's settle. follower_never_stale keeps a pause
-    # of the event loop from making the measured joints stale.
+    # joint, inside the posture's settle.
     kinematics = Kinematics(urdf_path())
-    async with started() as h:
+    async with started(pause_tolerant_parameters()) as h:
         for production, fixture, posture in (
             (move_to_ready_prod, move_to_ready_fx, postures.READY_POSITIONS_RAD),
             (move_to_home_prod, move_to_home_fx, postures.HOME_POSITIONS_RAD),
@@ -1038,11 +1045,11 @@ async def obedient_follower(h, positions, opening):
             task.cancel()
 
 
-async def test_move_to_home_closes_the_gripper_before_the_arm_moves(follower_never_stale):
+async def test_move_to_home_closes_the_gripper_before_the_arm_moves():
     # The mocked follower stands on each setpoint, from Ready with the
     # gripper fully open. The goal completes once the arm stands at Home, so
     # every setpoint that counts is taken when its result comes.
-    async with started() as h:
+    async with started(pause_tolerant_parameters()) as h:
         async with obedient_follower(h, postures.READY_POSITIONS_RAD, 1.0) as taken:
             goal = await move_to_home_fx.send_goal(
                 h,
@@ -1069,10 +1076,10 @@ async def test_move_to_home_closes_the_gripper_before_the_arm_moves(follower_nev
             assert arm_setpoints[-1] == pytest.approx(postures.HOME_POSITIONS_RAD, abs=0.1)
 
 
-async def test_a_posture_the_arm_does_not_reach_fails_with_timeout(follower_never_stale):
+async def test_a_posture_the_arm_does_not_reach_fails_with_timeout():
     # The mocked follower always measures MEASURED, as an arm that an object
     # holds where it stands: move_to_ready fails, naming the joint.
-    async with started() as h:
+    async with started(pause_tolerant_parameters()) as h:
         feeder = await feeding_measured(h)
         try:
             goal = await move_to_ready_fx.send_goal(
@@ -1439,11 +1446,9 @@ async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():
             feeder.cancel()
 
 
-async def test_the_plan_check_answers_without_moving(follower_never_stale):
-    # follower_never_stale keeps a pause of the event loop from making the
-    # measured joints stale.
+async def test_the_plan_check_answers_without_moving():
     position, orientation = MEASURED_POSE
-    async with started() as h:
+    async with started(pause_tolerant_parameters()) as h:
         feeder = await feeding_measured(h)
         try:
             check = check_arm_move_prod.RequestData(
@@ -1490,11 +1495,9 @@ async def test_the_plan_check_answers_without_moving(follower_never_stale):
             feeder.cancel()
 
 
-async def test_a_move_arm_goal_with_no_plan_fails_with_unreachable(follower_never_stale):
-    # follower_never_stale keeps a pause of the event loop from making the
-    # measured joints stale.
+async def test_a_move_arm_goal_with_no_plan_fails_with_unreachable():
     position, orientation = MEASURED_POSE
-    async with started() as h:
+    async with started(pause_tolerant_parameters()) as h:
         feeder = await feeding_measured(h)
         try:
             goal = await move_arm_fx.send_goal(
@@ -1520,14 +1523,12 @@ async def test_a_move_arm_goal_with_no_plan_fails_with_unreachable(follower_neve
             feeder.cancel()
 
 
-async def test_a_streaming_leader_refuses_goals_and_checks_with_leader_streaming(
-    follower_never_stale,
-):
+async def test_a_streaming_leader_refuses_goals_and_checks_with_leader_streaming():
     # The node refuses for no fresh follower state before it looks at the
-    # leader, so follower_never_stale keeps a pause of the event loop from
-    # turning the refusal into RESOURCE_UNAVAILABLE.
+    # leader, and the follower's state stays fresh through a pause of the
+    # event loop: the refusal is the leader's.
     position, orientation = MEASURED_POSE
-    async with started() as h:
+    async with started(pause_tolerant_parameters()) as h:
         feeder = await feeding_measured(h)
         streamer = asyncio.create_task(_stream_leader_target(h, list(MEASURED), []))
         try:
@@ -1722,9 +1723,7 @@ def pose_goal(frame, timestamp, pose):
     )
 
 
-async def test_a_goal_is_placed_where_its_frame_stood_at_its_time_as_the_base_moves(
-    follower_never_stale,
-):
+async def test_a_goal_is_placed_where_its_frame_stood_at_its_time_as_the_base_moves():
     # Against a tree whose odom to robot frame moves between a pose's time
     # and its goal's acceptance, the backbone places a pose given in odom,
     # and the same pose in the robot frame with the time of that pose, at one
@@ -1734,7 +1733,7 @@ async def test_a_goal_is_placed_where_its_frame_stood_at_its_time_as_the_base_mo
     in_robot, in_odom, in_robot_then = the_place()
     tree = BaseTree({THEN: BASE_THEN, NOW: BASE_NOW})
     kinematics = Kinematics(urdf_path())
-    async with started(tree=tree) as h:
+    async with started(pause_tolerant_parameters(), tree=tree) as h:
         feeder = await feeding_measured(h)
         try:
             checked = []
@@ -1777,9 +1776,7 @@ async def test_a_goal_is_placed_where_its_frame_stood_at_its_time_as_the_base_mo
             feeder.cancel()
 
 
-async def test_a_goal_the_tree_cannot_place_is_refused_before_the_arm_moves(
-    follower_never_stale,
-):
+async def test_a_goal_the_tree_cannot_place_is_refused_before_the_arm_moves():
     # A goal in a frame the tree does not hold is refused with unknown_frame,
     # and one in the robot frame at a time older than the tree holds with
     # extrapolation, each when the backbone decides on the goal, before
@@ -1789,7 +1786,7 @@ async def test_a_goal_the_tree_cannot_place_is_refused_before_the_arm_moves(
     # extrapolation too.
     in_robot, _in_odom, _in_robot_then = the_place()
     tree = BaseTree({THEN: BASE_THEN, NOW: BASE_NOW})
-    async with started(tree=tree) as h:
+    async with started(pause_tolerant_parameters(), tree=tree) as h:
         feeder = await feeding_measured(h)
         try:
             for frame, timestamp, kind, cause in (
@@ -2191,12 +2188,8 @@ async def test_a_goal_checked_after_a_clear_the_node_has_not_heard_goes_through(
             feeder.cancel()
 
 
-async def test_a_lease_holders_goal_after_a_clear_the_node_has_not_heard_runs_to_its_end(
-    follower_never_stale,
-):
-    # follower_never_stale keeps a pause of the event loop from failing the
-    # move on a stale follower.
-    async with started_on_fleet(fleet=halted_fleet()) as (h, fleet):
+async def test_a_lease_holders_goal_after_a_clear_the_node_has_not_heard_runs_to_its_end():
+    async with started_on_fleet(pause_tolerant_parameters(), fleet=halted_fleet()) as (h, fleet):
         async with obedient_follower(h, MEASURED, 0.0):
             # The stack is cleared and a lease holder takes the robot, and
             # the feed keeps both from the node. The daemon refuses the

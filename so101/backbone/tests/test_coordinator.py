@@ -3,6 +3,7 @@ import random
 
 import pytest
 from conftest import (
+    FOLLOWER_STALE_TIMEOUT_S,
     HALTED,
     MEASURED,
     WIDE_LIMITS,
@@ -23,7 +24,6 @@ from so101_backbone.coordinator import (
     GRIPPER_STILL_WINDOW_S,
     NO_CONTACT_CHECK_M,
     PUBLISH_FAILED,
-    STALE_FOLLOWER_TIMEOUT_S,
     PlanFailure,
     StillRun,
     JointSettle,
@@ -34,7 +34,7 @@ from so101_backbone.coordinator import (
 from so101_backbone.failures import FailureKind
 from so101_backbone.kinematics import Kinematics
 from so101_backbone.model import DESCRIPTION, urdf_path
-from so101_backbone.params import UpstreamMode
+from so101_backbone.params import MAX_FOLLOWER_STALE_TIMEOUT_S, UpstreamMode
 
 # A settle that every measured arm meets: the plan ends at the planned end of
 # its trajectory, for the tests of the coordinator that judge nothing else.
@@ -524,15 +524,31 @@ def test_a_held_arm_is_commanded_at_its_hold_until_its_plan_or_release(fake_kine
     assert c.arm_tick(0.07) is None
 
 
+@pytest.mark.parametrize("window_s", [FOLLOWER_STALE_TIMEOUT_S, MAX_FOLLOWER_STALE_TIMEOUT_S])
+def test_follower_state_is_fresh_through_the_configured_window_and_stale_past_it(
+    fake_kinematics, window_s
+):
+    clock = ManualClock()
+    c = make_coordinator(fake_kinematics, clock=clock, follower_stale_timeout_s=window_s)
+    c.measured_joints.set(MEASURED)
+    c.measured_gripper.set(0.5)
+    clock.advance(window_s)
+    assert c.fresh_measured_joints() == MEASURED
+    assert c.fresh_measured_gripper() == 0.5
+    clock.advance(1e-9)
+    assert c.fresh_measured_joints() is None
+    assert c.fresh_measured_gripper() is None
+
+
 def test_follower_staleness_silences_the_stream_until_it_returns(fake_kinematics):
-    # The liveness window is STALE_FOLLOWER_TIMEOUT_S, independent of the
-    # control rate.
+    # The liveness window is the config's follower_stale_timeout_s,
+    # independent of the control rate.
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock)
     c.measured_joints.set(MEASURED)
     c.leader_joints.set(FAR_TARGET)
     assert c.arm_tick(clock.monotonic()) is not None
-    clock.advance(STALE_FOLLOWER_TIMEOUT_S * 1.5)  # the follower goes dark
+    clock.advance(FOLLOWER_STALE_TIMEOUT_S * 1.5)  # the follower goes dark
     c.leader_joints.set(FAR_TARGET)
     # No fresh measured state: nothing may be commanded, however live the
     # leader looks.
@@ -550,7 +566,7 @@ def test_follower_staleness_fails_an_active_arm_plan(fake_kinematics):
     assert c.try_claim_arm()
     adopted = c.adopt_arm_plan(plan(MEASURED, FAR_TARGET, 10.0, (100.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M)
     assert c.arm_tick(clock.monotonic()) is not None
-    clock.advance(STALE_FOLLOWER_TIMEOUT_S * 1.5)
+    clock.advance(FOLLOWER_STALE_TIMEOUT_S * 1.5)
     assert c.arm_tick(clock.monotonic()) is None
     assert adopted.done.is_set()
     assert adopted.failed == FOLLOWER_SILENT
@@ -565,7 +581,7 @@ def test_follower_staleness_fails_an_active_gripper_plan(fake_kinematics):
     assert c.try_claim_gripper()
     adopted = adopt_gripper(c, 1.0)
     assert c.gripper_tick(clock.monotonic()) is not None
-    clock.advance(STALE_FOLLOWER_TIMEOUT_S * 1.5)
+    clock.advance(FOLLOWER_STALE_TIMEOUT_S * 1.5)
     assert c.gripper_tick(clock.monotonic()) is None
     assert adopted.done.is_set()
     assert adopted.failed == FOLLOWER_SILENT
@@ -686,7 +702,7 @@ def test_a_stop_cuts_every_installed_plan_with_its_message_and_names_the_limbs(f
     c.gripper_published(True, opening)
 
     # The stop comes half a window later, the follower's state still fresh.
-    stopped_at = clock.advance(STALE_FOLLOWER_TIMEOUT_S / 2)
+    stopped_at = clock.advance(FOLLOWER_STALE_TIMEOUT_S / 2)
     assert c.stop_all("stopped: the operator asked") == ["arm", "gripper"]
 
     # Each plan is cut as a cancel cuts it, and carries the stop's message.

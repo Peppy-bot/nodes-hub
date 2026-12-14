@@ -9,7 +9,6 @@
 - wide limits;
 - the measured joints;
 - a fake kinematics;
-- a node whose follower liveness does not ride the host's clock;
 - one gripper control tick;
 - an execute_joint_path goal, and the joints of its result;
 - the targets and checks of the workspace tests;
@@ -19,7 +18,6 @@
 
 from __future__ import annotations
 
-import math
 import time
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
@@ -77,6 +75,10 @@ MAX_JOINT_ACCELERATION_RAD_S2 = 40.0
 # How long (s) a robot stop waits for the control loop in the tests: a hang
 # guard, which only the test of a stop that no tick takes runs out.
 STOP_ANSWER_TIMEOUT_S = 10.0
+
+# How long (s) the coordinator drives a limb on its follower's last state in
+# the tests: the launchers' value.
+FOLLOWER_STALE_TIMEOUT_S = 0.1
 
 # The sentence each workspace answer of this robot, which has no perception
 # camera, ends with.
@@ -183,6 +185,7 @@ def make_config(**overrides) -> Config:
         "max_gripper_rate_frac_s": 1e9,
         "start_tolerance_rad": START_TOLERANCE_RAD,
         "stop_answer_timeout_s": STOP_ANSWER_TIMEOUT_S,
+        "follower_stale_timeout_s": FOLLOWER_STALE_TIMEOUT_S,
     }
     return Config(**{**base, **overrides})
 
@@ -358,15 +361,6 @@ def path_result_joints(arms) -> list[float]:
 @pytest.fixture
 def fake_kinematics():
     return FakeKinematics()
-
-
-@pytest.fixture
-def follower_never_stale(monkeypatch):
-    """Keep every measured sample fresh however long the host takes. The
-    node of the wiring tests judges follower liveness on the host's clock;
-    pinning it keeps a pause of the event loop between a sample and the tick
-    that reads it from failing the plan as stale."""
-    monkeypatch.setattr("so101_backbone.coordinator.STALE_FOLLOWER_TIMEOUT_S", math.inf)
 
 
 # The tolerance, in meters and radians, within which limb_state holds a

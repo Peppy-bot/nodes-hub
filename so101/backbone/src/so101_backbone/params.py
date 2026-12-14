@@ -11,6 +11,10 @@ from so101.device import BUS_MAX_RATE_HZ
 from so101_backbone.model import ARM
 from so101_backbone.placement import MAX_LOOKUP_TIMEOUT_S
 
+# The longest follower_stale_timeout_s (s): the ceiling both arm backbones
+# hold on how long they drive a limb on the last state its follower reported.
+MAX_FOLLOWER_STALE_TIMEOUT_S = 0.5
+
 
 class UpstreamMode(Enum):
     JOINTS = "joints"
@@ -40,6 +44,9 @@ class Config:
     # How long (s) robot_stop's stop waits for the control loop to take and
     # answer it before it answers attempt_failed.
     stop_answer_timeout_s: float
+    # How long (s) the node drives a limb on the last state its follower
+    # reported, from one control period to MAX_FOLLOWER_STALE_TIMEOUT_S.
+    follower_stale_timeout_s: float
 
 
 def parse(params) -> Config:
@@ -70,6 +77,9 @@ def parse(params) -> Config:
         stop_answer_timeout_s=require_positive(
             "stop_answer_timeout_s", params.stop_answer_timeout_s
         ),
+        follower_stale_timeout_s=_follower_stale_timeout(
+            params.follower_stale_timeout_s, control_rate_hz
+        ),
     )
 
 
@@ -82,6 +92,21 @@ def _lookup_timeout(value) -> float:
         raise ValueError(
             f"lookup_timeout_s is {value}: set it from 0 to {MAX_LOOKUP_TIMEOUT_S:g} s, "
             "the wait transform_lookup's lookup_transform takes"
+        )
+    return timeout_s
+
+
+def _follower_stale_timeout(value, control_rate_hz: int) -> float:
+    """The `follower_stale_timeout_s` parameter: from one period of
+    `control_rate_hz`, the loop that reads the follower's state, to
+    MAX_FOLLOWER_STALE_TIMEOUT_S, or a ValueError naming it, so the node
+    stops at its start."""
+    timeout_s = float(value)
+    period_s = 1.0 / control_rate_hz
+    if not period_s <= timeout_s <= MAX_FOLLOWER_STALE_TIMEOUT_S:
+        raise ValueError(
+            f"follower_stale_timeout_s is {value}: set it from {period_s:g} s, one period of "
+            f"control_rate_hz {control_rate_hz}, to {MAX_FOLLOWER_STALE_TIMEOUT_S:g} s"
         )
     return timeout_s
 

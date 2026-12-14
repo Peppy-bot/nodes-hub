@@ -24,6 +24,7 @@ GOOD = {
     "start_tolerance_rad": 0.05,
     "lookup_timeout_s": 0.1,
     "stop_answer_timeout_s": 1.5,
+    "follower_stale_timeout_s": 0.1,
 }
 
 
@@ -60,6 +61,39 @@ def test_a_lookup_timeout_from_0_to_1_s_parses(timeout_s):
 def test_a_lookup_timeout_transform_lookup_does_not_take_is_refused_naming_it(timeout_s):
     with pytest.raises(ValueError, match="^lookup_timeout_s is .*: set it from 0 to 1 s"):
         parse(lookup_timeout_s=timeout_s)
+
+
+@pytest.mark.parametrize(
+    ("control_rate_hz", "timeout_s"), [(60, 1 / 60), (60, 0.1), (60, 0.5), (10, 0.1)]
+)
+def test_a_follower_stale_timeout_from_one_control_period_to_half_a_second_parses(
+    control_rate_hz, timeout_s
+):
+    config = parse(control_rate_hz=control_rate_hz, follower_stale_timeout_s=timeout_s)
+    assert config.follower_stale_timeout_s == timeout_s
+
+
+@pytest.mark.parametrize(
+    ("control_rate_hz", "timeout_s", "period"),
+    [
+        (60, 0.016, "0.0166667"),
+        (10, 0.05, "0.1"),
+        (60, 0.51, "0.0166667"),
+        (60, float("nan"), "0.0166667"),
+        (60, float("inf"), "0.0166667"),
+    ],
+)
+def test_a_follower_stale_timeout_outside_its_bounds_is_refused_naming_them(
+    control_rate_hz, timeout_s, period
+):
+    with pytest.raises(
+        ValueError,
+        match=(
+            rf"^follower_stale_timeout_s is .*: set it from {period} s, one period of "
+            rf"control_rate_hz {control_rate_hz}, to 0\.5 s$"
+        ),
+    ):
+        parse(control_rate_hz=control_rate_hz, follower_stale_timeout_s=timeout_s)
 
 
 @pytest.mark.parametrize(

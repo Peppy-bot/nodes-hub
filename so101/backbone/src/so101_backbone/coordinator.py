@@ -71,11 +71,6 @@ from so101_backbone.model import ARM
 from so101_backbone.params import Config, UpstreamMode
 from so101_backbone.reach import ReachBall
 
-# Follower liveness: measured state older than this silences the wire and
-# fails active plans. Absolute rather than derived from this node's control
-# period, because the follower publishes state on its own independent rate;
-# 0.1 s is six periods of the family's validated 60 Hz state stream.
-STALE_FOLLOWER_TIMEOUT_S = 0.1
 # The jaws stand still once every opening the follower delivered over
 # GRIPPER_STILL_WINDOW_S lies within GRIPPER_STILL_BAND of full jaw travel of
 # the others: the band and window the limb_motion contract states.
@@ -490,13 +485,13 @@ class Coordinator:
 
     def fresh_measured_joints(self) -> tuple[float, ...] | None:
         """The joints the follower measured, or None once its state is older
-        than the follower liveness window."""
-        return self.measured_joints.fresh(STALE_FOLLOWER_TIMEOUT_S)
+        than the config's follower_stale_timeout_s."""
+        return self.measured_joints.fresh(self._config.follower_stale_timeout_s)
 
     def fresh_measured_gripper(self) -> float | None:
         """The opening the follower measured, or None once its state is older
-        than the follower liveness window."""
-        return self.measured_gripper.fresh(STALE_FOLLOWER_TIMEOUT_S)
+        than the config's follower_stale_timeout_s."""
+        return self.measured_gripper.fresh(self._config.follower_stale_timeout_s)
 
     @property
     def _leader_arm(self) -> _LatestValue:
