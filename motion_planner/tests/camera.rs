@@ -2,7 +2,8 @@
 //! frame its header names: a frame whose camera transform has not arrived waits for it, up
 //! to lookup_timeout_s, and one the tree cannot place once the wait runs out is skipped,
 //! naming the lookup's failure kind, unknown_frame for a frame the tree does not hold. The
-//! geometry's depth_to_color pose parses as every pose of the contracts does.
+//! geometry's depth_to_color pose parses as every pose of the contracts does, and depths it
+//! reports that make no clipping planes are refused, naming them.
 
 use chain_kinematics::nalgebra::Isometry3;
 use motion_planner::node::NO_DEPTH_FRAME;
@@ -11,10 +12,10 @@ use peppygen::fixtures::harness::{Harness, Mocks};
 
 mod common;
 use common::{
-    ALIGNED, CAMERA_FRAME, HEIGHT, TIMEOUT, WIDTH, arms, at_ms, camera_rig, check,
-    describe_camera_with_depth_turned, facing_the_robot, fix_frame, left_path, left_ready,
-    move_the_camera, parameters, publish_arms, publish_frame, refused_naming, right_ready,
-    robot_frame, start, wait_for_the_arms,
+    ALIGNED, CAMERA_FRAME, HEIGHT, RENDERED_DEPTHS_M, TIMEOUT, WIDTH, arms, at_ms, camera_rig,
+    check, describe_camera_reporting, describe_camera_with_depth_turned, facing_the_robot,
+    fix_frame, left_path, left_ready, move_the_camera, parameters, publish_arms, publish_frame,
+    refused_naming, right_ready, robot_frame, start, wait_for_the_arms,
 };
 
 /// The node over the harness with the depth camera linked and its description
@@ -126,4 +127,46 @@ async fn a_depth_frame_in_a_frame_the_tree_does_not_hold_is_dropped_as_unknown_f
     )
     .await;
     harness.shutdown().await
+}
+
+// The depths a camera reports set the mesh filter's clipping planes: a camera whose least
+// depth is below 0 or lies at its most, or whose most depth lies at or short of the near
+// plane, 1 cm from the lens at the nearest, is described again a second later, and the
+// refusal of a check names the answer and its values. Each ask the node makes while the
+// test waits, one a second, takes a scripted answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn depths_that_make_no_clipping_planes_are_refused_naming_them() -> peppygen::Result<()> {
+    let most = RENDERED_DEPTHS_M[1];
+    for (depths, named) in [
+        (
+            [-0.001, most],
+            "min_depth_m is -0.001; it is a finite number of 0 or more".to_string(),
+        ),
+        (
+            [most, most],
+            format!(
+                "the least depth, {most} m, lies at or past the most, {most} m: give a least \
+                 depth below the most"
+            ),
+        ),
+        (
+            [0.0, 0.01],
+            "the near clipping plane, 0.01 m, lies at or past the far one, 0.01 m: give a near \
+             plane nearer than the far one"
+                .to_string(),
+        ),
+    ] {
+        let (harness, mocks) = start(camera_rig(parameters())).await?;
+        for _ in 0..TIMEOUT.as_secs() {
+            describe_camera_reporting(&mocks, depths)?;
+        }
+        publish_arms(&mocks, at_ms(0), &arms(left_ready(), right_ready())).await?;
+        refused_naming(
+            &harness,
+            &format!("the depth camera: get_depth_intrinsics: {named}; asking again"),
+        )
+        .await;
+        harness.shutdown().await?;
+    }
+    Ok(())
 }

@@ -47,7 +47,9 @@ impl DepthSettings {
 /// The disparity search range that reaches `min_depth_m` given the rectified
 /// focal length at matching scale and the stereo baseline: the smallest
 /// multiple of 16 with fx * baseline / range <= min_depth. `max_disparities`
-/// bounds the search to the matched image width.
+/// bounds the search to the matched image width. The stream reads from two
+/// pixels of disparity short of the search's end, so its nearest reading
+/// (`CvDepth::min_depth_floor_mm`) lies a little beyond `min_depth_m`.
 pub fn num_disparities_for(
     fx_at_scale: f64,
     baseline_mm: f64,
