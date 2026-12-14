@@ -42,7 +42,6 @@ pub struct CvDepth {
     downscale: i32,
     /// The rectified left projection the colour image is remapped into.
     rectified_left: RectifiedLeft,
-    baseline_mm: f64,
     numerator: f64,
     num_disparities: u32,
 }
@@ -153,7 +152,6 @@ impl CvDepth {
             eye_height: h,
             downscale,
             rectified_left,
-            baseline_mm,
             numerator,
             num_disparities: num_disp as u32,
         })
@@ -179,9 +177,11 @@ impl CvDepth {
     /// of a pixel below it (201 and 202 mm). SGBM matches a surface at
     /// D - 1.5 at D - 1 in 43 to 61% of its pixels, so a surface between
     /// D - 2 and D - 1 reads no depth too, and one at D - 2 loses the pixels,
-    /// up to 26%, that SGBM leans toward D - 1.
-    fn largest_disparity16_with_depth(&self) -> i32 {
-        (self.num_disparities as i32 - 2) * 16
+    /// up to 26%, that SGBM leans toward D - 1. A search wider than 2,048
+    /// pixels gives i16::MAX, the largest disparity SGBM's fixed point holds.
+    fn largest_disparity16_with_depth(&self) -> i16 {
+        let largest = (i64::from(self.num_disparities) - 2) * 16;
+        i16::try_from(largest).unwrap_or(i16::MAX)
     }
 
     /// The rectified left projection (P1 of the rectification): the camera the
@@ -190,10 +190,15 @@ impl CvDepth {
         self.rectified_left
     }
 
-    /// The nearest depth the derived search range can measure.
+    /// The nearest depth the stream reads: the reading of
+    /// `largest_disparity16_with_depth`, two pixels of disparity short of the
+    /// search's end. On the OpenArm v2 chest ZED, a floor of 0.2 m searches
+    /// 112 pixels, and the stream reads from 202 mm.
     pub fn min_depth_floor_mm(&self) -> f64 {
-        self.rectified_left.fx / self.downscale as f64 * self.baseline_mm
-            / self.num_disparities as f64
+        f64::from(depth_mm_of(
+            self.numerator,
+            self.largest_disparity16_with_depth(),
+        ))
     }
 
     /// The farthest depth the stream can report: the depth of the smallest
@@ -288,7 +293,7 @@ impl CvDepth {
         require_len("disparity", disp.len(), depth_mm.len())?;
         let largest_with_depth = self.largest_disparity16_with_depth();
         for (out, &d) in depth_mm.iter_mut().zip(disp.iter()) {
-            *out = if i32::from(d) > largest_with_depth {
+            *out = if d > largest_with_depth {
                 0
             } else {
                 depth_mm_of(self.numerator, d)
@@ -1019,5 +1024,23 @@ mod tests {
         let shift = LARGEST_SEARCHED - 1;
         let plate = plate_depths(shift, FINE_CELL_PX);
         assert_most_read_the_depth_of("plate", &plate, shift);
+    }
+
+    #[test]
+    fn the_least_depth_it_reports_is_the_nearest_depth_it_reads() {
+        // The largest whole disparity that reads a depth, 94 of a search over
+        // 0 to 95: 350 * 120 / 94 = 446.8 mm, which the stream carries as 446.
+        let settings = DepthSettings::new(0.5, 3, 1).unwrap();
+        let depth = CvDepth::create(&ideal_vga_conf(), RESOLUTION, settings)
+            .expect("an ideal calibration rectifies");
+        assert_eq!(depth.min_depth_floor_mm(), 446.0);
+
+        let plate = plate_depths(LARGEST_SEARCHED - 1, FINE_CELL_PX);
+        let nearest = plate
+            .iter()
+            .copied()
+            .filter(|&mm| mm > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        assert_eq!(nearest, depth.min_depth_floor_mm());
     }
 }

@@ -78,8 +78,13 @@
       frame_rate: "u32",
       depth: {
         // Nearest depth (m) the matcher must resolve; the disparity search
-        // range derives from this and the calibration. Vendor-rated floors:
-        // ZED Mini (63 mm baseline) 0.1 m; ZED / ZED 2 / 2i (120 mm) 0.3 m.
+        // range derives from this and the calibration, the smallest multiple
+        // of 16 pixels that reaches it. The stream reads from two pixels of
+        // disparity short of the search's end, and get_depth_intrinsics
+        // answers that depth as its min_depth_m: on the OpenArm v2 chest ZED
+        // Mini, 0.2 searches 112 pixels and reads from 0.202 m. Vendor-rated
+        // floors: ZED Mini (63 mm baseline) 0.1 m; ZED / ZED 2 / 2i (120 mm)
+        // 0.3 m.
         min_depth_m: "f64",
         // Depth is computed and published at eye_resolution / downscale; >= 1.
         downscale: "u32",
