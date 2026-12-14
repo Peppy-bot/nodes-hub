@@ -189,6 +189,10 @@ impl PathPlan {
 
     /// How long the path's trajectory takes.
     #[cfg(test)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a trajectory takes as long whenever it starts"
+    )]
     pub fn duration(&self) -> Duration {
         self.trajectory(Instant::now()).clock().duration()
     }
@@ -1157,6 +1161,10 @@ pub fn commit_both(planners: &mut PerArm<Planner, ARMS>, governed: &PerArm<Joint
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test reads the machine's clock for the instant its values count from"
+)]
 mod tests {
     use super::*;
     use crate::test_support::{LEFT, RIGHT};

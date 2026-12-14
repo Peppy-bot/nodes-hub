@@ -520,6 +520,11 @@ fn run(
 
     // The transforms of the joints the coordinator measures, every one
     // started now, at the bringup a process runs once.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the start of the transforms marks this process's bringup on the wall clock, \
+                  which comes before a simulation clock's first tick"
+    )]
     let joint_transforms = JointTransforms::new(description, SystemTime::now());
 
     let limits = PerArm::from_fn(|arm| models[arm].limits());

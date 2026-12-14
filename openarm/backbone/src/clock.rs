@@ -23,6 +23,10 @@ impl Monotonic {
     /// The machine's monotonic clock: the reading of a wall instance, for
     /// the unit tests that build a part with no node.
     #[cfg(test)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the unit tests' stand-in for a wall instance's clock"
+    )]
     pub fn wall() -> Self {
         Self(Arc::new(Instant::now))
     }

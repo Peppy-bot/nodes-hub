@@ -760,6 +760,10 @@ fn dot(a: &[f64; GOV_DOF], b: &[f64; GOV_DOF]) -> f64 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test reads the machine's clock for the instant its values count from"
+)]
 mod tests {
     use std::collections::BTreeSet;
     use std::sync::atomic::AtomicBool;

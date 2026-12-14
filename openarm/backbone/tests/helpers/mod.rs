@@ -3,6 +3,10 @@
 //! Each integration test is its own crate, so items unused by one suite are
 //! expected; the allow keeps clippy's -D warnings gate meaningful for the rest.
 #![allow(dead_code)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the fixtures bound their waits on the machine's clock"
+)]
 
 pub mod fixtures;
 pub mod params;

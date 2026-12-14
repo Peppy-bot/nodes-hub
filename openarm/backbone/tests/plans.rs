@@ -1,6 +1,10 @@
 //! The field cases of the OpenArm's Cartesian plan: the postures and moves
 //! reported from the robot, planned on the bundled models at the launcher's
 //! limits, as regressions; and what a line played as a joint trajectory holds.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "a test reads the machine's clock for the instant its values count from"
+)]
 
 use std::time::{Duration, Instant};
 

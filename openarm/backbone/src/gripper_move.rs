@@ -582,6 +582,10 @@ pub async fn end_gripper_move(m: GripperMove, terminal: GripperTerminal, measure
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test reads the machine's clock for the instant its values count from"
+)]
 mod tests {
     use super::*;
     use crate::test_support::LEFT;
