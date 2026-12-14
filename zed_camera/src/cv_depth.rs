@@ -10,9 +10,10 @@
 //! side-by-side YUYV, remaps both eyes, and runs `StereoSGBM`
 //! (`MODE_SGBM_3WAY`, smoothness penalties 24 * block² and 96 * block², a
 //! left-right check at 1 pixel), converting fixed-point disparity to
-//! millimetres, then clears each depth sample that stands sparse in its
-//! window (`drop_sparse_depth`, a summed-area count). The rectification and
-//! the matching are maintained OpenCV calls.
+//! millimetres with no depth for a surface nearer than the search reaches
+//! (`largest_disparity16_with_depth`), then clears each depth sample that
+//! stands sparse in its window (`drop_sparse_depth`, a summed-area count). The
+//! rectification and the matching are maintained OpenCV calls.
 
 use opencv::calib3d::{self, StereoMatcherTrait, StereoSGBM, StereoSGBM_MODE_SGBM_3WAY};
 use opencv::core::{
@@ -164,6 +165,25 @@ impl CvDepth {
         self.num_disparities
     }
 
+    /// The largest disparity, in sixteenths of a pixel, that reads a depth:
+    /// whole disparity D - 2 of a search over 0 to D - 1. A disparity past it,
+    /// within 15/16 of a pixel of D - 1, reads no depth: the surface stands
+    /// nearer than the search reaches, which the ZED SDK reports as TOO_CLOSE
+    /// (-Inf in its depth map, docs.stereolabs.com/docs/depth-sensing/depth-settings).
+    /// SGBM matches such a surface at D - 1, where it takes no subpixel step,
+    /// or a step from D - 2 toward D - 1. Through OpenCV 4.6, of the readings
+    /// within 3 pixels of D - 1 on synthetic plates 1 to 32 pixels past the
+    /// search, 98.9% sit at D - 1 and 1.0% between D - 2 and D - 1. On the
+    /// OpenArm v2 chest ZED, in a frame of its forearm 0.134 to 0.191 m from
+    /// the lens, 1,047 pixels read D - 1 (200 mm) and 217 read at most 18/16
+    /// of a pixel below it (201 and 202 mm). SGBM matches a surface at
+    /// D - 1.5 at D - 1 in 43 to 61% of its pixels, so a surface between
+    /// D - 2 and D - 1 reads no depth too, and one at D - 2 loses the pixels,
+    /// up to 26%, that SGBM leans toward D - 1.
+    fn largest_disparity16_with_depth(&self) -> i32 {
+        (self.num_disparities as i32 - 2) * 16
+    }
+
     /// The rectified left projection (P1 of the rectification): the camera the
     /// published colour image shows, at the eye resolution.
     pub fn rectified_left(&self) -> RectifiedLeft {
@@ -258,15 +278,21 @@ impl CvDepth {
             .compute(&left_gray, &right_gray, &mut disparity16)
             .map_err(cv)?;
 
-        // depth_mm = (fx / downscale) * baseline_mm * 16 / disparity16.
+        // depth_mm = (fx / downscale) * baseline_mm * 16 / disparity16, and 0
+        // past `largest_disparity16_with_depth`.
         // The matcher's output is the one length not fixed by the caller, and
         // zip would silently stop at the shorter side: with the output buffer
         // reused across frames, a short disparity map would leave the tail
         // holding the previous frame's depth, published as current.
         let disp = disparity16.data_typed::<i16>().map_err(cv)?;
         require_len("disparity", disp.len(), depth_mm.len())?;
+        let largest_with_depth = self.largest_disparity16_with_depth();
         for (out, &d) in depth_mm.iter_mut().zip(disp.iter()) {
-            *out = depth_mm_of(self.numerator, d);
+            *out = if i32::from(d) > largest_with_depth {
+                0
+            } else {
+                depth_mm_of(self.numerator, d)
+            };
         }
         drop_sparse_depth(depth_mm, self.out_size().width as usize);
         Ok(())
@@ -845,40 +871,39 @@ mod tests {
         }
     }
 
-    /// The span of `wall_luma`, in mm, that one pixel of
-    /// `wall_with_textured_plate_yuyv` covers: a texture cell of 4 pixels.
-    const TEXTURE_MM_PER_PIXEL: f64 = WALL_CELL_MM / 4.0;
+    /// The texture cell, in pixels, of the wall `wall_with_textured_plate_yuyv`
+    /// draws, and of the plate in front of it in the occlusion test.
+    const FINE_CELL_PX: f64 = 4.0;
     /// Where on `wall_luma` the plate's texture starts, far from the wall's.
     const PLATE_TEXTURE_OFFSET_MM: f64 = 100_000.0;
 
     /// A side-by-side YUYV frame of the ideal VGA rig: a wall textured with
-    /// `wall_luma` at WALL_SHIFT, and in front of it, in the patch's place, a
-    /// plate at PATCH_SHIFT with a texture of its own. The plate hides from
-    /// the right eye the PATCH_SHIFT - WALL_SHIFT columns of wall just left of
-    /// it in the left eye.
-    fn wall_with_textured_plate_yuyv() -> Vec<u8> {
+    /// `wall_luma` in cells of FINE_CELL_PX at WALL_SHIFT, and in front of it,
+    /// in the patch's place, a plate at `plate_shift` with a texture of its
+    /// own in cells of `plate_cell_px`. The plate hides from the right eye the
+    /// `plate_shift` - WALL_SHIFT columns of wall just left of it in the left
+    /// eye.
+    fn wall_with_textured_plate_yuyv(plate_shift: usize, plate_cell_px: f64) -> Vec<u8> {
         let eye = RESOLUTION.eye_size();
         let (width, height) = (eye.width as usize, eye.height as usize);
-        let luma = |x: usize, y: usize, offset_mm: f64| {
-            wall_luma(
-                offset_mm + x as f64 * TEXTURE_MM_PER_PIXEL,
-                y as f64 * TEXTURE_MM_PER_PIXEL,
-            )
+        let luma = |x: usize, y: usize, offset_mm: f64, cell_px: f64| {
+            let mm_per_pixel = WALL_CELL_MM / cell_px;
+            wall_luma(offset_mm + x as f64 * mm_per_pixel, y as f64 * mm_per_pixel)
         };
         let on_plate = |x: usize, y: usize| PATCH_ROWS.contains(&y) && PATCH_COLUMNS.contains(&x);
         // The right eye's column x sees the surface at shift s where the left
         // eye sees it at column x + s.
         let seen = |x: usize, y: usize, plate_shift: usize, wall_shift: usize| {
             if on_plate(x + plate_shift, y) {
-                luma(x + plate_shift, y, PLATE_TEXTURE_OFFSET_MM)
+                luma(x + plate_shift, y, PLATE_TEXTURE_OFFSET_MM, plate_cell_px)
             } else {
-                luma(x + wall_shift, y, 0.0)
+                luma(x + wall_shift, y, 0.0, FINE_CELL_PX)
             }
         };
         let mut frame = Vec::with_capacity(2 * width * height * 2);
         for y in 0..height {
             let left = (0..width).map(|x| seen(x, y, 0, 0));
-            let right = (0..width).map(|x| seen(x, y, PATCH_SHIFT, WALL_SHIFT));
+            let right = (0..width).map(|x| seen(x, y, plate_shift, WALL_SHIFT));
             let lumas: Vec<u8> = left.chain(right).collect();
             push_gray_yuyv_row(&mut frame, &lumas);
         }
@@ -896,7 +921,7 @@ mod tests {
         let mut depth_mm = vec![0; (width * height) as usize];
         depth
             .process(
-                &wall_with_textured_plate_yuyv(),
+                &wall_with_textured_plate_yuyv(PATCH_SHIFT, FINE_CELL_PX),
                 &mut left_rgb,
                 &mut depth_mm,
             )
@@ -928,5 +953,71 @@ mod tests {
         let first_column = depth.num_disparities() as usize + margin;
         let wall = samples(first_column..band_start - margin);
         assert_most_read_the_depth_of("wall", &wall, WALL_SHIFT);
+    }
+
+    /// The search range the ideal VGA rig derives for a floor of 0.5 m:
+    /// 350 * 120 / 500 = 84 disparities, rounded up to a multiple of 16.
+    const SEARCH_AT_HALF_A_METRE: usize = 96;
+    /// The largest disparity in that search.
+    const LARGEST_SEARCHED: usize = SEARCH_AT_HALF_A_METRE - 1;
+    /// A plate texture in cells of 32 pixels. SGBM matches such a plate 1 to
+    /// 32 pixels past its search at the search's largest disparity, in 32 to
+    /// 100% of its pixels. A plate in cells of FINE_CELL_PX 2 to 24 pixels
+    /// past the search gets a match in at most 3 of its 17,280 pixels.
+    const COARSE_CELL_PX: f64 = 32.0;
+
+    /// The depths the ideal VGA rig reads, at a floor of 0.5 m, block 3 and
+    /// full scale, for the plate `wall_with_textured_plate_yuyv` draws at
+    /// `plate_shift` in cells of `plate_cell_px`, 8 pixels in from its edges.
+    fn plate_depths(plate_shift: usize, plate_cell_px: f64) -> Vec<f64> {
+        let settings = DepthSettings::new(0.5, 3, 1).unwrap();
+        let mut depth = CvDepth::create(&ideal_vga_conf(), RESOLUTION, settings)
+            .expect("an ideal calibration rectifies");
+        assert_eq!(depth.num_disparities() as usize, SEARCH_AT_HALF_A_METRE);
+        let Size { width, height } = depth.out_size();
+        let eye = RESOLUTION.eye_size();
+        let mut left_rgb = vec![0; (eye.width * eye.height * 3) as usize];
+        let mut depth_mm = vec![0; (width * height) as usize];
+        depth
+            .process(
+                &wall_with_textured_plate_yuyv(plate_shift, plate_cell_px),
+                &mut left_rgb,
+                &mut depth_mm,
+            )
+            .unwrap();
+        let margin = 8;
+        (PATCH_ROWS.start + margin..PATCH_ROWS.end - margin)
+            .flat_map(|y| {
+                (PATCH_COLUMNS.start + margin..PATCH_COLUMNS.end - margin).map(move |x| (y, x))
+            })
+            .map(|(y, x)| f64::from(depth_mm[y * width as usize + x]))
+            .collect()
+    }
+
+    #[test]
+    fn a_surface_nearer_than_the_search_reaches_reads_no_depth() {
+        // SGBM matches 17,270, 15,982 and 5,512 of these plates' 17,280 pixels
+        // at the search's largest disparity.
+        for beyond in [1, 8, 32] {
+            let plate = plate_depths(LARGEST_SEARCHED + beyond, COARSE_CELL_PX);
+            let with_depth = plate.iter().filter(|&&mm| mm > 0.0).count();
+            assert!(
+                with_depth * 100 <= plate.len(),
+                "{with_depth} of {} pixels of a plate {beyond} pixels past the search read a \
+                 depth",
+                plate.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_surface_just_inside_the_search_keeps_its_depth() {
+        // A pixel inside the search's largest disparity: the largest whole
+        // disparity that reads a depth. SGBM leans 1,126 of this plate's
+        // 17,280 pixels past it, toward the search's largest, and those read
+        // no depth.
+        let shift = LARGEST_SEARCHED - 1;
+        let plate = plate_depths(shift, FINE_CELL_PX);
+        assert_most_read_the_depth_of("plate", &plate, shift);
     }
 }
