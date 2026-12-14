@@ -1043,16 +1043,29 @@ async fn a_zero_velocity_holds_the_wheels_at_their_angle_of_the_stop_while_they_
     rig.shutdown().await;
 }
 
+/// The next announcement on robot_stop's `stops` is the stop of `reason`,
+/// sent by the instance of the harness.
+async fn assert_announced(rig: &mut Rig, reason: &str) {
+    let announced = rig.next_stop_announcement().await;
+    assert_eq!(announced.reason, reason);
+    assert_eq!(announced.sender_core_node, peppygen::fixtures::harness::FIXTURE_CORE_NODE);
+    assert_eq!(announced.sender_instance, peppygen::fixtures::harness::FIXTURE_INSTANCE_ID);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_robot_stop_ends_every_base_goal() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    let idle = rig.stop("operator").await;
+    let idle = rig.stop("nothing to stop").await;
     assert!(idle.is_empty(), "no goal in flight, no leader: {idle:?}");
+    // Each stop is announced with its reason and the instance that sent it,
+    // also one that ends no goal.
+    assert_announced(&mut rig, "nothing to stop").await;
 
     let goal = rig.send_drive(&drive_goal(0.3, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.2)).await;
     assert_eq!(rig.stop("operator").await, vec!["base".to_string()]);
+    assert_announced(&mut rig, "operator").await;
     rig.step_to(rig.at(0.7)).await;
     let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
     let drive_base::ResultOutcome::Cancelled { reason, .. } = result.outcome else {

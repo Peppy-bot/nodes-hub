@@ -1355,6 +1355,16 @@ async def test_the_wire_refuses_a_joint_vector_of_the_wrong_width():
         )
 
 
+async def assert_announced(h, reason: str) -> None:
+    """The next announcement on robot_stop's stops: the stop of `reason`,
+    sent by the instance of the harness."""
+    announced = await asyncio.wait_for(h.emitted.robot_stop_stops.next(), TIMEOUT_S)
+    assert announced is not None, "stops subscription closed"
+    assert announced.reason == reason
+    assert announced.sender_core_node == harness.FIXTURE_CORE_NODE
+    assert announced.sender_instance == harness.FIXTURE_INSTANCE_ID
+
+
 async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():
     # A gripper rate of 0.1 per second gives the full-travel gripper move
     # below a planned end 10 s out, so the stop finds it in flight.
@@ -1367,6 +1377,8 @@ async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():
                 h, robot_stop_prod.RequestData(reason="nothing yet"), TIMEOUT_S
             )
             assert idle.stopped == []
+            # A stop that ends nothing is announced all the same.
+            await assert_announced(h, "nothing yet")
 
             slow = await move_arm_joints_fx.send_goal(
                 h,
@@ -1397,6 +1409,7 @@ async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():
                 h, robot_stop_prod.RequestData(reason="the operator asked"), TIMEOUT_S
             )
             assert answer.stopped == ["arm", "gripper"]
+            await assert_announced(h, "the operator asked")
 
             # Each goal the stop ended ends cancelled, with a reason that
             # names the stop and its reason, and with its result.

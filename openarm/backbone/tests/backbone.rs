@@ -2183,14 +2183,15 @@ async fn goals_for_unknown_limb_names_are_refused() -> peppygen::Result<()> {
 /// move both end cancelled, for a reason that names the stop and the reason
 /// of its request, the answer names both limbs in ascending byte order, a
 /// stop with nothing moving names none, and a goal that arrives after the
-/// stop runs to its end.
+/// stop runs to its end. Each stop, the one with nothing moving included, is
+/// announced on `stops` with its reason and the instance that sent it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::Result<()> {
     use peppygen::fixtures::exposed_services::robot_stop::stop;
 
-    let (harness, LeftFollowers { arm, gripper }) = start_with_left_followers(0.0).await?;
+    let (mut harness, LeftFollowers { arm, gripper }) = start_with_left_followers(0.0).await?;
 
-    // Nothing moves: the stop stops nothing.
+    // Nothing moves: the stop stops nothing, and is announced all the same.
     let idle = stop::poll(
         &harness,
         &stop::RequestData {
@@ -2200,6 +2201,7 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
     )
     .await?;
     assert!(idle.stopped.is_empty(), "{:?}", idle.stopped);
+    assert_announced(&mut harness, "nothing to stop").await?;
 
     // A long arm move and a gripper move whose jaws lag: both are in flight
     // when the stop arrives. The stop is gated on the jaws having moved,
@@ -2255,6 +2257,7 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
     )
     .await?;
     assert_eq!(answer.stopped, ["left_arm", "left_gripper"]);
+    assert_announced(&mut harness, "the operator asked").await?;
 
     match arm_goal.get_result(DEADLINE).await?.outcome {
         move_arm_joints::ResultOutcome::Cancelled { reason, .. } => {
@@ -2280,6 +2283,19 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
     complete_left_arm_joint_move(&harness, target, 1.0).await?;
 
     harness.shutdown().await
+}
+
+/// The next announcement on robot_stop's `stops`: the stop of `reason`,
+/// sent by the instance of the harness.
+async fn assert_announced(harness: &mut Harness, reason: &str) -> peppygen::Result<()> {
+    let announced = tokio::time::timeout(DEADLINE, harness.emitted.robot_stop_stops.next())
+        .await
+        .expect("the stop was not announced")?
+        .expect("stops subscription open");
+    assert_eq!(announced.reason, reason);
+    assert_eq!(announced.sender_core_node, peppygen::fixtures::harness::FIXTURE_CORE_NODE);
+    assert_eq!(announced.sender_instance, peppygen::fixtures::harness::FIXTURE_INSTANCE_ID);
+    Ok(())
 }
 
 /// robot.stop opens no gripper. Here a settled move closed a gripper to

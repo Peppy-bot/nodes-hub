@@ -25,6 +25,7 @@ from control_core_py.halt import (
 from control_core_py.runtime import CancellationToken, SetpointError
 from peppygen import NodeBuilder, NodeRunner
 from peppygen.emitted_topics.limb_state import limb_states
+from peppygen.emitted_topics.robot_stop import stops as robot_stops
 from peppygen.emitted_topics.transforms import transforms
 from peppygen.exposed_actions.limb_motion import (
     execute_joint_path,
@@ -347,6 +348,20 @@ async def _publish_readouts(
             failing.trip(f"readout publish failing: {e!r}")
 
 
+async def _announce_stop(announcements, request) -> None:
+    """Announce the stop that `request` asks for on robot_stop's stops, with
+    the instance that sent it, before the control loop runs it: a node that
+    runs a sequence of moves for a goal of its own sees a stop that comes
+    while none of its moves is in flight. An announcement that fails is
+    logged, and the stop runs all the same."""
+    try:
+        await announcements.publish(
+            robot_stops.build_message(request.data.reason, request.core_node, request.instance_id)
+        )
+    except Exception as e:
+        runtime.log(f"stops: the stop of {request.instance_id} goes unannounced: {e!r}")
+
+
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
     # Every transform this process publishes starts over when it starts.
     started_s = time.time()
@@ -492,10 +507,14 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                lambda p: layer.decide_gripper(move_gripper, p),
                layer.drive_gripper, "move_gripper"),
     ]
-    # robot_stop's stop, the robot stop the robot's MCP endpoint calls: the
-    # control loop runs it, and a stop the loop does not take and answer in
-    # time gets an error reply with `attempt_failed`.
+    # robot_stop's stop, the robot stop the robot's MCP endpoint calls: it is
+    # announced on stops with the instance that sent it, then the control
+    # loop runs it, and a stop the loop does not take and answer in time gets
+    # an error reply with `attempt_failed`.
+    stop_announcements = await robot_stops.declare_publisher(node_runner)
+
     async def on_robot_stop(request) -> robot_stop.Response:
+        await _announce_stop(stop_announcements, request)
         try:
             stopped = await layer.request_stop(request.data.reason)
         except Refusal as e:

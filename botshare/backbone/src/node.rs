@@ -228,15 +228,12 @@ async fn run(
         slot,
         events_tx.clone(),
     ));
-    spawn_supervised(
-        &mut set,
-        services::run_robot_stop(
-            runner.clone(),
-            token.clone(),
-            events_tx,
-            config.stop_answer_timeout,
-        ),
-    );
+    set.spawn(services::run_robot_stop(
+        runner.clone(),
+        token.clone(),
+        events_tx,
+        config.stop_answer_timeout,
+    ));
 
     // The first task to finish ends the node: it cancels the node, every
     // other task stops and the process exits, the log naming the task.

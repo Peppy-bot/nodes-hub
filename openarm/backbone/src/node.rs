@@ -696,15 +696,12 @@ fn run(
                 gripper_fresh.clone(),
                 gripper_activity.clone(),
             ));
-            spawn_supervised(
-                &mut set,
-                actions::stop::run_robot_stop(
-                    runner.clone(),
-                    token.clone(),
-                    request_tx.clone(),
-                    stop_answer_timeout,
-                ),
-            );
+            set.spawn(actions::stop::run_robot_stop(
+                runner.clone(),
+                token.clone(),
+                request_tx.clone(),
+                stop_answer_timeout,
+            ));
             spawn_supervised(
                 &mut set,
                 actions::arm::run_check_arm_move(

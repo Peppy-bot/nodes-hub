@@ -149,15 +149,18 @@ such a setpoint as no setpoint (`streams.rs`).
 
 ## The robot stop
 
-robot_stop's `stop` is the robot stop. It cancels the goal in flight with the
-reason `stopped: <reason>` (`stopped` for an empty reason), holds the base
-against the leader, and brings the base to rest. The robot stop answers
-`["base"]` when it changed how a goal ends or the leader streamed, and an
-empty list otherwise; a goal that a cancel ended before keeps that cancel's
-reason. A goal admitted but not yet in the loop when the robot stop arrives
-ends cancelled for it as it arrives. A robot stop that the loop does not take
-and answer within `stop_answer_timeout_s`, or that finds the loop gone, gives
-an error reply with `attempt_failed`.
+robot_stop's `stop` is the robot stop. The node announces each one on
+robot_stop's `stops`, with its reason and the instance that sent it, as it
+takes it and before the loop carries it out, also one that ends nothing; an
+announcement that fails is logged, and the stop runs all the same. It cancels
+the goal in flight with the reason `stopped: <reason>` (`stopped` for an empty
+reason), holds the base against the leader, and brings the base to rest. The
+robot stop answers `["base"]` when it changed how a goal ends or the leader
+streamed, and an empty list otherwise; a goal that a cancel ended before keeps
+that cancel's reason. A goal admitted but not yet in the loop when the robot
+stop arrives ends cancelled for it as it arrives. A robot stop that the loop
+does not take and answer within `stop_answer_timeout_s`, or that finds the
+loop gone, gives an error reply with `attempt_failed`.
 
 ## The fleet hold
 

@@ -96,6 +96,8 @@
         // The model's fixed joints are the robot initializer's: the node
         // publishes nothing here.
         { link_id: "transforms", name: "static_transforms" },
+        // The announcement of each robot stop that the node takes.
+        { link_id: "robot_stop", name: "stops" },
         // The follower role's state back-channel to the leader: the same
         // measurement as base_states, the limits describe_base answers, and
         // whether the base follows it.
