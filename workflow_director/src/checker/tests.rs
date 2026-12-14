@@ -580,7 +580,7 @@ fn a_workflow_of_the_brain_skills_alone_holds_with_only_their_contracts_allowed(
                         "target": { "position": [0.0, 0.0, 0.0] },
                         "max_effort": 0,
                     },
-                    "as": "held", "done_when": "held.success",
+                    "as": "held",
                 } },
             ] } } },
         }],
