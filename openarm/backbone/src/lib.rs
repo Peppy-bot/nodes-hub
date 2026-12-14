@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+mod action_time;
 mod actions;
 mod arm_order;
 mod clock;

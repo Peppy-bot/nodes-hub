@@ -18,6 +18,7 @@ use robot_description::ArmId;
 use tokio::sync::mpsc;
 use tracing::{error, warn};
 
+use crate::action_time::WallStart;
 use crate::failure::{Failure, FailureKind, stale_failure};
 use crate::fleet::{HoldReader, take_goal};
 use crate::liveness::Admission;
@@ -150,7 +151,8 @@ impl GripperReply {
     }
 
     /// End the move on `terminal`, with `measured_frac`, the opening the
-    /// gripper measured then, and `elapsed_s`, the time since its admission.
+    /// gripper measured then, and `elapsed_s`, the wall-clock time since its
+    /// admission.
     /// A `move_gripper` goal that completes or ends cancelled reports them
     /// as `final_opening` and `action_time`, and `settled` true only when
     /// the jaws stood still; a follower gone stale, or a travel that ran out
@@ -237,12 +239,13 @@ async fn fail_gripper_goal(ctx: &move_gripper::GoalContext, failure: Failure) {
 }
 
 /// A backbone-executed gripper move in flight: the motion its terminal is
-/// decided from, the effort cap it relays, and where it reports its
-/// terminal. The move holds the arm's move slot until it ends, so a second
-/// gripper goal on the arm is refused until then; the slot release frees
-/// the slot on any exit.
+/// decided from, when it was admitted on the wall clock, the effort cap it
+/// relays, and where it reports its terminal. The move holds the arm's move
+/// slot until it ends, so a second gripper goal on the arm is refused until
+/// then; the slot release frees the slot on any exit.
 pub struct GripperMove {
     motion: GripperMotion,
+    started: WallStart,
     effort: EffortCap,
     reply: GripperReply,
     /// The count of the changes of robot_stop's fleet hold made before the
@@ -500,8 +503,8 @@ fn gripper_move_terminal(
 /// A goal that finds another gripper move in flight fails. `commanded` is
 /// the opening the governor published last tick and whether the guard held
 /// it. A terminal with a result reports the opening measured that tick as
-/// `final_opening` and the time since admission as `action_time`. The move
-/// releases the move slot on every end.
+/// `final_opening` and the wall-clock time since admission as
+/// `action_time`. The move releases the move slot on every end.
 #[expect(
     clippy::too_many_arguments,
     reason = "the gripper's move, its queue, its slot and its hold, and the tick's readings of it"
@@ -527,6 +530,7 @@ pub async fn service_gripper_move(
                         travel_timeout: goal.travel_timeout,
                         ..GripperMotion::new(goal.opening, goal.settle_timeout, now)
                     },
+                    started: WallStart::now(),
                     effort: goal.effort,
                     reply: goal.reply,
                     taken: made,
@@ -550,26 +554,23 @@ pub async fn service_gripper_move(
         return;
     };
     let m = mv.take().expect("in-flight move checked above");
-    end_gripper_move(m, terminal, measured.frac, now).await;
+    end_gripper_move(m, terminal, measured.frac).await;
 }
 
-/// End a gripper move on `terminal` at `now` ([`GripperReply::finish`]), with
-/// `measured_frac`, the opening the gripper measured then, and the time
-/// since the move's admission. The move slot releases with the move.
-pub async fn end_gripper_move(
-    m: GripperMove,
-    terminal: GripperTerminal,
-    measured_frac: f64,
-    now: Instant,
-) {
+/// End a gripper move on `terminal` ([`GripperReply::finish`]), with
+/// `measured_frac`, the opening the gripper measured then, and the
+/// wall-clock time since the move's admission. The move slot releases with
+/// the move.
+pub async fn end_gripper_move(m: GripperMove, terminal: GripperTerminal, measured_frac: f64) {
     let GripperMove {
-        motion,
+        started,
         reply,
         _move_slot,
         ..
     } = m;
-    let elapsed_s = now.duration_since(motion.admitted).as_secs_f64();
-    reply.finish(terminal, measured_frac, elapsed_s).await;
+    reply
+        .finish(terminal, measured_frac, started.action_time())
+        .await;
 }
 
 #[cfg(test)]

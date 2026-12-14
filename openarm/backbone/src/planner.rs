@@ -40,6 +40,7 @@ use srs_model::{Arm, JointVec, Limit, plan_line};
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
+use crate::action_time::WallStart;
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
 use crate::fleet::{HoldReader, take_goal};
 use crate::governor::{HandBasis, PathArms};
@@ -400,12 +401,14 @@ enum Mode {
 
 struct JointMove {
     traj: JointTrajectory<ARM_DOF>,
+    started: WallStart,
     reply: JointReply,
     _move_slot: SlotRelease,
 }
 
 struct CartesianMove {
     traj: JointTrajectory<ARM_DOF>,
+    started: WallStart,
     ctx: Box<move_arm::GoalContext>,
     /// The commanded pose the settle judges the measured grasp point against.
     target: Isometry3<f64>,
@@ -800,28 +803,29 @@ impl Planner {
     /// with no fresh measurement, and of a share whose path had not started
     /// to play, stays where it was last governed. The move slot releases
     /// with the mode. Whether a move was in flight.
-    pub async fn stop_active(&mut self, reason: &str, measured: Measurement, now: Instant) -> bool {
+    pub async fn stop_active(&mut self, reason: &str, measured: Measurement) -> bool {
         let outcome = Outcome::Cancelled(reason.to_string());
         let played = match std::mem::replace(&mut self.mode, Mode::Follow) {
             Mode::Follow => return false,
             Mode::JointMove(JointMove {
-                traj,
+                started,
                 reply,
                 _move_slot,
+                ..
             }) => {
-                let elapsed = traj.clock().elapsed_secs(now);
-                reply.finish(self, outcome, measured, elapsed).await;
+                reply
+                    .finish(self, outcome, measured, started.action_time())
+                    .await;
                 true
             }
             Mode::CartesianMove(m) => {
-                let elapsed = m.traj.clock().elapsed_secs(now);
-                self.finish_cartesian(&m.ctx, outcome, measured, elapsed)
+                self.finish_cartesian(&m.ctx, outcome, measured, m.started.action_time())
                     .await;
                 true
             }
             Mode::PathShare(m) => {
                 let played = m.runs();
-                m.end(self, outcome, measured, now);
+                m.end(self, outcome, measured);
                 played
             }
         };
@@ -944,6 +948,7 @@ impl Planner {
         let measured_q = measured.positions;
         let JointMove {
             traj,
+            started,
             reply,
             _move_slot,
         } = m;
@@ -961,15 +966,17 @@ impl Planner {
                 target: q_des,
                 next_mode: Mode::JointMove(JointMove {
                     traj,
+                    started,
                     reply,
                     _move_slot,
                 }),
                 origin: Origin::PlannedMove,
             };
         };
-        let elapsed = traj.clock().elapsed_secs(now);
         let end = self.end_move(&outcome, q_des, Some(measured_q));
-        reply.finish(self, outcome, Ok(measured), elapsed).await;
+        reply
+            .finish(self, outcome, Ok(measured), started.action_time())
+            .await;
         end
     }
 
@@ -1010,9 +1017,8 @@ impl Planner {
                 origin: Origin::PlannedMove,
             };
         };
-        let elapsed = m.traj.clock().elapsed_secs(now);
         let end = self.end_move(&outcome, q_des, Some(measured_q));
-        self.finish_cartesian(&m.ctx, outcome, Ok(measured), elapsed)
+        self.finish_cartesian(&m.ctx, outcome, Ok(measured), m.started.action_time())
             .await;
         end
     }
@@ -1084,6 +1090,7 @@ impl Planner {
                 info!("{}: joint move start", LIMBS.arm_name(self.arm));
                 Mode::JointMove(JointMove {
                     traj,
+                    started: WallStart::now(),
                     reply,
                     _move_slot: move_slot,
                 })
@@ -1136,6 +1143,7 @@ impl Planner {
         );
         Mode::CartesianMove(CartesianMove {
             traj,
+            started: WallStart::now(),
             ctx,
             target,
             settle,
@@ -1425,7 +1433,7 @@ mod tests {
         let measured_at_stop = [0.1; ARM_DOF];
         let now = start + Duration::from_millis(300);
         let stopped = planner
-            .stop_active("stopped: operator", Ok(standing_at(measured_at_stop)), now)
+            .stop_active("stopped: operator", Ok(standing_at(measured_at_stop)))
             .await;
         assert!(stopped, "a move was in flight");
         let outcome = done_rx.recv().await.expect("the stopped move reports");
@@ -1435,7 +1443,7 @@ mod tests {
         // With nothing active a stop ends nothing and moves no command.
         assert!(
             !planner
-                .stop_active("stopped: again", Ok(standing_at([0.3; ARM_DOF])), now)
+                .stop_active("stopped: again", Ok(standing_at([0.3; ARM_DOF])))
                 .await
         );
         let later = now + Duration::from_secs(1);
@@ -2107,7 +2115,7 @@ mod tests {
         let commanded = tick_measuring(&mut planner, [0.1; ARM_DOF], &move_slot, halfway).await;
 
         let stopped = planner
-            .stop_active("stopped: operator", Err(Unmeasured::Stale), halfway)
+            .stop_active("stopped: operator", Err(Unmeasured::Stale))
             .await;
         assert!(stopped, "a move was in flight");
         assert_eq!(planner.setpoint(), commanded);

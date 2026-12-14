@@ -42,6 +42,7 @@ use super::{
     ANOTHER_MOVE_IN_FLIGHT, Advance, Measurement, Mode, Origin, Outcome, Planner, Unmeasured,
     planned_end,
 };
+use crate::action_time::WallStart;
 use crate::arm_order::ArmOrder;
 use crate::failure::{Failure, FailureKind, PathFailure, stale_failure};
 use crate::governor::{GuardAt, PathArms, PathBlocked};
@@ -262,7 +263,8 @@ impl PathJudgment {
 /// How the share of the arm `arm` ended: its outcome, and what its
 /// arm's result gives when the goal completes or ends cancelled: the joints
 /// [`Planner::reported_joints`] reports for `measured`, the arm's
-/// measurement when the share ended, and the seconds since its path started.
+/// measurement when the share ended, and the wall-clock seconds since its
+/// path started.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShareReport {
     pub arm: ArmId,
@@ -274,8 +276,8 @@ pub struct ShareReport {
 
 impl ShareReport {
     /// The report of the share of `planner`'s arm `arm` that ended on
-    /// `outcome`, the arm measuring `measured`, `elapsed_s` after its path
-    /// started.
+    /// `outcome`, the arm measuring `measured`, `elapsed_s` wall-clock
+    /// seconds after its path started.
     fn ended(
         arm: ArmId,
         outcome: Outcome<PathFailure>,
@@ -382,8 +384,12 @@ enum ShareStage {
     /// Following the trajectory through both arms' joints, of which the arm
     /// follows its own joints, on the path's clock: the clock plays on by the
     /// share of each step the governor allows, and the path is played to its
-    /// end once the clock is.
-    Following(JointTrajectory<DUAL_DOF>),
+    /// end once the clock is. `started` is when the path started on the wall
+    /// clock.
+    Following {
+        traj: JointTrajectory<DUAL_DOF>,
+        started: WallStart,
+    },
 }
 
 /// What a share's arm is checked against on the tick its path starts: its
@@ -420,7 +426,7 @@ impl PathShare {
     /// Whether the share's path runs: its arm follows it, where a share that
     /// waits for the path's judgment still holds its arm's command.
     pub(super) fn runs(&self) -> bool {
-        matches!(self.stage, ShareStage::Following(_))
+        matches!(self.stage, ShareStage::Following { .. })
     }
 
     /// Fail the share of `planner`'s arm with `failure`, as
@@ -430,20 +436,14 @@ impl PathShare {
         self.reply.send(ShareReport::failed(planner, failure));
     }
 
-    /// End the share of `planner`'s arm on `outcome` at `now`, its failure as
+    /// End the share of `planner`'s arm on `outcome`, its failure as
     /// [`ShareReply::share_failed`] gives it, the arm measuring `measured`:
-    /// the seconds since its path started, none for a share whose path has
-    /// not started.
-    pub(super) fn end(
-        self,
-        planner: &Planner,
-        outcome: Outcome,
-        measured: Measurement,
-        now: Instant,
-    ) {
+    /// the wall-clock seconds since its path started, none for a share whose
+    /// path has not started.
+    pub(super) fn end(self, planner: &Planner, outcome: Outcome, measured: Measurement) {
         let elapsed_s = match &self.stage {
             ShareStage::Awaiting { .. } => 0.0,
-            ShareStage::Following(traj) => traj.clock().elapsed_secs(now),
+            ShareStage::Following { started, .. } => started.action_time(),
         };
         let outcome =
             outcome.map_failure(|failure| self.reply.share_failed(failure, planner.arm, self.arms));
@@ -547,7 +547,7 @@ impl Planner {
     /// started from ([`Planner::stands_on_contact`]).
     pub(super) fn stands_on_path_contact(&self) -> bool {
         let Mode::PathShare(PathShare {
-            stage: ShareStage::Following(_),
+            stage: ShareStage::Following { .. },
             contact,
             ..
         }) = &self.mode
@@ -579,7 +579,7 @@ impl Planner {
             return;
         };
         let Mode::PathShare(PathShare {
-            stage: ShareStage::Following(traj),
+            stage: ShareStage::Following { traj, .. },
             settle,
             ..
         }) = &mut self.mode
@@ -603,7 +603,7 @@ impl Planner {
             self.hold_where_it_stands(step.measured.positions);
         }
         if let Mode::PathShare(share) = std::mem::replace(&mut self.mode, Mode::Follow) {
-            share.end(self, outcome, Ok(step.measured), step.at);
+            share.end(self, outcome, Ok(step.measured));
         }
     }
 
@@ -627,7 +627,7 @@ impl Planner {
                 self.setpoint,
                 m.runs().then_some(measured.positions),
             );
-            m.end(self, outcome, Ok(measured), now);
+            m.end(self, outcome, Ok(measured));
             return end;
         }
         let origin = Origin::OnPath(m.arms);
@@ -639,7 +639,7 @@ impl Planner {
                     origin,
                 };
             }
-            ShareStage::Following(traj) => traj,
+            ShareStage::Following { traj, .. } => traj,
         };
         let target = arm_joints(&traj.sample(now), self.arm);
         Advance {
@@ -662,7 +662,10 @@ impl Planner {
             return;
         }
         if let Mode::PathShare(m) = &mut self.mode {
-            m.stage = ShareStage::Following(traj.clone());
+            m.stage = ShareStage::Following {
+                traj: traj.clone(),
+                started: WallStart::now(),
+            };
         }
         self.setpoint = start;
         self.stream_smoothing.reset();
@@ -1272,7 +1275,7 @@ mod tests {
     /// follows.
     fn path_of(planner: &Planner) -> &JointTrajectory<DUAL_DOF> {
         let Mode::PathShare(PathShare {
-            stage: ShareStage::Following(traj),
+            stage: ShareStage::Following { traj, .. },
             ..
         }) = &planner.mode
         else {
@@ -2022,8 +2025,7 @@ mod tests {
     /// with a settle timeout of 0, or one under a tick, an arm that tracks
     /// its setpoints completes on the tick of the planned end. Its
     /// report gives the joints the arm measured then, one tick behind the
-    /// path's end and within the tolerance of it, and the time since the path
-    /// started.
+    /// path's end and within the tolerance of it.
     #[tokio::test]
     async fn a_share_with_no_settle_time_completes_on_the_tick_that_ends_its_path() {
         let tick = Duration::from_millis(10);
@@ -2054,8 +2056,37 @@ mod tests {
             assert_eq!(at, second, "timeout {timeout:?}");
             assert_eq!(report.outcome, Outcome::Complete, "timeout {timeout:?}");
             assert_eq!(report.joints, measured);
-            assert_eq!(report.elapsed_s, 1.0);
         }
+    }
+
+    /// A share reports the wall-clock time since its path started, whatever
+    /// time its path's clock played: here the path plays its second while
+    /// the wall clock moves on 1.5 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_share_reports_the_wall_time_since_its_path_started() {
+        let tick = Duration::from_millis(10);
+        let second = Duration::from_secs(1);
+        let mut planners = planners_holding(BOTH_HELD);
+        let arms = order(&["left_arm"]);
+        let (_, claims) = claimed(&arms);
+        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let settle = Settle {
+            tolerance: vec![0.01; ARM_DOF],
+            timeout: Duration::ZERO,
+        };
+        let goal = path_goal_through(&arms, &[BOTH_TO], second, settle, reply, claims);
+        let t0 = Instant::now();
+        start(&mut planners, goal, &mut OpenGuard, t0).expect("the path starts");
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        for k in 0..=100 {
+            let ticks = tick_both(&mut planners, t0 + tick * k).await;
+            commit_both(&mut planners, &ticks.map(|_, tick| tick.candidate));
+        }
+        let report = done_rx
+            .try_recv()
+            .expect("the share ends at its planned end");
+        assert_eq!(report.outcome, Outcome::Complete);
+        assert_eq!(report.elapsed_s, 1.5);
     }
 
     /// An execute_joint_path goal whose expected start of an arm lies past
@@ -2351,7 +2382,7 @@ mod tests {
         for arm in PerArm::<(), ARMS>::ids() {
             assert!(
                 planners[arm]
-                    .stop_active("stopped: operator", Ok(standing_at(BOTH_HELD[arm])), t0)
+                    .stop_active("stopped: operator", Ok(standing_at(BOTH_HELD[arm])))
                     .await,
                 "a share waiting for its judgment is a move in flight"
             );
@@ -3008,7 +3039,7 @@ mod tests {
         let (mut planners, _judgment, _verdict, mut done_rx) =
             left_path_measured_at(BOTH_HELD[LEFT], &[BOTH_TO], Duration::from_secs(1));
         let stopped = planners[LEFT]
-            .stop_active("stopped: operator", Ok(standing_at(elsewhere)), at)
+            .stop_active("stopped: operator", Ok(standing_at(elsewhere)))
             .await;
         assert!(stopped, "the share was in flight");
         assert!(matches!(

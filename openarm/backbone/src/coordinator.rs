@@ -604,7 +604,6 @@ async fn serve_request(
                 arm_admission,
                 gripper_moves,
                 gripper_fraction,
-                now,
             )
             .await;
             let _ = reply.send(stopped);
@@ -671,7 +670,6 @@ async fn stop_every_move(
     arm_admission: PerArm<Admission, ARMS>,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
-    now: Instant,
 ) -> Vec<String> {
     let mut stopped = end_moves_in_flight(
         Ending::Stop(reason),
@@ -680,7 +678,6 @@ async fn stop_every_move(
         arm_admission,
         gripper_moves,
         gripper_fraction,
-        now,
     )
     .await;
     for arm in PerArm::<(), ARMS>::ids() {
@@ -757,14 +754,12 @@ async fn end_moves_in_flight(
     arm_admission: PerArm<Admission, ARMS>,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
-    now: Instant,
 ) -> Vec<String> {
     let reason = ending.reason();
     let mut ended = Vec::new();
     for arm in PerArm::<(), ARMS>::ids() {
         let measured = seeded_measurement(&channels[arm], arm_admission[arm]);
-        if ending.ends_arm(&planners[arm]) && planners[arm].stop_active(reason, measured, now).await
-        {
+        if ending.ends_arm(&planners[arm]) && planners[arm].stop_active(reason, measured).await {
             ended.push(LIMBS.arm_name(arm).to_string());
         }
         let Some(m) = gripper_moves[arm].take_if(|m| ending.ends_gripper(m)) else {
@@ -775,7 +770,6 @@ async fn end_moves_in_flight(
             m,
             GripperTerminal::Cancelled(reason.to_string()),
             measured_frac,
-            now,
         )
         .await;
         ended.push(LIMBS.gripper_name(arm).to_string());
@@ -827,7 +821,6 @@ async fn follow_the_hold(
                     arm_admission,
                     gripper_moves,
                     gripper_fraction,
-                    now,
                 )
                 .await;
                 warn!("fleet hold: {reason}; the moves of {ended:?} end");
