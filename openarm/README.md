@@ -18,7 +18,7 @@
 
 A simulation plays the follower role of every limb pairing, so the backbone leads the simulation exactly as it leads the real drivers and the backbone and the UI never know which simulation is underneath. Every robot joins its simulation through its own `robot_initializer`, which attaches it over the `simulation_robot` contract naming the copy it runs as and the model to stand. A simulation holds every robot's pairs on one slot per kind of pair (`arms`, `grippers`, `rgb_cameras`, `rgbd_cameras`): a pair's robot is the copy it belongs to, and a limb pair's limb is the link it comes from on the backbone, which is why the backbone's downstream links carry its limbs' names (`left_arm`, `right_arm`, `left_gripper`, `right_gripper`). The same contract answers whether the robot stands with a pair for every limb of its model, which is the readiness the initializer reports, and a robot whose pairs are not its model's limbs and cameras does not stay. An initializer that died and came back attaches the robot it already stands: the engine hands that robot's stay to the new goal, so a copy registering again changes nothing in the scene. `sim_mujoco`, `sim_isaac` and `waldo` each stand any number of robots in one scene, of any model they carry, an OpenArm of either generation beside an SO-101.
 
-The third simulation, `waldo`, is published by the `private-nodes-hub` repository. Its launcher option is `waldo`, and its Bevy browser viewer is served over https on port 23817 with a self-signed certificate.
+The third simulation, `waldo`, is published by the `private-nodes-hub` repository, and the launchers that run it by the `private-launchers-hub` repository. The launchers of [launchers-hub](https://github.com/Peppy-bot/launchers-hub), which this guide follows, run MuJoCo and Isaac Sim.
 
 The [launchers](https://github.com/Peppy-bot/launchers-hub)
 run robots as named copies: `simulation` runs one simulation and simulated
@@ -99,12 +99,6 @@ For Isaac, swap the simulation node; the initializer, backbone, and commander ar
 peppy node add /path/to/ws/nodes-hub/sim_isaac -sb --idle-timeout 18000
 ```
 
-For Waldo, the simulation node comes from the `private-nodes-hub` repository: register it with `peppy repo add /path/to/ws/private-nodes-hub` (then `peppy repo refresh`) and build it with the same larger timeout:
-
-```sh
-peppy node add /path/to/ws/private-nodes-hub/waldo -sb --idle-timeout 18000
-```
-
 The `cameras_sim` launcher option, on any simulation, additionally needs the camera relay nodes [`sim_rgb_camera`](../sim_rgb_camera) and [`sim_rgbd_camera`](../sim_rgbd_camera), which sit at the top of this repository because nothing in them is OpenArm-specific:
 
 ```sh
@@ -144,8 +138,7 @@ peppy stack launch physical
 peppy stack join openarm:alpha --with openarm_v2
 
 # Simulated v2 with the web commander; more robots join the same simulation.
-peppy stack launch openarm_simulation                 # Waldo
-peppy stack launch openarm_simulation --with mujoco
+peppy stack launch openarm_simulation                 # MuJoCo
 peppy stack launch openarm_simulation --with isaac_sim
 peppy stack join openarm_sim:bravo --set-arguments commander_inst.http_port=8766
 ```
@@ -631,9 +624,6 @@ Not an error. The requested angle was beyond that joint's physical range, so the
 
 **The Isaac stream is a black screen**
 Stop the stack, clear the shader cache with `rm -rf ~/.cache/isaac-sim`, and launch again.
-
-**Waldo's port 23817 is already in use**
-An older instance is still running. Find it with `peppy stack list` and stop it with `peppy node stop <instance_id>`.
 
 **A commander panel is not on 8765 or 8766, or the MuJoCo viewer is not on 23818**
 Both commanders and the MuJoCo viewer prefer their configured port and take one

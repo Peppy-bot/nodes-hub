@@ -5,7 +5,7 @@ wheels, left and right. One node sits between whatever drives the base (its
 leader on drive_link, or a client of base_motion) and the wheels, and every
 velocity that reaches the wheels has passed through base_state's limiter at
 describe_base's limits. The node opens no device: its `base` link pairs with
-whatever follows joint_link for the wheels, Waldo's `bases` slot in
+whatever follows joint_link for the wheels, the simulation's `bases` slot in
 simulation, and the launcher decides what pairs there.
 
 The node asks the robot's initializer for the robot's model on
@@ -57,7 +57,7 @@ their own time, so a velocity in the robot frame stands in it at any time.
           +--------------------------------------------------------+
                  |                                        ^
                  v   joint_setpoints [left, right]        |   joint_states [left, right]
-   base (joint_link, leader): what follows joint_link for the wheels, Waldo's `bases` slot in simulation
+   base (joint_link, leader): what follows joint_link for the wheels, the simulation's `bases` slot in simulation
 ```
 
 ## The step
@@ -423,8 +423,8 @@ initializer. `fleet` is the daemon's robot_leases target, whose `changes` and
 # Build into the node stack:
 peppy node add /path/to/nodes-hub/botshare/backbone -sb
 
-# A base over MCP in Waldo:
-peppy stack launch simulation_mcp --join botshare_sim:india
+# A base over MCP in a simulation:
+peppy stack launch botshare_simulation --with robot_control
 
 # Unit and harness tests; the harness tests run the node on a simulated clock
 # the test ticks:

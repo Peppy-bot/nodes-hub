@@ -201,11 +201,6 @@
         path: "uvc_camera_video_reconstruction/rust/peppy.json5"
       }
     },
-    waldo_commander: {
-      v1: {
-        path: "waldo_commander/peppy.json5"
-      }
-    },
     workflow_director: {
       v1: {
         path: "workflow_director/peppy.json5"
