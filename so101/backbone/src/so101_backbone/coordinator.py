@@ -55,7 +55,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
@@ -115,8 +115,8 @@ def joint_past_tolerance(
 
 
 class _LatestValue:
-    """Latest-wins holder with an arrival stamp, plus the producer's capture
-    stamp and a clear().
+    """Latest-wins holder with an arrival stamp on the `monotonic` reading,
+    plus the producer's capture stamp and a clear().
 
     control_core_py's LatestSlot is the cross-thread form, lock-guarded for
     a device thread handing values to an event loop. Every holder here lives
@@ -124,7 +124,8 @@ class _LatestValue:
     node must forward downstream rides with the value rather than in a
     holder beside it."""
 
-    def __init__(self) -> None:
+    def __init__(self, monotonic: Callable[[], float]) -> None:
+        self._monotonic = monotonic
         self._value = None
         # When the value last arrived; None until one has.
         self._stamp: float | None = None
@@ -138,7 +139,7 @@ class _LatestValue:
 
     def set(self, value, wire_timestamp_s: float | None = None) -> None:
         self._value = value
-        self._stamp = time.monotonic()
+        self._stamp = self._monotonic()
         self.deliveries += 1
         self.wire_timestamp_s = wire_timestamp_s
 
@@ -149,7 +150,7 @@ class _LatestValue:
 
     def set_within(self, timeout_s: float) -> bool:
         """Whether a value arrived within `timeout_s`, cleared since or not."""
-        return self._stamp is not None and time.monotonic() - self._stamp <= timeout_s
+        return self._stamp is not None and self._monotonic() - self._stamp <= timeout_s
 
     def clear(self) -> None:
         self._value = None
@@ -410,16 +411,26 @@ class _LimbChannel(Generic[Command, Plan]):
 
 
 class Coordinator:
-    def __init__(self, config: Config, kinematics, limits: JointLimits, reach: ReachBall):
+    def __init__(
+        self,
+        config: Config,
+        kinematics,
+        limits: JointLimits,
+        reach: ReachBall,
+        monotonic: Callable[[], float],
+    ):
         self._config = config
         self._kinematics = kinematics
         self._limits = limits
         self._reach = reach
-        self.leader_joints = _LatestValue()
-        self.leader_pose = _LatestValue()
-        self.leader_gripper = _LatestValue()
-        self.measured_joints = _LatestValue()
-        self.measured_gripper = _LatestValue()
+        # The monotonic reading (s) every behavior is timed on: the arrival
+        # of each input and where a trajectory stands when it is cut.
+        self._monotonic = monotonic
+        self.leader_joints = _LatestValue(monotonic)
+        self.leader_pose = _LatestValue(monotonic)
+        self.leader_gripper = _LatestValue(monotonic)
+        self.measured_joints = _LatestValue(monotonic)
+        self.measured_gripper = _LatestValue(monotonic)
 
         period_s = 1.0 / config.control_rate_hz
         self._governor = EEGovernor(
@@ -516,6 +527,12 @@ class Coordinator:
         """The joints commanded last, or None while the wire is silent."""
         return self._arm.commanded
 
+    def trajectory_stands(self, plan: ArmPlan) -> tuple[float, ...]:
+        """Where the trajectory of `plan` stands on the monotonic reading now:
+        the sample it was cut on, its start before its first tick, else its
+        sample that long after its first tick."""
+        return plan.last_sample(self._monotonic())
+
     # ------------------------------------------------------------------- plans
 
     def adopt_arm_plan(
@@ -575,7 +592,7 @@ class Coordinator:
         lands between the tick of a contact and the delivery of its command
         ends the goal cancelled, with no contact."""
         if self._arm.plan is plan:
-            plan.frozen = plan.last_sample(time.monotonic())
+            plan.frozen = self.trajectory_stands(plan)
             self._arm.commanded = plan.frozen
             self._arm.plan = None
             seen = self.fresh_measured_joints() is not None
@@ -658,7 +675,7 @@ class Coordinator:
                 return
             if self._arm.plan is plan:
                 self._arm.plan = None
-            plan.frozen = plan.last_sample(time.monotonic())
+            plan.frozen = self.trajectory_stands(plan)
             plan.failed = PUBLISH_FAILED
             plan.done.set()
             return
@@ -712,7 +729,7 @@ class Coordinator:
         self.leader_pose.clear()
 
     def _fail_arm_plan(self, plan: ArmPlan, failure: PlanFailure) -> None:
-        plan.frozen = plan.last_sample(time.monotonic())
+        plan.frozen = self.trajectory_stands(plan)
         self._arm.plan = None
         self._arm.reset_command()
         plan.failed = failure

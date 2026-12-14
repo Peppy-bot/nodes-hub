@@ -1326,7 +1326,7 @@ class ActionLayer:
         measured = self._coordinator.fresh_measured_joints()
         if measured is not None:
             return measured
-        return plan.last_sample(time.monotonic())
+        return self._coordinator.trajectory_stands(plan)
 
     def _measured_grasp_pose(self, kinematics, grasp_point) -> tuple[str, float, list[str], list]:
         """The pose fields of a posture result: (frame, timestamp, arm_names,

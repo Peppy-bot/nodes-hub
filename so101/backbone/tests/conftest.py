@@ -1,14 +1,15 @@
 """Shared fixtures:
 
 - a config, and a coordinator and an action layer built on one, out of the
-  fleet hold, as after the first listing of a stack that is not halted;
+  fleet hold, as after the first listing of a stack that is not halted, on a
+  clock that moves only when a test moves it;
 - the daemon's answers to the backbone's check_move, a feedback of its
   follow of the fleet, who halts the stack, and the reasons of the fleet
   hold;
 - wide limits;
 - the measured joints;
 - a fake kinematics;
-- a follower whose liveness does not ride the host's clock;
+- a node whose follower liveness does not ride the host's clock;
 - one gripper control tick;
 - an execute_joint_path goal, and the joints of its result;
 - the targets and checks of the workspace tests;
@@ -136,6 +137,22 @@ class FakeKinematics:
         )
 
 
+class ManualClock:
+    """The monotonic reading a coordinator times its behavior on, in the
+    tests: it stands at `now_s` until a test moves it."""
+
+    def __init__(self, now_s: float = 0.0) -> None:
+        self.now_s = now_s
+
+    def monotonic(self) -> float:
+        return self.now_s
+
+    def advance(self, by_s: float) -> float:
+        """Move the reading on by `by_s`, and give the new reading."""
+        self.now_s += by_s
+        return self.now_s
+
+
 class RobotFramePlacer:
     """A placer whose tree holds the robot frame alone: a value in the robot
     frame stands where it is given, at the time it gives, and one in any
@@ -170,20 +187,29 @@ def make_config(**overrides) -> Config:
     return Config(**{**base, **overrides})
 
 
-def _coordinator_on(config, kinematics, limits, reach) -> Coordinator:
+def _coordinator_on(config, kinematics, limits, reach, clock) -> Coordinator:
     """A coordinator on `config`, a FakeKinematics unless `kinematics` is
-    given, in the fleet hold it starts in."""
-    return Coordinator(config, kinematics or FakeKinematics(), limits, reach)
+    given, and `clock`, a ManualClock standing at 0 unless given, in the
+    fleet hold it starts in."""
+    return Coordinator(
+        config,
+        kinematics or FakeKinematics(),
+        limits,
+        reach,
+        (clock or ManualClock()).monotonic,
+    )
 
 
-def make_coordinator(kinematics=None, limits=WIDE_LIMITS, reach=WIDE_REACH, **config_overrides):
+def make_coordinator(
+    kinematics=None, limits=WIDE_LIMITS, reach=WIDE_REACH, clock=None, **config_overrides
+):
     """A coordinator on make_config(**config_overrides), a FakeKinematics
-    unless `kinematics` is given, wide limits, an unbounded reach, and joint
-    velocity limits a stream's jump does not reach, unless overridden, out of
-    the fleet hold."""
+    unless `kinematics` is given, wide limits, an unbounded reach, `clock`, a
+    ManualClock standing at 0 unless given, and joint velocity limits a
+    stream's jump does not reach, unless overridden, out of the fleet hold."""
     transparent = {"max_joint_velocity_rad_s": (1e9,) * 5}
     config = make_config(**{**transparent, **config_overrides})
-    coordinator = _coordinator_on(config, kinematics, limits, reach)
+    coordinator = _coordinator_on(config, kinematics, limits, reach, clock)
     coordinator.leave_fleet_hold()
     return coordinator
 
@@ -243,16 +269,22 @@ def follow(layer: ActionLayer, event: FeedEvent) -> None:
 
 
 def make_layer(
-    kinematics=None, limits=WIDE_LIMITS, now_s=time.time, daemon=None, **config_overrides
+    kinematics=None,
+    limits=WIDE_LIMITS,
+    now_s=time.time,
+    daemon=None,
+    clock=None,
+    **config_overrides,
 ):
     """A coordinator and the action layer over it, both on one
     make_config(**config_overrides) config, with a FakeKinematics unless
     `kinematics` is given, wide limits, an unbounded reach, `now_s` the
-    node's clock and `daemon` the daemon's answers to check_move, a Daemon
-    with no answer unless given. The layer heard the first listing of a
+    node's clock, `daemon` the daemon's answers to check_move, a Daemon
+    with no answer unless given, and `clock` the coordinator's, a ManualClock
+    standing at 0 unless given. The layer heard the first listing of a
     follow of the fleet, at FIRST_REVISION, of a stack that is not halted."""
     config = make_config(**config_overrides)
-    coordinator = _coordinator_on(config, kinematics, limits, WIDE_REACH)
+    coordinator = _coordinator_on(config, kinematics, limits, WIDE_REACH, clock)
     daemon = daemon if daemon is not None else Daemon()
     layer = ActionLayer(
         coordinator, config, limits, RobotFramePlacer(), now_s, daemon.gate, daemon.confirm
@@ -331,10 +363,9 @@ def fake_kinematics():
 @pytest.fixture
 def follower_never_stale(monkeypatch):
     """Keep every measured sample fresh however long the host takes. The
-    gripper settle tests hand gripper_tick their own instants, while follower
-    liveness is judged on the host's clock; pinning it keeps a scheduling
-    pause between a sample and the tick that reads it from failing the plan
-    as stale."""
+    node of the wiring tests judges follower liveness on the host's clock;
+    pinning it keeps a pause of the event loop between a sample and the tick
+    that reads it from failing the plan as stale."""
     monkeypatch.setattr("so101_backbone.coordinator.STALE_FOLLOWER_TIMEOUT_S", math.inf)
 
 
