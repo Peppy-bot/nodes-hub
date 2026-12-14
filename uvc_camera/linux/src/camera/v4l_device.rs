@@ -9,7 +9,7 @@
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use v4l::buffer::Type;
 use v4l::capability::Flags;
@@ -44,18 +44,10 @@ const OVERFLOW_GID: u32 = 65534;
 
 /// Where `captured_at` timestamps come from, injected so contexts without a node
 /// runtime (the loopback integration tests) can use the wall clock directly.
-pub type TimestampSource = fn() -> Result<SystemTime>;
-
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-pub fn clock_now() -> Result<SystemTime> {
-    let ns =
-        peppygen::clock::now_ns().map_err(|e| Error::Other(format!("clock not ready: {e}")))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
+pub type TimestampSource = fn() -> peppygen::Result<SystemTime>;
 
 /// Wall-clock timestamps for contexts with no node runtime.
-pub fn wall_timestamp() -> Result<SystemTime> {
+pub fn wall_timestamp() -> peppygen::Result<SystemTime> {
     Ok(SystemTime::now())
 }
 
@@ -256,7 +248,7 @@ impl CameraDevice {
         let (buffer, meta) = stream
             .next()
             .map_err(|e| Error::Camera(format!("Failed to capture frame: {e}")))?;
-        let captured_at = (self.timestamp_now)()?;
+        let captured_at = (self.timestamp_now)().map_err(|e| Error::Other(e.to_string()))?;
 
         // A short transfer is a corrupt frame, not a small one: publishing it
         // would hand consumers a payload that disagrees with the dimensions.
