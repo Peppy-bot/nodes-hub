@@ -228,26 +228,16 @@ pub struct LeaderActivity {
 }
 
 impl LeaderActivity {
-    /// A leader that streams however long a test takes: its last command is
-    /// stamped an hour ahead, so no test host is slow enough to end the
-    /// stream.
-    #[cfg(test)]
-    pub fn streaming_always() -> Self {
-        let ahead = Instant::now() + Duration::from_secs(3600);
-        Self {
-            last: Arc::new(Mutex::new(Some(ahead))),
-        }
+    /// A leader command arrived at `now`.
+    pub fn note(&self, now: Instant) {
+        *self.last.lock().expect("stamp lock poisoned") = Some(now);
     }
 
-    /// A leader command arrived now.
-    pub fn note(&self) {
-        *self.last.lock().expect("stamp lock poisoned") = Some(Instant::now());
-    }
-
-    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`].
-    pub fn streaming(&self) -> bool {
+    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`]
+    /// of `now`.
+    pub fn streaming(&self, now: Instant) -> bool {
         let last = *self.last.lock().expect("stamp lock poisoned");
-        LEADER_STREAM.streams(last, Instant::now())
+        LEADER_STREAM.streams(last, now)
     }
 }
 
@@ -289,7 +279,7 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
             Ok(parsed) => {
                 latest[arm].send_replace(Some(parsed));
                 if let Some(activity) = &activity {
-                    activity[arm].note();
+                    activity[arm].note(Instant::now());
                 }
             }
             Err(reason) => {
@@ -595,11 +585,12 @@ mod tests {
     #[test]
     fn a_leader_streams_a_limb_for_the_window_after_its_last_command() {
         let activity = LeaderActivity::default();
-        assert!(!activity.streaming());
-        activity.note();
-        assert!(activity.streaming());
-        std::thread::sleep(LEADER_STREAMING_WINDOW + Duration::from_millis(20));
-        assert!(!activity.streaming());
+        let now = Instant::now();
+        assert!(!activity.streaming(now));
+        activity.note(now);
+        assert!(activity.streaming(now));
+        assert!(activity.streaming(now + LEADER_STREAMING_WINDOW));
+        assert!(!activity.streaming(now + LEADER_STREAMING_WINDOW + Duration::from_nanos(1)));
     }
 
     #[test]

@@ -19,7 +19,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::robot::{ARMS, arm_in};
 use control_core::asking::ask_loop;
@@ -241,6 +241,7 @@ pub async fn run_move_arm_joints(
                             &activity[arm],
                             &move_slots[arm],
                             &ARM_WORDS,
+                            Instant::now(),
                         )?;
                         Ok((request, move_slot))
                     });
@@ -301,6 +302,7 @@ pub async fn run_move_arm(
                         &activity[arm],
                         &move_slots[arm],
                         &ARM_WORDS,
+                        Instant::now(),
                     )?;
                     Ok((goal, move_slot))
                 });
@@ -394,7 +396,7 @@ fn check_plan(
     check_fleet_hold(&fleet.confirmed(runner))?;
     check_limb_free(
         fresh[arm].load(Ordering::Acquire),
-        activity[arm].streaming(),
+        activity[arm].streaming(Instant::now()),
         &ARM_WORDS,
     )?;
     let (reply, answer) = oneshot::channel();

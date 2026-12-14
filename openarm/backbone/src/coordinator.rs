@@ -348,7 +348,7 @@ pub async fn run(
         // unpaired, or under the fleet hold), silent on the wire with the
         // governed opening re-anchored on the measured grippers.
         let targets: PerArm<_, ARMS> = PerArm::from_fn(|arm| {
-            gripper_target(&gripper_moves[arm], &channels[arm], sent_efforts[arm])
+            gripper_target(&gripper_moves[arm], &channels[arm], sent_efforts[arm], now)
         });
         for arm in PerArm::<(), ARMS>::ids() {
             if targets[arm].is_none() {
@@ -812,7 +812,7 @@ async fn follow_the_hold(
             HoldEdge::Entered(state) => {
                 let reason = state.hold_reason().expect("a hold that starts holds");
                 for arm in PerArm::<(), ARMS>::ids() {
-                    if channels[arm].leader.streaming() {
+                    if channels[arm].leader.streaming(now) {
                         let measured = seeded_measurement(&channels[arm], arm_admission[arm]);
                         planners[arm].hold_streamed(&measured);
                     }
@@ -1351,7 +1351,7 @@ async fn tick_arm(
     // leader that has stopped streaming, or that the fleet hold ignores,
     // leaves nothing to follow: its last command is dropped and the limb
     // holds its setpoint.
-    let command = follows_leader(&channels.leader, &channels.fleet_hold)
+    let command = follows_leader(&channels.leader, &channels.fleet_hold, now)
         .then(|| *channels.command.borrow())
         .flatten();
     planner
@@ -1366,11 +1366,11 @@ async fn tick_arm(
         .await
 }
 
-/// Whether the loop follows the command of a limb's leader, `leader`: while
-/// the leader streams and robot_stop's fleet hold, `fleet_hold`, does not
-/// hold the robot.
-fn follows_leader(leader: &LeaderActivity, fleet_hold: &HoldReader) -> bool {
-    leader.streaming() && !fleet_hold.holds()
+/// Whether the loop follows the command of a limb's leader, `leader`, at
+/// `now`: while the leader streams and robot_stop's fleet hold, `fleet_hold`,
+/// does not hold the robot.
+fn follows_leader(leader: &LeaderActivity, fleet_hold: &HoldReader, now: Instant) -> bool {
+    leader.streaming(now) && !fleet_hold.holds()
 }
 
 /// One arm's resolved tick command: the opening fraction to chase and the
@@ -1382,7 +1382,7 @@ struct GripperTarget {
     max_effort: Option<f64>,
 }
 
-/// The arm's target for this tick: an in-flight backbone-executed
+/// The arm's target for the tick at `now`: an in-flight backbone-executed
 /// move owns it, through its chase and its settle alike, so a settling gripper
 /// keeps being commanded to the move's target; otherwise the leading node's
 /// streamed command drives it, as [`follows_leader`] lets it; otherwise
@@ -1393,6 +1393,7 @@ fn gripper_target(
     mv: &Option<GripperMove>,
     channels: &ArmChannels,
     sent_effort: Option<f64>,
+    now: Instant,
 ) -> Option<GripperTarget> {
     if let Some(m) = mv {
         return Some(GripperTarget {
@@ -1400,7 +1401,7 @@ fn gripper_target(
             max_effort: m.effort().relayed(sent_effort),
         });
     }
-    follows_leader(&channels.gripper_leader, &channels.fleet_hold)
+    follows_leader(&channels.gripper_leader, &channels.fleet_hold, now)
         .then(|| follow_gripper_target(&channels.gripper_command.borrow().clone()))
         .flatten()
 }
@@ -1698,12 +1699,12 @@ mod tests {
             .command
             .send_replace(Some(Upstream::Joints(target)));
 
-        let silent = tick_arm(&mut channels, &mut planner, Admission::Live, Instant::now()).await;
+        let now = Instant::now();
+        let silent = tick_arm(&mut channels, &mut planner, Admission::Live, now).await;
         assert_eq!(silent.candidate, held, "no leader streaming: the arm holds");
 
-        channels.leader.note();
-        let streaming =
-            tick_arm(&mut channels, &mut planner, Admission::Live, Instant::now()).await;
+        channels.leader.note(now);
+        let streaming = tick_arm(&mut channels, &mut planner, Admission::Live, now).await;
         assert!(
             streaming.candidate[0] > held[0],
             "a streaming leader's command is chased: {:?}",
@@ -2278,7 +2279,7 @@ mod tests {
         .await;
         assert!(done_rx.try_recv().is_err(), "the move is in flight");
 
-        channels[LEFT].leader = LeaderActivity::streaming_always();
+        channels[LEFT].leader.note(now);
         halt(&mut channels);
         follow_alone(vec![entered(1)], &mut channels, &mut planners, now).await;
         assert_eq!(
@@ -2481,8 +2482,9 @@ mod tests {
         let (mut channels, mut planners) = both_arms();
         let mut streamed = BOTH_HELD[LEFT];
         streamed[0] += 0.3;
-        channels[LEFT].leader = LeaderActivity::streaming_always();
-        channels[LEFT].gripper_leader = LeaderActivity::streaming_always();
+        let now = Instant::now();
+        channels[LEFT].leader.note(now);
+        channels[LEFT].gripper_leader.note(now);
         channels[LEFT]
             .command
             .send_replace(Some(Upstream::Joints(streamed)));
@@ -2496,7 +2498,6 @@ mod tests {
             .try_send(Goal::posture_share(streamed, done_tx, claim))
             .expect("queue the goal");
 
-        let now = Instant::now();
         let held = tick_arm(
             &mut channels[LEFT],
             &mut planners[LEFT],
@@ -2509,14 +2510,15 @@ mod tests {
             Ok(Outcome::Cancelled(HALT_REASON.to_string()))
         );
         assert_eq!(held.candidate, BOTH_HELD[LEFT], "the arm holds");
-        assert_eq!(gripper_target(&None, &channels[LEFT], None), None);
+        assert_eq!(gripper_target(&None, &channels[LEFT], None, now), None);
 
         channels[LEFT].fleet_hold = clear_hold();
+        let later = now + Duration::from_millis(10);
         let followed = tick_arm(
             &mut channels[LEFT],
             &mut planners[LEFT],
             Admission::Live,
-            now + Duration::from_millis(10),
+            later,
         )
         .await;
         assert!(
@@ -2525,7 +2527,7 @@ mod tests {
             followed.candidate
         );
         assert_eq!(
-            gripper_target(&None, &channels[LEFT], None),
+            gripper_target(&None, &channels[LEFT], None, later),
             target(0.2),
             "the gripper follows its leader"
         );
@@ -2828,7 +2830,7 @@ mod tests {
         let period = Duration::from_millis(10);
         let mut now = start;
         for _ in 0..100 {
-            channels[RIGHT].leader.note();
+            channels[RIGHT].leader.note(now);
             let held = measured_at_setpoints(&planners);
             path_checks.resume_judged_by_test_guard(&mut planners, &held, now);
             let ticks = advance_arms(&mut channels, &mut planners, LIVE, now).await;

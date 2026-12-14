@@ -17,6 +17,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::arm_order::ArmOrder;
 use crate::robot::{ARMS, LIMBS};
@@ -151,10 +152,10 @@ fn expected_start(arm: ArmId, joints: &[f64]) -> std::result::Result<Option<Join
     Ok(Some(start))
 }
 
-/// Admit a goal on the arms `arms` names: let through by the fleet hold,
-/// `hold` its state ([`check_fleet_hold`]), then each arm free in the goal's
-/// order ([`check_limb_free`]), then each claimed ([`claim_slots`]), giving
-/// the release of each claim in the goal's order, or refused with
+/// Admit a goal on the arms `arms` names at `now`: let through by the fleet
+/// hold, `hold` its state ([`check_fleet_hold`]), then each arm free in the
+/// goal's order ([`check_limb_free`]), then each claimed ([`claim_slots`]),
+/// giving the release of each claim in the goal's order, or refused with
 /// `precondition_failed` for the first busy arm. On a goal of both arms a
 /// refusal of an arm names the arm ([`PathOrder::failure_of`]).
 fn admit_arms(
@@ -163,12 +164,13 @@ fn admit_arms(
     fresh: &PerArm<Arc<AtomicBool>, ARMS>,
     activity: &PerArm<LeaderActivity, ARMS>,
     move_slots: &PerArm<MoveSlot, ARMS>,
+    now: Instant,
 ) -> std::result::Result<Vec<SlotRelease>, Failure> {
     check_fleet_hold(hold)?;
     for &arm in arms.ids() {
         check_limb_free(
             fresh[arm].load(Ordering::Acquire),
-            activity[arm].streaming(),
+            activity[arm].streaming(now),
             &ARM_WORDS,
         )
         .map_err(|refusal| arms.failure_of(arm, refusal))?;
@@ -349,6 +351,7 @@ pub async fn run_execute_joint_path(
                             &fresh,
                             &activity,
                             &move_slots,
+                            Instant::now(),
                         )?;
                         Ok((goal, claims))
                     });
@@ -619,13 +622,14 @@ mod tests {
     fn the_fleet_hold_refuses_a_goal_of_both_arms_naming_no_arm() {
         let both = ArmOrder::parse(&["left_arm", "right_arm"]).expect("both arms");
         let move_slots = PerArm::from_fn(|_| MoveSlot::default());
+        let now = Instant::now();
         let stale = PerArm::from_fn(|_| Arc::new(AtomicBool::new(false)));
         let idle = PerArm::from_fn(|_| LeaderActivity::default());
         let halted = HaltState::Halted {
             by: "mcp_inst".to_string(),
         };
         assert_eq!(
-            admit_arms(&both, &halted, &stale, &idle, &move_slots).err(),
+            admit_arms(&both, &halted, &stale, &idle, &move_slots, now).err(),
             Some(Failure::new(
                 FailureKind::Halted,
                 "the stack is halted by mcp_inst until peppy stack clear-halt"
@@ -645,6 +649,7 @@ mod tests {
         let move_slots = PerArm::from_fn(|_| MoveSlot::default());
         let fresh = PerArm::from_fn(|_| Arc::new(AtomicBool::new(true)));
         let idle = PerArm::from_fn(|_| LeaderActivity::default());
+        let now = Instant::now();
 
         let right_stale = PerArm::new([
             Arc::new(AtomicBool::new(true)),
@@ -652,23 +657,40 @@ mod tests {
         ]);
         let stale = Failure::new(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state);
         assert_eq!(
-            admit_arms(&both, &HaltState::Clear, &right_stale, &idle, &move_slots).err(),
+            admit_arms(
+                &both,
+                &HaltState::Clear,
+                &right_stale,
+                &idle,
+                &move_slots,
+                now
+            )
+            .err(),
             Some(stale.clone().labelled(LIMBS.arm_name(RIGHT)))
         );
         assert_eq!(
-            admit_arms(&right, &HaltState::Clear, &right_stale, &idle, &move_slots).err(),
+            admit_arms(
+                &right,
+                &HaltState::Clear,
+                &right_stale,
+                &idle,
+                &move_slots,
+                now
+            )
+            .err(),
             Some(stale)
         );
 
         let left_streamed = PerArm::from_fn(|_| LeaderActivity::default());
-        left_streamed[LEFT].note();
+        left_streamed[LEFT].note(now);
         assert_eq!(
             admit_arms(
                 &both,
                 &HaltState::Clear,
                 &fresh,
                 &left_streamed,
-                &move_slots
+                &move_slots,
+                now
             )
             .err(),
             Some(
@@ -686,7 +708,7 @@ mod tests {
             .claim()
             .expect("another move holds the right arm");
         assert_eq!(
-            admit_arms(&both, &HaltState::Clear, &fresh, &idle, &right_busy).err(),
+            admit_arms(&both, &HaltState::Clear, &fresh, &idle, &right_busy, now).err(),
             Some(Failure::new(
                 FailureKind::PreconditionFailed,
                 "right_arm: arm is already executing a motion"
@@ -697,15 +719,15 @@ mod tests {
             "the refusal releases the left arm it claimed"
         );
         assert_eq!(
-            admit_arms(&right, &HaltState::Clear, &fresh, &idle, &right_busy).err(),
+            admit_arms(&right, &HaltState::Clear, &fresh, &idle, &right_busy, now).err(),
             Some(Failure::new(
                 FailureKind::PreconditionFailed,
                 ARM_WORDS.busy
             ))
         );
 
-        let claims =
-            admit_arms(&both, &HaltState::Clear, &fresh, &idle, &move_slots).expect("free arms");
+        let claims = admit_arms(&both, &HaltState::Clear, &fresh, &idle, &move_slots, now)
+            .expect("free arms");
         assert_eq!(claims.len(), 2);
         assert!(move_slots.iter().all(MoveSlot::is_claimed));
         drop(claims);
