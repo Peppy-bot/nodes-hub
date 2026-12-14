@@ -2608,6 +2608,44 @@ async def test_a_solve_that_raises_fails_the_plan_check_with_attempt_failed():
     )
 
 
+async def test_a_stop_handed_to_the_control_loop_wakes_its_wait_until_the_loop_takes_it():
+    _coordinator, layer = make_layer()
+    waiting = asyncio.create_task(layer.stops_handed())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    stop = asyncio.create_task(layer.request_stop("the operator asked"))
+    await asyncio.wait_for(waiting, timeout=2.0)
+    layer.take_stops()
+    assert await stop == []
+    # A taken stop leaves the loop's wait pending.
+    rearmed = asyncio.create_task(layer.stops_handed())
+    await asyncio.sleep(0)
+    assert not rearmed.done()
+    rearmed.cancel()
+
+
+async def test_action_time_counts_wall_time_while_the_move_plays_on_the_clock(monkeypatch):
+    # The move plays its 3 s on the clock while a quarter of a second passes
+    # on the wall: the drive reads the wall clock as it starts and as the
+    # goal ends.
+    wall_readings = iter([100.0, 100.25])
+    monkeypatch.setattr(actions, "time", SimpleNamespace(monotonic=lambda: next(wall_readings)))
+    clock = ManualClock()
+    coordinator, layer = make_layer(clock=clock)
+    coordinator.measured_joints.set((0.0,) * 5)
+    plan = admit_joints(layer, (0.5,) * 5, 3.0)
+    assert plan.profile.duration_s == pytest.approx(3.0)
+    coordinator.arm_published(True, coordinator.arm_tick(clock.monotonic()))
+    end_s = clock.advance(plan.profile.duration_s)
+    # The follower arrives on the target as the plan ends.
+    coordinator.measured_joints.set((0.5,) * 5)
+    coordinator.arm_published(True, coordinator.arm_tick(end_s))
+    ctx = FakeGoalContext()
+    await layer.drive_arm(ctx, plan)
+    _positions, _ended_on_contact, action_time = ctx.completed
+    assert action_time == 0.25
+
+
 def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops():
     clock = ManualClock()
     coordinator, layer = make_layer(clock=clock)

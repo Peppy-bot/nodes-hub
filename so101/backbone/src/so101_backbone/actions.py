@@ -454,8 +454,10 @@ class ActionLayer:
         self._now_s = now_s
         self._effort_unsupported = Latch()
         # The robot stops handed to the control loop that it has not taken
-        # yet, in the order they came: each one's reason and its answer.
+        # yet, in the order they came: each one's reason and its answer; and
+        # whether one is handed.
         self._stops: list[tuple[str, asyncio.Future[list[str]]]] = []
+        self._stop_handed = asyncio.Event()
         # The halt gate, and the confirm of its halt with the daemon's
         # check_move, which counts the answer in the gate and gives the edge
         # of the hold it crosses.
@@ -1238,12 +1240,13 @@ class ActionLayer:
 
     async def request_stop(self, reason: str) -> list[str]:
         """Hand the robot stop to the control loop, which runs it as
-        stop_moves does at the start of its next tick (see take_stops), and
-        give its answer. Raises Refusal with `attempt_failed` when the loop
+        stop_moves does once it wakes for it (see take_stops), and give its
+        answer. Raises Refusal with `attempt_failed` when the loop
         does not take and answer it within the stop_answer_timeout_s of the
         config; the loop runs it once it takes it."""
         answer = asyncio.get_running_loop().create_future()
         self._stops.append((reason, answer))
+        self._stop_handed.set()
         timeout_s = self._config.stop_answer_timeout_s
         try:
             return await asyncio.wait_for(answer, timeout_s)
@@ -1255,13 +1258,19 @@ class ActionLayer:
             log(f"stop: {message}")
             raise Refusal(FailureKind.ATTEMPT_FAILED, message) from None
 
+    async def stops_handed(self) -> None:
+        """Return once a robot stop is handed to the control loop and not
+        taken yet."""
+        await self._stop_handed.wait()
+
     def take_stops(self) -> None:
-        """Run each robot stop handed to the control loop since its last
-        tick, in the order they came, as stop_moves does, and answer each one
+        """Run each robot stop handed to the control loop since it last took
+        them, in the order they came, as stop_moves does, and answer each one
         whose caller still waits: with the limbs it stopped, or with Refusal
         `attempt_failed` naming the error of a stop that raised, the stops
-        after it running on. The control loop calls it at the start of each
-        tick."""
+        after it running on. The control loop calls it at each of its wakes,
+        a stop's and a step's."""
+        self._stop_handed.clear()
         stops, self._stops = self._stops, []
         for reason, answer in stops:
             try:

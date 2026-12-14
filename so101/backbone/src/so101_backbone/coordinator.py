@@ -93,6 +93,11 @@ FOLLOWER_SILENT = PlanFailure(FailureKind.RESOURCE_UNAVAILABLE, "the follower st
 PUBLISH_FAILED = PlanFailure(
     FailureKind.ATTEMPT_FAILED, "downstream setpoint publish failed mid-goal"
 )
+# The failure of a move in flight when the clock the backbone reads goes
+# back, as a simulation's clock does when the simulation restarts.
+CLOCK_WENT_BACK = PlanFailure(
+    FailureKind.RESOURCE_UNAVAILABLE, "the clock the backbone reads went back"
+)
 
 
 def joint_past_tolerance(
@@ -626,6 +631,23 @@ class Coordinator:
             self.abort_gripper_plan(gripper_plan)
             stopped.append(ARM.gripper.name)
         return sorted(stopped)
+
+    def fail_moves(self, failure: PlanFailure) -> None:
+        """Fail every installed plan with `failure`. The arm, whose plan had
+        started, is owed a hold where it stands while the follower reports,
+        as a cut plan is (see abort_arm_plan), so the tick that follows
+        commands the joints measured then."""
+        arm_plan = self._arm.plan
+        if arm_plan is not None:
+            owes_hold = (
+                arm_plan.started_monotonic is not None
+                and self.fresh_measured_joints() is not None
+            )
+            self._fail_arm_plan(arm_plan, failure)
+            self._arm.owes_hold = owes_hold
+        gripper_plan = self._gripper.plan
+        if gripper_plan is not None:
+            self._fail_gripper_plan(gripper_plan, failure)
 
     def enter_fleet_hold(self, message: str) -> list[str]:
         """Start robot_stop's fleet hold: end every goal as stop_all does,

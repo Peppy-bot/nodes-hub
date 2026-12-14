@@ -19,6 +19,7 @@ from so101.staleness import COMMAND_SILENCE_LIMIT_S
 
 from so101_backbone import limits as limits_mod
 from so101_backbone.coordinator import (
+    CLOCK_WENT_BACK,
     FOLLOWER_SILENT,
     GRIPPER_STILL_BAND,
     GRIPPER_STILL_WINDOW_S,
@@ -722,6 +723,41 @@ def test_a_stop_cuts_every_installed_plan_with_its_message_and_names_the_limbs(f
     assert c.gripper_tick(stopped_at + PERIOD_S) is None
     # The goals release the slots, as after a cancel; the stop does not.
     assert c.arm_busy
+
+
+def test_a_clock_that_went_back_fails_every_move_and_holds_the_arm_where_it_stands(
+    fake_kinematics,
+):
+    c = make_coordinator(fake_kinematics)
+    c.measured_joints.set(MEASURED)
+    c.measured_gripper.set(1.0)
+    assert c.try_claim_arm() and c.try_claim_gripper()
+    arm_plan = c.adopt_arm_plan(plan(MEASURED, FAR_TARGET, 1.0, (100.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M)
+    gripper_plan = adopt_gripper(c, 0.5)
+    c.arm_published(True, c.arm_tick(0.0))
+    gripper_step(c, 1.0, 0.0)
+
+    c.fail_moves(CLOCK_WENT_BACK)
+
+    assert CLOCK_WENT_BACK.kind is FailureKind.RESOURCE_UNAVAILABLE
+    for failed in (arm_plan, gripper_plan):
+        assert failed.done.is_set() and failed.failed == CLOCK_WENT_BACK
+    # The arm, whose plan had started, is commanded the joints it measures,
+    # once; the gripper's wire goes silent.
+    assert c.arm_tick(PERIOD_S) == MEASURED
+    c.arm_published(True, MEASURED)
+    assert c.arm_tick(2 * PERIOD_S) is None
+    assert c.gripper_tick(PERIOD_S) is None
+
+
+def test_a_clock_that_went_back_owes_no_hold_for_a_plan_that_had_not_started(fake_kinematics):
+    c = make_coordinator(fake_kinematics)
+    c.measured_joints.set(MEASURED)
+    assert c.try_claim_arm()
+    adopted = c.adopt_arm_plan(plan(MEASURED, FAR_TARGET, 1.0, (100.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M)
+    c.fail_moves(CLOCK_WENT_BACK)
+    assert adopted.failed == CLOCK_WENT_BACK
+    assert c.arm_tick(0.0) is None
 
 
 def test_a_stop_ends_the_unstarted_arm_goal_once_and_names_the_arm(fake_kinematics):
