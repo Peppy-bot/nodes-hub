@@ -13,7 +13,7 @@ use peppygen::fixtures::exposed_services::room_map::{
 };
 
 mod common;
-use common::{HANG, Rig, WIRE, at, first_after, mount_answer};
+use common::{HANG, Rig, WIRE, at, first_after};
 
 /// The failure kind of `$answer`, an answer of the member `$member`, as its name, and its
 /// message.
@@ -44,12 +44,7 @@ fn removing(map_name: &str) -> remove_map::RequestData {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn with_no_map_loaded_the_members_that_need_one_are_refused() {
     let rig = Rig::start("no_map", "measured", "").await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.measure_base().await;
     let (kind, _) = refused!(
         finish_mapping,
@@ -331,12 +326,7 @@ async fn after_the_odometry_starts_over_each_member_that_tests_it_waits_for_desc
     // describe_base answers the first start alone: the node asks again for the second, and
     // each member waits the source timeout, 2 s of the clock, for that read.
     let rig = Rig::start_with("new_start", "measured", "", 1).await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.start_mapping("lab").await.expect("mapping starts");
     rig.odometry_start_s.set(2_000.0);
     rig.scan().await;

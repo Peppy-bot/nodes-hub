@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::f64::consts::PI;
-use std::sync::{LazyLock, Once};
+use std::sync::{LazyLock, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use control_core::fault::Fault;
@@ -22,14 +22,13 @@ use peppygen::fixtures::exposed_services::room_map::{
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
 use peppygen::mock::deps::lidar;
 use peppylib::testing::HarnessClock;
+use tokio::sync::oneshot;
 
 /// How long the wire may take for any one exchange.
 pub const WIRE: Duration = Duration::from_secs(10);
 /// The guard that ends a test whose node hangs: no test waits this long when it works.
 pub const HANG: Duration = Duration::from_secs(120);
 pub const NANOS_PER_SECOND: f64 = 1e9;
-/// The lidar's frame, which sensor_mounts names a lidar fixed to the base.
-pub const LIDAR_FRAME: &str = "lidar_frame";
 /// The room: a rectangle about the origin, its half width and half depth (m), and a box
 /// in its north-east quarter, its corners (m), so no place of the room looks like another.
 pub const HALF_WIDTH: f64 = 4.0;
@@ -117,7 +116,7 @@ async fn boot(
         .deps
         .sensor_mounts
         .describe_sensors
-        .enqueue_response(sensors_answer(carried_by))
+        .enqueue_response(sensors_answer(&harness, carried_by))
         .expect("a describe_sensors answer");
     (harness, mocks, fault)
 }
@@ -167,37 +166,20 @@ pub fn base_answer(source: &str) -> describe_base::ResponseData {
     }
 }
 
-/// The robot's sensors: the mock lidar, under the name its instance id gives it outside a
-/// copy, on [`LIDAR_FRAME`], carried by `carried_by`.
-pub fn sensors_answer(carried_by: &str) -> describe_sensors::ResponseData {
+/// Each boot has its own frame so only this node's lookup can satisfy a log wait.
+fn lidar_frame(harness: &Harness) -> String {
+    format!("lidar_{}", harness.instance_id().replace('-', "_"))
+}
+
+/// The mock lidar, carried by `carried_by`.
+fn sensors_answer(harness: &Harness, carried_by: &str) -> describe_sensors::ResponseData {
     describe_sensors::ResponseData {
         robot_frame: "base_footprint".into(),
         sensor_names: vec![lidar::MOCK_INSTANCE_ID.into()],
         sensor_kinds: vec!["lidar_2d".into()],
-        sensor_frames: vec![LIDAR_FRAME.into()],
+        sensor_frames: vec![lidar_frame(harness)],
         carried_by: vec![carried_by.into()],
     }
-}
-
-/// The lookup's answer placing `child_frame` at `position` and `orientation` in
-/// base_footprint.
-pub fn lookup_answer(
-    child_frame: &str,
-    position: [f64; 3],
-    orientation: [f64; 4],
-) -> lookup_transform::ResponseData {
-    lookup_transform::ResponseData {
-        frame: "base_footprint".into(),
-        child_frame: child_frame.into(),
-        timestamp: None,
-        position,
-        orientation,
-    }
-}
-
-/// The lidar 0.3 m above base_footprint, level, as the lookup answers it.
-pub fn mount_answer() -> lookup_transform::ResponseData {
-    lookup_answer(LIDAR_FRAME, [0.0, 0.0, 0.3], [0.0, 0.0, 0.0, 1.0])
 }
 
 /// The robot and its sensors as a test drives them.
@@ -222,16 +204,44 @@ pub struct Rig {
 }
 
 impl Rig {
+    /// The transform of this rig's lidar in base_footprint.
+    pub fn lookup_answer(
+        &self,
+        position: [f64; 3],
+        orientation: [f64; 4],
+    ) -> lookup_transform::ResponseData {
+        lookup_transform::ResponseData {
+            frame: "base_footprint".into(),
+            child_frame: lidar_frame(&self.harness),
+            timestamp: None,
+            position,
+            orientation,
+        }
+    }
+
+    /// The drawn room's lidar stands level, 0.3 m above base_footprint.
+    pub fn mount_answer(&self) -> lookup_transform::ResponseData {
+        self.lookup_answer([0.0, 0.0, 0.3], [0.0, 0.0, 0.0, 1.0])
+    }
+
+    pub fn enqueue_lookup(&self, answer: lookup_transform::ResponseData) {
+        self.mocks
+            .deps
+            .transform_lookup
+            .lookup_transform
+            .enqueue_response(answer)
+            .expect("a lookup answer");
+    }
+
+    pub fn enqueue_mount(&self) {
+        self.enqueue_lookup(self.mount_answer());
+    }
+
     /// A rig whose base has mapped the room's loop as `lab` and loaded it, its base where
     /// the loop ended, with no estimate.
     pub async fn mapped_and_loaded(label: &str) -> Rig {
         let rig = Rig::start(label, "measured", "").await;
-        rig.mocks
-            .deps
-            .transform_lookup
-            .lookup_transform
-            .enqueue_response(mount_answer())
-            .expect("a lookup answer");
+        rig.enqueue_mount();
         rig.start_mapping("lab").await.expect("mapping starts");
         rig.drive_a_loop().await;
         finish_mapping::poll(&rig.harness, WIRE)
@@ -441,7 +451,7 @@ impl Rig {
         let scan = scan_stream::Message {
             header: scan_stream::MessageHeader {
                 timestamp: at(at_s),
-                frame: LIDAR_FRAME.into(),
+                frame: lidar_frame(&self.harness),
                 capture_index: self.captures.get(),
             },
             min_angle_rad: fan.min_angle_rad,
@@ -492,51 +502,44 @@ impl Rig {
             .collect()
     }
 
-    /// Scans until the lidar's place on the base is known and the base is heard, so
-    /// start_mapping takes a map; then that start_mapping's answer.
+    /// One scan of the room, then one start_mapping once the node places the lidar.
     pub async fn start_mapping(&self, name: &str) -> Result<(), start_mapping::Failure> {
-        self.start_mapping_hearing(name, async || {
-            self.scan().await;
-            self.measure_base().await;
-        })
-        .await
+        self.scan().await;
+        self.measure_base().await;
+        self.start_mapping_when_placed(name).await
     }
 
-    /// start_mapping's answer once scans stamped [`BEFORE_THE_CLOCK_S`] make the lidar heard
-    /// and placed: no mapping reads them, so the map the call starts has read no scan,
-    /// whatever order the node takes those scans and the call in.
+    /// The scan stamped [`BEFORE_THE_CLOCK_S`] places the lidar but lies outside the
+    /// odometry, so the new map starts with no scan.
     pub async fn start_mapping_unread(&self, name: &str) -> Result<(), start_mapping::Failure> {
-        self.start_mapping_hearing(name, async || {
-            self.publish_scan(BEFORE_THE_CLOCK_S, &DRAWN_FAN, self.drawn_ranges())
-                .await;
-            self.measure_base().await;
-        })
-        .await
+        self.publish_scan(BEFORE_THE_CLOCK_S, &DRAWN_FAN, self.drawn_ranges())
+            .await;
+        self.measure_base().await;
+        self.start_mapping_when_placed(name).await
     }
 
-    /// start_mapping's answer, `hear` run before each call until the lidar's place on the
-    /// base is known and the base is heard.
-    async fn start_mapping_hearing(
+    /// The listener logs the placement after storing it. The mock sending the reply
+    /// alone leaves start_mapping free to see the pending lookup.
+    pub async fn start_mapping_when_placed(
         &self,
         name: &str,
-        hear: impl AsyncFn(),
     ) -> Result<(), start_mapping::Failure> {
+        logged(&format!(
+            "the lidar {} stands on the base",
+            lidar_frame(&self.harness)
+        ))
+        .await;
+        self.request_start_mapping(name).await
+    }
+
+    /// A single call with the inputs as they stand, including a pending or failed lookup.
+    pub async fn request_start_mapping(&self, name: &str) -> Result<(), start_mapping::Failure> {
         let request = start_mapping::RequestData {
             map_name: name.into(),
         };
-        for _ in 0..50 {
-            hear().await;
-            match start_mapping::poll(&self.harness, &request, WIRE).await {
-                Err(error) => {
-                    let failure = start_mapping::Failure::of(&error).expect("an error reply");
-                    if failure.kind != start_mapping::FailureKind::ResourceUnavailable {
-                        return Err(failure);
-                    }
-                }
-                Ok(()) => return Ok(()),
-            }
-        }
-        panic!("the lidar's place stays unknown");
+        start_mapping::poll(&self.harness, &request, WIRE)
+            .await
+            .map_err(|error| start_mapping::Failure::of(&error).expect("an error reply"))
     }
 
     /// Waits until the mapping has read `scans` scans, as get_map_state counts them,
@@ -689,10 +692,28 @@ impl std::io::Write for Line {
     }
 }
 
+static PAUSE: Mutex<Option<(String, oneshot::Receiver<()>)>> = Mutex::new(None);
+
+/// Hold the task that logs the matching line until the test drops the sender.
+pub fn pause_at_log(text: &str) -> oneshot::Sender<()> {
+    let (resume, wait) = oneshot::channel();
+    let mut pause = PAUSE.lock().unwrap();
+    assert!(pause.is_none());
+    *pause = Some((text.to_owned(), wait));
+    resume
+}
+
 impl Drop for Line {
     fn drop(&mut self) {
         let line = String::from_utf8_lossy(&self.0).trim_end().to_owned();
+        let pause = PAUSE
+            .lock()
+            .unwrap()
+            .take_if(|(text, _)| line.contains(text.as_str()));
         LOGGED.send_modify(|lines| lines.push(line));
+        if let Some((_, wait)) = pause {
+            let _ = tokio::task::block_in_place(|| wait.blocking_recv());
+        }
     }
 }
 
