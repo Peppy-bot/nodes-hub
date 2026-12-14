@@ -123,11 +123,14 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   Each vertex of each mesh moves out along its normal by `padding_offset_m` plus
   `padding_scale` times 0.125 / (525 * 0.075) times the square of its depth (m), so a
   box's faces move out by that over the square root of 3. The triangles that face the
-  camera are drawn along the camera's axis from `padding_offset_m` short of the least
-  depth its depth stream reports, the `min_depth_m` of the geometry's
-  `get_depth_intrinsics`, and 1 cm from the lens at the nearest, to the most, its
-  `max_depth_m`, the nearest kept at each pixel: a mesh that holds the camera shows it no
-  face.
+  camera are drawn along the camera's axis from the near plane, `padding_offset_m` short
+  of the least depth its depth stream reports, the `min_depth_m` of the geometry's
+  `get_depth_intrinsics`, and 1 cm from the lens at the nearest, to the far plane, the
+  most, its `max_depth_m`. Each mesh is also drawn as it stands, unpadded, its part
+  nearer than the near plane on the plane, so a point at a pixel that a part of the
+  robot or an object nearer than the plane covers marks no voxel occupied, whatever depth
+  the camera gives it. Each pixel keeps the nearest depth drawn at it: a convex mesh that
+  holds the camera shows it no face in either drawing.
 - Each point of the frame is labeled by its depth along the camera's axis, taken at the
   far plane past it, against the depth drawn at its pixel, a pixel where no mesh is drawn
   standing at the far plane:
@@ -199,7 +202,7 @@ step here:
 | Step | MoveIt | Here |
 |---|---|---|
 | Padding | Each vertex moves along its normal, weighted by the angles of its triangles, by `padding_offset` plus `padding_scale` times 0.125 / (525 * 0.075) times its depth squared (`mesh_filter/src/stereo_camera_model.cpp`, lines 51, 111 and 122-124; `mesh_filter/src/mesh_filter_base.cpp`, lines 326-328; geometric_shapes `src/shapes.cpp`, lines 511-559). A shape is drawn as its mesh, a box of 8 corners (`depth_image_octomap_updater/src/depth_image_octomap_updater.cpp`, lines 205-217; geometric_shapes `src/mesh_operations.cpp`, lines 393-438). | The same; `padding_offset_m`, `padding_scale`. |
-| Drawing | The triangles that face the camera, between the near and the far clipping plane, the nearest at each pixel (`mesh_filter_base.cpp`, lines 314-337; `depth_image_octomap_updater.cpp`, line 145). | The same, from `padding_offset_m` short of the camera's `min_depth_m`, 1 cm from the lens at the nearest, to its `max_depth_m`. |
+| Drawing | The triangles that face the camera, between the near and the far clipping plane, the nearest at each pixel (`mesh_filter_base.cpp`, lines 314-337; `depth_image_octomap_updater.cpp`, line 145): each triangle clipped at the near plane (`mesh_filter/src/gl_renderer.cpp`, line 121), the faces that face away from the camera culled (`mesh_filter_base.cpp`, lines 320-321). | The padded triangles the same, from `padding_offset_m` short of the camera's `min_depth_m`, 1 cm from the lens at the nearest, to its `max_depth_m`. Each mesh is also drawn as it stands, unpadded, its part nearer than the near plane on the plane, and each pixel keeps the nearer depth of the two drawings. |
 | Pixel | The filter labels each pixel of the depth image in place: the drawing is sampled at the pixel's center, half a pixel past its index along each axis, where the frustum's edges put it (`mesh_filter/src/gl_renderer.cpp`, lines 112-127), and the pixel's point stands on the ray of its index (`depth_image_octomap_updater.cpp`, lines 446-450). | Each point is projected through the lens and takes the nearest pixel, the one it was read from; the drawing is sampled there as MoveIt samples it. |
 | Near | The near plane, the updater's `near_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 100), "The minimum distance before lack of visibility" (MoveIt's perception tutorial, https://moveit.picknik.ai/main/doc/examples/perception_pipeline/perception_pipeline_tutorial.html). A depth no deeper than it: `NEAR_CLIP`, skipped (`stereo_camera_model.cpp`, lines 159-163; `mesh_filter_base.cpp`, lines 362-380; `mesh_filter/include/moveit/mesh_filter/mesh_filter_base.hpp`, line 76). | The near plane lies `padding_offset_m` short of the least depth the camera's depth stream reports, camera_geometry:v1's `min_depth_m`, so the robot padded where the camera first reads it is drawn whole, and 1 cm from the lens at the nearest. A depth no deeper than it marks and clears nothing. |
 | In front | In front of the drawn depth, short of the far plane: `BACKGROUND`, an occupied cell (`stereo_camera_model.cpp`, lines 168-170; `mesh_filter_base.hpp`, line 74; `depth_image_octomap_updater.cpp`, lines 551-558). | Marks its voxel; its ray clears. |
@@ -585,6 +588,19 @@ sampling, which departs too, is in "The robot".
   within `padding_offset_m` plus 1 cm of its lens, as a RealSense, whose `min_depth_m` is
   one depth step, 1 mm, draws from 1 cm, and its points nearer than that mark and clear
   nothing.
+- A part of the robot or an object nearer than the near plane: MoveIt clips each
+  triangle at the near plane (`mesh_filter/src/gl_renderer.cpp`, line 121) and culls the
+  faces that face away from the camera (`mesh_filter/src/mesh_filter_base.cpp`, lines
+  320-321), so a pixel that only such a part covers holds no mesh, and a reading there
+  past the near plane is `BACKGROUND`, an occupied cell
+  (`mesh_filter/src/stereo_camera_model.cpp`, line 168). Here each mesh is also drawn as
+  it stands, unpadded, its part nearer than the near plane on the plane, and each pixel
+  keeps the nearer depth of the two drawings: a reading at a pixel such a part covers
+  marks no voxel occupied, whatever depth the camera gives it. On the physical OpenArm
+  v2, after a drop, the right forearm stood 13 to 19 cm from the chest ZED, nearer than
+  the near plane, and the camera read it at 0.200 to 0.202 m. Drawn as MoveIt draws it,
+  those readings marked 5 voxels within the plan's clearance of 0.02 m, one 0.0226 m
+  into `openarm_right_link5`.
 - A mirrored mesh: a `<collision>` element whose scale has a negative determinant, as
   OpenArm v2's left arm's (`scale="1 -1 1"`), has its triangles rewound to face outward,
   so its padding moves it out and the camera sees its near faces. geometric_shapes
