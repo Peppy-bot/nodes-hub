@@ -115,9 +115,12 @@ async fn follow_alerts(
                     // An unresolved daemon clock cannot certify a set's age, so
                     // the set drops on the same throttled-warn path as a
                     // malformed one.
-                    let parsed = consumer::clock_now().and_then(|clock_now| {
-                        parse_alert_set(&msg, clock_now, std::time::Instant::now())
-                    });
+                    let parsed =
+                        peppygen::clock::now()
+                            .map_err(|e| e.to_string())
+                            .and_then(|clock_now| {
+                                parse_alert_set(&msg, clock_now, std::time::Instant::now())
+                            });
                     let Parsed { set, refused } = match parsed {
                         Ok(parsed) => parsed,
                         Err(e) => {

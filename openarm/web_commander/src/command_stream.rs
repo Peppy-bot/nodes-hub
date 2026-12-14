@@ -29,7 +29,6 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::error;
 
-use crate::consumer::clock_now;
 use crate::robot::ARMS;
 use crate::state::{GovernorSettings, Limb, UiState};
 
@@ -139,10 +138,13 @@ pub async fn run(
             Limb::Arm.name_of(arm).to_owned(),
             move || {
                 let joints = arm_rx.borrow().arms[arm]?;
-                Some(clock_now().and_then(|timestamp| {
-                    build_arm(timestamp, joints.to_vec(), Vec::new(), Vec::new())
-                        .map_err(|e| e.to_string())
-                }))
+                Some(
+                    peppygen::clock::now()
+                        .and_then(|timestamp| {
+                            build_arm(timestamp, joints.to_vec(), Vec::new(), Vec::new())
+                        })
+                        .map_err(|e| e.to_string()),
+                )
             },
         ));
         // Gripper: stream the opening fraction and the operator's effort cap
@@ -156,10 +158,13 @@ pub async fn run(
             Limb::Gripper.name_of(arm).to_owned(),
             move || {
                 let frame = gripper_rx.borrow().grippers[arm]?;
-                Some(clock_now().and_then(|timestamp| {
-                    build_gripper(timestamp, frame.opening, frame.max_effort)
-                        .map_err(|e| e.to_string())
-                }))
+                Some(
+                    peppygen::clock::now()
+                        .and_then(|timestamp| {
+                            build_gripper(timestamp, frame.opening, frame.max_effort)
+                        })
+                        .map_err(|e| e.to_string()),
+                )
             },
         ));
     }

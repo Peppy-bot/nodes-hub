@@ -66,7 +66,7 @@ pub async fn run(
                 &sources,
                 producer,
                 msg,
-                consumer::clock_now()?,
+                peppygen::clock::now().map_err(|e| e.to_string())?,
                 Instant::now(),
             )
         },
