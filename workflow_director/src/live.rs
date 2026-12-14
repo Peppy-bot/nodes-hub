@@ -23,7 +23,7 @@ use workflow_documents::{Name, RobotName};
 
 use crate::contract::ContractShape;
 use crate::engine::failure::{Failure, RESOURCE_UNAVAILABLE};
-use crate::engine::host::{CallEnd, Event, Feedback, Host, Join, Joining};
+use crate::engine::host::{CallEnd, Event, Feedback, Host, Joining};
 use crate::engine::plan::{MemberKind, ObservationRead, Plan, Target, TopicKey};
 use crate::leases::{Leases, Refused};
 
@@ -457,7 +457,7 @@ impl Host for LiveHost {
         crate::journal::wall_ns()
     }
 
-    async fn until(&self, at: u64) {
+    async fn until(&self, _role: &str, at: u64) {
         self.clock.until(at).await
     }
 
@@ -548,8 +548,6 @@ impl Host for LiveHost {
     async fn joining(&self, _name: &Name, _nth: u64) -> Joining {
         Joining::AsFound
     }
-
-    fn joined(&self, _name: &Name, _nth: u64, _join: &Join) {}
 
     async fn stack_halted(&self, target: &Target) -> bool {
         matches!(
