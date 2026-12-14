@@ -21,7 +21,7 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-use crate::health::{HealthSample, clock_now};
+use crate::health::HealthSample;
 
 /// At most one reject warning in this window, so a persistently malformed
 /// setpoint stream is visible in the log without flooding it at the stream
@@ -176,14 +176,12 @@ pub async fn run_state_publisher(
         last_published = Some(m.captured);
         let peer_result = async {
             let joints = backbone::joint_states::build_message(
-                clock_now()?,
+                peppygen::clock::now()?,
                 m.positions.to_vec(),
                 m.velocities.to_vec(),
                 m.torques.to_vec(),
-            )
-            .map_err(|e| e.to_string())?;
-            peer_pub.publish(joints).await.map_err(|e| e.to_string())?;
-            Ok::<(), String>(())
+            )?;
+            peer_pub.publish(joints).await
         }
         .await;
         match peer_result {

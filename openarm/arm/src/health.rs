@@ -5,7 +5,7 @@
 //! `control`; this module observes and reports.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::latched_log::LatchedLog;
 use control_core::motor_health::{
@@ -52,13 +52,6 @@ pub struct HealthSample {
     pub effort_fractions_rated: [f64; ARM_DOF],
     pub effort_fractions_peak: [f64; ARM_DOF],
     pub captured: SystemTime,
-}
-
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-pub(crate) fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
 }
 
 /// The per-tick health observer: owns the filters, the staleness edge state,
@@ -109,7 +102,7 @@ impl Monitor {
 
         let reports = judge(&mut self.filters, state, &stale, dt_s);
         let (effort_fractions_rated, effort_fractions_peak) = fractions(&self.ratings, state);
-        match clock_now() {
+        match peppygen::clock::now() {
             Ok(captured) => {
                 health.send_replace(Some(HealthSample {
                     reports,
@@ -314,8 +307,8 @@ async fn publish_due_alerts(
                 message: alert.message.clone(),
             })
             .collect();
-        let msg = alerts_topic::build_message(clock_now()?, active).map_err(|e| e.to_string())?;
-        publisher.publish(msg).await.map_err(|e| e.to_string())
+        let msg = alerts_topic::build_message(peppygen::clock::now()?, active)?;
+        publisher.publish(msg).await
     }
     .await;
     match result {
