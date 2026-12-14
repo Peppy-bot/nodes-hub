@@ -21,6 +21,7 @@ use control_core::time::{
     RateOutOfRange, SecondsParameterError, duration_parameter, period_from_hz, wait_parameter,
 };
 use frame_tree::{FrameName, FrameNameError};
+use peppygen::clock::PeppyClock;
 use peppygen::consumed_topics::collision_ctrl::governor_control;
 use peppygen::exposed_services::limb_state::get_limb_names;
 use peppygen::{NodeRunner, Parameters, Result};
@@ -33,7 +34,7 @@ use tracing::{error, info};
 use workspace_core::surface_block::ArmBodies;
 
 use crate::actions;
-use crate::clock;
+use crate::clock::Monotonic;
 use crate::coordinator::{self, ArmChannels};
 use crate::fleet::{self, FleetHold, HoldChange};
 use crate::follow::follow_tree;
@@ -45,7 +46,7 @@ use crate::planner::{PathGuard, PlanConfig, Planner};
 use crate::robot::{self, ARMS, LIMBS};
 use crate::startup;
 use crate::streams;
-use crate::streams::LeaderActivity;
+use crate::streams::{LeaderActivity, Leaders};
 use crate::transforms::JointTransforms;
 use crate::types::limb_names;
 use crate::upstream::UpstreamMode;
@@ -310,13 +311,14 @@ impl Launch {
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     let launch = Launch::parse(&params)?;
     // Pairing timestamps read this instance's bound clock, so setpoint
-    // consumers age samples on one timeline.
-    peppygen::clock::init(&node_runner).await?;
+    // consumers age samples on one timeline, and the node's behavior times
+    // itself on the same clock's monotonic reading.
+    let clock = peppygen::clock::init(&node_runner).await?;
     // The robot's tree, on the same clock, filled from the start, so a
     // command's placement finds every transform published since.
-    let clock = clock::node_clock(&node_runner, fault.clone()).await?;
+    let tree_clock = control_core::node_clock!(node_runner, clock);
     let tree = Arc::new(
-        RobotTree::new(launch.cache_window, clock)
+        RobotTree::new(launch.cache_window, tree_clock)
             .expect("duration_from_secs gives a window above 0"),
     );
     follow_tree(&node_runner, tree.clone()).await?;
@@ -345,6 +347,7 @@ pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Faul
     let run = run_once_identified(
         node_runner,
         launch,
+        clock,
         tree,
         fleet_hold,
         hold_changes,
@@ -385,6 +388,7 @@ fn serve_limb_names(node_runner: &Arc<NodeRunner>) {
 async fn run_once_identified(
     node_runner: Arc<NodeRunner>,
     launch: Launch,
+    clock: PeppyClock,
     tree: Arc<RobotTree>,
     fleet_hold: FleetHold,
     hold_changes: mpsc::UnboundedReceiver<HoldChange>,
@@ -394,7 +398,15 @@ async fn run_once_identified(
         return;
     };
     let ran = match identified {
-        Ok(driven) => run(&node_runner, launch, tree, fleet_hold, hold_changes, driven),
+        Ok(driven) => run(
+            &node_runner,
+            launch,
+            clock,
+            tree,
+            fleet_hold,
+            hold_changes,
+            driven,
+        ),
         Err(refusal) => Err(refusal),
     };
     if let Err(refusal) = ran {
@@ -412,6 +424,7 @@ async fn run_once_identified(
 fn run(
     node_runner: &Arc<NodeRunner>,
     launch: Launch,
+    clock: PeppyClock,
     tree: Arc<RobotTree>,
     fleet_hold: FleetHold,
     hold_changes: mpsc::UnboundedReceiver<HoldChange>,
@@ -520,6 +533,7 @@ fn run(
     {
         return Err(NodeError::JointLimits);
     }
+    let monotonic = Monotonic::of(&clock);
     let plan_cfg = |limits| PlanConfig {
         cycle_period,
         max_joint_velocity_rad_s,
@@ -528,6 +542,7 @@ fn run(
         limits,
         start_tolerance_rad: start_tolerance.get(),
         robot_frame,
+        monotonic: monotonic.clone(),
     };
     let planners = models.map(|arm, model| Planner::new(arm, model, plan_cfg(limits[arm])));
 
@@ -624,15 +639,26 @@ fn run(
                     velocity_filter_cutoff_hz,
                     upstream_mode,
                 },
+                clock,
                 token.clone(),
             ));
+            // The leaders' activity the action handlers judge, at the time
+            // each handler reads when it admits a goal.
+            let arm_leaders = Leaders {
+                activity: arm_activity,
+                monotonic: monotonic.clone(),
+            };
+            let gripper_leaders = Leaders {
+                activity: gripper_activity,
+                monotonic,
+            };
             set.spawn(actions::arm::run_move_arm_joints(
                 runner.clone(),
                 fleet_hold.clone(),
                 goal_txs.clone(),
                 move_slots.clone(),
                 fresh.clone(),
-                arm_activity.clone(),
+                arm_leaders.clone(),
                 limits,
             ));
             set.spawn(actions::path::run_execute_joint_path(
@@ -640,7 +666,7 @@ fn run(
                 fleet_hold.clone(),
                 move_slots.clone(),
                 fresh.clone(),
-                arm_activity.clone(),
+                arm_leaders.clone(),
                 limits,
                 request_tx.clone(),
             ));
@@ -651,7 +677,7 @@ fn run(
                 goal_txs.clone(),
                 move_slots.clone(),
                 fresh.clone(),
-                arm_activity.clone(),
+                arm_leaders.clone(),
             ));
             // The limbs the posture moves claim and command: move_to_ready the
             // arms alone, and move_to_home the grippers, which it closes, then
@@ -659,12 +685,12 @@ fn run(
             let posture_arms = actions::postures::Limbs {
                 goal_txs,
                 move_slots,
-                activity: arm_activity.clone(),
+                leaders: arm_leaders.clone(),
             };
             let posture_grippers = actions::postures::Limbs {
                 goal_txs: gripper_goal_txs.clone(),
                 move_slots: gripper_move_slots.clone(),
-                activity: gripper_activity.clone(),
+                leaders: gripper_leaders.clone(),
             };
             set.spawn(actions::postures::run_move_to_ready(
                 runner.clone(),
@@ -692,7 +718,7 @@ fn run(
                 gripper_goal_txs,
                 gripper_move_slots,
                 gripper_fresh.clone(),
-                gripper_activity.clone(),
+                gripper_leaders.clone(),
             ));
             set.spawn(actions::stop::run_robot_stop(
                 runner.clone(),
@@ -709,7 +735,7 @@ fn run(
                     placer.clone(),
                     request_tx,
                     fresh.clone(),
-                    arm_activity.clone(),
+                    arm_leaders.clone(),
                 ),
             );
 
@@ -722,7 +748,7 @@ fn run(
             match upstream_mode {
                 UpstreamMode::Joints => spawn_supervised(
                     &mut set,
-                    streams::run_joint_command_listener(runner.clone(), command_txs, arm_activity),
+                    streams::run_joint_command_listener(runner.clone(), command_txs, arm_leaders),
                 ),
                 UpstreamMode::Pose => spawn_supervised(
                     &mut set,
@@ -730,7 +756,7 @@ fn run(
                         runner.clone(),
                         placer,
                         command_txs,
-                        arm_activity,
+                        arm_leaders,
                     ),
                 ),
             }
@@ -739,7 +765,7 @@ fn run(
                 streams::run_gripper_command_listener(
                     runner.clone(),
                     gripper_command_txs,
-                    gripper_activity,
+                    gripper_leaders,
                 ),
             );
             spawn_supervised(

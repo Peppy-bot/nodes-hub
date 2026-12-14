@@ -35,8 +35,9 @@ pub enum FailureKind {
     /// judgment.
     PreconditionFailed,
     /// The follower of a limb delivers no fresh state, before its first
-    /// state or after it stopped reporting; or the backbone has no fleet
-    /// listing, and robot_stop's fleet hold holds the robot.
+    /// state or after it stopped reporting; the backbone's clock went back
+    /// while the move ran; or the backbone has no fleet listing, and
+    /// robot_stop's fleet hold holds the robot.
     ResourceUnavailable,
     /// The move cannot go on, and no other kind says why.
     AttemptFailed,
@@ -111,6 +112,16 @@ pub fn stale_failure() -> Failure {
     Failure::new(
         FailureKind::ResourceUnavailable,
         "the follower stopped reporting",
+    )
+}
+
+/// The failure of a move in flight when the backbone's clock goes back, as
+/// the simulation clock does when its simulator starts over.
+pub fn clock_went_back_failure() -> Failure {
+    Failure::new(
+        FailureKind::ResourceUnavailable,
+        "the backbone's clock went back, as when its simulation starts over; send the goal \
+         again",
     )
 }
 

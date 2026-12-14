@@ -36,6 +36,7 @@ use peppygen::fixtures::exposed_actions::limb_motion::{move_arm_joints, move_gri
 use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 use peppygen::fixtures::harness::{Config, Harness};
 use peppygen::mock::deps::perception_geometry::{get_color_intrinsics, get_depth_intrinsics};
+use peppylib::testing::HarnessClock;
 use tokio::sync::{mpsc, oneshot, watch};
 
 mod helpers;
@@ -120,6 +121,13 @@ macro_rules! robot_frame_target {
         }
     }};
 }
+
+/// How far the grasp point a completed posture reports may stand from where
+/// the arm comes to rest on the posture: the node measures the arm as the
+/// goal completes, between two steps of its loop, when the follower may not
+/// yet have reported the last step of the trajectory, which comes to rest
+/// there.
+const ON_THE_LAST_STEP_M: f64 = 1e-3;
 
 /// Assert that each grasp point of `got` stands within `tolerance` of its
 /// counterpart in `expected`, position and orientation.
@@ -1305,111 +1313,6 @@ async fn a_leader_command_fans_through_to_the_governed_arm_wire() -> peppygen::R
         );
     }
 
-    harness.shutdown().await
-}
-
-/// A leader that is streaming has the limb: a goal on it is refused with
-/// `leader_streaming`, a plan check on it gets an error reply of that kind,
-/// and the goal is admitted once the stream has stopped for the streaming
-/// window.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_goal_on_an_arm_a_leader_streams_waits_for_the_stream_to_stop() -> peppygen::Result<()> {
-    let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
-        mocks.deps.robot_init.is_ready,
-        Arc::new(AtomicBool::new(true)),
-    );
-    let mut followed = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
-    )
-    .followed;
-    pump_right_arm_and_grippers!(mocks);
-    await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
-
-    // The leader streams a bent elbow every state period, as a leader arm
-    // does, until the test lets go.
-    let mut target = left_home();
-    target[3] = 0.4;
-    let leader = mocks.pairings.leader_left_arm.joint_setpoints;
-    let (let_go, mut released) = oneshot::channel::<()>();
-    let streaming = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
-        loop {
-            tokio::select! {
-                _ = &mut released => return,
-                _ = ticker.tick() => {
-                    if leader.publish(&leader_command(target)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    });
-    // The stream has the arm once the governed wire moves toward it.
-    tokio::time::timeout(
-        DEADLINE,
-        followed.wait_for(|q| q[3] - left_home()[3] >= 0.01),
-    )
-    .await
-    .expect("the leader's command never reached the governed wire")
-    .expect("the left arm follower runs");
-
-    let refused = move_arm_joints::send_goal(
-        &harness,
-        &move_arm_joints::GoalRequestData {
-            arm_name: "left_arm".to_string(),
-            joint_positions: left_home(),
-            duration_s: 0.2,
-            settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
-            settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
-        },
-        peppygen::DEFAULT_FEEDBACK_BOUND,
-        DEADLINE,
-    )
-    .await?;
-    let refusal = refused
-        .refusal
-        .expect("a streaming leader must keep the arm");
-    assert_eq!(refusal.kind, move_arm_joints::FailureKind::LeaderStreaming);
-    assert!(
-        refusal
-            .message
-            .starts_with("a leader is streaming arm commands"),
-        "the refusal must say a leader streams: {}",
-        refusal.message
-    );
-
-    let check = check_arm_move::RequestData {
-        arm_name: "left_arm".to_string(),
-        target: robot_frame_target!(
-            CheckArmMoveTarget,
-            [0.3, 0.2, 0.3],
-            Some([0.0, 0.0, 0.0, 1.0])
-        ),
-        duration_s: 0.0,
-    };
-    let reply = error_reply(
-        check_arm_move::poll(&harness, &check, DEADLINE).await,
-        check_arm_move::Failure::of,
-    );
-    assert_eq!(
-        (reply.kind, reply.message),
-        (
-            check_arm_move::FailureKind::LeaderStreaming,
-            refusal.message
-        )
-    );
-
-    // The leader lets go: past the 250 ms streaming window, the arm takes
-    // the goal.
-    let_go
-        .send(())
-        .expect("the leader streams until it lets go");
-    streaming.await.expect("the leader stops streaming");
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    complete_left_arm_joint_move(&harness, left_home(), 0.2).await?;
     harness.shutdown().await
 }
 
@@ -2901,7 +2804,11 @@ async fn a_posture_result_reports_each_arms_measured_grasp_point() -> peppygen::
             "a measured pose has a time"
         );
         assert_eq!(result.arm_names, ["left_arm", "right_arm"]);
-        assert_grasp_points_close(&result.grasp_points, &grasp_points_of(&snapshot), 1e-9);
+        assert_grasp_points_close(
+            &result.grasp_points,
+            &grasp_points_of(&snapshot),
+            ON_THE_LAST_STEP_M,
+        );
     }
     harness.shutdown().await
 }
@@ -3185,7 +3092,7 @@ async fn home_closes_fully_open_grippers(model: &str) -> peppygen::Result<()> {
         "positions",
         &positions(&home.grasp_points),
         &positions(&grasp_points_of(&at_home)),
-        1e-9,
+        ON_THE_LAST_STEP_M,
     );
     for (_, gripper) in followers.grippers() {
         gripper.jaws_at(0.0).await;
@@ -5926,4 +5833,811 @@ async fn a_point_in_a_link_the_backbone_measures_is_placed_by_the_transforms_it_
         1e-9,
     );
     harness.shutdown().await
+}
+
+// --- Simulated time ----------------------------------------------------------
+
+/// The launchers' control rate, which the tests on a simulation clock run at.
+const LAUNCHED_CONTROL_RATE_HZ: u32 = 100;
+
+/// One step of the loop at [`LAUNCHED_CONTROL_RATE_HZ`].
+const STEP: Duration = Duration::from_millis(10);
+
+/// One tick of a simulator that renders 60 frames a simulated second, as
+/// Isaac does: coarser than a step.
+const SIXTIETH: Duration = Duration::from_nanos(16_666_667);
+
+/// How long a test waits for the node's first step after each tick that may
+/// bring it, while the node seeds.
+const BRING_UP_POLL: Duration = Duration::from_millis(100);
+
+/// Where the tests' simulation clock starts, in nanoseconds since the epoch.
+const SIMULATION_START_NS: u64 = 1_000_000_000_000;
+
+/// How near a reading must come to a step's point for the step to be
+/// reached: the framework clock's rounding allowance, a microsecond.
+const REACHED_WITHIN: Duration = Duration::from_micros(1);
+
+/// `at` in nanoseconds since the epoch.
+fn nanos(at: SystemTime) -> u128 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .expect("a time after the epoch")
+        .as_nanos()
+}
+
+/// How many steps of the loop a tick from `from` to `to` reaches. The
+/// tests' clock starts at [`SIMULATION_START_NS`] and ticks a control period
+/// at a time until the loop takes its first step, so the loop's steps lie a
+/// control period apart from there.
+fn steps_reached(from: SystemTime, to: SystemTime) -> u128 {
+    let steps_by = |at: SystemTime| {
+        (nanos(at) + REACHED_WITHIN.as_nanos() - u128::from(SIMULATION_START_NS)) / STEP.as_nanos()
+    };
+    steps_by(to) - steps_by(from)
+}
+
+/// The node's parameters on a simulation clock: the tests' set at the
+/// launchers' control rate.
+fn simulated_params() -> peppygen::Parameters {
+    peppygen::Parameters {
+        control_rate_hz: LAUNCHED_CONTROL_RATE_HZ,
+        ..params()
+    }
+}
+
+/// A follower the test plays on a simulation clock: it publishes a state
+/// when the test steps the clock, and hands the test every setpoint the node
+/// streams to it, each with its stamp, the node's time.
+struct SimFollower<T> {
+    deliver: mpsc::UnboundedSender<(SystemTime, oneshot::Sender<()>)>,
+    setpoints: mpsc::UnboundedReceiver<(SystemTime, T)>,
+}
+
+impl<T> SimFollower<T> {
+    /// Publish one state stamped `at`, and return once it is out.
+    async fn deliver(&self, at: SystemTime) {
+        let (sent, out) = oneshot::channel();
+        self.deliver
+            .send((at, sent))
+            .expect("the follower takes a delivery");
+        out.await.expect("the follower publishes its state");
+    }
+
+    /// The setpoint the node streamed in its step of `at`, skipping those
+    /// of earlier steps.
+    async fn setpoint_at(&mut self, at: SystemTime) -> T {
+        loop {
+            let (stamp, setpoint) = tokio::time::timeout(DEADLINE, self.setpoints.recv())
+                .await
+                .expect("the node streamed no setpoint for the step")
+                .expect("the follower runs");
+            if stamp == at {
+                return setpoint;
+            }
+        }
+    }
+
+    /// Every setpoint the node streamed that the test has not read yet.
+    fn setpoints_so_far(&mut self) -> Vec<(SystemTime, T)> {
+        std::iter::from_fn(|| self.setpoints.try_recv().ok()).collect()
+    }
+}
+
+/// Plays an arm as a follower on a simulation clock, standing at `$home`
+/// ([`SimFollower`]): each state it publishes measures it at the last
+/// setpoint it got, or where it stood when `$braked` was raised, as an arm
+/// an object stops.
+macro_rules! spawn_sim_arm {
+    ($states:expr, $setpoints:expr, $message:path, $home:expr, $braked:expr $(,)?) => {{
+        let states = $states;
+        let mut setpoints = $setpoints;
+        let braked: Arc<AtomicBool> = $braked;
+        let mut positions: [f64; 7] = $home;
+        let (deliver, mut deliveries) =
+            mpsc::unbounded_channel::<(SystemTime, oneshot::Sender<()>)>();
+        let (received, setpoints_out) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            if !matches!(states.wait_for_subscriber(PUMP_TIMEOUT).await, Ok(true)) {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    Some((at, out)) = deliveries.recv() => {
+                        use $message as message;
+                        let state = message::Message {
+                            timestamp: at,
+                            positions: positions.to_vec(),
+                            velocities: vec![0.0; 7],
+                            efforts: Vec::new(),
+                        };
+                        if states.publish(&state).await.is_err() {
+                            return;
+                        }
+                        let _ = out.send(());
+                    }
+                    setpoint = setpoints.next() => match setpoint {
+                        Ok(Some(m)) if m.positions.len() == 7 => {
+                            let setpoint: [f64; 7] =
+                                m.positions.try_into().expect("seven joint positions");
+                            if !braked.load(Ordering::SeqCst) {
+                                positions = setpoint;
+                            }
+                            if received.send((m.timestamp, setpoint)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(Some(_)) | Err(_) => {}
+                        Ok(None) => return,
+                    },
+                }
+            }
+        });
+        SimFollower {
+            deliver,
+            setpoints: setpoints_out,
+        }
+    }};
+}
+
+/// Plays a gripper as a follower on a simulation clock whose jaws stand at
+/// `$opening` ([`SimFollower`]), handing the test the opening of each
+/// setpoint.
+macro_rules! spawn_sim_gripper {
+    ($states:expr, $setpoints:expr, $message:path, $opening:expr $(,)?) => {{
+        let states = $states;
+        let mut setpoints = $setpoints;
+        let opening: f64 = $opening;
+        let (deliver, mut deliveries) =
+            mpsc::unbounded_channel::<(SystemTime, oneshot::Sender<()>)>();
+        let (received, setpoints_out) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            if !matches!(states.wait_for_subscriber(PUMP_TIMEOUT).await, Ok(true)) {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    Some((at, out)) = deliveries.recv() => {
+                        use $message as message;
+                        let state = message::Message {
+                            timestamp: at,
+                            opening,
+                            effort: 0.0,
+                            max_effort: 1.0,
+                        };
+                        if states.publish(&state).await.is_err() {
+                            return;
+                        }
+                        let _ = out.send(());
+                    }
+                    setpoint = setpoints.next() => match setpoint {
+                        Ok(Some(m)) => {
+                            if received.send((m.timestamp, m.opening)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => {}
+                        Ok(None) => return,
+                    },
+                }
+            }
+        });
+        SimFollower {
+            deliver,
+            setpoints: setpoints_out,
+        }
+    }};
+}
+
+/// A node on the harness's simulation clock, its four followers played by
+/// the test ([`SimFollower`]), every one at Home or half open but the left
+/// gripper, and the left arm's leader.
+struct SimRig {
+    harness: Harness,
+    now: SystemTime,
+    /// The left arm's newest setpoint and its stamp, once the node streamed
+    /// one while the left arm reported.
+    left_streamed: Option<(SystemTime, [f64; 7])>,
+    left: SimFollower<[f64; 7]>,
+    right: SimFollower<[f64; 7]>,
+    left_gripper: SimFollower<f64>,
+    right_gripper: SimFollower<f64>,
+    leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
+    left_braked: Arc<AtomicBool>,
+}
+
+/// Which followers publish a state as the clock steps.
+#[derive(Clone, Copy, PartialEq)]
+enum Deliveries {
+    Every,
+    AllButTheLeftArm,
+}
+
+impl SimRig {
+    /// Boots the node of `parameters` on the harness's simulation clock, the
+    /// left gripper's jaws standing at `left_jaws`, and returns once the
+    /// node's loop has taken its first step, none of its followers moved.
+    async fn start(parameters: peppygen::Parameters, left_jaws: f64) -> peppygen::Result<Self> {
+        let (harness, mocks, _fault) = helpers::start(Config {
+            clock: HarnessClock::Consumer,
+            ..vacant(parameters)
+        })
+        .await?;
+        answer_robot_identity(&mocks, MODEL).await?;
+        pump_is_ready(
+            mocks.deps.robot_init.is_ready,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let left_braked = Arc::new(AtomicBool::new(false));
+        let pairings = mocks.pairings;
+        let mut rig = Self {
+            harness,
+            now: SystemTime::UNIX_EPOCH + Duration::from_nanos(SIMULATION_START_NS),
+            left_streamed: None,
+            left: spawn_sim_arm!(
+                pairings.left_arm.joint_states,
+                pairings.left_arm.joint_setpoints,
+                peppygen::paired_topics::left_arm::joint_states,
+                left_home(),
+                left_braked.clone(),
+            ),
+            right: spawn_sim_arm!(
+                pairings.right_arm.joint_states,
+                pairings.right_arm.joint_setpoints,
+                peppygen::paired_topics::right_arm::joint_states,
+                right_home(),
+                Arc::new(AtomicBool::new(false)),
+            ),
+            left_gripper: spawn_sim_gripper!(
+                pairings.left_gripper.gripper_states,
+                pairings.left_gripper.gripper_setpoints,
+                peppygen::paired_topics::left_gripper::gripper_states,
+                left_jaws,
+            ),
+            right_gripper: spawn_sim_gripper!(
+                pairings.right_gripper.gripper_states,
+                pairings.right_gripper.gripper_setpoints,
+                peppygen::paired_topics::right_gripper::gripper_states,
+                0.5,
+            ),
+            leader: pairings.leader_left_arm.joint_setpoints,
+            left_braked,
+        };
+        rig.first_step().await?;
+        Ok(rig)
+    }
+
+    /// Step the clock until the node's loop takes its first step: the node
+    /// seeds once its clock has ticked and every follower has reported, and
+    /// its loop steps one period after.
+    async fn first_step(&mut self) -> peppygen::Result<()> {
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            self.tick(STEP, Deliveries::Every).await?;
+            let streamed =
+                tokio::time::timeout(BRING_UP_POLL, self.right.setpoint_at(self.now)).await;
+            if streamed.is_ok() {
+                return Ok(());
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the node never took its first step"
+            );
+        }
+    }
+
+    /// Publish each follower's state that `deliveries` names, then move the
+    /// clock on `by`, publishing its tick.
+    async fn tick(&mut self, by: Duration, deliveries: Deliveries) -> peppygen::Result<()> {
+        if deliveries == Deliveries::Every {
+            self.left.deliver(self.now).await;
+        }
+        self.right.deliver(self.now).await;
+        self.left_gripper.deliver(self.now).await;
+        self.right_gripper.deliver(self.now).await;
+        self.now += by;
+        self.tick_at(self.now).await
+    }
+
+    /// Publish the clock's tick of `at`, a time before the last one too.
+    async fn tick_at(&mut self, at: SystemTime) -> peppygen::Result<()> {
+        self.now = at;
+        self.harness
+            .clock
+            .tick(u64::try_from(nanos(at)).expect("a time within u64 nanoseconds"))
+            .await
+    }
+
+    /// Step the clock on `by`, every follower reporting, and return once the
+    /// node has taken every step the tick reached: the setpoint of each to
+    /// the right arm, and to the left arm while it reports, is out.
+    async fn step(&mut self, by: Duration) -> peppygen::Result<()> {
+        self.step_with(by, Deliveries::Every).await
+    }
+
+    /// [`Self::step`] with the followers `deliveries` names reporting.
+    async fn step_with(&mut self, by: Duration, deliveries: Deliveries) -> peppygen::Result<()> {
+        let before = self.now;
+        self.tick(by, deliveries).await?;
+        for _ in 0..steps_reached(before, self.now) {
+            if deliveries == Deliveries::Every {
+                let setpoint = self.left.setpoint_at(self.now).await;
+                self.left_streamed = Some((self.now, setpoint));
+            }
+            self.right.setpoint_at(self.now).await;
+        }
+        Ok(())
+    }
+
+    /// Step the clock a control period at a time, every follower reporting,
+    /// until `ended` finishes, at most `steps` steps.
+    async fn step_until<T>(
+        &mut self,
+        ended: &tokio::task::JoinHandle<T>,
+        steps: usize,
+    ) -> peppygen::Result<()> {
+        for _ in 0..steps {
+            if ended.is_finished() {
+                return Ok(());
+            }
+            self.step(STEP).await?;
+        }
+        assert!(ended.is_finished(), "the goal ran past {steps} steps");
+        Ok(())
+    }
+
+    /// Publish the left arm's leader command at `positions`, stamped now.
+    async fn lead(&self, positions: [f64; 7]) -> peppygen::Result<()> {
+        self.leader
+            .publish(
+                &peppygen::paired_topics::leader_left_arm::joint_setpoints::Message {
+                    timestamp: self.now,
+                    positions: positions.to_vec(),
+                    velocities: Vec::new(),
+                    efforts: Vec::new(),
+                },
+            )
+            .await
+    }
+}
+
+/// Send a `move_arm_joints` goal for the left arm to `target` over
+/// `duration_s`, settling within `settle_timeout_s`, assert that the node
+/// accepts it, and wait for how it ends on a task of its own.
+async fn sent_left_joint_move(
+    harness: &Harness,
+    target: [f64; 7],
+    duration_s: f64,
+    settle_timeout_s: f64,
+) -> peppygen::Result<tokio::task::JoinHandle<peppygen::Result<move_arm_joints::ResultOutcome>>> {
+    let goal = move_arm_joints::send_goal(
+        harness,
+        &move_arm_joints::GoalRequestData {
+            arm_name: "left_arm".to_string(),
+            joint_positions: target,
+            duration_s,
+            settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
+            settle_timeout_s,
+            contact_gap_m: NO_CONTACT_CHECK_M,
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
+    assert!(goal.accepted, "goal refused: {:?}", goal.refusal);
+    Ok(tokio::spawn(async move {
+        Ok(goal.get_result(DEADLINE).await?.outcome)
+    }))
+}
+
+/// Followers that report every step keep their limbs fresh, and a move on
+/// one runs to its end on the simulation clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_states_one_tick_apart_stay_fresh_and_a_move_runs() -> peppygen::Result<()> {
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let ended =
+        sent_left_joint_move(&rig.harness, left_elbow_bent(), 0.5, SETTLE_TIMEOUT_S).await?;
+    rig.step_until(&ended, 200).await?;
+    let outcome = ended.await.expect("the goal's wait runs")?;
+    assert!(
+        matches!(outcome, move_arm_joints::ResultOutcome::Completed(_)),
+        "{outcome:?}"
+    );
+    rig.harness.shutdown().await
+}
+
+/// A follower that reports less often than the stale timeout of simulated
+/// time goes stale between its states: the node streams nothing to its arm
+/// and refuses a move on it with `resource_unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_states_further_apart_than_the_window_are_stale_and_a_move_is_refused()
+-> peppygen::Result<()> {
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    // The left arm reports once, then 0.15 s of simulated time passes,
+    // past the tests' 0.1 s stale timeout.
+    rig.step(STEP).await?;
+    for _ in 0..15 {
+        rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
+    }
+    let streamed_late = rig
+        .left
+        .setpoints_so_far()
+        .into_iter()
+        .filter(|(stamp, _)| *stamp >= rig.now - Duration::from_millis(30))
+        .count();
+    assert_eq!(streamed_late, 0, "the node streamed to a stale arm");
+    let refused = move_arm_joints::send_goal(
+        &rig.harness,
+        &move_arm_joints::GoalRequestData {
+            arm_name: "left_arm".to_string(),
+            joint_positions: left_elbow_bent(),
+            duration_s: 0.5,
+            settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
+            settle_timeout_s: SETTLE_TIMEOUT_S,
+            contact_gap_m: NO_CONTACT_CHECK_M,
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?
+    .refusal
+    .expect("a stale arm refuses the goal");
+    assert_eq!(
+        refused.kind,
+        move_arm_joints::FailureKind::ResourceUnavailable
+    );
+    rig.harness.shutdown().await
+}
+
+/// How far the left arm's seventh joint moved under a leader that streams
+/// it far away over a simulated second, the clock ticking `tick` apart, and
+/// how many steps the loop took meanwhile.
+async fn streamed_travel(
+    tick: Duration,
+    parameters: peppygen::Parameters,
+) -> peppygen::Result<(f64, u128)> {
+    let mut rig = SimRig::start(parameters, 0.5).await?;
+    let mut far = left_home();
+    far[6] += 1.0;
+    for _ in 0..2 {
+        rig.lead(far).await?;
+        rig.step(tick).await?;
+    }
+    let newest = |rig: &SimRig| rig.left_streamed.expect("the node streams to the left arm");
+    let (start, from) = newest(&rig);
+    while rig.now < start + Duration::from_secs(1) {
+        rig.lead(far).await?;
+        rig.step(tick).await?;
+    }
+    let (end, to) = newest(&rig);
+    rig.harness.shutdown().await?;
+    Ok((to[6] - from[6], steps_reached(start, end)))
+}
+
+/// A streamed joint moves at its velocity cap per second of simulated time,
+/// whether the clock ticks once a control period or, coarser than it, 60
+/// times a simulated second: each tick takes every step it reached, and
+/// each step moves the joint its cap times one control period. The end
+/// effector's cap is lifted so the joint's cap alone sets the pace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_coarser_than_the_control_period_keeps_every_cap() -> peppygen::Result<()> {
+    const CAP_RAD_S: f64 = 0.5;
+    let parameters = peppygen::Parameters {
+        max_joint_velocity_rad_s_7: CAP_RAD_S,
+        max_stream_ee_velocity_m_s: 100.0,
+        ..simulated_params()
+    };
+    for tick in [STEP, SIXTIETH] {
+        let (travel, steps) = streamed_travel(tick, parameters.clone()).await?;
+        assert!(
+            (100..=101).contains(&steps),
+            "{steps} steps in a simulated second of ticks {tick:?} apart"
+        );
+        let expected = CAP_RAD_S * STEP.as_secs_f64() * steps as f64;
+        assert!(
+            (travel - expected).abs() < 1e-9,
+            "{travel} rad in {steps} steps of ticks {tick:?} apart, {expected} expected"
+        );
+    }
+    Ok(())
+}
+
+/// A leader that streams has the limb: a goal on it is refused with
+/// `leader_streaming`, and a plan check on it gets an error reply of that
+/// kind. Once the stream stops, the leader keeps the limb for the
+/// streaming window of simulated time, and a goal after it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_that_stops_streaming_loses_the_limb_after_its_window_of_simulated_time()
+-> peppygen::Result<()> {
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let held = left_home();
+    for _ in 0..5 {
+        rig.lead(held).await?;
+        rig.step(STEP).await?;
+    }
+    let refuse = async |rig: &SimRig| -> peppygen::Result<()> {
+        let refusal = move_arm_joints::send_goal(
+            &rig.harness,
+            &move_arm_joints::GoalRequestData {
+                arm_name: "left_arm".to_string(),
+                joint_positions: held,
+                duration_s: 0.2,
+                settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
+                settle_timeout_s: SETTLE_TIMEOUT_S,
+                contact_gap_m: NO_CONTACT_CHECK_M,
+            },
+            peppygen::DEFAULT_FEEDBACK_BOUND,
+            DEADLINE,
+        )
+        .await?
+        .refusal
+        .expect("a streaming leader keeps the arm");
+        assert_eq!(refusal.kind, move_arm_joints::FailureKind::LeaderStreaming);
+        assert!(
+            refusal
+                .message
+                .starts_with("a leader is streaming arm commands"),
+            "{}",
+            refusal.message
+        );
+        Ok(())
+    };
+    refuse(&rig).await?;
+    let check = check_arm_move::RequestData {
+        arm_name: "left_arm".to_string(),
+        target: robot_frame_target!(
+            CheckArmMoveTarget,
+            [0.3, 0.2, 0.3],
+            Some([0.0, 0.0, 0.0, 1.0])
+        ),
+        duration_s: 0.0,
+    };
+    let reply = error_reply(
+        check_arm_move::poll(&rig.harness, &check, DEADLINE).await,
+        check_arm_move::Failure::of,
+    );
+    assert_eq!(reply.kind, check_arm_move::FailureKind::LeaderStreaming);
+
+    // The leader stops. Its last command came at most a step after the step
+    // it was sent before, so 0.2 s of simulated time later it still has the
+    // limb, and 0.3 s later it has lost it.
+    for _ in 0..20 {
+        rig.step(STEP).await?;
+    }
+    refuse(&rig).await?;
+    for _ in 0..10 {
+        rig.step(STEP).await?;
+    }
+    let ended =
+        sent_left_joint_move(&rig.harness, left_elbow_bent(), 0.2, SETTLE_TIMEOUT_S).await?;
+    rig.step_until(&ended, 200).await?;
+    let outcome = ended.await.expect("the goal's wait runs")?;
+    assert!(
+        matches!(outcome, move_arm_joints::ResultOutcome::Completed(_)),
+        "{outcome:?}"
+    );
+    rig.harness.shutdown().await
+}
+
+/// A move whose arm an object holds short of its target fails with
+/// `timeout` once its settle timeout of simulated time has passed since its
+/// planned end, and the failure says how long after the planned end, in
+/// simulated time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_that_does_not_settle_fails_at_its_settle_timeout_of_simulated_time()
+-> peppygen::Result<()> {
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    rig.left_braked.store(true, Ordering::SeqCst);
+    let ended =
+        sent_left_joint_move(&rig.harness, left_elbow_bent(), 0.5, SETTLE_TIMEOUT_S).await?;
+    rig.step_until(&ended, 300).await?;
+    let failure = match ended.await.expect("the goal's wait runs")? {
+        move_arm_joints::ResultOutcome::Failed(failure) => failure,
+        other => panic!("the held move did not fail: {other:?}"),
+    };
+    assert_eq!(failure.kind, move_arm_joints::FailureKind::Timeout);
+    let after = seconds_after_planned_end(&failure.message);
+    assert!(
+        (SETTLE_TIMEOUT_S..SETTLE_TIMEOUT_S + 1.5 * STEP.as_secs_f64()).contains(&after),
+        "{}",
+        failure.message
+    );
+    rig.harness.shutdown().await
+}
+
+/// A gripper move whose jaws stand on its target completes once they have
+/// stood still for the window of simulated time: the node commands the
+/// gripper from the step that takes the move until the step before the
+/// window ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gripper_move_completes_once_the_jaws_stand_still_for_the_window_of_simulated_time()
+-> peppygen::Result<()> {
+    const STILL_WINDOW: Duration = Duration::from_millis(250);
+    let mut rig = SimRig::start(simulated_params(), 0.2).await?;
+    let goal = move_gripper::send_goal(
+        &rig.harness,
+        &move_gripper::GoalRequestData {
+            gripper_name: "left_gripper".to_string(),
+            opening: 0.2,
+            max_effort: 0.0,
+            settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
+    assert!(goal.accepted, "goal refused: {:?}", goal.refusal);
+    let ended = tokio::spawn(async move { goal.get_result(DEADLINE).await });
+    rig.step_until(&ended, 100).await?;
+    let data = match ended.await.expect("the goal's wait runs")?.outcome {
+        move_gripper::ResultOutcome::Completed(data) => data,
+        other => panic!("the gripper move did not complete: {other:?}"),
+    };
+    assert!(data.settled, "{data:?}");
+    let commanded = rig.left_gripper.setpoints_so_far();
+    let (first, _) = commanded.first().expect("the move commanded the gripper");
+    let (last, _) = commanded.last().expect("the move commanded the gripper");
+    let commanded_for = last.duration_since(*first).expect("in order");
+    // The travel rests from the step after the take, and the still run
+    // starts with the first state from then, which lands at that step or
+    // the next.
+    assert!(
+        (STILL_WINDOW..=STILL_WINDOW + STEP).contains(&commanded_for),
+        "commanded for {commanded_for:?}"
+    );
+    rig.harness.shutdown().await
+}
+
+/// robot_stop's stop is answered while the simulation clock stands still:
+/// the loop serves it between steps, and the move it ends gives its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_is_answered_while_the_clock_stands_still() -> peppygen::Result<()> {
+    use peppygen::fixtures::exposed_services::robot_stop::stop;
+
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let ended =
+        sent_left_joint_move(&rig.harness, left_elbow_bent(), 5.0, SETTLE_TIMEOUT_S).await?;
+    for _ in 0..5 {
+        rig.step(STEP).await?;
+    }
+    let answer = stop::poll(
+        &rig.harness,
+        &stop::RequestData {
+            reason: "the operator asked".to_string(),
+        },
+        DEADLINE,
+    )
+    .await?;
+    assert_eq!(answer.stopped, ["left_arm"]);
+    match ended.await.expect("the goal's wait runs")? {
+        move_arm_joints::ResultOutcome::Cancelled { reason, .. } => {
+            assert_eq!(reason, "stopped: the operator asked");
+        }
+        other => panic!("the stopped move did not end cancelled: {other:?}"),
+    }
+    rig.harness.shutdown().await
+}
+
+/// A clock that steps back, as a simulator that starts over, ends the move
+/// in flight with `resource_unavailable` at the next step, and the node
+/// steps on from the new time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_that_steps_back_ends_the_move_in_flight() -> peppygen::Result<()> {
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let ended =
+        sent_left_joint_move(&rig.harness, left_elbow_bent(), 5.0, SETTLE_TIMEOUT_S).await?;
+    for _ in 0..5 {
+        rig.step(STEP).await?;
+    }
+    let restart = SystemTime::UNIX_EPOCH + Duration::from_nanos(SIMULATION_START_NS);
+    rig.tick_at(restart).await?;
+    rig.step(STEP).await?;
+    let failure = match ended.await.expect("the goal's wait runs")? {
+        move_arm_joints::ResultOutcome::Failed(failure) => failure,
+        other => panic!("the move did not fail as the clock went back: {other:?}"),
+    };
+    assert_eq!(
+        failure.kind,
+        move_arm_joints::FailureKind::ResourceUnavailable
+    );
+    assert!(
+        failure
+            .message
+            .starts_with("the backbone's clock went back"),
+        "{}",
+        failure.message
+    );
+    rig.harness.shutdown().await
+}
+
+/// Before the simulation clock's first tick nothing moves: the node streams
+/// no setpoint and refuses a move, whose limb it cannot vouch for, with
+/// `resource_unavailable`; its first steps come with the clock's ticks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_moves_before_the_first_tick() -> peppygen::Result<()> {
+    let (harness, mocks, _fault) = helpers::start(Config {
+        clock: HarnessClock::Consumer,
+        ..vacant(simulated_params())
+    })
+    .await?;
+    answer_robot_identity(&mocks, MODEL).await?;
+    pump_is_ready(
+        mocks.deps.robot_init.is_ready,
+        Arc::new(AtomicBool::new(true)),
+    );
+    let mut followed = spawn_left_arm_follower(
+        mocks.pairings.left_arm.joint_states,
+        mocks.pairings.left_arm.joint_setpoints,
+    )
+    .followed;
+    pump_right_arm_and_grippers!(mocks);
+    let refusal = move_arm_joints::send_goal(
+        &harness,
+        &move_arm_joints::GoalRequestData {
+            arm_name: "left_arm".to_string(),
+            joint_positions: left_elbow_bent(),
+            duration_s: 0.5,
+            settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
+            settle_timeout_s: SETTLE_TIMEOUT_S,
+            contact_gap_m: NO_CONTACT_CHECK_M,
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?
+    .refusal
+    .expect("no step vouches for the arm before the first tick");
+    assert_eq!(
+        refusal.kind,
+        move_arm_joints::FailureKind::ResourceUnavailable
+    );
+    assert!(
+        tokio::time::timeout(READ_WINDOW, followed.changed())
+            .await
+            .is_err(),
+        "the node streamed before the clock's first tick"
+    );
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    let mut at = SIMULATION_START_NS;
+    loop {
+        harness.clock.tick(at).await?;
+        at += u64::try_from(STEP.as_nanos()).expect("a step within u64 nanoseconds");
+        if tokio::time::timeout(BRING_UP_POLL, followed.changed())
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the node never streamed as the clock ticked"
+        );
+    }
+    harness.shutdown().await
+}
+
+/// A goal's `action_time` counts the wall-clock time of the action, whatever
+/// the simulation clock does: here the clock stands still for a second of
+/// wall time in the middle of a move that plays under a second of simulated
+/// time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn action_time_counts_wall_time() -> peppygen::Result<()> {
+    const STANDING: Duration = Duration::from_secs(1);
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let ended =
+        sent_left_joint_move(&rig.harness, left_elbow_bent(), 0.3, SETTLE_TIMEOUT_S).await?;
+    for _ in 0..10 {
+        rig.step(STEP).await?;
+    }
+    tokio::time::sleep(STANDING).await;
+    rig.step_until(&ended, 200).await?;
+    let data = match ended.await.expect("the goal's wait runs")? {
+        move_arm_joints::ResultOutcome::Completed(data) => data,
+        other => panic!("the move did not complete: {other:?}"),
+    };
+    assert!(
+        data.action_time >= STANDING.as_secs_f64(),
+        "action_time {} s",
+        data.action_time
+    );
+    rig.harness.shutdown().await
 }

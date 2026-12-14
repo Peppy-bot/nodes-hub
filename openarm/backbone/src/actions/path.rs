@@ -46,7 +46,7 @@ use crate::planner::{
     JointPath, Outcome, PathGoal, PathOrder, ShareReply, ShareReport, cancelled_reason,
 };
 use crate::settle::{ContactGap, Settle};
-use crate::streams::LeaderActivity;
+use crate::streams::{LeaderActivity, Leaders};
 
 /// An `execute_joint_path` goal parsed off the wire: the path, the expected
 /// start of each arm and the settle each arm's share ends by, these two in
@@ -333,7 +333,7 @@ pub async fn run_execute_joint_path(
     fleet: FleetHold,
     move_slots: PerArm<MoveSlot, ARMS>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
     limits: PerArm<[Limit; ARM_DOF], ARMS>,
     requests: mpsc::Sender<CoordinatorRequest>,
 ) -> Result<()> {
@@ -349,9 +349,9 @@ pub async fn run_execute_joint_path(
                             &goal.path.arms,
                             &fleet.confirmed(&runner),
                             &fresh,
-                            &activity,
+                            &leaders.activity,
                             &move_slots,
-                            Instant::now(),
+                            leaders.monotonic.now(),
                         )?;
                         Ok((goal, claims))
                     });

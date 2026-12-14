@@ -19,7 +19,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use crate::robot::{ARMS, arm_in};
 use control_core::asking::ask_loop;
@@ -49,7 +49,7 @@ use crate::failure::{Failure, FailureKind, TargetFailure};
 use crate::fleet::FleetHold;
 use crate::planner::{ArmMoveRequest, Goal, JointReply, PlanCheck};
 use crate::settle::{ContactGap, PoseTolerance, Settle};
-use crate::streams::LeaderActivity;
+use crate::streams::Leaders;
 
 /// Parse the wire pair of the `settle_position_tolerance_m` and
 /// `settle_orientation_tolerance_rad` fields, each a positive finite number, or the
@@ -223,7 +223,7 @@ pub async fn run_move_arm_joints(
     goal_txs: PerArm<mpsc::Sender<Goal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
     limits: PerArm<[Limit; ARM_DOF], ARMS>,
 ) -> Result<()> {
     let mut handle = move_arm_joints::ActionHandle::expose(&runner).await?;
@@ -238,10 +238,10 @@ pub async fn run_move_arm_joints(
                         let move_slot = admit_limb(
                             &fleet.confirmed(&runner),
                             &fresh[arm],
-                            &activity[arm],
+                            &leaders.activity[arm],
                             &move_slots[arm],
                             &ARM_WORDS,
-                            Instant::now(),
+                            leaders.monotonic.now(),
                         )?;
                         Ok((request, move_slot))
                     });
@@ -287,7 +287,7 @@ pub async fn run_move_arm(
     goal_txs: PerArm<mpsc::Sender<Goal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) -> Result<()> {
     let mut handle = move_arm::ActionHandle::expose(&runner).await?;
     loop {
@@ -299,10 +299,10 @@ pub async fn run_move_arm(
                     let move_slot = admit_limb(
                         &fleet.confirmed(&runner),
                         &fresh[arm],
-                        &activity[arm],
+                        &leaders.activity[arm],
                         &move_slots[arm],
                         &ARM_WORDS,
-                        Instant::now(),
+                        leaders.monotonic.now(),
                     )?;
                     Ok((goal, move_slot))
                 });
@@ -358,12 +358,12 @@ pub async fn run_check_arm_move(
     placer: Arc<Placer>,
     requests: mpsc::Sender<CoordinatorRequest>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     serving::serve("check_arm_move", token.cancelled(), || {
         check_arm_move::handle_requests(&runner, |req| {
             check_plan(
-                &runner, &fleet, &placer, &requests, &fresh, &activity, &req.data,
+                &runner, &fleet, &placer, &requests, &fresh, &leaders, &req.data,
             )
             .map_err(|f| {
                 let (kind, message) = f.for_member(check_arm_move::FailureKind::parse);
@@ -382,7 +382,7 @@ fn check_plan(
     placer: &Placer,
     requests: &mpsc::Sender<CoordinatorRequest>,
     fresh: &PerArm<Arc<AtomicBool>, ARMS>,
-    activity: &PerArm<LeaderActivity, ARMS>,
+    leaders: &Leaders,
     d: &check_arm_move::RequestData,
 ) -> std::result::Result<check_arm_move::Response, TargetFailure> {
     let target = TargetFields {
@@ -396,7 +396,7 @@ fn check_plan(
     check_fleet_hold(&fleet.confirmed(runner))?;
     check_limb_free(
         fresh[arm].load(Ordering::Acquire),
-        activity[arm].streaming(Instant::now()),
+        leaders.activity[arm].streaming(leaders.monotonic.now()),
         &ARM_WORDS,
     )?;
     let (reply, answer) = oneshot::channel();

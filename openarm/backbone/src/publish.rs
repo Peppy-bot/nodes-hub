@@ -21,7 +21,7 @@ use std::time::SystemTime;
 use control_core::geometry::pose_arrays;
 use control_core::robot_tree::RobotTree;
 use control_core::throttle::{LOG_WINDOW, Throttle};
-use frame_tree::{MovingMessage, Publisher as TreePublisher, Stamp};
+use frame_tree::{MovingMessage, Publisher as TreePublisher};
 use peppygen::NodeRunner;
 use peppygen::emitted_topics::collision_status::collision_status;
 use peppygen::emitted_topics::limb_state::limb_states;
@@ -40,14 +40,6 @@ use crate::robot::ARMS;
 use crate::streams::GripperState;
 use crate::transforms::JointTransforms;
 use crate::types::limb_names;
-
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on, and the time of each measurement a report gives.
-/// Errors until the clock delivers its first tick.
-pub(crate) fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(Stamp::from_nanos(ns).time())
-}
 
 /// A joint vector slot: `joint_setpoints` downstream and `joint_states`
 /// upstream share this schema.
@@ -269,7 +261,7 @@ impl<Build> Publisher<Build> {
         &self,
         build: impl FnOnce(SystemTime) -> peppygen::Result<Payload>,
     ) -> Option<SystemTime> {
-        match clock_now() {
+        match peppygen::clock::now() {
             Ok(timestamp) => self.emit_at(timestamp, build).await,
             Err(e) => {
                 self.log_throttled(|| error!("{} build: {e}", self.what));

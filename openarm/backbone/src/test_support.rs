@@ -23,10 +23,12 @@ use tokio::sync::mpsc;
 use workspace_core::surface_block::ArmBodies;
 
 use crate::arm_order::ArmOrder;
+use crate::clock::Monotonic;
 use crate::fleet::HoldReader;
 use crate::governor::{GovState, GuardAt, PathArms};
 use crate::planner::{
-    JointPath, Measurement, PathGoal, PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
+    JointPath, Measurement, Outcome, PathGoal, PathGuard, PlanConfig, Planner, ShareReply,
+    ShareReport,
 };
 use crate::robot::{self, ARMS};
 use crate::settle::{ContactGap, Settle};
@@ -97,8 +99,8 @@ pub(crate) fn postures(model: &str, state: &'static str) -> PerArm<JointVec, ARM
 }
 
 /// The planner config of the tests: a 10 ms period, 10 rad/s on every
-/// joint, [`A_MAX`], a 1 m/s stream cap, joint limits of +-10 rad, and a start
-/// tolerance of 0.01 rad.
+/// joint, [`A_MAX`], a 1 m/s stream cap, joint limits of +-10 rad, a start
+/// tolerance of 0.01 rad, and the machine's monotonic clock.
 pub(crate) fn plan_config() -> PlanConfig {
     PlanConfig {
         cycle_period: TEST_PERIOD,
@@ -111,7 +113,14 @@ pub(crate) fn plan_config() -> PlanConfig {
         }; ARM_DOF],
         start_tolerance_rad: 0.01,
         robot_frame: description(V1).root_link(),
+        monotonic: Monotonic::wall(),
     }
+}
+
+/// How a move that robot_stop's stop of `who` ends ends: cancelled for the
+/// reason that names the stop.
+pub(crate) fn stopped_by(who: &str) -> Outcome {
+    Outcome::Cancelled(format!("stopped: {who}"))
 }
 
 /// An in-limit pose of v1's left arm, its elbow bent.

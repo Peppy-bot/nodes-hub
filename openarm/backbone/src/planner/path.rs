@@ -1170,7 +1170,7 @@ mod tests {
     use crate::test_support::{
         ARMS_WOULD_MEET, BOTH_HELD, NO_STOP, OpenGuard, Refusing, claimed, claimed_move_slot,
         clear_hold, distance_to_segment, measured_at_setpoints, path_goal_through, plan_config,
-        planner_holding, share_reply, standing_at, test_guard, test_settle,
+        planner_holding, share_reply, standing_at, stopped_by, test_guard, test_settle,
     };
     use control_core::move_slot::{MoveSlot, SlotRelease};
 
@@ -2382,7 +2382,7 @@ mod tests {
         for arm in PerArm::<(), ARMS>::ids() {
             assert!(
                 planners[arm]
-                    .stop_active("stopped: operator", Ok(standing_at(BOTH_HELD[arm])))
+                    .end_active(stopped_by("operator"), Ok(standing_at(BOTH_HELD[arm])))
                     .await,
                 "a share waiting for its judgment is a move in flight"
             );
@@ -3039,7 +3039,7 @@ mod tests {
         let (mut planners, _judgment, _verdict, mut done_rx) =
             left_path_measured_at(BOTH_HELD[LEFT], &[BOTH_TO], Duration::from_secs(1));
         let stopped = planners[LEFT]
-            .stop_active("stopped: operator", Ok(standing_at(elsewhere)))
+            .end_active(stopped_by("operator"), Ok(standing_at(elsewhere)))
             .await;
         assert!(stopped, "the share was in flight");
         assert!(matches!(

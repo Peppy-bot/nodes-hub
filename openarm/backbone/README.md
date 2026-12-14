@@ -34,7 +34,13 @@ fingers identically.
 
 ## The tick
 
-`coordinator::run` owns the loop. Each tick, in order:
+`coordinator::run` owns the loop. It steps every `1 / control_rate_hz` on
+the node's clock: the machine's monotonic clock on a real robot, and the
+simulated time passed in a simulation, where a step comes only as the
+simulation clock ticks, and nothing moves before its first tick. A
+simulation clock that ticks less often than the loop steps gives each tick
+the steps it reached, every step one control period long, so each cap and
+filter holds per simulated second. Each tick (one step), in order:
 
 1. **Consume the streams of busy arms** - a discrete move wipes its arm's
    streamed command every tick, so a setpoint still in flight when the move
@@ -46,7 +52,10 @@ fingers identically.
    measured state freezes its limb at the held setpoint and its slot goes
    silent; the first delivery back re-anchors the setpoint on the measured
    pose, so a restarted follower is never handed the drift it accumulated
-   while nobody could see the arm.
+   while nobody could see the arm. A step that finds the clock went back
+   since the last one, as a simulation clock does when its simulator starts
+   over, ends every move in flight with `resource_unavailable`, each arm
+   left where it stands.
 4. **Follow the fleet hold** (`follow_the_hold`) - at the start of the
    fleet hold ([The fleet hold](#the-fleet-hold)) every planned move in
    flight that the loop took before it ends, as at a stop, for the hold's
@@ -79,6 +88,12 @@ fingers identically.
    relayed up the leader slots (in pose mode each arm's grasp point as
    `pose_states`, in the robot frame at the time its follower stamped the
    joints), and the proximity readout at ~20 Hz.
+
+Between steps the loop answers each request as it comes, on the state the
+last step left: a stop ends the moves in flight and answers, a plan check and
+a grasp measurement answer with the last step's admissions, and the path of
+an `execute_joint_path` goal starts at the next step. So a stop is answered
+while a simulation clock stands still.
 
 The action handlers admit goals before the loop runs them, and refuse each
 goal with a failure kind of the limb_motion and postures contracts. While the
@@ -742,7 +757,7 @@ The robot's own body is not checked for hiding a point from the camera.
 | `workspace_service.rs` | the two workspace services and the read of the linked camera's geometry | the thin edge between the generated handlers and `workspace.rs` |
 | `types.rs` | the limb tables, every arm's joints in one vector | shared primitives; `ArmId` and `PerArm` come from `robot_description`, `ARM_DOF` and `JointVec` from `srs_model` |
 | `follow.rs` | the followers of the `other_transforms` link, which take each message of `transforms` and `static_transforms` of the other publishers into the robot's tree | the tree is `control_core::robot_tree`'s; each topic's message converts to frame_tree's field for field |
-| `clock.rs` | the node's clock, the wall clock or the simulation clock it is bound to, which every wait of a placement reads | a simulation clock that closes ends the node |
+| `clock.rs` | `Monotonic`, the node clock's monotonic reading as a leader's stream and a planner read it | the loop steps on the node's clock, and the robot's tree reads `control_core::node_clock!`, fed by it |
 | `robot.rs` | the robot this node is built for (`ARMS` arms of `ARM_DOF` joints, each arm's and gripper's name, `LIMBS`), a request's arm or gripper by name, the postures of a named state | a model of another shape ends the node, naming the models of this shape |
 | `arm_order.rs` | `ArmOrder`, the arms a request names in its order, on `control_core::requested_arms` | one reading of a request's `arms` for `execute_joint_path` |
 
@@ -867,7 +882,7 @@ MuJoCo test of aggressive teleop logs no control-loop overruns at all; the
 same test against a build whose clip stage refined every breach by bisection 
 logged them at ~37/min, worst 15 ms late. Overruns degrade safely when they 
 happen - `dt` is the nominal period rather than the measured one, so a late 
-tick cannot inflate the next step, the Pacer re-anchors instead of bursting to 
+tick cannot inflate the next step, the step grid re-anchors instead of bursting to 
 catch up, and the follower runs its own control loop off the last setpoint it 
 got - but they cost smoothness, so the loop is sized to avoid them rather than 
 to survive them.

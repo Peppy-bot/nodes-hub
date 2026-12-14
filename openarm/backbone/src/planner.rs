@@ -41,10 +41,10 @@ use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use crate::action_time::WallStart;
+use crate::clock::Monotonic;
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
 use crate::fleet::{HoldReader, take_goal};
 use crate::governor::{HandBasis, PathArms};
-use crate::publish::clock_now;
 use crate::robot::LIMBS;
 use crate::settle::{
     ContactGap, PoseTolerance, Settle, Verdict, joint_shortfall, pose_shortfall, verdict,
@@ -84,8 +84,8 @@ const ANOTHER_MOVE_IN_FLIGHT: &str = "another move is in flight";
 /// The posture action ends its goal with the reason of its own cancel.
 const POSTURE_CANCELLED: &str = "its posture goal was cancelled";
 
-/// Per-arm static configuration for the planner (the motion limits relocated
-/// from the arm). Cloned per arm.
+/// Per-arm configuration for the planner: the motion limits relocated from
+/// the arm, and the clock it reads. Cloned per arm.
 #[derive(Clone)]
 pub struct PlanConfig {
     pub cycle_period: Duration,
@@ -103,6 +103,9 @@ pub struct PlanConfig {
     /// The robot frame, the root link of the robot's URDF: the frame of every
     /// pose the arm model gives, and of each Cartesian result.
     pub robot_frame: &'static str,
+    /// The node's monotonic clock, which times how long a Cartesian move
+    /// takes to plan.
+    pub monotonic: Monotonic,
 }
 
 /// Why an arm has no fresh measurement of its joints.
@@ -796,15 +799,14 @@ impl Planner {
         }
     }
 
-    /// End the active move for the robot stop: its goal ends cancelled
-    /// for `reason`, which names the stop, reporting `measured`, the joints
-    /// measured when the stop came. The arm holds where it stands, as after
-    /// a cancel ([`Planner::hold_where_it_stands`]); the command of an arm
-    /// with no fresh measurement, and of a share whose path had not started
-    /// to play, stays where it was last governed. The move slot releases
-    /// with the mode. Whether a move was in flight.
-    pub async fn stop_active(&mut self, reason: &str, measured: Measurement) -> bool {
-        let outcome = Outcome::Cancelled(reason.to_string());
+    /// End the active move on `outcome`: cancelled for robot_stop's stop or
+    /// fleet hold, or failed as when the clock goes back, reporting
+    /// `measured`, the joints measured when it ended. The arm holds where it
+    /// stands, as after a cancel ([`Planner::hold_where_it_stands`]); the
+    /// command of an arm with no fresh measurement, and of a share whose path
+    /// had not started to play, stays where it was last governed. The move
+    /// slot releases with the mode. Whether a move was in flight.
+    pub async fn end_active(&mut self, outcome: Outcome, measured: Measurement) -> bool {
         let played = match std::mem::replace(&mut self.mode, Mode::Follow) {
             Mode::Follow => return false,
             Mode::JointMove(JointMove {
@@ -1120,7 +1122,7 @@ impl Planner {
         move_slot: SlotRelease,
         now: Instant,
     ) -> Mode {
-        let planning = Instant::now();
+        let planning = self.cfg.monotonic.now();
         let target = self.line_goal(&request);
         let Some(walk) = plan_line(&self.model, &target, self.setpoint) else {
             let failure = PathFailure::Unreachable(NOT_PLANNED.to_string());
@@ -1131,7 +1133,8 @@ impl Planner {
         };
         // The clock starts once the plan is ready: the time planning took is no part
         // of the motion.
-        let traj = self.line_trajectory(&walk, request.duration, now + planning.elapsed());
+        let planned = self.cfg.monotonic.now();
+        let traj = self.line_trajectory(&walk, request.duration, now + (planned - planning));
         if let Err(failure) = path::check_move_time(&traj, "move", SPLIT_INTO_SHORTER_MOVES) {
             self.fail_cartesian(&ctx, failure.into()).await;
             return Mode::Follow;
@@ -1167,7 +1170,7 @@ impl Planner {
             pose_arrays(&self.root_ee_pose(&self.reported_joints(measured)));
         let timestamp = match measured {
             Ok(state) => state.timestamp,
-            Err(_) => clock_now().map_err(|reason| {
+            Err(_) => peppygen::clock::now().map_err(|reason| {
                 Failure::new(
                     FailureKind::AttemptFailed,
                     format!("the grasp point of the joints commanded last has no time: {reason}"),
@@ -1293,7 +1296,7 @@ mod tests {
     use crate::robot::ARMS;
     use crate::test_support::{
         LEFT, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, claimed_move_slot, clear_hold, plan_config,
-        planner_holding, postures, standing_at,
+        planner_holding, postures, standing_at, stopped_by,
     };
 
     /// The slack the stream test reads its arrival against.
@@ -1433,7 +1436,7 @@ mod tests {
         let measured_at_stop = [0.1; ARM_DOF];
         let now = start + Duration::from_millis(300);
         let stopped = planner
-            .stop_active("stopped: operator", Ok(standing_at(measured_at_stop)))
+            .end_active(stopped_by("operator"), Ok(standing_at(measured_at_stop)))
             .await;
         assert!(stopped, "a move was in flight");
         let outcome = done_rx.recv().await.expect("the stopped move reports");
@@ -1443,7 +1446,7 @@ mod tests {
         // With nothing active a stop ends nothing and moves no command.
         assert!(
             !planner
-                .stop_active("stopped: again", Ok(standing_at([0.3; ARM_DOF])))
+                .end_active(stopped_by("again"), Ok(standing_at([0.3; ARM_DOF])))
                 .await
         );
         let later = now + Duration::from_secs(1);
@@ -2115,7 +2118,7 @@ mod tests {
         let commanded = tick_measuring(&mut planner, [0.1; ARM_DOF], &move_slot, halfway).await;
 
         let stopped = planner
-            .stop_active("stopped: operator", Err(Unmeasured::Stale))
+            .end_active(stopped_by("operator"), Err(Unmeasured::Stale))
             .await;
         assert!(stopped, "a move was in flight");
         assert_eq!(planner.setpoint(), commanded);

@@ -34,6 +34,7 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
+use crate::clock::Monotonic;
 use crate::robot::{ARMS, LIMBS};
 use crate::upstream::Upstream;
 
@@ -227,6 +228,22 @@ pub struct LeaderActivity {
     last: Arc<Mutex<Option<Instant>>>,
 }
 
+/// The leaders of one kind of limb by arm: each arm's activity, noted as its
+/// leader's commands arrive and judged as goals come, at the time
+/// `monotonic` reads.
+#[derive(Clone)]
+pub struct Leaders {
+    pub activity: PerArm<LeaderActivity, ARMS>,
+    pub monotonic: Monotonic,
+}
+
+impl Leaders {
+    /// A command from the leader of `arm` arrived now.
+    fn note(&self, arm: ArmId) {
+        self.activity[arm].note(self.monotonic.now());
+    }
+}
+
 impl LeaderActivity {
     /// A leader command arrived at `now`.
     pub fn note(&self, now: Instant) {
@@ -260,7 +277,7 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
     mut next_message: impl AsyncFnMut() -> Result<Option<(ArmId, Raw)>, Tagged<ArmId, peppygen::Error>>,
     parse: impl Fn(Raw) -> Parsing,
     latest: PerArm<watch::Sender<Option<Parsed>>, ARMS>,
-    activity: Option<PerArm<LeaderActivity, ARMS>>,
+    leaders: Option<Leaders>,
 ) where
     Parsing: Future<Output = Result<Parsed, Reason>>,
 {
@@ -278,8 +295,8 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
         match parse(raw).await {
             Ok(parsed) => {
                 latest[arm].send_replace(Some(parsed));
-                if let Some(activity) = &activity {
-                    activity[arm].note(Instant::now());
+                if let Some(leaders) = &leaders {
+                    leaders.note(arm);
                 }
             }
             Err(reason) => {
@@ -304,7 +321,7 @@ pub async fn run_pose_command_listener(
     runner: Arc<NodeRunner>,
     placer: Arc<Placer>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     const WHAT: &str = "upstream pose_setpoints";
     let [left_arm, right_arm] = slot_arms();
@@ -348,7 +365,7 @@ pub async fn run_pose_command_listener(
         },
         placer,
         latest,
-        activity,
+        leaders,
     )
     .await;
 }
@@ -367,7 +384,7 @@ async fn follow_pose_setpoints(
         -> Result<Option<(ArmId, PoseSetpoint)>, Tagged<ArmId, peppygen::Error>>,
     placer: Arc<Placer>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     let left_placer = placer.clone();
     tokio::select! {
@@ -377,7 +394,7 @@ async fn follow_pose_setpoints(
             next_left,
             move |setpoint| place_pose_command(left_placer.clone(), setpoint),
             latest.clone(),
-            Some(activity.clone()),
+            Some(leaders.clone()),
         ) => {}
         () = follow_pair(
             what,
@@ -385,7 +402,7 @@ async fn follow_pose_setpoints(
             next_right,
             move |setpoint| place_pose_command(placer.clone(), setpoint),
             latest,
-            Some(activity),
+            Some(leaders),
         ) => {}
     }
 }
@@ -398,7 +415,7 @@ async fn follow_pose_setpoints(
 pub async fn run_joint_command_listener(
     runner: Arc<NodeRunner>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     const WHAT: &str = "upstream joint_setpoints";
     let [left_arm, right_arm] = slot_arms();
@@ -422,7 +439,7 @@ pub async fn run_joint_command_listener(
         },
         |positions| ready(parse_joint_command(positions)),
         latest,
-        Some(activity),
+        Some(leaders),
     )
     .await;
 }
@@ -433,7 +450,7 @@ pub async fn run_joint_command_listener(
 pub async fn run_gripper_command_listener(
     runner: Arc<NodeRunner>,
     latest: PerArm<watch::Sender<Option<GripperCommand>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     const WHAT: &str = "upstream gripper_setpoints";
     let [left_arm, right_arm] = slot_arms();
@@ -455,7 +472,7 @@ pub async fn run_gripper_command_listener(
         },
         |(opening, max_effort)| ready(parse_gripper_command(opening, max_effort)),
         latest,
-        Some(activity),
+        Some(leaders),
     )
     .await;
 }
@@ -859,7 +876,10 @@ mod tests {
             next_right,
             placer,
             latest.clone(),
-            PerArm::from_fn(|_| LeaderActivity::default()),
+            Leaders {
+                activity: PerArm::from_fn(|_| LeaderActivity::default()),
+                monotonic: Monotonic::wall(),
+            },
         );
         tokio::select! {
             () = following => panic!("the setpoints stopped being followed"),

@@ -1,4 +1,6 @@
-//! The bimanual coordination loop. Every tick it advances both arms' planners
+//! The bimanual coordination loop, which steps every control period on the
+//! node's clock (simulated time in a simulation). Every tick, one step, it
+//! advances both arms' planners
 //! and both grippers to candidate setpoints, governs the whole step
 //! against the self-collision model in one call (arms and grippers are one
 //! governed configuration), and publishes the governed per-arm setpoints and
@@ -11,7 +13,9 @@
 //! An arm whose follower has stopped delivering state is frozen at its held
 //! setpoint and its wire goes silent, and the first delivery after the gap
 //! re-anchors that setpoint on the measured pose, so a follower that restarts
-//! is never handed a target that drifted while nobody could see the arm.
+//! is never handed a target that drifted while nobody could see the arm. A
+//! step that finds the clock went back ends every move in flight with
+//! `resource_unavailable`, as when a simulator starts over.
 //!
 //! While robot_stop's fleet hold holds the robot ([`crate::fleet`]), the loop
 //! takes no goal and follows no leader: at the start of the hold every
@@ -20,14 +24,16 @@
 //! command; at its end the streamed commands are wiped, and the loop
 //! follows its leaders and takes goals again at once.
 //!
-//! At the start of a tick, the loop also answers the requests of the
-//! actions and services ([`CoordinatorRequest`]):
+//! At the start of a tick, and between ticks as they come, the loop also
+//! answers the requests of the actions and services
+//! ([`CoordinatorRequest`]):
 //! - a stop ends every move in flight on both arms;
 //! - a plan check asks one arm's planner whether a Cartesian goal has a plan
 //!   from where it stands;
 //! - the path of an execute_joint_path goal starts on every arm it moves at
 //!   once, or fails before any arm moves, and is judged beside the loop
-//!   ([`crate::path_checks`]), its arms held until the judgment comes;
+//!   ([`crate::path_checks`]), its arms held until the judgment comes; one
+//!   that comes between ticks starts at the next;
 //! - a posture goal that completes or ends cancelled asks for the grasp pose
 //!   of each arm.
 
@@ -36,6 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppylib::runtime::CancellationToken;
 use srs_model::JointVec;
 use srs_model::nalgebra::Isometry3;
@@ -46,14 +53,14 @@ use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
 use control_core::halt::HoldEdge;
 use control_core::move_slot::MoveSlot;
-use control_core::pacer::Pacer;
+use control_core::pacer::Overruns;
 use control_core::robot_tree::RobotTree;
 use control_core::stop_reason::stop_reason;
 use control_core::stream_window::StreamWindow;
 use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 
-use crate::failure::{Failure, FailureKind, stale_failure};
+use crate::failure::{Failure, FailureKind, clock_went_back_failure, stale_failure};
 use crate::fleet::{HoldChange, HoldReader, take_goal};
 use crate::governor::{GovState, Governor, Guard, GuardAt, PathArms};
 use crate::gripper_move::{
@@ -63,7 +70,7 @@ use crate::gripper_move::{
 use crate::liveness::{Admission, Liveness};
 use crate::path_checks::PathChecks;
 use crate::planner::{
-    self, ArmMoveRequest, Goal, Measurement, PathGoal, PathJudgment, PlanCheck, Planner,
+    self, ArmMoveRequest, Goal, Measurement, Outcome, PathGoal, PathJudgment, PlanCheck, Planner,
     Unmeasured, chase_together, commit_both, start_path,
 };
 use crate::publish::{LimbStateSnapshot, Publishers};
@@ -187,7 +194,8 @@ pub enum CoordinatorRequest {
     },
 }
 
-/// Run the coordination loop. Holds the governor and both planners. Runs until
+/// Run the coordination loop on the steps of `clock`, the node's clock.
+/// Holds the governor and both planners. Runs until
 /// the node's cancellation token fires; returns `Err` if a publisher cannot be
 /// declared at bringup. Any return takes the node down (the supervisor in `node.rs`
 /// treats it as fatal).
@@ -207,6 +215,7 @@ pub async fn run(
     tree: Arc<RobotTree>,
     mut hold_changes: mpsc::UnboundedReceiver<HoldChange>,
     config: RunConfig,
+    clock: PeppyClock,
     token: CancellationToken,
 ) -> peppygen::Result<()> {
     let RunConfig {
@@ -217,11 +226,14 @@ pub async fn run(
     } = config;
     let publishers = Publishers::declare(&runner, joint_transforms, tree).await?;
 
-    // Hold each arm's real pose, not a neutral zero: wait for the first measured
-    // state from both arms and seed the held setpoints there before publishing.
-    let Ok(mut channels) = seed_all(channels, &mut planners, &mut requests).await else {
+    // Hold each arm's real pose, not a neutral zero: wait for the clock's
+    // first time and the first measured state from both arms, and seed the
+    // held setpoints there before publishing.
+    let seeding = seed_all(channels, &mut planners, &mut requests, || clock.started()).await;
+    let Ok(mut channels) = seeding else {
         return Ok(());
     };
+    let seeded = clock.monotonic();
     info!("bimanual backbone: both arms reporting; governed streaming begins");
     // The loop reads the gate of the fleet hold from its first tick on, and
     // acts on the changes of the hold made from then: a change made before
@@ -256,8 +268,7 @@ pub async fn run(
     let dt = cycle_period.as_secs_f64();
     // One low-pass per joint per arm, smoothing the published desired velocity. `node`
     // validates `0 < cutoff < Nyquist` at bringup, a strict superset of what `from_cutoff`
-    // rejects, so construction cannot fail: build one filter and copy it per joint (the
-    // same bringup-invariant pattern as `Pacer::new(...).expect(...)`).
+    // rejects, so construction cannot fail: build one filter and copy it per joint.
     let filter = LowPassFilter::from_cutoff(velocity_filter_cutoff_hz, dt)
         .expect("velocity_filter_cutoff_hz is bringup-validated in (0, Nyquist)");
     let mut dq_filters: PerArm<_, ARMS> = PerArm::from_fn(|_| [filter; ARM_DOF]);
@@ -265,14 +276,21 @@ pub async fn run(
     // the control rate: one extra distance query every `readout_every` ticks.
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
     let mut tick: u64 = 0;
-    let mut pacer = Pacer::new(cycle_period).expect("control_rate_hz is asserted > 0 at startup");
+    let mut steps = clock.steps(cycle_period)?;
+    let mut overruns = Overruns::new(cycle_period);
+    let mut steps_back = clock.steps_back();
     // Both arms are seeded from their first measurement above, which is the
     // anchor a recovery would re-establish, so they start live.
     let (mut arm_liveness, mut gripper_liveness) = {
-        let seeded = Instant::now();
         let liveness = || PerArm::from_fn(|_| Liveness::seeded(follower_window, seeded));
         (liveness(), liveness())
     };
+    // What a request between steps is served on: the arms' admissions of
+    // the last step, at its time.
+    let mut last_step = (PerArm::from_fn(|_| Admission::Live), seeded);
+    // The paths of execute_joint_path goals taken between steps, which the
+    // next step starts.
+    let mut deferred = Vec::new();
     // The grippers chase their target at the gripper rate exactly as the planner
     // velocity-limits the arm candidates; an idle arm chases nowhere.
     // The chase lands on the target exactly, so a gripper move sees its
@@ -285,12 +303,37 @@ pub async fn run(
         rate_limited(prev_frac, target_frac, rate, dt)
     };
     loop {
+        let now = tokio::select! {
+            biased;
+            () = token.cancelled() => return Ok(()),
+            step = steps.next_step() => {
+                overruns.record(step.late);
+                step.at
+            }
+            Some(request) = requests.recv() => {
+                let (arm_admission, at) = last_step;
+                serve_between_steps(
+                    request,
+                    &mut deferred,
+                    &mut channels,
+                    &mut planners,
+                    arm_admission,
+                    &mut gripper_moves,
+                    &gripper_fraction,
+                    at,
+                )
+                .await;
+                continue;
+            }
+        };
+        let read_steps_back = clock.steps_back();
+        let clock_went_back = read_steps_back != steps_back;
+        steps_back = read_steps_back;
         wipe_streams(&channels, MoveSlot::is_claimed);
         apply_controls(&mut governor, &mut planners, *governor_config.borrow());
         // Re-read every tick: the operator retunes this live, and the chase and
         // the governor's own clamp agree on it within the tick.
         let gripper_rate = governor.max_gripper_rate_frac_s();
-        let now = Instant::now();
 
         let gripper_delivered = take_gripper_deliveries(&mut channels);
         let gripper_admission = admit_grippers(&mut gripper_liveness, gripper_delivered, now);
@@ -301,8 +344,10 @@ pub async fn run(
             commanded_grippers: &commanded_grippers,
             hold_changes: &mut hold_changes,
             requests: &mut requests,
+            deferred: &mut deferred,
             gripper_moves: &mut gripper_moves,
             path_checks: &mut path_checks,
+            clock_went_back,
         };
         let arm_admission = admit_and_serve(
             tick_state,
@@ -449,10 +494,7 @@ pub async fn run(
             }
         }
         tick += 1;
-        tokio::select! {
-            _ = token.cancelled() => return Ok(()),
-            _ = pacer.pace() => {}
-        }
+        last_step = (arm_admission, now);
     }
 }
 
@@ -460,8 +502,9 @@ pub async fn run(
 /// ([`admit_and_serve`]), borrowed for that half: each arm follower's
 /// delivery watchdog, both arms' channels and planners, the
 /// openings the last tick commanded, the changes of the fleet hold, the
-/// requests queued for the loop, the gripper moves in flight, and the
-/// judgments of joint paths.
+/// requests queued for the loop and the paths taken between steps, the
+/// gripper moves in flight, the judgments of joint paths, and whether the
+/// clock went back since the last step.
 struct TickState<'a> {
     arm_liveness: &'a mut PerArm<Liveness, ARMS>,
     channels: &'a mut PerArm<ArmChannels, ARMS>,
@@ -469,17 +512,23 @@ struct TickState<'a> {
     commanded_grippers: &'a PerArm<CommandedOpening, ARMS>,
     hold_changes: &'a mut mpsc::UnboundedReceiver<HoldChange>,
     requests: &'a mut mpsc::Receiver<CoordinatorRequest>,
+    deferred: &'a mut Vec<CoordinatorRequest>,
     gripper_moves: &'a mut PerArm<Option<GripperMove>, ARMS>,
     path_checks: &'a mut PathChecks,
+    clock_went_back: bool,
 }
 
 /// The first half of a tick at `now`, in its order, ahead of the arms'
 /// advance, on the loop's `state`:
 /// - admit each arm's follower against its window, which re-anchors an
 ///   arm whose follower recovered on its measured pose ([`admit_arms`]);
+/// - when the clock went back since the last step, end every move in flight
+///   with `resource_unavailable`, each arm left where it stands
+///   ([`end_moves_in_flight`]);
 /// - act on each change of the fleet hold ([`follow_the_hold`]) ahead of the
 ///   advance, as on a stop;
-/// - answer the queued requests ([`serve_queued`]) ahead of the advance, so a
+/// - answer the paths taken between steps, then the queued requests
+///   ([`serve_queued`]), ahead of the advance, so a
 ///   stop ends every move before the planners step it once more, and a plan
 ///   check or a path that starts plans from where a recovered arm stands, as
 ///   a move_arm goal its planner takes this tick does;
@@ -504,10 +553,24 @@ async fn admit_and_serve(
         commanded_grippers,
         hold_changes,
         requests,
+        deferred,
         gripper_moves,
         path_checks,
+        clock_went_back,
     } = state;
     let arm_admission = admit_arms(arm_liveness, channels, planners, now);
+    if clock_went_back {
+        let ended = end_moves_in_flight(
+            Ending::ClockWentBack,
+            channels,
+            planners,
+            arm_admission,
+            gripper_moves,
+            gripper_fraction,
+        )
+        .await;
+        warn!("the clock went back; the moves of {ended:?} end");
+    }
     let held = last_governed(planners, commanded_grippers);
     follow_the_hold(
         hold_changes,
@@ -520,6 +583,7 @@ async fn admit_and_serve(
     )
     .await;
     let judgments = serve_queued(
+        deferred,
         requests,
         channels,
         planners,
@@ -537,11 +601,17 @@ async fn admit_and_serve(
     arm_admission
 }
 
-/// Answer every request queued on `requests` ([`serve_request`]), giving
-/// the judgments of the paths that start and still wait for them, for the
-/// loop to judge: a stop ends the paths started before it among these
-/// requests before they are judged.
+/// Answer every path taken between steps, `deferred`, then every request
+/// queued on `requests` ([`serve_request`]), giving the judgments of the
+/// paths that start and still wait for them, for the loop to judge: a stop
+/// ends the paths started before it among these requests before they are
+/// judged.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the requests, and the loop's state each request reads"
+)]
 async fn serve_queued(
+    deferred: &mut Vec<CoordinatorRequest>,
     requests: &mut mpsc::Receiver<CoordinatorRequest>,
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
@@ -551,7 +621,11 @@ async fn serve_queued(
     now: Instant,
 ) -> Vec<PathJudgment> {
     let mut judgments = Vec::new();
-    while let Ok(request) = requests.try_recv() {
+    let taken = std::mem::take(deferred);
+    for request in taken
+        .into_iter()
+        .chain(std::iter::from_fn(|| requests.try_recv().ok()))
+    {
         let judgment = serve_request(
             request,
             channels,
@@ -566,6 +640,42 @@ async fn serve_queued(
     }
     judgments.retain(|judgment| judgment.is_awaited(planners));
     judgments
+}
+
+/// Answer a request that comes between steps on the loop's state as the
+/// last step left it, `arm_admission` its arms' admissions at `at`: a stop,
+/// a plan check and a grasp request at once ([`serve_request`]), and the path
+/// of an execute_joint_path goal at the next step, which takes it from
+/// `deferred`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the request, and the loop's state it reads"
+)]
+async fn serve_between_steps(
+    request: CoordinatorRequest,
+    deferred: &mut Vec<CoordinatorRequest>,
+    channels: &mut PerArm<ArmChannels, ARMS>,
+    planners: &mut PerArm<Planner, ARMS>,
+    arm_admission: PerArm<Admission, ARMS>,
+    gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
+    gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
+    at: Instant,
+) {
+    if let CoordinatorRequest::StartPath { .. } = request {
+        deferred.push(request);
+        return;
+    }
+    let judgment = serve_request(
+        request,
+        channels,
+        planners,
+        arm_admission,
+        gripper_moves,
+        gripper_fraction,
+        at,
+    )
+    .await;
+    debug_assert!(judgment.is_none(), "only the start of a path is judged");
 }
 
 /// Answer one request:
@@ -707,26 +817,41 @@ async fn stop_every_move(
 }
 
 /// An end of the planned moves in flight, for its reason: robot_stop's
-/// stop, which ends each, or the start of its fleet hold, which ends each
-/// that the loop took before the hold's change of the count `made`.
+/// stop, which cancels each; the start of its fleet hold, which cancels each
+/// that the loop took before the hold's change of the count `made`; or the
+/// clock going back, which fails each.
 #[derive(Clone, Copy)]
 enum Ending<'a> {
     Stop(&'a str),
     Hold { reason: &'a str, made: u64 },
+    ClockWentBack,
 }
 
 impl Ending<'_> {
-    /// The reason each move it ends is cancelled for.
-    fn reason(&self) -> &str {
+    /// How each arm move it ends ends.
+    fn arm_outcome(&self) -> Outcome {
         match self {
-            Self::Stop(reason) | Self::Hold { reason, .. } => reason,
+            Self::Stop(reason) | Self::Hold { reason, .. } => {
+                Outcome::Cancelled(reason.to_string())
+            }
+            Self::ClockWentBack => Outcome::Failed(clock_went_back_failure()),
+        }
+    }
+
+    /// How each gripper move it ends ends.
+    fn gripper_terminal(&self) -> GripperTerminal {
+        match self {
+            Self::Stop(reason) | Self::Hold { reason, .. } => {
+                GripperTerminal::Cancelled(reason.to_string())
+            }
+            Self::ClockWentBack => GripperTerminal::ClockWentBack,
         }
     }
 
     /// Whether it ends the move in flight of an arm that `planner` runs.
     fn ends_arm(&self, planner: &Planner) -> bool {
         match self {
-            Self::Stop(_) => true,
+            Self::Stop(_) | Self::ClockWentBack => true,
             Self::Hold { made, .. } => planner.runs_a_move_taken_before(*made),
         }
     }
@@ -734,14 +859,14 @@ impl Ending<'_> {
     /// Whether it ends the gripper move `m`.
     fn ends_gripper(&self, m: &GripperMove) -> bool {
         match self {
-            Self::Stop(_) => true,
+            Self::Stop(_) | Self::ClockWentBack => true,
             Self::Hold { made, .. } => m.taken_before(*made),
         }
     }
 }
 
 /// End the planned moves in flight on both arms and both grippers that
-/// `ending` ends, each cancelled for its reason. The planner ends an arm's
+/// `ending` ends, each as it says. The planner ends an arm's
 /// move; the gripper's terminal ends a gripper's move. Each arm whose move
 /// had played holds where it stands: its command moves to the joints it
 /// measures, its [`seeded_measurement`] under `arm_admission`. Every other
@@ -755,23 +880,21 @@ async fn end_moves_in_flight(
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
 ) -> Vec<String> {
-    let reason = ending.reason();
     let mut ended = Vec::new();
     for arm in PerArm::<(), ARMS>::ids() {
         let measured = seeded_measurement(&channels[arm], arm_admission[arm]);
-        if ending.ends_arm(&planners[arm]) && planners[arm].stop_active(reason, measured).await {
+        if ending.ends_arm(&planners[arm])
+            && planners[arm]
+                .end_active(ending.arm_outcome(), measured)
+                .await
+        {
             ended.push(LIMBS.arm_name(arm).to_string());
         }
         let Some(m) = gripper_moves[arm].take_if(|m| ending.ends_gripper(m)) else {
             continue;
         };
         let measured_frac = gripper_fraction(&channels[arm].gripper);
-        end_gripper_move(
-            m,
-            GripperTerminal::Cancelled(reason.to_string()),
-            measured_frac,
-        )
-        .await;
+        end_gripper_move(m, ending.gripper_terminal(), measured_frac).await;
         ended.push(LIMBS.gripper_name(arm).to_string());
     }
     ended
@@ -1198,8 +1321,9 @@ async fn relay_upstream(
 /// state listener task), so no measurement will ever arrive: seeding is abandoned.
 struct Shutdown;
 
-/// The failure of every goal that reaches the coordinator while the
-/// followers are still silent, and the refusal of a plan check then.
+/// The failure of every goal that reaches the coordinator before the clock's
+/// first time and the followers' first states, and the refusal of a plan
+/// check then.
 fn seed_failure() -> Failure {
     Failure::new(
         FailureKind::ResourceUnavailable,
@@ -1207,23 +1331,26 @@ fn seed_failure() -> Failure {
     )
 }
 
-/// Wait for every arm's first measured state and every gripper's first
-/// gripper fraction, then seed each planner's held setpoint from its measured pose
+/// Wait until the node's clock has time to give (`started`), for every arm's
+/// first measured state and for every gripper's first gripper fraction, then
+/// seed each planner's held setpoint from its measured pose
 /// (clamped into the joint limits), and give the channels back. One wait over
 /// every goal queue: a goal accepted for ANY arm before its follower reports
 /// fails with [`seed_failure`], its move slot released, so a silent arm cannot
 /// strand another arm's goals. Warns periodically while a stream stays silent;
 /// `Err(Shutdown)` if a channel closes first.
-async fn seed_all(
+async fn seed_all<Started: Future<Output = ()>>(
     channels: PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     requests: &mut mpsc::Receiver<CoordinatorRequest>,
+    started: impl Fn() -> Started,
 ) -> Result<PerArm<ArmChannels, ARMS>, Shutdown> {
     let [first_arm, second_arm] = PerArm::from_fn(|arm| arm).into_array();
     let [mut first, mut second] = channels.into_array();
     loop {
         tokio::select! {
             firsts = async {
+                started().await;
                 wait_for_first(&mut first.measured, first_arm, "arm measured state").await?;
                 wait_for_first(&mut first.gripper, first_arm, "gripper opening").await?;
                 wait_for_first(&mut second.measured, second_arm, "arm measured state").await?;
@@ -1443,7 +1570,6 @@ fn published_velocity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::planner::Outcome;
     use crate::test_support::{
         ARMS_WOULD_MEET, BOTH_HELD, HALTED_BY, OpenGuard, Refusing, clear_hold, counted_hold,
         distance_to_segment, listed_gate, listed_hold, measured_at, measured_at_setpoints,
@@ -1927,7 +2053,7 @@ mod tests {
             .expect("queue the request");
 
         tokio::select! {
-            _ = seed_all(channels, &mut planners, &mut requests) => {
+            _ = seed_all(channels, &mut planners, &mut requests, || std::future::ready(())) => {
                 panic!("the seed ended while the grippers are silent");
             }
             grasps = answer => {
@@ -2047,6 +2173,7 @@ mod tests {
         now: Instant,
     ) -> Vec<PathJudgment> {
         serve_queued(
+            &mut Vec::new(),
             requests,
             channels,
             planners,
@@ -3188,8 +3315,10 @@ mod tests {
             commanded_grippers: &PerArm::from_fn(|_| CommandedOpening::idle(1.0)),
             hold_changes: &mut mpsc::unbounded_channel().1,
             requests: &mut queued,
+            deferred: &mut Vec::new(),
             gripper_moves: &mut PerArm::new([None, None]),
             path_checks,
+            clock_went_back: false,
         };
         let admission = admit_and_serve(
             state,

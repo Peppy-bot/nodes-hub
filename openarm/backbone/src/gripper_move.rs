@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::action_time::WallStart;
-use crate::failure::{Failure, FailureKind, stale_failure};
+use crate::failure::{Failure, FailureKind, clock_went_back_failure, stale_failure};
 use crate::fleet::{HoldReader, take_goal};
 use crate::liveness::Admission;
 use crate::planner::{Outcome, POSTURE_SETTLE, PostureShare};
@@ -155,8 +155,9 @@ impl GripperReply {
     /// admission.
     /// A `move_gripper` goal that completes or ends cancelled reports them
     /// as `final_opening` and `action_time`, and `settled` true only when
-    /// the jaws stood still; a follower gone stale, or a travel that ran out
-    /// of its timeout, fails it with no result. A close reports its
+    /// the jaws stood still; a follower gone stale, a clock that went back,
+    /// or a travel that ran out of its timeout, fails it with no result. A
+    /// close reports its
     /// [`Outcome`] to its `move_to_home` goal, and no opening.
     async fn finish(self, terminal: GripperTerminal, measured_frac: f64, elapsed_s: f64) {
         let ctx = match self {
@@ -172,6 +173,9 @@ impl GripperReply {
             GripperTerminal::SettleTimedOut => ctx.complete(false, measured_frac, elapsed_s).await,
             GripperTerminal::FollowerStale => {
                 return fail_gripper_goal(&ctx, stale_failure()).await;
+            }
+            GripperTerminal::ClockWentBack => {
+                return fail_gripper_goal(&ctx, clock_went_back_failure()).await;
             }
             GripperTerminal::TravelTimedOut(timeout) => {
                 return fail_gripper_goal(&ctx, travel_timeout_failure(timeout)).await;
@@ -209,6 +213,7 @@ impl From<GripperTerminal> for Outcome {
         match terminal {
             GripperTerminal::Settled | GripperTerminal::SettleTimedOut => Self::Complete,
             GripperTerminal::FollowerStale => Self::Failed(stale_failure()),
+            GripperTerminal::ClockWentBack => Self::Failed(clock_went_back_failure()),
             GripperTerminal::TravelTimedOut(timeout) => {
                 Self::Failed(travel_timeout_failure(timeout))
             }
@@ -440,6 +445,9 @@ pub enum GripperTerminal {
     /// The follower stopped reporting; the move fails with
     /// `resource_unavailable`.
     FollowerStale,
+    /// The backbone's clock went back; the move fails with
+    /// `resource_unavailable`.
+    ClockWentBack,
     /// The commanded travel did not end within the move's travel timeout,
     /// this long; the move fails with `timeout`.
     TravelTimedOut(Duration),

@@ -57,9 +57,8 @@ use crate::failure::{Failure, FailureKind};
 use crate::fleet::FleetHold;
 use crate::gripper_move::GripperGoal;
 use crate::planner::{Goal, JointReply, Outcome, PostureShare, Unmeasured};
-use crate::publish::clock_now;
 use crate::robot::{ARMS, LIMBS};
-use crate::streams::LeaderActivity;
+use crate::streams::Leaders;
 use crate::types::limb_names;
 
 /// What a posture action needs of one kind of limb, the arms or the
@@ -68,7 +67,7 @@ use crate::types::limb_names;
 pub struct Limbs<G> {
     pub goal_txs: PerArm<mpsc::Sender<G>, ARMS>,
     pub move_slots: PerArm<MoveSlot, ARMS>,
-    pub activity: PerArm<LeaderActivity, ARMS>,
+    pub leaders: Leaders,
 }
 
 // Written by hand: a derive would ask for goals that clone, and each field
@@ -78,7 +77,7 @@ impl<G> Clone for Limbs<G> {
         Self {
             goal_txs: self.goal_txs.clone(),
             move_slots: self.move_slots.clone(),
-            activity: self.activity.clone(),
+            leaders: self.leaders.clone(),
         }
     }
 }
@@ -86,7 +85,10 @@ impl<G> Clone for Limbs<G> {
 impl<G> Limbs<G> {
     /// Whether a leader streams one of the limbs at `now`.
     fn leader_streams(&self, now: Instant) -> bool {
-        self.activity.iter().any(|leader| leader.streaming(now))
+        self.leaders
+            .activity
+            .iter()
+            .any(|leader| leader.streaming(now))
     }
 
     /// Claim the move slots of both limbs, giving the release of each in the
@@ -408,7 +410,7 @@ async fn measured_arm_poses(
     action: &str,
 ) -> std::result::Result<ArmPoses, Failure> {
     let answer = measure_grasps(requests).await;
-    let checked_at = clock_now().map_err(|reason| {
+    let checked_at = peppygen::clock::now().map_err(|reason| {
         Failure::new(
             FailureKind::AttemptFailed,
             format!("the result's check of the arms has no time: {reason}"),
@@ -475,7 +477,7 @@ macro_rules! posture_runner {
                             &arms,
                             &arms_fresh,
                             grippers.as_ref(),
-                            Instant::now(),
+                            arms.leaders.monotonic.now(),
                         );
                         Ok(match admitted {
                             Ok(claims) => {
@@ -557,8 +559,10 @@ mod tests {
     use robot_description::states;
     use srs_model::nalgebra::{Isometry3, Vector3};
 
+    use crate::clock::Monotonic;
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::robot::LIMBS;
+    use crate::streams::LeaderActivity;
     use crate::test_support::{LEFT, RIGHT, V2, postures};
 
     /// The limbs of one kind, each with no leader and a free move slot, and
@@ -568,7 +572,10 @@ mod tests {
         let limbs = Limbs {
             goal_txs,
             move_slots: PerArm::from_fn(|_| MoveSlot::default()),
-            activity: PerArm::from_fn(|_| LeaderActivity::default()),
+            leaders: Leaders {
+                activity: PerArm::from_fn(|_| LeaderActivity::default()),
+                monotonic: Monotonic::wall(),
+            },
         };
         (limbs, queues)
     }
@@ -701,7 +708,7 @@ mod tests {
         let arms = admitted_limbs();
         let grippers = admitted_limbs::<GripperGoal>();
         let now = Instant::now();
-        grippers.activity[RIGHT].note(now);
+        grippers.leaders.activity[RIGHT].note(now);
         assert_eq!(
             admit_at(1.0, &arms, Some(&grippers), now).err(),
             refused(FailureKind::LeaderStreaming, GRIPPER_WORDS.leader_streaming)
@@ -787,8 +794,8 @@ mod tests {
         let arms = admitted_limbs();
         let grippers = admitted_limbs::<GripperGoal>();
         let now = Instant::now();
-        arms.activity[LEFT].note(now);
-        grippers.activity[LEFT].note(now);
+        arms.leaders.activity[LEFT].note(now);
+        grippers.leaders.activity[LEFT].note(now);
         assert_eq!(
             admit_at(1.0, &arms, Some(&grippers), now).err(),
             refused(FailureKind::LeaderStreaming, ARM_WORDS.leader_streaming)

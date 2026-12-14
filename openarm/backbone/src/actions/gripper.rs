@@ -13,7 +13,7 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::robot::{ARMS, gripper_in};
 use control_core::move_seconds::MoveSeconds;
@@ -31,7 +31,7 @@ use crate::actions::{GRIPPER_WORDS, admit_limb};
 use crate::failure::{Failure, FailureKind};
 use crate::fleet::FleetHold;
 use crate::gripper_move::{EffortCap, GripperGoal, GripperReply};
-use crate::streams::LeaderActivity;
+use crate::streams::Leaders;
 
 /// A `move_gripper` goal parsed off the wire: the arm, a finite opening in
 /// [0, 1], the effort cap (`None` for the wire's 0, no preference, which
@@ -76,7 +76,7 @@ pub async fn run_move_gripper(
     goal_txs: PerArm<mpsc::Sender<GripperGoal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) -> Result<()> {
     let mut handle = ActionHandle::expose(&runner).await?;
     loop {
@@ -90,10 +90,10 @@ pub async fn run_move_gripper(
                         let move_slot = admit_limb(
                             &fleet.confirmed(&runner),
                             &fresh[arm],
-                            &activity[arm],
+                            &leaders.activity[arm],
                             &move_slots[arm],
                             &GRIPPER_WORDS,
-                            Instant::now(),
+                            leaders.monotonic.now(),
                         )?;
                         Ok((request, move_slot))
                     });
