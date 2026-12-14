@@ -7,7 +7,7 @@
     name: "sim_lidar",
     tag: "v1",
     description: [
-      "A simulated 2-D lidar: a relay between the lidar slot of a simulation (the sim_lidar_2d_link pairing) and the lidar_2d contract. It opens no device: it needs a simulation that sweeps the lidar, such as Waldo.",
+      "A simulated 2-D lidar: a relay between the lidar slot of a simulation (the sim_lidar_2d_link pairing) and the lidar_2d contract. It opens no device: it needs a simulation that sweeps the lidar, such as sim_mujoco, sim_isaac or Waldo.",
       "Toward consumers it is a lidar like a real one: scans out, each with its own angles, ray timing and range limits. Scans relay field for field, timestamps and capture_index untouched, so consumers place each ray on the capture time, and each names in its header's frame the lidar's frame, which the relay reads from sensor_mounts' describe_sensors once at its start by the name it runs under; a scan the simulation names otherwise is dropped, with a log that names both frames. A simulation sweeps each lidar on a robot, so the relay does not start without its sensor_mounts link bound to that robot.",
     ],
     implements: [
