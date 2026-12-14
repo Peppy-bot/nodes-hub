@@ -14,7 +14,7 @@
 //! another's.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use control_core::setpoint_stream::{SetpointSink, stream_setpoints};
 use peppygen::NodeRunner;
@@ -26,13 +26,6 @@ use tokio::sync::watch;
 
 use crate::reader::KerSample;
 use crate::robot::{ARMS, LIMBS};
-
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
 
 type BuildJointSetpoint = fn(SystemTime, Vec<f64>, Vec<f64>, Vec<f64>) -> peppygen::Result<Payload>;
 type BuildGripperSetpoint = fn(SystemTime, f64, f64) -> peppygen::Result<Payload>;
@@ -93,10 +86,13 @@ pub async fn run(
             LIMBS.arm_name(arm).to_owned(),
             move || {
                 let target = streamable(&sample_rx, stale_timeout, arm)?.joints[arm];
-                Some(clock_now().and_then(|timestamp| {
-                    build_arm(timestamp, target.to_vec(), Vec::new(), Vec::new())
-                        .map_err(|e| e.to_string())
-                }))
+                Some(
+                    peppygen::clock::now()
+                        .and_then(|timestamp| {
+                            build_arm(timestamp, target.to_vec(), Vec::new(), Vec::new())
+                        })
+                        .map_err(|e| e.to_string()),
+                )
             },
         ));
         // Gripper: stream the commanded opening while its arm streams. The
@@ -111,9 +107,11 @@ pub async fn run(
             LIMBS.gripper_name(arm).to_owned(),
             move || {
                 let opening = streamable(&sample_rx, stale_timeout, arm)?.gripper_openings[arm];
-                Some(clock_now().and_then(|timestamp| {
-                    build_gripper(timestamp, opening, 0.0).map_err(|e| e.to_string())
-                }))
+                Some(
+                    peppygen::clock::now()
+                        .and_then(|timestamp| build_gripper(timestamp, opening, 0.0))
+                        .map_err(|e| e.to_string()),
+                )
             },
         ));
     }
