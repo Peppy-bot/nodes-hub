@@ -530,7 +530,7 @@ async fn admit_and_serve(
     )
     .await;
     for judgment in judgments {
-        path_checks.judge(judgment, guard_at(held));
+        path_checks.judge(judgment, guard_at(held), now);
     }
     let measured = PerArm::from_fn(|arm| seeded_measurement(&channels[arm], arm_admission[arm]));
     path_checks.resume_judged(planners, &measured, guard_at(held), now);
@@ -571,7 +571,7 @@ async fn serve_queued(
 /// Answer one request:
 /// - A stop ends every move ([`stop_every_move`]) for a reason that names
 ///   the stop, and its answer names each limb whose move or goal it ended.
-/// - A check asks the named arm's planner and moves nothing.
+/// - A check asks the named arm's planner at `now` and moves nothing.
 /// - A grasp request answers the grasp pose of each arm.
 /// - The path of an execute_joint_path goal starts on every arm it moves, or
 ///   fails before any arm moves ([`start_path`]): the path's judgment is what
@@ -611,7 +611,7 @@ async fn serve_request(
             None
         }
         CoordinatorRequest::CheckArmMove { request, reply } => {
-            let _ = reply.send(planners[request.arm].check_cartesian(&request));
+            let _ = reply.send(planners[request.arm].check_cartesian(&request, now));
             None
         }
         CoordinatorRequest::MeasureGrasps { reply } => {
@@ -2671,6 +2671,7 @@ mod tests {
             checks.judge(
                 judgment,
                 GuardAt::disabled(GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0]))),
+                start,
             );
             checks.resume_once_judged(&mut planners, start).await;
             let ticks = advance_arms(&mut channels, &mut planners, LIVE, start).await;
@@ -2820,7 +2821,7 @@ mod tests {
         assert_eq!(started, Ok(()));
         let judgment = judgment.expect("the path waits for its judgment");
         let held = GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0]));
-        path_checks.judge(judgment, GuardAt::disabled(held));
+        path_checks.judge(judgment, GuardAt::disabled(held), start);
 
         let mut reach = BOTH_HELD[RIGHT];
         reach[0] += 0.3;
@@ -2878,7 +2879,11 @@ mod tests {
         let (started, judgment) =
             start_path_of(goal, &mut channels, &mut planners, LIVE, now).await;
         assert_eq!(started, Ok(()));
-        path_checks.judge(judgment.expect("the path waits for its judgment"), guard);
+        path_checks.judge(
+            judgment.expect("the path waits for its judgment"),
+            guard,
+            now,
+        );
         gates
             .send(Gate::Shut)
             .expect("the checker waits at the gate");
@@ -2923,6 +2928,7 @@ mod tests {
         path_checks.judge(
             judgment.expect("the next path waits for its judgment"),
             guard,
+            now,
         );
         gates
             .send(Gate::Open)
@@ -2982,7 +2988,11 @@ mod tests {
             start_path_of(goal, &mut channels, &mut planners, LIVE, Instant::now()).await;
         assert_eq!(started, Ok(()));
         let guard = GuardAt::disabled(GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0])));
-        path_checks.judge(judgment.expect("the path waits for its judgment"), guard);
+        path_checks.judge(
+            judgment.expect("the path waits for its judgment"),
+            guard,
+            Instant::now(),
+        );
         gates
             .send(Gate::Shut)
             .expect("the checker waits at the gate");
@@ -3015,6 +3025,7 @@ mod tests {
         path_checks.judge(
             judgment.expect("the path waits for its judgment"),
             GuardAt::disabled(GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0]))),
+            start,
         );
         let period = Duration::from_millis(10);
         let measured = measuring_held();
@@ -3073,6 +3084,7 @@ mod tests {
         path_checks.judge(
             judgment.expect("the path waits for its judgment"),
             GuardAt::disabled(GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0]))),
+            start,
         );
         let refused = PathFailure::Unreachable(ARMS_WOULD_MEET.to_string());
         assert_eq!(path_checks.first_verdict().await, Err(refused.clone()));
@@ -3121,6 +3133,7 @@ mod tests {
             path_checks.judge(
                 judgment.expect("the path waits for its judgment"),
                 GuardAt::disabled(GovState::new(BOTH_HELD, PerArm::new([1.0, 1.0]))),
+                Instant::now(),
             );
         });
         // Dropping the runtime waits for its blocking threads: the checker's
@@ -3218,7 +3231,8 @@ mod tests {
             orientation: Some(target.rotation),
             duration: Duration::ZERO,
         };
-        let check_from = |held: JointVec| planner_holding(RIGHT, held).check_cartesian(&request);
+        let check_from =
+            |held: JointVec| planner_holding(RIGHT, held).check_cartesian(&request, Instant::now());
         let (from_recovered, from_frozen) = (check_from(recovered), check_from(BOTH_HELD[RIGHT]));
         assert_ne!(from_recovered, from_frozen, "the two starts plan apart");
         let (reply, answer) = oneshot::channel();
@@ -3269,7 +3283,7 @@ mod tests {
             start_path_of(goal, &mut channels, &mut planners, LIVE, start).await;
         assert_eq!(started, Ok(()));
         let judgment = judgment.expect("the path waits for its judgment");
-        path_checks.judge(judgment, test_guard(&planners));
+        path_checks.judge(judgment, test_guard(&planners), start);
         path_checks
             .first_verdict()
             .await

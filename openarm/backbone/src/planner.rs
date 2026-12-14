@@ -831,18 +831,22 @@ impl Planner {
         true
     }
 
-    /// Whether a `move_arm` goal of `request` has a plan from the held setpoint,
-    /// without moving: the time the move would take, or the words of its failure.
-    /// Refused while a move executes, as a second goal is, with
+    /// Whether a `move_arm` goal of `request` has a plan from the held setpoint
+    /// at `now`, without moving: the time the move would take, or the words of
+    /// its failure. Refused while a move executes, as a second goal is, with
     /// `precondition_failed`; the check claims no slot and changes no state.
-    pub fn check_cartesian(&mut self, request: &ArmMoveRequest) -> Result<PlanCheck, Failure> {
+    pub fn check_cartesian(
+        &mut self,
+        request: &ArmMoveRequest,
+        now: Instant,
+    ) -> Result<PlanCheck, Failure> {
         if !matches!(self.mode, Mode::Follow) {
             return Err(Failure::new(FailureKind::PreconditionFailed, ARM_BUSY));
         }
         let Some(walk) = plan_line(&self.model, &self.line_goal(request), self.setpoint) else {
             return Ok(PlanCheck::Unreachable(NOT_PLANNED.to_string()));
         };
-        let traj = self.line_trajectory(&walk, request.duration, Instant::now());
+        let traj = self.line_trajectory(&walk, request.duration, now);
         Ok(
             match path::check_move_time(&traj, "move", SPLIT_INTO_SHORTER_MOVES) {
                 Ok(()) => PlanCheck::Reachable(traj.clock().duration()),
@@ -2319,7 +2323,7 @@ mod tests {
             (start.translation.vector + Vector3::new(0.05, 0.0, 0.0)).into(),
             start.rotation,
         );
-        let checked = planner.check_cartesian(&request_to(near));
+        let checked = planner.check_cartesian(&request_to(near), Instant::now());
         let Ok(PlanCheck::Reachable(duration)) = checked else {
             panic!("a pose 5 cm ahead has a plan: {checked:?}");
         };
@@ -2330,7 +2334,7 @@ mod tests {
             (start.translation.vector + Vector3::new(2.0, 0.0, 0.0)).into(),
             start.rotation,
         );
-        let checked = planner.check_cartesian(&request_to(far));
+        let checked = planner.check_cartesian(&request_to(far), Instant::now());
         let Ok(PlanCheck::Unreachable(reason)) = checked else {
             panic!("a pose 2 m away has no plan: {checked:?}");
         };
@@ -2359,7 +2363,7 @@ mod tests {
             )
             .await;
         assert_eq!(
-            planner.check_cartesian(&request_to(near)),
+            planner.check_cartesian(&request_to(near), Instant::now()),
             Err(Failure::new(FailureKind::PreconditionFailed, ARM_BUSY))
         );
     }
@@ -2541,7 +2545,7 @@ mod tests {
             start.rotation,
         );
         planner.cfg.max_joint_velocity_rad_s = [1e-4; ARM_DOF];
-        let checked = planner.check_cartesian(&request_to(target));
+        let checked = planner.check_cartesian(&request_to(target), Instant::now());
         let Ok(PlanCheck::Unreachable(reason)) = checked else {
             panic!("the limits cannot run this line within a minute: {checked:?}");
         };
@@ -2559,13 +2563,13 @@ mod tests {
             (start.translation.vector + Vector3::new(0.05, 0.0, 0.0)).into(),
             UnitQuaternion::from_axis_angle(&Vector3::x_axis(), 3.0) * start.rotation,
         );
-        let named = planner.check_cartesian(&request_to(target));
+        let named = planner.check_cartesian(&request_to(target), Instant::now());
         assert!(matches!(named, Ok(PlanCheck::Unreachable(_))), "{named:?}");
         let alone = ArmMoveRequest {
             orientation: None,
             ..request_to(target)
         };
-        let checked = planner.check_cartesian(&alone);
+        let checked = planner.check_cartesian(&alone, Instant::now());
         assert!(
             matches!(checked, Ok(PlanCheck::Reachable(_))),
             "{checked:?}"
@@ -2580,7 +2584,7 @@ mod tests {
         let mut planner = launcher_planner(RIGHT, held);
         let mut lift = planner.root_ee_pose(&held);
         lift.translation.vector.z += 0.01;
-        let checked = planner.check_cartesian(&request_to(lift));
+        let checked = planner.check_cartesian(&request_to(lift), Instant::now());
         let Ok(PlanCheck::Reachable(duration)) = checked else {
             panic!("a 1 cm lift from ready has a plan: {checked:?}");
         };
@@ -2646,7 +2650,7 @@ mod tests {
         let target = planner.root_ee_pose(&goal_q);
         let walk = plan_line(&planner.model, &target, start_q).expect("the line tracks");
         assert!(walk[0][WRIST_BEND] * walk[walk.len() - 1][WRIST_BEND] < 0.0);
-        let checked = planner.check_cartesian(&request_to(target));
+        let checked = planner.check_cartesian(&request_to(target), Instant::now());
         assert!(
             matches!(checked, Ok(PlanCheck::Reachable(_))),
             "{checked:?}"
@@ -2678,7 +2682,7 @@ mod tests {
         let mut planner = Planner::new(arm, model, cfg);
         planner.commit(start_q);
         let target = planner.root_ee_pose(&goal_q);
-        let checked = planner.check_cartesian(&request_to(target));
+        let checked = planner.check_cartesian(&request_to(target), Instant::now());
         assert!(
             matches!(checked, Ok(PlanCheck::Unreachable(_))),
             "the goal has no line: {checked:?}"
@@ -2838,7 +2842,7 @@ mod tests {
         let mut straight = ready;
         straight[ELBOW] = planner.cfg.limits[ELBOW].lo;
         let out_to = planner.root_ee_pose(&straight);
-        let checked = planner.check_cartesian(&request_to(out_to));
+        let checked = planner.check_cartesian(&request_to(out_to), Instant::now());
         assert!(
             matches!(checked, Ok(PlanCheck::Reachable(_))),
             "{checked:?}"

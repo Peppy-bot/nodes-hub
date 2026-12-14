@@ -1577,6 +1577,7 @@ mod tests {
             &guard,
             &mut checker,
             &NO_STOP,
+            Instant::now(),
         );
         assert_eq!(verdict, Ok(()), "the path passes from where the arm stood");
         let now = Instant::now();
@@ -1590,7 +1591,14 @@ mod tests {
             panic!("the path is judged again from where the arm stands");
         };
         let guard = g.guard_at(run);
-        let verdict = judge_path(&again.plan, again.arms, &guard, &mut checker, &NO_STOP);
+        let verdict = judge_path(
+            &again.plan,
+            again.arms,
+            &guard,
+            &mut checker,
+            &NO_STOP,
+            Instant::now(),
+        );
         let failure = verdict
             .clone()
             .expect_err("from where the arm stands, the guard holds the path");
@@ -1619,6 +1627,7 @@ mod tests {
     fn a_path_of_both_arms_into_each_other_fails_its_judgment_unreachable() {
         use crate::failure::PathFailure;
         use crate::planner::{PathPlan, judge_path};
+        use std::time::Instant;
 
         let mut g = v2_governor(true);
         let mut checker = g.path_checker();
@@ -1633,11 +1642,18 @@ mod tests {
             std::time::Duration::ZERO,
         );
         for alone in [PathArms::One(LEFT), PathArms::One(RIGHT)] {
-            let judged = judge_path(&plan, alone, &guard, &mut checker, &NO_STOP);
+            let judged = judge_path(&plan, alone, &guard, &mut checker, &NO_STOP, Instant::now());
             assert!(judged.is_ok(), "{alone:?} alone stays clear: {judged:?}");
         }
-        let judged = judge_path(&plan, PathArms::Both, &guard, &mut checker, &NO_STOP)
-            .expect_err("the hands meet on the path");
+        let judged = judge_path(
+            &plan,
+            PathArms::Both,
+            &guard,
+            &mut checker,
+            &NO_STOP,
+            Instant::now(),
+        )
+        .expect_err("the hands meet on the path");
         let PathFailure::Unreachable(message) = judged else {
             panic!("the path is judged unreachable: {judged:?}");
         };
@@ -2404,7 +2420,14 @@ max={} us | over budget {over}/{}",
                 .last()
                 .expect("a leg runs within the ceiling");
             let plan = plan_of(legs);
-            let judged = judge_path(&plan, PathArms::Both, &guard, &mut checker, &NO_STOP);
+            let judged = judge_path(
+                &plan,
+                PathArms::Both,
+                &guard,
+                &mut checker,
+                &NO_STOP,
+                Instant::now(),
+            );
             assert!(judged.is_ok(), "the path runs whole: {judged:?}");
             println!(
                 "TIMING judge_path: {legs} legs of both arms, {:.1} s at the launcher's limits",
@@ -2415,7 +2438,15 @@ max={} us | over budget {over}/{}",
                 5,
                 Box::new(move || {
                     std::hint::black_box(
-                        judge_path(&plan, PathArms::Both, &guard, &mut checker, &NO_STOP).is_ok(),
+                        judge_path(
+                            &plan,
+                            PathArms::Both,
+                            &guard,
+                            &mut checker,
+                            &NO_STOP,
+                            Instant::now(),
+                        )
+                        .is_ok(),
                     );
                 }),
             );

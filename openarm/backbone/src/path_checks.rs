@@ -92,21 +92,29 @@ impl JudgmentState {
 }
 
 impl Judging {
-    /// The judgment of `judgment` against `guard` by `checker` on a blocking
-    /// thread, which a raised `stop` ends at its next measured probe: it
-    /// comes to a later tick.
+    /// The judgment of `judgment` at `now` against `guard` by `checker` on a
+    /// blocking thread, which a raised `stop` ends at its next measured probe:
+    /// it comes to a later tick.
     fn spawned(
         checker: &Arc<Mutex<dyn PathGuard>>,
         judgment: PathJudgment,
         guard: GuardAt,
         stop: Arc<AtomicBool>,
+        now: Instant,
     ) -> Self {
         let (answer, verdict) = oneshot::channel();
         let checker = checker.clone();
         let (plan, arms, stopped) = (judgment.plan.clone(), judgment.arms, stop.clone());
         tokio::task::spawn_blocking(move || {
             let mut checker = checker.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = answer.send(judge_path(&plan, arms, &guard, &mut *checker, &stopped));
+            let _ = answer.send(judge_path(
+                &plan,
+                arms,
+                &guard,
+                &mut *checker,
+                &stopped,
+                now,
+            ));
         });
         Self {
             judgment,
@@ -155,7 +163,7 @@ impl Judging {
                 stop,
                 state,
             }),
-            Resumed::JudgeAgain(again) => Some(Self::spawned(checker, *again, guard, stop)),
+            Resumed::JudgeAgain(again) => Some(Self::spawned(checker, *again, guard, stop, now)),
         }
     }
 }
@@ -179,12 +187,12 @@ impl PathChecks {
         }
     }
 
-    /// Judge the path of `judgment` against `guard` on a blocking thread,
-    /// and return at once: the judgment comes to a later tick.
-    pub fn judge(&mut self, judgment: PathJudgment, guard: GuardAt) {
+    /// Judge the path of `judgment` at `now` against `guard` on a blocking
+    /// thread, and return at once: the judgment comes to a later tick.
+    pub fn judge(&mut self, judgment: PathJudgment, guard: GuardAt, now: Instant) {
         let stop = Arc::new(AtomicBool::new(false));
         self.judging
-            .push(Judging::spawned(&self.checker, judgment, guard, stop));
+            .push(Judging::spawned(&self.checker, judgment, guard, stop, now));
     }
 
     /// Resume the shares of each path being judged at `now`, the arms

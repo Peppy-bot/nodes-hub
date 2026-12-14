@@ -838,11 +838,11 @@ pub fn start_path(
     })
 }
 
-/// Judge the path `plan` times for `arms` against `guard`, before any arm moves
-/// along it: `rejected` when the joint velocity and acceleration caps cannot
-/// run it within [`MAX_MOVE_DURATION_S`] ([`check_move_time`]), and
-/// `unreachable` when `checker` finds that the guard would hold an arm short of
-/// it, both from the path's start. The coordinator runs it beside the
+/// Judge the path `plan` times from `now` for `arms` against `guard`, before
+/// any arm moves along it: `rejected` when the joint velocity and acceleration
+/// caps cannot run it within [`MAX_MOVE_DURATION_S`] ([`check_move_time`]),
+/// and `unreachable` when `checker` finds that the guard would hold an arm
+/// short of it, both from the path's start. The coordinator runs it beside the
 /// loop, so it takes as long as the path is long and the loop ticks on, and
 /// raises `stop` once the path's goal ends: a judgment that finds `stop`
 /// raised when it begins times nothing, and the check ends at its next
@@ -853,11 +853,12 @@ pub fn judge_path(
     guard: &GuardAt,
     checker: &mut dyn PathGuard,
     stop: &AtomicBool,
+    now: Instant,
 ) -> Result<(), PathFailure> {
     if stop.load(Ordering::Acquire) {
         return Err(PathFailure::Unreachable(PathBlocked::Stopped.to_string()));
     }
-    let traj = plan.trajectory(Instant::now());
+    let traj = plan.trajectory(now);
     check_move_time(&traj, "path", "split it into paths of fewer waypoints")?;
     checker
         .check(arms, guard, traj.path(), stop)
@@ -1219,7 +1220,14 @@ mod tests {
         let measured = measured_at_setpoints(planners);
         let guard = test_guard(planners);
         let judgment = start_path(planners, goal, &measured)?;
-        let verdict = judge_path(&judgment.plan, judgment.arms, &guard, checker, &NO_STOP);
+        let verdict = judge_path(
+            &judgment.plan,
+            judgment.arms,
+            &guard,
+            checker,
+            &NO_STOP,
+            Instant::now(),
+        );
         let resumed = resume_judged_path(planners, &judgment, &verdict, &measured, now);
         assert!(matches!(resumed, Resumed::Done), "the path starts or ends");
         verdict
@@ -1328,6 +1336,7 @@ mod tests {
             &test_guard(&planners),
             &mut OpenGuard,
             &NO_STOP,
+            Instant::now(),
         );
         (planners, judgment, verdict, done_rx)
     }
@@ -1375,6 +1384,7 @@ mod tests {
                 &test_guard(&planners),
                 &mut OpenGuard,
                 &NO_STOP,
+                Instant::now(),
             );
             let judged_at = t0 + plan_config().cycle_period;
             let resumed =
@@ -1494,6 +1504,7 @@ mod tests {
             &test_guard(&planners),
             &mut OpenGuard,
             &NO_STOP,
+            Instant::now(),
         );
         (planners, judgment, verdict)
     }
@@ -1596,6 +1607,7 @@ mod tests {
             &test_guard(&planners),
             &mut OpenGuard,
             &NO_STOP,
+            Instant::now(),
         );
         let mut moved = BOTH_HELD[LEFT];
         moved[1] -= 0.006;
@@ -1637,7 +1649,14 @@ mod tests {
         let mut judged = 0;
         loop {
             let guard = test_guard(planners);
-            let verdict = judge_path(&judgment.plan, judgment.arms, &guard, checker, &NO_STOP);
+            let verdict = judge_path(
+                &judgment.plan,
+                judgment.arms,
+                &guard,
+                checker,
+                &NO_STOP,
+                Instant::now(),
+            );
             judged += 1;
             match resume_judged_path(planners, &judgment, &verdict, measured, now) {
                 Resumed::JudgeAgain(again) => judgment = *again,
@@ -1766,6 +1785,7 @@ mod tests {
                     &test_guard(&planners),
                     &mut OpenGuard,
                     &NO_STOP,
+                    Instant::now(),
                 );
             }
             let resumed = resume_judged_path(&mut planners, &judgment, &verdict, &swung(last), now);
@@ -1837,6 +1857,7 @@ mod tests {
             &test_guard(&planners),
             &mut OpenGuard,
             &NO_STOP,
+            Instant::now(),
         );
         assert_eq!(verdict, Ok(()), "the judgment lets the path run");
         let behind = left_measuring(swung(-0.9)[LEFT]);
@@ -2197,6 +2218,7 @@ mod tests {
             &test_guard(&planners),
             &mut Refusing,
             &NO_STOP,
+            Instant::now(),
         )
         .expect_err("past 60 s");
         let PathFailure::Failed(judged) = judged else {
@@ -2234,6 +2256,7 @@ mod tests {
             &test_guard(&planners),
             &mut Refusing,
             &AtomicBool::new(true),
+            Instant::now(),
         );
         assert_eq!(
             judged,
@@ -2305,6 +2328,7 @@ mod tests {
             &guard,
             &mut OpenGuard,
             &NO_STOP,
+            Instant::now(),
         );
         let held = measured_at_setpoints(&planners);
         let resumed = resume_judged_path(&mut planners, &judgment, &verdict, &held, judged_at);
@@ -2347,6 +2371,7 @@ mod tests {
             &guard,
             &mut OpenGuard,
             &NO_STOP,
+            Instant::now(),
         );
         let held = measured_at_setpoints(&planners);
         let resumed = resume_judged_path(&mut planners, &judgment, &verdict, &held, t0);
@@ -2812,6 +2837,7 @@ mod tests {
             &test_guard(&planners),
             &mut Refusing,
             &NO_STOP,
+            Instant::now(),
         );
         let resumed = resume_judged_path(&mut planners, &judgment, &verdict, &measured, ended_at);
         assert!(matches!(resumed, Resumed::Done), "the refused path ends");
