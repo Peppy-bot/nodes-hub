@@ -172,6 +172,8 @@
         { link_id: "limb_state", name: "limb_states" },
         { link_id: "transforms", name: "transforms" },
         { link_id: "transforms", name: "static_transforms" },
+        // The announcement of each robot stop that the node takes.
+        { link_id: "robot_stop", name: "stops" },
       ],
       consumes: [
         { link_id: "arm", name: "joint_states", refine: { message_format: { positions: { $length: 5 } } } },

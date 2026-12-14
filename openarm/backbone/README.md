@@ -543,28 +543,31 @@ fails with `attempt_failed`.
 
 ### Services of robot_stop and limb_motion
 
-`stop` of `robot_stop`, the robot stop the robot's MCP endpoint calls
-as `robot.stop`, ends every planned move in flight, whoever started it: the
-arm moves through their planners, the gripper moves through their terminal,
-the posture moves through the limbs whose shares are in flight (both
+`stop` of `robot_stop`, the robot stop the robot's MCP endpoint calls as
+`robot.stop`, is announced on robot_stop's `stops` with its reason and the
+instance that sent it as the node takes it, before the coordinator carries it
+out, also when it ends nothing; an announcement that fails is logged and the
+stop runs all the same. It ends every planned move in flight, whoever started
+it: the arm moves through their planners, the gripper moves through their
+terminal, the posture moves through the limbs whose shares are in flight (both
 grippers during the close of `move_to_home`, both arms otherwise), and the
 goals admitted but not started yet. A goal that holds a limb and that the
-coordinator has not taken when the stop comes ends when the coordinator
-takes it: the stop marks the move slot of the limb. This ends a goal on its
-way from its action to the coordinator, and a `move_to_home` goal between
-the end of its close and the moves of its arms. Each goal ends cancelled for
-the reason `stopped: <reason>` (`stopped` for an empty reason), a posture
-goal too. Each arm whose move the stop ends holds where it stands, as after
-a cancel: its command moves to the joints it measures on the stop's tick. An
-arm with no fresh measurement, and an arm whose joint path had not started
-to play, keeps the command it was last governed to, and so does each gripper.
-The answer's `stopped` names each limb whose move in flight or admitted goal
-the stop ended, once each and in ascending byte order, empty when it ended
-none. The stop does not latch: a goal admitted after it runs.
-A leader's streamed setpoints are not stopped.
-A coordinator that does not take and answer the stop within
-`stop_answer_timeout_s` cannot carry it out: the stop then gives an error
-reply with `attempt_failed`, and the coordinator runs it once it takes it.
+coordinator has not taken when the stop comes ends when the coordinator takes
+it: the stop marks the move slot of the limb. This ends a goal on its way from
+its action to the coordinator, and a `move_to_home` goal between the end of
+its close and the moves of its arms. Each goal ends cancelled for the reason
+`stopped: <reason>` (`stopped` for an empty reason), a posture goal too. Each
+arm whose move the stop ends holds where it stands, as after a cancel: its
+command moves to the joints it measures on the stop's tick. An arm with no
+fresh measurement, and an arm whose joint path had not started to play, keeps
+the command it was last governed to, and so does each gripper. The answer's
+`stopped` names each limb whose move in flight or admitted goal the stop
+ended, once each and in ascending byte order, empty when it ended none. The
+stop does not latch: a goal admitted after it runs. A leader's streamed
+setpoints are not stopped. A coordinator that does not take and answer the
+stop within `stop_answer_timeout_s` cannot carry it out: the stop then gives
+an error reply with `attempt_failed`, and the coordinator runs it once it
+takes it.
 
 `check_arm_move` takes the target and the duration of a
 `move_arm` goal, places the target as the goal's is placed, and answers whether

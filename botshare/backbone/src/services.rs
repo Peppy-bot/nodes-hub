@@ -1,6 +1,7 @@
 //! The services the base answers: what the base is (describe_base), from the
 //! parameters and the robot's model, and the robot stop of robot_stop, which
-//! the control loop carries out.
+//! the node announces on robot_stop's `stops` and the control loop carries
+//! out.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,8 +10,10 @@ use control_core::asking::ask_loop;
 use control_core::serving;
 use control_core::sync::wait_for;
 use peppygen::NodeRunner;
+use peppygen::emitted_topics::robot_stop::stops;
 use peppygen::exposed_services::base_state::describe_base;
 use peppygen::exposed_services::robot_stop::stop;
+use peppylib::TopicPublisher;
 use peppylib::runtime::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
@@ -87,21 +90,42 @@ fn stop_moves(
     .inspect_err(|reason| error!("stop: {reason}"))
 }
 
-/// Serve robot_stop's `stop` until `token` cancels: [`stop_moves`] within
-/// `answer_timeout`, answered with the parts it stopped, or an error reply
-/// with `attempt_failed`.
+/// Announce the stop that `request` asks for on robot_stop's `stops`, with
+/// the instance that sent it, before the control loop carries it out: a node
+/// that runs a sequence of moves for a goal of its own sees a stop that comes
+/// while none of its moves is in flight. An announcement that fails is
+/// logged, and the stop runs all the same.
+fn announce_stop(announcements: &TopicPublisher, request: &stop::Request) {
+    let announcement = stops::build_message(
+        request.data.reason.clone(),
+        request.core_node.clone(),
+        request.instance_id.clone(),
+    )
+    .and_then(|message| wait_for(announcements.publish(message)));
+    if let Err(e) = announcement {
+        error!("stops: the stop of {} goes unannounced: {e}", request.instance_id);
+    }
+}
+
+/// Serve robot_stop's `stop` until `token` cancels: [`announce_stop`], then
+/// [`stop_moves`] within `answer_timeout`, answered with the parts it
+/// stopped, or an error reply with `attempt_failed`. A publisher of `stops`
+/// that cannot be declared ends the task with its error.
 pub async fn run_robot_stop(
     runner: Arc<NodeRunner>,
     token: CancellationToken,
     events: mpsc::Sender<Event>,
     answer_timeout: Duration,
-) {
+) -> peppygen::Result<()> {
+    let announcements = stops::declare_publisher(&runner).await?;
     serving::serve("robot_stop", token.cancelled(), || {
         stop::handle_requests(&runner, |request| {
+            announce_stop(&announcements, &request);
             stop_moves(&events, request.data.reason, answer_timeout)
                 .map(stop::Response::new)
                 .map_err(|reason| stop::Failure::new(stop::FailureKind::AttemptFailed, reason))
         })
     })
     .await;
+    Ok(())
 }

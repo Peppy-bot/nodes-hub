@@ -23,6 +23,7 @@ use control_core::sync::lock_ignoring_poison;
 use control_core::test_support::fleet::ScriptedFleet;
 use frame_tree::Stamp;
 use frame_tree::arithmetic::quaternion_of_yaw;
+use peppygen::fixtures::emitted_topics::robot_stop::stops;
 use peppygen::fixtures::emitted_topics::transforms::transforms;
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::robot_stop::stop;
@@ -725,6 +726,15 @@ impl Rig {
         .await
         .expect("robot_stop's stop answers")
         .stopped
+    }
+
+    /// The next announcement of a robot stop on robot_stop's `stops`.
+    pub async fn next_stop_announcement(&mut self) -> stops::Message {
+        tokio::time::timeout(ANSWER_BUDGET, self.harness.emitted.robot_stop_stops.next())
+            .await
+            .expect("the stop is announced")
+            .expect("stops reads")
+            .expect("stops subscription open")
     }
 
     /// Publish the fixed joints of [`MODEL`]'s URDF on the robot's tree as the
