@@ -19,7 +19,7 @@ use peppygen::fixtures::exposed_services::room_map::{
 };
 
 mod common;
-use common::{Rig, WIRE, mount_answer};
+use common::{Rig, WIRE};
 
 /// A keepout zone `name` over `corners` in `frame`.
 fn keepout_in(name: &str, frame: &str, corners: &[[f64; 3]]) -> items::AddZonesKeepoutZonesItem {
@@ -531,12 +531,7 @@ async fn get_map_gives_the_cells_of_a_saved_maps_grid() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_map_being_built_holds_no_zone() {
     let rig = Rig::start("zones_building", "measured", "").await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.start_mapping_unread("draft")
         .await
         .expect("mapping starts");
