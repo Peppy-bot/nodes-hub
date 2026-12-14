@@ -283,7 +283,7 @@ impl MappedLap {
 fn enqueue_mount(rig: &Rig, drive: &Recording) {
     let [x, y, z, yaw] = drive.mount;
     let (sin, cos) = (yaw / 2.0).sin_cos();
-    rig.enqueue_lookup([x, y, z], [0.0, 0.0, sin, cos]);
+    rig.enqueue_lookup(rig.lookup_answer([x, y, z], [0.0, 0.0, sin, cos]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

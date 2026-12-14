@@ -323,7 +323,7 @@ impl Members {
             Mount::Unresolved => {
                 Some("the lidar mount lookup is in progress. Wait for it to finish".to_string())
             }
-            Mount::Failing(why) => Some(format!(
+            Mount::Failing { why, .. } => Some(format!(
                 "the lidar's place on the base is unknown: {why}; check that robot_initializer \
                  publishes the model's static_transforms"
             )),

@@ -244,15 +244,22 @@ async fn fixed_to_the_base(
             }
         },
         Err(error) => {
-            failing(inputs, format!("describe_sensors did not answer: {error}"));
+            failing(
+                inputs,
+                frame,
+                format!("describe_sensors did not answer: {error}"),
+            );
             false
         }
     }
 }
 
 /// The mount of the lidar failing, for `why`, which the log gives.
-fn failing(inputs: &Inputs, why: String) {
-    *lock_ignoring_poison(&inputs.mount) = Mount::Failing(why.clone());
+fn failing(inputs: &Inputs, frame: &str, why: String) {
+    *lock_ignoring_poison(&inputs.mount) = Mount::Failing {
+        frame: frame.to_string(),
+        why: why.clone(),
+    };
     warn!("the lidar's place on the base: {why}");
 }
 
@@ -286,11 +293,13 @@ async fn place_lidar(runner: &Arc<NodeRunner>, inputs: &Arc<Inputs>, frame: &str
             }
             Err(error) => failing(
                 inputs,
+                frame,
                 format!("the lookup of {frame} gave no transform: {error}"),
             ),
         },
         Err(error) => failing(
             inputs,
+            frame,
             format!(
                 "the lookup of {frame} in {BASE_FRAME} failed: {}",
                 lookup_transform::Failure::of(&error)

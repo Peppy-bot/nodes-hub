@@ -39,8 +39,8 @@ pub enum FactsRead {
 pub enum Mount {
     /// No placement result for the current frame. The first scan starts the lookup.
     Unresolved,
-    /// The lookup of the frame in base_footprint failed; the text names its failure.
-    Failing(String),
+    /// The latest failed placement of this frame, including while the next lookup runs.
+    Failing { frame: String, why: String },
     Placed {
         frame: String,
         base_from_lidar: Transform,
@@ -48,14 +48,17 @@ pub enum Mount {
 }
 
 impl Mount {
-    /// A scan reuses a placement only for its own frame. While a new lookup runs,
-    /// neither a previous failure nor a different frame's placement describes it.
+    /// A scan of the same frame reuses its placement or keeps its failure visible
+    /// while looking it up again. A different frame has no result yet.
     pub fn begin_lookup(&mut self, frame: &str) -> bool {
-        if matches!(self, Self::Placed { frame: placed, .. } if placed == frame) {
-            return false;
+        match self {
+            Self::Placed { frame: placed, .. } if placed == frame => false,
+            Self::Failing { frame: failed, .. } if failed == frame => true,
+            _ => {
+                *self = Self::Unresolved;
+                true
+            }
         }
-        *self = Self::Unresolved;
-        true
     }
 }
 
@@ -150,8 +153,13 @@ mod tests {
         assert!(mount.begin_lookup("other"));
         assert!(matches!(mount, Mount::Unresolved));
 
-        let mut mount = Mount::Failing("unknown_frame".into());
+        let mut mount = Mount::Failing {
+            frame: "lidar".into(),
+            why: "unknown_frame".into(),
+        };
         assert!(mount.begin_lookup("lidar"));
+        assert!(matches!(&mount, Mount::Failing { why, .. } if why == "unknown_frame"));
+        assert!(mount.begin_lookup("other"));
         assert!(matches!(mount, Mount::Unresolved));
     }
 

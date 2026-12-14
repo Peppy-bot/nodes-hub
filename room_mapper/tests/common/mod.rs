@@ -205,24 +205,36 @@ pub struct Rig {
 
 impl Rig {
     /// The transform of this rig's lidar in base_footprint.
-    pub fn enqueue_lookup(&self, position: [f64; 3], orientation: [f64; 4]) {
+    pub fn lookup_answer(
+        &self,
+        position: [f64; 3],
+        orientation: [f64; 4],
+    ) -> lookup_transform::ResponseData {
+        lookup_transform::ResponseData {
+            frame: "base_footprint".into(),
+            child_frame: lidar_frame(&self.harness),
+            timestamp: None,
+            position,
+            orientation,
+        }
+    }
+
+    /// The drawn room's lidar stands level, 0.3 m above base_footprint.
+    pub fn mount_answer(&self) -> lookup_transform::ResponseData {
+        self.lookup_answer([0.0, 0.0, 0.3], [0.0, 0.0, 0.0, 1.0])
+    }
+
+    pub fn enqueue_lookup(&self, answer: lookup_transform::ResponseData) {
         self.mocks
             .deps
             .transform_lookup
             .lookup_transform
-            .enqueue_response(lookup_transform::ResponseData {
-                frame: "base_footprint".into(),
-                child_frame: lidar_frame(&self.harness),
-                timestamp: None,
-                position,
-                orientation,
-            })
+            .enqueue_response(answer)
             .expect("a lookup answer");
     }
 
-    /// The drawn room's lidar stands level, 0.3 m above base_footprint.
     pub fn enqueue_mount(&self) {
-        self.enqueue_lookup([0.0, 0.0, 0.3], [0.0, 0.0, 0.0, 1.0]);
+        self.enqueue_lookup(self.mount_answer());
     }
 
     /// A rig whose base has mapped the room's loop as `lab` and loaded it, its base where

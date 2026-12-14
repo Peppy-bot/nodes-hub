@@ -99,8 +99,8 @@ async fn a_base_whose_odometry_is_commanded_maps_nothing() {
     );
 }
 
-/// The first scan's lookup, held by the test until it answers.
-async fn first_lookup(rig: &Rig) -> (lookup_transform::Request, lookup_transform::Responder) {
+/// The next scan's lookup, held by the test until it answers.
+async fn next_lookup(rig: &Rig) -> (lookup_transform::Request, lookup_transform::Responder) {
     rig.scan().await;
     rig.mocks
         .deps
@@ -129,7 +129,7 @@ async fn lidar_refusal(rig: &Rig) -> start_mapping::Failure {
 async fn start_mapping_reports_the_pending_lidar_lookup() {
     let rig = Rig::start("pending_lookup", "measured", "").await;
     // The request proves the scan named its frame. Keep the answer until the refusal.
-    let (_, pending) = first_lookup(&rig).await;
+    let (_, pending) = next_lookup(&rig).await;
     let failure = lidar_refusal(&rig).await;
     assert!(
         failure
@@ -143,7 +143,7 @@ async fn start_mapping_reports_the_pending_lidar_lookup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn start_mapping_is_refused_until_the_lidars_place_is_known() {
     let rig = Rig::start("lookup", "measured", "").await;
-    let (request, first) = first_lookup(&rig).await;
+    let (request, first) = next_lookup(&rig).await;
     // Sending the reply does not mean the listener has stored it. Stop the listener
     // at its warning so start_mapping sees exactly the state it reports there.
     let warning = format!(
@@ -162,8 +162,15 @@ async fn start_mapping_is_refused_until_the_lidars_place_is_known() {
     let failure = lidar_refusal(&rig).await;
     drop(hold);
     assert!(failure.message.contains("unknown_frame"), "{failure:?}");
-    rig.enqueue_mount();
-    rig.start_mapping("lab")
+
+    // The next scan asks again. Its pending lookup still has the first failure to report.
+    let (_, second) = next_lookup(&rig).await;
+    assert_eq!(lidar_refusal(&rig).await.message, failure.message);
+    second
+        .respond(rig.mount_answer())
+        .await
+        .expect("the lookup is answered");
+    rig.start_mapping_when_placed("lab")
         .await
         .expect("mapping starts once the lookup answers");
 }
