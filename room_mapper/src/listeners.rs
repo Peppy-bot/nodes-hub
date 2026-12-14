@@ -188,14 +188,11 @@ pub async fn follow_lidar(
     let mut fixed: Option<String> = None;
     while let Some((_, scan)) = scans.next().await? {
         let arrival = inputs.scan_arrives();
+        let frame = scan.header.frame.clone();
+        let lookup = lock_ignoring_poison(&inputs.mount).begin_lookup(&frame);
         *lock_ignoring_poison(&inputs.scan_arrived_ns) =
             Some(inputs.arrival_of(ns_of(scan.header.timestamp)));
-        let frame = scan.header.frame.clone();
-        let placed = matches!(
-            &*lock_ignoring_poison(&inputs.mount),
-            Mount::Placed { frame: placed, .. } if *placed == frame
-        );
-        if !placed {
+        if lookup {
             if fixed.as_ref() != Some(&frame) {
                 if !fixed_to_the_base(&runner, &inputs, &lidar, &frame, &fault).await {
                     continue;
@@ -255,8 +252,8 @@ async fn fixed_to_the_base(
 
 /// The mount of the lidar failing, for `why`, which the log gives.
 fn failing(inputs: &Inputs, why: String) {
+    *lock_ignoring_poison(&inputs.mount) = Mount::Failing(why.clone());
     warn!("the lidar's place on the base: {why}");
-    *lock_ignoring_poison(&inputs.mount) = Mount::Failing(why);
 }
 
 /// Looks the lidar's frame up in base_footprint on transform_lookup; a lookup that fails
@@ -281,11 +278,11 @@ async fn place_lidar(runner: &Arc<NodeRunner>, inputs: &Arc<Inputs>, frame: &str
             .map(Pose::transform)
         {
             Ok(base_from_lidar) => {
-                info!("the lidar {frame} stands on the base");
                 *lock_ignoring_poison(&inputs.mount) = Mount::Placed {
                     frame: frame.to_string(),
                     base_from_lidar,
                 };
+                info!("the lidar {frame} stands on the base");
             }
             Err(error) => failing(
                 inputs,

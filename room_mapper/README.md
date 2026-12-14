@@ -39,9 +39,10 @@ wrote for the instance its `lidar` link binds, or that instance's id outside a c
 instance id that names no lidar of the node's copy fails the node's start. At the first scan
 of a frame, `describe_sensors` must name the lidar a `lidar_2d` sensor whose `carried_by` is
 empty, of that frame, or the node stops naming the lidar; then `lookup_transform` places the
-frame in `base_footprint`, asked again at each scan until it answers. Until it answers, the
-node takes no scan, logs each failed lookup with its failure kind, and the members that need
-scans answer `resource_unavailable` naming that failure. A scan or a `base_states` counts as
+frame in `base_footprint`, asked again at each scan until it succeeds. Until then, the
+node takes no scan. While the lookup runs, `start_mapping` answers `resource_unavailable`
+and says the lookup is in progress. If it fails, the node records the failure before
+logging it and the refusal names the failure kind. A scan or a `base_states` counts as
 arrived no earlier than its timestamp, as a simulation's clock reaches the node on a topic
 of its own, behind the messages stamped on it.
 

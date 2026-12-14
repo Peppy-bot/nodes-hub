@@ -101,12 +101,7 @@ async fn a_match_past_the_matching_limits_names_its_deviations_and_the_limits() 
             parameters.matching_limits.orientation_std_rad = 1e-6;
         })
         .await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(common::mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.measure_base().await;
     load_map::poll(
         &rig.harness,
@@ -443,12 +438,7 @@ async fn a_node_whose_timeouts_lie_past_its_clocks_range_loads_a_map_and_matches
             parameters.mapping.map_update_interval = 1e12;
         })
         .await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(common::mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.measure_base().await;
     load_map::poll(
         &rig.harness,

@@ -92,7 +92,9 @@ impl Members {
         room.refuse_waiting()?;
         refuse_commanded(&facts)?;
         let now = self.odometry_now()?;
-        self.lidar_heard()?;
+        if let Some(why) = self.lidar_unavailable() {
+            return Err(Refusal::ResourceUnavailable(why));
+        }
         room.start_mapping(name, now);
         self.hand_over_grid(&room, GridChange::Grid);
         Ok(())
@@ -217,7 +219,8 @@ impl Members {
                 "no lidar scan in the base's odometry arrived within the source timeout ({} s): \
                  {}",
                 self.source_timeout.as_secs_f64(),
-                self.lidar_state()
+                self.lidar_unavailable()
+                    .unwrap_or_else(|| "the lidar's scans reach the room".to_string())
             ))),
         }
     }
@@ -302,41 +305,28 @@ impl Members {
         })
     }
 
-    /// Refuses with resource_unavailable while the lidar is silent or its place on the base
-    /// is unknown.
-    fn lidar_heard(&self) -> Result<(), Refusal> {
-        let heard = self
+    /// A single read of the mount decides both availability and the reason for refusal.
+    fn lidar_unavailable(&self) -> Option<String> {
+        if self
             .inputs
             .since_scan()
-            .is_some_and(|since| since <= self.source_timeout_ns());
-        let placed = matches!(
-            *lock_ignoring_poison(&self.inputs.mount),
-            Mount::Placed { .. }
-        );
-        if heard && placed {
-            return Ok(());
-        }
-        Err(Refusal::ResourceUnavailable(self.lidar_state()))
-    }
-
-    /// Why the lidar's scans do not reach the room, in words.
-    fn lidar_state(&self) -> String {
-        let silent = self
-            .inputs
-            .since_scan()
-            .is_none_or(|since| since > self.source_timeout_ns());
-        match &*lock_ignoring_poison(&self.inputs.mount) {
-            _ if silent => format!(
+            .is_none_or(|since| since > self.source_timeout_ns())
+        {
+            return Some(format!(
                 "the lidar is silent: no scan arrived within the source timeout ({} s); check \
                  the lidar's node",
                 self.source_timeout.as_secs_f64()
-            ),
-            Mount::Unknown => "no scan of the lidar has named its frame yet".to_string(),
-            Mount::Failing(why) => format!(
+            ));
+        }
+        match &*lock_ignoring_poison(&self.inputs.mount) {
+            Mount::Placed { .. } => None,
+            Mount::Unresolved => {
+                Some("the lidar mount lookup is in progress. Wait for it to finish".to_string())
+            }
+            Mount::Failing(why) => Some(format!(
                 "the lidar's place on the base is unknown: {why}; check that robot_initializer \
                  publishes the model's static_transforms"
-            ),
-            Mount::Placed { .. } => "the lidar's scans reach the room".to_string(),
+            )),
         }
     }
 }

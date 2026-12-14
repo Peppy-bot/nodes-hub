@@ -8,24 +8,19 @@
 //! a lidar that a part carries stops the node; and describe_base is asked again until it
 //! answers.
 
-use peppygen::consumed_services::transform_lookup::lookup_transform;
 use peppygen::fixtures::emitted_topics::room_map::{map_grids, map_poses};
 use peppygen::fixtures::exposed_services::room_map::{
     finish_mapping, get_map_state, list_maps, load_map, remove_map, start_mapping,
 };
+use peppygen::mock::deps::transform_lookup::lookup_transform;
 
 mod common;
-use common::{HANG, LOOP_SCANS, Rig, WIRE, at, distance_to_walls, first_after, mount_answer};
+use common::{HANG, LOOP_SCANS, Rig, WIRE, at, distance_to_walls, first_after};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_room_mapped_while_the_base_drives_is_saved_listed_and_loaded() {
     let rig = Rig::start("round_trip", "measured", "").await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.start_mapping("lab").await.expect("mapping starts");
     let mapping = get_map_state::poll(&rig.harness, WIRE)
         .await
@@ -68,12 +63,7 @@ async fn a_room_mapped_while_the_base_drives_is_saved_listed_and_loaded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn start_mapping_refuses_in_room_maps_order() {
     let rig = Rig::start("refusals", "measured", "").await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     let kind = |result: Result<(), start_mapping::Failure>| result.expect_err("a refusal").kind;
     assert_eq!(
         kind(rig.start_mapping("Lab").await),
@@ -100,12 +90,7 @@ async fn start_mapping_refuses_in_room_maps_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_base_whose_odometry_is_commanded_maps_nothing() {
     let rig = Rig::start("commanded", "commanded", "").await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     let refused = rig.start_mapping("lab").await.expect_err("a refusal");
     assert_eq!(refused.kind, start_mapping::FailureKind::PreconditionFailed);
     assert!(
@@ -114,47 +99,70 @@ async fn a_base_whose_odometry_is_commanded_maps_nothing() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn start_mapping_is_refused_until_the_lidars_place_is_known() {
-    let rig = Rig::start("lookup", "measured", "").await;
+/// The first scan's lookup, held by the test until it answers.
+async fn first_lookup(rig: &Rig) -> (lookup_transform::Request, lookup_transform::Responder) {
     rig.scan().await;
-    let (_, first) = rig
-        .mocks
+    rig.mocks
         .deps
         .transform_lookup
         .lookup_transform
         .next_request(WIRE)
         .await
-        .expect("a lookup of the lidar's frame");
-    first
-        .respond_failure(
-            lookup_transform::FailureKind::UnknownFrame,
-            "no transform names lidar_frame",
-        )
-        .await
-        .expect("the failure is answered");
+        .expect("a lookup of the lidar's frame")
+}
+
+/// A single start_mapping call while the lidar's place is unknown.
+async fn lidar_refusal(rig: &Rig) -> start_mapping::Failure {
     rig.measure_base().await;
-    let refused = start_mapping::poll(
-        &rig.harness,
-        &start_mapping::RequestData {
-            map_name: "lab".into(),
-        },
-        WIRE,
-    )
-    .await
-    .expect_err("the lidar's place is unknown");
-    let failure = start_mapping::Failure::of(&refused).expect("an error reply");
+    let failure = rig
+        .request_start_mapping("lab")
+        .await
+        .expect_err("the lidar's place is unknown");
     assert_eq!(
         failure.kind,
         start_mapping::FailureKind::ResourceUnavailable
     );
+    failure
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_mapping_reports_the_pending_lidar_lookup() {
+    let rig = Rig::start("pending_lookup", "measured", "").await;
+    // The request proves the scan named its frame. Keep the answer until the refusal.
+    let (_, pending) = first_lookup(&rig).await;
+    let failure = lidar_refusal(&rig).await;
+    assert!(
+        failure
+            .message
+            .contains("lidar mount lookup is in progress"),
+        "{failure:?}"
+    );
+    drop(pending);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_mapping_is_refused_until_the_lidars_place_is_known() {
+    let rig = Rig::start("lookup", "measured", "").await;
+    let (request, first) = first_lookup(&rig).await;
+    // Sending the reply does not mean the listener has stored it. Stop the listener
+    // at its warning so start_mapping sees exactly the state it reports there.
+    let warning = format!(
+        "the lidar's place on the base: the lookup of {} in base_footprint failed",
+        request.source_frame
+    );
+    let hold = common::pause_at_log(&warning);
+    first
+        .respond_failure(
+            lookup_transform::FailureKind::UnknownFrame,
+            format!("no transform names {}", request.source_frame),
+        )
+        .await
+        .expect("the failure is answered");
+    common::logged(&warning).await;
+    let failure = lidar_refusal(&rig).await;
+    drop(hold);
     assert!(failure.message.contains("unknown_frame"), "{failure:?}");
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.start_mapping("lab")
         .await
         .expect("mapping starts once the lookup answers");
@@ -304,12 +312,7 @@ async fn map_grids_carries_the_loaded_maps_grid() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ray_that_ends_on_the_bases_own_body_marks_nothing() {
     let mut rig = Rig::start("own_body", "measured", "").await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     // A pole on the base, behind the lidar, ends the rays behind the base at 0.2 m.
     rig.own_body.set(Some([2.6, 3.1]));
     rig.start_mapping("lab").await.expect("mapping starts");
@@ -397,12 +400,7 @@ async fn tick_a_grid_period(rig: &Rig) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_maps_grid_has_no_cell_until_its_first_scan() {
     let mut rig = Rig::start("first_grid", "measured", "").await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.start_mapping("lab").await.expect("mapping starts");
     let started = next_grid(&mut rig).await;
     assert_eq!(
@@ -450,12 +448,7 @@ async fn load_lab(rig: &mut Rig) -> std::time::SystemTime {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn map_grids_carries_when_its_map_was_loaded() {
     let mut rig = Rig::start("load_stamps", "measured", "").await;
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.start_mapping("lab").await.expect("mapping starts");
     let started = next_grid(&mut rig).await.map_load_timestamp;
     rig.scan().await;
@@ -520,11 +513,6 @@ async fn describe_base_is_asked_again_until_it_answers() {
         .respond(common::base_answer("measured"))
         .await
         .expect("the answer goes out");
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(mount_answer())
-        .expect("a lookup answer");
+    rig.enqueue_mount();
     rig.start_mapping("lab").await.expect("mapping starts");
 }

@@ -11,12 +11,12 @@ use control_core::planar_pose::PlanarPose;
 use peppygen::exposed_services::room_map::set_initial_pose::SetInitialPoseTarget;
 use peppygen::fixtures::emitted_topics::room_map::map_poses;
 use peppygen::fixtures::exposed_services::room_map::{
-    finish_mapping, get_map_state, load_map, set_initial_pose, start_mapping,
+    finish_mapping, get_map_state, load_map, set_initial_pose,
 };
 use serde_json::Value;
 
 mod common;
-use common::{Fan, HANG, LIDAR_FRAME, NANOS_PER_SECOND, Rig, WIRE, at, first_after};
+use common::{Fan, HANG, NANOS_PER_SECOND, Rig, WIRE, at, first_after};
 
 /// Two laps of Waldo's differential base through two rooms joined by a doorway, around three
 /// crates, with odometry that drifts by its wheels' slip alone: 1873 scans of an 800-ray
@@ -238,22 +238,11 @@ fn farthest_offset(
 /// world from its map frame. The lap's scans make the lidar heard and its place known, after
 /// which mapping starts and takes each scan that arrives after the call.
 async fn map_lap(rig: &Rig, replay: &mut Replay<'_>, [first, end]: [usize; 2]) -> MappedLap {
-    let request = start_mapping::RequestData {
-        map_name: "two_rooms".into(),
-    };
-    let mut mapped_from = first;
-    loop {
-        replay.scan(mapped_from).await;
-        mapped_from += 1;
-        let Err(refused) = start_mapping::poll(&rig.harness, &request, WIRE).await else {
-            break;
-        };
-        let failure = start_mapping::Failure::of(&refused).expect("an error reply");
-        assert!(
-            failure.kind == start_mapping::FailureKind::ResourceUnavailable && mapped_from < end,
-            "{failure:?}"
-        );
-    }
+    replay.scan(first).await;
+    rig.start_mapping_when_placed("two_rooms")
+        .await
+        .expect("mapping starts");
+    let mapped_from = first + 1;
     for index in mapped_from..end {
         replay.scan(index).await;
         mapped(rig, (index - mapped_from + 1) as u32).await;
@@ -294,16 +283,7 @@ impl MappedLap {
 fn enqueue_mount(rig: &Rig, drive: &Recording) {
     let [x, y, z, yaw] = drive.mount;
     let (sin, cos) = (yaw / 2.0).sin_cos();
-    rig.mocks
-        .deps
-        .transform_lookup
-        .lookup_transform
-        .enqueue_response(common::lookup_answer(
-            LIDAR_FRAME,
-            [x, y, z],
-            [0.0, 0.0, sin, cos],
-        ))
-        .expect("a lookup answer");
+    rig.enqueue_lookup([x, y, z], [0.0, 0.0, sin, cos]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
