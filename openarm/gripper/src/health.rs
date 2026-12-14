@@ -7,7 +7,7 @@
 //! and faults the same way: mid-grasp, dropping whatever it held.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::latched_log::LatchedLog;
 use control_core::motor_health::{
@@ -24,13 +24,6 @@ use peppylib::runtime::CancellationToken;
 use tracing::error;
 
 use crate::hardware::Gripper;
-
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-pub(crate) fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
 
 /// One round's health report, the instantaneous effort fractions it was
 /// judged from (against the continuous rating and against the peak), and the
@@ -128,7 +121,7 @@ pub async fn run(
         // timestamps are read on. A backward step falls back to the cadence;
         // a paused clock yields dt 0, which the filter takes as no elapsed
         // time.
-        let timestamp = match clock_now() {
+        let timestamp = match peppygen::clock::now() {
             Ok(timestamp) => timestamp,
             Err(e) => {
                 health_warn.failure(e);
@@ -211,8 +204,8 @@ async fn publish_due_alerts(
                 message: alert.message.clone(),
             })
             .collect();
-        let msg = alerts::build_message(clock_now()?, active).map_err(|e| e.to_string())?;
-        publisher.publish(msg).await.map_err(|e| e.to_string())
+        let msg = alerts::build_message(peppygen::clock::now()?, active)?;
+        publisher.publish(msg).await
     }
     .await;
     match result {

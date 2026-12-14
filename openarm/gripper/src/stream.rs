@@ -30,7 +30,6 @@ use tokio::sync::watch;
 use tracing::{error, warn};
 
 use crate::hardware::{Gripper, MaxEffortNm};
-use crate::health::clock_now;
 
 /// The latest streamed setpoint for this gripper: the opening the follow
 /// loop drives toward.
@@ -110,16 +109,15 @@ pub async fn run_state_publisher(
             );
             continue;
         }
-        let peer_result = match clock_now().and_then(|timestamp| {
+        let peer_result = match peppygen::clock::now().and_then(|timestamp| {
             backbone::gripper_states::build_message(
                 timestamp,
                 state.opening,
                 state.effort,
                 state.max_effort,
             )
-            .map_err(|e| e.to_string())
         }) {
-            Ok(msg) => peer_pub.publish(msg).await.map_err(|e| e.to_string()),
+            Ok(msg) => peer_pub.publish(msg).await,
             Err(e) => Err(e),
         };
         match peer_result {
