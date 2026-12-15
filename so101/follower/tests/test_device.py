@@ -18,6 +18,23 @@ def make_loop(hardware, stale_s=0.25):
     return loop
 
 
+def test_the_loop_ticks_once_per_step_of_the_machines_clock_at_the_control_rate(
+    fake_hardware, held_wall_clock
+):
+    loop = make_loop(fake_hardware)
+    loop.start()
+    try:
+        assert held_wall_clock.period_s == pytest.approx(1.0 / 200)
+        wait_for(lambda: held_wall_clock.waits == 1)
+        reads = fake_hardware.position_reads
+        held_wall_clock.release(3)
+        wait_for(lambda: held_wall_clock.waits == 4)
+        assert fake_hardware.position_reads == reads + 3
+    finally:
+        held_wall_clock.let_go()
+        loop.stop()
+
+
 def test_bringup_failure_raises_and_never_reports_ready(fake_hardware):
     fake_hardware.fail_connect = RuntimeError("arm calibration is missing")
     loop = make_loop(fake_hardware)

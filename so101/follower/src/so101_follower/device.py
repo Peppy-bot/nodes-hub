@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from typing import Protocol
 
+import peppygen.clock
 from control_core_py.device import DeviceThread, LatestSlot
 from control_core_py.runtime import Latch, RateMeter
 from so101.device import (
@@ -127,13 +128,19 @@ class LerobotFollower:
 
 
 class DeviceLoop(DeviceThread):
-    """The follower's hardware loop: write fresh targets, read state, and
-    read health decimated off the motion path."""
+    """The follower's hardware loop, one tick per step of the machine's clock
+    at the control rate: write fresh targets, read state, and read health
+    decimated off the motion path."""
 
     stop_warning = "device thread did not stop; torque may still be enabled"
 
     def __init__(self, hardware: FollowerHardware, control_rate_hz: int):
-        super().__init__(hardware, 1.0 / control_rate_hz, thread_name="so101-device")
+        super().__init__(
+            hardware,
+            peppygen.clock.PeppyClock.wall(),
+            1.0 / control_rate_hz,
+            thread_name="so101-device",
+        )
         self._rate = RateMeter("device loop", control_rate_hz)
         # Floored so the actual read rate never lands below HEALTH_RATE_HZ
         # on odd ratios.
