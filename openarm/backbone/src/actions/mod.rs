@@ -24,10 +24,12 @@ use std::time::{Duration, Instant};
 use control_core::halt::HaltState;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::positive_finite::PositiveFinite;
+use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use tokio::sync::mpsc;
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, GRIPPER_BUSY};
+use crate::goal_queue::Cancellable;
 use crate::robot::{ARMS, LIMBS};
 use crate::settle::ContactGap;
 use crate::streams::LeaderActivity;
@@ -146,29 +148,29 @@ fn admit_limb(
         .ok_or_else(|| Failure::new(FailureKind::PreconditionFailed, words.busy))
 }
 
+/// What `work` gives, the cancel of `goal` cancelling `cancelled`, which its
+/// shares watch, while it runs.
+async fn relaying_cancel<T>(
+    goal: &impl Cancellable,
+    cancelled: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> T {
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        output = &mut work => return output,
+        () = goal.cancelled() => cancelled.cancel(),
+    }
+    work.await
+}
+
 /// The ends the shares of a goal report on `ends`, once `pending` have
-/// reported or every share's sender is gone. The goal's cancel,
-/// `cancel_signal`, raises `cancelled`, which the shares poll.
-async fn collect_ends<T>(
-    pending: usize,
-    ends: &mut mpsc::Receiver<T>,
-    cancel_signal: impl Future<Output = ()>,
-    cancelled: &AtomicBool,
-) -> Vec<T> {
-    let mut cancel_signal = std::pin::pin!(cancel_signal);
-    let mut cancel_seen = false;
+/// reported or every share's sender is gone.
+async fn collect_ends<T>(pending: usize, ends: &mut mpsc::Receiver<T>) -> Vec<T> {
     let mut received = Vec::with_capacity(pending);
-    while received.len() < pending {
-        tokio::select! {
-            () = &mut cancel_signal, if !cancel_seen => {
-                cancel_seen = true;
-                cancelled.store(true, Ordering::Release);
-            }
-            end = ends.recv() => match end {
-                Some(end) => received.push(end),
-                None => break,
-            },
-        }
+    while received.len() < pending
+        && let Some(end) = ends.recv().await
+    {
+        received.push(end);
     }
     received
 }

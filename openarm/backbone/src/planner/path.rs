@@ -32,6 +32,7 @@ use control_core::move_slot::SlotRelease;
 use control_core::path_timing::{JointTrajectory, MIN_JOINT_CHANGE_RAD, RoundedPath};
 use control_core::time::ticks_within;
 use control_core::timing::{MotionClock, Pace};
+use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::chain_kinematics::clamp_into;
 use srs_model::{ARM_DOF, JointVec};
@@ -45,6 +46,7 @@ use super::{
 use crate::action_time::WallStart;
 use crate::arm_order::ArmOrder;
 use crate::failure::{Failure, FailureKind, PathFailure, stale_failure};
+use crate::goal_queue::{Cancellable, Cancelled};
 use crate::governor::{GuardAt, PathArms, PathBlocked};
 use crate::robot::{ARMS, DUAL_DOF, LIMBS};
 use crate::settle::{ContactGap, Settle, farthest_outside, joint_shortfall, verdict};
@@ -134,9 +136,10 @@ pub struct PathGoal {
 }
 
 impl PathGoal {
-    /// End the goal before its path starts, cancelled by the robot stop for
-    /// `reason`: each arm reports the joints `measured` gives it, as an arm
-    /// move stopped before it starts does, and its move slot is freed.
+    /// End the goal before its path starts, cancelled for `reason`, the robot
+    /// stop's or the one of its own cancel: each arm reports the joints
+    /// `measured` gives it, as an arm move that ends before it starts does,
+    /// and its move slot is freed.
     pub fn stop(
         self,
         reason: &str,
@@ -309,22 +312,34 @@ impl ShareReport {
 }
 
 /// Where the shares of one joint path report: each share's terminal on
-/// `done_tx`, which holds a report for each arm of the path, the flag the
-/// path's action raises on the goal's cancel, and the flag a share raises
+/// `done_tx`, which holds a report for each arm of the path, the token the
+/// path's action cancels on the goal's cancel, and the flag a share raises
 /// when it fails, which ends the other shares.
 #[derive(Clone)]
 pub struct ShareReply {
     pub done_tx: mpsc::Sender<ShareReport>,
-    pub cancelled: Arc<AtomicBool>,
+    pub cancelled: CancellationToken,
     pub failed: Arc<AtomicBool>,
+}
+
+impl Cancellable for ShareReply {
+    fn cancelled(&self) -> Cancelled<'_> {
+        Box::pin(self.cancelled.cancelled())
+    }
+
+    fn cancel_reason(&self) -> Option<String> {
+        self.cancelled
+            .is_cancelled()
+            .then(|| SHARE_CANCELLED.to_string())
+    }
 }
 
 impl ShareReply {
     /// How the share ends before its path does, or `None` while nothing ends
     /// it: cancelled once the goal is, failed once another share failed.
     fn interruption(&self) -> Option<Outcome> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Some(Outcome::Cancelled(SHARE_CANCELLED.to_string()));
+        if let Some(reason) = self.cancel_reason() {
+            return Some(Outcome::Cancelled(reason));
         }
         self.failed
             .load(Ordering::Acquire)
@@ -427,6 +442,11 @@ impl PathShare {
     /// waits for the path's judgment still holds its arm's command.
     pub(super) fn runs(&self) -> bool {
         matches!(self.stage, ShareStage::Following { .. })
+    }
+
+    /// The goal of the share's path.
+    pub(super) fn goal(&self) -> &dyn Cancellable {
+        &self.reply
     }
 
     /// Fail the share of `planner`'s arm with `failure`, as
@@ -1159,6 +1179,7 @@ pub fn commit_both(planners: &mut PerArm<Planner, ARMS>, governed: &PerArm<Joint
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal_queue::goal_queue;
     use crate::test_support::{LEFT, RIGHT};
 
     use std::sync::atomic::AtomicBool;
@@ -1250,7 +1271,7 @@ mod tests {
         measured: &PerArm<JointVec, ARMS>,
         now: Instant,
     ) -> PerArm<Tick, ARMS> {
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         let move_slot = MoveSlot::default();
         let mut ticks = Vec::new();
         for arm in PerArm::<(), ARMS>::ids() {
@@ -1325,7 +1346,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm"]);
         let (_, claims) = claimed(&arms);
-        let (reply, done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, done_rx) = share_reply(&CancellationToken::new());
         let settle = Settle {
             timeout: settle,
             ..test_settle(&arms)
@@ -1365,7 +1386,7 @@ mod tests {
             let mut planners = planners_holding(BOTH_HELD);
             let arms = order(&["left_arm"]);
             let (_, claims) = claimed(&arms);
-            let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+            let (reply, _done_rx) = share_reply(&CancellationToken::new());
             let mut goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
             goal.expected_starts = vec![expected];
             let measured = left_measuring(lagging);
@@ -1493,7 +1514,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm", "right_arm"]);
         let (_, claims) = claimed(&arms);
-        let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, _done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let judgment = start_path(
             &mut planners,
@@ -1595,7 +1616,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm"]);
         let (_, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let mut expected = BOTH_HELD[LEFT];
         expected[1] += 0.006;
         let goal = PathGoal {
@@ -1838,7 +1859,7 @@ mod tests {
             .collect();
         let arms = order(&["left_arm"]);
         let (_, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal_through(
             &arms,
             &waypoints,
@@ -1967,7 +1988,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm"]);
         let (move_slots, claims) = claimed(&arms);
-        let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, _done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let mut guard = Recording(Vec::new());
         start(&mut planners, goal, &mut guard, Instant::now()).expect("the path starts");
@@ -1996,7 +2017,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm"]);
         let (move_slots, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let mut to = BOTH_HELD;
         to[LEFT][0] += 0.005;
         let second = Duration::from_secs(1);
@@ -2034,7 +2055,7 @@ mod tests {
             let mut planners = planners_holding(BOTH_HELD);
             let arms = order(&["left_arm"]);
             let (_, claims) = claimed(&arms);
-            let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+            let (reply, mut done_rx) = share_reply(&CancellationToken::new());
             let settle = Settle {
                 tolerance: vec![0.01; ARM_DOF],
                 timeout,
@@ -2069,7 +2090,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm"]);
         let (_, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let settle = Settle {
             tolerance: vec![0.01; ARM_DOF],
             timeout: Duration::ZERO,
@@ -2106,7 +2127,7 @@ mod tests {
                          measured: PerArm<Measurement, ARMS>| {
             let mut planners = planners_holding(BOTH_HELD);
             let (move_slots, claims) = claimed(&arms);
-            let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+            let (reply, mut done_rx) = share_reply(&CancellationToken::new());
             let goal = PathGoal {
                 expected_starts,
                 ..path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims)
@@ -2155,12 +2176,12 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let left = order(&["left_arm"]);
         let (running_slots, running_claims) = claimed(&left);
-        let (reply, mut running) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut running) = share_reply(&CancellationToken::new());
         let goal = path_goal(&left, &BOTH_TO, Duration::ZERO, reply, running_claims);
         start(&mut planners, goal, &mut OpenGuard, Instant::now()).expect("the path starts");
 
         let both = order(&["left_arm", "right_arm"]);
-        let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, _done_rx) = share_reply(&CancellationToken::new());
         // An admission claims one goal per slot, so the second goal holds
         // claims of its own.
         let (_second_slots, second_claims) = claimed(&both);
@@ -2180,7 +2201,7 @@ mod tests {
 
         let mut planners = planners_holding(BOTH_HELD);
         let (move_slots, claims) = claimed(&both);
-        let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, _done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&both, &BOTH_TO, Duration::ZERO, reply, claims);
         let measured = PerArm::new([Ok(standing_at(BOTH_HELD[LEFT])), Err(Unmeasured::Stale)]);
         let failed = start_path(&mut planners, goal, &measured).map(|_| ());
@@ -2190,7 +2211,7 @@ mod tests {
 
         let mut planners = planners_holding(BOTH_HELD);
         let (move_slots, claims) = claimed(&left);
-        let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, _done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&left, &BOTH_TO, Duration::ZERO, reply, claims);
         let measured = PerArm::new([Err(Unmeasured::Stale), Ok(standing_at(BOTH_HELD[RIGHT]))]);
         let failed = start_path(&mut planners, goal, &measured).map(|_| ());
@@ -2210,7 +2231,7 @@ mod tests {
         let arms = order(&["left_arm", "right_arm"]);
         let mut planners = planners_holding(BOTH_HELD);
         let (move_slots, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let unreachable = PathFailure::Unreachable(ARMS_WOULD_MEET.to_string());
         let started = start(&mut planners, goal, &mut Refusing, Instant::now());
@@ -2300,7 +2321,7 @@ mod tests {
     #[tokio::test]
     async fn failing_a_path_share_leaves_a_joint_move_running() {
         let mut planner = planner_holding(LEFT, BOTH_HELD[LEFT]);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         let (done_tx, mut done_rx) = mpsc::channel(1);
         goal_tx
@@ -2332,7 +2353,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm", "right_arm"]);
         let (_, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let second = Duration::from_secs(1);
         let goal = path_goal(&arms, &BOTH_TO, second, reply, claims);
         let t0 = Instant::now();
@@ -2375,7 +2396,7 @@ mod tests {
 
         let mut planners = planners_holding(BOTH_HELD);
         let (move_slots, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&arms, &BOTH_TO, second, reply, claims);
         let measured = measured_at_setpoints(&planners);
         let judgment = start_path(&mut planners, goal, &measured).expect("the path starts");
@@ -2435,7 +2456,7 @@ mod tests {
         let speeds_at_second = async |second: PerArm<JointVec, ARMS>| {
             let mut planners = planners_holding(BOTH_HELD);
             let (_, claims) = claimed(&arms);
-            let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+            let (reply, _done_rx) = share_reply(&CancellationToken::new());
             let goal = path_goal_through(
                 &arms,
                 &[first, second, last],
@@ -2507,7 +2528,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm"]);
         let (_, claims) = claimed(&arms);
-        let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, _done_rx) = share_reply(&CancellationToken::new());
         let second = Duration::from_secs(1);
         let goal = path_goal(&arms, &BOTH_TO, second, reply, claims);
         let t0 = Instant::now();
@@ -2547,7 +2568,7 @@ mod tests {
     /// The candidate `planner` proposes at `at`, the arm measured where it
     /// was governed last.
     async fn propose(planner: &mut Planner, at: Instant) -> JointVec {
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         let held = planner.setpoint();
         planner
             .tick(
@@ -2590,7 +2611,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["right_arm", "left_arm"]);
         let (move_slots, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let start_at = Instant::now();
         start(&mut planners, goal, &mut OpenGuard, start_at).expect("the move starts");
@@ -2654,7 +2675,7 @@ mod tests {
         let mut to = BOTH_TO;
         to[LEFT][1] = BOTH_HELD[LEFT][1] - 1.0;
         let (_, claims) = claimed(&arms);
-        let (reply, _done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, _done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&arms, &to, Duration::ZERO, reply, claims);
         let start_at = Instant::now();
         start(&mut planners, goal, &mut OpenGuard, start_at).expect("the move starts");
@@ -2684,7 +2705,7 @@ mod tests {
     async fn a_failed_share_ends_the_other_and_a_cancel_ends_both() {
         let arms = order(&["left_arm", "right_arm"]);
         let start_at = Instant::now();
-        let started = async |cancelled: &Arc<AtomicBool>| {
+        let started = async |cancelled: &CancellationToken| {
             let mut planners = planners_holding(BOTH_HELD);
             let (move_slots, claims) = claimed(&arms);
             let (reply, done_rx) = share_reply(cancelled);
@@ -2693,8 +2714,7 @@ mod tests {
             (planners, done_rx, move_slots)
         };
 
-        let (mut planners, mut done_rx, move_slots) =
-            started(&Arc::new(AtomicBool::new(false))).await;
+        let (mut planners, mut done_rx, move_slots) = started(&CancellationToken::new()).await;
         let ticks = tick_both(&mut planners, start_at + Duration::from_millis(200)).await;
         commit_both(&mut planners, &ticks.map(|_, tick| tick.candidate));
         planners[RIGHT].fail_active(stale_failure()).await;
@@ -2715,11 +2735,11 @@ mod tests {
         assert_eq!(tick[LEFT].candidate, held_left, "the other arm holds");
         assert!(move_slots.iter().all(|slot| !slot.is_claimed()));
 
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let (mut planners, mut done_rx, _move_slots) = started(&cancelled).await;
         tick_both(&mut planners, start_at + Duration::from_millis(100)).await;
         let held: PerArm<_, ARMS> = PerArm::from_fn(|arm| planners[arm].setpoint());
-        cancelled.store(true, Ordering::Release);
+        cancelled.cancel();
         let ticks = tick_both(&mut planners, start_at + Duration::from_millis(200)).await;
         for arm in PerArm::<(), ARMS>::ids() {
             assert_eq!(
@@ -2790,7 +2810,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm"]);
         let (move_slots, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let t0 = Instant::now();
         start(&mut planners, goal, &mut OpenGuard, t0).expect("the path starts");
@@ -2831,7 +2851,7 @@ mod tests {
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm"]);
         let (move_slots, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let t0 = Instant::now();
         start(&mut planners, goal, &mut OpenGuard, t0).expect("the path starts");
@@ -2851,7 +2871,7 @@ mod tests {
                 .claim()
                 .expect("the next goal's admission claims the arm"),
         ];
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let second = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let measured = measured_at_setpoints(&planners);
         let judgment = start_path(&mut planners, second, &measured).expect("the path is taken");
@@ -2912,7 +2932,7 @@ mod tests {
     async fn a_path_ends_on_the_contact_of_one_arm_and_each_arm_holds_where_it_stands() {
         let mut planners = planners_holding(BOTH_HELD);
         let (move_slots, claims) = claimed(&order(&["left_arm", "right_arm"]));
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let t0 = Instant::now();
         let goal = path_goal_with_a_gap(reply, claims);
         start(&mut planners, goal, &mut OpenGuard, t0).expect("the path starts");
@@ -2961,7 +2981,7 @@ mod tests {
     async fn the_contact_of_one_arm_ends_the_other_share_before_its_timeout() {
         let mut planners = planners_holding(BOTH_HELD);
         let (_, claims) = claimed(&order(&["left_arm", "right_arm"]));
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let t0 = Instant::now();
         let goal = path_goal_with_a_gap(reply, claims);
         start(&mut planners, goal, &mut OpenGuard, t0).expect("the path starts");
@@ -3011,7 +3031,7 @@ mod tests {
     async fn a_path_with_a_contact_gap_that_nothing_blocks_settles() {
         let mut planners = planners_holding(BOTH_HELD);
         let (_, claims) = claimed(&order(&["left_arm", "right_arm"]));
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let t0 = Instant::now();
         let goal = path_goal_with_a_gap(reply, claims);
         start(&mut planners, goal, &mut OpenGuard, t0).expect("the path starts");
@@ -3056,7 +3076,7 @@ mod tests {
             );
         }
 
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let mut planners = planners_holding(BOTH_HELD);
         let arms = order(&["left_arm"]);
         let (_, claims) = claimed(&arms);
@@ -3064,7 +3084,7 @@ mod tests {
         let goal = path_goal(&arms, &BOTH_TO, Duration::ZERO, reply, claims);
         let at_setpoints = measured_at_setpoints(&planners);
         start_path(&mut planners, goal, &at_setpoints).expect("the path starts");
-        cancelled.store(true, Ordering::Release);
+        cancelled.cancel();
         for k in 1..=3 {
             let ticks = tick_both_measuring(&mut planners, &measured, at + period * k).await;
             let candidates = ticks.map(|_, tick| tick.candidate);

@@ -26,6 +26,7 @@ mod coordinator;
 mod failure;
 mod fleet;
 mod follow;
+mod goal_queue;
 mod governor;
 mod gripper_move;
 mod identity;

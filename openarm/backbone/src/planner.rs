@@ -19,12 +19,11 @@
 //! both arms' joints, each arm's planner following its arm's share of it
 //! ([`path`]): the one mode an arm's planner shares with the other arm's.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use peppygen::clock::PeppyClock;
 use peppygen::exposed_actions::limb_motion::{move_arm, move_arm_joints};
+use peppylib::runtime::CancellationToken;
 
 use control_core::chase::{chase_along, chase_step};
 use control_core::geometry::pose_arrays;
@@ -44,6 +43,7 @@ use tracing::{error, info};
 use crate::action_time::WallStart;
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
 use crate::fleet::{HoldReader, take_goal};
+use crate::goal_queue::{Cancellable, Cancelled, GoalQueue};
 use crate::governor::{HandBasis, PathArms};
 use crate::robot::LIMBS;
 use crate::settle::{
@@ -167,12 +167,12 @@ pub const POSTURE_SETTLE: Settle<JointVec> = Settle {
 };
 
 /// One limb's share of a posture goal (move_to_ready or move_to_home): where
-/// its terminal reports, and the cancel flag the posture action raises on
-/// the goal's cancel. The share of an arm is its move to the posture; the
-/// share of a gripper is its close ahead of the move to home.
+/// its terminal reports, and the token the posture action cancels on the
+/// goal's cancel. The share of an arm is its move to the posture; the share of
+/// a gripper is its close ahead of the move to home.
 pub struct PostureShare {
     pub done_tx: mpsc::Sender<Outcome>,
-    pub cancelled: Arc<AtomicBool>,
+    pub cancelled: CancellationToken,
 }
 
 /// Where a joint move reports its terminal: the move_arm_joints action goal
@@ -190,15 +190,11 @@ pub enum JointReply {
 }
 
 impl JointReply {
-    /// The reason of the cancel the move received, or `None` before one: the
-    /// cause of the move_arm_joints goal's cancel signal, or the cancel of
-    /// the posture goal, which its action flags.
-    fn cancel_reason(&self) -> Option<String> {
+    /// The goal the move runs for.
+    fn goal(&self) -> &dyn Cancellable {
         match self {
-            Self::MoveArmJoints { ctx, .. } => {
-                ctx.cancel_cause().map(|cause| cause.reason().to_string())
-            }
-            Self::Posture(share) => share.cancel_reason(),
+            Self::MoveArmJoints { ctx, .. } => &**ctx,
+            Self::Posture(share) => share,
         }
     }
 
@@ -295,15 +291,19 @@ impl JointReply {
     }
 }
 
-impl PostureShare {
-    /// The reason of the cancel of the posture goal, which its action flags,
-    /// or `None` before one.
-    pub fn cancel_reason(&self) -> Option<String> {
-        self.cancelled
-            .load(Ordering::Acquire)
-            .then(|| POSTURE_CANCELLED.to_string())
+impl Cancellable for PostureShare {
+    fn cancelled(&self) -> Cancelled<'_> {
+        Box::pin(self.cancelled.cancelled())
     }
 
+    fn cancel_reason(&self) -> Option<String> {
+        self.cancelled
+            .is_cancelled()
+            .then(|| POSTURE_CANCELLED.to_string())
+    }
+}
+
+impl PostureShare {
     /// Report how the share of `limb` ended, its failure labelled with the
     /// limb: the name of an arm or of a gripper.
     pub async fn report(self, limb: impl std::fmt::Display, outcome: Outcome) {
@@ -363,9 +363,17 @@ impl Goal {
             duration: Duration::from_secs(1),
             reply: JointReply::Posture(PostureShare {
                 done_tx,
-                cancelled: Arc::new(AtomicBool::new(false)),
+                cancelled: CancellationToken::new(),
             }),
             move_slot,
+        }
+    }
+
+    /// The goal its action accepted.
+    fn accepted(&self) -> &dyn Cancellable {
+        match self {
+            Goal::Joint { reply, .. } => reply.goal(),
+            Goal::Cartesian { ctx, .. } => &**ctx,
         }
     }
 
@@ -377,8 +385,8 @@ impl Goal {
         }
     }
 
-    /// End unstarted as cancelled by the robot stop, for `reason`, which
-    /// names the stop, reporting `measured`, freeing the move slot.
+    /// End unstarted as cancelled for `reason`, the robot stop's or the one
+    /// of the goal's own cancel, reporting `measured`, freeing the move slot.
     pub async fn stop(self, reason: &str, measured: Measurement, planner: &Planner) {
         let outcome = Outcome::Cancelled(reason.to_string());
         match self {
@@ -387,6 +395,16 @@ impl Goal {
                 planner.finish_cartesian(&ctx, outcome, measured, 0.0).await
             }
         }
+    }
+}
+
+impl Cancellable for Goal {
+    fn cancelled(&self) -> Cancelled<'_> {
+        self.accepted().cancelled()
+    }
+
+    fn cancel_reason(&self) -> Option<String> {
+        self.accepted().cancel_reason()
     }
 }
 
@@ -635,6 +653,16 @@ impl Planner {
         }
     }
 
+    /// The goal whose move the arm runs, if it runs one.
+    pub fn goal(&self) -> Option<&dyn Cancellable> {
+        match &self.mode {
+            Mode::Follow => None,
+            Mode::JointMove(m) => Some(m.reply.goal()),
+            Mode::CartesianMove(m) => Some(&*m.ctx),
+            Mode::PathShare(m) => Some(m.goal()),
+        }
+    }
+
     /// Whether the arm runs a move that the loop took before the change of
     /// robot_stop's fleet hold of the count `made`.
     pub fn runs_a_move_taken_before(&self, made: u64) -> bool {
@@ -720,14 +748,14 @@ impl Planner {
         &mut self,
         measured: ArmState,
         command: Option<Upstream>,
-        goals: &mut mpsc::Receiver<Goal>,
+        goals: &mut GoalQueue<Goal>,
         move_slot: &MoveSlot,
         fleet_hold: &HoldReader,
         now: Instant,
     ) -> Tick {
         let mut mode = std::mem::replace(&mut self.mode, Mode::Follow);
         // Drain fully: every queued goal is answered, never left parked.
-        while let Ok(goal) = goals.try_recv() {
+        while let Some(goal) = goals.take() {
             match take_goal(move_slot, fleet_hold) {
                 Err(reason) => goal.stop(&reason, Ok(measured), self).await,
                 Ok(made) if matches!(mode, Mode::Follow) => {
@@ -799,8 +827,8 @@ impl Planner {
         }
     }
 
-    /// End the active move on `outcome`: cancelled for robot_stop's stop or
-    /// fleet hold, or failed as when the clock goes back, reporting
+    /// End the active move on `outcome`: cancelled for its caller's cancel,
+    /// robot_stop's stop or fleet hold, or failed as when the clock goes back, reporting
     /// `measured`, the joints measured when it ended. The arm holds where it
     /// stands, as after a cancel ([`Planner::hold_where_it_stands`]); the
     /// command of an arm with no fresh measurement, and of a share whose path
@@ -955,7 +983,7 @@ impl Planner {
             _move_slot,
         } = m;
         let q_des = traj.sample(now);
-        let outcome = match reply.cancel_reason() {
+        let outcome = match reply.goal().cancel_reason() {
             Some(reason) => Some(Outcome::Cancelled(reason)),
             None => {
                 let contact =
@@ -995,8 +1023,8 @@ impl Planner {
     ) -> Advance {
         let measured_q = measured.positions;
         let q_des = m.traj.sample(now);
-        let outcome = match m.ctx.cancel_cause() {
-            Some(cause) => Some(Outcome::Cancelled(cause.reason().to_string())),
+        let outcome = match m.ctx.cancel_reason() {
+            Some(reason) => Some(Outcome::Cancelled(reason)),
             None => {
                 let shortfall = || {
                     let measured = self.model.root_ee_pose(&measured_q);
@@ -1286,6 +1314,7 @@ pub(crate) fn cancelled_reason(reason: String, measured: &Measurement) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal_queue::goal_queue;
 
     use control_core::geometry::Pose;
     use robot_description::{PerArm, states};
@@ -1295,8 +1324,8 @@ mod tests {
 
     use crate::robot::ARMS;
     use crate::test_support::{
-        LEFT, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, claimed_move_slot, clear_hold, plan_config,
-        planner_holding, postures, standing_at, stopped_by,
+        LEFT, POSE_TEST_Q, RIGHT, V1, V2, already_cancelled, bundled_arm, claimed_move_slot,
+        clear_hold, plan_config, planner_holding, postures, standing_at, stopped_by,
     };
 
     /// The slack the stream test reads its arrival against.
@@ -1341,7 +1370,7 @@ mod tests {
     async fn failing_the_active_move_fails_it_and_frees_the_move_slot() {
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         goal_tx
             .send(Goal::posture_share([0.5; ARM_DOF], done_tx, claim))
@@ -1383,7 +1412,7 @@ mod tests {
         let held = [0.0; ARM_DOF];
         let mut planner = test_planner(held);
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         move_slot.stop_unstarted("stopped: operator");
         goal_tx
@@ -1414,7 +1443,7 @@ mod tests {
         let held = [0.0; ARM_DOF];
         let mut planner = test_planner(held);
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         goal_tx
             .send(Goal::posture_share([0.5; ARM_DOF], done_tx, claim))
@@ -1496,7 +1525,7 @@ mod tests {
             },
         );
         planner.commit(held);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         let (done_tx, mut done_rx) = mpsc::channel(1);
         goal_tx
@@ -1537,7 +1566,7 @@ mod tests {
         let held = [0.0; ARM_DOF];
         let target = [0.5; ARM_DOF];
         let mut planner = test_planner(held);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
 
         // The governor holds every step: no candidate is committed.
@@ -1664,13 +1693,13 @@ mod tests {
     async fn started_share(
         planner: &mut Planner,
         target: JointVec,
-        cancelled: &Arc<AtomicBool>,
+        cancelled: &CancellationToken,
         move_slot: &MoveSlot,
         claim: SlotRelease,
         now: Instant,
     ) -> (mpsc::Receiver<Outcome>, Instant, Instant) {
         let (done_tx, done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let share = PostureShare {
             done_tx,
             cancelled: cancelled.clone(),
@@ -1715,7 +1744,7 @@ mod tests {
         move_slot: &MoveSlot,
         now: Instant,
     ) -> JointVec {
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         tick_measuring_with(planner, measured, &mut goals, move_slot, now).await
     }
 
@@ -1725,7 +1754,7 @@ mod tests {
     async fn tick_measuring_with(
         planner: &mut Planner,
         measured: JointVec,
-        goals: &mut mpsc::Receiver<Goal>,
+        goals: &mut GoalQueue<Goal>,
         move_slot: &MoveSlot,
         now: Instant,
     ) -> JointVec {
@@ -1798,7 +1827,7 @@ mod tests {
         let stood = [0.1; ARM_DOF];
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let never = Arc::new(AtomicBool::new(false));
+        let never = CancellationToken::new();
         let (mut done_rx, motion_start, planned_end) = started_share(
             &mut planner,
             target,
@@ -1855,7 +1884,7 @@ mod tests {
         let stood = [0.1; ARM_DOF];
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let (_done_rx, motion_start, planned_end) = started_share(
             &mut planner,
             target,
@@ -1871,11 +1900,11 @@ mod tests {
             at += cycle;
             tick_measuring(&mut planner, stood, &move_slot, at).await;
         }
-        cancelled.store(true, Ordering::Release);
+        cancelled.cancel();
         let held_at = planner.setpoint();
 
         // The governor holds every step: the planner's proposals go nowhere.
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         let mut proposals = 0;
         for k in 1..=50 {
             let tick = planner
@@ -1910,7 +1939,7 @@ mod tests {
         let ended_short = async || {
             let mut planner = test_planner([0.0; ARM_DOF]);
             let (move_slot, claim) = claimed_move_slot();
-            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancelled = CancellationToken::new();
             let (_done_rx, motion_start, planned_end) = started_share(
                 &mut planner,
                 [0.5; ARM_DOF],
@@ -1926,7 +1955,7 @@ mod tests {
                 at += cycle;
                 tick_measuring(&mut planner, stood, &move_slot, at).await;
             }
-            cancelled.store(true, Ordering::Release);
+            cancelled.cancel();
             let first = tick_measuring(&mut planner, stood, &move_slot, at + cycle).await;
             assert_ne!(first, stood, "the command is on its way");
             (planner, move_slot, at + cycle)
@@ -1937,7 +1966,7 @@ mod tests {
         let claim = move_slot
             .claim()
             .expect("the next goal's admission claims the slot");
-        let never = Arc::new(AtomicBool::new(false));
+        let never = CancellationToken::new();
         let target = [0.5; ARM_DOF];
         let (mut done_rx, _, planned_end) =
             started_share(&mut planner, target, &never, &move_slot, claim, at + cycle).await;
@@ -1963,7 +1992,7 @@ mod tests {
 
         let (mut planner, move_slot, at) = ended_short().await;
         let on_the_way = planner.setpoint();
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         let streamed = planner
             .tick(
                 standing_at(stood),
@@ -1989,7 +2018,7 @@ mod tests {
         let stood = [0.03; ARM_DOF];
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let (mut done_rx, motion_start, planned_end) = started_share(
             &mut planner,
             [0.5; ARM_DOF],
@@ -2007,7 +2036,7 @@ mod tests {
             "the command runs ahead of the arm"
         );
 
-        cancelled.store(true, Ordering::Release);
+        cancelled.cancel();
         let cycle = plan_config().cycle_period;
         tick_measuring(&mut planner, stood, &move_slot, halfway + cycle).await;
         assert!(
@@ -2022,10 +2051,10 @@ mod tests {
         let mut planner = test_planner(held);
         let (move_slot, claim) = claimed_move_slot();
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let share = PostureShare {
             done_tx,
-            cancelled: Arc::new(AtomicBool::new(true)),
+            cancelled: already_cancelled(),
         };
         goal_tx
             .send(Goal::Joint {
@@ -2057,7 +2086,7 @@ mod tests {
         let cycle = plan_config().cycle_period;
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let (_done_rx, motion_start, planned_end) = started_share(
             &mut planner,
             [0.5; ARM_DOF],
@@ -2072,7 +2101,7 @@ mod tests {
             at += cycle;
             tick_measuring(&mut planner, stood, &move_slot, at).await;
         }
-        cancelled.store(true, Ordering::Release);
+        cancelled.cancel();
         at += cycle;
         tick_measuring(&mut planner, stood, &move_slot, at).await;
         assert_ne!(planner.setpoint(), stood, "the command is on its way");
@@ -2081,10 +2110,10 @@ mod tests {
             .claim()
             .expect("the next goal's admission claims the slot");
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let share = PostureShare {
             done_tx,
-            cancelled: Arc::new(AtomicBool::new(true)),
+            cancelled: already_cancelled(),
         };
         goal_tx
             .send(Goal::Joint {
@@ -2110,7 +2139,7 @@ mod tests {
     async fn a_stop_without_a_fresh_measurement_holds_the_last_command() {
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let never = Arc::new(AtomicBool::new(false));
+        let never = CancellationToken::new();
         let now = Instant::now();
         let (_done_rx, motion_start, planned_end) =
             started_share(&mut planner, [0.5; ARM_DOF], &never, &move_slot, claim, now).await;
@@ -2248,7 +2277,7 @@ mod tests {
     #[tokio::test]
     async fn a_goal_behind_a_move_in_flight_fails_and_the_move_goes_on() {
         let mut planner = test_planner([0.0; ARM_DOF]);
-        let (goal_tx, mut goals) = mpsc::channel(2);
+        let (goal_tx, mut goals) = goal_queue(2);
         let (running_tx, mut running_rx) = mpsc::channel(1);
         let (second_tx, mut second_rx) = mpsc::channel(1);
         let (move_slot, claim) = claimed_move_slot();
@@ -2357,7 +2386,7 @@ mod tests {
 
         // While a move executes, the check is refused as a goal is.
         let (done_tx, _done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         goal_tx
             .send(Goal::posture_share(POSE_TEST_Q, done_tx, claim))
@@ -2632,7 +2661,7 @@ mod tests {
     #[tokio::test]
     async fn a_streamed_steps_hand_basis_starts_at_the_setpoint() {
         let mut planner = pose_planner();
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         let lagging = POSE_TEST_Q.map(|q| q + 0.3);
         let tick = planner
             .tick(
@@ -2920,14 +2949,14 @@ mod tests {
             .block_on(async {
                 let mut planner = launcher_planner(arm, start);
                 let (done_tx, _done_rx) = mpsc::channel(1);
-                let (goal_tx, mut goals) = mpsc::channel(1);
+                let (goal_tx, mut goals) = goal_queue(1);
                 let (move_slot, claim) = claimed_move_slot();
                 let goal = Goal::Joint {
                     target,
                     duration: Duration::ZERO,
                     reply: JointReply::Posture(PostureShare {
                         done_tx,
-                        cancelled: Arc::new(AtomicBool::new(false)),
+                        cancelled: CancellationToken::new(),
                     }),
                     move_slot: claim,
                 };

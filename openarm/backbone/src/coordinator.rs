@@ -37,9 +37,15 @@
 //!   that comes between ticks starts at the next;
 //! - a posture goal that completes or ends cancelled asks for the grasp pose
 //!   of each arm.
+//!
+//! Between ticks it also ends each goal its caller cancels as the cancel
+//! comes ([`end_cancelled_goals`]), so a cancel and a stop are answered while
+//! a simulation stands still.
 
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 
 use peppygen::NodeRunner;
@@ -62,6 +68,7 @@ use srs_model::ARM_DOF;
 
 use crate::failure::{Failure, FailureKind, clock_went_back_failure, stale_failure};
 use crate::fleet::{HoldChange, HoldReader, take_goal};
+use crate::goal_queue::{Cancellable, Cancelled, GoalQueue};
 use crate::governor::{GovState, Governor, Guard, GuardAt, PathArms};
 use crate::gripper_move::{
     CommandedOpening, GripperGoal, GripperMove, GripperTerminal, MeasuredOpening, end_gripper_move,
@@ -104,9 +111,9 @@ pub struct ArmChannels {
     pub gripper_leader: LeaderActivity,
     pub measured: watch::Receiver<Option<ArmState>>,
     pub gripper: watch::Receiver<Option<GripperState>>,
-    pub goals: mpsc::Receiver<Goal>,
+    pub goals: GoalQueue<Goal>,
     pub move_slot: MoveSlot,
-    pub gripper_goals: mpsc::Receiver<GripperGoal>,
+    pub gripper_goals: GoalQueue<GripperGoal>,
     pub gripper_move_slot: MoveSlot,
     /// Whether the arm's and the gripper's followers deliver fresh state,
     /// written every tick for the goal handlers, which refuse a goal on a
@@ -204,6 +211,13 @@ pub struct PathStart {
     pub started: oneshot::Sender<Result<(), Failure>>,
 }
 
+impl PathStart {
+    /// The goal the path runs for.
+    fn goal(&self) -> &dyn Cancellable {
+        &self.goal.reply
+    }
+}
+
 /// Run the coordination loop on the steps of `clock`, the instance's clock.
 /// Holds the governor and both planners. Runs until
 /// the node's cancellation token fires; returns `Err` if a publisher cannot be
@@ -294,8 +308,8 @@ pub async fn run(
         let liveness = || PerArm::from_fn(|_| Liveness::seeded(follower_window, seeded));
         (liveness(), liveness())
     };
-    // What a request between steps is served on: the arms' admissions of
-    // the last step, at its time.
+    // What a request and a cancel between steps are served on: the arms'
+    // admissions of the last step, at its time.
     let mut last_step = (PerArm::from_fn(|_| Admission::Live), seeded);
     // The paths of execute_joint_path goals taken between steps, which the
     // next step starts.
@@ -316,6 +330,19 @@ pub async fn run(
             biased;
             () = token.cancelled() => return Ok(()),
             step = steps.next_step() => step.at,
+            () = goal_cancelled(&mut channels, &planners, &gripper_moves, &deferred) => {
+                let (arm_admission, _) = last_step;
+                end_cancelled_goals(
+                    &mut deferred,
+                    &mut channels,
+                    &mut planners,
+                    arm_admission,
+                    &mut gripper_moves,
+                    &gripper_fraction,
+                )
+                .await;
+                continue;
+            }
             Some(request) = requests.recv() => {
                 let (arm_admission, at) = last_step;
                 serve_between_steps(
@@ -759,14 +786,14 @@ fn start_requested_path(
     planners: &mut PerArm<Planner, ARMS>,
     arm_admission: PerArm<Admission, ARMS>,
 ) -> Option<PathJudgment> {
-    let PathStart { goal, started } = path;
-    let made = match take_path(&goal, channels) {
+    let made = match take_path(&path.goal, channels) {
         Ok(made) => made,
         Err(reason) => {
-            stop_unstarted_path(goal, started, &reason, channels, planners, arm_admission);
+            stop_unstarted_path(path, &reason, channels, planners, arm_admission);
             return None;
         }
     };
+    let PathStart { goal, started } = path;
     if started.is_closed() {
         return None;
     }
@@ -788,6 +815,80 @@ fn start_requested_path(
         Err(failure) => {
             let _ = started.send(Err(failure));
             None
+        }
+    }
+}
+
+/// Resolves once the caller of a goal the loop holds cancels it: of a move in
+/// flight, of a goal a limb's queue holds, or of a path taken between steps,
+/// `deferred`.
+async fn goal_cancelled(
+    channels: &mut PerArm<ArmChannels, ARMS>,
+    planners: &PerArm<Planner, ARMS>,
+    gripper_moves: &PerArm<Option<GripperMove>, ARMS>,
+    deferred: &[PathStart],
+) {
+    let arm_moves = planners.iter().filter_map(Planner::goal);
+    let gripper_moves = gripper_moves.iter().flatten().map(GripperMove::goal);
+    let paths = deferred.iter().map(PathStart::goal);
+    let mut taken: Vec<Cancelled> = arm_moves
+        .chain(gripper_moves)
+        .chain(paths)
+        .map(Cancellable::cancelled)
+        .collect();
+    poll_fn(|cx| {
+        let of_taken = taken
+            .iter_mut()
+            .any(|goal| goal.as_mut().poll(cx).is_ready());
+        let of_queued = PerArm::<(), ARMS>::ids().any(|arm| {
+            let channel = &mut channels[arm];
+            channel.goals.poll_cancelled(cx).is_ready()
+                || channel.gripper_goals.poll_cancelled(cx).is_ready()
+        });
+        if of_taken || of_queued {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    })
+    .await;
+}
+
+/// End each goal the loop holds that its caller cancelled ([`goal_cancelled`]),
+/// for the reason of its cancel: each move in flight
+/// ([`end_moves_in_flight`]), and each goal and path that waits for a step,
+/// unstarted.
+async fn end_cancelled_goals(
+    deferred: &mut Vec<PathStart>,
+    channels: &mut PerArm<ArmChannels, ARMS>,
+    planners: &mut PerArm<Planner, ARMS>,
+    arm_admission: PerArm<Admission, ARMS>,
+    gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
+    gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
+) {
+    end_moves_in_flight(
+        Ending::OwnCancel,
+        channels,
+        planners,
+        arm_admission,
+        gripper_moves,
+        gripper_fraction,
+    )
+    .await;
+    for path in std::mem::take(deferred) {
+        match path.goal().cancel_reason() {
+            Some(reason) => stop_unstarted_path(path, &reason, channels, planners, arm_admission),
+            None => deferred.push(path),
+        }
+    }
+    for arm in PerArm::<(), ARMS>::ids() {
+        let channel = &mut channels[arm];
+        let measured = seeded_measurement(channel, arm_admission[arm]);
+        if let Some((goal, reason)) = channel.goals.take_cancelled() {
+            goal.stop(&reason, measured, &planners[arm]).await;
+        }
+        let measured_frac = gripper_fraction(&channel.gripper);
+        if let Some((goal, reason)) = channel.gripper_goals.take_cancelled() {
+            goal.stop(&reason, measured_frac).await;
         }
     }
 }
@@ -822,12 +923,12 @@ async fn stop_every_move(
     for arm in PerArm::<(), ARMS>::ids() {
         let channel = &mut channels[arm];
         let measured = seeded_measurement(channel, arm_admission[arm]);
-        while let Ok(goal) = channel.goals.try_recv() {
+        while let Some(goal) = channel.goals.take() {
             goal.stop(reason, measured, &planners[arm]).await;
             stopped.push(LIMBS.arm_name(arm).to_string());
         }
         let measured_frac = gripper_fraction(&channel.gripper);
-        while let Ok(goal) = channel.gripper_goals.try_recv() {
+        while let Some(goal) = channel.gripper_goals.take() {
             goal.stop(reason, measured_frac).await;
             stopped.push(LIMBS.gripper_name(arm).to_string());
         }
@@ -845,51 +946,42 @@ async fn stop_every_move(
     stopped
 }
 
-/// An end of the planned moves in flight, for its reason: robot_stop's
+/// An end of the planned moves in flight, for its reason: the cancels of
+/// their goals, which end each whose goal was cancelled; robot_stop's
 /// stop, which cancels each; the start of its fleet hold, which cancels each
 /// that the loop took before the hold's change of the count `made`; or the
 /// clock going back, which fails each.
 #[derive(Clone, Copy)]
 enum Ending<'a> {
+    OwnCancel,
     Stop(&'a str),
     Hold { reason: &'a str, made: u64 },
     ClockWentBack,
 }
 
 impl Ending<'_> {
-    /// How each arm move it ends ends.
-    fn arm_outcome(&self) -> Outcome {
+    /// How the move in flight that `planner` runs ends, or `None` for one it
+    /// leaves in flight.
+    fn of_arm(&self, planner: &Planner) -> Option<Outcome> {
         match self {
-            Self::Stop(reason) | Self::Hold { reason, .. } => {
-                Outcome::Cancelled(reason.to_string())
-            }
-            Self::ClockWentBack => Outcome::Failed(clock_went_back_failure()),
+            Self::OwnCancel => planner.goal()?.cancel_reason().map(Outcome::Cancelled),
+            Self::Stop(reason) => Some(Outcome::Cancelled(reason.to_string())),
+            Self::Hold { reason, made } => planner
+                .runs_a_move_taken_before(*made)
+                .then(|| Outcome::Cancelled(reason.to_string())),
+            Self::ClockWentBack => Some(Outcome::Failed(clock_went_back_failure())),
         }
     }
 
-    /// How each gripper move it ends ends.
-    fn gripper_terminal(&self) -> GripperTerminal {
+    /// How the gripper move `m` ends, or `None` for one it leaves in flight.
+    fn of_gripper(&self, m: &GripperMove) -> Option<GripperTerminal> {
         match self {
-            Self::Stop(reason) | Self::Hold { reason, .. } => {
-                GripperTerminal::Cancelled(reason.to_string())
-            }
-            Self::ClockWentBack => GripperTerminal::ClockWentBack,
-        }
-    }
-
-    /// Whether it ends the move in flight of an arm that `planner` runs.
-    fn ends_arm(&self, planner: &Planner) -> bool {
-        match self {
-            Self::Stop(_) | Self::ClockWentBack => true,
-            Self::Hold { made, .. } => planner.runs_a_move_taken_before(*made),
-        }
-    }
-
-    /// Whether it ends the gripper move `m`.
-    fn ends_gripper(&self, m: &GripperMove) -> bool {
-        match self {
-            Self::Stop(_) | Self::ClockWentBack => true,
-            Self::Hold { made, .. } => m.taken_before(*made),
+            Self::OwnCancel => m.goal().cancel_reason().map(GripperTerminal::Cancelled),
+            Self::Stop(reason) => Some(GripperTerminal::Cancelled(reason.to_string())),
+            Self::Hold { reason, made } => m
+                .taken_before(*made)
+                .then(|| GripperTerminal::Cancelled(reason.to_string())),
+            Self::ClockWentBack => Some(GripperTerminal::ClockWentBack),
         }
     }
 }
@@ -912,19 +1004,21 @@ async fn end_moves_in_flight(
     let mut ended = Vec::new();
     for arm in PerArm::<(), ARMS>::ids() {
         let measured = seeded_measurement(&channels[arm], arm_admission[arm]);
-        if ending.ends_arm(&planners[arm])
-            && planners[arm]
-                .end_active(ending.arm_outcome(), measured)
-                .await
+        if let Some(outcome) = ending.of_arm(&planners[arm])
+            && planners[arm].end_active(outcome, measured).await
         {
             ended.push(LIMBS.arm_name(arm).to_string());
         }
-        let Some(m) = gripper_moves[arm].take_if(|m| ending.ends_gripper(m)) else {
-            continue;
-        };
-        let measured_frac = gripper_fraction(&channels[arm].gripper);
-        end_gripper_move(m, ending.gripper_terminal(), measured_frac).await;
-        ended.push(LIMBS.gripper_name(arm).to_string());
+        let terminal = gripper_moves[arm]
+            .as_ref()
+            .and_then(|m| ending.of_gripper(m));
+        if let Some(terminal) = terminal
+            && let Some(m) = gripper_moves[arm].take()
+        {
+            let measured_frac = gripper_fraction(&channels[arm].gripper);
+            end_gripper_move(m, terminal, measured_frac).await;
+            ended.push(LIMBS.gripper_name(arm).to_string());
+        }
     }
     ended
 }
@@ -999,18 +1093,18 @@ fn take_path(goal: &PathGoal, channels: &PerArm<ArmChannels, ARMS>) -> Result<u6
     Ok(made.into_iter().min().expect("a path moves an arm"))
 }
 
-/// End the path of an execute_joint_path goal that a stop came before, for
-/// `reason`, which names the stop: each of its arms reports the joints it
-/// measures, its arms are freed, and its action learns that the loop took
-/// it. A goal whose action no longer waits is dropped.
+/// End the path of an execute_joint_path goal that a stop or its cancel came
+/// before, for `reason`: each of its arms reports the joints it measures, its
+/// arms are freed, and its action learns that the loop took it. A goal whose
+/// action no longer waits is dropped.
 fn stop_unstarted_path(
-    goal: PathGoal,
-    started: oneshot::Sender<Result<(), Failure>>,
+    path: PathStart,
     reason: &str,
     channels: &PerArm<ArmChannels, ARMS>,
     planners: &PerArm<Planner, ARMS>,
     arm_admission: PerArm<Admission, ARMS>,
 ) {
+    let PathStart { goal, started } = path;
     if started.is_closed() {
         return;
     }
@@ -1482,7 +1576,7 @@ async fn tick_arm(
     // good.
     if admission == Admission::Stale {
         planner.fail_active(stale_failure()).await;
-        while let Ok(goal) = channels.goals.try_recv() {
+        while let Some(goal) = channels.goals.take() {
             goal.fail(stale_failure(), planner).await;
         }
         return planner::Tick {
@@ -1602,6 +1696,7 @@ fn published_velocity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal_queue::goal_queue;
     use crate::test_support::{
         ARMS_WOULD_MEET, BOTH_HELD, HALTED_BY, OpenGuard, Refusing, clear_hold, counted_hold,
         distance_to_segment, listed_gate, listed_hold, measured_at, measured_at_setpoints,
@@ -1771,8 +1866,8 @@ mod tests {
         let (gripper_command, _) = watch::channel(None);
         let (measured_tx, measured) = watch::channel(None);
         let (_, gripper) = watch::channel(None);
-        let (goal_tx, goals) = mpsc::channel(2);
-        let (_, gripper_goals) = mpsc::channel(1);
+        let (goal_tx, goals) = goal_queue(2);
+        let (_, gripper_goals) = goal_queue(1);
         let channels = ArmChannels {
             command,
             gripper_command,
@@ -2185,7 +2280,7 @@ mod tests {
             .iter()
             .map(|&arm| channels[arm].move_slot.claim().expect("the arm is free"))
             .collect();
-        let (reply, done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, done_rx) = share_reply(&CancellationToken::new());
         let goal = path_goal_through(
             &arms,
             &[to],
@@ -2291,7 +2386,7 @@ mod tests {
         let now = Instant::now();
         stop_alone(&mut channels, &mut planners, now).await;
 
-        let (goal_tx, goals) = mpsc::channel(1);
+        let (goal_tx, goals) = goal_queue(1);
         channels[LEFT].goals = goals;
         let (done_tx, mut done_rx) = mpsc::channel(1);
         goal_tx
@@ -2372,7 +2467,7 @@ mod tests {
         target: JointVec,
     ) -> mpsc::Receiver<Outcome> {
         let claim = channels[arm].move_slot.claim().expect("the arm is free");
-        let (goal_tx, goals) = mpsc::channel(1);
+        let (goal_tx, goals) = goal_queue(1);
         channels[arm].goals = goals;
         let (done_tx, done_rx) = mpsc::channel(1);
         goal_tx
@@ -2494,14 +2589,14 @@ mod tests {
                 LEFT,
                 PostureShare {
                     done_tx: gripper_done_tx,
-                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cancelled: CancellationToken::new(),
                 },
                 channels[LEFT]
                     .gripper_move_slot
                     .claim()
                     .expect("the gripper is free"),
             );
-            let (close_tx, gripper_goals) = mpsc::channel(1);
+            let (close_tx, gripper_goals) = goal_queue(1);
             channels[LEFT].gripper_goals = gripper_goals;
             close_tx.try_send(close).expect("queue the close");
             let mut gripper_moves = PerArm::new([None, None]);
@@ -2645,7 +2740,7 @@ mod tests {
         channels[LEFT].gripper_command.send_replace(cmd(0.2));
         halt(&mut channels);
         let claim = channels[LEFT].move_slot.claim().expect("the arm is free");
-        let (goal_tx, goals) = mpsc::channel(1);
+        let (goal_tx, goals) = goal_queue(1);
         channels[LEFT].goals = goals;
         let (done_tx, mut done_rx) = mpsc::channel(1);
         goal_tx

@@ -93,8 +93,9 @@ filter holds per simulated second. Each tick (one step), in order:
 Between steps the loop answers each request as it comes, on the state the
 last step left: a stop ends the moves in flight and answers, a plan check and
 a grasp measurement answer with the last step's admissions, and the path of
-an `execute_joint_path` goal starts at the next step. So a stop is answered
-while a simulation clock stands still.
+an `execute_joint_path` goal starts at the next step. The cancel of a goal, in
+flight or waiting for a step, ends it as the cancel comes. So a stop and a
+cancel are answered while a simulation clock stands still.
 
 The action handlers admit goals before the loop runs them, and refuse each
 goal with a failure kind of the limb_motion and postures contracts. While the
@@ -740,6 +741,7 @@ The robot's own body is not checked for hiding a point from the camera.
 | `coordinator.rs` | the tick, each gripper's target and chase, the upstream relay | IO orchestration; its seam with the safety core is exactly one `govern_along` call, which is why the governor is not folded into it |
 | `gripper_move.rs` | gripper move execution: a `move_gripper` goal, or the close of a gripper for a `move_to_home` goal, admitted into a free arm, the effort cap it relays, the terminal it gets once the jaws stand still, its settle timeout passes or its travel timeout runs out, and the end of its goal or the report to its posture goal | the gripper analog of `planner.rs` + `settle.rs`; the coordinator drives it each tick |
 | `liveness.rs` | follower admission (`Live` / `Reanchor` / `Stale`) against the window `follower_stale_timeout_s` gives | delivery policy for the coordinator, independent of any message type |
+| `goal_queue.rs` | the goals of a limb that wait for the loop, and what a goal's caller cancels (`Cancellable`), over every action's generated goal | the loop hears a cancel between its steps, whichever action's goal it ends |
 | `planner.rs` | per-arm mode machine (Follow / joint move / Cartesian move / share of an `execute_joint_path` path) -> one rate-limited candidate + the stream-tick Jacobian | knows one arm only, but for the path its share follows; never the collision model |
 | `planner/path.rs` | the shares of an `execute_joint_path` path: its start on the arms it names (`start_path`), its judgment (`judge_path`, `resume_judged_path`), the pace a committed step plays its clock at, one pace for the two clocks of a path of both arms (`commit_both`) | reaches the collision model only through the `PathGuard` `judge_path` is handed |
 | `planner/stream_smoothing.rs` | the smoothing of a streamed pose's steps: one Butterworth per joint at MoveIt Servo's default cutoff for the control period | a smoother can overshoot its input, so the planner holds its output to the velocity limit |

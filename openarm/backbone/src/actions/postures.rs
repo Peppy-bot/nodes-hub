@@ -30,7 +30,6 @@
 //! result gives no pose, at the time on the node's clock of that check. A
 //! goal that fails gives no result.
 
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -43,6 +42,7 @@ use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::sync::lock_ignoring_poison;
 use peppygen::exposed_actions::postures::{move_to_home, move_to_ready};
 use peppygen::{NodeRunner, Result};
+use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
 use tokio::sync::{mpsc, oneshot};
@@ -50,13 +50,14 @@ use tracing::{error, warn};
 
 use crate::actions::{
     ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, GRIPPER_WORDS, LimbWords, check_fleet_hold,
-    check_limb_free, claim_slots, collect_ends,
+    check_limb_free, claim_slots, collect_ends, relaying_cancel,
 };
 use crate::coordinator::{
     CoordinatorRequest, GraspMeasurement, Immediate, MeasuredGrasp, newest_of,
 };
 use crate::failure::{Failure, FailureKind};
 use crate::fleet::FleetHold;
+use crate::goal_queue::Cancellable;
 use crate::gripper_move::GripperGoal;
 use crate::planner::{Goal, JointReply, Outcome, PostureShare, Unmeasured};
 use crate::robot::{ARMS, LIMBS};
@@ -240,30 +241,19 @@ fn summarize(shares: &Shares, cancel: Option<String>, words: &ShareWords) -> Pos
     }
 }
 
-/// The cancel of a posture goal, as the goal context of either postures
-/// action gives it: the two generated contexts are distinct types with an
-/// identical surface.
-trait PostureGoal {
-    /// Resolves once the goal received its cancel signal.
-    fn cancel_signal(&self) -> impl Future<Output = ()>;
-
-    /// The reason of the cancel the goal received, or `None` before one.
-    fn cancel_reason(&self) -> Option<String>;
-}
-
 /// Give each limb of `limbs` its share of the goal `ctx` of `action`, with
 /// the release of its claim in `claims`, in the order of the arms, `goal_of`
 /// making the goal that carries both, and wait until both shares reported how
-/// they ended ([`collect_ends`]). The cancel of the goal raises `cancelled`,
-/// which the shares poll. A limb whose queue is closed gets no share, and the
+/// they ended ([`collect_ends`]). The cancel of the goal cancels `cancelled`,
+/// which the shares watch. A limb whose queue is closed gets no share, and the
 /// goal it refuses drops its claim.
 async fn run_shares<G>(
     action: &str,
-    ctx: &impl PostureGoal,
+    ctx: &impl Cancellable,
     limbs: &Limbs<G>,
     claims: Vec<SlotRelease>,
     goal_of: impl Fn(ArmId, PostureShare, SlotRelease) -> G,
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &CancellationToken,
 ) -> Shares {
     let (done_tx, mut done_rx) = mpsc::channel::<Outcome>(2);
     let mut pending = 0usize;
@@ -283,7 +273,8 @@ async fn run_shares<G>(
         pending += 1;
     }
     drop(done_tx);
-    let outcomes = collect_ends(pending, &mut done_rx, ctx.cancel_signal(), cancelled).await;
+    let ends = collect_ends(pending, &mut done_rx);
+    let outcomes = relaying_cancel(ctx, cancelled, ends).await;
     Shares { pending, outcomes }
 }
 
@@ -297,7 +288,7 @@ async fn run_shares<G>(
 ///   move slots, and each planner ends its share cancelled when it takes it.
 async fn run_posture(
     action: &str,
-    ctx: &impl PostureGoal,
+    ctx: &impl Cancellable,
     arms: &Limbs<Goal>,
     claims: PostureClaims<'_>,
     posture: &PerArm<JointVec, ARMS>,
@@ -307,7 +298,7 @@ async fn run_posture(
         arms: arm_claims,
         closes,
     } = claims;
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = CancellationToken::new();
     if let Some((grippers, gripper_claims)) = closes {
         let closes = run_shares(
             action,
@@ -434,16 +425,6 @@ async fn measured_arm_poses(
 /// generated action modules carry distinct types with an identical surface.
 macro_rules! posture_runner {
     ($fn_name:ident, $action:ident, $grasp_point:ident, $name:literal) => {
-        impl PostureGoal for $action::GoalContext {
-            fn cancel_signal(&self) -> impl Future<Output = ()> {
-                $action::GoalContext::cancel_signal(self)
-            }
-
-            fn cancel_reason(&self) -> Option<String> {
-                self.cancel_cause().map(|cause| cause.reason().to_string())
-            }
-        }
-
         #[expect(
             clippy::too_many_arguments,
             reason = "one input per producer the action reads, wired once in node.rs"
@@ -557,6 +538,7 @@ posture_runner!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal_queue::Cancelled;
 
     use robot_description::states;
     use srs_model::nalgebra::{Isometry3, Vector3};
@@ -826,9 +808,9 @@ mod tests {
     /// A posture goal that its caller does not cancel.
     struct Uncancelled;
 
-    impl PostureGoal for Uncancelled {
-        fn cancel_signal(&self) -> impl Future<Output = ()> {
-            std::future::pending()
+    impl Cancellable for Uncancelled {
+        fn cancelled(&self) -> Cancelled<'_> {
+            Box::pin(std::future::pending())
         }
 
         fn cancel_reason(&self) -> Option<String> {
@@ -839,9 +821,9 @@ mod tests {
     /// A posture goal that its caller cancelled.
     struct CancelledByCaller;
 
-    impl PostureGoal for CancelledByCaller {
-        fn cancel_signal(&self) -> impl Future<Output = ()> {
-            std::future::ready(())
+    impl Cancellable for CancelledByCaller {
+        fn cancelled(&self) -> Cancelled<'_> {
+            Box::pin(std::future::ready(()))
         }
 
         fn cancel_reason(&self) -> Option<String> {
@@ -959,7 +941,7 @@ mod tests {
     /// the cancel that `ctx` gives. The arms get no move, and the goal frees
     /// them.
     async fn end_of_a_close_that_ends(
-        ctx: &impl PostureGoal,
+        ctx: &impl Cancellable,
         outcome_of: impl Fn(ArmId) -> Outcome,
     ) -> PostureEnd {
         let (arms, mut arm_queues) = limbs();

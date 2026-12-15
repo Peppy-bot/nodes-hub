@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use peppygen::exposed_actions::limb_motion::move_gripper;
 use robot_description::ArmId;
-use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::action_time::WallStart;
 use crate::failure::{Failure, FailureKind, clock_went_back_failure, stale_failure};
 use crate::fleet::{HoldReader, take_goal};
+use crate::goal_queue::{Cancellable, Cancelled, GoalQueue};
 use crate::liveness::Admission;
 use crate::planner::{Outcome, POSTURE_SETTLE, PostureShare};
 use crate::robot::LIMBS;
@@ -84,6 +84,16 @@ pub struct GripperGoal {
     pub move_slot: SlotRelease,
 }
 
+impl Cancellable for GripperGoal {
+    fn cancelled(&self) -> Cancelled<'_> {
+        self.reply.goal().cancelled()
+    }
+
+    fn cancel_reason(&self) -> Option<String> {
+        self.reply.goal().cancel_reason()
+    }
+}
+
 impl GripperGoal {
     /// The close of the gripper of `arm` for a `move_to_home` goal, which
     /// `share` reports to, holding `move_slot`, the release of the goal's claim
@@ -123,8 +133,9 @@ impl GripperGoal {
         }
     }
 
-    /// End unstarted as cancelled by the robot stop, for `reason`, which
-    /// names the stop, reporting `reported_frac`, freeing the move slot.
+    /// End unstarted as cancelled for `reason`, the robot stop's or the one
+    /// of the goal's own cancel, reporting `reported_frac`, freeing the move
+    /// slot.
     pub async fn stop(self, reason: &str, reported_frac: f64) {
         let stopped = GripperTerminal::Cancelled(reason.to_string());
         self.reply.finish(stopped, reported_frac, 0.0).await;
@@ -140,13 +151,11 @@ pub enum GripperReply {
 }
 
 impl GripperReply {
-    /// The reason of the cancel the move received, or `None` before one: the
-    /// cause of the `move_gripper` goal's cancel signal, or the cancel of the
-    /// `move_to_home` goal, which its action flags.
-    fn cancel_reason(&self) -> Option<String> {
+    /// The goal the move runs for.
+    fn goal(&self) -> &dyn Cancellable {
         match self {
-            Self::MoveGripper(ctx) => ctx.cancel_cause().map(|cause| cause.reason().to_string()),
-            Self::Close { share, .. } => share.cancel_reason(),
+            Self::MoveGripper(ctx) => &**ctx,
+            Self::Close { share, .. } => share,
         }
     }
 
@@ -264,6 +273,11 @@ impl GripperMove {
     /// The opening the move commands.
     pub fn target_frac(&self) -> f64 {
         self.motion.target_frac
+    }
+
+    /// The goal the move runs for.
+    pub fn goal(&self) -> &dyn Cancellable {
+        self.reply.goal()
     }
 
     /// Whether the coordinator took the move's goal before the change of
@@ -519,7 +533,7 @@ fn gripper_move_terminal(
 )]
 pub async fn service_gripper_move(
     mv: &mut Option<GripperMove>,
-    goals: &mut mpsc::Receiver<GripperGoal>,
+    goals: &mut GoalQueue<GripperGoal>,
     move_slot: &MoveSlot,
     commanded: CommandedOpening,
     measured: MeasuredOpening,
@@ -528,7 +542,7 @@ pub async fn service_gripper_move(
     now: Instant,
 ) {
     // Drain fully: every queued goal is answered, never left parked.
-    while let Ok(goal) = goals.try_recv() {
+    while let Some(goal) = goals.take() {
         match take_goal(move_slot, fleet_hold) {
             Err(reason) => goal.stop(&reason, measured.frac).await,
             Ok(_) if admission == Admission::Stale => goal.end_on_stale_follower().await,
@@ -555,7 +569,7 @@ pub async fn service_gripper_move(
         }
     }
     let Some(m) = mv.as_mut() else { return };
-    let cancel = m.reply.cancel_reason();
+    let cancel = m.goal().cancel_reason();
     let Some(terminal) =
         gripper_move_terminal(&mut m.motion, commanded, measured, admission, cancel, now)
     else {
@@ -584,13 +598,13 @@ pub async fn end_gripper_move(m: GripperMove, terminal: GripperTerminal, measure
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal_queue::goal_queue;
     use crate::test_support::LEFT;
-
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use peppygen::fixtures::exposed_actions::limb_motion::move_gripper as fixture;
     use peppygen::fixtures::harness::{Config, Harness};
+    use peppylib::runtime::CancellationToken;
+    use tokio::sync::mpsc;
 
     use crate::test_support::{
         HALTED_BY, claimed_move_slot, clear_hold, counted_hold, listed_gate, listed_hold, params,
@@ -968,10 +982,10 @@ mod tests {
     // the share of its posture goal.
 
     /// A close of the left gripper holding `claim`, where its share reports,
-    /// and the cancel flag of its posture goal.
-    fn left_close(claim: SlotRelease) -> (GripperGoal, mpsc::Receiver<Outcome>, Arc<AtomicBool>) {
+    /// and the token that cancels it.
+    fn left_close(claim: SlotRelease) -> (GripperGoal, mpsc::Receiver<Outcome>, CancellationToken) {
         let (done_tx, ends) = mpsc::channel(1);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let share = PostureShare {
             done_tx,
             cancelled: cancelled.clone(),
@@ -983,7 +997,7 @@ mod tests {
     /// admitted, or the move in flight judged.
     async fn tick_close(
         mv: &mut Option<GripperMove>,
-        goals: &mut mpsc::Receiver<GripperGoal>,
+        goals: &mut GoalQueue<GripperGoal>,
         move_slot: &MoveSlot,
         commanded: CommandedOpening,
         measured: MeasuredOpening,
@@ -1122,7 +1136,7 @@ mod tests {
     #[tokio::test]
     async fn a_close_whose_jaws_stand_still_on_an_item_completes() {
         let (move_slot, claim) = claimed_move_slot();
-        let (queue, mut goals) = mpsc::channel(1);
+        let (queue, mut goals) = goal_queue(1);
         let (goal, mut ends, _cancelled) = left_close(claim);
         queue.try_send(goal).expect("queue the close");
         let mut mv = None;
@@ -1169,7 +1183,7 @@ mod tests {
     #[tokio::test]
     async fn the_cancel_of_its_posture_goal_ends_a_close_cancelled() {
         let (move_slot, claim) = claimed_move_slot();
-        let (queue, mut goals) = mpsc::channel(1);
+        let (queue, mut goals) = goal_queue(1);
         let (goal, mut ends, cancelled) = left_close(claim);
         queue.try_send(goal).expect("queue the close");
         let mut mv = None;
@@ -1178,7 +1192,7 @@ mod tests {
         let idle = CommandedOpening::idle(1.0);
         tick_close(&mut mv, &mut goals, &move_slot, idle, fresh(1.0), start).await;
         assert!(mv.is_some(), "the close starts");
-        cancelled.store(true, Ordering::Release);
+        cancelled.cancel();
         let travelling = free(0.94);
         tick_close(
             &mut mv,
@@ -1204,7 +1218,7 @@ mod tests {
     #[tokio::test]
     async fn a_close_that_reaches_a_stale_follower_completes_with_no_move() {
         let (move_slot, claim) = claimed_move_slot();
-        let (queue, mut goals) = mpsc::channel(1);
+        let (queue, mut goals) = goal_queue(1);
         let (goal, mut ends, _cancelled) = left_close(claim);
         queue.try_send(goal).expect("queue the close");
         let mut mv = None;
@@ -1230,7 +1244,7 @@ mod tests {
     #[tokio::test]
     async fn a_follower_gone_stale_during_a_close_fails_it_naming_its_gripper() {
         let (move_slot, claim) = claimed_move_slot();
-        let (queue, mut goals) = mpsc::channel(1);
+        let (queue, mut goals) = goal_queue(1);
         let (goal, mut ends, _cancelled) = left_close(claim);
         queue.try_send(goal).expect("queue the close");
         let mut mv = None;
@@ -1262,7 +1276,7 @@ mod tests {
     #[tokio::test]
     async fn a_close_whose_travel_runs_out_of_its_timeout_fails_naming_its_gripper() {
         let (move_slot, claim) = claimed_move_slot();
-        let (queue, mut goals) = mpsc::channel(1);
+        let (queue, mut goals) = goal_queue(1);
         let (goal, mut ends, _cancelled) = left_close(claim);
         queue.try_send(goal).expect("queue the close");
         let mut mv = None;
@@ -1294,7 +1308,7 @@ mod tests {
     async fn a_stop_since_its_admission_ends_a_close_before_it_starts() {
         let (move_slot, claim) = claimed_move_slot();
         move_slot.stop_unstarted("stopped: the operator asked");
-        let (queue, mut goals) = mpsc::channel(1);
+        let (queue, mut goals) = goal_queue(1);
         let (goal, mut ends, _cancelled) = left_close(claim);
         queue.try_send(goal).expect("queue the close");
         let mut mv = None;
@@ -1320,7 +1334,7 @@ mod tests {
     #[tokio::test]
     async fn a_close_taken_while_the_fleet_hold_holds_the_robot_ends_before_it_starts() {
         let (move_slot, claim) = claimed_move_slot();
-        let (queue, mut goals) = mpsc::channel(1);
+        let (queue, mut goals) = goal_queue(1);
         let (goal, mut ends, _cancelled) = left_close(claim);
         queue.try_send(goal).expect("queue the close");
         let mut mv = None;
@@ -1455,7 +1469,7 @@ mod tests {
     async fn a_queued_goal_failed_on_a_stale_follower_frees_the_arm_for_the_next_goal() {
         let (harness, mut accepted) = accepting_gripper_goals().await;
         let (move_slot, claim) = claimed_move_slot();
-        let (queue, mut goals) = mpsc::channel(1);
+        let (queue, mut goals) = goal_queue(1);
         let mut mv = None;
         let start = Instant::now();
 

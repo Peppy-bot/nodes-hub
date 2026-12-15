@@ -18,6 +18,7 @@ use control_core::halt::{FeedEvent, HaltGate, HaltReading};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::path_timing::RoundedPath;
 use peppygen::clock::PeppyClock;
+use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, Driven, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, JointVec, Limit};
 use tokio::sync::mpsc;
@@ -241,10 +242,17 @@ pub(crate) fn claimed(arms: &ArmOrder) -> (PerArm<MoveSlot, ARMS>, Vec<SlotRelea
     (move_slots, claims)
 }
 
+/// The cancel of a goal that its caller cancelled already.
+pub(crate) fn already_cancelled() -> CancellationToken {
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    cancelled
+}
+
 /// Where the shares of a test path report, flagging the goal's cancel on
 /// `cancelled`, and the reports they send.
 pub(crate) fn share_reply(
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &CancellationToken,
 ) -> (ShareReply, mpsc::Receiver<ShareReport>) {
     let (done_tx, done_rx) = mpsc::channel(ARMS);
     let reply = ShareReply {

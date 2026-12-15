@@ -6555,6 +6555,83 @@ async fn a_stop_is_answered_while_the_clock_stands_still() -> peppygen::Result<(
     rig.harness.shutdown().await
 }
 
+/// Cancel `$goal`, a goal of `$action`, and assert that it ends cancelled by
+/// its caller.
+macro_rules! assert_cancel_ends {
+    ($action:ident, $goal:expr) => {{
+        let goal = $goal;
+        goal.cancel_goal(DEADLINE).await?;
+        match goal.get_result(DEADLINE).await?.outcome {
+            $action::ResultOutcome::Cancelled { reason, .. } => {
+                assert_eq!(reason, "cancelled by its caller");
+            }
+            other => panic!("the cancelled goal did not end cancelled: {other:?}"),
+        }
+    }};
+}
+
+/// A goal's cancel is answered while the simulation clock stands still: that
+/// of a goal which waits for a step, and that of a move, a path or a posture
+/// in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_is_answered_while_the_clock_stands_still() -> peppygen::Result<()> {
+    use peppygen::fixtures::exposed_actions::postures::move_to_ready;
+
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let mut right_bent = right_home();
+    right_bent[3] += 0.5;
+    let right_path = joint_path(vec![path_arm("right_arm", &[right_bent])], 30.0);
+    let close = move_gripper::GoalRequestData {
+        gripper_name: "left_gripper".to_string(),
+        opening: 0.2,
+        max_effort: 0.0,
+        settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
+    };
+    for in_flight in [false, true] {
+        rig.step(STEP).await?;
+        rig.left_gripper.setpoints_so_far();
+        let (_, left_stood) = rig.left_streamed.expect("the node streams to the left arm");
+        let right_stood = rig.right_streamed;
+
+        let left_move = send_left_arm_move(&rig.harness, left_elbow_bent(), 30.0).await?;
+        assert!(left_move.accepted, "{:?}", left_move.refusal);
+        let right_path = send_joint_path(&rig.harness, &right_path).await?;
+        let close = move_gripper::send_goal(
+            &rig.harness,
+            &close,
+            peppygen::DEFAULT_FEEDBACK_BOUND,
+            DEADLINE,
+        )
+        .await?;
+        assert!(close.accepted, "{:?}", close.refusal);
+        if in_flight {
+            let mut closing = false;
+            while !closing
+                || rig.left_streamed.is_none_or(|(_, q)| q == left_stood)
+                || rig.right_streamed == right_stood
+            {
+                rig.step(STEP).await?;
+                closing |= !rig.left_gripper.setpoints_so_far().is_empty();
+            }
+        }
+        assert_cancel_ends!(move_arm_joints, left_move);
+        assert_cancel_ends!(execute_joint_path, right_path);
+        assert_cancel_ends!(move_gripper, close);
+
+        rig.step(STEP).await?;
+        let (_, left_stood) = rig.left_streamed.expect("the node streams to the left arm");
+        let posture = send_posture_goal!(rig.harness, move_to_ready, 30.0);
+        assert!(posture.accepted, "{:?}", posture.refusal);
+        if in_flight {
+            while rig.left_streamed.is_none_or(|(_, q)| q == left_stood) {
+                rig.step(STEP).await?;
+            }
+        }
+        assert_cancel_ends!(move_to_ready, posture);
+    }
+    rig.harness.shutdown().await
+}
+
 /// A clock that steps back, as a simulator that starts over, ends the move
 /// in flight with `resource_unavailable` at the next step, and from that
 /// step the node commands each arm where it measures it, the idle arm too,

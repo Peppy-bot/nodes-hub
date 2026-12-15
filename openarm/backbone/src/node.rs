@@ -37,6 +37,7 @@ use crate::actions;
 use crate::coordinator::{self, ArmChannels};
 use crate::fleet::{self, FleetHold, HoldChange};
 use crate::follow::follow_tree;
+use crate::goal_queue::goal_queue;
 use crate::governor;
 use crate::identity;
 use crate::liveness;
@@ -578,8 +579,8 @@ fn run(
     // Each arm's channels, the goals of its arm and of its gripper received
     // there and sent by the action handlers.
     let (goal_txs, channels) = PerArm::from_fn(|arm| {
-        let (goal_tx, goals) = mpsc::channel(1);
-        let (gripper_goal_tx, gripper_goals) = mpsc::channel(1);
+        let (goal_tx, goals) = goal_queue(1);
+        let (gripper_goal_tx, gripper_goals) = goal_queue(1);
         let channels = ArmChannels {
             command: command_txs[arm].clone(),
             gripper_command: gripper_command_txs[arm].clone(),

@@ -29,6 +29,7 @@ use peppygen::exposed_actions::limb_motion::execute_joint_path::{
     self, ExecuteJointPathResultArmsItem,
 };
 use peppygen::{NodeRunner, Result};
+use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 use srs_model::{JointVec, Limit, take_targets};
@@ -38,10 +39,12 @@ use tracing::error;
 use crate::actions::arm::joint_tolerances_from_wire;
 use crate::actions::{
     ARM_WORDS, check_fleet_hold, check_limb_free, claim_slots, collect_ends, contact_gap_from_wire,
+    relaying_cancel,
 };
 use crate::coordinator::{CoordinatorRequest, PathStart};
 use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::fleet::FleetHold;
+use crate::goal_queue::Cancellable;
 use crate::planner::{
     JointPath, Outcome, PathGoal, PathOrder, ShareReply, ShareReport, cancelled_reason,
 };
@@ -275,14 +278,12 @@ fn path_cancel_reason(reason: String, reports: &[ShareReport]) -> String {
 /// made on its arms in the order of its arms, to the coordinator, waiting for
 /// it however long the coordinator takes, and give how the goal ends: the
 /// coordinator's failure when it does not start the path, else as
-/// [`summarize`] judges the share reports. `cancel_signal` resolves on the
-/// goal's cancel, and `cancel_reason` reads its reason once the shares ended.
+/// [`summarize`] judges the share reports and the cancel of `ctx`, the goal.
 async fn run_path(
     requests: &mpsc::Sender<CoordinatorRequest>,
     goal: ExecuteJointPathGoal,
     move_slots: Vec<SlotRelease>,
-    cancel_signal: impl Future<Output = ()>,
-    cancel_reason: impl FnOnce() -> Option<String>,
+    ctx: &impl Cancellable,
 ) -> PathEnd {
     let ExecuteJointPathGoal {
         path,
@@ -292,7 +293,7 @@ async fn run_path(
     } = goal;
     let arms = path.arms.clone();
     let shares = arms.ids().len();
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = CancellationToken::new();
     let (done_tx, mut done_rx) = mpsc::channel(shares);
     let goal = PathGoal {
         move_slots,
@@ -315,13 +316,14 @@ async fn run_path(
     {
         return PathEnd::Failed(gone().into());
     }
-    match answer.await {
-        Ok(Ok(())) => {}
-        Ok(Err(refusal)) => return PathEnd::Failed(refusal.into()),
-        Err(_) => return PathEnd::Failed(gone().into()),
+    let ends = async {
+        answer.await.unwrap_or_else(|_| Err(gone()))?;
+        Ok(collect_ends(shares, &mut done_rx).await)
+    };
+    match relaying_cancel(ctx, &cancelled, ends).await {
+        Ok(reports) => summarize(&arms, reports, ctx.cancel_reason()),
+        Err(failure) => PathEnd::Failed(Failure::into(failure)),
     }
-    let reports = collect_ends(shares, &mut done_rx, cancel_signal, &cancelled).await;
-    summarize(&arms, reports, cancel_reason())
 }
 
 /// Expose `execute_joint_path`: parse each goal and claim its arms, and run
@@ -370,10 +372,7 @@ pub async fn run_execute_joint_path(
             .expect("the decider keeps the goal it accepts");
         let requests = requests.clone();
         tokio::spawn(async move {
-            let ending = run_path(&requests, goal, claims, ctx.cancel_signal(), || {
-                ctx.cancel_cause().map(|cause| cause.reason().to_string())
-            })
-            .await;
+            let ending = run_path(&requests, goal, claims, &ctx).await;
             let ended = match ending {
                 PathEnd::Failed(failure) => {
                     let (kind, message) = failure.for_member();
