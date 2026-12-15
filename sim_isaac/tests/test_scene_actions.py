@@ -238,6 +238,18 @@ def test_the_catalogue_is_narrowed_by_each_filter_and_a_bad_kind_is_refused(prov
     assert refused == "kind must be scene, object or template"
 
 
+def test_a_kind_of_work_surface_lists_nothing_as_isaac_keeps_no_work_surface(provider):
+    """A request that leaves work_surface_kind out lists the catalogue, and
+    one that names a kind of work surface, known or not, lists nothing,
+    whatever the other filters."""
+    provider.io.set_assets(_CATALOGUE)
+
+    assert _listed(provider) == _listed(provider, work_surface_kind=None) != []
+    for work_surface_kind in ["table", "shelf", "no_such_kind"]:
+        assert _listed(provider, work_surface_kind=work_surface_kind) == []
+        assert _listed(provider, kind="object", work_surface_kind=work_surface_kind) == []
+
+
 @pytest.mark.parametrize("field", ["kind", "category", "query", "work_surface_kind"])
 def test_a_catalogue_filter_sent_empty_is_refused_naming_it(provider, field):
     """A filter left out narrows nothing; one sent empty is refused, saying

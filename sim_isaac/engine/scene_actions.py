@@ -817,15 +817,15 @@ class SceneActionIO:
         filter sent empty and a kind other than scene, object and template
         are refused, and the text is looked for in an entry's id, name and
         description whatever the case. The catalogue holds no template, so
-        the kind template lists nothing."""
+        the kind template lists nothing, and Isaac keeps no work surface of
+        an asset, so a kind of work surface lists nothing."""
 
         self._require_catalogue()
 
         kind = _filter(request.data, "kind")
         category = _filter(request.data, "category")
         query = _filter(request.data, "query")
-        # A work_surface_kind is refused when empty and narrows nothing.
-        _filter(request.data, "work_surface_kind")
+        work_surface_kind = _filter(request.data, "work_surface_kind")
 
         if kind is not None and kind not in _ASSET_KINDS:
             raise _rejected("kind must be scene, object or template")
@@ -833,7 +833,7 @@ class SceneActionIO:
         assets = [
             asset
             for asset in self._public_assets()
-            if _matches(asset, kind, category, query)
+            if work_surface_kind is None and _matches(asset, kind, category, query)
         ]
 
         return get_assets_list.Response(

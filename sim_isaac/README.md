@@ -493,8 +493,9 @@ so loading one leaves them where they are; `load_scene` and `clear_scene`
 remove every object scene_manipulation spawned. `get_scene` names the scene
 loaded last and its scale, and an empty asset id while the stage stands
 empty. `get_assets_list` narrows the catalogue by the `kind`, `category`
-and `query` its request sets, and `get_asset_categories` counts it per
-category. A filter of `get_assets_list` or `get_objects_list` sent empty
+and `query` its request sets, and lists nothing for a `work_surface_kind`,
+since Isaac keeps no work surface of an asset; `get_asset_categories`
+counts it per category. A filter of `get_assets_list` or `get_objects_list` sent empty
 gets an error reply with `rejected`. `get_asset` gives the full entry of one
 asset: Isaac keeps no landmark, work surface or wall of an asset, so it is
 the entry that `get_assets_list` gives, and an asset id that names no asset
