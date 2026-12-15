@@ -1,12 +1,13 @@
-"""The planning cycle steps on the instance's clock: one cycle per step of
+"""The planning cycle steps on the instance's clock: one subgoal per step of
 the clock that peppygen.clock.init gives the node, at the plan rate."""
 
 import asyncio
 
 import peppygen.clock
+from peppygen.consumed_topics.scene.video_stream import MessageHeader
 from peppygen.fixtures import harness
 
-from deliberative_planner.__main__ import setup
+from deliberative_planner import __main__ as planner
 
 # Bounds every wait for the node. Generous: the test is about what the node
 # does, never about how fast.
@@ -48,26 +49,41 @@ class HeldInstanceClock:
         return self.loops[period_s]
 
 
+class SceneWithAPicture(planner.Scene):
+    """A scene whose first picture has arrived, so each cycle has one to plan
+    from."""
+
+    def __init__(self):
+        super().__init__()
+        self.latest_picture = MessageHeader(
+            frame="camera_color_optical_frame", timestamp=1.0, capture_index=0
+        )
+
+
 async def until(holds) -> None:
     """Returns once `holds()` is true."""
     while not holds():
         await asyncio.sleep(0.01)
 
 
-def test_the_planning_cycle_takes_one_step_of_the_instances_clock_per_cycle(
-    monkeypatch,
-):
+def test_each_step_of_the_instances_clock_gives_one_subgoal(monkeypatch):
     clock = HeldInstanceClock()
     monkeypatch.setattr(peppygen.clock, "init", clock.init)
+    monkeypatch.setattr(planner, "Scene", SceneWithAPicture)
 
     async def scenario():
-        h = await harness.start(setup)
+        h = await harness.start(planner.setup)
         try:
             await asyncio.wait_for(until(lambda: clock.loops), TIMEOUT_S)
             assert list(clock.loops) == [PLAN_PERIOD_S]
             plan = clock.loops[PLAN_PERIOD_S]
             await asyncio.wait_for(until(lambda: plan.waits == 1), TIMEOUT_S)
             plan.release(3)
+            subgoals = h.mocks.pairings.deliberation.subgoal
+            received = [
+                await asyncio.wait_for(subgoals.next(), TIMEOUT_S) for _ in range(3)
+            ]
+            assert [subgoal.subgoal_id for subgoal in received] == [1, 2, 3]
             await asyncio.wait_for(until(lambda: plan.waits == 4), TIMEOUT_S)
         finally:
             await h.shutdown()

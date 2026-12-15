@@ -1,6 +1,5 @@
-"""The servo loop and the situation reports step on the instance's clock:
-one pass per step of the clock that peppygen.clock.init gives the node, each
-at its own rate."""
+"""The servo loop and the situation reports step on the instance's clock,
+the one that peppygen.clock.init gives the node, each at its own rate."""
 
 import asyncio
 
@@ -57,7 +56,9 @@ async def until(holds) -> None:
         await asyncio.sleep(0.01)
 
 
-def test_each_loop_takes_one_step_of_the_instances_clock_per_pass(monkeypatch):
+def test_both_loops_step_on_the_instances_clock_and_each_step_gives_one_situation(
+    monkeypatch,
+):
     clock = HeldInstanceClock()
     monkeypatch.setattr(peppygen.clock, "init", clock.init)
 
@@ -70,6 +71,10 @@ def test_each_loop_takes_one_step_of_the_instances_clock_per_pass(monkeypatch):
                 await asyncio.wait_for(until(lambda: steps.waits == 1), TIMEOUT_S)
                 steps.release(3)
                 await asyncio.wait_for(until(lambda: steps.waits == 4), TIMEOUT_S)
+            # One situation at the start, then one per step.
+            situations = h.mocks.pairings.deliberation.situation
+            for _ in range(4):
+                await asyncio.wait_for(situations.next(), TIMEOUT_S)
         finally:
             await h.shutdown()
 
