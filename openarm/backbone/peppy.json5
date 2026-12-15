@@ -291,12 +291,12 @@
       upstream_mode: "string",
       // Coordination loop rate (Hz): the rate governed setpoints are streamed at.
       control_rate_hz: "u32",
-      // How long (s) the backbone drives a limb on the last state its
-      // follower reported: once that state is older, the limb gets no
-      // setpoint and its move fails with resource_unavailable. From one
-      // control period (1 / control_rate_hz) to 0.5 s; the node stops at its
-      // start on any other. Raise it for a follower that reports less often
-      // than every 0.1 s, as over a slow link.
+      // How long (s) a limb's state from its follower stays fresh: once it
+      // is older, a move on the limb fails with resource_unavailable, and an
+      // arm freezes, getting no setpoint while its state stays older. From
+      // one control period (1 / control_rate_hz) to 0.5 s; the node stops at
+      // its start on any other. Raise it for a follower that reports less
+      // often than every 0.1 s, as over a slow link.
       follower_stale_timeout_s: "f64",
       // Self-collision governor band (m), signed surface distance of the nearest
       // checked pair of the robot's own bodies. At/under d_stop_m motion toward
