@@ -257,7 +257,7 @@ fn run(
     let registry = gestures::Registry::bake(&models, limits::arm_ranges());
     let state = state::UiState::new(launch.governor, launch.jog);
     let command_period = launch.command_period;
-    let command_steps = owner::CommandSteps::new(clock, command_period)?;
+    let command_steps = clock.steps(command_period).map_err(peppygen::Error::from)?;
 
     // The state owner is the one task that touches UiState; everything else holds a
     // channel end. Commands flow in from the WS, feedback in from the state streams

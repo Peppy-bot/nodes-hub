@@ -23,7 +23,7 @@ use control_core::geometry::Pose;
 use control_core::halt::HaltState;
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
 use peppygen::NodeRunner;
-use peppygen::clock::{PeppyClock, Steps};
+use peppygen::clock::Steps;
 use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec};
@@ -168,32 +168,16 @@ pub struct Channels {
     pub snapshot_tx: watch::Sender<String>,
 }
 
-/// The steps of the command period on the instance's clock, with that period: each
-/// step advances the playing gesture and the jogs by exactly the period the steps
-/// lie apart.
-pub struct CommandSteps {
-    period: Duration,
-    steps: Steps,
-}
-
-impl CommandSteps {
-    /// The steps of `period` on `clock`, from now.
-    pub fn new(clock: &PeppyClock, period: Duration) -> peppygen::Result<Self> {
-        Ok(Self {
-            period,
-            steps: clock.steps(period)?,
-        })
-    }
-}
-
 /// Run the owner until shutdown. Owns `state`; every other task holds only a channel
-/// end, so this is the one place `UiState` is read or written.
+/// end, so this is the one place `UiState` is read or written. `command_steps` are
+/// the steps of the command period on the instance's clock: each step advances the
+/// playing gesture and the jogs by exactly the period the steps lie apart.
 pub async fn run(
     state: UiState,
     models: ArmModels,
     registry: Registry,
     runner: Arc<NodeRunner>,
-    command_steps: CommandSteps,
+    mut command_steps: Steps,
     token: CancellationToken,
     channels: Channels,
 ) {
@@ -230,11 +214,7 @@ pub async fn run(
         let _ = snapshot_tx.send(json);
     }
 
-    let CommandSteps {
-        period,
-        steps: mut command_steps,
-    } = command_steps;
-    let tick_dt_s = period.as_secs_f64();
+    let tick_dt_s = command_steps.period().as_secs_f64();
     let mut snapshot_tick = interval(SNAPSHOT_INTERVAL);
     snapshot_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
