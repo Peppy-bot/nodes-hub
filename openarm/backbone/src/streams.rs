@@ -251,10 +251,11 @@ impl LeaderActivity {
     }
 
     /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`]
-    /// of `now`.
+    /// of `now`. A command noted after `now`, as one that arrived after the
+    /// step being judged, counts as one at `now`.
     pub fn streaming(&self, now: Instant) -> bool {
         let last = *self.last.lock().expect("stamp lock poisoned");
-        LEADER_STREAM.streams(last, now)
+        LEADER_STREAM.streams(last.map(|last| last.min(now)), now)
     }
 }
 
@@ -612,6 +613,14 @@ mod tests {
         assert!(activity.streaming(now));
         assert!(activity.streaming(now + LEADER_STREAMING_WINDOW));
         assert!(!activity.streaming(now + LEADER_STREAMING_WINDOW + Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn a_command_noted_after_the_instant_judged_streams_at_it() {
+        let activity = LeaderActivity::default();
+        let now = Instant::now();
+        activity.note(now + Duration::from_millis(10));
+        assert!(activity.streaming(now));
     }
 
     #[test]
