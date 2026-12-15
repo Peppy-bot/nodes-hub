@@ -6,9 +6,9 @@
 //!   - the state streams (arm/gripper/collision/motor health/alerts), the
 //!     follow of the fleet's changes and the discrete goal tasks send measured
 //!     state, the halt of the stack and goal outcomes as `Feedback`;
-//!   - the owner publishes the browser snapshot (pre-serialized) and the
-//!     `CommandFrame` (the setpoints to stream), after each step and each operator
-//!     command, on two watch channels.
+//!   - the owner publishes the `CommandFrame` (the setpoints to stream) after each
+//!     step and each operator command, and the browser snapshot (pre-serialized)
+//!     once per snapshot period of the machine's clock, on two watch channels.
 //!
 //! The owner is also the single motion authority: once per step of the command
 //! period on the instance's clock it advances the playing gesture and each arm's
@@ -23,12 +23,11 @@ use control_core::geometry::Pose;
 use control_core::halt::HaltState;
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
 use peppygen::NodeRunner;
-use peppygen::clock::Steps;
+use peppygen::clock::{PeppyClock, Steps};
 use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec};
 use tokio::sync::{mpsc, watch};
-use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken as GoalToken;
 
 use crate::command_stream::CommandFrame;
@@ -44,9 +43,10 @@ use crate::state::{
 use crate::ui::Command;
 use crate::{alerts, motor_health, move_arm, move_arm_joints, move_gripper, record};
 
-/// The browser snapshot cadence (10 Hz); the command tick runs far faster, so the
-/// FK-heavy snapshot is built here rather than every tick.
-const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+/// The browser snapshot cadence (10 Hz) on the machine's clock, which serves the
+/// panel while the instance's clock stands still. The FK-heavy snapshot is built at
+/// this cadence, far slower than the command step.
+const SNAPSHOT_PERIOD: Duration = Duration::from_millis(100);
 
 /// Operator input to the owner: a decoded wire command, or the WS closing (which drops
 /// the deadman and restores the governor default, same as a released panel).
@@ -215,8 +215,9 @@ pub async fn run(
     }
 
     let tick_dt_s = command_steps.period().as_secs_f64();
-    let mut snapshot_tick = interval(SNAPSHOT_INTERVAL);
-    snapshot_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut snapshot_steps = PeppyClock::wall()
+        .steps(SNAPSHOT_PERIOD)
+        .expect("SNAPSHOT_PERIOD is non-zero");
 
     loop {
         tokio::select! {
@@ -224,8 +225,8 @@ pub async fn run(
             msg = command_rx.recv() => match msg {
                 Some(msg) => {
                     owner.reduce_ui(msg);
-                    // A command reaches the stream at once, also while the clock
-                    // stands still.
+                    // A command reaches the frame at once, so the streams' next
+                    // steps carry it.
                     let _ = frame_tx.send(CommandFrame::from_state(&owner.state));
                 }
                 None => return, // the WS server is gone; nothing left to command
@@ -239,7 +240,7 @@ pub async fn run(
                     owner.finish_gesture();
                 }
             }
-            _ = snapshot_tick.tick() => {
+            _ = snapshot_steps.next_step() => {
                 match build_snapshot_json(&owner.state, Instant::now(), &owner.models, &owner.registry) {
                     Ok(json) => { let _ = snapshot_tx.send(json); }
                     Err(e) => tracing::warn!(error = %e, "serialize snapshot"),

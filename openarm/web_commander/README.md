@@ -49,10 +49,11 @@ interaction modes:
   target, and every gesture ends back at each arm's ready posture; while a
   gesture holds an arm, that arm cannot be enabled or fired.
 
-The jog and the gestures advance once per command period (`command_rate_hz`)
-of the instance's clock: bound to a simulation, they move at their speeds in
-simulated time and hold while the simulation's time stands still. The
-setpoints stream at the same rate on the machine's clock.
+The jog, the gestures and the setpoint streams step once per command period
+(`command_rate_hz`) of the instance's clock: bound to a simulation, the jog and
+the gestures move at their speeds in simulated time, and while the simulation's
+time stands still they hold and no setpoint streams. The panel's view refreshes
+every 100 ms of the machine's clock.
 
 The governor row streams the operator's collision-avoidance toggle, distance
 band, and EE speed cap to the backbone on `governor_control`, and the proximity

@@ -1,13 +1,16 @@
-//! The joint jog steps on the instance's clock. Bound to a simulated domain that
-//! ticks at 60 Hz, a held jog advances one acceleration-limited step per
-//! command period of simulated time, so its setpoint moves by the jog's speed
-//! cap per simulated second, and it stands while the domain sends no tick.
+//! The joint jog and the setpoint stream step on the instance's clock, and the
+//! panel's snapshot on the machine's. Bound to a simulated domain that ticks at
+//! 20 Hz, a held jog advances one acceleration-limited step per command period
+//! of simulated time, so its target moves by the jog's speed cap per simulated
+//! second, and the stream sends one setpoint per command period of simulated
+//! time, stamped with the tick that reached it. While the domain sends no tick
+//! the target stands and nothing streams, and the snapshot still comes.
 //!
 //! One booting test per binary: `limits::init_limits` is once-per-process.
 
 mod helpers;
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use peppygen::Parameters;
 use peppygen::fixtures::harness::{Config, Mocks};
@@ -23,8 +26,11 @@ const COMMAND_RATE_HZ: u32 = 100;
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
+/// One command period of simulated time.
+const COMMAND_PERIOD_NS: u64 = NANOS_PER_SECOND / COMMAND_RATE_HZ as u64;
+
 /// The ticks of the simulated domain in one simulated second.
-const TICKS_PER_SECOND: u64 = 60;
+const TICKS_PER_SECOND: u64 = 20;
 
 /// The domain's first tick, which passes no simulated time.
 const FIRST_TICK_NS: u64 = 1_000 * NANOS_PER_SECOND;
@@ -45,11 +51,12 @@ const JOGGED_TARGET: f64 = 1.0;
 /// The gripper opening the panel sends after the arm target.
 const BARRIER_OPENING: f64 = 0.3;
 
-/// The setpoints read after the last tick, a fifth of a second of the stream.
-const STANDING_SETPOINTS: usize = 20;
+/// The snapshots read while the domain sends no tick.
+const STANDING_SNAPSHOTS: usize = 3;
 
-/// How long a test waits for the stream to carry an expected setpoint.
+/// How long a test waits for a setpoint, and for a snapshot to show a target.
 const SETPOINT_BUDGET: Duration = Duration::from_secs(10);
+const SNAPSHOT_BUDGET: Duration = Duration::from_secs(10);
 
 /// The simulated time the domain has passed at its `tick`-th tick after the
 /// first.
@@ -60,7 +67,7 @@ fn passed_ns(tick: u64) -> u64 {
 /// The command steps the node has taken once `passed_ns` of simulated time
 /// passed: one per command period.
 fn steps_by(passed_ns: u64) -> u64 {
-    passed_ns / (NANOS_PER_SECOND / u64::from(COMMAND_RATE_HZ))
+    passed_ns / COMMAND_PERIOD_NS
 }
 
 /// The jogged joint after `steps` command steps from rest: each step raises its
@@ -84,30 +91,45 @@ fn pose_with_jogged(joint: f64) -> [f64; 7] {
     pose
 }
 
-/// Reads the left arm's streamed setpoints until one holds the jogged joint at
-/// `joint` and every other joint at [`START`], and answers its jogged joint.
-async fn setpoint_reaches(mocks: &mut Mocks, joint: f64) -> f64 {
+/// The left arm's target joints in `snapshot`.
+fn left_target(snapshot: &serde_json::Value) -> Vec<f64> {
+    serde_json::from_value(helpers::arm(snapshot, "left_arm")["arm"]["joints"].clone())
+        .expect("the snapshot holds the left arm's target joints")
+}
+
+/// Reads snapshots until one shows the left arm's target with the jogged joint
+/// at `joint` and every other joint at [`START`], and answers its jogged joint.
+async fn target_reaches(ws: &mut helpers::WsClient, joint: f64) -> f64 {
     let expected = pose_with_jogged(joint);
-    let deadline = tokio::time::Instant::now() + SETPOINT_BUDGET;
-    let mut last = None;
-    loop {
-        let Ok(received) =
-            tokio::time::timeout_at(deadline, mocks.pairings.left_arm.joint_setpoints.next()).await
-        else {
-            panic!("no setpoint held {expected:?} within {SETPOINT_BUDGET:?}; last: {last:?}");
-        };
-        let setpoint = received
-            .expect("the setpoint subscription reads")
-            .expect("the setpoint subscription is open");
-        if helpers::approx_eq(&setpoint.positions, &expected) {
-            return setpoint.positions[JOGGED];
-        }
-        last = Some(setpoint.positions);
-    }
+    let snapshot = ws
+        .snapshot_until(SNAPSHOT_BUDGET, "the jogged target", |s| {
+            helpers::approx_eq(&left_target(s), &expected)
+        })
+        .await;
+    left_target(&snapshot)[JOGGED]
+}
+
+/// Reads the left arm's next setpoint and checks that it carries the stamp of
+/// the tick at `tick_ns`, the tick whose step streamed it.
+async fn next_setpoint_is_stamped(mocks: &mut Mocks, tick_ns: u64) {
+    let setpoint = tokio::time::timeout(
+        SETPOINT_BUDGET,
+        mocks.pairings.left_arm.joint_setpoints.next(),
+    )
+    .await
+    .expect("each step of the stream sends a setpoint")
+    .expect("the setpoint subscription reads")
+    .expect("the setpoint subscription is open");
+    assert_eq!(
+        setpoint.timestamp,
+        UNIX_EPOCH + Duration::from_nanos(tick_ns),
+        "each setpoint carries the stamp of the tick whose step streamed it"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_jog_moves_its_cap_per_simulated_second() -> peppygen::Result<()> {
+async fn a_held_jog_and_its_stream_step_once_per_command_period_of_simulated_time()
+-> peppygen::Result<()> {
     let params = Parameters {
         command_rate_hz: COMMAND_RATE_HZ,
         ..helpers::test_parameters(PANEL_PORT)
@@ -178,39 +200,46 @@ async fn a_held_jog_moves_its_cap_per_simulated_second() -> peppygen::Result<()>
     })
     .await;
 
-    // The first tick passes no time, so the enabled arm streams its held
-    // setpoint before any step. Each tick waits for the steps it reached: a
-    // tick that lands before the node took the steps of the tick before it
-    // skips them.
-    let mut streamed = Vec::new();
-    for tick in 0..=LAST_TICK {
-        harness.clock.tick(FIRST_TICK_NS + passed_ns(tick)).await?;
+    // The first tick passes no time, so no step streams. Each later tick
+    // streams one setpoint per command step it reached, and the test waits
+    // for the owner's target to take those steps too: a tick that lands
+    // before the node took the steps of the tick before it skips them.
+    harness.clock.tick(FIRST_TICK_NS).await?;
+    let mut targets = Vec::new();
+    for tick in 1..=LAST_TICK {
+        let tick_ns = FIRST_TICK_NS + passed_ns(tick);
+        harness.clock.tick(tick_ns).await?;
+        for _ in steps_by(passed_ns(tick - 1))..steps_by(passed_ns(tick)) {
+            next_setpoint_is_stamped(&mut mocks, tick_ns).await;
+        }
         let joint = jogged_joint(&params, steps_by(passed_ns(tick)));
-        streamed.push(setpoint_reaches(&mut mocks, joint).await);
+        targets.push(target_reaches(&mut ws, joint).await);
     }
-    let (cruising, last) = (
-        streamed[CRUISING_TICK as usize],
-        streamed[LAST_TICK as usize],
-    );
+    // The jogged joint of each tick's target, from the tick after the first.
+    let target_at = |tick: u64| targets[(tick - 1) as usize];
+    let (cruising, last) = (target_at(CRUISING_TICK), target_at(LAST_TICK));
     assert!(
         (last - cruising - params.joint_jog_velocity_rad_s).abs() < 1e-9,
         "one simulated second at speed moves the joint by its speed cap: {cruising} to {last}"
     );
 
-    for _ in 0..STANDING_SETPOINTS {
-        let setpoint = tokio::time::timeout(
-            SETPOINT_BUDGET,
-            mocks.pairings.left_arm.joint_setpoints.next(),
-        )
-        .await
-        .expect("the enabled arm streams")?
-        .expect("the setpoint subscription is open");
+    // The snapshot steps on the machine's clock, so it comes while the domain
+    // sends no tick, and shows the target standing.
+    for _ in 0..STANDING_SNAPSHOTS {
+        let snapshot = ws
+            .next_snapshot(SNAPSHOT_BUDGET, "a standing snapshot")
+            .await;
         assert!(
-            helpers::approx_eq(&setpoint.positions, &pose_with_jogged(last)),
-            "the setpoint stands while no tick comes: {:?}",
-            setpoint.positions
+            helpers::approx_eq(&left_target(&snapshot), &pose_with_jogged(last)),
+            "the target stands while no tick comes: {:?}",
+            left_target(&snapshot)
         );
     }
+    // Nothing streamed while no tick came: the next setpoint is the step of
+    // the next tick.
+    let next_tick_ns = FIRST_TICK_NS + passed_ns(LAST_TICK) + COMMAND_PERIOD_NS;
+    harness.clock.tick(next_tick_ns).await?;
+    next_setpoint_is_stamped(&mut mocks, next_tick_ns).await;
 
     harness.shutdown().await
 }
