@@ -145,8 +145,8 @@ async def _run_control(
 ):
     """The control loop: one step every `period_s` of the clock's monotonic
     reading, each ticking both limbs at the step's time and publishing what
-    they command. A step that finds the clock went back ends every move in
-    flight first (Coordinator.fail_moves)."""
+    they command. A step that finds the clock went back starts the limbs over
+    first (Coordinator.start_over)."""
     arm_pub = await follower_joint_setpoints.declare_publisher(node_runner)
     gripper_pub = await follower_gripper_setpoints.declare_publisher(node_runner)
     arm_computing = runtime.Latch()
@@ -184,7 +184,7 @@ async def _run_control(
             if went_back != steps_back:
                 steps_back = went_back
                 runtime.log(f"every move in flight ends: {CLOCK_WENT_BACK.message}")
-                coordinator.fail_moves(CLOCK_WENT_BACK)
+                coordinator.start_over()
             now = step.at
             # Guarded per limb: the motion authority's loop must survive anything
             # one limb's tick computation (IK included) throws, holding that limb
@@ -431,7 +431,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         f"reach ball center=({reach.center[0]:.3f}, {reach.center[1]:.3f}, "
         f"{reach.center[2]:.3f}) radius={reach.radius:.3f}"
     )
-    coordinator = Coordinator(config, kinematics, limits, reach, clock.monotonic)
+    coordinator = Coordinator(config, kinematics, limits, reach, clock)
     placer = Placer(node_runner, clock, ROBOT_FRAME, config.lookup_timeout_s)
     gate = HaltGate()
     layer = ActionLayer(

@@ -184,7 +184,7 @@ def _coordinator_on(config, kinematics, limits, reach, clock) -> Coordinator:
         kinematics or FakeKinematics(),
         limits,
         reach,
-        (clock or ManualClock()).monotonic,
+        clock or ManualClock(),
     )
 
 

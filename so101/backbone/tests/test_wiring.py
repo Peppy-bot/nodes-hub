@@ -424,6 +424,7 @@ class Simulation:
     clock="consumer": it ticks the instance's clock 1/`ticks_per_s` of
     simulated time apart and reports the follower's state at a tick's time,
     the follower standing at `positions` and `opening`, which a test moves.
+    A leader streams the joints `led_to` at each report, None for no leader.
     `taken` lists the setpoints an obeying follower took (see simulating)."""
 
     def __init__(self, h, positions, opening, ticks_per_s: int) -> None:
@@ -432,6 +433,7 @@ class Simulation:
         self.ticks = 0
         self.positions = list(positions)
         self.opening = opening
+        self.led_to: list[float] | None = None
         self.taken: list[tuple[str, object]] = []
 
     @property
@@ -451,6 +453,8 @@ class Simulation:
     async def report(self) -> None:
         """Report the follower's state at the newest tick, and return once the
         node holds it, which it relays up the leader slots."""
+        if self.led_to is not None:
+            await publish_leader_target(self._h, self.led_to, self.now_s)
         await publish_measured(self._h, self.positions, self.opening, self.now_s)
         pairings = self._h.mocks.pairings
         await asyncio.wait_for(pairings.leader_arm.joint_states.next(), TIMEOUT_S)
@@ -2642,8 +2646,8 @@ async def test_a_stop_is_answered_while_the_clock_stands_still():
 
 async def test_a_clock_that_steps_back_ends_the_move_in_flight():
     # An object holds the arm at MEASURED. The simulation restarts during
-    # the move: its clock steps back, and the step after it fails the move
-    # and commands the arm the joints it measures.
+    # the move: its clock steps back, the step after it fails the move, and
+    # the arm is commanded the joints it measures since.
     async with (
         started(at_the_launchers_rate(), clock="consumer") as h,
         simulating(h) as simulation,
@@ -2666,7 +2670,65 @@ async def test_a_clock_that_steps_back_ends_the_move_in_flight():
             move_arm_joints_fx.FailureKind.RESOURCE_UNAVAILABLE,
             CLOCK_WENT_BACK.message,
         )
-        await next_arm_setpoint_where(h, at_measured)
+        await simulation.run_until(next_arm_setpoint_where(h, at_measured))
+
+
+# A restart of the simulation, in ticks of its clock: 10 s back, so each stamp
+# after it lies before SIMULATION_START_NS.
+RESTART_TICKS = -10 * TICKS_PER_S
+
+
+async def test_a_streamed_arm_starts_over_where_it_measures_once_the_clock_steps_back():
+    # The leader holds LED, and its stream has brought the arm's command
+    # there when the simulation restarts with the arm at PUSHED.
+    step_rad = _STREAMED.max_joint_velocity_rad_s_1 / LAUNCHER_CONTROL_RATE_HZ
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        simulation.led_to = LED
+        await simulation.run_until(
+            next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(LED))
+        )
+        await simulation.tick(RESTART_TICKS)
+        simulation.positions = PUSHED
+        await simulation.report()
+
+        async def first_since_the_restart():
+            while True:
+                setpoint = await h.mocks.pairings.arm.joint_setpoints.next()
+                if setpoint.timestamp < SIMULATION_START_NS / NS_PER_S:
+                    return setpoint
+
+        first = await simulation.run_until(first_since_the_restart())
+        for pushed, commanded in zip(PUSHED, first.positions, strict=True):
+            assert pushed < commanded <= pushed + step_rad + 1e-9
+
+
+async def test_the_state_the_follower_gave_before_the_clock_stepped_back_counts_no_more():
+    ticks_per_readout = round(backbone._READOUT_PERIOD_S * TICKS_PER_S)
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        await simulation.tick(ticks_per_readout)
+        await asyncio.wait_for(h.emitted.limb_state_limb_states.next(), TIMEOUT_S)
+        await simulation.report()
+        await simulation.tick(RESTART_TICKS)
+        refused = await move_arm_joints_fx.send_goal(h, joints_goal_data(LED), TIMEOUT_S)
+        assert not refused.accepted
+        assert (refused.refusal.kind, refused.refusal.message) == (
+            move_arm_joints_fx.FailureKind.RESOURCE_UNAVAILABLE,
+            ARM_WORDS.no_fresh_state,
+        )
+        # A step of the readouts comes with no state since the restart, and
+        # the next one with the state the follower reports after it.
+        await simulation.tick(ticks_per_readout)
+        await simulation.report()
+        reported_s = simulation.now_s
+        await simulation.tick(ticks_per_readout)
+        snapshot = await asyncio.wait_for(h.emitted.limb_state_limb_states.next(), TIMEOUT_S)
+        assert snapshot.timestamp == pytest.approx(reported_s, abs=1e-6)
 
 
 async def test_nothing_moves_before_the_first_tick():

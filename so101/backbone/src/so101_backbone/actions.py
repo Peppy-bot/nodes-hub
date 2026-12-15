@@ -316,20 +316,21 @@ class _Completed:
 
 @dataclass(frozen=True)
 class _Cancelled:
-    """An installed plan that the goal's caller or the stop cut, for
-    `reason`."""
+    """A plan, installed or not yet, that the goal's caller or the stop cut,
+    for `reason`."""
 
     reason: str
 
 
 @dataclass(frozen=True)
 class _Failed:
-    """An installed plan that failed, with the failure of its goal."""
+    """A plan, installed or not yet, that failed, with the failure of its
+    goal."""
 
     failure: PlanFailure
 
 
-# How an installed plan ended for its goal.
+# How a plan ended for its goal.
 _PlanEnd = _Completed | _Cancelled | _Failed
 
 # The failure of a goal whose wait ended with its plan still running and no
@@ -1122,10 +1123,11 @@ class ActionLayer:
         other exception fails the goal with `attempt_failed`, its message led
         by the planning of `words`, the caller's name for it. A robot stop
         since admission ends the goal cancelled with the message of the first
-        such stop and `unmoved_results(start)`, nothing installed: a stop
-        before the planning, and a stop during it whose planning gives a
-        trajectory. A planning that raises fails the goal as above, whether or
-        not a stop came during it. Otherwise the goal ends
+        such stop and `unmoved_results(start)`, and the clock going back
+        since then fails it with CLOCK_WENT_BACK, nothing installed: either
+        one before the planning, and either one during it whose planning
+        gives a trajectory. A planning that raises fails the goal as above,
+        whether or not one came during it. Otherwise the goal ends
         with `results(joints, ended_on_contact, action_time)`: `joints` where
         the arm stands as the goal ends (see _final_arm_positions),
         `ended_on_contact` whether the plan completed on contact,
@@ -1140,13 +1142,21 @@ class ActionLayer:
                 )
                 return
 
-            async def end_stopped() -> None:
+            async def cut() -> bool:
+                """Whether a robot stop or the clock going back cut the goal
+                since its admission, ending it when one did."""
+                if move.unstarted.stopped is not None:
+                    end = _Cancelled(move.unstarted.stopped)
+                elif move.unstarted.failed is not None:
+                    end = _Failed(move.unstarted.failed)
+                else:
+                    return False
                 await self._end_unstarted(
-                    move, ctx.complete_cancelled, move.unstarted.stopped, *unmoved_results(start)
+                    move, _end_goal, ctx, end, lambda: unmoved_results(start)
                 )
+                return True
 
-            if move.unstarted.stopped is not None:
-                await end_stopped()
+            if await cut():
                 return
             started = time.monotonic()
             try:
@@ -1162,8 +1172,7 @@ class ActionLayer:
                     move, ctx.fail, FailureKind.ATTEMPT_FAILED, f"{words.planning} failed: {e!r}"
                 )
                 return
-            if move.unstarted.stopped is not None:
-                await end_stopped()
+            if await cut():
                 return
             plan = self._coordinator.adopt_arm_plan(profile, move.settle, contact_gap_m)
             await self._finish_plan(

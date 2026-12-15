@@ -53,6 +53,7 @@ from so101_backbone.actions import (
     drive_taking,
 )
 from so101_backbone.coordinator import (
+    CLOCK_WENT_BACK,
     FOLLOWER_SILENT,
     GRIPPER_STILL_WINDOW_S,
 )
@@ -2408,6 +2409,28 @@ async def test_a_stop_before_the_path_drive_runs_ends_the_goal_as_stopped():
     reason, arms, action_time = ctx.cancelled
     assert (reason, action_time) == ("stopped: the operator asked", 0.0)
     assert path_result_joints(arms) == list(MEASURED)
+    assert coordinator._arm.plan is None
+    assert coordinator.try_claim_arm()
+
+
+async def test_a_clock_that_goes_back_while_the_path_is_planned_fails_the_goal_without_a_plan(
+    monkeypatch
+):
+    coordinator, layer = make_layer()
+    coordinator.measured_joints.set(MEASURED)
+
+    def plan_while_the_clock_goes_back(*arguments):
+        coordinator.start_over()
+        return JointTrajectory.through(*arguments)
+
+    monkeypatch.setattr(
+        "so101_backbone.actions.JointTrajectory",
+        SimpleNamespace(through=plan_while_the_clock_goes_back),
+    )
+    ctx = await drive_path_cancelled_at_once(layer, admit_path(layer, *CORNERED))
+
+    assert ctx.completed is None and ctx.cancelled is None
+    assert ctx.failed == (CLOCK_WENT_BACK.kind, CLOCK_WENT_BACK.message)
     assert coordinator._arm.plan is None
     assert coordinator.try_claim_arm()
 
