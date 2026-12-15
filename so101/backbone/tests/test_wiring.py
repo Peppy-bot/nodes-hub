@@ -2696,3 +2696,22 @@ async def test_nothing_moves_before_the_first_tick():
         first = await asyncio.wait_for(h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S)
         assert first.timestamp == first_tick_s, "the leader's sample led the arm"
 
+
+
+async def test_a_readout_comes_once_every_readout_period_of_simulated_time(monkeypatch):
+    # The machine's clock stands still. The follower reports at the tick
+    # before each step of the readouts, and the snapshot of that step carries
+    # the report's stamp.
+    monkeypatch.setattr(peppylib.clock, "time", ManualClock())
+    ticks_per_step = round(backbone._READOUT_PERIOD_S * TICKS_PER_S)
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        for _ in range(3):
+            await simulation.tick(ticks_per_step - 1)
+            await simulation.report()
+            reported_s = simulation.now_s
+            await simulation.tick()
+            snapshot = await asyncio.wait_for(h.emitted.limb_state_limb_states.next(), TIMEOUT_S)
+            assert snapshot.timestamp == pytest.approx(reported_s, abs=1e-6)

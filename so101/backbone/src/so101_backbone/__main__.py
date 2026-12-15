@@ -83,8 +83,8 @@ from so101_backbone.workspace import ReachWorker
 
 runtime.configure("so101_backbone")
 
-# Cadence of the FK-backed human/monitor readouts, decimated off the control
-# loop; their only consumers are panels and monitors.
+# Cadence (s of the instance's clock) of the FK-backed human/monitor readouts,
+# decimated off the control loop; their only consumers are panels and monitors.
 _READOUT_PERIOD_S = 0.05
 
 # This robot's limb tables as limb_state carries them, one arm and one
@@ -348,19 +348,19 @@ async def _publish_readouts(
     started_s: float,
     token: CancellationToken,
 ):
-    """The FK-backed readouts from the clock's first time on, one solve per
-    snapshot: limb_states (the
-    pairing-free whole-robot readout; any stale limb skips the tick, a
-    partial robot is not a snapshot), the transforms of the arm's and the
-    gripper's joints of that snapshot, which started over at `started_s`,
-    and, in pose mode, the pose_states relay on the leader slot. Every pose
-    is in the robot frame, and stamps are the measurement's capture time."""
+    """The FK-backed readouts on the clock's steps, one solve per snapshot:
+    limb_states (the pairing-free whole-robot readout; any stale limb skips
+    the step, a partial robot is not a snapshot), the transforms of the arm's
+    and the gripper's joints of that snapshot, which started over at
+    `started_s`, and, in pose mode, the pose_states relay on the leader slot.
+    Every pose is in the robot frame, and stamps are the measurement's
+    capture time."""
     limb_publisher = await limb_states.declare_publisher(node_runner)
     transforms_publisher = await transforms.declare_publisher(node_runner)
     pose_publisher = await leader_pose_states.declare_publisher(node_runner) if pose_mode else None
     failing = runtime.Latch()
-    await clock.started()
-    async for _ in runtime.ticks(_READOUT_PERIOD_S, token):
+    steps = clock.steps(_READOUT_PERIOD_S)
+    while (await runtime.unless_cancelled(steps.next_step, token))[0]:
         measured = coordinator.fresh_measured_joints()
         if measured is None:
             continue
