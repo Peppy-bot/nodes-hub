@@ -97,7 +97,7 @@ async def _stream_states(
     failing = runtime.Latch()
     last_captured = 0.0
     steps = peppygen.clock.PeppyClock.wall().steps(period_s)
-    while (await runtime.unless_cancelled(steps.next_step, token))[0]:
+    async for _ in runtime.steps(steps, token):
         sample = device.latest_sample()
         if sample is None or sample.captured_monotonic == last_captured:
             continue
@@ -171,7 +171,7 @@ async def _stream_health(
     failing = runtime.Latch()
     last_readings_stamp = 0.0
     steps = peppygen.clock.PeppyClock.wall().steps(period_s)
-    while (await runtime.unless_cancelled(steps.next_step, token))[0]:
+    async for _ in runtime.steps(steps, token):
         now = time.monotonic()
         snapshot = device.latest_health()
         # A snapshot the device thread stopped refreshing must not be
@@ -242,7 +242,7 @@ async def _watch_bus(
     release the arm. A cancelled token still leaves the node in a terminal
     state for supervision to act on."""
     steps = peppygen.clock.PeppyClock.wall().steps(_BUS_WATCH_PERIOD_S)
-    while (await runtime.unless_cancelled(steps.next_step, token))[0]:
+    async for _ in runtime.steps(steps, token):
         if _bus_age_s(device) > _BUS_DEAD_EXIT_S:
             runtime.log(
                 f"serial bus has served no state read for {_BUS_DEAD_EXIT_S:.0f}s; "

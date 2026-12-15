@@ -360,7 +360,7 @@ async def _publish_readouts(
     pose_publisher = await leader_pose_states.declare_publisher(node_runner) if pose_mode else None
     failing = runtime.Latch()
     steps = clock.steps(_READOUT_PERIOD_S)
-    while (await runtime.unless_cancelled(steps.next_step, token))[0]:
+    async for _ in runtime.steps(steps, token):
         measured = coordinator.fresh_measured_joints()
         if measured is None:
             continue
