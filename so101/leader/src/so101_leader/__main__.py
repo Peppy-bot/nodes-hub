@@ -24,8 +24,7 @@ runtime.configure("so101_leader")
 
 
 def _captured_timestamp_s(captured_monotonic: float) -> float:
-    """The wire stamp naming when the bus read happened, not when this tick
-    published it."""
+    """The wire stamp naming when the bus read happened."""
     return runtime.wire_timestamp_s(peppygen.clock.now_ns(), captured_monotonic)
 
 

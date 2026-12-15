@@ -24,7 +24,7 @@ from so101.device import (
 
 # Sustained read failure before a reconnect attempt, and the pace of further
 # attempts: USB serial adapters drop and re-enumerate under the same udev
-# symlink, and the staleness deadman keeps the follower safe meanwhile.
+# symlink, and the silent stream keeps the follower holding meanwhile.
 RECONNECT_AFTER_S = 1.0
 RECONNECT_BACKOFF_S = 5.0
 
