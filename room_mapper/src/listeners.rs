@@ -10,7 +10,6 @@ use control_core::asking;
 use control_core::fault::Fault;
 use control_core::footprint::Footprint;
 use control_core::geometry::Pose;
-use control_core::node_clock::duration_ns;
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::sync::lock_ignoring_poison;
 use navigation_core::PaddedFootprint;
@@ -30,12 +29,11 @@ use crate::odometry::{Measurement, OdometryStart};
 
 /// The frame the lidar's place is looked up in.
 const BASE_FRAME: &str = "base_footprint";
-/// How long a lookup of the lidar's place waits, transform_lookup's longest.
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long the node waits for a lookup's answer, on its clock and on the machine's clock,
-/// whichever passes it first: the lookup's own wait, and as long again for the call and its
-/// answer to cross the wire.
-const LOOKUP_ANSWER: Duration = LOOKUP_TIMEOUT.saturating_mul(2);
+/// How long (s) a lookup of the lidar's place waits, transform_lookup's longest.
+const LOOKUP_TIMEOUT_S: f64 = 1.0;
+/// How long (s) the node waits for a lookup's answer: the lookup's own wait, and as long
+/// again for the call and its answer to cross the wire.
+const LOOKUP_ANSWER_S: f64 = 2.0 * LOOKUP_TIMEOUT_S;
 
 /// Follows base_states until they end.
 pub async fn follow_base(
@@ -265,38 +263,23 @@ fn failing(inputs: &Inputs, frame: &str, why: String) {
     warn!("the lidar's place on the base: {why}");
 }
 
-/// Looks the lidar's frame up in base_footprint on transform_lookup; a lookup that fails,
-/// or that the node's clock passes [`LOOKUP_ANSWER`] unanswered, leaves the mount failing,
-/// its failure logged.
+/// Looks the lidar's frame up in base_footprint on transform_lookup; a lookup that fails
+/// leaves the mount failing, its failure logged.
 async fn place_lidar(runner: &Arc<NodeRunner>, inputs: &Arc<Inputs>, frame: &str) {
     let request = lookup_transform::Request::new(
         BASE_FRAME.to_string(),
         frame.to_string(),
         None,
         None,
-        LOOKUP_TIMEOUT.as_secs_f64(),
+        LOOKUP_TIMEOUT_S,
     );
-    let deadline_ns = inputs
-        .clock
-        .now_ns()
-        .saturating_add(duration_ns(LOOKUP_ANSWER));
-    let asked = lookup_transform::poll(
+    let answered = lookup_transform::poll(
         runner,
         lookup_transform::bound_producer(runner),
-        LOOKUP_ANSWER,
+        Duration::from_secs_f64(LOOKUP_ANSWER_S),
         request,
-    );
-    let Ok(answered) = inputs.clock.timeout_at(deadline_ns, asked).await else {
-        return failing(
-            inputs,
-            frame,
-            format!(
-                "the lookup of {frame} in {BASE_FRAME} got no answer within {} s of the \
-                 node's clock",
-                LOOKUP_ANSWER.as_secs_f64()
-            ),
-        );
-    };
+    )
+    .await;
     match answered {
         Ok(response) => match Pose::parse(response.data.position, response.data.orientation)
             .map(Pose::transform)

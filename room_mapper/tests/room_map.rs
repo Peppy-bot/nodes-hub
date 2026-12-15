@@ -4,7 +4,7 @@
 //! carries the loaded map's grid; a ray that ends on the base's own body marks nothing;
 //! start_mapping refuses in room_map's order; a base whose odometry is commanded is
 //! refused; start_mapping is refused until the lidar's place on the base is known; a lookup
-//! of the lidar's place left unanswered fails once the node's clock passes its bound; a new
+//! of the lidar's place left unanswered fails on the machine's clock; a new
 //! map's grid has no cell until its first scan; map_grids carries when its map was loaded;
 //! a lidar that a part carries stops the node; and describe_base is asked again until it
 //! answers.
@@ -177,7 +177,7 @@ async fn start_mapping_is_refused_until_the_lidars_place_is_known() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lidar_lookup_left_unanswered_fails_once_the_clock_passes_its_bound() {
+async fn a_lidar_lookup_left_unanswered_fails_on_the_machines_clock() {
     let rig = Rig::start("unanswered_lookup", "measured", "").await;
     // The request proves the scan named its frame. The answer never comes.
     let (request, unanswered) = next_lookup(&rig).await;
@@ -188,14 +188,18 @@ async fn a_lidar_lookup_left_unanswered_fails_once_the_clock_passes_its_bound() 
             .contains("lidar mount lookup is in progress"),
         "{pending:?}"
     );
+    // The node's clock passes the length of the wait, and the wait for the answer goes on.
     rig.tick(2.0).await;
-    common::logged(&format!(
-        "the lidar's place on the base: the lookup of {} in base_footprint got no answer \
-         within 2 s of the node's clock",
+    let failed = format!(
+        "the lookup of {} in base_footprint failed: ",
         request.source_frame
-    ))
-    .await;
-    drop(unanswered);
+    );
+    common::logged(&format!("the lidar's place on the base: {failed}")).await;
+    // The next scan asks again, and a refusal names the failure meanwhile.
+    let (_, asked_again) = next_lookup(&rig).await;
+    let failure = lidar_refusal(&rig).await;
+    assert!(failure.message.contains(&failed), "{failure:?}");
+    drop((unanswered, asked_again));
 }
 
 /// The names `list_maps` gives.

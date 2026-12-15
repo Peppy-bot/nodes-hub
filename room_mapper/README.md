@@ -40,11 +40,11 @@ instance id that names no lidar of the node's copy fails the node's start. At th
 of a frame, `describe_sensors` must name the lidar a `lidar_2d` sensor whose `carried_by` is
 empty, of that frame, or the node stops naming the lidar; then `lookup_transform` places the
 frame in `base_footprint`, asked again at each scan until it succeeds. Until then, the
-node takes no scan. A lookup fails once 2 s pass unanswered on the node's clock or on the
-machine's, whichever passes first. During the first lookup of a frame, `start_mapping` answers
-`resource_unavailable` and says the lookup is in progress. If it fails, the node records
-the failure before logging it. Refusals name the latest failure for that frame even while
-the next lookup runs. A scan or a `base_states` counts as
+node takes no scan. A lookup left unanswered fails after 2 s on the machine's clock. During
+the first lookup of a frame, `start_mapping` answers `resource_unavailable` and says the
+lookup is in progress. If it fails, the node records the failure before logging it.
+Refusals name the latest failure for that frame even while the next lookup runs. A scan or a
+`base_states` counts as
 arrived no earlier than its timestamp, as a simulation's clock reaches the node on a topic
 of its own, behind the messages stamped on it.
 
@@ -161,11 +161,11 @@ peppy node build
 `cargo test` runs the unit tests and the harness tests: `tests/room_map.rs` (a map built while
 a mock base drives a drawn room, saved, listed and loaded; `start_mapping`'s refusals;
 commanded odometry; start_mapping before the lidar's place is known; a lookup of the lidar's
-place left unanswered until the node's clock passes its bound; a new map's grid with no cell
-until its first scan; each grid's `map_load_timestamp` across loads, a mapping and a
-`remove_map`; a mapping that `remove_map` ends; a lidar that a part carries; `describe_base`
-asked again until it answers), `tests/refusals.rs` (each member's refusals: no map, targets no
-member takes, a waiting set_initial_pose, mapping running, commanded odometry, a silent base, a
+place left unanswered; a new map's grid with no cell until its first scan; each grid's
+`map_load_timestamp` across loads, a mapping and a `remove_map`; a mapping that `remove_map`
+ends; a lidar that a part carries; `describe_base` asked again until it answers),
+`tests/refusals.rs` (each member's refusals: no map, targets no member takes, a
+waiting set_initial_pose, mapping running, commanded odometry, a silent base, a
 `describe_base` that does not answer after the odometry starts over, and a `describe_base`
 answer the node refuses) and `tests/localization.rs` (`set_initial_pose`'s match and refusals,
 a second call, no scan within the source timeout, `get_map_state`'s flags, `map` to `odom`
