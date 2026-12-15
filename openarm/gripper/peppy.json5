@@ -71,7 +71,9 @@
       // set_model call, names each place with its gripper.
       gripper_id: "u8",
       can_interface: "string",
-      // Hardware-loop rate (Hz). Pick deliberately per deployment.
+      // Hardware-loop rate (Hz), and the rate of the measured states the gripper streams:
+      // each pass of the loop that reads the motor publishes one. Pick deliberately per
+      // deployment.
       control_rate_hz: "u32",
       // POS_FORCE absolute speed limit (rad/s at the motor), read by the v2 command
       // path. Must be in [0.01, 100]: the wire's speed field spans that range and clamps
