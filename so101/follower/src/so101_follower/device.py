@@ -2,14 +2,16 @@
 
 Built on control_core_py's DeviceThread: one OS thread owns the serial bus for the
 process lifetime, and the asyncio side exchanges data through latest-wins
-slots. A failed read leaves the last position sample standing with its old
-capture stamp, so staleness shows downstream.
+slots. Each position sample the thread captures goes to `on_capture` as it is
+captured; a failed read captures nothing, and the last sample stands with its
+old capture stamp, so staleness shows downstream.
 """
 
 from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -134,13 +136,19 @@ class DeviceLoop(DeviceThread):
 
     stop_warning = "device thread did not stop; torque may still be enabled"
 
-    def __init__(self, hardware: FollowerHardware, control_rate_hz: int):
+    def __init__(
+        self,
+        hardware: FollowerHardware,
+        control_rate_hz: int,
+        on_capture: Callable[[PositionSample], None],
+    ):
         super().__init__(
             hardware,
             peppygen.clock.PeppyClock.wall(),
             1.0 / control_rate_hz,
             thread_name="so101-device",
         )
+        self._on_capture = on_capture
         self._rate = RateMeter("device loop", control_rate_hz)
         # Floored so the actual read rate never lands below HEALTH_RATE_HZ
         # on odd ratios.
@@ -232,6 +240,7 @@ class DeviceLoop(DeviceThread):
             return
         self._read_failing.clear()
         self._sample.put(sample)
+        self._on_capture(sample)
 
     def _read_health_validated(self) -> HealthReadings:
         """One health read, refused unless every scalar is finite: a corrupt

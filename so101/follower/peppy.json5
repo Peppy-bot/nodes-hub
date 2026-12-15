@@ -81,9 +81,6 @@
       // what sets the lower bound. Required: pick deliberately per
       // deployment; 60 is lerobot's validated teleop rate for this bus.
       control_rate_hz: "u32",
-      // Rate (Hz, 1..=1000) of the measured-state streams. Ticks the
-      // hardware loop did not refresh are skipped, so this is an upper bound.
-      state_rate_hz: "u32",
     },
   },
 }

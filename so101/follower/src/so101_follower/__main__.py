@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import asyncio
+import contextlib
 import time
 
 import peppygen.clock
@@ -82,26 +83,37 @@ def _captured_timestamp_s(captured_monotonic: float) -> float:
     return runtime.wire_timestamp_s(peppygen.clock.now_ns(), captured_monotonic)
 
 
+def _captures_into(
+    loop: asyncio.AbstractEventLoop, queues: tuple[asyncio.Queue, ...]
+) -> Callable[[PositionSample], None]:
+    """The device thread's hand-over of each capture to every queue, on
+    `loop`."""
+
+    def hand_over(sample: PositionSample) -> None:
+        # The loop is closed once a device thread outlives the shutdown.
+        with contextlib.suppress(RuntimeError):
+            for queue in queues:
+                loop.call_soon_threadsafe(queue.put_nowait, sample)
+
+    return hand_over
+
+
 async def _stream_states(
     node_runner: NodeRunner,
     topic_module,
     build,
-    device: DeviceLoop,
-    period_s: float,
+    captures: asyncio.Queue,
     token: CancellationToken,
 ):
-    """One measured-state stream: publish build(sample) for every sample
-    the hardware loop refreshed. A tick it did not refresh is skipped, so a
-    wedged loop goes silent rather than streaming stale-as-fresh."""
+    """One measured-state stream: publish build(sample) once for every
+    sample the device thread captures, in order. A wedged or silent device
+    captures nothing, and the stream goes silent."""
     publisher = await topic_module.declare_publisher(node_runner)
     failing = runtime.Latch()
-    last_captured = 0.0
-    steps = peppygen.clock.PeppyClock.wall().steps(period_s)
-    async for _ in runtime.steps(steps, token):
-        sample = device.latest_sample()
-        if sample is None or sample.captured_monotonic == last_captured:
-            continue
-        last_captured = sample.captured_monotonic
+    while True:
+        captured, sample = await runtime.unless_cancelled(captures.get, token)
+        if not captured:
+            return
         try:
             await publisher.publish(build(sample))
             failing.clear()
@@ -269,7 +281,15 @@ def make_setup(hardware_factory=_lerobot_hardware):
         await peppygen.clock.init(node_runner)
 
         hardware = hardware_factory(config)
-        device = DeviceLoop(hardware, control_rate_hz=config.control_rate_hz)
+        joint_captures: asyncio.Queue[PositionSample] = asyncio.Queue()
+        gripper_captures: asyncio.Queue[PositionSample] = asyncio.Queue()
+        device = DeviceLoop(
+            hardware,
+            control_rate_hz=config.control_rate_hz,
+            on_capture=_captures_into(
+                asyncio.get_running_loop(), (joint_captures, gripper_captures)
+            ),
+        )
         # Raises on connect, calibration, or first-read failure, failing the
         # launch loudly.
         device.start()
@@ -332,18 +352,16 @@ def make_setup(hardware_factory=_lerobot_hardware):
                 and not token.is_cancelled()
             )
 
-        state_period_s = 1.0 / config.state_rate_hz
         return [
             asyncio.create_task(
                 _stream_states(
-                    node_runner, joint_states, build_joint_states, device,
-                    state_period_s, token,
+                    node_runner, joint_states, build_joint_states, joint_captures, token
                 )
             ),
             asyncio.create_task(
                 _stream_states(
-                    node_runner, gripper_states, build_gripper_states, device,
-                    state_period_s, token,
+                    node_runner, gripper_states, build_gripper_states, gripper_captures,
+                    token,
                 )
             ),
             asyncio.create_task(

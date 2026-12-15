@@ -9,7 +9,6 @@ GOOD = {
     "calibration_dir": "/var/lib/so101/calibration",
     "robot_id": "follower",
     "control_rate_hz": 60,
-    "state_rate_hz": 60,
 }
 
 
@@ -30,11 +29,9 @@ def test_good_config_parses():
         ("calibration_dir", ""),
         ("robot_id", ""),
         ("control_rate_hz", 0),
-        ("state_rate_hz", 0),
         ("control_rate_hz", 2000),  # above the loop ceiling
         # Below the health rate the read decimation would floor to zero ticks.
         ("control_rate_hz", 4),
-        ("state_rate_hz", 2000),
     ],
 )
 def test_bad_values_are_refused(field, value):

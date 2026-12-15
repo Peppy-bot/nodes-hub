@@ -9,8 +9,8 @@ from so101_follower import __main__ as main_mod
 from so101_follower.device import DeviceLoop
 
 
-def make_loop(hardware, stale_s=0.25):
-    loop = DeviceLoop(hardware, control_rate_hz=200)
+def make_loop(hardware, stale_s=0.25, on_capture=lambda sample: None):
+    loop = DeviceLoop(hardware, control_rate_hz=200, on_capture=on_capture)
     # Production cadences are constants; tests exercise the loop logic at
     # fast equivalents so misses and staleness resolve in milliseconds.
     loop._health_every_ticks = 4
@@ -30,6 +30,28 @@ def test_the_loop_ticks_once_per_step_of_the_machines_clock_at_the_control_rate(
         held_wall_clock.release(3)
         wait_for(lambda: held_wall_clock.waits == 4)
         assert fake_hardware.position_reads == reads + 3
+    finally:
+        held_wall_clock.let_go()
+        loop.stop()
+
+
+def test_each_capture_goes_to_the_node_once_in_order_and_a_failed_read_gives_none(
+    fake_hardware, held_wall_clock
+):
+    captures = []
+    loop = make_loop(fake_hardware, on_capture=captures.append)
+    loop.start()
+    try:
+        wait_for(lambda: held_wall_clock.waits == 1)
+        held_wall_clock.release(2)
+        wait_for(lambda: held_wall_clock.waits == 3)
+        fake_hardware.fail_position_reads = 2
+        held_wall_clock.release(2)
+        wait_for(lambda: held_wall_clock.waits == 5)
+        # Every read but the two that failed captured one sample.
+        assert len(captures) == fake_hardware.position_reads - 2
+        stamps = [sample.captured_monotonic for sample in captures]
+        assert stamps == sorted(set(stamps))
     finally:
         held_wall_clock.let_go()
         loop.stop()

@@ -29,8 +29,24 @@ PARAMETERS = Parameters(
     calibration_dir="/tmp/so101_calibration",
     robot_id="wiring_test",
     control_rate_hz=200,
-    state_rate_hz=100,
 )
+
+# The positions a scripted bus reads, one per capture, before it goes silent.
+CAPTURES = 5
+
+
+class ScriptedReads(FakeHardware):
+    """A bus whose position reads give `readings` in order, then fail."""
+
+    def __init__(self, readings):
+        super().__init__()
+        self._readings = iter(readings)
+
+    def read_positions(self):
+        reading = next(self._readings, None)
+        if reading is None:
+            raise OSError("scripted silence")
+        return reading
 
 
 async def test_measured_state_flows_out_in_wire_units():
@@ -55,6 +71,31 @@ async def test_measured_state_flows_out_in_wire_units():
 
         response = await is_ready_fx.poll(h, TIMEOUT_S)
         assert response.ready
+
+
+async def test_every_capture_of_the_device_is_published_once_in_order():
+    readings = [
+        dict.fromkeys(JOINT_NAMES, float(degrees)) | {GRIPPER_NAME: float(degrees)}
+        for degrees in range(1, CAPTURES + 1)
+    ]
+    fake = ScriptedReads(readings)
+    async with harness.start(make_setup(lambda config: fake), parameters=PARAMETERS) as h:
+        arms = [
+            await asyncio.wait_for(h.mocks.pairings.arm.joint_states.next(), TIMEOUT_S)
+            for _ in range(CAPTURES)
+        ]
+        grippers = [
+            await asyncio.wait_for(h.mocks.pairings.gripper.gripper_states.next(), TIMEOUT_S)
+            for _ in range(CAPTURES)
+        ]
+    assert [state.positions[0] for state in arms] == pytest.approx(
+        [math.radians(degrees) for degrees in range(1, CAPTURES + 1)]
+    )
+    assert [state.opening for state in grippers] == pytest.approx(
+        [degrees / 100 for degrees in range(1, CAPTURES + 1)]
+    )
+    stamps = [state.timestamp for state in arms]
+    assert stamps == sorted(set(stamps))
 
 
 async def test_held_health_readings_keep_the_stamp_of_the_read_that_produced_them():
