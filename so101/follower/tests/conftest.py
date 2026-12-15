@@ -1,14 +1,15 @@
 """Shared fakes and waits: a scripted FollowerHardware with injectable
-failures, the machine's clock with steps the test releases, and a blocking
+failures, the machine's monotonic clock on the test's time, and a blocking
 and an async wait on a condition."""
 
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
 import threading
 import time
 
-import peppygen.clock
 import pytest
 from so101.units import MOTOR_NAMES
 
@@ -62,45 +63,50 @@ def fake_hardware():
     return FakeHardware()
 
 
-class HeldWallClock:
-    """The machine's clock as PeppyClock.wall() gives it to the device loop:
-    its loop's steps come as the test releases them. `period_s` is the
-    period the loop steps on, and `waits` counts the loop's waits for a
-    step."""
+class VirtualTime:
+    """The machine's monotonic clock on the test's time, which passes while
+    the device loop waits and while its hardware works. What the test
+    schedules runs as its time comes, on the device thread."""
 
     def __init__(self):
-        self.period_s: float | None = None
-        self.waits = 0
-        self._held = True
-        self._released = threading.Semaphore(0)
+        self.now_s = 1000.0
+        self._scheduled = []
+        self._order = itertools.count()
 
-    def origin(self):
-        return None
+    def at(self, time_s, action):
+        heapq.heappush(self._scheduled, (time_s, next(self._order), action))
 
-    def steps(self, period_s):
-        self.period_s = period_s
-        return self
+    def pass_until(self, time_s, woken=lambda: False):
+        while not woken() and self._scheduled and self._scheduled[0][0] <= time_s:
+            self.now_s, _, action = heapq.heappop(self._scheduled)
+            action()
+        if not woken():
+            self.now_s = time_s
 
-    def next_step_blocking(self):
-        self.waits += 1
-        if self._held:
-            self._released.acquire()
+    def run(self, loop, until_s):
+        """Run the loop from its bringup until it stops at `until_s`."""
+        loop._target_arrived = _VirtualEvent(self)
+        self.at(until_s, loop._stop.set)
+        loop.start()
+        loop._thread.join(timeout=10.0)
+        assert not loop.ready(), "the loop stops at the end of the test's time"
 
-    def release(self, steps):
-        self._released.release(steps)
 
-    def let_go(self):
-        """Every step from now on comes at once, so the loop sees a stop at
-        its next step."""
-        self._held = False
-        self._released.release()
+class _VirtualEvent(threading.Event):
+    def __init__(self, virtual_time):
+        super().__init__()
+        self._time = virtual_time
+
+    def wait(self, timeout=None):
+        self._time.pass_until(self._time.now_s + timeout, woken=self.is_set)
+        return self.is_set()
 
 
 @pytest.fixture
-def held_wall_clock(monkeypatch):
-    clock = HeldWallClock()
-    monkeypatch.setattr(peppygen.clock.PeppyClock, "wall", staticmethod(lambda: clock))
-    return clock
+def virtual_time(monkeypatch):
+    virtual = VirtualTime()
+    monkeypatch.setattr(time, "monotonic", lambda: virtual.now_s)
+    return virtual
 
 
 def wait_for(predicate, timeout_s=2.0):

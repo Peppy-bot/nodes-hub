@@ -76,10 +76,14 @@
       calibration_dir: "string",
       // Calibration identity (file stem) of this arm.
       robot_id: "string",
-      // Hardware-loop rate (Hz, 5..=1000): one goal write plus one position
-      // read per tick, and the loop the health reads decimate from, which is
-      // what sets the lower bound. Required: pick deliberately per
-      // deployment; 60 is lerobot's validated teleop rate for this bus.
+      // The rate (Hz, 5..=1000) the arm's goals are expected at: the
+      // control_rate_hz of the backbone. Each goal reaches the servos as it
+      // arrives, with one position read. With no goal for two periods, the
+      // node steps at this rate until one arrives: it writes the last goal
+      // again until that is 0.25 s old, and goes on reading positions and
+      // health. The 5 Hz health read sets the lower bound. Required: pick
+      // deliberately per deployment; 60 is lerobot's validated teleop rate
+      // for this bus.
       control_rate_hz: "u32",
     },
   },

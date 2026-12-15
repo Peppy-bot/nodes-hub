@@ -1,60 +1,202 @@
 import asyncio
+import itertools
+import threading
 import time
 
 import pytest
-from conftest import wait_for
+from conftest import FakeHardware, wait_for
+from so101.staleness import COMMAND_SILENCE_LIMIT_S
 from so101.units import GRIPPER_NAME, JOINT_NAMES, MOTOR_NAMES
 
 from so101_follower import __main__ as main_mod
 from so101_follower.device import DeviceLoop
+from so101_follower.health import HEALTH_RATE_HZ
 
 
-def make_loop(hardware, stale_s=0.25, on_capture=lambda sample: None):
-    loop = DeviceLoop(hardware, control_rate_hz=200, on_capture=on_capture)
-    # Production cadences are constants; tests exercise the loop logic at
-    # fast equivalents so misses and staleness resolve in milliseconds.
-    loop._health_every_ticks = 4
-    loop._stale_timeout_s = stale_s
+def make_loop(hardware):
+    loop = DeviceLoop(hardware, control_rate_hz=200, on_capture=lambda sample: None)
+    # The production cadence is a constant; tests exercise the loop logic at
+    # a fast equivalent so misses resolve in milliseconds.
+    loop._health_period_s = 0.02
     return loop
 
 
-def test_the_loop_ticks_once_per_step_of_the_machines_clock_at_the_control_rate(
-    fake_hardware, held_wall_clock
-):
+# The launchers' control rate.
+CONTROL_RATE_HZ = 60
+PERIOD_S = 1.0 / CONTROL_RATE_HZ
+# How much later than its step each target of a stream arrives, over and over.
+JITTER_S = (0.0, 0.003, 0.001, 0.004, 0.0, 0.004, 0.002)
+
+
+class TimedHardware(FakeHardware):
+    """A bus on virtual time: a position read takes `read_s`, and each write
+    and read keeps when it came."""
+
+    def __init__(self, virtual_time, read_s=0.004):
+        super().__init__()
+        self._time = virtual_time
+        self.read_s = read_s
+        self.writes = []
+        self.read_times = []
+        self.health_times = []
+
+    def write_goals(self, goals_by_motor):
+        self.writes.append((self._time.now_s, dict(goals_by_motor)))
+
+    def read_positions(self):
+        self.read_times.append(self._time.now_s)
+        self._time.pass_until(self._time.now_s + self.read_s)
+        return super().read_positions()
+
+    def read_health(self):
+        self.health_times.append(self._time.now_s)
+        return super().read_health()
+
+
+def arm_goals(value):
+    return dict.fromkeys(JOINT_NAMES, float(value))
+
+
+def stream(virtual_time, count, offset_s, send, period_s=PERIOD_S):
+    """Schedule `send(k)` for each of `count` steps of a leader that beats on
+    its own, the first `offset_s` after a second, and give when each
+    comes."""
+    start_s = virtual_time.now_s + 1.0 + offset_s
+    arrivals = [start_s + k * period_s + JITTER_S[k % len(JITTER_S)] for k in range(count)]
+    for k, at_s in enumerate(arrivals):
+        virtual_time.at(at_s, lambda k=k: send(k))
+    return arrivals
+
+
+def gaps(times):
+    return [later - earlier for earlier, later in itertools.pairwise(times)]
+
+
+@pytest.mark.parametrize("offset_ms", range(17))
+def test_each_step_of_the_leader_reaches_the_bus_once_as_it_arrives(virtual_time, offset_ms):
+    hardware = TimedHardware(virtual_time)
+    loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
+
+    def send(k):
+        loop.submit_gripper_target(float(k))
+        loop.submit_arm_target((float(k),) * len(JOINT_NAMES))
+
+    arrivals = stream(virtual_time, 60, offset_ms / 1000, send)
+    virtual_time.run(loop, until_s=arrivals[-1] + PERIOD_S)
+    written_s, written = zip(*hardware.writes, strict=True)
+    assert list(written) == [{**arm_goals(k), GRIPPER_NAME: float(k)} for k in range(60)]
+    # The first target may arrive while a tick of the idle loop reads, and it
+    # waits for that read to end.
+    assert arrivals[0] <= written_s[0] <= arrivals[0] + hardware.read_s
+    assert list(written_s[1:]) == arrivals[1:]
+
+
+def test_a_gripper_that_streams_alone_reaches_the_bus_once_as_it_arrives(virtual_time):
+    hardware = TimedHardware(virtual_time)
+    loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
+    arrivals = stream(virtual_time, 60, 0.0, lambda k: loop.submit_gripper_target(float(k)))
+    virtual_time.run(loop, until_s=arrivals[-1] + PERIOD_S)
+    assert hardware.writes == [(at_s, {GRIPPER_NAME: float(k)}) for k, at_s in enumerate(arrivals)]
+
+
+def test_a_gripper_takes_over_the_ticks_once_the_arms_target_is_overdue(virtual_time):
+    hardware = TimedHardware(virtual_time)
+    loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
+    arm_s = virtual_time.now_s + 1.0
+    virtual_time.at(arm_s, lambda: loop.submit_arm_target((1.0,) * len(JOINT_NAMES)))
+    # One inside the two periods in which the arm's next target may come, and
+    # one after them.
+    virtual_time.at(arm_s + 0.010, lambda: loop.submit_gripper_target(10.0))
+    virtual_time.at(arm_s + 0.040, lambda: loop.submit_gripper_target(20.0))
+    virtual_time.run(loop, until_s=arm_s + 0.045)
+    assert hardware.writes == [
+        (arm_s, arm_goals(1.0)),
+        (pytest.approx(arm_s + 2 * PERIOD_S), {**arm_goals(1.0), GRIPPER_NAME: 10.0}),
+        (arm_s + 0.040, {**arm_goals(1.0), GRIPPER_NAME: 20.0}),
+    ]
+
+
+def test_the_last_target_is_written_every_period_from_overdue_until_stale(virtual_time):
+    hardware = TimedHardware(virtual_time)
+    loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
+
+    def send():
+        loop.submit_gripper_target(1.0)
+        loop.submit_arm_target((1.0,) * len(JOINT_NAMES))
+
+    arrival_s = virtual_time.now_s + 1.0
+    virtual_time.at(arrival_s, send)
+    virtual_time.run(loop, until_s=arrival_s + 1.0)
+    written_s = [at_s for at_s, _ in hardware.writes]
+    assert written_s[0] == arrival_s
+    assert gaps(written_s) == pytest.approx([2 * PERIOD_S] + [PERIOD_S] * (len(written_s) - 2))
+    # Silence is the hold: the writes stop at the silence limit, and the reads
+    # go on.
+    last_write_s = written_s[-1] - arrival_s
+    assert COMMAND_SILENCE_LIMIT_S - 1.5 * PERIOD_S < last_write_s <= COMMAND_SILENCE_LIMIT_S
+    assert hardware.read_times[-1] > arrival_s + 1.0 - 1.5 * PERIOD_S
+
+
+def test_with_no_target_the_loop_ticks_every_period_and_a_late_tick_moves_the_rest(virtual_time):
+    hardware = TimedHardware(virtual_time)
+    loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
+    slow_read_s = virtual_time.now_s + 10.5 * PERIOD_S
+    virtual_time.at(slow_read_s, lambda: setattr(hardware, "read_s", 5 * PERIOD_S))
+    virtual_time.at(slow_read_s + PERIOD_S, lambda: setattr(hardware, "read_s", 0.004))
+    virtual_time.run(loop, until_s=virtual_time.now_s + 1.0)
+    # The read of the bringup and the first tick's come first.
+    ticks = gaps(hardware.read_times[2:])
+    late = ticks.index(pytest.approx(5 * PERIOD_S))
+    assert ticks[:late] + ticks[late + 1 :] == pytest.approx([PERIOD_S] * (len(ticks) - 1))
+
+
+@pytest.mark.parametrize("leader_hz", [32, 60, 125])
+def test_health_is_read_at_its_rate_whatever_rate_the_leader_streams_at(virtual_time, leader_hz):
+    hardware = TimedHardware(virtual_time)
+    loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
+    arrivals = stream(
+        virtual_time,
+        10 * leader_hz,
+        0.0,
+        lambda k: loop.submit_arm_target((float(k),) * len(JOINT_NAMES)),
+        period_s=1.0 / leader_hz,
+    )
+    virtual_time.run(loop, until_s=arrivals[-1])
+    reads_s = [at_s for at_s in hardware.health_times if at_s >= arrivals[0]]
+    assert len(reads_s) == pytest.approx(10 * HEALTH_RATE_HZ, abs=1)
+    assert max(gaps(reads_s)) < 1.0 / HEALTH_RATE_HZ + 2.5 * PERIOD_S
+
+
+def test_a_target_wakes_the_waiting_loop(fake_hardware):
+    class TargetsAlone(threading.Event):
+        """The wait of a loop whose next tick is never due."""
+
+        def wait(self, timeout=None):
+            return super().wait()
+
     loop = make_loop(fake_hardware)
+    loop._target_arrived = TargetsAlone()
     loop.start()
     try:
-        assert held_wall_clock.period_s == pytest.approx(1.0 / 200)
-        wait_for(lambda: held_wall_clock.waits == 1)
-        reads = fake_hardware.position_reads
-        held_wall_clock.release(3)
-        wait_for(lambda: held_wall_clock.waits == 4)
-        assert fake_hardware.position_reads == reads + 3
+        loop.submit_arm_target((10.0,) * len(JOINT_NAMES))
+        wait_for(lambda: fake_hardware.written_goals == [arm_goals(10.0)])
     finally:
-        held_wall_clock.let_go()
+        loop._stop.set()
+        loop._target_arrived.set()
         loop.stop()
 
 
-def test_each_capture_goes_to_the_node_once_in_order_and_a_failed_read_gives_none(
-    fake_hardware, held_wall_clock
-):
+def test_each_capture_goes_to_the_node_once_in_order_and_a_failed_read_gives_none(virtual_time):
     captures = []
-    loop = make_loop(fake_hardware, on_capture=captures.append)
-    loop.start()
-    try:
-        wait_for(lambda: held_wall_clock.waits == 1)
-        held_wall_clock.release(2)
-        wait_for(lambda: held_wall_clock.waits == 3)
-        fake_hardware.fail_position_reads = 2
-        held_wall_clock.release(2)
-        wait_for(lambda: held_wall_clock.waits == 5)
-        # Every read but the two that failed captured one sample.
-        assert len(captures) == fake_hardware.position_reads - 2
-        stamps = [sample.captured_monotonic for sample in captures]
-        assert stamps == sorted(set(stamps))
-    finally:
-        held_wall_clock.let_go()
-        loop.stop()
+    hardware = TimedHardware(virtual_time)
+    loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=captures.append)
+    start_s = virtual_time.now_s
+    virtual_time.at(start_s + 0.5, lambda: setattr(hardware, "fail_position_reads", 2))
+    virtual_time.run(loop, until_s=start_s + 1.0)
+    # Every read but the two that failed captured one sample.
+    assert len(captures) == hardware.position_reads - 2
+    stamps = [sample.captured_monotonic for sample in captures]
+    assert stamps == sorted(set(stamps))
 
 
 def test_bringup_failure_raises_and_never_reports_ready(fake_hardware):
@@ -181,21 +323,6 @@ def test_fresh_targets_reach_the_bus(fake_hardware):
     finally:
         loop.stop()
     assert fake_hardware.disconnected
-
-
-def test_stale_targets_stop_goal_writes(fake_hardware):
-    loop = make_loop(fake_hardware, stale_s=0.05)
-    loop.start()
-    try:
-        loop.submit_arm_target((1.0, 2.0, 3.0, 4.0, 5.0))
-        wait_for(lambda: len(fake_hardware.written_goals) > 0)
-        time.sleep(0.15)  # let the target age past the stale timeout
-        writes_after_stale = len(fake_hardware.written_goals)
-        time.sleep(0.1)
-        # Silence is the hold: no further goal writes once the target is stale.
-        assert len(fake_hardware.written_goals) == writes_after_stale
-    finally:
-        loop.stop()
 
 
 def test_failed_state_reads_never_fabricate_samples(fake_hardware):

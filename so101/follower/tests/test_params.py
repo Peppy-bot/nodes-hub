@@ -30,7 +30,7 @@ def test_good_config_parses():
         ("robot_id", ""),
         ("control_rate_hz", 0),
         ("control_rate_hz", 2000),  # above the loop ceiling
-        # Below the health rate the read decimation would floor to zero ticks.
+        # Below the health rate.
         ("control_rate_hz", 4),
     ],
 )

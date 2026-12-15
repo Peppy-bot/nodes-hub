@@ -19,9 +19,8 @@ class Config:
 
 
 def _require_control_rate(value) -> int:
-    """The control loop also carries the health read, decimated to
-    HEALTH_RATE_HZ; below that rate the decimation interval would floor to
-    zero ticks."""
+    """The control loop also carries the health read, at HEALTH_RATE_HZ: it
+    ticks at least that often while no target arrives."""
     rate = require_rate("control_rate_hz", value, BUS_MAX_RATE_HZ)
     if rate < HEALTH_RATE_HZ:
         raise ValueError(
