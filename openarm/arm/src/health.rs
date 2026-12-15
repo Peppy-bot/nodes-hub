@@ -43,9 +43,7 @@ const CLOCK_WARN_PERIOD: Duration = Duration::from_secs(1);
 
 /// One tick's health reports, the instantaneous effort fractions they were
 /// judged from (against the continuous rating and against the effective
-/// peak), and the clock reading they were taken at. The timestamp travels with
-/// them so the publisher can tell a fresh capture from one it already
-/// published.
+/// peak), and the time of the instance's clock they were taken at.
 #[derive(Clone, Copy)]
 pub struct HealthSample {
     pub reports: [MotorHealth; ARM_DOF],
@@ -222,18 +220,16 @@ pub async fn run_publisher(
     let readings_warn = LatchedLog::warn("health readings");
     let alert_warn = LatchedLog::warn("alert publish");
     let mut final_round = false;
-    let mut last_published: Option<SystemTime> = None;
+    let mut refreshed = true;
     loop {
         let sample = health
             .borrow_and_update()
             .expect("the watch is seeded with a sample before this loop starts");
         // The control loop writes a sample every tick, far faster than this
-        // cadence, so an unchanged capture time means it has stopped writing.
-        // The final round publishes regardless: its job is flushing the
-        // terminal verdict.
-        let frozen = last_published == Some(sample.captured) && !final_round;
-        if !frozen {
-            last_published = Some(sample.captured);
+        // cadence, so a watch with no newer sample means it has stopped
+        // writing. The final round publishes regardless: its job is flushing
+        // the terminal verdict.
+        if refreshed || final_round {
             publish_report(&publisher, &sample, &health_warn, &readings_warn).await;
             publish_due_alerts(&alert_publisher, &mut raiser, &sample.reports, &alert_warn).await;
         }
@@ -246,12 +242,11 @@ pub async fn run_publisher(
         tokio::select! {
             biased;
             _ = token.cancelled() => final_round = true,
-            _ = steps.next_step() => {
+            _ = steps.next_step() => match health.has_changed() {
+                Ok(changed) => refreshed = changed,
                 // The watch keeps its value after the sender drops, so a
                 // closed channel still owes one round.
-                if health.has_changed().is_err() {
-                    final_round = true;
-                }
+                Err(_) => final_round = true,
             }
         }
     }
@@ -502,8 +497,16 @@ fn effective_ratings(joint: usize, over_current: Option<f64>, torque_max: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::fixtures::params;
     use control_core::motor_health::HealthLevel;
     use openarm_can::MotorStatus;
+    use peppygen::fixtures::harness::{Config, Harness};
+    use peppylib::testing::HarnessClock;
+
+    /// Where the instance's clock stands still.
+    const STANDING_CLOCK_NS: u64 = 1_000_000_000_000;
+    /// How long the test waits for each report.
+    const REPORT_BUDGET: Duration = Duration::from_secs(10);
 
     /// The lineup is a compiled-in table, so its completeness is enforced
     /// here rather than by the `expect` in `effective_ratings`: this failing
@@ -611,6 +614,60 @@ mod tests {
         assert!(stale[2]);
         assert!(!stale[3]);
         assert!(!stale[0]);
+    }
+
+    // The rounds tell a fresh sample by its write: two samples of one reading
+    // of a clock that stands still both go out, and none goes out again once
+    // the control loop stops writing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_written_sample_is_published_once_while_the_clock_stands_still()
+    -> peppygen::Result<()> {
+        let (mut harness, _mocks) = Harness::start_with(
+            Config {
+                parameters: Some(params()),
+                clock: HarnessClock::Consumer,
+                ..Config::default()
+            },
+            |_parameters, runner| async move { peppygen::clock::init(&runner).await.map(drop) },
+        )
+        .await?;
+        harness.clock.tick(STANDING_CLOCK_NS).await?;
+        let captured = peppygen::clock::now()?;
+        let sample_at = |effort: f64| HealthSample {
+            reports: judge(&mut filters(), &live_state(), &[false; ARM_DOF], 0.01),
+            effort_fractions_rated: [effort; ARM_DOF],
+            effort_fractions_peak: [effort; ARM_DOF],
+            captured,
+        };
+        let (written, health) = watch::channel(Some(sample_at(0.1)));
+        let token = CancellationToken::new();
+        let rounds = tokio::spawn(run_publisher(
+            harness.node_runner().clone(),
+            "arm".to_string(),
+            health,
+            token.clone(),
+        ));
+        let mut next_effort = async || -> peppygen::Result<f64> {
+            let next = harness.emitted.motor_health_motor_health.next();
+            let message = tokio::time::timeout(REPORT_BUDGET, next)
+                .await
+                .expect("each written sample is published")?
+                .expect("the health subscription is open");
+            Ok(message.effort_fraction_rated[0])
+        };
+
+        assert_eq!(next_effort().await?, 0.1);
+        written.send_replace(Some(sample_at(0.2)));
+        assert_eq!(next_effort().await?, 0.2);
+        // Rounds with no newer sample pass before the next one is written.
+        let mut unwritten = PeppyClock::wall().steps(3 * HEALTH_PERIOD)?;
+        unwritten.next_step().await;
+        written.send_replace(Some(sample_at(0.3)));
+        assert_eq!(next_effort().await?, 0.3);
+
+        token.cancel();
+        rounds.await.expect("the rounds end at the cancel");
+        harness.shutdown().await
     }
 
     #[test]
