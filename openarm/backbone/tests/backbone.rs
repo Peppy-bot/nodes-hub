@@ -5965,6 +5965,23 @@ impl<T> SimFollower<T> {
         }
     }
 
+    /// The setpoints the node streams until that of its step of `at`, which
+    /// comes last, each with its stamp.
+    async fn setpoints_until(&mut self, at: SystemTime) -> Vec<(SystemTime, T)> {
+        let mut streamed = Vec::new();
+        loop {
+            let setpoint = tokio::time::timeout(DEADLINE, self.setpoints.recv())
+                .await
+                .expect("the node streamed no setpoint for the step")
+                .expect("the follower runs");
+            let last = setpoint.0 == at;
+            streamed.push(setpoint);
+            if last {
+                return streamed;
+            }
+        }
+    }
+
     /// Every setpoint the node streamed that the test has not read yet.
     fn setpoints_so_far(&mut self) -> Vec<(SystemTime, T)> {
         std::iter::from_fn(|| self.setpoints.try_recv().ok()).collect()
@@ -6430,13 +6447,9 @@ async fn the_proximity_is_read_out_while_an_arm_is_stale() -> peppygen::Result<(
 /// How far the left arm's seventh joint moved under a leader that streams
 /// it far away over a simulated second, the clock ticking `tick` apart, and
 /// how many steps the loop took meanwhile.
-async fn streamed_travel(
-    tick: Duration,
-    parameters: peppygen::Parameters,
-) -> peppygen::Result<(f64, u128)> {
-    let mut rig = SimRig::start(parameters, 0.5).await?;
-    let mut far = left_home();
-    far[6] += 1.0;
+async fn streamed_travel(tick: Duration) -> peppygen::Result<(f64, u128)> {
+    let mut rig = SimRig::start(joint_capped_params(), 0.5).await?;
+    let far = left_far();
     for _ in 0..2 {
         rig.lead(far).await?;
         rig.step(tick).await?;
@@ -6452,30 +6465,133 @@ async fn streamed_travel(
     Ok((to[6] - from[6], steps_reached(start, end)))
 }
 
+/// The cap of the left arm's seventh joint in [`joint_capped_params`].
+const JOINT_CAP_RAD_S: f64 = 0.5;
+
+/// The node's parameters on a simulation clock, the end effector's cap lifted
+/// so the cap of a streamed joint alone sets its pace.
+fn joint_capped_params() -> peppygen::Parameters {
+    peppygen::Parameters {
+        max_joint_velocity_rad_s_7: JOINT_CAP_RAD_S,
+        max_stream_ee_velocity_m_s: 100.0,
+        ..simulated_params()
+    }
+}
+
+/// The most the left arm's seventh joint moves in one step under
+/// [`joint_capped_params`], with the rounding of its setpoints.
+fn most_a_step_moves() -> f64 {
+    JOINT_CAP_RAD_S * STEP.as_secs_f64() + 1e-9
+}
+
+/// Home, the left arm's seventh joint far away from it.
+fn left_far() -> [f64; 7] {
+    let mut far = left_home();
+    far[6] += 1.0;
+    far
+}
+
 /// A streamed joint moves at its velocity cap per second of simulated time,
 /// whether the clock ticks once a control period or, coarser than it, 60
 /// times a simulated second: each tick takes every step it reached, and
-/// each step moves the joint its cap times one control period. The end
-/// effector's cap is lifted so the joint's cap alone sets the pace.
+/// each step moves the joint its cap times one control period.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clock_coarser_than_the_control_period_keeps_every_cap() -> peppygen::Result<()> {
-    const CAP_RAD_S: f64 = 0.5;
-    let parameters = peppygen::Parameters {
-        max_joint_velocity_rad_s_7: CAP_RAD_S,
-        max_stream_ee_velocity_m_s: 100.0,
-        ..simulated_params()
-    };
     for tick in [STEP, SIXTIETH] {
-        let (travel, steps) = streamed_travel(tick, parameters.clone()).await?;
+        let (travel, steps) = streamed_travel(tick).await?;
         assert!(
             (100..=101).contains(&steps),
             "{steps} steps in a simulated second of ticks {tick:?} apart"
         );
-        let expected = CAP_RAD_S * STEP.as_secs_f64() * steps as f64;
+        let expected = JOINT_CAP_RAD_S * STEP.as_secs_f64() * steps as f64;
         assert!(
             (travel - expected).abs() < 1e-9,
             "{travel} rad in {steps} steps of ticks {tick:?} apart, {expected} expected"
         );
+    }
+    Ok(())
+}
+
+/// Ticks of a clock that ticks 60 times a simulated second, two at a time with
+/// no wait for the loop's steps in between: the loop takes every step they
+/// reached, and over a simulated second a streamed joint moves at its velocity
+/// cap, each step its cap times one control period.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ticks_that_come_ahead_of_the_loop_keep_every_cap() -> peppygen::Result<()> {
+    let mut rig = SimRig::start(joint_capped_params(), 0.5).await?;
+    for _ in 0..2 {
+        rig.lead(left_far()).await?;
+        rig.step(STEP).await?;
+    }
+    let (start, from) = rig.left_streamed.expect("the node streams to the left arm");
+    let mut reached = from[6];
+    while rig.now < start + Duration::from_secs(1) {
+        let before = rig.now;
+        rig.lead(left_far()).await?;
+        rig.tick(SIXTIETH, Deliveries::Every).await?;
+        rig.tick(SIXTIETH, Deliveries::Every).await?;
+        for _ in 0..steps_reached(before, rig.now) {
+            let (_, setpoint) = tokio::time::timeout(DEADLINE, rig.left.setpoints.recv())
+                .await
+                .expect("the node streamed no setpoint for a step the ticks reached")
+                .expect("the follower runs");
+            assert!((setpoint[6] - reached).abs() <= most_a_step_moves());
+            reached = setpoint[6];
+        }
+    }
+    let steps = steps_reached(start, rig.now);
+    let expected = JOINT_CAP_RAD_S * STEP.as_secs_f64() * steps as f64;
+    assert!(
+        (reached - from[6] - expected).abs() < 1e-9,
+        "{} rad in {steps} steps, {expected} expected",
+        reached - from[6]
+    );
+    rig.harness.shutdown().await
+}
+
+/// A clock that jumps while a streamed joint holds, and right behind it a state
+/// of its arm and a target far away: until the next tick the joint moves at
+/// most its velocity cap over 0.1 s, however far the clock jumped, each step at
+/// most its cap times one control period.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_that_jumps_moves_a_streamed_joint_at_most_a_tenth_of_a_second_of_its_cap()
+-> peppygen::Result<()> {
+    const MOST_CAUGHT_UP: Duration = Duration::from_millis(100);
+    for jump in [MOST_CAUGHT_UP, Duration::from_millis(900)] {
+        let mut rig = SimRig::start(joint_capped_params(), 0.5).await?;
+        for _ in 0..5 {
+            rig.lead(left_home()).await?;
+            rig.step(STEP).await?;
+        }
+        let (_, stood) = rig.left_streamed.expect("the node streams to the left arm");
+        rig.tick(jump, Deliveries::Nobodys).await?;
+        let jumped = rig.now;
+        rig.left.deliver(jumped).await;
+        rig.right.deliver(jumped).await;
+        rig.left_gripper.deliver(jumped).await;
+        rig.right_gripper.deliver(jumped).await;
+        rig.lead(left_far()).await?;
+        // The node takes a probe behind the tick, the states and the target.
+        let _ = check_arm_move::poll(&rig.harness, &probe(), DEADLINE).await;
+        rig.tick(STEP, Deliveries::Every).await?;
+        let streamed = rig.left.setpoints_until(rig.now).await;
+        let mut reached = stood[6];
+        for (stamp, setpoint) in streamed {
+            assert!(
+                (setpoint[6] - reached).abs() <= most_a_step_moves(),
+                "a step of a jump of {jump:?} moved the joint {} rad",
+                setpoint[6] - reached
+            );
+            reached = setpoint[6];
+            assert!(
+                stamp > jumped
+                    || (reached - stood[6]).abs()
+                        <= JOINT_CAP_RAD_S * MOST_CAUGHT_UP.as_secs_f64() + 1e-9,
+                "a jump of {jump:?} moved the joint {} rad",
+                reached - stood[6]
+            );
+        }
+        rig.harness.shutdown().await?;
     }
     Ok(())
 }
