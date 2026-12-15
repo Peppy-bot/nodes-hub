@@ -190,7 +190,7 @@ def test_a_latch_logs_once_until_cleared(capsys):
     ]
 
 
-def test_a_saturated_pacer_still_lets_other_tasks_run():
+def test_a_loop_whose_steps_all_come_late_still_lets_other_tasks_run():
     # The setpoint streams run on these steps; starving the loop would stall
     # the WebSocket ingest the grip deadman depends on.
     async def scenario():
@@ -215,7 +215,7 @@ def test_a_saturated_pacer_still_lets_other_tasks_run():
             await task
         return progressed
 
-    assert asyncio.run(scenario()) > 0, "the pacer never yielded"
+    assert asyncio.run(scenario()) > 0, "the late steps never yielded"
 
 
 def test_a_flash_note_shows_for_the_hold_then_clears():
