@@ -15,7 +15,6 @@ stall the robot.
 """
 
 import asyncio
-import time
 
 import peppygen.clock
 from peppygen import NodeBuilder, NodeRunner
@@ -135,7 +134,9 @@ async def plan(
             position=[0.0, 0.0, TARGET_AHEAD_M],
         )
         await publisher.publish(
-            subgoal.build_message(time.time(), subgoal_id, target, params.horizon_s)
+            subgoal.build_message(
+                instance_clock.now(), subgoal_id, target, params.horizon_s
+            )
         )
         print(
             f"[deliberative_planner] subgoal {subgoal_id} target={target.position} "
@@ -149,7 +150,7 @@ async def plan(
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
     scene = Scene()
     token = node_runner.cancellation_token()
-    # The instance's clock, which the planning cycle steps on.
+    # The instance's clock, which the planning cycle steps on and stamps with.
     instance_clock = await peppygen.clock.init(node_runner)
 
     async def announce_shutdown():

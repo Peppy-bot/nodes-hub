@@ -1,5 +1,6 @@
 """The planning cycle steps on the instance's clock: one subgoal per step of
-the clock that peppygen.clock.init gives the node, at the plan rate."""
+the clock that peppygen.clock.init gives the node, at the plan rate, stamped
+with its time."""
 
 import asyncio
 
@@ -15,6 +16,9 @@ TIMEOUT_S = 20.0
 
 # The plan rate the schema defaults to (peppy.json5 plan_rate_hz).
 PLAN_PERIOD_S = 1.0
+
+# The time the instance's clock stands at.
+NOW_S = 1_000.0
 
 
 class HeldSteps:
@@ -43,6 +47,9 @@ class HeldInstanceClock:
 
     async def init(self, _node_runner):
         return self
+
+    def now(self):
+        return NOW_S
 
     def steps(self, period_s):
         self.loops[period_s] = HeldSteps()
@@ -84,6 +91,7 @@ def test_each_step_of_the_instances_clock_gives_one_subgoal(monkeypatch):
                 await asyncio.wait_for(subgoals.next(), TIMEOUT_S) for _ in range(3)
             ]
             assert [subgoal.subgoal_id for subgoal in received] == [1, 2, 3]
+            assert [subgoal.timestamp for subgoal in received] == [NOW_S] * 3
             await asyncio.wait_for(until(lambda: plan.waits == 4), TIMEOUT_S)
         finally:
             await h.shutdown()
