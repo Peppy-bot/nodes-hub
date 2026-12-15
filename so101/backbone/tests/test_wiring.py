@@ -370,8 +370,8 @@ async def setup_returned(h):
 
 
 async def publish_measured(h, positions=MEASURED, opening=0.0, stamp_s=None):
-    """Publish the follower's state, stamped `stamp_s`, or the wall clock's
-    time now when None."""
+    """Publish the follower's state, stamped `stamp_s`, or the time of the
+    machine's clock now when None."""
     stamp_s = time.time() if stamp_s is None else stamp_s
     await h.mocks.pairings.arm.joint_states.publish(
         arm_states_topic.Message(
@@ -421,9 +421,9 @@ SIMULATION_LIMIT_S = 30.0
 
 class Simulation:
     """The simulator of the clock domain of a node booted with
-    clock="consumer": it ticks the node's clock 1/`ticks_per_s` of simulated
-    time apart and reports the follower's state at a tick's time, the
-    follower standing at `positions` and `opening`, which a test moves.
+    clock="consumer": it ticks the instance's clock 1/`ticks_per_s` of
+    simulated time apart and reports the follower's state at a tick's time,
+    the follower standing at `positions` and `opening`, which a test moves.
     `taken` lists the setpoints an obeying follower took (see simulating)."""
 
     def __init__(self, h, positions, opening, ticks_per_s: int) -> None:
@@ -436,7 +436,7 @@ class Simulation:
 
     @property
     def now_s(self) -> float:
-        """The time of the newest tick, as the node's clock reads it."""
+        """The time of the newest tick, as the instance's clock reads it."""
         return self._time_ns() / NS_PER_S
 
     def _time_ns(self) -> int:
@@ -444,7 +444,7 @@ class Simulation:
 
     async def tick(self, ticks: int = 1) -> None:
         """Tick the clock `ticks` ticks on, or back for a negative count, in
-        one tick, which returns once the node's clock reads it."""
+        one tick, which returns once the instance's clock reads it."""
         self.ticks += ticks
         await self._h.clock.tick(self._time_ns())
 
@@ -2456,7 +2456,7 @@ def steps_reached(ticks: int, control_rate_hz: int, ticks_per_s: int) -> int:
 async def test_a_step_whose_body_overruns_the_next_steps_time_gets_that_step_late_and_now(
     monkeypatch,
 ):
-    # The wall clock's steps, 0.01 s apart, read the machine's time from the
+    # The steps of the machine's clock, 0.01 s apart, read its time from the
     # test's clock. The body of the first step suspends on a publish and runs
     # on 0.035 s past its time, 0.025 s past the second step's: the loop asks
     # for the second step once the body has run, and takes it at once, late.

@@ -296,7 +296,7 @@ def make_layer(
     """A coordinator and the action layer over it, both on one
     make_config(**config_overrides) config, with a FakeKinematics unless
     `kinematics` is given, wide limits, an unbounded reach, `now_s` the
-    node's clock, `daemon` the daemon's answers to check_move, a Daemon
+    instance's clock, `daemon` the daemon's answers to check_move, a Daemon
     with no answer unless given, and `clock` the coordinator's, a ManualClock
     standing at 0 unless given. The layer heard the first listing of a
     follow of the fleet, at FIRST_REVISION, of a stack that is not halted."""

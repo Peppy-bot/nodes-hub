@@ -2625,9 +2625,9 @@ async def test_a_stop_handed_to_the_control_loop_wakes_its_wait_until_the_loop_t
 
 
 async def test_action_time_counts_wall_time_while_the_move_plays_on_the_clock(monkeypatch):
-    # The move plays its 3 s on the clock while a quarter of a second passes
-    # on the wall: the drive reads the wall clock as it starts and as the
-    # goal ends.
+    # The move plays its 3 s on the instance's clock while a quarter of a
+    # second passes on the machine's clock: the drive reads the machine's
+    # clock as it starts and as the goal ends.
     wall_readings = iter([100.0, 100.25])
     monkeypatch.setattr(actions, "time", SimpleNamespace(monotonic=lambda: next(wall_readings)))
     clock = ManualClock()

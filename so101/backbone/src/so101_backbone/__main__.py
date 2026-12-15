@@ -418,7 +418,7 @@ async def _announce_stop(announcements, request) -> None:
 
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
     # Every transform this process publishes starts over when it starts, on
-    # the wall clock, where transforms gives a publisher's starts.
+    # the machine's clock, where transforms gives a publisher's starts.
     started_s = time.time()
     config = params_mod.parse(params)
     clock = await peppygen.clock.init(node_runner)
