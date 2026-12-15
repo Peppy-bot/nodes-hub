@@ -15,12 +15,13 @@ use std::time::Duration;
 
 use control_core::fault::Fault;
 use control_core::motor_health::{NOT_DRIVING_ESCALATE_AFTER, STATE_STALE_AFTER};
+use control_core::overruns::Overruns;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time;
 use openarm_can::{CanErrorThrottle, ReceivePass};
+use peppygen::clock::PeppyClock;
 use peppylib::runtime::CancellationToken;
 use tokio::sync::{oneshot, watch};
-use tokio::time::MissedTickBehavior;
 use tracing::error;
 
 use crate::drive::{self, Verdict};
@@ -47,8 +48,10 @@ pub async fn run(
 ) {
     // Readiness gates on this: the loop is entered, not merely spawned.
     let _ = started_tx.send(());
-    let mut ticker = tokio::time::interval(cfg.cycle_period);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut steps = PeppyClock::wall()
+        .steps(cfg.cycle_period)
+        .expect("parse_launch's period_from_hz refuses a zero period");
+    let mut overruns = Overruns::new(cfg.cycle_period);
     let receive = ReceivePass::new(cfg.cycle_period);
     let mut throttle = CanErrorThrottle::new(cfg.cycle_period);
     let stale_after_ticks = time::ticks_within(STATE_STALE_AFTER, cfg.cycle_period);
@@ -58,7 +61,7 @@ pub async fn run(
     loop {
         tokio::select! {
             _ = token.cancelled() => return,
-            _ = ticker.tick() => {}
+            step = steps.next_step() => overruns.record(step.late),
         }
 
         let setpoint = *setpoints.borrow();
