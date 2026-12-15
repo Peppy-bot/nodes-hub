@@ -12,6 +12,7 @@ from __future__ import annotations
 import time
 from typing import Protocol
 
+import peppygen.clock
 from control_core_py.device import DeviceThread, LatestSlot
 from control_core_py.runtime import Latch, RateMeter, log
 from so101.device import (
@@ -97,12 +98,18 @@ class LerobotLeader:
 
 
 class DeviceLoop(DeviceThread):
-    """The leader's read loop: one validated position poll per period."""
+    """The leader's read loop: one validated position poll per step of the
+    machine's clock at the read rate."""
 
     stop_warning = "reader thread did not stop cleanly"
 
     def __init__(self, hardware: LeaderHardware, read_rate_hz: int):
-        super().__init__(hardware, 1.0 / read_rate_hz, thread_name="so101-leader")
+        super().__init__(
+            hardware,
+            peppygen.clock.PeppyClock.wall(),
+            1.0 / read_rate_hz,
+            thread_name="so101-leader",
+        )
         self._rate = RateMeter("read loop", read_rate_hz)
         self._sample = LatestSlot()
         self._read_failing = Latch()

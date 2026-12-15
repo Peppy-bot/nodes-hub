@@ -5,6 +5,23 @@ from so101.units import MOTOR_NAMES
 from so101_leader.device import DeviceLoop
 
 
+def test_the_loop_ticks_once_per_step_of_the_machines_clock_at_the_read_rate(
+    fake_hardware, held_wall_clock
+):
+    loop = DeviceLoop(fake_hardware, read_rate_hz=200)
+    loop.start()
+    try:
+        assert held_wall_clock.period_s == pytest.approx(1.0 / 200)
+        wait_for(lambda: held_wall_clock.waits == 1)
+        reads = fake_hardware.position_reads
+        held_wall_clock.release(3)
+        wait_for(lambda: held_wall_clock.waits == 4)
+        assert fake_hardware.position_reads == reads + 3
+    finally:
+        held_wall_clock.let_go()
+        loop.stop()
+
+
 def test_bringup_failure_raises(fake_hardware):
     fake_hardware.fail_connect = RuntimeError("leader arm is not calibrated")
     loop = DeviceLoop(fake_hardware, read_rate_hz=200)
