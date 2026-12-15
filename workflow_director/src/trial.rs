@@ -14,7 +14,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use peppygen::exposed_actions::director::trial as trial_goal;
 use serde::{Deserialize, Serialize};
@@ -30,6 +29,7 @@ use workflow_documents::{
 };
 
 use crate::checker::{self, RunChoices};
+use crate::clock;
 use crate::director::{
     Caller, Director, HALTED, LeaseFollower, LeaseStop, RunRequest, Source, TRIAL_NEEDS_THE_LOCK,
     differences, digest_of, run_nodes, trial_lease_name, unmatched_lock, versions,
@@ -39,9 +39,6 @@ use crate::engine::{ChecksJudged, Phase, RunCommand};
 use crate::journal::next_number;
 use crate::records::RecordDir;
 use crate::sign_off::{SignOff, SignOffRecord};
-
-/// How often a trial gives its progress, in wall time.
-const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
 /// The state of a trial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1064,8 +1061,7 @@ impl Director {
             }
         });
         self.prepares(trial, goal, record, &admitted.robots).await;
-        let mut progress =
-            tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
+        let mut progress = clock::progress_steps();
         // The run that goes, and where it stands.
         let mut current: Option<watch::Receiver<Phase>> = None;
         let mut aborted = false;
@@ -1132,7 +1128,7 @@ impl Director {
                         None => TrialEnd::new(TrialState::Interrupted, "the director stopped during the trial"),
                     };
                 },
-                _ = progress.tick() => {
+                _ = progress.next_step() => {
                     let details = {
                         let record = record.borrow();
                         json!({ "state": record.state, "step": record.step, "measures": record.measures })

@@ -1,6 +1,7 @@
 //! The run clock of the director: wall time, or the simulation clock the
 //! launcher binds it to, and the watch for a simulation clock that stops
-//! while a run goes.
+//! while a run goes; and the steps of a goal's progress on the machine's
+//! clock.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use std::sync::Arc;
 
 use control_core::node_clock::NodeClock;
 use peppygen::NodeRunner;
+use peppygen::clock::{PeppyClock, Steps};
 use tokio::sync::{mpsc, watch};
 use workflow_documents::Name;
 
@@ -19,6 +21,19 @@ use crate::engine::{Phase, RunCommand};
 /// running lane fails with `clock_stopped`, and before a run that waits for
 /// its first tick is refused.
 const CLOCK_STOP: Duration = Duration::from_secs(10);
+
+/// How often a goal that follows a run, and a trial, gives its progress, in
+/// wall time.
+pub const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// The steps of a goal's progress, every [`PROGRESS_EVERY`] on the machine's
+/// clock, which goes on while a simulation is paused: the first comes a
+/// period after the goal, since the first event of the run is its own.
+pub fn progress_steps() -> Steps {
+    PeppyClock::wall()
+        .steps(PROGRESS_EVERY)
+        .expect("PROGRESS_EVERY is longer than zero")
+}
 
 /// The clock of the director, with the simulation domain it reads.
 #[derive(Clone)]
