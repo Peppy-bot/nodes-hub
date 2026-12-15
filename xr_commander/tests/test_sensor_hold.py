@@ -377,7 +377,7 @@ async def test_the_hold_and_its_release_reach_the_simulation_over_the_wire():
         await hold.stop()
 
         (held,) = mock.hold.captured()
-        assert (held.robot, held.holder, held.sensors) == ("alpha", HOLDER, [])
+        assert (held.robot, held.holder, held.sensors) == ("alpha", HOLDER, None)
         (released,) = mock.release.captured()
         assert (released.robot, released.holder) == ("alpha", HOLDER)
 
