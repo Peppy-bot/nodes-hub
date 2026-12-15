@@ -54,7 +54,7 @@ use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
 use control_core::halt::HoldEdge;
 use control_core::move_slot::MoveSlot;
-use control_core::pacer::Overruns;
+use control_core::overruns::Overruns;
 use control_core::robot_tree::RobotTree;
 use control_core::stop_reason::stop_reason;
 use control_core::stream_window::StreamWindow;
