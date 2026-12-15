@@ -302,6 +302,23 @@ impl Field {
             _ => Err(mismatch()),
         }
     }
+
+    /// The part of `value` that this field takes: an object with the fields
+    /// of its format alone, at every depth, a list with the part of each of
+    /// its items, and any other value whole. A `$ref` gives a call this part
+    /// of the value it reads, which holds the fields the codec takes.
+    pub fn taken_part(&self, value: &Json) -> Json {
+        match (&self.kind, value) {
+            (FieldKind::Object(format), Json::Object(_)) => Json::Object(format.taken_part(value)),
+            (FieldKind::List(item), Json::Array(items)) => Json::Array(
+                items
+                    .iter()
+                    .map(|item_value| item.taken_part(item_value))
+                    .collect(),
+            ),
+            _ => value.clone(),
+        }
+    }
 }
 
 impl Format {
@@ -339,6 +356,16 @@ impl Format {
             .collect::<Result<serde_json::Map<_, _>, _>>()
             .map(Json::Object)
     }
+
+    /// The fields of `record` that this format holds, each the part that its
+    /// field takes (see [`Field::taken_part`]). A field that `record` leaves
+    /// out stays out.
+    pub fn taken_part(&self, record: &Json) -> serde_json::Map<String, Json> {
+        self.0
+            .iter()
+            .filter_map(|(name, field)| Some((name.clone(), field.taken_part(record.get(name)?))))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -349,9 +376,14 @@ pub(crate) mod tests {
     /// The arm of the tests of the director, which its harness tests serve from the fleet too.
     pub(crate) const TEST_ARM: &str = include_str!("../tests/fixtures/test_arm.json5");
 
+    /// The arm of the tests, read.
+    pub(crate) fn test_arm() -> ContractShape {
+        ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap()
+    }
+
     #[test]
     fn a_contract_reads_into_its_members_formats_and_marks() {
-        let shape = ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap();
+        let shape = test_arm();
         assert_eq!(shape.name_tag(), "test_arm:v1");
         let grab = &shape.members["grab"];
         assert_eq!(grab.kind, MemberKind::Action);
@@ -369,7 +401,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_literal_takes_the_canonical_form_of_its_field() {
-        let shape = ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap();
+        let shape = test_arm();
         let find = &shape.members["find"].output;
         assert_eq!(
             find.0["count"].canonical(&serde_json::json!(7)),
@@ -396,7 +428,7 @@ pub(crate) mod tests {
     /// A time is RFC 3339 text in UTC, as the codec writes one.
     #[test]
     fn a_time_literal_is_rfc_3339_text() {
-        let shape = ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap();
+        let shape = test_arm();
         let FieldKind::Object(target) = &shape.members["grab"].input.0["target"].kind else {
             panic!("the target of a grab is a record");
         };

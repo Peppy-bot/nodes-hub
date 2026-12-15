@@ -983,7 +983,7 @@ impl<'a> Checker<'a> {
             value: path.clone(),
             each,
             stamp: None,
-            fields: target.0.keys().cloned().collect(),
+            target: target.clone(),
             crossing: None,
         };
         Some((placed, stamp, Crossing::between(&origin.role, role)))
@@ -1068,7 +1068,7 @@ impl<'a> Checker<'a> {
             value: path.clone(),
             each,
             stamp,
-            fields: target.0.keys().cloned().collect(),
+            target: target.clone(),
             crossing: Crossing::between(&origin.role, role),
         }))
     }
@@ -1350,7 +1350,10 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                 }
-                Some(BoundArg::Ref(path.clone()))
+                Some(BoundArg::Ref {
+                    path: path.clone(),
+                    field: field.clone(),
+                })
             }
             Arg::Table { table, key } => {
                 if marked {
@@ -1409,14 +1412,20 @@ impl<'a> Checker<'a> {
                 let keys: BTreeSet<String> = canonical.keys().cloned().collect();
                 let key = match key.as_ref() {
                     Arg::Ref(path) => {
-                        let enum_values =
-                            self.origin_of(role, path).and_then(|o| match o.field.kind {
-                                FieldKind::Enum(values) => Some(values),
-                                _ => None,
-                            });
-                        match enum_values {
-                            Some(values) if values == keys => BoundArg::Ref(path.clone()),
-                            Some(values) => {
+                        let enum_key =
+                            self.origin_of(role, path)
+                                .and_then(|o| match &o.field.kind {
+                                    FieldKind::Enum(values) => {
+                                        Some((values.clone(), o.field.clone()))
+                                    }
+                                    _ => None,
+                                });
+                        match enum_key {
+                            Some((values, key_field)) if values == keys => BoundArg::Ref {
+                                path: path.clone(),
+                                field: key_field,
+                            },
+                            Some((values, _)) => {
                                 let want: Vec<&String> = values.iter().collect();
                                 self.error(at, format!("the table `{table}` has one row per value of the enum of `{path}`: {want:?}"));
                                 return None;

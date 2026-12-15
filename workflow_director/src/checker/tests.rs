@@ -11,8 +11,8 @@ use workflow_documents::run::{Attendance, Incidents};
 use workflow_documents::{Name, RobotName};
 
 use super::{RunChoices, check, plan};
-use crate::contract::ContractShape;
-use crate::contract::tests::TEST_ARM;
+use crate::contract::tests::{TEST_ARM, test_arm};
+use crate::contract::{ContractShape, Format};
 use crate::engine::plan::{BoundArg, BoundCall, CallSite, Plan, Watch};
 use crate::fleet::{Instance, Robot, RobotContract, Snapshot};
 use crate::frames::{Crossing, FrameOfValues, Placed, Stamp};
@@ -325,7 +325,10 @@ fn a_location_table_gives_a_marked_field_the_location_its_key_selects() {
             rows: [("block", "bin"), ("cup", "shelf"), ("unknown", "bin")]
                 .map(|(key, location)| (key.to_owned(), json!(location)))
                 .into(),
-            key: Box::new(BoundArg::Ref(path("seen.kind"))),
+            key: Box::new(BoundArg::Ref {
+                path: path("seen.kind"),
+                field: test_arm().members["find"].output.0["kind"].clone(),
+            }),
         }
     );
     assert_eq!(planned.locations.len(), 1);
@@ -633,6 +636,15 @@ fn path(text: &str) -> workflow_documents::expression::RefPath {
     workflow_documents::expression::RefPath::parse(text).unwrap()
 }
 
+/// The record that the field `field` of the request or the goal of `member` of the arm of the tests takes, or that
+/// each item of its list takes.
+fn arm_record(member: &str, field: &str) -> Format {
+    let shape = test_arm();
+    let (record, _) = crate::frames::records_of(&shape.members[member].input.0[field])
+        .expect("a field of records");
+    record.clone()
+}
+
 /// A request that names its frame at its level takes its points by `$ref` alone: the record they come from gives
 /// the request its frame and its timestamp, and each point goes with the fields the request takes.
 #[test]
@@ -663,7 +675,7 @@ fn a_request_in_one_frame_takes_the_frame_and_the_time_of_the_record_of_its_valu
             value: path("scanned.points"),
             each: true,
             stamp: None,
-            fields: ["position".to_owned()].into(),
+            target: arm_record("check_positions", "points"),
             crossing: None,
         })
     );
@@ -775,7 +787,7 @@ fn a_request_in_one_frame_takes_the_frame_and_the_time_of_a_stamped_value() {
             value: path("seen.item_point"),
             each: false,
             stamp: None,
-            fields: ["position".to_owned()].into(),
+            target: arm_record("check_positions", "points"),
             crossing: None,
         })])
     );
@@ -1095,12 +1107,7 @@ fn a_ref_to_a_plain_value_takes_the_frame_and_the_timestamp_of_its_record() {
             ),
         })
     );
-    assert_eq!(
-        grasp.fields,
-        ["frame", "orientation", "position", "timestamp"]
-            .map(str::to_owned)
-            .into()
-    );
+    assert_eq!(grasp.target, arm_record("grab", "target"));
     let object = grab_target(&grabbing_after(
         &[scene_call()],
         json!({ "$ref": "scene.objects[0]" }),
