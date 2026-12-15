@@ -84,13 +84,13 @@ pub struct Liveness {
 }
 
 impl Liveness {
-    /// Start live, judged against `window`: the caller seeds a limb from its
-    /// first measurement before the loop runs, which is the anchor a
+    /// Start live, judged against `window`: the caller seeds a limb from a
+    /// measurement `received` before the loop runs, which is the anchor a
     /// `Reanchor` would establish.
-    pub fn seeded(window: StreamWindow<Duration>, now: Instant) -> Self {
+    pub fn seeded(window: StreamWindow<Duration>, received: Instant) -> Self {
         Self {
             window,
-            last_delivery: Some(now),
+            last_delivery: Some(received),
             live: true,
         }
     }
@@ -108,11 +108,10 @@ impl Liveness {
         self.live = false;
     }
 
-    /// Judge the limb, given whether it delivered since the last tick.
-    pub fn admit(&mut self, delivered: bool, now: Instant) -> Admission {
-        if delivered {
-            self.last_delivery = Some(now);
-        }
+    /// Judge the limb at `now`, given when the delivery that came since the
+    /// last tick was received.
+    pub fn admit(&mut self, delivered: Option<Instant>, now: Instant) -> Admission {
+        self.last_delivery = delivered.or(self.last_delivery);
         match (self.window.streams(self.last_delivery, now), self.live) {
             (true, true) => Admission::Live,
             (true, false) => {
@@ -177,7 +176,7 @@ mod tests {
         let mut l = Liveness::seeded(window(), start);
         for tick in 1..=100 {
             let now = start + PERIOD * tick;
-            assert_eq!(l.admit(true, now), Admission::Live);
+            assert_eq!(l.admit(Some(now), now), Admission::Live);
         }
     }
 
@@ -187,14 +186,14 @@ mod tests {
         let mut l = Liveness::seeded(window(), start);
 
         // Up to the timeout, silence is tolerated: jitter is not a fault.
-        assert_eq!(l.admit(false, start + TIMEOUT), Admission::Live);
+        assert_eq!(l.admit(None, start + TIMEOUT), Admission::Live);
         // Past it, the limb is stale.
-        assert_eq!(l.admit(false, start + TIMEOUT + PERIOD), Admission::Stale);
-        assert_eq!(l.admit(false, start + PERIOD * 50), Admission::Stale);
+        assert_eq!(l.admit(None, start + TIMEOUT + PERIOD), Admission::Stale);
+        assert_eq!(l.admit(None, start + PERIOD * 50), Admission::Stale);
         // The follower returns: exactly one Reanchor, then ordinary Live.
         let back = start + PERIOD * 51;
-        assert_eq!(l.admit(true, back), Admission::Reanchor);
-        assert_eq!(l.admit(true, back + PERIOD), Admission::Live);
+        assert_eq!(l.admit(Some(back), back), Admission::Reanchor);
+        assert_eq!(l.admit(Some(back + PERIOD), back + PERIOD), Admission::Live);
     }
 
     #[test]
@@ -202,9 +201,9 @@ mod tests {
         let start = Instant::now();
         let mut l = Liveness::seeded(window(), start);
         l.forget();
-        assert_eq!(l.admit(false, start), Admission::Stale);
+        assert_eq!(l.admit(None, start), Admission::Stale);
         l.forget();
-        assert_eq!(l.admit(true, start), Admission::Reanchor);
+        assert_eq!(l.admit(Some(start), start), Admission::Reanchor);
     }
 
     #[test]
@@ -214,8 +213,11 @@ mod tests {
         // step backwards. Only a real gap may trigger it.
         let start = Instant::now();
         let mut l = Liveness::seeded(window(), start);
-        assert_eq!(l.admit(false, start + PERIOD), Admission::Live);
-        assert_eq!(l.admit(true, start + PERIOD * 2), Admission::Live);
+        assert_eq!(l.admit(None, start + PERIOD), Admission::Live);
+        assert_eq!(
+            l.admit(Some(start + PERIOD * 2), start + PERIOD * 2),
+            Admission::Live
+        );
     }
 
     #[test]
@@ -225,9 +227,9 @@ mod tests {
         let mut now = start;
         for _ in 0..3 {
             now += TIMEOUT + PERIOD;
-            assert_eq!(l.admit(false, now), Admission::Stale);
+            assert_eq!(l.admit(None, now), Admission::Stale);
             now += PERIOD;
-            assert_eq!(l.admit(true, now), Admission::Reanchor);
+            assert_eq!(l.admit(Some(now), now), Admission::Reanchor);
         }
     }
 }

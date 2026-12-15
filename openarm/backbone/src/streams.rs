@@ -54,30 +54,34 @@ pub struct GripperCommand {
 /// governor queries on position; the velocities ride along for the upstream
 /// state relay only. `timestamp` is the time of the measurement, as its
 /// follower stamps it on the clock of transforms: the time of each pose the
-/// backbone reports from these joints.
+/// backbone reports from these joints. `received` is when it came, on the
+/// clock's monotonic reading, which its freshness counts from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArmState {
     pub positions: JointVec,
     pub velocities: JointVec,
     pub timestamp: SystemTime,
+    pub received: Instant,
 }
 
 /// The latest measured state of one gripper: the opening clamped at ingestion
 /// into `[0, 1]` (0 = closed, 1 = fully open), so downstream consumers never
 /// see an out-of-range placement, plus the measured effort and the follower's
 /// effort ceiling, which ride along for the upstream state relay only.
+/// `received` is when it came, as [`ArmState::received`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GripperState {
     pub fraction: f64,
     pub effort: f64,
     pub max_effort: f64,
+    pub received: Instant,
 }
 
-/// Refuses a follower's state of `timestamp`, before `clock` went back, that
-/// arrives after: its follower has yet to see its own clock go back. Its stamp
-/// lies ahead of the clock's time by more than the longest silence of a live
-/// follower.
-fn refuse_a_past_run(clock: &PeppyClock, timestamp: SystemTime) -> Result<(), &'static str> {
+/// When a follower's state of `timestamp` came, now, on the monotonic reading
+/// of `clock`. Refuses one of before the clock went back, whose follower has
+/// yet to see its own clock go back: its stamp lies ahead of the clock's time
+/// by more than the longest silence of a live follower.
+fn receipt(clock: &PeppyClock, timestamp: SystemTime) -> Result<Instant, &'static str> {
     let ahead = clock
         .now()
         .ok()
@@ -85,7 +89,7 @@ fn refuse_a_past_run(clock: &PeppyClock, timestamp: SystemTime) -> Result<(), &'
     if clock.steps_back() > 0 && ahead.is_some_and(|ahead| ahead > MAX_STALE_TIMEOUT) {
         return Err("a time of before the clock went back");
     }
-    Ok(())
+    Ok(clock.monotonic())
 }
 
 /// Parses one paired arm's inbound joint_states payload. This backbone drives
@@ -94,6 +98,7 @@ fn refuse_a_past_run(clock: &PeppyClock, timestamp: SystemTime) -> Result<(), &'
 /// all finite; the generic contract's empty-velocities form is deliberately
 /// rejected here rather than half-accepted.
 fn parse_joint_state(
+    received: Instant,
     timestamp: SystemTime,
     positions: Vec<f64>,
     velocities: Vec<f64>,
@@ -115,6 +120,7 @@ fn parse_joint_state(
         positions,
         velocities,
         timestamp,
+        received,
     })
 }
 
@@ -181,6 +187,7 @@ fn parse_gripper_command(opening: f64, max_effort: f64) -> Result<GripperCommand
 /// Parses one paired gripper's inbound measured state: finite fields, the
 /// fraction clamped into the contract's `[0, 1]`, the ceiling non-negative.
 fn parse_gripper_state(
+    received: Instant,
     opening: f64,
     effort: f64,
     max_effort: f64,
@@ -195,6 +202,7 @@ fn parse_gripper_state(
         fraction: opening.clamp(0.0, 1.0),
         effort,
         max_effort,
+        received,
     })
 }
 
@@ -524,8 +532,9 @@ pub async fn run_joint_state_listener(
         },
         move |(timestamp, positions, velocities)| {
             ready(
-                refuse_a_past_run(&clock, timestamp)
-                    .and_then(|()| parse_joint_state(timestamp, positions, velocities)),
+                receipt(&clock, timestamp).and_then(|received| {
+                    parse_joint_state(received, timestamp, positions, velocities)
+                }),
             )
         },
         latest,
@@ -563,8 +572,8 @@ pub async fn run_gripper_state_listener(
         },
         move |(timestamp, opening, effort, max_effort)| {
             ready(
-                refuse_a_past_run(&clock, timestamp)
-                    .and_then(|()| parse_gripper_state(opening, effort, max_effort)),
+                receipt(&clock, timestamp)
+                    .and_then(|received| parse_gripper_state(received, opening, effort, max_effort)),
             )
         },
         latest,
@@ -649,12 +658,18 @@ mod tests {
 
     #[test]
     fn joint_state_requires_arm_dof_positions_with_matching_velocities() {
-        let state =
-            parse_joint_state(measured_at(), vec![0.1; ARM_DOF], vec![0.0; ARM_DOF]).unwrap();
+        let state = parse_joint_state(
+            Instant::now(),
+            measured_at(),
+            vec![0.1; ARM_DOF],
+            vec![0.0; ARM_DOF],
+        )
+        .unwrap();
         assert_eq!(state.positions, [0.1; ARM_DOF]);
         assert_eq!(state.timestamp, measured_at());
         assert!(
             parse_joint_state(
+                Instant::now(),
                 measured_at(),
                 vec![0.1; ARM_DOF - 1],
                 vec![0.0; ARM_DOF - 1]
@@ -663,15 +678,22 @@ mod tests {
         );
         assert!(
             parse_joint_state(
+                Instant::now(),
                 measured_at(),
                 vec![0.1; ARM_DOF + 1],
                 vec![0.0; ARM_DOF + 1]
             )
             .is_err()
         );
-        assert!(parse_joint_state(measured_at(), vec![], vec![]).is_err());
+        assert!(parse_joint_state(Instant::now(), measured_at(), vec![], vec![]).is_err());
         assert!(
-            parse_joint_state(measured_at(), vec![0.1; ARM_DOF], vec![0.0; ARM_DOF - 1]).is_err()
+            parse_joint_state(
+                Instant::now(),
+                measured_at(),
+                vec![0.1; ARM_DOF],
+                vec![0.0; ARM_DOF - 1]
+            )
+            .is_err()
         );
     }
 
@@ -681,7 +703,7 @@ mod tests {
         // velocity, so the generic contract's unmeasured (empty) form is
         // treated as malformed instead of half-accepted.
         assert_eq!(
-            parse_joint_state(measured_at(), vec![0.1; ARM_DOF], vec![]),
+            parse_joint_state(Instant::now(), measured_at(), vec![0.1; ARM_DOF], vec![]),
             Err("a velocity count that does not match its joints")
         );
     }
@@ -691,13 +713,18 @@ mod tests {
         let mut positions = vec![0.1; ARM_DOF];
         positions[3] = f64::NAN;
         assert_eq!(
-            parse_joint_state(measured_at(), positions, vec![0.0; ARM_DOF]),
+            parse_joint_state(Instant::now(), measured_at(), positions, vec![0.0; ARM_DOF]),
             Err("non-finite values")
         );
         let mut velocities = vec![0.0; ARM_DOF];
         velocities[6] = f64::INFINITY;
         assert_eq!(
-            parse_joint_state(measured_at(), vec![0.1; ARM_DOF], velocities),
+            parse_joint_state(
+                Instant::now(),
+                measured_at(),
+                vec![0.1; ARM_DOF],
+                velocities
+            ),
             Err("non-finite values")
         );
     }
@@ -969,20 +996,35 @@ mod tests {
 
     #[test]
     fn gripper_state_clamps_into_the_contract_range() {
-        assert_eq!(parse_gripper_state(0.5, 0.0, 0.0).unwrap().fraction, 0.5);
-        assert_eq!(parse_gripper_state(-0.2, 0.0, 0.0).unwrap().fraction, 0.0);
-        assert_eq!(parse_gripper_state(1.7, 0.0, 0.0).unwrap().fraction, 1.0);
-        assert!(parse_gripper_state(f64::NAN, 0.0, 0.0).is_err());
+        assert_eq!(
+            parse_gripper_state(Instant::now(), 0.5, 0.0, 0.0)
+                .unwrap()
+                .fraction,
+            0.5
+        );
+        assert_eq!(
+            parse_gripper_state(Instant::now(), -0.2, 0.0, 0.0)
+                .unwrap()
+                .fraction,
+            0.0
+        );
+        assert_eq!(
+            parse_gripper_state(Instant::now(), 1.7, 0.0, 0.0)
+                .unwrap()
+                .fraction,
+            1.0
+        );
+        assert!(parse_gripper_state(Instant::now(), f64::NAN, 0.0, 0.0).is_err());
     }
 
     #[test]
     fn gripper_state_retains_effort_and_ceiling() {
-        let state = parse_gripper_state(0.5, -0.4, 1.5).unwrap();
+        let state = parse_gripper_state(Instant::now(), 0.5, -0.4, 1.5).unwrap();
         assert_eq!(state.effort, -0.4);
         assert_eq!(state.max_effort, 1.5);
-        assert!(parse_gripper_state(0.5, f64::NAN, 1.5).is_err());
+        assert!(parse_gripper_state(Instant::now(), 0.5, f64::NAN, 1.5).is_err());
         assert_eq!(
-            parse_gripper_state(0.5, 0.0, -1.0),
+            parse_gripper_state(Instant::now(), 0.5, 0.0, -1.0),
             Err("a negative effort ceiling")
         );
     }

@@ -6067,10 +6067,17 @@ enum Deliveries {
 }
 
 impl SimRig {
-    /// Boots the node of `parameters` on the harness's simulation clock, the
-    /// left gripper's jaws standing at `left_jaws`, and returns once the
-    /// node's loop has taken its first step, none of its followers moved.
+    /// Boots the node ([`Self::boot`]), and returns once the node's loop has
+    /// taken its first step, none of its followers moved.
     async fn start(parameters: peppygen::Parameters, left_jaws: f64) -> peppygen::Result<Self> {
+        let mut rig = Self::boot(parameters, left_jaws).await?;
+        rig.first_setpoints().await?;
+        Ok(rig)
+    }
+
+    /// Boots the node of `parameters` on the harness's simulation clock, which
+    /// has yet to tick, the left gripper's jaws standing at `left_jaws`.
+    async fn boot(parameters: peppygen::Parameters, left_jaws: f64) -> peppygen::Result<Self> {
         let (harness, mocks, _fault) = helpers::start(Config {
             clock: HarnessClock::Consumer,
             ..vacant(parameters)
@@ -6085,7 +6092,7 @@ impl SimRig {
         let right_braked = Arc::new(AtomicBool::new(false));
         let (right_places, right_placed) = mpsc::unbounded_channel();
         let pairings = mocks.pairings;
-        let mut rig = Self {
+        Ok(Self {
             harness,
             now: SystemTime::UNIX_EPOCH + Duration::from_nanos(SIMULATION_START_NS),
             left_streamed: None,
@@ -6122,9 +6129,7 @@ impl SimRig {
             left_braked,
             right_braked,
             right_places,
-        };
-        rig.first_setpoints().await?;
-        Ok(rig)
+        })
     }
 
     /// Step the clock, every follower reporting, until the node streams to
@@ -6304,14 +6309,14 @@ async fn follower_states_further_apart_than_the_window_are_stale_and_a_move_is_r
     let mut rig = SimRig::start(simulated_params(), 0.5).await?;
     // The left arm reports once, then 0.15 s of simulated time passes,
     // past the tests' 0.1 s stale timeout.
-    rig.step(STEP).await?;
     let reported = rig.now;
+    rig.step(STEP).await?;
     for _ in 0..15 {
         rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
     }
-    // The node judges the report at the step it reached, or at the next one
-    // when it lands after that step's tick: the arm is fresh up to the
-    // timeout from there and stale past it.
+    // The report counts from the clock's reading as it came: the one it was
+    // sent at, or that of the step's tick when it lands after it. The arm is
+    // fresh up to the timeout from there and stale past it.
     let streamed: Vec<_> = rig
         .left
         .setpoints_so_far()
@@ -6791,6 +6796,35 @@ async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
         matches!(outcome, move_arm_joints::ResultOutcome::Completed(_)),
         "{outcome:?}"
     );
+    rig.harness.shutdown().await
+}
+
+/// A follower's state counts from when it came: an arm whose follower
+/// reported once, 0.2 s of simulated time before the other followers did, is
+/// stale as the loop starts. It gets no setpoint, and takes no move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arm_silent_since_its_first_state_is_stale_as_the_loop_starts() -> peppygen::Result<()> {
+    let mut rig = SimRig::boot(simulated_params(), 0.5).await?;
+    rig.tick(STEP, Deliveries::Nobodys).await?;
+    rig.left.deliver(rig.now).await;
+    // The node has taken the state once it has answered a probe sent after it.
+    let _ = check_arm_move::poll(&rig.harness, &probe(), DEADLINE).await;
+    for _ in 0..20 {
+        rig.tick(STEP, Deliveries::Nobodys).await?;
+    }
+    loop {
+        rig.tick(STEP, Deliveries::AllButTheLeftArm).await?;
+        let first = tokio::time::timeout(BRING_UP_POLL, rig.right.setpoints.recv()).await;
+        if first.is_ok() {
+            break;
+        }
+    }
+    let goal = send_left_arm_move(&rig.harness, left_elbow_bent(), 0.0).await?;
+    assert_eq!(
+        goal.refusal.map(|refusal| refusal.kind),
+        Some(move_arm_joints::FailureKind::ResourceUnavailable)
+    );
+    assert_eq!(rig.left.setpoints_so_far(), []);
     rig.harness.shutdown().await
 }
 

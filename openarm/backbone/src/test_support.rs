@@ -12,7 +12,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::halt::{FeedEvent, HaltGate, HaltReading};
 use control_core::move_slot::{MoveSlot, SlotRelease};
@@ -184,12 +184,13 @@ pub(crate) fn measured_at() -> SystemTime {
 }
 
 /// The joint state of an arm standing still at `positions`, measured at
-/// [`measured_at`].
+/// [`measured_at`] and received now.
 pub(crate) fn standing_at(positions: JointVec) -> ArmState {
     ArmState {
         positions,
         velocities: [0.0; ARM_DOF],
         timestamp: measured_at(),
+        received: Instant::now(),
     }
 }
 

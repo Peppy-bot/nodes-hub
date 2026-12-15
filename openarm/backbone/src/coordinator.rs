@@ -257,7 +257,6 @@ pub async fn run(
     let Ok(mut channels) = seeding else {
         return Ok(());
     };
-    let seeded = clock.monotonic();
     info!("bimanual backbone: both arms reporting; governed streaming begins");
     // The loop reads the gate of the fleet hold from its first tick on, and
     // acts on the changes of the hold made from then: a change made before
@@ -301,15 +300,25 @@ pub async fn run(
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
     let mut tick: u64 = 0;
     let mut steps = clock.steps(cycle_period)?;
-    // Both arms are seeded from their first measurement above, which is the
+    // Both arms are seeded from their newest measurement above, which is the
     // anchor a recovery would re-establish, so they start live.
-    let (mut arm_liveness, mut gripper_liveness) = {
-        let liveness = || PerArm::from_fn(|_| Liveness::seeded(follower_window, seeded));
-        (liveness(), liveness())
-    };
+    let mut arm_liveness = PerArm::from_fn(|arm| {
+        let measured = channels[arm].measured.borrow();
+        let seeded = measured.expect("seed gated on the first state");
+        Liveness::seeded(follower_window, seeded.received)
+    });
+    let mut gripper_liveness = PerArm::from_fn(|arm| {
+        let measured = channels[arm].gripper.borrow();
+        let seeded = measured.expect("seed gated on the first gripper opening");
+        Liveness::seeded(follower_window, seeded.received)
+    });
     // What a request and a cancel between steps are served on: the arms'
     // admissions of the last step, at its time.
-    let mut last_step = (PerArm::from_fn(|_| Admission::Live), seeded);
+    let seeded = clock.monotonic();
+    let mut last_step = (
+        PerArm::from_fn(|arm| arm_liveness[arm].admit(None, seeded)),
+        seeded,
+    );
     // The paths of execute_joint_path goals taken between steps, which the
     // next step starts.
     let mut deferred = Vec::new();
@@ -379,7 +388,8 @@ pub async fn run(
         // the governor's own clamp agree on it within the tick.
         let gripper_rate = governor.max_gripper_rate_frac_s();
 
-        let gripper_delivered = take_gripper_deliveries(&mut channels);
+        let gripper_delivered =
+            PerArm::from_fn(|arm| take_delivery(&mut channels[arm].gripper, |g| g.received));
         let gripper_admission = admit_grippers(&mut gripper_liveness, gripper_delivered, now);
         let tick_state = TickState {
             arm_liveness: &mut arm_liveness,
@@ -423,7 +433,7 @@ pub async fn run(
             commanded_grippers,
             PerArm::from_fn(|arm| MeasuredOpening {
                 frac: measured_grippers[arm],
-                fresh: gripper_delivered[arm],
+                fresh: gripper_delivered[arm].is_some(),
             }),
             gripper_admission,
             now,
@@ -1226,7 +1236,7 @@ fn admit_arms(
     now: Instant,
 ) -> PerArm<Admission, ARMS> {
     PerArm::from_fn(|arm| {
-        let delivered = take_arm_delivery(&mut channels[arm].measured);
+        let delivered = take_delivery(&mut channels[arm].measured, |state| state.received);
         let admission = liveness[arm].admit(delivered, now);
         if admission == Admission::Reanchor {
             warn!("arm follower stream recovered; re-anchoring on the measured pose");
@@ -1255,25 +1265,19 @@ fn last_governed(
     )
 }
 
-/// Whether the arm follower of `measured` delivered a state since the tick
-/// that last judged it, and the mark that this tick has judged it.
-fn take_arm_delivery(measured: &mut watch::Receiver<Option<ArmState>>) -> bool {
-    let delivered = measured.has_changed().unwrap_or(false);
-    let _ = measured.borrow_and_update();
-    delivered
-}
-
-/// Whether each gripper follower delivered an opening since the last tick.
-fn take_gripper_deliveries(channels: &mut PerArm<ArmChannels, ARMS>) -> PerArm<bool, ARMS> {
-    // Read the flag, then mark the watch seen, so the next tick asks about that
-    // tick's delivery rather than every delivery since the loop began. Nothing
-    // else updates this watch; the other readers only borrow.
-    let take = |gripper: &mut watch::Receiver<Option<GripperState>>| {
-        let delivered = gripper.has_changed().unwrap_or(false);
-        let _ = gripper.borrow_and_update();
-        delivered
-    };
-    PerArm::from_fn(|arm| take(&mut channels[arm].gripper))
+/// When the state that the follower of `latest` delivered since the tick that
+/// last judged it was received, as `received` reads it, and the mark that this
+/// tick has judged it. Nothing else marks the watch; its other readers only
+/// borrow.
+fn take_delivery<T>(
+    latest: &mut watch::Receiver<Option<T>>,
+    received: impl Fn(&T) -> Instant,
+) -> Option<Instant> {
+    let latest = latest.borrow_and_update();
+    if !latest.has_changed() {
+        return None;
+    }
+    latest.as_ref().map(received)
 }
 
 /// Judge each gripper follower's delivery, the opening analog of
@@ -1287,7 +1291,7 @@ fn take_gripper_deliveries(channels: &mut PerArm<ArmChannels, ARMS>) -> PerArm<b
 /// put it rather than drifting away unseen the way an uncommanded arm does.
 fn admit_grippers(
     liveness: &mut PerArm<Liveness, ARMS>,
-    delivered: PerArm<bool, ARMS>,
+    delivered: PerArm<Option<Instant>, ARMS>,
     now: Instant,
 ) -> PerArm<Admission, ARMS> {
     PerArm::from_fn(|arm| liveness[arm].admit(delivered[arm], now))
@@ -2010,18 +2014,21 @@ mod tests {
     /// that arm, counts on the next tick.
     #[tokio::test]
     async fn a_state_that_arrives_after_its_arm_was_judged_counts_on_the_next_tick() {
+        let take = |channels: &mut ArmChannels| {
+            take_delivery(&mut channels.measured, |state| state.received)
+        };
         let held = [0.0, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0];
         let mut planner = planner_holding(LEFT, held);
         let (mut channels, measured_tx, _goal_tx, _claim) = claimed_arm_channels();
         measured_tx.send_replace(Some(standing_at(held)));
-        assert!(take_arm_delivery(&mut channels.measured), "the first state");
+        assert!(take(&mut channels).is_some(), "the first state");
         measured_tx.send_replace(Some(standing_at(held)));
         tick_arm(&mut channels, &mut planner, Admission::Live, Instant::now()).await;
         assert!(
-            take_arm_delivery(&mut channels.measured),
+            take(&mut channels).is_some(),
             "the next tick counts the state that came after the judge"
         );
-        assert!(!take_arm_delivery(&mut channels.measured), "once only");
+        assert!(take(&mut channels).is_none(), "once only");
     }
 
     /// A posture share in flight when its follower goes stale fails at the
@@ -2246,15 +2253,12 @@ mod tests {
     #[test]
     fn a_stale_arm_reports_no_measurement_and_a_live_arm_its_latest() {
         let (channels, measured_tx, _goal_tx, _claim) = claimed_arm_channels();
-        let latest = [0.1, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0];
-        measured_tx.send_replace(Some(standing_at(latest)));
-        assert_eq!(
-            seeded_measurement(&channels, Admission::Live),
-            Ok(standing_at(latest))
-        );
+        let latest = standing_at([0.1, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0]);
+        measured_tx.send_replace(Some(latest));
+        assert_eq!(seeded_measurement(&channels, Admission::Live), Ok(latest));
         assert_eq!(
             seeded_measurement(&channels, Admission::Reanchor),
-            Ok(standing_at(latest))
+            Ok(latest)
         );
         assert_eq!(
             seeded_measurement(&channels, Admission::Stale),
@@ -3471,19 +3475,25 @@ mod tests {
         for arm in PerArm::<(), ARMS>::ids() {
             let _ = channels[arm].measured.borrow_and_update();
         }
+        let received = |arm: ArmId, received: Instant| {
+            Some(ArmState {
+                received,
+                ..standing_at(measuring[arm])
+            })
+        };
         let silent = start + 2 * STALE_TIMEOUT;
-        followers[LEFT].send_replace(Some(standing_at(measuring[LEFT])));
+        followers[LEFT].send_replace(received(LEFT, silent));
         let frozen = admit_arms(&mut liveness, channels, planners, silent);
         assert_eq!(frozen, PerArm::new([Admission::Live, Admission::Stale]));
         let _ = channels[LEFT].measured.borrow_and_update();
+        let back = silent + Duration::from_millis(10);
         for arm in PerArm::<(), ARMS>::ids() {
-            followers[arm].send_replace(Some(standing_at(measuring[arm])));
+            followers[arm].send_replace(received(arm, back));
         }
         let (requests_tx, mut queued) = mpsc::channel(requests.len().max(1));
         for request in requests {
             requests_tx.try_send(request).expect("queue the request");
         }
-        let back = silent + Duration::from_millis(10);
         let state = TickState {
             arm_liveness: &mut liveness,
             channels,
