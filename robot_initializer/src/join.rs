@@ -45,13 +45,14 @@ use std::time::Duration;
 
 use control_core::geometry::WORLD;
 use frame_tree::arithmetic::quaternion_of_yaw;
+use peppygen::clock::{PeppyClock, Steps};
 use peppygen::consumed_actions::simulation::attach;
 use peppygen::parameters::placement::Placement;
 use peppygen::{DEFAULT_FEEDBACK_BOUND, NodeRunner, ProducerRef, Result};
 use peppylib::runtime::CancellationToken;
 use robot_description::RobotDescription;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, Interval, MissedTickBehavior};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::identity::Identity;
@@ -117,12 +118,14 @@ pub enum Moment {
 }
 
 /// The host's clock: a progress moment every [`PROGRESS_PERIOD`] after the
-/// first goal is sent, a resend [`RESEND_PERIOD`] after each request for
-/// one, until the stand budget is spent.
+/// first goal is sent, on the steps of the machine's clock, a resend
+/// [`RESEND_PERIOD`] after each request for one, until the stand budget is
+/// spent. A progress moment the wait takes late says the time it is taken
+/// at, and the next comes a period after it.
 pub struct HostClock {
     start: Instant,
     end: Instant,
-    progress: Interval,
+    progress: Steps,
     resend: Option<Instant>,
 }
 
@@ -134,12 +137,12 @@ impl HostClock {
 
     fn every(period: Duration, budget: Duration) -> Self {
         let start = Instant::now();
-        let mut progress = tokio::time::interval_at(start + period, period);
-        progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Self {
             start,
             end: start + budget,
-            progress,
+            progress: PeppyClock::wall()
+                .steps(period)
+                .expect("the progress period is longer than zero"),
             resend: None,
         }
     }
@@ -165,7 +168,7 @@ impl StandClock for HostClock {
             () = tokio::time::sleep_until(resend.unwrap_or(self.end)), if resend.is_some() => {
                 Moment::Resend
             }
-            tick = self.progress.tick() => Moment::Progress(tick - self.start),
+            step = self.progress.next_step() => Moment::Progress(step.at - self.start.into_std()),
         };
         if moment == Moment::Resend {
             self.resend = None;
@@ -940,6 +943,21 @@ mod tests {
         assert_eq!(clock.elapsed(), Duration::from_millis(25_500));
         // A spent budget stays spent.
         assert_eq!(clock.next().await, Moment::Spent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_progress_moment_taken_late_says_its_time_and_the_next_comes_a_period_after_it() {
+        let mut clock = HostClock::every(Duration::from_secs(10), Duration::from_secs(60));
+        // The wait is not asked for its moment until 13 s.
+        tokio::time::advance(Duration::from_secs(13)).await;
+        assert_eq!(
+            clock.next().await,
+            Moment::Progress(Duration::from_secs(13))
+        );
+        assert_eq!(
+            clock.next().await,
+            Moment::Progress(Duration::from_secs(23))
+        );
     }
 
     #[tokio::test(start_paused = true)]
