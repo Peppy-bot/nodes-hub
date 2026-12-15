@@ -1048,8 +1048,14 @@ async fn a_zero_velocity_holds_the_wheels_at_their_angle_of_the_stop_while_they_
 async fn assert_announced(rig: &mut Rig, reason: &str) {
     let announced = rig.next_stop_announcement().await;
     assert_eq!(announced.reason, reason);
-    assert_eq!(announced.sender_core_node, peppygen::fixtures::harness::FIXTURE_CORE_NODE);
-    assert_eq!(announced.sender_instance, peppygen::fixtures::harness::FIXTURE_INSTANCE_ID);
+    assert_eq!(
+        announced.sender_core_node,
+        peppygen::fixtures::harness::FIXTURE_CORE_NODE
+    );
+    assert_eq!(
+        announced.sender_instance,
+        peppygen::fixtures::harness::FIXTURE_INSTANCE_ID
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
