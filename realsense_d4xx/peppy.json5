@@ -84,7 +84,7 @@
         // rgbd_camera contract carries only what every device can honor).
         {
           name: "set_depth_gain",
-          description: "Set the gain of the depth imager, a device option. The reply gives the value that the node wrote. A write gets an error reply with `rejected` when the device does not offer the option or does not take the value, with `resource_unavailable` when the device is disconnected, and with `attempt_failed` when it fails for another reason.",
+          description: "Set the gain of the depth imager, a device option. The reply gives the value that the device holds after the write, read back from it, or -1 when the device gives none. A write gets an error reply with `rejected` when the device does not offer the option or does not take the value, with `resource_unavailable` when the device is disconnected, and with `attempt_failed` when it fails for another reason.",
           request_message_format: { value: "i32" },
           response_message_format: {
             current_value: "i32",
@@ -92,7 +92,7 @@
         },
         {
           name: "set_depth_laser_power_mw",
-          description: "Set the power of the IR projector, in mW, a device option: 0 disables the projector. The reply gives the value that the node wrote. A write gets an error reply with `rejected` when the device does not offer the option or does not take the value, with `resource_unavailable` when the device is disconnected, and with `attempt_failed` when it fails for another reason.",
+          description: "Set the power of the IR projector, in mW, a device option: 0 disables the projector. The reply gives the value that the device holds after the write, read back from it, or -1 when the device gives none. A write gets an error reply with `rejected` when the device does not offer the option or does not take the value, with `resource_unavailable` when the device is disconnected, and with `attempt_failed` when it fails for another reason.",
           request_message_format: { value: "i32" },
           response_message_format: {
             current_value: "i32",

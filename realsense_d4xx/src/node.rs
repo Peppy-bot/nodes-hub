@@ -21,6 +21,7 @@ use peppylib::runtime::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
 
+use camera_core::controls::AutoManualSetting;
 use camera_core::encoding::DEPTH_ENCODING;
 use camera_core::geometry::Z_DEPTH_MODEL;
 use camera_core::pinhole::Intrinsics;
@@ -28,7 +29,7 @@ use camera_core::sensor_mounts::{CAMERA, DESCRIBE_SENSORS_TIMEOUT, DescribedSens
 use control_core::serving;
 
 use crate::frame::FrameSet;
-use crate::modes::{AlignMode, parse_color_format, parse_mode};
+use crate::modes::{AlignMode, parse_color_format};
 use crate::pipeline::{
     Capture, EMIT_CHANNEL_CAPACITY, PipelineConfig, PipelineHandle, PublishedGeometry,
     StreamSettings, open,
@@ -536,11 +537,12 @@ spawn_geometry_service!(
 );
 
 /// One service that writes a device option in an auto or a manual mode,
-/// with `$set` of the pipeline handle, and answers the value of the
-/// request. A mode other than "auto" and "manual" gives an error reply with
-/// `rejected`.
+/// with `$set` of the pipeline handle, and answers the value the device
+/// holds after the write, or -1 when it gives none. A mode other than "auto"
+/// and "manual", a setpoint `$value` in auto mode and none in manual mode
+/// give an error reply with `rejected`.
 macro_rules! spawn_mode_control_service {
-    ($fn_name:ident, $service:ident, $set:ident, $value:ident, $label:literal) => {
+    ($fn_name:ident, $service:ident, $set:ident, $value:ident) => {
         fn $fn_name(runner: Arc<NodeRunner>, handle: Arc<PipelineHandle>) {
             tokio::spawn(async move {
                 serving::serve(
@@ -548,13 +550,14 @@ macro_rules! spawn_mode_control_service {
                     runner.cancellation_token().cancelled(),
                     || {
                         $service::handle_requests(&runner, |req| {
-                            let mode = parse_mode(&req.data.mode, $label).map_err(|reason| {
-                                $service::Failure::new($service::FailureKind::Rejected, reason)
-                            })?;
-                            handle
-                                .$set(mode, req.data.$value)
-                                .map(|()| $service::Response::new(req.data.$value))
-                                .map_err(|failure| camera_core::control_failure!($service, failure))
+                            AutoManualSetting::of_request(
+                                &req.data.mode,
+                                req.data.$value,
+                                stringify!($value),
+                            )
+                            .and_then(|setting| handle.$set(setting))
+                            .map($service::Response::new)
+                            .map_err(|failure| camera_core::control_failure!($service, failure))
                         })
                     },
                 )
@@ -568,19 +571,18 @@ spawn_mode_control_service!(
     spawn_set_color_exposure,
     set_color_exposure,
     set_color_exposure,
-    value,
-    "exposure"
+    value
 );
 spawn_mode_control_service!(
     spawn_set_color_white_balance,
     set_color_white_balance,
     set_color_white_balance,
-    temperature,
-    "white_balance"
+    temperature
 );
 
 /// One service that writes a single device option, with `$set` of the
-/// pipeline handle, and answers the value of the request.
+/// pipeline handle, and answers the value the device holds after the write,
+/// or -1 when it gives none.
 macro_rules! spawn_value_control_service {
     ($fn_name:ident, $service:ident, $set:ident) => {
         fn $fn_name(runner: Arc<NodeRunner>, handle: Arc<PipelineHandle>) {
@@ -592,7 +594,7 @@ macro_rules! spawn_value_control_service {
                         $service::handle_requests(&runner, |req| {
                             handle
                                 .$set(req.data.value)
-                                .map(|()| $service::Response::new(req.data.value))
+                                .map($service::Response::new)
                                 .map_err(|failure| camera_core::control_failure!($service, failure))
                         })
                     },

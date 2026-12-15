@@ -20,3 +20,4 @@ frame_tree = { git = "https://github.com/Peppy-bot/public-peppy-libs", package =
 
 [dev-dependencies]
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
+camera_core_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "camera_core_testing" }
