@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 
+import pytest
 from control_core_py_testing.clock import ManualClock
 from peppygen.consumed_actions.postures import move_to_home, move_to_ready
 
@@ -41,6 +42,7 @@ def harness_goals(h) -> postures.PostureGoals:
         h.node_runner,
         {"home": move_to_home, "ready": move_to_ready},
         SETTINGS.posture_move_duration_s,
+        ManualClock(),
     )
 
 
@@ -160,6 +162,28 @@ async def test_a_refused_posture_flashes_its_cause():
 def test_the_result_wait_scales_with_long_posture_moves():
     assert postures._result_timeout_s(2.0) == 120.0
     assert postures._result_timeout_s(100.0) == 300.0
+
+
+async def test_a_posture_moves_result_is_waited_for_on_the_instances_clock_alone():
+    instance_clock, machine_time = ManualClock(), ManualClock()
+
+    class UnendingGoal:
+        """A goal that gives no result, its waits counting on `machine_time`."""
+
+        async def get_result(self, timeout_s: float):
+            return await machine_time.timeout_at(timeout_s, asyncio.Event().wait())
+
+    goals = postures.PostureGoals(
+        None, {}, SETTINGS.posture_move_duration_s, instance_clock
+    )
+    timeout_s = postures._result_timeout_s(SETTINGS.posture_move_duration_s)
+    result = asyncio.create_task(goals.result("home", UnendingGoal()))
+    await instance_clock.advance(timeout_s - 0.5)
+    await machine_time.advance(10 * timeout_s)
+    assert not result.done()
+    await instance_clock.advance(1.0)
+    with pytest.raises(TimeoutError):
+        result.result()
 
 
 async def test_a_posture_goal_carries_the_configured_duration():

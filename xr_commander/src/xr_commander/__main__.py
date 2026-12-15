@@ -219,6 +219,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             node_runner,
             {postures.label_of(module): module for module, _ in _POSTURE_BUTTONS},
             settings.posture_move_duration_s,
+            instance_clock,
         ),
         timing=fleet_timing,
         on_change=robot_states.refresh,

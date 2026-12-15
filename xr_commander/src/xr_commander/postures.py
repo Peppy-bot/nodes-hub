@@ -37,6 +37,9 @@ _GOAL_RESULT_FLOOR_S = 120.0
 # A follower may stretch a short requested duration to its own limits, so the
 # result wait scales the request and keeps a generous floor.
 _RESULT_GRACE_FACTOR = 3.0
+# How long the one wait for a posture move's result takes on the machine's
+# clock (s), longer than any posture move: the instance's clock bounds it.
+_RESULT_WAIT_S = 86400.0
 
 
 def _result_timeout_s(posture_move_duration_s: float) -> float:
@@ -61,11 +64,17 @@ class PostureGoals:
     """The headset's posture goals on the robots' backbones (`drive.Goals`)."""
 
     def __init__(
-        self, node_runner, modules: Mapping[str, ModuleType], duration_s: float
+        self,
+        node_runner,
+        modules: Mapping[str, ModuleType],
+        duration_s: float,
+        clock: PeppyClock,
     ) -> None:
         self._node_runner = node_runner
         self._modules = dict(modules)
         self._duration_s = duration_s
+        # The instance's clock, which a move's result is waited for on.
+        self._clock = clock
 
     async def fire(self, label: str, target: PostureTarget):
         """The goal of the move to `label` at `target`, None when the send
@@ -81,8 +90,11 @@ class PostureGoals:
 
     async def result(self, label: str, goal) -> str:
         """The row's note of how the move ended; raises when the result does
-        not come within the result timeout."""
-        result = await goal.get_result(_result_timeout_s(self._duration_s))
+        not come within the result timeout of the instance's clock."""
+        deadline_s = self._clock.monotonic() + _result_timeout_s(self._duration_s)
+        result = await self._clock.timeout_at(
+            deadline_s, goal.get_result(_RESULT_WAIT_S)
+        )
         note = _outcome_note(label, result)
         if result.cancel_reason is not None:
             log(f"{note}: {result.cancel_reason}")

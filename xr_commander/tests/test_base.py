@@ -361,12 +361,14 @@ async def test_a_stop_before_the_instance_clock_ticks_takes_holds_and_releases()
         postures_instance_ids=[ROBOT],
         base_members={ROBOT: None},
     ) as h:
+        instance_clock = await peppygen.clock.init(h.node_runner)
         goals = postures.PostureGoals(
-            h.node_runner, {"home": move_to_home}, SETTINGS.posture_move_duration_s
+            h.node_runner,
+            {"home": move_to_home},
+            SETTINGS.posture_move_duration_s,
+            instance_clock,
         )
-        r = Rig(
-            h, await peppygen.clock.init(h.node_runner), ManualClock(), [ROBOT], goals
-        )
+        r = Rig(h, instance_clock, ManualClock(), [ROBOT], goals)
 
         def posture_button(token):
             return postures.run_posture_button(

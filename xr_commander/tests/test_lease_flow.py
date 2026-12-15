@@ -89,7 +89,10 @@ class Rig(TickedRig):
         self.h = h
         robots = robots_of(h)
         goals = postures.PostureGoals(
-            h.node_runner, {"home": move_to_home}, SETTINGS.posture_move_duration_s
+            h.node_runner,
+            {"home": move_to_home},
+            SETTINGS.posture_move_duration_s,
+            clock,
         )
         self.driver = driver_on_the_wire(h, wire_stops(h, robots), clock, goals)
         if not follows_fleet:

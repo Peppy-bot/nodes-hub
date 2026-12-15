@@ -12,9 +12,10 @@ from peppygen.clock import PeppyClock
 
 # The machine's clock: the steps of the node's loops, the freshness of a
 # frame, the release burst, the panel notes and the retries toward the
-# daemon. Tests inject their own. The measured poses and the bases' reports
-# read the instance's clock, and the alert, motor health and sensor hold
-# stores the machine's, each through a `monotonic` callable of their own.
+# daemon. Tests inject their own. The measured poses, the bases' reports and
+# the wait for a posture move's result read the instance's clock, and the
+# alert, motor health and sensor hold stores the machine's through a
+# `monotonic` callable of their own.
 MACHINE_CLOCK = PeppyClock.wall()
 
 # The tasks that `spawn` started, until each ends: the event loop keeps a weak
