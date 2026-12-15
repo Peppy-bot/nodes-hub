@@ -65,6 +65,9 @@ impl Mount {
 /// The node's inputs.
 #[derive(Debug)]
 pub struct Inputs {
+    /// The node's clock, the simulation clock in a simulation, which the waits of the
+    /// members, the source timeout of the lidar, the lookup of its place and the period of
+    /// map_grids read.
     pub clock: NodeClock,
     pub odometry: Mutex<Odometry>,
     /// When the newest base_states arrived (ns, the node's clock, no earlier than its
