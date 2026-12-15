@@ -581,7 +581,7 @@ pub async fn wait_for_the_arms(
     harness: &Harness,
     left: [f64; ARM_DOF],
 ) -> check_joint_path::Response {
-    let still = left_path(&[], &[left]);
+    let still = left_path(None, &[left]);
     for _ in 0..TIMEOUT.as_secs() {
         match check(harness, &still).await {
             Ok(answer) => return answer,
@@ -618,7 +618,7 @@ pub async fn next_map_where(harness: &mut Harness, wanted: impl Fn(&Message) -> 
 
 /// The refusal of a check of the left arm standing still, once its message holds `text`.
 pub async fn refused_naming(harness: &Harness, text: &str) -> check_joint_path::Failure {
-    let still = left_path(&[], &[left_ready()]);
+    let still = left_path(None, &[left_ready()]);
     for _ in 0..TIMEOUT.as_secs() {
         match check(harness, &still).await {
             Err(failure) if failure.message.contains(text) => return failure,
@@ -926,16 +926,16 @@ pub async fn publish_frame(
 
 /// A plan of the left arm from where it stands to every joint within 0.01 of `q`.
 pub fn plan_to(q: &[f64; ARM_DOF]) -> GoalRequestData {
-    plan_from(&[], q)
+    plan_from(None, q)
 }
 
-/// A plan of the left arm from `start` (empty: where it stands) to every joint within
-/// 0.01 of `q`.
-pub fn plan_from(start: &[f64], q: &[f64; ARM_DOF]) -> GoalRequestData {
+/// A plan of the left arm from `start`, or from where it stands for none, to every joint
+/// within 0.01 of `q`.
+pub fn plan_from(start: Option<&[f64]>, q: &[f64; ARM_DOF]) -> GoalRequestData {
     GoalRequestData {
         arms: vec![GoalArmsItem {
             arm_name: "left_arm".to_string(),
-            start_joint_positions: start.to_vec(),
+            start_joint_positions: start.map(<[f64]>::to_vec),
         }],
         goal_joint_constraints: OPENARM_V2.arms[LEFT]
             .joint_names
@@ -1000,16 +1000,19 @@ pub fn planned_waypoints(result: &ResultData) -> Vec<[f64; ARM_DOF]> {
         .collect()
 }
 
-/// The check of the left arm's path from `start` (empty: where it stands) through
+/// The check of the left arm's path from `start`, or from where it stands for none, through
 /// `waypoints`.
-pub fn left_path(start: &[f64], waypoints: &[[f64; ARM_DOF]]) -> check_joint_path::RequestData {
+pub fn left_path(
+    start: Option<&[f64]>,
+    waypoints: &[[f64; ARM_DOF]],
+) -> check_joint_path::RequestData {
     use peppygen::exposed_services::motion_planning::check_joint_path::{
         CheckJointPathArmsItem, CheckJointPathArmsItemWaypointsItem,
     };
     check_joint_path::RequestData {
         arms: vec![CheckJointPathArmsItem {
             arm_name: "left_arm".to_string(),
-            start_joint_positions: start.to_vec(),
+            start_joint_positions: start.map(<[f64]>::to_vec),
             waypoints: waypoints
                 .iter()
                 .map(|q| CheckJointPathArmsItemWaypointsItem {
@@ -1052,7 +1055,7 @@ pub async fn take_frame_aligned(
     left: [f64; ARM_DOF],
     align_mode: &str,
 ) -> peppygen::Result<()> {
-    let probe = left_path(&[], &[left]);
+    let probe = left_path(None, &[left]);
     for _ in 0..TIMEOUT.as_secs() {
         publish_frame(mocks, at, render, align_mode).await?;
         match check(harness, &probe).await {

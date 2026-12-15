@@ -344,7 +344,7 @@ pub fn parse_plan<const N: usize, const K: usize>(
         arms,
         raw.arms
             .iter()
-            .map(|a| (a.arm_name.as_str(), a.start_joint_positions.as_slice())),
+            .map(|a| (a.arm_name.as_str(), a.start_joint_positions.as_deref())),
     )?;
     named_once(
         "goal_joint_constraints",
@@ -697,7 +697,7 @@ pub fn parse_cartesian<const N: usize, const K: usize>(
     let id = place_of_arm("arm_name", &raw.arm_name, &robot_arms(arms)).map(ArmId::new)?;
     let arm = &arms[id];
     let mut starts = PerArm::from_fn(|_| None);
-    starts[id] = start_of(arm, &raw.start_joint_positions)?;
+    starts[id] = start_of(arm, raw.start_joint_positions.as_deref())?;
     let frame = frame_of(arm, &fingers[id], &raw.link_name)
         .ok_or_else(|| none_has(&[arm], "link", &raw.link_name, |arm| &arm.link_names))?;
     let frame = FollowedFrame::of(arm.geometry.chain(), frame).ok_or_else(|| {
@@ -744,7 +744,7 @@ pub fn parse_check<const N: usize, const K: usize>(
         arms,
         raw.arms
             .iter()
-            .map(|a| (a.arm_name.as_str(), a.start_joint_positions.as_slice())),
+            .map(|a| (a.arm_name.as_str(), a.start_joint_positions.as_deref())),
     )?;
     waypoint_count(
         arms,
@@ -855,17 +855,17 @@ fn one_link<const N: usize>(
     )
 }
 
-/// Where each arm's path starts: `None` where the arm stands, for an empty
-/// start_joint_positions, and for an arm the request does not name.
+/// Where each arm's path starts: `None` where the arm stands, for an arm whose
+/// start_joint_positions the request leaves out, and for an arm the request does not name.
 pub type ArmStarts<const N: usize, const K: usize> = PerArm<Option<[f64; N]>, K>;
 
-/// The arms a request names, by each named arm's name and its start_joint_positions in
-/// the request's order, each once, and where the path of each starts.
+/// The arms a request names, by each named arm's name and its start_joint_positions, if it
+/// gives them, in the request's order, each once, and where the path of each starts.
 fn named_arms<'v, const N: usize, const K: usize>(
     arms: &PerArm<ArmModel<N>, K>,
-    named: impl Iterator<Item = (&'v str, &'v [f64])>,
+    named: impl Iterator<Item = (&'v str, Option<&'v [f64]>)>,
 ) -> Result<(Vec<ArmId>, ArmStarts<N, K>), String> {
-    let (names, values): (Vec<&str>, Vec<&[f64]>) = named.unzip();
+    let (names, values): (Vec<&str>, Vec<Option<&[f64]>>) = named.unzip();
     let order: Vec<ArmId> = places_in_order(&names, &robot_arms(arms))?
         .into_iter()
         .map(ArmId::new)
@@ -895,14 +895,19 @@ fn waypoint_count<const N: usize, const K: usize>(
     common_waypoint_count(&named).map(|_| ())
 }
 
-/// Where `arm`'s path starts: `None` for an empty list, where the arm stands.
-fn start_of<const N: usize>(arm: &ArmModel<N>, values: &[f64]) -> Result<Option<[f64; N]>, String> {
-    if values.is_empty() {
+/// Where `arm`'s path starts: `None` for a start the request leaves out, where the arm stands;
+/// refused for a start that does not hold one position for each joint, the empty placeholder
+/// among them, saying to leave it out to start where the arm stands.
+fn start_of<const N: usize>(
+    arm: &ArmModel<N>,
+    values: Option<&[f64]>,
+) -> Result<Option<[f64; N]>, String> {
+    let Some(values) = values else {
         return Ok(None);
-    }
+    };
     if values.len() != N {
         return Err(format!(
-            "{}, or none to start where the arm stands",
+            "{}, or leave it out to start where the arm stands",
             miscounted(arm, "start_joint_positions", values.len())
         ));
     }
@@ -1075,7 +1080,7 @@ mod tests {
     fn arm(name: &str) -> GoalArmsItem {
         GoalArmsItem {
             arm_name: name.to_string(),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
         }
     }
 
@@ -1155,7 +1160,7 @@ mod tests {
     fn cartesian_goal() -> plan_cartesian_path::GoalRequestData {
         plan_cartesian_path::GoalRequestData {
             arm_name: "left_arm".to_string(),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
             link_name: "openarm_left_tcp".to_string(),
             frame: Some(robot_frame()),
             timestamp: None,
@@ -1211,9 +1216,9 @@ mod tests {
              \"right_arm\""
         );
         assert_eq!(
-            refusal(&|goal| goal.start_joint_positions = vec![0.0; 6]),
+            refusal(&|goal| goal.start_joint_positions = Some(vec![0.0; 6])),
             "start_joint_positions of left_arm has 6 values; send one for each of its 7 joints, \
-             or none to start where the arm stands"
+             or leave it out to start where the arm stands"
         );
         let other_arm = refusal(&|goal| goal.link_name = "openarm_right_tcp".to_string());
         assert!(
@@ -1276,7 +1281,7 @@ mod tests {
         let query = parse(&longer).expect("a query");
         assert_eq!(query.time_limit, Duration::from_millis(2500));
         let mut started = goal();
-        started.arms[0].start_joint_positions = vec![0.1; ARM_DOF];
+        started.arms[0].start_joint_positions = Some(vec![0.1; ARM_DOF]);
         assert_eq!(
             parse(&started).expect("a query").starts,
             PerArm::new([Some([0.1; ARM_DOF]), None])
@@ -1405,7 +1410,7 @@ mod tests {
     fn an_arm_with_no_constraint_is_named_and_held() {
         let mut both = goal();
         both.arms = vec![arm("right_arm"), arm("left_arm")];
-        both.arms[0].start_joint_positions = vec![0.2; ARM_DOF];
+        both.arms[0].start_joint_positions = Some(vec![0.2; ARM_DOF]);
         let query = parse(&both).expect("a query");
         assert_eq!(query.order, [RIGHT, LEFT]);
         assert!(matches!(
@@ -1567,11 +1572,11 @@ mod tests {
             "arms holds no arm: name one or more of \"left_arm\" and \"right_arm\""
         );
         let mut short = goal();
-        short.arms[0].start_joint_positions = vec![0.0; 6];
+        short.arms[0].start_joint_positions = Some(vec![0.0; 6]);
         assert_eq!(
             refusal(short),
             "start_joint_positions of left_arm has 6 values; send one for each of its 7 joints, \
-             or none to start where the arm stands"
+             or leave it out to start where the arm stands"
         );
         assert!(
             refusal(joint_goal("openarm_right_joint4", 1.0)).starts_with(
@@ -1683,7 +1688,7 @@ mod tests {
     fn path_of(name: &str, waypoints: Vec<Vec<f64>>) -> CheckJointPathArmsItem {
         CheckJointPathArmsItem {
             arm_name: name.to_string(),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
             waypoints: waypoints
                 .into_iter()
                 .map(|joint_positions| CheckJointPathArmsItemWaypointsItem { joint_positions })
@@ -1749,6 +1754,59 @@ mod tests {
             "right_arm holds 2 waypoints, where left_arm holds 1: every arm passes through as \
              many"
         );
+    }
+
+    /// Where the paths start that a plan of the left arm, a Cartesian path of it and a check
+    /// of the right arm parse, each given `start` as its start_joint_positions, or each refusal.
+    fn starts_from(start: Option<Vec<f64>>) -> [Result<ArmStarts<ARM_DOF, ARMS>, String>; 3] {
+        let mut plan = goal();
+        plan.arms[0].start_joint_positions = start.clone();
+        let cartesian = plan_cartesian_path::GoalRequestData {
+            start_joint_positions: start.clone(),
+            ..cartesian_goal()
+        };
+        let mut check = path(vec![vec![0.2; ARM_DOF]]);
+        check.arms[0].start_joint_positions = start;
+        [
+            parse(&plan).map(|query| query.starts),
+            parse_cartesian_goal(&cartesian).map(|query| query.starts),
+            parse_check(&check, arms()).map(|query| query.starts),
+        ]
+    }
+
+    // A start left out is where the arm stands, in a plan, a Cartesian path and a check.
+    #[test]
+    fn a_start_left_out_is_where_the_arm_stands() {
+        let [plan, cartesian, check] = starts_from(None);
+        assert_eq!(plan, Ok(PerArm::new([None, None])));
+        assert_eq!(cartesian, Ok(PerArm::new([None, None])));
+        assert_eq!(check, Ok(PerArm::new([None, None])));
+    }
+
+    // The empty placeholder of a start is refused, naming the field and saying to leave it
+    // out, in a plan, a Cartesian path and a check.
+    #[test]
+    fn an_empty_start_is_refused_saying_to_leave_it_out() {
+        let [plan, cartesian, check] = starts_from(Some(Vec::new()));
+        let refusal = |arm: &str| {
+            format!(
+                "start_joint_positions of {arm} has 0 values; send one for each of its 7 joints, \
+                 or leave it out to start where the arm stands"
+            )
+        };
+        assert_eq!(plan, Err(refusal("left_arm")));
+        assert_eq!(cartesian, Err(refusal("left_arm")));
+        assert_eq!(check, Err(refusal("right_arm")));
+    }
+
+    // A start of one position for each joint is where the arm's path starts, in a plan, a
+    // Cartesian path and a check.
+    #[test]
+    fn a_start_of_one_position_per_joint_is_where_the_path_starts() {
+        let [plan, cartesian, check] = starts_from(Some(vec![0.1; ARM_DOF]));
+        assert_eq!(plan, Ok(PerArm::new([Some([0.1; ARM_DOF]), None])));
+        assert_eq!(cartesian, Ok(PerArm::new([Some([0.1; ARM_DOF]), None])));
+        assert_eq!(check, Ok(PerArm::new([None, Some([0.1; ARM_DOF])])));
     }
 
     // A constraint holds any link of the arm: the grasp point, the link of a joint, and

@@ -27,7 +27,7 @@ use common::{
 fn path_through(poses: &[Isometry3<f64>], avoid_collisions: bool) -> GoalRequestData {
     GoalRequestData {
         arm_name: "left_arm".to_string(),
-        start_joint_positions: Vec::new(),
+        start_joint_positions: None,
         link_name: "openarm_left_tcp".to_string(),
         frame: Some(robot_frame()),
         timestamp: None,
@@ -183,7 +183,7 @@ async fn a_line_toward_a_table_ends_before_it_unless_collisions_go_unchecked()
 /// A path of the left arm's grasp point from `start` to 5 cm above where it stands there.
 fn up_from(start: &[f64; ARM_DOF], avoid_collisions: bool) -> GoalRequestData {
     GoalRequestData {
-        start_joint_positions: start.to_vec(),
+        start_joint_positions: Some(start.to_vec()),
         ..path_through(&[raised(&hand(start), 0.05)], avoid_collisions)
     }
 }
@@ -300,7 +300,7 @@ async fn every_refusal_comes_before_acceptance() -> peppygen::Result<()> {
     let mut outside = left_ready();
     outside[3] = -1.0;
     let from_outside = GoalRequestData {
-        start_joint_positions: outside.to_vec(),
+        start_joint_positions: Some(outside.to_vec()),
         ..path_through(&[hand(&left_ready())], true)
     };
     let refused = refusal(&harness, &from_outside).await;

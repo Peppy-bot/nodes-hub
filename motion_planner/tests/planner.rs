@@ -80,7 +80,7 @@ async fn a_plan_or_a_check_waits_for_a_depth_frame() -> peppygen::Result<()> {
 
     publish_arms(&mocks, at_ms(0), &start).await?;
     refused(plan(&harness, &plan_to(&goal)).await);
-    waiting(check(&harness, &left_path(&left_ready(), &[goal])).await);
+    waiting(check(&harness, &left_path(Some(&left_ready()), &[goal])).await);
 
     let nothing = vec![None; (common::WIDTH * common::HEIGHT) as usize];
     take_frame(&harness, &mocks, at_ms(0), &nothing, left_ready()).await?;
@@ -105,7 +105,7 @@ async fn a_plan_or_a_check_waits_for_a_depth_frame() -> peppygen::Result<()> {
 
     clear_occupancy_map::poll(&harness, TIMEOUT).await?;
     refused(plan(&harness, &plan_to(&goal)).await);
-    waiting(check(&harness, &left_path(&left_ready(), &[goal])).await);
+    waiting(check(&harness, &left_path(Some(&left_ready()), &[goal])).await);
 
     publish_arms(&mocks, at_ms(1_000), &start).await?;
     take_frame(&harness, &mocks, at_ms(1_000), &nothing, left_ready()).await?;
@@ -161,7 +161,7 @@ async fn the_arms_own_points_mark_nothing_while_they_move() -> peppygen::Result<
     );
 
     take_frame(&harness, &mocks, at_ms(50), &frame, after).await?;
-    let back = check(&harness, &left_path(&[], &[before]))
+    let back = check(&harness, &left_path(None, &[before]))
         .await
         .expect("an answer");
     assert!(
@@ -174,7 +174,7 @@ async fn the_arms_own_points_mark_nothing_while_they_move() -> peppygen::Result<
     publish_arms(&mocks, at_ms(1_000), &arms(before, right_ready())).await?;
     publish_arms(&mocks, at_ms(1_100), &arms(after, right_ready())).await?;
     take_frame(&harness, &mocks, at_ms(1_000), &frame, after).await?;
-    let marked = check(&harness, &left_path(&[], &[before]))
+    let marked = check(&harness, &left_path(None, &[before]))
         .await
         .expect("an answer");
     assert!(
@@ -195,7 +195,7 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
     let (under_q, over_q) = (under_the_table(), over_the_table());
     let (harness, _mocks, crossing_t) = under_a_seen_table().await?;
 
-    let through = check(&harness, &left_path(&[], &[over_q]))
+    let through = check(&harness, &left_path(None, &[over_q]))
         .await
         .expect("an answer");
     assert!(
@@ -207,13 +207,13 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
     );
     let below = left_elbow(0.3);
     assert!(
-        check(&harness, &left_path(&[], &[below]))
+        check(&harness, &left_path(None, &[below]))
             .await
             .expect("an answer")
             .clear,
         "the path down from under the table"
     );
-    let stopped = check(&harness, &left_path(&[], &[below, over_q]))
+    let stopped = check(&harness, &left_path(None, &[below, over_q]))
         .await
         .expect("an answer");
     assert!(
@@ -227,7 +227,7 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
     // The elbow opened past its lower limit, the hand moving down from under the table.
     let mut beyond = below;
     beyond[3] = OPENARM_V2.arms[LEFT].geometry.chain().limits()[3].lo - 0.1;
-    let outside = check(&harness, &left_path(&[], &[below, beyond]))
+    let outside = check(&harness, &left_path(None, &[below, beyond]))
         .await
         .expect("an answer");
     assert!(
@@ -237,7 +237,7 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
         "a waypoint outside a joint limit: {outside:?}"
     );
     let crossing_q = along(&under_q, &over_q, crossing_t);
-    let in_contact = check(&harness, &left_path(&crossing_q, &[over_q]))
+    let in_contact = check(&harness, &left_path(Some(&crossing_q), &[over_q]))
         .await
         .expect("an answer");
     assert!(
@@ -249,7 +249,7 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
             && in_contact.reason.ends_with(CLEAR_OR_ALLOW_WAY_OUT),
         "a start in contact with the table: {in_contact:?}"
     );
-    let Err(Ended::Failed(collided)) = plan(&harness, &plan_from(&crossing_q, &over_q)).await
+    let Err(Ended::Failed(collided)) = plan(&harness, &plan_from(Some(&crossing_q), &over_q)).await
     else {
         panic!("a plan from a start in contact fails once taken");
     };
@@ -266,7 +266,7 @@ async fn a_check_passes_a_planned_path_and_stops_before_the_table() -> peppygen:
     let waypoints = planned_waypoints(&planned);
     let around = check(
         &harness,
-        &left_path(&planned.arms[0].start_joint_positions, &waypoints),
+        &left_path(Some(&planned.arms[0].start_joint_positions), &waypoints),
     )
     .await
     .expect("an answer");
@@ -538,7 +538,7 @@ async fn describe_arms_names_the_joints_limits_and_links() -> peppygen::Result<(
     assert_eq!(body, modeled);
 
     let goal = left_elbow(1.3);
-    let answered = check(&harness, &left_path(&[], &[goal]))
+    let answered = check(&harness, &left_path(None, &[goal]))
         .await
         .expect("an answer");
     assert!(
@@ -718,7 +718,7 @@ async fn a_start_or_a_goal_that_breaks_a_path_orientation_fails_with_no_path()
         let mut goal = plan_to(&left_ready());
         goal.arms.push(GoalArmsItem {
             arm_name: "right_arm".to_string(),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
         });
         goal.goal_joint_constraints.clear();
         goal.path_orientation_constraints = vec![of_the_elbow];
@@ -873,9 +873,12 @@ async fn a_camera_without_the_robots_tree_refuses_every_plan_and_check() -> pepp
          transforms vacant; bind camera, geometry and transforms, or leave camera and geometry \
          vacant"
     );
-    let failure = check(&harness, &left_path(&left_ready(), &[left_elbow(1.3)]))
-        .await
-        .expect_err("a check is refused");
+    let failure = check(
+        &harness,
+        &left_path(Some(&left_ready()), &[left_elbow(1.3)]),
+    )
+    .await
+    .expect_err("a check is refused");
     assert_eq!(
         (failure.kind, failure.message),
         (
@@ -909,7 +912,7 @@ async fn every_refusal_comes_before_acceptance() -> peppygen::Result<()> {
     let mut twice = plan_to(&goal);
     twice.arms.push(GoalArmsItem {
         arm_name: "left_arm".to_string(),
-        start_joint_positions: Vec::new(),
+        start_joint_positions: None,
     });
     let mut missing = plan_to(&goal);
     missing.goal_joint_constraints[0].joint_name = "openarm_left_joint8".to_string();
@@ -941,7 +944,7 @@ async fn every_refusal_comes_before_acceptance() -> peppygen::Result<()> {
     let mut below = left_ready();
     below[3] = OPENARM_V2.arms[LEFT].geometry.chain().limits()[3].lo - 0.1;
     assert_eq!(
-        refused(plan(&harness, &plan_from(&below, &goal)).await),
+        refused(plan(&harness, &plan_from(Some(&below), &goal)).await),
         FailureKind::PreconditionFailed
     );
     harness.shutdown().await

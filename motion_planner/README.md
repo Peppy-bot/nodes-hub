@@ -266,7 +266,8 @@ each attached object in `frame`, the link that carries it.
 ## A plan
 
 - `arms` holds one arm or each of them, each once. Each arm's path starts at its `start_joint_positions`, or, when
-  that is empty, at the arm's last measured joint positions. An arm `arms` does not name
+  it is absent, at the arm's last measured joint positions; an empty one is refused with
+  `rejected`, the message saying to leave it out. An arm `arms` does not name
   stands where it was last measured, and the grippers at their measured openings: a
   planned arm's fingers move with its hand.
 - Each constraint goes to the named arm whose joint or link it names; one that names
@@ -422,7 +423,7 @@ as `motion_planning_core::cartesian_path` computes them after MoveIt's
 0.035 rad.
 
 - `arm_name` names the arm. Its path starts at `start_joint_positions`, or, when that is
-  empty, at its last measured joint positions, and the other arm stands where it was last
+  absent, at its last measured joint positions, and the other arm stands where it was last
   measured.
 - `link_name` is its grasp link or a link fixed to it. Any other link, an inner link or a
   finger, is refused with `rejected`, the message naming the grasp link. So are no `waypoints`
@@ -443,7 +444,7 @@ whose first step fails has none.
 
 ## A check
 
-`check_joint_path` checks the path of one arm or both from their starts (empty: the
+`check_joint_path` checks the path of one arm or both from their starts (absent: the
 arm's last measured joint positions) through their waypoints, as many for each arm, on
 the planning scene and the map as they stand, with the checks of a plan's answer
 (`motion_planning_core::check_path`). An arm whose every waypoint is its start, inside
@@ -483,8 +484,10 @@ serves its four members on the scene as it stands:
   changes nothing. "add" places an object of boxes, spheres, cylinders and closed
   meshes, each shape posed relative to the object, in place of one of the same id, whose
   allowed pairs it keeps; "move" reads the id and the pose; "remove" reads the id alone and
-  drops every pair that names the object. A field an operation does not read may be left
-  out, and is not checked. The robot's tree places each object's pose in the
+  drops every pair that names the object. A box, a sphere and a cylinder read `dimensions`,
+  and a mesh `mesh_vertices` and `mesh_triangles`. A field that an operation or a shape's
+  kind does not read is refused, the message naming the object and the shape by their
+  places and each field to leave out. The robot's tree places each object's pose in the
   root of its frame's chain at its timestamp, the frame that holds still across a move of
   the robot (odom or map on a mobile base, the robot frame on a fixed one), and the node
   holds it there, as MoveIt holds a collision object in its planning frame; each plan,
@@ -497,9 +500,9 @@ serves its four members on the scene as it stands:
   frame does.
 - `apply_attached_collision_object` attaches an object to an arm's grasp link where both
   stand, the link where the arms' last measured joint positions put it, with touch links
-  it may touch besides that link; a detach, which reads the id alone, leaves the object
-  in the scene where it stands, held from then on in the root of the robot frame's chain.
-  Its allowed pairs stay through both.
+  it may touch besides that link, `[]` for none; a detach, which reads the id alone, leaves
+  the object in the scene where it stands, held from then on in the root of the robot
+  frame's chain. Its allowed pairs stay through both.
 - `set_allowed_collision` lets an object, attached or not, touch links of the robot,
   other objects, or `"occupancy_map"`, the voxel map, or stops it. To set a held item
   down on a table, a caller pairs the item with the table, and the table with the
@@ -512,7 +515,7 @@ serves its four members on the scene as it stands:
 
 | Refusal | When |
 |---|---|
-| `rejected` | An object's id is empty, or names a link or `"occupancy_map"`; an add has no shape, its shapes left out or empty, or a shape that cannot be built, an open mesh among them; an add or a move has no position or orientation, a pose whose position is not finite or whose orientation has a squared norm 0.01 or more from 1, an empty frame, or a pose the tree places past the finite numbers; "move" or "remove" names an unknown object; the tree places an object the scene holds past the finite numbers for an attach or for `get_planning_scene`; an operation names an attached object; an operation is none of the member's; an attach names an object the scene does not hold, a link that is no arm's grasp link, a touch link that is no link of the robot, an object's id among them, or an attached object; a detach names an object the scene does not hold or one no link carries; `set_allowed_collision`'s `name` is no object of the scene, or `other_names` holds a name that is no link, no object and not `"occupancy_map"`, or the object itself. The message names what to send, and the call changes nothing. |
+| `rejected` | An object's id is empty, or names a link or `"occupancy_map"`; an add has no shape, its shapes left out or empty, a shape leaves out a field its kind reads, or a shape cannot be built, an open mesh among them; an operation, a shape's kind or a detach gives a field it does not read; an attach leaves out `link_name` or `touch_links`; an add or a move has no position or orientation, a pose whose position is not finite or whose orientation has a squared norm 0.01 or more from 1, an empty frame, or a pose the tree places past the finite numbers; "move" or "remove" names an unknown object; the tree places an object the scene holds past the finite numbers for an attach or for `get_planning_scene`; an operation names an attached object; an operation is none of the member's; an attach names an object the scene does not hold, a link that is no arm's grasp link, a touch link that is no link of the robot, an object's id among them, or an attached object; a detach names an object the scene does not hold or one no link carries; `set_allowed_collision`'s `name` is no object of the scene, or `other_names` holds a name that is no link, no object and not `"occupancy_map"`, or the object itself. The message names what to send, and the call changes nothing. |
 | `precondition_failed` | An attach before the arms' joint positions are measured. |
 | `unknown_frame`, `no_chain`, `extrapolation`, `broken_tree` | The robot's tree cannot place an object of `apply_collision_objects` at its timestamp, a held object in the robot frame for an attach or for `get_planning_scene`, or a detached object in the root of the robot frame's chain; the message names the objects by their ids, then the cause. |
 
@@ -533,8 +536,9 @@ geometric_shapes 2.3.4:
   the robot, or an attached object, is refused.
   `processCollisionObjectAdd` adds a world object of any id but its octomap's, an
   attached object's among them, beside the attached object (lines 1893-1935).
-- A detach reads the object's id alone. MoveIt refuses one whose `link_name` names a
-  link other than the one that carries the object (lines 1720-1727).
+- A detach reads the object's id alone, and one that gives `link_name` or `touch_links` is
+  refused. MoveIt refuses one whose `link_name` names a link other than the one that
+  carries the object (lines 1720-1727).
 - Pairs: a pair names an object of the scene. MoveIt's allowed collision matrix holds
   any two names, two links among them.
 - Touch links name links of the robot, and an object's id among them is refused. MoveIt

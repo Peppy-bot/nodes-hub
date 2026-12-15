@@ -3138,7 +3138,7 @@ mod tests {
         check_joint_path::RequestData {
             arms: vec![CheckJointPathArmsItem {
                 arm_name: arm_name(arm),
-                start_joint_positions: Vec::new(),
+                start_joint_positions: None,
                 waypoints: waypoints
                     .iter()
                     .map(|q| CheckJointPathArmsItemWaypointsItem {
@@ -3155,7 +3155,7 @@ mod tests {
         GoalRequestData {
             arms: vec![GoalArmsItem {
                 arm_name: arm_name(arm),
-                start_joint_positions: Vec::new(),
+                start_joint_positions: None,
             }],
             goal_joint_constraints: node.arms[arm]
                 .joint_names
@@ -3277,7 +3277,7 @@ mod tests {
         }
         goal.arms.extend(held.iter().map(|arm| GoalArmsItem {
             arm_name: arm_name(*arm),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
         }));
         goal
     }
@@ -3418,7 +3418,7 @@ mod tests {
         );
         let held_by = |arm: ArmId, start: [f64; ARM_DOF], waypoint: [f64; ARM_DOF]| {
             let mut path = path_of(arm, &[waypoint]).arms;
-            path[0].start_joint_positions = start.to_vec();
+            path[0].start_joint_positions = Some(start.to_vec());
             path
         };
         let beside = check(
@@ -3563,7 +3563,7 @@ mod tests {
         let (position, orientation) = pose_arrays(&chain.root_ee_pose(&still().arms[LEFT]));
         let goal = plan_cartesian_path::GoalRequestData {
             arm_name: "left_arm".to_string(),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
             link_name: grasp_link.to_string(),
             frame: Some(node.frame.to_string()),
             timestamp: None,
@@ -4434,9 +4434,9 @@ mod tests {
             orientation: Some([0.0, 0.0, 0.0, 1.0]),
             shapes: Some(vec![ApplyCollisionObjectsObjectsItemShapesItem {
                 kind: "box".to_string(),
-                dimensions: vec![0.05; 3],
-                mesh_vertices: Vec::new(),
-                mesh_triangles: Vec::new(),
+                dimensions: Some(vec![0.05; 3]),
+                mesh_vertices: None,
+                mesh_triangles: None,
                 position: [0.0; 3],
                 orientation: [0.0, 0.0, 0.0, 1.0],
             }]),
@@ -4493,8 +4493,8 @@ mod tests {
     fn attach_to_the_left_hand(id: &str) -> apply_attached_collision_object::RequestData {
         apply_attached_collision_object::RequestData {
             object_id: id.to_string(),
-            link_name: "openarm_left_tcp".to_string(),
-            touch_links: Vec::new(),
+            link_name: Some("openarm_left_tcp".to_string()),
+            touch_links: Some(Vec::new()),
             operation: "attach".to_string(),
         }
     }
@@ -4685,8 +4685,10 @@ mod tests {
         attached(&node, &attach_to_the_left_hand("box")).expect("attached");
         robot_in_odom(&node, "another_base");
         let detach = apply_attached_collision_object::RequestData {
+            object_id: "box".to_string(),
+            link_name: None,
+            touch_links: None,
             operation: "detach".to_string(),
-            ..attach_to_the_left_hand("box")
         };
         let failure = apply_attached_collision_object::Failure::from(
             on_a_runtime(|| apply_attachment(&node, &detach)).expect_err("the detach is refused"),
