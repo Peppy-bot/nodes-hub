@@ -11,10 +11,10 @@
 //!     command, on two watch channels.
 //!
 //! The owner is also the single motion authority: once per step of the command
-//! period on the node's clock it advances the playing gesture and each arm's joint
-//! jog and republishes the frame. Because it is the only writer, the step and every
-//! reducer are ordinary synchronous functions on owned state, with no lock
-//! discipline to reason about.
+//! period on the instance's clock it advances the playing gesture and each arm's
+//! joint jog and republishes the frame. Because it is the only writer, the step
+//! and every reducer are ordinary synchronous functions on owned state, with no
+//! lock discipline to reason about.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -168,7 +168,7 @@ pub struct Channels {
     pub snapshot_tx: watch::Sender<String>,
 }
 
-/// The steps of the command period on the node's clock, with that period: each
+/// The steps of the command period on the instance's clock, with that period: each
 /// step advances the playing gesture and the jogs by exactly the period the steps
 /// lie apart.
 pub struct CommandSteps {

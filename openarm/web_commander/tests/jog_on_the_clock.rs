@@ -1,4 +1,4 @@
-//! The joint jog steps on the node's clock. Bound to a simulated domain that
+//! The joint jog steps on the instance's clock. Bound to a simulated domain that
 //! ticks at 60 Hz, a held jog advances one acceleration-limited step per
 //! command period of simulated time, so its setpoint moves by the jog's speed
 //! cap per simulated second, and it stands while the domain sends no tick.
