@@ -1476,9 +1476,7 @@ async fn relay_upstream(
     // that work is skipped.
     for arm in PerArm::<(), ARMS>::ids() {
         if let Some(m) = arms[arm] {
-            publishers.arm_states[arm]
-                .send(&m.positions, &m.velocities)
-                .await;
+            publishers.arm_states[arm].relay(&m).await;
             if upstream_mode == UpstreamMode::Pose {
                 let pose = planners[arm].root_ee_pose(&m.positions);
                 publishers.arm_pose_states[arm]
@@ -1489,7 +1487,7 @@ async fn relay_upstream(
     }
     for arm in PerArm::<(), ARMS>::ids() {
         if let Some(g) = grippers[arm] {
-            publishers.gripper_states[arm].send(&g).await;
+            publishers.gripper_states[arm].relay(&g).await;
         }
     }
 }

@@ -68,12 +68,13 @@ pub struct ArmState {
 /// into `[0, 1]` (0 = closed, 1 = fully open), so downstream consumers never
 /// see an out-of-range placement, plus the measured effort and the follower's
 /// effort ceiling, which ride along for the upstream state relay only.
-/// `received` is when it came, as [`ArmState::received`].
+/// `timestamp` and `received` are those of [`ArmState`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GripperState {
     pub fraction: f64,
     pub effort: f64,
     pub max_effort: f64,
+    pub timestamp: SystemTime,
     pub received: Instant,
 }
 
@@ -188,6 +189,7 @@ fn parse_gripper_command(opening: f64, max_effort: f64) -> Result<GripperCommand
 /// fraction clamped into the contract's `[0, 1]`, the ceiling non-negative.
 fn parse_gripper_state(
     received: Instant,
+    timestamp: SystemTime,
     opening: f64,
     effort: f64,
     max_effort: f64,
@@ -202,6 +204,7 @@ fn parse_gripper_state(
         fraction: opening.clamp(0.0, 1.0),
         effort,
         max_effort,
+        timestamp,
         received,
     })
 }
@@ -571,10 +574,9 @@ pub async fn run_gripper_state_listener(
             r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.opening, msg.effort, msg.max_effort)))),
         },
         move |(timestamp, opening, effort, max_effort)| {
-            ready(
-                receipt(&clock, timestamp)
-                    .and_then(|received| parse_gripper_state(received, opening, effort, max_effort)),
-            )
+            ready(receipt(&clock, timestamp).and_then(|received| {
+                parse_gripper_state(received, timestamp, opening, effort, max_effort)
+            }))
         },
         latest,
         None,
@@ -997,34 +999,35 @@ mod tests {
     #[test]
     fn gripper_state_clamps_into_the_contract_range() {
         assert_eq!(
-            parse_gripper_state(Instant::now(), 0.5, 0.0, 0.0)
+            parse_gripper_state(Instant::now(), measured_at(), 0.5, 0.0, 0.0)
                 .unwrap()
                 .fraction,
             0.5
         );
         assert_eq!(
-            parse_gripper_state(Instant::now(), -0.2, 0.0, 0.0)
+            parse_gripper_state(Instant::now(), measured_at(), -0.2, 0.0, 0.0)
                 .unwrap()
                 .fraction,
             0.0
         );
         assert_eq!(
-            parse_gripper_state(Instant::now(), 1.7, 0.0, 0.0)
+            parse_gripper_state(Instant::now(), measured_at(), 1.7, 0.0, 0.0)
                 .unwrap()
                 .fraction,
             1.0
         );
-        assert!(parse_gripper_state(Instant::now(), f64::NAN, 0.0, 0.0).is_err());
+        assert!(parse_gripper_state(Instant::now(), measured_at(), f64::NAN, 0.0, 0.0).is_err());
     }
 
     #[test]
     fn gripper_state_retains_effort_and_ceiling() {
-        let state = parse_gripper_state(Instant::now(), 0.5, -0.4, 1.5).unwrap();
+        let state = parse_gripper_state(Instant::now(), measured_at(), 0.5, -0.4, 1.5).unwrap();
+        assert_eq!(state.timestamp, measured_at());
         assert_eq!(state.effort, -0.4);
         assert_eq!(state.max_effort, 1.5);
-        assert!(parse_gripper_state(Instant::now(), 0.5, f64::NAN, 1.5).is_err());
+        assert!(parse_gripper_state(Instant::now(), measured_at(), 0.5, f64::NAN, 1.5).is_err());
         assert_eq!(
-            parse_gripper_state(Instant::now(), 0.5, 0.0, -1.0),
+            parse_gripper_state(Instant::now(), measured_at(), 0.5, 0.0, -1.0),
             Err("a negative effort ceiling")
         );
     }

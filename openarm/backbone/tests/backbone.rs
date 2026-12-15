@@ -1653,6 +1653,56 @@ async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
     harness.shutdown().await
 }
 
+/// The states that the backbone relays up an arm's and a gripper's leader
+/// slots carry the time their followers measured them at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relayed_states_carry_the_time_of_their_measurement() -> peppygen::Result<()> {
+    let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
+    pump_is_ready(
+        mocks.deps.robot_init.is_ready,
+        Arc::new(AtomicBool::new(true)),
+    );
+    let mut joint_states = mocks.pairings.leader_left_arm.joint_states;
+    let mut gripper_states = mocks.pairings.leader_left_gripper.gripper_states;
+    pump_states!(mocks.pairings.left_arm.joint_states, || {
+        peppygen::paired_topics::left_arm::joint_states::Message {
+            timestamp: left_arm_measured_at(),
+            positions: left_home().to_vec(),
+            velocities: vec![0.0; 7],
+            efforts: Vec::new(),
+        }
+    });
+    pump_states!(mocks.pairings.left_gripper.gripper_states, || {
+        peppygen::paired_topics::left_gripper::gripper_states::Message {
+            timestamp: left_arm_measured_at(),
+            opening: 0.5,
+            effort: 0.0,
+            max_effort: 1.0,
+        }
+    });
+    pump_arm_at_home!(
+        mocks.pairings.right_arm.joint_states,
+        peppygen::paired_topics::right_arm::joint_states,
+        right_home(),
+    );
+    pump_gripper_half_open!(
+        mocks.pairings.right_gripper.gripper_states,
+        peppygen::paired_topics::right_gripper::gripper_states
+    );
+
+    let relayed = tokio::time::timeout(DEADLINE, async {
+        peppygen::Result::Ok((joint_states.next().await?, gripper_states.next().await?))
+    })
+    .await
+    .expect("no relayed states before the deadline")?;
+    let (Some(arm), Some(gripper)) = relayed else {
+        panic!("a relay subscription closed");
+    };
+    assert_eq!(arm.timestamp, left_arm_measured_at());
+    assert_eq!(gripper.timestamp, left_arm_measured_at());
+    harness.shutdown().await
+}
+
 /// A limb_states snapshot holds both arms under one timestamp: the newest of
 /// their joint-state times, as MoveIt's CurrentStateMonitor stamps the robot
 /// state with its latest joint update.

@@ -37,7 +37,7 @@ use srs_model::nalgebra::Isometry3;
 use tracing::{error, warn};
 
 use crate::robot::ARMS;
-use crate::streams::GripperState;
+use crate::streams::{ArmState, GripperState};
 use crate::transforms::JointTransforms;
 use crate::types::limb_names;
 
@@ -120,19 +120,36 @@ impl<Build> Publisher<Build> {
 }
 
 impl Publisher<JointBuild> {
-    /// Publish one limb's joint vector. Efforts ride empty: this backbone
-    /// neither commands nor measures them, which the contract spells as an
-    /// empty list rather than a vector of zeros.
+    /// Command one arm to `positions` at `velocities`.
     pub async fn send(&self, positions: &JointVec, velocities: &JointVec) {
-        self.emit(|timestamp| {
-            (self.build)(
-                timestamp,
-                positions.to_vec(),
-                velocities.to_vec(),
-                Vec::new(),
-            )
+        self.emit(|timestamp| self.build_joints(timestamp, positions, velocities))
+            .await;
+    }
+
+    /// Relay one arm's measured state as its follower reported it, at the time
+    /// its follower measured it.
+    pub async fn relay(&self, measured: &ArmState) {
+        self.emit_at(measured.timestamp, |timestamp| {
+            self.build_joints(timestamp, &measured.positions, &measured.velocities)
         })
         .await;
+    }
+
+    /// Efforts ride empty: this backbone neither commands nor measures them,
+    /// which the contract spells as an empty list rather than a vector of
+    /// zeros.
+    fn build_joints(
+        &self,
+        timestamp: SystemTime,
+        positions: &JointVec,
+        velocities: &JointVec,
+    ) -> peppygen::Result<Payload> {
+        (self.build)(
+            timestamp,
+            positions.to_vec(),
+            velocities.to_vec(),
+            Vec::new(),
+        )
     }
 }
 
@@ -160,9 +177,10 @@ impl Publisher<PoseBuild> {
 }
 
 impl Publisher<ApertureBuild> {
-    /// Relay one gripper's measured state as its follower reported it.
-    pub async fn send(&self, measured: &GripperState) {
-        self.emit(|timestamp| {
+    /// Relay one gripper's measured state as its follower reported it, at the
+    /// time its follower measured it.
+    pub async fn relay(&self, measured: &GripperState) {
+        self.emit_at(measured.timestamp, |timestamp| {
             (self.build)(
                 timestamp,
                 measured.fraction,

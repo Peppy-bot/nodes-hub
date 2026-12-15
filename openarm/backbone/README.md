@@ -82,10 +82,10 @@ filter holds per simulated second. Each tick (one step), in order:
    whole, and their planners play the path's clock on by the share of the
    step they got.
 9. **Publish** - governed setpoints to the follower slots, measured states
-   relayed up the leader slots (in pose mode each arm's grasp point as
-   `pose_states`, in the robot frame at the time its follower stamped the
-   joints), and the proximity readout at ~20 Hz while every arm's follower
-   delivers.
+   relayed up the leader slots at the time their follower stamped them (in
+   pose mode each arm's grasp point as `pose_states`, in the robot frame), and
+   the proximity readout at ~20 Hz, silent from a step back of the clock until
+   each arm's follower has delivered.
 
 Between steps the loop answers each request as it comes, on the state the
 last step left: a stop ends the moves in flight and answers, a plan check and
