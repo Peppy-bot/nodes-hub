@@ -504,7 +504,7 @@ async fn a_robot_stop_ends_a_running_move_base_cancelled() {
         .await
         .expect("the node takes the leader's setpoint");
     assert_eq!(
-        rig.stop("the test stops it").await,
+        rig.stop(Some("the test stops it")).await,
         vec!["base".to_string()]
     );
     let stopped_ns = rig.now_ns;
@@ -544,7 +544,7 @@ async fn a_stopped_goal_whose_base_drifts_ends_cancelled_at_its_settle_timeout()
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.3)).await;
     assert_eq!(
-        rig.stop("the test stops it").await,
+        rig.stop(Some("the test stops it")).await,
         vec!["base".to_string()]
     );
     // The wheels drift ahead 0.02 m/s past the rest velocity, at
@@ -589,12 +589,12 @@ async fn a_stopped_goal_holds_the_base_until_it_rests() {
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.3)).await;
     assert_eq!(
-        rig.stop("the test stops it").await,
+        rig.stop(Some("the test stops it")).await,
         vec!["base".to_string()]
     );
     // A second stop ends no goal, the first having ended it, and finds no
     // leader streaming: it names nothing.
-    let second = rig.stop("the test stops it").await;
+    let second = rig.stop(Some("the test stops it")).await;
     assert!(second.is_empty(), "{second:?}");
     // From 0.3 m/s the base slows at its deceleration limit, and the goal
     // holds the base until it rests, at 0.45 s.
@@ -1048,14 +1048,20 @@ async fn a_zero_velocity_holds_the_wheels_at_their_angle_of_the_stop_while_they_
 async fn assert_announced(rig: &mut Rig, reason: &str) {
     let announced = rig.next_stop_announcement().await;
     assert_eq!(announced.reason, reason);
-    assert_eq!(announced.sender_core_node, peppygen::fixtures::harness::FIXTURE_CORE_NODE);
-    assert_eq!(announced.sender_instance, peppygen::fixtures::harness::FIXTURE_INSTANCE_ID);
+    assert_eq!(
+        announced.sender_core_node,
+        peppygen::fixtures::harness::FIXTURE_CORE_NODE
+    );
+    assert_eq!(
+        announced.sender_instance,
+        peppygen::fixtures::harness::FIXTURE_INSTANCE_ID
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_robot_stop_ends_every_base_goal() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    let idle = rig.stop("nothing to stop").await;
+    let idle = rig.stop(Some("nothing to stop")).await;
     assert!(idle.is_empty(), "no goal in flight, no leader: {idle:?}");
     // Each stop is announced with its reason and the instance that sent it,
     // also one that ends no goal.
@@ -1064,7 +1070,7 @@ async fn a_robot_stop_ends_every_base_goal() {
     let goal = rig.send_drive(&drive_goal(0.3, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.2)).await;
-    assert_eq!(rig.stop("operator").await, vec!["base".to_string()]);
+    assert_eq!(rig.stop(Some("operator")).await, vec!["base".to_string()]);
     assert_announced(&mut rig, "operator").await;
     rig.step_to(rig.at(0.7)).await;
     let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
@@ -1079,6 +1085,33 @@ async fn a_robot_stop_ends_every_base_goal() {
         "a goal after the stop runs: {:?}",
         next.refusal
     );
+    rig.shutdown().await;
+}
+
+/// A stop request that gives no reason, and one whose reason is empty, both
+/// run: each ends the drive in flight with the reason `stopped`, and each is
+/// announced on `stops` with an empty reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_robot_stop_with_no_reason_or_an_empty_one_runs_and_is_announced_with_an_empty_reason() {
+    let mut rig = Rig::start([0.0, 0.0]).await;
+    for reason in [None, Some("")] {
+        let sent_ns = rig.now_ns;
+        let goal = rig.send_drive(&drive_goal(0.3, 5.0)).await;
+        assert!(goal.accepted, "{:?}", goal.refusal);
+        rig.step_to(sent_ns + 200_000_000).await;
+        assert_eq!(
+            rig.stop(reason).await,
+            vec!["base".to_string()],
+            "{reason:?}"
+        );
+        assert_announced(&mut rig, "").await;
+        rig.step_to(sent_ns + 700_000_000).await;
+        let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+        let drive_base::ResultOutcome::Cancelled { reason: cancel, .. } = result.outcome else {
+            panic!("a stopped drive ends cancelled: {:?}", result.outcome);
+        };
+        assert_eq!(cancel, "stopped", "{reason:?}");
+    }
     rig.shutdown().await;
 }
 
@@ -2142,7 +2175,7 @@ async fn a_robot_stop_holds_the_base_until_more_than_half_a_second_passes_withou
     // The leader's one setpoint drives the base up to 0.2 m/s by 0.2 s, and
     // its stream runs on.
     assert_speeds(&mut rig, &[(0.2, 0.2)]).await;
-    assert_eq!(rig.stop("operator").await, vec!["base".to_string()]);
+    assert_eq!(rig.stop(Some("operator")).await, vec!["base".to_string()]);
     let stopped_at = rig.now_ns;
     // The base slows to rest at its deceleration limit, and the hold lasts
     // through 0.5 s after the stop.
@@ -2161,7 +2194,7 @@ async fn a_robot_stop_holds_the_base_until_more_than_half_a_second_passes_withou
     // A stop with no goal and no stream names nothing, and holds the base.
     // The leader's setpoint 0.25 s into that hold, which the base drops,
     // makes it last until more than 0.5 s pass after the setpoint.
-    assert!(rig.stop("operator").await.is_empty());
+    assert!(rig.stop(Some("operator")).await.is_empty());
     let second_stop = rig.now_ns;
     rig.step_to(second_stop + 5 * STEP_NS).await;
     let held_setpoint = rig.now_ns;
@@ -2382,7 +2415,7 @@ async fn a_goal_the_tree_cannot_place_is_refused_with_the_kind_of_the_lookup() {
 async fn a_clock_that_leaps_past_half_a_second_after_a_setpoint_ends_the_stream_and_its_hold() {
     let mut rig = Rig::start([0.0, 0.0]).await;
     rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
-    assert_eq!(rig.stop("operator").await, vec!["base".to_string()]);
+    assert_eq!(rig.stop(Some("operator")).await, vec!["base".to_string()]);
     for _ in 0..3 {
         rig.lead([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;

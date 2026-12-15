@@ -714,12 +714,12 @@ impl Rig {
         .expect("move_base answers")
     }
 
-    /// The robot stop, for `reason`: the parts it stopped.
-    pub async fn stop(&self, reason: &str) -> Vec<String> {
+    /// The robot stop, for `reason`, or for none: the parts it stopped.
+    pub async fn stop(&self, reason: Option<&str>) -> Vec<String> {
         stop::poll(
             &self.harness,
             &stop::RequestData {
-                reason: reason.to_string(),
+                reason: reason.map(str::to_string),
             },
             ANSWER_BUDGET,
         )
