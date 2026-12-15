@@ -3,6 +3,7 @@ adopts and drops."""
 
 import asyncio
 
+from peppygen.clock import PeppyClock
 from peppygen.consumed_topics.camera import video_stream
 from peppygen.paired_topics.deliberation import subgoal
 
@@ -20,7 +21,7 @@ def target_in(frame):
 def situation_seeing(camera_frame):
     """A Situation whose camera's latest picture names `camera_frame`, None
     before any picture."""
-    state = Situation(TTL_MS)
+    state = Situation(TTL_MS, PeppyClock.wall())
     state.camera_frame = camera_frame
     return state
 

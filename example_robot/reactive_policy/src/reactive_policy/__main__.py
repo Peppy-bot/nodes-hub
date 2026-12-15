@@ -21,7 +21,6 @@ unknown_frame for the first drop of the run.
 """
 
 import asyncio
-import time
 
 import peppygen.clock
 from peppygen import NodeBuilder, NodeRunner
@@ -65,8 +64,11 @@ class Situation:
     exactly as useful as one that never arrived.
     """
 
-    def __init__(self, subgoal_ttl_ms: int) -> None:
+    def __init__(
+        self, subgoal_ttl_ms: int, instance_clock: peppygen.clock.PeppyClock
+    ) -> None:
         self._subgoal_ttl_s = subgoal_ttl_ms / 1000.0
+        self._instance_clock = instance_clock
         self.joint_positions = list(HOME_POSITION)
         self.frames_seen = 0
         # The frame the camera's latest picture names, None before the first.
@@ -104,14 +106,13 @@ class Situation:
     def _adopt(self, subgoal_id: int, target: subgoal.MessageTarget) -> None:
         """Takes a subgoal as authoritative, starting its lifetime now.
 
-        The lifetime is timed from this moment on this node's own monotonic
-        clock, never from the planner's `timestamp`. The two machines do not share a
-        clock, and a watchdog that trusted a remote timestamp would misjudge
-        exactly when it matters most.
+        The lifetime counts from this moment on this instance's own clock,
+        whatever the planner's `timestamp` says: the two nodes can run on
+        machines whose clocks differ.
         """
         self._subgoal_id = subgoal_id
         self._target = target
-        self._adopted_at = time.monotonic()
+        self._adopted_at = self._instance_clock.monotonic()
 
     def authoritative_subgoal(self) -> tuple[int, subgoal.MessageTarget] | None:
         """The `(subgoal_id, target)` in force right now, or None if stale.
@@ -123,7 +124,8 @@ class Situation:
         """
         if self._adopted_at is None:
             return None
-        if time.monotonic() - self._adopted_at > self._subgoal_ttl_s:
+        age_s = self._instance_clock.monotonic() - self._adopted_at
+        if age_s > self._subgoal_ttl_s:
             return None
         return self._subgoal_id, self._target
 
@@ -200,6 +202,7 @@ async def report_situation(
     steps = instance_clock.steps(1.0 / SITUATION_RATE_HZ)
 
     while True:
+        await steps.next_step()
         authoritative = state.authoritative_subgoal()
         # Echoing the adopted subgoal back is what makes adoption observable
         # rather than assumed: the planner learns that the subgoal it sent is
@@ -207,15 +210,12 @@ async def report_situation(
         active_subgoal_id = authoritative[0] if authoritative else NO_SUBGOAL
         await publisher.publish(
             situation.build_message(
-                # The wall clock, deliberately: `timestamp` is for the reader, while
-                # the TTL is timed monotonically inside `Situation`.
-                time.time(),
+                instance_clock.now(),
                 list(state.joint_positions),
                 active_subgoal_id,
                 authoritative is None,
             )
         )
-        await steps.next_step()
 
 
 async def control_loop(
@@ -261,11 +261,11 @@ async def control_loop(
 
 
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
-    state = Situation(params.subgoal_ttl_ms)
     token = node_runner.cancellation_token()
     # The instance's clock, which the servo loop and the situation reports
-    # step on.
+    # step on and a subgoal's lifetime counts on.
     instance_clock = await peppygen.clock.init(node_runner)
+    state = Situation(params.subgoal_ttl_ms, instance_clock)
 
     async def announce_shutdown():
         print("[reactive_policy] Shutdown signal received", flush=True)
