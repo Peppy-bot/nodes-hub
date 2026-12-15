@@ -235,8 +235,8 @@ async fn a_held_jog_and_its_stream_step_on_simulated_time_and_end_when_it_goes_b
     // streams one setpoint per command step it reached. The test waits for
     // them, and for the owner's target to take the same steps, before it sends
     // the next tick: a setpoint carries the stamp of the newest tick, and a
-    // loop more than 100 ms of simulated time behind takes one step for all
-    // it has yet to take.
+    // loop with more steps to take than 100 ms of simulated time holds takes
+    // one step for them all.
     harness.clock.tick(FIRST_TICK_NS).await?;
     let mut targets = Vec::new();
     for tick in 1..=LAST_TICK {
