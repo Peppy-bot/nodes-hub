@@ -381,9 +381,9 @@ async def test_the_pose_stream_engages_once_the_follower_reports():
             pose_stream(h, clock, driver, session, measured, robots_of(h)),
             period=TICK_S,
         ) as step:
-            before_s = peppygen.clock.now_ns() / 1e9
+            before_s = peppygen.clock.now()
             await step(2)
-            after_s = peppygen.clock.now_ns() / 1e9
+            after_s = peppygen.clock.now()
             message = await asyncio.wait_for(
                 h.mocks.pairings.right_arm[0].pose_setpoints.next(), CALL_S
             )

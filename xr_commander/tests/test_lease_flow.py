@@ -347,13 +347,13 @@ async def test_each_setpoint_names_the_frame_the_arm_is_measured_in_at_the_time_
     the time of the measurement: a setpoint a stall holds back carries the
     time it was sent, by which the follower drops it."""
     async with rig("pose_stream") as r:
-        before_s = peppygen.clock.now_ns() / 1e9
+        before_s = peppygen.clock.now()
         await r.squeeze_and_take()
         r.hold(squeeze=True, hand=HAND_AWAY)
         driving = [await r.next_streamed() for _ in range(HELD_TICKS)]
         r.hold(squeeze=False)
         burst = [await r.next_streamed() for _ in range(publish.RELEASE_HOLD_MESSAGES)]
-        after_s = peppygen.clock.now_ns() / 1e9
+        after_s = peppygen.clock.now()
         assert position_of(driving[-1]) == pytest.approx(0.1)
         assert position_of(burst[-1]) == pytest.approx(0.0)
         assert {m.frame for m in driving + burst} == {ROBOT_FRAME}

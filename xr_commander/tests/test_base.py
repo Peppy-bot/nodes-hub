@@ -202,7 +202,7 @@ class Rig(TickedRig):
         """`robot`'s base sends one drive_states, stamped `stamp_offset_s` off
         the instance's clock, giving `limits`, else the rig's."""
         given = self.limits if limits is None else limits
-        stamp_s = peppygen.clock.now_ns() / 1e9 + self.stamp_offset_s
+        stamp_s = peppygen.clock.now() + self.stamp_offset_s
         await self.followers[robot].drive_states.publish(
             drive_states.Message(
                 timestamp=stamp_s,

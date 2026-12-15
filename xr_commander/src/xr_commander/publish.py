@@ -91,11 +91,6 @@ class MeasuredPoses:
         return pose
 
 
-def _timestamp_seconds() -> float:
-    """This instance's bound clock."""
-    return peppygen.clock.now_ns() / 1e9
-
-
 # Why a hand's squeeze requests nothing.
 NO_PAIR = "no pair for this hand"
 NO_MEASURED_POSE = "no measured pose"
@@ -374,7 +369,7 @@ def pose_tick(
     robots: PairedRobots,
     settings: Settings,
     clock: Clock,
-    timestamp_s: Callable[[], float] = _timestamp_seconds,
+    timestamp_s: Callable[[], float] = peppygen.clock.now,
 ) -> Callable[[], tuple[object, bytes] | None]:
     """One tick of a hand's pose stream: its grip's `Tick`, the clutch, the
     burst, its `Streamed`, then the setpoint to send. `timestamp_s` stamps
@@ -467,7 +462,7 @@ async def stream_gripper(
     settings: Settings,
     token: CancellationToken,
     clock: Clock = REAL_CLOCK,
-    timestamp_s: Callable[[], float] = _timestamp_seconds,
+    timestamp_s: Callable[[], float] = peppygen.clock.now,
 ) -> None:
     """Drive the gripper pin of the hand's engaged phase from its trigger, at
     each tick whose own fresh sample squeezes with no release owed, while the
