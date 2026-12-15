@@ -4443,6 +4443,27 @@ mod tests {
         }
     }
 
+    /// The entry that moves the cube `id` to stand about `center`.
+    fn cube_moved(id: &str, center: [f64; 3]) -> ApplyCollisionObjectsObjectsItem {
+        ApplyCollisionObjectsObjectsItem {
+            shapes: None,
+            ..cube("move", id, center)
+        }
+    }
+
+    /// The entry that removes the object `id`.
+    fn removed(id: &str) -> ApplyCollisionObjectsObjectsItem {
+        ApplyCollisionObjectsObjectsItem {
+            id: id.to_string(),
+            operation: "remove".to_string(),
+            frame: None,
+            timestamp: None,
+            position: None,
+            orientation: None,
+            shapes: None,
+        }
+    }
+
     fn objects(
         objects: Vec<ApplyCollisionObjectsObjectsItem>,
     ) -> apply_collision_objects::RequestData {
@@ -4539,17 +4560,14 @@ mod tests {
         assert!(occupied_at(&node, BESIDE), "with the box elsewhere");
         let refused = applied(
             &node,
-            &objects(vec![
-                cube("move", "box", BESIDE),
-                cube("remove", "nothing", BESIDE),
-            ]),
+            &objects(vec![cube_moved("box", BESIDE), removed("nothing")]),
         );
         assert!(
             matches!(refused, Err(PlacingRefusal::Refused(Refusal::Rejected(_)))),
             "{refused:?}"
         );
         assert!(occupied_at(&node, BESIDE), "after a refused batch");
-        applied(&node, &objects(vec![cube("move", "box", BESIDE)])).expect("moved");
+        applied(&node, &objects(vec![cube_moved("box", BESIDE)])).expect("moved");
         assert!(!occupied_at(&node, BESIDE), "with the box moved onto it");
         mark(&node, BESIDE);
         attached(&node, &attach_to_the_left_hand("box")).expect("attached");
