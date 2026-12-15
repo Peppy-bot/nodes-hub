@@ -13,6 +13,7 @@ use control_core::fault::Fault;
 use control_core::halt::{HaltGate, serve_once_listed};
 use control_core::move_slot::MoveSlot;
 use control_core::robot_tree::{Placer, RobotTree};
+use peppygen::clock::PeppyClock;
 use peppygen::{NodeRunner, Parameters, Result};
 use robot_description::OtherDescription;
 use tokio::sync::mpsc;
@@ -119,11 +120,11 @@ async fn assemble(
     let run = run_once_identified(
         runner,
         parameters,
-        tree,
         publishers,
         gate,
         fault.clone(),
         started,
+        instance_clock,
     );
     tokio::spawn(
         fault.raise_on_panic("the start for the robot's model", run, move || {
@@ -134,17 +135,17 @@ async fn assemble(
 }
 
 /// Asks the robot's initializer for the model until it answers, then runs the base for
-/// it, held by `gate`, once the fleet has given its first listing and the robot is
-/// ready. A model whose URDF gives no differential base, or another description of it,
-/// raises `fault`. The node `started` on the wall clock.
+/// it on the instance's `clock`, held by `gate`, once the fleet has given its first
+/// listing and the robot is ready. A model whose URDF gives no differential base, or
+/// another description of it, raises `fault`. The node `started` on the wall clock.
 async fn run_once_identified(
     runner: Arc<NodeRunner>,
     parameters: BaseParameters,
-    tree: Arc<RobotTree>,
     publishers: Publishers,
     gate: HaltGate,
     fault: Fault,
     started: SystemTime,
+    clock: PeppyClock,
 ) {
     let token = runner.cancellation_token().clone();
     let Some(identified) = identity::identify(&runner, &parameters, started).await else {
@@ -159,7 +160,7 @@ async fn run_once_identified(
         config.wheels, config.step_ns
     );
     let placer = Arc::new(Placer::new(
-        tree.clone(),
+        publishers.tree().clone(),
         robot_frame(),
         parameters.lookup_timeout,
     ));
@@ -172,21 +173,22 @@ async fn run_once_identified(
     let listed = gate.clone();
     serve_once_listed(token.cancelled(), &listed, move || async move {
         if startup::wait_until_ready(&runner).await {
-            run(runner, config, placer, publishers, gate).await;
+            run(runner, config, placer, publishers, gate, clock).await;
         }
     })
     .await;
 }
 
-/// The control loop, the stream listeners, the action handlers and the robot stop of the
-/// base `config` gives, held by `gate`, each meant to run for the life of the node: the
-/// first to end ends the node.
+/// The control loop on the instance's `clock`, the stream listeners, the action handlers
+/// and the robot stop of the base `config` gives, held by `gate`, each meant to run for
+/// the life of the node: the first to end ends the node.
 async fn run(
     runner: Arc<NodeRunner>,
     config: Arc<BaseConfig>,
     placer: Arc<Placer>,
     publishers: Publishers,
     gate: HaltGate,
+    clock: PeppyClock,
 ) {
     let token = runner.cancellation_token().clone();
     let status = BaseStatus::new(gate);
@@ -200,7 +202,7 @@ async fn run(
     {
         let token = token.clone();
         spawn_supervised(&mut set, async move {
-            control::run(base, events_rx, token.cancelled()).await;
+            control::run(base, events_rx, clock, token.cancelled()).await;
         });
     }
     spawn_supervised(

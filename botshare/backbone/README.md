@@ -64,7 +64,8 @@ their own time, so a velocity in the robot frame stands in it at any time.
 
 `control::run` owns the loop. It takes every event in arrival order: a wheel
 measurement, a leader's setpoint, an accepted goal and a robot stop. After
-each, and at each poll of one step of wall time, it reads the node's clock
+each, at each tick of the simulation's clock and at each step of
+`1 / smoothing_frequency_hz` on the node's clock, it reads the node's clock
 (`peppygen::clock`, the simulation's clock in a simulation) and runs every step
 that is due. Steps fall on whole multiples of `1 / smoothing_frequency_hz` of
 that clock, so a slow or paused simulation steps on its own time, and a loop

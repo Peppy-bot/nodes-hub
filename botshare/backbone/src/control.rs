@@ -5,10 +5,11 @@
 //! clock.
 //!
 //! Events run in arrival order: a wheel measurement, the leader's setpoint, an
-//! accepted goal, a robot stop. After each event, and at each wall-time poll,
-//! the loop runs every step that is due on the node's clock. The rules each
-//! step, measurement and goal follow are the README's ("The step", "The
-//! follower", "The robot stop", "The odometry and the reports", "Goals"):
+//! accepted goal, a robot stop. After each event, at each tick of the node's
+//! clock and at each of its steps, the loop runs every step that is due on
+//! that clock. The rules each step, measurement and goal follow are the
+//! README's ("The step", "The follower", "The robot stop", "The odometry and
+//! the reports", "Goals"):
 //! each wheel setpoint is control_core's [`WheelSetpoint::next`] within
 //! [`BaseConfig::anchor_bound_rad`], an odometry epoch ends on
 //! [`BaseConfig::wheel_reach_rad`], the wheels fall silent after
@@ -32,6 +33,7 @@ use control_core::time::{nanoseconds, seconds};
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::normalize_angle;
 use frame_tree::{MovingMessage, Publisher as TreePublisher};
+use peppygen::clock::PeppyClock;
 use peppygen::emitted_topics::base_state::base_states;
 use peppygen::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::paired_topics::base::joint_setpoints;
@@ -39,7 +41,6 @@ use peppygen::paired_topics::leader_base::drive_states;
 use peppygen::{NodeRunner, Result};
 use peppylib::{Payload, TopicPublisher};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::MissedTickBehavior;
 use tracing::{error, info, warn};
 
 use crate::clock;
@@ -605,6 +606,11 @@ impl Publishers {
                 instance_id: processor.bound_instance_id().to_owned(),
             },
         })
+    }
+
+    /// The robot's tree the base's transforms go to.
+    pub fn tree(&self) -> &Arc<RobotTree> {
+        &self.tree
     }
 }
 
@@ -1310,17 +1316,21 @@ impl Base {
 }
 
 /// Run the loop until `cancelled` resolves or every event sender is gone.
-/// The poll wakes the loop once per step of wall time, so it steps while no
-/// event arrives; every time the loop reads is the node's clock.
+/// Besides each event, the loop wakes at each tick of a simulated `clock`,
+/// the first, one back and one between the limiter's steps included, and at
+/// each step of the limiter's period on `clock`, which under wall time steps
+/// it while no event arrives. Every time the loop reads is that clock.
 pub async fn run(
     mut base: Base,
     mut events: mpsc::Receiver<Event>,
+    mut clock: PeppyClock,
     cancelled: impl Future<Output = ()>,
 ) {
     let mut cancelled = std::pin::pin!(cancelled);
     let step = Duration::from_nanos(base.config.step_ns.unsigned_abs());
-    let mut poll = tokio::time::interval(step);
-    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut steps = clock
+        .steps(step)
+        .expect("control_core's limiter steps every 1 to 50 ms");
     loop {
         tokio::select! {
             biased;
@@ -1329,7 +1339,8 @@ pub async fn run(
                 Some(event) => base.handle(event).await,
                 None => return,
             },
-            _ = poll.tick() => {}
+            _ = clock.next_tick() => {}
+            _ = steps.next_step() => {}
         }
         base.advance().await;
     }
