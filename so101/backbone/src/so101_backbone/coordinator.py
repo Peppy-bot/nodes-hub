@@ -93,10 +93,11 @@ FOLLOWER_SILENT = PlanFailure(FailureKind.RESOURCE_UNAVAILABLE, "the follower st
 PUBLISH_FAILED = PlanFailure(
     FailureKind.ATTEMPT_FAILED, "downstream setpoint publish failed mid-goal"
 )
-# The failure of a move in flight when the clock the backbone reads goes
-# back, as a simulation's clock does when the simulation restarts.
+# The failure of a move in flight when the backbone's clock goes back, as
+# the simulation clock does when its simulator starts over.
 CLOCK_WENT_BACK = PlanFailure(
-    FailureKind.RESOURCE_UNAVAILABLE, "the clock the backbone reads went back"
+    FailureKind.RESOURCE_UNAVAILABLE,
+    "the backbone's clock went back, as when its simulation starts over; send the goal again",
 )
 
 

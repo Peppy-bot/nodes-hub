@@ -180,7 +180,7 @@ async def _run_control(
         went_back = clock.steps_back()
         if went_back != steps_back:
             steps_back = went_back
-            runtime.log(f"{CLOCK_WENT_BACK.message}: every move in flight ends")
+            runtime.log(f"every move in flight ends: {CLOCK_WENT_BACK.message}")
             coordinator.fail_moves(CLOCK_WENT_BACK)
         now = step.at
         # Guarded per limb: the motion authority's loop must survive anything
