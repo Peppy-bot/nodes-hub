@@ -31,7 +31,7 @@ pub async fn setup(
     runner: Arc<NodeRunner>,
     canvas: Arc<dyn Canvas>,
 ) -> peppygen::Result<()> {
-    let framework_clock = peppygen::clock::init(&runner).await?;
+    let instance_clock = peppygen::clock::init(&runner).await?;
     draw_notes(canvas.as_ref());
     let shared = Arc::new(Shared::default());
     tokio::spawn(follow_arms(
@@ -63,7 +63,7 @@ pub async fn setup(
         let tree = if transforms::bound_producers(&runner).is_empty() {
             None
         } else {
-            let clock = control_core::node_clock!(runner, framework_clock);
+            let clock = control_core::node_clock!(runner, instance_clock);
             let tree = Arc::new(
                 RobotTree::new(config.cache_window, clock)
                     .map_err(|e| peppygen::Error::Node(e.into()))?,

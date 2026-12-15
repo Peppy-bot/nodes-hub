@@ -246,12 +246,12 @@ pub async fn follow_scene(
                 continue;
             }
         };
-        // A scene is drawn at its time on the node's clock; until that clock is ready,
+        // A scene is drawn at its time on the instance's clock; until that clock is ready,
         // the scene waits for the next read.
         let at = match peppygen::clock::now() {
             Ok(at) => at,
             Err(e) => {
-                failures.failure(format!("the node's clock: {e}"));
+                failures.failure(format!("the instance's clock: {e}"));
                 continue;
             }
         };
