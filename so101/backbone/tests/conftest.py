@@ -37,6 +37,7 @@ from control_core_py.halt import (
     halt_reason,
 )
 from peppygen.exposed_actions.limb_motion import execute_joint_path
+from peppylib.clock import PeppyClock
 
 from so101_backbone.actions import ActionLayer
 from so101_backbone.coordinator import Coordinator
@@ -163,6 +164,9 @@ class ManualClock:
         self._moved.set()
         self._moved = asyncio.Event()
         return self.now_s
+
+    # PeppyClock's bound of an awaitable, on this clock's sleep_until.
+    timeout_at = PeppyClock.timeout_at
 
 
 class RobotFramePlacer:
