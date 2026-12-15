@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use control_core::geometry::pose_arrays;
+use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::RobotTree;
 use control_core::throttle::{LOG_WINDOW, Throttle};
 use frame_tree::{MovingMessage, Publisher as TreePublisher, Stamp};
@@ -148,8 +149,9 @@ impl Publisher<OpeningBuild> {
     /// Publish one gripper's governed opening fraction and the effort cap to
     /// relay (`None` rides as the wire's 0: no preference, leaving the
     /// follower's configured ceiling in charge).
-    pub async fn send(&self, opening: f64, max_effort: Option<f64>) {
-        self.emit(|timestamp| (self.build)(timestamp, opening, max_effort.unwrap_or(0.0)))
+    pub async fn send(&self, opening: f64, max_effort: Option<PositiveFinite>) {
+        let max_effort = max_effort.map_or(0.0, PositiveFinite::get);
+        self.emit(|timestamp| (self.build)(timestamp, opening, max_effort))
             .await;
     }
 }

@@ -60,7 +60,7 @@ struct ExecuteJointPathGoal {
 /// An `execute_joint_path` goal as the path of its arms, in the order of
 /// its `arms`: each named once, every arm through as many waypoints, each
 /// waypoint finite and inside its arm's joint limits, each expected start
-/// empty or a finite position of each joint, each settle tolerance
+/// absent or a finite position of each joint, each settle tolerance
 /// positive; the duration, and the settle timeout.
 fn execute_joint_path_goal(
     d: &execute_joint_path::GoalRequestData,
@@ -89,7 +89,7 @@ fn execute_joint_path_goal(
         .collect();
     let expected_starts = arms
         .iter()
-        .map(|(arm, item)| expected_start(*arm, &item.expected_start_joint_positions))
+        .map(|(arm, item)| expected_start(*arm, item.expected_start_joint_positions.as_deref()))
         .collect::<std::result::Result<Vec<Option<JointVec>>, String>>()?;
     let tolerance = arms
         .iter()
@@ -130,18 +130,21 @@ fn waypoint_within_limits(
     take_targets(limits, q).map_err(|outside| format!("{waypoint} puts {outside}"))
 }
 
-/// The expected start of the arm `arm` off the wire: none when
-/// `joints` is empty, else a finite position of each joint, or the refusal
-/// naming the arm.
-fn expected_start(arm: ArmId, joints: &[f64]) -> std::result::Result<Option<JointVec>, String> {
-    if joints.is_empty() {
+/// The expected start of the arm `arm` off the wire: none when `joints` is
+/// absent, else a finite position of each joint, or the refusal naming the
+/// arm, the empty placeholder among them.
+fn expected_start(
+    arm: ArmId,
+    joints: Option<&[f64]>,
+) -> std::result::Result<Option<JointVec>, String> {
+    let Some(joints) = joints else {
         return Ok(None);
-    }
+    };
     let field = format!("expected_start_joint_positions of {}", LIMBS.arm_name(arm));
     let start: JointVec = joints.try_into().map_err(|_| {
         format!(
-            "{field} holds {} values, where the arm has {ARM_DOF} joints: give none, or one per \
-             joint",
+            "{field} holds {} values, where the arm has {ARM_DOF} joints: give one per joint, or \
+             leave it out for no start check",
             joints.len()
         )
     })?;
@@ -407,7 +410,7 @@ mod tests {
     use srs_model::TARGET_SLACK;
 
     use crate::robot::arm_in;
-    use crate::test_support::{V1, bundled_arm, standing_at};
+    use crate::test_support::{V1, bundled_arm, contact_gap_refusal, standing_at};
 
     /// Both arms' joints, the left arm's `left` in every joint and the right
     /// arm's `right`. From 0.05 to 0.17 rad, every joint of [`V1`] lies within
@@ -438,8 +441,7 @@ mod tests {
                     joint_positions: joints[arm],
                 })
                 .collect(),
-            expected_start_joint_positions: expected_start
-                .map_or_else(Vec::new, |joints| joints[arm].to_vec()),
+            expected_start_joint_positions: expected_start.map(|joints| joints[arm].to_vec()),
             settle_tolerances_rad: [0.03; ARM_DOF],
         }
     }
@@ -458,7 +460,7 @@ mod tests {
                 .collect(),
             duration_s: 1.0,
             settle_timeout_s: 0.5,
-            contact_gap_m: 0.0,
+            contact_gap_m: None,
         }
     }
 
@@ -503,7 +505,7 @@ mod tests {
     /// A goal of one arm moves that arm alone, and an arm with no expected
     /// start is not checked while another arm gives one.
     #[test]
-    fn a_goal_of_one_arm_moves_it_alone_and_an_empty_expected_start_checks_nothing() {
+    fn a_goal_of_one_arm_moves_it_alone_and_an_absent_expected_start_checks_nothing() {
         let request = goal(&["right_arm"], &[joints(0.10, 0.12)], None);
         let parsed = execute_joint_path_goal(&request, &limits()).expect("a goal of the right arm");
         assert_eq!(parsed.path.arms.ids(), [RIGHT]);
@@ -565,14 +567,22 @@ mod tests {
         );
 
         let mut short_start = goal(&both, &waypoints, None);
-        short_start.arms[0].expected_start_joint_positions = vec![0.1; ARM_DOF - 1];
+        short_start.arms[0].expected_start_joint_positions = Some(vec![0.1; ARM_DOF - 1]);
         assert_eq!(
             refusal(short_start),
             "expected_start_joint_positions of left_arm holds 6 values, where the arm has 7 \
-             joints: give none, or one per joint"
+             joints: give one per joint, or leave it out for no start check"
+        );
+        let mut placeholder_start = goal(&both, &waypoints, None);
+        placeholder_start.arms[1].expected_start_joint_positions = Some(Vec::new());
+        assert_eq!(
+            refusal(placeholder_start),
+            "expected_start_joint_positions of right_arm holds 0 values, where the arm has 7 \
+             joints: give one per joint, or leave it out for no start check"
         );
         let mut start_not_finite = goal(&both, &waypoints, None);
-        start_not_finite.arms[1].expected_start_joint_positions = vec![f64::INFINITY; ARM_DOF];
+        start_not_finite.arms[1].expected_start_joint_positions =
+            Some(vec![f64::INFINITY; ARM_DOF]);
         assert_eq!(
             refusal(start_not_finite),
             "expected_start_joint_positions of right_arm holds a non-finite value"
@@ -590,16 +600,15 @@ mod tests {
         let mut late = goal(&both, &waypoints, None);
         late.settle_timeout_s = -1.0;
         assert!(refusal(late).starts_with("settle_timeout_s must be"));
-        let mut negative_gap = goal(&both, &waypoints, None);
-        negative_gap.contact_gap_m = -0.005;
-        assert_eq!(
-            refusal(negative_gap),
-            "contact_gap_m must be 0 or a positive number of meters"
-        );
+        for gap in [-0.005, 0.0] {
+            let mut no_gap = goal(&both, &waypoints, None);
+            no_gap.contact_gap_m = Some(gap);
+            assert_eq!(refusal(no_gap), contact_gap_refusal(gap), "gap {gap}");
+        }
     }
 
-    /// The goal's contact gap is the gap of every arm of its path, and a gap
-    /// of 0 asks for no contact check.
+    /// The goal's contact gap is the gap of every arm of its path, and an
+    /// absent gap asks for no contact check.
     #[test]
     fn the_contact_gap_of_a_goal_is_parsed_off_its_one_field() {
         let both = ["left_arm", "right_arm"];
@@ -608,7 +617,7 @@ mod tests {
             execute_joint_path_goal(request, &limits()).expect("a goal within the limits")
         };
         assert_eq!(parsed(&request).contact, ContactGap::NONE);
-        request.contact_gap_m = 0.005;
+        request.contact_gap_m = Some(0.005);
         let gap = PositiveFinite::parse(0.005).expect("a positive gap");
         assert_eq!(parsed(&request).contact, ContactGap::of(gap));
     }

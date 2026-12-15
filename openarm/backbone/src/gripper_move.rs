@@ -13,6 +13,7 @@
 use std::time::{Duration, Instant};
 
 use control_core::move_slot::{MoveSlot, SlotRelease};
+use control_core::positive_finite::PositiveFinite;
 use peppygen::exposed_actions::limb_motion::move_gripper;
 use robot_description::ArmId;
 use tokio::sync::mpsc;
@@ -43,10 +44,9 @@ const CLOSE_TRAVEL_TIMEOUT: Duration = Duration::from_secs(8);
 /// The effort cap a gripper goal relays to the follower.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EffortCap {
-    /// The cap the goal names, validated non-negative, or `None` when the
-    /// goal carried no preference, which leaves the follower's configured
-    /// ceiling in charge.
-    Named(Option<f64>),
+    /// The cap the goal names, or `None` when the goal gives none, which
+    /// leaves the follower's configured ceiling in charge.
+    Named(Option<PositiveFinite>),
     /// The cap of the last setpoint the gripper got, from a move or from a
     /// leader: the goal changes the opening and keeps the effort, so a grasp
     /// keeps the effort its caller gave it.
@@ -56,7 +56,7 @@ pub enum EffortCap {
 impl EffortCap {
     /// The cap to relay, `kept` being the cap of the last setpoint the
     /// gripper got.
-    pub fn relayed(self, kept: Option<f64>) -> Option<f64> {
+    pub fn relayed(self, kept: Option<PositiveFinite>) -> Option<PositiveFinite> {
         match self {
             Self::Named(cap) => cap,
             Self::Kept => kept,
@@ -1007,9 +1007,10 @@ mod tests {
 
     #[test]
     fn a_kept_effort_cap_relays_the_cap_of_the_last_setpoint() {
-        for kept in [None, Some(0.4)] {
+        let cap = |effort| Some(PositiveFinite::parse(effort).expect("a positive cap"));
+        for kept in [None, cap(0.4)] {
             assert_eq!(EffortCap::Kept.relayed(kept), kept);
-            assert_eq!(EffortCap::Named(Some(1.5)).relayed(kept), Some(1.5));
+            assert_eq!(EffortCap::Named(cap(1.5)).relayed(kept), cap(1.5));
             assert_eq!(EffortCap::Named(None).relayed(kept), None);
         }
     }
@@ -1419,7 +1420,7 @@ mod tests {
         let request = move_gripper::GoalRequestData {
             gripper_name: "left_gripper".to_string(),
             opening: MOVE_TARGET,
-            max_effort: 0.0,
+            max_effort: None,
             settle_timeout_s: MOVE_TIMEOUT.as_secs_f64(),
         };
         let handle = fixture::send_goal(
