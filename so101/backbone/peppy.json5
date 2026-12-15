@@ -280,12 +280,11 @@
       // the stop's callers. Above 0.
       stop_answer_timeout_s: "f64",
       // How long (s) the backbone drives a limb on the last state its
-      // follower reported: once the arm's or the gripper's state is older,
-      // that limb gets no setpoint and its move fails with
-      // resource_unavailable. From one control period (1 / control_rate_hz)
-      // to 0.5 s; the node stops at its start on any other. Raise it for a
-      // follower that reports less often than every 0.1 s, as over a slow
-      // link.
+      // follower reported: once that state is older, the limb gets no
+      // setpoint and its move fails with resource_unavailable. From one
+      // control period (1 / control_rate_hz) to 0.5 s; the node stops at its
+      // start on any other. Raise it for a follower that reports less often
+      // than every 0.1 s, as over a slow link.
       follower_stale_timeout_s: "f64",
     },
   },
