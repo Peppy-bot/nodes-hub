@@ -8,8 +8,10 @@ import inspect
 import math
 import re
 import time
+from types import SimpleNamespace
 
 import peppygen
+import peppygen.clock
 import pytest
 import robot_description_py
 from conftest import (
@@ -26,8 +28,10 @@ from conftest import (
     START_TOLERANCE_RAD,
     STOP_ANSWER_TIMEOUT_S,
     TREE_TOLERANCE,
+    ManualClock,
     assert_rectangle_inside_reach,
     joint_path_goal,
+    make_layer,
     path_result_joints,
     place_in_robot_frame,
 )
@@ -2444,6 +2448,51 @@ def steps_reached(ticks: int, control_rate_hz: int) -> int:
     """How many steps of a loop at `control_rate_hz` the clock reaches in
     `ticks` ticks after its first."""
     return ticks * control_rate_hz // TICKS_PER_S
+
+
+class PacedSteps:
+    """Steps on `clock` by the wall pacer's rule: deadlines one period apart;
+    a deadline that has passed when the loop asks gives the step at once,
+    at the time of asking and as late as the deadline passed, and the
+    deadlines start again from then."""
+
+    def __init__(self, clock: ManualClock, period_s: float) -> None:
+        self._clock = clock
+        self._period_s = period_s
+        self._last_s = clock.monotonic()
+
+    async def next_step(self) -> peppygen.clock.Step:
+        deadline_s = self._last_s + self._period_s
+        now_s = self._clock.monotonic()
+        if deadline_s < now_s:
+            self._last_s = now_s
+            return peppygen.clock.Step(now_s, now_s - deadline_s)
+        await self._clock.sleep_until(deadline_s)
+        self._last_s = deadline_s
+        return peppygen.clock.Step(deadline_s, 0.0)
+
+
+async def test_a_step_whose_body_overruns_the_next_steps_time_gets_that_step_late_and_now():
+    # The body of the first step suspends on a publish, and runs on 0.035 s
+    # past its time, 0.025 s past the second step's: the loop asks for the
+    # second step once the body has run, and takes it at once, late.
+    clock = ManualClock()
+    _coordinator, layer = make_layer()
+    running = SimpleNamespace(cancelled=lambda: asyncio.Event().wait())
+    async with contextlib.aclosing(
+        backbone._steps_taking_stops(PacedSteps(clock, 0.01), layer, running)
+    ) as taken:
+        first = asyncio.ensure_future(anext(taken))
+        for _ in range(10):
+            await asyncio.sleep(0)
+        clock.advance(0.01)
+        step = await first
+        assert (step.at, step.late) == (0.01, 0.0)
+        await asyncio.sleep(0)
+        overran_to_s = clock.advance(0.035)
+        second = await asyncio.wait_for(anext(taken), TIMEOUT_S)
+        assert second.at == overran_to_s
+        assert second.late == pytest.approx(0.025)
 
 
 async def test_follower_states_one_tick_apart_stay_fresh_and_a_move_runs():

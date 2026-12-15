@@ -11,6 +11,7 @@ clock's first time on."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import time
 from collections.abc import AsyncIterator
@@ -108,26 +109,30 @@ async def _steps_taking_stops(
     """Each step of `steps` until the token cancels. The robot stops handed
     to the loop are taken as each arrives, while no step is due, and ahead of
     each step, so the limbs' setpoints of a step are the ones the stops
-    leave; the step waited for stays pending across a stop's wake. A stop
-    that raises answers its own caller."""
-    next_step = asyncio.ensure_future(steps.next_step())
+    leave; the step waited for stays pending across a stop's wake. The next
+    step is asked for once the body of the step before it has run, so a body
+    that runs past the next step's time gets that step late."""
+    next_step = None
     stop = asyncio.ensure_future(layer.stops_handed())
     cancelled = asyncio.ensure_future(token.cancelled())
     try:
         while True:
+            if next_step is None:
+                next_step = asyncio.ensure_future(steps.next_step())
             await asyncio.wait([next_step, stop, cancelled], return_when=asyncio.FIRST_COMPLETED)
             if cancelled.done():
                 return
+            # A stop that raises answers its own caller.
             layer.take_stops()
             if stop.done():
                 stop = asyncio.ensure_future(layer.stops_handed())
             if next_step.done():
-                step = next_step.result()
-                next_step = asyncio.ensure_future(steps.next_step())
+                step, next_step = next_step.result(), None
                 yield step
     finally:
         for waiting in (next_step, stop, cancelled):
-            waiting.cancel()
+            if waiting is not None:
+                waiting.cancel()
 
 
 async def _run_control(
@@ -172,53 +177,56 @@ async def _run_control(
         failing.clear()
         report(True, command)
 
-    async for step in _steps_taking_stops(clock.steps(period_s), layer, token):
-        if step.late > 0.0:
-            late.trip(f"control loop: a step came {step.late * 1e3:.1f} ms past its time")
-        else:
-            late.clear()
-        went_back = clock.steps_back()
-        if went_back != steps_back:
-            steps_back = went_back
-            runtime.log(f"every move in flight ends: {CLOCK_WENT_BACK.message}")
-            coordinator.fail_moves(CLOCK_WENT_BACK)
-        now = step.at
-        # Guarded per limb: the motion authority's loop must survive anything
-        # one limb's tick computation (IK included) throws, holding that limb
-        # via silence while the other keeps streaming.
-        arm_target = gripper_target = None
-        try:
-            arm_target = coordinator.arm_tick(now)
-            arm_computing.clear()
-        except Exception as e:
-            arm_computing.trip(f"arm tick failed: {e!r}")
-        try:
-            gripper_target = coordinator.gripper_tick(now)
-            gripper_computing.clear()
-        except Exception as e:
-            gripper_computing.trip(f"gripper tick failed: {e!r}")
-        if arm_target is not None:
-            await publish_setpoint(
-                arm_pub,
-                arm_failing,
-                coordinator.arm_published,
-                arm_target,
-                lambda command: follower_joint_setpoints.build_message(
-                    stamped(coordinator.arm_tick_stamp_s), list(command), [], []
-                ),
-                "arm setpoint",
-            )
-        if gripper_target is not None:
-            await publish_setpoint(
-                gripper_pub,
-                gripper_failing,
-                coordinator.gripper_published,
-                gripper_target,
-                lambda command: follower_gripper_setpoints.build_message(
-                    stamped(coordinator.gripper_tick_stamp_s), command, 0.0
-                ),
-                "gripper setpoint",
-            )
+    async with contextlib.aclosing(
+        _steps_taking_stops(clock.steps(period_s), layer, token)
+    ) as taken:
+        async for step in taken:
+            if step.late > 0.0:
+                late.trip(f"control loop: a step came {step.late * 1e3:.1f} ms past its time")
+            else:
+                late.clear()
+            went_back = clock.steps_back()
+            if went_back != steps_back:
+                steps_back = went_back
+                runtime.log(f"every move in flight ends: {CLOCK_WENT_BACK.message}")
+                coordinator.fail_moves(CLOCK_WENT_BACK)
+            now = step.at
+            # Guarded per limb: the motion authority's loop must survive anything
+            # one limb's tick computation (IK included) throws, holding that limb
+            # via silence while the other keeps streaming.
+            arm_target = gripper_target = None
+            try:
+                arm_target = coordinator.arm_tick(now)
+                arm_computing.clear()
+            except Exception as e:
+                arm_computing.trip(f"arm tick failed: {e!r}")
+            try:
+                gripper_target = coordinator.gripper_tick(now)
+                gripper_computing.clear()
+            except Exception as e:
+                gripper_computing.trip(f"gripper tick failed: {e!r}")
+            if arm_target is not None:
+                await publish_setpoint(
+                    arm_pub,
+                    arm_failing,
+                    coordinator.arm_published,
+                    arm_target,
+                    lambda command: follower_joint_setpoints.build_message(
+                        stamped(coordinator.arm_tick_stamp_s), list(command), [], []
+                    ),
+                    "arm setpoint",
+                )
+            if gripper_target is not None:
+                await publish_setpoint(
+                    gripper_pub,
+                    gripper_failing,
+                    coordinator.gripper_published,
+                    gripper_target,
+                    lambda command: follower_gripper_setpoints.build_message(
+                        stamped(coordinator.gripper_tick_stamp_s), command, 0.0
+                    ),
+                    "gripper setpoint",
+                )
 
 
 async def _consume(
