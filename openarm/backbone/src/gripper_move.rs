@@ -17,7 +17,6 @@ use peppygen::exposed_actions::limb_motion::move_gripper;
 use robot_description::ArmId;
 use tracing::{error, warn};
 
-use crate::action_time::WallStart;
 use crate::failure::{Failure, FailureKind, clock_went_back_failure, stale_failure};
 use crate::fleet::{HoldReader, take_goal};
 use crate::goal_queue::{Cancellable, Cancelled, GoalQueue};
@@ -259,7 +258,9 @@ async fn fail_gripper_goal(ctx: &move_gripper::GoalContext, failure: Failure) {
 /// then; the slot release frees the slot on any exit.
 pub struct GripperMove {
     motion: GripperMotion,
-    started: WallStart,
+    /// When the motion started, on the machine's clock: `action_time` counts
+    /// from here.
+    started: tokio::time::Instant,
     effort: EffortCap,
     reply: GripperReply,
     /// The count of the changes of robot_stop's fleet hold made before the
@@ -552,7 +553,7 @@ pub async fn service_gripper_move(
                         travel_timeout: goal.travel_timeout,
                         ..GripperMotion::new(goal.opening, goal.settle_timeout, now)
                     },
-                    started: WallStart::now(),
+                    started: tokio::time::Instant::now(),
                     effort: goal.effort,
                     reply: goal.reply,
                     taken: made,
@@ -591,7 +592,7 @@ pub async fn end_gripper_move(m: GripperMove, terminal: GripperTerminal, measure
         ..
     } = m;
     reply
-        .finish(terminal, measured_frac, started.action_time())
+        .finish(terminal, measured_frac, started.elapsed().as_secs_f64())
         .await;
 }
 

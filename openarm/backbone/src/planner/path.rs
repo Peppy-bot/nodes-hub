@@ -43,7 +43,6 @@ use super::{
     ANOTHER_MOVE_IN_FLIGHT, Advance, Measurement, Mode, Origin, Outcome, Planner, Unmeasured,
     planned_end,
 };
-use crate::action_time::WallStart;
 use crate::arm_order::ArmOrder;
 use crate::failure::{Failure, FailureKind, PathFailure, stale_failure};
 use crate::goal_queue::{Cancellable, Cancelled};
@@ -399,11 +398,11 @@ enum ShareStage {
     /// Following the trajectory through both arms' joints, of which the arm
     /// follows its own joints, on the path's clock: the clock plays on by the
     /// share of each step the governor allows, and the path is played to its
-    /// end once the clock is. `started` is when the path started on the wall
-    /// clock.
+    /// end once the clock is. `started` is when the path started on the
+    /// machine's clock, which `action_time` counts from.
     Following {
         traj: JointTrajectory<DUAL_DOF>,
-        started: WallStart,
+        started: tokio::time::Instant,
     },
 }
 
@@ -463,7 +462,7 @@ impl PathShare {
     pub(super) fn end(self, planner: &Planner, outcome: Outcome, measured: Measurement) {
         let elapsed_s = match &self.stage {
             ShareStage::Awaiting { .. } => 0.0,
-            ShareStage::Following { started, .. } => started.action_time(),
+            ShareStage::Following { started, .. } => started.elapsed().as_secs_f64(),
         };
         let outcome =
             outcome.map_failure(|failure| self.reply.share_failed(failure, planner.arm, self.arms));
@@ -684,7 +683,7 @@ impl Planner {
         if let Mode::PathShare(m) = &mut self.mode {
             m.stage = ShareStage::Following {
                 traj: traj.clone(),
-                started: WallStart::now(),
+                started: tokio::time::Instant::now(),
             };
         }
         self.setpoint = start;

@@ -40,7 +40,6 @@ use srs_model::{Arm, JointVec, Limit, plan_line};
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
-use crate::action_time::WallStart;
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
 use crate::fleet::{HoldReader, take_goal};
 use crate::goal_queue::{Cancellable, Cancelled, GoalQueue};
@@ -422,14 +421,18 @@ enum Mode {
 
 struct JointMove {
     traj: JointTrajectory<ARM_DOF>,
-    started: WallStart,
+    /// When the motion started, on the machine's clock: `action_time` counts
+    /// from here.
+    started: tokio::time::Instant,
     reply: JointReply,
     _move_slot: SlotRelease,
 }
 
 struct CartesianMove {
     traj: JointTrajectory<ARM_DOF>,
-    started: WallStart,
+    /// When the motion started, on the machine's clock: `action_time` counts
+    /// from here.
+    started: tokio::time::Instant,
     ctx: Box<move_arm::GoalContext>,
     /// The commanded pose the settle judges the measured grasp point against.
     target: Isometry3<f64>,
@@ -844,12 +847,12 @@ impl Planner {
                 ..
             }) => {
                 reply
-                    .finish(self, outcome, measured, started.action_time())
+                    .finish(self, outcome, measured, started.elapsed().as_secs_f64())
                     .await;
                 true
             }
             Mode::CartesianMove(m) => {
-                self.finish_cartesian(&m.ctx, outcome, measured, m.started.action_time())
+                self.finish_cartesian(&m.ctx, outcome, measured, m.started.elapsed().as_secs_f64())
                     .await;
                 true
             }
@@ -1005,7 +1008,7 @@ impl Planner {
         };
         let end = self.end_move(&outcome, q_des, Some(measured_q));
         reply
-            .finish(self, outcome, Ok(measured), started.action_time())
+            .finish(self, outcome, Ok(measured), started.elapsed().as_secs_f64())
             .await;
         end
     }
@@ -1048,8 +1051,13 @@ impl Planner {
             };
         };
         let end = self.end_move(&outcome, q_des, Some(measured_q));
-        self.finish_cartesian(&m.ctx, outcome, Ok(measured), m.started.action_time())
-            .await;
+        self.finish_cartesian(
+            &m.ctx,
+            outcome,
+            Ok(measured),
+            m.started.elapsed().as_secs_f64(),
+        )
+        .await;
         end
     }
 
@@ -1120,7 +1128,7 @@ impl Planner {
                 info!("{}: joint move start", LIMBS.arm_name(self.arm));
                 Mode::JointMove(JointMove {
                     traj,
-                    started: WallStart::now(),
+                    started: tokio::time::Instant::now(),
                     reply,
                     _move_slot: move_slot,
                 })
@@ -1174,7 +1182,7 @@ impl Planner {
         );
         Mode::CartesianMove(CartesianMove {
             traj,
-            started: WallStart::now(),
+            started: tokio::time::Instant::now(),
             ctx,
             target,
             settle,
