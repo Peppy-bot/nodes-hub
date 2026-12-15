@@ -2196,7 +2196,7 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
     let idle = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "nothing to stop".to_string(),
+            reason: Some("nothing to stop".to_string()),
         },
         DEADLINE,
     )
@@ -2252,7 +2252,7 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -2286,6 +2286,60 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
     harness.shutdown().await
 }
 
+/// A stop request that gives no reason, and one whose reason is empty, both
+/// run: each ends the arm move in flight with the reason `stopped`, and each
+/// is announced on `stops` with an empty reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_with_no_reason_or_an_empty_one_runs_and_is_announced_with_an_empty_reason()
+-> peppygen::Result<()> {
+    use peppygen::fixtures::exposed_services::robot_stop::stop;
+
+    let (mut harness, LeftFollowers { arm, .. }) = start_with_left_followers(0.0).await?;
+    for reason in [None, Some(String::new())] {
+        let mut moving = arm.clone();
+        let stood = *moving.borrow();
+        let arm_goal = move_arm_joints::send_goal(
+            &harness,
+            &move_arm_joints::GoalRequestData {
+                arm_name: "left_arm".to_string(),
+                joint_positions: [0.0, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0],
+                duration_s: 30.0,
+                settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
+                settle_timeout_s: SETTLE_TIMEOUT_S,
+                contact_gap_m: None,
+            },
+            peppygen::DEFAULT_FEEDBACK_BOUND,
+            DEADLINE,
+        )
+        .await?;
+        assert!(arm_goal.accepted, "goal refused: {:?}", arm_goal.refusal);
+        tokio::time::timeout(
+            DEADLINE,
+            moving.wait_for(|q| distance_between(q, &stood) > 0.01),
+        )
+        .await
+        .expect("the arm never started moving")
+        .expect("follower watch open");
+        let answer = stop::poll(
+            &harness,
+            &stop::RequestData {
+                reason: reason.clone(),
+            },
+            DEADLINE,
+        )
+        .await?;
+        assert_eq!(answer.stopped, ["left_arm"], "reason {reason:?}");
+        assert_announced(&mut harness, "").await?;
+        match arm_goal.get_result(DEADLINE).await?.outcome {
+            move_arm_joints::ResultOutcome::Cancelled { reason: cancel, .. } => {
+                assert_eq!(cancel, "stopped", "reason {reason:?}");
+            }
+            other => panic!("the stopped arm move did not end cancelled: {other:?}"),
+        }
+    }
+    harness.shutdown().await
+}
+
 /// The next announcement on robot_stop's `stops`: the stop of `reason`,
 /// sent by the instance of the harness.
 async fn assert_announced(harness: &mut Harness, reason: &str) -> peppygen::Result<()> {
@@ -2294,8 +2348,14 @@ async fn assert_announced(harness: &mut Harness, reason: &str) -> peppygen::Resu
         .expect("the stop was not announced")?
         .expect("stops subscription open");
     assert_eq!(announced.reason, reason);
-    assert_eq!(announced.sender_core_node, peppygen::fixtures::harness::FIXTURE_CORE_NODE);
-    assert_eq!(announced.sender_instance, peppygen::fixtures::harness::FIXTURE_INSTANCE_ID);
+    assert_eq!(
+        announced.sender_core_node,
+        peppygen::fixtures::harness::FIXTURE_CORE_NODE
+    );
+    assert_eq!(
+        announced.sender_instance,
+        peppygen::fixtures::harness::FIXTURE_INSTANCE_ID
+    );
     Ok(())
 }
 
@@ -2316,7 +2376,7 @@ async fn a_stop_leaves_a_settled_gripper_closed() -> peppygen::Result<()> {
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -3033,7 +3093,7 @@ async fn a_stopped_posture_reports_where_the_arms_stopped() -> peppygen::Result<
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -3355,7 +3415,7 @@ async fn a_stop_during_the_close_of_move_to_home_ends_it_before_the_arms_move()
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -4928,7 +4988,7 @@ async fn a_joint_path_ends_on_a_cancel_or_a_stop_and_takes_the_duration_asked()
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )

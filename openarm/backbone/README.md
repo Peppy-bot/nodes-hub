@@ -544,8 +544,9 @@ fails with `attempt_failed`.
 ### Services of robot_stop and limb_motion
 
 `stop` of `robot_stop`, the robot stop the robot's MCP endpoint calls as
-`robot.stop`, is announced on robot_stop's `stops` with its reason and the
-instance that sent it as the node takes it, before the coordinator carries it
+`robot.stop`, is announced on robot_stop's `stops` with its reason, empty for
+a request that gives none, and the instance that sent it as the node takes it,
+before the coordinator carries it
 out, also when it ends nothing; an announcement that fails is logged and the
 stop runs all the same. It ends every planned move in flight, whoever started
 it: the arm moves through their planners, the gripper moves through their
@@ -556,7 +557,8 @@ coordinator has not taken when the stop comes ends when the coordinator takes
 it: the stop marks the move slot of the limb. This ends a goal on its way from
 its action to the coordinator, and a `move_to_home` goal between the end of
 its close and the moves of its arms. Each goal ends cancelled for the reason
-`stopped: <reason>` (`stopped` for an empty reason), a posture goal too. Each
+`stopped: <reason>` (`stopped` for a request with no reason or an empty one), a
+posture goal too. Each
 arm whose move the stop ends holds where it stands, as after a cancel: its
 command moves to the joints it measures on the stop's tick. An arm with no
 fresh measurement, and an arm whose joint path had not started to play, keeps
