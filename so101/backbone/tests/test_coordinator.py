@@ -9,6 +9,7 @@ from conftest import (
     WIDE_LIMITS,
     WIDE_REACH,
     FakeKinematics,
+    RestartingClock,
     gripper_step,
     make_config,
     make_coordinator,
@@ -723,20 +724,6 @@ async def test_a_stop_cuts_every_installed_plan_with_its_message_and_names_the_l
     assert c.gripper_tick(stopped_at + PERIOD_S) is None
     # The goals release the slots, as after a cancel; the stop does not.
     assert c.arm_busy
-
-
-class RestartingClock(ManualClock):
-    """The clock of a simulation that `restart` starts over."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._restarts = 0
-
-    def restart(self) -> None:
-        self._restarts += 1
-
-    def steps_back(self) -> int:
-        return self._restarts
 
 
 def test_a_clock_that_went_back_fails_every_move_and_holds_the_arm_where_it_stands(

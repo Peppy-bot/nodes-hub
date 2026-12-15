@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
@@ -254,6 +255,28 @@ def follow(layer: ActionLayer, event: FeedEvent) -> None:
     let the layer act on the edge of the hold it crosses, as the follow of the
     node does."""
     layer.act_on(_GATES[layer].follow(event))
+
+
+class RestartingClock(ManualClock):
+    """The clock of a simulation that `restart` starts over, which no other
+    tick moves."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._restarts = 0
+        self._restarted = asyncio.Event()
+
+    def restart(self) -> None:
+        self._restarts += 1
+        self._restarted.set()
+
+    def steps_back(self) -> int:
+        return self._restarts
+
+    async def next_tick(self) -> int:
+        await self._restarted.wait()
+        self._restarted.clear()
+        return self.now_ns()
 
 
 def make_layer(

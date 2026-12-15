@@ -104,33 +104,51 @@ def _limb_names(_request) -> get_limb_names.Response:
 
 
 async def _steps_taking_stops(
-    steps: peppygen.clock.Steps, layer: ActionLayer, token: CancellationToken
+    clock: peppygen.clock.PeppyClock,
+    period_s: float,
+    coordinator: Coordinator,
+    layer: ActionLayer,
+    token: CancellationToken,
 ) -> AsyncIterator[peppygen.clock.Step]:
-    """Each step of `steps` until the token cancels. The robot stops handed
-    to the loop are taken as each arrives, while no step is due, and ahead of
-    each step, so the limbs' setpoints of a step are the ones the stops
-    leave; the step waited for stays pending across a stop's wake. The next
-    step is asked for once the body of the step before it has run, so a body
-    that runs past the next step's time gets that step late."""
+    """Each step of `clock`, one every `period_s`, until the token cancels.
+    Each wake takes the robot stops handed to the loop, then starts the limbs
+    over when the clock went back (Coordinator.start_over): as each arrives,
+    while no step is due, and ahead of each step, so the limbs' setpoints of a
+    step are the ones they leave. The step waited for stays pending across
+    such a wake. The next step is asked for once the body of the step before
+    it has run, so a body that runs past the next step's time gets that step
+    late."""
+    steps = clock.steps(period_s)
+    steps_back = clock.steps_back()
     next_step = None
+    tick = asyncio.ensure_future(clock.next_tick())
     stop = asyncio.ensure_future(layer.stops_handed())
     cancelled = asyncio.ensure_future(token.cancelled())
     try:
         while True:
             if next_step is None:
                 next_step = asyncio.ensure_future(steps.next_step())
-            await asyncio.wait([next_step, stop, cancelled], return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                [next_step, tick, stop, cancelled], return_when=asyncio.FIRST_COMPLETED
+            )
             if cancelled.done():
                 return
             # A stop that raises answers its own caller.
             layer.take_stops()
             if stop.done():
                 stop = asyncio.ensure_future(layer.stops_handed())
+            if tick.done():
+                tick = asyncio.ensure_future(clock.next_tick())
+            went_back = clock.steps_back()
+            if went_back != steps_back:
+                steps_back = went_back
+                runtime.log(f"every move in flight ends: {CLOCK_WENT_BACK.message}")
+                coordinator.start_over()
             if next_step.done():
                 step, next_step = next_step.result(), None
                 yield step
     finally:
-        for waiting in (next_step, stop, cancelled):
+        for waiting in (next_step, tick, stop, cancelled):
             if waiting is not None:
                 waiting.cancel()
 
@@ -145,15 +163,13 @@ async def _run_control(
 ):
     """The control loop: one step every `period_s` of the clock's monotonic
     reading, each ticking both limbs at the step's time and publishing what
-    they command. A step that finds the clock went back starts the limbs over
-    first (Coordinator.start_over)."""
+    they command."""
     arm_pub = await follower_joint_setpoints.declare_publisher(node_runner)
     gripper_pub = await follower_gripper_setpoints.declare_publisher(node_runner)
     arm_computing = runtime.Latch()
     gripper_computing = runtime.Latch()
     arm_failing = runtime.Latch()
     gripper_failing = runtime.Latch()
-    steps_back = clock.steps_back()
 
     def stamped(stamp: float | None) -> float:
         """Streamed samples keep the leader's capture stamp so the wire never
@@ -177,14 +193,9 @@ async def _run_control(
         report(True, command)
 
     async with contextlib.aclosing(
-        _steps_taking_stops(clock.steps(period_s), layer, token)
+        _steps_taking_stops(clock, period_s, coordinator, layer, token)
     ) as taken:
         async for step in taken:
-            went_back = clock.steps_back()
-            if went_back != steps_back:
-                steps_back = went_back
-                runtime.log(f"every move in flight ends: {CLOCK_WENT_BACK.message}")
-                coordinator.start_over()
             now = step.at
             # Guarded per limb: the motion authority's loop must survive anything
             # one limb's tick computation (IK included) throws, holding that limb

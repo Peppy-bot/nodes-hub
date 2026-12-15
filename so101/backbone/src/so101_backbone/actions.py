@@ -1277,8 +1277,8 @@ class ActionLayer:
         them, in the order they came, as stop_moves does, and answer each one
         whose caller still waits: with the limbs it stopped, or with Refusal
         `attempt_failed` naming the error of a stop that raised, the stops
-        after it running on. The control loop calls it at each of its wakes,
-        a stop's and a step's."""
+        after it running on. The control loop calls it at each of its
+        wakes."""
         self._stop_handed.clear()
         stops, self._stops = self._stops, []
         for reason, answer in stops:

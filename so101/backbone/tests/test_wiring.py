@@ -29,6 +29,7 @@ from conftest import (
     START_TOLERANCE_RAD,
     STOP_ANSWER_TIMEOUT_S,
     TREE_TOLERANCE,
+    RestartingClock,
     assert_rectangle_inside_reach,
     joint_path_goal,
     make_layer,
@@ -2487,14 +2488,15 @@ async def test_a_step_whose_body_overruns_the_next_steps_time_gets_that_step_lat
     # for the second step once the body has run, and takes it at once, late.
     machine_time = ManualClock()
     monkeypatch.setattr(peppylib.clock, "time", machine_time)
-    _coordinator, layer = make_layer()
+    coordinator, layer = make_layer()
     running = SimpleNamespace(cancelled=lambda: asyncio.Event().wait())
-    steps = peppygen.clock.PeppyClock.wall().steps(0.01)
+    clock = peppygen.clock.PeppyClock.wall()
     async with contextlib.aclosing(
-        backbone._steps_taking_stops(steps, layer, running)
+        backbone._steps_taking_stops(clock, 0.01, coordinator, layer, running)
     ) as taken:
+        waiting = asyncio.create_task(anext(taken))
         await machine_time.advance(0.01)
-        first = await asyncio.wait_for(anext(taken), TIMEOUT_S)
+        first = await asyncio.wait_for(waiting, TIMEOUT_S)
         assert (first.at, first.late) == (0.01, 0.0)
         await asyncio.sleep(0)
         overran_to_s = await machine_time.advance(0.035)
@@ -2667,8 +2669,8 @@ async def test_a_stop_is_answered_while_the_clock_stands_still():
 
 async def test_a_clock_that_steps_back_ends_the_move_in_flight():
     # An object holds the arm at MEASURED. The simulation restarts during
-    # the move: its clock steps back, the step after it fails the move, and
-    # the arm is commanded the joints it measures since.
+    # the move: its clock steps back, which fails the move, and the arm is
+    # commanded the joints it measures since.
     async with (
         started(at_the_launchers_rate(), clock="consumer") as h,
         simulating(h) as simulation,
@@ -2697,6 +2699,75 @@ async def test_a_clock_that_steps_back_ends_the_move_in_flight():
 # A restart of the simulation, in ticks of its clock: 10 s back, so each stamp
 # after it lies before SIMULATION_START_NS.
 RESTART_TICKS = -10 * TICKS_PER_S
+
+
+async def test_a_clock_that_steps_back_and_stands_there_ends_the_moves_in_flight():
+    # The simulation restarts during a move of each limb, with the arm at
+    # PUSHED and the jaws wide open, and stands at its start.
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        commands = (
+            h.mocks.pairings.arm.joint_setpoints,
+            h.mocks.pairings.gripper.gripper_setpoints,
+        )
+
+        async def accepted_moves():
+            arm = await move_arm_joints_fx.send_goal(
+                h, joints_goal_data(LED, duration_s=1.0), TIMEOUT_S
+            )
+            gripper = await move_gripper_fx.send_goal(h, gripper_goal_data(0.5), TIMEOUT_S)
+            assert arm.accepted and gripper.accepted
+            return (move_arm_joints_fx, arm), (move_gripper_fx, gripper)
+
+        moves = await accepted_moves()
+        for setpoints in commands:
+            await simulation.run_until(setpoints.next())
+        # Each step that the ticks reached has run once both limbs' commands
+        # of the newest tick are out.
+        for setpoints in commands:
+            while (
+                await asyncio.wait_for(setpoints.next(), TIMEOUT_S)
+            ).timestamp != pytest.approx(simulation.now_s, abs=1e-6):
+                pass
+
+        await simulation.tick(RESTART_TICKS)
+        for action, goal in moves:
+            result = await goal.get_result(TIMEOUT_S)
+            assert result.status == action.ResultStatus.FAILED
+            assert (result.failure.kind, result.failure.message) == (
+                action.FailureKind.RESOURCE_UNAVAILABLE,
+                CLOCK_WENT_BACK.message,
+            )
+
+        simulation.positions, simulation.opening = PUSHED, 1.0
+        await simulation.report()
+        await accepted_moves()
+        arm, gripper = [await simulation.run_until(setpoints.next()) for setpoints in commands]
+        assert arm.positions == pytest.approx(PUSHED, abs=0.01)
+        # The gripper's moves open it to 0.5 before the restart, and close it
+        # to 0.5 since.
+        assert gripper.opening > 0.5
+
+
+async def test_a_stop_handed_as_the_clock_steps_back_ends_the_move_as_a_stop():
+    clock = RestartingClock()
+    coordinator, layer = make_layer(clock=clock)
+    coordinator.measured_gripper.set(1.0)
+    assert coordinator.try_claim_gripper()
+    move = coordinator.adopt_gripper_plan(0.5, settle_timeout_s=2.0, chase_base=1.0)
+    running = SimpleNamespace(cancelled=lambda: asyncio.Event().wait())
+    loop = asyncio.create_task(
+        anext(backbone._steps_taking_stops(clock, 0.01, coordinator, layer, running))
+    )
+    await asyncio.sleep(0)
+    stopping = asyncio.create_task(layer.request_stop("the operator asked"))
+    await asyncio.sleep(0)
+    clock.restart()
+    assert await asyncio.wait_for(stopping, TIMEOUT_S) == ["gripper"]
+    assert (move.stopped, move.failed) == ("stopped: the operator asked", None)
+    loop.cancel()
 
 
 async def test_a_streamed_arm_starts_over_where_it_measures_once_the_clock_steps_back():
