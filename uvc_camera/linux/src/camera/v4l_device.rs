@@ -56,6 +56,8 @@ struct Negotiated {
     encoding: ColorEncoding,
     width: u32,
     height: u32,
+    /// What [`CameraDevice::throttle_period`] gives for the accepted interval.
+    throttle_period: Option<Duration>,
 }
 
 /// What the stream actually publishes, as negotiated with the driver at open.
@@ -215,6 +217,7 @@ impl CameraDevice {
             encoding,
             width: actual.width,
             height: actual.height,
+            throttle_period: throttle_period(frame_rate, interval.numerator, interval.denominator),
         });
         self.description = Some(StreamDescription {
             width: actual.width,
@@ -229,6 +232,12 @@ impl CameraDevice {
     /// The negotiated stream geometry and rate; `None` until opened.
     pub fn stream_description(&self) -> Option<StreamDescription> {
         self.description.clone()
+    }
+
+    /// The period the capture loop paces itself at, for a driver that outruns
+    /// the requested rate; `None` when the wait for each frame paces the loop.
+    pub fn throttle_period(&self) -> Option<Duration> {
+        self.negotiated.as_ref()?.throttle_period
     }
 
     /// A shareable handle for applying controls; `None` until opened.
@@ -290,6 +299,16 @@ fn effective_publish_fps(configured_fps: u8, numerator: u32, denominator: u32) -
     configured_fps
         .min(u8::try_from(driver_fps).unwrap_or(u8::MAX))
         .max(1)
+}
+
+/// The requested frame period, when the driver-accepted frame interval
+/// (`numerator/denominator` seconds per frame) is at least one whole frame per
+/// second faster than `requested_fps`. A readback with a zero term names no
+/// driver rate, and the requested one holds.
+fn throttle_period(requested_fps: u32, numerator: u32, denominator: u32) -> Option<Duration> {
+    let unknown = numerator == 0 || denominator == 0;
+    (unknown || denominator / numerator > requested_fps)
+        .then(|| Duration::from_secs(1) / requested_fps)
 }
 
 /// Turn an open failure into something actionable, diagnosing the common
@@ -496,6 +515,23 @@ mod tests {
         // Normal negotiation: capped by the slower of the two sides.
         assert_eq!(effective_publish_fps(15, 1, 30), 15);
         assert_eq!(effective_publish_fps(60, 1, 30), 30);
+    }
+
+    #[test]
+    fn only_a_driver_faster_than_the_requested_rate_throttles_the_loop() {
+        // The driver's rate is the requested one, or just below or above it.
+        assert_eq!(throttle_period(30, 1, 30), None);
+        assert_eq!(throttle_period(30, 1_001, 30_000), None);
+        assert_eq!(throttle_period(30, 333_333, 10_000_000), None);
+        // The driver is slower, down to less than one frame per second.
+        assert_eq!(throttle_period(60, 1, 30), None);
+        assert_eq!(throttle_period(15, 5, 1), None);
+        // The driver is faster.
+        let period = Some(Duration::from_secs(1) / 15);
+        assert_eq!(throttle_period(15, 1, 30), period);
+        // Unusable readback: the driver's rate is unknown.
+        assert_eq!(throttle_period(15, 0, 30), period);
+        assert_eq!(throttle_period(15, 1, 0), period);
     }
 
     #[test]

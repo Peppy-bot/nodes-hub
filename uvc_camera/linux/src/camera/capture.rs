@@ -226,11 +226,14 @@ fn run_camera_capture_loop(
 
     // Both clocks start after the publisher is up, so a slow cold-start
     // declaration does not count as a stall or leave the first step late. A
-    // frame comes per step of the machine's clock, as a device loop steps.
+    // driver that outruns the requested rate gives a frame per step of the
+    // machine's clock; any other paces the loop by the wait for each frame.
     let mut window = PublishWindow::new();
-    let mut steps = PeppyClock::wall()
-        .steps(Duration::from_secs(1) / u32::from(frame_rate))
-        .expect("a frame period is longer than zero (FrameRate is 1 to 255 fps)");
+    let mut throttle = camera.throttle_period().map(|period| {
+        PeppyClock::wall()
+            .steps(period)
+            .expect("a frame period is longer than zero (FrameRate is 1 to 255 fps)")
+    });
 
     while !cancel_token.is_cancelled() {
         // Capture, convert and serialize as one fallible step: every failure
@@ -281,7 +284,9 @@ fn run_camera_capture_loop(
 
         capture_index = capture_index.next();
 
-        if block_on_unless_cancelled(runtime, cancel_token, steps.next_step()).is_none() {
+        if let Some(steps) = &mut throttle
+            && block_on_unless_cancelled(runtime, cancel_token, steps.next_step()).is_none()
+        {
             break;
         }
     }
