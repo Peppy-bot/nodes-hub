@@ -99,7 +99,7 @@ As the clock goes back, which a simulator that starts over makes it do, the
 loop starts over too (`start_over`), with no step needed: every move in flight
 and every goal that waits for a step fails with `resource_unavailable`, the
 leaders' commands are dropped, and each limb is stale until its follower
-delivers a state of the new run, which re-anchors its arm where the simulator
+delivers a state of the new run, which re-anchors it where the simulator
 put it. A step worked out as the clock goes back sends nothing.
 
 The action handlers admit goals before the loop runs them, and refuse each

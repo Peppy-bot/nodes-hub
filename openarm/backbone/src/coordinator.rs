@@ -374,7 +374,13 @@ pub async fn run(
 
         let gripper_delivered =
             PerArm::from_fn(|arm| take_delivery(&mut channels[arm].gripper, |g| g.received));
-        let gripper_admission = admit_grippers(&mut gripper_liveness, gripper_delivered, now);
+        let gripper_admission = admit_grippers(
+            &mut gripper_liveness,
+            gripper_delivered,
+            |arm| gripper_fraction(&channels[arm].gripper),
+            &mut commanded_grippers,
+            now,
+        );
         let tick_state = TickState {
             arm_liveness: &mut arm_liveness,
             channels: &mut channels,
@@ -426,10 +432,16 @@ pub async fn run(
         // Resolve each gripper's target for this tick: an in-flight move owns the
         // opening; otherwise the latest leader command drives it, while the
         // fleet hold lets it; otherwise the gripper idles (never commanded,
-        // unpaired, or under the fleet hold), silent on the wire with the
-        // governed opening re-anchored on the measured grippers.
+        // unpaired, stale, or under the fleet hold), silent on the wire with
+        // the governed opening re-anchored on the measured grippers.
         let targets: PerArm<_, ARMS> = PerArm::from_fn(|arm| {
-            gripper_target(&gripper_moves[arm], &channels[arm], sent_efforts[arm], now)
+            gripper_target(
+                &gripper_moves[arm],
+                &channels[arm],
+                gripper_admission[arm],
+                sent_efforts[arm],
+                now,
+            )
         });
         for arm in PerArm::<(), ARMS>::ids() {
             if targets[arm].is_none() {
@@ -774,7 +786,7 @@ async fn clock_went_back(clock: &mut PeppyClock, seen: &mut u64) {
 /// - every leader's command is wiped ([`wipe_streams`]);
 /// - every follower's state is forgotten ([`Liveness::forget`]): until a limb's
 ///   follower delivers another, the limb is stale, and the first one
-///   re-anchors its arm.
+///   re-anchors it.
 ///
 /// The names of the limbs whose move in flight it ended.
 async fn start_over(
@@ -1206,20 +1218,25 @@ fn take_delivery<T>(
 }
 
 /// Judge each gripper follower's delivery, the opening analog of
-/// [`admit_arms`] over each gripper's own pairing.
-///
-/// Gates the upstream relay and a gripper move: a gripper that
-/// has stopped delivering must not have its last aperture republished under a
-/// fresh timestamp, which would show the leading node a live-looking
-/// back-channel, and must not pass for a gripper standing still. The governed
-/// opening still streams down, because a held gripper holds where the operator
-/// put it rather than drifting away unseen the way an uncommanded arm does.
+/// [`admit_arms`]: a stale gripper gets no setpoint, its gripper move ends and
+/// its opening is not relayed upstream. The tick its follower recovers
+/// re-anchors its `commanded` opening on the `measured` one, from where the
+/// chase walks it to its target.
 fn admit_grippers(
     liveness: &mut PerArm<Liveness, ARMS>,
     delivered: PerArm<Option<Instant>, ARMS>,
+    measured: impl Fn(ArmId) -> f64,
+    commanded: &mut PerArm<CommandedOpening, ARMS>,
     now: Instant,
 ) -> PerArm<Admission, ARMS> {
-    PerArm::from_fn(|arm| liveness[arm].admit(delivered[arm], now))
+    PerArm::from_fn(|arm| {
+        let admission = liveness[arm].admit(delivered[arm], now);
+        if admission == Admission::Reanchor {
+            warn!("gripper follower stream recovered; re-anchoring on the measured opening");
+            commanded[arm] = CommandedOpening::idle(measured(arm));
+        }
+        admission
+    })
 }
 
 /// The paths the arms step along this tick, from what each arm's tick
@@ -1609,14 +1626,19 @@ struct GripperTarget {
 /// keeps being commanded to the move's target; otherwise the leading node's
 /// streamed command drives it, as [`follows_leader`] lets it; otherwise
 /// `None` (idle: before any command, on an unpaired gripper, or while the
-/// fleet hold holds the robot). `sent_effort` is the effort cap of the last setpoint
-/// the gripper got, which a move that keeps the effort of its gripper relays.
+/// fleet hold holds the robot). A stale gripper, by its `admission`, gets none.
+/// `sent_effort` is the effort cap of the last setpoint the gripper got, which a
+/// move that keeps the effort of its gripper relays.
 fn gripper_target(
     mv: &Option<GripperMove>,
     channels: &ArmChannels,
+    admission: Admission,
     sent_effort: Option<f64>,
     now: Instant,
 ) -> Option<GripperTarget> {
+    if admission == Admission::Stale {
+        return None;
+    }
     if let Some(m) = mv {
         return Some(GripperTarget {
             frac: m.target_frac(),
@@ -2732,7 +2754,10 @@ mod tests {
             Ok(Outcome::Cancelled(HALT_REASON.to_string()))
         );
         assert_eq!(held.candidate, BOTH_HELD[LEFT], "the arm holds");
-        assert_eq!(gripper_target(&None, &channels[LEFT], None, now), None);
+        assert_eq!(
+            gripper_target(&None, &channels[LEFT], Admission::Live, None, now),
+            None
+        );
 
         channels[LEFT].fleet_hold = clear_hold();
         let later = now + Duration::from_millis(10);
@@ -2749,7 +2774,7 @@ mod tests {
             followed.candidate
         );
         assert_eq!(
-            gripper_target(&None, &channels[LEFT], None, later),
+            gripper_target(&None, &channels[LEFT], Admission::Live, None, later),
             target(0.2),
             "the gripper follows its leader"
         );

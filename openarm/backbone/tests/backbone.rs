@@ -6056,13 +6056,13 @@ macro_rules! spawn_sim_arm {
 }
 
 /// Plays a gripper as a follower on a simulation clock whose jaws stand at
-/// `$opening` ([`SimFollower`]), handing the test the opening of each
-/// setpoint.
+/// the newest `$opening` ([`SimFollower`]), handing the test the opening of
+/// each setpoint.
 macro_rules! spawn_sim_gripper {
     ($states:expr, $setpoints:expr, $message:path, $opening:expr $(,)?) => {{
         let states = $states;
         let mut setpoints = $setpoints;
-        let opening: f64 = $opening;
+        let opening: watch::Receiver<f64> = $opening;
         let (deliver, mut deliveries) =
             mpsc::unbounded_channel::<(SystemTime, oneshot::Sender<()>)>();
         let (received, setpoints_out) = mpsc::unbounded_channel();
@@ -6076,7 +6076,7 @@ macro_rules! spawn_sim_gripper {
                         use $message as message;
                         let state = message::Message {
                             timestamp: at,
-                            opening,
+                            opening: *opening.borrow(),
                             effort: 0.0,
                             max_effort: 1.0,
                         };
@@ -6106,7 +6106,7 @@ macro_rules! spawn_sim_gripper {
 
 /// A node on the harness's simulation clock, its four followers played by
 /// the test ([`SimFollower`]), every one at Home or half open but the left
-/// gripper, and the left arm's leader.
+/// gripper, and the leaders of the left arm and its gripper.
 struct SimRig {
     harness: Harness,
     now: SystemTime,
@@ -6120,9 +6120,11 @@ struct SimRig {
     left_gripper: SimFollower<f64>,
     right_gripper: SimFollower<f64>,
     leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
+    gripper_leader: peppygen::mock::pairings::leader_left_gripper::gripper_setpoints::Publisher,
     left_braked: Arc<AtomicBool>,
     right_braked: Arc<AtomicBool>,
     right_places: mpsc::UnboundedSender<[f64; 7]>,
+    left_jaws: watch::Sender<f64>,
 }
 
 /// Which followers publish a state as the clock steps.
@@ -6130,6 +6132,7 @@ struct SimRig {
 enum Deliveries {
     Every,
     AllButTheLeftArm,
+    AllButTheLeftGripper,
     Nobodys,
 }
 
@@ -6158,6 +6161,7 @@ impl SimRig {
         let left_braked = Arc::new(AtomicBool::new(false));
         let right_braked = Arc::new(AtomicBool::new(false));
         let (right_places, right_placed) = mpsc::unbounded_channel();
+        let (left_jaws, left_opening) = watch::channel(left_jaws);
         let pairings = mocks.pairings;
         Ok(Self {
             harness,
@@ -6184,18 +6188,20 @@ impl SimRig {
                 pairings.left_gripper.gripper_states,
                 pairings.left_gripper.gripper_setpoints,
                 peppygen::paired_topics::left_gripper::gripper_states,
-                left_jaws,
+                left_opening,
             ),
             right_gripper: spawn_sim_gripper!(
                 pairings.right_gripper.gripper_states,
                 pairings.right_gripper.gripper_setpoints,
                 peppygen::paired_topics::right_gripper::gripper_states,
-                0.5,
+                watch::channel(0.5).1,
             ),
             leader: pairings.leader_left_arm.joint_setpoints,
+            gripper_leader: pairings.leader_left_gripper.gripper_setpoints,
             left_braked,
             right_braked,
             right_places,
+            left_jaws,
         })
     }
 
@@ -6230,12 +6236,15 @@ impl SimRig {
     /// Publish each follower's state that `deliveries` names, then move the
     /// clock on `by`, publishing its tick.
     async fn tick(&mut self, by: Duration, deliveries: Deliveries) -> peppygen::Result<()> {
-        if deliveries == Deliveries::Every {
+        let delivers = |silent| deliveries != Deliveries::Nobodys && deliveries != silent;
+        if delivers(Deliveries::AllButTheLeftArm) {
             self.left.deliver(self.now).await;
+        }
+        if delivers(Deliveries::AllButTheLeftGripper) {
+            self.left_gripper.deliver(self.now).await;
         }
         if deliveries != Deliveries::Nobodys {
             self.right.deliver(self.now).await;
-            self.left_gripper.deliver(self.now).await;
             self.right_gripper.deliver(self.now).await;
         }
         self.now += by;
@@ -6263,7 +6272,7 @@ impl SimRig {
         let before = self.now;
         self.tick(by, deliveries).await?;
         for _ in 0..steps_reached(before, self.now) {
-            if deliveries == Deliveries::Every {
+            if deliveries != Deliveries::AllButTheLeftArm {
                 let setpoint = self.left.setpoint_at(self.now).await;
                 self.left_streamed = Some((self.now, setpoint));
             }
@@ -6316,6 +6325,19 @@ impl SimRig {
                     positions: positions.to_vec(),
                     velocities: Vec::new(),
                     efforts: Vec::new(),
+                },
+            )
+            .await
+    }
+
+    /// Publish the left gripper's leader command of `opening`, stamped now.
+    async fn lead_gripper(&self, opening: f64) -> peppygen::Result<()> {
+        self.gripper_leader
+            .publish(
+                &peppygen::paired_topics::leader_left_gripper::gripper_setpoints::Message {
+                    timestamp: self.now,
+                    opening,
+                    max_effort: 0.0,
                 },
             )
             .await
@@ -6421,6 +6443,54 @@ async fn follower_states_further_apart_than_the_window_are_stale_and_a_move_is_r
         refused.kind,
         move_arm_joints::FailureKind::ResourceUnavailable
     );
+    rig.harness.shutdown().await
+}
+
+/// A gripper whose follower goes silent gets no setpoint past the stale
+/// timeout, while its leader keeps asking for a far opening. Once the follower
+/// reports again, the stream starts from the opening it reports, at the
+/// gripper's rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_gripper_gets_no_setpoint_and_follows_its_leader_from_where_it_reports()
+-> peppygen::Result<()> {
+    const CLOSED: f64 = 0.0;
+    const MOVED_BY_HAND: f64 = 0.9;
+    let parameters = simulated_params();
+    let timeout = Duration::from_secs_f64(parameters.follower_stale_timeout_s);
+    let travel = parameters.max_gripper_rate_frac_s * STEP.as_secs_f64();
+    let mut rig = SimRig::start(parameters, 0.5).await?;
+    for _ in 0..3 {
+        rig.lead_gripper(CLOSED).await?;
+        rig.step(STEP).await?;
+    }
+    for _ in 0..20 {
+        rig.lead_gripper(CLOSED).await?;
+        rig.step_with(STEP, Deliveries::AllButTheLeftGripper)
+            .await?;
+    }
+    // The last report counts at the latest from the clock's reading before the
+    // silent steps.
+    let stale_from = rig.now - 20 * STEP + timeout + STEP;
+    let streamed = rig.left_gripper.setpoints_so_far();
+    assert!(
+        !streamed.is_empty(),
+        "the gripper never followed its leader"
+    );
+    assert!(
+        streamed.iter().all(|(stamp, _)| *stamp < stale_from),
+        "the node streamed to a stale gripper: {streamed:?}"
+    );
+
+    rig.left_jaws.send_replace(MOVED_BY_HAND);
+    for _ in 0..5 {
+        rig.lead_gripper(CLOSED).await?;
+        rig.step(STEP).await?;
+    }
+    let followed = rig.left_gripper.setpoints_until(rig.now).await;
+    for (step, (_, opening)) in (1_u32..).zip(&followed) {
+        let expected = MOVED_BY_HAND - f64::from(step) * travel;
+        assert!((opening - expected).abs() < 1e-9, "{followed:?}");
+    }
     rig.harness.shutdown().await
 }
 
