@@ -166,6 +166,9 @@ class DeviceLoop(DeviceThread):
         self._sample = LatestSlot()
         self._health = LatestSlot()
         self._target_arrived = threading.Event()
+        # Held while a target is stored with its arrival, and while a tick
+        # takes both.
+        self._targets_lock = threading.Lock()
         self._overdue_after_s = OVERDUE_AFTER_PERIODS * self._period_s
         # When the loop ticks if no target arrives before.
         self._tick_due_s = 0.0
@@ -176,16 +179,18 @@ class DeviceLoop(DeviceThread):
         self._readings_captured_monotonic = 0.0
 
     def submit_arm_target(self, positions_deg: tuple[float, ...]) -> None:
-        self._arm_target.put(positions_deg)
-        self._target_arrived.set()
+        with self._targets_lock:
+            self._arm_target.put(positions_deg)
+            self._target_arrived.set()
 
     def submit_gripper_target(self, percent: float) -> None:
         """The leader sends a step's gripper target ahead of its arm target,
         whose tick writes both. While no arm target streams, the gripper's
         ticks the loop."""
-        self._gripper_target.put(percent)
-        if self._arm_target.fresh(self._overdue_after_s) is None:
-            self._target_arrived.set()
+        with self._targets_lock:
+            self._gripper_target.put(percent)
+            if self._arm_target.fresh(self._overdue_after_s) is None:
+                self._target_arrived.set()
 
     def latest_sample(self) -> PositionSample | None:
         return self._sample.get()
@@ -221,11 +226,8 @@ class DeviceLoop(DeviceThread):
         later."""
         now = time.monotonic()
         due = max(self._tick_due_s, now)
-        if self._target_arrived.wait(due - now):
-            self._target_arrived.clear()
-            self._tick_due_s = time.monotonic() + self._overdue_after_s
-        else:
-            self._tick_due_s = due + self._period_s
+        self._target_arrived.wait(due - now)
+        self._tick_due_s = due + self._period_s
 
     def _tick(self) -> None:
         self._rate.tick()
@@ -240,11 +242,15 @@ class DeviceLoop(DeviceThread):
             self._read_health()
 
     def _write_fresh_targets(self) -> None:
+        with self._targets_lock:
+            if self._target_arrived.is_set():
+                self._target_arrived.clear()
+                self._tick_due_s = time.monotonic() + self._overdue_after_s
+            arm = self._arm_target.fresh(self._stale_timeout_s)
+            gripper = self._gripper_target.fresh(self._stale_timeout_s)
         goals: dict[str, float] = {}
-        arm = self._arm_target.fresh(self._stale_timeout_s)
         if arm is not None:
             goals.update(zip(JOINT_NAMES, arm, strict=True))
-        gripper = self._gripper_target.fresh(self._stale_timeout_s)
         if gripper is not None:
             goals[GRIPPER_NAME] = gripper
         if not goals:

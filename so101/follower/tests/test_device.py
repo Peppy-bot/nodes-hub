@@ -116,6 +116,79 @@ def test_a_gripper_takes_over_the_ticks_once_the_arms_target_is_overdue(virtual_
     ]
 
 
+def land_inside_the_tick(loop, virtual_time, at_s, value):
+    """Submit `value` for the arm in the loop's first tick from `at_s` on,
+    once its wait is over and before it takes the targets."""
+    tick_of_the_rate = loop._rate.tick
+    waiting = [value]
+
+    def landing():
+        tick_of_the_rate()
+        if waiting and virtual_time.now_s >= at_s:
+            loop.submit_arm_target((waiting.pop(),) * len(JOINT_NAMES))
+
+    loop._rate.tick = landing
+
+
+def test_a_target_that_lands_in_an_unprompted_tick_is_written_once_until_overdue(virtual_time):
+    hardware = TimedHardware(virtual_time)
+    loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
+    landing_s = virtual_time.now_s + 1.0
+    land_inside_the_tick(loop, virtual_time, landing_s, 1.0)
+    virtual_time.run(loop, until_s=landing_s + 4 * PERIOD_S)
+    written_s, written = zip(*hardware.writes, strict=True)
+    assert written[0] == arm_goals(1.0)
+    assert gaps(written_s)[0] == pytest.approx(2 * PERIOD_S)
+
+
+def test_a_target_that_lands_between_the_wake_and_the_take_is_written_once(virtual_time):
+    hardware = TimedHardware(virtual_time)
+    loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
+    arrival_s = virtual_time.now_s + 1.0
+    virtual_time.at(arrival_s, lambda: loop.submit_arm_target((1.0,) * len(JOINT_NAMES)))
+    land_inside_the_tick(loop, virtual_time, arrival_s, 2.0)
+    virtual_time.run(loop, until_s=arrival_s + 1.5 * PERIOD_S)
+    # Both arrived in one tick: the newest goes out.
+    assert hardware.writes == [(arrival_s, arm_goals(2.0))]
+
+
+def test_a_tick_takes_a_target_with_its_arrival_and_never_between_them(fake_hardware):
+    loop = make_loop(fake_hardware)
+    # Set once the other thread's tick waits for the lock, or has ended.
+    settled = threading.Event()
+
+    class WatchedLock:
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def __enter__(self):
+            if not self._lock.acquire(blocking=False):
+                settled.set()
+                self._lock.acquire()
+
+        def __exit__(self, *_error):
+            self._lock.release()
+
+    def write():
+        loop._write_fresh_targets()
+        settled.set()
+
+    tick = threading.Thread(target=write)
+    put = loop._arm_target.put
+
+    def put_as_a_tick_comes(value):
+        put(value)
+        tick.start()
+        assert settled.wait(2.0)
+
+    loop._targets_lock = WatchedLock()
+    loop._arm_target.put = put_as_a_tick_comes
+    loop.submit_arm_target((1.0,) * len(JOINT_NAMES))
+    tick.join(2.0)
+    assert fake_hardware.written_goals == [arm_goals(1.0)]
+    assert not loop._target_arrived.is_set(), "the arrival went with its target"
+
+
 def test_the_last_target_is_written_every_period_from_overdue_until_stale(virtual_time):
     hardware = TimedHardware(virtual_time)
     loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
