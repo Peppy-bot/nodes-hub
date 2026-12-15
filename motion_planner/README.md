@@ -110,8 +110,7 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   whose wait runs out is skipped and logged with the lookup's failure kind, such as
   `unknown_frame` for a frame the tree does not hold, the refusal of a plan or a check
   naming it. A clock that goes back drops the stamps of every moving transform of the
-  tree. The end of the ticks of the planner's simulation clock ends the node with an
-  error for its restart policy.
+  tree.
 - The robot and the planning scene's objects are drawn into the camera's image at each
   frame, as MoveIt's mesh filter draws them for its depth image updater: each arm's
   collision meshes at the joint positions, and its fingers' at the gripper's opening, it

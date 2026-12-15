@@ -60,7 +60,6 @@ use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tracing::{error, info};
 
-use crate::clock::node_clock;
 use crate::config::{Config, MeshFilterParameters};
 use crate::fingers::{FingerFault, riders_of_the_arms, with_held_objects};
 use crate::follow::follow_tree;
@@ -415,7 +414,7 @@ pub async fn setup(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) ->
 /// follow, a description the planner cannot read or plan for, meshes it cannot write, or a
 /// model that fails to start, raises `fault`.
 async fn serve_once_identified(runner: Arc<NodeRunner>, config: Config, fault: Fault) {
-    let (tree, clock) = match robot_tree(&runner, &config, fault.clone()).await {
+    let (tree, clock) = match robot_tree(&runner, &config).await {
         Ok(on_its_clock) => on_its_clock,
         Err(e) => {
             return fault.raise(format!("the robot's tree: {e}"), || {
@@ -978,13 +977,13 @@ async fn follow_depth<const N: usize, const D: usize, const K: usize>(
 
 /// The robot's tree on the planner's clock, its cache window `config`'s, filled by the
 /// followers of the transforms link when the launcher binds a publisher to it, and empty
-/// otherwise, with that clock. The end of a simulation clock's ticks raises `fault`.
+/// otherwise, with that clock.
 async fn robot_tree(
     runner: &Arc<NodeRunner>,
     config: &Config,
-    fault: Fault,
 ) -> Result<(Arc<RobotTree>, NodeClock)> {
-    let clock = node_clock(runner, fault).await?;
+    let framework_clock = peppygen::clock::init(runner).await?;
+    let clock = control_core::node_clock!(runner, framework_clock);
     let tree = RobotTree::new(config.cache_window, clock.clone())
         .map_err(|e| peppygen::Error::Node(e.into()))?;
     let tree = Arc::new(tree);
