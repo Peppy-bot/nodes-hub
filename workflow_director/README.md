@@ -162,8 +162,8 @@ each role, also of a role with no lane from `start_stage` on, so that a jump
 back finds each role initialized, gives `stage_skipped` for each stage
 before `start_stage`, and runs the stages from `start_stage`. An unattended
 run on a physical robot with a `start_stage` is refused, as is each run of a
-trial with one: no person watches the reset. A run with no `start_stage`, or
-an empty one, resets no robot.
+trial with one: no person watches the reset. A run with no `start_stage`
+resets no robot.
 
 `jump_to_stage` takes a suspended run to a stage: an earlier stage, its
 stage or a later stage. It closes the open lease of each robot of the
