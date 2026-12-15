@@ -195,7 +195,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                     # packed bytes directly from the plane to avoid a numpy
                     # dependency.
                     try:
-                        timestamp = clock.now_ns() / 1e9
+                        timestamp = clock.now()
                     except RuntimeError:
                         # Sim mode before the first tick: skip, never mis-timestamp.
                         time.sleep(frame_duration)
