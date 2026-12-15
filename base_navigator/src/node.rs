@@ -115,7 +115,7 @@ async fn assemble(
         Some(Lockstep { reporter, starts }) => (reporter, Some(starts)),
         None => (Reporter::default(), None),
     };
-    let framework_clock = peppygen::clock::init(&runner).await?;
+    let instance_clock = peppygen::clock::init(&runner).await?;
     let config = Arc::new(NavigatorConfig::parse(&params)?);
     if let Some(warning) = config.approach_warning() {
         warn!("{warning}");
@@ -130,7 +130,7 @@ async fn assemble(
 
     // Every time the node reads is this instance's bound clock, and the
     // robot's tree, filled from the start, waits on it.
-    let clock = control_core::node_clock!(runner, framework_clock);
+    let clock = control_core::node_clock!(runner, instance_clock);
     let tree = Arc::new(
         RobotTree::new(config.cache_window, clock.clone())
             .expect("duration_parameter gives a window above 0"),

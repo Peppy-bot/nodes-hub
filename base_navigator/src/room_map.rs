@@ -816,15 +816,12 @@ impl RoomLink {
             u64::try_from(clock::now_ns(clock).saturating_add(timeout_ns)).unwrap_or(u64::MAX);
         let arrivals = self.map.arrivals();
         let asked = get_map_state::poll(&self.runner, &self.producer, ANSWER_TIMEOUT);
-        let answer = tokio::select! {
-            answer = asked => answer,
-            () = clock.until(deadline) => {
-                return Err(format!(
-                    "room_map's get_map_state gave no answer within source_timeout_s {} s: wait \
-                     for the room mapper",
-                    seconds(timeout_ns)
-                ));
-            }
+        let Ok(answer) = clock.timeout_at(deadline, asked).await else {
+            return Err(format!(
+                "room_map's get_map_state gave no answer within source_timeout_s {} s: wait \
+                 for the room mapper",
+                seconds(timeout_ns)
+            ));
         };
         let answer = answer
             .map_err(|e| format!("room_map's get_map_state: {e}: wait for the room mapper"))?;
