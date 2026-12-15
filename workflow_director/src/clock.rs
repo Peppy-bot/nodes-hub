@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
-use control_core::node_clock::NodeClock;
+use control_core::node_clock::{NodeClock, duration_ns};
 use peppygen::NodeRunner;
 use peppygen::clock::{PeppyClock, Steps};
 use tokio::sync::{mpsc, watch};
@@ -18,8 +18,8 @@ use crate::engine::failure::{DirectorKind, Failure};
 use crate::engine::{Phase, RunCommand};
 
 /// How long the simulation clock may give no tick, in wall time, before a
-/// running lane fails with `clock_stopped`, and before a run that waits for
-/// its first tick is refused.
+/// running lane fails with `clock_stopped`, before a run that waits for its
+/// first tick is refused, and before a wait for a time to pass ends.
 const CLOCK_STOP: Duration = Duration::from_secs(10);
 
 /// How often a goal that follows a run, and a trial, gives its progress, in
@@ -75,6 +75,31 @@ pub async fn first_tick(clock: &NodeClock) -> Result<(), String> {
             "the simulation clock gave no tick in {} s",
             CLOCK_STOP.as_secs()
         )),
+    }
+}
+
+/// Waits until `clock` advanced by `bound`, whatever steps back it takes, or
+/// until a simulation clock stood still for [`CLOCK_STOP`] of wall time.
+pub async fn passed(clock: &NodeClock, bound: Duration) {
+    let Some(mut ticks) = clock.ticks() else {
+        return tokio::time::sleep(bound).await;
+    };
+    let stopped_from_now = || tokio::time::Instant::now() + CLOCK_STOP;
+    let mut last_ns = clock.now_ns();
+    let mut left_ns = duration_ns(bound);
+    let mut stopped = stopped_from_now();
+    while let Ok(Ok(())) = tokio::time::timeout_at(stopped, ticks.changed()).await {
+        let now_ns = *ticks.borrow_and_update();
+        let advanced_ns = now_ns.saturating_sub(last_ns);
+        last_ns = now_ns;
+        if advanced_ns == 0 {
+            continue;
+        }
+        left_ns = left_ns.saturating_sub(advanced_ns);
+        if left_ns == 0 {
+            return;
+        }
+        stopped = stopped_from_now();
     }
 }
 
@@ -269,6 +294,61 @@ mod tests {
             Some(format!("{HARNESS_CLOCK_DOMAIN}@{core_node}"))
         );
         harness.shutdown().await
+    }
+
+    /// A time passes by what the simulation clock advances, however long that
+    /// takes on the machine's clock: a step back neither counts nor starts the
+    /// time again.
+    #[tokio::test(start_paused = true)]
+    async fn a_time_passes_by_what_the_run_clock_advances() {
+        const START_NS: u64 = 1_000_000_000_000;
+        const SECOND_NS: u64 = 1_000_000_000;
+        // Short enough for a tick, a step back and a tick within CLOCK_STOP.
+        let between_ticks = CLOCK_STOP / 2 - Duration::from_secs(1);
+        let (clock, feed) = NodeClock::simulation();
+        feed.tick(START_NS);
+        let mut waiting = std::pin::pin!(passed(&clock, Duration::from_secs(3)));
+        for now_ns in [START_NS + 2 * SECOND_NS, 0, SECOND_NS - 1] {
+            let ended = tokio::time::timeout(between_ticks, &mut waiting).await;
+            assert!(ended.is_err(), "ended before the tick {now_ns}");
+            feed.tick(now_ns);
+        }
+        let ended = tokio::time::timeout(between_ticks, &mut waiting).await;
+        assert!(ended.is_err(), "ended 1 ns before the bound");
+        feed.tick(SECOND_NS);
+        let ended = tokio::time::timeout(Duration::ZERO, &mut waiting).await;
+        assert!(ended.is_ok(), "the tick at the bound ends the wait");
+    }
+
+    /// A wait ends [`CLOCK_STOP`] after the simulation clock last advanced:
+    /// with no tick, with ticks of one time, and with steps back.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_with_a_clock_that_stands_still() {
+        const START_NS: u64 = 1_000_000_000_000;
+        // What each tick, one a second, goes back by.
+        let standing = [
+            ("no tick", None),
+            ("ticks of one time", Some(0)),
+            ("steps back", Some(1)),
+        ];
+        for (name, back_ns) in standing {
+            let (clock, feed) = NodeClock::simulation();
+            feed.tick(START_NS);
+            let started = tokio::time::Instant::now();
+            let ticking = async {
+                for second in 1..=10 * CLOCK_STOP.as_secs() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if let Some(back_ns) = back_ns {
+                        feed.tick(START_NS - second * back_ns);
+                    }
+                }
+            };
+            tokio::select! {
+                () = passed(&clock, Duration::from_secs(3)) => {}
+                () = ticking => {}
+            }
+            assert_eq!(started.elapsed(), CLOCK_STOP, "{name}");
+        }
     }
 
     /// A clock that closed gives no first tick: a run refuses it. A clock

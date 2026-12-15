@@ -91,7 +91,8 @@
       poll_s: "f64",
       // How long (s, on the run clock: the simulation clock when the
       // launcher binds the node to it) a cancelled goal has to end before
-      // its robot counts as in an unknown state.
+      // its robot counts as in an unknown state. A simulation clock that
+      // stands still for 10 s of wall time ends the wait too.
       cancel_timeout_s: "f64",
       // Absolute host directory of the journals, the records of trials and
       // the sign-off records, bind-mounted same-path above. Not a top-level
