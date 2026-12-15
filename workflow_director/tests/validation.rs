@@ -218,10 +218,10 @@ async fn a_bundle_of_a_build_that_is_not_a_release_runs_on_that_build_only_with_
     rig.harness.shutdown().await
 }
 
-/// A request that gives both a workflow and a bundle, or neither, or a setting whose JSON5 text does not parse, is
-/// refused with `rejected`, naming the argument, and starts no run.
+/// A request that gives both a workflow and a bundle, or neither, a setting whose JSON5 text does not parse, or an
+/// empty `start_stage`, is refused with `rejected`, naming the argument, and starts no run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_request_with_no_one_source_or_a_text_that_does_not_parse_is_rejected()
+async fn a_request_with_no_one_source_a_text_that_does_not_parse_or_an_empty_start_stage_is_rejected()
 -> peppygen::Result<()> {
     let rig = Rig::start(Home::AtOnce).await?;
     listed_robots(&rig).await?;
@@ -262,6 +262,13 @@ async fn a_request_with_no_one_source_or_a_text_that_does_not_parse_is_rejected(
                 ..home_request()
             },
         ),
+        (
+            "start_stage: is empty, a placeholder; leave it out to start at the first stage",
+            run::GoalRequestData {
+                start_stage: Some(String::new()),
+                ..home_request()
+            },
+        ),
     ];
     for (names, request) in requests {
         let goal = run::send_goal(&rig.harness, &request, DEFAULT_FEEDBACK_BOUND, WIRE).await?;
@@ -293,7 +300,8 @@ async fn refusal_and_places_of(
 }
 
 /// A setting that does not read as its type, or that does not fit the workflow, ends the run with `run_refused`,
-/// naming its argument; so does a bundle whose bytes are no `.workflow` archive.
+/// naming its argument, a `start_stage` that is no id among them; so does a bundle whose bytes are no `.workflow`
+/// archive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_setting_that_does_not_fit_or_bytes_that_are_no_archive_refuse_the_run()
 -> peppygen::Result<()> {
@@ -320,6 +328,13 @@ async fn a_setting_that_does_not_fit_or_bytes_that_are_no_archive_refuse_the_run
                 ..home_request()
             },
             "confirmed",
+        ),
+        (
+            run::GoalRequestData {
+                start_stage: Some("Go Home".to_owned()),
+                ..home_request()
+            },
+            "start_stage",
         ),
     ];
     for (request, place) in misfits {

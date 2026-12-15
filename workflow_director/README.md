@@ -91,13 +91,14 @@ A `run` goal gives its workflow as JSON5 text (`workflow`) or in the bytes
 of a `.workflow` archive (`bundle`), and its settings as arguments, each
 optional: `roles`, `attendance`, `versions`, `confirmed`, `incidents`,
 `work_cell`, `watch` and `start_stage`. A request with neither or both of
-`workflow` and `bundle`, or whose `workflow`, `roles`, `work_cell`, `watch`
-or `caller_data` is no JSON5 text, is refused with `rejected`. Each other
-request is accepted and gets the id `r<N>`. A setting that does not read as
-its type or does not fit the workflow or the bundle, and bytes that are no
-archive, refuse the run (`run_refused`), naming the argument. The event
-`run_starts`, the journal and the run result give the settings as one
-record, with each setting that the request left out at its default.
+`workflow` and `bundle`, whose `workflow`, `roles`, `work_cell`, `watch`
+or `caller_data` is no JSON5 text, or whose `start_stage` is empty, a
+placeholder, is refused with `rejected`. Each other request is accepted and
+gets the id `r<N>`. A setting that does not read as its type or does not fit
+the workflow or the bundle, and bytes that are no archive, refuse the run
+(`run_refused`), naming the argument. The event `run_starts`, the journal and
+the run result give the settings as one record, with each setting that the
+request left out at its default.
 
 The run
 reads a fresh fleet listing, refuses a halted stack, binds its roles (the
