@@ -309,7 +309,7 @@ impl Launch {
 /// another, ask the robot's initializer for the model and run the node for it. The
 /// initializer may start after this node, and the daemon may list the fleet after it,
 /// so `setup` returns without either answer, and a robot this node cannot run raises
-/// `fault`, as does the end of a simulation clock's ticks.
+/// `fault`.
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     let launch = Launch::parse(&params)?;
     // Pairing timestamps read this instance's bound clock, so setpoint
