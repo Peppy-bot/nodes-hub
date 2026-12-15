@@ -570,11 +570,11 @@ class Recorder:
         period = 1.0 / fps
         max_frames = self._timing.max_episode_s * fps
         frames = 0
-        # Each frame waits for its step on the instance's clock, simulated
-        # time in a simulation; `behind_s` sums how late the steps came.
-        steps = self._clock.steps(period)
-        step = None
-        behind_s = 0.0
+        # The frame grid on the instance's clock, simulated time in a
+        # simulation: each frame waits for its deadline, and a recorder behind
+        # the grid takes the frames it owes back to back until it is on it.
+        deadline = self._clock.monotonic()
+        wait = None
         loop = asyncio.get_running_loop()
         # Due immediately: the first frame both seeds disk_free and checks the
         # floor, so a disk that filled since goal-accept trips at frame one.
@@ -587,11 +587,12 @@ class Recorder:
         ended_because: str
         try:
             while True:
-                # The wait yields, so the drains run even on an overdue step; a
-                # cancel or a shutdown ends it while the clock stands.
-                step = asyncio.ensure_future(steps.next_step())
+                deadline += period
+                # The wait yields, so the drains run even on an overdue frame;
+                # a cancel or a shutdown ends it while the clock stands.
+                wait = asyncio.ensure_future(self._clock.sleep_until(deadline))
                 await asyncio.wait(
-                    [step, cancel, shutdown], return_when=asyncio.FIRST_COMPLETED
+                    [wait, cancel, shutdown], return_when=asyncio.FIRST_COMPLETED
                 )
                 if cancel.done() or ctx.is_cancelled():
                     ended_because = ctx.cancel_reason()
@@ -599,7 +600,7 @@ class Recorder:
                 if shutdown.done():
                     ended_because = "recorder shutting down"
                     break
-                behind_s += step.result().late
+                behind_s = self._clock.monotonic() - deadline
                 if behind_s > self._timing.max_schedule_lag_s:
                     ended_because = f"cannot sustain {fps} fps (sampling {behind_s:.2f}s behind)"
                     break
@@ -652,8 +653,8 @@ class Recorder:
                     break
         finally:
             report.flush()
-            if step is not None:
-                step.cancel()
+            if wait is not None:
+                wait.cancel()
             cancel.cancel()
             shutdown.cancel()
 

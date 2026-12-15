@@ -1,13 +1,12 @@
 """Builders the suites share: source keys and entries on one core node, a
 recording plan over them, the node's launch parameters, and the instance's
-clock for the suites that run without a node, under wall time or ticked by
-the test."""
+clock for the suites that run without a node: the machine's clock with
+stamps the test gives, or a simulated clock the test ticks."""
 
 import asyncio
-import time
 from collections.abc import Callable
 
-from peppygen.clock import Step
+from peppygen.clock import PeppyClock
 
 from lerobot_recorder.plan import (
     CameraEntry,
@@ -94,70 +93,49 @@ def make_params(**overrides):
     return Parameters(**values)
 
 
-class WallSteps:
-    """A loop's steps one period apart on the machine's monotonic clock, as
-    the framework's wall steps come: a step on time at its deadline, an
-    overdue step at once with how late it is, and the deadlines after it
-    one period on from then."""
-
-    def __init__(self, period_s: float) -> None:
-        self._period_s = period_s
-        self._last_s = time.monotonic()
-
-    async def next_step(self) -> Step:
-        deadline_s = self._last_s + self._period_s
-        now_s = time.monotonic()
-        if deadline_s < now_s:
-            self._last_s = now_s
-            return Step(now_s, now_s - deadline_s)
-        await asyncio.sleep(deadline_s - now_s)
-        self._last_s = deadline_s
-        return Step(deadline_s, 0.0)
+def wall_clock_stamped_by(now_ns: Callable[[], int]) -> PeppyClock:
+    """The machine's clock, `PeppyClock.wall()`, whose stamps `now_ns`
+    gives."""
+    clock = PeppyClock.wall()
+    clock.now_ns = now_ns
+    return clock
 
 
-class WallClock:
-    """The instance's clock under wall time: `now_ns` reads the machine's
-    clock unless a test gives its own reading, and a loop steps on
-    `WallSteps`."""
-
-    def __init__(self, now_ns: Callable[[], int] = time.time_ns) -> None:
-        self.now_ns = now_ns
-
-    def steps(self, period_s: float) -> WallSteps:
-        return WallSteps(period_s)
+# A deadline within this of a simulated clock's reading counts as reached,
+# as on a domain's clock (s).
+REACHED_WITHIN_S = 1e-6
 
 
 class TickedClock:
     """The instance's clock in a simulated domain that the test ticks: it
-    stands at `now_ns`, and the loop on its steps takes one step per tick,
-    none between ticks. The clock is its own steps."""
+    stamps at `now_ns`, its monotonic reading moves only at a tick, and a
+    wait ends at the tick that reaches its deadline."""
 
     def __init__(self, now_ns: int) -> None:
         self._now_ns = now_ns
-        self._period_s = 0.0
-        self._at_s = 0.0
-        self._asked = asyncio.Event()
-        self._step: asyncio.Future[Step] | None = None
+        self._monotonic_s = 0.0
+        self._waiting = asyncio.Event()
+        self._tick: asyncio.Future[None] | None = None
 
     def now_ns(self) -> int:
         return self._now_ns
 
-    def steps(self, period_s: float) -> "TickedClock":
-        self._period_s = period_s
-        return self
+    def monotonic(self) -> float:
+        return self._monotonic_s
 
-    async def next_step(self) -> Step:
-        self._step = asyncio.get_running_loop().create_future()
-        self._asked.set()
-        return await self._step
+    async def sleep_until(self, deadline_s: float) -> None:
+        while deadline_s > self._monotonic_s + REACHED_WITHIN_S:
+            self._tick = asyncio.get_running_loop().create_future()
+            self._waiting.set()
+            await self._tick
 
     async def waiting(self) -> None:
-        """Wait until the loop waits for its next step."""
-        await self._asked.wait()
+        """Wait until a wait on the clock waits for a tick."""
+        await self._waiting.wait()
 
-    async def tick(self) -> None:
-        """One period passes once the loop waits: the loop takes its step."""
+    async def tick(self, span_s: float) -> None:
+        """Once a wait waits for a tick, move the reading on by `span_s`."""
         await self.waiting()
-        self._asked.clear()
-        self._at_s += self._period_s
-        self._step.set_result(Step(self._at_s, 0.0))
+        self._waiting.clear()
+        self._monotonic_s += span_s
+        self._tick.set_result(None)

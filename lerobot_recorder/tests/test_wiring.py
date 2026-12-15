@@ -8,6 +8,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from peppygen.clock import PeppyClock
 from peppygen.exposed_services.recording import resume_session
 
 import lerobot_recorder.__main__ as main_mod
@@ -24,7 +25,6 @@ from lerobot_recorder.plan import LinkKind, PairingEnd, SourceEntry, SourceKey
 from lerobot_recorder.recording import Cache, GripperSample, JointSample
 from tests.support import (
     NOW_NS,
-    WallClock,
     action_entry,
     joint_entry,
     key,
@@ -375,7 +375,7 @@ def one_arm_sources(_runner):
 
 
 async def clock_ready(_runner):
-    return WallClock()
+    return PeppyClock.wall()
 
 
 def test_setup_discovers_the_seeded_membership_inline(tmp_path):

@@ -12,6 +12,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from peppygen.clock import PeppyClock
 from peppygen.exposed_actions.recording import record_episode
 from peppygen.exposed_services.recording import finish_session, resume_session
 
@@ -29,9 +30,9 @@ from tests.support import (
     ARM0,
     STALENESS_S,
     TickedClock,
-    WallClock,
     joint_entry,
     make_plan,
+    wall_clock_stamped_by,
 )
 
 
@@ -233,7 +234,7 @@ class FakeToken:
 
 def recorder_with(plan, sink, tmp_path, mirror=None, **overrides) -> tuple[Recorder, Cache]:
     cache = Cache.for_plan(plan)
-    overrides.setdefault("clock", WallClock())
+    overrides.setdefault("clock", PeppyClock.wall())
     overrides.setdefault("depth_probe", no_depth_units)
     session = Session(directory=tmp_path, sink=sink, mirror=mirror)
     recorder = Recorder(plan, cache, session, STALENESS_S, 1 << 30, **overrides)
@@ -505,7 +506,7 @@ def test_goal_refused_before_the_clock_is_ready(tmp_path):
         raise RuntimeError("peppy clock not initialized")
 
     recorder, _ = recorder_with(
-        arm_plan(), FakeSink(), tmp_path, clock=WallClock(now_ns=unstarted_clock)
+        arm_plan(), FakeSink(), tmp_path, clock=wall_clock_stamped_by(unstarted_clock)
     )
     decision = recorder._decide(goal_request())
     assert decision.refusal.kind is PRECONDITION_FAILED
@@ -637,7 +638,7 @@ def recorder_on_a_still_clock(tmp_path, sink, clock=None):
     plan = arm_plan()
     if clock is None:
         now_ns = time.time_ns()
-        clock = WallClock(now_ns=lambda: now_ns)
+        clock = wall_clock_stamped_by(lambda: now_ns)
     stamp = clock.now_ns()
     recorder, cache = recorder_with(
         plan, sink, tmp_path, clock=clock, timing=Timing(max_episode_s=1.0)
@@ -685,27 +686,47 @@ def test_a_shutdown_saves_the_episode_and_ends_the_goal_cancelled(tmp_path):
     assert sink.saves == 1
 
 
-def test_a_recording_takes_one_frame_per_period_of_simulated_time(tmp_path):
-    """On a simulated clock the recorder takes one frame per period the
-    clock ticks and none while it stands: once it waits on the clock again,
-    a cancel saves the ticked frames alone."""
-    ticked_frames = 5
-    sink = FakeSink(fps=100)
+# The frame period of the recordings on a simulated clock (s).
+TICKED_PERIOD_S = 0.01
+
+
+def record_on_ticks(tmp_path, spans_s) -> FakeCtx:
+    """A recording on a simulated clock ticked by each of `spans_s`, each
+    tick once the recorder waits on the clock, then cancelled once it waits
+    again: the goal context it ended."""
+    sink = FakeSink(fps=round(1 / TICKED_PERIOD_S))
     clock = TickedClock(time.time_ns())
     recorder = recorder_on_a_still_clock(tmp_path, sink, clock)
     ctx = FakeCtx()
 
     async def run():
         recording_task = asyncio.create_task(recorder._record(ctx, FakeToken()))
-        for _ in range(ticked_frames):
-            await clock.tick()
+        for span_s in spans_s:
+            await clock.tick(span_s)
         await clock.waiting()
         ctx.request_cancel()
         await recording_task
 
     asyncio.run(asyncio.wait_for(run(), 10.0))
+    return ctx
+
+
+def test_a_recording_takes_one_frame_per_period_of_simulated_time(tmp_path):
+    """On a simulated clock the recorder takes one frame per period the
+    clock ticks and none while it stands: once it waits on the clock again,
+    a cancel saves the ticked frames alone."""
+    ticked_frames = 5
+    ctx = record_on_ticks(tmp_path, [TICKED_PERIOD_S] * ticked_frames)
     assert [frames for frames, _free in ctx.feedbacks] == list(range(1, ticked_frames + 1))
     assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, ticked_frames, 0)
+
+
+def test_a_recording_behind_its_grid_takes_the_frames_it_owes_back_to_back(tmp_path):
+    """A tick of three periods leaves the recorder three frames behind its
+    grid: it takes them back to back, then waits on the clock."""
+    ctx = record_on_ticks(tmp_path, [3 * TICKED_PERIOD_S])
+    assert [frames for frames, _free in ctx.feedbacks] == [1, 2, 3]
+    assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, 3, 0)
 
 
 def test_a_cancel_before_any_frame_fails_the_goal_with_nothing_saved(tmp_path):
