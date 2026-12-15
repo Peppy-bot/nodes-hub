@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -387,8 +388,8 @@ impl LiveHost {
                         let _ = requests.cancel(messenger, self.cancel_timeout).await;
                         requests.result(messenger, RESULT_WAIT).await
                     };
-                    let settled = tokio::time::timeout(self.cancel_timeout, settling).await;
-                    return end_after_cancel(settled.ok());
+                    let settled = settled_within(&self.clock, self.cancel_timeout, settling).await;
+                    return end_after_cancel(settled);
                 }
                 message = next_report(&mut reports), if reports.is_some() => {
                     match (message, &reports) {
@@ -421,6 +422,26 @@ impl LiveHost {
                 "the producer no longer keeps the result",
             )),
             Err(error) => CallEnd::Failed(Self::failure_of(&error)),
+        }
+    }
+}
+
+/// What `settling` gives before `clock` passes `bound` from the call, or
+/// `None` once the clock passes it first. The deadline is read at the call,
+/// whenever the returned future is first polled. A simulation clock that
+/// stands still holds the wait.
+fn settled_within<T>(
+    clock: &NodeClock,
+    bound: Duration,
+    settling: impl Future<Output = T>,
+) -> impl Future<Output = Option<T>> {
+    let bound_ns = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
+    let deadline_ns = clock.now_ns().saturating_add(bound_ns);
+    async move {
+        tokio::select! {
+            biased;
+            settled = settling => Some(settled),
+            () = clock.until(deadline_ns) => None,
         }
     }
 }
@@ -666,6 +687,44 @@ mod tests {
         let started = tokio::time::Instant::now();
         reader.rest(&|_| {}, &cancel, MEMBER).await;
         assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// A cancelled goal that settles before the cancel timeout passes on the
+    /// run clock gives its outcome; one that never settles gives none once
+    /// the clock passes the timeout, however much wall time passed before.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_that_never_settles_ends_unknown_at_cancel_timeout_of_the_run_clock() {
+        let cancel_timeout = Duration::from_secs(10);
+        let timeout_ns = u64::try_from(cancel_timeout.as_nanos()).expect("10 s in nanoseconds");
+        let started_ns = 5_000_000_000;
+        let (clock, feed) = NodeClock::simulation();
+        feed.tick(started_ns);
+        let cancelled = GoalOutcome::Cancelled {
+            reason: "cancelled".to_owned(),
+            result: json!({}),
+        };
+        assert_eq!(
+            end_after_cancel(settled_within(&clock, cancel_timeout, async { Ok(cancelled) }).await),
+            CallEnd::Cancelled {
+                asked: true,
+                reason: "the director cancelled it".to_owned(),
+            }
+        );
+
+        let never = std::future::pending::<Result<GoalOutcome, ConsumerError>>();
+        let mut settling = std::pin::pin!(settled_within(&clock, cancel_timeout, never));
+        feed.tick(started_ns + timeout_ns - 1);
+        assert!(
+            tokio::time::timeout(10 * cancel_timeout, &mut settling)
+                .await
+                .is_err(),
+            "wall time ends no wait while the run clock stands short of the timeout"
+        );
+        feed.tick(started_ns + timeout_ns);
+        let ended = tokio::time::timeout(cancel_timeout, settling)
+            .await
+            .expect("the tick at the timeout ends the wait");
+        assert_eq!(end_after_cancel(ended), CallEnd::Unknown);
     }
 
     /// A cancelled goal settled when it ended cancelled, completed or failed;

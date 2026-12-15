@@ -89,8 +89,9 @@
       allowed_contracts: "string",
       // The poll interval (s) of each step without a poll_s of its own.
       poll_s: "f64",
-      // How long (s, wall time) a cancelled goal has to end before its
-      // robot counts as in an unknown state.
+      // How long (s, on the run clock: the simulation clock when the
+      // launcher binds the node to it) a cancelled goal has to end before
+      // its robot counts as in an unknown state.
       cancel_timeout_s: "f64",
       // Absolute host directory of the journals, the records of trials and
       // the sign-off records, bind-mounted same-path above. Not a top-level
