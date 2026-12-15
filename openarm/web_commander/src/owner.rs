@@ -525,7 +525,7 @@ impl Owner {
                     move_gripper::Goal {
                         arm,
                         opening: position,
-                        max_effort: self.state.grippers[arm].max_effort.unwrap_or(0.0),
+                        max_effort: self.state.grippers[arm].max_effort,
                         settle_timeout_s,
                     },
                 );

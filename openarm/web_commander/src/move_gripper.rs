@@ -20,13 +20,13 @@ use crate::robot;
 limb_goal_handle!(move_gripper);
 
 /// One discrete gripper move, as fired at the backbone: the arm, the opening
-/// fraction, the effort cap in its wire encoding (0 = no preference), and the
-/// longest (s) the backbone waits after the planned end of the travel for the
-/// jaws to stand still.
+/// fraction, the effort cap the operator set (`None` for the backbone's
+/// configured ceiling), and the longest (s) the backbone waits after the
+/// planned end of the travel for the jaws to stand still.
 pub struct Goal {
     pub arm: ArmId,
     pub opening: f64,
-    pub max_effort: f64,
+    pub max_effort: Option<f64>,
     pub settle_timeout_s: f64,
 }
 
@@ -54,7 +54,7 @@ async fn run(
         settle_timeout_s,
     } = goal;
     let label = robot::LIMBS.gripper_name(arm);
-    info!(gripper = label, opening, max_effort, "fire move_gripper");
+    info!(gripper = label, opening, ?max_effort, "fire move_gripper");
 
     let goal = limb_motion_move_gripper::GoalRequest {
         gripper_name: label.to_string(),
