@@ -331,6 +331,8 @@ pub async fn run(
                 )
                 .await;
                 warn!("the clock went back; the moves of {ended:?} end, and each arm holds until its follower reports");
+                dq_filters = PerArm::from_fn(|_| [filter; ARM_DOF]);
+                sent_efforts = PerArm::from_fn(|_| None);
                 last_step = (PerArm::from_fn(|_| Admission::Stale), clock.monotonic());
                 continue;
             }

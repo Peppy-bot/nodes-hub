@@ -5992,7 +5992,7 @@ impl<T> SimFollower<T> {
 /// ([`SimFollower`]): each state it publishes measures it at the last
 /// setpoint it got, or where it stood when `$braked` was raised, as an arm
 /// an object stops, or where `$places` last put it, as a simulator that
-/// starts over does.
+/// starts over does. `$velocities` holds the velocities of the last setpoint.
 macro_rules! spawn_sim_arm {
     (
         $states:expr,
@@ -6000,12 +6000,14 @@ macro_rules! spawn_sim_arm {
         $message:path,
         $home:expr,
         $braked:expr,
-        $places:expr $(,)?
+        $places:expr,
+        $velocities:expr $(,)?
     ) => {{
         let states = $states;
         let mut setpoints = $setpoints;
         let braked: Arc<AtomicBool> = $braked;
         let mut places: mpsc::UnboundedReceiver<[f64; 7]> = $places;
+        let velocities: watch::Sender<Vec<f64>> = $velocities;
         let mut positions: [f64; 7] = $home;
         let (deliver, mut deliveries) =
             mpsc::unbounded_channel::<(SystemTime, oneshot::Sender<()>)>();
@@ -6038,6 +6040,7 @@ macro_rules! spawn_sim_arm {
                             if !braked.load(Ordering::SeqCst) {
                                 positions = setpoint;
                             }
+                            velocities.send_replace(m.velocities);
                             if received.send((m.timestamp, setpoint)).is_err() {
                                 return;
                             }
@@ -6057,12 +6060,13 @@ macro_rules! spawn_sim_arm {
 
 /// Plays a gripper as a follower on a simulation clock whose jaws stand at
 /// the newest `$opening` ([`SimFollower`]), handing the test the opening of
-/// each setpoint.
+/// each setpoint. `$effort` holds the effort cap of the last one.
 macro_rules! spawn_sim_gripper {
-    ($states:expr, $setpoints:expr, $message:path, $opening:expr $(,)?) => {{
+    ($states:expr, $setpoints:expr, $message:path, $opening:expr, $effort:expr $(,)?) => {{
         let states = $states;
         let mut setpoints = $setpoints;
         let opening: watch::Receiver<f64> = $opening;
+        let effort: watch::Sender<f64> = $effort;
         let (deliver, mut deliveries) =
             mpsc::unbounded_channel::<(SystemTime, oneshot::Sender<()>)>();
         let (received, setpoints_out) = mpsc::unbounded_channel();
@@ -6087,6 +6091,7 @@ macro_rules! spawn_sim_gripper {
                     }
                     setpoint = setpoints.next() => match setpoint {
                         Ok(Some(m)) => {
+                            effort.send_replace(m.max_effort);
                             if received.send((m.timestamp, m.opening)).is_err() {
                                 return;
                             }
@@ -6125,6 +6130,10 @@ struct SimRig {
     right_braked: Arc<AtomicBool>,
     right_places: mpsc::UnboundedSender<[f64; 7]>,
     left_jaws: watch::Sender<f64>,
+    /// The velocities of the left arm's newest setpoint.
+    left_velocities: watch::Receiver<Vec<f64>>,
+    /// The effort cap of the left gripper's newest setpoint.
+    left_effort: watch::Receiver<f64>,
 }
 
 /// Which followers publish a state as the clock steps.
@@ -6162,6 +6171,8 @@ impl SimRig {
         let right_braked = Arc::new(AtomicBool::new(false));
         let (right_places, right_placed) = mpsc::unbounded_channel();
         let (left_jaws, left_opening) = watch::channel(left_jaws);
+        let (velocities, left_velocities) = watch::channel(Vec::new());
+        let (effort, left_effort) = watch::channel(0.0);
         let pairings = mocks.pairings;
         Ok(Self {
             harness,
@@ -6175,6 +6186,7 @@ impl SimRig {
                 left_home(),
                 left_braked.clone(),
                 mpsc::unbounded_channel().1,
+                velocities,
             ),
             right: spawn_sim_arm!(
                 pairings.right_arm.joint_states,
@@ -6183,18 +6195,21 @@ impl SimRig {
                 right_home(),
                 right_braked.clone(),
                 right_placed,
+                watch::channel(Vec::new()).0,
             ),
             left_gripper: spawn_sim_gripper!(
                 pairings.left_gripper.gripper_states,
                 pairings.left_gripper.gripper_setpoints,
                 peppygen::paired_topics::left_gripper::gripper_states,
                 left_opening,
+                effort,
             ),
             right_gripper: spawn_sim_gripper!(
                 pairings.right_gripper.gripper_states,
                 pairings.right_gripper.gripper_setpoints,
                 peppygen::paired_topics::right_gripper::gripper_states,
                 watch::channel(0.5).1,
+                watch::channel(0.0).0,
             ),
             leader: pairings.leader_left_arm.joint_setpoints,
             gripper_leader: pairings.leader_left_gripper.gripper_setpoints,
@@ -6202,6 +6217,8 @@ impl SimRig {
             right_braked,
             right_places,
             left_jaws,
+            left_velocities,
+            left_effort,
         })
     }
 
@@ -6956,15 +6973,16 @@ macro_rules! assert_clock_went_back {
 /// for a step ends with `resource_unavailable`. Until a follower reports on
 /// the new time, its limb takes no goal and gets no setpoint, whatever the
 /// clock does and whatever its state of before says, and the node reads out
-/// no proximity. Then each arm is commanded where the simulator put it, and
-/// takes a move.
+/// no proximity. Then each arm is commanded where the simulator put it, at
+/// rest, and takes a move, and a gripper close of a posture carries no effort
+/// cap of before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
     let mut rig = SimRig::start(simulated_params(), 0.5).await?;
     let gripper_close = |gripper_name: &str| move_gripper::GoalRequestData {
         gripper_name: gripper_name.to_string(),
         opening: 0.2,
-        max_effort: 0.0,
+        max_effort: 0.5,
         settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
     };
     let left_move = send_left_arm_move(&rig.harness, left_elbow_bent(), 5.0).await?;
@@ -6985,6 +7003,9 @@ async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
     rig.right_braked.store(true, Ordering::SeqCst);
     let (_, stood) = rig.left_streamed.expect("the node streams to the left arm");
     assert_ne!(stood, left_home());
+    assert_ne!(*rig.left_velocities.borrow(), [0.0; 7]);
+    rig.left_gripper.setpoint_at(rig.now).await;
+    assert_eq!(*rig.left_effort.borrow(), 0.5);
     let mut placed = right_home();
     placed[0] += 0.2;
     let right_path = joint_path(vec![path_arm("right_arm", &[placed])], 5.0);
@@ -7025,6 +7046,7 @@ async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
     );
     let (left, right, streamed_at) = rig.first_setpoints().await?;
     assert_eq!((left, right), (stood, placed));
+    assert_eq!(*rig.left_velocities.borrow(), [0.0; 7]);
     // The readout goes out every fifth step.
     for _ in 0..5 {
         rig.step(STEP).await?;
@@ -7043,6 +7065,14 @@ async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
         matches!(outcome, move_arm_joints::ResultOutcome::Completed(_)),
         "{outcome:?}"
     );
+
+    rig.left_gripper.setpoints_so_far();
+    let posture = send_posture_goal!(rig.harness, move_to_home, 5.0);
+    assert!(posture.accepted, "{:?}", posture.refusal);
+    while rig.left_gripper.setpoints_so_far().is_empty() {
+        rig.step(STEP).await?;
+    }
+    assert_eq!(*rig.left_effort.borrow(), 0.0);
     rig.harness.shutdown().await
 }
 
