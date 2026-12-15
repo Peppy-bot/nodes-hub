@@ -23,7 +23,7 @@ use control_core::geometry::Pose;
 use control_core::halt::HaltState;
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
 use peppygen::NodeRunner;
-use peppygen::clock::{PeppyClock, Steps};
+use peppygen::clock::PeppyClock;
 use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec};
@@ -169,16 +169,16 @@ pub struct Channels {
 }
 
 /// Run the owner until shutdown. Owns `state`; every other task holds only a channel
-/// end, so this is the one place `UiState` is read or written. `command_steps` are
-/// the steps of the command period on the instance's clock: each step advances the
-/// playing gesture and the jogs by exactly the period the steps lie apart.
+/// end, so this is the one place `UiState` is read or written. Each step of
+/// `command_period` on the instance's `clock` advances the playing gesture and the
+/// jogs by that period.
 pub async fn run(
     state: UiState,
     models: ArmModels,
     registry: Registry,
     runner: Arc<NodeRunner>,
-    mut command_steps: Steps,
-    token: CancellationToken,
+    clock: PeppyClock,
+    command_period: Duration,
     channels: Channels,
 ) {
     let Channels {
@@ -188,6 +188,7 @@ pub async fn run(
         frame_tx,
         snapshot_tx,
     } = channels;
+    let token = runner.cancellation_token().clone();
     let mut owner = Owner {
         state,
         models,
@@ -214,7 +215,10 @@ pub async fn run(
         let _ = snapshot_tx.send(json);
     }
 
-    let tick_dt_s = command_steps.period().as_secs_f64();
+    let tick_dt_s = command_period.as_secs_f64();
+    let mut command_steps = clock
+        .steps(command_period)
+        .expect("Launch::parse's period_from_hz refuses a zero period");
     let mut snapshot_steps = PeppyClock::wall()
         .steps(SNAPSHOT_PERIOD)
         .expect("SNAPSHOT_PERIOD is non-zero");

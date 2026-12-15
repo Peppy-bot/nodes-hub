@@ -257,14 +257,13 @@ fn run(
     // here or the node aborts bringup.
     let registry = gestures::Registry::bake(&models, limits::arm_ranges());
     let state = state::UiState::new(launch.governor, launch.jog);
-    // The jog, the gestures and each limb's arm and gripper streams step on the
-    // instance's clock, once per command period.
+    // Each limb's arm and gripper streams step on the instance's clock, once per
+    // command period.
     let steps = || {
         clock
             .steps(launch.command_period)
             .map_err(peppygen::Error::from)
     };
-    let command_steps = steps()?;
     let stream_steps = PerArm::new([(steps()?, steps()?), (steps()?, steps()?)]);
 
     // The state owner is the one task that touches UiState; everything else holds a
@@ -323,8 +322,8 @@ fn run(
         models,
         registry,
         node_runner,
-        command_steps,
-        token.clone(),
+        clock.clone(),
+        launch.command_period,
         owner::Channels {
             command_rx,
             feedback_rx,
