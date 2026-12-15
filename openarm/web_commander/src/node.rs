@@ -13,7 +13,6 @@ use control_core::positive_finite::{NotPositiveFinite, PositiveFinite};
 use control_core::time::{RateOutOfRange, period_from_hz};
 use peppygen::clock::PeppyClock;
 use peppygen::{EndpointBinding, NodeRunner, Parameters, Result};
-use robot_description::PerArm;
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
@@ -257,14 +256,6 @@ fn run(
     // here or the node aborts bringup.
     let registry = gestures::Registry::bake(&models, limits::arm_ranges());
     let state = state::UiState::new(launch.governor, launch.jog);
-    // Each limb's arm and gripper streams step on the instance's clock, once per
-    // command period.
-    let steps = || {
-        clock
-            .steps(launch.command_period)
-            .map_err(peppygen::Error::from)
-    };
-    let stream_steps = PerArm::new([(steps()?, steps()?), (steps()?, steps()?)]);
 
     // The state owner is the one task that touches UiState; everything else holds a
     // channel end. Commands flow in from the WS, feedback in from the state streams
@@ -310,7 +301,8 @@ fn run(
     // frame, so nothing is published and the backbone holds its last setpoint.
     tokio::spawn(command_stream::run(
         node_runner.clone(),
-        stream_steps,
+        clock.clone(),
+        launch.command_period,
         token.clone(),
         frame_rx,
     ));

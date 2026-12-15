@@ -16,12 +16,12 @@
 //! waits behind another's.
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use control_core::report_once::ReportOnce;
 use control_core::setpoint_stream::{SetpointSink, stream_setpoints};
 use peppygen::NodeRunner;
-use peppygen::clock::Steps;
+use peppygen::clock::PeppyClock;
 use peppygen::emitted_topics::governor::governor_control;
 use peppygen::paired_topics::{left_arm, left_gripper, right_arm, right_gripper};
 use peppylib::runtime::CancellationToken;
@@ -83,11 +83,12 @@ impl CommandFrame {
     }
 }
 
-/// Streams each limb's setpoints until shutdown, its arm's and its gripper's on the
-/// pair of steps `stream_steps` holds for it, in that order.
+/// Streams each limb's setpoints until shutdown, its arm's and its gripper's each on
+/// its own steps of `command_period` on the instance's `clock`.
 pub async fn run(
     runner: Arc<NodeRunner>,
-    stream_steps: PerArm<(Steps, Steps), ARMS>,
+    clock: PeppyClock,
+    command_period: Duration,
     token: CancellationToken,
     frame_rx: watch::Receiver<CommandFrame>,
 ) {
@@ -129,14 +130,18 @@ pub async fn run(
         frame_rx.clone(),
         token.clone(),
     ));
-    for ((arm, (arm_pub, gripper_pub)), (mut arm_steps, mut gripper_steps)) in
-        PerArm::<(), ARMS>::ids().zip(publishers).zip(stream_steps)
-    {
+    let steps = || {
+        clock
+            .steps(command_period)
+            .expect("Launch::parse's period_from_hz refuses a zero period")
+    };
+    for (arm, (arm_pub, gripper_pub)) in PerArm::<(), ARMS>::ids().zip(publishers) {
         // Arm: stream the 7-joint setpoint while enabled (None in the frame =
         // disabled). Velocities and efforts stay empty: the backbone shapes its
         // own velocity feedforward over the governed stream.
         let build_arm = BUILD_ARM_SETPOINT[arm];
         let arm_rx = frame_rx.clone();
+        let mut arm_steps = steps();
         tasks.spawn(stream_setpoints(
             SetpointPublisher(arm_pub),
             async move || arm_steps.next_step().await,
@@ -157,6 +162,7 @@ pub async fn run(
         // while enabled (mirror of the arm stream above).
         let build_gripper = BUILD_GRIPPER_SETPOINT[arm];
         let gripper_rx = frame_rx.clone();
+        let mut gripper_steps = steps();
         tasks.spawn(stream_setpoints(
             SetpointPublisher(gripper_pub),
             async move || gripper_steps.next_step().await,
