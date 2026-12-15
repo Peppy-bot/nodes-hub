@@ -22,7 +22,7 @@ wheels = [
 [[package]]
 name = "camera-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=camera_core_py#0eb26e91b92cbbf19d146063b9a8b7f19d074765" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=camera_core_py#bf3548bfb6f798f3f9868d4188c90d3c68c0acfd" }
 dependencies = [
     { name = "control-core-py" },
 ]
@@ -39,7 +39,7 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#0eb26e91b92cbbf19d146063b9a8b7f19d074765" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#bf3548bfb6f798f3f9868d4188c90d3c68c0acfd" }
 
 [[package]]
 name = "iniconfig"
