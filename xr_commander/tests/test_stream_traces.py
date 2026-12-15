@@ -28,6 +28,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import TypeVar
 
 from control_core_py.geometry import Pose
+from control_core_py_testing.clock import ManualClock
 from hypothesis import event, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
@@ -66,7 +67,6 @@ from tests.helpers import (
     SETTINGS,
     START_NS,
     TICK_S,
-    ManualClock,
     NoWireSlot,
     OnCue,
     Peer,

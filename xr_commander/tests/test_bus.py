@@ -3,9 +3,18 @@ import contextlib
 import time
 
 import pytest
+from control_core_py_testing.clock import ManualClock
 
 from tests.helpers import FakeSubscription, FakeToken
-from xr_commander.bus import FLASH_S, FlashNote, Latch, messages, next_message, ticks
+from xr_commander.bus import (
+    FLASH_S,
+    MACHINE_CLOCK,
+    FlashNote,
+    Latch,
+    messages,
+    next_message,
+    until_cancelled,
+)
 
 
 class HangingSubscription:
@@ -182,59 +191,29 @@ def test_a_latch_logs_once_until_cleared(capsys):
     ]
 
 
-async def collect_ticks(period_s, token, limit, body_s=0.0):
-    """Run the pacer `limit` times, optionally with a body that takes time."""
-    started = time.monotonic()
-    count = 0
-    async for _ in ticks(period_s, token):
-        if body_s:
-            await asyncio.sleep(body_s)
-        count += 1
-        if count >= limit:
-            break
-    return count, time.monotonic() - started
-
-
-def test_the_pacer_holds_its_cadence_rather_than_adding_the_body_time():
-    # 20 paced ticks take ~0.40s; a naive sleep(period) per iteration would
-    # add the body and take limit * (period + body) = 0.60s. The bound sits
-    # between with margin for a loaded runner.
-    _count, elapsed = asyncio.run(
-        collect_ticks(0.02, NeverCancelledToken(), 20, body_s=0.01)
-    )
-    assert elapsed < 0.50, f"cadence drifted with the body: {elapsed:.3f}s"
-
-
-def test_a_cancel_landing_mid_sleep_buys_no_further_tick():
+def test_a_cancel_landing_mid_wait_buys_no_further_step():
     async def scenario():
+        clock = ManualClock()
         token = FakeToken()
-        asyncio.get_running_loop().call_later(0.005, token.cancel)
-        count, _elapsed = await collect_ticks(0.05, token, limit=5)
-        return count
+        steps = []
 
-    # The cancel lands during the first period's sleep, before any yield.
-    assert asyncio.run(scenario()) == 0
+        async def loop():
+            async for step in until_cancelled(clock.steps(0.05), token):
+                steps.append(step)
 
+        task = asyncio.create_task(loop())
+        await clock.advance(0.01)
+        # The cancel lands during the wait for the first step.
+        token.cancel()
+        await clock.advance(0.04)
+        await asyncio.wait_for(task, 1.0)
+        return steps
 
-def test_a_slipped_tick_resyncs_instead_of_bursting():
-    # One long body must not leave the pacer owing several instant ticks.
-    async def scenario():
-        token = NeverCancelledToken()
-        stream = ticks(0.02, token)
-        await anext(stream)
-        await asyncio.sleep(0.1)  # overrun five periods
-        started = time.monotonic()
-        await anext(stream)
-        await anext(stream)
-        await stream.aclose()
-        return time.monotonic() - started
-
-    # Bursting would return both ticks immediately; resyncing paces the second.
-    assert asyncio.run(scenario()) > 0.01
+    assert asyncio.run(scenario()) == []
 
 
 def test_a_saturated_pacer_still_lets_other_tasks_run():
-    # The setpoint streams run on this pacer; starving the loop would stall
+    # The setpoint streams run on these steps; starving the loop would stall
     # the WebSocket ingest the grip deadman depends on.
     async def scenario():
         ran = []
@@ -246,7 +225,9 @@ def test_a_saturated_pacer_still_lets_other_tasks_run():
 
         task = asyncio.create_task(competitor())
         count = 0
-        async for _ in ticks(0.0, NeverCancelledToken()):
+        # A period shorter than any turn of the loop: every step comes late.
+        steps = MACHINE_CLOCK.steps(1e-9)
+        async for _ in until_cancelled(steps, NeverCancelledToken()):
             count += 1
             if count >= 20:
                 break
@@ -259,9 +240,10 @@ def test_a_saturated_pacer_still_lets_other_tasks_run():
     assert asyncio.run(scenario()) > 0, "the pacer never yielded"
 
 
-def test_a_cancelled_token_ends_the_pacer_before_any_tick():
+def test_a_cancelled_token_ends_the_steps_before_any_step():
     async def scenario():
-        return [tick async for tick in ticks(0.01, CancelledToken())]
+        steps = MACHINE_CLOCK.steps(0.01)
+        return [step async for step in until_cancelled(steps, CancelledToken())]
 
     assert asyncio.run(scenario()) == []
 

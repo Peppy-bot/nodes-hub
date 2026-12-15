@@ -13,17 +13,18 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from peppygen.clock import PeppyClock
+
 from xr_commander.bus import (
     GOAL_CANCEL_TIMEOUT_S,
-    REAL_CLOCK,
+    MACHINE_CLOCK,
     CancellationToken,
-    Clock,
     FlashNote,
     Latch,
     cause,
     fire_goal,
     log,
-    ticks,
+    until_cancelled,
 )
 from xr_commander.config import Settings
 from xr_commander.devices import (
@@ -55,7 +56,7 @@ class Timing:
 class RecorderStatus:
     """The recorder as the panel shows it; every writer runs on the event loop."""
 
-    def __init__(self, clock: Clock = REAL_CLOCK) -> None:
+    def __init__(self, clock: PeppyClock = MACHINE_CLOCK) -> None:
         self.recording = False
         self.frames = 0
         # True from the operator's stop until the recorder's result: the
@@ -106,7 +107,7 @@ async def run_recorder_buttons(
     token: CancellationToken,
     read_task: Callable[[], str],
     timing: Timing = Timing(),
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
 ) -> None:
     """Drive the chosen robot's recorder from the left controller's face
     buttons.
@@ -128,7 +129,7 @@ async def run_recorder_buttons(
     episode: _Episode | None = None
 
     try:
-        async for _ in ticks(settings.tick_period_s, token, clock):
+        async for _ in until_cancelled(clock.steps(settings.tick_period_s), token):
             left = fresh_sample(session, RECORDER_HAND, settings.stale_timeout_s, clock)
             rising_x = x_button.step(
                 primary_pressed(left) if left is not None else None

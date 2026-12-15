@@ -18,6 +18,7 @@ from functools import partial
 
 import peppygen.clock
 import pytest
+from control_core_py_testing.clock import ManualClock
 from peppygen.consumed_services.robot_stop import stop
 from peppygen.consumed_actions.postures import move_to_home
 from peppygen.paired_topics.base import drive_setpoints, drive_states
@@ -36,7 +37,6 @@ from tests.helpers import (
     TICK_S,
     WIRE_TICKS,
     FakeStops,
-    ManualClock,
     NoWireSlot,
     Peer,
     ScriptedHeadset,

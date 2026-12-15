@@ -18,6 +18,7 @@ from itertools import groupby
 import peppygen.clock
 import pytest
 from control_core_py.robot_leases import ChangeKind, LeaseEventKind
+from control_core_py_testing.clock import ManualClock
 from control_core_py_testing.fleet import ScriptedLease, lease_feedback
 from peppygen.consumed_actions.fleet import changes, lease
 from peppygen.consumed_actions.postures import move_to_home
@@ -45,7 +46,6 @@ from tests.helpers import (
     SETTINGS,
     TICK_S,
     WIRE_TICKS,
-    ManualClock,
     ScriptedHeadset,
     TickedRig,
     accept_both,

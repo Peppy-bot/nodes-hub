@@ -17,6 +17,7 @@ from functools import lru_cache
 import cv2
 import numpy as np
 from control_core_py.drive_link import FLEET_HOLD_CAUSES
+from peppygen.clock import PeppyClock
 
 from xr_commander import motor_health
 from xr_commander.alerts import ActiveAlerts, Alert
@@ -28,7 +29,7 @@ from xr_commander.base import (
     NotedStops,
     follows_now,
 )
-from xr_commander.bus import REAL_CLOCK, CancellationToken, Clock, Latch, ticks
+from xr_commander.bus import MACHINE_CLOCK, CancellationToken, Latch, until_cancelled
 from xr_commander.clutch import HandClutch
 from xr_commander.config import Settings
 from xr_commander.devices import (
@@ -440,7 +441,7 @@ def snapshot(
     posture: Callable[[], str | None] | None = None,
     robot: RobotLine | None = None,
     base: BaseSource | None = None,
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
 ) -> PanelState:
     """This tick's panel content, read from the sources the streams read.
     The posture buttons are the right controller's, so their state goes on
@@ -676,7 +677,7 @@ async def stream_status(
     posture: Callable[[], str | None],
     robot: Callable[[], RobotLine],
     base: BaseSource,
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
 ) -> None:
     """Publish the panel until shutdown, re-drawing only on a change.
 
@@ -690,7 +691,7 @@ async def stream_status(
     failing = Latch()
     drawn: PanelState | None = None
     frame: np.ndarray | None = None
-    async for _ in ticks(1.0 / _PUBLISH_HZ, token, clock):
+    async for _ in until_cancelled(clock.steps(1.0 / _PUBLISH_HZ), token):
         try:
             state = snapshot(
                 session,

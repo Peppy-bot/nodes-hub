@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import peppygen.clock
 import pytest
 from control_core_py.geometry import Stamped
+from control_core_py_testing.clock import ManualClock
 from peppygen.paired_topics.left_arm import pose_setpoints as left_arm_pose_setpoints
 from peppygen.paired_topics.left_gripper import (
     gripper_setpoints as left_gripper_setpoints,
@@ -39,7 +40,6 @@ from tests.helpers import (
     WIRE_TICKS,
     FakeCalls,
     FakeToken,
-    ManualClock,
     NoWireSlot,
     Peer,
     ScriptedHeadset,
@@ -60,7 +60,7 @@ from tests.helpers import (
     ticks_until,
 )
 from xr_commander import publish
-from xr_commander.bus import REAL_CLOCK
+from xr_commander.bus import MACHINE_CLOCK
 from xr_commander.clutch import HandClutch, Setpoint
 from xr_commander.devices import Hand, HandSample
 from xr_commander.drive import Driver
@@ -105,7 +105,7 @@ def test_a_failed_publisher_declaration_ends_the_stream_loudly(capsys):
                 "left arm",
                 FakeToken(),
                 lambda: None,
-                REAL_CLOCK,
+                MACHINE_CLOCK,
             ),
             1.0,
         )

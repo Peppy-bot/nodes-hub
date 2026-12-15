@@ -33,7 +33,9 @@ from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
-from xr_commander.bus import REAL_CLOCK, CancellationToken, Clock
+from peppygen.clock import PeppyClock
+
+from xr_commander.bus import MACHINE_CLOCK, CancellationToken
 from xr_commander.config import Settings
 from xr_commander.devices import (
     RESTING,
@@ -347,7 +349,7 @@ async def stream_base(
     robots: PairedRobots,
     settings: Settings,
     token: CancellationToken,
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
 ) -> None:
     """Drive the chosen robot's pair on the base slot from the thumbsticks
     while a grip of either hand is held, as the module states."""
@@ -380,7 +382,7 @@ def base_tick(
     session: FrameSource,
     robots: PairedRobots,
     settings: Settings,
-    clock: Clock,
+    clock: PeppyClock,
 ) -> Callable[[], tuple[object, bytes] | None]:
     """One tick of the base stream: the base grip's `Tick`, the target, the
     burst, its `Streamed`, then the setpoint to send."""

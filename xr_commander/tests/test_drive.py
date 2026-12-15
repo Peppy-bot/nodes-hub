@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
+from control_core_py_testing.clock import ManualClock
 
 from tests.helpers import (
     AGREED,
@@ -25,7 +26,6 @@ from tests.helpers import (
     FakeCalls,
     FakeGoals,
     FakeStops,
-    ManualClock,
     NoWireSlot,
     Peer,
     ScriptedHeadset,

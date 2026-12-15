@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 
+from control_core_py_testing.clock import ManualClock
 from peppygen.consumed_actions.postures import move_to_home, move_to_ready
 
 from tests.helpers import (
@@ -8,7 +9,6 @@ from tests.helpers import (
     HELD_TICKS,
     HOME_REACHED,
     FakeGoals,
-    ManualClock,
     ScriptedHeadset,
     boot,
     default_settings,
@@ -298,7 +298,7 @@ async def test_a_posture_move_whose_result_is_lost_is_stopped_before_its_lease_i
     driver = scripted_driver("alpha", clock=clock, log=log, goals=goals)
     target = postures_of("alpha")
     driver.step(Press("home", PressInputs(False, "alpha", target)))
-    await clock.idle()
+    await eventually(lambda: ("release", "alpha") in log)
     assert log == [
         ("take", "alpha"),
         ("stop", "alpha"),

@@ -8,16 +8,17 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from types import ModuleType
 
+from peppygen.clock import PeppyClock
+
 from xr_commander.bus import (
     GOAL_CANCEL_TIMEOUT_S,
-    REAL_CLOCK,
+    MACHINE_CLOCK,
     CancellationToken,
-    Clock,
     cause,
     fire_goal,
     log,
     spawn,
-    ticks,
+    until_cancelled,
 )
 from xr_commander.config import Settings
 from xr_commander.devices import (
@@ -101,14 +102,14 @@ async def run_posture_button(
     driver: Driver,
     settings: Settings,
     token: CancellationToken,
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
 ) -> None:
     """Press the module's posture at each rising edge of its button: the
     world decides whether the press starts a move, and the posture row says
     why it does not. The loop never waits on a start."""
     label = label_of(action_module)
     button = RisingEdge()
-    async for _ in ticks(settings.tick_period_s, token, clock):
+    async for _ in until_cancelled(clock.steps(settings.tick_period_s), token):
         stale_s = settings.stale_timeout_s
         right = fresh_sample(session, POSTURE_HAND, stale_s, clock)
         left = fresh_sample(session, Hand.LEFT, stale_s, clock)

@@ -30,7 +30,13 @@ from types import ModuleType
 
 import peppylib
 
-from xr_commander.bus import CancellationToken, Latch, log, ticks
+from xr_commander.bus import (
+    MACHINE_CLOCK,
+    CancellationToken,
+    Latch,
+    log,
+    until_cancelled,
+)
 from xr_commander.devices import XrFrame
 
 # The name the simulation lists the headset's holds under.
@@ -208,5 +214,6 @@ async def follow_chosen_robot(
 ) -> None:
     """Keep the hold on the robot the headset drives until the token
     cancels; the shutdown hook then releases it."""
-    async for _ in ticks(hold.timing.follow_period_s, token):
+    steps = MACHINE_CLOCK.steps(hold.timing.follow_period_s)
+    async for _ in until_cancelled(steps, token):
         await hold.follow(driven())

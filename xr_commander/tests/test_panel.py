@@ -5,13 +5,13 @@ import cv2
 import numpy as np
 import pytest
 from control_core_py.drive_link import FLEET_HOLD_CAUSES
+from control_core_py_testing.clock import ManualClock
 from peppygen.consumed_topics.alerts import alerts as alerts_topic
 
 from tests.helpers import (
     DIRECTOR_LEASE,
     HOME_REACHED,
     FakeStops,
-    ManualClock,
     ScriptedHeadset,
     source,
     squeezing_hand,

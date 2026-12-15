@@ -22,8 +22,9 @@ from typing import TypedDict
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from peppygen.clock import PeppyClock
 
-from xr_commander.bus import REAL_CLOCK, CancellationToken, Clock, log, ticks
+from xr_commander.bus import MACHINE_CLOCK, CancellationToken, log, until_cancelled
 from xr_commander.forms import BAD_REQUEST, NO_CONTENT, form_field, read_capped_body
 from xr_commander.robots import JOIN_HINT, PairedRobots
 
@@ -128,11 +129,11 @@ class RobotStates:
 
 
 async def follow_robot_states(
-    states: RobotStates, token: CancellationToken, clock: Clock = REAL_CLOCK
+    states: RobotStates, token: CancellationToken, clock: PeppyClock = MACHINE_CLOCK
 ) -> None:
     """Send the robots and the choice whenever they change: a pair that
     joins or leaves, or a robot chosen on the page."""
-    async for _ in ticks(STATES_PERIOD_S, token, clock):
+    async for _ in until_cancelled(clock.steps(STATES_PERIOD_S), token):
         states.refresh()
 
 

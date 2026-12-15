@@ -23,16 +23,16 @@ from typing import Generic, TypeVar
 
 import peppygen.clock
 from control_core_py.geometry import Pose, Stamped
+from peppygen.clock import PeppyClock
 
 from xr_commander.bus import (
-    REAL_CLOCK,
+    MACHINE_CLOCK,
     CancellationToken,
-    Clock,
     Latch,
     log,
     messages,
     subscribe_or_log,
-    ticks,
+    until_cancelled,
 )
 from xr_commander.clutch import HandClutch, Setpoint
 from xr_commander.config import Settings
@@ -276,7 +276,7 @@ async def run_stream(
     label: str,
     token: CancellationToken,
     build: Callable[[], tuple[object, bytes] | None],
-    clock: Clock,
+    clock: PeppyClock,
 ) -> None:
     """Every `period` seconds publish the `(peer, payload)` that `build()`
     returns to that peer, skipping ticks that return None. A peer that
@@ -290,7 +290,7 @@ async def run_stream(
     building = Latch()
     publishing = Latch()
 
-    async for _ in ticks(period, token, clock):
+    async for _ in until_cancelled(clock.steps(period), token):
         try:
             built = build()
             building.clear()
@@ -321,7 +321,7 @@ async def stream_pose(
     robots: PairedRobots,
     settings: Settings,
     token: CancellationToken,
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
 ) -> None:
     """Drive the chosen robot's pair on one hand's pose_link slot from the
     clutch, and decide for both streams of the hand when it engages.
@@ -368,7 +368,7 @@ def pose_tick(
     measured: MeasuredPoses,
     robots: PairedRobots,
     settings: Settings,
-    clock: Clock,
+    clock: PeppyClock,
     timestamp_s: Callable[[], float] = peppygen.clock.now,
 ) -> Callable[[], tuple[object, bytes] | None]:
     """One tick of a hand's pose stream: its grip's `Tick`, the clutch, the
@@ -461,7 +461,7 @@ async def stream_gripper(
     robots: PairedRobots,
     settings: Settings,
     token: CancellationToken,
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
     timestamp_s: Callable[[], float] = peppygen.clock.now,
 ) -> None:
     """Drive the gripper pin of the hand's engaged phase from its trigger, at
