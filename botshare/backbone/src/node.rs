@@ -20,7 +20,6 @@ use tokio::task::JoinSet;
 use tracing::{error, info};
 
 use crate::actions;
-use crate::clock;
 use crate::config::{BaseConfig, BaseParameters, ConfigError};
 use crate::control::{self, Base, Publishers};
 use crate::fleet;
@@ -80,8 +79,8 @@ where
 /// the fleet, serve describe_base's design answer, and, on a task of its own, ask the
 /// robot's initializer for the model and run the base for it. The initializer and the
 /// daemon may answer after this node starts, so `setup` returns without their answers,
-/// and a robot this node cannot run raises `fault`, as does the end of a simulation
-/// clock's ticks and a panic of the follow of the fleet.
+/// and a robot this node cannot run raises `fault`, as does a panic of the follow of the
+/// fleet.
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     assemble(params, node_runner, fault)
         .await
@@ -95,12 +94,12 @@ async fn assemble(
 ) -> std::result::Result<(), NodeError> {
     // Every time the node reads, the setpoints' receipt and the steps of the
     // limiter, is this instance's bound clock.
-    peppygen::clock::init(&runner).await?;
+    let framework_clock = peppygen::clock::init(&runner).await?;
     let started = SystemTime::now();
     let parameters = BaseParameters::parse(&params)?;
     // The robot's tree, on the same clock, filled from the start, so a goal's
     // placement finds every transform published since.
-    let tree_clock = clock::node_clock(&runner, fault.clone()).await?;
+    let tree_clock = control_core::node_clock!(runner, framework_clock);
     let tree = Arc::new(
         RobotTree::new(parameters.cache_window, tree_clock)
             .expect("duration_from_secs gives a window above 0"),
