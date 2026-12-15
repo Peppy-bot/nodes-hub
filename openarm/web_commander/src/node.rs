@@ -280,6 +280,7 @@ fn run(
     ));
     tokio::spawn(collision_status::run(
         node_runner.clone(),
+        clock.clone(),
         feedback_tx.clone(),
         token.clone(),
     ));

@@ -60,7 +60,8 @@ machine's clock.
 
 The governor row streams the operator's collision-avoidance toggle, distance
 band, and EE speed cap to the backbone on `governor_control`, and the proximity
-readout mirrors the backbone's closest-pair report. Slider ranges, the Home Pose
+readout mirrors the backbone's closest-pair report, until 500 ms of the
+instance's clock pass without one. Slider ranges, the Home Pose
 and Ready Pose presets and the gestures' anchors come from the description of
 the robot's model, which the panel asks the robot's initializer for on its
 `robot_identity` link: the arm limits are the URDF's, the presets are the

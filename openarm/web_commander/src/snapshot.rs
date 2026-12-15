@@ -17,9 +17,9 @@ use crate::state::{
     HealthReport, Limb, Proximity, UiState,
 };
 
-// The backbone publishes the proximity readout at ~20 Hz; treat it as stale after this
-// long with no update (a dead backbone) so the panel falls back to n/a instead of
-// latching the last distance.
+// The backbone publishes the proximity readout at ~20 Hz of the instance's clock; treat
+// it as stale after this long on that clock with no update (a dead backbone) so the
+// panel falls back to n/a instead of latching the last distance.
 const PROXIMITY_STALE_AFTER: Duration = Duration::from_millis(500);
 // A launch's producers need a beat to start reporting: until this long after
 // state creation, a health component that has never reported renders as
@@ -29,13 +29,15 @@ const STARTUP_GRACE: Duration = Duration::from_secs(3);
 
 /// Serialize the browser snapshot from the owner's state; called on the owner's
 /// snapshot tick, so it holds no lock and each connection forwards the same bytes.
+/// `now` is the machine's monotonic time and `instance_now` the instance's.
 pub(crate) fn build_snapshot_json(
     s: &UiState,
     now: Instant,
+    instance_now: Instant,
     models: &ArmModels,
     registry: &Registry,
 ) -> serde_json::Result<String> {
-    serde_json::to_string(&Snapshot::build(s, now, models, registry))
+    serde_json::to_string(&Snapshot::build(s, now, instance_now, models, registry))
 }
 
 #[derive(Serialize)]
@@ -245,7 +247,13 @@ struct GripperView {
 }
 
 impl Snapshot {
-    fn build(s: &UiState, now: Instant, models: &ArmModels, registry: &Registry) -> Self {
+    fn build(
+        s: &UiState,
+        now: Instant,
+        instance_now: Instant,
+        models: &ArmModels,
+        registry: &Registry,
+    ) -> Self {
         let (health, arm_health) = health_panel_view(s, now);
         Self {
             arms: PerArm::<(), ARMS>::ids()
@@ -293,7 +301,7 @@ impl Snapshot {
                     .is_some_and(|e| e.stop.is_cancelled()),
                 frames: s.recorder.episode.as_ref().map_or(0, |e| e.frames),
             }),
-            proximity: live_proximity(s, now).map(|p| ProximityView {
+            proximity: live_proximity(s, instance_now).map(|p| ProximityView {
                 distance: p.distance,
                 link_a: p.link_a.clone(),
                 link_b: p.link_b.clone(),
@@ -310,10 +318,10 @@ impl Snapshot {
 
 /// The proximity readout if it is still fresh, else `None` (the backbone stopped
 /// reporting), so the UI falls back to n/a instead of latching a stale distance.
-fn live_proximity(s: &UiState, now: Instant) -> Option<&Proximity> {
+fn live_proximity(s: &UiState, instance_now: Instant) -> Option<&Proximity> {
     s.proximity
         .as_ref()
-        .filter(|p| now.duration_since(p.received_at) < PROXIMITY_STALE_AFTER)
+        .filter(|p| instance_now.duration_since(p.received_at) < PROXIMITY_STALE_AFTER)
 }
 
 /// The alerts of every producer whose set is still live, most severe first.
@@ -929,7 +937,7 @@ mod tests {
             left_arm(),
             alert_set(vec![alert("left_arm j2", AlertSeverity::Critical)], t0),
         );
-        let json = build_snapshot_json(&s, t0, &models, registry).unwrap();
+        let json = build_snapshot_json(&s, t0, t0, &models, registry).unwrap();
         let snap: serde_json::Value = serde_json::from_str(&json).unwrap();
 
         assert_eq!(

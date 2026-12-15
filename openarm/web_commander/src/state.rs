@@ -372,7 +372,8 @@ impl<const MOTORS: usize> HealthReport<MOTORS> {
 
 /// The backbone's reported nearest checked pair: signed surface distance (m, positive
 /// is clearance), the two link names, the governor's disposition of the commanded
-/// motion, and the local time it was received (for the readout's staleness check).
+/// motion, and the instance's monotonic time it was received (for the readout's
+/// staleness check).
 #[derive(Clone, Debug)]
 pub struct Proximity {
     pub distance: f64,

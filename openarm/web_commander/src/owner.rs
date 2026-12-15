@@ -209,9 +209,13 @@ pub async fn run(
     // Publish the starting frame and snapshot before the first tick, so the publishers
     // and any already-connected browser see real state at once rather than after a tick.
     let _ = frame_tx.send(CommandFrame::from_state(&owner.state));
-    if let Ok(json) =
-        build_snapshot_json(&owner.state, Instant::now(), &owner.models, &owner.registry)
-    {
+    if let Ok(json) = build_snapshot_json(
+        &owner.state,
+        Instant::now(),
+        clock.monotonic(),
+        &owner.models,
+        &owner.registry,
+    ) {
         let _ = snapshot_tx.send(json);
     }
 
@@ -257,7 +261,7 @@ pub async fn run(
                 }
             }
             _ = snapshot_steps.next_step() => {
-                match build_snapshot_json(&owner.state, Instant::now(), &owner.models, &owner.registry) {
+                match build_snapshot_json(&owner.state, Instant::now(), clock.monotonic(), &owner.models, &owner.registry) {
                     Ok(json) => { let _ = snapshot_tx.send(json); }
                     Err(e) => tracing::warn!(error = %e, "serialize snapshot"),
                 }
