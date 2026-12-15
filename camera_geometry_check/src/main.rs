@@ -8,6 +8,7 @@ use std::time::Duration;
 use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
 use camera_geometry_check::{median_reading_m, pixel_at};
 use control_core::geometry::Pose;
+use peppygen::clock::PeppyClock;
 use peppygen::consumed_services::camera::{depth_stream_info, video_stream_info};
 use peppygen::consumed_services::geometry::{
     get_color_intrinsics, get_depth_intrinsics, get_depth_to_color_extrinsics,
@@ -23,12 +24,14 @@ const SERVICE_TIMEOUT: Duration = Duration::from_secs(5);
 type LatestDepth = Arc<Mutex<Option<depth_stream::Message>>>;
 
 fn main() -> Result<()> {
-    NodeBuilder::new().run(|params: Parameters, node_runner| async move {
-        let latest: LatestDepth = Arc::new(Mutex::new(None));
-        tokio::spawn(follow_depth(node_runner.clone(), latest.clone()));
-        tokio::spawn(report_forever(node_runner, params, latest));
-        Ok(())
-    })
+    NodeBuilder::new().run(setup)
+}
+
+async fn setup(params: Parameters, node_runner: Arc<NodeRunner>) -> Result<()> {
+    let latest: LatestDepth = Arc::new(Mutex::new(None));
+    tokio::spawn(follow_depth(node_runner.clone(), latest.clone()));
+    tokio::spawn(report_forever(node_runner, params, latest));
+    Ok(())
 }
 
 async fn follow_depth(runner: Arc<NodeRunner>, latest: LatestDepth) {
@@ -55,9 +58,12 @@ async fn follow_depth(runner: Arc<NodeRunner>, latest: LatestDepth) {
     }
 }
 
+/// A report per step of the machine's clock, for someone at the bench to read.
 async fn report_forever(runner: Arc<NodeRunner>, params: Parameters, latest: LatestDepth) {
     let cancel = runner.cancellation_token().clone();
-    let period = Duration::from_secs_f64(params.period_s.max(1.0));
+    let mut steps = PeppyClock::wall()
+        .steps(Duration::from_secs_f64(params.period_s.max(1.0)))
+        .expect("the report period is at least a second");
     loop {
         println!("==== camera_geometry_check ====");
         if let Err(reason) = report(&runner, &params, &latest).await {
@@ -65,7 +71,7 @@ async fn report_forever(runner: Arc<NodeRunner>, params: Parameters, latest: Lat
         }
         tokio::select! {
             _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(period) => {}
+            _ = steps.next_step() => {}
         }
     }
 }
@@ -338,4 +344,45 @@ async fn report(
         "  it shows in the colour image at pixel ({u:.1}, {v:.1}): the target must be what that pixel shows"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peppygen::fixtures::harness::{Config, Harness};
+    use peppygen::mock::deps::camera::video_stream_info::FailureKind;
+    use peppylib::testing::HarnessClock;
+
+    /// Bounds the wait for each report. Generous: the test is about what
+    /// arrives, never about how fast.
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_keep_coming_on_the_machines_clock_while_the_instances_clock_stands_still()
+    -> Result<()> {
+        let config = Config {
+            parameters: Some(Parameters {
+                period_s: 1.0,
+                pixel_u_fraction: 0.85,
+                pixel_v_fraction: 0.85,
+                window: 3,
+            }),
+            clock: HarnessClock::Consumer,
+            ..Config::default()
+        };
+        let (harness, mocks) = Harness::start_with(config, setup).await?;
+        // The instance's clock never ticks; each report asks the camera
+        // first, and an error reply ends that report.
+        for _ in 0..2 {
+            mocks
+                .deps
+                .camera
+                .video_stream_info
+                .next_request(TIMEOUT)
+                .await?
+                .respond_failure(FailureKind::ResourceUnavailable, "no camera on this bench")
+                .await?;
+        }
+        harness.shutdown().await
+    }
 }
