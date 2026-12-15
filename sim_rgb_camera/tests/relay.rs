@@ -574,15 +574,12 @@ async fn an_error_reply_of_the_response_model_passes_on_with_its_kind_and_its_me
     // A setpoint that its mode does not take goes to the model as it is, and
     // the model's refusal of it passes on.
     let refusal = "auto mode takes no `value`: leave it out";
+    let with_a_value = set_exposure::RequestData {
+        mode: "auto".to_string(),
+        value: Some(250),
+    };
     let (relayed, served) = tokio::join!(
-        set_exposure::poll(
-            &harness,
-            &set_exposure::RequestData {
-                mode: "auto".to_string(),
-                value: Some(250),
-            },
-            TIMEOUT
-        ),
+        set_exposure::poll(&harness, &with_a_value, TIMEOUT),
         async {
             let (request, responder) = control.set_camera_exposure.next_request(TIMEOUT).await?;
             assert_eq!((request.mode.as_str(), request.value), ("auto", Some(250)));
