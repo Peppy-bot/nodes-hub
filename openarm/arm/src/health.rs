@@ -13,11 +13,12 @@ use control_core::motor_health::{
     MotorSample, Ratings, STATE_STALE_AFTER, TEMP_WINDING_CRIT_C, TEMP_WINDING_WARN_C,
     WindingTempC,
 };
-use control_core::pacer::Pacer;
+use control_core::overruns::Overruns;
 use control_core::throttle::Throttle;
 use control_core::time;
 use openarm_can::{ARM_DOF, ArmCan, ArmState, EffectiveRatings, MotorParam};
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppygen::emitted_topics::alerts::alerts as alerts_topic;
 use peppygen::emitted_topics::motor_health::motor_health;
 use peppylib::runtime::CancellationToken;
@@ -81,10 +82,10 @@ impl Monitor {
     /// Observe one tick's decoded state: mark which joints have gone stale
     /// (returned for the drive policy), step every filter, and hand the
     /// stamped sample to the publisher. The filter integrates wall time, not
-    /// tick count: the pacer re-anchors after an overrun, so ticks are only
-    /// nominally periodic, and "the last 5 seconds" must mean seconds on a
-    /// stopwatch. A clock outage costs this tick's telemetry and nothing
-    /// else; the filters keep integrating.
+    /// tick count: a late step restarts the deadlines from now, so ticks
+    /// are only nominally periodic, and "the last 5 seconds" must mean
+    /// seconds on a stopwatch. A clock outage costs this tick's telemetry
+    /// and nothing else; the filters keep integrating.
     pub fn observe(
         &mut self,
         state: &ArmState,
@@ -213,7 +214,10 @@ pub async fn run_publisher(
     if health.wait_for(|sample| sample.is_some()).await.is_err() {
         return; // control loop gone before any motor reported
     }
-    let mut pacer = Pacer::new(HEALTH_PERIOD).expect("HEALTH_PERIOD is non-zero");
+    let mut steps = PeppyClock::wall()
+        .steps(HEALTH_PERIOD)
+        .expect("HEALTH_PERIOD is non-zero");
+    let mut overruns = Overruns::new(HEALTH_PERIOD);
     let sources = std::array::from_fn(|j| format!("{alert_source} j{}", j + 1));
     let mut raiser = AlertRaiser::new(sources);
     let health_warn = LatchedLog::warn("motor_health publish");
@@ -244,7 +248,8 @@ pub async fn run_publisher(
         tokio::select! {
             biased;
             _ = token.cancelled() => final_round = true,
-            _ = pacer.pace() => {
+            step = steps.next_step() => {
+                overruns.record(step.late);
                 // The watch keeps its value after the sender drops, so a
                 // closed channel still owes one round.
                 if health.has_changed().is_err() {
