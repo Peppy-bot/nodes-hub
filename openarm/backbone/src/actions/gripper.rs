@@ -93,7 +93,7 @@ pub async fn run_move_gripper(
                             &leaders.activity[arm],
                             &move_slots[arm],
                             &GRIPPER_WORDS,
-                            leaders.monotonic.now(),
+                            leaders.clock.monotonic(),
                         )?;
                         Ok((request, move_slot))
                     });

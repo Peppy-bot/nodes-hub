@@ -17,13 +17,13 @@ use std::time::{Duration, SystemTime};
 use control_core::halt::{FeedEvent, HaltGate, HaltReading};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::path_timing::RoundedPath;
+use peppygen::clock::PeppyClock;
 use robot_description::{ArmId, Driven, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, JointVec, Limit};
 use tokio::sync::mpsc;
 use workspace_core::surface_block::ArmBodies;
 
 use crate::arm_order::ArmOrder;
-use crate::clock::Monotonic;
 use crate::fleet::HoldReader;
 use crate::governor::{GovState, GuardAt, PathArms};
 use crate::planner::{
@@ -100,7 +100,7 @@ pub(crate) fn postures(model: &str, state: &'static str) -> PerArm<JointVec, ARM
 
 /// The planner config of the tests: a 10 ms period, 10 rad/s on every
 /// joint, [`A_MAX`], a 1 m/s stream cap, joint limits of +-10 rad, a start
-/// tolerance of 0.01 rad, and the machine's monotonic clock.
+/// tolerance of 0.01 rad, and the machine's clock.
 pub(crate) fn plan_config() -> PlanConfig {
     PlanConfig {
         cycle_period: TEST_PERIOD,
@@ -113,7 +113,7 @@ pub(crate) fn plan_config() -> PlanConfig {
         }; ARM_DOF],
         start_tolerance_rad: 0.01,
         robot_frame: description(V1).root_link(),
-        monotonic: Monotonic::wall(),
+        clock: PeppyClock::wall(),
     }
 }
 

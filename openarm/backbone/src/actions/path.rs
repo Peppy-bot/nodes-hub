@@ -351,7 +351,7 @@ pub async fn run_execute_joint_path(
                             &fresh,
                             &leaders.activity,
                             &move_slots,
-                            leaders.monotonic.now(),
+                            leaders.clock.monotonic(),
                         )?;
                         Ok((goal, claims))
                     });

@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use peppygen::clock::PeppyClock;
 use peppygen::exposed_actions::limb_motion::{move_arm, move_arm_joints};
 
 use control_core::chase::{chase_along, chase_step};
@@ -41,7 +42,6 @@ use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use crate::action_time::WallStart;
-use crate::clock::Monotonic;
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
 use crate::fleet::{HoldReader, take_goal};
 use crate::governor::{HandBasis, PathArms};
@@ -103,9 +103,9 @@ pub struct PlanConfig {
     /// The robot frame, the root link of the robot's URDF: the frame of every
     /// pose the arm model gives, and of each Cartesian result.
     pub robot_frame: &'static str,
-    /// The node's monotonic clock, which times how long a Cartesian move
-    /// takes to plan.
-    pub monotonic: Monotonic,
+    /// The node's clock, on whose monotonic reading a Cartesian move's
+    /// planning is timed.
+    pub clock: PeppyClock,
 }
 
 /// Why an arm has no fresh measurement of its joints.
@@ -1122,7 +1122,7 @@ impl Planner {
         move_slot: SlotRelease,
         now: Instant,
     ) -> Mode {
-        let planning = self.cfg.monotonic.now();
+        let planning = self.cfg.clock.monotonic();
         let target = self.line_goal(&request);
         let Some(walk) = plan_line(&self.model, &target, self.setpoint) else {
             let failure = PathFailure::Unreachable(NOT_PLANNED.to_string());
@@ -1133,7 +1133,7 @@ impl Planner {
         };
         // The clock starts once the plan is ready: the time planning took is no part
         // of the motion.
-        let planned = self.cfg.monotonic.now();
+        let planned = self.cfg.clock.monotonic();
         let traj = self.line_trajectory(&walk, request.duration, now + (planned - planning));
         if let Err(failure) = path::check_move_time(&traj, "move", SPLIT_INTO_SHORTER_MOVES) {
             self.fail_cartesian(&ctx, failure.into()).await;

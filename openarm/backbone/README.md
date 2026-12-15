@@ -757,7 +757,6 @@ The robot's own body is not checked for hiding a point from the camera.
 | `workspace_service.rs` | the two workspace services and the read of the linked camera's geometry | the thin edge between the generated handlers and `workspace.rs` |
 | `types.rs` | the limb tables, every arm's joints in one vector | shared primitives; `ArmId` and `PerArm` come from `robot_description`, `ARM_DOF` and `JointVec` from `srs_model` |
 | `follow.rs` | the followers of the `other_transforms` link, which take each message of `transforms` and `static_transforms` of the other publishers into the robot's tree | the tree is `control_core::robot_tree`'s; each topic's message converts to frame_tree's field for field |
-| `clock.rs` | `Monotonic`, the node clock's monotonic reading as a leader's stream and a planner read it | the loop steps on the node's clock, and the robot's tree reads `control_core::node_clock!`, fed by it |
 | `robot.rs` | the robot this node is built for (`ARMS` arms of `ARM_DOF` joints, each arm's and gripper's name, `LIMBS`), a request's arm or gripper by name, the postures of a named state | a model of another shape ends the node, naming the models of this shape |
 | `arm_order.rs` | `ArmOrder`, the arms a request names in its order, on `control_core::requested_arms` | one reading of a request's `arms` for `execute_joint_path` |
 

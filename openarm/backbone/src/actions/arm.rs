@@ -241,7 +241,7 @@ pub async fn run_move_arm_joints(
                             &leaders.activity[arm],
                             &move_slots[arm],
                             &ARM_WORDS,
-                            leaders.monotonic.now(),
+                            leaders.clock.monotonic(),
                         )?;
                         Ok((request, move_slot))
                     });
@@ -302,7 +302,7 @@ pub async fn run_move_arm(
                         &leaders.activity[arm],
                         &move_slots[arm],
                         &ARM_WORDS,
-                        leaders.monotonic.now(),
+                        leaders.clock.monotonic(),
                     )?;
                     Ok((goal, move_slot))
                 });
@@ -396,7 +396,7 @@ fn check_plan(
     check_fleet_hold(&fleet.confirmed(runner))?;
     check_limb_free(
         fresh[arm].load(Ordering::Acquire),
-        leaders.activity[arm].streaming(leaders.monotonic.now()),
+        leaders.activity[arm].streaming(leaders.clock.monotonic()),
         &ARM_WORDS,
     )?;
     let (reply, answer) = oneshot::channel();

@@ -477,7 +477,7 @@ macro_rules! posture_runner {
                             &arms,
                             &arms_fresh,
                             grippers.as_ref(),
-                            arms.leaders.monotonic.now(),
+                            arms.leaders.clock.monotonic(),
                         );
                         Ok(match admitted {
                             Ok(claims) => {
@@ -563,11 +563,11 @@ mod tests {
     use robot_description::states;
     use srs_model::nalgebra::{Isometry3, Vector3};
 
-    use crate::clock::Monotonic;
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::robot::LIMBS;
     use crate::streams::LeaderActivity;
     use crate::test_support::{LEFT, RIGHT, V2, postures};
+    use peppygen::clock::PeppyClock;
 
     /// The limbs of one kind, each with no leader and a free move slot, and
     /// the queues that take their goals.
@@ -578,7 +578,7 @@ mod tests {
             move_slots: PerArm::from_fn(|_| MoveSlot::default()),
             leaders: Leaders {
                 activity: PerArm::from_fn(|_| LeaderActivity::default()),
-                monotonic: Monotonic::wall(),
+                clock: PeppyClock::wall(),
             },
         };
         (limbs, queues)

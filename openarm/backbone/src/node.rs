@@ -34,7 +34,6 @@ use tracing::{error, info};
 use workspace_core::surface_block::ArmBodies;
 
 use crate::actions;
-use crate::clock::Monotonic;
 use crate::coordinator::{self, ArmChannels};
 use crate::fleet::{self, FleetHold, HoldChange};
 use crate::follow::follow_tree;
@@ -538,7 +537,6 @@ fn run(
     {
         return Err(NodeError::JointLimits);
     }
-    let monotonic = Monotonic::of(&clock);
     let plan_cfg = |limits| PlanConfig {
         cycle_period,
         max_joint_velocity_rad_s,
@@ -547,7 +545,7 @@ fn run(
         limits,
         start_tolerance_rad: start_tolerance.get(),
         robot_frame,
-        monotonic: monotonic.clone(),
+        clock: clock.clone(),
     };
     let planners = models.map(|arm, model| Planner::new(arm, model, plan_cfg(limits[arm])));
 
@@ -644,18 +642,18 @@ fn run(
                     velocity_filter_cutoff_hz,
                     upstream_mode,
                 },
-                clock,
+                clock.clone(),
                 token.clone(),
             ));
             // The leaders' activity the action handlers judge, at the time
             // each handler reads when it admits a goal.
             let arm_leaders = Leaders {
                 activity: arm_activity,
-                monotonic: monotonic.clone(),
+                clock: clock.clone(),
             };
             let gripper_leaders = Leaders {
                 activity: gripper_activity,
-                monotonic,
+                clock,
             };
             set.spawn(actions::arm::run_move_arm_joints(
                 runner.clone(),

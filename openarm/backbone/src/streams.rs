@@ -23,6 +23,7 @@ use control_core::robot_tree::Placer;
 use control_core::stream_window::StreamWindow;
 use control_core::throttle::{LOG_WINDOW, Throttle};
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppygen::consumed_topics::collision_ctrl::governor_control as collision_ctrl_governor_control;
 use peppygen::paired_topics::{
     leader_left_arm, leader_left_arm_pose, leader_left_gripper, leader_right_arm,
@@ -34,7 +35,6 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-use crate::clock::Monotonic;
 use crate::robot::{ARMS, LIMBS};
 use crate::upstream::Upstream;
 
@@ -229,18 +229,18 @@ pub struct LeaderActivity {
 }
 
 /// The leaders of one kind of limb by arm: each arm's activity, noted as its
-/// leader's commands arrive and judged as goals come, at the time
-/// `monotonic` reads.
+/// leader's commands arrive and judged as goals come, on the monotonic
+/// reading of `clock`, the node's clock.
 #[derive(Clone)]
 pub struct Leaders {
     pub activity: PerArm<LeaderActivity, ARMS>,
-    pub monotonic: Monotonic,
+    pub clock: PeppyClock,
 }
 
 impl Leaders {
     /// A command from the leader of `arm` arrived now.
     fn note(&self, arm: ArmId) {
-        self.activity[arm].note(self.monotonic.now());
+        self.activity[arm].note(self.clock.monotonic());
     }
 }
 
@@ -882,7 +882,7 @@ mod tests {
             latest.clone(),
             Leaders {
                 activity: PerArm::from_fn(|_| LeaderActivity::default()),
-                monotonic: Monotonic::wall(),
+                clock: PeppyClock::wall(),
             },
         );
         tokio::select! {
