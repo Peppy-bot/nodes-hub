@@ -408,7 +408,8 @@ async def feeding_measured(h, positions=MEASURED, opening=0.0) -> asyncio.Task:
 
 NS_PER_S = 1_000_000_000
 # The time of the first tick of the tests' simulations (ns since the epoch),
-# and the ticks of a simulated second: the 60 of the launchers' simulations.
+# and the ticks of a simulated second: the 60 of Isaac, unless a test runs
+# the 100 of MuJoCo and Waldo.
 SIMULATION_START_NS = 1_700_000_000 * NS_PER_S
 TICKS_PER_S = 60
 # The control rate of the launchers' so101_backbone (Hz).
@@ -419,13 +420,14 @@ SIMULATION_LIMIT_S = 30.0
 
 class Simulation:
     """The simulator of the clock domain of a node booted with
-    clock="consumer": it ticks the node's clock 1/TICKS_PER_S of simulated
+    clock="consumer": it ticks the node's clock 1/`ticks_per_s` of simulated
     time apart and reports the follower's state at a tick's time, the
     follower standing at `positions` and `opening`, which a test moves.
     `taken` lists the setpoints an obeying follower took (see simulating)."""
 
-    def __init__(self, h, positions, opening) -> None:
+    def __init__(self, h, positions, opening, ticks_per_s: int) -> None:
         self._h = h
+        self.ticks_per_s = ticks_per_s
         self.ticks = 0
         self.positions = list(positions)
         self.opening = opening
@@ -437,7 +439,7 @@ class Simulation:
         return self._time_ns() / NS_PER_S
 
     def _time_ns(self) -> int:
-        return SIMULATION_START_NS + round(self.ticks * NS_PER_S / TICKS_PER_S)
+        return SIMULATION_START_NS + round(self.ticks * NS_PER_S / self.ticks_per_s)
 
     async def tick(self, ticks: int = 1) -> None:
         """Tick the clock `ticks` ticks on, or back for a negative count, in
@@ -464,7 +466,7 @@ class Simulation:
         waiting = asyncio.ensure_future(awaitable)
         try:
             while not waiting.done():
-                assert self.ticks < SIMULATION_LIMIT_S * TICKS_PER_S, "the simulation ran out"
+                assert self.ticks < SIMULATION_LIMIT_S * self.ticks_per_s, "the simulation ran out"
                 await self.frame()
             return waiting.result()
         finally:
@@ -472,12 +474,12 @@ class Simulation:
 
 
 @contextlib.asynccontextmanager
-async def simulating(h, positions=MEASURED, opening=0.0, obeys=False):
-    """The Simulation of `h`, from its first tick, at which the follower
-    reports its state. With `obeys`, the follower stands on each setpoint it
-    takes, which `taken` lists in the order it took them, each as ("arm",
-    positions) or ("gripper", opening)."""
-    simulation = Simulation(h, positions, opening)
+async def simulating(h, positions=MEASURED, opening=0.0, obeys=False, ticks_per_s=TICKS_PER_S):
+    """The Simulation of `h` at `ticks_per_s`, from its first tick, at which
+    the follower reports its state. With `obeys`, the follower stands on each
+    setpoint it takes, which `taken` lists in the order it took them, each as
+    ("arm", positions) or ("gripper", opening)."""
+    simulation = Simulation(h, positions, opening, ticks_per_s)
 
     async def take_arm_setpoints():
         while True:
@@ -2444,10 +2446,10 @@ async def leader_streams(h) -> None:
             return
 
 
-def steps_reached(ticks: int, control_rate_hz: int) -> int:
-    """How many steps of a loop at `control_rate_hz` the clock reaches in
-    `ticks` ticks after its first."""
-    return ticks * control_rate_hz // TICKS_PER_S
+def steps_reached(ticks: int, control_rate_hz: int, ticks_per_s: int) -> int:
+    """How many steps of a loop at `control_rate_hz` a clock that ticks
+    `ticks_per_s` times a second reaches in `ticks` ticks after its first."""
+    return ticks * control_rate_hz // ticks_per_s
 
 
 class PacedSteps:
@@ -2530,25 +2532,34 @@ async def test_follower_states_further_apart_than_the_window_are_stale_and_a_mov
 
 
 @pytest.mark.parametrize(
-    "control_rate_hz", [100, LAUNCHER_CONTROL_RATE_HZ], ids=["coarser", "equal"]
+    ("control_rate_hz", "ticks_per_s"),
+    [(100, TICKS_PER_S), (LAUNCHER_CONTROL_RATE_HZ, TICKS_PER_S), (LAUNCHER_CONTROL_RATE_HZ, 100)],
+    ids=["coarser", "equal", "finer"],
 )
-async def test_a_clock_coarser_than_the_control_period_keeps_every_cap(control_rate_hz):
+async def test_a_clock_coarser_or_finer_than_the_control_period_keeps_every_cap(
+    control_rate_hz, ticks_per_s
+):
     # The leader streams a target 1 rad off along the first joint, capped at
     # 0.5 rad/s, the end effector's cap lifted: every step the ticks reach
-    # moves the joint its cap for one control period, one step a tick or
-    # more, so a simulated second moves it 0.5 rad.
+    # moves the joint its cap for one control period, whether a tick reaches
+    # no step, one or more, so a simulated second moves it 0.5 rad.
     cap = 0.5
     target = [MEASURED[0] + 1.0, *MEASURED[1:]]
     period_s = 1.0 / control_rate_hz
     parameters = make_parameters(control_rate_hz=control_rate_hz, max_joint_velocity_rad_s_1=cap)
-    async with started(parameters, clock="consumer") as h, simulating(h) as simulation:
+    async with (
+        started(parameters, clock="consumer") as h,
+        simulating(h, ticks_per_s=ticks_per_s) as simulation,
+    ):
         await publish_leader_target(h, target, simulation.now_s)
         await leader_streams(h)
         commanded = MEASURED[0]
-        for tick in range(1, TICKS_PER_S + 1):
+        for tick in range(1, ticks_per_s + 1):
             await publish_leader_target(h, target, simulation.now_s)
             await simulation.frame()
-            due = steps_reached(tick, control_rate_hz) - steps_reached(tick - 1, control_rate_hz)
+            due = steps_reached(tick, control_rate_hz, ticks_per_s) - steps_reached(
+                tick - 1, control_rate_hz, ticks_per_s
+            )
             for _ in range(due):
                 setpoint = await asyncio.wait_for(
                     h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S
