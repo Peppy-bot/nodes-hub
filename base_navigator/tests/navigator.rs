@@ -226,31 +226,39 @@ async fn a_goal_for_a_base_of_commanded_odometry_is_refused_precondition_failed(
     rig.shutdown().await;
 }
 
-// Goals with a max_speed_m_s of -0.1, one above describe_base's linear_limits
-// along x and one between 0 and the deadband, a tolerance of 0, a NaN, an
-// orientation that is no unit quaternion and a target off the floor plane are
-// refused with rejected, each message naming the value.
+// Goals with a max_speed_m_s of the placeholder 0, of -0.1, one above
+// describe_base's linear_limits along x and one between 0 and the deadband, a
+// tolerance of 0, a NaN, an orientation that is no unit quaternion and a
+// target off the floor plane are refused with rejected, each message naming
+// the value, that of the placeholder saying to leave it out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn goals_with_a_value_the_navigator_does_not_take_are_refused_rejected() {
     let mut rig = Rig::start(Scene::open()).await;
     let cases = [
         (
             GoalRequestData {
-                max_speed_m_s: -0.1,
+                max_speed_m_s: Some(0.0),
+                ..goal(1.0, 0.0)
+            },
+            "`max_speed_m_s` must be above 0, got 0: leave it out for describe_base's limits alone",
+        ),
+        (
+            GoalRequestData {
+                max_speed_m_s: Some(-0.1),
                 ..goal(1.0, 0.0)
             },
             "max_speed_m_s",
         ),
         (
             GoalRequestData {
-                max_speed_m_s: LIMITS.max_linear_m_s + 0.01,
+                max_speed_m_s: Some(LIMITS.max_linear_m_s + 0.01),
                 ..goal(1.0, 0.0)
             },
             "max_speed_m_s",
         ),
         (
             GoalRequestData {
-                max_speed_m_s: LIMITS.linear_deadband_m_s / 2.0,
+                max_speed_m_s: Some(LIMITS.linear_deadband_m_s / 2.0),
                 ..goal(1.0, 0.0)
             },
             "deadband",
@@ -271,7 +279,7 @@ async fn goals_with_a_value_the_navigator_does_not_take_are_refused_rejected() {
         ),
         (
             GoalRequestData {
-                max_speed_m_s: f64::NAN,
+                max_speed_m_s: Some(f64::NAN),
                 ..goal(1.0, 0.0)
             },
             "max_speed_m_s",
@@ -417,7 +425,7 @@ async fn a_goal_with_two_causes_gets_the_kind_of_the_earlier_check() {
         ..goal(1.0, 0.0)
     };
     let nan_speed = GoalRequestData {
-        max_speed_m_s: f64::NAN,
+        max_speed_m_s: Some(f64::NAN),
         ..goal(1.0, 0.0)
     };
     let outside = goal(grid_half_side_m() + 0.1, 0.0);
@@ -577,21 +585,22 @@ async fn a_goal_while_a_limb_is_outside_the_footprint_is_refused_naming_move_to_
 
 // A spin whose angle_rad is above 0 while describe_base's angular_limits
 // max_rate is 0, a drive_on_heading whose end lies outside the grid, a
-// back_up with distance_m 0 and a drive_on_heading with speed_m_s below the
-// deadband are refused with rejected.
+// back_up with distance_m 0, a drive_on_heading with speed_m_s below the
+// deadband and a back_up with the placeholder timeout_s 0 are refused with
+// rejected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn moves_the_base_cannot_run_are_refused_rejected() {
     let mut clockwise_only = measured();
     clockwise_only.angular_limits.max_rate = 0.0;
     let mut rig = Rig::start_with(params(), Scene::open(), &[FRONT], clockwise_only).await;
-    let counterclockwise = rig.send_spin(&spin_by(1.0, 0.0)).await;
+    let counterclockwise = rig.send_spin(&spin_by(1.0, None)).await;
     let refused = counterclockwise
         .refusal
         .expect("a counterclockwise spin is refused");
     assert_eq!(refused.kind, spin::FailureKind::Rejected, "{refused:?}");
     assert_names(&refused.message, &["angle_rad 1", "max_rate 0"]);
     let long = rig
-        .send_drive(&ahead(grid_half_side_m() + 0.1, 0.2, 0.0))
+        .send_drive(&ahead(grid_half_side_m() + 0.1, 0.2, None))
         .await;
     let refused = long.refusal.expect("a drive past the grid is refused");
     assert_eq!(
@@ -604,7 +613,7 @@ async fn moves_the_base_cannot_run_are_refused_rejected() {
         &["outside the grid", "send a shorter distance"],
     );
     let slow = rig
-        .send_drive(&ahead(0.5, LIMITS.linear_deadband_m_s / 2.0, 0.0))
+        .send_drive(&ahead(0.5, LIMITS.linear_deadband_m_s / 2.0, None))
         .await;
     let refused = slow.refusal.expect("a drive below the deadband is refused");
     assert_eq!(
@@ -613,10 +622,19 @@ async fn moves_the_base_cannot_run_are_refused_rejected() {
         "{refused:?}"
     );
     assert_names(&refused.message, &["speed_m_s", "deadband"]);
-    let none = rig.send_back_up(&back(0.0, 0.1, 0.0)).await;
+    let none = rig.send_back_up(&back(0.0, 0.1, None)).await;
     let refused = none.refusal.expect("a back-up of no distance is refused");
     assert_eq!(refused.kind, back_up::FailureKind::Rejected, "{refused:?}");
     assert_names(&refused.message, &["distance_m"]);
+    let unbounded = rig.send_back_up(&back(0.3, 0.15, Some(0.0))).await;
+    let refused = unbounded
+        .refusal
+        .expect("a back-up with the placeholder timeout_s is refused");
+    assert_eq!(refused.kind, back_up::FailureKind::Rejected, "{refused:?}");
+    assert_names(
+        &refused.message,
+        &["`timeout_s` must be above 0, got 0: leave it out for no bound"],
+    );
     rig.shutdown().await;
 }
 
@@ -1188,7 +1206,7 @@ async fn forward_motion_stops_once_the_origin_stands_within_the_position_toleran
 async fn max_speed_caps_the_norm_of_every_setpoints_linear_velocity() {
     let mut rig = Rig::start(Scene::open()).await;
     let slow = GoalRequestData {
-        max_speed_m_s: 0.2,
+        max_speed_m_s: Some(0.2),
         ..goal(2.0, 0.0)
     };
     let handle = rig.send_when_ready(&slow).await;
@@ -1654,7 +1672,7 @@ async fn plans_that_find_no_path_run_each_recovery_once_in_order_then_fail_no_pa
 async fn max_speed_caps_the_back_up_recovery() {
     let mut rig = Rig::start_with(params(), Scene::with(&pen()), &RING, measured()).await;
     let slow = GoalRequestData {
-        max_speed_m_s: 0.1,
+        max_speed_m_s: Some(0.1),
         ..to(PEN_GOAL)
     };
     let handle = rig.send_when_ready(&slow).await;
@@ -2460,7 +2478,7 @@ async fn assert_no_burst_after(rig: &mut Rig, ended_ns: i64) {
 }
 
 // drive_states that report base_silence fail a navigation, and a spin with
-// timeout_s 0, with resource_unavailable naming the silence; the ending
+// no timeout_s, with resource_unavailable naming the silence; the ending
 // brings no burst during the hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silence_of_the_bases_sensing_fails_a_navigation_and_an_unbounded_spin() {
@@ -2482,7 +2500,7 @@ async fn a_silence_of_the_bases_sensing_fails_a_navigation_and_an_unbounded_spin
     rig.shutdown().await;
 
     let mut rig = Rig::start(Scene::open()).await;
-    let turning = rig.send_spin_when_ready(&spin_by(PI, 0.0)).await;
+    let turning = rig.send_spin_when_ready(&spin_by(PI, None)).await;
     rig.run_on(5).await;
     rig.world.base.follow_state = FollowState::BaseSilence;
     rig.run_until_ended().await;
@@ -2514,7 +2532,7 @@ async fn the_bases_mode_holding_it_fails_a_navigation_and_a_spin_naming_the_mode
     rig.shutdown().await;
 
     let mut rig = Rig::start(Scene::open()).await;
-    let turning = rig.send_spin_when_ready(&spin_by(PI, 0.0)).await;
+    let turning = rig.send_spin_when_ready(&spin_by(PI, None)).await;
     rig.run_on(5).await;
     rig.world.base.follow_state = FollowState::BaseMode;
     rig.world.base.mode = ModeReport::Fixed("damped");
@@ -2579,13 +2597,13 @@ enum AtTheTurnsEnd {
 /// whole angle, within Nav2's 1e-6 rad.
 const QUARTER_TURNED_RAD: f64 = FRAC_PI_2 - 1e-6;
 
-/// A spin of pi/2 within `timeout_s`, `at_the_end` happening in the step
-/// whose drive_states first measures its whole turn: the number of the step
-/// that ended the spin from the acceptance, and the spin's result. What
-/// happens there lasts, so it ends the spin by its rule whichever step the
-/// node takes that drive_states at.
+/// A spin of pi/2 within `timeout_s`, none for no bound, `at_the_end`
+/// happening in the step whose drive_states first measures its whole turn:
+/// the number of the step that ended the spin from the acceptance, and the
+/// spin's result. What happens there lasts, so it ends the spin by its rule
+/// whichever step the node takes that drive_states at.
 async fn spin_ending_with(
-    timeout_s: f64,
+    timeout_s: Option<f64>,
     at_the_end: Option<AtTheTurnsEnd>,
 ) -> (usize, spin::ResultResponse) {
     let mut rig = Rig::start(Scene::open()).await;
@@ -2627,14 +2645,15 @@ async fn spin_ending_with(
 // that passes three steps later leaves it completed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ending_in_the_step_that_measures_a_spins_turn_comes_before_its_completion() {
-    let (steps, completed) = spin_ending_with(0.0, None).await;
+    let (steps, completed) = spin_ending_with(None, None).await;
     outcome::spin::completed(&completed);
-    let (_, cancelled) = spin_ending_with(0.0, Some(AtTheTurnsEnd::Cancel)).await;
+    let (_, cancelled) = spin_ending_with(None, Some(AtTheTurnsEnd::Cancel)).await;
     outcome::spin::cancelled(&cancelled);
-    let (_, held) = spin_ending_with(0.0, Some(AtTheTurnsEnd::Holds(FollowState::RobotStop))).await;
+    let (_, held) =
+        spin_ending_with(None, Some(AtTheTurnsEnd::Holds(FollowState::RobotStop))).await;
     let (reason, _) = outcome::spin::cancelled(&held);
     assert_names(reason, &["robot_stop"]);
-    let (_, limb) = spin_ending_with(0.0, Some(AtTheTurnsEnd::LimbLeaves)).await;
+    let (_, limb) = spin_ending_with(None, Some(AtTheTurnsEnd::LimbLeaves)).await;
     let failure = outcome::spin::failure(&limb);
     assert_eq!(
         failure.kind,
@@ -2642,7 +2661,7 @@ async fn an_ending_in_the_step_that_measures_a_spins_turn_comes_before_its_compl
         "{failure:?}"
     );
     assert_names(&failure.message, &["a limb left the footprint"]);
-    let (_, over) = spin_ending_with(0.0, Some(AtTheTurnsEnd::OdometryStartsOver)).await;
+    let (_, over) = spin_ending_with(None, Some(AtTheTurnsEnd::OdometryStartsOver)).await;
     let failure = outcome::spin::failure(&over);
     assert_eq!(
         failure.kind,
@@ -2651,11 +2670,11 @@ async fn an_ending_in_the_step_that_measures_a_spins_turn_comes_before_its_compl
     );
     assert_names(&failure.message, &["odometry started over"]);
     let in_the_step_s = steps as f64 * DT - 0.001;
-    let (_, timed_out) = spin_ending_with(in_the_step_s, None).await;
+    let (_, timed_out) = spin_ending_with(Some(in_the_step_s), None).await;
     let failure = outcome::spin::failure(&timed_out);
     assert_eq!(failure.kind, spin::FailureKind::Timeout, "{failure:?}");
     let later_s = (steps + 3) as f64 * DT;
-    outcome::spin::completed(&spin_ending_with(later_s, None).await.1);
+    outcome::spin::completed(&spin_ending_with(Some(later_s), None).await.1);
 }
 
 // base_navigation's endings: a goal completes at its end, a navigation once
@@ -2675,7 +2694,7 @@ async fn a_goal_completes_at_its_end_and_the_release_burst_follows() {
         "within the tolerance: {data:?}"
     );
     assert_release_burst(ended_ns(&ran), &after);
-    let turning = rig.send_spin_when_ready(&spin_by(FRAC_PI_2, 0.0)).await;
+    let turning = rig.send_spin_when_ready(&spin_by(FRAC_PI_2, None)).await;
     let (ran, after) = ending(&mut rig).await;
     let result = outcome::spin::result_of(&turning).await;
     outcome::spin::completed(&result);
@@ -2723,7 +2742,7 @@ fn assert_moved_short_of(steps: &[StepSeen], end: f64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spin_turns_until_the_odometry_measures_its_angle_and_completes_there() {
     let mut rig = Rig::start(Scene::open()).await;
-    let handle = rig.send_spin_when_ready(&spin_by(FRAC_PI_2, 0.0)).await;
+    let handle = rig.send_spin_when_ready(&spin_by(FRAC_PI_2, None)).await;
     let steps = rig.run_until_ended().await;
     assert_moved_short_of(&steps, QUARTER_TURNED_RAD);
     let result = outcome::spin::result_of(&handle).await;
@@ -2745,7 +2764,7 @@ async fn a_spin_turns_until_the_odometry_measures_its_angle_and_completes_there(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drive_on_heading_and_a_back_up_cover_their_distance_and_complete_there() {
     let mut rig = Rig::start(Scene::open()).await;
-    let forward_drive = rig.send_drive_when_ready(&ahead(1.0, 0.3, 0.0)).await;
+    let forward_drive = rig.send_drive_when_ready(&ahead(1.0, 0.3, None)).await;
     let steps = rig.run_until_ended().await;
     assert_moved_short_of(&steps, 1.0);
     rig.world.until_setpoint_from(ended_ns(&steps)).await;
@@ -2759,7 +2778,7 @@ async fn a_drive_on_heading_and_a_back_up_cover_their_distance_and_complete_ther
     assert!(data.final_pose.position[0] >= 1.0 - 1e-9, "{data:?}");
     until_at_rest(&mut rig, 20).await;
     let start_x = rig.world.base.odometry.x;
-    let backward_drive = rig.send_back_up(&back(0.3, 0.15, 0.0)).await;
+    let backward_drive = rig.send_back_up(&back(0.3, 0.15, None)).await;
     assert!(backward_drive.accepted, "{:?}", backward_drive.refusal);
     let steps = rig.run_until_ended().await;
     assert_moved_short_of(&steps, 0.3);
@@ -3800,7 +3819,7 @@ async fn a_map_goal_before_the_first_localized_map_poses_is_admitted_and_complet
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_an_odometry_restart_a_map_goal_waits_and_plans_from_the_new_placement() {
     let mut rig = open_room("restarted_odometry", &[]).await;
-    let drive = rig.send_drive_when_ready(&ahead(1.0, 0.3, 0.0)).await;
+    let drive = rig.send_drive_when_ready(&ahead(1.0, 0.3, None)).await;
     assert!(drive.accepted, "{:?}", drive.refusal);
     rig.run_until_ended().await;
     until_at_rest(&mut rig, DRIVE_STEPS).await;
@@ -3839,7 +3858,7 @@ async fn after_an_odometry_restart_a_map_goal_waits_and_plans_from_the_new_place
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_map_poses_of_the_odometry_before_a_restart_admits_no_goal_sent_after_it() {
     let mut rig = open_room("late_old_map_poses", &[]).await;
-    let drive = rig.send_drive_when_ready(&ahead(1.0, 0.3, 0.0)).await;
+    let drive = rig.send_drive_when_ready(&ahead(1.0, 0.3, None)).await;
     assert!(drive.accepted, "{:?}", drive.refusal);
     rig.run_until_ended().await;
     until_at_rest(&mut rig, DRIVE_STEPS).await;
@@ -4208,7 +4227,7 @@ async fn a_computed_path_ends_at_the_position_of_its_last_pose() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_computed_path_gives_its_frame_its_timestamp_and_its_length() {
     let mut rig = Rig::start(Scene::open()).await;
-    let turn = rig.send_spin_when_ready(&spin_by(FRAC_PI_2, 0.0)).await;
+    let turn = rig.send_spin_when_ready(&spin_by(FRAC_PI_2, None)).await;
     assert!(turn.accepted, "{:?}", turn.refusal);
     rig.run_until_ended().await;
     until_at_rest(&mut rig, DRIVE_STEPS).await;
@@ -5037,7 +5056,7 @@ async fn a_navigation_through_poses_counts_the_poses_left_in_its_feedback() {
 async fn max_speed_caps_a_navigation_through_poses() {
     let mut rig = Rig::start(Scene::open()).await;
     let slow = navigate_through_poses::GoalRequestData {
-        max_speed_m_s: 0.2,
+        max_speed_m_s: Some(0.2),
         ..through(&[floor_pose(1.0, 0.0, 0.0), floor_pose(2.0, 0.0, 0.0)])
     };
     let handle = rig.send_through_when_ready(&slow).await;
@@ -5217,7 +5236,7 @@ async fn a_follow_path_joins_its_path_at_the_pose_nearest_the_base() {
 async fn max_speed_caps_a_follow_path() {
     let mut rig = Rig::start(Scene::open()).await;
     let slow = follow_path::GoalRequestData {
-        max_speed_m_s: 0.2,
+        max_speed_m_s: Some(0.2),
         ..follow_in_odom(&two_meters_ahead())
     };
     let handle = rig.send_path_when_ready(&slow).await;
@@ -5240,7 +5259,7 @@ async fn a_path_with_poses_at_the_pose_spacing_is_followed_to_its_end() {
     short.controller.min_lookahead_dist_m = GAP_M;
     let mut rig = Rig::start_with(short, Scene::open(), &[FRONT], measured()).await;
     let slow = follow_path::GoalRequestData {
-        max_speed_m_s: 0.15,
+        max_speed_m_s: Some(0.15),
         ..follow_in_odom(&line([0.0, 0.0], 0.0, GAP_M, 4, 0.0))
     };
     let handle = rig.send_path_when_ready(&slow).await;
