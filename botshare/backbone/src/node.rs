@@ -94,12 +94,12 @@ async fn assemble(
 ) -> std::result::Result<(), NodeError> {
     // Every time the node reads, the setpoints' receipt and the steps of the
     // limiter, is this instance's bound clock.
-    let framework_clock = peppygen::clock::init(&runner).await?;
+    let instance_clock = peppygen::clock::init(&runner).await?;
     let started = SystemTime::now();
     let parameters = BaseParameters::parse(&params)?;
     // The robot's tree, on the same clock, filled from the start, so a goal's
     // placement finds every transform published since.
-    let tree_clock = control_core::node_clock!(runner, framework_clock);
+    let tree_clock = control_core::node_clock!(runner, instance_clock);
     let tree = Arc::new(
         RobotTree::new(parameters.cache_window, tree_clock)
             .expect("duration_from_secs gives a window above 0"),
