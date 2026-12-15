@@ -11,11 +11,6 @@ use frame_tree::arithmetic::quaternion_of_yaw;
 use mapping_core::GridExtent;
 use navigation_core::saved_grid::MapExtent;
 
-/// `duration` in nanoseconds, the longest duration a u64 holds past it.
-pub fn duration_ns(duration: std::time::Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
-}
-
 /// `time` as nanoseconds since the epoch of its clock.
 pub fn ns_of(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |since| {

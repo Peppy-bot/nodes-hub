@@ -10,6 +10,7 @@ use control_core::asking;
 use control_core::fault::Fault;
 use control_core::footprint::Footprint;
 use control_core::geometry::Pose;
+use control_core::node_clock::duration_ns;
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::sync::lock_ignoring_poison;
 use navigation_core::PaddedFootprint;
@@ -24,7 +25,7 @@ use tracing::{info, warn};
 
 use crate::inputs::{BaseFacts, FactsRead, Inputs, Mount};
 use crate::lidar::ArrivedScan;
-use crate::messages::{duration_ns, ns_of};
+use crate::messages::ns_of;
 use crate::odometry::{Measurement, OdometryStart};
 
 /// The frame the lidar's place is looked up in.
@@ -279,26 +280,22 @@ async fn place_lidar(runner: &Arc<NodeRunner>, inputs: &Arc<Inputs>, frame: &str
         .clock
         .now_ns()
         .saturating_add(duration_ns(LOOKUP_ANSWER));
-    // The answer first, so an answer that came on the tick that passes the deadline counts.
-    let answered = tokio::select! {
-        biased;
-        answered = lookup_transform::poll(
-            runner,
-            lookup_transform::bound_producer(runner),
-            LOOKUP_ANSWER,
-            request,
-        ) => answered,
-        () = inputs.clock.until(deadline_ns) => {
-            return failing(
-                inputs,
-                frame,
-                format!(
-                    "the lookup of {frame} in {BASE_FRAME} got no answer within {} s of the \
-                     node's clock",
-                    LOOKUP_ANSWER.as_secs_f64()
-                ),
-            );
-        }
+    let asked = lookup_transform::poll(
+        runner,
+        lookup_transform::bound_producer(runner),
+        LOOKUP_ANSWER,
+        request,
+    );
+    let Ok(answered) = inputs.clock.timeout_at(deadline_ns, asked).await else {
+        return failing(
+            inputs,
+            frame,
+            format!(
+                "the lookup of {frame} in {BASE_FRAME} got no answer within {} s of the \
+                 node's clock",
+                LOOKUP_ANSWER.as_secs_f64()
+            ),
+        );
     };
     match answered {
         Ok(response) => match Pose::parse(response.data.position, response.data.orientation)

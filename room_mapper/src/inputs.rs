@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use control_core::node_clock::NodeClock;
+use control_core::node_clock::{NodeClock, duration_ns};
 use control_core::sync::lock_ignoring_poison;
 use frame_tree::Transform;
 use navigation_core::PaddedFootprint;
@@ -89,7 +89,7 @@ pub struct Inputs {
 impl Inputs {
     pub fn new(clock: NodeClock, source_timeout: std::time::Duration) -> Self {
         Self {
-            credit_ns: crate::messages::duration_ns(source_timeout),
+            credit_ns: duration_ns(source_timeout),
             clock,
             odometry: Mutex::default(),
             base_arrived_ns: Mutex::default(),

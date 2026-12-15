@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use control_core::node_clock::duration_ns;
 use control_core::sync::lock_ignoring_poison;
 use mapping_core::OccupancyGrid;
 use peppygen::NodeRunner;
@@ -16,7 +17,7 @@ use tracing::warn;
 
 use crate::inputs::Inputs;
 use crate::messages::zone_records;
-use crate::messages::{duration_ns, extent_of, time_of};
+use crate::messages::{extent_of, time_of};
 use crate::rooms::members::MAP_FRAME;
 use crate::rooms::state::{GridChange, GridSource, MapGrid, RoomState};
 

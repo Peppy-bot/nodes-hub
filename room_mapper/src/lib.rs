@@ -45,8 +45,8 @@ pub async fn setup(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) ->
     .map_err(|refusal| peppygen::Error::Node(refusal.into()))?;
     let store =
         MapStore::open(&settings.maps_directory).map_err(|e| peppygen::Error::Node(e.into()))?;
-    let framework_clock = peppygen::clock::init(&runner).await?;
-    let clock = control_core::node_clock!(runner, framework_clock);
+    let instance_clock = peppygen::clock::init(&runner).await?;
+    let clock = control_core::node_clock!(runner, instance_clock);
     let inputs = Arc::new(Inputs::new(clock, settings.source_timeout));
     let room = Arc::new(Mutex::new(RoomState::new(settings.clone(), store)));
     let (grids, handed) = mpsc::unbounded_channel();
