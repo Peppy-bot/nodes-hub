@@ -494,9 +494,11 @@ remove every object scene_manipulation spawned. `get_scene` names the scene
 loaded last and its scale, and an empty asset id while the stage stands
 empty. `get_assets_list` narrows the catalogue by the `kind`, `category`
 and `query` its request sets, and `get_asset_categories` counts it per
-category. `get_asset` gives the full entry of one asset: Isaac keeps no
-landmark, work surface or wall of an asset, so it is the entry that
-`get_assets_list` gives, and an asset id that names no asset is rejected.
+category. A filter of `get_assets_list` or `get_objects_list` sent empty
+gets an error reply with `rejected`. `get_asset` gives the full entry of one
+asset: Isaac keeps no landmark, work surface or wall of an asset, so it is
+the entry that `get_assets_list` gives, and an asset id that names no asset
+is rejected.
 `get_objects_list` lists every object scene_manipulation spawned with its
 name and its pose as of the latest capture, each in its asset's
 category and with the source `spawned`: an environment places no object of
@@ -511,18 +513,25 @@ An object id that names no spawned object gets an error reply with
 `precondition_failed` and the reason. A `spawn_object` goal takes a `name`,
 lowercase letters, digits and `_`, and the object stands under it; a name of
 another form, or one a spawned object holds, is refused with `rejected`, and
-nothing is spawned. A goal that gives no name, or an empty one, is named
-after the last segment of its asset id: that segment lowercased, with each
-character other than a lowercase letter, a digit or `_` made `_`, or
-`object` when it is empty. So `props/blocks/red_block` gives `red_block`,
-numbered `red_block_2`, `red_block_3` while that name is taken. The result
-reports the name with the object id. A `feeder` of another form is refused
-the same way, and an empty one names no feeder; Isaac keeps no setup record,
-so a `feeder` that is a name changes nothing. A `spawn_object` or
-`move_object` goal names its `target`, the pose of the object's origin in
-`world`: an orientation, a unit quaternion `[x, y, z, w]`, turns the object
-to it, and a target with no orientation stands a spawned object as authored
-and keeps the orientation a moved object has.
+nothing is spawned. A goal that gives no name is named after the last
+segment of its asset id: that segment lowercased, with each character other
+than a lowercase letter, a digit or `_` made `_`, or `object` when it is
+empty. So `props/blocks/red_block` gives `red_block`, numbered
+`red_block_2`, `red_block_3` while that name is taken. The result reports
+the name with the object id. A `feeder` of another form is refused the same
+way, and a goal that gives none names no feeder; Isaac keeps no setup
+record, so a `feeder` that is a name changes nothing. A name or a `feeder`
+sent empty is refused with `rejected`, saying to leave it out. A dynamic
+spawn reads `mass`, and a static or visual-only one reads none: Isaac's
+catalogue gives no asset a mass, so a dynamic goal gives its object one, a
+finite number above zero, and a goal that leaves it out or gives another
+value is refused with `rejected`, as is a static or visual-only goal that
+gives one. A static or visual-only object simulates no mass and reports a
+mass of 0. A `spawn_object` or `move_object` goal names its `target`, the
+pose of the object's origin in `world`: an orientation, a unit quaternion
+`[x, y, z, w]`, turns the object to it, and a target with no orientation
+stands a spawned object as authored and keeps the orientation a moved object
+has.
 Isaac keeps no landmark, so a `spawn_object` or `move_object` goal that
 carries a `snap_to` is refused, naming the target to give instead, and
 nothing is spawned or moved. A goal that gives neither a `target` nor a

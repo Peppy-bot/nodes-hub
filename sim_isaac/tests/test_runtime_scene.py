@@ -367,7 +367,7 @@ _HALF_TURN = (0.0, 0.0, 1.0, 0.0)
 def _spawn(scene, scene_manipulation, orientation=None, scale=1.0):
     result = scene_manipulation._execute(scene.launcher, "spawn_object", {
         "asset_id": "props/blocks/red_block", "target": _target([0.5, 0.0, 0.8], orientation), "scale": scale,
-        "physics": "none", "mass": 0.1,
+        "physics": "none", "mass": None,
     })
     return result["object_id"]
 

@@ -47,8 +47,8 @@ def _refused(provider, call, kind):
     return refused.value.message
 
 
-def _assets_request(kind=None, category=None, query=None):
-    return _request(kind=kind, category=category, query=query)
+def _assets_request(kind=None, category=None, query=None, work_surface_kind=None):
+    return _request(kind=kind, category=category, query=query, work_surface_kind=work_surface_kind)
 
 
 def _objects_request(source=None, category=None):
@@ -233,11 +233,20 @@ def test_the_catalogue_is_narrowed_by_each_filter_and_a_bad_kind_is_refused(prov
     assert _listed(provider, kind="object", category="Blocks", query="blue") == ["props/blocks/blue_block"]
     assert _listed(provider, query="no such asset") == []
     assert _listed(provider, kind="scene", category="Blocks") == []
-    # A filter sent empty is no filter, as a filter left out.
-    assert _listed(provider, kind="", category="", query="") == _listed(provider)
 
     refused = _refused(provider, lambda: provider.io._handle_get_assets(_assets_request(kind="robot")), "rejected")
     assert refused == "kind must be scene, object or template"
+
+
+@pytest.mark.parametrize("field", ["kind", "category", "query", "work_surface_kind"])
+def test_a_catalogue_filter_sent_empty_is_refused_naming_it(provider, field):
+    """A filter left out narrows nothing; one sent empty is refused, saying
+    to leave it out."""
+    provider.io.set_assets(_CATALOGUE)
+
+    refused = _refused(provider, lambda: provider.io._handle_get_assets(_assets_request(**{field: ""})), "rejected")
+
+    assert refused == f"{field} must not be empty: leave it out for no filter"
 
 
 def _asset_request(asset_id):
@@ -354,14 +363,26 @@ def test_the_inventory_lists_every_spawned_object_with_its_category_and_pose(pro
     assert len(blocks.objects) == 2
     none = provider.io._handle_get_objects_list(_objects_request(category="Furniture"))
     assert none.objects == []
-    # A filter sent empty is no filter, as a filter left out.
-    empty = provider.io._handle_get_objects_list(_objects_request(source="", category=""))
-    assert [item.object_id for item in empty.objects] == [red, blue]
 
     refused = _refused(
         provider, lambda: provider.io._handle_get_objects_list(_objects_request(source="placed")), "rejected"
     )
     assert refused == "source must be spawned, scene or riser"
+
+
+@pytest.mark.parametrize("field", ["source", "category"])
+def test_an_inventory_filter_sent_empty_is_refused_naming_it(provider, field):
+    """A filter left out narrows nothing; one sent empty is refused, saying
+    to leave it out."""
+    provider.io.set_assets(_CATALOGUE)
+    _spawn(provider)
+    provider.io.capture_object_states()
+
+    refused = _refused(
+        provider, lambda: provider.io._handle_get_objects_list(_objects_request(**{field: ""})), "rejected"
+    )
+
+    assert refused == f"{field} must not be empty: leave it out for no filter"
 
 
 def test_the_inventory_is_unavailable_with_the_captures_reason_until_a_capture(provider):
@@ -406,7 +427,7 @@ def test_one_object_answers_its_pose_and_scale_with_no_landmark_and_no_state(pro
     provider.io.set_assets(_CATALOGUE)
     _spawn(provider)
     result = provider.io._execute(provider.launcher, "spawn_object", _spawn_request(
-        asset_id="props/blocks/blue_block", scale=1.5, physics="static", mass=0.2,
+        asset_id="props/blocks/blue_block", scale=1.5, **_STATIC,
     ))
     blue = result["object_id"]
     provider.stage[blue] = [1.0, 2.0, 3.0]
@@ -465,12 +486,16 @@ def test_the_loaded_scene_is_named_after_a_load_and_empty_after_a_clear(provider
 
 
 def _spawn_request(**fields):
-    """A spawn goal's payload, a red block at one place in world turned as
-    authored, with `fields` over it."""
+    """A spawn goal's payload, a dynamic red block at one place in world
+    turned as authored, with `fields` over it."""
     return {
         "asset_id": "props/blocks/red_block", "target": _target([0.5, 0.0, 0.8]), "scale": 1.0,
         "physics": "dynamic", "mass": 0.1, **fields,
     }
+
+
+# The fields of a static spawn, which reads no mass.
+_STATIC = {"physics": "static", "mass": None}
 
 
 def _spawn(provider, asset_id="props/blocks/red_block"):
@@ -711,7 +736,7 @@ def test_a_robot_move_to_a_heading_that_is_no_turn_about_z_is_refused_before_the
 def test_a_spawn_with_no_orientation_reaches_the_stage_as_authored(provider):
     provider.io.set_assets(_CATALOGUE)
 
-    result = provider.io._execute(provider.launcher, "spawn_object", _spawn_request(physics="static"))
+    result = provider.io._execute(provider.launcher, "spawn_object", _spawn_request(**_STATIC))
 
     (spawned,) = provider.launcher._runtime_spawn_isaac_asset.call_args.args
     assert (spawned["name"], spawned["position"], spawned["orientation"]) == (
@@ -723,7 +748,7 @@ def test_a_spawn_with_an_orientation_reaches_the_stage_normalized(provider):
     provider.io.set_assets(_CATALOGUE)
 
     result = provider.io._execute(provider.launcher, "spawn_object", _spawn_request(
-        target=_target([0.5, 0.0, 0.8], [0.0, 0.0, 0.0, 1.0005]), physics="static",
+        target=_target([0.5, 0.0, 0.8], [0.0, 0.0, 0.0, 1.0005]), **_STATIC,
     ))
 
     (spawned,) = provider.launcher._runtime_spawn_isaac_asset.call_args.args
@@ -741,7 +766,7 @@ def test_an_orientation_the_shared_parse_refuses_is_refused_on_spawn_and_move(pr
     target = _target([0.5, 0.0, 0.8], orientation)
 
     on_spawn = _refused(provider, lambda: provider.io._execute(
-        provider.launcher, "spawn_object", _spawn_request(target=target, physics="static"),
+        provider.launcher, "spawn_object", _spawn_request(target=target, **_STATIC),
     ), "rejected")
     on_move = _refused(provider, lambda: provider.io._execute(
         provider.launcher, "move_object", {"object_id": object_id, "target": target},
@@ -762,7 +787,7 @@ def test_a_snap_is_refused_on_spawn_and_move_before_the_stage(provider):
     snap = SimpleNamespace(object_id=object_id, landmark="outlet", own_landmark="inlet")
 
     on_spawn = _refused(provider, lambda: provider.io._execute(
-        provider.launcher, "spawn_object", _spawn_request(physics="static", snap_to=snap),
+        provider.launcher, "spawn_object", _spawn_request(**_STATIC, snap_to=snap),
     ), "rejected")
     on_move = _refused(provider, lambda: provider.io._execute(provider.launcher, "move_object", {
         "object_id": object_id, "target": _target([0.0, 0.0, 0.0]), "snap_to": snap,
@@ -783,7 +808,7 @@ def test_a_spawn_and_a_move_with_neither_target_nor_snap_are_refused_before_the_
     provider.launcher.reset_mock()
 
     on_spawn = _refused(provider, lambda: provider.io._execute(
-        provider.launcher, "spawn_object", _spawn_request(physics="static", target=None, snap_to=None),
+        provider.launcher, "spawn_object", _spawn_request(**_STATIC, target=None, snap_to=None),
     ), "rejected")
     on_move = _refused(provider, lambda: provider.io._execute(provider.launcher, "move_object", {
         "object_id": object_id, "target": None, "snap_to": None,
@@ -861,16 +886,73 @@ def test_a_spawn_that_gives_no_name_is_named_after_its_asset_and_numbered_while_
     assert [result["name"] for result in results] == ["red_block", "red_block_2", "red_block_3"]
 
 
-@pytest.mark.parametrize(
-    "fields", [{"name": "", "feeder": ""}, {"feeder": "hopper_1"}], ids=["empty_name_and_feeder", "feeder_only"],
-)
-def test_a_spawn_with_an_empty_name_or_only_a_feeder_is_named_after_its_asset(provider, fields):
+def test_a_spawn_with_only_a_feeder_is_named_after_its_asset(provider):
+    provider.io.set_assets(_CATALOGUE)
+
+    result = provider.io._execute(provider.launcher, "spawn_object", _spawn_request(feeder="hopper_1"))
+
+    assert result["name"] == "red_block"
+    assert _spawned_ids(provider) == [result["object_id"]]
+
+
+@pytest.mark.parametrize(("field", "refusal"), [
+    ("name", "name must not be empty: leave it out and the simulation names the object from its asset"),
+    ("feeder", "feeder must not be empty: leave it out for a spawn of the setup"),
+])
+def test_a_spawn_sending_its_name_or_its_feeder_empty_is_refused_and_mints_nothing(provider, field, refusal):
+    provider.io.set_assets(_CATALOGUE)
+
+    refused = _refused(
+        provider, lambda: provider.io._execute(provider.launcher, "spawn_object", _spawn_request(**{field: ""})),
+        "rejected",
+    )
+
+    assert refused == refusal
+    assert provider.launcher.mock_calls == []
+    assert _spawned_ids(provider) == []
+
+
+# Isaac's catalogue gives no asset a mass: a dynamic spawn gives its object
+# one.
+_NO_MASS = "the catalogue gives props/blocks/red_block no mass: give a dynamic spawn a mass"
+
+
+@pytest.mark.parametrize(("fields", "refusal"), [
+    ({"mass": None}, _NO_MASS),
+    ({"mass": 0.0}, "mass must be a finite number greater than zero"),
+    ({"mass": -0.5}, "mass must be a finite number greater than zero"),
+    ({"physics": "static", "mass": 0.1}, "mass is read by a dynamic spawn alone: leave it out for physics static"),
+    ({"physics": "none", "mass": 0.1}, "mass is read by a dynamic spawn alone: leave it out for physics none"),
+], ids=["dynamic_absent", "dynamic_zero", "dynamic_below_zero", "static_given", "none_given"])
+def test_a_spawn_whose_mass_its_physics_does_not_take_is_refused_and_mints_nothing(provider, fields, refusal):
+    provider.io.set_assets(_CATALOGUE)
+
+    refused = _refused(
+        provider, lambda: provider.io._execute(provider.launcher, "spawn_object", _spawn_request(**fields)),
+        "rejected",
+    )
+
+    assert refused == refusal
+    assert provider.launcher.mock_calls == []
+    assert _spawned_ids(provider) == []
+
+
+@pytest.mark.parametrize(("fields", "mass"), [
+    ({"physics": "dynamic", "mass": 0.35}, 0.35),
+    ({"physics": "static", "mass": None}, 0.0),
+    ({"physics": "none", "mass": None}, 0.0),
+], ids=["dynamic", "static", "none"])
+def test_a_spawn_stands_its_object_with_the_mass_its_physics_takes(provider, fields, mass):
+    """A dynamic object takes the mass its spawn gives; a static or
+    visual-only one simulates none and reports 0."""
     provider.io.set_assets(_CATALOGUE)
 
     result = provider.io._execute(provider.launcher, "spawn_object", _spawn_request(**fields))
 
-    assert result["name"] == "red_block"
-    assert _spawned_ids(provider) == [result["object_id"]]
+    (spawned,) = provider.launcher._runtime_spawn_isaac_asset.call_args.args
+    assert spawned["mass"] == mass
+    (record,) = provider.io.capture_object_states().objects
+    assert (record.object_id, record.mass) == (result["object_id"], mass)
 
 
 def test_an_asset_id_with_an_empty_last_segment_names_its_object_object(provider):
@@ -987,8 +1069,8 @@ def test_records_carry_what_each_object_was_spawned_with_in_spawn_order(provider
     provider.io.set_assets(_CATALOGUE)
     spawned = [
         ("props/blocks/red_block", "dynamic", 0.25, 1.5),
-        ("props/blocks/blue_block", "static", 2.0, 0.5),
-        ("props/blocks/red_block", "none", 0.1, 3.0),
+        ("props/blocks/blue_block", "static", None, 0.5),
+        ("props/blocks/red_block", "none", None, 3.0),
     ]
     object_ids = []
     for index, (asset_id, physics, mass, scale) in enumerate(spawned):
@@ -1000,9 +1082,11 @@ def test_records_carry_what_each_object_was_spawned_with_in_spawn_order(provider
     provider.io.capture_object_states()
     objects = provider.io._handle_get_object_states(None).objects
 
+    # A static or visual-only object simulates no mass and reports 0.
     assert [vars(item) for item in objects] == [
         {
-            "object_id": object_id, "asset_id": asset_id, "physics": physics, "mass": mass, "scale": scale,
+            "object_id": object_id, "asset_id": asset_id, "physics": physics,
+            "mass": 0.0 if mass is None else mass, "scale": scale,
             "position": [float(index), 0.0, 0.8], "orientation": [0.0, 0.0, 0.0, 1.0],
             "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, 0.0, 0.0],
         }
@@ -1376,6 +1460,11 @@ def _refusal(decision):
      ("rejected", refusal_of(lambda: Point.parse([float("nan"), 0.0, 0.0])))),
     ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "mass": float("nan")}),
      ("rejected", "mass must be a finite number greater than zero")),
+    ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "mass": 0.0}),
+     ("rejected", "mass must be a finite number greater than zero")),
+    ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "mass": None}), ("rejected", _NO_MASS)),
+    ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "physics": "static"}),
+     ("rejected", "mass is read by a dynamic spawn alone: leave it out for physics static")),
     ("move_object", SimpleNamespace(object_id="obj_missing", target=_target([0.0, 0.0, 0.0]), snap_to=None),
      ("rejected", "Unknown object_id: obj_missing")),
     ("remove_object", SimpleNamespace(object_id="obj_missing"), ("rejected", "Unknown object_id: obj_missing")),
@@ -1389,6 +1478,10 @@ def _refusal(decision):
      ("rejected", "object name 'Crate' is not a name: lowercase letters, digits and _")),
     ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "feeder": "Hopper-1"}),
      ("rejected", "feeder 'Hopper-1' is not a name: lowercase letters, digits and _")),
+    ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "name": ""}),
+     ("rejected", "name must not be empty: leave it out and the simulation names the object from its asset")),
+    ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "feeder": ""}),
+     ("rejected", "feeder must not be empty: leave it out for a spawn of the setup")),
     ("move_robot", SimpleNamespace(robot="ghost", target=_target([0.0, 0.0, 0.0])),
      ("resource_unavailable", "no robot stands as 'ghost' in this simulation, which stands alpha")),
 ])
@@ -1517,9 +1610,9 @@ def test_each_resize_object_goal_is_refused_with_rejected_and_changes_nothing(pr
 
     def goals(object_id):
         return [
-            _Goal(SimpleNamespace(object_id=object_id, scale=2.0, height_m=0.0), events),
-            _Goal(SimpleNamespace(object_id=object_id, scale=0.0, height_m=0.4), events),
-            _Goal(SimpleNamespace(object_id="obj_none", scale=0.5, height_m=0.0), events),
+            _Goal(SimpleNamespace(object_id=object_id, scale=2.0, height_m=None), events),
+            _Goal(SimpleNamespace(object_id=object_id, scale=None, height_m=0.4), events),
+            _Goal(SimpleNamespace(object_id="obj_none", scale=0.5, height_m=None), events),
         ]
 
     before = _serve_goals(provider, "resize_object", *goals("obj_none"))
