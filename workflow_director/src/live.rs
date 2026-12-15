@@ -9,7 +9,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use control_core::node_clock::NodeClock;
+use control_core::node_clock::{NodeClock, duration_ns};
 use futures::{Stream, StreamExt};
 use peppy_codec::consumer::{
     ActionClient, ConsumerError, ConsumerIdentity, GoalHandle, GoalOutcome, MemberBinding,
@@ -428,22 +428,15 @@ impl LiveHost {
 
 /// What `settling` gives before `clock` passes `bound` from the call, or
 /// `None` once the clock passes it first. The deadline is read at the call,
-/// whenever the returned future is first polled. A simulation clock that
+/// however late the returned future is first polled. A simulation clock that
 /// stands still holds the wait.
 fn settled_within<T>(
     clock: &NodeClock,
     bound: Duration,
     settling: impl Future<Output = T>,
 ) -> impl Future<Output = Option<T>> {
-    let bound_ns = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
-    let deadline_ns = clock.now_ns().saturating_add(bound_ns);
-    async move {
-        tokio::select! {
-            biased;
-            settled = settling => Some(settled),
-            () = clock.until(deadline_ns) => None,
-        }
-    }
+    let deadline_ns = clock.now_ns().saturating_add(duration_ns(bound));
+    async move { clock.timeout_at(deadline_ns, settling).await.ok() }
 }
 
 /// How a goal that the director cancelled ended, from its outcome within
@@ -695,7 +688,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_cancel_that_never_settles_ends_unknown_at_cancel_timeout_of_the_run_clock() {
         let cancel_timeout = Duration::from_secs(10);
-        let timeout_ns = u64::try_from(cancel_timeout.as_nanos()).expect("10 s in nanoseconds");
+        let timeout_ns = duration_ns(cancel_timeout);
         let started_ns = 5_000_000_000;
         let (clock, feed) = NodeClock::simulation();
         feed.tick(started_ns);

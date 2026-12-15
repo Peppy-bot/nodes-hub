@@ -20,29 +20,26 @@ use crate::engine::{Phase, RunCommand};
 /// its first tick is refused.
 const CLOCK_STOP: Duration = Duration::from_secs(10);
 
-/// The clock of the director.
+/// The clock of the director, with the simulation domain it reads.
 #[derive(Clone)]
-pub enum ClockSource {
-    Wall,
-    /// The simulation clock, 0 before its first tick, and its domain as the
-    /// fleet listing names it.
-    Simulation {
-        clock: NodeClock,
-        domain: String,
-    },
+pub struct ClockSource {
+    /// The node's clock: the simulation clock, 0 before its first tick, or
+    /// the wall clock.
+    pub clock: NodeClock,
+    /// The simulation domain as the fleet listing names it; none on wall
+    /// time.
+    pub domain: Option<String>,
 }
 
 impl ClockSource {
-    /// The clock the launcher binds the director to, with its domain for a simulation
-    /// clock, which the node's framework clock feeds until the node stops.
+    /// The node's clock that `node_clock!` gives the director, fed by the
+    /// instance's clock until the node stops, with the domain the launcher
+    /// binds the director to.
     pub async fn of(runner: &Arc<NodeRunner>) -> peppygen::Result<ClockSource> {
-        let framework_clock = peppygen::clock::init(runner).await?;
-        Ok(match runner.processor().clock().domain() {
-            None => ClockSource::Wall,
-            Some(domain) => ClockSource::Simulation {
-                clock: control_core::node_clock!(runner, framework_clock),
-                domain: domain.to_string(),
-            },
+        let instance_clock = peppygen::clock::init(runner).await?;
+        Ok(ClockSource {
+            clock: control_core::node_clock!(runner, instance_clock),
+            domain: runner.processor().clock().domain().map(ToString::to_string),
         })
     }
 }
@@ -114,6 +111,8 @@ pub async fn watch_for_stops(
 
 #[cfg(test)]
 mod tests {
+    use peppygen::fixtures::harness::{Config, Harness};
+    use peppylib::testing::{HARNESS_CLOCK_DOMAIN, HarnessClock};
     use workflow_documents::result::Suspension;
 
     use super::*;
@@ -214,6 +213,47 @@ mod tests {
 
         drop(ticks);
         watching.await.unwrap();
+    }
+
+    /// The clock of a director bound to a simulated domain reads the domain's
+    /// ticks, and names the domain as the fleet listing names the clock of a
+    /// robot that reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_clock_of_a_director_on_a_simulated_domain_reads_its_ticks() -> peppygen::Result<()>
+    {
+        const TICK_NS: u64 = 1_000_000_000_000;
+        let (given, taken) = tokio::sync::oneshot::channel();
+        let config = Config {
+            // The node boots with every parameter; the setup of the test reads none.
+            parameters: Some(peppygen::Parameters {
+                allowed_contracts: String::new(),
+                cancel_timeout_s: 1.0,
+                journal_max_mib: 1,
+                journal_max_runs: 1,
+                journal_root: String::new(),
+                poll_s: 1.0,
+            }),
+            clock: HarnessClock::Consumer,
+            ..Config::default()
+        };
+        let (harness, _mocks) = Harness::start_with(config, move |_, runner| async move {
+            let _ = given.send(ClockSource::of(&runner).await?);
+            Ok(())
+        })
+        .await?;
+        let source = taken.await.expect("the setup gives the clock");
+        harness.clock.tick(TICK_NS).await?;
+        let mut ticks = source.clock.ticks().expect("a simulation clock");
+        tokio::time::timeout(CLOCK_STOP, ticks.wait_for(|now| *now == TICK_NS))
+            .await
+            .expect("the clock reads the tick")
+            .expect("the clock stays open while the node runs");
+        let core_node = harness.node_runner().processor().bound_core_node();
+        assert_eq!(
+            source.domain,
+            Some(format!("{HARNESS_CLOCK_DOMAIN}@{core_node}"))
+        );
+        harness.shutdown().await
     }
 
     /// A clock that closed gives no first tick: a run refuses it. A clock
