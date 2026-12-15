@@ -141,10 +141,6 @@ pub fn pose_shortfall(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test reads the machine's clock for the instant its values count from"
-)]
 mod tests {
     use super::*;
 

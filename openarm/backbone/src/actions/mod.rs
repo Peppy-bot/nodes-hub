@@ -174,10 +174,6 @@ async fn collect_ends<T>(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test reads the machine's clock for the instant its values count from"
-)]
 mod tests {
     use super::*;
     use crate::test_support::{LEFT, RIGHT};

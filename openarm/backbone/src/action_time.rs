@@ -11,20 +11,12 @@ pub struct WallStart(Instant);
 
 impl WallStart {
     /// The reading of the machine's clock now.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "action_time is the wall-clock duration of the action, as limb_motion states it"
-    )]
     pub fn now() -> Self {
         Self(Instant::now())
     }
 
     /// The seconds since the start on the machine's clock: the goal's
     /// `action_time`.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "action_time is the wall-clock duration of the action, as limb_motion states it"
-    )]
     pub fn action_time(self) -> f64 {
         self.0.elapsed().as_secs_f64()
     }

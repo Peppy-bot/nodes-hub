@@ -17,10 +17,6 @@
 //!   stale limit. The unselected slots (pose pairs, upstream gripper pairs,
 //!   and any leader pair a test does not drive) stay silent, which is exactly
 //!   what an unbound optional slot delivers.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the harness tests bound their waits and stamp their messages on the machine's clock"
-)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

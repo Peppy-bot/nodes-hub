@@ -521,12 +521,8 @@ fn run(
     let workspace = Arc::new(Workspace::new(build_arms()?, &ready, bodies, description)?);
 
     // The transforms of the joints the coordinator measures, every one
-    // started now, at the bringup a process runs once.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "transforms.json5 gives each start_timestamp on the clock of the machine that \
-                  runs its publisher"
-    )]
+    // started now, at the bringup a process runs once, on the clock of the
+    // machine that runs it, as transforms.json5 gives each start_timestamp.
     let joint_transforms = JointTransforms::new(description, SystemTime::now());
 
     let limits = PerArm::from_fn(|arm| models[arm].limits());
