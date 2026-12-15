@@ -1138,10 +1138,47 @@ def test_a_spawn_naming_only_its_asset_and_position_takes_the_defaults(commander
     }))
 
     assert status == 200
+    # Visual only, the spawn reads no mass.
     assert commander.actions.spawn_object.goals == [SimpleNamespace(
         asset_id="props/furniture/desk", target=_in_world(position=[1.0, 0.0, 0.0], orientation=_IDENTITY), scale=1.0,
-        physics="none", mass=0.1, name=None, feeder=None, snap_to=None,
+        physics="none", mass=None, name=None, feeder=None, snap_to=None,
     )]
+
+
+@pytest.mark.parametrize("mass", [{}, {"mass": None}], ids=["left-out", "posted-null"])
+def test_a_dynamic_spawn_the_page_gives_no_mass_leaves_it_out_for_the_mass_of_a_real_one(commander, caplog, mass):
+    """The page posts an empty mass input as null: the goal leaves mass out,
+    and the simulation gives the object the mass of a real one at its scale.
+    The log names no mass."""
+    caplog.set_level(logging.INFO)
+    commander.actions.spawn_object.result = _completed(object_id="obj_42", name="red_block")
+
+    status, _, _ = _call(commander, lambda client: _stream(client, "/api/objects/spawn", {
+        "asset_id": "props/blocks/red_block", "position": [0.5, 0, 0.8], "physics": "dynamic", **mass,
+    }))
+
+    assert status == 200
+    (goal,) = commander.actions.spawn_object.goals
+    assert (goal.physics, goal.mass) == ("dynamic", None)
+    assert _node_log(commander, caplog) == [(
+        logging.INFO,
+        "spawn_object(asset_id=props/blocks/red_block, frame=world, position=[0.5, 0.0, 0.8], "
+        "orientation=[0.0, 0.0, 0.0, 1.0], physics=dynamic) done",
+        None,
+    )]
+
+
+@pytest.mark.parametrize("physics", ["static", "none"])
+def test_a_static_or_visual_only_spawn_leaves_the_pages_mass_out(commander, physics):
+    """The page posts its mass input with every spawn; a static or
+    visual-only spawn reads no mass, so its goal leaves it out."""
+    status, _, _ = _call(commander, lambda client: _stream(client, "/api/objects/spawn", {
+        "asset_id": "props/furniture/desk", "position": [1, 0, 0], "physics": physics, "mass": 40,
+    }))
+
+    assert status == 200
+    (goal,) = commander.actions.spawn_object.goals
+    assert (goal.physics, goal.mass) == (physics, None)
 
 
 _PHYSICS_REFUSAL = 'physics must be "dynamic", "static" or "none"'
@@ -1163,8 +1200,8 @@ _PHYSICS_REFUSAL = 'physics must be "dynamic", "static" or "none"'
     ({"physics": 3}, _PHYSICS_REFUSAL),
     ({"physics": "floating"}, _PHYSICS_REFUSAL),
     ({"physics": None}, _PHYSICS_REFUSAL),
-    ({"mass": None}, "mass must be a finite number"),
     ({"mass": "heavy"}, "mass must be a finite number"),
+    ({"mass": True}, "mass must be a finite number"),
 ])
 def test_a_spawn_with_a_field_the_contract_does_not_take_is_refused_before_the_simulation(commander, fields, message):
     payload = {"asset_id": "props/furniture/desk", "position": [1.0, 0.0, 0.0], **fields}
@@ -1423,7 +1460,7 @@ def _cancelled_by_its_caller(name):
 _SPAWN = {"asset_id": "props/furniture/desk", "position": [1.0, 0.0, 0.0], "physics": "static"}
 # Where the commander spawns the desk, as its log lines name a target.
 _DESK_TARGET = "frame=world, position=[1.0, 0.0, 0.0], orientation=[0.0, 0.0, 0.0, 1.0]"
-_SPAWN_SUMMARY = f"spawn_object(asset_id=props/furniture/desk, {_DESK_TARGET}, physics=static, mass=0.1)"
+_SPAWN_SUMMARY = f"spawn_object(asset_id=props/furniture/desk, {_DESK_TARGET}, physics=static)"
 # The goals followed by their progress: the action, its route, a payload and
 # the summary its log lines open with.
 _FOLLOWED = [
@@ -2262,7 +2299,7 @@ def test_spawns_in_flight_together_are_each_followed_and_cancelled_by_their_own_
 
     assert cancelled == (200, {"success": True, "message": "the simulator answered the cancel of spawn_object: SIGNALLED"})
     assert (desk_goal.cancels, block_goal.cancels) == ([], [10.0])
-    desk_done = f"spawn_object(asset_id=props/furniture/desk, {_DESK_TARGET}, physics=none, mass=0.1) done"
+    desk_done = f"spawn_object(asset_id=props/furniture/desk, {_DESK_TARGET}, physics=none) done"
     assert desk_answer[2] == [
         {"goal": "1"}, {"success": True, "message": desk_done, "object_id": "obj_1", "name": "desk"},
     ]
@@ -2688,9 +2725,9 @@ def test_a_light_setter_refused_with_unknown_frame_answers_400_with_the_kind_and
     ("/api/lighting/cone", {"light_id": "lamp", "inner_angle": 0.2}, "outer_angle must be a finite number"),
     ("/api/lighting/orientation", {"light_id": "environment", "orientation": [0, 0, 0, "1"]}, "orientation must be 4 finite numbers"),
     ("/api/daylight/time", {"date": 20260621, "time": "10:00"}, "date must be a string"),
-    ("/api/daylight/time", {"time": "10:00"}, "date must be a string"),
+    ("/api/daylight/time", {"date": None, "time": "10:00"}, "date must be a string"),
     ("/api/daylight/time", {"date": "2026-06-21", "time": 1030}, "time must be a string"),
-    ("/api/daylight/time", {"date": "2026-06-21"}, "time must be a string"),
+    ("/api/daylight/time", {"date": "2026-06-21", "time": None}, "time must be a string"),
     ("/api/daylight/rate", {"rate": "fast"}, "rate must be a finite number"),
     ("/api/daylight/rate", {"rate": float("inf")}, "rate must be a finite number"),
     # A field the page's user cleared: the page posts it as null.
@@ -2839,18 +2876,33 @@ def test_bound_daylight_reaches_the_page_parsed_and_its_state_is_logged_once(com
         "set_daylight_time(date=2026-12-21, time=18:30)",
     ),
     (
-        # An empty date keeps the daylight's date; the provider answers it.
+        # The page posts a date input left empty as "": the request leaves
+        # the date out, which keeps the daylight's date, and the provider
+        # answers it.
         "time", "set_daylight_time", {"date": "", "time": "06:15:30"},
-        SimpleNamespace(date="", time="06:15:30"),
+        SimpleNamespace(date=None, time="06:15:30"),
         _set(current_date="2026-06-21", current_time="06:15:30"),
-        "set_daylight_time(date=, time=06:15:30)",
+        "set_daylight_time(time=06:15:30)",
     ),
     (
-        # An empty hour keeps the daylight's hour, as the provider has it.
+        "time", "set_daylight_time", {"time": "06:15:30"},
+        SimpleNamespace(date=None, time="06:15:30"),
+        _set(current_date="2026-06-21", current_time="06:15:30"),
+        "set_daylight_time(time=06:15:30)",
+    ),
+    (
+        # An hour input left empty: the request leaves the hour out, which
+        # keeps the daylight's hour, as the provider has it.
         "time", "set_daylight_time", {"date": "2026-12-21", "time": ""},
-        SimpleNamespace(date="2026-12-21", time=""),
+        SimpleNamespace(date="2026-12-21", time=None),
         _set(current_date="2026-12-21", current_time="10:04:12"),
-        "set_daylight_time(date=2026-12-21, time=)",
+        "set_daylight_time(date=2026-12-21)",
+    ),
+    (
+        "time", "set_daylight_time", {"date": "2026-12-21"},
+        SimpleNamespace(date="2026-12-21", time=None),
+        _set(current_date="2026-12-21", current_time="10:04:12"),
+        "set_daylight_time(date=2026-12-21)",
     ),
     (
         "rate", "set_daylight_rate", {"rate": 60},
@@ -2864,7 +2916,7 @@ def test_bound_daylight_reaches_the_page_parsed_and_its_state_is_logged_once(com
         _set(current_cloud_cover=0.8, current_rain_mm_h=4.0),
         "set_weather(cloud_cover=0.8, rain_mm_h=4.0)",
     ),
-], ids=["date-and-time", "time-alone", "date-alone", "rate", "weather"])
+], ids=["date-and-time", "date-empty", "date-left-out", "time-empty", "time-left-out", "rate", "weather"])
 def test_a_daylight_setter_posts_the_request_and_answers_the_effective_value(
     commander, caplog, route, service, payload, sent, answer, summary,
 ):
@@ -2879,6 +2931,27 @@ def test_a_daylight_setter_posts_the_request_and_answers_the_effective_value(
     # The daylight is one state: no request names a target.
     assert setter.requests == [(FakeProducer(*_SIMULATION), sent)]
     assert _node_log(commander, caplog) == [(logging.INFO, f"{summary} done", None)]
+
+
+def test_a_time_posted_with_both_inputs_empty_reaches_the_provider_with_neither_and_answers_its_refusal(
+    commander, caplog,
+):
+    """The provider decides a request that gives neither a date nor a
+    time: it refuses it, and the page reads why."""
+    caplog.set_level(logging.INFO)
+    commander.bind_daylight()
+    neither = "set_daylight_time gives neither a date nor a time: give one of them"
+    commander.daylight.set_daylight_time.answers = [_refused(neither)]
+
+    assert _call(commander, lambda client: _post(client, "/api/daylight/time", {"date": "", "time": ""})) == (
+        400, {"success": False, "message": f"rejected: {neither}"},
+    )
+    assert commander.daylight.set_daylight_time.requests == [
+        (FakeProducer(*_SIMULATION), SimpleNamespace(date=None, time=None)),
+    ]
+    assert _node_log(commander, caplog) == [
+        (logging.WARNING, f"POST /api/daylight/time failed: rejected: {neither}", None),
+    ]
 
 
 def test_reset_daylight_calls_the_provider_once_and_answers_that_it_was_done(commander, caplog):

@@ -1205,10 +1205,23 @@ def _physics(payload: dict, key: str) -> str:
     return _one_of(payload, key, _PHYSICS)
 
 
+def _optional_number(payload: dict, key: str) -> float | None:
+    """A number the payload may leave out: None when it gives none or null,
+    which the page posts for an input left empty."""
+
+    return None if payload.get(key) is None else _number(payload, key)
+
+
 def _spawn_request(payload: dict):
     """The spawn_object goal the page's payload asks for, every field
-    parsed. A field it leaves out gives an object as authored, visual
-    only, with the page's default mass."""
+    parsed. A field it leaves out gives an object as authored and visual
+    only. A dynamic spawn gives the mass the page posts, and one the page
+    posts no mass for leaves it out, for the mass of a real one at its
+    scale. A static or visual-only spawn reads no mass, so it leaves the
+    page's mass out."""
+
+    physics = _optional(_physics, payload, "physics", "none")
+    mass = _optional_number(payload, "mass")
 
     return spawn_object.GoalRequest(
         asset_id=_name(payload, "asset_id"),
@@ -1220,8 +1233,8 @@ def _spawn_request(payload: dict):
             orientation=_orientation_of_yaw(_optional(_number, payload, "yaw", 0.0)),
         ),
         scale=_optional(_number, payload, "scale", 1.0),
-        physics=_optional(_physics, payload, "physics", "none"),
-        mass=_optional(_number, payload, "mass", 0.1),
+        physics=physics,
+        mass=mass if physics == "dynamic" else None,
         # The simulation names the object from its asset; the panel's spawns
         # are setup, by no feeder.
         name=None,
@@ -1261,16 +1274,17 @@ def _stamped(
     return lambda payload, _: _in_world(setter.RequestTarget, **{field: parse(payload, field)})
 
 
-def _text(payload: dict, key: str) -> str:
-    """A string the provider reads, which may be empty (an empty date or
-    hour keeps the daylight's own)."""
+def _optional_text(payload: dict, key: str) -> str | None:
+    """A string the payload may leave out or empty: None for either, which
+    the request leaves out. The page posts an input left empty as "", and a
+    date or an hour that the request leaves out keeps the daylight's own."""
 
-    value = payload.get(key)
+    value = payload.get(key, "")
 
     if not isinstance(value, str):
         raise ValueError(f"{key} must be a string")
 
-    return value
+    return None if value == "" else value
 
 
 @dataclass(frozen=True)
@@ -1366,7 +1380,7 @@ _PANELS = (
         json_field="daylight_json",
         targets=None,
         setters={
-            "time": (set_daylight_time, {"date": _text, "time": _text}),
+            "time": (set_daylight_time, {"date": _optional_text, "time": _optional_text}),
             "rate": (set_daylight_rate, {"rate": _number}),
             "weather": (set_weather, {"cloud_cover": _number, "rain_mm_h": _number}),
         },
