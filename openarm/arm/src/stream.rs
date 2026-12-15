@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use control_core::latched_log::LatchedLog;
-use control_core::overruns::Overruns;
 use control_core::receiving::receive;
 use control_core::throttle::Throttle;
 use openarm_can::ARM_DOF;
@@ -164,7 +163,6 @@ pub async fn run_state_publisher(
     let mut steps = PeppyClock::wall()
         .steps(period)
         .expect("state publish period is non-zero (derives from state_rate_hz)");
-    let mut overruns = Overruns::new(period);
     let peer_warn = LatchedLog::warn("paired state publish");
     let mut last_published: Option<Instant> = None;
     loop {
@@ -173,7 +171,7 @@ pub async fn run_state_publisher(
         }
         let m = (*measured.borrow()).expect("gated on first measurement");
         if last_published == Some(m.captured) {
-            overruns.record(steps.next_step().await.late);
+            steps.next_step().await;
             continue;
         }
         last_published = Some(m.captured);
@@ -191,7 +189,7 @@ pub async fn run_state_publisher(
             Ok(()) => peer_warn.success(),
             Err(e) => peer_warn.failure(e),
         }
-        overruns.record(steps.next_step().await.late);
+        steps.next_step().await;
     }
 }
 

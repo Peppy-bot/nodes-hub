@@ -13,7 +13,6 @@ use control_core::motor_health::{
     MotorSample, Ratings, STATE_STALE_AFTER, TEMP_WINDING_CRIT_C, TEMP_WINDING_WARN_C,
     WindingTempC,
 };
-use control_core::overruns::Overruns;
 use control_core::throttle::Throttle;
 use control_core::time;
 use openarm_can::{ARM_DOF, ArmCan, ArmState, EffectiveRatings, MotorParam};
@@ -217,7 +216,6 @@ pub async fn run_publisher(
     let mut steps = PeppyClock::wall()
         .steps(HEALTH_PERIOD)
         .expect("HEALTH_PERIOD is non-zero");
-    let mut overruns = Overruns::new(HEALTH_PERIOD);
     let sources = std::array::from_fn(|j| format!("{alert_source} j{}", j + 1));
     let mut raiser = AlertRaiser::new(sources);
     let health_warn = LatchedLog::warn("motor_health publish");
@@ -248,8 +246,7 @@ pub async fn run_publisher(
         tokio::select! {
             biased;
             _ = token.cancelled() => final_round = true,
-            step = steps.next_step() => {
-                overruns.record(step.late);
+            _ = steps.next_step() => {
                 // The watch keeps its value after the sender drops, so a
                 // closed channel still owes one round.
                 if health.has_changed().is_err() {

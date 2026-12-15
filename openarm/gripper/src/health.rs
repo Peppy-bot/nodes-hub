@@ -14,7 +14,6 @@ use control_core::motor_health::{
     AlertRaiser, DriverTempC, HEALTH_PERIOD, MOTOR_ALERT_KIND, MotorHealth, MotorHealthFilter,
     MotorSample, Ratings, STATE_STALE_AFTER, WindingTempC,
 };
-use control_core::overruns::Overruns;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time;
 use openarm_can::GripperState;
@@ -106,7 +105,6 @@ pub async fn run(
     let mut steps = PeppyClock::wall()
         .steps(HEALTH_PERIOD)
         .expect("HEALTH_PERIOD is non-zero");
-    let mut overruns = Overruns::new(HEALTH_PERIOD);
     let health_warn = LatchedLog::warn("motor_health publish");
     let readings_warn = LatchedLog::warn("health readings");
     let alert_warn = LatchedLog::warn("alert publish");
@@ -118,7 +116,7 @@ pub async fn run(
         tokio::select! {
             biased;
             _ = token.cancelled() => final_round = true,
-            step = steps.next_step() => overruns.record(step.late),
+            _ = steps.next_step() => {}
         }
         // One clock read per round serves both the filter interval and the
         // published timestamp, so the filter's timeline is the one the

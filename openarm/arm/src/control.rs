@@ -24,7 +24,6 @@ use tracing::{error, info};
 
 use control_core::fault::Fault;
 use control_core::motor_health::{NOT_DRIVING_ESCALATE_AFTER, Ratings};
-use control_core::overruns::Overruns;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time;
 
@@ -149,7 +148,6 @@ async fn run_control(
     let mut steps = PeppyClock::wall()
         .steps(cfg.cycle_period)
         .expect("parse_launch's period_from_hz refuses a zero period");
-    let mut overruns = Overruns::new(cfg.cycle_period);
     let receive = ReceivePass::new(cfg.cycle_period);
     let mut can_errors = CanErrorThrottle::new(cfg.cycle_period);
     let mut monitor = Monitor::new(cfg.ratings, cfg.cycle_period);
@@ -218,7 +216,7 @@ async fn run_control(
         tokio::select! {
             biased;
             _ = token.cancelled() => break,
-            step = steps.next_step() => overruns.record(step.late),
+            _ = steps.next_step() => {}
         }
     }
 

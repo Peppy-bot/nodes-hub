@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use control_core::fault::Fault;
 use control_core::motor_health::{NOT_DRIVING_ESCALATE_AFTER, STATE_STALE_AFTER};
-use control_core::overruns::Overruns;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time;
 use openarm_can::{CanErrorThrottle, ReceivePass};
@@ -51,7 +50,6 @@ pub async fn run(
     let mut steps = PeppyClock::wall()
         .steps(cfg.cycle_period)
         .expect("parse_launch's period_from_hz refuses a zero period");
-    let mut overruns = Overruns::new(cfg.cycle_period);
     let receive = ReceivePass::new(cfg.cycle_period);
     let mut throttle = CanErrorThrottle::new(cfg.cycle_period);
     let stale_after_ticks = time::ticks_within(STATE_STALE_AFTER, cfg.cycle_period);
@@ -61,7 +59,7 @@ pub async fn run(
     loop {
         tokio::select! {
             _ = token.cancelled() => return,
-            step = steps.next_step() => overruns.record(step.late),
+            _ = steps.next_step() => {}
         }
 
         let setpoint = *setpoints.borrow();

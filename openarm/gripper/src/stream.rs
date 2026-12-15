@@ -20,7 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use control_core::latched_log::LatchedLog;
-use control_core::overruns::Overruns;
 use control_core::receiving::receive;
 use control_core::sync::lock_ignoring_poison;
 use peppygen::NodeRunner;
@@ -98,13 +97,12 @@ pub async fn run_state_publisher(
     let mut steps = PeppyClock::wall()
         .steps(period)
         .expect("state publish period is non-zero (derives from state_rate_hz)");
-    let mut overruns = Overruns::new(period);
     let peer_warn = LatchedLog::warn("paired gripper_states publish");
     loop {
         tokio::select! {
             biased;
             _ = token.cancelled() => return,
-            step = steps.next_step() => overruns.record(step.late),
+            _ = steps.next_step() => {}
         }
         let state = lock_ignoring_poison(&gripper).wire_state();
         // Skip a poisoned sample rather than publishing NaN/Inf to consumers,

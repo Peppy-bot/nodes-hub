@@ -54,7 +54,6 @@ use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
 use control_core::halt::HoldEdge;
 use control_core::move_slot::MoveSlot;
-use control_core::overruns::Overruns;
 use control_core::robot_tree::RobotTree;
 use control_core::stop_reason::stop_reason;
 use control_core::stream_window::StreamWindow;
@@ -288,7 +287,6 @@ pub async fn run(
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
     let mut tick: u64 = 0;
     let mut steps = clock.steps(cycle_period)?;
-    let mut overruns = Overruns::new(cycle_period);
     let mut steps_back = clock.steps_back();
     // Both arms are seeded from their first measurement above, which is the
     // anchor a recovery would re-establish, so they start live.
@@ -317,10 +315,7 @@ pub async fn run(
         let now = tokio::select! {
             biased;
             () = token.cancelled() => return Ok(()),
-            step = steps.next_step() => {
-                overruns.record(step.late);
-                step.at
-            }
+            step = steps.next_step() => step.at,
             Some(request) = requests.recv() => {
                 let (arm_admission, at) = last_step;
                 serve_between_steps(
