@@ -2479,6 +2479,14 @@ def steps_reached(ticks: int, control_rate_hz: int, ticks_per_s: int) -> int:
     return ticks * control_rate_hz // ticks_per_s
 
 
+def control_steps(clock, period_s, coordinator, layer):
+    """The steps of the control loop on `clock`, their body the test's."""
+    running = SimpleNamespace(cancelled=lambda: asyncio.Event().wait())
+    return contextlib.aclosing(
+        backbone._steps_taking_stops(clock, period_s, coordinator, layer, running)
+    )
+
+
 async def test_a_step_whose_body_overruns_the_next_steps_time_gets_that_step_late_and_now(
     monkeypatch,
 ):
@@ -2489,11 +2497,8 @@ async def test_a_step_whose_body_overruns_the_next_steps_time_gets_that_step_lat
     machine_time = ManualClock()
     monkeypatch.setattr(peppylib.clock, "time", machine_time)
     coordinator, layer = make_layer()
-    running = SimpleNamespace(cancelled=lambda: asyncio.Event().wait())
     clock = peppygen.clock.PeppyClock.wall()
-    async with contextlib.aclosing(
-        backbone._steps_taking_stops(clock, 0.01, coordinator, layer, running)
-    ) as taken:
+    async with control_steps(clock, 0.01, coordinator, layer) as taken:
         waiting = asyncio.create_task(anext(taken))
         await machine_time.advance(0.01)
         first = await asyncio.wait_for(waiting, TIMEOUT_S)
@@ -2749,6 +2754,50 @@ async def test_a_clock_that_steps_back_and_stands_there_ends_the_moves_in_flight
         # The gripper's moves open it to 0.5 before the restart, and close it
         # to 0.5 since.
         assert gripper.opening > 0.5
+
+
+# The ticks a test sends while the simulation's clock stands still.
+STANDING_TICKS = 20
+
+
+async def test_no_setpoint_goes_out_at_a_restart_until_time_passes():
+    # One tick holds two steps of the control loop. The simulation restarts
+    # once the loop took the first, and the follower, at PUSHED, and the
+    # leader report at the start, where the clock stands.
+    step_rad = _STREAMED.max_joint_velocity_rad_s_1 / LAUNCHER_CONTROL_RATE_HZ
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        clock = await peppygen.clock.init(h.node_runner)
+        coordinator, layer = make_layer(
+            clock=clock,
+            control_rate_hz=LAUNCHER_CONTROL_RATE_HZ,
+            max_joint_velocity_rad_s=(_STREAMED.max_joint_velocity_rad_s_1,) * 5,
+        )
+        async with control_steps(
+            clock, 1.0 / LAUNCHER_CONTROL_RATE_HZ, coordinator, layer
+        ) as steps:
+
+            async def next_setpoint():
+                return coordinator.arm_tick((await anext(steps)).at)
+
+            first = asyncio.create_task(next_setpoint())
+            await asyncio.sleep(0)
+            await simulation.tick(2)
+            await asyncio.wait_for(first, TIMEOUT_S)
+            await simulation.tick(RESTART_TICKS)
+            coordinator.measured_joints.set(PUSHED)
+            coordinator.leader_joints.set(LED)
+
+            setpoint = asyncio.create_task(next_setpoint())
+            for _ in range(STANDING_TICKS):
+                await simulation.tick(0)
+            assert not setpoint.done()
+            await simulation.tick()
+            assert await asyncio.wait_for(setpoint, TIMEOUT_S) == pytest.approx(
+                [pushed + step_rad for pushed in PUSHED]
+            )
 
 
 async def test_a_stop_handed_as_the_clock_steps_back_ends_the_move_as_a_stop():
