@@ -163,10 +163,12 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         # macOS to starve the asyncio event loop. Running the pipeline on a
         # worker thread keeps the loop free, and building the wire payload here
         # (not on the loop thread) keeps the multi-megabyte per-frame capnp
-        # serialization off the loop's GIL time as well. Decoding is paced to
-        # the target frame rate so the worker does not peg a CPU core decoding
-        # far ahead of what the consumer emits (which would only get dropped).
+        # serialization off the loop's GIL time as well. Decoding steps on the
+        # machine's clock at the target frame rate so the worker does not peg a
+        # CPU core decoding far ahead of what the consumer emits (which would
+        # only get dropped).
         capture_index = 0
+        steps = clock.PeppyClock.wall().steps(frame_duration)
         while not stop.is_set():
             print("[uvc_camera] Opening video file for playback...")
             with av.open(str(video_path)) as container:
@@ -198,7 +200,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                         timestamp = clock.now()
                     except RuntimeError:
                         # Sim mode before the first tick: skip, never mis-timestamp.
-                        time.sleep(frame_duration)
+                        steps.next_step_blocking()
                         continue
                     header = MessageHeader(
                         frame=picture_frame,
@@ -210,7 +212,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                     )
                     offer_latest_frame(frame_queue, payload)
                     capture_index = (capture_index + 1) % (2**32)
-                    time.sleep(frame_duration)
+                    steps.next_step_blocking()
             print("[uvc_camera] Video ended, restarting from beginning...")
 
     decoder_task = asyncio.create_task(asyncio.to_thread(decode_forever))
