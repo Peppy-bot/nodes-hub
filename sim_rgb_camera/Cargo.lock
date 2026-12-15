@@ -364,6 +364,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "camera_core_testing"
+version = "0.1.0"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#bf3548bfb6f798f3f9868d4188c90d3c68c0acfd"
+dependencies = [
+ "camera_core",
+]
+
+[[package]]
 name = "capnp"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3948,6 +3956,7 @@ name = "sim_rgb_camera"
 version = "0.1.0"
 dependencies = [
  "camera_core",
+ "camera_core_testing",
  "control_core",
  "peppygen",
  "peppylib",

@@ -594,46 +594,21 @@ async fn every_control_refuses_without_a_response_model() -> peppygen::Result<()
     // the one a model gives for a control it does not model, and its message
     // names the cause verbatim, so a caller can tell it apart from a model
     // that refused a value.
-    macro_rules! assert_refuses {
-        ($service:ident, $request:expr) => {{
-            let error = $service::poll(&harness, &$request, TIMEOUT)
-                .await
-                .expect_err(concat!(
-                    stringify!($service),
-                    " must give an error reply without a response model"
-                ));
-            assert_eq!(
-                $service::Failure::of(&error),
-                Some($service::Failure::new(
-                    $service::FailureKind::Rejected,
-                    NO_RESPONSE_MODEL_MESSAGE
-                ))
-            );
-        }};
-    }
-
-    assert_refuses!(
-        set_color_exposure,
-        set_color_exposure::RequestData {
+    camera_core_testing::assert_refuses!(
+        harness: harness,
+        timeout: TIMEOUT,
+        message: NO_RESPONSE_MODEL_MESSAGE,
+        set_color_exposure => set_color_exposure::RequestData {
             mode: "manual".to_string(),
             value: Some(100),
-        }
-    );
-    assert_refuses!(
-        set_color_white_balance,
-        set_color_white_balance::RequestData {
+        },
+        set_color_white_balance => set_color_white_balance::RequestData {
             mode: "manual".to_string(),
             temperature: Some(4000),
-        }
-    );
-    assert_refuses!(set_color_gain, set_color_gain::RequestData { value: 10 });
-    assert_refuses!(
-        set_color_brightness,
-        set_color_brightness::RequestData { value: 10 }
-    );
-    assert_refuses!(
-        set_color_contrast,
-        set_color_contrast::RequestData { value: 10 }
+        },
+        set_color_gain => set_color_gain::RequestData { value: 10 },
+        set_color_brightness => set_color_brightness::RequestData { value: 10 },
+        set_color_contrast => set_color_contrast::RequestData { value: 10 },
     );
 
     // The profile is the model's description of the device, so without a
@@ -681,72 +656,53 @@ async fn every_control_forwards_to_the_response_model_under_the_camera_name() ->
     // device model decided. The scripted answers are served by
     // the mock as the requests arrive, and every request is captured before
     // its answer leaves, so the capture is complete once the poll returns.
-    macro_rules! assert_forwards {
-        ($service:ident, $twin:ident, $request:expr, $answer:expr, $reading:ident, $expect:expr) => {{
-            control.$twin.enqueue_response($answer)?;
-            let response = $service::poll(&harness, &$request, TIMEOUT).await?;
-            assert_eq!(response.$reading, $answer.$reading);
-            let captured = control.$twin.captured()?;
-            assert_eq!(captured.len(), 1, stringify!($twin));
-            assert_eq!(captured[0].camera, CAMERA);
-            // The relay names no robot: the simulation tells its robot by
-            // the pair the relay holds.
-            assert_eq!(captured[0].robot, None);
-            $expect(&captured[0]);
-        }};
-    }
-
-    assert_forwards!(
-        set_color_exposure,
-        set_camera_exposure,
-        set_color_exposure::RequestData {
-            mode: "manual".to_string(),
-            value: Some(250),
+    camera_core_testing::assert_forwards!(
+        harness: harness,
+        model: control,
+        camera: CAMERA,
+        timeout: TIMEOUT,
+        set_color_exposure => set_camera_exposure {
+            request: set_color_exposure::RequestData {
+                mode: "manual".to_string(),
+                value: Some(250),
+            },
+            answer: control_mock::set_camera_exposure::ResponseData::new(240),
+            reading: current_value,
+            expect: |request: &control_mock::set_camera_exposure::Request| {
+                assert_eq!(request.mode, "manual");
+                assert_eq!(request.value, Some(250));
+            },
         },
-        control_mock::set_camera_exposure::ResponseData::new(250),
-        current_value,
-        |request: &control_mock::set_camera_exposure::Request| {
-            assert_eq!(request.mode, "manual");
-            assert_eq!(request.value, Some(250));
-        }
-    );
-    assert_forwards!(
-        set_color_white_balance,
-        set_camera_white_balance,
-        set_color_white_balance::RequestData {
-            mode: "auto".to_string(),
-            temperature: None,
+        set_color_white_balance => set_camera_white_balance {
+            request: set_color_white_balance::RequestData {
+                mode: "auto".to_string(),
+                temperature: None,
+            },
+            answer: control_mock::set_camera_white_balance::ResponseData::new(4600),
+            reading: current_temperature,
+            expect: |request: &control_mock::set_camera_white_balance::Request| {
+                assert_eq!(request.mode, "auto");
+                assert_eq!(request.temperature, None);
+            },
         },
-        control_mock::set_camera_white_balance::ResponseData::new(4600),
-        current_temperature,
-        |request: &control_mock::set_camera_white_balance::Request| {
-            assert_eq!(request.mode, "auto");
-            assert_eq!(request.temperature, None);
-        }
-    );
-    assert_forwards!(
-        set_color_gain,
-        set_camera_gain,
-        set_color_gain::RequestData { value: 12 },
-        control_mock::set_camera_gain::ResponseData::new(12),
-        current_value,
-        |request: &control_mock::set_camera_gain::Request| assert_eq!(request.value, 12)
-    );
-    assert_forwards!(
-        set_color_brightness,
-        set_camera_brightness,
-        set_color_brightness::RequestData { value: 64 },
-        control_mock::set_camera_brightness::ResponseData::new(64),
-        current_value,
-        |request: &control_mock::set_camera_brightness::Request| assert_eq!(request.value, 64)
-    );
-    assert_forwards!(
-        set_color_contrast,
-        set_camera_contrast,
-        set_color_contrast::RequestData { value: 40 },
-        control_mock::set_camera_contrast::ResponseData::new(40),
-        current_value,
-        |request: &control_mock::set_camera_contrast::Request| assert_eq!(request.value, 40)
+        set_color_gain => set_camera_gain {
+            request: set_color_gain::RequestData { value: 12 },
+            answer: control_mock::set_camera_gain::ResponseData::new(10),
+            reading: current_value,
+            expect: |request: &control_mock::set_camera_gain::Request| assert_eq!(request.value, 12),
+        },
+        set_color_brightness => set_camera_brightness {
+            request: set_color_brightness::RequestData { value: 64 },
+            answer: control_mock::set_camera_brightness::ResponseData::new(60),
+            reading: current_value,
+            expect: |request: &control_mock::set_camera_brightness::Request| assert_eq!(request.value, 64),
+        },
+        set_color_contrast => set_camera_contrast {
+            request: set_color_contrast::RequestData { value: 40 },
+            answer: control_mock::set_camera_contrast::ResponseData::new(38),
+            reading: current_value,
+            expect: |request: &control_mock::set_camera_contrast::Request| assert_eq!(request.value, 40),
+        },
     );
 
     // The profile is whatever the model describes, byte for byte: the relay
