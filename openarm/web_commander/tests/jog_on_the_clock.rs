@@ -4,7 +4,8 @@
 //! of simulated time, so its target moves by the jog's speed cap per simulated
 //! second, and the stream sends one setpoint per command period of simulated
 //! time, stamped with the tick that reached it. While the domain sends no tick
-//! the target stands and nothing streams, and the snapshot still comes.
+//! the target stands and nothing streams, and the snapshot still comes. A tick
+//! that takes the domain back ends the jog with no tick after it.
 //!
 //! One booting test per binary: `limits::init_limits` is once-per-process.
 
@@ -54,6 +55,10 @@ const JOINT_TOLERANCE: f64 = 1e-9;
 
 /// The gripper opening the panel sends after the arm target.
 const BARRIER_OPENING: f64 = 0.3;
+
+/// The jogged joint the follower measures once the domain went back, away from
+/// every target of the jog.
+const RESTARTED_JOINT: f64 = -0.2;
 
 /// The snapshots read while the domain sends no tick.
 const STANDING_SNAPSHOTS: usize = 3;
@@ -142,27 +147,15 @@ async fn next_setpoint_is_of_tick(mocks: &mut Mocks, tick_ns: u64, jogged: Range
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_jog_and_its_stream_step_once_per_command_period_of_simulated_time()
--> peppygen::Result<()> {
-    let params = Parameters {
-        command_rate_hz: COMMAND_RATE_HZ,
-        ..helpers::test_parameters(PANEL_PORT)
-    };
-    let (harness, mut mocks) = helpers::start(Config {
-        parameters: Some(params.clone()),
-        clock: HarnessClock::Consumer,
-        ..Config::default()
-    })
-    .await?;
-
+/// Publishes a measured state of the left arm, at `joints`, and of its gripper.
+async fn measure_left_arm(mocks: &Mocks, joints: [f64; 7]) -> peppygen::Result<()> {
     mocks
         .observed
         .observed_left_arm
         .joint_states
         .publish(&joint_states::Message {
             timestamp: SystemTime::now(),
-            positions: START.to_vec(),
+            positions: joints.to_vec(),
             velocities: Vec::new(),
             efforts: Vec::new(),
         })
@@ -177,9 +170,13 @@ async fn a_held_jog_and_its_stream_step_once_per_command_period_of_simulated_tim
             effort: 0.0,
             max_effort: 0.0,
         })
-        .await?;
-    let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
-    ws.snapshot_until(Duration::from_secs(10), "left arm measured", |s| {
+        .await
+}
+
+/// Waits until the panel shows the left arm and its gripper measured, enables the
+/// arm, and waits until the panel shows it enabled.
+async fn enable_left_arm(ws: &mut helpers::WsClient) {
+    ws.snapshot_until(SNAPSHOT_BUDGET, "left arm measured", |s| {
         let left = helpers::arm(s, "left_arm");
         !left["arm"]["feedback"].is_null() && !left["gripper"]["feedback"].is_null()
     })
@@ -187,10 +184,29 @@ async fn a_held_jog_and_its_stream_step_once_per_command_period_of_simulated_tim
     ws.send_text(r#"{"cmd":"set_enabled","arm":"left_arm","on":true}"#)
         .await
         .expect("send set_enabled");
-    ws.snapshot_until(Duration::from_secs(10), "left arm enabled", |s| {
+    ws.snapshot_until(SNAPSHOT_BUDGET, "left arm enabled", |s| {
         helpers::arm(s, "left_arm")["enabled"] == true
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_jog_and_its_stream_step_on_simulated_time_and_end_when_it_goes_back()
+-> peppygen::Result<()> {
+    let params = Parameters {
+        command_rate_hz: COMMAND_RATE_HZ,
+        ..helpers::test_parameters(PANEL_PORT)
+    };
+    let (harness, mut mocks) = helpers::start(Config {
+        parameters: Some(params.clone()),
+        clock: HarnessClock::Consumer,
+        ..Config::default()
+    })
+    .await?;
+
+    measure_left_arm(&mocks, START).await?;
+    let mut ws = helpers::WsClient::connect(PANEL_PORT).await;
+    enable_left_arm(&mut ws).await;
 
     // The panel reduces its commands in order, so a snapshot that shows the
     // gripper opening sent after the arm target shows the jog armed.
@@ -260,6 +276,33 @@ async fn a_held_jog_and_its_stream_step_once_per_command_period_of_simulated_tim
     let next_target = jogged_joint(&params, steps_by(passed_ns(LAST_TICK)) + 1);
     harness.clock.tick(next_tick_ns).await?;
     next_setpoint_is_of_tick(&mut mocks, next_tick_ns, last..=next_target).await;
+
+    // The domain goes back, as when its simulation starts over, and sends no tick
+    // after that one: the deadman drops and the measured poses of before are gone.
+    harness.clock.tick(FIRST_TICK_NS).await?;
+    ws.snapshot_until(SNAPSHOT_BUDGET, "the deadman dropped", |s| {
+        let left = helpers::arm(s, "left_arm");
+        left["enabled"] == false
+            && left["arm"]["feedback"].is_null()
+            && left["gripper"]["feedback"].is_null()
+    })
+    .await;
+    // No setpoint comes at the next step, and once enabled again the arm streams
+    // from the pose measured since.
+    harness
+        .clock
+        .tick(FIRST_TICK_NS + COMMAND_PERIOD_NS)
+        .await?;
+    measure_left_arm(&mocks, pose_with_jogged(RESTARTED_JOINT)).await?;
+    enable_left_arm(&mut ws).await;
+    let enabled_tick_ns = FIRST_TICK_NS + 2 * COMMAND_PERIOD_NS;
+    harness.clock.tick(enabled_tick_ns).await?;
+    next_setpoint_is_of_tick(
+        &mut mocks,
+        enabled_tick_ns,
+        RESTARTED_JOINT..=RESTARTED_JOINT,
+    )
+    .await;
 
     harness.shutdown().await
 }

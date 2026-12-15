@@ -171,13 +171,13 @@ pub struct Channels {
 /// Run the owner until shutdown. Owns `state`; every other task holds only a channel
 /// end, so this is the one place `UiState` is read or written. Each step of
 /// `command_period` on the instance's `clock` advances the playing gesture and the
-/// jogs by that period.
+/// jogs by that period, and a tick that takes the clock back ends them.
 pub async fn run(
     state: UiState,
     models: ArmModels,
     registry: Registry,
     runner: Arc<NodeRunner>,
-    clock: PeppyClock,
+    mut clock: PeppyClock,
     command_period: Duration,
     channels: Channels,
 ) {
@@ -222,10 +222,22 @@ pub async fn run(
     let mut snapshot_steps = PeppyClock::wall()
         .steps(SNAPSHOT_PERIOD)
         .expect("SNAPSHOT_PERIOD is non-zero");
+    let mut steps_back = clock.steps_back();
 
     loop {
         tokio::select! {
+            // A tick is read ahead of the steps it reaches, so a clock that went back
+            // ends the motion before a step advances it.
+            biased;
             _ = token.cancelled() => return,
+            _ = clock.next_tick() => {
+                let read_steps_back = clock.steps_back();
+                if read_steps_back != steps_back {
+                    steps_back = read_steps_back;
+                    start_over(&mut owner.state);
+                    let _ = frame_tx.send(CommandFrame::from_state(&owner.state));
+                }
+            }
             msg = command_rx.recv() => match msg {
                 Some(msg) => {
                     owner.reduce_ui(msg);
@@ -660,13 +672,12 @@ impl Owner {
     fn reduce_feedback(&mut self, fb: Feedback) {
         match fb {
             Feedback::ArmMeasured { arm, joints } => {
-                self.state.arms[arm].last_feedback = Some(joints);
+                let arm = &mut self.state.arms[arm];
                 // Initialize the streamed target from the first measured pose so the
                 // panel starts where the arm is, then leave it: tracking measured while
                 // disabled re-seeded the gravity-sagged pose and ratcheted the arm down.
-                if !self.state.arms[arm].established {
-                    self.state.arms[arm].joints = joints;
-                    self.state.arms[arm].established = true;
+                if arm.last_feedback.replace(joints).is_none() {
+                    arm.joints = joints;
                 }
             }
             Feedback::GripperMeasured {
@@ -906,16 +917,35 @@ fn start_gesture(
     Ok(format!("gesture '{label}': lead-in"))
 }
 
-// Reset on operator disconnect: drop the streaming deadman for every arm (each stream's
-// timeout then releases to hold; the enabled gate also stops advancing their jogs) and
-// restore the governor enable to its launch default, so an operator who left avoidance
-// off cannot latch the backbone ungoverned, while a launch-ungoverned deployment is not
-// force-armed either.
-fn reset_on_disconnect(s: &mut UiState) {
+// Drop the streaming deadman for every arm (each stream's timeout then releases to
+// hold; the enabled gate also stops advancing their jogs) and end the playing gesture.
+fn stop_streaming(s: &mut UiState) {
     s.enabled = PerArm::from_fn(|_| false);
-    // No operator, no show: a gesture must not keep dancing after the panel is gone.
     s.gesture = None;
+}
+
+// Reset on operator disconnect: stop streaming (no operator, no show: a gesture must not
+// keep dancing after the panel is gone) and restore the governor enable to its launch
+// default, so an operator who left avoidance off cannot latch the backbone ungoverned,
+// while a launch-ungoverned deployment is not force-armed either.
+fn reset_on_disconnect(s: &mut UiState) {
+    stop_streaming(s);
     s.governor.collision_enabled = s.collision_enabled_default;
+}
+
+// Start over once the instance's clock went back, as when a simulation starts over and
+// the robot stands elsewhere: stop streaming and forget the measured poses, so an arm is
+// enabled again only from a pose measured since, which its target then starts from.
+fn start_over(s: &mut UiState) {
+    stop_streaming(s);
+    for arm in PerArm::<(), ARMS>::ids() {
+        s.arms[arm].last_feedback = None;
+        s.grippers[arm].last_feedback = None;
+    }
+    s.set_status(
+        "the clock went back, as when a simulation starts over: every arm is disabled; \
+         enable an arm or play a gesture to move again",
+    );
 }
 
 // --------------------------- per-tick jog advance ---------------------------
@@ -1128,6 +1158,22 @@ mod tests {
         start_gesture(&mut s, &m, registry().find("wave").unwrap()).expect("starts");
         reset_on_disconnect(&mut s);
         assert!(s.gesture.is_none(), "no operator, no show");
+    }
+
+    #[test]
+    fn a_clock_that_went_back_ends_the_motion_and_forgets_the_measured_poses() {
+        let m = models();
+        let mut s = measured_state();
+        start_gesture(&mut s, &m, registry().find("wave").unwrap()).expect("starts");
+        s.enabled[LEFT] = true;
+        start_over(&mut s);
+        assert!(s.gesture.is_none(), "the gesture ends");
+        let frame = CommandFrame::from_state(&s);
+        for arm in PerArm::<(), ARMS>::ids() {
+            assert!(frame.arms[arm].is_none() && frame.grippers[arm].is_none());
+            assert_eq!(s.arms[arm].last_feedback, None);
+            assert_eq!(s.grippers[arm].last_feedback, None);
+        }
     }
 
     #[test]
