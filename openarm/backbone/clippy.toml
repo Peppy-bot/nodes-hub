@@ -6,5 +6,7 @@ disallowed-methods = [
     { path = "std::time::Instant::now", reason = "read the node clock's monotonic()" },
     { path = "std::time::Instant::elapsed", reason = "read the node clock's monotonic()" },
     { path = "tokio::time::Instant::now", reason = "read the node clock's monotonic()" },
+    { path = "tokio::time::Instant::elapsed", reason = "read the node clock's monotonic()" },
     { path = "std::time::SystemTime::now", reason = "stamp with peppygen::clock::now()" },
+    { path = "std::time::SystemTime::elapsed", reason = "stamp with peppygen::clock::now()" },
 ]
