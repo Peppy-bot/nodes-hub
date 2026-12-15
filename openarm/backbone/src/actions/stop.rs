@@ -4,7 +4,7 @@
 //! through the coordinator, and answers the limbs whose move was ended. The
 //! moves of both motion contracts run on the coordinator's tick, so the
 //! request is handed to it and its reply awaited
-//! ([`Immediate::Stop`]); each goal a stop ends is cancelled with a
+//! ([`CoordinatorRequest::Stop`]); each goal a stop ends is cancelled with a
 //! reason that names the stop, and each arm whose move it ends holds where it
 //! stands.
 //! A coordinator that does not take and answer the stop within the
@@ -27,7 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
 use crate::actions::COORDINATOR;
-use crate::coordinator::{CoordinatorRequest, Immediate};
+use crate::coordinator::CoordinatorRequest;
 
 /// Hand a stop to the coordinator, which ends the moves at the start of its
 /// next tick, and return the limbs it stopped, or why it could not, the
@@ -41,7 +41,7 @@ fn stop_moves(
     wait_for(ask_loop(
         COORDINATOR,
         requests,
-        CoordinatorRequest::Immediate(Immediate::Stop { reason, reply }),
+        CoordinatorRequest::Stop { reason, reply },
         answer,
         answer_timeout,
     ))
@@ -109,8 +109,7 @@ mod tests {
                  the node's log for what holds up the coordinator"
             ))
         );
-        let Ok(CoordinatorRequest::Immediate(Immediate::Stop { reason, .. })) = queued.try_recv()
-        else {
+        let Ok(CoordinatorRequest::Stop { reason, .. }) = queued.try_recv() else {
             panic!("the stop stays queued for the coordinator");
         };
         assert_eq!(reason, "the operator asked");

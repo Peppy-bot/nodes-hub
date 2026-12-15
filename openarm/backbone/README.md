@@ -88,11 +88,12 @@ filter holds per simulated second. Each tick (one step), in order:
    each arm's follower has delivered.
 
 Between steps the loop answers each request as it comes, on the state the
-last step left: a stop ends the moves in flight and answers, a plan check and
-a grasp measurement answer with the last step's admissions, and the path of
-an `execute_joint_path` goal starts at the next step. The cancel of a goal, in
-flight or waiting for a step, ends it as the cancel comes. So a stop and a
-cancel are answered while a simulation clock stands still.
+last step left: a stop ends the moves in flight and the goals that wait for a
+step, and answers, a plan check and a grasp measurement answer with the last
+step's admissions, and the path of an `execute_joint_path` goal starts and is
+handed to its judgment. The cancel of a goal, in flight or waiting for a step,
+ends it as the cancel comes. So a stop and a cancel are answered while a
+simulation clock stands still.
 
 As the clock goes back, which a simulator that starts over makes it do, the
 loop starts over too (`start_over`), with no step needed: every move in flight
@@ -433,9 +434,9 @@ arm where it stands.
 A cancel, the stop or a follower gone stale ends the goal while it waits
 for the judgment, as it ends a path that runs, and the loop stops the
 judgment at its next measured probe, which frees the checker for the next
-path: on the stop's own tick, and on the tick after a cancel or a stale
-follower ends the goal. A goal the stop ends on the tick the coordinator
-takes it is never judged. Once a judgment lets the path run, each named
+path: on the tick that serves the stop, and on the next tick after a cancel,
+a stop between ticks or a stale follower ends the goal. A goal that a stop on
+the same tick ends is never judged. Once a judgment lets the path run, each named
 arm's run start is the joints it measures on the first tick with every
 named arm measured, clamped into its joint limits. An arm that then
 measures farther than `start_tolerance_rad` from its

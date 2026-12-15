@@ -52,9 +52,7 @@ use crate::actions::{
     ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, GRIPPER_WORDS, LimbWords, check_fleet_hold,
     check_limb_free, claim_slots, collect_ends, relaying_cancel,
 };
-use crate::coordinator::{
-    CoordinatorRequest, GraspMeasurement, Immediate, MeasuredGrasp, newest_of,
-};
+use crate::coordinator::{CoordinatorRequest, GraspMeasurement, MeasuredGrasp, newest_of};
 use crate::failure::{Failure, FailureKind};
 use crate::fleet::FleetHold;
 use crate::goal_queue::Cancellable;
@@ -346,7 +344,7 @@ async fn measure_grasps(requests: &mpsc::Sender<CoordinatorRequest>) -> GraspAns
     ask_loop(
         COORDINATOR,
         requests,
-        CoordinatorRequest::Immediate(Immediate::MeasureGrasps { reply }),
+        CoordinatorRequest::MeasureGrasps { reply },
         answer,
         COORDINATOR_REPLY_TIMEOUT,
     )

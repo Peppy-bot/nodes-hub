@@ -6629,8 +6629,9 @@ async fn a_gripper_move_completes_once_the_jaws_stand_still_for_the_window_of_si
     rig.harness.shutdown().await
 }
 
-/// robot_stop's stop is answered while the simulation clock stands still:
-/// the loop serves it between steps, and the move it ends gives its result.
+/// robot_stop's stop is answered while the simulation clock stands still: the
+/// loop serves it between steps, and the move in flight that it ends, and the
+/// path whose goal came since the last step, give their results.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_is_answered_while_the_clock_stands_still() -> peppygen::Result<()> {
     use peppygen::fixtures::exposed_services::robot_stop::stop;
@@ -6641,6 +6642,10 @@ async fn a_stop_is_answered_while_the_clock_stands_still() -> peppygen::Result<(
     for _ in 0..5 {
         rig.step(STEP).await?;
     }
+    let mut right_bent = right_home();
+    right_bent[3] += 0.5;
+    let right_path = joint_path(vec![path_arm("right_arm", &[right_bent])], 30.0);
+    let right_path = send_joint_path(&rig.harness, &right_path).await?;
     let answer = stop::poll(
         &rig.harness,
         &stop::RequestData {
@@ -6649,12 +6654,18 @@ async fn a_stop_is_answered_while_the_clock_stands_still() -> peppygen::Result<(
         DEADLINE,
     )
     .await?;
-    assert_eq!(answer.stopped, ["left_arm"]);
+    assert_eq!(answer.stopped, ["left_arm", "right_arm"]);
     match ended.await.expect("the goal's wait runs")? {
         move_arm_joints::ResultOutcome::Cancelled { reason, .. } => {
             assert_eq!(reason, "stopped: the operator asked");
         }
         other => panic!("the stopped move did not end cancelled: {other:?}"),
+    }
+    match right_path.get_result(DEADLINE).await?.outcome {
+        execute_joint_path::ResultOutcome::Cancelled { reason, .. } => {
+            assert_eq!(reason, "stopped: the operator asked");
+        }
+        other => panic!("the stopped path did not end cancelled: {other:?}"),
     }
     rig.harness.shutdown().await
 }

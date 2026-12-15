@@ -30,8 +30,7 @@
 //!   from where it stands;
 //! - the path of an execute_joint_path goal starts on every arm it moves at
 //!   once, or fails before any arm moves, and is judged beside the loop
-//!   ([`crate::path_checks`]), its arms held until the judgment comes; one
-//!   that comes between ticks starts at the next;
+//!   ([`crate::path_checks`]), its arms held until the judgment comes;
 //! - a posture goal that completes or ends cancelled asks for the grasp pose
 //!   of each arm.
 //!
@@ -167,18 +166,10 @@ pub fn newest_of(times: PerArm<SystemTime, ARMS>) -> SystemTime {
 }
 
 /// What the limb_motion services, the posture moves and execute_joint_path
-/// ask of the loop, answered on the reply channel each carries. A reply that
-/// the asker no longer waits for is dropped.
+/// ask of the loop, answered on the reply channel each carries as the loop
+/// takes it ([`serve_request`]). A reply that the asker no longer waits for is
+/// dropped.
 pub enum CoordinatorRequest {
-    /// A request the loop answers as it takes it, between steps too.
-    Immediate(Immediate),
-    /// The start of the path of an execute_joint_path goal, which the loop
-    /// takes at a step.
-    StartPath(PathStart),
-}
-
-/// A request the loop answers as it takes it ([`answer_immediate`]).
-pub enum Immediate {
     /// End every planned move in flight on both arms, answering the names of
     /// the limbs whose move was ended.
     Stop {
@@ -197,6 +188,8 @@ pub enum Immediate {
     MeasureGrasps {
         reply: oneshot::Sender<PerArm<GraspMeasurement, ARMS>>,
     },
+    /// The start of the path of an execute_joint_path goal.
+    StartPath(PathStart),
 }
 
 /// Start the path of an execute_joint_path goal on every arm it moves at
@@ -207,13 +200,6 @@ pub enum Immediate {
 pub struct PathStart {
     pub goal: PathGoal,
     pub started: oneshot::Sender<Result<(), Failure>>,
-}
-
-impl PathStart {
-    /// The goal the path runs for.
-    fn goal(&self) -> &dyn Cancellable {
-        &self.goal.reply
-    }
 }
 
 /// Run the coordination loop on the steps of `clock`, the instance's clock.
@@ -319,9 +305,6 @@ pub async fn run(
         PerArm::from_fn(|arm| arm_liveness[arm].admit(None, seeded)),
         seeded,
     );
-    // The paths of execute_joint_path goals taken between steps, which the
-    // next step starts.
-    let mut deferred = Vec::new();
     // The grippers chase their target at the gripper rate exactly as the planner
     // velocity-limits the arm candidates; an idle arm chases nowhere.
     // The chase lands on the target exactly, so a gripper move sees its
@@ -339,7 +322,6 @@ pub async fn run(
             () = token.cancelled() => return Ok(()),
             () = clock_went_back(&mut ticks, &mut steps_back) => {
                 let ended = start_over(
-                    &mut deferred,
                     &mut channels,
                     &mut planners,
                     &mut gripper_moves,
@@ -353,10 +335,9 @@ pub async fn run(
                 continue;
             }
             step = steps.next_step() => step.at,
-            () = goal_cancelled(&mut channels, &planners, &gripper_moves, &deferred) => {
+            () = goal_cancelled(&mut channels, &planners, &gripper_moves) => {
                 let (arm_admission, _) = last_step;
                 end_cancelled_goals(
-                    &mut deferred,
                     &mut channels,
                     &mut planners,
                     arm_admission,
@@ -368,9 +349,8 @@ pub async fn run(
             }
             Some(request) = requests.recv() => {
                 let (arm_admission, at) = last_step;
-                serve_between_steps(
+                let judgment = serve_request(
                     request,
-                    &mut deferred,
                     &mut channels,
                     &mut planners,
                     arm_admission,
@@ -379,6 +359,10 @@ pub async fn run(
                     at,
                 )
                 .await;
+                if let Some(judgment) = judgment {
+                    let held = last_governed(&planners, &commanded_grippers);
+                    path_checks.judge(judgment, governor.guard_at(held), at);
+                }
                 continue;
             }
         };
@@ -398,7 +382,6 @@ pub async fn run(
             commanded_grippers: &commanded_grippers,
             hold_changes: &mut hold_changes,
             requests: &mut requests,
-            deferred: &mut deferred,
             gripper_moves: &mut gripper_moves,
             path_checks: &mut path_checks,
         };
@@ -559,8 +542,8 @@ pub async fn run(
 /// ([`admit_and_serve`]), borrowed for that half: each arm follower's
 /// delivery watchdog, both arms' channels and planners, the
 /// openings the last tick commanded, the changes of the fleet hold, the
-/// requests queued for the loop and the paths taken between steps, the
-/// gripper moves in flight, and the judgments of joint paths.
+/// requests queued for the loop, the gripper moves in flight, and the
+/// judgments of joint paths.
 struct TickState<'a> {
     arm_liveness: &'a mut PerArm<Liveness, ARMS>,
     channels: &'a mut PerArm<ArmChannels, ARMS>,
@@ -568,7 +551,6 @@ struct TickState<'a> {
     commanded_grippers: &'a PerArm<CommandedOpening, ARMS>,
     hold_changes: &'a mut mpsc::UnboundedReceiver<HoldChange>,
     requests: &'a mut mpsc::Receiver<CoordinatorRequest>,
-    deferred: &'a mut Vec<PathStart>,
     gripper_moves: &'a mut PerArm<Option<GripperMove>, ARMS>,
     path_checks: &'a mut PathChecks,
 }
@@ -579,8 +561,7 @@ struct TickState<'a> {
 ///   arm whose follower recovered on its measured pose ([`admit_arms`]);
 /// - act on each change of the fleet hold ([`follow_the_hold`]) ahead of the
 ///   advance, as on a stop;
-/// - answer the paths taken between steps, then the queued requests
-///   ([`serve_queued`]), ahead of the advance, so a
+/// - answer the queued requests ([`serve_queued`]), ahead of the advance, so a
 ///   stop ends every move before the planners step it once more, and a plan
 ///   check or a path that starts plans from where a recovered arm stands, as
 ///   a move_arm goal its planner takes this tick does;
@@ -605,7 +586,6 @@ async fn admit_and_serve(
         commanded_grippers,
         hold_changes,
         requests,
-        deferred,
         gripper_moves,
         path_checks,
     } = state;
@@ -622,7 +602,6 @@ async fn admit_and_serve(
     )
     .await;
     let judgments = serve_queued(
-        deferred,
         requests,
         channels,
         planners,
@@ -640,17 +619,11 @@ async fn admit_and_serve(
     arm_admission
 }
 
-/// Start every path taken between steps, `deferred`, then serve every
-/// request queued on `requests` in turn ([`answer_immediate`],
-/// [`start_requested_path`]), giving the judgments of the paths that start
-/// and still wait for them, for the loop to judge: a stop ends the paths
-/// started before it among these requests before they are judged.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the requests, and the loop's state each request reads"
-)]
+/// Serve every request queued on `requests` in turn ([`serve_request`]),
+/// giving the judgments of the paths that start and still wait for them, for
+/// the loop to judge: a stop ends the paths started before it among these
+/// requests before they are judged.
 async fn serve_queued(
-    deferred: &mut Vec<PathStart>,
     requests: &mut mpsc::Receiver<CoordinatorRequest>,
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
@@ -660,92 +633,45 @@ async fn serve_queued(
     now: Instant,
 ) -> Vec<PathJudgment> {
     let mut judgments = Vec::new();
-    let taken = std::mem::take(deferred)
-        .into_iter()
-        .map(CoordinatorRequest::StartPath);
-    for request in taken.chain(std::iter::from_fn(|| requests.try_recv().ok())) {
-        match request {
-            CoordinatorRequest::Immediate(immediate) => {
-                answer_immediate(
-                    immediate,
-                    channels,
-                    planners,
-                    arm_admission,
-                    gripper_moves,
-                    gripper_fraction,
-                    now,
-                )
-                .await;
-            }
-            CoordinatorRequest::StartPath(path) => {
-                judgments.extend(start_requested_path(
-                    path,
-                    channels,
-                    planners,
-                    arm_admission,
-                ));
-            }
-        }
+    while let Ok(request) = requests.try_recv() {
+        let judgment = serve_request(
+            request,
+            channels,
+            planners,
+            arm_admission,
+            gripper_moves,
+            gripper_fraction,
+            now,
+        )
+        .await;
+        judgments.extend(judgment);
     }
     judgments.retain(|judgment| judgment.is_awaited(planners));
     judgments
 }
 
-/// Serve a request that comes between steps on the loop's state as the last
-/// step left it, `arm_admission` its arms' admissions at `at`: a stop, a
-/// plan check and a grasp request at once ([`answer_immediate`]), and the
-/// path of an execute_joint_path goal at the next step, which takes it from
-/// `deferred`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the request, and the loop's state it reads"
-)]
-async fn serve_between_steps(
-    request: CoordinatorRequest,
-    deferred: &mut Vec<PathStart>,
-    channels: &mut PerArm<ArmChannels, ARMS>,
-    planners: &mut PerArm<Planner, ARMS>,
-    arm_admission: PerArm<Admission, ARMS>,
-    gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
-    gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
-    at: Instant,
-) {
-    match request {
-        CoordinatorRequest::Immediate(immediate) => {
-            answer_immediate(
-                immediate,
-                channels,
-                planners,
-                arm_admission,
-                gripper_moves,
-                gripper_fraction,
-                at,
-            )
-            .await;
-        }
-        CoordinatorRequest::StartPath(path) => deferred.push(path),
-    }
-}
-
-/// Answer one request at `now`:
+/// Serve one request, at a step or between steps, on the loop's state as the
+/// last admission of its arms, `arm_admission` at `now`, left it:
 /// - A stop ends every move ([`stop_every_move`]) for a reason that names
 ///   the stop, and its answer names each limb whose move or goal it ended.
 /// - A check asks the named arm's planner and moves nothing.
 /// - A grasp request answers the grasp pose of each arm.
+/// - A path starts ([`start_requested_path`]), and its judgment is what this
+///   gives, for the loop to judge.
 ///
 /// The results and the grasp poses come from each arm's
 /// [`seeded_measurement`] under `arm_admission`.
-async fn answer_immediate(
-    immediate: Immediate,
+async fn serve_request(
+    request: CoordinatorRequest,
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     arm_admission: PerArm<Admission, ARMS>,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
     gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
     now: Instant,
-) {
-    match immediate {
-        Immediate::Stop { reason, reply } => {
+) -> Option<PathJudgment> {
+    match request {
+        CoordinatorRequest::Stop { reason, reply } => {
             let reason = stop_reason(&reason);
             info!("stop requested: {reason}");
             let stopped = stop_every_move(
@@ -758,12 +684,18 @@ async fn answer_immediate(
             )
             .await;
             let _ = reply.send(stopped);
+            None
         }
-        Immediate::CheckArmMove { request, reply } => {
+        CoordinatorRequest::CheckArmMove { request, reply } => {
             let _ = reply.send(planners[request.arm].check_cartesian(&request, now));
+            None
         }
-        Immediate::MeasureGrasps { reply } => {
+        CoordinatorRequest::MeasureGrasps { reply } => {
             let _ = reply.send(measured_grasps(channels, planners, arm_admission));
+            None
+        }
+        CoordinatorRequest::StartPath(path) => {
+            start_requested_path(path, channels, planners, arm_admission)
         }
     }
 }
@@ -827,8 +759,8 @@ async fn clock_went_back(clock: &mut PeppyClock, seen: &mut u64) {
 
 /// Start over as the clock goes back, which a simulator that starts over
 /// makes it do, its arms moved to where it starts them:
-/// - every move in flight ([`end_moves_in_flight`]), and every goal and path
-///   that waits for a step, fails with `resource_unavailable`;
+/// - every move in flight ([`end_moves_in_flight`]), and every goal that waits
+///   for a step, fails with `resource_unavailable`;
 /// - every leader's command is wiped ([`wipe_streams`]);
 /// - every follower's state is forgotten ([`Liveness::forget`]): until a limb's
 ///   follower delivers another, the limb is stale, and the first one
@@ -836,7 +768,6 @@ async fn clock_went_back(clock: &mut PeppyClock, seen: &mut u64) {
 ///
 /// The names of the limbs whose move in flight it ended.
 async fn start_over(
-    deferred: &mut Vec<PathStart>,
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
@@ -853,10 +784,6 @@ async fn start_over(
         gripper_fraction,
     )
     .await;
-    for PathStart { goal, started } in deferred.drain(..) {
-        drop(goal);
-        let _ = started.send(Err(clock_went_back_failure()));
-    }
     wipe_streams(channels, |_| true);
     for arm in PerArm::<(), ARMS>::ids() {
         let channel = &mut channels[arm];
@@ -877,20 +804,16 @@ async fn start_over(
 }
 
 /// Resolves once the caller of a goal the loop holds cancels it: of a move in
-/// flight, of a goal a limb's queue holds, or of a path taken between steps,
-/// `deferred`.
+/// flight, or of a goal a limb's queue holds.
 async fn goal_cancelled(
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &PerArm<Planner, ARMS>,
     gripper_moves: &PerArm<Option<GripperMove>, ARMS>,
-    deferred: &[PathStart],
 ) {
     let arm_moves = planners.iter().filter_map(Planner::goal);
     let gripper_moves = gripper_moves.iter().flatten().map(GripperMove::goal);
-    let paths = deferred.iter().map(PathStart::goal);
     let mut taken: Vec<Cancelled> = arm_moves
         .chain(gripper_moves)
-        .chain(paths)
         .map(Cancellable::cancelled)
         .collect();
     poll_fn(|cx| {
@@ -912,10 +835,8 @@ async fn goal_cancelled(
 
 /// End each goal the loop holds that its caller cancelled ([`goal_cancelled`]),
 /// for the reason of its cancel: each move in flight
-/// ([`end_moves_in_flight`]), and each goal and path that waits for a step,
-/// unstarted.
+/// ([`end_moves_in_flight`]), and each goal that waits for a step, unstarted.
 async fn end_cancelled_goals(
-    deferred: &mut Vec<PathStart>,
     channels: &mut PerArm<ArmChannels, ARMS>,
     planners: &mut PerArm<Planner, ARMS>,
     arm_admission: PerArm<Admission, ARMS>,
@@ -931,12 +852,6 @@ async fn end_cancelled_goals(
         gripper_fraction,
     )
     .await;
-    for path in std::mem::take(deferred) {
-        match path.goal().cancel_reason() {
-            Some(reason) => stop_unstarted_path(path, &reason, channels, planners, arm_admission),
-            None => deferred.push(path),
-        }
-    }
     for arm in PerArm::<(), ARMS>::ids() {
         let channel = &mut channels[arm];
         let measured = seeded_measurement(channel, arm_admission[arm]);
@@ -1150,8 +1065,8 @@ fn take_path(goal: &PathGoal, channels: &PerArm<ArmChannels, ARMS>) -> Result<u6
     Ok(made.into_iter().min().expect("a path moves an arm"))
 }
 
-/// End the path of an execute_joint_path goal that a stop or its cancel came
-/// before, for `reason`: each of its arms reports the joints it measures, its
+/// End the path of an execute_joint_path goal that a stop came before, for
+/// `reason`: each of its arms reports the joints it measures, its
 /// arms are freed, and its action learns that the loop took it. A goal whose
 /// action no longer waits is dropped.
 fn stop_unstarted_path(
@@ -1551,13 +1466,13 @@ async fn seed_all<Started: Future<Output = ()>>(
             // judges no liveness, so no measurement is known to be fresh: a
             // grasp request gets no pose for either arm.
             Some(request) = requests.recv() => match request {
-                CoordinatorRequest::Immediate(Immediate::Stop { reply, .. }) => {
+                CoordinatorRequest::Stop { reply, .. } => {
                     let _ = reply.send(Vec::new());
                 }
-                CoordinatorRequest::Immediate(Immediate::CheckArmMove { reply, .. }) => {
+                CoordinatorRequest::CheckArmMove { reply, .. } => {
                     let _ = reply.send(Err(seed_failure()));
                 }
-                CoordinatorRequest::Immediate(Immediate::MeasureGrasps { reply }) => {
+                CoordinatorRequest::MeasureGrasps { reply } => {
                     let unseeded = Err(Unmeasured::NotYet);
                     let _ = reply.send(PerArm::from_fn(|_| unseeded));
                 }
@@ -2124,8 +2039,8 @@ mod tests {
         let recovered = [0.2, -0.6, 0.1, 1.0, 0.0, 0.0, 0.0];
         right_measured.send_replace(Some(standing_at(recovered)));
         let (reply, answer) = oneshot::channel();
-        answer_immediate(
-            Immediate::MeasureGrasps { reply },
+        let _ = serve_request(
+            CoordinatorRequest::MeasureGrasps { reply },
             &mut channels,
             &mut planners,
             PerArm::new([Admission::Stale, Admission::Reanchor]),
@@ -2181,8 +2096,8 @@ mod tests {
             .expect("queue the right share");
 
         let (reply, answer) = oneshot::channel();
-        answer_immediate(
-            Immediate::Stop {
+        let _ = serve_request(
+            CoordinatorRequest::Stop {
                 reason: "the operator asked".to_string(),
                 reply,
             },
@@ -2227,9 +2142,7 @@ mod tests {
         let (requests_tx, mut requests) = mpsc::channel(1);
         let (reply, answer) = oneshot::channel();
         requests_tx
-            .send(CoordinatorRequest::Immediate(Immediate::MeasureGrasps {
-                reply,
-            }))
+            .send(CoordinatorRequest::MeasureGrasps { reply })
             .await
             .expect("queue the request");
 
@@ -2351,7 +2264,6 @@ mod tests {
         now: Instant,
     ) -> Vec<PathJudgment> {
         serve_queued(
-            &mut Vec::new(),
             requests,
             channels,
             planners,
@@ -2391,10 +2303,10 @@ mod tests {
         let (requests_tx, mut requests) = mpsc::channel(1);
         let (reply, stopped) = oneshot::channel();
         requests_tx
-            .try_send(CoordinatorRequest::Immediate(Immediate::Stop {
+            .try_send(CoordinatorRequest::Stop {
                 reason: "the operator asked".to_string(),
                 reply,
-            }))
+            })
             .expect("queue the stop");
         serve_all(&mut requests, channels, planners, LIVE, now).await;
         stopped.await.expect("the loop answers the stop")
@@ -2914,10 +2826,10 @@ mod tests {
         let (requests_tx, mut requests) = mpsc::channel(2);
         let (reply, stopped) = oneshot::channel();
         requests_tx
-            .try_send(CoordinatorRequest::Immediate(Immediate::Stop {
+            .try_send(CoordinatorRequest::Stop {
                 reason: "the operator asked".to_string(),
                 reply,
-            }))
+            })
             .expect("queue the stop");
         let (goal, mut done_rx) = path_goal(&channels, &["right_arm", "left_arm"]);
         let (started, answer) = oneshot::channel();
@@ -3194,10 +3106,10 @@ mod tests {
         let (requests_tx, mut requests) = mpsc::channel(1);
         let (reply, stopped) = oneshot::channel();
         requests_tx
-            .try_send(CoordinatorRequest::Immediate(Immediate::Stop {
+            .try_send(CoordinatorRequest::Stop {
                 reason: "the operator asked".to_string(),
                 reply,
-            }))
+            })
             .expect("queue the stop");
         serve_all(&mut requests, &mut channels, &mut planners, LIVE, now).await;
         stopped.await.expect("the loop answers the stop");
@@ -3257,10 +3169,10 @@ mod tests {
             .expect("queue the start");
         let (reply, stopped) = oneshot::channel();
         requests_tx
-            .try_send(CoordinatorRequest::Immediate(Immediate::Stop {
+            .try_send(CoordinatorRequest::Stop {
                 reason: "the operator asked".to_string(),
                 reply,
-            }))
+            })
             .expect("queue the stop");
         let now = Instant::now();
         let judgments = serve_all(&mut requests, &mut channels, &mut planners, LIVE, now).await;
@@ -3499,7 +3411,6 @@ mod tests {
             commanded_grippers: &PerArm::from_fn(|_| CommandedOpening::idle(1.0)),
             hold_changes: &mut mpsc::unbounded_channel().1,
             requests: &mut queued,
-            deferred: &mut Vec::new(),
             gripper_moves: &mut PerArm::new([None, None]),
             path_checks,
         };
@@ -3546,10 +3457,7 @@ mod tests {
             &followers,
             &mut planners,
             PerArm::new([BOTH_HELD[LEFT], recovered]),
-            vec![CoordinatorRequest::Immediate(Immediate::CheckArmMove {
-                request,
-                reply,
-            })],
+            vec![CoordinatorRequest::CheckArmMove { request, reply }],
             &mut PathChecks::new(Arc::new(Mutex::new(OpenGuard))),
         )
         .await;
