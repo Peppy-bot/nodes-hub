@@ -1,10 +1,11 @@
 //! Ambient following of a streamed gripper opening fraction: drive the motor
 //! toward the latest streamed setpoint; with none yet, hold (the motor keeps
-//! its last setpoint, so we simply do not re-command). Either way the loop
-//! receives and refreshes the motor state every tick and publishes each reading
-//! it receives, stamped with the time of the receive, so the pairing carries a
-//! live reading from bring-up on (the arm control loop reads and publishes its
-//! state every tick the same way).
+//! its last setpoint, so we simply do not re-command). The loop ticks at each
+//! setpoint as it arrives, and every cycle period while the next is overdue.
+//! Either way it receives and refreshes the motor state every tick and
+//! publishes each reading it receives, stamped with the time of the receive, so
+//! the pairing carries a live reading from bring-up on (the arm control loop
+//! ticks, reads and publishes its state the same way).
 //! The opening is commanded directly; the motor eases to it. Which control mode
 //! carries that command, and whether the effort cap reaches the wire, is the
 //! gripper's own business (hardware.rs), so this loop is the same for both
@@ -16,10 +17,10 @@ use std::time::Duration;
 
 use control_core::fault::Fault;
 use control_core::motor_health::{NOT_DRIVING_ESCALATE_AFTER, STATE_STALE_AFTER};
+use control_core::setpoint_steps::SetpointSteps;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time;
 use openarm_can::{CanErrorThrottle, ReceivePass};
-use peppygen::clock::PeppyClock;
 use peppylib::runtime::CancellationToken;
 use tokio::sync::{oneshot, watch};
 use tracing::error;
@@ -49,9 +50,7 @@ pub async fn run(
 ) {
     // Readiness gates on this: the loop is entered, not merely spawned.
     let _ = started_tx.send(());
-    let mut steps = PeppyClock::wall()
-        .steps(cfg.cycle_period)
-        .expect("parse_launch's period_from_hz refuses a zero period");
+    let mut steps = SetpointSteps::new(setpoints, cfg.cycle_period);
     let receive = ReceivePass::new(cfg.cycle_period);
     let mut throttle = CanErrorThrottle::new(cfg.cycle_period);
     let stale_after_ticks = time::ticks_within(STATE_STALE_AFTER, cfg.cycle_period);
@@ -59,12 +58,10 @@ pub async fn run(
     let mut not_driving = 0u32;
 
     loop {
-        tokio::select! {
+        let setpoint = tokio::select! {
             _ = token.cancelled() => return,
-            _ = steps.next_step() => {}
-        }
-
-        let setpoint = *setpoints.borrow();
+            setpoint = steps.next_step() => setpoint,
+        };
 
         // The tick's reading, read under the lock and published after it.
         let (state, reading, captured) = {

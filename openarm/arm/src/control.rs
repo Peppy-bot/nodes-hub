@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use peppygen::NodeRunner;
-use peppygen::clock::PeppyClock;
 use peppylib::runtime::CancellationToken;
 use srs_model::{JointVec, Limit};
 use tokio::sync::oneshot;
@@ -24,6 +23,7 @@ use tracing::{error, info};
 
 use control_core::fault::Fault;
 use control_core::motor_health::{NOT_DRIVING_ESCALATE_AFTER, Ratings};
+use control_core::setpoint_steps::SetpointSteps;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time;
 
@@ -126,12 +126,14 @@ async fn supervise(
     token.cancel();
 }
 
-/// The single motor-owning control loop. Each tick reads the measured state, stamped
-/// with the time of the read, and commands the motors to the latest governed setpoint
-/// (clamped) with the feedforward at that setpoint's velocity, holding the measured
-/// pose until the first governed setpoint arrives or whenever the stream is empty, and
-/// the setpoint's position once its stream goes silent, then publishes the state it
-/// read. On cancellation it disables the motors and signals `signals.stopped`.
+/// The single motor-owning control loop. It ticks at each governed setpoint as it
+/// arrives, so the motors get each one once, and every cycle period while the next is
+/// overdue. Each tick reads the measured state, stamped with the time of the read, and
+/// commands the motors to the latest governed setpoint (clamped) with the feedforward
+/// at that setpoint's velocity, holding the measured pose until the first governed
+/// setpoint arrives or whenever the stream is empty, and the setpoint's position once
+/// its stream goes silent, then publishes the state it read. On cancellation it
+/// disables the motors and signals `signals.stopped`.
 async fn run_control(
     arm: Arc<Mutex<ArmCan>>,
     cfg: ControlConfig,
@@ -145,9 +147,12 @@ async fn run_control(
         stopped,
         fault,
     } = signals;
-    let mut steps = PeppyClock::wall()
-        .steps(cfg.cycle_period)
-        .expect("parse_launch's period_from_hz refuses a zero period");
+    let StreamWiring {
+        governed,
+        states,
+        health,
+    } = wiring;
+    let mut steps = SetpointSteps::new(governed, cfg.cycle_period);
     let receive = ReceivePass::new(cfg.cycle_period);
     let mut can_errors = CanErrorThrottle::new(cfg.cycle_period);
     let mut monitor = Monitor::new(cfg.ratings, cfg.cycle_period);
@@ -161,10 +166,17 @@ async fn run_control(
     }
     let _ = started.send(());
     loop {
+        // Biased so a cancelled token always wins over an already-due (overrun)
+        // tick: on shutdown break out and disable the motors below.
+        let governed = tokio::select! {
+            biased;
+            _ = token.cancelled() => break,
+            governed = steps.next_step() => governed,
+        };
         let (state, read) = read_state(&arm, receive);
         let captured = peppygen::clock::now();
         let q = state.positions;
-        let silent = monitor.observe(&state, &wiring.health);
+        let silent = monitor.observe(&state, &health);
 
         match drive::assess(
             &state.statuses,
@@ -186,7 +198,6 @@ async fn run_control(
             }
         }
 
-        let governed = *wiring.governed.borrow();
         let tick = tick_command(
             &model,
             &cfg.friction,
@@ -206,14 +217,7 @@ async fn run_control(
             Ok(()) => can_errors.success(CONTEXT),
             Err(e) => can_errors.failure(CONTEXT, &e),
         }
-        wiring.states.publish(&state, captured).await;
-        // Biased so a cancelled token always wins over an already-due (overrun)
-        // tick: on shutdown break out and disable the motors below.
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => break,
-            _ = steps.next_step() => {}
-        }
+        states.publish(&state, captured).await;
     }
 
     // Cancelled: disable the motors and let the arm go limp. A graceful, collision-

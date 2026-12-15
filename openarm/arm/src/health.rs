@@ -79,10 +79,10 @@ impl Monitor {
     /// Observe one tick's decoded state: mark which joints have gone stale
     /// (returned for the drive policy), step every filter, and hand the
     /// stamped sample to the publisher. The filter integrates wall time, not
-    /// tick count: a late step restarts the deadlines from now, so ticks
-    /// are only nominally periodic, and "the last 5 seconds" must mean
-    /// seconds on a stopwatch. A clock outage costs this tick's telemetry
-    /// and nothing else; the filters keep integrating.
+    /// tick count: ticks come as the setpoints arrive, so they are only
+    /// nominally periodic, and "the last 5 seconds" must mean seconds on a
+    /// stopwatch. A clock outage costs this tick's telemetry and nothing
+    /// else; the filters keep integrating.
     pub fn observe(
         &mut self,
         state: &ArmState,

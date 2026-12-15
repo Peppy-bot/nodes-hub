@@ -70,10 +70,12 @@
       // call, naming each place with its arm.
       arm_id: "u8",
       can_interface: "string",
-      // Hardware-loop rate (Hz), and the rate of the measured states the arm streams:
-      // each pass of the loop that reads every motor publishes one. Required: pick
-      // deliberately per deployment, and confirm during bring-up that the log reports
-      // no late steps at the target rate.
+      // The rate (Hz) the backbone streams its setpoints at: the backbone's own
+      // control_rate_hz. The hardware loop runs one pass for each setpoint as it
+      // arrives, and passes at this rate once none came for two periods. Each pass that
+      // reads every motor publishes one measured state. A motor counts as silent after
+      // 0.5 s of passes at this rate, and a motor not driving ends the node after 1 s of
+      // them. Confirm during bring-up that the arm streams its states at this rate.
       control_rate_hz: "u32",
       // MIT-control gains applied every control tick, one per joint (1-indexed). Measured on
       // the real v2 alone at 100 Hz on a 40 s joint path, from kd1 3, kd2 to kd4 4.5, and the
