@@ -432,7 +432,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             handedness=handedness,
             clutch=HandClutch(settings.motion_scale),
             grip=functools.partial(driver.grip_status, handedness),
-            measured=MeasuredPoses(instance_clock.monotonic),
+            measured=MeasuredPoses(instance_clock),
             arm_peer=slot_peer(wiring.pose_setpoints),
             gripper_peer=slot_peer(wiring.gripper_setpoints),
         )

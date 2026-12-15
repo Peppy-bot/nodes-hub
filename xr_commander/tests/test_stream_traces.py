@@ -1546,7 +1546,7 @@ class PoseTraces(DriverTraces):
             grippers={HAND: self.gripper},
             base=NoWireSlot(),
         )
-        self.measured = MeasuredPoses(self.clock.monotonic)
+        self.measured = MeasuredPoses(self.clock)
         self.clutch = HandClutch(SETTINGS.motion_scale)
         self.driver = self.listed_driver(self.stops)
         self.pose_tick = pose_tick(

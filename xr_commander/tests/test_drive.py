@@ -341,7 +341,7 @@ async def test_a_raise_after_a_step_still_runs_its_call():
     )
     session = ScriptedHeadset(clock)
     session.press(right=(False, False, True))
-    measured = MeasuredPoses(clock.monotonic)
+    measured = MeasuredPoses(clock)
     measured.set(pair, reported(POSE))
     tick = pose_tick(
         topic_module=arm,
@@ -385,7 +385,7 @@ async def test_a_slow_call_holds_no_tick():
         base=base_slot,
     )
     session = ScriptedHeadset(clock)
-    measured = MeasuredPoses(clock.monotonic)
+    measured = MeasuredPoses(clock)
     measured.set(alpha_left, reported(POSE))
     measured.set(bravo_right, reported(POSE))
 

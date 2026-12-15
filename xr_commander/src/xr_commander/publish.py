@@ -68,25 +68,33 @@ Held = TypeVar("Held")
 
 class MeasuredPoses:
     """Each paired follower's most recent measured pose, by the peer that
-    reported it, aged by its arrival on `monotonic`, the instance's
-    monotonic reading: simulated time in a simulation. One writer, one
-    reader, both on the loop."""
+    reported it, aged by its arrival on `clock`, the instance's: simulated
+    time in a simulation. One writer, one reader, both on the loop."""
 
-    def __init__(self, monotonic: Callable[[], float]) -> None:
-        self._monotonic = monotonic
-        self._latest: dict[object, tuple[Stamped[Pose], float]] = {}
+    def __init__(self, clock: PeppyClock) -> None:
+        self._clock = clock
+        # Each pose with its arrival: the reading, and how many times the
+        # clock had gone back.
+        self._latest: dict[object, tuple[Stamped[Pose], float, int]] = {}
+
+    def steps_back(self) -> int:
+        """How many times the clock that the poses age on had gone back."""
+        return self._clock.steps_back()
 
     def set(self, peer, pose: Stamped[Pose]) -> None:
-        self._latest[peer] = (pose, self._monotonic())
+        self._latest[peer] = (pose, self._clock.monotonic(), self._clock.steps_back())
 
     def fresh(self, peer, stale_timeout_s: float) -> Stamped[Pose] | None:
         """`peer`'s measured pose, or None when it has reported none
-        recently: a dead follower's last report is not a pose the arm is
-        still at, and no peer has no pose."""
+        recently, or none since the clock last went back: a dead follower's
+        last report is not a pose the arm is still at, and no peer has no
+        pose."""
         if peer is None or peer not in self._latest:
             return None
-        pose, received_monotonic_s = self._latest[peer]
-        if self._monotonic() - received_monotonic_s > stale_timeout_s:
+        pose, received_monotonic_s, steps_back = self._latest[peer]
+        if steps_back != self._clock.steps_back():
+            return None
+        if self._clock.monotonic() - received_monotonic_s > stale_timeout_s:
             return None
         return pose
 
@@ -373,14 +381,21 @@ def pose_tick(
 ) -> Callable[[], tuple[object, bytes] | None]:
     """One tick of a hand's pose stream: its grip's `Tick`, the clutch, the
     burst, its `Streamed`, then the setpoint to send. `timestamp_s` stamps
-    each setpoint: this instance's bound clock."""
+    each setpoint: this instance's bound clock. A simulation that goes back
+    ends the hand's engagement and its burst, whose poses are of before."""
     stream = GripStream[Setpoint](Slot.ARM)
+    steps_back = measured.steps_back()
 
     def tick() -> tuple[object, bytes] | None:
+        nonlocal stream, steps_back
         # Stamped first: a clock that cannot stamp fails the tick before any
         # step.
         timestamp = timestamp_s()
         sample = fresh_sample(session, handedness, settings.stale_timeout_s, clock)
+        if measured.steps_back() != steps_back:
+            steps_back = measured.steps_back()
+            clutch.release()
+            stream = GripStream[Setpoint](Slot.ARM)
         _names, chosen = robots.standing()
         arms = robots.pairs(topic_module)
         peers, pins = slot_pins(

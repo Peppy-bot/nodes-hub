@@ -242,7 +242,7 @@ def test_a_pair_established_after_boot_reaches_the_panel():
         handedness="left",
         clutch=HandClutch(1.0),
         grip=lambda: GripStatus(Idle(), frozenset(), ""),
-        measured=MeasuredPoses(ManualClock().monotonic),
+        measured=MeasuredPoses(ManualClock()),
         arm_peer=lambda: paired[0] if paired else None,
         gripper_peer=lambda: None,
     )
@@ -739,7 +739,7 @@ def test_a_refused_squeeze_flashes_its_cause_on_the_hand_that_squeezed():
         handedness="left",
         clutch=HandClutch(1.0),
         grip=lambda: GripStatus(Idle(), frozenset(), note),
-        measured=MeasuredPoses(ManualClock().monotonic),
+        measured=MeasuredPoses(ManualClock()),
         arm_peer=lambda: "peer",
         gripper_peer=lambda: None,
     )

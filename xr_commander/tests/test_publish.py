@@ -68,16 +68,16 @@ from xr_commander.grip_world import Engaged, Idle, Lingering, Pin, Requesting, S
 from xr_commander.robots import PairedRobots
 
 
-def test_a_measured_pose_is_kept_per_peer_and_goes_stale_rather_than_lying():
-    now = {"s": 0.0}
-    holder = publish.MeasuredPoses(lambda: now["s"])
+async def test_a_measured_pose_is_kept_per_peer_and_goes_stale_rather_than_lying():
+    clock = ManualClock()
+    holder = publish.MeasuredPoses(clock)
     measured = reported(POSE)
     assert holder.fresh("alpha", 10.0) is None
     assert holder.fresh(None, 10.0) is None
     holder.set("alpha", measured)
     assert holder.fresh("alpha", 10.0) is measured
     assert holder.fresh("bravo", 10.0) is None
-    now["s"] += 60.0
+    await clock.advance(60.0)
     assert holder.fresh("alpha", 10.0) is None
 
 
@@ -289,7 +289,7 @@ async def test_the_gripper_stream_publishes_openings_while_the_hand_is_engaged()
         driver = scripted_driver("backbone_inst", clock=clock)
         session = ScriptedHeadset(clock)
         session.press(right=(False, False, True))
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         measured.set(peer_of(h, right_arm_pose_setpoints), reported(POSE))
         robots = robots_of(h)
         gripper = h.mocks.pairings.right_gripper[0].gripper_setpoints
@@ -314,7 +314,7 @@ async def test_the_pose_stream_refuses_to_engage_without_a_fresh_measured_pose()
         driver = scripted_driver("backbone_inst", clock=clock, log=log)
         session = ScriptedHeadset(clock)
         session.press(right=(False, False, True))
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         wire = h.mocks.pairings.right_arm[0].pose_setpoints
         async with parked(
             clock,
@@ -339,7 +339,7 @@ async def test_a_follower_pose_ages_on_the_instance_clock_not_the_headset_clock(
         headset = ManualClock()
         driver = scripted_driver("backbone_inst", clock=headset)
         session = ScriptedHeadset(headset)
-        measured = publish.MeasuredPoses(instance.monotonic)
+        measured = publish.MeasuredPoses(instance)
         peer = peer_of(h, right_arm_pose_setpoints)
         wire = h.mocks.pairings.right_arm[0].pose_setpoints
         past_the_window = math.ceil(SETTINGS.stale_timeout_s / TICK_S) + 1
@@ -368,13 +368,40 @@ async def test_a_follower_pose_ages_on_the_instance_clock_not_the_headset_clock(
             assert driver.note(Hand.RIGHT) == "squeeze refused: no measured pose"
 
 
+async def test_a_pose_from_before_the_simulation_went_back_engages_nothing():
+    async with boot_clocked(clock="consumer", **ONE_ROBOT) as h:
+        await h.clock.tick(START_NS)
+        instance = await peppygen.clock.init(h.node_runner)
+        headset = ManualClock()
+        driver = scripted_driver("backbone_inst", clock=headset)
+        session = ScriptedHeadset(headset)
+        measured = publish.MeasuredPoses(instance)
+        peer = peer_of(h, right_arm_pose_setpoints)
+        async with parked(
+            headset,
+            pose_stream(h, headset, driver, session, measured, robots_of(h)),
+            period=TICK_S,
+        ) as step:
+            measured.set(peer, reported(ELSEWHERE))
+            await h.clock.tick(START_NS - 1)
+            session.press(right=(False, False, True))
+            await step(HELD_TICKS)
+            assert driver.note(Hand.RIGHT) == "squeeze refused: no measured pose"
+            session.press(right=(False, False, False))
+            await step(2)
+            measured.set(peer, reported(ELSEWHERE))
+            session.press(right=(False, False, True))
+            await step(2)
+            assert isinstance(driver.world.grips.right.phase, Engaged)
+
+
 async def test_the_pose_stream_engages_once_the_follower_reports():
     async with boot_clocked(**ONE_ROBOT) as h:
         clock = ManualClock()
         driver = scripted_driver("backbone_inst", clock=clock)
         session = ScriptedHeadset(clock)
         session.press(right=(False, False, True))
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         measured.set(peer_of(h, right_arm_pose_setpoints), reported(POSE))
         async with parked(
             clock,
@@ -406,7 +433,7 @@ async def test_a_robot_change_mid_squeeze_releases_the_robot_left_behind_alone()
         alpha_wire, bravo_wire = (
             mock.pose_setpoints for mock in h.mocks.pairings.right_arm
         )
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         poses = {peers["alpha"]: POSE, peers["bravo"]: pose_at((0.5, 0.0, 0.0))}
         session = MovableSession(clock)
         session.press(right=(False, False, True))
@@ -447,7 +474,7 @@ async def test_a_grip_held_across_a_robot_change_leaves_the_new_gripper_alone():
         alpha_wire, bravo_wire = (
             mock.gripper_setpoints for mock in h.mocks.pairings.right_gripper
         )
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         poses = {
             peer: POSE
             for peer in peers_by_robot(h, right_arm_pose_setpoints).values()
@@ -495,7 +522,7 @@ async def test_the_pose_stream_goes_silent_when_frames_stop_mid_squeeze():
         driver = scripted_driver("backbone_inst", clock=clock, log=log)
         session = ScriptedHeadset(clock)
         session.press(right=(False, False, True))
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         peer = peer_of(h, right_arm_pose_setpoints)
         poses = {peer: POSE}
         wire = h.mocks.pairings.right_arm[0].pose_setpoints
@@ -534,7 +561,7 @@ async def test_releasing_the_clutch_streams_the_measured_pose_not_the_last_hand_
         driver = scripted_driver("backbone_inst", clock=clock)
         session = MovableSession(clock)
         session.press(right=(False, False, True))
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         peer = peer_of(h, right_arm_pose_setpoints)
         poses = {peer: POSE}
         wire = h.mocks.pairings.right_arm[0].pose_setpoints
@@ -580,7 +607,7 @@ def test_a_failed_pose_states_subscribe_is_loud_and_fatal_to_the_drain(capsys):
             publish.drain_pose_states(
                 None,
                 ExplodingTopic(),
-                publish.MeasuredPoses(ManualClock().monotonic),
+                publish.MeasuredPoses(ManualClock()),
                 "right",
                 FakeToken(),
             ),
@@ -593,7 +620,7 @@ def test_a_failed_pose_states_subscribe_is_loud_and_fatal_to_the_drain(capsys):
 
 async def test_drain_pose_states_keeps_the_holder_at_the_newest_measured_pose():
     async with boot(right_arm_instances=1) as h:
-        holder = publish.MeasuredPoses(ManualClock().monotonic)
+        holder = publish.MeasuredPoses(ManualClock())
         peer = peer_of(h, right_arm_pose_setpoints)
         async with running_drain(
             lambda token: publish.drain_pose_states(
@@ -651,7 +678,7 @@ def test_drain_pose_states_survives_garbage():
     )
     # The peer is the key the holder files the pose under.
     producer = "backbone_inst"
-    holder = publish.MeasuredPoses(ManualClock().monotonic)
+    holder = publish.MeasuredPoses(ManualClock())
     token = FakeToken()
 
     async def run():
@@ -842,7 +869,7 @@ async def test_a_squeeze_with_no_pair_or_no_fresh_pose_takes_nothing():
         # The left hand has no pair on the robot; the right hand has one,
         # with no measured pose of its arm.
         session.press(left=(False, False, True), right=(False, False, True))
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         robots = robots_of(h)
         async with parked(
             clock,
@@ -864,7 +891,7 @@ async def test_a_squeeze_on_another_robot_in_the_burst_takes_it_once_the_burst_e
         log = []
         driver = scripted_driver("alpha", "bravo", clock=clock, log=log)
         robots = robots_of(h)
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         poses = {
             peer: POSE
             for peer in peers_by_robot(h, right_arm_pose_setpoints).values()
@@ -914,7 +941,7 @@ async def a_take_interrupted_by(change) -> tuple[list, Driver]:
         takes = calls.takes_on_cue()
         robots = robots_of(h)
         assert robots.choose("alpha")
-        measured = publish.MeasuredPoses(clock.monotonic)
+        measured = publish.MeasuredPoses(clock)
         for peer in peers_by_robot(h, right_arm_pose_setpoints).values():
             measured.set(peer, reported(POSE))
         session = ScriptedHeadset(clock)
@@ -1010,7 +1037,7 @@ def unwired() -> Unwired:
         NoWireSlot(("alpha", ALPHA_ARM)),
         session,
         clock,
-        publish.MeasuredPoses(clock.monotonic),
+        publish.MeasuredPoses(clock),
     )
 
 
@@ -1059,3 +1086,33 @@ async def test_a_let_go_inside_a_send_still_gets_its_burst():
     # The tick after the let-go sends the measured pose to the pin.
     assert r.positions()[-2:] == [[0.3, 0.0, 0.0], [0.0, 0.0, 0.0]]
     assert r.arm.publisher.sent[-1][0] == ALPHA_ARM
+
+
+async def test_a_squeeze_held_as_the_simulation_goes_back_anchors_on_the_next_pose(
+    monkeypatch,
+):
+    r = unwired()
+    async with running(r.stream()):
+        await r.tick()
+        await r.tick()
+        r.session.press(pose=pose_at((0.3, 0.0, 0.0)), right=(False, False, True))
+        await r.tick()
+        monkeypatch.setattr(r.clock, "steps_back", lambda: 1)
+        await r.tick()
+    assert r.positions() == [[0.0, 0.0, 0.0], [0.3, 0.0, 0.0], [0.0, 0.0, 0.0]]
+
+
+async def test_a_burst_ends_as_the_simulation_goes_back(monkeypatch):
+    r = unwired()
+    async with running(r.stream()):
+        await r.tick()
+        await r.tick()
+        r.session.press(right=(False, False, False))
+        await r.tick()
+        assert isinstance(r.driver.world.grips.right.phase, Lingering)
+        sent = len(r.arm.publisher.sent)
+        monkeypatch.setattr(r.clock, "steps_back", lambda: 1)
+        await r.tick()
+        await r.tick()
+        assert len(r.arm.publisher.sent) == sent
+        assert r.driver.world.robot("alpha").hold is None

@@ -264,7 +264,7 @@ class NoWireSlot:
 def source(
     handedness, *, arm_bound=True, gripper_bound=None, fresh=True, engaged=False
 ):
-    measured = MeasuredPoses(ManualClock().monotonic)
+    measured = MeasuredPoses(ManualClock())
     if fresh:
         measured.set(PEER, reported(POSE))
     clutch = HandClutch(1.0)
