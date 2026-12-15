@@ -447,6 +447,13 @@ pub async fn run(
         );
         let measured = measured_config(&channels, &prev, measured_grippers);
         let governed = governor.govern_along(&prev, &cand, &measured, &hands, &paths, dt);
+        // Everything this step sends carries one send time. A step worked out
+        // as the clock went back is of the old run: it sends nothing, and the
+        // loop starts over.
+        let sent_at = clock.now()?;
+        if clock.steps_back() != steps_back {
+            continue;
+        }
         commanded_grippers = PerArm::from_fn(|arm| {
             CommandedOpening::published(
                 governed.grippers[arm],
@@ -476,7 +483,9 @@ pub async fn run(
             if arm_admission[arm] == Admission::Stale {
                 continue;
             }
-            publishers.arm_setpoints[arm].send(&governed_q, &dq).await;
+            publishers.arm_setpoints[arm]
+                .send(sent_at, &governed_q, &dq)
+                .await;
         }
 
         // Publish each active arm's governed opening fraction on its pairing
@@ -486,7 +495,7 @@ pub async fn run(
         for arm in PerArm::<(), ARMS>::ids() {
             if let Some(target) = targets[arm] {
                 publishers.gripper_setpoints[arm]
-                    .send(commanded_grippers[arm].frac, target.max_effort)
+                    .send(sent_at, commanded_grippers[arm].frac, target.max_effort)
                     .await;
                 sent_efforts[arm] = target.max_effort;
             }
@@ -516,6 +525,7 @@ pub async fn run(
                 let guard = governor.guard();
                 publishers
                     .send_status(
+                        sent_at,
                         p.distance,
                         p.link_a,
                         p.link_b,
@@ -1391,7 +1401,9 @@ async fn relay_upstream(
     // that work is skipped.
     for arm in PerArm::<(), ARMS>::ids() {
         if let Some(m) = arms[arm] {
-            publishers.arm_states[arm].relay(&m).await;
+            publishers.arm_states[arm]
+                .send(m.timestamp, &m.positions, &m.velocities)
+                .await;
             if upstream_mode == UpstreamMode::Pose {
                 let pose = planners[arm].root_ee_pose(&m.positions);
                 publishers.arm_pose_states[arm]

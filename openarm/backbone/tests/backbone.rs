@@ -6976,6 +6976,54 @@ async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
     rig.harness.shutdown().await
 }
 
+/// A clock that goes back while the loop has yet to take a step its last tick
+/// reached drops that step: with a state of every follower and a target far
+/// away at the lower time, the node streams no setpoint until time passes, and
+/// each one after moves the joint at most its velocity cap times one control
+/// period. Each round ticks two steps on, and goes back once the first one's
+/// setpoint is out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_that_goes_back_between_two_steps_moves_no_arm_until_time_passes()
+-> peppygen::Result<()> {
+    let mut rig = SimRig::start(joint_capped_params(), 0.5).await?;
+    for _ in 0..10 {
+        rig.lead(left_far()).await?;
+        rig.step(STEP).await?;
+        let lower = rig.now - 20 * STEP;
+        rig.tick(2 * STEP, Deliveries::Every).await?;
+        let mut reached = rig.left.setpoint_at(rig.now).await[6];
+        rig.tick_at(lower).await?;
+        rig.left.deliver(lower).await;
+        rig.right.deliver(lower).await;
+        rig.left_gripper.deliver(lower).await;
+        rig.right_gripper.deliver(lower).await;
+        rig.lead(left_far()).await?;
+        // The node takes a probe behind the tick, the states and the target.
+        let _ = check_arm_move::poll(&rig.harness, &probe(), DEADLINE).await;
+
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the node never streamed again after its clock went back"
+            );
+            rig.tick(STEP, Deliveries::Every).await?;
+            let next = tokio::time::timeout(BRING_UP_POLL, rig.left.setpoints.recv()).await;
+            let Ok(Some((stamp, setpoint))) = next else {
+                continue;
+            };
+            assert_ne!(stamp, lower, "the node streamed while its clock stood");
+            assert!((setpoint[6] - reached).abs() <= most_a_step_moves());
+            reached = setpoint[6];
+            if stamp <= rig.now {
+                break;
+            }
+        }
+        let _ = check_arm_move::poll(&rig.harness, &probe(), DEADLINE).await;
+    }
+    rig.harness.shutdown().await
+}
+
 /// The node stops while a `move_arm` goal, a plan check and a check_positions
 /// request wait for the place of a frame the tree does not hold, on a
 /// simulation clock that stands still. The node runs on a thread of its own,

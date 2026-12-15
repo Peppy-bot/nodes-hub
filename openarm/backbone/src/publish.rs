@@ -1,8 +1,8 @@
-//! Every publisher the backbone owns, and the one path that stamps, builds,
-//! publishes and reports a message. (Peppy vocabulary throughout: a *publisher*
-//! sends on a topic; a pairing *slot* carries one direction of a pairing's two
-//! one-way streams to its one *peer*; "wire" below means the encoded message
-//! on the transport, nothing else.)
+//! Every publisher the backbone owns, and the one path that builds, publishes
+//! and reports a message. (Peppy vocabulary throughout: a *publisher* sends on
+//! a topic; a pairing *slot* carries one direction of a pairing's two one-way
+//! streams to its one *peer*; "wire" below means the encoded message on the
+//! transport, nothing else.)
 //!
 //! Each pairing slot is its own generated module, so two slots carrying the
 //! same schema expose two distinct `build_message` items. Holding the builder
@@ -37,7 +37,7 @@ use srs_model::nalgebra::Isometry3;
 use tracing::{error, warn};
 
 use crate::robot::ARMS;
-use crate::streams::{ArmState, GripperState};
+use crate::streams::GripperState;
 use crate::transforms::JointTransforms;
 use crate::types::limb_names;
 
@@ -95,12 +95,12 @@ pub struct Publisher<Build> {
     publisher: TopicPublisher,
     build: Build,
     what: String,
-    /// Throttles this slot's failure logs: a stalled clock or a persistently
-    /// failing wire hits every cycle, and the log must say so once per
-    /// [`LOG_WINDOW`] per slot, not at the control rate. One state for both
-    /// failure kinds (a message either fails to build or fails to publish,
-    /// never both). A mutex only because the coordinator future must be
-    /// `Send`; it is touched exclusively on error paths, by one task.
+    /// Throttles this slot's failure logs: a failing build or wire hits every
+    /// cycle, and the log must say so once per [`LOG_WINDOW`] per slot, not at
+    /// the control rate. One state for both failure kinds (a message either
+    /// fails to build or fails to publish, never both). A mutex only because
+    /// the coordinator future must be `Send`; it is touched exclusively on
+    /// error paths, by one task.
     error_log: Mutex<Throttle>,
 }
 
@@ -120,46 +120,32 @@ impl<Build> Publisher<Build> {
 }
 
 impl Publisher<JointBuild> {
-    /// Command one arm to `positions` at `velocities`.
-    pub async fn send(&self, positions: &JointVec, velocities: &JointVec) {
-        self.emit(|timestamp| self.build_joints(timestamp, positions, velocities))
-            .await;
-    }
-
-    /// Relay one arm's measured state as its follower reported it, at the time
-    /// its follower measured it.
-    pub async fn relay(&self, measured: &ArmState) {
-        self.emit_at(measured.timestamp, |timestamp| {
-            self.build_joints(timestamp, &measured.positions, &measured.velocities)
+    /// Publish one limb's joint vector at `timestamp`: the send time of a
+    /// command, the time of the measurement of a relayed state. Efforts ride
+    /// empty: this backbone neither commands nor measures them, which the
+    /// contract spells as an empty list rather than a vector of zeros.
+    pub async fn send(&self, timestamp: SystemTime, positions: &JointVec, velocities: &JointVec) {
+        self.emit(timestamp, |timestamp| {
+            (self.build)(
+                timestamp,
+                positions.to_vec(),
+                velocities.to_vec(),
+                Vec::new(),
+            )
         })
         .await;
-    }
-
-    /// Efforts ride empty: this backbone neither commands nor measures them,
-    /// which the contract spells as an empty list rather than a vector of
-    /// zeros.
-    fn build_joints(
-        &self,
-        timestamp: SystemTime,
-        positions: &JointVec,
-        velocities: &JointVec,
-    ) -> peppygen::Result<Payload> {
-        (self.build)(
-            timestamp,
-            positions.to_vec(),
-            velocities.to_vec(),
-            Vec::new(),
-        )
     }
 }
 
 impl Publisher<OpeningBuild> {
     /// Publish one gripper's governed opening fraction and the effort cap to
     /// relay (`None` rides as the wire's 0: no preference, leaving the
-    /// follower's configured ceiling in charge).
-    pub async fn send(&self, opening: f64, max_effort: Option<f64>) {
-        self.emit(|timestamp| (self.build)(timestamp, opening, max_effort.unwrap_or(0.0)))
-            .await;
+    /// follower's configured ceiling in charge), sent at `timestamp`.
+    pub async fn send(&self, timestamp: SystemTime, opening: f64, max_effort: Option<f64>) {
+        self.emit(timestamp, |timestamp| {
+            (self.build)(timestamp, opening, max_effort.unwrap_or(0.0))
+        })
+        .await;
     }
 }
 
@@ -169,7 +155,7 @@ impl Publisher<PoseBuild> {
     /// lets a Cartesian leader hold no kinematics of its own.
     pub async fn send(&self, frame: &str, measured_at: SystemTime, pose: &Isometry3<f64>) {
         let (position, orientation) = pose_arrays(pose);
-        self.emit_at(measured_at, |timestamp| {
+        self.emit(measured_at, |timestamp| {
             (self.build)(frame.to_owned(), timestamp, position, orientation)
         })
         .await;
@@ -180,7 +166,7 @@ impl Publisher<ApertureBuild> {
     /// Relay one gripper's measured state as its follower reported it, at the
     /// time its follower measured it.
     pub async fn relay(&self, measured: &GripperState) {
-        self.emit_at(measured.timestamp, |timestamp| {
+        self.emit(measured.timestamp, |timestamp| {
             (self.build)(
                 timestamp,
                 measured.fraction,
@@ -193,16 +179,17 @@ impl Publisher<ApertureBuild> {
 }
 
 impl Publisher<StatusBuild> {
-    /// Publish the governor proximity readout.
+    /// Publish the governor proximity readout at `timestamp`.
     pub async fn send(
         &self,
+        timestamp: SystemTime,
         distance: f64,
         link_a: String,
         link_b: String,
         throttling: bool,
         stopped: bool,
     ) {
-        self.emit(|timestamp| {
+        self.emit(timestamp, |timestamp| {
             (self.build)(timestamp, distance, link_a, link_b, throttling, stopped)
         })
         .await;
@@ -226,7 +213,7 @@ impl Publisher<LimbStateBuild> {
             })
             .collect();
         let names = limb_names();
-        self.emit_at(s.measured_at, move |timestamp| {
+        self.emit(s.measured_at, move |timestamp| {
             (self.build)(
                 frame.to_owned(),
                 timestamp,
@@ -256,7 +243,7 @@ impl Publisher<TransformsBuild> {
                 orientation: t.orientation,
             })
             .collect();
-        self.emit_at(message.timestamp, |timestamp| {
+        self.emit(message.timestamp, |timestamp| {
             (self.build)(timestamp, records, message.start_timestamp)
         })
         .await;
@@ -272,27 +259,11 @@ impl<Build> Publisher<Build> {
         }
     }
 
-    /// Stamp with the clock's now, build and publish ([`Self::emit_at`]). A
-    /// clock that has not ticked forms no message, and the next tick tries
-    /// again.
-    async fn emit(
-        &self,
-        build: impl FnOnce(SystemTime) -> peppygen::Result<Payload>,
-    ) -> Option<SystemTime> {
-        match peppygen::clock::now() {
-            Ok(timestamp) => self.emit_at(timestamp, build).await,
-            Err(e) => {
-                self.log_throttled(|| error!("{} build: {e}", self.what));
-                None
-            }
-        }
-    }
-
     /// Build under `timestamp` and publish, naming the slot in either
     /// failure. A publish error is a transient wire condition; a build error
     /// means the message was never formed. Neither is fatal: the next tick
     /// tries again. The stamp the message was formed under, once it was.
-    async fn emit_at(
+    async fn emit(
         &self,
         timestamp: SystemTime,
         build: impl FnOnce(SystemTime) -> peppygen::Result<Payload>,
@@ -450,9 +421,11 @@ impl Publishers {
     }
 
     /// Publish the operator readout: the nearest checked pair's signed distance
-    /// and link names, plus the governor's disposition of the commanded motion.
+    /// and link names, plus the governor's disposition of the commanded motion,
+    /// at `timestamp`.
     pub async fn send_status(
         &self,
+        timestamp: SystemTime,
         distance: f64,
         link_a: String,
         link_b: String,
@@ -460,7 +433,7 @@ impl Publishers {
         stopped: bool,
     ) {
         self.status
-            .send(distance, link_a, link_b, throttling, stopped)
+            .send(timestamp, distance, link_a, link_b, throttling, stopped)
             .await;
     }
 
