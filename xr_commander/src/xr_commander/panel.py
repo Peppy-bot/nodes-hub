@@ -16,6 +16,7 @@ from functools import lru_cache
 
 import cv2
 import numpy as np
+from control_core_py import runtime
 from control_core_py.drive_link import FLEET_HOLD_CAUSES
 from peppygen.clock import PeppyClock
 
@@ -29,7 +30,7 @@ from xr_commander.base import (
     NotedStops,
     follows_now,
 )
-from xr_commander.bus import MACHINE_CLOCK, CancellationToken, Latch, until_cancelled
+from xr_commander.bus import MACHINE_CLOCK, CancellationToken, Latch
 from xr_commander.clutch import HandClutch
 from xr_commander.config import Settings
 from xr_commander.devices import (
@@ -691,7 +692,7 @@ async def stream_status(
     failing = Latch()
     drawn: PanelState | None = None
     frame: np.ndarray | None = None
-    async for _ in until_cancelled(clock.steps(1.0 / _PUBLISH_HZ), token):
+    async for _ in runtime.steps(clock.steps(1.0 / _PUBLISH_HZ), token):
         try:
             state = snapshot(
                 session,

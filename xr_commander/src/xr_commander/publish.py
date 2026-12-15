@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from typing import Generic, TypeVar
 
 import peppygen.clock
+from control_core_py import runtime
 from control_core_py.geometry import Pose, Stamped
 from peppygen.clock import PeppyClock
 
@@ -32,7 +33,6 @@ from xr_commander.bus import (
     log,
     messages,
     subscribe_or_log,
-    until_cancelled,
 )
 from xr_commander.clutch import HandClutch, Setpoint
 from xr_commander.config import Settings
@@ -290,7 +290,7 @@ async def run_stream(
     building = Latch()
     publishing = Latch()
 
-    async for _ in until_cancelled(clock.steps(period), token):
+    async for _ in runtime.steps(clock.steps(period), token):
         try:
             built = build()
             building.clear()

@@ -3,7 +3,7 @@ import contextlib
 import time
 
 import pytest
-from control_core_py_testing.clock import ManualClock
+from control_core_py import runtime
 
 from tests.helpers import FakeSubscription, FakeToken
 from xr_commander.bus import (
@@ -13,7 +13,6 @@ from xr_commander.bus import (
     Latch,
     messages,
     next_message,
-    until_cancelled,
 )
 
 
@@ -191,27 +190,6 @@ def test_a_latch_logs_once_until_cleared(capsys):
     ]
 
 
-def test_a_cancel_landing_mid_wait_buys_no_further_step():
-    async def scenario():
-        clock = ManualClock()
-        token = FakeToken()
-        steps = []
-
-        async def loop():
-            async for step in until_cancelled(clock.steps(0.05), token):
-                steps.append(step)
-
-        task = asyncio.create_task(loop())
-        await clock.advance(0.01)
-        # The cancel lands during the wait for the first step.
-        token.cancel()
-        await clock.advance(0.04)
-        await asyncio.wait_for(task, 1.0)
-        return steps
-
-    assert asyncio.run(scenario()) == []
-
-
 def test_a_saturated_pacer_still_lets_other_tasks_run():
     # The setpoint streams run on these steps; starving the loop would stall
     # the WebSocket ingest the grip deadman depends on.
@@ -227,7 +205,7 @@ def test_a_saturated_pacer_still_lets_other_tasks_run():
         count = 0
         # A period shorter than any turn of the loop: every step comes late.
         steps = MACHINE_CLOCK.steps(1e-9)
-        async for _ in until_cancelled(steps, NeverCancelledToken()):
+        async for _ in runtime.steps(steps, NeverCancelledToken()):
             count += 1
             if count >= 20:
                 break
@@ -238,14 +216,6 @@ def test_a_saturated_pacer_still_lets_other_tasks_run():
         return progressed
 
     assert asyncio.run(scenario()) > 0, "the pacer never yielded"
-
-
-def test_a_cancelled_token_ends_the_steps_before_any_step():
-    async def scenario():
-        steps = MACHINE_CLOCK.steps(0.01)
-        return [step async for step in until_cancelled(steps, CancelledToken())]
-
-    assert asyncio.run(scenario()) == []
 
 
 def test_a_flash_note_shows_for_the_hold_then_clears():

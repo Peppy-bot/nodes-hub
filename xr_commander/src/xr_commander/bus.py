@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from peppygen.clock import PeppyClock, Step, Steps
+from peppygen.clock import PeppyClock
 
 # The machine's clock: the steps of the node's loops, the freshness of a
 # frame, the release burst, the panel notes and the retries toward the
@@ -203,17 +203,6 @@ async def next_message(subscription: Subscription, token: CancellationToken) -> 
         cancelled.cancel()
         if receive is not None:
             receive.cancel()
-
-
-async def until_cancelled(
-    steps: Steps, token: CancellationToken
-) -> AsyncIterator[Step]:
-    """Each of `steps` until the token cancels, checked again after each
-    wait: a shutdown that lands mid-wait buys no further step."""
-    while not token.is_cancelled():
-        step = await steps.next_step()
-        if not token.is_cancelled():
-            yield step
 
 
 async def subscribe_or_log(node_runner, topic_module, label: str):

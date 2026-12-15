@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from types import ModuleType
 
+from control_core_py import runtime
 from peppygen.clock import PeppyClock
 
 from xr_commander.bus import (
@@ -18,7 +19,6 @@ from xr_commander.bus import (
     fire_goal,
     log,
     spawn,
-    until_cancelled,
 )
 from xr_commander.config import Settings
 from xr_commander.devices import (
@@ -109,7 +109,7 @@ async def run_posture_button(
     why it does not. The loop never waits on a start."""
     label = label_of(action_module)
     button = RisingEdge()
-    async for _ in until_cancelled(clock.steps(settings.tick_period_s), token):
+    async for _ in runtime.steps(clock.steps(settings.tick_period_s), token):
         stale_s = settings.stale_timeout_s
         right = fresh_sample(session, POSTURE_HAND, stale_s, clock)
         left = fresh_sample(session, Hand.LEFT, stale_s, clock)

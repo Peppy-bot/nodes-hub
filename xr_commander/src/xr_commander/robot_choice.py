@@ -20,11 +20,12 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TypedDict
 
+from control_core_py import runtime
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from peppygen.clock import PeppyClock
 
-from xr_commander.bus import MACHINE_CLOCK, CancellationToken, log, until_cancelled
+from xr_commander.bus import MACHINE_CLOCK, CancellationToken, log
 from xr_commander.forms import BAD_REQUEST, NO_CONTENT, form_field, read_capped_body
 from xr_commander.robots import JOIN_HINT, PairedRobots
 
@@ -133,7 +134,7 @@ async def follow_robot_states(
 ) -> None:
     """Send the robots and the choice whenever they change: a pair that
     joins or leaves, or a robot chosen on the page."""
-    async for _ in until_cancelled(clock.steps(STATES_PERIOD_S), token):
+    async for _ in runtime.steps(clock.steps(STATES_PERIOD_S), token):
         states.refresh()
 
 

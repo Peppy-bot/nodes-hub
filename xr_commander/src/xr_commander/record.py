@@ -13,6 +13,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from control_core_py import runtime
 from peppygen.clock import PeppyClock
 
 from xr_commander.bus import (
@@ -24,7 +25,6 @@ from xr_commander.bus import (
     cause,
     fire_goal,
     log,
-    until_cancelled,
 )
 from xr_commander.config import Settings
 from xr_commander.devices import (
@@ -129,7 +129,7 @@ async def run_recorder_buttons(
     episode: _Episode | None = None
 
     try:
-        async for _ in until_cancelled(clock.steps(settings.tick_period_s), token):
+        async for _ in runtime.steps(clock.steps(settings.tick_period_s), token):
             left = fresh_sample(session, RECORDER_HAND, settings.stale_timeout_s, clock)
             rising_x = x_button.step(
                 primary_pressed(left) if left is not None else None
