@@ -14,8 +14,9 @@
 //! setpoint and its wire goes silent, and the first delivery after the gap
 //! re-anchors that setpoint on the measured pose, so a follower that restarts
 //! is never handed a target that drifted while nobody could see the arm. A
-//! step that finds the clock went back ends every move in flight with
-//! `resource_unavailable`, as when a simulator starts over.
+//! step that finds the clock went back, as when a simulator starts over,
+//! ends every move in flight with `resource_unavailable` and re-anchors every
+//! arm with a fresh measurement on its measured pose.
 //!
 //! While robot_stop's fleet hold holds the robot ([`crate::fleet`]), the loop
 //! takes no goal and follows no leader: at the start of the hold every
@@ -533,8 +534,10 @@ struct TickState<'a> {
 /// - admit each arm's follower against its window, which re-anchors an
 ///   arm whose follower recovered on its measured pose ([`admit_arms`]);
 /// - when the clock went back since the last step, end every move in flight
-///   with `resource_unavailable`, each arm left where it stands
-///   ([`end_moves_in_flight`]);
+///   with `resource_unavailable` ([`end_moves_in_flight`]), and re-anchor the
+///   held setpoint of every arm with a fresh measurement on its measured
+///   pose, as a recovered follower's is: a simulator that starts over moves
+///   its arms;
 /// - act on each change of the fleet hold ([`follow_the_hold`]) ahead of the
 ///   advance, as on a stop;
 /// - answer the paths taken between steps, then the queued requests
@@ -579,7 +582,14 @@ async fn admit_and_serve(
             gripper_fraction,
         )
         .await;
-        warn!("the clock went back; the moves of {ended:?} end");
+        for arm in PerArm::<(), ARMS>::ids() {
+            if arm_admission[arm] != Admission::Stale {
+                reanchor(&channels[arm].measured, &mut planners[arm]);
+            }
+        }
+        warn!(
+            "the clock went back; the moves of {ended:?} end, and each arm is anchored where it stands"
+        );
     }
     let held = last_governed(planners, commanded_grippers);
     follow_the_hold(
@@ -1084,14 +1094,17 @@ fn admit_arms(
         let admission = liveness[arm].admit(delivered, now);
         if admission == Admission::Reanchor {
             warn!("arm follower stream recovered; re-anchoring on the measured pose");
-            let measured = channels[arm]
-                .measured
-                .borrow()
-                .expect("seed gated on the first state");
-            planners[arm].seed_from_measured(measured.positions);
+            reanchor(&channels[arm].measured, &mut planners[arm]);
         }
         admission
     })
+}
+
+/// Re-anchor the held setpoint of `planner`'s arm on the pose its follower
+/// measured last, `measured`.
+fn reanchor(measured: &watch::Receiver<Option<ArmState>>, planner: &mut Planner) {
+    let measured = measured.borrow().expect("seed gated on the first state");
+    planner.seed_from_measured(measured.positions);
 }
 
 /// The configuration the last tick governed: each arm's setpoint and each

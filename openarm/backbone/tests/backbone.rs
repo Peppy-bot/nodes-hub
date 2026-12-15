@@ -5930,12 +5930,21 @@ impl<T> SimFollower<T> {
 /// Plays an arm as a follower on a simulation clock, standing at `$home`
 /// ([`SimFollower`]): each state it publishes measures it at the last
 /// setpoint it got, or where it stood when `$braked` was raised, as an arm
-/// an object stops.
+/// an object stops, or where `$places` last put it, as a simulator that
+/// starts over does.
 macro_rules! spawn_sim_arm {
-    ($states:expr, $setpoints:expr, $message:path, $home:expr, $braked:expr $(,)?) => {{
+    (
+        $states:expr,
+        $setpoints:expr,
+        $message:path,
+        $home:expr,
+        $braked:expr,
+        $places:expr $(,)?
+    ) => {{
         let states = $states;
         let mut setpoints = $setpoints;
         let braked: Arc<AtomicBool> = $braked;
+        let mut places: mpsc::UnboundedReceiver<[f64; 7]> = $places;
         let mut positions: [f64; 7] = $home;
         let (deliver, mut deliveries) =
             mpsc::unbounded_channel::<(SystemTime, oneshot::Sender<()>)>();
@@ -5959,6 +5968,7 @@ macro_rules! spawn_sim_arm {
                         }
                         let _ = out.send(());
                     }
+                    Some(placed) = places.recv() => positions = placed,
                     setpoint = setpoints.next() => match setpoint {
                         Ok(Some(m)) if m.positions.len() == 7 => {
                             let setpoint: [f64; 7] =
@@ -6041,12 +6051,16 @@ struct SimRig {
     /// The left arm's newest setpoint and its stamp, once the node streamed
     /// one while the left arm reported.
     left_streamed: Option<(SystemTime, [f64; 7])>,
+    /// The right arm's newest setpoint, once the node streamed one.
+    right_streamed: Option<[f64; 7]>,
     left: SimFollower<[f64; 7]>,
     right: SimFollower<[f64; 7]>,
     left_gripper: SimFollower<f64>,
     right_gripper: SimFollower<f64>,
     leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
     left_braked: Arc<AtomicBool>,
+    right_braked: Arc<AtomicBool>,
+    right_places: mpsc::UnboundedSender<[f64; 7]>,
 }
 
 /// Which followers publish a state as the clock steps.
@@ -6072,24 +6086,29 @@ impl SimRig {
             Arc::new(AtomicBool::new(true)),
         );
         let left_braked = Arc::new(AtomicBool::new(false));
+        let right_braked = Arc::new(AtomicBool::new(false));
+        let (right_places, right_placed) = mpsc::unbounded_channel();
         let pairings = mocks.pairings;
         let mut rig = Self {
             harness,
             now: SystemTime::UNIX_EPOCH + Duration::from_nanos(SIMULATION_START_NS),
             left_streamed: None,
+            right_streamed: None,
             left: spawn_sim_arm!(
                 pairings.left_arm.joint_states,
                 pairings.left_arm.joint_setpoints,
                 peppygen::paired_topics::left_arm::joint_states,
                 left_home(),
                 left_braked.clone(),
+                mpsc::unbounded_channel().1,
             ),
             right: spawn_sim_arm!(
                 pairings.right_arm.joint_states,
                 pairings.right_arm.joint_setpoints,
                 peppygen::paired_topics::right_arm::joint_states,
                 right_home(),
-                Arc::new(AtomicBool::new(false)),
+                right_braked.clone(),
+                right_placed,
             ),
             left_gripper: spawn_sim_gripper!(
                 pairings.left_gripper.gripper_states,
@@ -6105,6 +6124,8 @@ impl SimRig {
             ),
             leader: pairings.leader_left_arm.joint_setpoints,
             left_braked,
+            right_braked,
+            right_places,
         };
         rig.first_step().await?;
         Ok(rig)
@@ -6167,7 +6188,7 @@ impl SimRig {
                 let setpoint = self.left.setpoint_at(self.now).await;
                 self.left_streamed = Some((self.now, setpoint));
             }
-            self.right.setpoint_at(self.now).await;
+            self.right_streamed = Some(self.right.setpoint_at(self.now).await);
         }
         Ok(())
     }
@@ -6259,16 +6280,30 @@ async fn follower_states_further_apart_than_the_window_are_stale_and_a_move_is_r
     // The left arm reports once, then 0.15 s of simulated time passes,
     // past the tests' 0.1 s stale timeout.
     rig.step(STEP).await?;
+    let reported = rig.now;
     for _ in 0..15 {
         rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
     }
-    let streamed_late = rig
+    // The node judges the report at the step it reached, or at the next one
+    // when it lands after that step's tick: the arm is fresh up to the
+    // timeout from there and stale past it.
+    let streamed: Vec<_> = rig
         .left
         .setpoints_so_far()
         .into_iter()
-        .filter(|(stamp, _)| *stamp >= rig.now - Duration::from_millis(30))
-        .count();
-    assert_eq!(streamed_late, 0, "the node streamed to a stale arm");
+        .map(|(stamp, _)| stamp)
+        .collect();
+    let timeout = Duration::from_millis(100);
+    assert!(
+        streamed.contains(&(reported + timeout)),
+        "the arm went stale before its timeout: {streamed:?}"
+    );
+    assert!(
+        streamed
+            .iter()
+            .all(|stamp| *stamp < reported + timeout + 2 * STEP),
+        "the node streamed to a stale arm: {streamed:?}"
+    );
     let refused = move_arm_joints::send_goal(
         &rig.harness,
         &move_arm_joints::GoalRequestData {
@@ -6358,7 +6393,7 @@ async fn a_leader_that_stops_streaming_loses_the_limb_after_its_window_of_simula
         rig.lead(held).await?;
         rig.step(STEP).await?;
     }
-    let refuse = async |rig: &SimRig| -> peppygen::Result<()> {
+    let refuse = async |rig: &SimRig| -> peppygen::Result<String> {
         let refusal = move_arm_joints::send_goal(
             &rig.harness,
             &move_arm_joints::GoalRequestData {
@@ -6383,9 +6418,9 @@ async fn a_leader_that_stops_streaming_loses_the_limb_after_its_window_of_simula
             "{}",
             refusal.message
         );
-        Ok(())
+        Ok(refusal.message)
     };
-    refuse(&rig).await?;
+    let refused = refuse(&rig).await?;
     let check = check_arm_move::RequestData {
         arm_name: "left_arm".to_string(),
         target: robot_frame_target!(
@@ -6399,7 +6434,10 @@ async fn a_leader_that_stops_streaming_loses_the_limb_after_its_window_of_simula
         check_arm_move::poll(&rig.harness, &check, DEADLINE).await,
         check_arm_move::Failure::of,
     );
-    assert_eq!(reply.kind, check_arm_move::FailureKind::LeaderStreaming);
+    assert_eq!(
+        (reply.kind, reply.message),
+        (check_arm_move::FailureKind::LeaderStreaming, refused)
+    );
 
     // The leader stops. Its last command came at most a step after the step
     // it was sent before, so 0.2 s of simulated time later it still has the
@@ -6522,8 +6560,9 @@ async fn a_stop_is_answered_while_the_clock_stands_still() -> peppygen::Result<(
 }
 
 /// A clock that steps back, as a simulator that starts over, ends the move
-/// in flight with `resource_unavailable` at the next step, and the node
-/// steps on from the new time.
+/// in flight with `resource_unavailable` at the next step, and from that
+/// step the node commands each arm where it measures it, the idle arm too,
+/// and steps on from the new time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clock_that_steps_back_ends_the_move_in_flight() -> peppygen::Result<()> {
     let mut rig = SimRig::start(simulated_params(), 0.5).await?;
@@ -6532,9 +6571,27 @@ async fn a_clock_that_steps_back_ends_the_move_in_flight() -> peppygen::Result<(
     for _ in 0..5 {
         rig.step(STEP).await?;
     }
+    // The simulator holds the left arm where its move has brought it, and
+    // puts the idle right arm off its Home: the node, its clock still
+    // running on, keeps commanding the right arm at Home.
+    rig.left_braked.store(true, Ordering::SeqCst);
+    let (_, stood) = rig.left_streamed.expect("the node streams to the left arm");
+    let mut placed = right_home();
+    placed[0] += 0.2;
+    rig.right_braked.store(true, Ordering::SeqCst);
+    rig.right_places
+        .send(placed)
+        .expect("the right arm takes a place");
+    for _ in 0..2 {
+        rig.step(STEP).await?;
+    }
+    assert_eq!(rig.right_streamed, Some(right_home()));
     let restart = SystemTime::UNIX_EPOCH + Duration::from_nanos(SIMULATION_START_NS);
     rig.tick_at(restart).await?;
     rig.step(STEP).await?;
+    // Each arm is commanded where it stands.
+    assert_eq!(rig.left_streamed.map(|(_, setpoint)| setpoint), Some(stood));
+    assert_eq!(rig.right_streamed, Some(placed));
     let failure = match ended.await.expect("the goal's wait runs")? {
         move_arm_joints::ResultOutcome::Failed(failure) => failure,
         other => panic!("the move did not fail as the clock went back: {other:?}"),

@@ -54,8 +54,9 @@ filter holds per simulated second. Each tick (one step), in order:
    pose, so a restarted follower is never handed the drift it accumulated
    while nobody could see the arm. A step that finds the clock went back
    since the last one, as a simulation clock does when its simulator starts
-   over, ends every move in flight with `resource_unavailable`, each arm
-   left where it stands.
+   over, ends every move in flight with `resource_unavailable` and
+   re-anchors every arm with a fresh measurement on its measured pose, the
+   pose the simulator put it in.
 4. **Follow the fleet hold** (`follow_the_hold`) - at the start of the
    fleet hold ([The fleet hold](#the-fleet-hold)) every planned move in
    flight that the loop took before it ends, as at a stop, for the hold's
