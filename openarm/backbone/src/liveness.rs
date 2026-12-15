@@ -13,7 +13,8 @@
 //! longer vouch for. And the first delivery after any gap is flagged for
 //! re-anchoring, so the held setpoint is reset to the measured pose before the
 //! limb moves again, leaving the ordinary per-joint velocity limit to walk it
-//! back to the operator's command.
+//! back to the operator's command. A clock that goes back, as a simulator that
+//! starts over moves its arms, is such a gap ([`Liveness::forget`]).
 
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use control_core::stream_window::StreamWindow;
 /// The longest silence a follower may be allowed. Past this the watchdog no
 /// longer bounds the divergence it exists to catch; the relays' motor_health
 /// gate sits at the same 500 ms.
-const MAX_STALE_TIMEOUT: Duration = Duration::from_millis(500);
+pub const MAX_STALE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// A `follower_stale_timeout_s` the backbone cannot honor.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -78,7 +79,7 @@ pub enum Admission {
 #[derive(Debug)]
 pub struct Liveness {
     window: StreamWindow<Duration>,
-    last_delivery: Instant,
+    last_delivery: Option<Instant>,
     live: bool,
 }
 
@@ -89,20 +90,30 @@ impl Liveness {
     pub fn seeded(window: StreamWindow<Duration>, now: Instant) -> Self {
         Self {
             window,
-            last_delivery: now,
+            last_delivery: Some(now),
             live: true,
         }
+    }
+
+    /// Whether the limb delivered since the loop's start or the last
+    /// [`Self::forget`].
+    pub fn has_delivered(&self) -> bool {
+        self.last_delivery.is_some()
+    }
+
+    /// Forget every delivery: the limb is stale until its next one, which
+    /// re-anchors it.
+    pub fn forget(&mut self) {
+        self.last_delivery = None;
+        self.live = false;
     }
 
     /// Judge the limb, given whether it delivered since the last tick.
     pub fn admit(&mut self, delivered: bool, now: Instant) -> Admission {
         if delivered {
-            self.last_delivery = now;
+            self.last_delivery = Some(now);
         }
-        match (
-            self.window.streams(Some(self.last_delivery), now),
-            self.live,
-        ) {
+        match (self.window.streams(self.last_delivery, now), self.live) {
             (true, true) => Admission::Live,
             (true, false) => {
                 self.live = true;
@@ -184,6 +195,16 @@ mod tests {
         let back = start + PERIOD * 51;
         assert_eq!(l.admit(true, back), Admission::Reanchor);
         assert_eq!(l.admit(true, back + PERIOD), Admission::Live);
+    }
+
+    #[test]
+    fn a_forgotten_limb_is_stale_until_its_next_delivery_re_anchors_it() {
+        let start = Instant::now();
+        let mut l = Liveness::seeded(window(), start);
+        l.forget();
+        assert_eq!(l.admit(false, start), Admission::Stale);
+        l.forget();
+        assert_eq!(l.admit(true, start), Admission::Reanchor);
     }
 
     #[test]

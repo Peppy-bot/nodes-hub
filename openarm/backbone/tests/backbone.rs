@@ -5866,13 +5866,11 @@ fn nanos(at: SystemTime) -> u128 {
 }
 
 /// How many steps of the loop a tick from `from` to `to` reaches. The
-/// tests' clock starts at [`SIMULATION_START_NS`] and ticks a control period
-/// at a time until the loop takes its first step, so the loop's steps lie a
-/// control period apart from there.
+/// tests' clock starts, and starts over, at a whole number of control periods,
+/// and ticks a control period at a time until the loop steps, so the loop's
+/// steps lie at whole control periods.
 fn steps_reached(from: SystemTime, to: SystemTime) -> u128 {
-    let steps_by = |at: SystemTime| {
-        (nanos(at) + REACHED_WITHIN.as_nanos() - u128::from(SIMULATION_START_NS)) / STEP.as_nanos()
-    };
+    let steps_by = |at: SystemTime| (nanos(at) + REACHED_WITHIN.as_nanos()) / STEP.as_nanos();
     steps_by(to) - steps_by(from)
 }
 
@@ -5951,6 +5949,8 @@ macro_rules! spawn_sim_arm {
             }
             loop {
                 tokio::select! {
+                    biased;
+                    Some(placed) = places.recv() => positions = placed,
                     Some((at, out)) = deliveries.recv() => {
                         use $message as message;
                         let state = message::Message {
@@ -5964,7 +5964,6 @@ macro_rules! spawn_sim_arm {
                         }
                         let _ = out.send(());
                     }
-                    Some(placed) = places.recv() => positions = placed,
                     setpoint = setpoints.next() => match setpoint {
                         Ok(Some(m)) if m.positions.len() == 7 => {
                             let setpoint: [f64; 7] =
@@ -6064,6 +6063,7 @@ struct SimRig {
 enum Deliveries {
     Every,
     AllButTheLeftArm,
+    Nobodys,
 }
 
 impl SimRig {
@@ -6123,25 +6123,34 @@ impl SimRig {
             right_braked,
             right_places,
         };
-        rig.first_step().await?;
+        rig.first_setpoints().await?;
         Ok(rig)
     }
 
-    /// Step the clock until the node's loop takes its first step: the node
-    /// seeds once its clock has ticked and every follower has reported, and
-    /// its loop steps one period after.
-    async fn first_step(&mut self) -> peppygen::Result<()> {
+    /// Step the clock, every follower reporting, until the node streams to
+    /// both arms: at its start, once its clock has ticked and every follower
+    /// has reported, and after a restart, once each has reported again. The
+    /// left and the right arm's first setpoint, and the time of the later one.
+    async fn first_setpoints(&mut self) -> peppygen::Result<([f64; 7], [f64; 7], SystemTime)> {
         let deadline = tokio::time::Instant::now() + DEADLINE;
+        let (mut left, mut right) = (None, None);
         loop {
             self.tick(STEP, Deliveries::Every).await?;
-            let streamed =
-                tokio::time::timeout(BRING_UP_POLL, self.right.setpoint_at(self.now)).await;
-            if streamed.is_ok() {
-                return Ok(());
+            let _ = tokio::time::timeout(BRING_UP_POLL, async {
+                if left.is_none() {
+                    left = self.left.setpoints.recv().await;
+                }
+                if right.is_none() {
+                    right = self.right.setpoints.recv().await;
+                }
+            })
+            .await;
+            if let (Some((left_at, left)), Some((right_at, right))) = (left, right) {
+                return Ok((left, right, left_at.max(right_at)));
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the node never took its first step"
+                "the node never streamed to both arms"
             );
         }
     }
@@ -6152,9 +6161,11 @@ impl SimRig {
         if deliveries == Deliveries::Every {
             self.left.deliver(self.now).await;
         }
-        self.right.deliver(self.now).await;
-        self.left_gripper.deliver(self.now).await;
-        self.right_gripper.deliver(self.now).await;
+        if deliveries != Deliveries::Nobodys {
+            self.right.deliver(self.now).await;
+            self.left_gripper.deliver(self.now).await;
+            self.right_gripper.deliver(self.now).await;
+        }
         self.now += by;
         self.tick_at(self.now).await
     }
@@ -6204,6 +6215,24 @@ impl SimRig {
         }
         assert!(ended.is_finished(), "the goal ran past {steps} steps");
         Ok(())
+    }
+
+    /// The time of the node's next proximity readout at a time that `wanted`
+    /// picks.
+    async fn proximity_readout(
+        &mut self,
+        wanted: impl Fn(SystemTime) -> bool,
+    ) -> peppygen::Result<SystemTime> {
+        let readouts = &mut self.harness.emitted.collision_status_collision_status;
+        loop {
+            let readout = tokio::time::timeout(DEADLINE, readouts.next())
+                .await
+                .expect("the node reads out the proximity")?
+                .expect("collision_status subscription open");
+            if wanted(readout.timestamp) {
+                return Ok(readout.timestamp);
+            }
+        }
     }
 
     /// Publish the left arm's leader command at `positions`, stamped now.
@@ -6320,6 +6349,26 @@ async fn follower_states_further_apart_than_the_window_are_stale_and_a_move_is_r
         refused.kind,
         move_arm_joints::FailureKind::ResourceUnavailable
     );
+    rig.harness.shutdown().await
+}
+
+/// The proximity readout goes out while one arm's follower is silent: the
+/// other arm still moves under the governor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_proximity_is_read_out_while_an_arm_is_stale() -> peppygen::Result<()> {
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    // 0.2 s of simulated time, past the tests' 0.1 s stale timeout.
+    for _ in 0..20 {
+        rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
+    }
+    let stale = rig.now;
+    rig.left.setpoints_so_far();
+    // The readout goes out every fifth step.
+    for _ in 0..5 {
+        rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
+    }
+    rig.proximity_readout(|at| at > stale).await?;
+    assert_eq!(rig.left.setpoints_so_far(), []);
     rig.harness.shutdown().await
 }
 
@@ -6632,53 +6681,115 @@ async fn a_cancel_is_answered_while_the_clock_stands_still() -> peppygen::Result
     rig.harness.shutdown().await
 }
 
-/// A clock that steps back, as a simulator that starts over, ends the move
-/// in flight with `resource_unavailable` at the next step, and from that
-/// step the node commands each arm where it measures it, the idle arm too,
-/// and steps on from the new time.
+/// Assert that `$goal`, a goal of `$action`, ends failed as the clock goes
+/// back.
+macro_rules! assert_clock_went_back {
+    ($action:ident, $goal:expr) => {
+        match $goal.get_result(DEADLINE).await?.outcome {
+            $action::ResultOutcome::Failed(failure) => {
+                assert_eq!(failure.kind, $action::FailureKind::ResourceUnavailable);
+                assert!(
+                    failure.message.contains("the backbone's clock went back"),
+                    "{}",
+                    failure.message
+                );
+            }
+            other => panic!("the goal did not fail as the clock went back: {other:?}"),
+        }
+    };
+}
+
+/// A clock that goes back, as a simulator that starts over, starts the node
+/// over on that tick alone: every move in flight and every goal that waits
+/// for a step ends with `resource_unavailable`. Until a follower reports on
+/// the new time, its limb takes no goal and gets no setpoint, whatever the
+/// clock does and whatever its state of before says, and the node reads out
+/// no proximity. Then each arm is commanded where the simulator put it, and
+/// takes a move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_clock_that_steps_back_ends_the_move_in_flight() -> peppygen::Result<()> {
+async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
     let mut rig = SimRig::start(simulated_params(), 0.5).await?;
-    let ended =
-        sent_left_joint_move(&rig.harness, left_elbow_bent(), 5.0, SETTLE_TIMEOUT_S).await?;
+    let gripper_close = |gripper_name: &str| move_gripper::GoalRequestData {
+        gripper_name: gripper_name.to_string(),
+        opening: 0.2,
+        max_effort: 0.0,
+        settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
+    };
+    let left_move = send_left_arm_move(&rig.harness, left_elbow_bent(), 5.0).await?;
+    let left_close = move_gripper::send_goal(
+        &rig.harness,
+        &gripper_close("left_gripper"),
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
     for _ in 0..5 {
         rig.step(STEP).await?;
     }
-    // The simulator holds the left arm where its move has brought it, and
-    // puts the idle right arm off its Home: the node, its clock still
-    // running on, keeps commanding the right arm at Home.
+    // The left arm stands where its move has brought it. A goal of the right
+    // arm and one of its gripper wait for a step: the loop has answered the
+    // probe, which it got after them.
     rig.left_braked.store(true, Ordering::SeqCst);
+    rig.right_braked.store(true, Ordering::SeqCst);
     let (_, stood) = rig.left_streamed.expect("the node streams to the left arm");
+    assert_ne!(stood, left_home());
     let mut placed = right_home();
     placed[0] += 0.2;
-    rig.right_braked.store(true, Ordering::SeqCst);
+    let right_path = joint_path(vec![path_arm("right_arm", &[placed])], 5.0);
+    let right_path = send_joint_path(&rig.harness, &right_path).await?;
+    let right_close = move_gripper::send_goal(
+        &rig.harness,
+        &gripper_close("right_gripper"),
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
+    let _ = check_arm_move::poll(&rig.harness, &probe(), DEADLINE).await;
+
+    let before = rig.now;
+    let restart = SystemTime::UNIX_EPOCH + Duration::from_nanos(SIMULATION_START_NS / 2);
+    rig.tick_at(restart).await?;
+    assert_clock_went_back!(move_arm_joints, left_move);
+    assert_clock_went_back!(move_gripper, left_close);
+    assert_clock_went_back!(execute_joint_path, right_path);
+    assert_clock_went_back!(move_gripper, right_close);
+
+    // The followers' last states of before arrive late. The simulator puts
+    // the right arm off the node's command, and neither arm reports yet.
+    rig.left.setpoints_so_far();
+    rig.right.setpoints_so_far();
+    rig.left.deliver(before).await;
+    rig.right.deliver(before).await;
     rig.right_places
         .send(placed)
         .expect("the right arm takes a place");
-    for _ in 0..2 {
+    for _ in 0..10 {
+        rig.tick(STEP, Deliveries::Nobodys).await?;
+    }
+    let refused = send_left_arm_move(&rig.harness, left_home(), 0.0).await?;
+    assert_eq!(
+        refused.refusal.map(|refusal| refusal.kind),
+        Some(move_arm_joints::FailureKind::ResourceUnavailable)
+    );
+    let (left, right, streamed_at) = rig.first_setpoints().await?;
+    assert_eq!((left, right), (stood, placed));
+    // The readout goes out every fifth step.
+    for _ in 0..5 {
         rig.step(STEP).await?;
     }
-    assert_eq!(rig.right_streamed, Some(right_home()));
-    let restart = SystemTime::UNIX_EPOCH + Duration::from_nanos(SIMULATION_START_NS);
-    rig.tick_at(restart).await?;
-    rig.step(STEP).await?;
-    // Each arm is commanded where it stands.
-    assert_eq!(rig.left_streamed.map(|(_, setpoint)| setpoint), Some(stood));
-    assert_eq!(rig.right_streamed, Some(placed));
-    let failure = match ended.await.expect("the goal's wait runs")? {
-        move_arm_joints::ResultOutcome::Failed(failure) => failure,
-        other => panic!("the move did not fail as the clock went back: {other:?}"),
-    };
-    assert_eq!(
-        failure.kind,
-        move_arm_joints::FailureKind::ResourceUnavailable
-    );
+    let read_out = rig
+        .proximity_readout(|at| nanos(at) < u128::from(SIMULATION_START_NS))
+        .await?;
+    assert!(read_out >= streamed_at);
+
+    rig.left_braked.store(false, Ordering::SeqCst);
+    let ended =
+        sent_left_joint_move(&rig.harness, left_elbow_bent(), 0.5, SETTLE_TIMEOUT_S).await?;
+    rig.step_until(&ended, 200).await?;
+    let outcome = ended.await.expect("the goal's wait runs")?;
     assert!(
-        failure
-            .message
-            .starts_with("the backbone's clock went back"),
-        "{}",
-        failure.message
+        matches!(outcome, move_arm_joints::ResultOutcome::Completed(_)),
+        "{outcome:?}"
     );
     rig.harness.shutdown().await
 }

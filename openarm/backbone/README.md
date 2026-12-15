@@ -52,11 +52,7 @@ filter holds per simulated second. Each tick (one step), in order:
    measured state freezes its limb at the held setpoint and its slot goes
    silent; the first delivery back re-anchors the setpoint on the measured
    pose, so a restarted follower is never handed the drift it accumulated
-   while nobody could see the arm. A step that finds the clock went back
-   since the last one, as a simulation clock does when its simulator starts
-   over, ends every move in flight with `resource_unavailable` and
-   re-anchors every arm with a fresh measurement on its measured pose, the
-   pose the simulator put it in.
+   while nobody could see the arm.
 4. **Follow the fleet hold** (`follow_the_hold`) - at the start of the
    fleet hold ([The fleet hold](#the-fleet-hold)) every planned move in
    flight that the loop took before it ends, as at a stop, for the hold's
@@ -88,7 +84,8 @@ filter holds per simulated second. Each tick (one step), in order:
 9. **Publish** - governed setpoints to the follower slots, measured states
    relayed up the leader slots (in pose mode each arm's grasp point as
    `pose_states`, in the robot frame at the time its follower stamped the
-   joints), and the proximity readout at ~20 Hz.
+   joints), and the proximity readout at ~20 Hz while every arm's follower
+   delivers.
 
 Between steps the loop answers each request as it comes, on the state the
 last step left: a stop ends the moves in flight and answers, a plan check and
@@ -96,6 +93,13 @@ a grasp measurement answer with the last step's admissions, and the path of
 an `execute_joint_path` goal starts at the next step. The cancel of a goal, in
 flight or waiting for a step, ends it as the cancel comes. So a stop and a
 cancel are answered while a simulation clock stands still.
+
+As the clock goes back, which a simulator that starts over makes it do, the
+loop starts over too (`start_over`), with no step needed: every move in flight
+and every goal that waits for a step fails with `resource_unavailable`, the
+leaders' commands are dropped, and each limb is stale until its follower
+delivers a state of the new run, which re-anchors its arm where the simulator
+put it.
 
 The action handlers admit goals before the loop runs them, and refuse each
 goal with a failure kind of the limb_motion and postures contracts. While the

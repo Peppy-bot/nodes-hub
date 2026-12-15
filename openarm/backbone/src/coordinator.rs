@@ -13,10 +13,7 @@
 //! An arm whose follower has stopped delivering state is frozen at its held
 //! setpoint and its wire goes silent, and the first delivery after the gap
 //! re-anchors that setpoint on the measured pose, so a follower that restarts
-//! is never handed a target that drifted while nobody could see the arm. A
-//! step that finds the clock went back, as when a simulator starts over,
-//! ends every move in flight with `resource_unavailable` and re-anchors every
-//! arm with a fresh measurement on its measured pose.
+//! is never handed a target that drifted while nobody could see the arm.
 //!
 //! While robot_stop's fleet hold holds the robot ([`crate::fleet`]), the loop
 //! takes no goal and follows no leader: at the start of the hold every
@@ -40,7 +37,8 @@
 //!
 //! Between ticks it also ends each goal its caller cancels as the cancel
 //! comes ([`end_cancelled_goals`]), so a cancel and a stop are answered while
-//! a simulation stands still.
+//! a simulation stands still, and starts over as the clock goes back
+//! ([`start_over`]).
 
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -249,6 +247,8 @@ pub async fn run(
         upstream_mode,
     } = config;
     let publishers = Publishers::declare(&runner, joint_transforms, tree).await?;
+    let mut ticks = clock.clone();
+    let mut steps_back = clock.steps_back();
 
     // Hold each arm where it measures: wait for the clock's first time and
     // the first measured state from both arms, and seed the held setpoints
@@ -301,7 +301,6 @@ pub async fn run(
     let readout_every = (0.05 / dt).round().max(1.0) as u64;
     let mut tick: u64 = 0;
     let mut steps = clock.steps(cycle_period)?;
-    let mut steps_back = clock.steps_back();
     // Both arms are seeded from their first measurement above, which is the
     // anchor a recovery would re-establish, so they start live.
     let (mut arm_liveness, mut gripper_liveness) = {
@@ -329,6 +328,21 @@ pub async fn run(
         let now = tokio::select! {
             biased;
             () = token.cancelled() => return Ok(()),
+            () = clock_went_back(&mut ticks, &mut steps_back) => {
+                let ended = start_over(
+                    &mut deferred,
+                    &mut channels,
+                    &mut planners,
+                    &mut gripper_moves,
+                    &gripper_fraction,
+                    &mut arm_liveness,
+                    &mut gripper_liveness,
+                )
+                .await;
+                warn!("the clock went back; the moves of {ended:?} end, and each arm holds until its follower reports");
+                last_step = (PerArm::from_fn(|_| Admission::Stale), clock.monotonic());
+                continue;
+            }
             step = steps.next_step() => step.at,
             () = goal_cancelled(&mut channels, &planners, &gripper_moves, &deferred) => {
                 let (arm_admission, _) = last_step;
@@ -359,9 +373,6 @@ pub async fn run(
                 continue;
             }
         };
-        let read_steps_back = clock.steps_back();
-        let clock_went_back = read_steps_back != steps_back;
-        steps_back = read_steps_back;
         wipe_streams(&channels, MoveSlot::is_claimed);
         apply_controls(&mut governor, &mut planners, *governor_config.borrow());
         // Re-read every tick: the operator retunes this live, and the chase and
@@ -380,7 +391,6 @@ pub async fn run(
             deferred: &mut deferred,
             gripper_moves: &mut gripper_moves,
             path_checks: &mut path_checks,
-            clock_went_back,
         };
         let arm_admission = admit_and_serve(
             tick_state,
@@ -504,8 +514,12 @@ pub async fn run(
         if tick.is_multiple_of(readout_every) {
             // The nearest checked pair's signed distance and link names, live
             // regardless of the governor state, plus the governor's current
-            // disposition of the commanded motion.
-            if let Some(p) = governor.proximity(&prev) {
+            // disposition of the commanded motion. Silent from a step back of
+            // the clock until each arm's follower has delivered: until then
+            // the setpoints are those of the old run.
+            if arm_liveness.iter().all(Liveness::has_delivered)
+                && let Some(p) = governor.proximity(&prev)
+            {
                 let guard = governor.guard();
                 publishers
                     .send_status(
@@ -536,8 +550,7 @@ pub async fn run(
 /// delivery watchdog, both arms' channels and planners, the
 /// openings the last tick commanded, the changes of the fleet hold, the
 /// requests queued for the loop and the paths taken between steps, the
-/// gripper moves in flight, the judgments of joint paths, and whether the
-/// clock went back since the last step.
+/// gripper moves in flight, and the judgments of joint paths.
 struct TickState<'a> {
     arm_liveness: &'a mut PerArm<Liveness, ARMS>,
     channels: &'a mut PerArm<ArmChannels, ARMS>,
@@ -548,18 +561,12 @@ struct TickState<'a> {
     deferred: &'a mut Vec<PathStart>,
     gripper_moves: &'a mut PerArm<Option<GripperMove>, ARMS>,
     path_checks: &'a mut PathChecks,
-    clock_went_back: bool,
 }
 
 /// The first half of a tick at `now`, in its order, ahead of the arms'
 /// advance, on the loop's `state`:
 /// - admit each arm's follower against its window, which re-anchors an
 ///   arm whose follower recovered on its measured pose ([`admit_arms`]);
-/// - when the clock went back since the last step, end every move in flight
-///   with `resource_unavailable` ([`end_moves_in_flight`]), and re-anchor the
-///   held setpoint of every arm with a fresh measurement on its measured
-///   pose, as a recovered follower's is: a simulator that starts over moves
-///   its arms;
 /// - act on each change of the fleet hold ([`follow_the_hold`]) ahead of the
 ///   advance, as on a stop;
 /// - answer the paths taken between steps, then the queued requests
@@ -591,28 +598,8 @@ async fn admit_and_serve(
         deferred,
         gripper_moves,
         path_checks,
-        clock_went_back,
     } = state;
     let arm_admission = admit_arms(arm_liveness, channels, planners, now);
-    if clock_went_back {
-        let ended = end_moves_in_flight(
-            Ending::ClockWentBack,
-            channels,
-            planners,
-            arm_admission,
-            gripper_moves,
-            gripper_fraction,
-        )
-        .await;
-        for arm in PerArm::<(), ARMS>::ids() {
-            if arm_admission[arm] != Admission::Stale {
-                reanchor(&channels[arm].measured, &mut planners[arm]);
-            }
-        }
-        warn!(
-            "the clock went back; the moves of {ended:?} end, and each arm is anchored where it stands"
-        );
-    }
     let held = last_governed(planners, commanded_grippers);
     follow_the_hold(
         hold_changes,
@@ -817,6 +804,66 @@ fn start_requested_path(
             None
         }
     }
+}
+
+/// Resolves once `clock` went back since `seen` counted its steps back, which
+/// then counts them.
+async fn clock_went_back(clock: &mut PeppyClock, seen: &mut u64) {
+    while clock.steps_back() == *seen {
+        clock.next_tick().await;
+    }
+    *seen = clock.steps_back();
+}
+
+/// Start over as the clock goes back, which a simulator that starts over
+/// makes it do, its arms moved to where it starts them:
+/// - every move in flight ([`end_moves_in_flight`]), and every goal and path
+///   that waits for a step, fails with `resource_unavailable`;
+/// - every leader's command is wiped ([`wipe_streams`]);
+/// - every follower's state is forgotten ([`Liveness::forget`]): until a limb's
+///   follower delivers another, the limb is stale, and the first one
+///   re-anchors its arm.
+///
+/// The names of the limbs whose move in flight it ended.
+async fn start_over(
+    deferred: &mut Vec<PathStart>,
+    channels: &mut PerArm<ArmChannels, ARMS>,
+    planners: &mut PerArm<Planner, ARMS>,
+    gripper_moves: &mut PerArm<Option<GripperMove>, ARMS>,
+    gripper_fraction: &impl Fn(&watch::Receiver<Option<GripperState>>) -> f64,
+    arm_liveness: &mut PerArm<Liveness, ARMS>,
+    gripper_liveness: &mut PerArm<Liveness, ARMS>,
+) -> Vec<String> {
+    let ended = end_moves_in_flight(
+        Ending::ClockWentBack,
+        channels,
+        planners,
+        PerArm::from_fn(|_| Admission::Stale),
+        gripper_moves,
+        gripper_fraction,
+    )
+    .await;
+    for PathStart { goal, started } in deferred.drain(..) {
+        drop(goal);
+        let _ = started.send(Err(clock_went_back_failure()));
+    }
+    wipe_streams(channels, |_| true);
+    for arm in PerArm::<(), ARMS>::ids() {
+        let channel = &mut channels[arm];
+        while let Some(goal) = channel.goals.take() {
+            goal.fail(clock_went_back_failure(), &planners[arm]).await;
+        }
+        while let Some(goal) = channel.gripper_goals.take() {
+            goal.fail(clock_went_back_failure()).await;
+        }
+        channel.measured.mark_unchanged();
+        channel.gripper.mark_unchanged();
+        channel.fresh.store(false, Ordering::Release);
+        channel.gripper_fresh.store(false, Ordering::Release);
+        arm_liveness[arm].forget();
+        gripper_liveness[arm].forget();
+    }
+    ended
 }
 
 /// Resolves once the caller of a goal the loop holds cancels it: of a move in
@@ -3447,7 +3494,6 @@ mod tests {
             deferred: &mut Vec::new(),
             gripper_moves: &mut PerArm::new([None, None]),
             path_checks,
-            clock_went_back: false,
         };
         let admission = admit_and_serve(
             state,

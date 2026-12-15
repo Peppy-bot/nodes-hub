@@ -645,6 +645,7 @@ fn run(
                 clock.clone(),
                 token.clone(),
             ));
+            let state_clock = clock.clone();
             // The leaders' activity the action handlers judge, at the time
             // each handler reads when it admits a goal.
             let arm_leaders = Leaders {
@@ -773,11 +774,15 @@ fn run(
             );
             spawn_supervised(
                 &mut set,
-                streams::run_joint_state_listener(runner.clone(), measured_txs),
+                streams::run_joint_state_listener(
+                    runner.clone(),
+                    state_clock.clone(),
+                    measured_txs,
+                ),
             );
             spawn_supervised(
                 &mut set,
-                streams::run_gripper_state_listener(runner.clone(), gripper_state_txs),
+                streams::run_gripper_state_listener(runner.clone(), state_clock, gripper_state_txs),
             );
             spawn_supervised(
                 &mut set,

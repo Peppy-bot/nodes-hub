@@ -35,6 +35,7 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
+use crate::liveness::MAX_STALE_TIMEOUT;
 use crate::robot::{ARMS, LIMBS};
 use crate::upstream::Upstream;
 
@@ -70,6 +71,21 @@ pub struct GripperState {
     pub fraction: f64,
     pub effort: f64,
     pub max_effort: f64,
+}
+
+/// Refuses a follower's state of `timestamp`, before `clock` went back, that
+/// arrives after: its follower has yet to see its own clock go back. Its stamp
+/// lies ahead of the clock's time by more than the longest silence of a live
+/// follower.
+fn refuse_a_past_run(clock: &PeppyClock, timestamp: SystemTime) -> Result<(), &'static str> {
+    let ahead = clock
+        .now()
+        .ok()
+        .and_then(|now| timestamp.duration_since(now).ok());
+    if clock.steps_back() > 0 && ahead.is_some_and(|ahead| ahead > MAX_STALE_TIMEOUT) {
+        return Err("a time of before the clock went back");
+    }
+    Ok(())
 }
 
 /// Parses one paired arm's inbound joint_states payload. This backbone drives
@@ -485,6 +501,7 @@ pub async fn run_gripper_command_listener(
 /// trajectory or a governor query on a bad measurement.
 pub async fn run_joint_state_listener(
     runner: Arc<NodeRunner>,
+    clock: PeppyClock,
     latest: PerArm<watch::Sender<Option<ArmState>>, ARMS>,
 ) {
     const WHAT: &str = "joint_states";
@@ -505,7 +522,12 @@ pub async fn run_joint_state_listener(
             r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))),
             r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))),
         },
-        |(timestamp, positions, velocities)| ready(parse_joint_state(timestamp, positions, velocities)),
+        move |(timestamp, positions, velocities)| {
+            ready(
+                refuse_a_past_run(&clock, timestamp)
+                    .and_then(|()| parse_joint_state(timestamp, positions, velocities)),
+            )
+        },
         latest,
         None,
     )
@@ -518,6 +540,7 @@ pub async fn run_joint_state_listener(
 /// so a stray broadcast producer cannot spoof the modeled fingers.
 pub async fn run_gripper_state_listener(
     runner: Arc<NodeRunner>,
+    clock: PeppyClock,
     latest: PerArm<watch::Sender<Option<GripperState>>, ARMS>,
 ) {
     const WHAT: &str = "gripper_states";
@@ -535,10 +558,15 @@ pub async fn run_gripper_state_listener(
         WHAT,
         runner.cancellation_token().cancelled(),
         async move || tokio::select! {
-            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort)))),
-            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort)))),
+            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.opening, msg.effort, msg.max_effort)))),
+            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.opening, msg.effort, msg.max_effort)))),
         },
-        |(opening, effort, max_effort)| ready(parse_gripper_state(opening, effort, max_effort)),
+        move |(timestamp, opening, effort, max_effort)| {
+            ready(
+                refuse_a_past_run(&clock, timestamp)
+                    .and_then(|()| parse_gripper_state(opening, effort, max_effort)),
+            )
+        },
         latest,
         None,
     )
