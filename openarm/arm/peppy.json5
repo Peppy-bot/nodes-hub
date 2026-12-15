@@ -97,9 +97,6 @@
       kd5: { $type: "f64", $default: 1.5 },
       kd6: { $type: "f64", $default: 1.5 },
       kd7: { $type: "f64", $default: 1.5 },
-      // Rate (Hz) of the always-on measured-state stream (`joint_states`), which the
-      // backbone consumes. Required: consumers' needs vary too much for a default.
-      state_rate_hz: "u32",
     }
   },
 }

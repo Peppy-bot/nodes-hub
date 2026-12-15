@@ -24,7 +24,6 @@ fn on_the_missing_interface() -> Parameters {
         gripper_id: 0,
         max_effort_nm: 3.0,
         speed_rad_s: 25.0,
-        state_rate_hz: 100,
     }
 }
 

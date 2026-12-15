@@ -91,9 +91,6 @@
       // grip it can hold indefinitely. The v1 MIT mode carries no per-command force
       // limit and reports a 0 ceiling.
       max_effort_nm: { $type: "f64", $default: 3.0 },
-      // Rate (Hz) of the always-on measured-state stream (`gripper_states`); consumers'
-      // needs vary too much for a default to be meaningful.
-      state_rate_hz: "u32"
     }
   },
 }

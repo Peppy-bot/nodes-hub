@@ -56,9 +56,6 @@ pub enum NodeError {
     #[error("parameter control_rate_hz")]
     ControlRate(#[source] RateOutOfRange),
 
-    #[error("parameter state_rate_hz")]
-    StateRate(#[source] RateOutOfRange),
-
     #[error(transparent)]
     Model(UndrivenModel),
 
@@ -136,7 +133,6 @@ impl From<NodeError> for peppygen::Error {
 #[derive(Debug)]
 struct Launch {
     cycle_period: Duration,
-    state_period: Duration,
 }
 
 /// What the robot's model resolves to for this arm, built on the first readiness
@@ -187,8 +183,6 @@ fn parse_launch(params: &Parameters) -> NodeResult<Launch> {
     Ok(Launch {
         cycle_period: period_from_hz(params.control_rate_hz, MAX_RATE_HZ)
             .map_err(NodeError::ControlRate)?,
-        state_period: period_from_hz(params.state_rate_hz, MAX_RATE_HZ)
-            .map_err(NodeError::StateRate)?,
     })
 }
 
@@ -406,10 +400,7 @@ async fn bring_up(
     ready: &AtomicBool,
     fault: &Fault,
 ) -> NodeResult {
-    let Launch {
-        cycle_period,
-        state_period,
-    } = launch;
+    let Launch { cycle_period } = launch;
     let Config {
         model: model_id,
         description,
@@ -502,22 +493,17 @@ async fn bring_up(
     };
 
     // Stream plumbing: the listener keeps the latest governed setpoint for
-    // the control loop, and the publishers emit the measured joint state
-    // and the per-motor health at their own rates (the backbone consumes
-    // the state; any motor_health consumer the launcher wires gets the
-    // health).
+    // the control loop, the control loop publishes each measured joint state
+    // it reads (the backbone consumes it), and the health publisher emits the
+    // per-motor health at its own rate (any motor_health consumer the launcher
+    // wires gets it).
     let (governed_tx, governed_rx) = watch::channel(None);
-    let (measured_tx, measured_rx) = watch::channel(None);
     let (health_tx, health_rx) = watch::channel(None);
+    let states = stream::StatePublisher::declare(node_runner).await?;
     let listener = tokio::spawn(stream::run_governed_setpoint_listener(
         node_runner.clone(),
         governed_tx,
         node_runner.cancellation_token().clone(),
-    ));
-    let publisher = tokio::spawn(stream::run_state_publisher(
-        node_runner.clone(),
-        state_period,
-        measured_rx,
     ));
     // The final flush round after cancellation is only awaited if a
     // shutdown hook waits for it: the runtime awaits hooks, not plain
@@ -541,7 +527,7 @@ async fn bring_up(
         }
     });
     // Cancel the node the moment any stream task stops: a dead listener
-    // or publisher would otherwise hold the arm silently while is_ready
+    // or health publisher would otherwise hold the arm silently while is_ready
     // stays true (same supervision as the sim followers). A stop before
     // the token was cancelled is the fault, not a reaction to shutdown,
     // so raise it and exit as failed.
@@ -551,7 +537,6 @@ async fn bring_up(
         tokio::spawn(async move {
             tokio::select! {
                 _ = listener => {}
-                _ = publisher => {}
                 _ = health_publisher => {}
             }
             if token.is_cancelled() {
@@ -563,7 +548,7 @@ async fn bring_up(
     }
     let wiring = stream::StreamWiring {
         governed: governed_rx,
-        measured: measured_tx,
+        states,
         health: health_tx,
     };
 
@@ -613,16 +598,13 @@ fn enable_motors(arm: &mut ArmCan) -> std::result::Result<(), openarm_can::Enabl
     Ok(())
 }
 
+/// The launch this crate's tests share.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
     use super::*;
-    use crate::friction::DRIVEN_MODELS;
-
-    /// The model the tests' robot is.
-    const MODEL: &str = "openarm_v2";
 
     /// A launch the node accepts, one field per parameter the manifest names.
-    fn params() -> Parameters {
+    pub(crate) fn params() -> Parameters {
         Parameters {
             arm_id: 0,
             can_interface: "can0".to_string(),
@@ -641,9 +623,18 @@ mod tests {
             kp5: 10.0,
             kp6: 10.0,
             kp7: 10.0,
-            state_rate_hz: 100,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::params;
+    use super::*;
+    use crate::friction::DRIVEN_MODELS;
+
+    /// The model the tests' robot is.
+    const MODEL: &str = "openarm_v2";
 
     /// A refusal as an operator reads it: the error and its source.
     fn reading(error: NodeError) -> String {
@@ -669,7 +660,6 @@ mod tests {
     fn a_launch_with_every_parameter_set_parses() {
         let launch = parse_launch(&params()).expect("parses");
         assert_eq!(launch.cycle_period, Duration::from_millis(10));
-        assert_eq!(launch.state_period, Duration::from_millis(10));
     }
 
     /// Every arm of every model this node drives configures: the description's arm
@@ -704,13 +694,6 @@ mod tests {
                 "control_rate_hz",
                 Parameters {
                     control_rate_hz: MAX_RATE_HZ + 1,
-                    ..params()
-                },
-            ),
-            (
-                "state_rate_hz",
-                Parameters {
-                    state_rate_hz: 0,
                     ..params()
                 },
             ),

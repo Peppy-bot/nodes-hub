@@ -30,7 +30,7 @@ use control_core::time;
 use crate::drive;
 use crate::friction;
 use crate::health::Monitor;
-use crate::stream::{GovernedSetpoint, MeasuredState, StreamWiring};
+use crate::stream::{GovernedSetpoint, StreamWiring};
 use openarm_can::{ARM_DOF, ArmCan, CanErrorThrottle, ReceivePass};
 
 /// Set when the loop stops on a hard fault: is_ready answers not ready from then
@@ -126,12 +126,12 @@ async fn supervise(
     token.cancel();
 }
 
-/// The single motor-owning control loop. Each tick reads the measured state, reports
-/// it upward, and commands the motors to the latest governed setpoint (clamped) with
-/// the feedforward at that setpoint's velocity, holding the measured pose until the
-/// first governed setpoint arrives or whenever the stream is empty, and the setpoint's
-/// position once its stream goes silent. On cancellation it disables the motors and
-/// signals `signals.stopped`.
+/// The single motor-owning control loop. Each tick reads the measured state, stamped
+/// with the time of the read, and commands the motors to the latest governed setpoint
+/// (clamped) with the feedforward at that setpoint's velocity, holding the measured
+/// pose until the first governed setpoint arrives or whenever the stream is empty, and
+/// the setpoint's position once its stream goes silent, then publishes the state it
+/// read. On cancellation it disables the motors and signals `signals.stopped`.
 async fn run_control(
     arm: Arc<Mutex<ArmCan>>,
     cfg: ControlConfig,
@@ -162,13 +162,8 @@ async fn run_control(
     let _ = started.send(());
     loop {
         let (state, read) = read_state(&arm, receive);
-        let (q, qdot) = (state.positions, state.velocities);
-        wiring.measured.send_replace(Some(MeasuredState {
-            positions: q,
-            velocities: qdot,
-            torques: state.torques,
-            captured: Instant::now(),
-        }));
+        let captured = peppygen::clock::now();
+        let q = state.positions;
         let silent = monitor.observe(&state, &wiring.health);
 
         match drive::assess(
@@ -211,6 +206,7 @@ async fn run_control(
             Ok(()) => can_errors.success(CONTEXT),
             Err(e) => can_errors.failure(CONTEXT, &e),
         }
+        wiring.states.publish(&state, captured).await;
         // Biased so a cancelled token always wins over an already-due (overrun)
         // tick: on shutdown break out and disable the motors below.
         tokio::select! {
