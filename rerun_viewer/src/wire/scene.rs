@@ -8,8 +8,8 @@ use std::time::Duration;
 use control_core::asking;
 use control_core::latched_log::LatchedLog;
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppygen::consumed_services::motion_planning::{describe_arms, get_planning_scene};
-use tokio::time::MissedTickBehavior;
 
 use crate::canvas::Canvas;
 use crate::draw::scene::draw_scene;
@@ -199,11 +199,11 @@ fn parse_mesh(vertices: &[[f64; 3]], triangles: &[u32]) -> Result<ShapeKind, Str
     })
 }
 
-/// Asks the planner for its arms until it answers, then reads the scene every
-/// `poll_interval` and draws it at each read, until the node stops: a page that opens
-/// late shows the scene as it is within one read. A read in another frame than the robot
-/// frame is dropped, the first of a run logged. The changes from the scene before are
-/// logged only when there are some.
+/// Asks the planner for its arms until it answers, then reads the scene at once and at
+/// each step of `poll_interval` on the machine's clock, and draws it at each read, until
+/// the node stops: a page that opens late shows the scene as it is within one read. A
+/// read in another frame than the robot frame is dropped, the first of a run logged. The
+/// changes from the scene before are logged only when there are some.
 pub async fn follow_scene(
     runner: Arc<NodeRunner>,
     canvas: Arc<dyn Canvas>,
@@ -223,47 +223,44 @@ pub async fn follow_scene(
         return;
     };
     shared.arms.send_replace(Some(described));
-    let mut ticks = tokio::time::interval(poll_interval);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut steps = PeppyClock::wall()
+        .steps(poll_interval)
+        .expect("Config::parse refuses a poll interval of 0");
     let mut last: Option<PlanningScene> = None;
     let mut drawn = BTreeSet::new();
     let failures = LatchedLog::warn("reading the planning scene");
     loop {
-        tokio::select! {
-            biased;
-            () = token.cancelled() => return,
-            _ = ticks.tick() => {}
-        }
         let read = tokio::select! {
             biased;
             () = token.cancelled() => return,
             read = sendable(read_scene(&runner, planner, &shared)) => read,
         };
-        let scene = match read {
-            Ok(scene) => scene,
-            Err(reason) => {
-                failures.failure(reason);
-                continue;
-            }
-        };
         // A scene is drawn at its time on the instance's clock; until that clock is ready,
         // the scene waits for the next read.
-        let at = match peppygen::clock::now() {
-            Ok(at) => at,
-            Err(e) => {
-                failures.failure(format!("the instance's clock: {e}"));
-                continue;
+        let timed = read.and_then(|scene| {
+            peppygen::clock::now()
+                .map(|at| (scene, at))
+                .map_err(|e| format!("the instance's clock: {e}"))
+        });
+        match timed {
+            Ok((scene, at)) => {
+                failures.success();
+                let before = last
+                    .take()
+                    .unwrap_or_else(|| PlanningScene::empty_like(&scene));
+                // An unchanged scene gives no changes.
+                let changes = scene_changes(&before, &scene);
+                let description = shared.arms.borrow().clone().unwrap_or_default();
+                drawn = draw_scene(canvas.as_ref(), at, &scene, &changes, &description, &drawn);
+                last = Some(scene);
             }
-        };
-        failures.success();
-        let before = last
-            .take()
-            .unwrap_or_else(|| PlanningScene::empty_like(&scene));
-        // An unchanged scene gives no changes.
-        let changes = scene_changes(&before, &scene);
-        let description = shared.arms.borrow().clone().unwrap_or_default();
-        drawn = draw_scene(canvas.as_ref(), at, &scene, &changes, &description, &drawn);
-        last = Some(scene);
+            Err(reason) => failures.failure(reason),
+        }
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            _ = steps.next_step() => {}
+        }
     }
 }
 
