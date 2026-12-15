@@ -6,7 +6,7 @@
     description: [
       "A camera with no hardware, in Rust: it replays a bundled video file as the video_stream of rgb_camera and acknowledges every camera control. It opens no device, so it runs on any machine.",
       "Each picture names in its header's frame the camera's frame, read once at its start: with the sensor_mounts link bound to the robot that carries the camera, whose robot_identity implementer serves it, the frame that sensor_mounts' describe_sensors gives for the name the camera runs under; with the link vacant, for a camera that no robot carries, that name, a frame no robot's tree holds.",
-      "Use it to bring a consumer up without a camera or a simulation. It is not a simulation: the footage has no relationship to the pose of any robot. The controls echo the value they get and check nothing, so do not use it to test control semantics. uvc_camera_python_mock is the same node in Python.",
+      "Use it to bring a consumer up without a camera or a simulation. It is not a simulation: the footage has no relationship to the pose of any robot. It has no device to set: its gain, brightness and contrast, and its exposure and white balance in manual mode, answer the value of the request, and auto mode answers -1. It refuses a mode other than auto and manual, a value in auto mode, and manual mode with no value. Test what a device does with a value on uvc_camera_linux. uvc_camera_python_mock is the same node in Python.",
     ],
     implements: [
       { name: "rgb_camera", tag: "v1", link_id: "camera" },

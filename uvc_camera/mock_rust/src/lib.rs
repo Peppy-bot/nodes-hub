@@ -2,6 +2,7 @@
 //! rgb_camera, each picture naming the frame that sensor_mounts gives for the name the
 //! camera runs under, and acknowledges every camera control.
 
+use camera_core::controls::{AutoManualSetting, ControlFailure, VALUE_UNAVAILABLE};
 use camera_core::sensor_mounts::{
     CAMERA, DESCRIBE_SENSORS_TIMEOUT, DescribedSensors, SensorMountsError, read_sensor,
 };
@@ -483,15 +484,28 @@ fn decode_frames(
     }
 }
 
+/// What the mock answers for a control that runs at `setting`: the setpoint of
+/// manual mode, and -1 ([`VALUE_UNAVAILABLE`]) in auto mode, where a mock has no
+/// value to report.
+fn answer_of(setting: AutoManualSetting) -> i32 {
+    match setting {
+        AutoManualSetting::Auto => VALUE_UNAVAILABLE,
+        AutoManualSetting::Manual(setpoint) => setpoint,
+    }
+}
+
 /// Answer the five camera control services the `rgb_camera` contract requires.
 ///
-/// The mock has no hardware to adjust, so each one acknowledges the request and
-/// echoes the value back. Leaving them unanswered would hang any caller until
-/// its timeout, and a stack developed against the mock would only discover the
-/// gap when swapped onto real hardware.
+/// The mock has no hardware to adjust, so each one acknowledges the request:
+/// gain, brightness and contrast answer the value of the request, and exposure
+/// and white balance answer [`answer_of`] the setting it asks for. A mode other
+/// than "auto" and "manual", and a setpoint the mode does not take, get an error
+/// reply with `rejected`.
 fn spawn_control_acks(node_runner: &Arc<peppygen::NodeRunner>) {
     macro_rules! spawn_ack {
-        ($service:ident, $request_field:ident) => {{
+        ($service:ident, $answer:expr) => {{
+            let answer: fn(&$service::RequestData) -> std::result::Result<i32, ControlFailure> =
+                $answer;
             let runner = Arc::clone(node_runner);
             let cancel_token = node_runner.cancellation_token().clone();
             tokio::spawn(async move {
@@ -499,7 +513,11 @@ fn spawn_control_acks(node_runner: &Arc<peppygen::NodeRunner>) {
                     let result = tokio::select! {
                         _ = cancel_token.cancelled() => break,
                         result = $service::handle_requests(&runner, |request| {
-                            Ok($service::Response::new(request.data.$request_field))
+                            answer(&request.data)
+                                .map($service::Response::new)
+                                .map_err(|failure| {
+                                    camera_core::control_failure!($service, failure)
+                                })
                         }) => result,
                     };
                     log_service_stop(stringify!($service), result);
@@ -511,11 +529,15 @@ fn spawn_control_acks(node_runner: &Arc<peppygen::NodeRunner>) {
         }};
     }
 
-    spawn_ack!(set_exposure, value);
-    spawn_ack!(set_white_balance, temperature);
-    spawn_ack!(set_gain, value);
-    spawn_ack!(set_brightness, value);
-    spawn_ack!(set_contrast, value);
+    spawn_ack!(set_exposure, |data| {
+        AutoManualSetting::of_request(&data.mode, data.value, "value").map(answer_of)
+    });
+    spawn_ack!(set_white_balance, |data| {
+        AutoManualSetting::of_request(&data.mode, data.temperature, "temperature").map(answer_of)
+    });
+    spawn_ack!(set_gain, |data| Ok(data.value));
+    spawn_ack!(set_brightness, |data| Ok(data.value));
+    spawn_ack!(set_contrast, |data| Ok(data.value));
 }
 
 async fn listen_for_video_stream_info_requests(

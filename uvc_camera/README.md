@@ -12,13 +12,14 @@ than a specific node.
 | `mock_rust/` | `uvc_camera_rust_mock` | Plays a bundled video file. For developing consumers without hardware. |
 | `mock_python/` | `uvc_camera_python_mock` | Same, in Python. |
 
-The mocks answer every contract service, so a consumer can exercise the whole
-surface without hanging on a missing responder. peppy enforces that an
-implementation covers every member of the contract it claims, so the services
-are declared either way; answering them is not optional extra. They acknowledge
-rather than emulate, though: the mocks echo whatever value they are given, where
-the real node validates the mode string and reports `-1` for an automatic
-setting. Do not use them to test control semantics.
+The mocks serve every service of the contract, so a consumer can call each one.
+They have no device to set. `set_gain`, `set_brightness` and `set_contrast`, and
+`set_exposure` and `set_white_balance` in mode `manual`, answer the value of the
+request; `uvc_camera_linux` answers the value the driver kept. Mode `auto`
+answers `-1`, as on `uvc_camera_linux`. The mocks also refuse the same requests:
+a mode other than `auto` and `manual`, a setpoint (`value` or `temperature`) in
+mode `auto`, and none in mode `manual`. Test what a device does with a value on
+`uvc_camera_linux`.
 
 **These mocks are not the simulation path.** They replay a canned video with no
 relationship to any robot's pose, which makes them useful for bringing up a
@@ -57,12 +58,12 @@ The `rgb_camera:v1` members sit under `link_id: "camera"`, and the
   each gives an error reply of the kind `rejected` that says why.
 
 A control service answers the value the driver kept, or `-1` for an automatic
-mode. A control that gives no value gets an error reply with a failure kind and
-the reason:
+mode and for a control the driver gives no reading of. A write the driver
+refuses gets an error reply with a failure kind and the reason:
 
 | Failure kind | Cause |
 |---|---|
-| `rejected` | A mode other than `auto` and `manual`, or a control or value the device does not offer (`EINVAL`, `ERANGE`). |
+| `rejected` | A mode other than `auto` and `manual`; a setpoint (`value` or `temperature`) in mode `auto`, or none in mode `manual`; or a control or value the device does not offer (`EINVAL`, `ERANGE`). |
 | `precondition_failed` | The control takes no write now: it is read-only, inactive in the current mode, or held by another application (`EACCES`, `EBUSY`). |
 | `resource_unavailable` | The device is gone (`ENODEV`). |
 | `attempt_failed` | Any other refusal of the driver. |

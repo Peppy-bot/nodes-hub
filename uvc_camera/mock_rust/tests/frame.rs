@@ -1,10 +1,14 @@
 //! Integration tests over the generated harness: the node in-process, replaying its
-//! bundled video, with its sensor_mounts link bound to the generated mock or vacant, and its
-//! pictures read the way a consumer reads them.
+//! bundled video, with its sensor_mounts link bound to the generated mock or vacant, its
+//! pictures read and its controls called the way a consumer does.
 
 use std::time::Duration;
 
+use camera_core_testing::assert_refuses;
 use peppygen::Parameters;
+use peppygen::fixtures::exposed_services::camera::{
+    set_brightness, set_contrast, set_exposure, set_gain, set_white_balance,
+};
 use peppygen::fixtures::harness::{Config, Harness};
 use peppygen::mock::deps::sensor_mounts::describe_sensors::ResponseData;
 use peppygen::parameters::video::{Video, VideoResolution};
@@ -44,6 +48,14 @@ fn config(instance_id: &str) -> Config {
         parameters: Some(parameters()),
         instance_id: Some(instance_id.to_owned()),
         ..Config::default()
+    }
+}
+
+/// The camera [`CAMERA`] of no robot: its sensor_mounts link is vacant.
+fn unmounted() -> Config {
+    Config {
+        sensor_mounts_vacant: true,
+        ..config(CAMERA)
     }
 }
 
@@ -119,11 +131,8 @@ async fn every_picture_names_the_frame_sensor_mounts_gives_the_camera() -> peppy
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_its_sensor_mounts_link_vacant_every_picture_names_the_cameras_name()
 -> peppygen::Result<()> {
-    let config = Config {
-        sensor_mounts_vacant: true,
-        ..config(CAMERA)
-    };
-    let (mut harness, mocks) = Harness::start_with(config, uvc_camera_rust_mock::setup).await?;
+    let (mut harness, mocks) =
+        Harness::start_with(unmounted(), uvc_camera_rust_mock::setup).await?;
     assert!(
         mocks.deps.sensor_mounts.is_none(),
         "a vacant boot starts no sensor_mounts mock"
@@ -165,4 +174,86 @@ async fn a_camera_sensor_mounts_does_not_list_fails_its_start() -> peppygen::Res
         "{refusal}"
     );
     Ok(())
+}
+
+/// A request of `set_exposure`.
+fn exposure(mode: &str, value: Option<i32>) -> set_exposure::RequestData {
+    set_exposure::RequestData {
+        mode: mode.to_owned(),
+        value,
+    }
+}
+
+/// A request of `set_white_balance`.
+fn white_balance(mode: &str, temperature: Option<i32>) -> set_white_balance::RequestData {
+    set_white_balance::RequestData {
+        mode: mode.to_owned(),
+        temperature,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_control_answers_the_value_of_its_request_and_minus_one_in_auto_mode()
+-> peppygen::Result<()> {
+    let (harness, _mocks) = Harness::start_with(unmounted(), uvc_camera_rust_mock::setup).await?;
+
+    macro_rules! answer {
+        ($service:ident, $request:expr) => {
+            $service::poll(&harness, &$request, TIMEOUT).await?
+        };
+    }
+    let manual = answer!(set_exposure, exposure("manual", Some(250)));
+    assert_eq!(manual.current_value, 250);
+    let auto = answer!(set_exposure, exposure("auto", None));
+    assert_eq!(auto.current_value, -1);
+    let manual = answer!(set_white_balance, white_balance("manual", Some(4600)));
+    assert_eq!(manual.current_temperature, 4600);
+    let auto = answer!(set_white_balance, white_balance("auto", None));
+    assert_eq!(auto.current_temperature, -1);
+
+    let gain = answer!(set_gain, set_gain::RequestData { value: 12 });
+    assert_eq!(gain.current_value, 12);
+    let brightness = answer!(set_brightness, set_brightness::RequestData { value: -64 });
+    assert_eq!(brightness.current_value, -64);
+    let contrast = answer!(set_contrast, set_contrast::RequestData { value: 40 });
+    assert_eq!(contrast.current_value, 40);
+    harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_mode_or_setpoint_is_rejected_with_what_to_send() -> peppygen::Result<()> {
+    let (harness, _mocks) = Harness::start_with(unmounted(), uvc_camera_rust_mock::setup).await?;
+
+    assert_refuses!(
+        harness: harness,
+        timeout: TIMEOUT,
+        message: "auto mode takes no `value`: leave it out",
+        set_exposure => exposure("auto", Some(0)),
+    );
+    assert_refuses!(
+        harness: harness,
+        timeout: TIMEOUT,
+        message: "manual mode requires `value`",
+        set_exposure => exposure("manual", None),
+    );
+    assert_refuses!(
+        harness: harness,
+        timeout: TIMEOUT,
+        message: "auto mode takes no `temperature`: leave it out",
+        set_white_balance => white_balance("auto", Some(4600)),
+    );
+    assert_refuses!(
+        harness: harness,
+        timeout: TIMEOUT,
+        message: "manual mode requires `temperature`",
+        set_white_balance => white_balance("manual", None),
+    );
+    assert_refuses!(
+        harness: harness,
+        timeout: TIMEOUT,
+        message: "`mode` must be \"auto\" or \"manual\", got \"Auto\"",
+        set_exposure => exposure("Auto", None),
+        set_white_balance => white_balance("Auto", None),
+    );
+    harness.shutdown().await
 }

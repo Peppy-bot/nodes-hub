@@ -6,11 +6,11 @@ use peppygen::exposed_services::camera::{
 };
 use std::sync::Arc;
 
-use camera_core::controls::ControlFailure;
+use camera_core::controls::{AutoManualSetting, ControlFailure};
 use camera_core::encoding::ColorEncoding;
 use control_core::serving;
 
-use crate::camera::controls::{CameraControlRequest, ControlResult, parse_mode};
+use crate::camera::controls::{CameraControlRequest, ControlResult};
 use crate::camera::v4l_device::{ControlHandle, StreamDescription};
 
 /// Listen for and handle video stream info service requests.
@@ -78,22 +78,16 @@ macro_rules! listen_for_control_requests {
 }
 
 listen_for_control_requests!(listen_for_set_exposure_requests, set_exposure, |data| {
-    let mode = parse_mode(&data.mode, "exposure").map_err(ControlFailure::rejected)?;
-    Ok(CameraControlRequest::SetExposure {
-        mode,
-        value: data.value,
-    })
+    AutoManualSetting::of_request(&data.mode, data.value, "value")
+        .map(CameraControlRequest::SetExposure)
 });
 
 listen_for_control_requests!(
     listen_for_set_white_balance_requests,
     set_white_balance,
     |data| {
-        let mode = parse_mode(&data.mode, "white balance").map_err(ControlFailure::rejected)?;
-        Ok(CameraControlRequest::SetWhiteBalance {
-            mode,
-            temperature: data.temperature,
-        })
+        AutoManualSetting::of_request(&data.mode, data.temperature, "temperature")
+            .map(CameraControlRequest::SetWhiteBalance)
     }
 );
 

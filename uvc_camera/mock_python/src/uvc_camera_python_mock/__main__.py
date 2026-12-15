@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 
+from camera_core_py.controls import VALUE_UNAVAILABLE, SettingError, setpoint_of_request
 from camera_core_py.sensor_mounts import CAMERA, DESCRIBE_SENSORS_TIMEOUT_S, read_sensor
 from peppygen import NodeBuilder, NodeRunner, clock
 from peppygen.consumed_services.sensor_mounts import describe_sensors
@@ -293,32 +294,55 @@ async def run_video_loop(node_runner: NodeRunner, frame_queue: queue.Queue, publ
             last_print_time = time.monotonic()
 
 
-# The five camera control services of the rgb_camera contract, paired with the
-# request field each one echoes back. The mock has no hardware to adjust, so it
-# acknowledges and returns the requested value; leaving them unanswered would
-# hang any caller until its timeout, and a stack developed against the mock
-# would only discover the gap when swapped onto real hardware.
+def auto_manual_answer(mode: str, setpoint: int | None, field: str) -> int:
+    """What the mock answers a request of exposure or white balance: the
+    setpoint of manual mode, and -1 in auto mode, where a mock has no value to
+    report."""
+    asked = setpoint_of_request(mode, setpoint, field)
+    return VALUE_UNAVAILABLE if asked is None else asked
+
+
+# The five camera control services of the rgb_camera contract, each with the
+# answer it gives a request's data and the response field that carries it. The
+# mock has no hardware to adjust, so it acknowledges: gain, brightness and
+# contrast answer the value of the request, and exposure and white balance
+# answer as auto_manual_answer says.
 CONTROL_SERVICES = (
-    (set_exposure, "value", "current_value"),
-    (set_white_balance, "temperature", "current_temperature"),
-    (set_gain, "value", "current_value"),
-    (set_brightness, "value", "current_value"),
-    (set_contrast, "value", "current_value"),
+    (
+        set_exposure,
+        lambda data: auto_manual_answer(data.mode, data.value, "value"),
+        "current_value",
+    ),
+    (
+        set_white_balance,
+        lambda data: auto_manual_answer(data.mode, data.temperature, "temperature"),
+        "current_temperature",
+    ),
+    (set_gain, lambda data: data.value, "current_value"),
+    (set_brightness, lambda data: data.value, "current_value"),
+    (set_contrast, lambda data: data.value, "current_value"),
 )
 
 
 def control_ack_tasks(node_runner: NodeRunner) -> list[asyncio.Task]:
     return [
-        asyncio.create_task(
-            listen_for_control_acks(node_runner, service, request_field, response_field)
-        )
-        for service, request_field, response_field in CONTROL_SERVICES
+        asyncio.create_task(listen_for_control_acks(node_runner, service, answer, response_field))
+        for service, answer, response_field in CONTROL_SERVICES
     ]
 
 
-async def listen_for_control_acks(
-    node_runner: NodeRunner, service, request_field: str, response_field: str
-):
+def control_response(service, answer, response_field: str, request):
+    """The response of `service` to `request`: the value `answer` gives its
+    data in `response_field`. A SettingError of `answer` is an error reply with
+    `rejected`."""
+    try:
+        value = answer(request.data)
+    except SettingError as refusal:
+        raise service.Failure(service.FailureKind.REJECTED, str(refusal)) from refusal
+    return service.Response(**{response_field: value})
+
+
+async def listen_for_control_acks(node_runner: NodeRunner, service, answer, response_field: str):
     name = service.__name__.rsplit(".", 1)[-1]
     token = node_runner.cancellation_token()
     while not token.is_cancelled():
@@ -326,9 +350,7 @@ async def listen_for_control_acks(
             await wait_unless_cancelled(
                 service.handle_requests(
                     node_runner,
-                    lambda request: service.Response(
-                        **{response_field: getattr(request.data, request_field)}
-                    ),
+                    lambda request: control_response(service, answer, response_field, request),
                 ),
                 token,
             )

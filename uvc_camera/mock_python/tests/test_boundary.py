@@ -13,7 +13,11 @@ import re
 
 import pytest
 from peppygen.fixtures import harness
-from peppygen.fixtures.exposed_services.camera import set_exposure, video_stream_info
+from peppygen.fixtures.exposed_services.camera import (
+    set_exposure,
+    set_white_balance,
+    video_stream_info,
+)
 from peppygen.mock.deps.sensor_mounts import DescribeSensorsResponseData
 
 from camera_core_py.sensor_mounts import SensorMountsError
@@ -164,6 +168,50 @@ async def test_set_exposure_acks_and_echoes_requested_value():
                 SERVICE_TIMEOUT,
             )
             assert response.current_value == requested
+    finally:
+        await h.shutdown()
+
+
+async def test_white_balance_answers_its_temperature_and_refuses_manual_mode_without_one():
+    """In manual mode the mock answers the temperature of the request, and a
+    request that gives none gets an error reply with rejected that names the
+    field."""
+    h = await mounted_camera()
+    try:
+        response = await set_white_balance.poll(
+            h,
+            set_white_balance.RequestData(mode="manual", temperature=4600),
+            SERVICE_TIMEOUT,
+        )
+        assert response.current_temperature == 4600
+        with pytest.raises(set_white_balance.Failure) as refused:
+            await set_white_balance.poll(
+                h,
+                set_white_balance.RequestData(mode="manual", temperature=None),
+                SERVICE_TIMEOUT,
+            )
+        assert refused.value.kind == set_white_balance.FailureKind.REJECTED
+        assert refused.value.message == "manual mode requires `temperature`"
+    finally:
+        await h.shutdown()
+
+
+async def test_auto_exposure_answers_minus_one_and_refuses_a_value():
+    """In auto mode the mock has no exposure to report, so it answers -1, and
+    a request that gives a value in auto mode gets an error reply with
+    rejected that names the field."""
+    h = await mounted_camera()
+    try:
+        response = await set_exposure.poll(
+            h, set_exposure.RequestData(mode="auto", value=None), SERVICE_TIMEOUT
+        )
+        assert response.current_value == -1
+        with pytest.raises(set_exposure.Failure) as refused:
+            await set_exposure.poll(
+                h, set_exposure.RequestData(mode="auto", value=0), SERVICE_TIMEOUT
+            )
+        assert refused.value.kind == set_exposure.FailureKind.REJECTED
+        assert refused.value.message == "auto mode takes no `value`: leave it out"
     finally:
         await h.shutdown()
 

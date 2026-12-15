@@ -89,7 +89,7 @@ async fn record_video(node_runner: Arc<NodeRunner>) {
     let fps = camera_info.frames_per_second;
     let mut all_frames: Vec<Vec<u8>> = Vec::new();
 
-    // set_exposure: test manual/200, restore to auto/0.
+    // set_exposure: test manual/200, restore to auto.
     // Each control registers its restore as a shutdown hook before mutating
     // it: a stop landing mid-test drops this task before the inline restore
     // runs, and only hooks are awaited by the runtime. Registration order
@@ -105,7 +105,7 @@ async fn record_video(node_runner: Arc<NodeRunner>) {
         Duration::from_secs(5),
         camera_set_exposure::Request {
             mode: "manual".to_string(),
-            value: 200,
+            value: Some(200),
         },
     )
     .await;
@@ -118,7 +118,7 @@ async fn record_video(node_runner: Arc<NodeRunner>) {
         exposure_needs_restore.store(false, Ordering::SeqCst);
     }
 
-    // set_white_balance: test manual/6500K, restore to auto/0
+    // set_white_balance: test manual/6500K, restore to auto
     println!("Testing set_white_balance...");
     let white_balance_needs_restore = register_restore_hook(&node_runner, |runner| async move {
         restore_white_balance(&runner, HOOK_RESTORE_TIMEOUT).await;
@@ -129,7 +129,7 @@ async fn record_video(node_runner: Arc<NodeRunner>) {
         Duration::from_secs(5),
         camera_set_white_balance::Request {
             mode: "manual".to_string(),
-            temperature: 6500,
+            temperature: Some(6500),
         },
     )
     .await;
@@ -283,7 +283,7 @@ async fn restore_exposure(node_runner: &NodeRunner, timeout: Duration) -> bool {
         timeout,
         camera_set_exposure::Request {
             mode: "auto".to_string(),
-            value: 0,
+            value: None,
         },
     )
     .await
@@ -297,7 +297,7 @@ async fn restore_white_balance(node_runner: &NodeRunner, timeout: Duration) -> b
         timeout,
         camera_set_white_balance::Request {
             mode: "auto".to_string(),
-            temperature: 0,
+            temperature: None,
         },
     )
     .await
