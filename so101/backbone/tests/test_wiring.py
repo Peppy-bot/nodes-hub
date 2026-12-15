@@ -205,10 +205,13 @@ class BaseTree:
     is refused with unknown_frame, and a time the base holds no stamp of with
     extrapolation. The answer's timestamp is that of the target frame's
     place, None for one that holds at every time. An empty `base_at` is a robot
-    on no base: its robot frame alone, which holds at every time."""
+    on no base: its robot frame alone, which holds at every time. Each lookup
+    waits for `answers`, which a test clears to hold them."""
 
     def __init__(self, base_at=None):
         self.base_at = dict(base_at or {})
+        self.answers = asyncio.Event()
+        self.answers.set()
 
     def _resolved(self, timestamp: float | None) -> float | None:
         if timestamp is not None or not self.base_at:
@@ -257,6 +260,7 @@ async def serve_tree(h, tree: BaseTree) -> None:
             request, responder = await lookups.next_request(TIMEOUT_S)
         except TimeoutError:
             continue
+        await tree.answers.wait()
         try:
             answer = tree.answer(request)
         except lookup_transform.Failure as failure:
@@ -1916,6 +1920,23 @@ async def asked_to_place(h, frame) -> None:
     while not any(r.source_frame == frame for r in lookups.captured()):
         assert time.monotonic() < deadline, f"the node did not ask to place {frame}"
         await asyncio.sleep(0.01)
+
+
+async def test_a_lookup_in_flight_is_waited_for_however_much_simulated_time_passes():
+    tree = BaseTree()
+    async with (
+        started(at_the_launchers_rate(), tree, clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        tree.answers.clear()
+        check = asyncio.create_task(
+            check_arm_move_fx.poll(h, plan_check_of_measured_pose(), TIMEOUT_S)
+        )
+        await asked_to_place(h, ROBOT_FRAME)
+        await simulation.tick(60 * TICKS_PER_S)
+        await simulation.report()
+        tree.answers.set()
+        assert (await check).reachable
 
 
 async def test_a_pose_setpoint_is_placed_by_its_frame_and_one_the_tree_cannot_place_is_dropped():
