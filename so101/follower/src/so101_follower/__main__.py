@@ -76,10 +76,6 @@ async def end_on_refusal(refused: asyncio.Future) -> None:
     raise await refused
 
 
-def _now_s() -> float:
-    return peppygen.clock.now_ns() / 1e9
-
-
 def _captured_timestamp_s(captured_monotonic: float) -> float:
     """The wire stamp naming when the bus read happened, not when this tick
     published it."""
@@ -124,7 +120,7 @@ async def _consume_setpoints(
     carries motor conditions only."""
     subscription = await topic_module.subscribe(node_runner)
     await runtime.consume_gated(
-        subscription, token, label, _now_s, WIRE_AGE_LIMIT_S, parse_and_submit,
+        subscription, token, label, peppygen.clock.now, WIRE_AGE_LIMIT_S, parse_and_submit,
     )
 
 
@@ -140,7 +136,7 @@ class _AlertBus:
         try:
             await self._publisher.publish(
                 alerts_topic.build_message(
-                    _now_s(),
+                    peppygen.clock.now(),
                     [
                         alerts_topic.MessageActiveItem(
                             source=alert.source,
