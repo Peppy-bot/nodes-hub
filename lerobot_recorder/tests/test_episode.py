@@ -583,12 +583,12 @@ def test_contain_episode_failure_fails_the_goal(tmp_path):
 
 
 def test_tick_report_prints_only_overruns(capsys):
-    report = episode._TickReport(0.01)
-    report.record(0.0, sample_s=0.001, append_s=0.002)
+    report = episode._TickReport()
+    report.record(0.0, sample_s=0.001, append_s=0.040, overran=False)
     report.flush()
     assert capsys.readouterr().out == ""
-    report.record(0.0, sample_s=0.020, append_s=0.005)
-    report.record(0.1, sample_s=0.001, append_s=0.030)
+    report.record(0.0, sample_s=0.020, append_s=0.005, overran=True)
+    report.record(0.1, sample_s=0.001, append_s=0.030, overran=True)
     report.flush()
     out = capsys.readouterr().out
     assert "2 tick overrun(s)" in out
@@ -690,12 +690,21 @@ def test_a_shutdown_saves_the_episode_and_ends_the_goal_cancelled(tmp_path):
 TICKED_PERIOD_S = 0.01
 
 
-def record_on_ticks(tmp_path, spans_s) -> FakeCtx:
+def record_on_ticks(
+    tmp_path, spans_s, fps=round(1 / TICKED_PERIOD_S), append=lambda _clock: None
+) -> FakeCtx:
     """A recording on a simulated clock ticked by each of `spans_s`, each
     tick once the recorder waits on the clock, then cancelled at the wait
-    that follows: the goal context it ended."""
-    sink = FakeSink(fps=round(1 / TICKED_PERIOD_S))
+    that follows: the goal context it ended. `append` runs on the clock as
+    each frame is written."""
     clock = TickedClock(time.time_ns())
+
+    class TickedSink(FakeSink):
+        def add_frame(self, row, task) -> None:
+            append(clock)
+            super().add_frame(row, task)
+
+    sink = TickedSink(fps=fps)
     recorder = recorder_on_a_still_clock(tmp_path, sink, clock)
     ctx = FakeCtx()
 
@@ -741,6 +750,23 @@ def test_a_recording_behind_its_grid_takes_the_frames_it_owes_back_to_back(tmp_p
     ctx = record_on_ticks(tmp_path, [3 * TICKED_PERIOD_S])
     assert [frames for frames, _free in ctx.feedbacks] == [1, 2, 3, 4]
     assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, 4, 0)
+
+
+def test_a_frame_that_ends_before_the_next_is_due_is_no_overrun(tmp_path, capsys):
+    """At a frame each microsecond, a frame costs the machine more than its
+    period. On a simulated clock that stands meanwhile it ends before the
+    next one is due: nothing is logged."""
+    record_on_ticks(tmp_path, [], fps=1_000_000)
+    assert "overrun" not in capsys.readouterr().out
+
+
+def test_a_frame_that_ends_past_the_next_frames_time_is_an_overrun(tmp_path, capsys):
+    """The first frame's writing takes a period and a half of simulated
+    time, so it ends past the time of the second, whatever it cost the
+    machine; the second, taken at once, ends before the third is due."""
+    spans_s = iter([1.5 * TICKED_PERIOD_S])
+    record_on_ticks(tmp_path, [], append=lambda clock: clock.pass_time(next(spans_s, 0.0)))
+    assert "1 tick overrun(s)" in capsys.readouterr().out
 
 
 def test_a_cancel_before_any_frame_fails_the_goal_with_nothing_saved(tmp_path):

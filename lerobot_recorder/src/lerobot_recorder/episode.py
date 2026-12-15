@@ -130,22 +130,21 @@ async def _end_goal(end, *args) -> None:
 
 class _TickReport:
     """Per-second aggregate of frame-loop overruns, printed only when a tick
-    exceeded the frame period; healthy episodes log nothing. `sample` is the
+    overran: it ended past the time of the next frame. Healthy episodes log
+    nothing. What a tick cost is in the machine's seconds: `sample` is the
     on-loop cache read, `append` the off-loop decode and dataset write."""
 
-    def __init__(self, period_s: float):
-        self._period_s = period_s
+    def __init__(self):
         self._window_started: float | None = None
         self._overruns = 0
         self._worst = (0.0, 0.0, 0.0)
 
-    def record(self, now_s: float, sample_s: float, append_s: float) -> None:
+    def record(self, now_s: float, sample_s: float, append_s: float, overran: bool) -> None:
         if self._window_started is None:
             self._window_started = now_s
-        total = sample_s + append_s
-        if total > self._period_s:
+        if overran:
             self._overruns += 1
-            self._worst = max(self._worst, (total, sample_s, append_s))
+            self._worst = max(self._worst, (sample_s + append_s, sample_s, append_s))
         if now_s - self._window_started >= 1.0:
             self.flush()
             self._window_started = now_s
@@ -156,7 +155,7 @@ class _TickReport:
             log(
                 f"{self._overruns} tick overrun(s): worst "
                 f"{total * 1000:.0f} ms (sample {sample_s * 1000:.0f} ms, "
-                f"append {append_s * 1000:.0f} ms) against {self._period_s * 1000:.0f} ms"
+                f"append {append_s * 1000:.0f} ms)"
             )
         self._overruns = 0
         self._worst = (0.0, 0.0, 0.0)
@@ -581,7 +580,7 @@ class Recorder:
         # Due immediately: the first frame both seeds disk_free and checks the
         # floor, so a disk that filled since goal-accept trips at frame one.
         next_disk_check = loop.time()
-        report = _TickReport(period)
+        report = _TickReport()
         cancel = asyncio.ensure_future(ctx.cancel_signal())
         shutdown = asyncio.ensure_future(token.cancelled())
         # Why the episode ends: the cause of a cancel, or the recorder's own
@@ -636,7 +635,12 @@ class Recorder:
                 frames += 1
                 deadline += period
                 now = loop.time()
-                report.record(now, sample_s=sampled - tick_started, append_s=now - sampled)
+                report.record(
+                    now,
+                    sample_s=sampled - tick_started,
+                    append_s=now - sampled,
+                    overran=self._clock.monotonic() > deadline,
+                )
                 # The slow field rides the per-frame feedback once per
                 # DISK_CHECK_PERIOD_S and repeats in between.
                 fresh_measurement = now >= next_disk_check

@@ -133,9 +133,13 @@ class TickedClock:
         """Wait until a wait on the clock waits for a tick."""
         await self._waiting.wait()
 
+    def pass_time(self, span_s: float) -> None:
+        """Move the reading on by `span_s` while no wait waits for a tick."""
+        self._monotonic_s += span_s
+
     async def tick(self, span_s: float) -> None:
         """Once a wait waits for a tick, move the reading on by `span_s`."""
         await self.waiting()
         self._waiting.clear()
-        self._monotonic_s += span_s
+        self.pass_time(span_s)
         self._tick.set_result(None)
