@@ -4,7 +4,8 @@
 //! depth read in an arm link's shadow leaves its cube as it was, depth read inside the
 //! link's padding frees its cube, and depth read in front of the link marks its cube; depth
 //! read nearer than padding_offset_m short of the least depth the camera reports, or
-//! nearer than 1 cm, marks nothing; a planner that reads no camera waits on nothing.
+//! nearer than 1 cm, marks nothing; a planner that reads no camera waits on nothing; the
+//! map goes out on the machine's clock while a simulation's clock stands still.
 
 mod common;
 
@@ -14,12 +15,14 @@ use chain_kinematics::nalgebra::{Point3, Vector3};
 use common::{
     ARM_DOF, DEPTH_UNIT, FOCAL_PX, HEIGHT, LEFT, OPENARM_V2, RENDERED_DEPTHS_M, Seen, TIMEOUT,
     WIDTH, arms, at_ms, left_ready, looking_at, next_map_where, over_the_table, parameters,
-    publish_arms, render_seen, right_ready, robot_frame, start_with_camera,
+    publish_arms, render_seen, right_ready, robot_frame, start, start_with_camera,
     start_with_camera_reporting, start_without_camera, table_across, take_frame,
-    under_a_seen_table, under_the_table,
+    under_a_seen_table, under_the_table, vacant_camera_rig,
 };
+use peppygen::Parameters;
 use peppygen::fixtures::exposed_services::motion_planning::clear_occupancy_map;
-use peppygen::fixtures::harness::{Harness, Mocks};
+use peppygen::fixtures::harness::{Config, Harness, Mocks};
+use peppylib::testing::HarnessClock;
 
 /// The left arm's upper arm, the link the camera of
 /// `depth_behind_an_arm_link_is_ignored_inside_its_padding_cut_out_and_in_front_marked`
@@ -104,6 +107,27 @@ async fn before_a_frame_each_message_says_why_the_map_waits() -> peppygen::Resul
     assert!(!message.waiting.is_empty(), "the map says why it waits");
     assert!(message.centers.is_empty(), "{:?}", message.centers);
     assert_eq!(message.voxel_size_m, 0.02);
+    harness.shutdown().await
+}
+
+// The map goes out on the machine's clock: at once, and again one occupancy_map_rate_hz
+// period of wall time later, while the simulation's clock stands at its first tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_map_goes_out_on_wall_time_while_the_simulation_clock_stands_still()
+-> peppygen::Result<()> {
+    let (mut harness, _mocks) = start(Config {
+        parameters: Some(Parameters {
+            occupancy_map_rate_hz: 10.0,
+            ..parameters()
+        }),
+        clock: HarnessClock::Consumer,
+        ..vacant_camera_rig()
+    })
+    .await?;
+    harness.clock.tick(1_000_000_000_000).await?;
+    for _ in 0..2 {
+        next_map_where(&mut harness, |_| true).await;
+    }
     harness.shutdown().await
 }
 

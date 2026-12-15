@@ -43,6 +43,7 @@ use peppygen::consumed_topics::camera::depth_stream;
 use peppygen::consumed_topics::limb_state::limb_states;
 use peppygen::consumed_topics::transforms::transforms;
 // Named apart from the occupancy_map crate, which holds the map itself.
+use peppygen::clock::PeppyClock;
 use peppygen::emitted_topics::motion_planning::occupancy_map as occupancy_map_topic;
 use peppygen::exposed_actions::motion_planning::plan_cartesian_path;
 use peppygen::exposed_actions::motion_planning::plan_joint_path::{
@@ -57,7 +58,6 @@ use peppygen::{NodeRunner, Parameters, ProducerRef, Result};
 use peppylib::TopicPublisher;
 use robot_description::{ArmId, OnShape, PerArm, RobotDescription, on_shape};
 use tokio::sync::watch;
-use tokio::time::MissedTickBehavior;
 use tracing::{error, info};
 
 use crate::config::{Config, MeshFilterParameters};
@@ -2135,10 +2135,10 @@ fn map_snapshot(map: &Map, camera_linked: bool) -> MapSnapshot {
     }
 }
 
-/// Publishes the map on occupancy_map once every `map_interval` of the config, as it
-/// stands, in the robot frame at the time of the robot frame's newest place in the robot's
-/// tree, until the node stops. A read waits on a frame's intake, which holds the map, in
-/// place on its thread.
+/// Publishes the map on occupancy_map at once and then at each step of `map_interval` of
+/// the config on the machine's clock, as it stands, in the robot frame at the time of the
+/// robot frame's newest place in the robot's tree, until the node stops. A read waits on a
+/// frame's intake, which holds the map, in place on its thread.
 async fn publish_map<const N: usize, const D: usize, const K: usize>(
     runner: Arc<NodeRunner>,
     node: Arc<Node<N, D, K>>,
@@ -2151,21 +2151,22 @@ async fn publish_map<const N: usize, const D: usize, const K: usize>(
         }
     };
     let token = runner.cancellation_token().clone();
-    let mut ticks = tokio::time::interval(node.config.map_interval);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut steps = PeppyClock::wall()
+        .steps(node.config.map_interval)
+        .expect("Config::parse refuses a map interval of 0");
     let failures = LatchedLog::warn("occupancy_map");
     loop {
-        tokio::select! {
-            biased;
-            () = token.cancelled() => return,
-            _ = ticks.tick() => {}
-        }
         let timestamp = node.robot_frame_timestamp().await;
         let snapshot =
             tokio::task::block_in_place(|| map_snapshot(&lock(&node.map), node.camera_linked));
         match publish_snapshot(&publisher, node.frame.to_string(), timestamp, snapshot).await {
             Ok(()) => failures.success(),
             Err(reason) => failures.failure(reason),
+        }
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            _ = steps.next_step() => {}
         }
     }
 }

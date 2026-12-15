@@ -186,9 +186,10 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   no depth model, or a `min_depth_m` below 0 or at or past `max_depth_m`, or a
   `max_depth_m` at or short of the near plane, naming its values, or a frame skipped and
   why.
-- `occupancy_map` publishes the map `occupancy_map_rate_hz` times a second, whether or
-  not it changed: the center of each occupied voxel in `frame`, the robot frame, the side
-  of the voxels, and, while the map holds no frame of a camera it reads, what it waits on,
+- `occupancy_map` publishes the map at once and then `occupancy_map_rate_hz` times a
+  second on the machine's clock, whether or not it changed: the center of each occupied
+  voxel in `frame`, the robot frame, the side of the voxels, and, while the map holds no
+  frame of a camera it reads, what it waits on,
   each message at `timestamp`, the time of the robot frame's newest place in the robot's
   tree when the node read the map, or, where no moving transform places the robot frame,
   the time the node read it on its clock. A read waits on a frame's intake, which holds the
