@@ -165,7 +165,8 @@ convention (aws-cli, spark, smart_open).
 
 One `record_episode` goal is one episode, and the goal never completes. A
 goal is refused with `precondition_failed` until every observed source and
-camera has produced a fresh sample (`max_staleness_s`), the disk floor holds
+camera has produced a fresh sample (within `max_staleness_s`, and since a
+simulation's clock last stepped back), the disk floor holds
 (`min_remaining_disk_bytes`), and the dataset schema still matches the live
 sources, and while another episode records. The caller's cancel ends the
 episode with a save. So does the recorder itself when a source goes stale or

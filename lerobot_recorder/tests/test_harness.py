@@ -29,6 +29,8 @@ from peppygen.parameters import Parameters
 from tests.support import make_params
 
 FPS = 10
+NANOS_PER_SECOND = 1_000_000_000
+FRAME_NS = NANOS_PER_SECOND // FPS
 # The geometry the sink integration suite proves out: smaller frames stall
 # lerobot's SVT-AV1 encode (it pads toward 64x64 and hangs on 8x6 input).
 W, H = 32, 16
@@ -58,49 +60,51 @@ def params(tmp_path) -> Parameters:
     )
 
 
-def boot(tmp_path):
+def boot(tmp_path, clock="wall"):
     return harness.start(
         setup,
         parameters=params(tmp_path),
+        clock=clock,
         observed_joints_instances=1,
         commanded_joints_instances=1,
         color_cameras_instances=1,
     )
 
 
+async def publish_sources(h, timestamp: float, capture_index: int) -> None:
+    """One sample of each bound source at `timestamp`: measured joints, a
+    commanded setpoint and a camera frame."""
+    await h.mocks.observed.observed_joints[0].joint_states.publish(
+        joint_states.Message(
+            timestamp=timestamp, positions=[0.1, 0.2], velocities=[0.0, 0.0], efforts=[]
+        )
+    )
+    await h.mocks.observed.commanded_joints[0].joint_setpoints.publish(
+        joint_setpoints.Message(
+            timestamp=timestamp, positions=[0.3, 0.4], velocities=[], efforts=[]
+        )
+    )
+    await h.mocks.deps.color_cameras[0].video_stream.publish(
+        video_stream.Message(
+            header=video_stream.MessageHeader(
+                frame="wrist_color_optical_frame",
+                timestamp=timestamp,
+                capture_index=capture_index,
+            ),
+            encoding="bgr8",
+            width=W,
+            height=H,
+            data=PICTURE,
+        )
+    )
+
+
 async def stream(h, stop: asyncio.Event) -> None:
-    """Play the bound sources at ~20 Hz: measured joints, commanded
-    setpoints, and camera frames, all stamped from the wall clock the
+    """Play the bound sources at ~20 Hz, stamped from the wall clock the
     standalone node measures staleness against."""
-    joints = h.mocks.observed.observed_joints[0].joint_states
-    setpoints = h.mocks.observed.commanded_joints[0].joint_setpoints
-    camera = h.mocks.deps.color_cameras[0].video_stream
     capture_index = 0
     while not stop.is_set():
-        now = time.time()
-        await joints.publish(
-            joint_states.Message(
-                timestamp=now, positions=[0.1, 0.2], velocities=[0.0, 0.0], efforts=[]
-            )
-        )
-        await setpoints.publish(
-            joint_setpoints.Message(
-                timestamp=now, positions=[0.3, 0.4], velocities=[], efforts=[]
-            )
-        )
-        await camera.publish(
-            video_stream.Message(
-                header=video_stream.MessageHeader(
-                    frame="wrist_color_optical_frame",
-                    timestamp=now,
-                    capture_index=capture_index,
-                ),
-                encoding="bgr8",
-                width=W,
-                height=H,
-                data=PICTURE,
-            )
-        )
+        await publish_sources(h, time.time(), capture_index)
         capture_index += 1
         try:
             await asyncio.wait_for(stop.wait(), timeout=0.05)
@@ -211,14 +215,7 @@ async def test_a_driven_clock_gates_admission_until_the_test_ticks_it(tmp_path):
     the real wire: before the test publishes any instant a goal is refused
     with the node's own clock reason, and the first driven tick moves the
     refusal on to the next unmet precondition (the still-silent sources)."""
-    async with harness.start(
-        setup,
-        parameters=params(tmp_path),
-        clock="consumer",
-        observed_joints_instances=1,
-        commanded_joints_instances=1,
-        color_cameras_instances=1,
-    ) as h:
+    async with boot(tmp_path, clock="consumer") as h:
         goal = await record_episode.send_goal(
             h,
             record_episode.GoalRequestData(task="no-time-yet"),
@@ -300,3 +297,34 @@ async def test_record_episode_feedback_flows_and_cancel_saves(tmp_path):
         finally:
             stop.set()
             await streamer
+
+
+@pytest.mark.parametrize("reset_by_s", [1, 10])
+async def test_sources_silent_since_the_clock_stepped_back_end_the_episode(tmp_path, reset_by_s):
+    """The test is the simulator: each source samples once at 1000 s, the
+    recorder takes a frame per period of simulated time, and the simulation
+    resets, by less than `max_staleness_s` and by more. The next frame's time
+    ends the episode, and a goal is admitted once the sources sample again."""
+    started_s = 1_000
+    reset_s = started_s - reset_by_s
+    async with boot(tmp_path, clock="consumer") as h:
+        await h.clock.tick(started_s * NANOS_PER_SECOND)
+        await publish_sources(h, float(started_s), capture_index=0)
+        goal = await goal_accepted(h)
+        for recorded in range(1, MIN_EPISODE_FRAMES + 1):
+            feedback = await asyncio.wait_for(goal.on_next_feedback(), 60.0)
+            assert feedback.frames_recorded == recorded
+            if recorded < MIN_EPISODE_FRAMES:
+                await h.clock.tick(started_s * NANOS_PER_SECOND + recorded * FRAME_NS)
+
+        await h.clock.tick(reset_s * NANOS_PER_SECOND)
+        await h.clock.tick(reset_s * NANOS_PER_SECOND + FRAME_NS)
+        result = await goal.get_result(60.0)
+        assert result.status == record_episode.ResultStatus.CANCELLED
+        assert result.cancel_reason.endswith(
+            "stale (last sampled before the clock stepped back)"
+        )
+        assert result.data.frames_recorded == MIN_EPISODE_FRAMES
+
+        await publish_sources(h, float(reset_s), capture_index=1)
+        await goal_accepted(h, deadline_s=60.0)

@@ -16,6 +16,7 @@ from lerobot_recorder.plan import (
     SourceEntry,
     SourceKey,
 )
+from lerobot_recorder.recording import Cache
 
 NOW_NS = 1_000_000_000_000
 STALENESS_S = 0.25
@@ -70,6 +71,12 @@ def make_plan(state=None, action=(), color=0, rgbd=0) -> RecordingPlan:
             if (a.feature_key, a.kind) in measured
         },
     )
+
+
+def empty_cache(plan: RecordingPlan) -> Cache:
+    """The empty cache of `plan` on the machine's clock, which never steps
+    back."""
+    return Cache.for_plan(plan, PeppyClock.wall().steps_back)
 
 
 def make_params(**overrides):

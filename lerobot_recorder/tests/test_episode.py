@@ -30,6 +30,7 @@ from tests.support import (
     ARM0,
     STALENESS_S,
     TickedClock,
+    empty_cache,
     joint_entry,
     make_plan,
     wall_clock_stamped_by,
@@ -233,7 +234,7 @@ class FakeToken:
 
 
 def recorder_with(plan, sink, tmp_path, mirror=None, **overrides) -> tuple[Recorder, Cache]:
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     overrides.setdefault("clock", PeppyClock.wall())
     overrides.setdefault("depth_probe", no_depth_units)
     session = Session(directory=tmp_path, sink=sink, mirror=mirror)

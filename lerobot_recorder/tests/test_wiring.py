@@ -5,6 +5,7 @@ through its injection points instead of touching those modules."""
 
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,7 @@ from lerobot_recorder.recording import Cache, GripperSample, JointSample
 from tests.support import (
     NOW_NS,
     action_entry,
+    empty_cache,
     joint_entry,
     key,
     make_params,
@@ -47,7 +49,7 @@ def joint_message(position: float):
 
 
 def cache_with(*keys) -> Cache:
-    return Cache(links=dict.fromkeys(keys), color=[], rgbd_video=[], rgbd_depth=[])
+    return replace(empty_cache(make_plan()), links=dict.fromkeys(keys))
 
 
 def producer_of(end: PairingEnd):
@@ -233,7 +235,7 @@ def test_cache_covers_state_and_action_sources_alike():
     """A cache slot per planned source, none pre-filled; the action half
     matters because a state-only cache would drop every setpoint."""
     plan = make_plan(state=(joint_entry(),), action=(action_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     assert set(cache.links) == {joint_entry().key, action_entry().key}
     assert all(sample is None for sample in cache.links.values())
 
