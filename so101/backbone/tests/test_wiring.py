@@ -5,6 +5,7 @@ surface, the fleet hold and the workspace services end to end."""
 import asyncio
 import contextlib
 import inspect
+import itertools
 import math
 import re
 import time
@@ -2580,6 +2581,66 @@ async def test_a_clock_coarser_or_finer_than_the_control_period_keeps_every_cap(
                 assert setpoint.positions[0] - commanded <= cap * period_s * (1.0 + 1e-9)
                 commanded = setpoint.positions[0]
         assert commanded == pytest.approx(MEASURED[0] + cap, abs=1e-9)
+
+
+@pytest.mark.parametrize("jumped_s", [0.1, 0.9])
+async def test_a_target_that_comes_after_a_jump_of_the_clock_moves_a_limb_by_a_tenth_of_a_second_at_most(
+    jumped_s,
+):
+    # Both limbs hold where they stand on their leader's stream when one tick
+    # jumps the clock. The follower's state and a target far off come before
+    # the control loop takes the steps of that tick.
+    cap = 0.5
+    period_s = 1.0 / LAUNCHER_CONTROL_RATE_HZ
+    stands, opening = MEASURED, 0.2
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        clock = await peppygen.clock.init(h.node_runner)
+        coordinator, layer = make_layer(
+            clock=clock,
+            control_rate_hz=LAUNCHER_CONTROL_RATE_HZ,
+            max_joint_velocity_rad_s=(cap,) * 5,
+            max_gripper_rate_frac_s=cap,
+        )
+
+        def led_to(joints, target_opening) -> None:
+            coordinator.measured_joints.set(stands)
+            coordinator.measured_gripper.set(opening)
+            coordinator.leader_joints.set(joints)
+            coordinator.leader_gripper.set(target_opening)
+
+        # Each step's command of the arm's joints and the gripper's opening.
+        commands = [(*stands, opening)]
+        async with control_steps(clock, period_s, coordinator, layer) as steps:
+
+            async def take_step():
+                step = await anext(steps)
+                arm, gripper = coordinator.arm_tick(step.at), coordinator.gripper_tick(step.at)
+                coordinator.arm_published(True, arm)
+                coordinator.gripper_published(True, gripper)
+                commands.append((*arm, gripper))
+                return step
+
+            led_to(stands, opening)
+            holding = asyncio.create_task(take_step())
+            await asyncio.sleep(0)
+            await simulation.tick()
+            step = await asyncio.wait_for(holding, TIMEOUT_S)
+            assert commands[-1] == pytest.approx(commands[0])
+
+            await simulation.tick(round(jumped_s * TICKS_PER_S))
+            led_to([joint + 1.0 for joint in stands], 1.0)
+            while clock.monotonic() - step.at > period_s / 2:
+                step = await asyncio.wait_for(take_step(), TIMEOUT_S)
+
+        def travel(before, after) -> float:
+            return max(abs(b - a) for a, b in zip(before, after, strict=True))
+
+        for before, after in itertools.pairwise(commands):
+            assert travel(before, after) <= cap * period_s + 1e-9
+        assert 0.0 < travel(commands[0], commands[-1]) <= cap * 0.1 + 1e-9
 
 
 async def test_a_leader_that_stops_streaming_loses_the_limb_after_its_window_of_simulated_time():
