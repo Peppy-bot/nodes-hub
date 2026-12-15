@@ -36,6 +36,24 @@ struct HealthSample {
     captured: SystemTime,
 }
 
+/// The health of the single gripper motor as the rounds of [`run`] judge it,
+/// its filter stepped on the machine's clock.
+struct Monitor {
+    filter: MotorHealthFilter,
+    stale_after: u32,
+    last_round: Instant,
+}
+
+impl Monitor {
+    /// The report of the round at `at`: the filter counts the time since the
+    /// round before it.
+    fn observe(&mut self, state: &GripperState, at: Instant) -> MotorHealth {
+        let dt_s = at.duration_since(self.last_round).as_secs_f64();
+        self.last_round = at;
+        judge(state, &mut self.filter, self.stale_after, dt_s)
+    }
+}
+
 /// One tick's health for the single gripper motor: the filter's report, fed
 /// from the cached driver state, or declared silent when the state is past
 /// the stale window (`stale_after` follow-loop receive passes; the follow
@@ -99,8 +117,11 @@ pub async fn run(
         Ok(p) => p,
         Err(e) => return error!("declare alerts publisher: {e}"),
     };
-    let stale_after = time::ticks_within(STATE_STALE_AFTER, cycle_period);
-    let mut filter = MotorHealthFilter::new(ratings);
+    let mut monitor = Monitor {
+        filter: MotorHealthFilter::new(ratings),
+        stale_after: time::ticks_within(STATE_STALE_AFTER, cycle_period),
+        last_round: Instant::now(),
+    };
     let mut raiser = AlertRaiser::new([alert_source]);
     let mut steps = PeppyClock::wall()
         .steps(HEALTH_PERIOD)
@@ -108,21 +129,20 @@ pub async fn run(
     let health_warn = LatchedLog::warn("motor_health publish");
     let readings_warn = LatchedLog::warn("health readings");
     let alert_warn = LatchedLog::warn("alert publish");
-    let mut last_step: Option<SystemTime> = None;
     let mut final_round = false;
     loop {
         // Biased so a cancelled token wins an already-due tick: shutdown
         // gets its flush round before the process exits.
-        tokio::select! {
+        let at = tokio::select! {
             biased;
-            _ = token.cancelled() => final_round = true,
-            _ = steps.next_step() => {}
-        }
-        // One clock read per round serves both the filter interval and the
-        // published timestamp, so the filter's timeline is the one the
-        // timestamps are read on. A backward step falls back to the cadence;
-        // a paused clock yields dt 0, which the filter takes as no elapsed
-        // time.
+            _ = token.cancelled() => {
+                final_round = true;
+                Instant::now()
+            }
+            step = steps.next_step() => step.at,
+        };
+        let state = lock_ignoring_poison(&gripper).get_state();
+        let report = monitor.observe(&state, at);
         let timestamp = match peppygen::clock::now() {
             Ok(timestamp) => timestamp,
             Err(e) => {
@@ -133,13 +153,6 @@ pub async fn run(
                 continue;
             }
         };
-        let dt_s = last_step
-            .and_then(|last| timestamp.duration_since(last).ok())
-            .unwrap_or(HEALTH_PERIOD)
-            .as_secs_f64();
-        last_step = Some(timestamp);
-        let state = lock_ignoring_poison(&gripper).get_state();
-        let report = judge(&state, &mut filter, stale_after, dt_s);
         let (effort_fraction_rated, effort_fraction_peak) = fractions(&state, ratings);
         let sample = HealthSample {
             report,
@@ -294,6 +307,29 @@ mod tests {
         );
         assert_eq!(report.driver_temp.0, 40.0);
         assert_eq!(report.winding_temp.0, 35.0);
+    }
+
+    // Each round counts the time since the round before it on the instants
+    // the rounds step at, whatever the time between them.
+    #[test]
+    fn each_round_counts_the_time_since_the_round_before() {
+        let start = Instant::now();
+        let mut monitor = Monitor {
+            filter: filter(),
+            stale_after: 50,
+            last_round: start,
+        };
+        let mut expected = filter();
+        let mut at = start;
+        for elapsed_ms in [200, 350, 0] {
+            let elapsed = Duration::from_millis(elapsed_ms);
+            at += elapsed;
+            assert_eq!(
+                monitor.observe(&driving(0), at).torque_fraction,
+                judge(&driving(0), &mut expected, 50, elapsed.as_secs_f64()).torque_fraction,
+                "{elapsed_ms} ms after the round before"
+            );
+        }
     }
 
     #[test]
