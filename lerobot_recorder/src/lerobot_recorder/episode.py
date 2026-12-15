@@ -571,8 +571,10 @@ class Recorder:
         max_frames = self._timing.max_episode_s * fps
         frames = 0
         # The frame grid on the instance's clock, simulated time in a
-        # simulation: each frame waits for its deadline, and a recorder behind
-        # the grid takes the frames it owes back to back until it is on it.
+        # simulation: the first frame is due at the grid's start and each
+        # later one a period after the one before. Each frame waits for its
+        # deadline, and a recorder behind the grid takes the frames it owes
+        # back to back until it is on it.
         deadline = self._clock.monotonic()
         wait = None
         loop = asyncio.get_running_loop()
@@ -587,7 +589,6 @@ class Recorder:
         ended_because: str
         try:
             while True:
-                deadline += period
                 # The wait yields, so the drains run even on an overdue frame;
                 # a cancel or a shutdown ends it while the clock stands.
                 wait = asyncio.ensure_future(self._clock.sleep_until(deadline))
@@ -633,6 +634,7 @@ class Recorder:
                     )
                     return
                 frames += 1
+                deadline += period
                 now = loop.time()
                 report.record(now, sample_s=sampled - tick_started, append_s=now - sampled)
                 # The slow field rides the per-frame feedback once per

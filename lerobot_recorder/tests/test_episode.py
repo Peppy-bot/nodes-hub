@@ -692,8 +692,8 @@ TICKED_PERIOD_S = 0.01
 
 def record_on_ticks(tmp_path, spans_s) -> FakeCtx:
     """A recording on a simulated clock ticked by each of `spans_s`, each
-    tick once the recorder waits on the clock, then cancelled once it waits
-    again: the goal context it ended."""
+    tick once the recorder waits on the clock, then cancelled at the wait
+    that follows: the goal context it ended."""
     sink = FakeSink(fps=round(1 / TICKED_PERIOD_S))
     clock = TickedClock(time.time_ns())
     recorder = recorder_on_a_still_clock(tmp_path, sink, clock)
@@ -711,22 +711,36 @@ def record_on_ticks(tmp_path, spans_s) -> FakeCtx:
     return ctx
 
 
+def test_a_recording_takes_its_first_frame_at_the_start_of_its_grid(tmp_path):
+    """The first frame is due at the grid's start: on a simulated clock that
+    has not ticked since, the recorder takes it, then waits on the clock."""
+    ctx = record_on_ticks(tmp_path, [])
+    assert [frames for frames, _free in ctx.feedbacks] == [1]
+    assert ctx.ending() == (
+        "failed",
+        ATTEMPT_FAILED,
+        "too short to save: 1 frame(s), need 3 (cancelled by its caller)",
+    )
+
+
 def test_a_recording_takes_one_frame_per_period_of_simulated_time(tmp_path):
-    """On a simulated clock the recorder takes one frame per period the
-    clock ticks and none while it stands: once it waits on the clock again,
-    a cancel saves the ticked frames alone."""
-    ticked_frames = 5
-    ctx = record_on_ticks(tmp_path, [TICKED_PERIOD_S] * ticked_frames)
-    assert [frames for frames, _free in ctx.feedbacks] == list(range(1, ticked_frames + 1))
-    assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, ticked_frames, 0)
+    """On a simulated clock the recorder takes the frame at the grid's start,
+    then one frame per period the clock ticks and none while it stands: once
+    it waits on the clock again, a cancel saves those frames alone."""
+    ticked_periods = 5
+    recorded = 1 + ticked_periods
+    ctx = record_on_ticks(tmp_path, [TICKED_PERIOD_S] * ticked_periods)
+    assert [frames for frames, _free in ctx.feedbacks] == list(range(1, recorded + 1))
+    assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, recorded, 0)
 
 
 def test_a_recording_behind_its_grid_takes_the_frames_it_owes_back_to_back(tmp_path):
-    """A tick of three periods leaves the recorder three frames behind its
-    grid: it takes them back to back, then waits on the clock."""
+    """After the frame at the grid's start, a tick of three periods leaves
+    the recorder three frames behind its grid: it takes them back to back,
+    then waits on the clock."""
     ctx = record_on_ticks(tmp_path, [3 * TICKED_PERIOD_S])
-    assert [frames for frames, _free in ctx.feedbacks] == [1, 2, 3]
-    assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, 3, 0)
+    assert [frames for frames, _free in ctx.feedbacks] == [1, 2, 3, 4]
+    assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, 4, 0)
 
 
 def test_a_cancel_before_any_frame_fails_the_goal_with_nothing_saved(tmp_path):
