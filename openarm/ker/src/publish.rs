@@ -1,8 +1,9 @@
 //! Always-on command publisher, the same shape as the commander's: for each
 //! arm, one task streams the arm setpoint at command_rate_hz on that limb's
 //! joint_link pairing slot and one streams the commanded gripper opening on
-//! its gripper_link slot (the slot is the limb, so no id demux); the backbone
-//! governs everything before it reaches a follower. A step publishes nothing
+//! its gripper_link slot (the slot is the limb, so no id demux), each stamped
+//! with the time the reader received its frame; the backbone governs
+//! everything before it reaches a follower. A step publishes nothing
 //! when the newest sample is missing or stale, or its arm is not engaged, so
 //! that limb holds at its last governed setpoints: skipping is the deadman. Re-publishing an
 //! unchanged sample every step keeps the stream trivially fresh for a backbone
@@ -92,14 +93,16 @@ pub async fn run(
             cancelled(token.clone()),
             LIMBS.arm_name(arm).to_owned(),
             move || {
-                let target = streamable(&sample_rx, stale_timeout, arm)?.joints[arm];
-                Some(
-                    peppygen::clock::now()
-                        .and_then(|timestamp| {
-                            build_arm(timestamp, target.to_vec(), Vec::new(), Vec::new())
-                        })
-                        .map_err(|e| e.to_string()),
-                )
+                let sample = streamable(&sample_rx, stale_timeout, arm)?;
+                Some(sample.captured.and_then(|timestamp| {
+                    build_arm(
+                        timestamp,
+                        sample.joints[arm].to_vec(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .map_err(|e| e.to_string())
+                }))
             },
         ));
         // Gripper: stream the commanded opening while its arm streams. The
@@ -114,12 +117,11 @@ pub async fn run(
             cancelled(token.clone()),
             LIMBS.gripper_name(arm).to_owned(),
             move || {
-                let opening = streamable(&sample_rx, stale_timeout, arm)?.gripper_openings[arm];
-                Some(
-                    peppygen::clock::now()
-                        .and_then(|timestamp| build_gripper(timestamp, opening, 0.0))
-                        .map_err(|e| e.to_string()),
-                )
+                let sample = streamable(&sample_rx, stale_timeout, arm)?;
+                Some(sample.captured.and_then(|timestamp| {
+                    build_gripper(timestamp, sample.gripper_openings[arm], 0.0)
+                        .map_err(|e| e.to_string())
+                }))
             },
         ));
     }
@@ -183,8 +185,10 @@ mod tests {
     const COMMAND_PERIOD: Duration = Duration::from_millis(10);
     /// A stale window longer than the test, so its one sample streams throughout.
     const NEVER_STALE: Duration = Duration::from_secs(3600);
-    /// The instance's clock's one tick, at which it then stands.
-    const STANDING_AT_NS: u64 = 1_000_000_000_000;
+    /// When a test sample's frame was received, and the instance's clock's one
+    /// tick after it, at which the clock then stands.
+    const CAPTURED_AT_NS: u64 = 1_000_000_000_000;
+    const STANDING_AT_NS: u64 = CAPTURED_AT_NS + 5_000_000;
     /// The setpoints read while the instance's clock stands.
     const SETPOINTS: usize = 5;
     /// How long the test waits for each setpoint.
@@ -196,6 +200,7 @@ mod tests {
             gripper_openings: PerArm::new([LEFT_OPENING, RIGHT_OPENING]),
             engaged,
             received_at: Instant::now() - age,
+            captured: Ok(UNIX_EPOCH + Duration::from_nanos(CAPTURED_AT_NS)),
         }
     }
 
@@ -257,10 +262,10 @@ mod tests {
 
     // A leader device streams on the machine's clock: while the instance's clock
     // stands at its first tick, an engaged arm streams on, each setpoint stamped
-    // with that tick.
+    // with the time its frame was received, before that tick.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_engaged_arm_streams_while_the_instance_clock_stands_still() -> peppygen::Result<()>
-    {
+    async fn an_engaged_arm_streams_its_captures_while_the_instance_clock_stands_still()
+    -> peppygen::Result<()> {
         let (_, sample_rx) = watch::channel(Some(sample(BOTH_ENGAGED, Duration::ZERO)));
         let (harness, mut mocks) = Harness::start_with(
             Config {
@@ -288,7 +293,8 @@ mod tests {
             .expect("the setpoint subscription is open");
             assert_eq!(
                 setpoint.timestamp,
-                UNIX_EPOCH + Duration::from_nanos(STANDING_AT_NS)
+                UNIX_EPOCH + Duration::from_nanos(CAPTURED_AT_NS),
+                "a setpoint is stamped with its frame's capture"
             );
         }
         harness.shutdown().await

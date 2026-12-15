@@ -315,7 +315,7 @@ fn run(node_runner: &Arc<NodeRunner>, config: Config, model: &str, fault: Fault)
     Ok(())
 }
 
-/// The launch this crate's tests boot.
+/// The launch this crate's tests share.
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
