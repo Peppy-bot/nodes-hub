@@ -2093,7 +2093,7 @@ select:disabled {
 <input id="spawnMass" type="number" step="0.1" aria-describedby="spawnMassHint">
 </div>
 </div>
-<p id="spawnMassHint" class="small">Only a dynamic object takes a mass. Leave it empty for the mass of a real one at its scale.</p>
+<p id="spawnMassHint" class="small">Only a dynamic object takes a mass. If the catalogue gives the asset a mass, leave this empty for the mass of a real one at its scale. If it gives none, a dynamic object needs a mass here.</p>
 
 <label>Physics</label>
 <select id="spawnPhysics">
@@ -2227,6 +2227,11 @@ let objectList = [];
 // The provider may still be discovering its assets (Isaac lists its props
 // once the stage has loaded); ask again at this interval until it has them.
 const CATALOGUE_RETRY_MS = 3000;
+
+// The mass the form starts with for an asset whose catalogue entry gives none
+// (Isaac's give none): the simulation refuses a dynamic spawn of one that
+// leaves its mass out.
+const STARTING_MASS_KG = 0.1;
 
 const el = id => document.getElementById(id);
 
@@ -2427,9 +2432,10 @@ function selectAsset(resetDefaults = true) {
         a.kind === "object" && a.asset_id === el("assetSelect").value
     );
     showDescription("assetDescription", asset);
-    el("spawnMass").placeholder = asset?.default_mass ? `${asset.default_mass} at scale 1` : "";
+    const mass = asset?.default_mass;
+    el("spawnMass").placeholder = mass ? `${mass} at scale 1` : "needed if dynamic";
     if (resetDefaults) {
-        el("spawnMass").value = "";
+        el("spawnMass").value = mass ? "" : STARTING_MASS_KG;
         el("spawnPhysics").value = "dynamic";
     }
 }

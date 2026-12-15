@@ -104,6 +104,8 @@ const block = {
     category: 'Basic', default_mass: 0.1,
     description: 'Small red cube for grasping and stacking.',
 };
+// An object whose catalogue entry gives no mass, as every one of Isaac's.
+const { default_mass: _, ...massless } = block;
 
 // The body of a streamed answer, fed by the test: each chunk it pushes is one
 // read of the page's reader. It holds the connection its request came on
@@ -505,7 +507,6 @@ test('scene selection keeps the catalogue mass hint and user mass edits', async 
 });
 
 test('asset selection exposes descriptions and hints at the mass of each selected asset', async () => {
-    const { default_mass: _, ...massless } = block;
     const ui = await page([cage, carton, massless]);
     assert.equal(ui.element('assetDescription').textContent, cage.description);
     assert.equal(ui.element('assetDescription').hidden, false);
@@ -515,13 +516,32 @@ test('asset selection exposes descriptions and hints at the mass of each selecte
     assert.equal(ui.element('assetDescription').textContent, carton.description);
     assert.equal(ui.element('spawnMass').placeholder, '2 at scale 1');
 
-    // The mass and the physics set for one asset are cleared for the next.
+    // The mass and the physics set for one asset are reset for the next.
     ui.element('spawnMass').value = '7';
     ui.element('spawnPhysics').value = 'static';
     await ui.selectAsset(massless.asset_id);
-    assert.equal(ui.element('spawnMass').value, '');
-    assert.equal(ui.element('spawnMass').placeholder, '', 'the catalogue gives this asset no mass');
+    assert.equal(Number(ui.element('spawnMass').value), 0.1);
+    assert.equal(ui.element('spawnMass').placeholder, 'needed if dynamic');
     assert.equal(ui.element('spawnPhysics').value, 'dynamic');
+
+    await ui.selectAsset(carton.asset_id);
+    assert.equal(ui.element('spawnMass').value, '');
+    assert.equal(ui.element('spawnMass').placeholder, '2 at scale 1');
+});
+
+test('the default spawn of an asset with no catalogue mass posts 0.1, and one with the mass emptied shows the refusal', async () => {
+    const ui = await page([massless]);
+    const spawns = () => ui.requests.filter(r => r.path === '/api/objects/spawn').map(r => r.body);
+    const body = { asset_id: massless.asset_id, position: [0.5, 0, 0.8], yaw: 0, scale: 1, physics: 'dynamic' };
+    await ui.run('spawnObject()');
+    assert.deepEqual(spawns(), [{ ...body, mass: 0.1 }]);
+
+    const refusal = `the catalogue gives ${massless.asset_id} no mass: give a dynamic spawn a mass`;
+    ui.element('spawnMass').value = '';
+    ui.refuse('/api/objects/spawn', 400, refusal);
+    await ui.run('spawnObject()');
+    assert.deepEqual(spawns().at(-1), body);
+    assert.equal(ui.element('status').textContent, refusal);
 });
 
 test('a spawn posts the mass typed for a dynamic object alone', async () => {
