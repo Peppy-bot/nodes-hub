@@ -10,6 +10,7 @@
 
 mod helpers;
 
+use std::ops::RangeInclusive;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use peppygen::Parameters;
@@ -47,6 +48,9 @@ const START: [f64; 7] = [-2.0, 0.0, 0.0, 1.5, 0.0, 0.0, 0.0];
 /// that the jog never brakes within the test.
 const JOGGED: usize = 0;
 const JOGGED_TARGET: f64 = 1.0;
+
+/// How far a setpoint's joint may lie from a target the test computes.
+const JOINT_TOLERANCE: f64 = 1e-9;
 
 /// The gripper opening the panel sends after the arm target.
 const BARRIER_OPENING: f64 = 0.3;
@@ -110,8 +114,11 @@ async fn target_reaches(ws: &mut helpers::WsClient, joint: f64) -> f64 {
 }
 
 /// Reads the left arm's next setpoint and checks that it carries the stamp of
-/// the tick at `tick_ns`, the tick whose step streamed it.
-async fn next_setpoint_is_stamped(mocks: &mut Mocks, tick_ns: u64) {
+/// the tick at `tick_ns`, the tick whose step streamed it, and holds the jogged
+/// joint within `jogged` and every other joint at [`START`]. The stream and the
+/// jog step side by side, so a setpoint holds the target of any step between
+/// the tick before and this one.
+async fn next_setpoint_is_of_tick(mocks: &mut Mocks, tick_ns: u64, jogged: RangeInclusive<f64>) {
     let setpoint = tokio::time::timeout(
         SETPOINT_BUDGET,
         mocks.pairings.left_arm.joint_setpoints.next(),
@@ -124,6 +131,14 @@ async fn next_setpoint_is_stamped(mocks: &mut Mocks, tick_ns: u64) {
         setpoint.timestamp,
         UNIX_EPOCH + Duration::from_nanos(tick_ns),
         "each setpoint carries the stamp of the tick whose step streamed it"
+    );
+    let joint = setpoint.positions[JOGGED];
+    let reached = jogged.start() - JOINT_TOLERANCE..=jogged.end() + JOINT_TOLERANCE;
+    assert!(
+        reached.contains(&joint)
+            && helpers::approx_eq(&setpoint.positions, &pose_with_jogged(joint)),
+        "a setpoint holds the jogged target, within {jogged:?}: {:?}",
+        setpoint.positions
     );
 }
 
@@ -208,18 +223,22 @@ async fn a_held_jog_and_its_stream_step_once_per_command_period_of_simulated_tim
     let mut targets = Vec::new();
     for tick in 1..=LAST_TICK {
         let tick_ns = FIRST_TICK_NS + passed_ns(tick);
+        let (before, reached) = (steps_by(passed_ns(tick - 1)), steps_by(passed_ns(tick)));
+        let (from, to) = (
+            jogged_joint(&params, before),
+            jogged_joint(&params, reached),
+        );
         harness.clock.tick(tick_ns).await?;
-        for _ in steps_by(passed_ns(tick - 1))..steps_by(passed_ns(tick)) {
-            next_setpoint_is_stamped(&mut mocks, tick_ns).await;
+        for _ in before..reached {
+            next_setpoint_is_of_tick(&mut mocks, tick_ns, from..=to).await;
         }
-        let joint = jogged_joint(&params, steps_by(passed_ns(tick)));
-        targets.push(target_reaches(&mut ws, joint).await);
+        targets.push(target_reaches(&mut ws, to).await);
     }
     // The jogged joint of each tick's target, from the tick after the first.
     let target_at = |tick: u64| targets[(tick - 1) as usize];
     let (cruising, last) = (target_at(CRUISING_TICK), target_at(LAST_TICK));
     assert!(
-        (last - cruising - params.joint_jog_velocity_rad_s).abs() < 1e-9,
+        (last - cruising - params.joint_jog_velocity_rad_s).abs() < JOINT_TOLERANCE,
         "one simulated second at speed moves the joint by its speed cap: {cruising} to {last}"
     );
 
@@ -238,8 +257,9 @@ async fn a_held_jog_and_its_stream_step_once_per_command_period_of_simulated_tim
     // Nothing streamed while no tick came: the next setpoint is the step of
     // the next tick.
     let next_tick_ns = FIRST_TICK_NS + passed_ns(LAST_TICK) + COMMAND_PERIOD_NS;
+    let next_target = jogged_joint(&params, steps_by(passed_ns(LAST_TICK)) + 1);
     harness.clock.tick(next_tick_ns).await?;
-    next_setpoint_is_stamped(&mut mocks, next_tick_ns).await;
+    next_setpoint_is_of_tick(&mut mocks, next_tick_ns, last..=next_target).await;
 
     harness.shutdown().await
 }
