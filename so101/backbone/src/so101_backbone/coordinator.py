@@ -149,14 +149,16 @@ class _LatestValue:
         self.wire_timestamp_s = wire_timestamp_s
 
     def fresh(self, timeout_s: float):
-        before_restart = self._steps_back != self._clock.steps_back()
-        if self._value is None or before_restart or not self.set_within(timeout_s):
-            return None
-        return self._value
+        return self._value if self.set_within(timeout_s) else None
 
     def set_within(self, timeout_s: float) -> bool:
-        """Whether a value arrived within `timeout_s`, cleared since or not."""
-        return self._stamp is not None and self._clock.monotonic() - self._stamp <= timeout_s
+        """Whether a value arrived within `timeout_s` and since the clock
+        last went back, cleared since or not."""
+        return (
+            self._stamp is not None
+            and self._steps_back == self._clock.steps_back()
+            and self._clock.monotonic() - self._stamp <= timeout_s
+        )
 
     def clear(self) -> None:
         self._value = None

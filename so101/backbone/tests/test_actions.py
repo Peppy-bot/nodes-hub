@@ -21,6 +21,7 @@ from conftest import (
     START_TOLERANCE_RAD,
     Daemon,
     FakeKinematics,
+    RestartingClock,
     follow,
     gripper_step,
     joint_path_goal,
@@ -1708,6 +1709,33 @@ async def test_a_goal_on_a_limb_a_leader_streams_is_refused_with_leader_streamin
         assert decision.refusal == module.Failure(module.FailureKind.LEADER_STREAMING, reason)
     # The refusals held no slot.
     assert coordinator.try_claim_arm() and coordinator.try_claim_gripper()
+
+
+async def test_a_leader_of_the_run_before_refuses_no_goal_and_one_of_this_run_does():
+    clock = RestartingClock()
+    coordinator, layer = make_layer(clock=clock)
+
+    def leader_streams():
+        coordinator.leader_joints.set((0.0,) * 5)
+        coordinator.leader_gripper.set(0.5)
+
+    leader_streams()
+    clock.restart()
+    coordinator.start_over()
+    coordinator.measured_joints.set((0.0,) * 5)
+    coordinator.measured_gripper.set(0.5)
+    assert (coordinator.arm_tick(0.0), coordinator.gripper_tick(0.0)) == (None, None)
+    admit_joints(layer, (0.1,) * 5)
+    admit_gripper(layer, 0.2)
+
+    coordinator.stop_all("stopped")
+    coordinator.release_arm()
+    coordinator.release_gripper()
+    leader_streams()
+    for admit, target in ((admit_joints, (0.1,) * 5), (admit_gripper, 0.2)):
+        with pytest.raises(Refusal) as refused:
+            admit(layer, target)
+        assert refused.value.kind is FailureKind.LEADER_STREAMING
 
 
 async def test_a_joint_path_on_an_arm_a_leader_streams_is_refused_with_leader_streaming():
