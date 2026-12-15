@@ -8,7 +8,7 @@ from so101_leader.device import DeviceLoop
 def test_the_loop_ticks_once_per_step_of_the_machines_clock_at_the_read_rate(
     fake_hardware, held_wall_clock
 ):
-    loop = DeviceLoop(fake_hardware, read_rate_hz=200)
+    loop = DeviceLoop(fake_hardware, read_rate_hz=200, on_capture=lambda sample: None)
     loop.start()
     try:
         assert held_wall_clock.period_s == pytest.approx(1.0 / 200)
@@ -24,20 +24,30 @@ def test_the_loop_ticks_once_per_step_of_the_machines_clock_at_the_read_rate(
 
 def test_bringup_failure_raises(fake_hardware):
     fake_hardware.fail_connect = RuntimeError("leader arm is not calibrated")
-    loop = DeviceLoop(fake_hardware, read_rate_hz=200)
+    loop = DeviceLoop(fake_hardware, read_rate_hz=200, on_capture=lambda sample: None)
     with pytest.raises(RuntimeError, match="not calibrated"):
         loop.start()
 
 
-def test_fresh_sample_flows_and_goes_stale_when_reads_fail(fake_hardware):
-    loop = DeviceLoop(fake_hardware, read_rate_hz=200)
+def test_each_capture_goes_to_the_node_once_in_order_and_a_failed_read_gives_none(
+    fake_hardware, held_wall_clock
+):
+    captures = []
+    loop = DeviceLoop(fake_hardware, read_rate_hz=200, on_capture=captures.append)
     loop.start()
     try:
-        wait_for(lambda: loop.fresh_sample(0.1) is not None)
-        # Every read now fails: the sample must age out of the deadman gate.
-        fake_hardware.fail_reads = 10_000
-        wait_for(lambda: loop.fresh_sample(0.1) is None)
+        wait_for(lambda: held_wall_clock.waits == 1)
+        held_wall_clock.release(2)
+        wait_for(lambda: held_wall_clock.waits == 3)
+        fake_hardware.fail_reads = 2
+        held_wall_clock.release(2)
+        wait_for(lambda: held_wall_clock.waits == 5)
+        # Every read but the two that failed captured one sample.
+        assert len(captures) == fake_hardware.position_reads - 2
+        stamps = [sample.captured_monotonic for sample in captures]
+        assert stamps == sorted(set(stamps))
     finally:
+        held_wall_clock.let_go()
         loop.stop()
     assert fake_hardware.disconnected
 
@@ -51,11 +61,12 @@ def test_sample_carries_device_units(fake_hardware):
         "wrist_roll": 5.0,
         "gripper": 42.0,
     }
-    loop = DeviceLoop(fake_hardware, read_rate_hz=200)
+    captures = []
+    loop = DeviceLoop(fake_hardware, read_rate_hz=200, on_capture=captures.append)
     loop.start()
     try:
-        wait_for(lambda: loop.fresh_sample(0.5) is not None)
-        sample = loop.fresh_sample(0.5)
+        wait_for(lambda: captures)
+        sample = captures[0]
         assert sample.positions_deg == (10.0, -20.0, 30.0, 0.0, 5.0)
         assert sample.gripper_percent == 42.0
     finally:
@@ -65,19 +76,19 @@ def test_sample_carries_device_units(fake_hardware):
 def test_unplugged_leader_reconnects_and_streams_again(fake_hardware, monkeypatch):
     from so101_leader import device as device_mod
 
-    # Reconnect waits out a window longer than the deadman, so the outage
-    # is observable before recovery.
+    # Reconnect waits out a short window, so the test sees the recovery.
     monkeypatch.setattr(device_mod, "RECONNECT_AFTER_S", 0.15)
     monkeypatch.setattr(device_mod, "RECONNECT_BACKOFF_S", 0.02)
-    loop = DeviceLoop(fake_hardware, read_rate_hz=200)
+    captures = []
+    loop = DeviceLoop(fake_hardware, read_rate_hz=200, on_capture=captures.append)
     loop.start()
     try:
-        wait_for(lambda: loop.fresh_sample(0.1) is not None)
+        wait_for(lambda: captures)
         fake_hardware.dead_until_reconnect = True
-        wait_for(lambda: loop.fresh_sample(0.1) is None)
         # The device thread reconnects on its own; samples flow again.
         wait_for(lambda: fake_hardware.connect_count >= 2)
-        wait_for(lambda: loop.fresh_sample(0.1) is not None)
+        reconnected_at = len(captures)
+        wait_for(lambda: len(captures) > reconnected_at)
     finally:
         loop.stop()
 
@@ -121,7 +132,7 @@ def test_two_channels_naming_one_motor_fail_the_launch(tmp_path):
         {**{f"{motor}.pos": 0.0 for motor in MOTOR_NAMES}, "wrist_flex": 1.0}
     )
     leader._teleop = teleop
-    loop = DeviceLoop(leader, read_rate_hz=200)
+    loop = DeviceLoop(leader, read_rate_hz=200, on_capture=lambda sample: None)
     with pytest.raises(ValueError, match="two channels name motor wrist_flex"):
         loop.start()
     assert not loop.ready()
