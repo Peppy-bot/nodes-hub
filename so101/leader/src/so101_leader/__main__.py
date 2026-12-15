@@ -33,7 +33,8 @@ async def _stream_setpoints(node_runner, topic_module, period_s, token, build):
     publisher = await topic_module.declare_publisher(node_runner)
     failing = runtime.Latch()
     rate = runtime.RateMeter(f"{topic_module.TOPIC_NAME} publish loop", 1.0 / period_s)
-    async for _ in runtime.ticks(period_s, token):
+    steps = peppygen.clock.PeppyClock.wall().steps(period_s)
+    while (await runtime.unless_cancelled(steps.next_step, token))[0]:
         rate.tick()
         try:
             payload = build()
