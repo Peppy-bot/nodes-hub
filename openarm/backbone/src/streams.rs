@@ -277,6 +277,11 @@ impl LeaderActivity {
         *self.last.lock().expect("stamp lock poisoned") = Some(now);
     }
 
+    /// Forget the last command: no leader streams the limb until the next one.
+    pub fn forget(&self) {
+        *self.last.lock().expect("stamp lock poisoned") = None;
+    }
+
     /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`]
     /// of `now`. A command noted after `now`, as one that arrived after the
     /// step being judged, counts as one at `now`.

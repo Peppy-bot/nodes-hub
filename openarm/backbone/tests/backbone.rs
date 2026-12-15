@@ -7076,6 +7076,69 @@ async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
     rig.harness.shutdown().await
 }
 
+/// A leader that streamed before the clock went back refuses no goal on its
+/// arm or its gripper, within its streaming window too, once their followers
+/// report again. One that streams on the new time refuses both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_of_the_run_before_refuses_no_goal_and_one_of_this_run_does()
+-> peppygen::Result<()> {
+    const STREAMING_WINDOW: Duration = Duration::from_millis(250);
+    const HALF_OPEN: f64 = 0.5;
+    let mut rig = SimRig::start(simulated_params(), HALF_OPEN).await?;
+    let refusals = async |rig: &SimRig| -> peppygen::Result<_> {
+        let arm_move = send_left_arm_move(&rig.harness, left_home(), 0.0).await?;
+        let close = move_gripper::send_goal(
+            &rig.harness,
+            &move_gripper::GoalRequestData {
+                gripper_name: "left_gripper".to_string(),
+                opening: HALF_OPEN,
+                max_effort: 0.0,
+                settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
+            },
+            peppygen::DEFAULT_FEEDBACK_BOUND,
+            DEADLINE,
+        )
+        .await?;
+        let refused = (
+            arm_move.refusal.as_ref().map(|refusal| refusal.kind),
+            close.refusal.as_ref().map(|refusal| refusal.kind),
+        );
+        Ok((refused, arm_move, close))
+    };
+    let led = (
+        Some(move_arm_joints::FailureKind::LeaderStreaming),
+        Some(move_gripper::FailureKind::LeaderStreaming),
+    );
+    rig.lead(left_home()).await?;
+    rig.lead_gripper(HALF_OPEN).await?;
+    for _ in 0..5 {
+        rig.step(STEP).await?;
+    }
+    assert_eq!(refusals(&rig).await?.0, led);
+
+    let restart = SystemTime::UNIX_EPOCH + Duration::from_nanos(SIMULATION_START_NS / 2);
+    rig.tick_at(restart).await?;
+    rig.first_setpoints().await?;
+    assert!(
+        rig.now + 5 * STEP < restart + STREAMING_WINDOW,
+        "the leaders' window of before has passed"
+    );
+    let (refused, arm_move, close) = refusals(&rig).await?;
+    assert_eq!(refused, (None, None));
+    let ended = tokio::spawn(async move {
+        tokio::join!(arm_move.get_result(DEADLINE), close.get_result(DEADLINE))
+    });
+    rig.step_until(&ended, 200).await?;
+
+    for _ in 0..5 {
+        rig.lead(left_home()).await?;
+        rig.lead_gripper(HALF_OPEN).await?;
+        rig.step(STEP).await?;
+    }
+    assert_eq!(refusals(&rig).await?.0, led);
+    rig.harness.shutdown().await
+}
+
 /// A clock that goes back while the loop has yet to take a step its last tick
 /// reached drops that step: with a state of every follower and a target far
 /// away at the lower time, the node streams no setpoint until time passes, and

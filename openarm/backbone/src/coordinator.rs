@@ -783,12 +783,14 @@ async fn clock_went_back(clock: &mut PeppyClock, seen: &mut u64) {
 
 /// Start over as the clock goes back, which a simulator that starts over
 /// makes it do, its arms moved to where it starts them:
-/// - every move in flight ([`end_moves_in_flight`]), and every goal that waits
-///   for a step, fails with `resource_unavailable`;
-/// - every leader's command is wiped ([`wipe_streams`]);
+/// - every leader's arrival is forgotten and its command wiped
+///   ([`wipe_streams`]), so a limb is free until a leader streams it again;
 /// - every follower's state is forgotten ([`Liveness::forget`]): until a limb's
 ///   follower delivers another, the limb is stale, and the first one
-///   re-anchors it.
+///   re-anchors it;
+/// - then every move in flight ([`end_moves_in_flight`]), and every goal that
+///   waits for a step, fails with `resource_unavailable`. A command or a state
+///   that comes while their callers get the failures counts.
 ///
 /// The names of the limbs whose move in flight it ended.
 async fn start_over(
@@ -799,6 +801,18 @@ async fn start_over(
     arm_liveness: &mut PerArm<Liveness, ARMS>,
     gripper_liveness: &mut PerArm<Liveness, ARMS>,
 ) -> Vec<String> {
+    for arm in PerArm::<(), ARMS>::ids() {
+        let channel = &mut channels[arm];
+        channel.leader.forget();
+        channel.gripper_leader.forget();
+        channel.measured.mark_unchanged();
+        channel.gripper.mark_unchanged();
+        channel.fresh.store(false, Ordering::Release);
+        channel.gripper_fresh.store(false, Ordering::Release);
+        arm_liveness[arm].forget();
+        gripper_liveness[arm].forget();
+    }
+    wipe_streams(channels, |_| true);
     let ended = end_moves_in_flight(
         Ending::ClockWentBack,
         channels,
@@ -808,7 +822,6 @@ async fn start_over(
         gripper_fraction,
     )
     .await;
-    wipe_streams(channels, |_| true);
     for arm in PerArm::<(), ARMS>::ids() {
         let channel = &mut channels[arm];
         while let Some(goal) = channel.goals.take() {
@@ -817,12 +830,6 @@ async fn start_over(
         while let Some(goal) = channel.gripper_goals.take() {
             goal.fail(clock_went_back_failure()).await;
         }
-        channel.measured.mark_unchanged();
-        channel.gripper.mark_unchanged();
-        channel.fresh.store(false, Ordering::Release);
-        channel.gripper_fresh.store(false, Ordering::Release);
-        arm_liveness[arm].forget();
-        gripper_liveness[arm].forget();
     }
     ended
 }
@@ -2718,6 +2725,60 @@ mod tests {
             assert!(channels[arm].command.borrow().is_none(), "{arm:?}");
             assert!(channels[arm].gripper_command.borrow().is_none(), "{arm:?}");
         }
+    }
+
+    /// The first command of a leader and the first state of a follower that
+    /// come while the node starts over, a goal's caller yet to take its
+    /// failure, count in the new run.
+    #[tokio::test]
+    async fn a_command_and_a_state_that_come_while_the_node_starts_over_count() {
+        let (mut channels, followers, mut planners) = followed_arms();
+        let claim = channels[LEFT].move_slot.claim().expect("the arm is free");
+        let (goal_tx, goals) = goal_queue(1);
+        channels[LEFT].goals = goals;
+        // The caller takes the goal's failure once it has read what fills its
+        // channel.
+        let (done_tx, mut done_rx) = mpsc::channel(1);
+        let filler = Outcome::Cancelled("before the goal".to_string());
+        done_tx.try_send(filler).expect("the channel is empty");
+        goal_tx
+            .try_send(Goal::posture_share(BOTH_HELD[LEFT], done_tx, claim))
+            .expect("queue the goal");
+
+        let now = Instant::now();
+        let seeded =
+            || PerArm::from_fn(|_| Liveness::seeded(StreamWindow::new(STALE_TIMEOUT), now));
+        let (mut arm_liveness, mut gripper_liveness) = (seeded(), seeded());
+        let mut gripper_moves = PerArm::from_fn(|_| None);
+        let leader = channels[LEFT].leader.clone();
+        let command = channels[LEFT].command.clone();
+        {
+            let mut starting_over = std::pin::pin!(start_over(
+                &mut channels,
+                &mut planners,
+                &mut gripper_moves,
+                &|_| 0.5,
+                &mut arm_liveness,
+                &mut gripper_liveness,
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut starting_over => panic!("the goal's caller has yet to take its failure"),
+                () = std::future::ready(()) => {}
+            }
+            command.send_replace(Some(Upstream::Joints(BOTH_HELD[LEFT])));
+            leader.note(now);
+            followers[LEFT].send_replace(Some(standing_at(BOTH_HELD[LEFT])));
+            done_rx.recv().await.expect("what filled the channel");
+            starting_over.await;
+        }
+        assert!(matches!(done_rx.try_recv(), Ok(Outcome::Failed(_))));
+        assert!(leader.streaming(now), "the leader streams the arm");
+        assert!(command.borrow().is_some(), "its command waits for the loop");
+        assert!(
+            channels[LEFT].measured.has_changed().expect("a follower"),
+            "the follower's state waits for the loop"
+        );
     }
 
     /// While the hold holds the robot, an arm and a gripper follow no
