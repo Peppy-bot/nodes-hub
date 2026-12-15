@@ -9,6 +9,7 @@ use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{Context as ScalerContext, Flags as ScalerFlags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
 use ffmpeg_next as ffmpeg;
+use peppygen::clock::PeppyClock;
 use peppygen::consumed_services::sensor_mounts::describe_sensors;
 use peppygen::emitted_topics::camera::video_stream::{self, MessageHeader};
 use peppygen::exposed_services::camera::{
@@ -300,6 +301,8 @@ async fn run_video_loop(
 
     // Declare the publisher once; every publish below is then lock-free.
     let publisher = video_stream::declare_publisher(&node_runner).await?;
+    // A frame per step of the machine's clock, as a camera device publishes.
+    let mut steps = PeppyClock::wall().steps(frame_period)?;
 
     loop {
         let data = tokio::select! {
@@ -353,7 +356,7 @@ async fn run_video_loop(
                 tracing::info!("Shutdown requested, stopping video loop");
                 return Ok(());
             }
-            _ = tokio::time::sleep(frame_period) => {}
+            _ = steps.next_step() => {}
         }
     }
 }
