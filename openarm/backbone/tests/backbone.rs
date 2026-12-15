@@ -5859,7 +5859,7 @@ const BRING_UP_POLL: Duration = Duration::from_millis(100);
 const SIMULATION_START_NS: u64 = 1_000_000_000_000;
 
 /// How near a reading must come to a step's point for the step to be
-/// reached: the framework clock's rounding allowance, a microsecond.
+/// reached: the rounding allowance of the instance's clock, a microsecond.
 const REACHED_WITHIN: Duration = Duration::from_micros(1);
 
 /// `at` in nanoseconds since the epoch.

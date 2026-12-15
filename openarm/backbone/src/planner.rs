@@ -103,7 +103,7 @@ pub struct PlanConfig {
     /// The robot frame, the root link of the robot's URDF: the frame of every
     /// pose the arm model gives, and of each Cartesian result.
     pub robot_frame: &'static str,
-    /// The node's clock, on whose monotonic reading a Cartesian move's
+    /// The instance's clock, on whose monotonic reading a Cartesian move's
     /// planning is timed.
     pub clock: PeppyClock,
 }

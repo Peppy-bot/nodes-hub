@@ -244,7 +244,7 @@ async fn fail_gripper_goal(ctx: &move_gripper::GoalContext, failure: Failure) {
 }
 
 /// A backbone-executed gripper move in flight: the motion its terminal is
-/// decided from, when it was admitted on the wall clock, the effort cap it
+/// decided from, when it was admitted on the machine's clock, the effort cap it
 /// relays, and where it reports its terminal. The move holds the arm's move
 /// slot until it ends, so a second gripper goal on the arm is refused until
 /// then; the slot release frees the slot on any exit.

@@ -4,13 +4,13 @@
 
 use tokio::time::Instant;
 
-/// When a goal's motion started on the wall clock: its `action_time` counts
-/// from here.
+/// When a goal's motion started on the machine's clock: its `action_time`
+/// counts from here.
 #[derive(Clone, Copy, Debug)]
 pub struct WallStart(Instant);
 
 impl WallStart {
-    /// The wall clock's reading now.
+    /// The reading of the machine's clock now.
     #[expect(
         clippy::disallowed_methods,
         reason = "action_time is the wall-clock duration of the action, as limb_motion states it"
@@ -19,7 +19,7 @@ impl WallStart {
         Self(Instant::now())
     }
 
-    /// The seconds since the start on the wall clock: the goal's
+    /// The seconds since the start on the machine's clock: the goal's
     /// `action_time`.
     #[expect(
         clippy::disallowed_methods,

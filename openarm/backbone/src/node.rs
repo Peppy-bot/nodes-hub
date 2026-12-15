@@ -524,8 +524,8 @@ fn run(
     // started now, at the bringup a process runs once.
     #[expect(
         clippy::disallowed_methods,
-        reason = "transforms.json5 gives each start_timestamp on the wall clock of the machine \
-                  that runs its publisher"
+        reason = "transforms.json5 gives each start_timestamp on the clock of the machine that \
+                  runs its publisher"
     )]
     let joint_transforms = JointTransforms::new(description, SystemTime::now());
 

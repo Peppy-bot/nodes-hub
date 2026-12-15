@@ -2069,7 +2069,7 @@ mod tests {
 
     /// A share reports the wall-clock time since its path started, whatever
     /// time its path's clock played: here the path plays its second while
-    /// the wall clock moves on 1.5 s.
+    /// the machine's clock moves on 1.5 s.
     #[tokio::test(start_paused = true)]
     async fn a_share_reports_the_wall_time_since_its_path_started() {
         let tick = Duration::from_millis(10);

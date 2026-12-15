@@ -1,5 +1,5 @@
 //! The bimanual coordination loop, which steps every control period on the
-//! node's clock (simulated time in a simulation). Every tick, one step, it
+//! instance's clock (simulated time in a simulation). Every tick, one step, it
 //! advances both arms' planners
 //! and both grippers to candidate setpoints, governs the whole step
 //! against the self-collision model in one call (arms and grippers are one
@@ -205,7 +205,7 @@ pub struct PathStart {
     pub started: oneshot::Sender<Result<(), Failure>>,
 }
 
-/// Run the coordination loop on the steps of `clock`, the node's clock.
+/// Run the coordination loop on the steps of `clock`, the instance's clock.
 /// Holds the governor and both planners. Runs until
 /// the node's cancellation token fires; returns `Err` if a publisher cannot be
 /// declared at bringup. Any return takes the node down (the supervisor in `node.rs`
@@ -1368,7 +1368,7 @@ fn seed_failure() -> Failure {
     )
 }
 
-/// Wait until the node's clock has time to give (`started`), for every arm's
+/// Wait until the instance's clock has time to give (`started`), for every arm's
 /// first measured state and for every gripper's first gripper fraction, then
 /// seed each planner's held setpoint from its measured pose
 /// (clamped into the joint limits), and give the channels back. One wait over

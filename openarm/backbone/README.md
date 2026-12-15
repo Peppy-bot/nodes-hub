@@ -35,7 +35,7 @@ fingers identically.
 ## The tick
 
 `coordinator::run` owns the loop. It steps every `1 / control_rate_hz` on
-the node's clock: the machine's monotonic clock on a real robot, and the
+the instance's clock: the machine's monotonic clock on a real robot, and the
 simulated time passed in a simulation, where a step comes only as the
 simulation clock ticks, and nothing moves before its first tick. A
 simulation clock that ticks less often than the loop steps gives each tick

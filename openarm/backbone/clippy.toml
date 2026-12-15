@@ -1,12 +1,13 @@
-# Behavior times itself on the node clock's monotonic reading, the simulated
-# time in a simulation, and a message's stamp is the node clock's now. A read
-# of the machine's clock is a wall duration or a transport bound, and its site
-# says so with #[expect(clippy::disallowed_methods, reason = "...")].
+# Behavior times itself on the monotonic reading of the instance's clock, the
+# simulated time in a simulation, and a message's stamp is the instance's
+# clock's now. A read of the machine's clock is a wall duration or a transport
+# bound, and its site says so with
+# #[expect(clippy::disallowed_methods, reason = "...")].
 disallowed-methods = [
-    { path = "std::time::Instant::now", reason = "read the node clock's monotonic()" },
-    { path = "std::time::Instant::elapsed", reason = "read the node clock's monotonic()" },
-    { path = "tokio::time::Instant::now", reason = "read the node clock's monotonic()" },
-    { path = "tokio::time::Instant::elapsed", reason = "read the node clock's monotonic()" },
+    { path = "std::time::Instant::now", reason = "read monotonic() of the instance's clock" },
+    { path = "std::time::Instant::elapsed", reason = "read monotonic() of the instance's clock" },
+    { path = "tokio::time::Instant::now", reason = "read monotonic() of the instance's clock" },
+    { path = "tokio::time::Instant::elapsed", reason = "read monotonic() of the instance's clock" },
     { path = "std::time::SystemTime::now", reason = "stamp with peppygen::clock::now()" },
     { path = "std::time::SystemTime::elapsed", reason = "stamp with peppygen::clock::now()" },
 ]

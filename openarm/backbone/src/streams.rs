@@ -230,7 +230,7 @@ pub struct LeaderActivity {
 
 /// The leaders of one kind of limb by arm: each arm's activity, noted as its
 /// leader's commands arrive and judged as goals come, on the monotonic
-/// reading of `clock`, the node's clock.
+/// reading of `clock`, the instance's clock.
 #[derive(Clone)]
 pub struct Leaders {
     pub activity: PerArm<LeaderActivity, ARMS>,
