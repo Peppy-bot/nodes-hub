@@ -73,7 +73,6 @@ from so101_backbone.coordinator import CLOCK_WENT_BACK, Coordinator
 from so101_backbone.failures import Refusal
 from so101_backbone.kinematics import Kinematics
 from so101_backbone.model import ARM, DESCRIPTION, ROBOT_FRAME, urdf_path
-from so101_backbone.overruns import Overruns
 from so101_backbone.params import UpstreamMode
 from so101_backbone.placement import Placer
 from so101_backbone.reach import fit_reach_ball
@@ -147,15 +146,13 @@ async def _run_control(
     """The control loop: one step every `period_s` of the clock's monotonic
     reading, each ticking both limbs at the step's time and publishing what
     they command. A step that finds the clock went back ends every move in
-    flight first (Coordinator.fail_moves). The late steps are tallied and
-    logged once a second of the machine's clock (Overruns)."""
+    flight first (Coordinator.fail_moves)."""
     arm_pub = await follower_joint_setpoints.declare_publisher(node_runner)
     gripper_pub = await follower_gripper_setpoints.declare_publisher(node_runner)
     arm_computing = runtime.Latch()
     gripper_computing = runtime.Latch()
     arm_failing = runtime.Latch()
     gripper_failing = runtime.Latch()
-    overruns = Overruns(period_s)
     steps_back = clock.steps_back()
 
     def stamped(stamp: float | None) -> float:
@@ -183,7 +180,6 @@ async def _run_control(
         _steps_taking_stops(clock.steps(period_s), layer, token)
     ) as taken:
         async for step in taken:
-            overruns.record(step.late)
             went_back = clock.steps_back()
             if went_back != steps_back:
                 steps_back = went_back
