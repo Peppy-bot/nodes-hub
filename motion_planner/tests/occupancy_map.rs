@@ -4,12 +4,13 @@
 //! depth read in an arm link's shadow leaves its cube as it was, depth read inside the
 //! link's padding frees its cube, and depth read in front of the link marks its cube; depth
 //! read nearer than padding_offset_m short of the least depth the camera reports, or
-//! nearer than 1 cm, marks nothing; a planner that reads no camera waits on nothing; the
-//! map goes out on the machine's clock while a simulation's clock stands still.
+//! nearer than 1 cm, marks nothing; a planner that reads no camera waits on nothing; in a
+//! simulation the map and the planning scene go out from the clock's first tick on, and the
+//! map then goes out on the machine's clock while the simulation's clock stands still.
 
 mod common;
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use chain_kinematics::nalgebra::{Point3, Vector3};
 use common::{
@@ -20,7 +21,9 @@ use common::{
     under_a_seen_table, under_the_table, vacant_camera_rig,
 };
 use peppygen::Parameters;
-use peppygen::fixtures::exposed_services::motion_planning::clear_occupancy_map;
+use peppygen::fixtures::exposed_services::motion_planning::{
+    clear_occupancy_map, get_planning_scene,
+};
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
 use peppylib::testing::HarnessClock;
 
@@ -107,6 +110,34 @@ async fn before_a_frame_each_message_says_why_the_map_waits() -> peppygen::Resul
     assert!(!message.waiting.is_empty(), "the map says why it waits");
     assert!(message.centers.is_empty(), "{:?}", message.centers);
     assert_eq!(message.voxel_size_m, 0.02);
+    harness.shutdown().await
+}
+
+// A planner on a simulation's clock reports from the clock's first tick on: the scene has no
+// answer before it, and the first map and the scene stand at its time, the time of a report
+// whose robot frame no moving transform places.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_map_and_the_scene_go_out_from_the_simulation_clocks_first_tick_on()
+-> peppygen::Result<()> {
+    let first_tick = Duration::from_secs(1_000);
+    let (mut harness, mocks) = start(Config {
+        clock: HarnessClock::Consumer,
+        ..vacant_camera_rig()
+    })
+    .await?;
+    let limb_states = &mocks.deps.limb_state.limb_states;
+    assert!(
+        limb_states.wait_for_subscriber(TIMEOUT).await?,
+        "the node subscribes to limb_states"
+    );
+    let early = get_planning_scene::poll(&harness, Duration::from_secs(1)).await;
+    assert!(early.is_err(), "an answer before the first tick: {early:?}");
+    harness.clock.tick(first_tick.as_nanos() as u64).await?;
+    let at_the_first_tick = SystemTime::UNIX_EPOCH + first_tick;
+    let map = next_map_where(&mut harness, |_| true).await;
+    assert_eq!(map.timestamp, at_the_first_tick, "the map");
+    let scene = get_planning_scene::poll(&harness, TIMEOUT).await?;
+    assert_eq!(scene.timestamp, at_the_first_tick, "the scene");
     harness.shutdown().await
 }
 

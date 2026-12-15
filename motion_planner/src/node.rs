@@ -20,7 +20,6 @@ use collision_geometry::chain::BodyGeometry;
 use control_core::fault::Fault;
 use control_core::geometry::{Placed, Pose, Stamped, pose_arrays};
 use control_core::latched_log::LatchedLog;
-use control_core::node_clock::NodeClock;
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::{PlaceError, RobotTree};
@@ -226,7 +225,7 @@ struct Node<const N: usize, const D: usize, const K: usize> {
     tree_bound: bool,
     /// The clock of the robot's tree, which times an answer whose robot frame holds at every
     /// time (`report_time`).
-    clock: NodeClock,
+    clock: PeppyClock,
     arms: PerArm<ArmModel<N>, K>,
     /// The robot's body around its arms, which the map cuts out of each frame.
     body: BodyGeometry,
@@ -362,9 +361,18 @@ impl<const N: usize, const D: usize, const K: usize> Node<N, D, K> {
     /// The timestamp of a report in the robot frame at `time`, the time of the robot frame's
     /// place in an answer of the robot's tree: that time, or the time of the answer on the
     /// node's clock for a place that holds at every time, which holds then too.
+    ///
+    /// # Panics
+    ///
+    /// When the node's clock has no time, as a simulation's before its first tick.
     fn report_time(&self, time: Option<Stamp>) -> SystemTime {
-        time.unwrap_or_else(|| Stamp::from_nanos(self.clock.now_ns()))
-            .time()
+        match time {
+            Some(time) => time.time(),
+            None => self
+                .clock
+                .now()
+                .expect("a report goes out once the clock has started"),
+        }
     }
 
     /// The timestamp of a report in the robot frame as the planner holds it now: the time of
@@ -466,7 +474,7 @@ struct Serve<'d> {
     config: Config,
     fault: Fault,
     tree: Arc<RobotTree>,
-    clock: NodeClock,
+    clock: PeppyClock,
     model_id: String,
     description: &'d RobotDescription,
     meshes_dir: &'d str,
@@ -618,7 +626,7 @@ fn read(served: Served) -> std::result::Result<Identified, String> {
 /// links, and an empty map, which reads a camera when `camera_linked`.
 fn start<const N: usize, const D: usize, const K: usize>(
     config: Config,
-    (tree, clock): (Arc<RobotTree>, NodeClock),
+    (tree, clock): (Arc<RobotTree>, PeppyClock),
     model_id: &str,
     model: RobotModel<N, D, K>,
     camera_linked: bool,
@@ -981,11 +989,13 @@ async fn follow_depth<const N: usize, const D: usize, const K: usize>(
 async fn robot_tree(
     runner: &Arc<NodeRunner>,
     config: &Config,
-) -> Result<(Arc<RobotTree>, NodeClock)> {
-    let instance_clock = peppygen::clock::init(runner).await?;
-    let clock = control_core::node_clock!(runner, instance_clock);
-    let tree = RobotTree::new(config.cache_window, clock.clone())
-        .map_err(|e| peppygen::Error::Node(e.into()))?;
+) -> Result<(Arc<RobotTree>, PeppyClock)> {
+    let clock = peppygen::clock::init(runner).await?;
+    let tree = RobotTree::new(
+        config.cache_window,
+        control_core::node_clock!(runner, clock),
+    )
+    .map_err(|e| peppygen::Error::Node(e.into()))?;
     let tree = Arc::new(tree);
     if tree_bound(runner) {
         follow_tree(runner, tree.clone()).await?;
@@ -2066,19 +2076,22 @@ fn allow_pairs<const N: usize, const D: usize, const K: usize>(
 
 /// Serves get_planning_scene: the scene in the robot frame (`planning_scene`), the clearance
 /// each state keeps, and the side of the map's voxels; a placement the tree cannot make
-/// refuses the call with its failure kind, naming the objects it places. A call blocks its
-/// handler's thread in place while it waits on the scene, which a frame's intake holds.
+/// refuses the call with its failure kind, naming the objects it places. The service listens
+/// from the first time of the node's clock on. A call blocks its handler's thread in place
+/// while it waits on the scene, which a frame's intake holds.
 async fn serve_scene<const N: usize, const D: usize, const K: usize>(
     runner: Arc<NodeRunner>,
     node: Arc<Node<N, D, K>>,
 ) {
     let token = runner.cancellation_token().clone();
-    serving::serve("get_planning_scene", token.cancelled(), || {
+    serving::serve("get_planning_scene", token.cancelled(), || async {
+        node.clock.started().await;
         get_planning_scene::handle_requests(&runner, |_request| {
             tokio::task::block_in_place(|| planning_scene(&node)).map_err(|unplaced| {
                 get_planning_scene::Failure::from(PlacingRefusal::from(unplaced))
             })
         })
+        .await
     })
     .await;
 }
@@ -2135,10 +2148,10 @@ fn map_snapshot(map: &Map, camera_linked: bool) -> MapSnapshot {
     }
 }
 
-/// Publishes the map on occupancy_map at once and then at each step of `map_interval` of
-/// the config on the machine's clock, as it stands, in the robot frame at the time of the
-/// robot frame's newest place in the robot's tree, until the node stops. A read waits on a
-/// frame's intake, which holds the map, in place on its thread.
+/// Publishes the map on occupancy_map at the first time of the node's clock and then at each
+/// step of `map_interval` of the config on the machine's clock, as it stands, in the robot
+/// frame at the time of the robot frame's newest place in the robot's tree, until the node
+/// stops. A read waits on a frame's intake, which holds the map, in place on its thread.
 async fn publish_map<const N: usize, const D: usize, const K: usize>(
     runner: Arc<NodeRunner>,
     node: Arc<Node<N, D, K>>,
@@ -2151,6 +2164,11 @@ async fn publish_map<const N: usize, const D: usize, const K: usize>(
         }
     };
     let token = runner.cancellation_token().clone();
+    tokio::select! {
+        biased;
+        () = token.cancelled() => return,
+        () = node.clock.started() => {}
+    }
     let mut steps = PeppyClock::wall()
         .steps(node.config.map_interval)
         .expect("Config::parse refuses a map interval of 0");
@@ -2970,6 +2988,7 @@ mod tests {
     use chain_kinematics::nalgebra::{Translation3, UnitQuaternion, Vector3};
     use collision_geometry::chain::RiderBody;
     use control_core::geometry::Point;
+    use control_core::node_clock::NodeClock;
     use frame_tree::LookupError;
     use motion_planning_core::OCCUPANCY_MAP;
     use motion_planning_core::Overlap;
@@ -2987,22 +3006,18 @@ mod tests {
     use crate::config::tests::parameters;
     use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
 
-    /// The node for an OpenArm v2 from `params`, the camera linked or not, on the wall clock.
+    /// The node for an OpenArm v2 from `params`, the camera linked or not, on the wall clock,
+    /// with no publisher of the robot's tree bound: the robot frame is the root of its own
+    /// chain.
     fn started(params: &Parameters, camera_linked: bool) -> Node {
-        started_on(params, camera_linked, NodeClock::wall())
-    }
-
-    /// The node for an OpenArm v2 from `params`, the camera linked or not, on `clock`, with no
-    /// publisher of the robot's tree bound: the robot frame is the root of its own chain.
-    fn started_on(params: &Parameters, camera_linked: bool, clock: NodeClock) -> Node {
         let config = Config::parse(params).expect("a config");
         let model = Described::bundled("openarm_v2")
             .model()
             .expect("OpenArm v2's model");
-        let tree = RobotTree::new(config.cache_window, clock.clone()).expect("a window");
+        let tree = RobotTree::new(config.cache_window, NodeClock::wall()).expect("a window");
         start(
             config,
-            (Arc::new(tree), clock),
+            (Arc::new(tree), PeppyClock::wall()),
             "openarm_v2",
             model,
             camera_linked,
@@ -4600,31 +4615,23 @@ mod tests {
     // A robot frame whose place holds at every time, as on a robot whose root no moving
     // transform places, holds when the node answers too: get_planning_scene, with no object
     // or with one in the robot frame, and the map give the time of the answer on the node's
-    // clock, here a simulation clock at 7 s. No tick moves that clock past a lookup's
-    // timeout, so the node's lookups do not wait.
+    // clock.
     #[test]
     fn a_static_robot_frame_answers_at_the_time_of_the_answer() {
-        let (clock, feed) = NodeClock::simulation();
-        let no_wait = Parameters {
-            lookup_timeout_s: 0.0,
-            ..parameters()
+        let node = started(&parameters(), false);
+        let assert_now = |answer: &dyn Fn() -> SystemTime, what: &str| {
+            let asked_at = SystemTime::now();
+            let timestamp = on_a_runtime(answer);
+            assert!(
+                (asked_at..=SystemTime::now()).contains(&timestamp),
+                "{what}: {timestamp:?}"
+            );
         };
-        let node = started_on(&no_wait, false, clock);
-        let seven = SystemTime::UNIX_EPOCH + Duration::from_secs(7);
-        feed.tick(7_000_000_000);
-        let timestamp = |node: &Node| {
-            on_a_runtime(|| planning_scene(node))
-                .expect("the scene")
-                .timestamp
-        };
-        assert_eq!(timestamp(&node), seven, "no object");
+        let scene_time = || planning_scene(&node).expect("the scene").timestamp;
+        assert_now(&scene_time, "no object");
         applied(&node, &objects(vec![cube("add", "box", BESIDE)])).expect("added");
-        assert_eq!(timestamp(&node), seven, "an object in the robot frame");
-        assert_eq!(
-            on_a_runtime(|| wait_for(node.robot_frame_timestamp())),
-            seven,
-            "the map"
-        );
+        assert_now(&scene_time, "an object in the robot frame");
+        assert_now(&|| wait_for(node.robot_frame_timestamp()), "the map");
     }
 
     /// The head of the message of a refusal of the box `box`, which the tree cannot place.
