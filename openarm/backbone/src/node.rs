@@ -70,8 +70,8 @@ pub enum NodeError {
     #[error("parameter control_rate_hz")]
     ControlRate(#[source] RateOutOfRange),
 
-    #[error("parameter follower_stale_timeout_s")]
-    FollowerStaleTimeout(#[source] liveness::StaleTimeoutOutOfRange),
+    #[error(transparent)]
+    FollowerStaleTimeout(liveness::StaleTimeoutOutOfRange),
 
     #[error("parameter max_stream_ee_velocity_m_s")]
     EeVelocity(#[source] NotPositiveFinite),
@@ -223,9 +223,12 @@ impl Launch {
     fn parse(params: &Parameters) -> NodeResult<Self> {
         let cycle_period =
             period_from_hz(params.control_rate_hz, MAX_RATE_HZ).map_err(NodeError::ControlRate)?;
-        let follower_window =
-            liveness::follower_window(params.follower_stale_timeout_s, cycle_period)
-                .map_err(NodeError::FollowerStaleTimeout)?;
+        let follower_window = liveness::follower_window(
+            params.follower_stale_timeout_s,
+            params.control_rate_hz,
+            cycle_period,
+        )
+        .map_err(NodeError::FollowerStaleTimeout)?;
         let max_joint_velocity_rad_s = joint_caps(
             [
                 params.max_joint_velocity_rad_s_1,

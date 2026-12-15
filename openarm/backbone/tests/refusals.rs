@@ -80,12 +80,13 @@ async fn a_non_finite_follower_stale_timeout_is_refused_by_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_follower_stale_timeout_under_one_control_period_is_refused_by_name() {
     // Deliveries are observed once per tick, so a follower delivering every
-    // tick would still read as stale. The refusal says what to type.
+    // tick would still read as stale. The refusal says what to type, in
+    // so101_backbone's words.
     let text = refusal(|p| p.follower_stale_timeout_s = 0.5 / f64::from(p.control_rate_hz)).await;
     assert!(
-        text.contains(
-            "parameter follower_stale_timeout_s: must be from one control period \
-             (1 / control_rate_hz), 0.02 s, to 0.5 s, got 0.01"
+        text.starts_with(
+            "follower_stale_timeout_s is 0.01: set it from 0.02 s, one period of \
+             control_rate_hz 50, to 0.5 s"
         ),
         "{text}"
     );

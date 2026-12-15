@@ -27,26 +27,30 @@ const MAX_STALE_TIMEOUT: Duration = Duration::from_millis(500);
 /// A `follower_stale_timeout_s` the backbone cannot honor.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error(
-    "must be from one control period (1 / control_rate_hz), {min_s} s, to {max_s} s, \
-     got {got_s}"
+    "follower_stale_timeout_s is {got_s}: set it from {min_s} s, one period of \
+     control_rate_hz {control_rate_hz}, to {max_s} s"
 )]
 pub struct StaleTimeoutOutOfRange {
     got_s: f64,
     min_s: f64,
+    control_rate_hz: u32,
     max_s: f64,
 }
 
 /// The window within which a follower's newest delivery keeps its limb live:
-/// `stale_timeout_s` seconds, from one `cycle_period` to [`MAX_STALE_TIMEOUT`],
-/// both included. Deliveries are observed once per control tick, so a window
-/// under one period can never be met.
+/// `stale_timeout_s` seconds, from one `cycle_period`, the period of
+/// `control_rate_hz`, to [`MAX_STALE_TIMEOUT`], both included. Deliveries are
+/// observed once per control tick, so a window under one period can never be
+/// met.
 pub fn follower_window(
     stale_timeout_s: f64,
+    control_rate_hz: u32,
     cycle_period: Duration,
 ) -> Result<StreamWindow<Duration>, StaleTimeoutOutOfRange> {
     let out_of_range = || StaleTimeoutOutOfRange {
         got_s: stale_timeout_s,
         min_s: cycle_period.as_secs_f64(),
+        control_rate_hz,
         max_s: MAX_STALE_TIMEOUT.as_secs_f64(),
     };
     let timeout = Duration::try_from_secs_f64(stale_timeout_s).map_err(|_| out_of_range())?;
@@ -120,13 +124,15 @@ impl Liveness {
 mod tests {
     use super::*;
 
+    /// The control rate of the tests, and its period.
+    const RATE_HZ: u32 = 100;
     const PERIOD: Duration = Duration::from_millis(10);
 
     /// The launchers' stale timeout.
     const TIMEOUT: Duration = Duration::from_millis(100);
 
     fn window() -> StreamWindow<Duration> {
-        follower_window(TIMEOUT.as_secs_f64(), PERIOD).expect("0.1 s is inside the bounds")
+        follower_window(TIMEOUT.as_secs_f64(), RATE_HZ, PERIOD).expect("0.1 s is inside the bounds")
     }
 
     #[test]
@@ -136,9 +142,12 @@ mod tests {
 
     #[test]
     fn both_bounds_are_inclusive() {
-        assert_eq!(follower_window(0.01, PERIOD), Ok(StreamWindow::new(PERIOD)));
         assert_eq!(
-            follower_window(0.5, PERIOD),
+            follower_window(0.01, RATE_HZ, PERIOD),
+            Ok(StreamWindow::new(PERIOD))
+        );
+        assert_eq!(
+            follower_window(0.5, RATE_HZ, PERIOD),
             Ok(StreamWindow::new(MAX_STALE_TIMEOUT))
         );
     }
@@ -146,9 +155,11 @@ mod tests {
     #[test]
     fn timeouts_outside_the_bounds_are_refused_with_the_bounds_named() {
         for stale_timeout_s in [0.0099, 0.5001, 0.0, -0.1, f64::NAN, f64::INFINITY] {
-            let refused = follower_window(stale_timeout_s, PERIOD).expect_err("must be refused");
+            let refused =
+                follower_window(stale_timeout_s, RATE_HZ, PERIOD).expect_err("must be refused");
             assert_eq!(refused.got_s.to_bits(), stale_timeout_s.to_bits());
             assert_eq!(refused.min_s, 0.01);
+            assert_eq!(refused.control_rate_hz, RATE_HZ);
             assert_eq!(refused.max_s, 0.5);
         }
     }
