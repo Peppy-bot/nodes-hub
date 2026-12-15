@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How often the arm publishes its joint states, on the machine's clock as a
-/// device's state stream.
+/// device's state stream. Each is stamped with the instance's time.
 const JOINT_STATES_PERIOD: Duration = Duration::from_millis(500);
 
 async fn publish_joint_states(
     node_runner: Arc<peppygen::NodeRunner>,
+    clock: PeppyClock,
     current_position: Arc<Mutex<[i32; 3]>>,
 ) {
     let token = node_runner.cancellation_token().clone();
@@ -22,11 +23,15 @@ async fn publish_joint_states(
             return;
         }
     };
+    tokio::select! {
+        _ = token.cancelled() => return,
+        _ = clock.started() => {}
+    }
     let mut steps = PeppyClock::wall()
         .steps(JOINT_STATES_PERIOD)
         .expect("JOINT_STATES_PERIOD is longer than zero");
     loop {
-        let now = SystemTime::now();
+        let now = clock.now().expect("the clock has started");
         let positions = {
             let p = *current_position
                 .lock()
@@ -175,6 +180,8 @@ async fn execute_goal(
     target
 }
 
+/// A duration between 1 s and 3 s, picked by the digits of the machine's clock
+/// below a second.
 fn choose_action_duration() -> Duration {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -205,7 +212,8 @@ fn lerp_i32(start: i32, target: i32, ratio: f32) -> i32 {
 }
 
 async fn setup(_args: Parameters, node_runner: Arc<NodeRunner>) -> Result<()> {
-    // The instance's clock, which a move plays on.
+    // The instance's clock, which a move plays on and the joint states are
+    // stamped with.
     let clock = peppygen::clock::init(&node_runner).await?;
     let current_position: Arc<Mutex<[i32; 3]>> = Arc::new(Mutex::new([0; 3]));
     let states_runner = Arc::clone(&node_runner);
@@ -213,7 +221,11 @@ async fn setup(_args: Parameters, node_runner: Arc<NodeRunner>) -> Result<()> {
     let action_runner = Arc::clone(&node_runner);
     let action_position = Arc::clone(&current_position);
 
-    tokio::spawn(publish_joint_states(states_runner, states_position));
+    tokio::spawn(publish_joint_states(
+        states_runner,
+        clock.clone(),
+        states_position,
+    ));
     tokio::spawn(async move {
         if let Err(error) = run_action(action_runner, clock, action_position).await {
             tracing::error!("move_arm action error: {error:?}");
@@ -279,20 +291,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn joint_states_keep_coming_on_the_machines_clock_while_the_instances_stands_still()
-    -> Result<()> {
+    async fn joint_states_keep_coming_on_the_machines_clock_at_the_instances_time() -> Result<()> {
         let config = Config {
             clock: HarnessClock::Consumer,
             ..Config::default()
         };
         let (mut harness, _mocks) = Harness::start_with(config, setup).await?;
-        // The instance's clock never ticks.
+        // The instance's clock stands still at its first tick.
+        harness.clock.tick(FIRST_TICK_NS).await?;
         for _ in 0..2 {
             let state = tokio::time::timeout(TIMEOUT, harness.emitted.joint_states.next())
                 .await
                 .expect("a joint state within the timeout")?
                 .expect("the joint_states subscription is open");
             assert_eq!(state.positions, [0.0; 3]);
+            assert_eq!(
+                state.timestamp,
+                UNIX_EPOCH + Duration::from_nanos(FIRST_TICK_NS)
+            );
         }
         harness.shutdown().await
     }

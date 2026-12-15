@@ -1,5 +1,5 @@
 import asyncio
-import time
+import random
 
 import peppygen.clock
 from peppygen import NodeBuilder, NodeRunner
@@ -9,21 +9,23 @@ from peppygen.parameters import Parameters
 from peppylib import CancellationToken
 
 # How often (s) the arm publishes its joint states, on the machine's clock as
-# a device's state stream.
+# a device's state stream. Each is stamped with the instance's time.
 JOINT_STATES_PERIOD_S = 0.5
 
 
 async def publish_joint_states(
     node_runner: NodeRunner,
+    instance_clock: peppygen.clock.PeppyClock,
     current_position: list[int],
     token: CancellationToken,
 ):
     publisher = await joint_states.declare_publisher(node_runner)
+    await instance_clock.started()
     steps = peppygen.clock.PeppyClock.wall().steps(JOINT_STATES_PERIOD_S)
     cancelled = asyncio.ensure_future(token.cancelled())
     try:
         while not token.is_cancelled():
-            now = time.time()
+            now = instance_clock.now()
             positions = [float(p) for p in current_position]
             velocities = [0.0, 0.0, 0.0]
             try:
@@ -164,9 +166,7 @@ async def _execute_goal(ctx, instance_clock, start, target, duration, current_po
 
 
 def _choose_action_duration():
-    nanos = int(time.time() * 1_000_000_000) % 1_000_000_000
-    millis = 1000 + (nanos % 2000)
-    return millis / 1000.0
+    return random.uniform(1.0, 3.0)
 
 
 def _feedback_plan(duration):
@@ -183,7 +183,8 @@ def _interpolate_position(start, target, ratio):
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
     current_position: list[int] = [0, 0, 0]
     token = node_runner.cancellation_token()
-    # The instance's clock, which a move plays on.
+    # The instance's clock, which a move plays on and the joint states are
+    # stamped with.
     instance_clock = await peppygen.clock.init(node_runner)
 
     # Log when the shutdown/cancel signal is received so it is visible in the
@@ -195,7 +196,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
 
     return [
         asyncio.create_task(
-            publish_joint_states(node_runner, current_position, token)
+            publish_joint_states(node_runner, instance_clock, current_position, token)
         ),
         asyncio.create_task(
             _run_action_safe(node_runner, instance_clock, current_position, token)

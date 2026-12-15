@@ -22,7 +22,7 @@ FIRST_TICK_NS = 1_000_000_000_000
 # A tick every 10 ms of simulated time.
 TICK_NS = 10_000_000
 
-# The ticks that pass the longest move _choose_action_duration gives, 2.999 s.
+# The ticks that pass the longest move _choose_action_duration gives, 3 s.
 LONGEST_MOVE_TICKS = 300
 
 TARGET = [10, 20, 30]
@@ -54,6 +54,12 @@ class HeldInstanceClock:
 
     async def init(self, _node_runner):
         return self
+
+    async def started(self):
+        return None
+
+    def now(self):
+        return FIRST_TICK_NS / 1e9
 
     def steps(self, period_s):
         self.loops[period_s] = HeldSteps()
@@ -111,14 +117,16 @@ def test_a_move_reaches_its_target_as_the_instances_clock_passes_its_duration():
     asyncio.run(scenario())
 
 
-def test_joint_states_keep_coming_on_the_machines_clock_while_the_instances_stands_still():
+def test_joint_states_keep_coming_on_the_machines_clock_at_the_instances_time():
     async def scenario():
         h = await harness.start(setup, clock="consumer")
         try:
-            # The instance's clock never ticks.
+            # The instance's clock stands still at its first tick.
+            await h.clock.tick(FIRST_TICK_NS)
             for _ in range(2):
                 state = await asyncio.wait_for(h.emitted.joint_states.next(), TIMEOUT_S)
                 assert state.positions == [0.0, 0.0, 0.0]
+                assert state.timestamp == FIRST_TICK_NS / 1e9
         finally:
             await h.shutdown()
 
