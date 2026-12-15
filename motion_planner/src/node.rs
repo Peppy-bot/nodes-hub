@@ -982,8 +982,8 @@ async fn robot_tree(
     runner: &Arc<NodeRunner>,
     config: &Config,
 ) -> Result<(Arc<RobotTree>, NodeClock)> {
-    let framework_clock = peppygen::clock::init(runner).await?;
-    let clock = control_core::node_clock!(runner, framework_clock);
+    let instance_clock = peppygen::clock::init(runner).await?;
+    let clock = control_core::node_clock!(runner, instance_clock);
     let tree = RobotTree::new(config.cache_window, clock.clone())
         .map_err(|e| peppygen::Error::Node(e.into()))?;
     let tree = Arc::new(tree);
