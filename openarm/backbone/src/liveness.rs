@@ -31,9 +31,9 @@ const MAX_STALE_TIMEOUT: Duration = Duration::from_millis(500);
      got {got_s}"
 )]
 pub struct StaleTimeoutOutOfRange {
-    pub got_s: f64,
-    pub min_s: f64,
-    pub max_s: f64,
+    got_s: f64,
+    min_s: f64,
+    max_s: f64,
 }
 
 /// The window within which a follower's newest delivery keeps its limb live:
