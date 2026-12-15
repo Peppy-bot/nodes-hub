@@ -1445,6 +1445,41 @@ async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():
             feeder.cancel()
 
 
+@pytest.mark.parametrize("reason", [None, ""], ids=["no reason", "an empty reason"])
+async def test_a_stop_with_no_reason_or_an_empty_one_runs_and_is_announced_with_an_empty_reason(reason):
+    # The robot stop never refuses its request for its reason: a request
+    # that gives none, or an empty one, ends the move in flight with the
+    # reason `stopped` and is announced with an empty reason.
+    async with started() as h:
+        feeder = await feeding_measured(h)
+        try:
+            slow = await move_arm_joints_fx.send_goal(
+                h,
+                move_arm_joints_prod.GoalRequestData(
+                    arm_name="arm",
+                    joint_positions=[p + 0.5 for p in MEASURED],
+                    duration_s=5.0,
+                    settle_tolerances_rad=[0.1] * 5,
+                    settle_timeout_s=2.0,
+                    contact_gap_m=None,
+                ),
+                TIMEOUT_S,
+            )
+            assert slow.accepted
+            await asyncio.wait_for(h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S)
+
+            answer = await robot_stop_fx.poll(
+                h, robot_stop_prod.RequestData(reason=reason), TIMEOUT_S
+            )
+            assert answer.stopped == ["arm"]
+            await assert_announced(h, "")
+            result = await slow.get_result(TIMEOUT_S)
+            assert result.status == move_arm_joints_fx.ResultStatus.CANCELLED
+            assert result.cancel_reason == "stopped"
+        finally:
+            feeder.cancel()
+
+
 async def test_the_plan_check_answers_without_moving(follower_never_stale):
     # follower_never_stale keeps a pause of the event loop from making the
     # measured joints stale.
