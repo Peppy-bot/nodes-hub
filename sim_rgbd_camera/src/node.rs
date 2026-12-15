@@ -518,12 +518,12 @@ macro_rules! spawn_forwarding_service {
 }
 
 /// One colour control forwarded to its response-model twin: the request's
-/// fields go through under the camera's name, and the model's response
-/// relays verbatim, as does the kind and the message of its error reply. A
-/// call that gets no answer of the model gets the error reply
-/// `relayed_failure!` names. `$reading` names the one field of the response: a temperature for
-/// white balance, a value for the other controls, the profile JSON for
-/// get_camera_profile; reset_camera answers none.
+/// fields go through under the camera's name with no robot, and the model's
+/// response relays verbatim, as does the kind and the message of its error
+/// reply. A call that gets no answer of the model gets the error reply
+/// `relayed_failure!` names. `$reading` names the one field of the response:
+/// a temperature for white balance, a value for the other controls, the
+/// profile JSON for get_camera_profile; reset_camera answers none.
 macro_rules! spawn_forwarding_control {
     ($route:expr, $service:ident => $control:ident, [$($field:ident),*] $(, $reading:ident)?) => {
         spawn_forwarding_service!(
@@ -536,7 +536,7 @@ macro_rules! spawn_forwarding_control {
                         $control::bound_producer(&route.runner),
                         |camera, target| async move {
                             let request =
-                                $control::Request::new(String::new(), camera $(, $field)*);
+                                $control::Request::new(None, camera $(, $field)*);
                             $control::poll(&route.runner, &target, CONTROL_TIMEOUT, request)
                                 .await
                                 $(.map(|response| response.data.$reading))?

@@ -616,14 +616,14 @@ async fn every_control_refuses_without_a_response_model() -> peppygen::Result<()
         set_color_exposure,
         set_color_exposure::RequestData {
             mode: "manual".to_string(),
-            value: 100,
+            value: Some(100),
         }
     );
     assert_refuses!(
         set_color_white_balance,
         set_color_white_balance::RequestData {
             mode: "manual".to_string(),
-            temperature: 4000,
+            temperature: Some(4000),
         }
     );
     assert_refuses!(set_color_gain, set_color_gain::RequestData { value: 10 });
@@ -691,7 +691,7 @@ async fn every_control_forwards_to_the_response_model_under_the_camera_name() ->
             assert_eq!(captured[0].camera, CAMERA);
             // The relay names no robot: the simulation tells its robot by
             // the pair the relay holds.
-            assert_eq!(captured[0].robot, "");
+            assert_eq!(captured[0].robot, None);
             $expect(&captured[0]);
         }};
     }
@@ -701,13 +701,13 @@ async fn every_control_forwards_to_the_response_model_under_the_camera_name() ->
         set_camera_exposure,
         set_color_exposure::RequestData {
             mode: "manual".to_string(),
-            value: 250,
+            value: Some(250),
         },
         control_mock::set_camera_exposure::ResponseData::new(250),
         current_value,
         |request: &control_mock::set_camera_exposure::Request| {
             assert_eq!(request.mode, "manual");
-            assert_eq!(request.value, 250);
+            assert_eq!(request.value, Some(250));
         }
     );
     assert_forwards!(
@@ -715,13 +715,13 @@ async fn every_control_forwards_to_the_response_model_under_the_camera_name() ->
         set_camera_white_balance,
         set_color_white_balance::RequestData {
             mode: "auto".to_string(),
-            temperature: 0,
+            temperature: None,
         },
         control_mock::set_camera_white_balance::ResponseData::new(4600),
         current_temperature,
         |request: &control_mock::set_camera_white_balance::Request| {
             assert_eq!(request.mode, "auto");
-            assert_eq!(request.temperature, 0);
+            assert_eq!(request.temperature, None);
         }
     );
     assert_forwards!(
@@ -806,6 +806,38 @@ async fn an_error_reply_of_the_response_model_passes_on_with_its_kind_and_its_me
         assert_eq!(failure.kind.as_str(), kind.as_str());
         assert_eq!(failure.message, message);
     }
+
+    // A setpoint that its mode does not take goes to the model as it is, and
+    // the model's refusal of it passes on.
+    let refusal = "auto mode takes no `value`: leave it out";
+    let (relayed, served) = tokio::join!(
+        set_color_exposure::poll(
+            &harness,
+            &set_color_exposure::RequestData {
+                mode: "auto".to_string(),
+                value: Some(250),
+            },
+            TIMEOUT
+        ),
+        async {
+            let (request, responder) = control.set_camera_exposure.next_request(TIMEOUT).await?;
+            assert_eq!((request.mode.as_str(), request.value), ("auto", Some(250)));
+            responder
+                .respond_failure(
+                    control_mock::set_camera_exposure::FailureKind::Rejected,
+                    refusal,
+                )
+                .await
+        }
+    );
+    served?;
+    assert_eq!(
+        set_color_exposure::Failure::of(&relayed.expect_err("the model refused the value")),
+        Some(set_color_exposure::Failure::new(
+            set_color_exposure::FailureKind::Rejected,
+            refusal
+        ))
+    );
 
     // The profile and the reset pass on the model's error replies the same
     // way.
