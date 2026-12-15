@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use control_core::fault::Fault;
 use control_core::robot_tree::RobotTree;
 use peppygen::NodeRunner;
 use peppygen::consumed_services::identity::get_description;
@@ -18,7 +17,6 @@ use crate::draw::draw_notes;
 use crate::wire::Shared;
 use crate::wire::arms::follow_arms;
 use crate::wire::camera::{DepthSettings, follow_color, follow_depth};
-use crate::wire::clock::node_clock;
 use crate::wire::planner_map::follow_planner_map;
 use crate::wire::robot::follow_robot;
 use crate::wire::scene::follow_scene;
@@ -28,14 +26,12 @@ use crate::wire::tree::follow_tree;
 /// the identity link is bound, the camera when the camera link is bound, with the robot's
 /// tree that places its points when the transforms link is bound to a publisher, and the
 /// planning scene and the planner's voxel map when the motion_planning link is bound.
-/// The end of a simulation clock's ticks raises `fault`.
 pub async fn setup(
     config: Config,
     runner: Arc<NodeRunner>,
     canvas: Arc<dyn Canvas>,
-    fault: Fault,
 ) -> peppygen::Result<()> {
-    peppygen::clock::init(&runner).await?;
+    let framework_clock = peppygen::clock::init(&runner).await?;
     draw_notes(canvas.as_ref());
     let shared = Arc::new(Shared::default());
     tokio::spawn(follow_arms(
@@ -67,7 +63,7 @@ pub async fn setup(
         let tree = if transforms::bound_producers(&runner).is_empty() {
             None
         } else {
-            let clock = node_clock(&runner, fault).await?;
+            let clock = control_core::node_clock!(runner, framework_clock);
             let tree = Arc::new(
                 RobotTree::new(config.cache_window, clock)
                     .map_err(|e| peppygen::Error::Node(e.into()))?,

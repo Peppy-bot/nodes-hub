@@ -166,10 +166,9 @@ simulation's under `--clock simulation`, for the transforms of its time; a newer
 frame takes the place of one that waits, and one that the tree does not place draws no
 points, with the lookup's failure kind (`unknown_frame` for a frame no transform of the
 tree names, `no_chain`, `extrapolation` or `broken_tree`) and its cause in the log. The
-moving transforms are dropped when the node's clock goes back. A simulation clock that
-closes ends the node with an error, for its restart policy to start it again. It reads the
-planning scene at `scene_poll_hz` and draws it at each read, at its time on the node's
-clock, and logs the changes from the read before.
+moving transforms are dropped when the node's clock goes back. It reads the planning scene
+at `scene_poll_hz` and draws it at each read, at its time on the node's clock, and logs the
+changes from the read before.
 
 The arms are drawn at most `arms_rate_hz` times a second: the grasp points, the links and
 the plots. Each snapshot still adds its point to the trails. With the `motion_planning`
