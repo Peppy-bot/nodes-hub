@@ -17,6 +17,7 @@ stall the robot.
 import asyncio
 import time
 
+import peppygen.clock
 from peppygen import NodeBuilder, NodeRunner
 from peppygen.consumed_topics.scene import video_stream
 from peppygen.paired_topics.deliberation import situation, subgoal
@@ -93,9 +94,14 @@ async def watch_executor(node_runner: NodeRunner, scene: Scene) -> None:
 
 
 async def plan(
-    params: Parameters, node_runner: NodeRunner, scene: Scene, token: CancellationToken
+    params: Parameters,
+    node_runner: NodeRunner,
+    instance_clock: peppygen.clock.PeppyClock,
+    scene: Scene,
+    token: CancellationToken,
 ) -> None:
-    """Publishes a subgoal per planning cycle, once a picture has arrived.
+    """Publishes a subgoal per planning cycle, a step of the instance's
+    clock, once a picture has arrived.
 
     Each subgoal's target is a point in the frame of the latest picture, at
     that picture's time, as a planner that reasons from the scene gives it:
@@ -105,7 +111,7 @@ async def plan(
     while the pair is live, and none published before it.
     """
     publisher = await subgoal.declare_publisher(node_runner)
-    interval = 1.0 / params.plan_rate_hz
+    steps = instance_clock.steps(1.0 / params.plan_rate_hz)
     print(
         f"[deliberative_planner] planning at {params.plan_rate_hz} Hz "
         f"over a {params.horizon_s}s horizon",
@@ -118,9 +124,9 @@ async def plan(
     # adopted subgoal from a redelivery of the previous one.
     subgoal_id = 0
     while not token.is_cancelled():
+        await steps.next_step()
         picture = scene.latest_picture
         if picture is None:
-            await asyncio.sleep(interval)
             continue
         subgoal_id += 1
         target = subgoal.MessageTarget(
@@ -138,12 +144,13 @@ async def plan(
             f"executor_on={scene.adopted_subgoal_id or 'none'})",
             flush=True,
         )
-        await asyncio.sleep(interval)
 
 
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
     scene = Scene()
     token = node_runner.cancellation_token()
+    # The instance's clock, which the planning cycle steps on.
+    instance_clock = await peppygen.clock.init(node_runner)
 
     async def announce_shutdown():
         print("[deliberative_planner] Shutdown signal received", flush=True)
@@ -153,7 +160,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     return [
         asyncio.create_task(watch_scene(node_runner, scene)),
         asyncio.create_task(watch_executor(node_runner, scene)),
-        asyncio.create_task(plan(params, node_runner, scene, token)),
+        asyncio.create_task(plan(params, node_runner, instance_clock, scene, token)),
     ]
 
 
