@@ -882,8 +882,8 @@ MuJoCo test of aggressive teleop logs no control-loop overruns at all; the
 same test against a build whose clip stage refined every breach by bisection 
 logged them at ~37/min, worst 15 ms late. Overruns degrade safely when they 
 happen - `dt` is the nominal period rather than the measured one, so a late 
-tick cannot inflate the next step, the step grid re-anchors instead of bursting to 
-catch up, and the follower runs its own control loop off the last setpoint it 
+tick cannot inflate the next step, the loop takes a late step once and steps on a
+period apart from it, and the follower runs its own control loop off the last setpoint it 
 got - but they cost smoothness, so the loop is sized to avoid them rather than 
 to survive them.
 

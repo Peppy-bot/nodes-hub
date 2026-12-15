@@ -237,9 +237,9 @@ pub async fn run(
     } = config;
     let publishers = Publishers::declare(&runner, joint_transforms, tree).await?;
 
-    // Hold each arm's real pose, not a neutral zero: wait for the clock's
-    // first time and the first measured state from both arms, and seed the
-    // held setpoints there before publishing.
+    // Hold each arm where it measures: wait for the clock's first time and
+    // the first measured state from both arms, and seed the held setpoints
+    // there before publishing.
     let seeding = seed_all(channels, &mut planners, &mut requests, || clock.started()).await;
     let Ok(mut channels) = seeding else {
         return Ok(());

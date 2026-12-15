@@ -521,8 +521,8 @@ fn run(
     // started now, at the bringup a process runs once.
     #[expect(
         clippy::disallowed_methods,
-        reason = "the start of the transforms marks this process's bringup on the wall clock, \
-                  which comes before a simulation clock's first tick"
+        reason = "transforms.json5 gives each start_timestamp on the wall clock of the machine \
+                  that runs its publisher"
     )]
     let joint_transforms = JointTransforms::new(description, SystemTime::now());
 
