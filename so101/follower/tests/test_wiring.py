@@ -98,6 +98,21 @@ async def test_every_capture_of_the_device_is_published_once_in_order():
     assert stamps == sorted(set(stamps))
 
 
+async def test_a_capture_is_stamped_with_the_instances_time():
+    async with harness.start(
+        make_setup(lambda config: FakeHardware()), parameters=PARAMETERS, clock="consumer"
+    ) as h:
+        # The bus is read from bring-up on, and the simulation's clock stands
+        # at its first tick from here on.
+        await h.clock.tick(1_000_000_000_000)
+        for captures in (
+            h.mocks.pairings.arm.joint_states,
+            h.mocks.pairings.gripper.gripper_states,
+        ):
+            capture = await asyncio.wait_for(captures.next(), TIMEOUT_S)
+            assert capture.timestamp == 1_000.0
+
+
 async def test_held_health_readings_keep_the_stamp_of_the_read_that_produced_them():
     # Republishing held readings under a fresh stamp would hide a stalling
     # bus from anyone judging reading age off the wire.

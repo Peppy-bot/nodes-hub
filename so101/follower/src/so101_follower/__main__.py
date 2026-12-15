@@ -6,7 +6,6 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import asyncio
-import contextlib
 import time
 
 import peppygen.clock
@@ -21,7 +20,7 @@ from peppygen.paired_topics.arm import joint_setpoints, joint_states
 from peppygen.paired_topics.gripper import gripper_setpoints, gripper_states
 from peppygen.parameters import Parameters
 from so101 import units
-from so101.device import PositionSample
+from so101.device import PositionSample, captures_into
 from so101.setpoints import parse_gripper_setpoint, parse_joint_setpoints
 from so101.staleness import WIRE_AGE_LIMIT_S
 
@@ -77,26 +76,6 @@ async def end_on_refusal(refused: asyncio.Future) -> None:
     raise await refused
 
 
-def _captured_timestamp_s(captured_monotonic: float) -> float:
-    """The wire stamp naming when the bus read happened."""
-    return runtime.wire_timestamp_s(peppygen.clock.now_ns(), captured_monotonic)
-
-
-def _captures_into(
-    loop: asyncio.AbstractEventLoop, queues: tuple[asyncio.Queue, ...]
-) -> Callable[[PositionSample], None]:
-    """The device thread's hand-over of each capture to every queue, on
-    `loop`."""
-
-    def hand_over(sample: PositionSample) -> None:
-        # The loop is closed once a device thread outlives the shutdown.
-        with contextlib.suppress(RuntimeError):
-            for queue in queues:
-                loop.call_soon_threadsafe(queue.put_nowait, sample)
-
-    return hand_over
-
-
 async def _stream_states(
     node_runner: NodeRunner,
     topic_module,
@@ -104,17 +83,17 @@ async def _stream_states(
     captures: asyncio.Queue,
     token: CancellationToken,
 ):
-    """One measured-state stream: publish build(sample) once for every
+    """One measured-state stream: publish build(stamp, sample) once for every
     sample the device thread captures, in order. A wedged or silent device
     captures nothing, and the stream goes silent."""
     publisher = await topic_module.declare_publisher(node_runner)
     failing = runtime.Latch()
     while True:
-        captured, sample = await runtime.unless_cancelled(captures.get, token)
+        captured, capture = await runtime.unless_cancelled(captures.get, token)
         if not captured:
             return
         try:
-            await publisher.publish(build(sample))
+            await publisher.publish(build(*capture))
             failing.clear()
         except Exception as e:
             failing.trip(f"{topic_module.TOPIC_NAME} publish failing: {e!r}")
@@ -213,7 +192,9 @@ async def _stream_health(
         try:
             await publisher.publish(
                 motor_health_topic.build_message(
-                    _captured_timestamp_s(snapshot.readings_captured_monotonic),
+                    runtime.wire_timestamp_s(
+                        peppygen.clock.now_ns(), snapshot.readings_captured_monotonic
+                    ),
                     bytes(report.levels),
                     # The STS3215 publishes no continuous rating, so the
                     # rated fractions stay empty; the trip-point-relative
@@ -280,13 +261,15 @@ def make_setup(hardware_factory=_lerobot_hardware):
         await peppygen.clock.init(node_runner)
 
         hardware = hardware_factory(config)
-        joint_captures: asyncio.Queue[PositionSample] = asyncio.Queue()
-        gripper_captures: asyncio.Queue[PositionSample] = asyncio.Queue()
+        joint_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue()
+        gripper_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue()
         device = DeviceLoop(
             hardware,
             control_rate_hz=config.control_rate_hz,
-            on_capture=_captures_into(
-                asyncio.get_running_loop(), (joint_captures, gripper_captures)
+            on_capture=captures_into(
+                asyncio.get_running_loop(),
+                (joint_captures, gripper_captures),
+                peppygen.clock.now,
             ),
         )
         # Raises on connect, calibration, or first-read failure, failing the
@@ -314,17 +297,15 @@ def make_setup(hardware_factory=_lerobot_hardware):
             opening = parse_gripper_setpoint(message.opening, message.max_effort)
             device.submit_gripper_target(units.gripper_percent_from_fraction(opening))
 
-        def build_joint_states(sample: PositionSample):
+        def build_joint_states(stamp: float, sample: PositionSample):
             positions = list(units.joints_rad_from_deg(sample.positions_deg))
-            stamp = _captured_timestamp_s(sample.captured_monotonic)
             return joint_states.build_message(stamp, positions, [], [])
 
-        def build_gripper_states(sample: PositionSample):
+        def build_gripper_states(stamp: float, sample: PositionSample):
             opening = units.gripper_fraction_from_percent(sample.gripper_percent)
             # The gripper's load reading has no torque constant to convert it
             # to the wire's opening-frame effort, and the firmware ceiling is
             # not per-command, so effort and max_effort ride 0 per the contract.
-            stamp = _captured_timestamp_s(sample.captured_monotonic)
             return gripper_states.build_message(stamp, opening, 0.0, 0.0)
 
         token = node_runner.cancellation_token()
