@@ -47,6 +47,7 @@ use crate::actions::{
 use crate::coordinator::{CoordinatorRequest, Immediate};
 use crate::failure::{Failure, FailureKind, TargetFailure};
 use crate::fleet::FleetHold;
+use crate::placement::{NODE_STOPS, place_until};
 use crate::planner::{ArmMoveRequest, Goal, JointReply, PlanCheck};
 use crate::settle::{ContactGap, PoseTolerance, Settle};
 use crate::streams::Leaders;
@@ -124,13 +125,15 @@ fn arm_move_fields(
 }
 
 /// The [`ArmMoveRequest`] of `fields`, its target placed in the robot frame
-/// by `placer`, or the failure of the lookup.
+/// by `placer`, or the failure of the lookup, which `stopped` ends
+/// ([`place_until`]).
 fn placed_request(
+    stopped: &CancellationToken,
     placer: &Placer,
     fields: ArmMoveFields,
-) -> std::result::Result<ArmMoveRequest, Unplaced> {
-    let target = placer
-        .place_now(&fields.target)
+) -> std::result::Result<ArmMoveRequest, TargetFailure> {
+    let target = place_until(stopped, placer, &fields.target)
+        .ok_or_else(|| Failure::new(FailureKind::AttemptFailed, NODE_STOPS))?
         .map_err(|e| Unplaced::of("the target", &e))?
         .value;
     Ok(ArmMoveRequest {
@@ -153,6 +156,7 @@ struct MoveArmGoal {
 /// the refusal: `rejected` for a value the backbone does not take, then the
 /// failure of the lookup.
 fn move_arm_goal(
+    stopped: &CancellationToken,
     placer: &Placer,
     d: &move_arm::GoalRequestData,
 ) -> std::result::Result<MoveArmGoal, TargetFailure> {
@@ -173,7 +177,7 @@ fn move_arm_goal(
         .duration();
     let contact = contact_gap_from_wire(d.contact_gap_m).map_err(rejected)?;
     Ok(MoveArmGoal {
-        request: placed_request(placer, fields)?,
+        request: placed_request(stopped, placer, fields)?,
         settle: Settle { tolerance, timeout },
         contact,
     })
@@ -294,18 +298,19 @@ pub async fn run_move_arm(
         let accepted_goal = Mutex::new(None);
         let accepted = handle
             .handle_goal_next_request(|req| {
-                let admitted = move_arm_goal(&placer, &req.data).and_then(|goal| {
-                    let arm = goal.request.arm;
-                    let move_slot = admit_limb(
-                        &fleet.confirmed(&runner),
-                        &fresh[arm],
-                        &leaders.activity[arm],
-                        &move_slots[arm],
-                        &ARM_WORDS,
-                        leaders.clock.monotonic(),
-                    )?;
-                    Ok((goal, move_slot))
-                });
+                let admitted = move_arm_goal(runner.cancellation_token(), &placer, &req.data)
+                    .and_then(|goal| {
+                        let arm = goal.request.arm;
+                        let move_slot = admit_limb(
+                            &fleet.confirmed(&runner),
+                            &fresh[arm],
+                            &leaders.activity[arm],
+                            &move_slots[arm],
+                            &ARM_WORDS,
+                            leaders.clock.monotonic(),
+                        )?;
+                        Ok((goal, move_slot))
+                    });
                 Ok(match admitted {
                     Ok(goal) => {
                         *lock_ignoring_poison(&accepted_goal) = Some(goal);
@@ -391,7 +396,8 @@ fn check_plan(
         position: d.target.position,
         orientation: d.target.orientation,
     };
-    let request = placed_request(placer, arm_move_fields(&d.arm_name, target, d.duration_s)?)?;
+    let fields = arm_move_fields(&d.arm_name, target, d.duration_s)?;
+    let request = placed_request(runner.cancellation_token(), placer, fields)?;
     let arm = request.arm;
     check_fleet_hold(&fleet.confirmed(runner))?;
     check_limb_free(

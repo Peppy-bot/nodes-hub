@@ -6849,6 +6849,55 @@ async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
     rig.harness.shutdown().await
 }
 
+/// The node stops while a `move_arm` goal, a plan check and a check_positions
+/// request wait for the place of a frame the tree does not hold, on a
+/// simulation clock that stands still. The node runs on a thread of its own,
+/// so the test ends when the node does not.
+#[test]
+fn the_node_stops_while_placements_wait_on_a_clock_that_stands_still() {
+    let (ran, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let stopped = runtime.block_on(stop_while_placements_wait());
+        drop(runtime);
+        let _ = ran.send(stopped);
+    });
+    end.recv_timeout(2 * DEADLINE)
+        .expect("the node did not stop")
+        .expect("the node ran and stopped");
+}
+
+/// Boots a node, sends it the requests whose placements wait, and stops it.
+async fn stop_while_placements_wait() -> peppygen::Result<()> {
+    use peppygen::fixtures::exposed_services::workspace::check_positions;
+
+    const UNKNOWN_FRAME: &str = "not_in_the_tree";
+    let rig = SimRig::start(simulated_params(), 0.5).await?;
+    let check = check_arm_move::RequestData {
+        target: CheckArmMoveTarget {
+            frame: Some(UNKNOWN_FRAME.to_string()),
+            ..probe().target
+        },
+        ..probe()
+    };
+    let points = points_in(Some(UNKNOWN_FRAME), None, &[[0.3, 0.0, 0.3]]);
+    for waits in [
+        check_arm_move::poll(&rig.harness, &check, READ_WINDOW)
+            .await
+            .is_err(),
+        check_positions::poll(&rig.harness, &points, READ_WINDOW)
+            .await
+            .is_err(),
+    ] {
+        assert!(waits, "the placement gave an answer");
+    }
+    rig.harness.shutdown().await
+}
+
 /// A follower's state counts from when it came: an arm whose follower
 /// reported once, 0.2 s of simulated time before the other followers did, is
 /// stale as the loop starts. It gets no setpoint, and takes no move.

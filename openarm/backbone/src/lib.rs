@@ -33,6 +33,7 @@ mod identity;
 mod liveness;
 mod node;
 mod path_checks;
+mod placement;
 mod planner;
 mod publish;
 mod robot;
