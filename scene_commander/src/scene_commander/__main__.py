@@ -497,12 +497,28 @@ class _CameraControl:
     fields: Callable[[dict], dict]
 
 
+def _auto_or_manual(payload: dict, key: str) -> dict:
+    """The mode of a control with a setpoint and its setpoint `key`, which
+    manual mode requires and auto mode takes none of: an auto request leaves
+    `key` out (None)."""
+
+    mode = _mode(payload)
+
+    if mode == "manual":
+        return {"mode": mode, key: _whole(payload, key)}
+
+    if key in payload:
+        raise ValueError(f"auto mode takes no `{key}`: leave it out")
+
+    return {"mode": mode, key: None}
+
+
 def _exposure(payload: dict) -> dict:
-    return {"mode": _mode(payload), "value": _whole(payload, "value")}
+    return _auto_or_manual(payload, "value")
 
 
 def _white_balance(payload: dict) -> dict:
-    return {"mode": _mode(payload), "temperature": _whole(payload, "temperature")}
+    return _auto_or_manual(payload, "temperature")
 
 
 def _level(payload: dict) -> dict:
@@ -3269,7 +3285,8 @@ async function resetDaylight() {
 }
 
 // The camera controls a profile may list, each with the request field its
-// setter takes; exposure and white balance carry a mode beside it. A
+// setter takes; exposure and white balance carry a mode beside it, and take
+// the field in manual mode alone. A
 // camera's elements are camera<index>_info, camera<index>_profile and, per
 // supported control, camera<index>_<control>_0 (its value),
 // camera<index>_<control>_mode and camera<index>_<control>_current.
@@ -3365,9 +3382,13 @@ async function refreshCameras() {
 async function applyCamera(index, name) {
     const camera = cameras[index];
     const control = CAMERA_CONTROLS[name];
-    const body = { [control.field]: number(`camera${index}_${name}_0`) };
+    const body = {};
     if (control.modes) {
         body.mode = el(`camera${index}_${name}_mode`).value;
+    }
+    // Auto mode takes no value: the camera runs the control on its own.
+    if (body.mode !== "auto") {
+        body[control.field] = number(`camera${index}_${name}_0`);
     }
 
     await postChange(`/api/cameras/${cameraPath(camera)}/${name}`, body, refreshCameras);

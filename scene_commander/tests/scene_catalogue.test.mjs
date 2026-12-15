@@ -1425,6 +1425,11 @@ test('bound cameras render the controls their profile supports and route by robo
     assert.deepEqual(ui.requests.slice(-2).map(r => r.path), ['/api/cameras/alpha/wrist_left/exposure', '/api/cameras']);
     assert.deepEqual(ui.requests.at(-2).body, { value: 8000, mode: 'manual' });
 
+    // Auto mode posts no value: the camera runs its exposure on its own.
+    ui.element('camera0_exposure_mode').value = 'auto';
+    await ui.run("applyCamera(0, 'exposure')");
+    assert.deepEqual(ui.requests.at(-2), { path: '/api/cameras/alpha/wrist_left/exposure', body: { mode: 'auto' } });
+
     ui.element('camera0_brightness_0').value = '200';
     await ui.run("applyCamera(0, 'brightness')");
     assert.deepEqual(ui.requests.at(-2), { path: '/api/cameras/alpha/wrist_left/brightness', body: { value: 200 } });

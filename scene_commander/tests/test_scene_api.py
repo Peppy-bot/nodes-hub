@@ -2705,6 +2705,8 @@ def test_a_light_setter_refused_with_unknown_frame_answers_400_with_the_kind_and
     ("/api/cameras/alpha/wrist_left/exposure", {"value": 8000}, 'mode must be "auto" or "manual"'),
     ("/api/cameras/alpha/wrist_left/exposure", {"mode": "manual", "value": 8000.5}, "value must be a whole number"),
     ("/api/cameras/alpha/wrist_left/white_balance", {"mode": "manual"}, "temperature must be a finite number"),
+    ("/api/cameras/alpha/wrist_left/exposure", {"mode": "auto", "value": 8000}, "auto mode takes no `value`: leave it out"),
+    ("/api/cameras/bravo/chest/white_balance", {"mode": "auto", "temperature": None}, "auto mode takes no `temperature`: leave it out"),
     ("/api/cameras/bravo/chest/gain", {"value": "12"}, "value must be a finite number"),
     ("/api/cameras/bravo/chest/brightness", {"value": 1e400}, "value must be a finite number"),
     ("/api/cameras/bravo/chest/contrast", {"value": [1]}, "value must be a finite number"),
@@ -2928,7 +2930,7 @@ def test_the_simulation_lists_every_robots_cameras_and_each_control_names_its_ca
             await _get(client, "/api/capabilities"),
             await _get(client, "/api/cameras"),
             await _post(client, "/api/cameras/alpha/wrist_left/exposure", {"mode": "manual", "value": 8000}),
-            await _post(client, "/api/cameras/bravo/chest/exposure", {"mode": "auto", "value": 0}),
+            await _post(client, "/api/cameras/bravo/chest/exposure", {"mode": "auto"}),
             await _post(client, "/api/cameras/bravo/chest/white_balance", {"mode": "manual", "temperature": 4500}),
             await _post(client, "/api/cameras/alpha/wrist_left/gain", {"value": 12}),
             await _post(client, "/api/cameras/bravo/chest/brightness", {"value": 100}),
@@ -2956,7 +2958,7 @@ def test_the_simulation_lists_every_robots_cameras_and_each_control_names_its_ca
     ]})
     done = [
         "set_camera_exposure(robot=alpha, camera=wrist_left, mode=manual, value=8000) done",
-        "set_camera_exposure(robot=bravo, camera=chest, mode=auto, value=0) done",
+        "set_camera_exposure(robot=bravo, camera=chest, mode=auto) done",
         "set_camera_white_balance(robot=bravo, camera=chest, mode=manual, temperature=4500) done",
         "set_camera_gain(robot=alpha, camera=wrist_left, value=12) done",
         "set_camera_brightness(robot=bravo, camera=chest, value=100) done",
@@ -2980,7 +2982,7 @@ def test_the_simulation_lists_every_robots_cameras_and_each_control_names_its_ca
         ],
         "cameras.set_camera_exposure": [
             (simulation, SimpleNamespace(robot="alpha", camera="wrist_left", mode="manual", value=8000)),
-            (simulation, SimpleNamespace(robot="bravo", camera="chest", mode="auto", value=0)),
+            (simulation, SimpleNamespace(robot="bravo", camera="chest", mode="auto", value=None)),
         ],
         "cameras.set_camera_white_balance": [
             (simulation, SimpleNamespace(robot="bravo", camera="chest", mode="manual", temperature=4500)),
