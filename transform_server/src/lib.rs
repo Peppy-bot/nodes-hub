@@ -29,8 +29,8 @@ fn cache_window(params: &Parameters) -> Result<Duration> {
 /// the followers that fill it, and the service that answers lookups in it.
 pub async fn setup(params: Parameters, runner: Arc<NodeRunner>) -> Result<()> {
     let window = cache_window(&params)?;
-    let framework_clock = peppygen::clock::init(&runner).await?;
-    let clock = control_core::node_clock!(runner, framework_clock);
+    let instance_clock = peppygen::clock::init(&runner).await?;
+    let clock = control_core::node_clock!(runner, instance_clock);
     let tree =
         Arc::new(RobotTree::new(window, clock).expect("duration_from_secs gives a window above 0"));
     follow::follow_tree(&runner, tree.clone()).await?;
