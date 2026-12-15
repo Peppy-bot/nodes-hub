@@ -39,7 +39,7 @@ use crate::actions::arm::joint_tolerances_from_wire;
 use crate::actions::{
     ARM_WORDS, check_fleet_hold, check_limb_free, claim_slots, collect_ends, contact_gap_from_wire,
 };
-use crate::coordinator::CoordinatorRequest;
+use crate::coordinator::{CoordinatorRequest, PathStart};
 use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::fleet::FleetHold;
 use crate::planner::{
@@ -309,7 +309,7 @@ async fn run_path(
     let (started, answer) = oneshot::channel();
     let gone = || Failure::new(FailureKind::AttemptFailed, "the coordinator is not running");
     if requests
-        .send(CoordinatorRequest::StartPath { goal, started })
+        .send(CoordinatorRequest::StartPath(PathStart { goal, started }))
         .await
         .is_err()
     {

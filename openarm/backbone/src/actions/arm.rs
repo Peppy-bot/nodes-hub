@@ -44,7 +44,7 @@ use crate::actions::{
     ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, admit_limb, check_fleet_hold,
     check_limb_free, contact_gap_from_wire,
 };
-use crate::coordinator::CoordinatorRequest;
+use crate::coordinator::{CoordinatorRequest, Immediate};
 use crate::failure::{Failure, FailureKind, TargetFailure};
 use crate::fleet::FleetHold;
 use crate::planner::{ArmMoveRequest, Goal, JointReply, PlanCheck};
@@ -403,7 +403,7 @@ fn check_plan(
     let checked = wait_for(ask_loop(
         COORDINATOR,
         requests,
-        CoordinatorRequest::CheckArmMove { request, reply },
+        CoordinatorRequest::Immediate(Immediate::CheckArmMove { request, reply }),
         answer,
         COORDINATOR_REPLY_TIMEOUT,
     ))
