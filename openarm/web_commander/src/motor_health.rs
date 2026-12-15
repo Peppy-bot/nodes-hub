@@ -132,18 +132,18 @@ fn parse_report(
     sources: &HealthSources,
     producer: &ProducerRef,
     msg: &motor_health::Message,
-    clock_now: SystemTime,
+    now: SystemTime,
     received_at: Instant,
 ) -> Result<Feedback, String> {
     let (arm, limb) = classify(sources, producer)?;
     match limb {
         Limb::Arm => Ok(Feedback::ArmMotorHealth {
             arm,
-            health: Box::new(parse_component(msg, clock_now, received_at)?),
+            health: Box::new(parse_component(msg, now, received_at)?),
         }),
         Limb::Gripper => Ok(Feedback::GripperMotorHealth {
             arm,
-            health: parse_component(msg, clock_now, received_at)?,
+            health: parse_component(msg, now, received_at)?,
         }),
     }
 }
@@ -153,11 +153,10 @@ fn parse_report(
 /// motor-wise.
 fn parse_component<const MOTORS: usize>(
     msg: &motor_health::Message,
-    clock_now: SystemTime,
+    now: SystemTime,
     received_at: Instant,
 ) -> Result<HealthReport<MOTORS>, String> {
-    let validity =
-        parse_timestamp_validity(msg.timestamp, clock_now, received_at, HEALTH_STALE_AFTER)?;
+    let validity = parse_timestamp_validity(msg.timestamp, now, received_at, HEALTH_STALE_AFTER)?;
     let wire_levels: [u8; MOTORS] = msg
         .level
         .as_slice()

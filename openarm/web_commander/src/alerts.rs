@@ -115,12 +115,9 @@ async fn follow_alerts(
                     // An unresolved daemon clock cannot certify a set's age, so
                     // the set drops on the same throttled-warn path as a
                     // malformed one.
-                    let parsed =
-                        peppygen::clock::now()
-                            .map_err(|e| e.to_string())
-                            .and_then(|clock_now| {
-                                parse_alert_set(&msg, clock_now, std::time::Instant::now())
-                            });
+                    let parsed = peppygen::clock::now()
+                        .map_err(|e| e.to_string())
+                        .and_then(|now| parse_alert_set(&msg, now, std::time::Instant::now()));
                     let Parsed { set, refused } = match parsed {
                         Ok(parsed) => parsed,
                         Err(e) => {
@@ -176,11 +173,10 @@ struct Parsed {
 /// backlogged consumer cannot re-stamp an old set as current.
 fn parse_alert_set(
     msg: &alerts::Message,
-    clock_now: std::time::SystemTime,
+    now: std::time::SystemTime,
     received_at: std::time::Instant,
 ) -> Result<Parsed, String> {
-    let validity =
-        parse_timestamp_validity(msg.timestamp, clock_now, received_at, ALERT_STALE_AFTER)?;
+    let validity = parse_timestamp_validity(msg.timestamp, now, received_at, ALERT_STALE_AFTER)?;
     let mut alerts: Vec<Alert> = Vec::with_capacity(msg.active.len().min(MAX_ACTIVE_ALERTS));
     let mut seen: Vec<(&str, &str)> = Vec::with_capacity(alerts.capacity());
     let mut refused: Option<String> = None;
@@ -333,11 +329,11 @@ mod tests {
     #[test]
     fn a_set_already_past_its_window_is_refused_whole() {
         // A backlogged consumer must not re-stamp an old set as current.
-        let clock_now = SystemTime::now();
+        let now = SystemTime::now();
         let msg = alerts::Message {
-            timestamp: clock_now - ALERT_STALE_AFTER - Duration::from_secs(1),
+            timestamp: now - ALERT_STALE_AFTER - Duration::from_secs(1),
             active: vec![item("left_arm j2", 2)],
         };
-        assert!(parse_alert_set(&msg, clock_now, Instant::now()).is_err());
+        assert!(parse_alert_set(&msg, now, Instant::now()).is_err());
     }
 }
