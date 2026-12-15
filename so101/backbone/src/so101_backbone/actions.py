@@ -61,6 +61,7 @@ from control_core_py.halt import (
     hold_reason,
     refusal,
 )
+from control_core_py.params import require_positive_if_given
 from control_core_py.runtime import Latch, log
 from control_core_py.stop_reason import stop_reason
 from path_timing_py import JointTrajectory, distinct_joint_waypoints
@@ -267,7 +268,8 @@ class JointPathMove:
     goal: _JointPathGoal
     # How the move ends past the planned end of its trajectory.
     settle: JointSettle
-    # The contact gap of the goal (m), 0 for no contact check.
+    # The contact gap of the goal (m), or NO_CONTACT_CHECK_M for no contact
+    # check.
     contact_gap_m: float
     # The goal until its plan is installed: a robot stop since admission
     # ends it before it moves, the planning included.
@@ -282,7 +284,8 @@ class PoseMove:
     goal: PoseGoal
     # How the move ends past the planned end of its trajectory.
     settle: PoseSettle
-    # The contact gap of the goal (m), 0 for no contact check.
+    # The contact gap of the goal (m), or NO_CONTACT_CHECK_M for no contact
+    # check.
     contact_gap_m: float
     # The goal until its plan is installed: a robot stop since admission
     # ends it before it moves, the solve included.
@@ -352,11 +355,11 @@ class PendingSlot:
         return plan
 
 
-def note_ignored_max_effort(latch: Latch, max_effort: float, source: str) -> None:
+def note_ignored_max_effort(latch: Latch, asks_for_effort: bool, source: str) -> None:
     """Log once, on `latch`, while `source` asks for a max_effort: legal
     contract intent this hardware cannot honor, since the gripper's ceiling
     is fixed in firmware. Re-armed once `source` asks for none."""
-    if max_effort > 0.0:
+    if asks_for_effort:
         latch.trip(f"{source} max_effort ignored: gripper ceiling is fixed in firmware")
     else:
         latch.clear()
@@ -498,7 +501,7 @@ class ActionLayer:
         duration_s: float,
         settle_tolerances_rad: tuple[float, ...],
         settle_timeout_s: float,
-        contact_gap_m: float,
+        contact_gap_m: float | None,
     ) -> ArmPlan:
         """Claim the arm's busy slot and install a move_arm_joints goal's
         trajectory, settle and contact gap, or raise Refusal."""
@@ -552,7 +555,7 @@ class ActionLayer:
         arms: Sequence[execute_joint_path.GoalRequestDataArmsItem],
         duration_s: float,
         settle_timeout_s: float,
-        contact_gap_m: float,
+        contact_gap_m: float | None,
     ) -> JointPathMove:
         """Claim the arm's busy slot for an execute_joint_path goal of
         `arms`, whose drive plans its path, or raise Refusal: the fields'
@@ -671,20 +674,19 @@ class ActionLayer:
         )
 
     def _admit_gripper_move(
-        self, opening: float, max_effort: float, settle_timeout_s: float
+        self, opening: float, max_effort: float | None, settle_timeout_s: float
     ) -> GripperPlan:
         if not math.isfinite(opening):
             raise Refusal(FailureKind.REJECTED, "non-finite gripper opening")
         if not 0.0 <= opening <= 1.0:
             raise Refusal(FailureKind.REJECTED, f"opening {opening} outside [0, 1]")
-        if not math.isfinite(max_effort) or max_effort < 0.0:
-            raise Refusal(
-                FailureKind.REJECTED, f"max_effort {max_effort} is not a non-negative finite value"
-            )
+        max_effort = _require_positive_if_given(
+            "max_effort", max_effort, "the configured ceiling"
+        )
         settle_timeout_s = _require_duration(settle_timeout_s, "settle_timeout_s")
         # Same disposition as the streamed path: the opening runs and the
         # effort preference is dropped, not refused.
-        note_ignored_max_effort(self._effort_unsupported, max_effort, "move_gripper")
+        note_ignored_max_effort(self._effort_unsupported, max_effort is not None, "move_gripper")
         return self._claim_gripper_for(opening, settle_timeout_s)
 
     def _claim_gripper_for(self, opening: float, settle_timeout_s: float) -> GripperPlan:
@@ -1501,29 +1503,29 @@ def _joint_path_goal(
         waypoints.append(limits.clamp(waypoint))
     return _JointPathGoal(
         waypoints=tuple(waypoints),
-        expected_start=_expected_start(tuple(arm.expected_start_joint_positions)),
+        expected_start=_expected_start(arm.expected_start_joint_positions),
         duration_s=_require_duration(duration_s, "duration_s"),
     )
 
 
-def _expected_start(positions: tuple[float, ...]) -> tuple[float, ...] | None:
-    """The joints a joint path expects the arm to stand at: None for an
-    empty expected_start_joint_positions, which is not checked, or Refusal
-    with `rejected` for another length than the arm's joints or a non-finite
-    position."""
-    if not positions:
+def _expected_start(positions: Sequence[float] | None) -> tuple[float, ...] | None:
+    """The joints a joint path expects the arm to stand at: None for a goal
+    that leaves expected_start_joint_positions out, which is not checked, or
+    Refusal with `rejected` for another length than the arm's joints, an
+    empty one included, or a non-finite position."""
+    if positions is None:
         return None
     if len(positions) != len(ARM.joints):
         raise Refusal(
             FailureKind.REJECTED,
             f"expected_start_joint_positions has {len(positions)} joint positions: give one "
-            f"per joint of the arm, {len(ARM.joints)}, or none to skip the check",
+            f"per joint of the arm, {len(ARM.joints)}, or leave it out for no start check",
         )
     if not all(math.isfinite(p) for p in positions):
         raise Refusal(
             FailureKind.REJECTED, "expected_start_joint_positions has a non-finite joint position"
         )
-    return positions
+    return tuple(positions)
 
 
 def _joint_settle(tolerances_rad: tuple[float, ...], timeout_s: float) -> JointSettle:
@@ -1560,14 +1562,24 @@ def _require_tolerance(value: float, field: str) -> float:
     return value
 
 
-def _require_contact_gap(value: float) -> float:
-    """`value`, the meters the wire field contact_gap_m carries, 0 for no
-    contact check, or Refusal unless it is 0 or positive and finite."""
-    if not (math.isfinite(value) and value >= 0.0):
-        raise Refusal(
-            FailureKind.REJECTED, "contact_gap_m must be 0 or a positive number of meters"
-        )
-    return value
+def _require_positive_if_given(
+    field: str, value: float | None, when_absent: str
+) -> float | None:
+    """`value`, what the wire field `field` carries: None for a goal that
+    leaves it out, which gives `when_absent`, or Refusal unless it is
+    positive and finite."""
+    try:
+        return require_positive_if_given(field, value, when_absent)
+    except ValueError as e:
+        raise Refusal(FailureKind.REJECTED, str(e)) from None
+
+
+def _require_contact_gap(value: float | None) -> float:
+    """The contact gap (m) of a goal whose wire field contact_gap_m carries
+    `value`: NO_CONTACT_CHECK_M for a goal that leaves it out, else `value`,
+    or Refusal unless it is positive and finite."""
+    gap_m = _require_positive_if_given("contact_gap_m", value, "no contact check")
+    return NO_CONTACT_CHECK_M if gap_m is None else gap_m
 
 
 def _require_within_move_ceiling(profile: JointTrajectory, what: str, remedy: str) -> None:

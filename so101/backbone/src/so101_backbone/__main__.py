@@ -413,7 +413,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         opening = parse_gripper_setpoint(m.opening, m.max_effort)
         # The opening still streams, and the follower's states already
         # advertise max_effort 0 (no effort control).
-        note_ignored_max_effort(effort_unsupported, m.max_effort, "leader")
+        note_ignored_max_effort(effort_unsupported, m.max_effort > 0.0, "leader")
         coordinator.leader_gripper.set(opening, wire_timestamp_s=m.timestamp)
 
     tasks = [

@@ -285,15 +285,15 @@ def joint_path_goal(
     *waypoints,
     duration_s=0.0,
     settle_timeout_s=2.0,
-    contact_gap_m=0.0,
+    contact_gap_m=None,
     tolerances=(0.1,) * 5,
-    expected_start=(),
+    expected_start=None,
     arm_names=("arm",),
 ) -> execute_joint_path.GoalRequestData:
     """An execute_joint_path goal with an entry per name in `arm_names`, each
     through `waypoints`, settling within `tolerances` of the last and
-    expecting the arm at `expected_start`, with no contact check unless
-    `contact_gap_m` names a gap."""
+    expecting the arm at `expected_start` when it names one, with no contact
+    check unless `contact_gap_m` names a gap."""
     return execute_joint_path.GoalRequestData(
         arms=[
             execute_joint_path.GoalRequestDataArmsItem(
@@ -304,7 +304,9 @@ def joint_path_goal(
                     )
                     for w in waypoints
                 ],
-                expected_start_joint_positions=list(expected_start),
+                expected_start_joint_positions=(
+                    None if expected_start is None else list(expected_start)
+                ),
                 settle_tolerances_rad=list(tolerances),
             )
             for name in arm_names
