@@ -109,7 +109,11 @@ from so101_backbone import __main__ as backbone
 from so101_backbone import description_check, placement, postures
 from so101_backbone.__main__ import setup
 from so101_backbone.actions import ARM_WORDS
-from so101_backbone.coordinator import CLOCK_WENT_BACK, GRIPPER_STILL_WINDOW_S
+from so101_backbone.coordinator import (
+    CLOCK_WENT_BACK,
+    GRIPPER_STILL_WINDOW_S,
+    Coordinator,
+)
 from so101_backbone.kinematics import LINE_POSITION_BAR_M, Kinematics
 from so101_backbone.model import ARM, DESCRIPTION, MODEL, ROBOT_FRAME, urdf_path
 
@@ -1448,6 +1452,61 @@ async def assert_announced(h, reason: str) -> None:
     assert announced.reason == reason
     assert announced.sender_core_node == harness.FIXTURE_CORE_NODE
     assert announced.sender_instance == harness.FIXTURE_INSTANCE_ID
+
+
+async def test_a_step_sends_the_grippers_setpoint_before_the_arms(monkeypatch):
+    # What each step of the control loop sent, in order.
+    steps = []
+    both_sent = asyncio.Event()
+    arm_tick = Coordinator.arm_tick
+
+    def beginning_a_step(self, now):
+        steps.append([])
+        return arm_tick(self, now)
+
+    def recording(limb, published):
+        def record(self, delivered, command):
+            steps[-1].append(limb)
+            if len(steps[-1]) == 2:
+                both_sent.set()
+            published(self, delivered, command)
+
+        return record
+
+    monkeypatch.setattr(Coordinator, "arm_tick", beginning_a_step)
+    for limb in ("arm", "gripper"):
+        name = f"{limb}_published"
+        monkeypatch.setattr(Coordinator, name, recording(limb, getattr(Coordinator, name)))
+    # A gripper rate of 0.1 per second keeps the full-travel gripper move in
+    # flight while the arm moves.
+    async with started(parameters=make_parameters(max_gripper_rate_frac_s=0.1)) as h:
+        feeder = await feeding_measured(h)
+        try:
+            jaws = await move_gripper_fx.send_goal(
+                h,
+                move_gripper_prod.GoalRequestData(
+                    gripper_name="gripper", opening=1.0, max_effort=0.0, settle_timeout_s=2.0
+                ),
+                TIMEOUT_S,
+            )
+            assert jaws.accepted
+            arm = await move_arm_joints_fx.send_goal(
+                h,
+                move_arm_joints_prod.GoalRequestData(
+                    arm_name="arm",
+                    joint_positions=[p + 0.5 for p in MEASURED],
+                    duration_s=5.0,
+                    settle_tolerances_rad=[0.1] * 5,
+                    settle_timeout_s=2.0,
+                    contact_gap_m=0.0,
+                ),
+                TIMEOUT_S,
+            )
+            assert arm.accepted
+            await asyncio.wait_for(both_sent.wait(), TIMEOUT_S)
+            assert next(sent for sent in steps if len(sent) == 2) == ["gripper", "arm"]
+        finally:
+            feeder.cancel()
 
 
 async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():

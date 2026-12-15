@@ -211,17 +211,8 @@ async def _run_control(
                 gripper_computing.clear()
             except Exception as e:
                 gripper_computing.trip(f"gripper tick failed: {e!r}")
-            if arm_target is not None:
-                await publish_setpoint(
-                    arm_pub,
-                    arm_failing,
-                    coordinator.arm_published,
-                    arm_target,
-                    lambda command: follower_joint_setpoints.build_message(
-                        stamped(coordinator.arm_tick_stamp_s), list(command), [], []
-                    ),
-                    "arm setpoint",
-                )
+            # The gripper's setpoint goes first: the follower writes both to its
+            # bus once the arm's arrives.
             if gripper_target is not None:
                 await publish_setpoint(
                     gripper_pub,
@@ -232,6 +223,17 @@ async def _run_control(
                         stamped(coordinator.gripper_tick_stamp_s), command, 0.0
                     ),
                     "gripper setpoint",
+                )
+            if arm_target is not None:
+                await publish_setpoint(
+                    arm_pub,
+                    arm_failing,
+                    coordinator.arm_published,
+                    arm_target,
+                    lambda command: follower_joint_setpoints.build_message(
+                        stamped(coordinator.arm_tick_stamp_s), list(command), [], []
+                    ),
+                    "arm setpoint",
                 )
 
 
