@@ -9,11 +9,11 @@ from conftest import (
     WIDE_LIMITS,
     WIDE_REACH,
     FakeKinematics,
-    ManualClock,
     gripper_step,
     make_config,
     make_coordinator,
 )
+from control_core_py_testing.clock import ManualClock
 from path_timing_py import JointTrajectory
 from so101.staleness import COMMAND_SILENCE_LIMIT_S
 
@@ -53,7 +53,7 @@ FAR_TARGET = (1.0, 1.1, 1.2, 1.3, 1.4)
 PERIOD_S = 0.01
 
 
-def tick_until_done(c, clock, adopted) -> None:
+async def tick_until_done(c, clock, adopted) -> None:
     """Tick `c` once a control period on `clock`, the follower reporting
     MEASURED and receiving each setpoint, until the plan `adopted` is done,
     within 2 s of the clock."""
@@ -62,7 +62,7 @@ def tick_until_done(c, clock, adopted) -> None:
         sample = c.arm_tick(clock.monotonic())
         if sample is not None:
             c.arm_published(True, sample)
-        assert clock.advance(PERIOD_S) < 2.0
+        assert await clock.advance(PERIOD_S) < 2.0
 
 
 def adopt_gripper(c, target, settle_timeout_s=5.0):
@@ -94,7 +94,7 @@ def test_stream_without_measured_state_stays_silent(fake_kinematics):
     assert c.arm_tick(0.0) is None
 
 
-def test_leader_silence_goes_quiet_then_resumes_pass_through(fake_kinematics):
+async def test_leader_silence_goes_quiet_then_resumes_pass_through(fake_kinematics):
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock)
     c.measured_joints.set(MEASURED)
@@ -102,7 +102,7 @@ def test_leader_silence_goes_quiet_then_resumes_pass_through(fake_kinematics):
     assert c.arm_tick(clock.monotonic()) is not None
     # The leader's input ages past the deadman gate while the follower keeps
     # reporting.
-    clock.advance(COMMAND_SILENCE_LIMIT_S + PERIOD_S)
+    await clock.advance(COMMAND_SILENCE_LIMIT_S + PERIOD_S)
     c.measured_joints.set(MEASURED)
     assert c.arm_tick(clock.monotonic()) is None
     # Resume is the reference behavior: the fresh leader value goes through
@@ -112,7 +112,7 @@ def test_leader_silence_goes_quiet_then_resumes_pass_through(fake_kinematics):
     assert c.arm_tick(clock.monotonic()) is FAR_TARGET
 
 
-def test_plan_owns_the_arm_and_drops_mid_plan_stream_input(fake_kinematics):
+async def test_plan_owns_the_arm_and_drops_mid_plan_stream_input(fake_kinematics):
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock)
     c.measured_joints.set(MEASURED)
@@ -120,7 +120,7 @@ def test_plan_owns_the_arm_and_drops_mid_plan_stream_input(fake_kinematics):
     adopted = c.adopt_arm_plan(plan(MEASURED, FAR_TARGET, 0.05, (100.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M)
 
     c.leader_joints.set((9.0,) * 5)  # streamed input during the plan
-    tick_until_done(c, clock, adopted)
+    await tick_until_done(c, clock, adopted)
     # The plan landed on its end target.
     assert c.arm_anchor() == FAR_TARGET
     # While the goal is still claimed, stream input stays ignored.
@@ -131,7 +131,7 @@ def test_plan_owns_the_arm_and_drops_mid_plan_stream_input(fake_kinematics):
     assert c.arm_tick(clock.monotonic()) is None
 
 
-def test_abort_freezes_where_the_trajectory_stands(fake_kinematics):
+async def test_abort_freezes_where_the_trajectory_stands(fake_kinematics):
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock)
     c.measured_joints.set(MEASURED)
@@ -145,7 +145,7 @@ def test_abort_freezes_where_the_trajectory_stands(fake_kinematics):
         sample = c.arm_tick(clock.monotonic())
         assert sample is not None
         c.arm_published(True, sample)
-        clock.advance(PERIOD_S)
+        await clock.advance(PERIOD_S)
     c.abort_arm_plan(adopted)
     assert adopted.done.is_set()
     assert adopted.aborted
@@ -474,13 +474,13 @@ def test_a_pose_stream_is_clamped_into_the_joint_limits():
     assert c.arm_tick(0.0) == (3.1,) * 5
 
 
-def test_release_resets_anchors_to_measured(fake_kinematics):
+async def test_release_resets_anchors_to_measured(fake_kinematics):
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock)
     c.measured_joints.set(MEASURED)
     assert c.try_claim_arm()
     adopted = c.adopt_arm_plan(plan(MEASURED, FAR_TARGET, 0.01, (100.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M)
-    tick_until_done(c, clock, adopted)
+    await tick_until_done(c, clock, adopted)
     c.release_arm()
     # The goal window may have displaced the arm; the next stream re-engages
     # from measured under the governor, and with transparent caps that is
@@ -526,22 +526,22 @@ def test_a_held_arm_is_commanded_at_its_hold_until_its_plan_or_release(fake_kine
 
 
 @pytest.mark.parametrize("window_s", [FOLLOWER_STALE_TIMEOUT_S, MAX_FOLLOWER_STALE_TIMEOUT_S])
-def test_follower_state_is_fresh_through_the_configured_window_and_stale_past_it(
+async def test_follower_state_is_fresh_through_the_configured_window_and_stale_past_it(
     fake_kinematics, window_s
 ):
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock, follower_stale_timeout_s=window_s)
     c.measured_joints.set(MEASURED)
     c.measured_gripper.set(0.5)
-    clock.advance(window_s)
+    await clock.advance(window_s)
     assert c.fresh_measured_joints() == MEASURED
     assert c.fresh_measured_gripper() == 0.5
-    clock.advance(1e-9)
+    await clock.advance(1e-9)
     assert c.fresh_measured_joints() is None
     assert c.fresh_measured_gripper() is None
 
 
-def test_follower_staleness_silences_the_stream_until_it_returns(fake_kinematics):
+async def test_follower_staleness_silences_the_stream_until_it_returns(fake_kinematics):
     # The liveness window is the config's follower_stale_timeout_s,
     # independent of the control rate.
     clock = ManualClock()
@@ -549,7 +549,7 @@ def test_follower_staleness_silences_the_stream_until_it_returns(fake_kinematics
     c.measured_joints.set(MEASURED)
     c.leader_joints.set(FAR_TARGET)
     assert c.arm_tick(clock.monotonic()) is not None
-    clock.advance(FOLLOWER_STALE_TIMEOUT_S * 1.5)  # the follower goes dark
+    await clock.advance(FOLLOWER_STALE_TIMEOUT_S * 1.5)  # the follower goes dark
     c.leader_joints.set(FAR_TARGET)
     # No fresh measured state: nothing may be commanded, however live the
     # leader looks.
@@ -560,21 +560,21 @@ def test_follower_staleness_silences_the_stream_until_it_returns(fake_kinematics
     assert c.arm_tick(clock.monotonic()) is FAR_TARGET
 
 
-def test_follower_staleness_fails_an_active_arm_plan(fake_kinematics):
+async def test_follower_staleness_fails_an_active_arm_plan(fake_kinematics):
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock)
     c.measured_joints.set(MEASURED)
     assert c.try_claim_arm()
     adopted = c.adopt_arm_plan(plan(MEASURED, FAR_TARGET, 10.0, (100.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M)
     assert c.arm_tick(clock.monotonic()) is not None
-    clock.advance(FOLLOWER_STALE_TIMEOUT_S * 1.5)
+    await clock.advance(FOLLOWER_STALE_TIMEOUT_S * 1.5)
     assert c.arm_tick(clock.monotonic()) is None
     assert adopted.done.is_set()
     assert adopted.failed == FOLLOWER_SILENT
     c.release_arm()
 
 
-def test_follower_staleness_fails_an_active_gripper_plan(fake_kinematics):
+async def test_follower_staleness_fails_an_active_gripper_plan(fake_kinematics):
     # A binding rate cap keeps the ramp mid-flight while the follower is dark.
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock, max_gripper_rate_frac_s=2.0)
@@ -582,7 +582,7 @@ def test_follower_staleness_fails_an_active_gripper_plan(fake_kinematics):
     assert c.try_claim_gripper()
     adopted = adopt_gripper(c, 1.0)
     assert c.gripper_tick(clock.monotonic()) is not None
-    clock.advance(FOLLOWER_STALE_TIMEOUT_S * 1.5)
+    await clock.advance(FOLLOWER_STALE_TIMEOUT_S * 1.5)
     assert c.gripper_tick(clock.monotonic()) is None
     assert adopted.done.is_set()
     assert adopted.failed == FOLLOWER_SILENT
@@ -616,7 +616,7 @@ def test_publish_failure_with_no_plan_touches_nothing(fake_kinematics):
     c.release_arm()
 
 
-def test_final_sample_publish_failure_fails_the_goal(fake_kinematics):
+async def test_final_sample_publish_failure_fails_the_goal(fake_kinematics):
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock)
     c.measured_joints.set(MEASURED)
@@ -624,7 +624,7 @@ def test_final_sample_publish_failure_fails_the_goal(fake_kinematics):
     adopted = c.adopt_arm_plan(plan(MEASURED, FAR_TARGET, 0.001, (1000.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M)
     assert c.arm_tick(clock.monotonic()) is not None
     # Past the duration: the endpoint sample.
-    final = c.arm_tick(clock.advance(0.005))
+    final = c.arm_tick(await clock.advance(0.005))
     assert final is not None
     assert not adopted.done.is_set(), "completion must wait for delivery"
     c.arm_published(False, None)
@@ -687,7 +687,7 @@ def test_admission_during_a_doomed_publish_anchors_on_delivered_state(fake_kinem
     c.arm_published(False, None)
 
 
-def test_a_stop_cuts_every_installed_plan_with_its_message_and_names_the_limbs(fake_kinematics):
+async def test_a_stop_cuts_every_installed_plan_with_its_message_and_names_the_limbs(fake_kinematics):
     clock = ManualClock()
     c = make_coordinator(fake_kinematics, clock=clock)
     c.measured_joints.set(MEASURED)
@@ -703,7 +703,7 @@ def test_a_stop_cuts_every_installed_plan_with_its_message_and_names_the_limbs(f
     c.gripper_published(True, opening)
 
     # The stop comes half a window later, the follower's state still fresh.
-    stopped_at = clock.advance(FOLLOWER_STALE_TIMEOUT_S / 2)
+    stopped_at = await clock.advance(FOLLOWER_STALE_TIMEOUT_S / 2)
     assert c.stop_all("stopped: the operator asked") == ["arm", "gripper"]
 
     # Each plan is cut as a cancel cuts it, and carries the stop's message.

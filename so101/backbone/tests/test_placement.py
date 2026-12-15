@@ -13,8 +13,8 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from conftest import ManualClock
 from control_core_py.geometry import Point, Pose, Stamped
+from control_core_py_testing.clock import ManualClock
 from peppygen.consumed_services.transform_lookup import lookup_transform
 
 from so101_backbone import placement
@@ -96,12 +96,10 @@ async def test_a_lookup_the_tree_holds_is_waited_for_until_the_clock_passes_its_
     placing = asyncio.create_task(placer.place(TARGET, "the target"))
     await asked.wait()
 
-    clock.advance(0.1 + ANSWER_WAIT_S - 0.001)
-    for _ in range(10):
-        await asyncio.sleep(0)
+    await clock.advance(0.1 + ANSWER_WAIT_S - 0.001)
     assert not placing.done(), "the node stopped waiting before its clock passed the wait"
 
-    clock.advance(0.002)
+    await clock.advance(0.002)
     with pytest.raises(Refusal) as refused:
         await asyncio.wait_for(placing, timeout=2.0)
     assert refused.value.kind is FailureKind.RESOURCE_UNAVAILABLE

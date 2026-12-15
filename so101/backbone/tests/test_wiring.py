@@ -29,13 +29,13 @@ from conftest import (
     START_TOLERANCE_RAD,
     STOP_ANSWER_TIMEOUT_S,
     TREE_TOLERANCE,
-    ManualClock,
     assert_rectangle_inside_reach,
     joint_path_goal,
     make_layer,
     path_result_joints,
     place_in_robot_frame,
 )
+from control_core_py_testing.clock import ManualClock
 from control_core_py_testing.fleet import (
     MoveAsk,
     ScriptedFleet,
@@ -2468,11 +2468,11 @@ async def test_a_step_whose_body_overruns_the_next_steps_time_gets_that_step_lat
     async with contextlib.aclosing(
         backbone._steps_taking_stops(steps, layer, running)
     ) as taken:
-        machine_time.advance(0.01)
+        await machine_time.advance(0.01)
         first = await asyncio.wait_for(anext(taken), TIMEOUT_S)
         assert (first.at, first.late) == (0.01, 0.0)
         await asyncio.sleep(0)
-        overran_to_s = machine_time.advance(0.035)
+        overran_to_s = await machine_time.advance(0.035)
         second = await asyncio.wait_for(anext(taken), TIMEOUT_S)
         assert second.at == overran_to_s
         assert second.late == pytest.approx(0.025)

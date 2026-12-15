@@ -21,7 +21,6 @@ from conftest import (
     START_TOLERANCE_RAD,
     Daemon,
     FakeKinematics,
-    ManualClock,
     follow,
     gripper_step,
     joint_path_goal,
@@ -32,6 +31,7 @@ from conftest import (
 from control_core_py.geometry import angle_shortest_path
 from control_core_py.halt import Change, HaltReading, Listing, Lost, MoveCheck
 from control_core_py.robot_leases import MoveRefusalKind
+from control_core_py_testing.clock import ManualClock
 from path_timing_py import JOINT_PATH_CORNER_DEVIATION, MIN_JOINT_CHANGE_RAD, JointTrajectory
 from peppygen.exposed_actions.limb_motion import execute_joint_path
 from peppygen.exposed_actions.postures import move_to_ready
@@ -613,7 +613,7 @@ async def test_a_stale_follower_reports_the_commanded_joints():
     # The follower sends no more state after it receives the last sample,
     # and the goal ends on the clock's reading of the planned end. The last
     # command of a finished plan is its end sample.
-    clock.advance(plan.profile.duration_s)
+    await clock.advance(plan.profile.duration_s)
     coordinator.measured_joints.clear()
     ctx = FakeGoalContext()
     await layer.drive_arm(ctx, plan)
@@ -632,7 +632,7 @@ async def test_a_stale_follower_reports_the_commanded_joints_of_a_path():
     # The follower sends no more state after it receives the last sample,
     # and the goal ends on the clock's reading of the planned end. The last
     # command of a finished plan is its end sample.
-    clock.advance(plan.profile.duration_s)
+    await clock.advance(plan.profile.duration_s)
     coordinator.measured_joints.clear()
     await task
     arms, _action_time = ctx.completed
@@ -1802,7 +1802,7 @@ async def test_a_stale_follower_reports_the_commanded_pose():
     # The follower sends no more state after it receives the last sample,
     # and the goal ends on the clock's reading of the planned end. The last
     # command of a finished plan is its end sample.
-    clock.advance(plan.profile.duration_s)
+    await clock.advance(plan.profile.duration_s)
     coordinator.measured_joints.clear()
     await task
     final_pose, _ended_on_contact, _t = ctx.completed
@@ -2636,7 +2636,7 @@ async def test_action_time_counts_wall_time_while_the_move_plays_on_the_clock(mo
     plan = admit_joints(layer, (0.5,) * 5, 3.0)
     assert plan.profile.duration_s == pytest.approx(3.0)
     coordinator.arm_published(True, coordinator.arm_tick(clock.monotonic()))
-    end_s = clock.advance(plan.profile.duration_s)
+    end_s = await clock.advance(plan.profile.duration_s)
     # The follower arrives on the target as the plan ends.
     coordinator.measured_joints.set((0.5,) * 5)
     coordinator.arm_published(True, coordinator.arm_tick(end_s))
@@ -2646,7 +2646,7 @@ async def test_action_time_counts_wall_time_while_the_move_plays_on_the_clock(mo
     assert action_time == 0.25
 
 
-def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops():
+async def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops():
     clock = ManualClock()
     coordinator, layer = make_layer(clock=clock)
     coordinator.measured_joints.set((0.0,) * 5)
@@ -2674,7 +2674,7 @@ def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops():
         admit_gripper(layer, 0.2, 0.0)
     # The leader lets go: past the deadman, the limbs take goals again. The
     # follower state is refreshed so only the leader's age moves.
-    clock.advance(COMMAND_SILENCE_LIMIT_S + 0.01)
+    await clock.advance(COMMAND_SILENCE_LIMIT_S + 0.01)
     coordinator.measured_joints.set((0.0,) * 5)
     coordinator.measured_gripper.set(0.5)
     assert admit_pose(layer, *pose) is not None
