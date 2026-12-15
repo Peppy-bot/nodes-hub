@@ -3,6 +3,7 @@ a fake serial bus, covering both wire directions, health, alerts, readiness."""
 
 import asyncio
 import math
+import threading
 import time
 
 import pytest
@@ -36,15 +37,20 @@ CAPTURES = 5
 
 
 class ScriptedReads(FakeHardware):
-    """A bus whose position reads give `readings` in order, then fail."""
+    """A bus whose position reads give `readings` in order, then fail. Each
+    read after the first waits for a `read_on`."""
 
     def __init__(self, readings):
         super().__init__()
         self._readings = iter(readings)
+        self._reads = threading.Semaphore(1)
+
+    def read_on(self):
+        self._reads.release()
 
     def read_positions(self):
         reading = next(self._readings, None)
-        if reading is None:
+        if reading is None or not self._reads.acquire(timeout=TIMEOUT_S):
             raise OSError("scripted silence")
         return reading
 
@@ -79,15 +85,15 @@ async def test_every_capture_of_the_device_is_published_once_in_order():
         for degrees in range(1, CAPTURES + 1)
     ]
     fake = ScriptedReads(readings)
+    arms, grippers = [], []
     async with harness.start(make_setup(lambda config: fake), parameters=PARAMETERS) as h:
-        arms = [
-            await asyncio.wait_for(h.mocks.pairings.arm.joint_states.next(), TIMEOUT_S)
-            for _ in range(CAPTURES)
-        ]
-        grippers = [
-            await asyncio.wait_for(h.mocks.pairings.gripper.gripper_states.next(), TIMEOUT_S)
-            for _ in range(CAPTURES)
-        ]
+        for _ in range(CAPTURES):
+            for published, stream in (
+                (arms, h.mocks.pairings.arm.joint_states),
+                (grippers, h.mocks.pairings.gripper.gripper_states),
+            ):
+                published.append(await asyncio.wait_for(stream.next(), TIMEOUT_S))
+            fake.read_on()
     assert [state.positions[0] for state in arms] == pytest.approx(
         [math.radians(degrees) for degrees in range(1, CAPTURES + 1)]
     )

@@ -22,9 +22,10 @@ runtime.configure("so101_leader")
 
 
 async def _stream_setpoints(node_runner, topic_module, captures, token, build):
-    """Publish build(stamp, sample) once for every sample the reader thread
-    captures, in order. Each publish is guarded: one that raises logs and
-    goes on, never kills the stream task."""
+    """Publish build(stamp, sample) of each sample the reader thread captures,
+    and of the newest one after a publish that took longer than a read. Each
+    publish is guarded: one that raises logs and goes on, never kills the
+    stream task."""
     publisher = await topic_module.declare_publisher(node_runner)
     failing = runtime.Latch()
     while True:
@@ -54,8 +55,8 @@ def make_setup(hardware_factory=_lerobot_hardware):
         await peppygen.clock.init(node_runner)
 
         hardware = hardware_factory(config)
-        arm_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue()
-        gripper_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue()
+        arm_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue(maxsize=1)
+        gripper_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue(maxsize=1)
         device = DeviceLoop(
             hardware,
             read_rate_hz=config.command_rate_hz,

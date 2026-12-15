@@ -83,9 +83,10 @@ async def _stream_states(
     captures: asyncio.Queue,
     token: CancellationToken,
 ):
-    """One measured-state stream: publish build(stamp, sample) once for every
-    sample the device thread captures, in order. A wedged or silent device
-    captures nothing, and the stream goes silent."""
+    """One measured-state stream: publish build(stamp, sample) of each sample
+    the device thread captures, and of the newest one after a publish that
+    took longer than a tick. A wedged or silent device captures nothing, and
+    the stream goes silent."""
     publisher = await topic_module.declare_publisher(node_runner)
     failing = runtime.Latch()
     while True:
@@ -261,8 +262,8 @@ def make_setup(hardware_factory=_lerobot_hardware):
         await peppygen.clock.init(node_runner)
 
         hardware = hardware_factory(config)
-        joint_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue()
-        gripper_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue()
+        joint_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue(maxsize=1)
+        gripper_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue(maxsize=1)
         device = DeviceLoop(
             hardware,
             control_rate_hz=config.control_rate_hz,
