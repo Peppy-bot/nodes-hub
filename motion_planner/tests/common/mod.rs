@@ -2,8 +2,8 @@
 //! time each plan asks for and what a refused start says to do, OpenArm v2's model, a depth
 //! camera and the frames it renders of the robot and of boxes, a table across the left arm's
 //! motion and the node with the arm under it once the camera has seen it, the node over the
-//! generated harness with that camera linked or vacant, and the plans and checks of the left
-//! arm.
+//! generated harness with that camera linked or vacant, the plans and checks of the left arm,
+//! and the entries that change the planning scene's objects.
 //!
 //! Each integration test is its own crate, so items unused by one suite are expected;
 //! the allow keeps clippy's -D warnings gate meaningful for the rest.
@@ -32,6 +32,7 @@ use peppygen::consumed_topics::camera::depth_stream::{Message as DepthFrame, Mes
 use peppygen::exposed_actions::motion_planning::plan_joint_path::{
     GoalArmsItem, GoalGoalJointConstraintsItem,
 };
+use peppygen::exposed_services::motion_planning::apply_collision_objects::ApplyCollisionObjectsObjectsItem;
 use peppygen::fixtures::emitted_topics::motion_planning::occupancy_map::Message;
 use peppygen::fixtures::exposed_actions::motion_planning::plan_joint_path::{
     Failure, GoalRequestData, ResultData, ResultOutcome, send_goal,
@@ -1070,4 +1071,23 @@ pub async fn take_frame_aligned(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     panic!("the map never took in the frame of {at:?}");
+}
+
+/// An entry of apply_collision_objects: `operation` on the object `id`, every other field
+/// left out.
+pub fn entry(operation: &str, id: &str) -> ApplyCollisionObjectsObjectsItem {
+    ApplyCollisionObjectsObjectsItem {
+        id: id.to_string(),
+        operation: operation.to_string(),
+        frame: None,
+        timestamp: None,
+        position: None,
+        orientation: None,
+        shapes: None,
+    }
+}
+
+/// The removal of the object `id`.
+pub fn remove(id: &str) -> ApplyCollisionObjectsObjectsItem {
+    entry("remove", id)
 }

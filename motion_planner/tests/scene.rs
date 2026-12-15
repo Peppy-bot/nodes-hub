@@ -42,10 +42,10 @@ use peppygen::fixtures::harness::{Harness, Mocks};
 
 use common::{
     ARM_DOF, CLEAR_OR_ALLOW_WAY_OUT, Ended, LEFT, OPENARM_V2, OWN_BODY_WAY_OUT, RIGHT, Solid,
-    TIMEOUT, arms, at_ms, check, left_path, left_ready, looking_at, over_the_table, parameters,
-    plan, plan_to, planned_waypoints, publish_arms, render, right_ready, robot_frame, start,
-    start_with_camera, start_without_camera, start_without_camera_with, table_across, take_frame,
-    under_the_table, vacant_camera_rig, wait_for_the_arms,
+    TIMEOUT, arms, at_ms, check, entry, left_path, left_ready, looking_at, over_the_table,
+    parameters, plan, plan_to, planned_waypoints, publish_arms, remove, render, right_ready,
+    robot_frame, start, start_with_camera, start_without_camera, start_without_camera_with,
+    table_across, take_frame, under_the_table, vacant_camera_rig, wait_for_the_arms,
 };
 
 /// The left arm's grasp link.
@@ -134,20 +134,6 @@ fn cube_mesh(side: f64) -> Shape {
     mesh(&corners, &triangles)
 }
 
-/// An entry of apply_collision_objects: `operation` on the object `id`, every other field
-/// left out.
-fn entry(operation: &str, id: &str) -> Object {
-    Object {
-        id: id.to_string(),
-        operation: operation.to_string(),
-        frame: None,
-        timestamp: None,
-        position: None,
-        orientation: None,
-        shapes: None,
-    }
-}
-
 /// The entry of `operation` that places the object `id` at `pose` in the robot frame at the
 /// latest time.
 fn placing(operation: &str, id: &str, pose: &Isometry3<f64>) -> Object {
@@ -182,11 +168,6 @@ fn add_solid(id: &str, (low, high): Solid) -> Object {
 /// The move of the object `id` to `pose`.
 fn move_to(id: &str, pose: &Isometry3<f64>) -> Object {
     placing("move", id, pose)
-}
-
-/// The removal of the object `id`.
-fn remove(id: &str) -> Object {
-    entry("remove", id)
 }
 
 /// A poll's answer: taken, or the failure the node replied with.

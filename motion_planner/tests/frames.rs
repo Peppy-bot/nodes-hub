@@ -34,10 +34,11 @@ use peppygen::fixtures::harness::{Harness, Mocks};
 use robot_description::ArmId;
 
 use common::{
-    ARM_DOF, Ended, LEFT, OPENARM_V2, PLANNING_TIME_S, RIGHT, TIMEOUT, arms, at_ms, check,
+    ARM_DOF, Ended, LEFT, OPENARM_V2, PLANNING_TIME_S, RIGHT, TIMEOUT, arms, at_ms, check, entry,
     left_elbow, left_path, left_ready, looking_at, move_frame, next_map_where, over_the_table,
-    parameters, plan, plan_to, publish_arms, render, right_ready, robot_frame, start_with_camera,
-    start_without_camera, start_without_the_rig, table_across, take_frame, under_the_table,
+    parameters, plan, plan_to, publish_arms, remove, render, right_ready, robot_frame,
+    start_with_camera, start_without_camera, start_without_the_rig, table_across, take_frame,
+    under_the_table,
 };
 
 /// The frame that holds still while the robot's base moves.
@@ -260,18 +261,15 @@ async fn a_record_the_tree_cannot_place_is_refused_before_anything_moves() -> pe
     harness.shutdown().await
 }
 
-/// An `operation` on the box `id` of `sides` (m), centered at `center` in `frame` at
-/// `timestamp`, none for the latest time.
+/// An add of the box `id` of `sides` (m), centered at `center` in `frame` at `timestamp`,
+/// none for the latest time.
 fn box_in(
-    operation: &str,
     id: &str,
     (frame, timestamp): (&str, Option<SystemTime>),
     center: [f64; 3],
     sides: [f64; 3],
 ) -> ApplyCollisionObjectsObjectsItem {
     ApplyCollisionObjectsObjectsItem {
-        id: id.to_string(),
-        operation: operation.to_string(),
         frame: Some(frame.to_string()),
         timestamp,
         position: Some(center),
@@ -284,6 +282,7 @@ fn box_in(
             position: [0.0; 3],
             orientation: [0.0, 0.0, 0.0, 1.0],
         }]),
+        ..entry("add", id)
     }
 }
 
@@ -294,7 +293,7 @@ fn table_in(
     timestamp: Option<SystemTime>,
     position: [f64; 3],
 ) -> ApplyCollisionObjectsObjectsItem {
-    box_in("add", "table", (frame, timestamp), position, [0.1; 3])
+    box_in("table", (frame, timestamp), position, [0.1; 3])
 }
 
 /// When the robot frame stands `DRIVEN` past `MOVED` along `ODOM`'s x, after the base drove.
@@ -387,7 +386,7 @@ async fn a_frame_cuts_an_object_out_where_it_stood_at_the_frames_stamp() -> pepp
         };
         apply_collision_objects::poll(&harness, &objects, TIMEOUT).await
     };
-    apply(box_in("add", "cover", in_odom, ahead, sides))
+    apply(box_in("cover", in_odom, ahead, sides))
         .await
         .expect("the box is added");
     let (start, seen) = (
@@ -404,9 +403,7 @@ async fn a_frame_cuts_an_object_out_where_it_stood_at_the_frames_stamp() -> pepp
     let straight = left_path(None, &[over_the_table()]);
 
     take_three(1_100).await?;
-    apply(box_in("remove", "cover", in_odom, ahead, sides))
-        .await
-        .expect("the box is removed");
+    apply(remove("cover")).await.expect("the box is removed");
     let passes = check(&harness, &straight).await.expect("an answer");
     assert!(passes.clear, "nothing marked inside the box: {passes:?}");
     take_three(2_000).await?;
