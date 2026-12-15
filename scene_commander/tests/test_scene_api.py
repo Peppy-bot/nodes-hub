@@ -1145,16 +1145,14 @@ def test_a_spawn_naming_only_its_asset_and_position_takes_the_defaults(commander
     )]
 
 
-@pytest.mark.parametrize("mass", [{}, {"mass": None}], ids=["left-out", "posted-null"])
-def test_a_dynamic_spawn_the_page_gives_no_mass_leaves_it_out_for_the_mass_of_a_real_one(commander, caplog, mass):
-    """The page posts an empty mass input as null: the goal leaves mass out,
-    and the simulation gives the object the mass of a real one at its scale.
-    The log names no mass."""
+def test_a_dynamic_spawn_the_page_gives_no_mass_leaves_it_out_for_the_mass_of_a_real_one(commander, caplog):
+    """The goal leaves mass out, and the simulation gives the object the mass
+    of a real one at its scale. The log names no mass."""
     caplog.set_level(logging.INFO)
     commander.actions.spawn_object.result = _completed(object_id="obj_42", name="red_block")
 
     status, _, _ = _call(commander, lambda client: _stream(client, "/api/objects/spawn", {
-        "asset_id": "props/blocks/red_block", "position": [0.5, 0, 0.8], "physics": "dynamic", **mass,
+        "asset_id": "props/blocks/red_block", "position": [0.5, 0, 0.8], "physics": "dynamic",
     }))
 
     assert status == 200
@@ -1166,19 +1164,6 @@ def test_a_dynamic_spawn_the_page_gives_no_mass_leaves_it_out_for_the_mass_of_a_
         "orientation=[0.0, 0.0, 0.0, 1.0], physics=dynamic) done",
         None,
     )]
-
-
-@pytest.mark.parametrize("physics", ["static", "none"])
-def test_a_static_or_visual_only_spawn_leaves_the_pages_mass_out(commander, physics):
-    """The page posts its mass input with every spawn; a static or
-    visual-only spawn reads no mass, so its goal leaves it out."""
-    status, _, _ = _call(commander, lambda client: _stream(client, "/api/objects/spawn", {
-        "asset_id": "props/furniture/desk", "position": [1, 0, 0], "physics": physics, "mass": 40,
-    }))
-
-    assert status == 200
-    (goal,) = commander.actions.spawn_object.goals
-    assert (goal.physics, goal.mass) == (physics, None)
 
 
 _PHYSICS_REFUSAL = 'physics must be "dynamic", "static" or "none"'
@@ -1200,8 +1185,12 @@ _PHYSICS_REFUSAL = 'physics must be "dynamic", "static" or "none"'
     ({"physics": 3}, _PHYSICS_REFUSAL),
     ({"physics": "floating"}, _PHYSICS_REFUSAL),
     ({"physics": None}, _PHYSICS_REFUSAL),
-    ({"mass": "heavy"}, "mass must be a finite number"),
-    ({"mass": True}, "mass must be a finite number"),
+    ({"physics": "dynamic", "mass": "heavy"}, "mass must be a finite number"),
+    ({"physics": "dynamic", "mass": True}, "mass must be a finite number"),
+    ({"physics": "dynamic", "mass": None}, "mass must be a finite number"),
+    ({"physics": "static", "mass": 40}, "a spawn with physics static takes no mass: leave it out"),
+    ({"physics": "none", "mass": 40}, "a spawn with physics none takes no mass: leave it out"),
+    ({"mass": 40}, "a spawn with physics none takes no mass: leave it out"),
 ])
 def test_a_spawn_with_a_field_the_contract_does_not_take_is_refused_before_the_simulation(commander, fields, message):
     payload = {"asset_id": "props/furniture/desk", "position": [1.0, 0.0, 0.0], **fields}

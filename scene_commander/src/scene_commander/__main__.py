@@ -1205,23 +1205,23 @@ def _physics(payload: dict, key: str) -> str:
     return _one_of(payload, key, _PHYSICS)
 
 
-def _optional_number(payload: dict, key: str) -> float | None:
-    """A number the payload may leave out: None when it gives none or null,
-    which the page posts for an input left empty."""
+def _spawn_mass(payload: dict, physics: str) -> float | None:
+    """The mass of a spawn with `physics`. Only a dynamic spawn takes one,
+    and it may leave it out (None) for the mass of a real one at its
+    scale."""
 
-    return None if payload.get(key) is None else _number(payload, key)
+    if physics != "dynamic" and "mass" in payload:
+        raise ValueError(f"a spawn with physics {physics} takes no mass: leave it out")
+
+    return _optional(_number, payload, "mass", None)
 
 
 def _spawn_request(payload: dict):
     """The spawn_object goal the page's payload asks for, every field
     parsed. A field it leaves out gives an object as authored and visual
-    only. A dynamic spawn gives the mass the page posts, and one the page
-    posts no mass for leaves it out, for the mass of a real one at its
-    scale. A static or visual-only spawn reads no mass, so it leaves the
-    page's mass out."""
+    only."""
 
     physics = _optional(_physics, payload, "physics", "none")
-    mass = _optional_number(payload, "mass")
 
     return spawn_object.GoalRequest(
         asset_id=_name(payload, "asset_id"),
@@ -1234,7 +1234,7 @@ def _spawn_request(payload: dict):
         ),
         scale=_optional(_number, payload, "scale", 1.0),
         physics=physics,
-        mass=mass if physics == "dynamic" else None,
+        mass=_spawn_mass(payload, physics),
         # The simulation names the object from its asset; the panel's spawns
         # are setup, by no feeder.
         name=None,
@@ -1990,6 +1990,11 @@ button.danger {
     color: #aeb7c4;
 }
 
+input::placeholder {
+    color: #aeb7c4;
+    opacity: 1;
+}
+
 #assetCount,
 #objectCount {
     font-size: 12px;
@@ -2084,10 +2089,11 @@ select:disabled {
 </div>
 
 <div>
-<label>Mass</label>
-<input id="spawnMass" type="number" step="0.1" value="0.1">
+<label for="spawnMass">Mass (kg)</label>
+<input id="spawnMass" type="number" step="0.1" aria-describedby="spawnMassHint">
 </div>
 </div>
+<p id="spawnMassHint" class="small">Only a dynamic object takes a mass. Leave it empty for the mass of a real one at its scale.</p>
 
 <label>Physics</label>
 <select id="spawnPhysics">
@@ -2421,9 +2427,9 @@ function selectAsset(resetDefaults = true) {
         a.kind === "object" && a.asset_id === el("assetSelect").value
     );
     showDescription("assetDescription", asset);
+    el("spawnMass").placeholder = asset?.default_mass ? `${asset.default_mass} at scale 1` : "";
     if (resetDefaults) {
-        const mass = Number(asset?.default_mass);
-        el("spawnMass").value = Number.isFinite(mass) && mass > 0 ? mass : 0.1;
+        el("spawnMass").value = "";
         el("spawnPhysics").value = "dynamic";
     }
 }
@@ -2570,6 +2576,13 @@ async function clearScene() {
     }
 }
 
+// The mass a spawn posts: the one typed for a dynamic object, and none for an
+// empty input or for an object of other physics.
+function spawnMass() {
+    const mass = number("spawnMass");
+    return el("spawnPhysics").value === "dynamic" && !Number.isNaN(mass) ? { mass } : {};
+}
+
 async function spawnObject() {
     try {
         const assetId = el("assetSelect").value;
@@ -2586,7 +2599,7 @@ async function spawnObject() {
             yaw: number("spawnYaw"),
             scale: number("spawnScale"),
             physics: el("spawnPhysics").value,
-            mass: number("spawnMass")
+            ...spawnMass()
         }, {
             onProgress: progress => {
                 status(progressText(progress, `Loading ${assetId}`, `Building ${assetId}`));

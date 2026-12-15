@@ -40,6 +40,7 @@ class Element {
         this.generatedIds = [];
         this.attributes = attributes;
         this.value = attributes.value || '';
+        this.placeholder = attributes.placeholder || '';
         this.textContent = '';
         this.hidden = Object.hasOwn(attributes, 'hidden');
         this.disabled = Object.hasOwn(attributes, 'disabled');
@@ -490,28 +491,53 @@ test('catalogue names and descriptions remain literal text', async () => {
     assert.equal(ui.run('globalThis.injected'), undefined);
 });
 
-test('scene selection keeps catalogue object mass defaults and user mass edits', async () => {
+test('scene selection keeps the catalogue mass hint and user mass edits', async () => {
     const ui = await page();
-    assert.equal(Number(ui.element('spawnMass').value), cage.default_mass);
+    assert.equal(ui.element('spawnMass').value, '');
+    assert.equal(ui.element('spawnMass').placeholder, '40 at scale 1');
     assert.equal(ui.element('spawnPhysics').value, 'dynamic');
     ui.element('spawnMass').value = '55';
     await ui.selectScene(dynamicScene.asset_id);
     await ui.run('refreshAssets()');
     assert.equal(ui.element('assetSelect').value, cage.asset_id);
-    assert.equal(Number(ui.element('spawnMass').value), 55);
+    assert.equal(ui.element('spawnMass').value, '55');
+    assert.equal(ui.element('spawnMass').placeholder, '40 at scale 1');
 });
 
-
-test('asset selection exposes descriptions and applies each selected mass default', async () => {
-    const ui = await page([cage, carton]);
+test('asset selection exposes descriptions and hints at the mass of each selected asset', async () => {
+    const { default_mass: _, ...massless } = block;
+    const ui = await page([cage, carton, massless]);
     assert.equal(ui.element('assetDescription').textContent, cage.description);
     assert.equal(ui.element('assetDescription').hidden, false);
     assert.equal(ui.element('assetSelect').attributes['aria-describedby'], 'assetDescription');
 
     await ui.selectAsset(carton.asset_id);
     assert.equal(ui.element('assetDescription').textContent, carton.description);
-    assert.equal(Number(ui.element('spawnMass').value), carton.default_mass);
+    assert.equal(ui.element('spawnMass').placeholder, '2 at scale 1');
+
+    // The mass and the physics set for one asset are cleared for the next.
+    ui.element('spawnMass').value = '7';
+    ui.element('spawnPhysics').value = 'static';
+    await ui.selectAsset(massless.asset_id);
+    assert.equal(ui.element('spawnMass').value, '');
+    assert.equal(ui.element('spawnMass').placeholder, '', 'the catalogue gives this asset no mass');
     assert.equal(ui.element('spawnPhysics').value, 'dynamic');
+});
+
+test('a spawn posts the mass typed for a dynamic object alone', async () => {
+    const ui = await page([block]);
+    const posted = async (physics, mass) => {
+        ui.element('spawnPhysics').value = physics;
+        ui.element('spawnMass').value = mass;
+        await ui.run('spawnObject()');
+        return ui.requests.findLast(r => r.path === '/api/objects/spawn').body;
+    };
+
+    const body = { asset_id: block.asset_id, position: [0.5, 0, 0.8], yaw: 0, scale: 1 };
+    assert.deepEqual(await posted('dynamic', '0.4'), { ...body, physics: 'dynamic', mass: 0.4 });
+    assert.deepEqual(await posted('dynamic', ''), { ...body, physics: 'dynamic' });
+    assert.deepEqual(await posted('static', '0.4'), { ...body, physics: 'static' });
+    assert.deepEqual(await posted('none', '0.4'), { ...body, physics: 'none' });
 });
 
 test('catalogue refresh updates descriptions while preserving selection, filters and spawn edits', async () => {
@@ -528,7 +554,8 @@ test('catalogue refresh updates descriptions while preserving selection, filters
     assert.equal(ui.element('categorySelect').value, 'Warehouse');
     assert.equal(ui.element('assetSearch').value, 'stacking');
     assert.equal(ui.element('assetDescription').textContent, 'Updated carton for stacking.');
-    assert.equal(Number(ui.element('spawnMass').value), 7);
+    assert.equal(ui.element('spawnMass').value, '7');
+    assert.equal(ui.element('spawnMass').placeholder, '3 at scale 1');
     assert.equal(ui.element('spawnPhysics').value, 'static');
 });
 
