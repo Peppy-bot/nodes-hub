@@ -13,6 +13,7 @@ use control_core::fault::Fault;
 use control_core::halt::{HaltGate, serve_once_listed};
 use control_core::move_slot::MoveSlot;
 use control_core::robot_tree::{Placer, RobotTree};
+use peppygen::clock::PeppyClock;
 use peppygen::{NodeRunner, Parameters, Result};
 use robot_description::OtherDescription;
 use tokio::sync::mpsc;
@@ -20,7 +21,6 @@ use tokio::task::JoinSet;
 use tracing::{error, info};
 
 use crate::actions;
-use crate::clock;
 use crate::config::{BaseConfig, BaseParameters, ConfigError};
 use crate::control::{self, Base, Publishers};
 use crate::fleet;
@@ -80,8 +80,8 @@ where
 /// the fleet, serve describe_base's design answer, and, on a task of its own, ask the
 /// robot's initializer for the model and run the base for it. The initializer and the
 /// daemon may answer after this node starts, so `setup` returns without their answers,
-/// and a robot this node cannot run raises `fault`, as does the end of a simulation
-/// clock's ticks and a panic of the follow of the fleet.
+/// and a robot this node cannot run raises `fault`, as does a panic of the follow of the
+/// fleet.
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     assemble(params, node_runner, fault)
         .await
@@ -95,12 +95,12 @@ async fn assemble(
 ) -> std::result::Result<(), NodeError> {
     // Every time the node reads, the setpoints' receipt and the steps of the
     // limiter, is this instance's bound clock.
-    peppygen::clock::init(&runner).await?;
+    let instance_clock = peppygen::clock::init(&runner).await?;
     let started = SystemTime::now();
     let parameters = BaseParameters::parse(&params)?;
     // The robot's tree, on the same clock, filled from the start, so a goal's
     // placement finds every transform published since.
-    let tree_clock = clock::node_clock(&runner, fault.clone()).await?;
+    let tree_clock = control_core::node_clock!(runner, instance_clock);
     let tree = Arc::new(
         RobotTree::new(parameters.cache_window, tree_clock)
             .expect("duration_from_secs gives a window above 0"),
@@ -120,11 +120,11 @@ async fn assemble(
     let run = run_once_identified(
         runner,
         parameters,
-        tree,
         publishers,
         gate,
         fault.clone(),
         started,
+        instance_clock,
     );
     tokio::spawn(
         fault.raise_on_panic("the start for the robot's model", run, move || {
@@ -135,17 +135,17 @@ async fn assemble(
 }
 
 /// Asks the robot's initializer for the model until it answers, then runs the base for
-/// it, held by `gate`, once the fleet has given its first listing and the robot is
-/// ready. A model whose URDF gives no differential base, or another description of it,
-/// raises `fault`. The node `started` on the wall clock.
+/// it on the instance's `clock`, held by `gate`, once the fleet has given its first
+/// listing and the robot is ready. A model whose URDF gives no differential base, or
+/// another description of it, raises `fault`. The node `started` on the wall clock.
 async fn run_once_identified(
     runner: Arc<NodeRunner>,
     parameters: BaseParameters,
-    tree: Arc<RobotTree>,
     publishers: Publishers,
     gate: HaltGate,
     fault: Fault,
     started: SystemTime,
+    clock: PeppyClock,
 ) {
     let token = runner.cancellation_token().clone();
     let Some(identified) = identity::identify(&runner, &parameters, started).await else {
@@ -160,7 +160,7 @@ async fn run_once_identified(
         config.wheels, config.step_ns
     );
     let placer = Arc::new(Placer::new(
-        tree.clone(),
+        publishers.tree().clone(),
         robot_frame(),
         parameters.lookup_timeout,
     ));
@@ -173,21 +173,22 @@ async fn run_once_identified(
     let listed = gate.clone();
     serve_once_listed(token.cancelled(), &listed, move || async move {
         if startup::wait_until_ready(&runner).await {
-            run(runner, config, placer, publishers, gate).await;
+            run(runner, config, placer, publishers, gate, clock).await;
         }
     })
     .await;
 }
 
-/// The control loop, the stream listeners, the action handlers and the robot stop of the
-/// base `config` gives, held by `gate`, each meant to run for the life of the node: the
-/// first to end ends the node.
+/// The control loop on the instance's `clock`, the stream listeners, the action handlers
+/// and the robot stop of the base `config` gives, held by `gate`, each meant to run for
+/// the life of the node: the first to end ends the node.
 async fn run(
     runner: Arc<NodeRunner>,
     config: Arc<BaseConfig>,
     placer: Arc<Placer>,
     publishers: Publishers,
     gate: HaltGate,
+    clock: PeppyClock,
 ) {
     let token = runner.cancellation_token().clone();
     let status = BaseStatus::new(gate);
@@ -201,7 +202,7 @@ async fn run(
     {
         let token = token.clone();
         spawn_supervised(&mut set, async move {
-            control::run(base, events_rx, token.cancelled()).await;
+            control::run(base, events_rx, clock, token.cancelled()).await;
         });
     }
     spawn_supervised(

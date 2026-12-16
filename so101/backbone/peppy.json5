@@ -279,6 +279,13 @@
       // and answer it before it answers attempt_failed: below the deadline of
       // the stop's callers. Above 0.
       stop_answer_timeout_s: "f64",
+      // How long (s) a limb's state from its follower stays fresh: once it
+      // is older, a move on the limb fails with resource_unavailable, and the
+      // limb freezes, getting no setpoint while its state stays older. From
+      // one control period (1 / control_rate_hz) to 0.5 s; the node stops at
+      // its start on any other. Raise it for a follower that reports less
+      // often than every 0.1 s, as over a slow link.
+      follower_stale_timeout_s: "f64",
     },
   },
 }

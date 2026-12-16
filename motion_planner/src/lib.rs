@@ -2,11 +2,9 @@
 //! body, the grippers' fingers and the other bodies the arms carry, the robot's measured
 //! joint positions and gripper openings, the parsing of its requests, the robot as the map
 //! cuts it out of a depth frame, the planning scene's members on the wire, the self model
-//! of the planned arms of the robot its description describes, the node's clock and the
-//! followers that fill the robot's tree of frames, and the node that serves
-//! motion_planning on them.
+//! of the planned arms of the robot its description describes, the followers that fill
+//! the robot's tree of frames, and the node that serves motion_planning on them.
 
-mod clock;
 pub mod config;
 pub mod fingers;
 mod follow;

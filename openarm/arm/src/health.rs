@@ -5,19 +5,18 @@
 //! `control`; this module observes and reports.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::latched_log::LatchedLog;
 use control_core::motor_health::{
     AlertRaiser, DriverTempC, HEALTH_PERIOD, MOTOR_ALERT_KIND, MotorHealth, MotorHealthFilter,
     MotorSample, Ratings, STATE_STALE_AFTER, TEMP_WINDING_CRIT_C, TEMP_WINDING_WARN_C,
-    WindingTempC,
+    WindingTempC, is_silent,
 };
-use control_core::pacer::Pacer;
 use control_core::throttle::Throttle;
-use control_core::time;
 use openarm_can::{ARM_DOF, ArmCan, ArmState, EffectiveRatings, MotorParam};
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppygen::emitted_topics::alerts::alerts as alerts_topic;
 use peppygen::emitted_topics::motor_health::motor_health;
 use peppylib::runtime::CancellationToken;
@@ -43,9 +42,7 @@ const CLOCK_WARN_PERIOD: Duration = Duration::from_secs(1);
 
 /// One tick's health reports, the instantaneous effort fractions they were
 /// judged from (against the continuous rating and against the effective
-/// peak), and the clock reading they were taken at. The timestamp travels with
-/// them so the publisher can tell a fresh capture from one it already
-/// published.
+/// peak), and the time of the instance's clock they were taken at.
 #[derive(Clone, Copy)]
 pub struct HealthSample {
     pub reports: [MotorHealth; ARM_DOF],
@@ -54,53 +51,44 @@ pub struct HealthSample {
     pub captured: SystemTime,
 }
 
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-pub(crate) fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
-
 /// The per-tick health observer: owns the filters, the staleness edge state,
 /// and the clock-warning throttle, so the control loop makes one call per
 /// tick and stays motion logic.
 pub struct Monitor {
     filters: [MotorHealthFilter; ARM_DOF],
     ratings: [Ratings; ARM_DOF],
-    stale_after_ticks: u32,
     stale: [bool; ARM_DOF],
     clock_warn: Throttle,
     last_step: Option<Instant>,
 }
 
 impl Monitor {
-    pub fn new(ratings: [Ratings; ARM_DOF], cycle_period: Duration) -> Self {
+    pub fn new(ratings: [Ratings; ARM_DOF]) -> Self {
         Self {
             filters: std::array::from_fn(|i| MotorHealthFilter::new(ratings[i])),
             ratings,
-            stale_after_ticks: time::ticks_within(STATE_STALE_AFTER, cycle_period),
             stale: [false; ARM_DOF],
             clock_warn: Throttle::new(CLOCK_WARN_PERIOD),
             last_step: None,
         }
     }
 
-    /// Observe one tick's decoded state: mark which joints have gone stale
-    /// (returned for the drive policy), step every filter, and hand the
-    /// stamped sample to the publisher. The filter integrates wall time, not
-    /// tick count: the pacer re-anchors after an overrun, so ticks are only
+    /// Observe the state decoded by the tick at `now`: mark which joints have
+    /// gone stale (returned for the drive policy), step every filter, and hand
+    /// the stamped sample to the publisher. The filter integrates wall time, not
+    /// tick count: ticks come as the setpoints arrive, so they are only
     /// nominally periodic, and "the last 5 seconds" must mean seconds on a
     /// stopwatch. A clock outage costs this tick's telemetry and nothing
     /// else; the filters keep integrating.
     pub fn observe(
         &mut self,
         state: &ArmState,
+        now: Instant,
         health: &watch::Sender<Option<HealthSample>>,
     ) -> [bool; ARM_DOF] {
-        let stale = stale_flags(&state.passes_since_state, self.stale_after_ticks);
-        self.log_stale_edges(state, &stale);
+        let stale = state.decoded_at.map(|at| is_silent(at, now));
+        self.log_stale_edges(&stale);
 
-        let now = Instant::now();
         let dt_s = self
             .last_step
             .map_or(Duration::ZERO, |last| now - last)
@@ -109,7 +97,7 @@ impl Monitor {
 
         let reports = judge(&mut self.filters, state, &stale, dt_s);
         let (effort_fractions_rated, effort_fractions_peak) = fractions(&self.ratings, state);
-        match clock_now() {
+        match peppygen::clock::now() {
             Ok(captured) => {
                 health.send_replace(Some(HealthSample {
                     reports,
@@ -127,13 +115,12 @@ impl Monitor {
         stale
     }
 
-    fn log_stale_edges(&mut self, state: &ArmState, stale: &[bool; ARM_DOF]) {
+    fn log_stale_edges(&mut self, stale: &[bool; ARM_DOF]) {
         for (joint, (was, is)) in self.stale.iter().zip(stale).enumerate() {
             match (was, is) {
                 (false, true) => warn!(
-                    "motor j{} sent no state for {} passes",
-                    joint + 1,
-                    state.passes_since_state[joint]
+                    "motor j{} sent no state for {STATE_STALE_AFTER:?}",
+                    joint + 1
                 ),
                 (true, false) => info!("motor j{} state frames recovered", joint + 1),
                 _ => {}
@@ -141,12 +128,6 @@ impl Monitor {
         }
         self.stale = *stale;
     }
-}
-
-/// Joints whose state frames stopped arriving: past the stale window the
-/// cached reading is not a measurement.
-fn stale_flags(passes_since_state: &[u32; ARM_DOF], stale_after_ticks: u32) -> [bool; ARM_DOF] {
-    std::array::from_fn(|i| passes_since_state[i] >= stale_after_ticks)
 }
 
 /// Step each joint's health filter with this tick's decoded state. A stale
@@ -220,25 +201,25 @@ pub async fn run_publisher(
     if health.wait_for(|sample| sample.is_some()).await.is_err() {
         return; // control loop gone before any motor reported
     }
-    let mut pacer = Pacer::new(HEALTH_PERIOD).expect("HEALTH_PERIOD is non-zero");
+    let mut steps = PeppyClock::wall()
+        .steps(HEALTH_PERIOD)
+        .expect("HEALTH_PERIOD is non-zero");
     let sources = std::array::from_fn(|j| format!("{alert_source} j{}", j + 1));
     let mut raiser = AlertRaiser::new(sources);
     let health_warn = LatchedLog::warn("motor_health publish");
     let readings_warn = LatchedLog::warn("health readings");
     let alert_warn = LatchedLog::warn("alert publish");
     let mut final_round = false;
-    let mut last_published: Option<SystemTime> = None;
+    let mut refreshed = true;
     loop {
         let sample = health
             .borrow_and_update()
             .expect("the watch is seeded with a sample before this loop starts");
         // The control loop writes a sample every tick, far faster than this
-        // cadence, so an unchanged capture time means it has stopped writing.
-        // The final round publishes regardless: its job is flushing the
-        // terminal verdict.
-        let frozen = last_published == Some(sample.captured) && !final_round;
-        if !frozen {
-            last_published = Some(sample.captured);
+        // cadence, so a watch with no newer sample means it has stopped
+        // writing. The final round publishes regardless: its job is flushing
+        // the terminal verdict.
+        if refreshed || final_round {
             publish_report(&publisher, &sample, &health_warn, &readings_warn).await;
             publish_due_alerts(&alert_publisher, &mut raiser, &sample.reports, &alert_warn).await;
         }
@@ -251,12 +232,11 @@ pub async fn run_publisher(
         tokio::select! {
             biased;
             _ = token.cancelled() => final_round = true,
-            _ = pacer.pace() => {
+            _ = steps.next_step() => match health.has_changed() {
+                Ok(changed) => refreshed = changed,
                 // The watch keeps its value after the sender drops, so a
                 // closed channel still owes one round.
-                if health.has_changed().is_err() {
-                    final_round = true;
-                }
+                Err(_) => final_round = true,
             }
         }
     }
@@ -314,8 +294,8 @@ async fn publish_due_alerts(
                 message: alert.message.clone(),
             })
             .collect();
-        let msg = alerts_topic::build_message(clock_now()?, active).map_err(|e| e.to_string())?;
-        publisher.publish(msg).await.map_err(|e| e.to_string())
+        let msg = alerts_topic::build_message(peppygen::clock::now()?, active)?;
+        publisher.publish(msg).await
     }
     .await;
     match result {
@@ -507,8 +487,17 @@ fn effective_ratings(joint: usize, over_current: Option<f64>, torque_max: Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use control_core::motor_health::HealthLevel;
+    use crate::drive::{self, Verdict};
+    use crate::node::fixtures::params;
+    use control_core::motor_health::{HealthLevel, NotDriving};
     use openarm_can::MotorStatus;
+    use peppygen::fixtures::harness::{Config, Harness};
+    use peppylib::testing::HarnessClock;
+
+    /// Where the instance's clock stands still.
+    const STANDING_CLOCK_NS: u64 = 1_000_000_000_000;
+    /// How long the test waits for each report.
+    const REPORT_BUDGET: Duration = Duration::from_secs(10);
 
     /// The lineup is a compiled-in table, so its completeness is enforced
     /// here rather than by the `expect` in `effective_ratings`: this failing
@@ -607,15 +596,104 @@ mod tests {
         assert_eq!(peak[6], 1.5 / ratings[6].peak_nm());
     }
 
+    // A motor that stops answering counts as silent from 0.5 s after its last
+    // state and stops the node 1 s later, whether the ticks come slowly, fast or
+    // in bursts. One that answers in between starts both over.
     #[test]
-    fn stale_flags_trip_at_the_window() {
-        let mut passes = [0u32; ARM_DOF];
-        passes[2] = 50;
-        passes[3] = 49;
-        let stale = stale_flags(&passes, 50);
-        assert!(stale[2]);
-        assert!(!stale[3]);
-        assert!(!stale[0]);
+    fn a_silent_motor_stops_the_node_at_the_same_ages_at_any_pace_of_the_ticks() {
+        const SILENT: usize = 4;
+        const ANSWERS_AGAIN: Duration = Duration::from_millis(1400);
+        const LAST_TICK: Duration = Duration::from_secs(4);
+        let (health_tx, _health_rx) = watch::channel(None);
+        for gaps_ms in [&[20][..], &[5], &[1, 1, 1, 47]] {
+            let start = Instant::now();
+            let mut monitor = Monitor::new(datasheet_ratings());
+            let mut not_driving = [NotDriving::default(); ARM_DOF];
+            let (mut last_state, mut was_silent) = (Duration::ZERO, false);
+            let mut changes = Vec::new();
+            let ages = gaps_ms.iter().cycle().scan(Duration::ZERO, |age, &gap_ms| {
+                *age += Duration::from_millis(gap_ms);
+                Some(*age)
+            });
+            for age in ages.take_while(|age| *age <= LAST_TICK) {
+                if age == ANSWERS_AGAIN {
+                    last_state = age;
+                }
+                let mut state = live_state();
+                state.decoded_at = [Some(start + age); ARM_DOF];
+                state.decoded_at[SILENT] = Some(start + last_state);
+                let silent = monitor.observe(&state, start + age, &health_tx);
+                if silent[SILENT] != was_silent {
+                    changes.push(age);
+                    was_silent = silent[SILENT];
+                }
+                let verdict =
+                    drive::assess(&state.statuses, &silent, &mut not_driving, start + age);
+                if matches!(verdict, Verdict::HardFault(_)) {
+                    changes.push(age);
+                    break;
+                }
+            }
+            assert_eq!(
+                changes,
+                [500, 1400, 1900, 2900].map(Duration::from_millis),
+                "silent, answering, silent and stopped, ticks {gaps_ms:?} ms apart"
+            );
+        }
+    }
+
+    // The rounds tell a fresh sample by its write: two samples of one reading
+    // of a clock that stands still both go out, and none goes out again once
+    // the control loop stops writing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_written_sample_is_published_once_while_the_clock_stands_still()
+    -> peppygen::Result<()> {
+        let (mut harness, _mocks) = Harness::start_with(
+            Config {
+                parameters: Some(params()),
+                clock: HarnessClock::Consumer,
+                ..Config::default()
+            },
+            |_parameters, runner| async move { peppygen::clock::init(&runner).await.map(drop) },
+        )
+        .await?;
+        harness.clock.tick(STANDING_CLOCK_NS).await?;
+        let captured = peppygen::clock::now()?;
+        let sample_at = |effort: f64| HealthSample {
+            reports: judge(&mut filters(), &live_state(), &[false; ARM_DOF], 0.01),
+            effort_fractions_rated: [effort; ARM_DOF],
+            effort_fractions_peak: [effort; ARM_DOF],
+            captured,
+        };
+        let (written, health) = watch::channel(Some(sample_at(0.1)));
+        let token = CancellationToken::new();
+        let rounds = tokio::spawn(run_publisher(
+            harness.node_runner().clone(),
+            "arm".to_string(),
+            health,
+            token.clone(),
+        ));
+        let mut next_effort = async || -> peppygen::Result<f64> {
+            let next = harness.emitted.motor_health_motor_health.next();
+            let message = tokio::time::timeout(REPORT_BUDGET, next)
+                .await
+                .expect("each written sample is published")?
+                .expect("the health subscription is open");
+            Ok(message.effort_fraction_rated[0])
+        };
+
+        assert_eq!(next_effort().await?, 0.1);
+        written.send_replace(Some(sample_at(0.2)));
+        assert_eq!(next_effort().await?, 0.2);
+        // Rounds with no newer sample pass before the next one is written.
+        let mut unwritten = PeppyClock::wall().steps(3 * HEALTH_PERIOD)?;
+        unwritten.next_step().await;
+        written.send_replace(Some(sample_at(0.3)));
+        assert_eq!(next_effort().await?, 0.3);
+
+        token.cancel();
+        rounds.await.expect("the rounds end at the cancel");
+        harness.shutdown().await
     }
 
     #[test]
@@ -659,10 +737,12 @@ mod tests {
     #[test]
     fn observe_returns_the_stale_joints_and_holds_telemetry_without_a_clock() {
         let (health_tx, health_rx) = watch::channel(None);
-        let mut monitor = Monitor::new(datasheet_ratings(), Duration::from_millis(10));
+        let mut monitor = Monitor::new(datasheet_ratings());
+        let decoded_at = Instant::now();
         let mut state = live_state();
-        state.passes_since_state[4] = u32::MAX;
-        let stale = monitor.observe(&state, &health_tx);
+        state.decoded_at = [Some(decoded_at); ARM_DOF];
+        state.decoded_at[4] = None;
+        let stale = monitor.observe(&state, decoded_at, &health_tx);
         assert!(stale[4]);
         assert!(!stale[0]);
         // No daemon clock in a unit test: the tick's telemetry is skipped

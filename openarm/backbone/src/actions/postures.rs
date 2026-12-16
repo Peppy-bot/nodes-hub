@@ -30,10 +30,9 @@
 //! result gives no pose, at the time on the node's clock of that check. A
 //! goal that fails gives no result.
 
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::asking::ask_loop;
 use control_core::geometry::pose_arrays;
@@ -43,6 +42,7 @@ use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::sync::lock_ignoring_poison;
 use peppygen::exposed_actions::postures::{move_to_home, move_to_ready};
 use peppygen::{NodeRunner, Result};
+use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
 use tokio::sync::{mpsc, oneshot};
@@ -50,16 +50,16 @@ use tracing::{error, warn};
 
 use crate::actions::{
     ARM_WORDS, COORDINATOR, COORDINATOR_REPLY_TIMEOUT, GRIPPER_WORDS, LimbWords, check_fleet_hold,
-    check_limb_free, claim_slots, collect_ends,
+    check_limb_free, claim_slots, collect_ends, relaying_cancel,
 };
 use crate::coordinator::{CoordinatorRequest, GraspMeasurement, MeasuredGrasp, newest_of};
 use crate::failure::{Failure, FailureKind};
 use crate::fleet::FleetHold;
+use crate::goal_queue::Cancellable;
 use crate::gripper_move::GripperGoal;
 use crate::planner::{Goal, JointReply, Outcome, PostureShare, Unmeasured};
-use crate::publish::clock_now;
 use crate::robot::{ARMS, LIMBS};
-use crate::streams::LeaderActivity;
+use crate::streams::Leaders;
 use crate::types::limb_names;
 
 /// What a posture action needs of one kind of limb, the arms or the
@@ -68,7 +68,7 @@ use crate::types::limb_names;
 pub struct Limbs<G> {
     pub goal_txs: PerArm<mpsc::Sender<G>, ARMS>,
     pub move_slots: PerArm<MoveSlot, ARMS>,
-    pub activity: PerArm<LeaderActivity, ARMS>,
+    pub leaders: Leaders,
 }
 
 // Written by hand: a derive would ask for goals that clone, and each field
@@ -78,15 +78,18 @@ impl<G> Clone for Limbs<G> {
         Self {
             goal_txs: self.goal_txs.clone(),
             move_slots: self.move_slots.clone(),
-            activity: self.activity.clone(),
+            leaders: self.leaders.clone(),
         }
     }
 }
 
 impl<G> Limbs<G> {
-    /// Whether a leader streams one of the limbs.
-    fn leader_streams(&self) -> bool {
-        self.activity.iter().any(LeaderActivity::streaming)
+    /// Whether a leader streams one of the limbs at `now`.
+    fn leader_streams(&self, now: Instant) -> bool {
+        self.leaders
+            .activity
+            .iter()
+            .any(|leader| leader.streaming(now))
     }
 
     /// Claim the move slots of both limbs, giving the release of each in the
@@ -110,11 +113,11 @@ struct PostureClaims<'g> {
     closes: Option<(&'g Limbs<GripperGoal>, Vec<SlotRelease>)>,
 }
 
-/// Admit a posture goal of `duration_s` that moves both arms and first
-/// closes `grippers`, when it has some: the goal then holds the move slot of
-/// every limb it moves. The refusals, in their order, the arms ahead of the
-/// grippers in each, so both postures refuse a robot whose arms cannot move
-/// in the same words:
+/// Admit a posture goal of `duration_s` at `now` that moves both arms and
+/// first closes `grippers`, when it has some: the goal then holds the move
+/// slot of every limb it moves. The refusals, in their order, the arms ahead
+/// of the grippers in each, so both postures refuse a robot whose arms cannot
+/// move in the same words:
 /// - a duration the robot does not take: `rejected`;
 /// - robot_stop's fleet hold, its state as `hold` gives it once the duration
 ///   is taken ([`check_fleet_hold`]);
@@ -134,19 +137,20 @@ fn admit_posture<'g>(
     arms: &Limbs<Goal>,
     arms_fresh: &PerArm<Arc<AtomicBool>, ARMS>,
     grippers: Option<&'g Limbs<GripperGoal>>,
+    now: Instant,
 ) -> std::result::Result<PostureClaims<'g>, Failure> {
     MoveSeconds::from_wire("duration_s", duration_s)
         .map_err(|reason| Failure::new(FailureKind::Rejected, reason))?;
     check_fleet_hold(&hold())?;
     let fresh = arms_fresh.iter().all(|fresh| fresh.load(Ordering::Acquire));
-    check_limb_free(fresh, arms.leader_streams(), &ARM_WORDS)?;
+    check_limb_free(fresh, arms.leader_streams(now), &ARM_WORDS)?;
     let Some(grippers) = grippers else {
         return Ok(PostureClaims {
             arms: arms.claim_both(&ARM_WORDS)?,
             closes: None,
         });
     };
-    if grippers.leader_streams() {
+    if grippers.leader_streams(now) {
         return Err(Failure::new(
             FailureKind::LeaderStreaming,
             GRIPPER_WORDS.leader_streaming,
@@ -235,30 +239,19 @@ fn summarize(shares: &Shares, cancel: Option<String>, words: &ShareWords) -> Pos
     }
 }
 
-/// The cancel of a posture goal, as the goal context of either postures
-/// action gives it: the two generated contexts are distinct types with an
-/// identical surface.
-trait PostureGoal {
-    /// Resolves once the goal received its cancel signal.
-    fn cancel_signal(&self) -> impl Future<Output = ()>;
-
-    /// The reason of the cancel the goal received, or `None` before one.
-    fn cancel_reason(&self) -> Option<String>;
-}
-
 /// Give each limb of `limbs` its share of the goal `ctx` of `action`, with
 /// the release of its claim in `claims`, in the order of the arms, `goal_of`
 /// making the goal that carries both, and wait until both shares reported how
-/// they ended ([`collect_ends`]). The cancel of the goal raises `cancelled`,
-/// which the shares poll. A limb whose queue is closed gets no share, and the
+/// they ended ([`collect_ends`]). The cancel of the goal cancels `cancelled`,
+/// which the shares watch. A limb whose queue is closed gets no share, and the
 /// goal it refuses drops its claim.
 async fn run_shares<G>(
     action: &str,
-    ctx: &impl PostureGoal,
+    ctx: &impl Cancellable,
     limbs: &Limbs<G>,
     claims: Vec<SlotRelease>,
     goal_of: impl Fn(ArmId, PostureShare, SlotRelease) -> G,
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &CancellationToken,
 ) -> Shares {
     let (done_tx, mut done_rx) = mpsc::channel::<Outcome>(2);
     let mut pending = 0usize;
@@ -278,7 +271,8 @@ async fn run_shares<G>(
         pending += 1;
     }
     drop(done_tx);
-    let outcomes = collect_ends(pending, &mut done_rx, ctx.cancel_signal(), cancelled).await;
+    let ends = collect_ends(pending, &mut done_rx);
+    let outcomes = relaying_cancel(ctx, cancelled, ends).await;
     Shares { pending, outcomes }
 }
 
@@ -292,7 +286,7 @@ async fn run_shares<G>(
 ///   move slots, and each planner ends its share cancelled when it takes it.
 async fn run_posture(
     action: &str,
-    ctx: &impl PostureGoal,
+    ctx: &impl Cancellable,
     arms: &Limbs<Goal>,
     claims: PostureClaims<'_>,
     posture: &PerArm<JointVec, ARMS>,
@@ -302,7 +296,7 @@ async fn run_posture(
         arms: arm_claims,
         closes,
     } = claims;
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = CancellationToken::new();
     if let Some((grippers, gripper_claims)) = closes {
         let closes = run_shares(
             action,
@@ -407,7 +401,7 @@ async fn measured_arm_poses(
     action: &str,
 ) -> std::result::Result<ArmPoses, Failure> {
     let answer = measure_grasps(requests).await;
-    let checked_at = clock_now().map_err(|reason| {
+    let checked_at = peppygen::clock::now().map_err(|reason| {
         Failure::new(
             FailureKind::AttemptFailed,
             format!("the result's check of the arms has no time: {reason}"),
@@ -429,16 +423,6 @@ async fn measured_arm_poses(
 /// generated action modules carry distinct types with an identical surface.
 macro_rules! posture_runner {
     ($fn_name:ident, $action:ident, $grasp_point:ident, $name:literal) => {
-        impl PostureGoal for $action::GoalContext {
-            fn cancel_signal(&self) -> impl Future<Output = ()> {
-                $action::GoalContext::cancel_signal(self)
-            }
-
-            fn cancel_reason(&self) -> Option<String> {
-                self.cancel_cause().map(|cause| cause.reason().to_string())
-            }
-        }
-
         #[expect(
             clippy::too_many_arguments,
             reason = "one input per producer the action reads, wired once in node.rs"
@@ -474,6 +458,7 @@ macro_rules! posture_runner {
                             &arms,
                             &arms_fresh,
                             grippers.as_ref(),
+                            arms.leaders.clock.monotonic(),
                         );
                         Ok(match admitted {
                             Ok(claims) => {
@@ -551,13 +536,16 @@ posture_runner!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal_queue::Cancelled;
 
     use robot_description::states;
     use srs_model::nalgebra::{Isometry3, Vector3};
 
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::robot::LIMBS;
+    use crate::streams::LeaderActivity;
     use crate::test_support::{LEFT, RIGHT, V2, postures};
+    use peppygen::clock::PeppyClock;
 
     /// The limbs of one kind, each with no leader and a free move slot, and
     /// the queues that take their goals.
@@ -566,7 +554,10 @@ mod tests {
         let limbs = Limbs {
             goal_txs,
             move_slots: PerArm::from_fn(|_| MoveSlot::default()),
-            activity: PerArm::from_fn(|_| LeaderActivity::default()),
+            leaders: Leaders {
+                activity: PerArm::from_fn(|_| LeaderActivity::default()),
+                clock: PeppyClock::wall(),
+            },
         };
         (limbs, queues)
     }
@@ -576,11 +567,12 @@ mod tests {
         PerArm::from_fn(|_| Arc::new(AtomicBool::new(true)))
     }
 
-    /// [`admit_posture`] on a robot whose arms deliver fresh state.
-    fn admit<'g>(
+    /// [`admit_posture`] at `now` on a robot whose arms deliver fresh state.
+    fn admit_at<'g>(
         duration_s: f64,
         arms: &Limbs<Goal>,
         grippers: Option<&'g Limbs<GripperGoal>>,
+        now: Instant,
     ) -> std::result::Result<PostureClaims<'g>, Failure> {
         admit_posture(
             duration_s,
@@ -588,7 +580,17 @@ mod tests {
             arms,
             &fresh_arms(),
             grippers,
+            now,
         )
+    }
+
+    /// [`admit_at`] now.
+    fn admit<'g>(
+        duration_s: f64,
+        arms: &Limbs<Goal>,
+        grippers: Option<&'g Limbs<GripperGoal>>,
+    ) -> std::result::Result<PostureClaims<'g>, Failure> {
+        admit_at(duration_s, arms, grippers, Instant::now())
     }
 
     /// The claims of a goal [`admit`] admits.
@@ -686,15 +688,16 @@ mod tests {
     #[test]
     fn a_leader_streaming_a_gripper_refuses_the_goal_that_closes_it() {
         let arms = admitted_limbs();
-        let mut grippers = admitted_limbs::<GripperGoal>();
-        grippers.activity[RIGHT] = LeaderActivity::streaming_always();
+        let grippers = admitted_limbs::<GripperGoal>();
+        let now = Instant::now();
+        grippers.leaders.activity[RIGHT].note(now);
         assert_eq!(
-            admit(1.0, &arms, Some(&grippers)).err(),
+            admit_at(1.0, &arms, Some(&grippers), now).err(),
             refused(FailureKind::LeaderStreaming, GRIPPER_WORDS.leader_streaming)
         );
         assert_eq!(held(&grippers), NONE_HELD);
         assert_eq!(held(&arms), NONE_HELD);
-        assert!(admit(1.0, &arms, None).is_ok());
+        assert!(admit_at(1.0, &arms, None, now).is_ok());
     }
 
     /// An arm whose follower delivers no fresh state refuses the goal, with
@@ -711,7 +714,8 @@ mod tests {
                     || HaltState::Clear,
                     &arms,
                     &arms_fresh,
-                    grippers.as_ref()
+                    grippers.as_ref(),
+                    Instant::now()
                 )
                 .err(),
                 refused(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state)
@@ -737,7 +741,8 @@ mod tests {
                     || HaltState::NoListing,
                     &arms,
                     &arms_fresh,
-                    grippers.as_ref()
+                    grippers.as_ref(),
+                    Instant::now()
                 )
                 .err(),
                 refused(
@@ -751,7 +756,8 @@ mod tests {
                     || -> HaltState { panic!("a refused duration asks the hold nothing") },
                     &arms,
                     &arms_fresh,
-                    grippers.as_ref()
+                    grippers.as_ref(),
+                    Instant::now()
                 )
                 .err()
                 .map(|refusal| refusal.kind),
@@ -767,12 +773,13 @@ mod tests {
     /// on a gripper, and with an arm and a gripper that each execute a move.
     #[test]
     fn an_arm_refuses_the_goal_ahead_of_a_gripper() {
-        let mut arms = admitted_limbs();
-        let mut grippers = admitted_limbs::<GripperGoal>();
-        arms.activity[LEFT] = LeaderActivity::streaming_always();
-        grippers.activity[LEFT] = LeaderActivity::streaming_always();
+        let arms = admitted_limbs();
+        let grippers = admitted_limbs::<GripperGoal>();
+        let now = Instant::now();
+        arms.leaders.activity[LEFT].note(now);
+        grippers.leaders.activity[LEFT].note(now);
         assert_eq!(
-            admit(1.0, &arms, Some(&grippers)).err(),
+            admit_at(1.0, &arms, Some(&grippers), now).err(),
             refused(FailureKind::LeaderStreaming, ARM_WORDS.leader_streaming)
         );
 
@@ -799,9 +806,9 @@ mod tests {
     /// A posture goal that its caller does not cancel.
     struct Uncancelled;
 
-    impl PostureGoal for Uncancelled {
-        fn cancel_signal(&self) -> impl Future<Output = ()> {
-            std::future::pending()
+    impl Cancellable for Uncancelled {
+        fn cancelled(&self) -> Cancelled<'_> {
+            Box::pin(std::future::pending())
         }
 
         fn cancel_reason(&self) -> Option<String> {
@@ -812,9 +819,9 @@ mod tests {
     /// A posture goal that its caller cancelled.
     struct CancelledByCaller;
 
-    impl PostureGoal for CancelledByCaller {
-        fn cancel_signal(&self) -> impl Future<Output = ()> {
-            std::future::ready(())
+    impl Cancellable for CancelledByCaller {
+        fn cancelled(&self) -> Cancelled<'_> {
+            Box::pin(std::future::ready(()))
         }
 
         fn cancel_reason(&self) -> Option<String> {
@@ -932,7 +939,7 @@ mod tests {
     /// the cancel that `ctx` gives. The arms get no move, and the goal frees
     /// them.
     async fn end_of_a_close_that_ends(
-        ctx: &impl PostureGoal,
+        ctx: &impl Cancellable,
         outcome_of: impl Fn(ArmId) -> Outcome,
     ) -> PostureEnd {
         let (arms, mut arm_queues) = limbs();

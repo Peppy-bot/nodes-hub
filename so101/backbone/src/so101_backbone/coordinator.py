@@ -55,10 +55,10 @@ from __future__ import annotations
 
 import asyncio
 import math
-import time
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
+import peppygen.clock
 from control_core_py.geometry import angle_shortest_path
 from control_core_py.runtime import Latch
 from path_timing_py import JointTrajectory
@@ -71,11 +71,6 @@ from so101_backbone.model import ARM
 from so101_backbone.params import Config, UpstreamMode
 from so101_backbone.reach import ReachBall
 
-# Follower liveness: measured state older than this silences the wire and
-# fails active plans. Absolute rather than derived from this node's control
-# period, because the follower publishes state on its own independent rate;
-# 0.1 s is six periods of the family's validated 60 Hz state stream.
-STALE_FOLLOWER_TIMEOUT_S = 0.1
 # The jaws stand still once every opening the follower delivered over
 # GRIPPER_STILL_WINDOW_S lies within GRIPPER_STILL_BAND of full jaw travel of
 # the others: the band and window the limb_motion contract states.
@@ -98,6 +93,12 @@ FOLLOWER_SILENT = PlanFailure(FailureKind.RESOURCE_UNAVAILABLE, "the follower st
 PUBLISH_FAILED = PlanFailure(
     FailureKind.ATTEMPT_FAILED, "downstream setpoint publish failed mid-goal"
 )
+# The failure of a move in flight when the backbone's clock goes back, as
+# the simulation clock does when its simulator starts over.
+CLOCK_WENT_BACK = PlanFailure(
+    FailureKind.RESOURCE_UNAVAILABLE,
+    "the backbone's clock went back, as when its simulation starts over; send the goal again",
+)
 
 
 def joint_past_tolerance(
@@ -115,8 +116,9 @@ def joint_past_tolerance(
 
 
 class _LatestValue:
-    """Latest-wins holder with an arrival stamp, plus the producer's capture
-    stamp and a clear().
+    """Latest-wins holder with an arrival stamp on the clock's monotonic
+    reading, plus the producer's capture stamp and a clear(). A value is
+    fresh until the clock goes back.
 
     control_core_py's LatestSlot is the cross-thread form, lock-guarded for
     a device thread handing values to an event loop. Every holder here lives
@@ -124,8 +126,11 @@ class _LatestValue:
     node must forward downstream rides with the value rather than in a
     holder beside it."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: peppygen.clock.PeppyClock) -> None:
+        self._clock = clock
         self._value = None
+        # How many times the clock had gone back when the value arrived.
+        self._steps_back = 0
         # When the value last arrived; None until one has.
         self._stamp: float | None = None
         # How many values have arrived: a reader that saw this count tells a
@@ -138,18 +143,22 @@ class _LatestValue:
 
     def set(self, value, wire_timestamp_s: float | None = None) -> None:
         self._value = value
-        self._stamp = time.monotonic()
+        self._stamp = self._clock.monotonic()
+        self._steps_back = self._clock.steps_back()
         self.deliveries += 1
         self.wire_timestamp_s = wire_timestamp_s
 
     def fresh(self, timeout_s: float):
-        if self._value is None or not self.set_within(timeout_s):
-            return None
-        return self._value
+        return self._value if self.set_within(timeout_s) else None
 
     def set_within(self, timeout_s: float) -> bool:
-        """Whether a value arrived within `timeout_s`, cleared since or not."""
-        return self._stamp is not None and time.monotonic() - self._stamp <= timeout_s
+        """Whether a value arrived within `timeout_s` and since the clock
+        last went back, cleared since or not."""
+        return (
+            self._stamp is not None
+            and self._steps_back == self._clock.steps_back()
+            and self._clock.monotonic() - self._stamp <= timeout_s
+        )
 
     def clear(self) -> None:
         self._value = None
@@ -223,9 +232,11 @@ NO_CONTACT_CHECK_M = 0.0
 class UnstartedGoal:
     """An admitted arm goal whose plan is not installed yet, from the claim
     of the arm until its plan is installed or the goal ends: the message of
-    the robot stop that ended it, None until one did."""
+    the robot stop that ended it and the failure the coordinator ended it
+    with, each None until then."""
 
     stopped: str | None = None
+    failed: PlanFailure | None = None
 
 
 @dataclass
@@ -410,16 +421,29 @@ class _LimbChannel(Generic[Command, Plan]):
 
 
 class Coordinator:
-    def __init__(self, config: Config, kinematics, limits: JointLimits, reach: ReachBall):
+    def __init__(
+        self,
+        config: Config,
+        kinematics,
+        limits: JointLimits,
+        reach: ReachBall,
+        clock: peppygen.clock.PeppyClock,
+    ):
         self._config = config
         self._kinematics = kinematics
         self._limits = limits
         self._reach = reach
-        self.leader_joints = _LatestValue()
-        self.leader_pose = _LatestValue()
-        self.leader_gripper = _LatestValue()
-        self.measured_joints = _LatestValue()
-        self.measured_gripper = _LatestValue()
+        # The clock every behavior is timed on: the arrival of each input and
+        # where a trajectory stands when it is cut.
+        self._clock = clock
+        # How many times the clock had gone back when the limbs last started
+        # over.
+        self._steps_back = clock.steps_back()
+        self.leader_joints = _LatestValue(clock)
+        self.leader_pose = _LatestValue(clock)
+        self.leader_gripper = _LatestValue(clock)
+        self.measured_joints = _LatestValue(clock)
+        self.measured_gripper = _LatestValue(clock)
 
         period_s = 1.0 / config.control_rate_hz
         self._governor = EEGovernor(
@@ -479,13 +503,13 @@ class Coordinator:
 
     def fresh_measured_joints(self) -> tuple[float, ...] | None:
         """The joints the follower measured, or None once its state is older
-        than the follower liveness window."""
-        return self.measured_joints.fresh(STALE_FOLLOWER_TIMEOUT_S)
+        than the config's follower_stale_timeout_s."""
+        return self.measured_joints.fresh(self._config.follower_stale_timeout_s)
 
     def fresh_measured_gripper(self) -> float | None:
         """The opening the follower measured, or None once its state is older
-        than the follower liveness window."""
-        return self.measured_gripper.fresh(STALE_FOLLOWER_TIMEOUT_S)
+        than the config's follower_stale_timeout_s."""
+        return self.measured_gripper.fresh(self._config.follower_stale_timeout_s)
 
     @property
     def _leader_arm(self) -> _LatestValue:
@@ -515,6 +539,12 @@ class Coordinator:
     def commanded_arm(self) -> tuple[float, ...] | None:
         """The joints commanded last, or None while the wire is silent."""
         return self._arm.commanded
+
+    def trajectory_stands(self, plan: ArmPlan) -> tuple[float, ...]:
+        """Where the trajectory of `plan` stands on the monotonic reading now:
+        the sample it was cut on, its start before its first tick, else its
+        sample that long after its first tick."""
+        return plan.last_sample(self._clock.monotonic())
 
     # ------------------------------------------------------------------- plans
 
@@ -575,7 +605,7 @@ class Coordinator:
         lands between the tick of a contact and the delivery of its command
         ends the goal cancelled, with no contact."""
         if self._arm.plan is plan:
-            plan.frozen = plan.last_sample(time.monotonic())
+            plan.frozen = self.trajectory_stands(plan)
             self._arm.commanded = plan.frozen
             self._arm.plan = None
             seen = self.fresh_measured_joints() is not None
@@ -614,6 +644,32 @@ class Coordinator:
             self.abort_gripper_plan(gripper_plan)
             stopped.append(ARM.gripper.name)
         return sorted(stopped)
+
+    def clock_went_back(self) -> bool:
+        """Whether the clock went back since the limbs last started over."""
+        return self._clock.steps_back() != self._steps_back
+
+    def start_over(self) -> None:
+        """The clock went back. Every goal in flight fails with
+        CLOCK_WENT_BACK, among them the unstarted arm goal and a plan whose
+        last command has no reported fate, and each limb forgets where it was
+        commanded, so a leader's stream starts from the state the follower
+        reports since. An arm whose plan had started is owed a hold where it
+        stands then."""
+        self._steps_back = self._clock.steps_back()
+        arm_plan = self._arm.plan or self._arm.completing
+        if arm_plan is not None:
+            self._fail_arm_plan(arm_plan, CLOCK_WENT_BACK)
+            self._arm.owes_hold = arm_plan.started_monotonic is not None
+        if self._unstarted_arm_goal is not None:
+            self._unstarted_arm_goal.failed = CLOCK_WENT_BACK
+            self._unstarted_arm_goal = None
+        gripper_plan = self._gripper.plan or self._gripper.completing
+        if gripper_plan is not None:
+            self._fail_gripper_plan(gripper_plan, CLOCK_WENT_BACK)
+        self._arm.held = None
+        self._arm.reset_command()
+        self._gripper.reset_command()
 
     def enter_fleet_hold(self, message: str) -> list[str]:
         """Start robot_stop's fleet hold: end every goal as stop_all does,
@@ -658,7 +714,7 @@ class Coordinator:
                 return
             if self._arm.plan is plan:
                 self._arm.plan = None
-            plan.frozen = plan.last_sample(time.monotonic())
+            plan.frozen = self.trajectory_stands(plan)
             plan.failed = PUBLISH_FAILED
             plan.done.set()
             return
@@ -712,7 +768,7 @@ class Coordinator:
         self.leader_pose.clear()
 
     def _fail_arm_plan(self, plan: ArmPlan, failure: PlanFailure) -> None:
-        plan.frozen = plan.last_sample(time.monotonic())
+        plan.frozen = self.trajectory_stands(plan)
         self._arm.plan = None
         self._arm.reset_command()
         plan.failed = failure

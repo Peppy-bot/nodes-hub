@@ -1,18 +1,19 @@
-//! Always-on command publisher. Reads the owner's per-tick `CommandFrame` and streams
+//! Always-on command publisher. Reads the owner's latest `CommandFrame` and streams
 //! each enabled arm's setpoint and its gripper's opening on that limb's pairing
 //! slot toward the backbone (the slot is the limb, so no id demux), plus the
 //! operator's governor controls on `governor_control`. The backbone governs each
 //! stream and re-streams the governed value the followers track. An arm with
 //! `None` in the frame has its deadman off, so nothing is published and the
 //! backbone holds that arm at its last governed setpoint. Re-publishing every
-//! tick (even an unchanged frame) keeps the stream trivially fresh for a
+//! step (even an unchanged frame) keeps the stream trivially fresh for a
 //! backbone that starts or re-pairs mid-session.
 //!
 //! The owner is the sole writer of state and the sole jog integrator; these tasks only
 //! forward the latest frame. Each limb's stream runs its own publish task on its own
-//! interval, owning its pairing slot's publisher and a clone of the frame receiver.
-//! Honez publish resolves synchronously, and each task publishes on its own tick, so
-//! no limb's setpoint waits behind another's.
+//! steps of the instance's clock, the clock the jog steps on, owning its pairing
+//! slot's publisher and a clone of the frame receiver. Honez publish resolves
+//! synchronously, and each task publishes on its own step, so no limb's setpoint
+//! waits behind another's.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -20,6 +21,7 @@ use std::time::{Duration, SystemTime};
 use control_core::report_once::ReportOnce;
 use control_core::setpoint_stream::{SetpointSink, stream_setpoints};
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppygen::emitted_topics::governor::governor_control;
 use peppygen::paired_topics::{left_arm, left_gripper, right_arm, right_gripper};
 use peppylib::runtime::CancellationToken;
@@ -29,7 +31,6 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::error;
 
-use crate::consumer::clock_now;
 use crate::robot::ARMS;
 use crate::state::{GovernorSettings, Limb, UiState};
 
@@ -82,8 +83,11 @@ impl CommandFrame {
     }
 }
 
+/// Streams each limb's setpoints until shutdown, its arm's and its gripper's each on
+/// its own steps of `command_period` on the instance's `clock`.
 pub async fn run(
     runner: Arc<NodeRunner>,
+    clock: PeppyClock,
     command_period: Duration,
     token: CancellationToken,
     frame_rx: watch::Receiver<CommandFrame>,
@@ -126,40 +130,53 @@ pub async fn run(
         frame_rx.clone(),
         token.clone(),
     ));
+    let steps = || {
+        clock
+            .steps(command_period)
+            .expect("Launch::parse's period_from_hz refuses a zero period")
+    };
     for (arm, (arm_pub, gripper_pub)) in PerArm::<(), ARMS>::ids().zip(publishers) {
         // Arm: stream the 7-joint setpoint while enabled (None in the frame =
         // disabled). Velocities and efforts stay empty: the backbone shapes its
         // own velocity feedforward over the governed stream.
         let build_arm = BUILD_ARM_SETPOINT[arm];
         let arm_rx = frame_rx.clone();
+        let mut arm_steps = steps();
         tasks.spawn(stream_setpoints(
             SetpointPublisher(arm_pub),
-            command_period,
+            async move || arm_steps.next_step().await,
             cancelled(token.clone()),
             Limb::Arm.name_of(arm).to_owned(),
             move || {
                 let joints = arm_rx.borrow().arms[arm]?;
-                Some(clock_now().and_then(|timestamp| {
-                    build_arm(timestamp, joints.to_vec(), Vec::new(), Vec::new())
-                        .map_err(|e| e.to_string())
-                }))
+                Some(
+                    peppygen::clock::now()
+                        .and_then(|timestamp| {
+                            build_arm(timestamp, joints.to_vec(), Vec::new(), Vec::new())
+                        })
+                        .map_err(|e| e.to_string()),
+                )
             },
         ));
         // Gripper: stream the opening fraction and the operator's effort cap
         // while enabled (mirror of the arm stream above).
         let build_gripper = BUILD_GRIPPER_SETPOINT[arm];
         let gripper_rx = frame_rx.clone();
+        let mut gripper_steps = steps();
         tasks.spawn(stream_setpoints(
             SetpointPublisher(gripper_pub),
-            command_period,
+            async move || gripper_steps.next_step().await,
             cancelled(token.clone()),
             Limb::Gripper.name_of(arm).to_owned(),
             move || {
                 let frame = gripper_rx.borrow().grippers[arm]?;
-                Some(clock_now().and_then(|timestamp| {
-                    build_gripper(timestamp, frame.opening, frame.max_effort)
-                        .map_err(|e| e.to_string())
-                }))
+                Some(
+                    peppygen::clock::now()
+                        .and_then(|timestamp| {
+                            build_gripper(timestamp, frame.opening, frame.max_effort)
+                        })
+                        .map_err(|e| e.to_string()),
+                )
             },
         ));
     }

@@ -49,9 +49,19 @@ interaction modes:
   target, and every gesture ends back at each arm's ready posture; while a
   gesture holds an arm, that arm cannot be enabled or fired.
 
+The jog, the gestures and the setpoint streams step once per command period
+(`command_rate_hz`) of the instance's clock: bound to a simulation, the jog and
+the gestures move at their speeds in simulated time, and while the simulation's
+time stands still they hold and no setpoint streams. When that clock goes back,
+as when a simulation starts over, every deadman drops and a playing gesture
+ends; each arm's target is then its next measured pose, and enabling the arm or
+playing a gesture moves it again. The panel's view refreshes every 100 ms of the
+machine's clock.
+
 The governor row streams the operator's collision-avoidance toggle, distance
 band, and EE speed cap to the backbone on `governor_control`, and the proximity
-readout mirrors the backbone's closest-pair report. Slider ranges, the Home Pose
+readout mirrors the backbone's closest-pair report, until 500 ms of the
+instance's clock pass without one. Slider ranges, the Home Pose
 and Ready Pose presets and the gestures' anchors come from the description of
 the robot's model, which the panel asks the robot's initializer for on its
 `robot_identity` link: the arm limits are the URDF's, the presets are the

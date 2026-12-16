@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use control_core::fault::Fault;
 use control_core::robot_tree::{Placer, RobotTree};
 use peppygen::consumed_services::room_map::get_map_state;
 use peppygen::paired_topics::base::drive_setpoints;
@@ -28,7 +27,6 @@ use tracing::{error, info, warn};
 use crate::actions;
 use crate::admission::{Admission, Shared};
 use crate::base::{self, BaseReads};
-use crate::clock;
 use crate::compute;
 use crate::config::{ConfigError, NavigatorConfig};
 use crate::control::{self, Navigator};
@@ -80,28 +78,26 @@ where
     });
 }
 
-/// The node's whole runtime, in the shape `NodeBuilder::run` takes once
-/// `fault` is bound: a planner that runs each plan at once, and no lockstep,
-/// so no listener reports and no goal waits at a start gate.
-pub async fn setup(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
-    assemble(params, runner, fault, Planner::default(), None)
+/// The node's whole runtime, in the shape `NodeBuilder::run` takes: a planner
+/// that runs each plan at once, and no lockstep, so no listener reports and no
+/// goal waits at a start gate.
+pub async fn setup(params: Parameters, runner: Arc<NodeRunner>) -> Result<()> {
+    assemble(params, runner, Planner::default(), None)
         .await
         .map_err(Into::into)
 }
 
 /// The node's whole runtime as a test rig boots it, in the shape the test
-/// harness takes once `fault`, `planner` and `lockstep` are bound: `planner`
-/// runs its plans, and the node reports to the rig and passes each accepted
-/// goal through the start gate of `lockstep`. The end of a simulation clock's
-/// ticks raises `fault`.
+/// harness takes once `planner` and `lockstep` are bound: `planner` runs its
+/// plans, and the node reports to the rig and passes each accepted goal
+/// through the start gate of `lockstep`.
 pub async fn setup_with(
     params: Parameters,
     runner: Arc<NodeRunner>,
-    fault: Fault,
     planner: Planner,
     lockstep: Lockstep,
 ) -> Result<()> {
-    assemble(params, runner, fault, planner, Some(lockstep))
+    assemble(params, runner, planner, Some(lockstep))
         .await
         .map_err(Into::into)
 }
@@ -112,7 +108,6 @@ pub async fn setup_with(
 async fn assemble(
     params: Parameters,
     runner: Arc<NodeRunner>,
-    fault: Fault,
     planner: Planner,
     lockstep: Option<Lockstep>,
 ) -> std::result::Result<(), NodeError> {
@@ -120,7 +115,7 @@ async fn assemble(
         Some(Lockstep { reporter, starts }) => (reporter, Some(starts)),
         None => (Reporter::default(), None),
     };
-    peppygen::clock::init(&runner).await?;
+    let instance_clock = peppygen::clock::init(&runner).await?;
     let config = Arc::new(NavigatorConfig::parse(&params)?);
     if let Some(warning) = config.approach_warning() {
         warn!("{warning}");
@@ -135,7 +130,7 @@ async fn assemble(
 
     // Every time the node reads is this instance's bound clock, and the
     // robot's tree, filled from the start, waits on it.
-    let clock = clock::node_clock(&runner, fault).await?;
+    let clock = control_core::node_clock!(runner, instance_clock);
     let tree = Arc::new(
         RobotTree::new(config.cache_window, clock.clone())
             .expect("duration_parameter gives a window above 0"),

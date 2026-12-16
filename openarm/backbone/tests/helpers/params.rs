@@ -5,10 +5,8 @@
 /// velocity-filter default).
 const CONTROL_RATE_HZ: u32 = 50;
 
-/// Declared follower rate for the tests: four of its periods make an 80 ms
-/// stale window, comfortably above the 10 ms state pumps even on a loaded
-/// machine.
-const FOLLOWER_STATE_RATE_HZ: u32 = 50;
+/// How long a test follower may stay silent (s): the launchers' value.
+const FOLLOWER_STALE_TIMEOUT_S: f64 = 0.1;
 
 /// How long the tests' tree keeps each moving transform (s): a stamp older
 /// than this before the newest of its frame has no value.
@@ -32,7 +30,7 @@ pub fn params() -> peppygen::Parameters {
         control_rate_hz: CONTROL_RATE_HZ,
         d_safe_m: 0.02,
         d_stop_m: 0.005,
-        follower_state_rate_hz: FOLLOWER_STATE_RATE_HZ,
+        follower_stale_timeout_s: FOLLOWER_STALE_TIMEOUT_S,
         max_stream_ee_velocity_m_s: 2.0,
         max_gripper_rate_frac_s: 6.0,
         max_joint_velocity_rad_s_1: 16.754666,

@@ -1,5 +1,12 @@
 """Builders the suites share: source keys and entries on one core node, a
-recording plan over them, and the node's launch parameters."""
+recording plan over them, the node's launch parameters, and the instance's
+clock for the suites that run without a node: the machine's clock with
+stamps the test gives, or a simulated clock the test ticks."""
+
+import asyncio
+from collections.abc import Callable
+
+from peppygen.clock import PeppyClock
 
 from lerobot_recorder.plan import (
     CameraEntry,
@@ -9,6 +16,7 @@ from lerobot_recorder.plan import (
     SourceEntry,
     SourceKey,
 )
+from lerobot_recorder.recording import Cache
 
 NOW_NS = 1_000_000_000_000
 STALENESS_S = 0.25
@@ -65,6 +73,12 @@ def make_plan(state=None, action=(), color=0, rgbd=0) -> RecordingPlan:
     )
 
 
+def empty_cache(plan: RecordingPlan) -> Cache:
+    """The empty cache of `plan` on the machine's clock, which never steps
+    back."""
+    return Cache.for_plan(plan, PeppyClock.wall().steps_back)
+
+
 def make_params(**overrides):
     """The generated Parameters dataclass carries no field defaults, so the
     schema's defaulted fields are spelled out once here (same values the
@@ -84,3 +98,55 @@ def make_params(**overrides):
     )
     values.update(overrides)
     return Parameters(**values)
+
+
+def wall_clock_stamped_by(now_ns: Callable[[], int]) -> PeppyClock:
+    """The machine's clock, `PeppyClock.wall()`, whose stamps `now_ns`
+    gives."""
+    clock = PeppyClock.wall()
+    clock.now_ns = now_ns
+    return clock
+
+
+# A deadline within this of a simulated clock's reading counts as reached,
+# as on a domain's clock (s).
+REACHED_WITHIN_S = 1e-6
+
+
+class TickedClock:
+    """The instance's clock in a simulated domain that the test ticks: it
+    stamps at `now_ns`, its monotonic reading moves only at a tick, and a
+    wait ends at the tick that reaches its deadline."""
+
+    def __init__(self, now_ns: int) -> None:
+        self._now_ns = now_ns
+        self._monotonic_s = 0.0
+        self._waiting = asyncio.Event()
+        self._tick: asyncio.Future[None] | None = None
+
+    def now_ns(self) -> int:
+        return self._now_ns
+
+    def monotonic(self) -> float:
+        return self._monotonic_s
+
+    async def sleep_until(self, deadline_s: float) -> None:
+        while deadline_s > self._monotonic_s + REACHED_WITHIN_S:
+            self._tick = asyncio.get_running_loop().create_future()
+            self._waiting.set()
+            await self._tick
+
+    async def waiting(self) -> None:
+        """Wait until a wait on the clock waits for a tick."""
+        await self._waiting.wait()
+
+    def pass_time(self, span_s: float) -> None:
+        """Move the reading on by `span_s` while no wait waits for a tick."""
+        self._monotonic_s += span_s
+
+    async def tick(self, span_s: float) -> None:
+        """Once a wait waits for a tick, move the reading on by `span_s`."""
+        await self.waiting()
+        self._waiting.clear()
+        self.pass_time(span_s)
+        self._tick.set_result(None)

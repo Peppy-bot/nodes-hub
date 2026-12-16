@@ -34,6 +34,7 @@ use tracing::info;
 use workspace_core::Camera;
 use workspace_core::design::{Positions, PositionsError, SurfaceHeight, ViewCheck};
 
+use crate::placement::{NODE_STOPS, place_until};
 use crate::workspace::{CameraGeometryError, PerceptionCamera, Workspace, depth_from_wire};
 
 /// How long a request waits for each of the camera's answers: short, so a
@@ -136,7 +137,7 @@ fn check(
     request: &check_positions::RequestData,
 ) -> Result<check_positions::Response, check_positions::Failure> {
     use check_positions::{Failure, FailureKind};
-    let placed = placed_points(placer, request)?;
+    let placed = placed_points(runner.cancellation_token(), placer, request)?;
     let positions = Positions::parse(placed.value)
         .map_err(|e| Failure::new(FailureKind::Rejected, e.to_string()))?;
     let view_check = read_view_check(runner, workspace)
@@ -172,8 +173,9 @@ fn check(
 /// contract takes, a point named by its place in the request, from 1, and
 /// with the failure kind of the placement when the tree cannot place them.
 /// The list and every point are refused before the placement waits for the
-/// tree.
+/// tree, which `stopped` ends ([`place_until`]).
 fn placed_points(
+    stopped: &CancellationToken,
     placer: &Placer,
     request: &check_positions::RequestData,
 ) -> Result<PlacedValue<Vec<Point>>, check_positions::Failure> {
@@ -193,13 +195,15 @@ fn placed_points(
     let frame = placer.frame_of(request.frame.as_deref());
     let stamped =
         Stamped::parse(frame, request.timestamp, points).map_err(|e| rejected(e.to_string()))?;
-    placer.place_now(&stamped).map_err(|e| {
-        let unplaced = Unplaced::of("the points", &e);
-        Failure::new(
-            unplaced.kind.of_member(check_positions::FailureKind::parse),
-            unplaced.message,
-        )
-    })
+    place_until(stopped, placer, &stamped)
+        .ok_or_else(|| Failure::new(FailureKind::AttemptFailed, NODE_STOPS))?
+        .map_err(|e| {
+            let unplaced = Unplaced::of("the points", &e);
+            Failure::new(
+                unplaced.kind.of_member(check_positions::FailureKind::parse),
+                unplaced.message,
+            )
+        })
 }
 
 /// The perception camera's name as the answers carry it: "" for a robot

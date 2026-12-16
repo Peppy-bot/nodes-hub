@@ -1048,8 +1048,14 @@ async fn a_zero_velocity_holds_the_wheels_at_their_angle_of_the_stop_while_they_
 async fn assert_announced(rig: &mut Rig, reason: &str) {
     let announced = rig.next_stop_announcement().await;
     assert_eq!(announced.reason, reason);
-    assert_eq!(announced.sender_core_node, peppygen::fixtures::harness::FIXTURE_CORE_NODE);
-    assert_eq!(announced.sender_instance, peppygen::fixtures::harness::FIXTURE_INSTANCE_ID);
+    assert_eq!(
+        announced.sender_core_node,
+        peppygen::fixtures::harness::FIXTURE_CORE_NODE
+    );
+    assert_eq!(
+        announced.sender_instance,
+        peppygen::fixtures::harness::FIXTURE_INSTANCE_ID
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1630,6 +1636,21 @@ async fn a_clock_whose_ticks_fall_between_the_steps_steps_the_base_and_drives_it
         0,
         "the base steps on the steps' grid: {driven:?}"
     );
+    rig.shutdown().await;
+}
+
+// Each tick of the simulation's clock wakes the base, a tick that reaches no
+// step of the limiter included: a tick between two steps that reaches the
+// stamp of a measurement gives its base_states, with no event after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tick_between_the_steps_publishes_the_measurement_it_reaches() {
+    let mut rig = Rig::start([0.0, 0.0]).await;
+    let between_ns = rig.now_ns + STEP_NS / 2;
+    rig.publish_wheels_stamped(between_ns).await;
+    rig.transforms_at(between_ns, &WHEEL_LINKS).await;
+    rig.now_ns = between_ns;
+    rig.tick().await;
+    assert_eq!(ns(rig.state_at(between_ns).await.timestamp), between_ns);
     rig.shutdown().await;
 }
 

@@ -1,5 +1,5 @@
 use control_core::report_once::ReportOnce;
-use control_core::time::block_until_unless_cancelled;
+use peppygen::clock::PeppyClock;
 use peppygen::emitted_topics::camera::video_stream::{self, MessageHeader};
 use peppylib::runtime::CancellationToken;
 use std::fmt;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
-use crate::camera::v4l_device::{CameraDevice, ControlHandle, StreamDescription, clock_now};
+use crate::camera::v4l_device::{CameraDevice, ControlHandle, StreamDescription};
 use crate::pipeline;
 use crate::types::{CameraConfig, CaptureIndex, Error, Frame, Result};
 
@@ -131,7 +131,8 @@ pub fn spawn_capture_loop(
     std::thread::spawn(move || {
         // The camera is dropped at the end of this closure either way, so by the
         // time `done_tx` fires the device is closed.
-        if let Some(camera) = open_camera(CameraDevice::new(clock_now), &config, open_tx) {
+        if let Some(camera) = open_camera(CameraDevice::new(peppygen::clock::now), &config, open_tx)
+        {
             // Armed only once the camera is streaming. Arming it any earlier
             // would race the open report: setup selects over its own future and
             // the cancellation token, so a cancel landing alongside the failure
@@ -224,10 +225,15 @@ fn run_camera_capture_loop(
         .map_err(|e| format!("Failed to declare video stream publisher: {e}"))?;
 
     // Both clocks start after the publisher is up, so a slow cold-start
-    // declaration does not count as a stall or leave the first deadline stale.
+    // declaration does not count as a stall or leave the first step late. A
+    // driver that outruns the requested rate gives a frame per step of the
+    // machine's clock; any other paces the loop by the wait for each frame.
     let mut window = PublishWindow::new();
-    let target_frame_duration = Duration::from_secs(1) / u32::from(frame_rate);
-    let mut next_frame_time = Instant::now() + target_frame_duration;
+    let mut throttle = camera.throttle_period().map(|period| {
+        PeppyClock::wall()
+            .steps(period)
+            .expect("a frame period is longer than zero (FrameRate is 1 to 255 fps)")
+    });
 
     while !cancel_token.is_cancelled() {
         // Capture, convert and serialize as one fallible step: every failure
@@ -255,15 +261,10 @@ fn run_camera_capture_loop(
             }
         };
 
-        // Publish by blocking this dedicated thread on the async call. Racing
-        // the publish against the token keeps shutdown from stalling on
-        // messaging once cancellation has been requested.
-        let publish_outcome = runtime.block_on(async {
-            tokio::select! {
-                _ = cancel_token.cancelled() => None,
-                result = publisher.publish(payload) => Some(result),
-            }
-        });
+        // Racing the publish against the token keeps shutdown from stalling
+        // on messaging once cancellation has been requested.
+        let publish_outcome =
+            block_on_unless_cancelled(runtime, cancel_token, publisher.publish(payload));
 
         match publish_outcome {
             // Cancelled mid-publish: leave the loop rather than counting a
@@ -283,11 +284,11 @@ fn run_camera_capture_loop(
 
         capture_index = capture_index.next();
 
-        if !block_until_unless_cancelled(next_frame_time, || cancel_token.is_cancelled()) {
+        if let Some(steps) = &mut throttle
+            && block_on_unless_cancelled(runtime, cancel_token, steps.next_step()).is_none()
+        {
             break;
         }
-        next_frame_time =
-            advance_frame_deadline(next_frame_time, target_frame_duration, Instant::now());
     }
 
     tracing::info!("shutdown requested, stopping camera capture loop");
@@ -304,13 +305,19 @@ fn picture_header(frame: &Frame, camera_frame: &str) -> MessageHeader {
     }
 }
 
-/// Advance the frame deadline by one period, accumulating to avoid drift.
-///
-/// Clamping to `now` is what keeps a stall bounded: without it a loop that
-/// fell behind banks the whole deficit and repays it as a burst at the camera's
-/// full rate, ignoring the configured frame rate for as long as it takes.
-fn advance_frame_deadline(deadline: Instant, period: Duration, now: Instant) -> Instant {
-    (deadline + period).max(now)
+/// Blocks this dedicated thread on `work`: its output, or `None` once the
+/// node stops first.
+fn block_on_unless_cancelled<T>(
+    runtime: &tokio::runtime::Handle,
+    cancel_token: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    runtime.block_on(async {
+        tokio::select! {
+            _ = cancel_token.cancelled() => None,
+            output = work => Some(output),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -318,26 +325,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deadline_accumulates_when_keeping_up() {
-        let period = Duration::from_millis(100);
-        let deadline = Instant::now();
-        // Woken on time: the next deadline is exactly one period on, so
-        // scheduling jitter cannot drift the stream slow.
-        let now = deadline + Duration::from_millis(1);
-        assert_eq!(
-            advance_frame_deadline(deadline, period, now),
-            deadline + period
+    fn a_wait_of_the_capture_thread_ends_at_the_machine_clocks_step_or_at_the_stop() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime starts");
+        let token = CancellationToken::new();
+        let period = Duration::from_millis(10);
+        let made_at = Instant::now();
+        let mut steps = PeppyClock::wall()
+            .steps(period)
+            .expect("a period above zero");
+        let step = block_on_unless_cancelled(runtime.handle(), &token, steps.next_step())
+            .expect("the node runs");
+        assert!(
+            step.at >= made_at + period,
+            "{step:?} came before its period"
         );
-    }
 
-    #[test]
-    fn deadline_clamps_after_a_stall() {
-        let period = Duration::from_millis(100);
-        let deadline = Instant::now();
-        // A 60s stall would otherwise leave the deadline 60s in the past and
-        // license ~600 unthrottled frames; clamping caps the catch-up at one.
-        let now = deadline + Duration::from_secs(60);
-        assert_eq!(advance_frame_deadline(deadline, period, now), now);
+        // A step an hour away: only the stop can end the wait.
+        let mut far_steps = PeppyClock::wall()
+            .steps(Duration::from_secs(3_600))
+            .expect("a period above zero");
+        token.cancel();
+        assert!(
+            block_on_unless_cancelled(runtime.handle(), &token, far_steps.next_step()).is_none()
+        );
     }
 
     #[test]

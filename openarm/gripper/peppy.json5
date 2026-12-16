@@ -71,7 +71,12 @@
       // set_model call, names each place with its gripper.
       gripper_id: "u8",
       can_interface: "string",
-      // Hardware-loop rate (Hz). Pick deliberately per deployment.
+      // The rate (Hz) the backbone streams its setpoints at: the backbone's own
+      // control_rate_hz. The hardware loop runs one pass for each setpoint as it
+      // arrives, and passes at this rate once none came for two periods, as while the
+      // backbone commands no opening. Each pass that reads the motor publishes one
+      // measured state. The motor counts as silent 0.5 s after its last state, and a
+      // motor not driving for 1 s ends the node.
       control_rate_hz: "u32",
       // POS_FORCE absolute speed limit (rad/s at the motor), read by the v2 command
       // path. Must be in [0.01, 100]: the wire's speed field spans that range and clamps
@@ -91,9 +96,6 @@
       // grip it can hold indefinitely. The v1 MIT mode carries no per-command force
       // limit and reports a 0 ceiling.
       max_effort_nm: { $type: "f64", $default: 3.0 },
-      // Rate (Hz) of the always-on measured-state stream (`gripper_states`); consumers'
-      // needs vary too much for a default to be meaningful.
-      state_rate_hz: "u32"
     }
   },
 }

@@ -9,7 +9,6 @@ GOOD = {
     "calibration_dir": "/var/lib/so101/calibration",
     "teleop_id": "leader",
     "command_rate_hz": 60,
-    "stale_timeout_s": 0.25,
 }
 
 
@@ -21,13 +20,6 @@ def test_good_config_parses():
     assert parse().teleop_id == "leader"
 
 
-def test_a_whole_number_timeout_reaches_the_config_as_a_float():
-    # A whole-number f64 launch parameter arrives as a Python int, and an
-    # int-typed float leaks into isinstance-checking APIs downstream; the
-    # parse must carry the coercion through, not merely check the value.
-    assert isinstance(parse(stale_timeout_s=1).stale_timeout_s, float)
-
-
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -36,8 +28,6 @@ def test_a_whole_number_timeout_reaches_the_config_as_a_float():
         ("teleop_id", ""),
         ("command_rate_hz", 0),
         ("command_rate_hz", 2000),  # above the loop ceiling
-        ("stale_timeout_s", 0.0),
-        ("stale_timeout_s", 0.03),  # below two read periods at 60 Hz
     ],
 )
 def test_bad_config_is_refused(field, value):

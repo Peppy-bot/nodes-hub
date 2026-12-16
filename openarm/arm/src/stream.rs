@@ -1,27 +1,28 @@
 //! Stream plumbing for the real-arm follower: a listener that keeps the latest
 //! governed setpoint from the paired backbone (the `backbone` slot of joint_link)
-//! in a watch channel for the control loop, and a publisher that emits the
-//! measured joint state at a fixed rate to the paired backbone on the pairing's
-//! `joint_states` (the exclusive command loop the governor anchors on; any
-//! monitor observes the pairing). All run for the life of the node.
+//! in a watch channel for the control loop, and the publisher through which the
+//! control loop sends each measured joint state it reads to the paired backbone
+//! on the pairing's `joint_states` (the exclusive command loop the governor
+//! anchors on; any monitor observes the pairing). All run for the life of the
+//! node.
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::latched_log::LatchedLog;
-use control_core::pacer::Pacer;
 use control_core::receiving::receive;
 use control_core::throttle::Throttle;
-use openarm_can::ARM_DOF;
+use openarm_can::{ARM_DOF, ArmState};
 use peppygen::NodeRunner;
 use peppygen::paired_topics::backbone;
+use peppylib::TopicPublisher;
 use peppylib::runtime::CancellationToken;
 use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-use crate::health::{HealthSample, clock_now};
+use crate::health::HealthSample;
 
 /// At most one reject warning in this window, so a persistently malformed
 /// setpoint stream is visible in the log without flooding it at the stream
@@ -38,25 +39,54 @@ pub struct GovernedSetpoint {
     pub received: Instant,
 }
 
-/// Measured joint state the control loop publishes each tick, as wire arrays.
-/// Torques feed the pairing's `joint_states` efforts. `captured` is the
-/// tick's identity: the publisher skips a value it already published, so a
-/// wedged control loop goes silent on the wire instead of flowing as fresh.
-#[derive(Clone, Copy)]
-pub struct MeasuredState {
-    pub positions: JointVec,
-    pub velocities: JointVec,
-    pub torques: JointVec,
-    pub captured: Instant,
-}
-
-/// The control loop's connections to the stream tasks: the inbound governed
-/// setpoint (latest) and the outbound measured-state and health channels
-/// feeding the publishers.
+/// The control loop's connections to the streams: the inbound governed
+/// setpoint (latest), the publisher of each measured joint state, and the
+/// health channel feeding its publisher.
 pub struct StreamWiring {
     pub governed: watch::Receiver<Option<GovernedSetpoint>>,
-    pub measured: watch::Sender<Option<MeasuredState>>,
+    pub states: StatePublisher,
     pub health: watch::Sender<Option<HealthSample>>,
+}
+
+/// The pairing's `joint_states` publisher, through which the control loop sends
+/// each measured joint state in the tick that reads it.
+pub struct StatePublisher {
+    publisher: TopicPublisher,
+    publish_warn: LatchedLog,
+}
+
+impl StatePublisher {
+    /// Declares the publisher on the pairing with the backbone.
+    pub async fn declare(runner: &NodeRunner) -> peppygen::Result<Self> {
+        Ok(Self {
+            publisher: backbone::joint_states::declare_publisher(runner).await?,
+            publish_warn: LatchedLog::warn("paired state publish"),
+        })
+    }
+
+    /// Publishes `state`, stamped with `captured`, the time of the receive pass
+    /// that read it, when every motor's state frame decoded in that pass. A pass
+    /// in which a motor stayed silent publishes nothing, so each message holds
+    /// one capture of every joint, and a silent bus sends none.
+    pub async fn publish(&self, state: &ArmState, captured: peppygen::Result<SystemTime>) {
+        if state.passes_since_state.iter().any(|&passes| passes > 0) {
+            return;
+        }
+        let published = async {
+            let joints = backbone::joint_states::build_message(
+                captured?,
+                state.positions.to_vec(),
+                state.velocities.to_vec(),
+                state.torques.to_vec(),
+            )?;
+            self.publisher.publish(joints).await
+        }
+        .await;
+        match published {
+            Ok(()) => self.publish_warn.success(),
+            Err(e) => self.publish_warn.failure(e),
+        }
+    }
 }
 
 /// Receive the paired backbone's `joint_setpoints` until the subscription
@@ -140,65 +170,25 @@ fn parse_setpoint(msg: &backbone::joint_setpoints::Message) -> Result<GovernedSe
     })
 }
 
-/// Emit the measured joint state at a fixed rate, forever, to the paired
-/// backbone on the pairing's `joint_states` (the command loop's state input;
-/// monitors observe the pairing). The watch starts empty and is first filled
-/// by the control loop's first tick, so nothing is published before a real
-/// measurement exists. A tick the control loop has not refreshed is not
-/// republished, and the loop exits if the control task drops the sender: a
-/// wedged or dead control loop goes silent on the wire either way, rather
-/// than flowing stamped-fresh.
-pub async fn run_state_publisher(
-    runner: Arc<NodeRunner>,
-    period: Duration,
-    mut measured: watch::Receiver<Option<MeasuredState>>,
-) {
-    let peer_pub = match backbone::joint_states::declare_publisher(&runner).await {
-        Ok(p) => p,
-        Err(e) => return error!("declare paired joint_states publisher: {e}"),
-    };
-    if measured.wait_for(Option::is_some).await.is_err() {
-        return; // control loop gone: node is shutting down
-    }
-    let mut pacer =
-        Pacer::new(period).expect("state publish period is non-zero (derives from state_rate_hz)");
-    let peer_warn = LatchedLog::warn("paired state publish");
-    let mut last_published: Option<Instant> = None;
-    loop {
-        if measured.has_changed().is_err() {
-            return;
-        }
-        let m = (*measured.borrow()).expect("gated on first measurement");
-        if last_published == Some(m.captured) {
-            pacer.pace().await;
-            continue;
-        }
-        last_published = Some(m.captured);
-        let peer_result = async {
-            let joints = backbone::joint_states::build_message(
-                clock_now()?,
-                m.positions.to_vec(),
-                m.velocities.to_vec(),
-                m.torques.to_vec(),
-            )
-            .map_err(|e| e.to_string())?;
-            peer_pub.publish(joints).await.map_err(|e| e.to_string())?;
-            Ok::<(), String>(())
-        }
-        .await;
-        match peer_result {
-            Ok(()) => peer_warn.success(),
-            Err(e) => peer_warn.failure(e),
-        }
-        pacer.pace().await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use peppygen::fixtures::harness::{Config, Harness};
+    use peppylib::testing::HarnessClock;
 
     use super::*;
+    use crate::node::fixtures::params;
+
+    /// The instance's clock at the first capture, and between captures.
+    const FIRST_CAPTURE_NS: u64 = 1_000_000_000_000;
+    const PASS_NS: u64 = 10_000_000;
+    /// How far the clock moves between a capture and its publish.
+    const PUBLISH_LAG_NS: u64 = 4_000_000;
+    /// How long the test waits for each state.
+    const STATE_BUDGET: Duration = Duration::from_secs(10);
+    /// The motor that stays silent in one pass.
+    const SILENT_JOINT: usize = 3;
 
     fn setpoint_msg(
         positions: Vec<f64>,
@@ -307,5 +297,71 @@ mod tests {
             rx.borrow().is_none(),
             "non-empty efforts must clear the target"
         );
+    }
+
+    /// A receive pass's state with every joint at `position`, in which every
+    /// motor's state frame decoded.
+    fn read_whole(position: f64) -> ArmState {
+        ArmState {
+            positions: [position; ARM_DOF],
+            ..ArmState::default()
+        }
+    }
+
+    /// [`read_whole`] with one motor silent since the pass before.
+    fn read_with_a_silent_motor(position: f64) -> ArmState {
+        let mut state = read_whole(position);
+        state.passes_since_state[SILENT_JOINT] = 1;
+        state
+    }
+
+    // Each pass's state goes out once, in order, stamped with the time the pass
+    // read it while the clock moves on before the publish, and a pass with a
+    // silent motor sends nothing: the state after it is the next on the wire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_whole_read_is_published_once_in_order_stamped_at_its_capture()
+    -> peppygen::Result<()> {
+        let (harness, mut mocks) = Harness::start_with(
+            Config {
+                parameters: Some(params()),
+                clock: HarnessClock::Consumer,
+                ..Config::default()
+            },
+            |_parameters, runner| async move { peppygen::clock::init(&runner).await.map(drop) },
+        )
+        .await?;
+        let states = StatePublisher::declare(harness.node_runner()).await?;
+        let passes = [
+            read_whole(0.1),
+            read_with_a_silent_motor(0.2),
+            read_whole(0.3),
+            read_whole(0.4),
+        ];
+        let capture_ns = |pass: usize| FIRST_CAPTURE_NS + pass as u64 * PASS_NS;
+        for (pass, state) in passes.iter().enumerate() {
+            harness.clock.tick(capture_ns(pass)).await?;
+            let captured = peppygen::clock::now();
+            harness
+                .clock
+                .tick(capture_ns(pass) + PUBLISH_LAG_NS)
+                .await?;
+            states.publish(state, captured).await;
+        }
+
+        // Every pass but the one with a silent motor, in order.
+        for pass in [0, 2, 3] {
+            let message =
+                tokio::time::timeout(STATE_BUDGET, mocks.pairings.backbone.joint_states.next())
+                    .await
+                    .expect("each whole read is published")?
+                    .expect("the state subscription is open");
+            assert_eq!(message.positions, passes[pass].positions, "pass {pass}");
+            assert_eq!(
+                message.timestamp,
+                UNIX_EPOCH + Duration::from_nanos(capture_ns(pass)),
+                "pass {pass} is stamped at its capture"
+            );
+        }
+        harness.shutdown().await
     }
 }

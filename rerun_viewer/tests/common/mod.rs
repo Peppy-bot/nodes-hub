@@ -8,7 +8,6 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Once};
 use std::time::{Duration, SystemTime};
 
-use control_core::fault::Fault;
 use peppygen::Parameters;
 use peppygen::consumed_services::identity::get_description;
 use peppygen::consumed_services::motion_planning::{describe_arms, get_planning_scene};
@@ -62,7 +61,7 @@ pub async fn start(config: Config) -> Result<(Harness, Mocks, Arc<FakeCanvas>), 
     let (harness, mocks) = Harness::start_with(config, move |params, runner| async move {
         let config = rerun_viewer::config::Config::parse(&params)
             .map_err(|e| peppygen::Error::Node(e.into()))?;
-        rerun_viewer::node::setup(config, runner, drawn_on, Fault::default()).await
+        rerun_viewer::node::setup(config, runner, drawn_on).await
     })
     .await
     .map_err(|e| e.to_string())?;

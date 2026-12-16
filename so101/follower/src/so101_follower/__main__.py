@@ -20,7 +20,7 @@ from peppygen.paired_topics.arm import joint_setpoints, joint_states
 from peppygen.paired_topics.gripper import gripper_setpoints, gripper_states
 from peppygen.parameters import Parameters
 from so101 import units
-from so101.device import PositionSample
+from so101.device import PositionSample, captures_into
 from so101.setpoints import parse_gripper_setpoint, parse_joint_setpoints
 from so101.staleness import WIRE_AGE_LIMIT_S
 
@@ -76,37 +76,25 @@ async def end_on_refusal(refused: asyncio.Future) -> None:
     raise await refused
 
 
-def _now_s() -> float:
-    return peppygen.clock.now_ns() / 1e9
-
-
-def _captured_timestamp_s(captured_monotonic: float) -> float:
-    """The wire stamp naming when the bus read happened, not when this tick
-    published it."""
-    return runtime.wire_timestamp_s(peppygen.clock.now_ns(), captured_monotonic)
-
-
 async def _stream_states(
     node_runner: NodeRunner,
     topic_module,
     build,
-    device: DeviceLoop,
-    period_s: float,
+    captures: asyncio.Queue,
     token: CancellationToken,
 ):
-    """One measured-state stream: publish build(sample) for every sample
-    the hardware loop refreshed. A tick it did not refresh is skipped, so a
-    wedged loop goes silent rather than streaming stale-as-fresh."""
+    """One measured-state stream: publish build(stamp, sample) of each sample
+    the device thread captures, and of the newest one after a publish that
+    took longer than a tick. A wedged or silent device captures nothing, and
+    the stream goes silent."""
     publisher = await topic_module.declare_publisher(node_runner)
     failing = runtime.Latch()
-    last_captured = 0.0
-    async for _ in runtime.ticks(period_s, token):
-        sample = device.latest_sample()
-        if sample is None or sample.captured_monotonic == last_captured:
-            continue
-        last_captured = sample.captured_monotonic
+    while True:
+        captured, capture = await runtime.unless_cancelled(captures.get, token)
+        if not captured:
+            return
         try:
-            await publisher.publish(build(sample))
+            await publisher.publish(build(*capture))
             failing.clear()
         except Exception as e:
             failing.trip(f"{topic_module.TOPIC_NAME} publish failing: {e!r}")
@@ -124,7 +112,7 @@ async def _consume_setpoints(
     carries motor conditions only."""
     subscription = await topic_module.subscribe(node_runner)
     await runtime.consume_gated(
-        subscription, token, label, _now_s, WIRE_AGE_LIMIT_S, parse_and_submit,
+        subscription, token, label, peppygen.clock.now, WIRE_AGE_LIMIT_S, parse_and_submit,
     )
 
 
@@ -140,7 +128,7 @@ class _AlertBus:
         try:
             await self._publisher.publish(
                 alerts_topic.build_message(
-                    _now_s(),
+                    peppygen.clock.now(),
                     [
                         alerts_topic.MessageActiveItem(
                             source=alert.source,
@@ -173,7 +161,8 @@ async def _stream_health(
     period_s = 1.0 / HEALTH_RATE_HZ
     failing = runtime.Latch()
     last_readings_stamp = 0.0
-    async for _ in runtime.ticks(period_s, token):
+    steps = peppygen.clock.PeppyClock.wall().steps(period_s)
+    async for _ in runtime.steps(steps, token):
         now = time.monotonic()
         snapshot = device.latest_health()
         # A snapshot the device thread stopped refreshing must not be
@@ -204,7 +193,9 @@ async def _stream_health(
         try:
             await publisher.publish(
                 motor_health_topic.build_message(
-                    _captured_timestamp_s(snapshot.readings_captured_monotonic),
+                    runtime.wire_timestamp_s(
+                        peppygen.clock.now_ns(), snapshot.readings_captured_monotonic
+                    ),
                     bytes(report.levels),
                     # The STS3215 publishes no continuous rating, so the
                     # rated fractions stay empty; the trip-point-relative
@@ -243,7 +234,8 @@ async def _watch_bus(
     exiting from here would skip the shutdown hooks and the task teardown that
     release the arm. A cancelled token still leaves the node in a terminal
     state for supervision to act on."""
-    async for _ in runtime.ticks(_BUS_WATCH_PERIOD_S, token):
+    steps = peppygen.clock.PeppyClock.wall().steps(_BUS_WATCH_PERIOD_S)
+    async for _ in runtime.steps(steps, token):
         if _bus_age_s(device) > _BUS_DEAD_EXIT_S:
             runtime.log(
                 f"serial bus has served no state read for {_BUS_DEAD_EXIT_S:.0f}s; "
@@ -270,7 +262,17 @@ def make_setup(hardware_factory=_lerobot_hardware):
         await peppygen.clock.init(node_runner)
 
         hardware = hardware_factory(config)
-        device = DeviceLoop(hardware, control_rate_hz=config.control_rate_hz)
+        joint_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue(maxsize=1)
+        gripper_captures: asyncio.Queue[tuple[float, PositionSample]] = asyncio.Queue(maxsize=1)
+        device = DeviceLoop(
+            hardware,
+            control_rate_hz=config.control_rate_hz,
+            on_capture=captures_into(
+                asyncio.get_running_loop(),
+                (joint_captures, gripper_captures),
+                peppygen.clock.now,
+            ),
+        )
         # Raises on connect, calibration, or first-read failure, failing the
         # launch loudly.
         device.start()
@@ -296,17 +298,15 @@ def make_setup(hardware_factory=_lerobot_hardware):
             opening = parse_gripper_setpoint(message.opening, message.max_effort)
             device.submit_gripper_target(units.gripper_percent_from_fraction(opening))
 
-        def build_joint_states(sample: PositionSample):
+        def build_joint_states(stamp: float, sample: PositionSample):
             positions = list(units.joints_rad_from_deg(sample.positions_deg))
-            stamp = _captured_timestamp_s(sample.captured_monotonic)
             return joint_states.build_message(stamp, positions, [], [])
 
-        def build_gripper_states(sample: PositionSample):
+        def build_gripper_states(stamp: float, sample: PositionSample):
             opening = units.gripper_fraction_from_percent(sample.gripper_percent)
             # The gripper's load reading has no torque constant to convert it
             # to the wire's opening-frame effort, and the firmware ceiling is
             # not per-command, so effort and max_effort ride 0 per the contract.
-            stamp = _captured_timestamp_s(sample.captured_monotonic)
             return gripper_states.build_message(stamp, opening, 0.0, 0.0)
 
         token = node_runner.cancellation_token()
@@ -333,18 +333,16 @@ def make_setup(hardware_factory=_lerobot_hardware):
                 and not token.is_cancelled()
             )
 
-        state_period_s = 1.0 / config.state_rate_hz
         return [
             asyncio.create_task(
                 _stream_states(
-                    node_runner, joint_states, build_joint_states, device,
-                    state_period_s, token,
+                    node_runner, joint_states, build_joint_states, joint_captures, token
                 )
             ),
             asyncio.create_task(
                 _stream_states(
-                    node_runner, gripper_states, build_gripper_states, device,
-                    state_period_s, token,
+                    node_runner, gripper_states, build_gripper_states, gripper_captures,
+                    token,
                 )
             ),
             asyncio.create_task(

@@ -14,8 +14,9 @@ from types import MappingProxyType
 from typing import Protocol
 
 from control_core_py.geometry import Pose
+from peppygen.clock import PeppyClock
 
-from xr_commander.bus import REAL_CLOCK, Clock
+from xr_commander.bus import MACHINE_CLOCK
 
 
 class Hand(StrEnum):
@@ -99,7 +100,7 @@ class FrameSource(Protocol):
 
 
 def fresh_frame(
-    source: FrameSource, stale_timeout_s: float, clock: Clock = REAL_CLOCK
+    source: FrameSource, stale_timeout_s: float, clock: PeppyClock = MACHINE_CLOCK
 ) -> XrFrame | None:
     """The newest XR frame if it is recent enough.
 
@@ -118,7 +119,7 @@ def fresh_sample(
     source: FrameSource,
     handedness: Hand,
     stale_timeout_s: float,
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
 ) -> HandSample | None:
     """This hand's sample if the frame carrying it is recent enough."""
     frame = fresh_frame(source, stale_timeout_s, clock)

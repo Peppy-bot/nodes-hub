@@ -11,6 +11,7 @@ use std::time::Duration;
 use control_core::fault::Fault;
 use control_core::positive_finite::{NotPositiveFinite, PositiveFinite};
 use control_core::time::{RateOutOfRange, period_from_hz};
+use peppygen::clock::PeppyClock;
 use peppygen::{EndpointBinding, NodeRunner, Parameters, Result};
 use tokio::sync::{mpsc, watch};
 use tracing::info;
@@ -180,8 +181,8 @@ impl Launch {
 
 async fn assemble(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> NodeResult {
     // Pairing timestamps read this instance's bound clock, so the backbone
-    // ages setpoints on one timeline.
-    peppygen::clock::init(&node_runner).await?;
+    // ages setpoints on one timeline; the jog and gestures step on it too.
+    let clock = peppygen::clock::init(&node_runner).await?;
     let launch = Launch::parse(&params)?;
 
     // The panel's socket, owned before anything is spawned: a launch this
@@ -202,7 +203,7 @@ async fn assemble(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault
     )?;
     info!("operator panel bound at {}", panel.address());
     let token = node_runner.cancellation_token().clone();
-    let run = run_once_identified(node_runner, launch, panel, fault.clone());
+    let run = run_once_identified(node_runner, clock, launch, panel, fault.clone());
     tokio::spawn(
         fault.raise_on_panic("the start for the robot's model", run, move || {
             token.cancel()
@@ -215,6 +216,7 @@ async fn assemble(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault
 /// for it. A model the panel does not drive raises `fault`.
 async fn run_once_identified(
     node_runner: Arc<NodeRunner>,
+    clock: PeppyClock,
     launch: Launch,
     panel: ui::Panel,
     fault: Fault,
@@ -223,7 +225,7 @@ async fn run_once_identified(
         return;
     };
     let token = node_runner.cancellation_token().clone();
-    if let Err(refusal) = run(node_runner, launch, panel, &model, fault.clone()) {
+    if let Err(refusal) = run(node_runner, &clock, launch, panel, &model, fault.clone()) {
         fault.raise(refusal, || token.cancel());
     }
 }
@@ -233,6 +235,7 @@ async fn run_once_identified(
 /// panel that stops raises `fault`.
 fn run(
     node_runner: Arc<NodeRunner>,
+    clock: &PeppyClock,
     launch: Launch,
     panel: ui::Panel,
     model: &str,
@@ -253,12 +256,11 @@ fn run(
     // here or the node aborts bringup.
     let registry = gestures::Registry::bake(&models, limits::arm_ranges());
     let state = state::UiState::new(launch.governor, launch.jog);
-    let command_period = launch.command_period;
 
     // The state owner is the one task that touches UiState; everything else holds a
     // channel end. Commands flow in from the WS, feedback in from the state streams
     // and the goal tasks, and the owner publishes the browser snapshot and the
-    // per-tick command frame the publishers stream.
+    // command frame the publishers stream.
     let (command_tx, command_rx) = mpsc::channel::<owner::UiMsg>(COMMAND_CAP);
     let (feedback_tx, feedback_rx) = mpsc::channel::<owner::Feedback>(FEEDBACK_CAP);
     let (frame_tx, frame_rx) = watch::channel(command_stream::CommandFrame::from_state(&state));
@@ -278,6 +280,7 @@ fn run(
     ));
     tokio::spawn(collision_status::run(
         node_runner.clone(),
+        clock.clone(),
         feedback_tx.clone(),
         token.clone(),
     ));
@@ -295,11 +298,12 @@ fn run(
     tokio::spawn(halt::run(node_runner.clone(), feedback_tx.clone())?);
 
     // The always-on publisher: streams each enabled arm's governed setpoint from
-    // the owner's command frame at command_rate_hz. A disabled arm has None in the
+    // the owner's command frame once per command period. A disabled arm has None in the
     // frame, so nothing is published and the backbone holds its last setpoint.
     tokio::spawn(command_stream::run(
         node_runner.clone(),
-        command_period,
+        clock.clone(),
+        launch.command_period,
         token.clone(),
         frame_rx,
     ));
@@ -311,8 +315,8 @@ fn run(
         models,
         registry,
         node_runner,
-        command_period,
-        token.clone(),
+        clock.clone(),
+        launch.command_period,
         owner::Channels {
             command_rx,
             feedback_rx,

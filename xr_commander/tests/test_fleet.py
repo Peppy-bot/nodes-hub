@@ -7,6 +7,7 @@ import contextlib
 
 import peppygen
 from control_core_py.robot_leases import LeaseEventKind
+from control_core_py_testing.clock import ManualClock
 from control_core_py_testing.fleet import ScriptedLease, lease_feedback
 from peppygen.consumed_actions.fleet import changes, lease
 from peppygen.consumed_services.fleet import check_move, release, take
@@ -20,7 +21,6 @@ from tests.helpers import (
     HALTER,
     HEADSET,
     RETRY_S,
-    ManualClock,
     accept_both,
     boot,
     eventually,
@@ -282,7 +282,7 @@ async def test_a_lease_goal_refused_while_the_last_one_ends_starts_again_on_the_
         await clock.advance(0.0, parked=[task])
         # The daemon answers: the headset waits for the listing.
         assert listener.unavailable() == "waiting for the fleet listing"
-        await clock.advance(RETRY_S, parked=[task])
+        await clock.advance(RETRY_S)
         await accept_both(mock)
         await eventually(lambda: listener.starts == [1])
         assert not isinstance(listener.status(), Refused)
@@ -370,7 +370,7 @@ async def test_the_goals_start_again_only_once_the_daemon_answers():
         await clock.advance(RETRY_S, parked=[task])
         assert follow.starts == 2 and hold.starts == 0
         follow.answers = hold.answers = True
-        await clock.advance(RETRY_S, parked=[task])
+        await clock.advance(RETRY_S)
         assert (follow.starts, hold.starts) == (3, 1)
         assert listener.unavailable() == "waiting for the fleet listing"
 
@@ -391,7 +391,7 @@ async def test_a_lease_goal_refused_after_a_lost_daemon_says_the_headset_waits(c
         assert hold.starts == 2
         assert capsys.readouterr().out.count("the fleet goals start again later") == 1
         hold.refusal_kind = None
-        await clock.advance(RETRY_S, parked=[task])
+        await clock.advance(RETRY_S)
         await eventually(lambda: listener.starts == [1])
 
 

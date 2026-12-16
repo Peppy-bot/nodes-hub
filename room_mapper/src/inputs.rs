@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use control_core::node_clock::NodeClock;
+use control_core::node_clock::{NodeClock, duration_ns};
 use control_core::sync::lock_ignoring_poison;
 use frame_tree::Transform;
 use navigation_core::PaddedFootprint;
@@ -65,6 +65,9 @@ impl Mount {
 /// The node's inputs.
 #[derive(Debug)]
 pub struct Inputs {
+    /// The node's clock, the simulation clock in a simulation, which the waits of the
+    /// members, the source timeout of the lidar, the lookup of its place and the period of
+    /// map_grids read.
     pub clock: NodeClock,
     pub odometry: Mutex<Odometry>,
     /// When the newest base_states arrived (ns, the node's clock, no earlier than its
@@ -86,7 +89,7 @@ pub struct Inputs {
 impl Inputs {
     pub fn new(clock: NodeClock, source_timeout: std::time::Duration) -> Self {
         Self {
-            credit_ns: crate::messages::duration_ns(source_timeout),
+            credit_ns: duration_ns(source_timeout),
             clock,
             odometry: Mutex::default(),
             base_arrived_ns: Mutex::default(),

@@ -3,6 +3,7 @@ a fake serial bus, covering both wire directions, health, alerts, readiness."""
 
 import asyncio
 import math
+import threading
 import time
 
 import pytest
@@ -29,8 +30,29 @@ PARAMETERS = Parameters(
     calibration_dir="/tmp/so101_calibration",
     robot_id="wiring_test",
     control_rate_hz=200,
-    state_rate_hz=100,
 )
+
+# The positions a scripted bus reads, one per capture, before it goes silent.
+CAPTURES = 5
+
+
+class ScriptedReads(FakeHardware):
+    """A bus whose position reads give `readings` in order, then fail. Each
+    read after the first waits for a `read_on`."""
+
+    def __init__(self, readings):
+        super().__init__()
+        self._readings = iter(readings)
+        self._reads = threading.Semaphore(1)
+
+    def read_on(self):
+        self._reads.release()
+
+    def read_positions(self):
+        reading = next(self._readings, None)
+        if reading is None or not self._reads.acquire(timeout=TIMEOUT_S):
+            raise OSError("scripted silence")
+        return reading
 
 
 async def test_measured_state_flows_out_in_wire_units():
@@ -55,6 +77,46 @@ async def test_measured_state_flows_out_in_wire_units():
 
         response = await is_ready_fx.poll(h, TIMEOUT_S)
         assert response.ready
+
+
+async def test_every_capture_of_the_device_is_published_once_in_order():
+    readings = [
+        dict.fromkeys(JOINT_NAMES, float(degrees)) | {GRIPPER_NAME: float(degrees)}
+        for degrees in range(1, CAPTURES + 1)
+    ]
+    fake = ScriptedReads(readings)
+    arms, grippers = [], []
+    async with harness.start(make_setup(lambda config: fake), parameters=PARAMETERS) as h:
+        for _ in range(CAPTURES):
+            for published, stream in (
+                (arms, h.mocks.pairings.arm.joint_states),
+                (grippers, h.mocks.pairings.gripper.gripper_states),
+            ):
+                published.append(await asyncio.wait_for(stream.next(), TIMEOUT_S))
+            fake.read_on()
+    assert [state.positions[0] for state in arms] == pytest.approx(
+        [math.radians(degrees) for degrees in range(1, CAPTURES + 1)]
+    )
+    assert [state.opening for state in grippers] == pytest.approx(
+        [degrees / 100 for degrees in range(1, CAPTURES + 1)]
+    )
+    stamps = [state.timestamp for state in arms]
+    assert stamps == sorted(set(stamps))
+
+
+async def test_a_capture_is_stamped_with_the_instances_time():
+    async with harness.start(
+        make_setup(lambda config: FakeHardware()), parameters=PARAMETERS, clock="consumer"
+    ) as h:
+        # The bus is read from bring-up on, and the simulation's clock stands
+        # at its first tick from here on.
+        await h.clock.tick(1_000_000_000_000)
+        for captures in (
+            h.mocks.pairings.arm.joint_states,
+            h.mocks.pairings.gripper.gripper_states,
+        ):
+            capture = await asyncio.wait_for(captures.next(), TIMEOUT_S)
+            assert capture.timestamp == 1_000.0
 
 
 async def test_held_health_readings_keep_the_stamp_of_the_read_that_produced_them():

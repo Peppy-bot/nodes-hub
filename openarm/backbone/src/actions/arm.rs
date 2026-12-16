@@ -47,9 +47,10 @@ use crate::actions::{
 use crate::coordinator::CoordinatorRequest;
 use crate::failure::{Failure, FailureKind, TargetFailure};
 use crate::fleet::FleetHold;
+use crate::placement::{NODE_STOPS, place_until};
 use crate::planner::{ArmMoveRequest, Goal, JointReply, PlanCheck};
 use crate::settle::{ContactGap, PoseTolerance, Settle};
-use crate::streams::LeaderActivity;
+use crate::streams::Leaders;
 
 /// Parse the wire pair of the `settle_position_tolerance_m` and
 /// `settle_orientation_tolerance_rad` fields, each a positive finite number, or the
@@ -124,13 +125,15 @@ fn arm_move_fields(
 }
 
 /// The [`ArmMoveRequest`] of `fields`, its target placed in the robot frame
-/// by `placer`, or the failure of the lookup.
+/// by `placer`, or the failure of the lookup, which `stopped` ends
+/// ([`place_until`]).
 fn placed_request(
+    stopped: &CancellationToken,
     placer: &Placer,
     fields: ArmMoveFields,
-) -> std::result::Result<ArmMoveRequest, Unplaced> {
-    let target = placer
-        .place_now(&fields.target)
+) -> std::result::Result<ArmMoveRequest, TargetFailure> {
+    let target = place_until(stopped, placer, &fields.target)
+        .ok_or_else(|| Failure::new(FailureKind::AttemptFailed, NODE_STOPS))?
         .map_err(|e| Unplaced::of("the target", &e))?
         .value;
     Ok(ArmMoveRequest {
@@ -153,6 +156,7 @@ struct MoveArmGoal {
 /// the refusal: `rejected` for a value the backbone does not take, then the
 /// failure of the lookup.
 fn move_arm_goal(
+    stopped: &CancellationToken,
     placer: &Placer,
     d: &move_arm::GoalRequestData,
 ) -> std::result::Result<MoveArmGoal, TargetFailure> {
@@ -173,7 +177,7 @@ fn move_arm_goal(
         .duration();
     let contact = contact_gap_from_wire(d.contact_gap_m).map_err(rejected)?;
     Ok(MoveArmGoal {
-        request: placed_request(placer, fields)?,
+        request: placed_request(stopped, placer, fields)?,
         settle: Settle { tolerance, timeout },
         contact,
     })
@@ -223,7 +227,7 @@ pub async fn run_move_arm_joints(
     goal_txs: PerArm<mpsc::Sender<Goal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
     limits: PerArm<[Limit; ARM_DOF], ARMS>,
 ) -> Result<()> {
     let mut handle = move_arm_joints::ActionHandle::expose(&runner).await?;
@@ -238,9 +242,10 @@ pub async fn run_move_arm_joints(
                         let move_slot = admit_limb(
                             &fleet.confirmed(&runner),
                             &fresh[arm],
-                            &activity[arm],
+                            &leaders.activity[arm],
                             &move_slots[arm],
                             &ARM_WORDS,
+                            leaders.clock.monotonic(),
                         )?;
                         Ok((request, move_slot))
                     });
@@ -286,24 +291,26 @@ pub async fn run_move_arm(
     goal_txs: PerArm<mpsc::Sender<Goal>, ARMS>,
     move_slots: PerArm<MoveSlot, ARMS>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) -> Result<()> {
     let mut handle = move_arm::ActionHandle::expose(&runner).await?;
     loop {
         let accepted_goal = Mutex::new(None);
         let accepted = handle
             .handle_goal_next_request(|req| {
-                let admitted = move_arm_goal(&placer, &req.data).and_then(|goal| {
-                    let arm = goal.request.arm;
-                    let move_slot = admit_limb(
-                        &fleet.confirmed(&runner),
-                        &fresh[arm],
-                        &activity[arm],
-                        &move_slots[arm],
-                        &ARM_WORDS,
-                    )?;
-                    Ok((goal, move_slot))
-                });
+                let admitted = move_arm_goal(runner.cancellation_token(), &placer, &req.data)
+                    .and_then(|goal| {
+                        let arm = goal.request.arm;
+                        let move_slot = admit_limb(
+                            &fleet.confirmed(&runner),
+                            &fresh[arm],
+                            &leaders.activity[arm],
+                            &move_slots[arm],
+                            &ARM_WORDS,
+                            leaders.clock.monotonic(),
+                        )?;
+                        Ok((goal, move_slot))
+                    });
                 Ok(match admitted {
                     Ok(goal) => {
                         *lock_ignoring_poison(&accepted_goal) = Some(goal);
@@ -356,12 +363,12 @@ pub async fn run_check_arm_move(
     placer: Arc<Placer>,
     requests: mpsc::Sender<CoordinatorRequest>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     serving::serve("check_arm_move", token.cancelled(), || {
         check_arm_move::handle_requests(&runner, |req| {
             check_plan(
-                &runner, &fleet, &placer, &requests, &fresh, &activity, &req.data,
+                &runner, &fleet, &placer, &requests, &fresh, &leaders, &req.data,
             )
             .map_err(|f| {
                 let (kind, message) = f.for_member(check_arm_move::FailureKind::parse);
@@ -380,7 +387,7 @@ fn check_plan(
     placer: &Placer,
     requests: &mpsc::Sender<CoordinatorRequest>,
     fresh: &PerArm<Arc<AtomicBool>, ARMS>,
-    activity: &PerArm<LeaderActivity, ARMS>,
+    leaders: &Leaders,
     d: &check_arm_move::RequestData,
 ) -> std::result::Result<check_arm_move::Response, TargetFailure> {
     let target = TargetFields {
@@ -389,12 +396,13 @@ fn check_plan(
         position: d.target.position,
         orientation: d.target.orientation,
     };
-    let request = placed_request(placer, arm_move_fields(&d.arm_name, target, d.duration_s)?)?;
+    let fields = arm_move_fields(&d.arm_name, target, d.duration_s)?;
+    let request = placed_request(runner.cancellation_token(), placer, fields)?;
     let arm = request.arm;
     check_fleet_hold(&fleet.confirmed(runner))?;
     check_limb_free(
         fresh[arm].load(Ordering::Acquire),
-        activity[arm].streaming(),
+        leaders.activity[arm].streaming(leaders.clock.monotonic()),
         &ARM_WORDS,
     )?;
     let (reply, answer) = oneshot::channel();

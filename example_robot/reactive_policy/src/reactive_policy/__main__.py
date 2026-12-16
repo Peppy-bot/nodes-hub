@@ -21,8 +21,8 @@ unknown_frame for the first drop of the run.
 """
 
 import asyncio
-import time
 
+import peppygen.clock
 from peppygen import NodeBuilder, NodeRunner
 from peppygen.consumed_topics.arm import joint_states
 from peppygen.consumed_topics.camera import video_stream
@@ -64,8 +64,11 @@ class Situation:
     exactly as useful as one that never arrived.
     """
 
-    def __init__(self, subgoal_ttl_ms: int) -> None:
+    def __init__(
+        self, subgoal_ttl_ms: int, instance_clock: peppygen.clock.PeppyClock
+    ) -> None:
         self._subgoal_ttl_s = subgoal_ttl_ms / 1000.0
+        self._instance_clock = instance_clock
         self.joint_positions = list(HOME_POSITION)
         self.frames_seen = 0
         # The frame the camera's latest picture names, None before the first.
@@ -103,14 +106,13 @@ class Situation:
     def _adopt(self, subgoal_id: int, target: subgoal.MessageTarget) -> None:
         """Takes a subgoal as authoritative, starting its lifetime now.
 
-        The lifetime is timed from this moment on this node's own monotonic
-        clock, never from the planner's `timestamp`. The two machines do not share a
-        clock, and a watchdog that trusted a remote timestamp would misjudge
-        exactly when it matters most.
+        The lifetime counts from this moment on this instance's own clock,
+        whatever the planner's `timestamp` says: the two nodes can run on
+        machines whose clocks differ.
         """
         self._subgoal_id = subgoal_id
         self._target = target
-        self._adopted_at = time.monotonic()
+        self._adopted_at = self._instance_clock.monotonic()
 
     def authoritative_subgoal(self) -> tuple[int, subgoal.MessageTarget] | None:
         """The `(subgoal_id, target)` in force right now, or None if stale.
@@ -122,7 +124,8 @@ class Situation:
         """
         if self._adopted_at is None:
             return None
-        if time.monotonic() - self._adopted_at > self._subgoal_ttl_s:
+        age_s = self._instance_clock.monotonic() - self._adopted_at
+        if age_s > self._subgoal_ttl_s:
             return None
         return self._subgoal_id, self._target
 
@@ -185,17 +188,21 @@ async def adopt_subgoals(node_runner: NodeRunner, state: Situation) -> None:
         )
 
 
-async def report_situation(node_runner: NodeRunner, state: Situation) -> None:
-    """Publishes what this node is facing, up to the paired planner.
+async def report_situation(
+    node_runner: NodeRunner, instance_clock: peppygen.clock.PeppyClock, state: Situation
+) -> None:
+    """Publishes what this node is facing, up to the paired planner, at each
+    step of the instance's clock.
 
     Runs whether or not anything is escalated, so the planner always has recent
     state to plan against rather than only hearing from the robot when it is
     already stuck.
     """
     publisher = await situation.declare_publisher(node_runner)
-    interval = 1.0 / SITUATION_RATE_HZ
+    steps = instance_clock.steps(1.0 / SITUATION_RATE_HZ)
 
     while True:
+        await steps.next_step()
         authoritative = state.authoritative_subgoal()
         # Echoing the adopted subgoal back is what makes adoption observable
         # rather than assumed: the planner learns that the subgoal it sent is
@@ -203,27 +210,27 @@ async def report_situation(node_runner: NodeRunner, state: Situation) -> None:
         active_subgoal_id = authoritative[0] if authoritative else NO_SUBGOAL
         await publisher.publish(
             situation.build_message(
-                # The wall clock, deliberately: `timestamp` is for the reader, while
-                # the TTL is timed monotonically inside `Situation`.
-                time.time(),
+                instance_clock.now(),
                 list(state.joint_positions),
                 active_subgoal_id,
                 authoritative is None,
             )
         )
-        await asyncio.sleep(interval)
 
 
 async def control_loop(
-    params: Parameters, state: Situation, token: CancellationToken
+    params: Parameters,
+    instance_clock: peppygen.clock.PeppyClock,
+    state: Situation,
+    token: CancellationToken,
 ) -> None:
-    """The servo loop.
+    """The servo loop, a step per period of the instance's clock.
 
     Every input it reads is on this machine by construction: the launcher
     places the camera, the arm, and this node on one core node, so nothing here
     can be made slower by a bad link.
     """
-    interval = 1.0 / params.control_rate_hz
+    steps = instance_clock.steps(1.0 / params.control_rate_hz)
     print(f"[reactive_policy] servo loop at {params.control_rate_hz} Hz", flush=True)
 
     running_on_fallback = None
@@ -250,12 +257,15 @@ async def control_loop(
         # Where a real policy would drive the arm toward the target. A mock only
         # has to be honest about which of the two it is servoing on.
         _ = authoritative[1].position if authoritative else HOME_POSITION
-        await asyncio.sleep(interval)
+        await steps.next_step()
 
 
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
-    state = Situation(params.subgoal_ttl_ms)
     token = node_runner.cancellation_token()
+    # The instance's clock, which the servo loop and the situation reports
+    # step on and a subgoal's lifetime counts on.
+    instance_clock = await peppygen.clock.init(node_runner)
+    state = Situation(params.subgoal_ttl_ms, instance_clock)
 
     async def announce_shutdown():
         print("[reactive_policy] Shutdown signal received", flush=True)
@@ -266,8 +276,8 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         asyncio.create_task(track_arm(node_runner, state)),
         asyncio.create_task(track_camera(node_runner, state)),
         asyncio.create_task(adopt_subgoals(node_runner, state)),
-        asyncio.create_task(report_situation(node_runner, state)),
-        asyncio.create_task(control_loop(params, state, token)),
+        asyncio.create_task(report_situation(node_runner, instance_clock, state)),
+        asyncio.create_task(control_loop(params, instance_clock, state, token)),
     ]
 
 

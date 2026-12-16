@@ -61,7 +61,10 @@ fn announce_stop(announcements: &TopicPublisher, request: &stop::Request) {
     )
     .and_then(|message| wait_for(announcements.publish(message)));
     if let Err(e) = announcement {
-        error!("stops: the stop of {} goes unannounced: {e}", request.instance_id);
+        error!(
+            "stops: the stop of {} goes unannounced: {e}",
+            request.instance_id
+        );
     }
 }
 

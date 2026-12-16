@@ -152,7 +152,7 @@ def _headset_url_hint(page_urls: Sequence[str], port: int) -> str:
 async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Task]:
     settings = config.from_parameters(params)
 
-    await peppygen.clock.init(node_runner)
+    instance_clock = await peppygen.clock.init(node_runner)
 
     # The status panel rides the same WebRTC path as a camera, under a name
     # no camera role may take.
@@ -199,7 +199,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         robots, state_of=lambda name: driver.state_of(name)
     )
     # Shared by the drive_states listener, the base stream and the panel.
-    base_reports = base.BaseReports()
+    base_reports = base.BaseReports(instance_clock.monotonic)
     # Each stop of a robot, noted where it stands among the bases' reports.
     stops = base.NotedStops(
         drive.RobotStops(node_runner, robots, robot_stop_stop, fleet_timing),
@@ -219,6 +219,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             node_runner,
             {postures.label_of(module): module for module, _ in _POSTURE_BUTTONS},
             settings.posture_move_duration_s,
+            instance_clock,
         ),
         timing=fleet_timing,
         on_change=robot_states.refresh,
@@ -431,7 +432,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             handedness=handedness,
             clutch=HandClutch(settings.motion_scale),
             grip=functools.partial(driver.grip_status, handedness),
-            measured=MeasuredPoses(),
+            measured=MeasuredPoses(instance_clock),
             arm_peer=slot_peer(wiring.pose_setpoints),
             gripper_peer=slot_peer(wiring.gripper_setpoints),
         )

@@ -10,7 +10,9 @@ launcher.
 
 import asyncio
 import re
+import threading
 
+import peppygen.clock
 import pytest
 from peppygen.fixtures import harness
 from peppygen.fixtures.exposed_services.camera import set_exposure, video_stream_info
@@ -38,6 +40,14 @@ CAMERA_FRAME = "wrist_left_color_optical_frame"
 # How many pictures a test reads to see that each names the same frame.
 PICTURES_READ = 3
 
+# The frame rate the schema defaults to (peppy.json5 video.frame_rate).
+DEFAULT_FRAME_RATE = 30
+
+# The instance's clock in a test that ticks it: a tick every 100 ms of
+# simulated time, a second of it in all.
+TICK_NS = 100_000_000
+TICKS = 10
+
 
 def robot_sensors() -> DescribeSensorsResponseData:
     """A robot with a chest camera and a wrist camera on its left arm."""
@@ -64,6 +74,49 @@ async def mounted_camera():
     h = await harness.start(setup, instance_id=CAMERA)
     await answer_sensors(h, robot_sensors())
     return h
+
+
+class HeldWallClock:
+    """The machine's clock as PeppyClock.wall() gives it to the decoder: its
+    steps come as the test releases them. `period_s` is the period the
+    decoder steps on, and `waits` counts the decoder's waits for a step."""
+
+    def __init__(self):
+        self.period_s: float | None = None
+        self.waits = 0
+        self._held = True
+        self._released = threading.Semaphore(0)
+
+    def steps(self, period_s):
+        self.period_s = period_s
+        return self
+
+    def next_step_blocking(self):
+        self.waits += 1
+        if self._held:
+            self._released.acquire()
+
+    def release(self, steps):
+        self._released.release(steps)
+
+    def let_go(self):
+        """Every step from now on comes at once, so the decoder sees a stop
+        at its next step."""
+        self._held = False
+        self._released.release()
+
+
+@pytest.fixture
+def held_wall_clock(monkeypatch):
+    clock = HeldWallClock()
+    monkeypatch.setattr(peppygen.clock.PeppyClock, "wall", staticmethod(lambda: clock))
+    return clock
+
+
+async def until(holds) -> None:
+    """Returns once `holds()` is true."""
+    while not holds():
+        await asyncio.sleep(0.01)
 
 
 async def next_picture(h):
@@ -134,7 +187,8 @@ async def test_an_answer_without_the_camera_fails_the_start():
     what to run."""
     h = await harness.start(setup, instance_id="head")
     await answer_sensors(h, robot_sensors())
-    await asyncio.wait_for(setup_end(h), SERVICE_TIMEOUT)
+    # A shutdown before the setup has ended would cancel it.
+    await asyncio.wait_for(until(h.setup_finished), SERVICE_TIMEOUT)
     refusal = (
         'sensor_mounts\' describe_sensors names no sensor "head" (its sensor_names: '
         "chest, wrist_left): run the camera under one of those names, or bind its "
@@ -145,11 +199,36 @@ async def test_an_answer_without_the_camera_fails_the_start():
         await h.shutdown()
 
 
-async def setup_end(h) -> None:
-    """Returns once the node's setup has ended, for a test that reads its
-    outcome: a shutdown before it would cancel the setup."""
-    while not h.setup_finished():
-        await asyncio.sleep(0.01)
+async def test_the_decoder_steps_on_the_machines_clock_and_not_the_instances(
+    held_wall_clock,
+):
+    """The decoder steps on the machine's clock at the frame rate: ticks of
+    the instance's clock give it no step, and each step gives one picture
+    once the instance's clock has time to stamp it with."""
+    h = await harness.start(
+        setup, instance_id=CAMERA, sensor_mounts_vacant=True, clock="consumer"
+    )
+    try:
+        # Before the instance's first tick the decoder skips its first frame
+        # and waits for a step.
+        await asyncio.wait_for(
+            until(lambda: held_wall_clock.waits == 1), FIRST_FRAME_TIMEOUT
+        )
+        assert held_wall_clock.period_s == pytest.approx(1.0 / DEFAULT_FRAME_RATE)
+        for tick in range(1, TICKS + 1):
+            await h.clock.tick(tick * TICK_NS)
+        assert held_wall_clock.waits == 1
+        for capture_index in range(PICTURES_READ):
+            held_wall_clock.release(1)
+            picture = await next_picture(h)
+            assert picture.header.capture_index == capture_index
+            await asyncio.wait_for(
+                until(lambda: held_wall_clock.waits == capture_index + 2),
+                SERVICE_TIMEOUT,
+            )
+    finally:
+        held_wall_clock.let_go()
+        await h.shutdown()
 
 
 async def test_set_exposure_acks_and_echoes_requested_value():

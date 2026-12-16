@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -59,6 +60,8 @@ class JointSample:
     velocities: tuple[float, ...]
     efforts: tuple[float, ...]
     timestamp_ns: int
+    # How many times the instance's clock had stepped back at its arrival.
+    steps_back: int = 0
 
 
 @dataclass(frozen=True)
@@ -66,6 +69,7 @@ class GripperSample:
     opening: float
     effort: float
     timestamp_ns: int
+    steps_back: int = 0
 
 
 _LinkSample = JointSample | GripperSample
@@ -78,6 +82,7 @@ class CameraFrame:
     height: int
     data: bytes
     timestamp_ns: int
+    steps_back: int = 0
 
 
 @dataclass
@@ -90,14 +95,17 @@ class Cache:
     color: list[CameraFrame | None]
     rgbd_video: list[CameraFrame | None]
     rgbd_depth: list[CameraFrame | None]
+    # The instance's clock's count of its steps back, 0 on the machine's clock.
+    steps_back: Callable[[], int]
 
     @staticmethod
-    def for_plan(plan: RecordingPlan) -> Cache:
+    def for_plan(plan: RecordingPlan, steps_back: Callable[[], int]) -> Cache:
         return Cache(
             links={entry.key: None for entry in (*plan.state, *plan.action)},
             color=[None] * len(plan.color_cameras),
             rgbd_video=[None] * len(plan.rgbd_cameras),
             rgbd_depth=[None] * len(plan.rgbd_cameras),
+            steps_back=steps_back,
         )
 
 
@@ -148,8 +156,16 @@ def _gripper_sample(timestamp: float, opening: float, effort: float) -> GripperS
     return GripperSample(opening=opening, effort=effort, timestamp_ns=timestamp_ns)
 
 
-def _age_s(timestamp_ns: int, now_ns: int) -> float:
-    return max(0, now_ns - timestamp_ns) / 1e9
+def _stale_by(
+    cache: Cache, sample: _LinkSample | CameraFrame, now_ns: int, staleness_s: float
+) -> str | None:
+    """Why `sample` is stale: it arrived before the clock last stepped back,
+    or its stamp lies more than `staleness_s` behind now. None for a fresh
+    one."""
+    if sample.steps_back != cache.steps_back():
+        return "last sampled before the clock stepped back"
+    age_s = (now_ns - sample.timestamp_ns) / 1e9
+    return f"{age_s:.2f}s behind" if age_s > staleness_s else None
 
 
 @dataclass(frozen=True)
@@ -243,9 +259,9 @@ def _fresh_link_sample(
     sample = cache.links[entry.key]
     if sample is None:
         raise gap(f"link {entry.label} has not produced yet")
-    age_s = _age_s(sample.timestamp_ns, now_ns)
-    if age_s > staleness_s:
-        raise gap(f"link {entry.label} stale ({age_s:.2f}s behind)")
+    stale_by = _stale_by(cache, sample, now_ns, staleness_s)
+    if stale_by is not None:
+        raise gap(f"link {entry.label} stale ({stale_by})")
     return sample
 
 
@@ -333,7 +349,7 @@ def capture_schema(
     def fresh_geometry(frames, entries, what):
         geometry = []
         for entry, frame in zip(entries, frames, strict=True):
-            if frame is None or _age_s(frame.timestamp_ns, now_ns) > staleness_s:
+            if frame is None or _stale_by(cache, frame, now_ns, staleness_s) is not None:
                 raise NotReady(f"{what} {entry.name} has no fresh frame")
             if frame.width <= 0 or frame.height <= 0:
                 raise NotReady(f"{what} {entry.name} reports {frame.width}x{frame.height}")
@@ -444,9 +460,9 @@ def sample(
     def pend(frame: CameraFrame | None, geometry, entry, name, depth_unit_m=None):
         if frame is None:
             raise SampleGap(f"camera {entry.name} stopped producing")
-        age_s = _age_s(frame.timestamp_ns, now_ns)
-        if age_s > staleness_s:
-            raise SampleGap(f"camera {entry.name} silent ({age_s:.2f}s behind)")
+        stale_by = _stale_by(cache, frame, now_ns, staleness_s)
+        if stale_by is not None:
+            raise SampleGap(f"camera {entry.name} silent ({stale_by})")
         if (frame.width, frame.height) != geometry:
             raise SampleGap(f"camera {entry.name} changed resolution")
         return _PendingImage(

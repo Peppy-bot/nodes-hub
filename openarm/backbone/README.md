@@ -34,7 +34,13 @@ fingers identically.
 
 ## The tick
 
-`coordinator::run` owns the loop. Each tick, in order:
+`coordinator::run` owns the loop. It steps every `1 / control_rate_hz` on
+the instance's clock: the machine's monotonic clock on a real robot, and the
+simulated time passed in a simulation, where a step comes only as the
+simulation clock ticks, and nothing moves before its first tick. A
+simulation clock that ticks less often than the loop steps gives each tick
+the steps it reached, every step one control period long, so each cap and
+filter holds per simulated second. Each tick (one step), in order:
 
 1. **Consume the streams of busy arms** - a discrete move wipes its arm's
    streamed command every tick, so a setpoint still in flight when the move
@@ -42,11 +48,11 @@ fingers identically.
 2. **Apply controls** - the commander's live `governor_control` stream retunes
    the enable toggle, the band, and the EE speed cap; invalid values are
    rejected, keeping the last good ones.
-3. **Admit the followers** (`liveness`) - a follower that stopped delivering
-   measured state freezes its limb at the held setpoint and its slot goes
-   silent; the first delivery back re-anchors the setpoint on the measured
-   pose, so a restarted follower is never handed the drift it accumulated
-   while nobody could see the arm.
+3. **Admit the followers** (`liveness`) - a follower whose last measured state
+   came longer than `follower_stale_timeout_s` ago freezes its limb at the held
+   setpoint and its slot goes silent; the first delivery back re-anchors the
+   setpoint on the measured pose, so a restarted follower is never handed the
+   drift it accumulated while nobody could see the arm.
 4. **Follow the fleet hold** (`follow_the_hold`) - at the start of the
    fleet hold ([The fleet hold](#the-fleet-hold)) every planned move in
    flight that the loop took before it ends, as at a stop, for the hold's
@@ -76,9 +82,25 @@ fingers identically.
    whole, and their planners play the path's clock on by the share of the
    step they got.
 9. **Publish** - governed setpoints to the follower slots, measured states
-   relayed up the leader slots (in pose mode each arm's grasp point as
-   `pose_states`, in the robot frame at the time its follower stamped the
-   joints), and the proximity readout at ~20 Hz.
+   relayed up the leader slots at the time their follower stamped them (in
+   pose mode each arm's grasp point as `pose_states`, in the robot frame), and
+   the proximity readout at ~20 Hz, silent from a step back of the clock until
+   each arm's follower has delivered.
+
+Between steps the loop answers each request as it comes, on the state the
+last step left: a stop ends the moves in flight and the goals that wait for a
+step, and answers, a plan check and a grasp measurement answer with the last
+step's admissions, and the path of an `execute_joint_path` goal starts and is
+handed to its judgment. The cancel of a goal, in flight or waiting for a step,
+ends it as the cancel comes. So a stop and a cancel are answered while a
+simulation clock stands still.
+
+As the clock goes back, which a simulator that starts over makes it do, the
+loop starts over too (`start_over`), with no step needed: every move in flight
+and every goal that waits for a step fails with `resource_unavailable`, the
+leaders' commands are dropped, and each limb is stale until its follower
+delivers a state of the new run, which re-anchors it where the simulator
+put it. A step worked out as the clock goes back sends nothing.
 
 The action handlers admit goals before the loop runs them, and refuse each
 goal with a failure kind of the limb_motion and postures contracts. While the
@@ -412,9 +434,9 @@ arm where it stands.
 A cancel, the stop or a follower gone stale ends the goal while it waits
 for the judgment, as it ends a path that runs, and the loop stops the
 judgment at its next measured probe, which frees the checker for the next
-path: on the stop's own tick, and on the tick after a cancel or a stale
-follower ends the goal. A goal the stop ends on the tick the coordinator
-takes it is never judged. Once a judgment lets the path run, each named
+path: on the tick that serves the stop, and on the next tick after a cancel,
+a stop between ticks or a stale follower ends the goal. A goal that a stop on
+the same tick ends is never judged. Once a judgment lets the path run, each named
 arm's run start is the joints it measures on the first tick with every
 named arm measured, clamped into its joint limits. An arm that then
 measures farther than `start_tolerance_rad` from its
@@ -720,10 +742,11 @@ The robot's own body is not checked for hiding a point from the camera.
 | `fleet.rs` | control_core's follow of robot_leases' `changes` and its `check_move` confirm on this node's `fleet` target, the counted changes of the fleet hold that the coordinator acts on, and the take of a goal by the hold | the gate, its follow and its confirm are control_core's, shared with every backbone; the node counts the changes its loop acts on |
 | `streams.rs` | every subscription + parse-at-the-boundary types (`GripperCommand`, `ArmState`, `GripperState`) | one receive policy (`subscribe_pair` + `accept`); a malformed message is dropped with a reason, never driven |
 | `upstream.rs` | `UpstreamMode` (which upstream slot kind is followed) + `Upstream` (the parsed joint or pose command) | one command authority per arm is unrepresentable, not checked per tick |
-| `publish.rs` | every publisher (`Publishers`), one stamp/build/publish/log path | peppy vocabulary: a publisher on a slot; "wire" means the transport encoding only |
+| `publish.rs` | every publisher (`Publishers`), one build/publish/log path | peppy vocabulary: a publisher on a slot; "wire" means the transport encoding only |
 | `coordinator.rs` | the tick, each gripper's target and chase, the upstream relay | IO orchestration; its seam with the safety core is exactly one `govern_along` call, which is why the governor is not folded into it |
 | `gripper_move.rs` | gripper move execution: a `move_gripper` goal, or the close of a gripper for a `move_to_home` goal, admitted into a free arm, the effort cap it relays, the terminal it gets once the jaws stand still, its settle timeout passes or its travel timeout runs out, and the end of its goal or the report to its posture goal | the gripper analog of `planner.rs` + `settle.rs`; the coordinator drives it each tick |
-| `liveness.rs` | follower admission (`Live` / `Reanchor` / `Stale`) | delivery-cadence policy for the coordinator, independent of any message type |
+| `liveness.rs` | follower admission (`Live` / `Reanchor` / `Stale`) against the window `follower_stale_timeout_s` gives | delivery policy for the coordinator, independent of any message type |
+| `goal_queue.rs` | the goals of a limb that wait for the loop, and what a goal's caller cancels (`Cancellable`), over every action's generated goal | the loop hears a cancel between its steps, whichever action's goal it ends |
 | `planner.rs` | per-arm mode machine (Follow / joint move / Cartesian move / share of an `execute_joint_path` path) -> one rate-limited candidate + the stream-tick Jacobian | knows one arm only, but for the path its share follows; never the collision model |
 | `planner/path.rs` | the shares of an `execute_joint_path` path: its start on the arms it names (`start_path`), its judgment (`judge_path`, `resume_judged_path`), the pace a committed step plays its clock at, one pace for the two clocks of a path of both arms (`commit_both`) | reaches the collision model only through the `PathGuard` `judge_path` is handed |
 | `planner/stream_smoothing.rs` | the smoothing of a streamed pose's steps: one Butterworth per joint at MoveIt Servo's default cutoff for the control period | a smoother can overshoot its input, so the planner holds its output to the velocity limit |
@@ -737,12 +760,12 @@ The robot's own body is not checked for hiding a point from the camera.
 | `governor/barrier.rs` | the projection and the floor scan | the two stages that are not per-DOF fractions |
 | `actions/` | the actions and services a caller reaches: move goal admission (validate + claim), the posture and `execute_joint_path` goals run to their one result, and the stop and plan-check services that ask the coordinator; each action's goal fields are parsed off the wire in its module, the times and tolerances every move goal names by control_core's `MoveSeconds` and `PositiveFinite::parse_field` | execution belongs to the planner/coordinator that owns the state |
 | `failure.rs` | the failure kinds of the moves and of `check_arm_move`, each given to every generated member, control_core's failure of a command the robot's tree cannot place in those kinds (`TargetFailure`), whose kind of a placement reaches the members that place a frame, the refusals of a busy limb, and the failure of a follower that stopped reporting | one failure crosses from a posture share to its posture goal; a placement's kind reaches no member that places nothing |
+| `placement.rs` | the wait of a handler for the place of a value in the robot's tree, which ends as the node stops (`place_until`) | one wait for the moves, the plan check and the workspace checks |
 | `workspace.rs` | the OpenArm's part of the workspace answer from the design: its arms as `workspace_core`'s reach rule asks them, the perception camera, the per-height reach memo it keeps, the parsing of the camera's geometry; `workspace_core::design` parses the request and composes the answer | pure: no messaging, so every answer is unit-tested without a node |
 | `transforms.rs` | `JointTransforms`: the transform of every arm and finger joint at a snapshot's joints and openings, from the description, and the start of every transform | the publisher of a measured joint is the node that measures it; the fixed joints are the initializer's |
 | `workspace_service.rs` | the two workspace services and the read of the linked camera's geometry | the thin edge between the generated handlers and `workspace.rs` |
 | `types.rs` | the limb tables, every arm's joints in one vector | shared primitives; `ArmId` and `PerArm` come from `robot_description`, `ARM_DOF` and `JointVec` from `srs_model` |
 | `follow.rs` | the followers of the `other_transforms` link, which take each message of `transforms` and `static_transforms` of the other publishers into the robot's tree | the tree is `control_core::robot_tree`'s; each topic's message converts to frame_tree's field for field |
-| `clock.rs` | the node's clock, the wall clock or the simulation clock it is bound to, which every wait of a placement reads | a simulation clock that closes ends the node |
 | `robot.rs` | the robot this node is built for (`ARMS` arms of `ARM_DOF` joints, each arm's and gripper's name, `LIMBS`), a request's arm or gripper by name, the postures of a named state | a model of another shape ends the node, naming the models of this shape |
 | `arm_order.rs` | `ArmOrder`, the arms a request names in its order, on `control_core::requested_arms` | one reading of a request's `arms` for `execute_joint_path` |
 
@@ -772,11 +795,10 @@ See `peppy.json5` for the full commented list. The operational governor
 parameters (`d_stop_m`, `d_safe_m`, `collision_governor_enabled`,
 `max_stream_ee_velocity_m_s`) are required launcher arguments with no node defaults,
 and the commander's `governor_control` stream retunes them live.
-`follower_state_rate_hz` is required too: the rate the followers deliver
-measured state at, of which four silent periods freeze the limb, and under
-three quarters of which draws a warning. A launcher declares what its followers
-deliver: the real arms deliver at their `state_rate_hz`, and Isaac once per rendered
-frame.
+`follower_stale_timeout_s` is required too: how long (s) a follower's
+measured state may stay silent before its limb freezes, from one control
+period to 0.5 s. Raise it for a follower that reports less often than every
+0.1 s, as over a slow link.
 `upstream_mode` is likewise required: `"joints"` follows the joint_link
 leader slots, `"pose"` the pose_link ones, and only the named kind is
 subscribed. Link the leader into the slots that kind names, or nothing it
@@ -868,8 +890,8 @@ MuJoCo test of aggressive teleop logs no control-loop overruns at all; the
 same test against a build whose clip stage refined every breach by bisection 
 logged them at ~37/min, worst 15 ms late. Overruns degrade safely when they 
 happen - `dt` is the nominal period rather than the measured one, so a late 
-tick cannot inflate the next step, the Pacer re-anchors instead of bursting to 
-catch up, and the follower runs its own control loop off the last setpoint it 
+tick cannot inflate the next step, the loop takes a late step once and steps on a
+period apart from it, and the follower runs its own control loop off the last setpoint it
 got - but they cost smoothness, so the loop is sized to avoid them rather than 
 to survive them.
 

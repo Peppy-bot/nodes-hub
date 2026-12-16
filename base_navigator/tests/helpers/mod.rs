@@ -65,7 +65,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use base_navigator::{Lockstep, LockstepRig, PlanGate, Planner};
-use control_core::fault::Fault;
 use control_core::time::nanoseconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::Stamp;
@@ -1246,7 +1245,6 @@ async fn boot(
 ) -> Booted {
     let names: Vec<String> = mounts.iter().map(|mount| mount.name.to_string()).collect();
     let lidar_names = lidars.iter().map(|lidar| lidar.name.to_string()).collect();
-    let fault = Fault::default();
     let (planner, gate) = match plans {
         Plans::AtOnce => (Planner::default(), None),
         Plans::Held => {
@@ -1266,9 +1264,7 @@ async fn boot(
             transforms_instance_ids: vec![BACKBONE.to_string(), INITIALIZER.to_string()],
             ..Config::default()
         },
-        move |params, runner| {
-            base_navigator::setup_with(params, runner, fault, planner, node_lockstep)
-        },
+        move |params, runner| base_navigator::setup_with(params, runner, planner, node_lockstep),
     )
     .await
     .expect("the harness starts the node");

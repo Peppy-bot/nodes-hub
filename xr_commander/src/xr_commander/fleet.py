@@ -20,11 +20,12 @@ from dataclasses import dataclass
 from types import MappingProxyType, ModuleType
 from typing import Protocol
 
+from peppygen.clock import PeppyClock
+
 from xr_commander.bus import (
-    REAL_CLOCK,
+    MACHINE_CLOCK,
     Answered,
     CancellationToken,
-    Clock,
     Failed,
     Latch,
     Outcome,
@@ -292,7 +293,7 @@ async def follow_fleet(
     lease_module: ModuleType,
     timing: Timing,
     token: CancellationToken,
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
 ) -> None:
     """Keep the two goals running until shutdown, or until the daemon
     refuses one."""
@@ -322,11 +323,11 @@ async def follow_fleet(
             return
         if isinstance(started, NotYet):
             listener.goals_status(Starting())
-            await clock.sleep(timing.retry_s)
+            await clock.sleep_until(clock.monotonic() + timing.retry_s)
             continue
         if started is None:
             listener.goals_status(DaemonLost())
-            await clock.sleep(timing.retry_s)
+            await clock.sleep_until(clock.monotonic() + timing.retry_s)
             continue
         unanswered.clear()
         not_yet.clear()

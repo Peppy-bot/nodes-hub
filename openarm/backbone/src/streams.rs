@@ -23,6 +23,7 @@ use control_core::robot_tree::Placer;
 use control_core::stream_window::StreamWindow;
 use control_core::throttle::{LOG_WINDOW, Throttle};
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppygen::consumed_topics::collision_ctrl::governor_control as collision_ctrl_governor_control;
 use peppygen::paired_topics::{
     leader_left_arm, leader_left_arm_pose, leader_left_gripper, leader_right_arm,
@@ -34,6 +35,7 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
+use crate::liveness::MAX_STALE_TIMEOUT;
 use crate::robot::{ARMS, LIMBS};
 use crate::upstream::Upstream;
 
@@ -52,23 +54,43 @@ pub struct GripperCommand {
 /// governor queries on position; the velocities ride along for the upstream
 /// state relay only. `timestamp` is the time of the measurement, as its
 /// follower stamps it on the clock of transforms: the time of each pose the
-/// backbone reports from these joints.
+/// backbone reports from these joints. `received` is when it came, on the
+/// clock's monotonic reading, which its freshness counts from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArmState {
     pub positions: JointVec,
     pub velocities: JointVec,
     pub timestamp: SystemTime,
+    pub received: Instant,
 }
 
 /// The latest measured state of one gripper: the opening clamped at ingestion
 /// into `[0, 1]` (0 = closed, 1 = fully open), so downstream consumers never
 /// see an out-of-range placement, plus the measured effort and the follower's
 /// effort ceiling, which ride along for the upstream state relay only.
+/// `timestamp` and `received` are those of [`ArmState`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GripperState {
     pub fraction: f64,
     pub effort: f64,
     pub max_effort: f64,
+    pub timestamp: SystemTime,
+    pub received: Instant,
+}
+
+/// When a follower's state of `timestamp` came, now, on the monotonic reading
+/// of `clock`. Refuses one of before the clock went back, whose follower has
+/// yet to see its own clock go back: its stamp lies ahead of the clock's time
+/// by more than the longest silence of a live follower.
+fn receipt(clock: &PeppyClock, timestamp: SystemTime) -> Result<Instant, &'static str> {
+    let ahead = clock
+        .now()
+        .ok()
+        .and_then(|now| timestamp.duration_since(now).ok());
+    if clock.steps_back() > 0 && ahead.is_some_and(|ahead| ahead > MAX_STALE_TIMEOUT) {
+        return Err("a time of before the clock went back");
+    }
+    Ok(clock.monotonic())
 }
 
 /// Parses one paired arm's inbound joint_states payload. This backbone drives
@@ -77,6 +99,7 @@ pub struct GripperState {
 /// all finite; the generic contract's empty-velocities form is deliberately
 /// rejected here rather than half-accepted.
 fn parse_joint_state(
+    received: Instant,
     timestamp: SystemTime,
     positions: Vec<f64>,
     velocities: Vec<f64>,
@@ -98,6 +121,7 @@ fn parse_joint_state(
         positions,
         velocities,
         timestamp,
+        received,
     })
 }
 
@@ -164,6 +188,8 @@ fn parse_gripper_command(opening: f64, max_effort: f64) -> Result<GripperCommand
 /// Parses one paired gripper's inbound measured state: finite fields, the
 /// fraction clamped into the contract's `[0, 1]`, the ceiling non-negative.
 fn parse_gripper_state(
+    received: Instant,
+    timestamp: SystemTime,
     opening: f64,
     effort: f64,
     max_effort: f64,
@@ -178,6 +204,8 @@ fn parse_gripper_state(
         fraction: opening.clamp(0.0, 1.0),
         effort,
         max_effort,
+        timestamp,
+        received,
     })
 }
 
@@ -227,27 +255,39 @@ pub struct LeaderActivity {
     last: Arc<Mutex<Option<Instant>>>,
 }
 
+/// The leaders of one kind of limb by arm: each arm's activity, noted as its
+/// leader's commands arrive and judged as goals come, on the monotonic
+/// reading of `clock`, the instance's clock.
+#[derive(Clone)]
+pub struct Leaders {
+    pub activity: PerArm<LeaderActivity, ARMS>,
+    pub clock: PeppyClock,
+}
+
+impl Leaders {
+    /// A command from the leader of `arm` arrived now.
+    fn note(&self, arm: ArmId) {
+        self.activity[arm].note(self.clock.monotonic());
+    }
+}
+
 impl LeaderActivity {
-    /// A leader that streams however long a test takes: its last command is
-    /// stamped an hour ahead, so no test host is slow enough to end the
-    /// stream.
-    #[cfg(test)]
-    pub fn streaming_always() -> Self {
-        let ahead = Instant::now() + Duration::from_secs(3600);
-        Self {
-            last: Arc::new(Mutex::new(Some(ahead))),
-        }
+    /// A leader command arrived at `now`.
+    pub fn note(&self, now: Instant) {
+        *self.last.lock().expect("stamp lock poisoned") = Some(now);
     }
 
-    /// A leader command arrived now.
-    pub fn note(&self) {
-        *self.last.lock().expect("stamp lock poisoned") = Some(Instant::now());
+    /// Forget the last command: no leader streams the limb until the next one.
+    pub fn forget(&self) {
+        *self.last.lock().expect("stamp lock poisoned") = None;
     }
 
-    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`].
-    pub fn streaming(&self) -> bool {
+    /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`]
+    /// of `now`. A command noted after `now`, as one that arrived after the
+    /// step being judged, counts as one at `now`.
+    pub fn streaming(&self, now: Instant) -> bool {
         let last = *self.last.lock().expect("stamp lock poisoned");
-        LEADER_STREAM.streams(last, Instant::now())
+        LEADER_STREAM.streams(last.map(|last| last.min(now)), now)
     }
 }
 
@@ -270,7 +310,7 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
     mut next_message: impl AsyncFnMut() -> Result<Option<(ArmId, Raw)>, Tagged<ArmId, peppygen::Error>>,
     parse: impl Fn(Raw) -> Parsing,
     latest: PerArm<watch::Sender<Option<Parsed>>, ARMS>,
-    activity: Option<PerArm<LeaderActivity, ARMS>>,
+    leaders: Option<Leaders>,
 ) where
     Parsing: Future<Output = Result<Parsed, Reason>>,
 {
@@ -288,8 +328,8 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
         match parse(raw).await {
             Ok(parsed) => {
                 latest[arm].send_replace(Some(parsed));
-                if let Some(activity) = &activity {
-                    activity[arm].note();
+                if let Some(leaders) = &leaders {
+                    leaders.note(arm);
                 }
             }
             Err(reason) => {
@@ -314,7 +354,7 @@ pub async fn run_pose_command_listener(
     runner: Arc<NodeRunner>,
     placer: Arc<Placer>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     const WHAT: &str = "upstream pose_setpoints";
     let [left_arm, right_arm] = slot_arms();
@@ -358,7 +398,7 @@ pub async fn run_pose_command_listener(
         },
         placer,
         latest,
-        activity,
+        leaders,
     )
     .await;
 }
@@ -377,7 +417,7 @@ async fn follow_pose_setpoints(
         -> Result<Option<(ArmId, PoseSetpoint)>, Tagged<ArmId, peppygen::Error>>,
     placer: Arc<Placer>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     let left_placer = placer.clone();
     tokio::select! {
@@ -387,7 +427,7 @@ async fn follow_pose_setpoints(
             next_left,
             move |setpoint| place_pose_command(left_placer.clone(), setpoint),
             latest.clone(),
-            Some(activity.clone()),
+            Some(leaders.clone()),
         ) => {}
         () = follow_pair(
             what,
@@ -395,7 +435,7 @@ async fn follow_pose_setpoints(
             next_right,
             move |setpoint| place_pose_command(placer.clone(), setpoint),
             latest,
-            Some(activity),
+            Some(leaders),
         ) => {}
     }
 }
@@ -408,7 +448,7 @@ async fn follow_pose_setpoints(
 pub async fn run_joint_command_listener(
     runner: Arc<NodeRunner>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     const WHAT: &str = "upstream joint_setpoints";
     let [left_arm, right_arm] = slot_arms();
@@ -432,7 +472,7 @@ pub async fn run_joint_command_listener(
         },
         |positions| ready(parse_joint_command(positions)),
         latest,
-        Some(activity),
+        Some(leaders),
     )
     .await;
 }
@@ -443,7 +483,7 @@ pub async fn run_joint_command_listener(
 pub async fn run_gripper_command_listener(
     runner: Arc<NodeRunner>,
     latest: PerArm<watch::Sender<Option<GripperCommand>>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
 ) {
     const WHAT: &str = "upstream gripper_setpoints";
     let [left_arm, right_arm] = slot_arms();
@@ -465,7 +505,7 @@ pub async fn run_gripper_command_listener(
         },
         |(opening, max_effort)| ready(parse_gripper_command(opening, max_effort)),
         latest,
-        Some(activity),
+        Some(leaders),
     )
     .await;
 }
@@ -477,6 +517,7 @@ pub async fn run_gripper_command_listener(
 /// trajectory or a governor query on a bad measurement.
 pub async fn run_joint_state_listener(
     runner: Arc<NodeRunner>,
+    clock: PeppyClock,
     latest: PerArm<watch::Sender<Option<ArmState>>, ARMS>,
 ) {
     const WHAT: &str = "joint_states";
@@ -497,7 +538,13 @@ pub async fn run_joint_state_listener(
             r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))),
             r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))),
         },
-        |(timestamp, positions, velocities)| ready(parse_joint_state(timestamp, positions, velocities)),
+        move |(timestamp, positions, velocities)| {
+            ready(
+                receipt(&clock, timestamp).and_then(|received| {
+                    parse_joint_state(received, timestamp, positions, velocities)
+                }),
+            )
+        },
         latest,
         None,
     )
@@ -510,6 +557,7 @@ pub async fn run_joint_state_listener(
 /// so a stray broadcast producer cannot spoof the modeled fingers.
 pub async fn run_gripper_state_listener(
     runner: Arc<NodeRunner>,
+    clock: PeppyClock,
     latest: PerArm<watch::Sender<Option<GripperState>>, ARMS>,
 ) {
     const WHAT: &str = "gripper_states";
@@ -527,10 +575,14 @@ pub async fn run_gripper_state_listener(
         WHAT,
         runner.cancellation_token().cancelled(),
         async move || tokio::select! {
-            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort)))),
-            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.effort, msg.max_effort)))),
+            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.opening, msg.effort, msg.max_effort)))),
+            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.opening, msg.effort, msg.max_effort)))),
         },
-        |(opening, effort, max_effort)| ready(parse_gripper_state(opening, effort, max_effort)),
+        move |(timestamp, opening, effort, max_effort)| {
+            ready(receipt(&clock, timestamp).and_then(|received| {
+                parse_gripper_state(received, timestamp, opening, effort, max_effort)
+            }))
+        },
         latest,
         None,
     )
@@ -595,21 +647,36 @@ mod tests {
     #[test]
     fn a_leader_streams_a_limb_for_the_window_after_its_last_command() {
         let activity = LeaderActivity::default();
-        assert!(!activity.streaming());
-        activity.note();
-        assert!(activity.streaming());
-        std::thread::sleep(LEADER_STREAMING_WINDOW + Duration::from_millis(20));
-        assert!(!activity.streaming());
+        let now = Instant::now();
+        assert!(!activity.streaming(now));
+        activity.note(now);
+        assert!(activity.streaming(now));
+        assert!(activity.streaming(now + LEADER_STREAMING_WINDOW));
+        assert!(!activity.streaming(now + LEADER_STREAMING_WINDOW + Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn a_command_noted_after_the_instant_judged_streams_at_it() {
+        let activity = LeaderActivity::default();
+        let now = Instant::now();
+        activity.note(now + Duration::from_millis(10));
+        assert!(activity.streaming(now));
     }
 
     #[test]
     fn joint_state_requires_arm_dof_positions_with_matching_velocities() {
-        let state =
-            parse_joint_state(measured_at(), vec![0.1; ARM_DOF], vec![0.0; ARM_DOF]).unwrap();
+        let state = parse_joint_state(
+            Instant::now(),
+            measured_at(),
+            vec![0.1; ARM_DOF],
+            vec![0.0; ARM_DOF],
+        )
+        .unwrap();
         assert_eq!(state.positions, [0.1; ARM_DOF]);
         assert_eq!(state.timestamp, measured_at());
         assert!(
             parse_joint_state(
+                Instant::now(),
                 measured_at(),
                 vec![0.1; ARM_DOF - 1],
                 vec![0.0; ARM_DOF - 1]
@@ -618,15 +685,22 @@ mod tests {
         );
         assert!(
             parse_joint_state(
+                Instant::now(),
                 measured_at(),
                 vec![0.1; ARM_DOF + 1],
                 vec![0.0; ARM_DOF + 1]
             )
             .is_err()
         );
-        assert!(parse_joint_state(measured_at(), vec![], vec![]).is_err());
+        assert!(parse_joint_state(Instant::now(), measured_at(), vec![], vec![]).is_err());
         assert!(
-            parse_joint_state(measured_at(), vec![0.1; ARM_DOF], vec![0.0; ARM_DOF - 1]).is_err()
+            parse_joint_state(
+                Instant::now(),
+                measured_at(),
+                vec![0.1; ARM_DOF],
+                vec![0.0; ARM_DOF - 1]
+            )
+            .is_err()
         );
     }
 
@@ -636,7 +710,7 @@ mod tests {
         // velocity, so the generic contract's unmeasured (empty) form is
         // treated as malformed instead of half-accepted.
         assert_eq!(
-            parse_joint_state(measured_at(), vec![0.1; ARM_DOF], vec![]),
+            parse_joint_state(Instant::now(), measured_at(), vec![0.1; ARM_DOF], vec![]),
             Err("a velocity count that does not match its joints")
         );
     }
@@ -646,13 +720,18 @@ mod tests {
         let mut positions = vec![0.1; ARM_DOF];
         positions[3] = f64::NAN;
         assert_eq!(
-            parse_joint_state(measured_at(), positions, vec![0.0; ARM_DOF]),
+            parse_joint_state(Instant::now(), measured_at(), positions, vec![0.0; ARM_DOF]),
             Err("non-finite values")
         );
         let mut velocities = vec![0.0; ARM_DOF];
         velocities[6] = f64::INFINITY;
         assert_eq!(
-            parse_joint_state(measured_at(), vec![0.1; ARM_DOF], velocities),
+            parse_joint_state(
+                Instant::now(),
+                measured_at(),
+                vec![0.1; ARM_DOF],
+                velocities
+            ),
             Err("non-finite values")
         );
     }
@@ -868,7 +947,10 @@ mod tests {
             next_right,
             placer,
             latest.clone(),
-            PerArm::from_fn(|_| LeaderActivity::default()),
+            Leaders {
+                activity: PerArm::from_fn(|_| LeaderActivity::default()),
+                clock: PeppyClock::wall(),
+            },
         );
         tokio::select! {
             () = following => panic!("the setpoints stopped being followed"),
@@ -921,20 +1003,36 @@ mod tests {
 
     #[test]
     fn gripper_state_clamps_into_the_contract_range() {
-        assert_eq!(parse_gripper_state(0.5, 0.0, 0.0).unwrap().fraction, 0.5);
-        assert_eq!(parse_gripper_state(-0.2, 0.0, 0.0).unwrap().fraction, 0.0);
-        assert_eq!(parse_gripper_state(1.7, 0.0, 0.0).unwrap().fraction, 1.0);
-        assert!(parse_gripper_state(f64::NAN, 0.0, 0.0).is_err());
+        assert_eq!(
+            parse_gripper_state(Instant::now(), measured_at(), 0.5, 0.0, 0.0)
+                .unwrap()
+                .fraction,
+            0.5
+        );
+        assert_eq!(
+            parse_gripper_state(Instant::now(), measured_at(), -0.2, 0.0, 0.0)
+                .unwrap()
+                .fraction,
+            0.0
+        );
+        assert_eq!(
+            parse_gripper_state(Instant::now(), measured_at(), 1.7, 0.0, 0.0)
+                .unwrap()
+                .fraction,
+            1.0
+        );
+        assert!(parse_gripper_state(Instant::now(), measured_at(), f64::NAN, 0.0, 0.0).is_err());
     }
 
     #[test]
     fn gripper_state_retains_effort_and_ceiling() {
-        let state = parse_gripper_state(0.5, -0.4, 1.5).unwrap();
+        let state = parse_gripper_state(Instant::now(), measured_at(), 0.5, -0.4, 1.5).unwrap();
+        assert_eq!(state.timestamp, measured_at());
         assert_eq!(state.effort, -0.4);
         assert_eq!(state.max_effort, 1.5);
-        assert!(parse_gripper_state(0.5, f64::NAN, 1.5).is_err());
+        assert!(parse_gripper_state(Instant::now(), measured_at(), 0.5, f64::NAN, 1.5).is_err());
         assert_eq!(
-            parse_gripper_state(0.5, 0.0, -1.0),
+            parse_gripper_state(Instant::now(), measured_at(), 0.5, 0.0, -1.0),
             Err("a negative effort ceiling")
         );
     }

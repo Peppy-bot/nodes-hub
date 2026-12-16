@@ -8,7 +8,7 @@
     tag: "v1",
     description: [
       "The commander driven by the SO-101 leader arm, the passive twin of the follower in lerobot, with the same six STS3215 servos. It needs the leader arm on a serial device of its host and its lerobot calibration file: it refuses to start uncalibrated.",
-      "It reads the joint positions off the serial bus, maps them to radians and the gripper to an opening fraction, and streams both to the backbone in the leader role of the joint_link and gripper_link pairings, as xr_commander does on pose_link. It is open loop: it reads no state back. The leader arm has no engage button, so the deadman is staleness alone: a silent or unplugged device stops the stream within stale_timeout_s and the follower holds.",
+      "It reads the joint positions off the serial bus, maps them to radians and the gripper to an opening fraction, and streams both to the backbone in the leader role of the joint_link and gripper_link pairings, as xr_commander does on pose_link. It is open loop: it reads no state back. The leader arm has no engage button, so the deadman is silence alone: each read is streamed as it is captured, a silent or unplugged device stops the stream, and the follower holds.",
     ],
     depends_on: {
       pairings: [
@@ -43,12 +43,9 @@
       calibration_dir: "string",
       // Calibration identity (file stem) of this leader arm.
       teleop_id: "string",
-      // Rate (Hz) the device is read and fresh setpoints are published at.
+      // Rate (Hz) the device is read at; each read is published as it is
+      // captured.
       command_rate_hz: "u32",
-      // Stop publishing when the newest read is older than this (s); the
-      // follower then holds. Must be at least two read periods, or the
-      // phase-independent publish ticks would flap.
-      stale_timeout_s: { $type: "f64", $default: 0.25 },
     },
   },
 }

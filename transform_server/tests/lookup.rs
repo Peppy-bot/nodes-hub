@@ -3,16 +3,14 @@
 //! backbone, which sends the measured transform of the arm in the base link, and of the
 //! base link in odom where a test moves the base.
 
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use control_core::fault::Fault;
+use peppygen::Parameters;
 use peppygen::consumed_topics::transforms::{static_transforms, transforms};
 use peppygen::fixtures::exposed_services::transform_lookup::lookup_transform::{
     self, Failure, FailureKind, RequestData, Response,
 };
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
-use peppygen::{NodeRunner, Parameters};
 use peppylib::testing::HarnessClock;
 
 /// How long the wire may take for any one exchange.
@@ -66,15 +64,8 @@ fn config() -> Config {
     }
 }
 
-fn setup(
-    params: Parameters,
-    runner: Arc<NodeRunner>,
-) -> impl Future<Output = peppygen::Result<()>> + Send + 'static {
-    transform_server::setup(params, runner, Fault::default())
-}
-
 async fn started() -> peppygen::Result<(Harness, Mocks)> {
-    Harness::start_with(config(), setup).await
+    Harness::start_with(config(), transform_server::setup).await
 }
 
 /// The camera fixed 1 m above the arm link, as the initializer sends it.

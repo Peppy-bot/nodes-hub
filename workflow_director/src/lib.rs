@@ -59,10 +59,9 @@ pub(crate) fn refused(message: impl Into<String>) -> peppygen::Error {
 }
 
 /// The fault that ends the node after its setup: the end of its lease
-/// goal, whose leases end with it, since a process runs one lease goal, or
-/// the end of the simulation clock its runs read. The first raise shuts the
-/// node down, and `main` exits with the fault as its error, which the
-/// restart policy `on_failure` restarts.
+/// goal, whose leases end with it, since a process runs one lease goal. The
+/// first raise shuts the node down, and `main` exits with the fault as its
+/// error, which the restart policy `on_failure` restarts.
 #[derive(Clone, Debug, Default)]
 pub struct Fault(Arc<OnceLock<String>>);
 
@@ -116,7 +115,7 @@ pub async fn setup(params: Parameters, runner: Arc<NodeRunner>, fault: Fault) ->
             config.journal_root.display()
         ))
     })?;
-    let clock = ClockSource::of(&runner, fault.clone()).await?;
+    let clock = ClockSource::of(&runner).await?;
     let leases = Leases::start(Arc::clone(&runner), fault).await?;
     let (snapshots_tx, snapshots) = watch::channel(Arc::new(Snapshot::default()));
     tokio::spawn(fleet::follow(Arc::clone(&runner), snapshots_tx));

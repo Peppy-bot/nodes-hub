@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import teleop_xr
+from control_core_py_testing.clock import ManualClock
 from fastapi import FastAPI
 from teleop_xr.config import TeleopSettings
 from xr_commander.robot_choice import (
@@ -24,7 +25,6 @@ from tests.helpers import (
     FORM,
     FakeRobots,
     FakeToken,
-    ManualClock,
     asgi_request,
 )
 

@@ -61,9 +61,6 @@ pub enum NodeError {
     #[error("parameter control_rate_hz")]
     ControlRate(#[source] RateOutOfRange),
 
-    #[error("parameter state_rate_hz")]
-    StateRate(#[source] RateOutOfRange),
-
     #[error(transparent)]
     Model(UndrivenModel),
 
@@ -121,7 +118,6 @@ impl From<NodeError> for peppygen::Error {
 #[derive(Debug)]
 struct Launch {
     cycle_period: Duration,
-    state_period: Duration,
 }
 
 /// What the robot's model resolves to for this gripper, built on the first
@@ -164,8 +160,6 @@ fn parse_launch(params: &Parameters) -> NodeResult<Launch> {
     Ok(Launch {
         cycle_period: period_from_hz(params.control_rate_hz, MAX_RATE_HZ)
             .map_err(NodeError::ControlRate)?,
-        state_period: period_from_hz(params.state_rate_hz, MAX_RATE_HZ)
-            .map_err(NodeError::StateRate)?,
     })
 }
 
@@ -252,8 +246,8 @@ async fn assemble(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault
     let launch = parse_launch(&params)?;
     let gripper_id = params.gripper_id;
     info!(
-        "config: gripper_id={gripper_id} rate={}Hz state_rate={}Hz",
-        params.control_rate_hz, params.state_rate_hz
+        "config: gripper_id={gripper_id} rate={}Hz",
+        params.control_rate_hz
     );
 
     // One instance per gripper: two instances sharing a `gripper_id` command one
@@ -398,10 +392,7 @@ async fn bring_up(
     ready: &AtomicBool,
     fault: &Fault,
 ) -> NodeResult {
-    let Launch {
-        cycle_period,
-        state_period,
-    } = launch;
+    let Launch { cycle_period } = launch;
     let Config {
         model,
         mechanism,
@@ -486,23 +477,6 @@ async fn bring_up(
     }
     info!("gripper ready (motor confirmed enabled)");
 
-    // Always-on gripper_states publisher: reads the motor's cached state at
-    // state_rate_hz and emits the opening, effort, and effort ceiling. It
-    // issues no CAN traffic of its own, so it never contends with the
-    // follow loop for the bus.
-    let publisher = tokio::spawn(stream::run_state_publisher(
-        node_runner.clone(),
-        state_period,
-        gripper.clone(),
-        node_runner.cancellation_token().clone(),
-    ));
-    supervise(
-        publisher,
-        "state publisher",
-        node_runner.cancellation_token().clone(),
-        fault.clone(),
-    );
-
     // Motor condition telemetry and operator alerts, off the same cached
     // state. The final flush round after cancellation is only awaited if
     // a shutdown hook waits for it: the runtime awaits hooks, not plain
@@ -512,11 +486,10 @@ async fn bring_up(
     let health_task = tokio::spawn({
         let runner = node_runner.clone();
         let gripper = gripper.clone();
-        let cycle_period = cfg.cycle_period;
         let token = node_runner.cancellation_token().clone();
         async move {
             let _done = health_done_tx;
-            health::run(runner, gripper_name, gripper, ratings, cycle_period, token).await;
+            health::run(runner, gripper_name, gripper, ratings, token).await;
         }
     });
     node_runner.on_shutdown(async move {
@@ -549,10 +522,14 @@ async fn bring_up(
         node_runner.cancellation_token().clone(),
         fault.clone(),
     );
+    // The follow loop publishes each reading of the motor it receives on
+    // gripper_states.
+    let states = stream::StatePublisher::declare(node_runner).await?;
     let (follow_started_tx, follow_started_rx) = oneshot::channel::<()>();
     let follower = tokio::spawn(follow::run(
         gripper,
         setpoint_rx,
+        states,
         cfg,
         node_runner.cancellation_token().clone(),
         follow_started_tx,
@@ -577,24 +554,30 @@ async fn bring_up(
     Ok(())
 }
 
+/// The launch this crate's tests share.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
     use super::*;
 
-    /// The model the tests' robot is.
-    const MODEL: &str = "openarm_v2";
-
     /// A launch the node accepts, one field per parameter the manifest names.
-    fn params() -> Parameters {
+    pub(crate) fn params() -> Parameters {
         Parameters {
             can_interface: "can0".to_string(),
             control_rate_hz: 100,
             gripper_id: 0,
             max_effort_nm: 3.0,
             speed_rad_s: 25.0,
-            state_rate_hz: 100,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::params;
+    use super::*;
+
+    /// The model the tests' robot is.
+    const MODEL: &str = "openarm_v2";
 
     /// A refusal as an operator reads it: the error and its source.
     fn reading(error: NodeError) -> String {
@@ -626,7 +609,6 @@ mod tests {
     fn a_launch_with_every_parameter_set_parses_and_configures() {
         let launch = parse_launch(&params()).expect("parses");
         assert_eq!(launch.cycle_period, Duration::from_millis(10));
-        assert_eq!(launch.state_period, Duration::from_millis(10));
         let config = configure(MODEL, &params()).expect("configures");
         assert_eq!(config.model, MODEL);
         assert_eq!(config.mechanism, Mechanism::PinchFingers);
@@ -672,13 +654,6 @@ mod tests {
                 "control_rate_hz",
                 Parameters {
                     control_rate_hz: MAX_RATE_HZ + 1,
-                    ..params()
-                },
-            ),
-            (
-                "state_rate_hz",
-                Parameters {
-                    state_rate_hz: 0,
                     ..params()
                 },
             ),

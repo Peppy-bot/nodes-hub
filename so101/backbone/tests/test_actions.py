@@ -8,7 +8,6 @@ import itertools
 import math
 import random
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +21,7 @@ from conftest import (
     START_TOLERANCE_RAD,
     Daemon,
     FakeKinematics,
+    RestartingClock,
     follow,
     gripper_step,
     joint_path_goal,
@@ -32,6 +32,7 @@ from conftest import (
 from control_core_py.geometry import angle_shortest_path
 from control_core_py.halt import Change, HaltReading, Listing, Lost, MoveCheck
 from control_core_py.robot_leases import MoveRefusalKind
+from control_core_py_testing.clock import ManualClock
 from path_timing_py import JOINT_PATH_CORNER_DEVIATION, MIN_JOINT_CHANGE_RAD, JointTrajectory
 from peppygen.exposed_actions.limb_motion import execute_joint_path
 from peppygen.exposed_actions.postures import move_to_ready
@@ -53,6 +54,7 @@ from so101_backbone.actions import (
     drive_taking,
 )
 from so101_backbone.coordinator import (
+    CLOCK_WENT_BACK,
     FOLLOWER_SILENT,
     GRIPPER_STILL_WINDOW_S,
 )
@@ -283,9 +285,7 @@ def run_arm_plan_to_its_end(coordinator, plan):
     assert plan.done.is_set()
 
 
-async def test_a_gripper_move_completes_once_the_jaws_stand_still_past_the_planned_end(
-    follower_never_stale,
-):
+async def test_a_gripper_move_completes_once_the_jaws_stand_still_past_the_planned_end():
     coordinator, layer = make_layer(max_gripper_rate_frac_s=1.0)
     coordinator.measured_gripper.set(1.0)
     plan = admit_gripper(layer, 0.5)
@@ -308,9 +308,7 @@ async def test_a_gripper_move_completes_once_the_jaws_stand_still_past_the_plann
     assert coordinator.try_claim_gripper()
 
 
-async def test_a_close_onto_an_item_completes_once_the_jaws_stand_still_where_it_holds_them(
-    follower_never_stale,
-):
+async def test_a_close_onto_an_item_completes_once_the_jaws_stand_still_where_it_holds_them():
     coordinator, layer = make_layer(max_gripper_rate_frac_s=1.0)
     coordinator.measured_gripper.set(1.0)
     plan = admit_gripper(layer, 0.5)
@@ -325,7 +323,7 @@ async def test_a_close_onto_an_item_completes_once_the_jaws_stand_still_where_it
     assert coordinator.try_claim_gripper()
 
 
-async def test_the_settle_timeout_completes_a_move_whose_jaws_keep_moving(follower_never_stale):
+async def test_the_settle_timeout_completes_a_move_whose_jaws_keep_moving():
     coordinator, layer = make_layer(max_gripper_rate_frac_s=1.0)
     coordinator.measured_gripper.set(1.0)
     plan = admit_gripper(layer, 0.5, settle_timeout_s=2.0)
@@ -348,9 +346,7 @@ async def test_the_settle_timeout_completes_a_move_whose_jaws_keep_moving(follow
     assert coordinator.try_claim_gripper()
 
 
-async def test_a_zero_settle_timeout_completes_the_gripper_move_at_its_planned_end(
-    follower_never_stale,
-):
+async def test_a_zero_settle_timeout_completes_the_gripper_move_at_its_planned_end():
     coordinator, layer = make_layer(max_gripper_rate_frac_s=1.0)
     coordinator.measured_gripper.set(1.0)
     plan = admit_gripper(layer, 0.5, settle_timeout_s=0.0)
@@ -382,7 +378,7 @@ def test_a_gripper_settle_timeout_that_is_no_duration_is_refused(bad):
     assert admit_gripper(layer, 0.2, settle_timeout_s=MAX_REQUESTED_DURATION_S) is not None
 
 
-async def test_cancel_during_the_gripper_travel_ends_the_goal_cancelled(follower_never_stale):
+async def test_cancel_during_the_gripper_travel_ends_the_goal_cancelled():
     coordinator, layer = make_layer(max_gripper_rate_frac_s=1.0)
     coordinator.measured_gripper.set(1.0)
     plan = admit_gripper(layer, 0.5)
@@ -399,9 +395,7 @@ async def test_cancel_during_the_gripper_travel_ends_the_goal_cancelled(follower
     assert coordinator.try_claim_gripper()
 
 
-async def test_cancel_after_the_gripper_move_ended_reports_the_finished_move(
-    follower_never_stale,
-):
+async def test_cancel_after_the_gripper_move_ended_reports_the_finished_move():
     # The plan ended before the cancel could be served: the goal reports the
     # move it finished rather than a cancel that stopped nothing.
     coordinator, layer = make_layer(max_gripper_rate_frac_s=1.0)
@@ -457,7 +451,7 @@ async def test_arm_and_gripper_claims_are_independent():
     assert raised.value.kind is FailureKind.PRECONDITION_FAILED
 
 
-def test_a_posture_does_not_claim_or_drive_the_gripper(follower_never_stale):
+def test_a_posture_does_not_claim_or_drive_the_gripper():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     coordinator.measured_gripper.set(0.3)
@@ -486,7 +480,7 @@ async def test_a_failed_plan_fails_the_goal_with_its_kind_and_no_result():
     assert coordinator.try_claim_arm()
 
 
-async def test_a_failed_path_plan_fails_the_goal_with_its_kind_and_no_result(follower_never_stale):
+async def test_a_failed_path_plan_fails_the_goal_with_its_kind_and_no_result():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     ctx, task, plan = await driving_path(coordinator, layer, admit_path(layer, (0.1,) * 5))
@@ -505,9 +499,7 @@ async def test_a_walked_back_admission_fails_the_goal_and_leaves_the_server_aliv
     assert ctx.completed is None and ctx.cancelled is None
 
 
-async def test_an_arm_move_completes_once_the_measured_joints_are_within_their_tolerances(
-    follower_never_stale,
-):
+async def test_an_arm_move_completes_once_the_measured_joints_are_within_their_tolerances():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 0.0)
@@ -531,9 +523,7 @@ async def test_an_arm_move_completes_once_the_measured_joints_are_within_their_t
     assert positions == list(arrived)
 
 
-async def test_a_joint_path_completes_once_the_measured_joints_are_within_their_tolerances(
-    follower_never_stale,
-):
+async def test_a_joint_path_completes_once_the_measured_joints_are_within_their_tolerances():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     ctx, task, plan = await driving_path(coordinator, layer, admit_path(layer, (0.5,) * 5))
@@ -556,9 +546,7 @@ async def test_a_joint_path_completes_once_the_measured_joints_are_within_their_
     assert path_result_joints(arms) == list(arrived)
 
 
-async def test_an_arm_move_outside_its_tolerances_at_the_timeout_fails_with_timeout(
-    follower_never_stale,
-):
+async def test_an_arm_move_outside_its_tolerances_at_the_timeout_fails_with_timeout():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 0.0, timeout_s=2.0)
@@ -585,9 +573,7 @@ async def test_an_arm_move_outside_its_tolerances_at_the_timeout_fails_with_time
     assert coordinator.try_claim_arm()
 
 
-async def test_a_joint_path_outside_its_tolerances_at_the_timeout_fails_with_timeout(
-    follower_never_stale,
-):
+async def test_a_joint_path_outside_its_tolerances_at_the_timeout_fails_with_timeout():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     # A duration of 0.5 s, past the 0.3 s the caps need, puts the planned end
@@ -618,15 +604,18 @@ async def test_a_joint_path_outside_its_tolerances_at_the_timeout_fails_with_tim
     assert coordinator.try_claim_arm()
 
 
-async def test_a_stale_follower_reports_the_commanded_joints(follower_never_stale):
-    coordinator, layer = make_layer()
+async def test_a_stale_follower_reports_the_commanded_joints():
+    clock = ManualClock()
+    coordinator, layer = make_layer(clock=clock)
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 0.0)
     # The follower arrives on the target as the plan ends.
     coordinator.measured_joints.set((0.5,) * 5)
     run_arm_plan_to_its_end(coordinator, plan)
-    # The follower sends no more state after it receives the last sample.
-    # The last command of a finished plan is its end sample.
+    # The follower sends no more state after it receives the last sample,
+    # and the goal ends on the clock's reading of the planned end. The last
+    # command of a finished plan is its end sample.
+    await clock.advance(plan.profile.duration_s)
     coordinator.measured_joints.clear()
     ctx = FakeGoalContext()
     await layer.drive_arm(ctx, plan)
@@ -634,24 +623,25 @@ async def test_a_stale_follower_reports_the_commanded_joints(follower_never_stal
     assert positions == [0.5] * 5
 
 
-async def test_a_stale_follower_reports_the_commanded_joints_of_a_path(follower_never_stale):
-    coordinator, layer = make_layer()
+async def test_a_stale_follower_reports_the_commanded_joints_of_a_path():
+    clock = ManualClock()
+    coordinator, layer = make_layer(clock=clock)
     coordinator.measured_joints.set((0.0,) * 5)
     ctx, task, plan = await driving_path(coordinator, layer, admit_path(layer, (0.5,) * 5))
     # The follower arrives on the target as the plan ends.
     coordinator.measured_joints.set((0.5,) * 5)
     run_arm_plan_to_its_end(coordinator, plan)
-    # The follower sends no more state after it receives the last sample.
-    # The last command of a finished plan is its end sample.
+    # The follower sends no more state after it receives the last sample,
+    # and the goal ends on the clock's reading of the planned end. The last
+    # command of a finished plan is its end sample.
+    await clock.advance(plan.profile.duration_s)
     coordinator.measured_joints.clear()
     await task
     arms, _action_time = ctx.completed
     assert path_result_joints(arms) == [0.5] * 5
 
 
-async def test_a_posture_result_reports_the_grasp_point_of_the_measured_joints(
-    follower_never_stale,
-):
+async def test_a_posture_result_reports_the_grasp_point_of_the_measured_joints():
     kinematics = FakeKinematics()
     coordinator, layer = make_layer(kinematics)
     coordinator.measured_joints.set(MEASURED)
@@ -670,7 +660,7 @@ async def test_a_posture_result_reports_the_grasp_point_of_the_measured_joints(
     assert coordinator.try_claim_arm()
 
 
-def test_a_posture_the_arm_stops_short_of_fails_with_timeout(follower_never_stale):
+def test_a_posture_the_arm_stops_short_of_fails_with_timeout():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     plan = layer._admit_posture(READY_POSITIONS_RAD, 0.0)
@@ -686,7 +676,7 @@ def test_a_posture_the_arm_stops_short_of_fails_with_timeout(follower_never_stal
     assert plan.failed.message.endswith(" rad from the target at joint 5, 2.0 s after the planned end")
 
 
-async def test_a_posture_with_stale_follower_state_reports_no_pose(follower_never_stale):
+async def test_a_posture_with_stale_follower_state_reports_no_pose():
     kinematics = FakeKinematics()
     coordinator, layer = make_layer(kinematics, now_s=lambda: CHECKED_AT_S)
     coordinator.measured_joints.set(MEASURED)
@@ -716,9 +706,7 @@ def cancel_the_goal(_layer, ctx):
     [(stop_every_move, "stopped: the operator asked"), (cancel_the_goal, CANCELLED_BY_CALLER)],
     ids=["stop", "cancel"],
 )
-async def test_a_stopped_posture_reports_the_measured_grasp_point(
-    cut_the_move, reason, follower_never_stale
-):
+async def test_a_stopped_posture_reports_the_measured_grasp_point(cut_the_move, reason):
     kinematics = FakeKinematics()
     coordinator, layer = make_layer(kinematics)
     coordinator.measured_joints.set(MEASURED)
@@ -759,9 +747,7 @@ def both_limbs_free(coordinator) -> bool:
     return coordinator.try_claim_arm() and coordinator.try_claim_gripper()
 
 
-def test_move_to_home_claims_the_gripper_and_the_arm_and_installs_the_close(
-    follower_never_stale,
-):
+def test_move_to_home_claims_the_gripper_and_the_arm_and_installs_the_close():
     coordinator, layer = home_layer()
     move = admit_home(layer)
     assert (move.close.target, move.close.settle_timeout_s) == (0.0, 2.0)
@@ -776,9 +762,7 @@ def test_move_to_home_claims_the_gripper_and_the_arm_and_installs_the_close(
 @pytest.mark.parametrize(
     ("jaws_stop_at", "what"), [(0.0, "closed"), (0.4, "on an item")], ids=["closed", "item"]
 )
-async def test_move_to_home_closes_the_gripper_then_moves_the_arm_home(
-    jaws_stop_at, what, follower_never_stale
-):
+async def test_move_to_home_closes_the_gripper_then_moves_the_arm_home(jaws_stop_at, what):
     kinematics = FakeKinematics()
     coordinator, layer = home_layer(kinematics)
     # duration_s is the time of the arm move alone.
@@ -815,9 +799,7 @@ def stop_the_close(layer, _ctx):
     [(stop_the_close, "stopped: the operator asked"), (cancel_the_goal, CANCELLED_BY_CALLER)],
     ids=["stop", "cancel"],
 )
-async def test_a_close_that_is_cut_ends_move_to_home_before_the_arm_moves(
-    cut_the_close, reason, follower_never_stale
-):
+async def test_a_close_that_is_cut_ends_move_to_home_before_the_arm_moves(cut_the_close, reason):
     kinematics = FakeKinematics()
     coordinator, layer = home_layer(kinematics)
     move = admit_home(layer)
@@ -833,9 +815,7 @@ async def test_a_close_that_is_cut_ends_move_to_home_before_the_arm_moves(
     assert both_limbs_free(coordinator)
 
 
-async def test_a_close_that_fails_fails_move_to_home_and_the_arm_does_not_move(
-    follower_never_stale,
-):
+async def test_a_close_that_fails_fails_move_to_home_and_the_arm_does_not_move():
     kinematics = FakeKinematics()
     coordinator, layer = home_layer(kinematics)
     move = admit_home(layer)
@@ -849,9 +829,7 @@ async def test_a_close_that_fails_fails_move_to_home_and_the_arm_does_not_move(
     assert both_limbs_free(coordinator)
 
 
-async def test_a_stop_between_the_close_and_the_arm_move_ends_move_to_home_cancelled(
-    follower_never_stale,
-):
+async def test_a_stop_between_the_close_and_the_arm_move_ends_move_to_home_cancelled():
     kinematics = FakeKinematics()
     coordinator, layer = home_layer(kinematics)
     move = admit_home(layer)
@@ -869,7 +847,7 @@ async def test_a_stop_between_the_close_and_the_arm_move_ends_move_to_home_cance
     assert both_limbs_free(coordinator)
 
 
-async def test_an_arm_with_stale_state_after_the_close_fails_move_to_home(follower_never_stale):
+async def test_an_arm_with_stale_state_after_the_close_fails_move_to_home():
     kinematics = FakeKinematics()
     coordinator, layer = home_layer(kinematics)
     move = admit_home(layer)
@@ -883,7 +861,7 @@ async def test_an_arm_with_stale_state_after_the_close_fails_move_to_home(follow
     assert both_limbs_free(coordinator)
 
 
-def test_move_to_home_is_refused_as_a_gripper_goal_is_and_claims_nothing(follower_never_stale):
+def test_move_to_home_is_refused_as_a_gripper_goal_is_and_claims_nothing():
     # A leader streams the gripper.
     coordinator, layer = home_layer()
     coordinator.leader_gripper.set(0.5)
@@ -926,7 +904,7 @@ def test_move_to_home_is_refused_as_a_gripper_goal_is_and_claims_nothing(followe
     assert admit_home(layer).close is not None
 
 
-async def test_move_to_home_gives_a_gripper_with_no_fresh_state_no_close(follower_never_stale):
+async def test_move_to_home_gives_a_gripper_with_no_fresh_state_no_close():
     # The gripper's follower delivers no state: the goal claims the arm
     # alone, sends the gripper no command, and moves the arm home.
     kinematics = FakeKinematics()
@@ -970,7 +948,7 @@ def raising(error):
     ids=["planning", "install"],
 )
 async def test_a_surprise_in_the_arm_move_of_move_to_home_fails_the_goal(
-    broken, message, follower_never_stale, monkeypatch
+    broken, message, monkeypatch
 ):
     # Past the close, the planning of the arm move, or the install of its
     # plan, raises what no admission foresees: the goal fails, and frees
@@ -990,9 +968,7 @@ async def test_a_surprise_in_the_arm_move_of_move_to_home_fails_the_goal(
     assert both_limbs_free(coordinator)
 
 
-async def test_a_wait_that_ends_with_no_cancel_fails_move_to_home_before_the_arm_moves(
-    follower_never_stale,
-):
+async def test_a_wait_that_ends_with_no_cancel_fails_move_to_home_before_the_arm_moves():
     # The cancel signal of the goal ends, and the goal has no cancel to
     # give: the close is cut, the goal fails, and the arm does not move.
     kinematics = FakeKinematics()
@@ -1013,7 +989,7 @@ async def test_a_wait_that_ends_with_no_cancel_fails_move_to_home_before_the_arm
     assert both_limbs_free(coordinator)
 
 
-def test_move_to_home_is_refused_as_an_arm_goal_is_and_claims_nothing(follower_never_stale):
+def test_move_to_home_is_refused_as_an_arm_goal_is_and_claims_nothing():
     # The arm executes another move.
     coordinator, layer = home_layer()
     admit_joints(layer, (0.1,) * 5)
@@ -1042,7 +1018,7 @@ def test_move_to_home_is_refused_as_an_arm_goal_is_and_claims_nothing(follower_n
     assert both_limbs_free(coordinator)
 
 
-def test_a_walked_back_move_to_home_frees_the_gripper_and_the_arm(follower_never_stale):
+def test_a_walked_back_move_to_home_frees_the_gripper_and_the_arm():
     coordinator, layer = home_layer()
     pending = PendingSlot()
     pending.plan = admit_home(layer)
@@ -1158,9 +1134,7 @@ def test_a_joint_path_goal_this_robot_does_not_take_is_rejected(fields, refusal)
 
 
 @pytest.mark.parametrize("requested_s", [0.0, 3.0])
-async def test_a_path_keeps_every_joint_within_its_velocity_and_acceleration_caps(
-    requested_s, follower_never_stale
-):
+async def test_a_path_keeps_every_joint_within_its_velocity_and_acceleration_caps(requested_s):
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     _ctx, task, plan = await driving_path(
@@ -1198,7 +1172,7 @@ async def test_a_path_keeps_every_joint_within_its_velocity_and_acceleration_cap
     await task
 
 
-async def test_a_path_passes_its_inner_waypoints_without_stopping(follower_never_stale):
+async def test_a_path_passes_its_inner_waypoints_without_stopping():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     _ctx, task, plan = await driving_path(coordinator, layer, admit_path(layer, *CORNERED))
@@ -1226,7 +1200,7 @@ async def test_a_path_passes_its_inner_waypoints_without_stopping(follower_never
 @pytest.mark.parametrize(
     "offset_rad", [0.0, 0.0009], ids=["exact repeat", "repeat within 0.001 rad"]
 )
-async def test_a_repeated_waypoint_stops_the_arm_on_it(offset_rad, follower_never_stale):
+async def test_a_repeated_waypoint_stops_the_arm_on_it(offset_rad):
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     corner = CORNERED[0]
@@ -1250,7 +1224,7 @@ async def test_a_repeated_waypoint_stops_the_arm_on_it(offset_rad, follower_neve
     await task
 
 
-async def test_a_path_that_turns_back_rests_at_the_turn_and_runs_back(follower_never_stale):
+async def test_a_path_that_turns_back_rests_at_the_turn_and_runs_back():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     # Out 0.5 rad on joint 1 and straight back: the path turns back on itself
@@ -1279,7 +1253,7 @@ async def test_a_path_that_turns_back_rests_at_the_turn_and_runs_back(follower_n
     await task
 
 
-async def test_a_path_sent_with_a_duration_above_its_floor_runs_that_long(follower_never_stale):
+async def test_a_path_sent_with_a_duration_above_its_floor_runs_that_long():
     # At 0.41 rad/s per joint the path through CORNERED takes some 4 s at full
     # speed. Sent with duration_s 10, it runs 10 s on the control ticks'
     # clock.
@@ -1311,9 +1285,7 @@ async def test_a_path_sent_with_a_duration_above_its_floor_runs_that_long(follow
     assert path_result_joints(arms) == list(CORNERED[-1])
 
 
-async def test_an_arm_away_from_the_expected_start_fails_the_goal_before_it_moves(
-    follower_never_stale,
-):
+async def test_an_arm_away_from_the_expected_start_fails_the_goal_before_it_moves():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     # Joint 3 stands 0.08 rad from where the caller expects it, past the
@@ -1345,7 +1317,7 @@ async def test_an_arm_away_from_the_expected_start_fails_the_goal_before_it_move
     await task
 
 
-async def test_a_goal_refused_for_its_expected_start_commands_no_hold(follower_never_stale):
+async def test_a_goal_refused_for_its_expected_start_commands_no_hold():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     # The follower received a setpoint 0.02 rad from where it measures each
@@ -1368,7 +1340,7 @@ async def test_a_goal_refused_for_its_expected_start_commands_no_hold(follower_n
     assert commanded_while_failing == [None]
 
 
-async def test_an_empty_expected_start_is_not_checked(follower_never_stale):
+async def test_an_empty_expected_start_is_not_checked():
     coordinator, layer = make_layer()
     # The arm stands 0.5 rad from the target on joint 1. An empty expected
     # start names no joints, so the path runs from where the arm stands.
@@ -1384,7 +1356,7 @@ async def test_an_empty_expected_start_is_not_checked(follower_never_stale):
 
 @pytest.mark.parametrize("expected_start", [(), MEASURED], ids=["unchecked", "checked"])
 async def test_a_path_starts_from_the_measured_joints_when_the_last_setpoint_differs(
-    expected_start, follower_never_stale
+    expected_start
 ):
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
@@ -1410,7 +1382,7 @@ async def test_a_path_starts_from_the_measured_joints_when_the_last_setpoint_dif
     ids=["inside the limits", "past a limit"],
 )
 async def test_the_arm_holds_where_it_is_measured_while_its_path_is_planned(
-    measured, start, monkeypatch, follower_never_stale
+    measured, start, monkeypatch
 ):
     # Each joint's limits are -1 and 1 rad. The follower measures `measured`,
     # past the upper limit of joint 1 by 0.03 rad in the second case, and it
@@ -1440,7 +1412,7 @@ async def test_the_arm_holds_where_it_is_measured_while_its_path_is_planned(
 
 
 async def test_an_arm_that_moves_while_its_path_is_planned_fails_the_goal_and_installs_nothing(
-    monkeypatch, follower_never_stale
+    monkeypatch
 ):
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
@@ -1472,9 +1444,7 @@ async def test_an_arm_that_moves_while_its_path_is_planned_fails_the_goal_and_in
     [(), (1.03, 0.1, 0.2, 0.3, 0.4)],
     ids=["unchecked", "checked against the measured joints"],
 )
-async def test_an_arm_past_a_limit_by_more_than_the_start_tolerance_runs_its_path(
-    expected_start, follower_never_stale
-):
+async def test_an_arm_past_a_limit_by_more_than_the_start_tolerance_runs_its_path(expected_start):
     # Each joint's limits are -1 and 1 rad. The follower measures joint 1
     # 0.03 rad past its upper limit, farther than the 0.02 rad start
     # tolerance, and the arm stands still while its path is planned. The
@@ -1494,7 +1464,7 @@ async def test_an_arm_past_a_limit_by_more_than_the_start_tolerance_runs_its_pat
     await task
 
 
-async def test_both_start_checks_hold_the_configured_tolerance(monkeypatch, follower_never_stale):
+async def test_both_start_checks_hold_the_configured_tolerance(monkeypatch):
     # At a start tolerance of 0.02 rad, the launchers' value: an expected
     # start 0.019 rad from where joint 3 measures runs and one 0.021 rad away
     # fails, and so does an arm that moves 0.021 rad at joint 3 while its path
@@ -1552,7 +1522,7 @@ async def test_both_start_checks_hold_the_configured_tolerance(monkeypatch, foll
 
 @pytest.mark.parametrize("requested_s", [0.0, MAX_REQUESTED_DURATION_S])
 async def test_a_path_past_the_ceiling_at_the_caps_fails_with_rejected_and_installs_nothing(
-    requested_s, follower_never_stale
+    requested_s
 ):
     # At 0.06 rad/s the out and back legs each take some 33 s, within the 60 s
     # ceiling; the path rests at the reversal and takes some 67 s, past it,
@@ -1590,7 +1560,7 @@ async def test_a_path_past_the_ceiling_at_the_caps_fails_with_rejected_and_insta
     await task
 
 
-async def test_an_arm_goal_below_the_base_plane_is_admitted(follower_never_stale):
+async def test_an_arm_goal_below_the_base_plane_is_admitted():
     # The SO-101 checks no collision. This target is inside the joint limits.
     # Its grasp point is 0.2 m below the plane that the base stands on, thus
     # through the surface below the robot. The backbone accepts the move and
@@ -1612,7 +1582,7 @@ async def test_an_arm_goal_below_the_base_plane_is_admitted(follower_never_stale
     assert ctx.completed is not None
 
 
-async def test_a_joint_path_below_the_base_plane_is_admitted(follower_never_stale):
+async def test_a_joint_path_below_the_base_plane_is_admitted():
     # The SO-101 checks no collision. This target is inside the joint limits.
     # Its grasp point is 0.2 m below the plane that the base stands on, thus
     # through the surface below the robot. The backbone accepts the move and
@@ -1666,9 +1636,7 @@ async def test_unknown_limb_names_are_refused():
     assert coordinator.try_claim_arm()
 
 
-async def test_a_decided_joint_path_runs_from_where_the_arm_stands_through_its_waypoints(
-    follower_never_stale,
-):
+async def test_a_decided_joint_path_runs_from_where_the_arm_stands_through_its_waypoints():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     pending = PendingSlot()
@@ -1743,6 +1711,33 @@ async def test_a_goal_on_a_limb_a_leader_streams_is_refused_with_leader_streamin
     assert coordinator.try_claim_arm() and coordinator.try_claim_gripper()
 
 
+async def test_a_leader_of_the_run_before_refuses_no_goal_and_one_of_this_run_does():
+    clock = RestartingClock()
+    coordinator, layer = make_layer(clock=clock)
+
+    def leader_streams():
+        coordinator.leader_joints.set((0.0,) * 5)
+        coordinator.leader_gripper.set(0.5)
+
+    leader_streams()
+    clock.restart()
+    coordinator.start_over()
+    coordinator.measured_joints.set((0.0,) * 5)
+    coordinator.measured_gripper.set(0.5)
+    assert (coordinator.arm_tick(0.0), coordinator.gripper_tick(0.0)) == (None, None)
+    admit_joints(layer, (0.1,) * 5)
+    admit_gripper(layer, 0.2)
+
+    coordinator.stop_all("stopped")
+    coordinator.release_arm()
+    coordinator.release_gripper()
+    leader_streams()
+    for admit, target in ((admit_joints, (0.1,) * 5), (admit_gripper, 0.2)):
+        with pytest.raises(Refusal) as refused:
+            admit(layer, target)
+        assert refused.value.kind is FailureKind.LEADER_STREAMING
+
+
 async def test_a_joint_path_on_an_arm_a_leader_streams_is_refused_with_leader_streaming():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
@@ -1763,20 +1758,11 @@ async def test_pose_goal_solves_in_drive_and_streams_a_plan():
     assert isinstance(goal, PoseMove)
     assert kinematics.solve_calls == [], "admission must not pay the solve"
 
-    async def run_plan_to_completion():
-        while True:
-            coordinator.measured_joints.set((0.0,) * 5)
-            sample = coordinator.arm_tick(time.monotonic())
-            if sample is not None:
-                coordinator.arm_published(True, sample)
-                if coordinator._arm.plan is None:
-                    return
-            await asyncio.sleep(0.001)
-
     ctx = FakeGoalContext()
-    runner = asyncio.create_task(run_plan_to_completion())
-    await layer.drive_pose(ctx, goal, kinematics, kinematics)
-    runner.cancel()
+    drive = asyncio.create_task(layer.drive_pose(ctx, goal, kinematics, kinematics))
+    # The follower stands on the goal's grasp point all along.
+    run_arm_plan_to_its_end(coordinator, await installed_plan(coordinator))
+    await drive
     assert ctx.completed is not None
     assert ("solve",) == tuple(c[0] for c in kinematics.solve_calls)
     assert coordinator.try_claim_arm()
@@ -1801,9 +1787,7 @@ async def pose_move_at_the_end_of_its_plan(coordinator, layer, kinematics, measu
     return ctx, task, plan
 
 
-async def test_a_pose_move_completes_once_the_measured_grasp_point_is_within_tolerance(
-    follower_never_stale,
-):
+async def test_a_pose_move_completes_once_the_measured_grasp_point_is_within_tolerance():
     kinematics = FakeKinematics()
     coordinator, layer = make_layer(kinematics)
     ctx, task, plan = await pose_move_at_the_end_of_its_plan(
@@ -1816,9 +1800,7 @@ async def test_a_pose_move_completes_once_the_measured_grasp_point_is_within_tol
     assert final_pose.position == list(kinematics.forward_kinematics(kinematics.solution)[0])
 
 
-async def test_a_pose_move_outside_its_tolerance_at_the_timeout_fails_with_timeout(
-    follower_never_stale,
-):
+async def test_a_pose_move_outside_its_tolerance_at_the_timeout_fails_with_timeout():
     kinematics = FakeKinematics()
     coordinator, layer = make_layer(kinematics)
     # The follower stays where the plan started, 16 mm from the goal.
@@ -1839,14 +1821,17 @@ async def test_a_pose_move_outside_its_tolerance_at_the_timeout_fails_with_timeo
     assert coordinator.try_claim_arm()
 
 
-async def test_a_stale_follower_reports_the_commanded_pose(follower_never_stale):
+async def test_a_stale_follower_reports_the_commanded_pose():
     kinematics = FakeKinematics()
-    coordinator, layer = make_layer(kinematics)
-    ctx, task, _plan = await pose_move_at_the_end_of_its_plan(
+    clock = ManualClock()
+    coordinator, layer = make_layer(kinematics, clock=clock)
+    ctx, task, plan = await pose_move_at_the_end_of_its_plan(
         coordinator, layer, kinematics, measured_at_end=kinematics.solution
     )
-    # The follower sends no more state after it receives the last sample.
-    # The last command of a finished plan is its end sample.
+    # The follower sends no more state after it receives the last sample,
+    # and the goal ends on the clock's reading of the planned end. The last
+    # command of a finished plan is its end sample.
+    await clock.advance(plan.profile.duration_s)
     coordinator.measured_joints.clear()
     await task
     final_pose, _ended_on_contact, _t = ctx.completed
@@ -1899,7 +1884,7 @@ async def test_abandoned_pose_admission_releases_the_claim():
     assert coordinator.try_claim_arm()
 
 
-async def test_an_abandoned_path_admission_releases_the_claim(follower_never_stale):
+async def test_an_abandoned_path_admission_releases_the_claim():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     pending = PendingSlot()
@@ -2034,9 +2019,7 @@ def run_blocked_arm_plan_to_its_contact(coordinator, plan, stood):
     assert plan.done.is_set()
 
 
-async def test_a_joint_move_an_object_blocks_completes_on_contact_where_the_arm_stands(
-    follower_never_stale,
-):
+async def test_a_joint_move_an_object_blocks_completes_on_contact_where_the_arm_stands():
     kinematics = FakeKinematics()
     coordinator, layer = make_layer(kinematics)
     stood = (0.0,) * 5
@@ -2052,9 +2035,7 @@ async def test_a_joint_move_an_object_blocks_completes_on_contact_where_the_arm_
     assert coordinator.try_claim_arm()
 
 
-async def test_a_joint_path_an_object_blocks_completes_on_contact_where_the_arm_stands(
-    follower_never_stale,
-):
+async def test_a_joint_path_an_object_blocks_completes_on_contact_where_the_arm_stands():
     coordinator, layer = make_layer()
     stood = (0.0,) * 5
     coordinator.measured_joints.set(stood)
@@ -2070,9 +2051,7 @@ async def test_a_joint_path_an_object_blocks_completes_on_contact_where_the_arm_
     assert coordinator.try_claim_arm()
 
 
-async def test_a_pose_move_an_object_blocks_completes_on_contact_where_the_arm_stands(
-    follower_never_stale,
-):
+async def test_a_pose_move_an_object_blocks_completes_on_contact_where_the_arm_stands():
     kinematics = FakeKinematics()
     coordinator, layer = make_layer(kinematics)
     stood = (0.0,) * 5
@@ -2089,9 +2068,7 @@ async def test_a_pose_move_an_object_blocks_completes_on_contact_where_the_arm_s
     assert coordinator.try_claim_arm()
 
 
-async def test_a_cancel_before_the_contact_command_is_delivered_ends_cancelled_with_no_contact(
-    follower_never_stale,
-):
+async def test_a_cancel_before_the_contact_command_is_delivered_ends_cancelled_with_no_contact():
     kinematics = FakeKinematics()
     coordinator, layer = make_layer(kinematics)
     stood = (0.0,) * 5
@@ -2115,7 +2092,7 @@ async def test_a_cancel_before_the_contact_command_is_delivered_ends_cancelled_w
     assert coordinator.try_claim_arm()
 
 
-async def test_a_move_with_a_contact_gap_that_settles_says_no_contact(follower_never_stale):
+async def test_a_move_with_a_contact_gap_that_settles_says_no_contact():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 0.0, contact_gap_m=1.0)
@@ -2129,7 +2106,7 @@ async def test_a_move_with_a_contact_gap_that_settles_says_no_contact(follower_n
     assert not ended_on_contact
 
 
-async def test_a_cancelled_arm_move_commands_the_arm_where_it_stands(follower_never_stale):
+async def test_a_cancelled_arm_move_commands_the_arm_where_it_stands():
     coordinator, layer = make_layer()
     stood = (0.0,) * 5
     coordinator.measured_joints.set(stood)
@@ -2198,9 +2175,7 @@ def assert_within_joint_limits(profile, max_velocity, max_acceleration):
 
 
 @pytest.mark.parametrize("seed", range(25))
-async def test_every_action_on_a_drawn_move_stays_within_the_joint_limits(
-    seed, follower_never_stale
-):
+async def test_every_action_on_a_drawn_move_stays_within_the_joint_limits(seed):
     # One timing law serves every action: a joint move, a posture and a pose
     # move, each from where the arm stands to a drawn target.
     rng = random.Random(seed)
@@ -2244,7 +2219,7 @@ def test_a_joint_move_past_the_ceiling_is_refused_and_frees_the_slot():
     assert coordinator.try_claim_arm(), "a refused move must release the arm"
 
 
-async def test_a_stopped_plan_ends_cancelled_with_the_stops_reason(follower_never_stale):
+async def test_a_stopped_plan_ends_cancelled_with_the_stops_reason():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 1.0)
@@ -2262,9 +2237,7 @@ async def test_a_stopped_plan_ends_cancelled_with_the_stops_reason(follower_neve
     assert coordinator.try_claim_arm(), "the goal released the arm"
 
 
-async def test_the_control_loop_runs_a_requested_stop_at_its_tick_and_answers_it(
-    follower_never_stale,
-):
+async def test_the_control_loop_runs_a_requested_stop_at_its_tick_and_answers_it():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 1.0)
@@ -2278,9 +2251,7 @@ async def test_the_control_loop_runs_a_requested_stop_at_its_tick_and_answers_it
     assert plan.stopped == "stopped: the operator asked"
 
 
-async def test_a_stop_no_tick_takes_in_its_answer_time_fails_and_runs_once_taken(
-    follower_never_stale,
-):
+async def test_a_stop_no_tick_takes_in_its_answer_time_fails_and_runs_once_taken():
     coordinator, layer = make_layer(stop_answer_timeout_s=0.01)
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 1.0)
@@ -2300,9 +2271,7 @@ async def test_a_stop_no_tick_takes_in_its_answer_time_fails_and_runs_once_taken
     assert plan.aborted
 
 
-async def test_a_stop_that_raises_answers_its_own_caller_and_the_stops_after_it_run(
-    follower_never_stale,
-):
+async def test_a_stop_that_raises_answers_its_own_caller_and_the_stops_after_it_run():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 1.0)
@@ -2332,9 +2301,7 @@ async def test_a_stop_that_raises_answers_its_own_caller_and_the_stops_after_it_
     assert plan.stopped == "stopped: the second"
 
 
-async def test_a_goal_whose_sender_is_gone_ends_cancelled_with_that_reason(
-    follower_never_stale,
-):
+async def test_a_goal_whose_sender_is_gone_ends_cancelled_with_that_reason():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 1.0)
@@ -2349,9 +2316,7 @@ async def test_a_goal_whose_sender_is_gone_ends_cancelled_with_that_reason(
     assert coordinator.try_claim_arm()
 
 
-async def test_a_stop_mid_path_ends_the_goal_cancelled_where_the_arm_stands(
-    follower_never_stale,
-):
+async def test_a_stop_mid_path_ends_the_goal_cancelled_where_the_arm_stands():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     ctx, task, plan = await driving_path(
@@ -2374,9 +2339,7 @@ async def test_a_stop_mid_path_ends_the_goal_cancelled_where_the_arm_stands(
 
 
 @pytest.mark.parametrize("cause", ["caller", "sender_gone"])
-async def test_a_cancelled_path_ends_cancelled_with_the_reason_of_its_cause(
-    cause, follower_never_stale
-):
+async def test_a_cancelled_path_ends_cancelled_with_the_reason_of_its_cause(cause):
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     ctx, task, plan = await driving_path(
@@ -2392,9 +2355,7 @@ async def test_a_cancelled_path_ends_cancelled_with_the_reason_of_its_cause(
     assert coordinator.try_claim_arm()
 
 
-async def test_a_stopped_gripper_plan_ends_cancelled_with_the_stops_reason(
-    follower_never_stale,
-):
+async def test_a_stopped_gripper_plan_ends_cancelled_with_the_stops_reason():
     coordinator, layer = make_layer()
     coordinator.measured_gripper.set(0.0)
     plan = admit_gripper(layer, 1.0, 0.0)
@@ -2462,7 +2423,7 @@ async def test_a_stop_before_the_pose_drive_runs_ends_the_goal_as_stopped():
     assert coordinator.try_claim_arm()
 
 
-async def test_a_stop_before_the_path_drive_runs_ends_the_goal_as_stopped(follower_never_stale):
+async def test_a_stop_before_the_path_drive_runs_ends_the_goal_as_stopped():
     # The stop lands between the goal's admission and its drive task: the
     # goal ends cancelled with the stop's reason and the measured joints, and
     # nothing is installed.
@@ -2480,8 +2441,30 @@ async def test_a_stop_before_the_path_drive_runs_ends_the_goal_as_stopped(follow
     assert coordinator.try_claim_arm()
 
 
+async def test_a_clock_that_goes_back_while_the_path_is_planned_fails_the_goal_without_a_plan(
+    monkeypatch
+):
+    coordinator, layer = make_layer()
+    coordinator.measured_joints.set(MEASURED)
+
+    def plan_while_the_clock_goes_back(*arguments):
+        coordinator.start_over()
+        return JointTrajectory.through(*arguments)
+
+    monkeypatch.setattr(
+        "so101_backbone.actions.JointTrajectory",
+        SimpleNamespace(through=plan_while_the_clock_goes_back),
+    )
+    ctx = await drive_path_cancelled_at_once(layer, admit_path(layer, *CORNERED))
+
+    assert ctx.completed is None and ctx.cancelled is None
+    assert ctx.failed == (CLOCK_WENT_BACK.kind, CLOCK_WENT_BACK.message)
+    assert coordinator._arm.plan is None
+    assert coordinator.try_claim_arm()
+
+
 async def test_a_stop_while_the_path_is_planned_off_the_loop_ends_the_goal_without_a_plan(
-    monkeypatch, follower_never_stale
+    monkeypatch
 ):
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
@@ -2514,9 +2497,7 @@ async def test_a_stop_while_the_path_is_planned_off_the_loop_ends_the_goal_witho
     assert coordinator.try_claim_arm()
 
 
-async def test_a_goal_admitted_before_its_plan_keeps_the_reason_of_the_first_stop(
-    follower_never_stale,
-):
+async def test_a_goal_admitted_before_its_plan_keeps_the_reason_of_the_first_stop():
     # Two stops land between the admission of a path and its drive: the first
     # ends the goal and names its arm, the second finds that goal ended and
     # names no limb.
@@ -2547,7 +2528,7 @@ class StoppedWhileFailing(FakeGoalContext):
         await super().fail(kind, message)
 
 
-async def test_a_stop_while_a_goal_fails_before_its_plan_names_no_limb(follower_never_stale):
+async def test_a_stop_while_a_goal_fails_before_its_plan_names_no_limb():
     # The path is refused for its expected start in its drive, so the goal
     # fails before its plan is installed. A stop that lands while the failure
     # goes out, the arm still claimed, ends no goal.
@@ -2580,9 +2561,7 @@ async def test_the_plan_check_answers_the_duration_the_joint_caps_floor():
     assert check.duration_s == pytest.approx(floored)
 
 
-async def test_a_zero_settle_timeout_fails_an_arm_move_short_of_its_target_at_the_planned_end(
-    follower_never_stale,
-):
+async def test_a_zero_settle_timeout_fails_an_arm_move_short_of_its_target_at_the_planned_end():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     plan = admit_joints(layer, (0.5,) * 5, 0.0, timeout_s=0.0)
@@ -2680,8 +2659,47 @@ async def test_a_solve_that_raises_fails_the_plan_check_with_attempt_failed():
     )
 
 
-def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops(monkeypatch):
-    coordinator, layer = make_layer()
+async def test_a_stop_handed_to_the_control_loop_wakes_its_wait_until_the_loop_takes_it():
+    _coordinator, layer = make_layer()
+    waiting = asyncio.create_task(layer.stops_handed())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    stop = asyncio.create_task(layer.request_stop("the operator asked"))
+    await asyncio.wait_for(waiting, timeout=2.0)
+    layer.take_stops()
+    assert await stop == []
+    # A taken stop leaves the loop's wait pending.
+    rearmed = asyncio.create_task(layer.stops_handed())
+    await asyncio.sleep(0)
+    assert not rearmed.done()
+    rearmed.cancel()
+
+
+async def test_action_time_counts_wall_time_while_the_move_plays_on_the_clock(monkeypatch):
+    # The move plays its 3 s on the instance's clock while a quarter of a
+    # second passes on the machine's clock: the drive reads the machine's
+    # clock as it starts and as the goal ends.
+    wall_readings = iter([100.0, 100.25])
+    monkeypatch.setattr(actions, "time", SimpleNamespace(monotonic=lambda: next(wall_readings)))
+    clock = ManualClock()
+    coordinator, layer = make_layer(clock=clock)
+    coordinator.measured_joints.set((0.0,) * 5)
+    plan = admit_joints(layer, (0.5,) * 5, 3.0)
+    assert plan.profile.duration_s == pytest.approx(3.0)
+    coordinator.arm_published(True, coordinator.arm_tick(clock.monotonic()))
+    end_s = await clock.advance(plan.profile.duration_s)
+    # The follower arrives on the target as the plan ends.
+    coordinator.measured_joints.set((0.5,) * 5)
+    coordinator.arm_published(True, coordinator.arm_tick(end_s))
+    ctx = FakeGoalContext()
+    await layer.drive_arm(ctx, plan)
+    _positions, _ended_on_contact, action_time = ctx.completed
+    assert action_time == 0.25
+
+
+async def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops():
+    clock = ManualClock()
+    coordinator, layer = make_layer(clock=clock)
     coordinator.measured_joints.set((0.0,) * 5)
     coordinator.measured_gripper.set(0.5)
     coordinator.leader_joints.set((0.0,) * 5)
@@ -2707,8 +2725,7 @@ def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops(monkeypatch):
         admit_gripper(layer, 0.2, 0.0)
     # The leader lets go: past the deadman, the limbs take goals again. The
     # follower state is refreshed so only the leader's age moves.
-    later = time.monotonic() + COMMAND_SILENCE_LIMIT_S + 0.01
-    monkeypatch.setattr(time, "monotonic", lambda: later)
+    await clock.advance(COMMAND_SILENCE_LIMIT_S + 0.01)
     coordinator.measured_joints.set((0.0,) * 5)
     coordinator.measured_gripper.set(0.5)
     assert admit_pose(layer, *pose) is not None
@@ -2886,9 +2903,7 @@ async def test_every_move_is_refused_halted_while_the_daemon_confirms_the_halt()
         )
 
 
-async def test_a_goal_after_a_clear_the_follow_has_not_given_is_admitted_on_the_daemons_answer(
-    follower_never_stale,
-):
+async def test_a_goal_after_a_clear_the_follow_has_not_given_is_admitted_on_the_daemons_answer():
     from peppygen.exposed_actions.limb_motion import move_arm_joints
 
     # A robot joins at the revision after the halt, and the stack is cleared
@@ -2946,7 +2961,7 @@ async def test_a_plan_check_after_a_clear_the_follow_has_not_given_answers_on_th
     assert check.reachable
 
 
-async def test_the_fleet_hold_ends_the_goals_in_flight_with_its_reason(follower_never_stale):
+async def test_the_fleet_hold_ends_the_goals_in_flight_with_its_reason():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set(MEASURED)
     plan = admit_joints(layer, (0.5,) * 5, 1.0)

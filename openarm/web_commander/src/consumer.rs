@@ -58,14 +58,12 @@ pub const TIMESTAMP_SKEW_ALLOWANCE: Duration = Duration::from_millis(500);
 /// re-stamps queued reports as fresh at receipt; the timestamp check refuses what is already older than the window.
 pub fn parse_timestamp_validity(
     timestamp: SystemTime,
-    clock_now: SystemTime,
+    now: SystemTime,
     received_at: Instant,
     live_for: Duration,
 ) -> Result<Validity, String> {
     // A timestamp ahead of the clock reads as age zero: forward skew is not backlog.
-    let age = clock_now
-        .duration_since(timestamp)
-        .unwrap_or(Duration::ZERO);
+    let age = now.duration_since(timestamp).unwrap_or(Duration::ZERO);
     if age > live_for + TIMESTAMP_SKEW_ALLOWANCE {
         return Err(format!(
             "timestamp {} ms old is past its {} ms window",
@@ -74,13 +72,6 @@ pub fn parse_timestamp_validity(
         ));
     }
     Ok(Validity::new(received_at, live_for))
-}
-
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-pub fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(SystemTime::UNIX_EPOCH + Duration::from_nanos(ns))
 }
 
 /// Drive one bound-set subscription until shutdown: `next_message` receives
