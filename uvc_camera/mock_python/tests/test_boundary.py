@@ -156,9 +156,9 @@ async def setup_end(h) -> None:
         await asyncio.sleep(0.01)
 
 
-async def test_set_exposure_acks_and_echoes_requested_value():
-    """The mock's control services answer every request with the requested
-    value echoed back as current_value (there is no hardware to adjust)."""
+async def test_manual_exposure_answers_its_value_and_refuses_a_request_without_one():
+    """In manual mode the mock answers the value of the request, and a request
+    that gives none gets an error reply with rejected that names the field."""
     h = await mounted_camera()
     try:
         for requested in (125, 7):
@@ -168,6 +168,12 @@ async def test_set_exposure_acks_and_echoes_requested_value():
                 SERVICE_TIMEOUT,
             )
             assert response.current_value == requested
+        with pytest.raises(set_exposure.Failure) as refused:
+            await set_exposure.poll(
+                h, set_exposure.RequestData(mode="manual", value=None), SERVICE_TIMEOUT
+            )
+        assert refused.value.kind == set_exposure.FailureKind.REJECTED
+        assert refused.value.message == "manual mode requires `value`"
     finally:
         await h.shutdown()
 
@@ -212,6 +218,30 @@ async def test_auto_exposure_answers_minus_one_and_refuses_a_value():
             )
         assert refused.value.kind == set_exposure.FailureKind.REJECTED
         assert refused.value.message == "auto mode takes no `value`: leave it out"
+    finally:
+        await h.shutdown()
+
+
+async def test_auto_white_balance_answers_minus_one_and_refuses_a_temperature():
+    """In auto mode the mock has no temperature to report, so it answers -1,
+    and a request that gives one gets an error reply with rejected that names
+    the field."""
+    h = await mounted_camera()
+    try:
+        response = await set_white_balance.poll(
+            h,
+            set_white_balance.RequestData(mode="auto", temperature=None),
+            SERVICE_TIMEOUT,
+        )
+        assert response.current_temperature == -1
+        with pytest.raises(set_white_balance.Failure) as refused:
+            await set_white_balance.poll(
+                h,
+                set_white_balance.RequestData(mode="auto", temperature=0),
+                SERVICE_TIMEOUT,
+            )
+        assert refused.value.kind == set_white_balance.FailureKind.REJECTED
+        assert refused.value.message == "auto mode takes no `temperature`: leave it out"
     finally:
         await h.shutdown()
 

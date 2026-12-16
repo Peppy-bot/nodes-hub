@@ -49,7 +49,7 @@ const WHITE_BALANCE: AutoManualControl<V4lControl> = AutoManualControl {
 };
 
 /// A camera control to apply
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CameraControlRequest {
     /// Set exposure: auto, or manual at an exposure in the device's unit
     SetExposure(AutoManualSetting),
