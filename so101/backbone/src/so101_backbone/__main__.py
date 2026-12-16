@@ -111,13 +111,14 @@ async def _steps_taking_stops(
     token: CancellationToken,
 ) -> AsyncIterator[peppygen.clock.Step]:
     """Each step of `clock`, one every `period_s`, until the token cancels.
-    Each wake takes the robot stops handed to the loop, then starts the limbs
-    over when the clock went back (Coordinator.start_over): as each arrives,
-    while no step is due, and ahead of each step, so the limbs' setpoints of a
-    step are the ones they leave. The step waited for stays pending across
-    such a wake. The next step is asked for once the body of the step before
-    it has run, so a body that runs past the next step's time gets that step
-    late."""
+    Each wake takes the robot stops handed to the loop, as each arrives, while
+    no step is due, and ahead of each step, so the limbs' setpoints of a step
+    are the ones they leave. The step waited for stays pending across such a
+    wake. A wake that finds that the clock went back starts the limbs over
+    (Coordinator.start_over) and the steps with them, so the first step since
+    comes one period after that wake. The next step is asked for once the body
+    of the step before it has run, so a body that runs past the next step's
+    time gets that step late."""
     steps = clock.steps(period_s)
     next_step = None
     tick = asyncio.ensure_future(clock.next_tick())
@@ -141,6 +142,9 @@ async def _steps_taking_stops(
             if coordinator.clock_went_back():
                 runtime.log(f"every move in flight ends: {CLOCK_WENT_BACK.message}")
                 coordinator.start_over()
+                next_step.cancel()
+                steps, next_step = clock.steps(period_s), None
+                continue
             if next_step.done():
                 step, next_step = next_step.result(), None
                 yield step

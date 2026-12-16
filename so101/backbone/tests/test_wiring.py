@@ -2902,6 +2902,10 @@ async def test_no_setpoint_goes_out_at_a_restart_until_time_passes():
             async def next_setpoint():
                 return coordinator.arm_tick((await anext(steps)).at)
 
+            async def starting_over():
+                while coordinator.clock_went_back():
+                    await asyncio.sleep(0)
+
             first = asyncio.create_task(next_setpoint())
             await asyncio.sleep(0)
             await simulation.tick(2)
@@ -2913,11 +2917,58 @@ async def test_no_setpoint_goes_out_at_a_restart_until_time_passes():
             setpoint = asyncio.create_task(next_setpoint())
             for _ in range(STANDING_TICKS):
                 await simulation.tick(0)
+            await asyncio.wait_for(starting_over(), TIMEOUT_S)
             assert not setpoint.done()
             await simulation.tick()
             assert await asyncio.wait_for(setpoint, TIMEOUT_S) == pytest.approx(
                 [pushed + step_rad for pushed in PUSHED]
             )
+
+
+@pytest.mark.parametrize("comes", ["with the restart", "after it"])
+async def test_a_step_due_before_the_clock_went_back_drives_nothing(monkeypatch, comes):
+    # A leader leads both limbs, and a step of the run before the restart is on
+    # its way to the loop. The follower and the leader report again where the
+    # clock stands, a full step of each limb away from one another.
+    clock = RestartingClock()
+    due = asyncio.Queue()
+    runs = iter([SimpleNamespace(next_step=due.get)])
+    steps = clock.steps
+    monkeypatch.setattr(clock, "steps", lambda period_s: next(runs, None) or steps(period_s))
+    coordinator, layer = make_layer(
+        clock=clock, max_joint_velocity_rad_s=(2.0,) * 5, max_gripper_rate_frac_s=1.0
+    )
+
+    def deliver(positions):
+        coordinator.measured_joints.set(positions)
+        coordinator.leader_joints.set(LED)
+        coordinator.measured_gripper.set(0.5)
+        coordinator.leader_gripper.set(0.0)
+
+    async with control_steps(clock, 0.01, coordinator, layer) as taken:
+        deliver(MEASURED)
+        due.put_nowait(peppygen.clock.Step(await clock.advance(0.01), 0.0))
+        first = await asyncio.wait_for(anext(taken), TIMEOUT_S)
+        coordinator.arm_published(True, coordinator.arm_tick(first.at))
+        coordinator.gripper_published(True, coordinator.gripper_tick(first.at))
+
+        waiting = asyncio.create_task(anext(taken))
+        before = peppygen.clock.Step(await clock.advance(0.01), 0.0)
+        clock.restart()
+        deliver(PUSHED)
+        if comes == "after it":
+            await clock.advance(0.0)
+        due.put_nowait(before)
+        restarted_at = await clock.advance(0.0)
+        assert not waiting.done()
+        # Once the loop has started over, nothing waits on the steps before.
+        assert due.empty() == (comes == "with the restart")
+
+        await clock.advance(0.01)
+        step = await asyncio.wait_for(waiting, TIMEOUT_S)
+        assert step.at == pytest.approx(restarted_at + 0.01)
+        assert coordinator.arm_tick(step.at) == pytest.approx([p + 0.02 for p in PUSHED])
+        assert coordinator.gripper_tick(step.at) == pytest.approx(0.49)
 
 
 @pytest.mark.parametrize(
