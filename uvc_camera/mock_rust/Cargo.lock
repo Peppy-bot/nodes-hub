@@ -373,11 +373,19 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "camera_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#96af4c1b5b29977c5fd6afb156e8f6b10484b42e"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
 dependencies = [
  "control_core",
  "frame_tree",
  "libc",
+]
+
+[[package]]
+name = "camera_core_testing"
+version = "0.1.0"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+dependencies = [
+ "camera_core",
 ]
 
 [[package]]
@@ -576,7 +584,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#96af4c1b5b29977c5fd6afb156e8f6b10484b42e"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -1114,7 +1122,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#96af4c1b5b29977c5fd6afb156e8f6b10484b42e"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -4799,6 +4807,7 @@ name = "uvc_camera_rust_mock"
 version = "0.1.0"
 dependencies = [
  "camera_core",
+ "camera_core_testing",
  "ffmpeg-next",
  "peppygen",
  "peppylib",
