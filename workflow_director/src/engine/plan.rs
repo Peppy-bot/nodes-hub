@@ -79,7 +79,7 @@ pub enum BoundArg {
     Timestamp(RefPath),
     /// The frame of the record whose values a request in one frame takes.
     Frame(FrameOfValues),
-    /// The records that name their frame which a `$ref` gives a field.
+    /// Records selected by a `$ref`, with the fields of their target.
     Placed(Placed),
     /// The row that the key selects, each row in the canonical form of the
     /// field it goes to.
@@ -308,7 +308,7 @@ impl Unsendable {
 }
 
 /// The value at `path` in `scope`.
-pub fn read_path(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Json, NoValue> {
+pub fn read_path<'a>(scope: &'a BTreeMap<Name, Json>, path: &RefPath) -> Result<&'a Json, NoValue> {
     let missing = || NoValue {
         path: path.to_string(),
     };
@@ -320,7 +320,7 @@ pub fn read_path(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Json, N
         }
         .ok_or_else(missing)?;
     }
-    Ok(value.clone())
+    Ok(value)
 }
 
 /// The field at `path` in `scope`, of the record that its last step leaves:
@@ -328,7 +328,7 @@ pub fn read_path(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Json, N
 /// no field is read whole.
 pub fn read_field(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Option<Json>, NoValue> {
     let Some((PathStep::Field(field), record_steps)) = path.steps.split_last() else {
-        return read_path(scope, path).map(Some);
+        return read_path(scope, path).cloned().map(Some);
     };
     let record = RefPath {
         root: path.root.clone(),
@@ -341,19 +341,13 @@ pub fn read_field(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Option
 fn resolve(arg: &BoundArg, scope: &BTreeMap<Name, Json>) -> Result<Json, Unsendable> {
     match arg {
         BoundArg::Literal(value) => Ok(value.clone()),
-        BoundArg::Object(fields) => {
-            let resolved = fields
-                .iter()
-                .map(|(key, arg)| Ok(resolve_field(arg, scope)?.map(|value| (key.clone(), value))))
-                .collect::<Result<Vec<_>, Unsendable>>()?;
-            Ok(Json::Object(resolved.into_iter().flatten().collect()))
-        }
+        BoundArg::Object(fields) => request(fields, scope),
         BoundArg::List(items) => items
             .iter()
             .map(|arg| resolve(arg, scope))
             .collect::<Result<Vec<_>, _>>()
             .map(Json::Array),
-        BoundArg::Ref(path) | BoundArg::Timestamp(path) => Ok(read_path(scope, path)?),
+        BoundArg::Ref(path) | BoundArg::Timestamp(path) => Ok(read_path(scope, path)?.clone()),
         BoundArg::Frame(frame) => frame.resolve(scope),
         BoundArg::Placed(placed) => placed.resolve(scope),
         BoundArg::Table { rows, key } => {
@@ -384,5 +378,9 @@ pub fn request(
     args: &BTreeMap<String, BoundArg>,
     scope: &BTreeMap<Name, Json>,
 ) -> Result<Json, Unsendable> {
-    resolve(&BoundArg::Object(args.clone()), scope)
+    let resolved = args
+        .iter()
+        .map(|(key, arg)| Ok(resolve_field(arg, scope)?.map(|value| (key.clone(), value))))
+        .collect::<Result<Vec<_>, Unsendable>>()?;
+    Ok(Json::Object(resolved.into_iter().flatten().collect()))
 }

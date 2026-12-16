@@ -906,6 +906,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let stamp = stamp.for_target(format);
         bound.insert(
             frames::FRAME.to_owned(),
             BoundArg::Frame(FrameOfValues {
@@ -979,13 +980,7 @@ impl<'a> Checker<'a> {
                 return None;
             }
         };
-        let placed = Placed {
-            value: path.clone(),
-            each,
-            stamp: None,
-            fields: target.0.keys().cloned().collect(),
-            crossing: None,
-        };
+        let placed = Placed::new(path, target, each);
         Some((placed, stamp, Crossing::between(&origin.role, role)))
     }
 
@@ -1065,11 +1060,9 @@ impl<'a> Checker<'a> {
             }
         }
         Some(BoundArg::Placed(Placed {
-            value: path.clone(),
-            each,
-            stamp,
-            fields: target.0.keys().cloned().collect(),
+            stamp: stamp.map(|stamp| stamp.for_target(target)),
             crossing: Crossing::between(&origin.role, role),
+            ..Placed::new(path, target, each)
         }))
     }
 
@@ -1350,7 +1343,10 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                 }
-                Some(BoundArg::Ref(path.clone()))
+                Some(match frames::records_of(field) {
+                    Some((target, each)) => BoundArg::Placed(Placed::new(path, target, each)),
+                    None => BoundArg::Ref(path.clone()),
+                })
             }
             Arg::Table { table, key } => {
                 if marked {

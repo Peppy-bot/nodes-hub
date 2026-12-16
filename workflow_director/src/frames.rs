@@ -191,6 +191,13 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    pub fn for_target(self, target: &Format) -> Stamp {
+        Stamp {
+            frame: self.frame,
+            timestamp: self.timestamp.filter(|_| target.0.contains_key(TIMESTAMP)),
+        }
+    }
+
     /// The frame and the timestamp of `record` at `path`, which names its
     /// own.
     pub fn of_record(path: &RefPath, record: &Format) -> Stamp {
@@ -365,29 +372,35 @@ impl FrameOfValues {
         if let Some(crossing) = &self.crossing {
             crossing.admit(&self.values, frame.as_str().unwrap_or_default())?;
         }
-        Ok(frame)
+        Ok(frame.clone())
     }
 }
 
-/// The records that name their frame which a `$ref` gives a field: the
-/// record at `value`, or each record of the list there (`each`), with the
-/// frame and the timestamp of `stamp` for a plain value, and the fields of
-/// the target alone. A record that leaves its timestamp out, or holds none,
-/// for values that hold at every time, goes with none, which a request reads
-/// as the latest time.
+/// The record at `value` or each record of its list, restricted to the fields
+/// of `target`. A plain point, pose or twist takes its frame and time from
+/// the enclosing record through `stamp`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub value: RefPath,
     pub each: bool,
     pub stamp: Option<Stamp>,
-    /// The fields of the record that the target takes.
-    pub fields: BTreeSet<String>,
+    pub target: Format,
     /// The roles the records pass between, when the role that gives them is
     /// not the role of the call: each then names world.
     pub crossing: Option<Crossing>,
 }
 
 impl Placed {
+    pub fn new(value: &RefPath, target: &Format, each: bool) -> Self {
+        Self {
+            value: value.clone(),
+            each,
+            stamp: None,
+            target: target.clone(),
+            crossing: None,
+        }
+    }
+
     /// The root of each path that the records read.
     pub fn roots(&self) -> BTreeSet<Name> {
         let stamp = self
@@ -409,13 +422,13 @@ impl Placed {
                     Some(timestamp) => read_field(scope, timestamp)?,
                     None => None,
                 };
-                Some((read_path(scope, &stamp.frame)?, timestamp))
+                Some((read_path(scope, &stamp.frame)?.clone(), timestamp))
             }
             None => None,
         };
         let placed = |record: &Json| self.record(record, stamp.as_ref());
         if !self.each {
-            return placed(&value);
+            return placed(value);
         }
         value
             .as_array()
@@ -431,11 +444,10 @@ impl Placed {
         record: &Json,
         stamp: Option<&(Json, Option<Json>)>,
     ) -> Result<Json, Unsendable> {
-        let mut placed: serde_json::Map<String, Json> = self
-            .fields
-            .iter()
-            .filter_map(|name| Some((name.clone(), record.get(name)?.clone())))
-            .collect();
+        let record = record
+            .as_object()
+            .ok_or_else(|| Unsendable::no_value(&self.value))?;
+        let mut placed = self.target.project(record);
         if let Some((frame, timestamp)) = stamp {
             placed.insert(FRAME.to_owned(), frame.clone());
             if let Some(timestamp) = timestamp {
@@ -453,8 +465,7 @@ impl Placed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::ContractShape;
-    use crate::contract::tests::TEST_ARM;
+    use crate::contract::tests::test_arm;
     use serde_json::json;
 
     fn path(text: &str) -> RefPath {
@@ -467,19 +478,22 @@ mod tests {
 
     /// The format of a member's output in the arm of the tests.
     fn output(member: &str) -> Format {
-        let shape = ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap();
-        shape.members[member].output.clone()
+        test_arm().members[member].output.clone()
+    }
+
+    fn pose() -> Format {
+        object(&test_arm().members["grab"].input, "target")
+    }
+
+    fn point() -> Format {
+        object(&test_arm().members["check_reach"].input, "points")
     }
 
     fn object(format: &Format, field: &str) -> Format {
-        match &format.0[field].kind {
-            FieldKind::Object(record) => record.clone(),
-            FieldKind::List(item) => match &item.kind {
-                FieldKind::Object(record) => record.clone(),
-                other => panic!("{other:?}"),
-            },
-            other => panic!("{other:?}"),
-        }
+        records_of(&format.0[field])
+            .expect("a field of records")
+            .0
+            .clone()
     }
 
     /// A stamped value names its own frame and time, or its frame alone where
@@ -729,7 +743,7 @@ mod tests {
     /// any depth, and none for a record that leaves its frame out.
     #[test]
     fn a_literal_names_the_frame_of_each_of_its_records() {
-        let shape = ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap();
+        let shape = test_arm();
         let points = &shape.members["check_reach"].input.0["points"];
         let FieldKind::List(point) = &points.kind else {
             panic!("{points:?}");
@@ -742,12 +756,12 @@ mod tests {
         assert!(literal_frames(points, &unframed).is_empty());
     }
 
-    fn placed(stamp: Option<Stamp>, fields: &[&str], crossing: Option<Crossing>) -> Placed {
+    fn placed(stamp: Option<Stamp>, target: Format, crossing: Option<Crossing>) -> Placed {
         Placed {
             value: path("state.grasp_points[1]"),
             each: false,
             stamp,
-            fields: fields.iter().map(|field| (*field).to_owned()).collect(),
+            target,
             crossing,
         }
     }
@@ -774,9 +788,8 @@ mod tests {
             frame: path("state.frame"),
             timestamp: Some(path("state.timestamp")),
         });
-        let pose = [FRAME, TIMESTAMP, "position", ORIENTATION];
         assert_eq!(
-            placed(stamp.clone(), &pose, None).resolve(&scope),
+            placed(stamp.clone(), pose(), None).resolve(&scope),
             Ok(json!({
                 "frame": "base_link",
                 "timestamp": "2026-11-18T12:00:00.250000000Z",
@@ -784,16 +797,15 @@ mod tests {
                 "orientation": [0.0, 0.0, 1.0, 0.0],
             }))
         );
-        let point = [FRAME, TIMESTAMP, "position"];
         assert_eq!(
-            placed(stamp.clone(), &point, None).resolve(&scope),
+            placed(stamp.clone(), point(), None).resolve(&scope),
             Ok(json!({
                 "frame": "base_link",
                 "timestamp": "2026-11-18T12:00:00.250000000Z",
                 "position": [0.4, 0.5, 0.6],
             }))
         );
-        let mut of_a_point = placed(None, &pose, None);
+        let mut of_a_point = placed(None, pose(), None);
         of_a_point.value = path("seen.item_point");
         let seen = BTreeMap::from([(
             name("seen"),
@@ -810,7 +822,7 @@ mod tests {
         let each = Placed {
             value: path("state.grasp_points"),
             each: true,
-            ..placed(stamp.clone(), &point, None)
+            ..placed(stamp.clone(), point(), None)
         };
         let both = each.resolve(&scope).unwrap();
         assert_eq!(both.as_array().map(Vec::len), Some(2));
@@ -819,7 +831,7 @@ mod tests {
         let state = at_every_time.get_mut(&name("state")).unwrap();
         state.as_object_mut().unwrap().remove(TIMESTAMP);
         assert_eq!(
-            placed(stamp.clone(), &pose, None).resolve(&at_every_time),
+            placed(stamp.clone(), pose(), None).resolve(&at_every_time),
             Ok(json!({
                 "frame": "base_link",
                 "position": [0.4, 0.5, 0.6],
@@ -827,7 +839,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            placed(stamp, &pose, None).resolve(&BTreeMap::new()),
+            placed(stamp, pose(), None).resolve(&BTreeMap::new()),
             Err(Unsendable::no_value(&path("state.grasp_points[1]")))
         );
     }
@@ -839,7 +851,7 @@ mod tests {
             from: name("alpha"),
             to: name("beta"),
         });
-        let mut of_alpha = placed(None, &[FRAME, TIMESTAMP, "position"], crossing);
+        let mut of_alpha = placed(None, point(), crossing);
         of_alpha.value = path("seen.item_point");
         let in_frame = |frame: &str| {
             BTreeMap::from([(

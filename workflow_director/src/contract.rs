@@ -302,6 +302,21 @@ impl Field {
             _ => Err(mismatch()),
         }
     }
+
+    fn project(&self, value: &Json) -> Json {
+        match (&self.kind, value) {
+            (FieldKind::Object(format), Json::Object(record)) => {
+                Json::Object(format.project(record))
+            }
+            (FieldKind::List(item), Json::Array(items)) => Json::Array(
+                items
+                    .iter()
+                    .map(|item_value| item.project(item_value))
+                    .collect(),
+            ),
+            _ => value.clone(),
+        }
+    }
 }
 
 impl Format {
@@ -339,6 +354,17 @@ impl Format {
             .collect::<Result<serde_json::Map<_, _>, _>>()
             .map(Json::Object)
     }
+
+    pub fn project(&self, record: &serde_json::Map<String, Json>) -> serde_json::Map<String, Json> {
+        self.0
+            .iter()
+            .filter_map(|(name, field)| {
+                record
+                    .get(name)
+                    .map(|value| (name.clone(), field.project(value)))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -349,9 +375,13 @@ pub(crate) mod tests {
     /// The arm of the tests of the director, which its harness tests serve from the fleet too.
     pub(crate) const TEST_ARM: &str = include_str!("../tests/fixtures/test_arm.json5");
 
+    pub(crate) fn test_arm() -> ContractShape {
+        ContractShape::parse(TEST_ARM, crate::testing::ARM_PIN).unwrap()
+    }
+
     #[test]
     fn a_contract_reads_into_its_members_formats_and_marks() {
-        let shape = ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap();
+        let shape = test_arm();
         assert_eq!(shape.name_tag(), "test_arm:v1");
         let grab = &shape.members["grab"];
         assert_eq!(grab.kind, MemberKind::Action);
@@ -369,7 +399,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_literal_takes_the_canonical_form_of_its_field() {
-        let shape = ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap();
+        let shape = test_arm();
         let find = &shape.members["find"].output;
         assert_eq!(
             find.0["count"].canonical(&serde_json::json!(7)),
@@ -393,10 +423,37 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn a_ref_projects_nested_objects_and_each_item_of_a_list() {
+        let arms = field_of(&serde_json::json!({
+            "$type": "array",
+            "$items": {
+                "arm_name": "string",
+                "waypoints": { "$type": "array", "$items": { "joint_positions": { "$type": "array", "$items": "f64" } } },
+                "expected_start_joint_positions": { "$type": "array", "$items": "f64", "$optional": true },
+            },
+        })).unwrap();
+        let planned = serde_json::json!([{
+            "arm_name": "left_arm",
+            "start_joint_positions": [0.0],
+            "waypoints": [
+                { "joint_positions": [0.1], "position": [0.4, 0.0, 0.2] },
+                { "joint_positions": [0.2], "position": [0.5, 0.0, 0.2] },
+            ],
+        }]);
+        assert_eq!(
+            arms.project(&planned),
+            serde_json::json!([{
+                "arm_name": "left_arm",
+                "waypoints": [{ "joint_positions": [0.1] }, { "joint_positions": [0.2] }],
+            }])
+        );
+    }
+
     /// A time is RFC 3339 text in UTC, as the codec writes one.
     #[test]
     fn a_time_literal_is_rfc_3339_text() {
-        let shape = ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap();
+        let shape = test_arm();
         let FieldKind::Object(target) = &shape.members["grab"].input.0["target"].kind else {
             panic!("the target of a grab is a record");
         };
