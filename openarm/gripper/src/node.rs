@@ -486,11 +486,10 @@ async fn bring_up(
     let health_task = tokio::spawn({
         let runner = node_runner.clone();
         let gripper = gripper.clone();
-        let cycle_period = cfg.cycle_period;
         let token = node_runner.cancellation_token().clone();
         async move {
             let _done = health_done_tx;
-            health::run(runner, gripper_name, gripper, ratings, cycle_period, token).await;
+            health::run(runner, gripper_name, gripper, ratings, token).await;
         }
     });
     node_runner.on_shutdown(async move {

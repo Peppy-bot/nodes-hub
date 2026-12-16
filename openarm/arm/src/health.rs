@@ -11,10 +11,9 @@ use control_core::latched_log::LatchedLog;
 use control_core::motor_health::{
     AlertRaiser, DriverTempC, HEALTH_PERIOD, MOTOR_ALERT_KIND, MotorHealth, MotorHealthFilter,
     MotorSample, Ratings, STATE_STALE_AFTER, TEMP_WINDING_CRIT_C, TEMP_WINDING_WARN_C,
-    WindingTempC,
+    WindingTempC, is_silent,
 };
 use control_core::throttle::Throttle;
-use control_core::time;
 use openarm_can::{ARM_DOF, ArmCan, ArmState, EffectiveRatings, MotorParam};
 use peppygen::NodeRunner;
 use peppygen::clock::PeppyClock;
@@ -58,27 +57,25 @@ pub struct HealthSample {
 pub struct Monitor {
     filters: [MotorHealthFilter; ARM_DOF],
     ratings: [Ratings; ARM_DOF],
-    stale_after_ticks: u32,
     stale: [bool; ARM_DOF],
     clock_warn: Throttle,
     last_step: Option<Instant>,
 }
 
 impl Monitor {
-    pub fn new(ratings: [Ratings; ARM_DOF], cycle_period: Duration) -> Self {
+    pub fn new(ratings: [Ratings; ARM_DOF]) -> Self {
         Self {
             filters: std::array::from_fn(|i| MotorHealthFilter::new(ratings[i])),
             ratings,
-            stale_after_ticks: time::ticks_within(STATE_STALE_AFTER, cycle_period),
             stale: [false; ARM_DOF],
             clock_warn: Throttle::new(CLOCK_WARN_PERIOD),
             last_step: None,
         }
     }
 
-    /// Observe one tick's decoded state: mark which joints have gone stale
-    /// (returned for the drive policy), step every filter, and hand the
-    /// stamped sample to the publisher. The filter integrates wall time, not
+    /// Observe the state decoded by the tick at `now`: mark which joints have
+    /// gone stale (returned for the drive policy), step every filter, and hand
+    /// the stamped sample to the publisher. The filter integrates wall time, not
     /// tick count: ticks come as the setpoints arrive, so they are only
     /// nominally periodic, and "the last 5 seconds" must mean seconds on a
     /// stopwatch. A clock outage costs this tick's telemetry and nothing
@@ -86,12 +83,12 @@ impl Monitor {
     pub fn observe(
         &mut self,
         state: &ArmState,
+        now: Instant,
         health: &watch::Sender<Option<HealthSample>>,
     ) -> [bool; ARM_DOF] {
-        let stale = stale_flags(&state.passes_since_state, self.stale_after_ticks);
-        self.log_stale_edges(state, &stale);
+        let stale = state.decoded_at.map(|at| is_silent(at, now));
+        self.log_stale_edges(&stale);
 
-        let now = Instant::now();
         let dt_s = self
             .last_step
             .map_or(Duration::ZERO, |last| now - last)
@@ -118,13 +115,12 @@ impl Monitor {
         stale
     }
 
-    fn log_stale_edges(&mut self, state: &ArmState, stale: &[bool; ARM_DOF]) {
+    fn log_stale_edges(&mut self, stale: &[bool; ARM_DOF]) {
         for (joint, (was, is)) in self.stale.iter().zip(stale).enumerate() {
             match (was, is) {
                 (false, true) => warn!(
-                    "motor j{} sent no state for {} passes",
-                    joint + 1,
-                    state.passes_since_state[joint]
+                    "motor j{} sent no state for {STATE_STALE_AFTER:?}",
+                    joint + 1
                 ),
                 (true, false) => info!("motor j{} state frames recovered", joint + 1),
                 _ => {}
@@ -132,12 +128,6 @@ impl Monitor {
         }
         self.stale = *stale;
     }
-}
-
-/// Joints whose state frames stopped arriving: past the stale window the
-/// cached reading is not a measurement.
-fn stale_flags(passes_since_state: &[u32; ARM_DOF], stale_after_ticks: u32) -> [bool; ARM_DOF] {
-    std::array::from_fn(|i| passes_since_state[i] >= stale_after_ticks)
 }
 
 /// Step each joint's health filter with this tick's decoded state. A stale
@@ -497,8 +487,9 @@ fn effective_ratings(joint: usize, over_current: Option<f64>, torque_max: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drive::{self, Verdict};
     use crate::node::fixtures::params;
-    use control_core::motor_health::HealthLevel;
+    use control_core::motor_health::{HealthLevel, NotDriving};
     use openarm_can::MotorStatus;
     use peppygen::fixtures::harness::{Config, Harness};
     use peppylib::testing::HarnessClock;
@@ -605,15 +596,50 @@ mod tests {
         assert_eq!(peak[6], 1.5 / ratings[6].peak_nm());
     }
 
+    // A motor that stops answering counts as silent from 0.5 s after its last
+    // state and stops the node 1 s later, whether the ticks come slowly, fast or
+    // in bursts. One that answers in between starts both over.
     #[test]
-    fn stale_flags_trip_at_the_window() {
-        let mut passes = [0u32; ARM_DOF];
-        passes[2] = 50;
-        passes[3] = 49;
-        let stale = stale_flags(&passes, 50);
-        assert!(stale[2]);
-        assert!(!stale[3]);
-        assert!(!stale[0]);
+    fn a_silent_motor_stops_the_node_at_the_same_ages_at_any_pace_of_the_ticks() {
+        const SILENT: usize = 4;
+        const ANSWERS_AGAIN: Duration = Duration::from_millis(1400);
+        const LAST_TICK: Duration = Duration::from_secs(4);
+        let (health_tx, _health_rx) = watch::channel(None);
+        for gaps_ms in [&[20][..], &[5], &[1, 1, 1, 47]] {
+            let start = Instant::now();
+            let mut monitor = Monitor::new(datasheet_ratings());
+            let mut not_driving = [NotDriving::default(); ARM_DOF];
+            let (mut last_state, mut was_silent) = (Duration::ZERO, false);
+            let mut changes = Vec::new();
+            let ages = gaps_ms.iter().cycle().scan(Duration::ZERO, |age, &gap_ms| {
+                *age += Duration::from_millis(gap_ms);
+                Some(*age)
+            });
+            for age in ages.take_while(|age| *age <= LAST_TICK) {
+                if age == ANSWERS_AGAIN {
+                    last_state = age;
+                }
+                let mut state = live_state();
+                state.decoded_at = [Some(start + age); ARM_DOF];
+                state.decoded_at[SILENT] = Some(start + last_state);
+                let silent = monitor.observe(&state, start + age, &health_tx);
+                if silent[SILENT] != was_silent {
+                    changes.push(age);
+                    was_silent = silent[SILENT];
+                }
+                let verdict =
+                    drive::assess(&state.statuses, &silent, &mut not_driving, start + age);
+                if matches!(verdict, Verdict::HardFault(_)) {
+                    changes.push(age);
+                    break;
+                }
+            }
+            assert_eq!(
+                changes,
+                [500, 1400, 1900, 2900].map(Duration::from_millis),
+                "silent, answering, silent and stopped, ticks {gaps_ms:?} ms apart"
+            );
+        }
     }
 
     // The rounds tell a fresh sample by its write: two samples of one reading
@@ -711,10 +737,12 @@ mod tests {
     #[test]
     fn observe_returns_the_stale_joints_and_holds_telemetry_without_a_clock() {
         let (health_tx, health_rx) = watch::channel(None);
-        let mut monitor = Monitor::new(datasheet_ratings(), Duration::from_millis(10));
+        let mut monitor = Monitor::new(datasheet_ratings());
+        let decoded_at = Instant::now();
         let mut state = live_state();
-        state.passes_since_state[4] = u32::MAX;
-        let stale = monitor.observe(&state, &health_tx);
+        state.decoded_at = [Some(decoded_at); ARM_DOF];
+        state.decoded_at[4] = None;
+        let stale = monitor.observe(&state, decoded_at, &health_tx);
         assert!(stale[4]);
         assert!(!stale[0]);
         // No daemon clock in a unit test: the tick's telemetry is skipped

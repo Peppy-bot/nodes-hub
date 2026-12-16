@@ -13,13 +13,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use control_core::fault::Fault;
-use control_core::motor_health::{NOT_DRIVING_ESCALATE_AFTER, STATE_STALE_AFTER};
+use control_core::motor_health::NotDriving;
 use control_core::setpoint_steps::SetpointSteps;
 use control_core::sync::lock_ignoring_poison;
-use control_core::time;
 use openarm_can::{CanErrorThrottle, ReceivePass};
 use peppylib::runtime::CancellationToken;
 use tokio::sync::{oneshot, watch};
@@ -53,9 +52,7 @@ pub async fn run(
     let mut steps = SetpointSteps::new(setpoints, cfg.cycle_period);
     let receive = ReceivePass::new(cfg.cycle_period);
     let mut throttle = CanErrorThrottle::new(cfg.cycle_period);
-    let stale_after_ticks = time::ticks_within(STATE_STALE_AFTER, cfg.cycle_period);
-    let escalate_after_ticks = time::ticks_within(NOT_DRIVING_ESCALATE_AFTER, cfg.cycle_period);
-    let mut not_driving = 0u32;
+    let mut not_driving = NotDriving::default();
 
     loop {
         let setpoint = tokio::select! {
@@ -75,14 +72,13 @@ pub async fn run(
                 return;
             }
             // Receive first and unconditionally, consuming the replies solicited
-            // by the previous tick's refresh: the decode pass is what advances
-            // the silence count, on error passes included.
+            // by the previous tick's refresh: the decode pass is what stamps the
+            // state the silence is judged by, and counts the passes without one.
             let received = g.recv_all(receive);
             let state = g.get_state();
             let captured = peppygen::clock::now();
             let reading = g.wire_state();
-            let silent = state.passes_since_state >= stale_after_ticks;
-            match drive::assess(state.status, silent, &mut not_driving, escalate_after_ticks) {
+            match drive::assess(&state, &mut not_driving, Instant::now()) {
                 Verdict::Continue => {}
                 Verdict::Reenable => {
                     if let Err(e) = g.reenable() {

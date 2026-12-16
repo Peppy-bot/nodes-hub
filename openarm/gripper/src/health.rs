@@ -7,15 +7,14 @@
 //! and faults the same way: mid-grasp, dropping whatever it held.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 use control_core::latched_log::LatchedLog;
 use control_core::motor_health::{
     AlertRaiser, DriverTempC, HEALTH_PERIOD, MOTOR_ALERT_KIND, MotorHealth, MotorHealthFilter,
-    MotorSample, Ratings, STATE_STALE_AFTER, WindingTempC,
+    MotorSample, Ratings, WindingTempC, is_silent,
 };
 use control_core::sync::lock_ignoring_poison;
-use control_core::time;
 use openarm_can::GripperState;
 use peppygen::NodeRunner;
 use peppygen::clock::PeppyClock;
@@ -40,7 +39,6 @@ struct HealthSample {
 /// its filter stepped on the machine's clock.
 struct Monitor {
     filter: MotorHealthFilter,
-    stale_after: u32,
     last_round: Instant,
 }
 
@@ -50,24 +48,27 @@ impl Monitor {
     fn observe(&mut self, state: &GripperState, at: Instant) -> MotorHealth {
         let dt_s = at.duration_since(self.last_round).as_secs_f64();
         self.last_round = at;
-        judge(state, &mut self.filter, self.stale_after, dt_s)
+        judge(
+            state,
+            &mut self.filter,
+            is_silent(state.decoded_at, at),
+            dt_s,
+        )
     }
 }
 
 /// One tick's health for the single gripper motor: the filter's report, fed
-/// from the cached driver state, or declared silent when the state is past
-/// the stale window (`stale_after` follow-loop receive passes; the follow
-/// loop is what runs `recv_all`), the motor has yet to report, or a reading
-/// decodes non-finite. The non-finite case is judged rather than stepped
-/// because there is no measurement in it, and feeding it through would
-/// poison the sustained average.
+/// from the cached driver state, or declared silent when the state is `stale`,
+/// the motor has yet to report, or a reading decodes non-finite. The
+/// non-finite case is judged rather than stepped because there is no
+/// measurement in it, and feeding it through would poison the sustained
+/// average.
 fn judge(
     state: &GripperState,
     filter: &mut MotorHealthFilter,
-    stale_after: u32,
+    stale: bool,
     dt_s: f64,
 ) -> MotorHealth {
-    let stale = state.passes_since_state >= stale_after;
     let measurable =
         state.torque.is_finite() && state.temp_mos_c.is_finite() && state.temp_rotor_c.is_finite();
     match state.status.condition() {
@@ -106,7 +107,6 @@ pub async fn run(
     alert_source: String,
     gripper: Arc<Mutex<Gripper>>,
     ratings: Ratings,
-    cycle_period: Duration,
     token: CancellationToken,
 ) {
     let health_pub = match motor_health::declare_publisher(&runner).await {
@@ -119,7 +119,6 @@ pub async fn run(
     };
     let mut monitor = Monitor {
         filter: MotorHealthFilter::new(ratings),
-        stale_after: time::ticks_within(STATE_STALE_AFTER, cycle_period),
         last_round: Instant::now(),
     };
     let mut raiser = AlertRaiser::new([alert_source]);
@@ -270,7 +269,9 @@ fn build_health_message(sample: &HealthSample) -> Result<(peppylib::Payload, boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use control_core::motor_health::HealthLevel;
+    use std::time::Duration;
+
+    use control_core::motor_health::{HealthLevel, STATE_STALE_AFTER};
     use openarm_can::MotorStatus;
 
     /// DM4310 datasheet figures, the gripper motor of both models.
@@ -282,7 +283,7 @@ mod tests {
         MotorHealthFilter::new(datasheet_ratings())
     }
 
-    fn driving(passes_since_state: u32) -> GripperState {
+    fn driving() -> GripperState {
         GripperState {
             position: 0.1,
             velocity: 0.0,
@@ -290,14 +291,15 @@ mod tests {
             status: MotorStatus::Enabled,
             temp_mos_c: 40.0,
             temp_rotor_c: 35.0,
-            passes_since_state,
+            decoded_at: None,
+            passes_since_state: 0,
         }
     }
 
     #[test]
     fn a_fresh_driving_state_reaches_the_filter_with_its_readings() {
         let mut f = filter();
-        let report = judge(&driving(0), &mut f, 50, 0.2);
+        let report = judge(&driving(), &mut f, false, 0.2);
         assert_eq!(report.level, HealthLevel::Nominal);
         let sample_fraction = 0.3 / 3.0;
         assert!(
@@ -316,7 +318,6 @@ mod tests {
         let start = Instant::now();
         let mut monitor = Monitor {
             filter: filter(),
-            stale_after: 50,
             last_round: start,
         };
         let mut expected = filter();
@@ -324,9 +325,13 @@ mod tests {
         for elapsed_ms in [200, 350, 0] {
             let elapsed = Duration::from_millis(elapsed_ms);
             at += elapsed;
+            let state = GripperState {
+                decoded_at: Some(at),
+                ..driving()
+            };
             assert_eq!(
-                monitor.observe(&driving(0), at).torque_fraction,
-                judge(&driving(0), &mut expected, 50, elapsed.as_secs_f64()).torque_fraction,
+                monitor.observe(&state, at).torque_fraction,
+                judge(&state, &mut expected, false, elapsed.as_secs_f64()).torque_fraction,
                 "{elapsed_ms} ms after the round before"
             );
         }
@@ -335,17 +340,26 @@ mod tests {
     #[test]
     fn the_raw_samples_are_the_unfiltered_fractions_of_both_limits() {
         let ratings = datasheet_ratings();
-        assert_eq!(fractions(&driving(0), ratings), (0.3 / 3.0, 0.3 / 7.0));
-        let mut reversed = driving(0);
+        assert_eq!(fractions(&driving(), ratings), (0.3 / 3.0, 0.3 / 7.0));
+        let mut reversed = driving();
         reversed.torque = -0.3;
         assert_eq!(fractions(&reversed, ratings), (0.3 / 3.0, 0.3 / 7.0));
     }
 
     #[test]
     fn a_state_past_the_stale_window_is_judged_silent_not_current() {
-        let mut f = filter();
-        judge(&driving(0), &mut f, 50, 0.2);
-        let report = judge(&driving(50), &mut f, 50, 0.2);
+        let decoded_at = Instant::now();
+        let mut monitor = Monitor {
+            filter: filter(),
+            last_round: decoded_at,
+        };
+        let state = GripperState {
+            decoded_at: Some(decoded_at),
+            ..driving()
+        };
+        let current = decoded_at + STATE_STALE_AFTER - Duration::from_nanos(1);
+        assert_eq!(monitor.observe(&state, current).level, HealthLevel::Nominal);
+        let report = monitor.observe(&state, decoded_at + STATE_STALE_AFTER);
         assert_eq!(report.level, HealthLevel::NotReporting);
         // Silence carries the last-known readings rather than zeros.
         assert_eq!(report.driver_temp.0, 40.0);
@@ -356,7 +370,7 @@ mod tests {
         let mut f = filter();
         let state = GripperState::default();
         assert_eq!(state.status, MotorStatus::Unreported);
-        let report = judge(&state, &mut f, 50, 0.2);
+        let report = judge(&state, &mut f, false, 0.2);
         assert_eq!(report.level, HealthLevel::NotReporting);
         assert!(
             report.driver_temp.0.is_nan(),
@@ -367,18 +381,18 @@ mod tests {
     #[test]
     fn a_non_finite_reading_is_judged_silent_not_stepped() {
         let mut f = filter();
-        let mut state = driving(0);
+        let mut state = driving();
         state.torque = f64::NAN;
-        let report = judge(&state, &mut f, 50, 0.2);
+        let report = judge(&state, &mut f, false, 0.2);
         assert_eq!(report.level, HealthLevel::NotReporting);
     }
 
     #[test]
     fn a_fresh_fault_is_reported_as_a_fault() {
         let mut f = filter();
-        let mut state = driving(0);
+        let mut state = driving();
         state.status = MotorStatus::Fault(openarm_can::FaultKind::Overload);
-        let report = judge(&state, &mut f, 50, 0.2);
+        let report = judge(&state, &mut f, false, 0.2);
         assert_eq!(report.level, HealthLevel::Fault);
     }
 
@@ -388,17 +402,17 @@ mod tests {
         // stopped talking, which ranks above what it last said. The follow
         // loop, not this telemetry, is what acts on the cached fault.
         let mut f = filter();
-        let mut state = driving(50);
+        let mut state = driving();
         state.status = MotorStatus::Fault(openarm_can::FaultKind::Overload);
-        let report = judge(&state, &mut f, 50, 0.2);
+        let report = judge(&state, &mut f, true, 0.2);
         assert_eq!(report.level, HealthLevel::NotReporting);
     }
 
     #[test]
     fn a_full_report_publishes_every_reading() {
         let mut f = filter();
-        let state = driving(0);
-        let report = judge(&state, &mut f, 50, 0.2);
+        let state = driving();
+        let report = judge(&state, &mut f, false, 0.2);
         let (effort_fraction_rated, effort_fraction_peak) = fractions(&state, datasheet_ratings());
         let sample = HealthSample {
             report,

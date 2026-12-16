@@ -73,9 +73,9 @@
       // The rate (Hz) the backbone streams its setpoints at: the backbone's own
       // control_rate_hz. The hardware loop runs one pass for each setpoint as it
       // arrives, and passes at this rate once none came for two periods. Each pass that
-      // reads every motor publishes one measured state. A motor counts as silent after
-      // 0.5 s of passes at this rate, and a motor not driving ends the node after 1 s of
-      // them. Confirm during bring-up that the arm streams its states at this rate.
+      // reads every motor publishes one measured state. A motor counts as silent 0.5 s
+      // after its last state, and a motor not driving for 1 s ends the node. Confirm
+      // during bring-up that the arm streams its states at this rate.
       control_rate_hz: "u32",
       // MIT-control gains applied every control tick, one per joint (1-indexed). Measured on
       // the real v2 alone at 100 Hz on a 40 s joint path, from kd1 3, kd2 to kd4 4.5, and the

@@ -22,10 +22,9 @@ use tokio::sync::oneshot;
 use tracing::{error, info};
 
 use control_core::fault::Fault;
-use control_core::motor_health::{NOT_DRIVING_ESCALATE_AFTER, Ratings};
+use control_core::motor_health::{NotDriving, Ratings};
 use control_core::setpoint_steps::SetpointSteps;
 use control_core::sync::lock_ignoring_poison;
-use control_core::time;
 
 use crate::drive;
 use crate::friction;
@@ -155,9 +154,8 @@ async fn run_control(
     let mut steps = SetpointSteps::new(governed, cfg.cycle_period);
     let receive = ReceivePass::new(cfg.cycle_period);
     let mut can_errors = CanErrorThrottle::new(cfg.cycle_period);
-    let mut monitor = Monitor::new(cfg.ratings, cfg.cycle_period);
-    let escalate_after_ticks = time::ticks_within(NOT_DRIVING_ESCALATE_AFTER, cfg.cycle_period);
-    let mut not_driving = [0u32; ARM_DOF];
+    let mut monitor = Monitor::new(cfg.ratings);
+    let mut not_driving = [NotDriving::default(); ARM_DOF];
     info!("control loop started (MIT follower of governed setpoints, in-process feedforward)");
     // Readiness gates on this: the loop is entered, not merely spawned, and
     // never acknowledged into a shutdown already in progress.
@@ -175,15 +173,11 @@ async fn run_control(
         };
         let (state, read) = read_state(&arm, receive);
         let captured = peppygen::clock::now();
+        let now = Instant::now();
         let q = state.positions;
-        let silent = monitor.observe(&state, &health);
+        let silent = monitor.observe(&state, now, &health);
 
-        match drive::assess(
-            &state.statuses,
-            &silent,
-            &mut not_driving,
-            escalate_after_ticks,
-        ) {
+        match drive::assess(&state.statuses, &silent, &mut not_driving, now) {
             drive::Verdict::Continue => {}
             drive::Verdict::Reenable(_) => reenable_motors(&arm, &token),
             drive::Verdict::HardFault(reason) => {
@@ -198,14 +192,7 @@ async fn run_control(
             }
         }
 
-        let tick = tick_command(
-            &model,
-            &cfg.friction,
-            &q,
-            governed,
-            &cfg.limits,
-            Instant::now(),
-        );
+        let tick = tick_command(&model, &cfg.friction, &q, governed, &cfg.limits, now);
 
         // A driver fault costs this tick's frames, not the loop: the motors
         // hold their last commanded pose, the next tick re-sends an absolute
@@ -604,14 +591,6 @@ mod tests {
         assert_eq!(
             dqc[1], 0.0,
             "outward velocity exactly at the lower stop is zeroed"
-        );
-    }
-
-    #[test]
-    fn the_not_driving_escalation_spans_a_hundred_ticks_at_100_hz() {
-        assert_eq!(
-            time::ticks_within(NOT_DRIVING_ESCALATE_AFTER, Duration::from_millis(10)),
-            100
         );
     }
 }

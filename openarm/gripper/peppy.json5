@@ -75,8 +75,8 @@
       // control_rate_hz. The hardware loop runs one pass for each setpoint as it
       // arrives, and passes at this rate once none came for two periods, as while the
       // backbone commands no opening. Each pass that reads the motor publishes one
-      // measured state. The motor counts as silent after 0.5 s of passes at this rate,
-      // and a motor not driving ends the node after 1 s of them.
+      // measured state. The motor counts as silent 0.5 s after its last state, and a
+      // motor not driving for 1 s ends the node.
       control_rate_hz: "u32",
       // POS_FORCE absolute speed limit (rad/s at the motor), read by the v2 command
       // path. Must be in [0.01, 100]: the wire's speed field spans that range and clamps
