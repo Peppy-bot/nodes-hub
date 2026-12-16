@@ -1957,17 +1957,23 @@ def test_a_gripper_goal_with_no_effort_cap_has_none_to_ignore():
 
 
 @pytest.mark.parametrize(
-    "bad, shown",
-    [(0.0, "0"), (-0.0, "-0"), (-1.0, "-1"), (math.nan, "NaN"), (math.inf, "inf")],
+    "bad, rule",
+    [
+        (0.0, "above 0, got 0"),
+        (-0.0, "above 0, got -0"),
+        (-1.0, "above 0, got -1"),
+        (math.nan, "a finite number, got NaN"),
+        (math.inf, "a finite number, got inf"),
+    ],
 )
-def test_a_gripper_effort_cap_that_is_no_cap_is_refused(bad, shown):
+def test_a_gripper_effort_cap_that_is_no_cap_is_refused(bad, rule):
     coordinator, layer = make_layer()
     coordinator.measured_gripper.set(0.5)
     with pytest.raises(Refusal) as raised:
         admit_gripper(layer, 0.2, bad)
     assert refusal_of(raised) == (
         FailureKind.REJECTED,
-        f"`max_effort` must be above 0, got {shown}: leave it out for the configured ceiling",
+        f"`max_effort` must be {rule}: leave it out for the configured ceiling",
     )
     assert coordinator.try_claim_gripper(), "a refused effort cap must not hold the slot"
 
@@ -2039,22 +2045,22 @@ async def test_a_settle_timeout_that_is_no_duration_is_refused(bad):
 
 
 @pytest.mark.parametrize(
-    "bad, shown",
+    "bad, rule",
     [
-        (0.0, "0"),
-        (-0.0, "-0"),
-        (-0.001, "-0.001"),
-        (-math.inf, "-inf"),
-        (math.nan, "NaN"),
-        (math.inf, "inf"),
+        (0.0, "above 0, got 0"),
+        (-0.0, "above 0, got -0"),
+        (-0.001, "above 0, got -0.001"),
+        (-math.inf, "a finite number, got -inf"),
+        (math.nan, "a finite number, got NaN"),
+        (math.inf, "a finite number, got inf"),
     ],
 )
-async def test_a_contact_gap_that_is_no_gap_is_refused(bad, shown):
+async def test_a_contact_gap_that_is_no_gap_is_refused(bad, rule):
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     refused = (
         FailureKind.REJECTED,
-        f"`contact_gap_m` must be above 0, got {shown}: leave it out for no contact check",
+        f"`contact_gap_m` must be {rule}: leave it out for no contact check",
     )
     with pytest.raises(Refusal) as raised:
         admit_pose(layer, (0.1, 0.0, 0.2), IDENTITY_QUAT, contact_gap_m=bad)

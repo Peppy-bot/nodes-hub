@@ -48,7 +48,12 @@ const TEST_PERIOD: Duration = Duration::from_millis(10);
 /// The refusal of a goal whose `contact_gap_m` is `gap_m`, no positive finite
 /// number.
 pub(crate) fn contact_gap_refusal(gap_m: f64) -> String {
-    format!("`contact_gap_m` must be above 0, got {gap_m}: leave it out for no contact check")
+    let rule = if gap_m.is_finite() {
+        "above 0"
+    } else {
+        "a finite number"
+    };
+    format!("`contact_gap_m` must be {rule}, got {gap_m}: leave it out for no contact check")
 }
 
 /// The arms, in place order: the arm [`robot::LIMBS`] names first, then the second.

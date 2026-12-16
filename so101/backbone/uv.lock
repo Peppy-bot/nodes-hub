@@ -208,12 +208,12 @@ wheels = [
 [[package]]
 name = "control-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#bf6a0c61d6d5639010f7a60a4f8a6ffa3739a03a" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py#61e7953b7be3be6f70583a14d976ad92de0c78c4" }
 
 [[package]]
 name = "control-core-py-testing"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py_testing#bf6a0c61d6d5639010f7a60a4f8a6ffa3739a03a" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=control_core_py_testing#61e7953b7be3be6f70583a14d976ad92de0c78c4" }
 dependencies = [
     { name = "control-core-py" },
 ]
@@ -454,7 +454,7 @@ wheels = [
 [[package]]
 name = "path-timing-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=path_timing_py#bf6a0c61d6d5639010f7a60a4f8a6ffa3739a03a" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=path_timing_py#61e7953b7be3be6f70583a14d976ad92de0c78c4" }
 
 [[package]]
 name = "peppygen"
@@ -706,12 +706,12 @@ wheels = [
 [[package]]
 name = "robot-description-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=robot_description_py#bf6a0c61d6d5639010f7a60a4f8a6ffa3739a03a" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=robot_description_py#61e7953b7be3be6f70583a14d976ad92de0c78c4" }
 
 [[package]]
 name = "so101"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=so101#bf6a0c61d6d5639010f7a60a4f8a6ffa3739a03a" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=so101#61e7953b7be3be6f70583a14d976ad92de0c78c4" }
 dependencies = [
     { name = "control-core-py" },
 ]
@@ -875,7 +875,7 @@ wheels = [
 [[package]]
 name = "workspace-core-py"
 version = "0.1.0"
-source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=workspace_core_py#bf6a0c61d6d5639010f7a60a4f8a6ffa3739a03a" }
+source = { git = "https://github.com/Peppy-bot/public-peppy-libs?subdirectory=workspace_core_py#61e7953b7be3be6f70583a14d976ad92de0c78c4" }
 
 [[package]]
 name = "zstandard"

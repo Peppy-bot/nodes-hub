@@ -263,7 +263,7 @@ async fn a_request_with_no_one_source_a_text_that_does_not_parse_or_an_empty_sta
             },
         ),
         (
-            "start_stage: is empty, a placeholder; leave it out to start at the first stage",
+            "start_stage: is empty: leave it out to start at the first stage",
             run::GoalRequestData {
                 start_stage: Some(String::new()),
                 ..home_request()
