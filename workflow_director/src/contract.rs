@@ -303,17 +303,15 @@ impl Field {
         }
     }
 
-    /// The part of `value` that this field takes: an object with the fields
-    /// of its format alone, at every depth, a list with the part of each of
-    /// its items, and any other value whole. A `$ref` gives a call this part
-    /// of the value it reads, which holds the fields the codec takes.
-    pub fn taken_part(&self, value: &Json) -> Json {
+    fn project(&self, value: &Json) -> Json {
         match (&self.kind, value) {
-            (FieldKind::Object(format), Json::Object(_)) => Json::Object(format.taken_part(value)),
+            (FieldKind::Object(format), Json::Object(record)) => {
+                Json::Object(format.project(record))
+            }
             (FieldKind::List(item), Json::Array(items)) => Json::Array(
                 items
                     .iter()
-                    .map(|item_value| item.taken_part(item_value))
+                    .map(|item_value| item.project(item_value))
                     .collect(),
             ),
             _ => value.clone(),
@@ -357,13 +355,14 @@ impl Format {
             .map(Json::Object)
     }
 
-    /// The fields of `record` that this format holds, each the part that its
-    /// field takes (see [`Field::taken_part`]). A field that `record` leaves
-    /// out stays out.
-    pub fn taken_part(&self, record: &Json) -> serde_json::Map<String, Json> {
+    pub fn project(&self, record: &serde_json::Map<String, Json>) -> serde_json::Map<String, Json> {
         self.0
             .iter()
-            .filter_map(|(name, field)| Some((name.clone(), field.taken_part(record.get(name)?))))
+            .filter_map(|(name, field)| {
+                record
+                    .get(name)
+                    .map(|value| (name.clone(), field.project(value)))
+            })
             .collect()
     }
 }
@@ -376,9 +375,8 @@ pub(crate) mod tests {
     /// The arm of the tests of the director, which its harness tests serve from the fleet too.
     pub(crate) const TEST_ARM: &str = include_str!("../tests/fixtures/test_arm.json5");
 
-    /// The arm of the tests, read.
     pub(crate) fn test_arm() -> ContractShape {
-        ContractShape::parse(TEST_ARM, &"a".repeat(64)).unwrap()
+        ContractShape::parse(TEST_ARM, crate::testing::ARM_PIN).unwrap()
     }
 
     #[test]
@@ -422,6 +420,33 @@ pub(crate) mod tests {
             grab.0["speed"]
                 .canonical(&serde_json::json!("fast"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_ref_projects_nested_objects_and_each_item_of_a_list() {
+        let arms = field_of(&serde_json::json!({
+            "$type": "array",
+            "$items": {
+                "arm_name": "string",
+                "waypoints": { "$type": "array", "$items": { "joint_positions": { "$type": "array", "$items": "f64" } } },
+                "expected_start_joint_positions": { "$type": "array", "$items": "f64", "$optional": true },
+            },
+        })).unwrap();
+        let planned = serde_json::json!([{
+            "arm_name": "left_arm",
+            "start_joint_positions": [0.0],
+            "waypoints": [
+                { "joint_positions": [0.1], "position": [0.4, 0.0, 0.2] },
+                { "joint_positions": [0.2], "position": [0.5, 0.0, 0.2] },
+            ],
+        }]);
+        assert_eq!(
+            arms.project(&planned),
+            serde_json::json!([{
+                "arm_name": "left_arm",
+                "waypoints": [{ "joint_positions": [0.1] }, { "joint_positions": [0.2] }],
+            }])
         );
     }
 

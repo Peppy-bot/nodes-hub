@@ -11,7 +11,6 @@ use serde_json::Value as Json;
 use workflow_documents::expression::{Expression, PathStep, RefPath, Type};
 
 use super::failure::{PRECONDITION_FAILED, REJECTED};
-use crate::contract::Field;
 use crate::frames::{BETWEEN_ROBOTS_IN_WORLD, FrameOfValues, Placed};
 use workflow_documents::run::{Attendance, RunConfig, Severity};
 use workflow_documents::work_cell::ParameterKind;
@@ -72,13 +71,7 @@ pub enum BoundArg {
     Literal(Json),
     Object(BTreeMap<String, BoundArg>),
     List(Vec<BoundArg>),
-    /// The value at `path`, read as the part of it that `field` takes (see
-    /// [`Field::taken_part`]): the field that the value goes to in a request,
-    /// or the enum of the key of a table.
-    Ref {
-        path: RefPath,
-        field: Field,
-    },
+    Ref(RefPath),
     /// The timestamp at the path, of the record whose values a request
     /// takes: a record that leaves it out, as a report does for values that
     /// hold at every time, leaves it out of the object that holds the
@@ -86,7 +79,7 @@ pub enum BoundArg {
     Timestamp(RefPath),
     /// The frame of the record whose values a request in one frame takes.
     Frame(FrameOfValues),
-    /// The records that name their frame which a `$ref` gives a field.
+    /// Records selected by a `$ref`, with the fields of their target.
     Placed(Placed),
     /// The row that the key selects, each row in the canonical form of the
     /// field it goes to.
@@ -103,9 +96,7 @@ impl BoundArg {
             BoundArg::Literal(_) => BTreeSet::new(),
             BoundArg::Object(fields) => fields.values().flat_map(BoundArg::roots).collect(),
             BoundArg::List(items) => items.iter().flat_map(BoundArg::roots).collect(),
-            BoundArg::Ref { path, .. } | BoundArg::Timestamp(path) => {
-                BTreeSet::from([path.root.clone()])
-            }
+            BoundArg::Ref(path) | BoundArg::Timestamp(path) => BTreeSet::from([path.root.clone()]),
             BoundArg::Frame(frame) => BTreeSet::from([frame.frame.root.clone()]),
             BoundArg::Placed(placed) => placed.roots(),
             BoundArg::Table { key, .. } => key.roots(),
@@ -317,7 +308,7 @@ impl Unsendable {
 }
 
 /// The value at `path` in `scope`.
-pub fn read_path(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Json, NoValue> {
+pub fn read_path<'a>(scope: &'a BTreeMap<Name, Json>, path: &RefPath) -> Result<&'a Json, NoValue> {
     let missing = || NoValue {
         path: path.to_string(),
     };
@@ -329,7 +320,7 @@ pub fn read_path(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Json, N
         }
         .ok_or_else(missing)?;
     }
-    Ok(value.clone())
+    Ok(value)
 }
 
 /// The field at `path` in `scope`, of the record that its last step leaves:
@@ -337,7 +328,7 @@ pub fn read_path(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Json, N
 /// no field is read whole.
 pub fn read_field(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Option<Json>, NoValue> {
     let Some((PathStep::Field(field), record_steps)) = path.steps.split_last() else {
-        return read_path(scope, path).map(Some);
+        return read_path(scope, path).cloned().map(Some);
     };
     let record = RefPath {
         root: path.root.clone(),
@@ -350,20 +341,13 @@ pub fn read_field(scope: &BTreeMap<Name, Json>, path: &RefPath) -> Result<Option
 fn resolve(arg: &BoundArg, scope: &BTreeMap<Name, Json>) -> Result<Json, Unsendable> {
     match arg {
         BoundArg::Literal(value) => Ok(value.clone()),
-        BoundArg::Object(fields) => {
-            let resolved = fields
-                .iter()
-                .map(|(key, arg)| Ok(resolve_field(arg, scope)?.map(|value| (key.clone(), value))))
-                .collect::<Result<Vec<_>, Unsendable>>()?;
-            Ok(Json::Object(resolved.into_iter().flatten().collect()))
-        }
+        BoundArg::Object(fields) => request(fields, scope),
         BoundArg::List(items) => items
             .iter()
             .map(|arg| resolve(arg, scope))
             .collect::<Result<Vec<_>, _>>()
             .map(Json::Array),
-        BoundArg::Ref { path, field } => Ok(field.taken_part(&read_path(scope, path)?)),
-        BoundArg::Timestamp(path) => Ok(read_path(scope, path)?),
+        BoundArg::Ref(path) | BoundArg::Timestamp(path) => Ok(read_path(scope, path)?.clone()),
         BoundArg::Frame(frame) => frame.resolve(scope),
         BoundArg::Placed(placed) => placed.resolve(scope),
         BoundArg::Table { rows, key } => {
@@ -394,288 +378,9 @@ pub fn request(
     args: &BTreeMap<String, BoundArg>,
     scope: &BTreeMap<Name, Json>,
 ) -> Result<Json, Unsendable> {
-    resolve(&BoundArg::Object(args.clone()), scope)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::contract::{ContractShape, FieldKind, Format};
-    use serde_json::json;
-
-    /// The limbs of an arm as limb_state:v1 gives them, limb_motion:v1 moves
-    /// them and a planner plans their paths, and a grab that takes a target
-    /// that names its frame.
-    const LIMBS: &str = r#"{
-        peppy_schema: "contract/v1",
-        manifest: { name: "limbs", tag: "v1", description: ["The limbs of an arm, for the tests of the requests."] },
-        interfaces: {
-            topics: [{
-                name: "limb_states",
-                description: "The measured state of every limb, as limb_states of limb_state gives it.",
-                qos_profile: "sensor_data",
-                message_format: {
-                    frame: "string",
-                    timestamp: "time",
-                    arm_names: { $type: "array", $items: "string" },
-                    joints_per_arm: { $type: "array", $items: "u32" },
-                    joint_positions: { $type: "array", $items: "f64" },
-                    grasp_points: {
-                        $type: "array",
-                        $items: { $type: "object", position: { $type: "array", $items: "f64", $length: 3 }, orientation: { $type: "array", $items: "f64", $length: 4 } },
-                    },
-                    gripper_names: { $type: "array", $items: "string" },
-                    gripper_openings: { $type: "array", $items: "f64" },
-                },
-            }],
-            services: [
-                {
-                    name: "plan_joint_path",
-                    description: "A path of each arm through joint waypoints, each with the pose of its grasp point.",
-                    request_message_format: { arm_name: "string" },
-                    response_message_format: {
-                        arms: {
-                            $type: "array",
-                            $items: {
-                                $type: "object",
-                                arm_name: "string",
-                                waypoints: {
-                                    $type: "array",
-                                    $items: {
-                                        $type: "object",
-                                        joint_positions: { $type: "array", $items: "f64" },
-                                        position: { $type: "array", $items: "f64", $length: 3 },
-                                        orientation: { $type: "array", $items: "f64", $length: 4 },
-                                    },
-                                },
-                            },
-                        },
-                    },
-                },
-                {
-                    name: "settle",
-                    description: "Settle the arm within limits, and report the limits it held with a note.",
-                    request_message_format: {
-                        limits: { $type: "object", timeout_s: "f64", tolerances: { $type: "object", position_m: "f64" } },
-                    },
-                    response_message_format: {
-                        report: {
-                            $type: "object",
-                            timeout_s: "f64",
-                            note: "string",
-                            tolerances: { $type: "object", position_m: "f64", orientation_rad: "f64" },
-                        },
-                    },
-                },
-            ],
-            actions: [
-                {
-                    name: "execute_joint_path",
-                    description: "Move arms through joint waypoints, as execute_joint_path of limb_motion takes them.",
-                    goal_service: { request_message_format: {
-                        arms: {
-                            $type: "array",
-                            $items: {
-                                $type: "object",
-                                arm_name: "string",
-                                waypoints: { $type: "array", $items: { $type: "object", joint_positions: { $type: "array", $items: "f64" } } },
-                            },
-                        },
-                    } },
-                },
-                {
-                    name: "grab",
-                    description: "Grab at a target that names its frame.",
-                    goal_service: { request_message_format: {
-                        target: {
-                            $type: "object",
-                            frame: { $type: "string", $optional: true },
-                            timestamp: { $type: "time", $optional: true },
-                            position: { $type: "array", $items: "f64", $length: 3 },
-                        },
-                    } },
-                },
-            ],
-        },
-    }"#;
-
-    fn limbs() -> ContractShape {
-        ContractShape::parse(LIMBS, &"b".repeat(64)).unwrap()
-    }
-
-    fn path(text: &str) -> RefPath {
-        RefPath::parse(text).unwrap()
-    }
-
-    fn scope(entries: &[(&str, Json)]) -> BTreeMap<Name, Json> {
-        entries
-            .iter()
-            .map(|(name, value)| (Name::parse(name).unwrap(), value.clone()))
-            .collect()
-    }
-
-    /// The item field of the list field `field`.
-    fn item(field: &Field) -> &Field {
-        match &field.kind {
-            FieldKind::List(item) => item,
-            other => panic!("{other:?} is no list"),
-        }
-    }
-
-    /// The fields of the object field `field`.
-    fn fields(field: &Field) -> &Format {
-        match &field.kind {
-            FieldKind::Object(format) => format,
-            other => panic!("{other:?} is no object"),
-        }
-    }
-
-    /// The `arms` field of the goal of execute_joint_path.
-    fn arms_goal(shape: &ContractShape) -> &Field {
-        &shape.members["execute_joint_path"].input.0["arms"]
-    }
-
-    /// The `waypoints` field of an arm of the goal of execute_joint_path.
-    fn waypoints_goal(shape: &ContractShape) -> &Field {
-        &fields(item(arms_goal(shape))).0["waypoints"]
-    }
-
-    /// A limb_states message whole goes to a waypoint of execute_joint_path
-    /// as the waypoint's joint positions alone, without the frame, the
-    /// timestamp, the names, the grasp points and the gripper openings that
-    /// the message holds beside them.
-    #[test]
-    fn a_ref_to_a_limb_states_message_gives_a_waypoint_its_joint_positions_alone() {
-        let shape = limbs();
-        let measured = json!({
-            "frame": "base_link",
-            "timestamp": "2026-11-18T12:00:00Z",
-            "arm_names": ["left_arm"],
-            "joints_per_arm": [3],
-            "joint_positions": [0.1, -0.2, 0.3],
-            "grasp_points": [{ "position": [0.4, 0.0, 0.2], "orientation": [0.0, 0.0, 0.0, 1.0] }],
-            "gripper_names": ["left_gripper"],
-            "gripper_openings": [0.5],
-        });
-        let arm = BoundArg::Object(BTreeMap::from([
-            ("arm_name".to_owned(), BoundArg::Literal(json!("left_arm"))),
-            (
-                "waypoints".to_owned(),
-                BoundArg::List(vec![BoundArg::Ref {
-                    path: path("limbs"),
-                    field: item(waypoints_goal(&shape)).clone(),
-                }]),
-            ),
-        ]));
-        let args = BTreeMap::from([("arms".to_owned(), BoundArg::List(vec![arm]))]);
-        assert_eq!(
-            request(&args, &scope(&[("limbs", measured)])),
-            Ok(json!({
-                "arms": [{ "arm_name": "left_arm", "waypoints": [{ "joint_positions": [0.1, -0.2, 0.3] }] }],
-            }))
-        );
-    }
-
-    /// A nested object goes with the fields its field takes at every depth:
-    /// the note of the report and the orientation tolerance inside it stay
-    /// out of the limits.
-    #[test]
-    fn a_ref_to_a_nested_object_gives_the_fields_its_field_takes_at_every_depth() {
-        let shape = limbs();
-        let settled = json!({
-            "report": {
-                "timeout_s": 2.0,
-                "note": "held within its limits",
-                "tolerances": { "position_m": 0.01, "orientation_rad": 0.05 },
-            },
-        });
-        let args = BTreeMap::from([(
-            "limits".to_owned(),
-            BoundArg::Ref {
-                path: path("settled.report"),
-                field: shape.members["settle"].input.0["limits"].clone(),
-            },
-        )]);
-        assert_eq!(
-            request(&args, &scope(&[("settled", settled)])),
-            Ok(json!({ "limits": { "timeout_s": 2.0, "tolerances": { "position_m": 0.01 } } }))
-        );
-    }
-
-    /// A list of objects goes with each item's fields that its field takes:
-    /// the waypoints of a plan go to execute_joint_path without the pose of
-    /// the grasp point of each, by a `$ref` to the waypoints of one arm and
-    /// by a `$ref` to the arms whole.
-    #[test]
-    fn a_ref_to_a_list_of_objects_gives_each_item_the_fields_its_field_takes() {
-        let shape = limbs();
-        let planned = json!({
-            "arms": [{
-                "arm_name": "left_arm",
-                "waypoints": [
-                    { "joint_positions": [0.0, 0.1], "position": [0.4, 0.0, 0.2], "orientation": [0.0, 0.0, 0.0, 1.0] },
-                    { "joint_positions": [0.2, 0.3], "position": [0.5, 0.0, 0.2], "orientation": [0.0, 0.0, 0.0, 1.0] },
-                ],
-            }],
-        });
-        let joint_waypoints =
-            json!([{ "joint_positions": [0.0, 0.1] }, { "joint_positions": [0.2, 0.3] }]);
-        let one_arm = BoundArg::Object(BTreeMap::from([
-            ("arm_name".to_owned(), BoundArg::Literal(json!("left_arm"))),
-            (
-                "waypoints".to_owned(),
-                BoundArg::Ref {
-                    path: path("planned.arms[0].waypoints"),
-                    field: waypoints_goal(&shape).clone(),
-                },
-            ),
-        ]));
-        let by_arm = BTreeMap::from([("arms".to_owned(), BoundArg::List(vec![one_arm]))]);
-        let in_scope = scope(&[("planned", planned)]);
-        let expected =
-            json!({ "arms": [{ "arm_name": "left_arm", "waypoints": joint_waypoints }] });
-        assert_eq!(request(&by_arm, &in_scope), Ok(expected.clone()));
-
-        let whole = BTreeMap::from([(
-            "arms".to_owned(),
-            BoundArg::Ref {
-                path: path("planned.arms"),
-                field: arms_goal(&shape).clone(),
-            },
-        )]);
-        assert_eq!(request(&whole, &in_scope), Ok(expected));
-    }
-
-    /// A record that names its frame goes to a target that names one with
-    /// the fields of the target, its own frame and timestamp among them, and
-    /// without a field the target does not take.
-    #[test]
-    fn a_ref_to_a_record_that_names_its_frame_gives_the_fields_of_its_target() {
-        let shape = limbs();
-        let target = fields(&shape.members["grab"].input.0["target"]).clone();
-        let seen = json!({
-            "item_point": {
-                "frame": "base_link",
-                "timestamp": "2026-11-18T12:00:01Z",
-                "position": [0.3, 0.0, 0.1],
-                "confidence": 0.9,
-            },
-        });
-        let args = BTreeMap::from([(
-            "target".to_owned(),
-            BoundArg::Placed(Placed {
-                value: path("seen.item_point"),
-                each: false,
-                stamp: None,
-                target,
-                crossing: None,
-            }),
-        )]);
-        assert_eq!(
-            request(&args, &scope(&[("seen", seen)])),
-            Ok(json!({
-                "target": { "frame": "base_link", "timestamp": "2026-11-18T12:00:01Z", "position": [0.3, 0.0, 0.1] },
-            }))
-        );
-    }
+    let resolved = args
+        .iter()
+        .map(|(key, arg)| Ok(resolve_field(arg, scope)?.map(|value| (key.clone(), value))))
+        .collect::<Result<Vec<_>, Unsendable>>()?;
+    Ok(Json::Object(resolved.into_iter().flatten().collect()))
 }

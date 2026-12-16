@@ -1403,7 +1403,7 @@ impl<'a, H: Host> Lane<'a, H> {
                 Err(failure) => return Ok(Err(failure)),
             };
         }
-        Ok(match read_path(&all, &path) {
+        Ok(match read_path(&all, &path).cloned() {
             Ok(Json::Array(items)) => Ok(items),
             _ => Err(no_list()),
         })

@@ -191,6 +191,13 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    pub fn for_target(self, target: &Format) -> Stamp {
+        Stamp {
+            frame: self.frame,
+            timestamp: self.timestamp.filter(|_| target.0.contains_key(TIMESTAMP)),
+        }
+    }
+
     /// The frame and the timestamp of `record` at `path`, which names its
     /// own.
     pub fn of_record(path: &RefPath, record: &Format) -> Stamp {
@@ -365,22 +372,18 @@ impl FrameOfValues {
         if let Some(crossing) = &self.crossing {
             crossing.admit(&self.values, frame.as_str().unwrap_or_default())?;
         }
-        Ok(frame)
+        Ok(frame.clone())
     }
 }
 
-/// The records that name their frame which a `$ref` gives a field: the
-/// record at `value`, or each record of the list there (`each`), with the
-/// frame and the timestamp of `stamp` for a plain value, and the part of it
-/// that the target takes alone (see [`Format::taken_part`]). A record that
-/// leaves its timestamp out, or holds none, for values that hold at every
-/// time, goes with none, which a request reads as the latest time.
+/// The record at `value` or each record of its list, restricted to the fields
+/// of `target`. A plain point, pose or twist takes its frame and time from
+/// the enclosing record through `stamp`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub value: RefPath,
     pub each: bool,
     pub stamp: Option<Stamp>,
-    /// The format of the record that the field takes.
     pub target: Format,
     /// The roles the records pass between, when the role that gives them is
     /// not the role of the call: each then names world.
@@ -388,6 +391,16 @@ pub struct Placed {
 }
 
 impl Placed {
+    pub fn new(value: &RefPath, target: &Format, each: bool) -> Self {
+        Self {
+            value: value.clone(),
+            each,
+            stamp: None,
+            target: target.clone(),
+            crossing: None,
+        }
+    }
+
     /// The root of each path that the records read.
     pub fn roots(&self) -> BTreeSet<Name> {
         let stamp = self
@@ -409,13 +422,13 @@ impl Placed {
                     Some(timestamp) => read_field(scope, timestamp)?,
                     None => None,
                 };
-                Some((read_path(scope, &stamp.frame)?, timestamp))
+                Some((read_path(scope, &stamp.frame)?.clone(), timestamp))
             }
             None => None,
         };
         let placed = |record: &Json| self.record(record, stamp.as_ref());
         if !self.each {
-            return placed(&value);
+            return placed(value);
         }
         value
             .as_array()
@@ -431,7 +444,10 @@ impl Placed {
         record: &Json,
         stamp: Option<&(Json, Option<Json>)>,
     ) -> Result<Json, Unsendable> {
-        let mut placed = self.target.taken_part(record);
+        let record = record
+            .as_object()
+            .ok_or_else(|| Unsendable::no_value(&self.value))?;
+        let mut placed = self.target.project(record);
         if let Some((frame, timestamp)) = stamp {
             placed.insert(FRAME.to_owned(), frame.clone());
             if let Some(timestamp) = timestamp {
@@ -465,31 +481,19 @@ mod tests {
         test_arm().members[member].output.clone()
     }
 
-    /// The format of a member's input in the arm of the tests.
-    fn input(member: &str) -> Format {
-        test_arm().members[member].input.clone()
-    }
-
-    /// The pose that grab takes as its target: a frame, a timestamp, a
-    /// position and an orientation.
     fn pose() -> Format {
-        object(&input("grab"), "target")
+        object(&test_arm().members["grab"].input, "target")
     }
 
-    /// The point that check_reach takes: a frame, a timestamp and a position.
     fn point() -> Format {
-        object(&input("check_reach"), "points")
+        object(&test_arm().members["check_reach"].input, "points")
     }
 
     fn object(format: &Format, field: &str) -> Format {
-        match &format.0[field].kind {
-            FieldKind::Object(record) => record.clone(),
-            FieldKind::List(item) => match &item.kind {
-                FieldKind::Object(record) => record.clone(),
-                other => panic!("{other:?}"),
-            },
-            other => panic!("{other:?}"),
-        }
+        records_of(&format.0[field])
+            .expect("a field of records")
+            .0
+            .clone()
     }
 
     /// A stamped value names its own frame and time, or its frame alone where

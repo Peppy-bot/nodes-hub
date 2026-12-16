@@ -13,12 +13,12 @@ use workflow_documents::{Name, RobotName};
 use super::{RunChoices, check, plan};
 use crate::contract::tests::{TEST_ARM, test_arm};
 use crate::contract::{ContractShape, Format};
-use crate::engine::plan::{BoundArg, BoundCall, CallSite, Plan, Watch};
+use crate::engine::plan::{BoundArg, BoundCall, CallSite, Plan, Watch, request};
 use crate::fleet::{Instance, Robot, RobotContract, Snapshot};
 use crate::frames::{Crossing, FrameOfValues, Placed, Stamp};
 use crate::testing::{
-    ARM_PIN, LINKS, allowed, name, one_arm, plan_starting_at, rest, robot, robot_name,
-    robot_with_a_reset, snapshot, stage, with_beta, workflow,
+    ARM_PIN, FOUND_AT, LINKS, allowed, found, name, one_arm, plan_on, plan_starting_at, rest,
+    robot, robot_name, robot_with_a_reset, snapshot, stage, with_beta, workflow,
 };
 
 fn grab_tree(item_id: Json) -> Json {
@@ -325,10 +325,7 @@ fn a_location_table_gives_a_marked_field_the_location_its_key_selects() {
             rows: [("block", "bin"), ("cup", "shelf"), ("unknown", "bin")]
                 .map(|(key, location)| (key.to_owned(), json!(location)))
                 .into(),
-            key: Box::new(BoundArg::Ref {
-                path: path("seen.kind"),
-                field: test_arm().members["find"].output.0["kind"].clone(),
-            }),
+            key: Box::new(BoundArg::Ref(path("seen.kind"))),
         }
     );
     assert_eq!(planned.locations.len(), 1);
@@ -499,6 +496,19 @@ fn a_request_in_one_frame_takes_a_point_of_another_role_with_the_roles_it_passes
     );
 }
 
+#[test]
+fn a_ref_to_an_observation_sends_only_the_fields_of_the_request() {
+    let follow = json!({ "id": "follow", "timeout_s": 5, "call": {
+        "member": "eyes.follow", "args": { "found": { "$ref": "target" } },
+    } });
+    let plan = planned_on_alpha(&one_arm("alpha", follow, json!([])));
+    let args = &call_of(&plan, "alpha", "follow").args;
+    let result = found();
+    let expected = json!({ "found": { "item_point": result["item_point"] } });
+    let scope = BTreeMap::from([(name("target"), result)]);
+    assert_eq!(request(args, &scope), Ok(expected));
+}
+
 /// A `$ref` of `beta` to a record of `alpha` that holds a point is refused, saying to give the record field by
 /// field; given so, its point goes with the roles it passes between.
 #[test]
@@ -636,8 +646,6 @@ fn path(text: &str) -> workflow_documents::expression::RefPath {
     workflow_documents::expression::RefPath::parse(text).unwrap()
 }
 
-/// The record that the field `field` of the request or the goal of `member` of the arm of the tests takes, or that
-/// each item of its list takes.
 fn arm_record(member: &str, field: &str) -> Format {
     let shape = test_arm();
     let (record, _) = crate::frames::records_of(&shape.members[member].input.0[field])
@@ -686,6 +694,46 @@ fn a_request_in_one_frame_takes_the_frame_and_the_time_of_the_record_of_its_valu
     assert_eq!(
         errors(&by_item, &fleet, Some(&alpha())),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_ref_inherits_the_timestamp_only_when_the_target_declares_it() {
+    let timeless = TEST_ARM.replace(r#"timestamp: { $type: "time", $optional: true },"#, "");
+    assert_ne!(timeless, TEST_ARM);
+    let mut fleet = snapshot(vec![robot("alpha")]);
+    fleet.contracts.insert(
+        ARM_PIN.to_owned(),
+        Arc::new(ContractShape::parse(&timeless, ARM_PIN).unwrap()),
+    );
+    let check = |member: &str| {
+        json!({ "id": member, "timeout_s": 5, "call": {
+            "member": format!("arm.{member}"), "args": { "points": { "$ref": "scanned.points" } },
+        } })
+    };
+    let tree = json!({ "id": "check", "sequence": [
+        { "id": "scan", "timeout_s": 5, "call": { "member": "eyes.scan", "args": { "description": "blocks" }, "as": "scanned" } },
+        check("check_positions"),
+        check("check_reach"),
+    ] });
+    let plan = plan_on(
+        &one_arm("alpha", tree, json!([])),
+        Attendance::Attended,
+        &fleet,
+    );
+    let position = [0.3, 0.0, 0.1];
+    let scanned = json!({
+        "frame": LINKS[0], "timestamp": FOUND_AT, "item_ids": ["b1"], "points": [{ "position": position }],
+    });
+    let scope = BTreeMap::from([(name("scanned"), scanned)]);
+    let sent = |member| request(&call_of(&plan, "alpha", member).args, &scope);
+    assert_eq!(
+        sent("check_positions"),
+        Ok(json!({ "frame": LINKS[0], "points": [{ "position": position }] }))
+    );
+    assert_eq!(
+        sent("check_reach"),
+        Ok(json!({ "points": [{ "frame": LINKS[0], "position": position }] }))
     );
 }
 
