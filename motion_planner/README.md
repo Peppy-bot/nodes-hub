@@ -121,27 +121,26 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   where the node holds it (a frame whose objects the tree cannot place then is skipped).
   Each vertex of each mesh moves out along its normal by `padding_offset_m` plus
   `padding_scale` times 0.125 / (525 * 0.075) times the square of its depth (m), so a
-  box's faces move out by that over the square root of 3. The triangles that face the
-  camera are drawn along the camera's axis from the near plane, `padding_offset_m` short
-  of the least depth its depth stream reports, the `min_depth_m` of the geometry's
-  `get_depth_intrinsics`, and 1 cm from the lens at the nearest, to the far plane, the
-  most, its `max_depth_m`. Each mesh is also drawn as it stands, unpadded, its part
-  nearer than the near plane on the plane, so a point at a pixel that a part of the
-  robot or an object nearer than the plane covers marks no voxel occupied, whatever depth
-  the camera gives it. Each pixel keeps the nearest depth drawn at it: a convex mesh that
-  holds the camera shows it no face in either drawing.
-- Each point of the frame is labeled by its depth along the camera's axis, taken at the
-  far plane past it, against the depth drawn at its pixel, a pixel where no mesh is drawn
-  standing at the far plane:
-  - No deeper than the near plane: the point marks and clears nothing.
-  - In front of the drawn depth and short of the far plane: the point marks its voxel
-    occupied, and its ray clears the space before it. Past `max_range_m`, it clears its
-    ray up to that range and marks nothing.
-  - More than `shadow_threshold_m` behind the drawn depth: the point lies in the shadow
-    of the robot or an object, and marks and clears nothing.
-  - Else, at or past the far plane, or where a mesh is drawn: the robot or an object
-    seen, cut out. Its voxel takes the lowest log-odds and reads free, though another
-    point of the same frame ends in it, and its ray clears the space before it.
+  box's faces move out by that over the square root of 3. The filter draws each mesh
+  both padded and unpadded, using the triangles that face the camera. A convex mesh
+  that holds the camera shows it no face. The near plane is `min_depth_m` minus
+  `padding_offset_m`, at least 1 cm from the lens. Both drawings project faces from
+  1% of that distance to the far plane, `max_depth_m`, and hold depths closer than
+  the near plane at that plane.
+- Each pixel keeps padding close to the lens separate. A padded face counts as close
+  where its depth before clamping is strictly below the near plane plus the smaller
+  of `padding_offset_m` and `shadow_threshold_m`. Its cutout extends from its clamped
+  depth through `shadow_threshold_m` behind it. These intervals overlap, so the filter
+  keeps their combined span. The nearest other face, including any unpadded face,
+  sets the depth that casts a shadow. With no such face that depth is the far plane.
+- The filter caps each reading at the far plane and applies these rules in order.
+  - A reading at or short of the near plane, or more than `shadow_threshold_m` behind
+    the face that casts a shadow, marks and clears nothing.
+  - A reading in the close padding's span, on or behind that face, or at the far
+    plane is cut out. Its voxel takes the lowest log-odds and reads free even if
+    another reading of the same frame hits it. Its ray clears the space before it.
+  - Any other reading marks its voxel occupied and its ray clears the space before
+    it. Past `max_range_m`, a ray clears up to that range and marks nothing.
 - Adding, moving or attaching an object clears every voxel it intersects where it then
   stands: a call of `apply_collision_objects` clears where it leaves each object it adds
   or moves, and nothing for one it then removes.
@@ -201,13 +200,13 @@ step here:
 | Step | MoveIt | Here |
 |---|---|---|
 | Padding | Each vertex moves along its normal, weighted by the angles of its triangles, by `padding_offset` plus `padding_scale` times 0.125 / (525 * 0.075) times its depth squared (`mesh_filter/src/stereo_camera_model.cpp`, lines 51, 111 and 122-124; `mesh_filter/src/mesh_filter_base.cpp`, lines 326-328; geometric_shapes `src/shapes.cpp`, lines 511-559). A shape is drawn as its mesh, a box of 8 corners (`depth_image_octomap_updater/src/depth_image_octomap_updater.cpp`, lines 205-217; geometric_shapes `src/mesh_operations.cpp`, lines 393-438). | The same; `padding_offset_m`, `padding_scale`. |
-| Drawing | The triangles that face the camera, between the near and the far clipping plane, the nearest at each pixel (`mesh_filter_base.cpp`, lines 314-337; `depth_image_octomap_updater.cpp`, line 145): each triangle clipped at the near plane (`mesh_filter/src/gl_renderer.cpp`, line 121), the faces that face away from the camera culled (`mesh_filter_base.cpp`, lines 320-321). | The padded triangles the same, from `padding_offset_m` short of the camera's `min_depth_m`, 1 cm from the lens at the nearest, to its `max_depth_m`. Each mesh is also drawn as it stands, unpadded, its part nearer than the near plane on the plane, and each pixel keeps the nearer depth of the two drawings. |
+| Drawing | The triangles that face the camera, between the near and the far clipping plane, the nearest at each pixel (`mesh_filter_base.cpp`, lines 314-337; `depth_image_octomap_updater.cpp`, line 145): each triangle clipped at the near plane (`mesh_filter/src/gl_renderer.cpp`, line 121), the faces that face away from the camera culled (`mesh_filter_base.cpp`, lines 320-321). | Both drawings use the faces toward the camera, with the parts closer than the near plane drawn on that plane. Padded depths strictly below `near + min(padding_offset_m, shadow_threshold_m)` before clamping form a separate span at each pixel. |
 | Pixel | The filter labels each pixel of the depth image in place: the drawing is sampled at the pixel's center, half a pixel past its index along each axis, where the frustum's edges put it (`mesh_filter/src/gl_renderer.cpp`, lines 112-127), and the pixel's point stands on the ray of its index (`depth_image_octomap_updater.cpp`, lines 446-450). | Each point is projected through the lens and takes the nearest pixel, the one it was read from; the drawing is sampled there as MoveIt samples it. |
-| Near | The near plane, the updater's `near_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 100), "The minimum distance before lack of visibility" (MoveIt's perception tutorial, https://moveit.picknik.ai/main/doc/examples/perception_pipeline/perception_pipeline_tutorial.html). A depth no deeper than it: `NEAR_CLIP`, skipped (`stereo_camera_model.cpp`, lines 159-163; `mesh_filter_base.cpp`, lines 362-380; `mesh_filter/include/moveit/mesh_filter/mesh_filter_base.hpp`, line 76). | The near plane lies `padding_offset_m` short of the least depth the camera's depth stream reports, camera_geometry:v1's `min_depth_m`, so the robot padded where the camera first reads it is drawn whole, and 1 cm from the lens at the nearest. A depth no deeper than it marks and clears nothing. |
-| In front | In front of the drawn depth, short of the far plane: `BACKGROUND`, an occupied cell (`stereo_camera_model.cpp`, lines 168-170; `mesh_filter_base.hpp`, line 74; `depth_image_octomap_updater.cpp`, lines 551-558). | Marks its voxel; its ray clears. |
-| Shadow | More than `shadow_threshold` behind the drawn depth: `SHADOW`, skipped (`stereo_camera_model.cpp`, lines 171-173; `mesh_filter_base.hpp`, line 75). | Marks and clears nothing; `shadow_threshold_m`. |
+| Near | The near plane, the updater's `near_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 100), "The minimum distance before lack of visibility" (MoveIt's perception tutorial, https://moveit.picknik.ai/main/doc/examples/perception_pipeline/perception_pipeline_tutorial.html). A depth no deeper than it: `NEAR_CLIP`, skipped (`stereo_camera_model.cpp`, lines 159-163; `mesh_filter_base.cpp`, lines 362-380; `mesh_filter/include/moveit/mesh_filter/mesh_filter_base.hpp`, line 76). | The near plane lies `padding_offset_m` short of the least depth the camera's depth stream reports, camera_geometry:v1's `min_depth_m`, at least 1 cm from the lens. A depth no deeper than it marks and clears nothing. |
+| In front | In front of the drawn depth, short of the far plane: `BACKGROUND`, an occupied cell (`stereo_camera_model.cpp`, lines 168-170; `mesh_filter_base.hpp`, line 74; `depth_image_octomap_updater.cpp`, lines 551-558). | In front of the nearest face that casts a shadow and outside the close padding's span, it marks its voxel and clears its ray. |
+| Shadow | More than `shadow_threshold` behind the drawn depth: `SHADOW`, skipped (`stereo_camera_model.cpp`, lines 171-173; `mesh_filter_base.hpp`, line 75). | Only the nearest face outside the close padding casts a shadow. A reading more than `shadow_threshold_m` behind that face marks and clears nothing. |
 | Far | The far plane, the updater's `far_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 101), "The maximum distance before lack of visibility" (the same tutorial). At or past it, the depth taken at it (`mesh_filter_base.cpp`, lines 362-380): `FAR_CLIP`, a model cell (`stereo_camera_model.cpp`, lines 174-176; `mesh_filter_base.hpp`, line 77). | The far plane is the most depth the camera's depth stream reports, camera_geometry:v1's `max_depth_m`. At or past it: cut out. |
-| Seen | Else the label of the mesh drawn at the pixel, a model cell (`stereo_camera_model.cpp`, lines 177-179; `depth_image_octomap_updater.cpp`, lines 561-569). | Cut out. |
+| Seen | Else the label of the mesh drawn at the pixel, a model cell (`stereo_camera_model.cpp`, lines 177-179; `depth_image_octomap_updater.cpp`, lines 561-569). | Cut out, including readings in the close padding's span outside any shadow. |
 | Model cells | Kept out of the occupied cells, set to the lowest log-odds, and their rays cleared (`depth_image_octomap_updater.cpp`, lines 613-615; `lazy_free_space_updater/src/lazy_free_space_updater.cpp`, lines 152-161 and 186-188). | The same. |
 | Values | Near 0.3 m, far 5.0 m, shadow 0.04 m, padding scale 0.0 and offset 0.02 m by default (`depth_image_octomap_updater.cpp`, lines 68-72); the near plane above 0 and nearer than the far one (`mesh_filter/src/sensor_model.cpp`, lines 59-68). | The launchers give MoveIt's padding scale. OpenArm v2's padding offset is 0.06 m, since the arm's external cables read up to 7 cm off its collision model; launchers-hub's `openarm/README.md` says how to route them. SO-101's is 0. The arm's own surface lies up to the padding offset behind its padded drawing, so each launcher's shadow threshold is its padding offset plus MoveIt's 0.04 m: OpenArm v2's 0.1 m, SO-101's 0.04 m. MoveIt's perception tutorial pairs the depth image updater with a shadow threshold of 0.2 m (moveit2_tutorials 2cdf9511, `doc/examples/perception_pipeline/config/sensors_3d.yaml`, line 19). A camera whose `min_depth_m` lies below 0 or at or past its `max_depth_m`, or whose `max_depth_m` lies at or short of the near plane, is described again a second later, and a refused plan or check names its values. |
 
@@ -587,24 +586,27 @@ sampling, which departs too, is in "The robot".
 - The near clipping plane: MoveIt's depth image updater takes it as one parameter,
   `near_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 100), set in
   practice shorter than the camera's minimum range. Here it is the camera's
-  `min_depth_m` less `padding_offset_m`, so the robot padded where the camera first reads
-  it is drawn whole at any padding, and 1 cm at the nearest: a camera that reads from
-  within `padding_offset_m` plus 1 cm of its lens, as a RealSense, whose `min_depth_m` is
-  one depth step, 1 mm, draws from 1 cm, and its points nearer than that mark and clear
-  nothing.
+  `min_depth_m` less `padding_offset_m`, at least 1 cm from the lens. On a RealSense
+  whose `min_depth_m` is one depth step of 1 mm, the near plane lies at 1 cm and
+  readings at that distance or closer mark and clear nothing.
 - A part of the robot or an object nearer than the near plane: MoveIt clips each
   triangle at the near plane (`mesh_filter/src/gl_renderer.cpp`, line 121) and culls the
   faces that face away from the camera (`mesh_filter/src/mesh_filter_base.cpp`, lines
   320-321), so a pixel that only such a part covers holds no mesh, and a reading there
   past the near plane is `BACKGROUND`, an occupied cell
-  (`mesh_filter/src/stereo_camera_model.cpp`, line 168). Here each mesh is also drawn as
-  it stands, unpadded, its part nearer than the near plane on the plane, and each pixel
-  keeps the nearer depth of the two drawings: a reading at a pixel such a part covers
-  marks no voxel occupied, whatever depth the camera gives it. On the physical OpenArm
-  v2, after a drop, the right forearm stood 13 to 19 cm from the chest ZED, nearer than
-  the near plane, and the camera read it at 0.200 to 0.202 m. Drawn as MoveIt draws it,
+  (`mesh_filter/src/stereo_camera_model.cpp`, line 168). Here the filter draws both
+  the padded and the unpadded mesh on the near plane where they come closer.
+  An unpadded face there covers the pixel at every depth the camera reads.
+  On the physical OpenArm v2 after a drop, the right forearm stood 13 to 19 cm
+  from the chest ZED. The camera read it at 0.200 to 0.202 m. With MoveIt's clipping,
   those readings marked 5 voxels within the plan's clearance of 0.02 m, one 0.0226 m
   into `openarm_right_link5`.
+- Padding near the lens can cover a large part of the image. On OpenArm v2 in Waldo,
+  the near plane lies at 40 mm. The padded upper arm projects at 34 to 35 mm on rays
+  where the camera sees the arm at 100 to 105 mm. Drawing that padding at 40 mm cuts
+  out the arm. At the desk corner the padded right base projects at 53 to 60 mm
+  and the camera reads 545 mm. The desk lies more than the 100 mm shadow threshold
+  behind the padding. The unpadded base leaves the ray clear, so the desk marks a voxel.
 - A mirrored mesh: a `<collision>` element whose scale has a negative determinant, as
   OpenArm v2's left arm's (`scale="1 -1 1"`), has its triangles rewound to face outward,
   so its padding moves it out and the camera sees its near faces. geometric_shapes
@@ -698,9 +700,9 @@ parameter outside its range stops the node with a message that names it.
 The node reads `identity` (`robot_identity:v1`) from the robot's initializer, `limb_state`
 from the backbone, `transforms` from every publisher of the robot's tree (the initializer
 and the backbone), and `camera` (`rgbd_camera:v1`) and `geometry` (`camera_geometry:v1`)
-from the depth camera; the geometry's `get_depth_intrinsics` gives the lens and the depths
-the mesh filter draws between. The camera slots are optional, and bind as the map section
-says.
+from the depth camera. The geometry's `get_depth_intrinsics` gives the lens and the depth
+range that sets the clipping planes. The camera slots are optional and bind as the map
+section says.
 Without a publisher bound to `transforms`, the tree is empty and places the robot frame
 alone, and a value in any other frame is refused with `unknown_frame` at once.
 
