@@ -61,6 +61,11 @@ pub struct Geometry {
 /// the principal point moves to (c + 0.5) * s - 0.5 and the focal length
 /// scales by s. The scale is the ratio of the sizes, per axis, which is what
 /// the resize really applied.
+pub(crate) fn resized_axis(focal: f64, center: f64, from: u32, to: u32) -> (f64, f64) {
+    let scale = f64::from(to) / f64::from(from);
+    (focal * scale, (center + 0.5) * scale - 0.5)
+}
+
 fn resized(pinhole: &Pinhole, size: Size) -> Result<Pinhole, String> {
     let Intrinsics {
         width,
@@ -72,15 +77,15 @@ fn resized(pinhole: &Pinhole, size: Size) -> Result<Pinhole, String> {
         distortion_model,
         distortion,
     } = pinhole.intrinsics();
-    let sx = f64::from(size.width) / f64::from(width);
-    let sy = f64::from(size.height) / f64::from(height);
+    let (fx, cx) = resized_axis(fx, cx, width, size.width);
+    let (fy, cy) = resized_axis(fy, cy, height, size.height);
     Pinhole::parse(&Intrinsics {
         width: size.width,
         height: size.height,
-        fx: fx * sx,
-        fy: fy * sy,
-        cx: (cx + 0.5) * sx - 0.5,
-        cy: (cy + 0.5) * sy - 0.5,
+        fx,
+        fy,
+        cx,
+        cy,
         distortion_model,
         distortion,
     })

@@ -28,8 +28,7 @@ const ZED_HID_PRODUCT_IDS: [&str; 3] = ["f681", "f781", "f881"];
 
 /// The result of one grab attempt.
 pub enum Grab {
-    /// A frame, and its buffer's capture stamp by the monotonic clock, or why it has
-    /// none.
+    /// The frame's monotonic capture stamp, or the reason the frame was skipped.
     Frame {
         captured: Result<Duration, String>,
     },
@@ -49,25 +48,45 @@ pub fn monotonic_now() -> Result<Duration, String> {
 /// is the host's clock when the driver decodes the frame's first packet, unless the
 /// module runs with `hwtimestamps=1`, when it is the camera's presentation stamp, the
 /// start of the frame's exposure, carried onto the host's clock. The module's
-/// `clock=realtime` stamps by the realtime clock under the same flags. A buffer flagged
-/// otherwise, or a stamp with a negative field, has none.
+/// `clock=realtime` stamps by the realtime clock under the same flags.
 fn capture_stamp(meta: &Metadata) -> Result<Duration, String> {
+    if meta.flags.contains(Flags::ERROR) {
+        return Err("the driver marked the frame corrupt. Check the USB connection".to_string());
+    }
     if meta.flags & Flags::TIMESTAMP_MASK != Flags::TIMESTAMP_MONOTONIC
         || meta.flags & Flags::TSTAMP_SRC_MASK != Flags::TSTAMP_SRC_SOE
     {
         return Err(
-            "the driver flags its stamps as taken by another clock than the monotonic one, \
-             or at the end of the frame"
-                .to_string(),
+            "use uvcvideo with clock=monotonic and start-of-exposure timestamps".to_string(),
         );
     }
     let (sec, usec) = (meta.timestamp.sec, meta.timestamp.usec);
-    match (u64::try_from(sec), u64::try_from(usec)) {
-        (Ok(whole), Ok(micros)) => Ok(Duration::from_secs(whole) + Duration::from_micros(micros)),
-        _ => Err(format!(
-            "the driver stamps a frame {sec} s and {usec} us, a negative field"
-        )),
+    if sec < 0 || !(0..1_000_000).contains(&usec) || (sec, usec) == (0, 0) {
+        return Err(format!(
+            "invalid capture timestamp {sec} s and {usec} us. Check the uvcvideo driver"
+        ));
     }
+    Ok(Duration::from_secs(sec as u64) + Duration::from_micros(usec as u64))
+}
+
+fn copy_capture(
+    frame: &[u8],
+    meta: &Metadata,
+    expected: usize,
+    yuyv: &mut [u8],
+) -> Result<Duration, String> {
+    let captured = capture_stamp(meta)?;
+    let received = (meta.bytesused as usize).min(frame.len());
+    if received < expected {
+        return Err(format!(
+            "short stereo frame ({received} of {expected} bytes). Check the USB connection"
+        ));
+    }
+    let destination = yuyv
+        .get_mut(..expected)
+        .ok_or_else(|| format!("provide at least {expected} bytes for a stereo frame"))?;
+    destination.copy_from_slice(&frame[..expected]);
+    Ok(captured)
 }
 
 /// Open ZED capture stream (V4L2 mmap streaming via `v4l`).
@@ -118,9 +137,8 @@ impl Capture {
         })
     }
 
-    /// Copy the next full side-by-side YUYV frame into `yuyv`, waiting up to
-    /// `timeout`, with its buffer's capture stamp. A short transfer is dropped as
-    /// Timeout.
+    /// Wait up to `timeout` for one side-by-side frame. A failed capture
+    /// leaves `yuyv` untouched and names the failure in `Grab::Frame`.
     pub fn grab(&mut self, yuyv: &mut [u8], timeout: Duration) -> Grab {
         self.stream.set_timeout(timeout);
         let (frame, meta) = match self.stream.next() {
@@ -129,13 +147,8 @@ impl Capture {
             Err(_) => return Grab::Dead,
         };
         let expected = (self.full_width * self.height * 2) as usize;
-        if (meta.bytesused as usize) < expected {
-            return Grab::Timeout;
-        }
-        let n = yuyv.len().min(expected);
-        yuyv[..n].copy_from_slice(&frame[..n]);
         Grab::Frame {
-            captured: capture_stamp(meta),
+            captured: copy_capture(frame, meta, expected, yuyv),
         }
     }
 }
@@ -257,10 +270,6 @@ mod tests {
         }
     }
 
-    // A buffer flagged as stamped by the monotonic clock at the start of its exposure,
-    // as uvcvideo flags every buffer, gives its stamp, whatever other flags it carries;
-    // one flagged as stamped at the end of the frame, or by another clock, gives none,
-    // and says so. A stamp with a negative field gives none, and names the stamp.
     #[test]
     fn a_frame_carries_its_stamp_by_the_monotonic_clock_alone() {
         let start = Flags::TIMESTAMP_MONOTONIC | Flags::TSTAMP_SRC_SOE;
@@ -270,9 +279,8 @@ mod tests {
             capture_stamp(&stamped(start | Flags::MAPPED | Flags::DONE)),
             stamp
         );
-        let flagged_otherwise = Err("the driver flags its stamps as taken by another clock \
-                                     than the monotonic one, or at the end of the frame"
-            .to_string());
+        let flagged_otherwise =
+            Err("use uvcvideo with clock=monotonic and start-of-exposure timestamps".to_string());
         for flags in [
             Flags::TIMESTAMP_MONOTONIC | Flags::TSTAMP_SRC_EOF,
             Flags::TIMESTAMP_COPY | Flags::TSTAMP_SRC_SOE,
@@ -290,8 +298,55 @@ mod tests {
         };
         assert_eq!(
             capture_stamp(&early),
-            Err("the driver stamps a frame -1 s and 500000 us, a negative field".to_string())
+            Err(
+                "invalid capture timestamp -1 s and 500000 us. Check the uvcvideo driver"
+                    .to_string()
+            )
         );
+    }
+
+    #[test]
+    fn corrupt_buffers_and_invalid_timevals_give_no_capture_stamp() {
+        let start = Flags::TIMESTAMP_MONOTONIC | Flags::TSTAMP_SRC_SOE;
+        assert!(capture_stamp(&stamped(start | Flags::ERROR)).is_err());
+        for (sec, usec) in [(0, 0), (1, 1_000_000)] {
+            let meta = Metadata {
+                timestamp: v4l::Timestamp::new(sec, usec),
+                ..stamped(start)
+            };
+            assert!(capture_stamp(&meta).is_err(), "{sec}s {usec}us");
+        }
+    }
+
+    #[test]
+    fn a_short_transfer_reports_the_driver_error_or_byte_count_without_reusing_pixels() {
+        let start = Flags::TIMESTAMP_MONOTONIC | Flags::TSTAMP_SRC_SOE;
+        let pixels = [20, 128, 30, 128];
+        let mut output = [0; 4];
+        let mut receive = |flags, bytesused| {
+            let meta = Metadata {
+                bytesused,
+                ..stamped(flags)
+            };
+            copy_capture(&pixels, &meta, pixels.len(), &mut output)
+        };
+        assert!(
+            receive(start | Flags::ERROR, 0)
+                .unwrap_err()
+                .contains("corrupt")
+        );
+        assert!(receive(start, 2).unwrap_err().contains("2 of 4 bytes"));
+        assert_eq!(output, [0; 4]);
+        let meta = Metadata {
+            bytesused: 4,
+            ..stamped(start)
+        };
+        assert!(copy_capture(&pixels, &meta, pixels.len(), &mut output[..2]).is_err());
+        assert_eq!(
+            copy_capture(&pixels, &meta, pixels.len(), &mut output),
+            Ok(Duration::from_millis(12_500))
+        );
+        assert_eq!(output, pixels);
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub fn captured_at(
     let age = monotonic_now.checked_sub(captured).ok_or_else(|| {
         format!(
             "the driver stamps a frame {:?} after the monotonic clock's reading at its \
-             dequeue: it stamps by another clock than the monotonic one",
+             dequeue. Set uvcvideo.clock=monotonic",
             captured - monotonic_now
         )
     })?;
@@ -44,7 +44,7 @@ mod tests {
             captured_at(now, monotonic_now, late),
             Err(
                 "the driver stamps a frame 5ms after the monotonic clock's reading at its \
-                 dequeue: it stamps by another clock than the monotonic one"
+                 dequeue. Set uvcvideo.clock=monotonic"
                     .to_string()
             )
         );

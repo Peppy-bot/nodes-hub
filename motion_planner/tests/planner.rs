@@ -50,7 +50,7 @@ const APPROACH_AXIS_RAD: f64 = 0.05;
 /// (rad).
 const GRASP_AXIS_RAD: f64 = 0.01;
 
-// Before the camera's first depth frame a plan and a check are refused; after it a
+// Until its first measurement the camera leaves plans and checks waiting. Then a
 // plan answers its path, each waypoint with the grasp-point pose limb_state reports
 // there, and the frame's stamp. After the map is cleared both are refused again until
 // the next frame.
@@ -82,8 +82,12 @@ async fn a_plan_or_a_check_waits_for_a_depth_frame() -> peppygen::Result<()> {
     refused(plan(&harness, &plan_to(&goal)).await);
     waiting(check(&harness, &left_path(Some(&left_ready()), &[goal])).await);
 
-    let nothing = vec![None; (common::WIDTH * common::HEIGHT) as usize];
-    take_frame(&harness, &mocks, at_ms(0), &nothing, left_ready()).await?;
+    let clear = common::beyond_range();
+    let empty = vec![None; clear.len()];
+    common::publish_frame(&mocks, at_ms(0), &empty, common::ALIGNED).await?;
+    common::refused_naming(&harness, "no measurements").await;
+    refused(plan(&harness, &plan_to(&goal)).await);
+    take_frame(&harness, &mocks, at_ms(0), &clear, left_ready()).await?;
     let planned = plan(&harness, &plan_to(&goal)).await.expect("a path");
     assert_eq!(planned.map_stamp, Some(at_ms(0)));
     let arm = &planned.arms[0];
@@ -108,7 +112,9 @@ async fn a_plan_or_a_check_waits_for_a_depth_frame() -> peppygen::Result<()> {
     waiting(check(&harness, &left_path(Some(&left_ready()), &[goal])).await);
 
     publish_arms(&mocks, at_ms(1_000), &start).await?;
-    take_frame(&harness, &mocks, at_ms(1_000), &nothing, left_ready()).await?;
+    common::publish_frame(&mocks, at_ms(1_000), &empty, common::ALIGNED).await?;
+    common::refused_naming(&harness, "no measurements").await;
+    take_frame(&harness, &mocks, at_ms(1_000), &clear, left_ready()).await?;
     assert_eq!(
         plan(&harness, &plan_to(&goal))
             .await
@@ -128,8 +134,8 @@ async fn a_frame_of_another_alignment_asks_the_camera_again() -> peppygen::Resul
     let (harness, mocks) = start_with_camera(&camera).await?;
     describe_camera(&mocks, "none")?;
     publish_arms(&mocks, at_ms(0), &arms(left_ready(), right_ready())).await?;
-    let nothing = vec![None; (common::WIDTH * common::HEIGHT) as usize];
-    take_frame_aligned(&harness, &mocks, at_ms(0), &nothing, left_ready(), "none").await?;
+    let clear = common::beyond_range();
+    take_frame_aligned(&harness, &mocks, at_ms(0), &clear, left_ready(), "none").await?;
     let lens = mocks
         .deps
         .geometry

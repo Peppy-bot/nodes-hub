@@ -100,12 +100,19 @@ impl StereoConf {
         let ini = parse_ini(text);
         let res = resolution.conf_key().to_ascii_lowercase();
         let get = |section: &str, key: &str| -> Result<Option<f64>, String> {
-            match ini.get(&(section.to_string(), key.to_string())) {
-                Some(v) if !v.is_finite() => {
-                    Err(format!("[{section}] {key} must be finite, got {v}"))
-                }
-                v => Ok(v.copied()),
+            let Some(raw) = ini.get(&(section.to_string(), key.to_string())) else {
+                return Ok(None);
+            };
+            let value = raw
+                .parse::<f64>()
+                .map_err(|_| format!("[{section}] {key} must be numeric, got {raw}"))?;
+            if !value.is_finite() {
+                return Err(format!("[{section}] {key} must be finite, got {value}"));
             }
+            if matches!(key, "fx" | "fy") && value <= 0.0 {
+                return Err(format!("[{section}] {key} must be positive, got {value}"));
+            }
+            Ok(Some(value))
         };
         let cam = |side: &str| -> Result<(CamConf, Distortion), String> {
             let section = format!("{side}_cam_{res}");
@@ -188,8 +195,8 @@ impl StereoConf {
     }
 }
 
-/// Flatten an INI conf to lowercased (section, key) -> value for numeric keys.
-fn parse_ini(text: &str) -> HashMap<(String, String), f64> {
+/// Keep values as written so only the selected resolution needs to parse.
+fn parse_ini(text: &str) -> HashMap<(String, String), &str> {
     text.lines()
         .map(str::trim)
         .fold(
@@ -198,10 +205,11 @@ fn parse_ini(text: &str) -> HashMap<(String, String), f64> {
                 if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                     (name.trim().to_ascii_lowercase(), values)
                 } else {
-                    if let Some((key, value)) = line.split_once('=')
-                        && let Ok(value) = value.trim().parse::<f64>()
-                    {
-                        values.insert((section.clone(), key.trim().to_ascii_lowercase()), value);
+                    if let Some((key, value)) = line.split_once('=') {
+                        values.insert(
+                            (section.clone(), key.trim().to_ascii_lowercase()),
+                            value.trim(),
+                        );
                     }
                     (section, values)
                 }
@@ -329,6 +337,19 @@ mod tests {
         k1=-0.0325864\nk2=0.0139434\nk3=-0.00241467\nk4=0.00409011\n\
         [STEREO]\nBaseline=62.902\nTY=0.0623366\nTZ=-0.000617955\n\
         RX_HD=-0.00230597\nCV_HD=0.0046253\nRZ_HD=-0.000490389\n";
+
+    #[test]
+    fn refuses_bad_focal_lengths_and_malformed_lens_coefficients() {
+        for (written, bad, name) in [
+            ("fx=772.22", "fx=0", "fx"),
+            ("fy=770.635", "fy=-1", "fy"),
+            ("k1=-0.029395", "k1=invalid", "k1"),
+        ] {
+            let conf = FISHEYE_HD.replace(written, bad);
+            let reason = StereoConf::from_conf_str(&conf, Resolution::Hd720).unwrap_err();
+            assert!(reason.contains(name), "{reason}");
+        }
+    }
 
     #[test]
     fn parses_resolution_block_and_zeroes_absent_keys() {

@@ -341,6 +341,12 @@ pub fn depth_frame(render: &[Option<[f64; 3]>]) -> Vec<u8> {
         .collect()
 }
 
+/// A frame of valid returns beyond the map's range, clearing the rays through it.
+pub fn beyond_range() -> Vec<Option<[f64; 3]>> {
+    assert!(FARTHEST_M > parameters().max_range_m);
+    vec![Some([0.0, 0.0, FARTHEST_M]); (WIDTH * HEIGHT) as usize]
+}
+
 /// The instant `ms` milliseconds into the tests' time line.
 pub fn at_ms(ms: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_000) + Duration::from_millis(ms)

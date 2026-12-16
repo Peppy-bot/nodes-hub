@@ -26,7 +26,7 @@ use opencv::prelude::MatTraitConstManual;
 
 use crate::calibration::{Lenses, StereoConf};
 use crate::depth_settings::{DepthSettings, num_disparities_for};
-use crate::geometry::{MAX_Z16_DEPTH_MM, RectifiedLeft, depth_mm as depth_mm_of};
+use crate::geometry::{MAX_Z16_DEPTH_MM, RectifiedLeft, depth_mm as depth_mm_of, resized_axis};
 use crate::resolution::Resolution;
 use crate::size::Size;
 
@@ -55,8 +55,15 @@ impl CvDepth {
         settings: DepthSettings,
     ) -> Result<Self, String> {
         let block = settings.block_size() as i32;
-        let downscale = settings.downscale() as i32;
         let eye = resolution.eye_size();
+        if settings.downscale() > eye.height {
+            return Err(format!(
+                "downscale {} exceeds the eye height of {} pixels",
+                settings.downscale(),
+                eye.height
+            ));
+        }
+        let downscale = settings.downscale() as i32;
         let conf = StereoConf::from_conf_str(conf_text, resolution)
             .map_err(|e| format!("calibration: {e}"))?;
 
@@ -105,12 +112,18 @@ impl CvDepth {
             cy: *p1.at_2d::<f64>(1, 2).map_err(cv)?,
         };
         let baseline_mm = conf.baseline;
-        let numerator = fx / downscale as f64 * baseline_mm * 16.0;
+        let width = eye.width / settings.downscale();
+        let (scaled_fx, _) = resized_axis(fx, rectified_left.cx, eye.width, width);
+        let numerator = scaled_fx * baseline_mm * 16.0;
+        // SGBM's first block reads from the first matched column through
+        // half a block to its right. It stores disparity in signed sixteenths.
+        const MAX_DISPARITIES: u32 = (i16::MAX as u32 / 16) + 1;
+        let available = width.saturating_sub(settings.block_size() / 2 + 1);
         let num_disp = num_disparities_for(
-            fx / downscale as f64,
+            scaled_fx,
             baseline_mm,
             settings.min_depth_m(),
-            (w / downscale) as u32,
+            available.min(MAX_DISPARITIES),
         )? as i32;
 
         let p1_penalty = 24 * block * block;
@@ -177,11 +190,10 @@ impl CvDepth {
     /// of a pixel below it (201 and 202 mm). SGBM matches a surface at
     /// D - 1.5 at D - 1 in 43 to 61% of its pixels, so a surface between
     /// D - 2 and D - 1 reads no depth too, and one at D - 2 loses the pixels,
-    /// up to 26%, that SGBM leans toward D - 1. A search wider than 2,048
-    /// pixels gives i16::MAX, the largest disparity SGBM's fixed point holds.
+    /// up to 26%, that SGBM leans toward D - 1.
     fn largest_disparity16_with_depth(&self) -> i16 {
         let largest = (i64::from(self.num_disparities) - 2) * 16;
-        i16::try_from(largest).unwrap_or(i16::MAX)
+        i16::try_from(largest).expect("the search fits SGBM fixed point")
     }
 
     /// The rectified left projection (P1 of the rectification): the camera the
@@ -283,7 +295,7 @@ impl CvDepth {
             .compute(&left_gray, &right_gray, &mut disparity16)
             .map_err(cv)?;
 
-        // depth_mm = (fx / downscale) * baseline_mm * 16 / disparity16, and 0
+        // depth_mm = scaled_fx * baseline_mm * 16 / disparity16, and 0
         // past `largest_disparity16_with_depth`.
         // The matcher's output is the one length not fixed by the caller, and
         // zip would silently stop at the shorter side: with the output buffer
@@ -582,6 +594,54 @@ mod tests {
             push_gray_yuyv_row(&mut frame, &lumas);
         }
         frame
+    }
+
+    #[test]
+    fn the_search_and_depth_use_the_resized_grid_when_downscale_leaves_a_remainder() {
+        let settings = DepthSettings::new(0.5238, 3, 5).unwrap();
+        let depth = CvDepth::create(&ideal_vga_conf(), RESOLUTION, settings).unwrap();
+        let eye = RESOLUTION.eye_size();
+        let geometry = crate::geometry::Geometry::new(
+            eye,
+            depth.rectified_left(),
+            depth.out_size(),
+            depth.min_depth_floor_mm(),
+            depth.max_depth_mm(),
+        )
+        .unwrap();
+        let fx = geometry.depth.intrinsics().fx;
+        assert_eq!(fx, FOCAL_PX * (134.0 / 672.0));
+        assert_eq!(depth.num_disparities(), 16);
+        assert_eq!(
+            depth.min_depth_floor_mm(),
+            (fx * BASELINE_MM / 14.0).floor()
+        );
+    }
+
+    #[test]
+    fn rejects_searches_that_cannot_fit_the_matcher() {
+        let vga = ideal_vga_conf();
+        for (resolution, conf, min_depth_m, downscale, parameter) in [
+            // The 96-pixel search covers all 96 columns.
+            (RESOLUTION, vga.clone(), 0.064, 7, "min_depth_m"),
+            // The 16-pixel search leaves one column for a block of three.
+            (RESOLUTION, vga.clone(), 0.1, 39, "min_depth_m"),
+            // 2,112 disparities exceed the matcher's signed fixed-point output.
+            (
+                Resolution::Hd2k,
+                vga.replace("VGA", "2K"),
+                0.02,
+                1,
+                "min_depth_m",
+            ),
+            (RESOLUTION, vga, 0.5, u32::MAX, "downscale"),
+        ] {
+            let settings = DepthSettings::new(min_depth_m, 3, downscale).unwrap();
+            let error = CvDepth::create(&conf, resolution, settings)
+                .err()
+                .expect("invalid matching grid");
+            assert!(error.contains(parameter), "{error}");
+        }
     }
 
     #[test]

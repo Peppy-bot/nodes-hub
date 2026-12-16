@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use camera_core::depth_camera::{
-    self, DepthCameraError, DepthExtrinsics, DepthIntrinsics, HeaderMismatch, read_depth_camera,
+    self, DepthCameraError, DepthExtrinsics, DepthIntrinsics, read_depth_camera,
 };
 use camera_core::encoding::DEPTH_ENCODING;
+use camera_core::geometry::depth_unit_is_valid;
 use camera_core::pinhole::PixelRays;
 use chain_kinematics::ChainFrame;
 use chain_kinematics::nalgebra::Isometry3;
@@ -202,6 +203,14 @@ impl Waiting {
 }
 
 impl Map {
+    fn clear_at(&mut self, at: Option<SystemTime>) {
+        self.voxels.clear();
+        self.cleared_at = at;
+        if self.stamp.take().is_some() {
+            self.wait_on(Waiting::Passing(AWAITING_FRAME.to_string()));
+        }
+    }
+
     /// Notes that the map waits on `waiting` while it holds no frame; a lasting fault
     /// stays.
     fn wait_on(&mut self, waiting: Waiting) {
@@ -283,6 +292,40 @@ fn grasp_pose<const N: usize, const K: usize>(
 }
 
 impl<const N: usize, const D: usize, const K: usize> Node<N, D, K> {
+    /// Only a newer measurement, at least a frame interval later, can update the map.
+    /// A clear or a clock restart removes the previous stamp.
+    fn too_early(&self, at: SystemTime) -> bool {
+        lock(&self.map).stamp.is_some_and(|last| {
+            at.duration_since(last).unwrap_or_default() < self.config.frame_interval
+        })
+    }
+
+    /// A delayed arrival cannot displace a newer frame whose joints are ready.
+    /// A frame ahead of the joints leaves room for an earlier usable image.
+    fn offer_frame(&self, newest: &watch::Sender<Newest>, frame: depth_stream::Message) {
+        let restarts = self.restarts.load(Ordering::SeqCst);
+        let at = frame.header.timestamp;
+        newest.send_if_modified(|pending| {
+            if let Some(previous) = pending
+                && previous.restarts == restarts
+                && previous.frame.header.timestamp > at
+                && (self.too_early(at)
+                    || self
+                        .history
+                        .borrow()
+                        .latest_at()
+                        .is_some_and(|latest| previous.frame.header.timestamp <= latest))
+            {
+                return false;
+            }
+            *pending = Some(Arrival {
+                restarts,
+                frame: Arc::new(frame),
+            });
+            true
+        });
+    }
+
     /// The planning scene and the map, held together: every holder of both takes them
     /// here, the scene first.
     fn scene_and_map(&self) -> (MutexGuard<'_, HeldScene>, MutexGuard<'_, Map>) {
@@ -709,17 +752,15 @@ fn record<const N: usize, const D: usize, const K: usize>(
     message: &limb_states::Message,
     malformed: &LatchedLog,
 ) {
-    let measured = arms_of(&node.arms, message)
-        .zip(openings_of(&node.arms, message))
-        .map(|(arms, openings)| Measured { arms, openings });
+    let measured = measured_limbs(&node.arms, message);
     match measured {
         Some(measured) => {
             push_measured(node, message.timestamp, &measured);
             malformed.success();
         }
         None => malformed.failure(format!(
-            "a message holds no {N} finite joint positions for each arm, or no opening for each \
-             gripper"
+            "each limb_states message must give every arm and gripper once, with {N} finite \
+             joint positions per arm and one finite opening per gripper"
         )),
     }
 }
@@ -732,56 +773,59 @@ fn push_measured<const N: usize, const D: usize, const K: usize>(
     at: SystemTime,
     measured: &Measured<N, K>,
 ) {
-    let stepped_back = node
-        .history
-        .borrow()
-        .latest_at()
-        .is_some_and(|newest| at < newest);
-    if stepped_back {
-        node.restarts.fetch_add(1, Ordering::SeqCst);
-    }
-    node.history
-        .send_modify(|history| history.push(at, measured));
-    if stepped_back {
-        clear(node);
-        info!(
-            "limb_states stepped back to {at:?}: the joint history restarts and the map is cleared"
-        );
-    }
+    node.history.send_modify(|history| {
+        if history.latest_at().is_some_and(|newest| at < newest) {
+            let mut map = lock(&node.map);
+            node.restarts.fetch_add(1, Ordering::SeqCst);
+            map.clear_at(Some(at));
+            info!(
+                "limb_states stepped back to {at:?}, restarting the history and clearing the map"
+            );
+        }
+        history.push(at, measured);
+    });
 }
 
-/// Each arm of `models`' joint positions in a limb_states message, each finite.
-fn arms_of<const N: usize, const K: usize>(
+fn measured_limbs<const N: usize, const K: usize>(
     models: &PerArm<ArmModel<N>, K>,
     message: &limb_states::Message,
-) -> Option<ArmJoints<N, K>> {
-    let mut offset = 0;
-    let mut found: PerArm<Option<[f64; N]>, K> = PerArm::from_fn(|_| None);
-    for (name, &count) in message.arm_names.iter().zip(&message.joints_per_arm) {
-        let count = count as usize;
-        let values = message.joint_positions.get(offset..offset + count)?;
-        offset += count;
-        if let Some(arm) = PerArm::<(), K>::ids().find(|arm| models[*arm].name == *name) {
-            found[arm] = <[f64; N]>::try_from(values)
-                .ok()
-                .filter(|q| q.iter().all(|v| v.is_finite()));
-        }
+) -> Option<Measured<N, K>> {
+    if message.arm_names.len() != K
+        || message.joints_per_arm.len() != K
+        || message.joint_positions.len() != K * N
+        || message.gripper_names.len() != K
+        || message.gripper_openings.len() != K
+        || message
+            .joints_per_arm
+            .iter()
+            .any(|&count| count as usize != N)
+        || !message
+            .joint_positions
+            .iter()
+            .chain(&message.gripper_openings)
+            .all(|value| value.is_finite())
+    {
+        return None;
     }
-    found.transpose()
-}
-
-/// Each gripper of `models`' opening in a limb_states message.
-fn openings_of<const N: usize, const K: usize>(
-    models: &PerArm<ArmModel<N>, K>,
-    message: &limb_states::Message,
-) -> Option<PerArm<f64, K>> {
-    let mut found: PerArm<Option<f64>, K> = PerArm::from_fn(|_| None);
-    for (name, &opening) in message.gripper_names.iter().zip(&message.gripper_openings) {
-        if let Some(arm) = PerArm::<(), K>::ids().find(|arm| models[*arm].gripper_name == *name) {
-            found[arm] = Some(opening);
-        }
-    }
-    found.transpose()
+    let arms = PerArm::from_fn(|arm| {
+        let index = message
+            .arm_names
+            .iter()
+            .position(|name| *name == models[arm].name)?;
+        message.joint_positions[index * N..(index + 1) * N]
+            .try_into()
+            .ok()
+    })
+    .transpose()?;
+    let openings = PerArm::from_fn(|arm| {
+        let index = message
+            .gripper_names
+            .iter()
+            .position(|name| *name == models[arm].gripper_name)?;
+        Some(message.gripper_openings[index])
+    })
+    .transpose()?;
+    Some(Measured { arms, openings })
 }
 
 /// The depth camera as the map reads it, as its geometry and its stream describe it.
@@ -812,15 +856,50 @@ impl DepthStream {
         )
     }
 
-    /// Admits a depth frame of `header`, whose alignment and frame are those the geometry
-    /// describes; refused naming both values otherwise.
-    fn admits(
-        &self,
-        header: &depth_stream::MessageHeader,
-    ) -> std::result::Result<(), HeaderMismatch> {
+    fn admits(&self, frame: &depth_stream::Message) -> std::result::Result<(), String> {
         self.geometry
-            .admits_frame(&header.align_mode, &header.frame)
+            .admits_frame(&frame.header.align_mode, &frame.header.frame)
+            .map_err(|error| error.to_string())?;
+        check_size(&self.geometry, "depth_stream", frame.width, frame.height)
     }
+}
+
+fn check_size(
+    camera: &depth_camera::DepthCamera,
+    source: &str,
+    width: u32,
+    height: u32,
+) -> std::result::Result<(), String> {
+    let lens = &camera.lens;
+    if (width, height) != (lens.width(), lens.height()) {
+        return Err(format!(
+            "{source} gives {width}x{height} pixels but get_depth_intrinsics gives {}x{}",
+            lens.width(),
+            lens.height()
+        ));
+    }
+    Ok(())
+}
+
+/// The stream and geometry must describe the same pixels before the node caches their rays.
+fn check_stream(
+    camera: &depth_camera::DepthCamera,
+    stream: &depth_stream_info::ResponseData,
+) -> std::result::Result<(), String> {
+    check_size(camera, "depth_stream_info", stream.width, stream.height)?;
+    if stream.encoding != DEPTH_ENCODING {
+        return Err(format!(
+            "depth_stream_info gives {:?}, the map reads {DEPTH_ENCODING:?} depth frames",
+            stream.encoding
+        ));
+    }
+    if !depth_unit_is_valid(stream.depth_unit) {
+        return Err(format!(
+            "depth_stream_info gives depth_unit {}, expected a positive finite number of meters",
+            stream.depth_unit
+        ));
+    }
+    Ok(())
 }
 
 /// The depth camera's description, asked for until the camera describes itself; `None` once
@@ -876,6 +955,7 @@ async fn describe_camera(
         .await
         .map_err(|e| format!("depth_stream_info: {e}"))?
         .data;
+    check_stream(&geometry, &info)?;
     info!(
         "depth camera in {}: depth {}x{}, align_mode {:?}",
         geometry.frame,
@@ -953,8 +1033,15 @@ fn parse_depth_camera(
     )
 }
 
-/// The newest depth frame that has arrived, as the intake takes it.
-type Newest = Option<Arc<depth_stream::Message>>;
+/// A frame and the joint history it arrived in, even when a restart comes before
+/// the intake reads its channel.
+#[derive(Clone)]
+struct Arrival {
+    restarts: u64,
+    frame: Arc<depth_stream::Message>,
+}
+
+type Newest = Option<Arrival>;
 
 /// Receives the depth camera's frames, each in place of the one before it, and takes the
 /// newest into the map whenever the intake is free, each placed by the robot's tree at its
@@ -970,13 +1057,13 @@ async fn follow_depth<const N: usize, const D: usize, const K: usize>(
         Err(e) => return error!("depth_stream subscribe: {e}"),
     };
     let (newest, frames) = watch::channel::<Newest>(None);
-    tokio::spawn(take_frames(runner.clone(), node, links, frames));
+    tokio::spawn(take_frames(runner.clone(), node.clone(), links, frames));
     receiving::receive(
         "depth_stream",
         token.cancelled(),
         async move || subscription.next().await,
         async move |(_producer, frame)| {
-            newest.send_replace(Some(Arc::new(frame)));
+            node.offer_frame(&newest, frame);
             ControlFlow::Continue(())
         },
     )
@@ -1026,6 +1113,7 @@ async fn place_camera<const N: usize, const D: usize, const K: usize>(
     node: &Node<N, D, K>,
     frame: &depth_stream::Message,
     arrivals: &mut watch::Receiver<Newest>,
+    restarts: u64,
 ) -> Placing {
     let stamp = match Stamp::from_time(frame.header.timestamp) {
         Ok(stamp) => stamp,
@@ -1044,7 +1132,7 @@ async fn place_camera<const N: usize, const D: usize, const K: usize>(
     let found = tokio::select! {
         biased;
         found = lookup => found,
-        () = newer_frame(arrivals) => return Placing::Replaced,
+        () = newer_frame(arrivals, frame.header.timestamp, restarts) => return Placing::Replaced,
     };
     let placed = found
         .map_err(|e| format!("{}: {e}", e.failure_kind()))
@@ -1064,12 +1152,14 @@ async fn place_camera<const N: usize, const D: usize, const K: usize>(
     }
 }
 
-/// Resolves once a frame arrives that `arrivals` has not seen; never once the follower of
-/// the frames has ended.
-async fn newer_frame(arrivals: &mut watch::Receiver<Newest>) {
-    if arrivals.changed().await.is_err() {
-        std::future::pending::<()>().await;
+/// Only a later capture or a new clock can displace a frame waiting for its transform.
+async fn newer_frame(arrivals: &mut watch::Receiver<Newest>, at: SystemTime, restarts: u64) {
+    while let Some(arrival) = next_frame(arrivals).await {
+        if arrival.restarts != restarts || arrival.frame.header.timestamp > at {
+            return;
+        }
     }
+    std::future::pending::<()>().await;
 }
 
 /// Takes the frames of `frames` into the map, one at a time, once the camera has
@@ -1097,7 +1187,7 @@ async fn take_frames<const N: usize, const D: usize, const K: usize>(
         let Some(frame) = next else {
             return;
         };
-        if let Err(mismatch) = intake.camera.admits(&frame.header) {
+        if let Err(mismatch) = intake.camera.admits(&frame) {
             intake.skip(format!("{mismatch}; asking the camera again"));
             tokio::select! {
                 _ = token.cancelled() => return,
@@ -1109,19 +1199,21 @@ async fn take_frames<const N: usize, const D: usize, const K: usize>(
             intake.camera = camera;
             continue;
         }
-        if intake.took_recently(frame.header.timestamp) {
+        if node.too_early(frame.header.timestamp) {
             continue;
         }
         let mut arrivals = waiting.frames.clone();
         let placing = tokio::select! {
             _ = token.cancelled() => return,
-            placing = place_camera(&node, &frame, &mut arrivals) => placing,
+            placing = place_camera(&node, &frame, &mut arrivals, waiting.restarts) => placing,
         };
         match placing {
             Placing::Placed {
                 color_in_robot,
                 stamp,
-            } => tokio::task::block_in_place(|| intake.take(&frame, &color_in_robot, stamp)),
+            } => tokio::task::block_in_place(|| {
+                intake.take(&frame, &color_in_robot, stamp, waiting.restarts)
+            }),
             Placing::Replaced => {}
             Placing::Failed(reason) => intake.skip(reason),
         }
@@ -1238,7 +1330,12 @@ impl<const N: usize, const D: usize, const K: usize> WaitingFrames<N, D, K> {
     }
 
     /// Notes `frame`'s arrival: the oldest waiting frame when none waits, else the newest.
-    fn arrive(&mut self, frame: Arc<depth_stream::Message>) {
+    fn arrive(&mut self, arrival: Arrival) {
+        self.drop_on_restart();
+        if arrival.restarts != self.restarts {
+            return;
+        }
+        let frame = arrival.frame;
         if self.oldest.is_none() {
             self.oldest = Some(frame);
         } else {
@@ -1246,13 +1343,17 @@ impl<const N: usize, const D: usize, const K: usize> WaitingFrames<N, D, K> {
         }
     }
 
-    /// The newest waiting frame stamped at or before `measured_at`: the newest frame,
-    /// the oldest then dropped, or else the oldest, the newest then the oldest.
+    /// Take the latest measured capture and retain a later frame for its joints.
     fn take_measured(
         &mut self,
         measured_at: Option<SystemTime>,
     ) -> Option<Arc<depth_stream::Message>> {
         let measured_at = measured_at?;
+        if let (Some(first), Some(last)) = (&self.oldest, &self.newest)
+            && last.header.timestamp < first.header.timestamp
+        {
+            std::mem::swap(&mut self.oldest, &mut self.newest);
+        }
         let measured = |frame: &Arc<depth_stream::Message>| frame.header.timestamp <= measured_at;
         if self.newest.as_ref().is_some_and(measured) {
             self.oldest = None;
@@ -1268,7 +1369,7 @@ impl<const N: usize, const D: usize, const K: usize> WaitingFrames<N, D, K> {
 /// The newest frame of `frames` once a frame arrives after the last one taken from it;
 /// a frame the next replaces before the intake takes it is never taken. `None` once the
 /// follower of the frames has ended.
-async fn next_frame(frames: &mut watch::Receiver<Newest>) -> Option<Arc<depth_stream::Message>> {
+async fn next_frame(frames: &mut watch::Receiver<Newest>) -> Newest {
     loop {
         frames.changed().await.ok()?;
         if let Some(frame) = frames.borrow_and_update().clone() {
@@ -1283,8 +1384,6 @@ struct Intake<const N: usize, const D: usize, const K: usize> {
     camera: DepthStream,
     /// The robot's own body, whose grippers the intake puts at each frame's openings.
     own: OwnBody<N, K>,
-    /// The stamp of the last frame the map took in.
-    taken: Option<SystemTime>,
     /// The frames the map skips.
     skipped: LatchedLog,
 }
@@ -1295,18 +1394,8 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
             own: node.own.clone(),
             node,
             camera,
-            taken: None,
             skipped: LatchedLog::warn("depth frame intake"),
         }
-    }
-
-    /// Whether a frame stamped `at` comes within a frame interval after the last one the
-    /// map took in.
-    fn took_recently(&self, at: SystemTime) -> bool {
-        self.taken.is_some_and(|t| {
-            at.duration_since(t)
-                .is_ok_and(|d| d < self.node.config.frame_interval)
-        })
     }
 
     /// Takes `frame`, its camera's color optical frame at `color_in_robot` in the robot
@@ -1316,9 +1405,15 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
     /// the robot's tree places them in the robot frame then (`placements`), unless the camera
     /// took it at or before the newest joint positions measured when the map was last
     /// cleared, whenever it arrives. A frame of another encoding than `DEPTH_ENCODING`, or
-    /// whose objects the tree cannot place, is skipped. The caller leaves out a frame the
-    /// intake `took_recently`.
-    fn take(&mut self, frame: &depth_stream::Message, color_in_robot: &Transform, stamp: Stamp) {
+    /// whose objects the tree cannot place, is skipped. The caller skips frames
+    /// less than one interval past the newest observation.
+    fn take(
+        &mut self,
+        frame: &depth_stream::Message,
+        color_in_robot: &Transform,
+        stamp: Stamp,
+        restarts: u64,
+    ) {
         let node = &self.node;
         if frame.encoding != DEPTH_ENCODING {
             return self.skip(format!(
@@ -1335,6 +1430,9 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
             Ok(points) => points,
             Err(e) => return self.skip(e.to_string()),
         };
+        if points.is_empty() {
+            return self.skip("the depth frame has no measurements");
+        }
         self.own.set_openings(&measured.openings);
         let fingers = match riders_of_the_arms(&self.own, &node.arms) {
             Ok(fingers) => fingers,
@@ -1352,7 +1450,9 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
             }
         };
         let (mut held, mut map) = node.scene_and_map();
-        if map.cleared_at.is_some_and(|cleared| at <= cleared) {
+        if node.restarts.load(Ordering::SeqCst) != restarts
+            || map.cleared_at.is_some_and(|cleared| at <= cleared)
+        {
             return;
         }
         placed.move_into(&mut held);
@@ -1360,7 +1460,7 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
         let carried =
             fingers.map(|arm, fingers| with_held_objects(fingers, &node.arms[arm], scene));
         let robot = robot_meshes(&node.arms, &node.body, &measured.arms, &carried, scene);
-        insert_cut_out(
+        let observed = insert_cut_out(
             &mut map.voxels,
             &Scan {
                 frame: &node.frame,
@@ -1373,8 +1473,12 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
             self.camera.mesh_filter,
         )
         .expect("the map and every scan stand in the robot frame");
+        if !observed {
+            drop(map);
+            drop(held);
+            return self.skip("no ray of the depth frame updates the map");
+        }
         map.stamp = Some(at);
-        self.taken = Some(at);
         self.skipped.success();
     }
 
@@ -1904,13 +2008,8 @@ async fn serve_clear<const N: usize, const D: usize, const K: usize>(
 /// frames back while it held none, or on a lasting fault, and takes no frame the camera
 /// took at or before the newest joint positions measured now.
 fn clear<const N: usize, const D: usize, const K: usize>(node: &Node<N, D, K>) {
-    let cleared_at = node.history.borrow().latest_at();
-    let mut map = lock(&node.map);
-    map.voxels.clear();
-    map.cleared_at = cleared_at;
-    if map.stamp.take().is_some() {
-        map.wait_on(Waiting::Passing(AWAITING_FRAME.to_string()));
-    }
+    let history = node.history.borrow();
+    lock(&node.map).clear_at(history.latest_at());
 }
 
 /// Serves apply_collision_objects: a call blocks its handler's thread in place while the
@@ -3706,7 +3805,19 @@ mod tests {
         camera: &Transform,
     ) {
         let stamp = Stamp::from_time(frame.header.timestamp).expect("a frame's stamp");
-        on_a_runtime(|| intake.take(frame, camera, stamp));
+        on_a_runtime(|| {
+            intake.take(
+                frame,
+                camera,
+                stamp,
+                intake.node.restarts.load(Ordering::SeqCst),
+            )
+        });
+    }
+
+    /// Looks down beside the robot so the clearing ray reaches the map.
+    fn take_clearing_frame(intake: &mut Intake<ARM_DOF, DUAL_DOF, ARMS>, at: SystemTime) {
+        take_frame(intake, &frame_at(at), &above(BESIDE));
     }
 
     /// The node for an OpenArm v2 from `params`, the camera not linked, on the wall clock, with a
@@ -3764,7 +3875,7 @@ mod tests {
         node
     }
 
-    /// A frame of the one-pixel camera, taken at `at`, that sees nothing.
+    /// A one-pixel frame taken at `at` with a measurement past the map's range.
     fn frame_at(at: SystemTime) -> depth_stream::Message {
         depth_stream::Message {
             header: depth_stream::MessageHeader {
@@ -3776,7 +3887,7 @@ mod tests {
             encoding: "z16".to_string(),
             width: 1,
             height: 1,
-            data: vec![0, 0],
+            data: 1_500_u16.to_le_bytes().to_vec(),
         }
     }
 
@@ -3823,13 +3934,13 @@ mod tests {
 
         let replaced = tokio::spawn({
             let newest = newest.clone();
-            async move { newest.send_replace(Some(Arc::new(frame_at(after(3_000))))) }
+            async move { send_frame(&newest, 3_000) }
         });
-        let placing = place_camera(&node, &frame, &mut arrivals).await;
+        let placing = place_camera(&node, &frame, &mut arrivals, 0).await;
         replaced.await.expect("the newer frame is sent");
         assert!(matches!(placing, Placing::Replaced));
 
-        let placed = tokio::join!(place_camera(&node, &frame, &mut arrivals), async {
+        let placed = tokio::join!(place_camera(&node, &frame, &mut arrivals, 0), async {
             node.tree
                 .take_moving(&publisher, &camera_at(2))
                 .expect("taken")
@@ -3860,7 +3971,7 @@ mod tests {
             let mut arrivals = arrivals.clone();
             let at_once = &at_once;
             async move {
-                match place_camera(at_once, &frame, &mut arrivals).await {
+                match place_camera(at_once, &frame, &mut arrivals, 0).await {
                     Placing::Failed(reason) => reason,
                     _ => panic!("the tree holds the camera at 1 s alone"),
                 }
@@ -3898,14 +4009,17 @@ mod tests {
     #[test]
     fn a_frame_of_another_frame_or_alignment_than_the_geometry_describes_is_named() {
         let camera = intake(Arc::new(started(&parameters(), true))).camera;
-        let header = || frame_at(after(0)).header;
-        assert_eq!(camera.admits(&header()), Ok(()));
+        let frame = || frame_at(after(0));
+        assert_eq!(camera.admits(&frame()), Ok(()));
         let elsewhere = depth_stream::MessageHeader {
             frame: "head_optical_frame".to_string(),
-            ..header()
+            ..frame().header
         };
         assert_eq!(
-            camera.admits(&elsewhere).map_err(|e| e.to_string()),
+            camera.admits(&depth_stream::Message {
+                header: elsewhere,
+                ..frame()
+            }),
             Err(
                 "the depth frames name the frame \"head_optical_frame\", and the camera's \
                  geometry places the depth stream in \"chest_optical_frame\""
@@ -3914,10 +4028,13 @@ mod tests {
         );
         let unaligned = depth_stream::MessageHeader {
             align_mode: "none".to_string(),
-            ..header()
+            ..frame().header
         };
         assert_eq!(
-            camera.admits(&unaligned).map_err(|e| e.to_string()),
+            camera.admits(&depth_stream::Message {
+                header: unaligned,
+                ..frame()
+            }),
             Err(
                 "the depth frames carry align_mode \"none\", and the camera's geometry \
                  describes \"depth_to_color\""
@@ -3926,29 +4043,123 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_stream_and_the_frame_must_match_the_lens() {
+        let mut camera = intake(Arc::new(started(&parameters(), true))).camera;
+        camera.geometry.lens = Pinhole::parse(&Intrinsics {
+            width: 2,
+            height: 1,
+            fx: 2.0,
+            fy: 2.0,
+            cx: 0.0,
+            cy: 0.0,
+            distortion_model: "none",
+            distortion: &[],
+        })
+        .expect("a two-pixel lens");
+        camera.rays = PixelRays::of(&camera.geometry.lens);
+        let info = depth_stream_info::ResponseData {
+            width: 2,
+            height: 1,
+            encoding: DEPTH_ENCODING.into(),
+            depth_unit: 0.001,
+            frames_per_second: 30,
+        };
+        let check = |stream| check_stream(&camera.geometry, &stream);
+        assert_eq!(check(info.clone()), Ok(()));
+        let swapped = depth_stream_info::ResponseData {
+            width: 1,
+            height: 2,
+            ..info.clone()
+        };
+        assert!(check(swapped).unwrap_err().contains("1x2"));
+        assert!(
+            check(depth_stream_info::ResponseData {
+                encoding: "rgb8".into(),
+                ..info.clone()
+            })
+            .unwrap_err()
+            .contains("rgb8")
+        );
+        assert!(
+            check(depth_stream_info::ResponseData {
+                depth_unit: f32::NAN,
+                ..info
+            })
+            .unwrap_err()
+            .contains("depth_unit")
+        );
+        let frame = depth_stream::Message {
+            width: 1,
+            height: 2,
+            data: vec![0; 4],
+            ..frame_at(after(1_000))
+        };
+        assert!(camera.admits(&frame).unwrap_err().contains("1x2"));
+    }
+
     /// The stamp of the newest frame the map of `node` holds.
     fn map_stamp(node: &Node) -> Option<SystemTime> {
         lock(&node.map).stamp
     }
 
-    // Once the map takes in a frame, the frame half a frame interval after it came
-    // recently and the one a whole frame interval after it did not; before any frame, none
-    // did.
+    // The map accepts the next frame at one interval or later.
     #[test]
-    fn a_frame_within_a_frame_interval_of_the_last_one_taken_came_recently() {
+    fn the_map_accepts_a_frame_at_one_interval_but_no_earlier() {
         let node = measured_node(0, 2_000);
         let interval = node.config.frame_interval;
         let first = after(1_000);
         let mut intake = intake(node.clone());
-        assert!(!intake.took_recently(first), "no frame taken yet");
-        take_frame(&mut intake, &frame_at(first), &Transform::IDENTITY);
+        assert!(!node.too_early(first), "no frame taken yet");
+        take_clearing_frame(&mut intake, first);
         assert_eq!(map_stamp(&node), Some(first));
-        assert!(intake.took_recently(first + interval / 2));
-        assert!(!intake.took_recently(first + interval));
+        assert!(node.too_early(first + interval / 2));
+        assert!(node.too_early(first));
+        assert!(!node.too_early(first + interval));
         assert!(
-            !intake.took_recently(first - interval / 2),
+            node.too_early(first - interval / 2),
             "a frame stamped before the last one"
         );
+    }
+
+    #[test]
+    fn delayed_depth_cannot_erase_a_newer_obstacle() {
+        let node = measured_node(0, 2_000);
+        let camera = above(BESIDE);
+        let mut intake = intake(node.clone());
+        let latest = after(2_000);
+        take_frame(&mut intake, &frame_seeing(latest, LOOK_FROM_MM), &camera);
+        for at in [1_900, 1_800, 1_700].map(after) {
+            if !node.too_early(at) {
+                take_frame(&mut intake, &frame_at(at), &camera);
+            }
+        }
+        assert_eq!(map_stamp(&node), Some(latest));
+        assert_eq!(lock(&node.map).voxels.occupied().count(), 1);
+
+        measure_at(&node, after(1_950), still());
+        assert!(!node.too_early(after(2_050)));
+    }
+
+    #[test]
+    fn a_clock_restart_drops_an_unread_frame_and_a_frame_awaiting_placement() {
+        let node = measured_node(0, 2_000);
+        let (newest, mut waiting) = waiting_frames(&node);
+        let mut intake = intake(node.clone());
+        let old = waiting.restarts;
+        let at = after(1_900);
+        send_frame(&newest, 1_900);
+        measure_at(&node, after(500), still());
+        measure(&node, 600, 2_000);
+        assert_eq!(given(&mut waiting), None);
+        let stamp = Stamp::from_time(at).expect("a frame's stamp");
+        on_a_runtime(|| intake.take(&frame_at(at), &above(BESIDE), stamp, old));
+        assert_eq!(map_stamp(&node), None);
+        newest.send_replace(Some(Arrival {
+            restarts: node.restarts.load(Ordering::SeqCst),
+            frame: Arc::new(frame_at(at)),
+        }));
+        assert_eq!(given(&mut waiting), Some(at));
     }
 
     /// The waiting frames of `node`'s depth frames, which the sender gives, and of its
@@ -3965,7 +4176,10 @@ mod tests {
 
     /// Sends the frame of the one-pixel camera taken `ms` milliseconds after the epoch.
     fn send_frame(newest: &watch::Sender<Newest>, ms: u64) {
-        newest.send_replace(Some(Arc::new(frame_at(after(ms)))));
+        newest.send_replace(Some(Arrival {
+            restarts: 0,
+            frame: Arc::new(frame_at(after(ms))),
+        }));
     }
 
     /// The stamp of the frame `waiting` gives now; `None` while every frame waits.
@@ -3975,6 +4189,45 @@ mod tests {
             Poll::Ready(frame) => Some(frame.expect("the frames' follower runs").header.timestamp),
             Poll::Pending => None,
         }
+    }
+
+    #[test]
+    fn delayed_arrivals_preserve_the_newest_usable_capture() {
+        let node = measured_node(0, 2_500);
+        let (newest, mut waiting) = waiting_frames(&node);
+        let mut intake = intake(node.clone());
+        take_clearing_frame(&mut intake, after(2_000));
+        let offer = |ms| node.offer_frame(&newest, frame_at(after(ms)));
+        offer(2_300);
+        offer(1_900);
+        assert_eq!(given(&mut waiting), Some(after(2_300)));
+        offer(2_500);
+        offer(2_200);
+        assert_eq!(given(&mut waiting), Some(after(2_500)));
+
+        offer(60_000);
+        offer(2_400);
+        assert_eq!(given(&mut waiting), Some(after(2_400)));
+
+        offer(2_600);
+        offer(1_900);
+        assert_eq!(given(&mut waiting), None);
+        send_frame(&newest, 1_900);
+        measure_at(&node, after(2_700), still());
+        assert_eq!(given(&mut waiting), Some(after(2_600)));
+    }
+
+    #[test]
+    fn older_captures_do_not_interrupt_a_transform_lookup() {
+        let (newest, mut arrivals) = watch::channel(None);
+        let mut context = Context::from_waker(Waker::noop());
+        let mut next = std::pin::pin!(newer_frame(&mut arrivals, after(2_300), 0));
+        for ms in [1_900, 2_300] {
+            send_frame(&newest, ms);
+            assert!(next.as_mut().poll(&mut context).is_pending());
+        }
+        send_frame(&newest, 2_400);
+        assert!(next.as_mut().poll(&mut context).is_ready());
     }
 
     // A frame that arrives before the joint positions at its stamp waits for them. Of the
@@ -4064,7 +4317,7 @@ mod tests {
         measure_at(&node, after(1_100), still());
         clear(&node);
         assert_eq!(given(&mut waiting), Some(after(1_050)));
-        take_frame(&mut intake, &frame_at(after(1_050)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(1_050));
         assert_eq!(map_stamp(&node), None, "the frame taken before the clear");
         assert_eq!(snapshot(&node), waiting_on(AWAITING_FRAME.to_string()));
 
@@ -4084,7 +4337,7 @@ mod tests {
     fn a_clock_that_steps_back_clears_the_map() {
         let node = measured_node(0, 2_000);
         let mut intake = intake(node.clone());
-        take_frame(&mut intake, &frame_at(after(1_000)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(1_000));
         assert_eq!(map_stamp(&node), Some(after(1_000)));
         let (newest, mut waiting) = waiting_frames(&node);
         send_frame(&newest, 2_050);
@@ -4105,9 +4358,9 @@ mod tests {
         );
         measure(&node, 600, 2_100);
         assert_eq!(given(&mut waiting), None, "the frame of the clock before");
-        take_frame(&mut intake, &frame_at(after(500)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(500));
         assert_eq!(map_stamp(&node), None, "the frame at the restart");
-        take_frame(&mut intake, &frame_at(after(700)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(700));
         assert_eq!(map_stamp(&node), Some(after(700)));
     }
 
@@ -4203,6 +4456,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_complete_finite_measurements_enter_the_history() {
+        let message = limb_states_at(after(100), ready(LEFT), ready(RIGHT), &[0.0, 1.0]);
+        let node = started(&parameters(), false);
+        let read = |message| measured_limbs(&node.arms, &message);
+        let mut duplicate = message.clone();
+        duplicate.arm_names.push(arm_name(LEFT));
+        duplicate.joints_per_arm.push(ARM_DOF as u32);
+        duplicate.joint_positions.extend([0.0; ARM_DOF]);
+        assert_eq!(read(duplicate), None);
+        let mut repeated = message.clone();
+        repeated.gripper_names[1] = repeated.gripper_names[0].clone();
+        assert_eq!(read(repeated), None);
+        let mut extra = message.clone();
+        extra.joint_positions.push(0.0);
+        assert_eq!(read(extra), None);
+        let mut invalid = message.clone();
+        invalid.gripper_openings[0] = f64::NAN;
+        assert_eq!(read(invalid), None);
+        let mut reordered = message.clone();
+        reordered.gripper_names.reverse();
+        reordered.gripper_openings.reverse();
+        assert_eq!(read(reordered), read(message));
+    }
+
     // A limb_states message records both arms' joints and both grippers' openings, which
     // plans and checks then read in the self model; a message that lacks a gripper's
     // opening, or one whose joint position is not finite, records nothing.
@@ -4256,7 +4534,7 @@ mod tests {
         measure_at(&node, after(1_000), opened(0.0));
         measure_at(&node, after(1_100), opened(1.0));
         let mut intake = intake(node.clone());
-        take_frame(&mut intake, &frame_at(after(1_050)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(1_050));
         assert_eq!(map_stamp(&node), Some(after(1_050)));
         let mut halfway = node.own.clone();
         halfway.set_openings(&PerArm::new([0.5, 0.5]));
@@ -4277,18 +4555,18 @@ mod tests {
     fn a_frame_taken_before_a_clear_marks_nothing() {
         let node = measured_node(0, 2_000);
         let mut intake = intake(node.clone());
-        take_frame(&mut intake, &frame_at(after(1_000)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(1_000));
         assert_eq!(map_stamp(&node), Some(after(1_000)));
         clear(&node);
         assert_eq!(map_stamp(&node), None);
-        take_frame(&mut intake, &frame_at(after(1_500)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(1_500));
         assert_eq!(map_stamp(&node), None, "the frame of 1.5 s");
         assert_eq!(
             lock(&node.map).waiting,
             Waiting::Passing(AWAITING_FRAME.to_string())
         );
         measure(&node, 2_100, 2_500);
-        take_frame(&mut intake, &frame_at(after(2_400)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(2_400));
         assert_eq!(map_stamp(&node), Some(after(2_400)));
     }
 
@@ -4305,18 +4583,46 @@ mod tests {
         };
         let mut intake = intake(node.clone());
         node.wait_on("a depth frame was skipped: no joint positions were measured at its stamp");
-        take_frame(&mut intake, &frame_at(after(1_000)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(1_000));
         clear(&node);
         assert_eq!(snapshot(&node), waiting(AWAITING_FRAME));
 
         measure(&node, 2_100, 2_500);
-        take_frame(&mut intake, &frame_at(after(2_400)), &Transform::IDENTITY);
+        take_clearing_frame(&mut intake, after(2_400));
         assert_eq!(map_stamp(&node), Some(after(2_400)));
         let lasting = "the depth camera: get_depth_intrinsics: no answer";
         node.wait_on_lasting(lasting);
         node.wait_on("a depth frame was skipped: it is encoded \"rgb8\"");
         clear(&node);
         assert_eq!(snapshot(&node), waiting(lasting));
+    }
+
+    #[test]
+    fn only_a_frame_that_updates_the_map_advances_its_stamp() {
+        let node = measured_node(0, 2_000);
+        let mut intake = intake(node.clone());
+        let camera = above(BESIDE);
+        take_frame(&mut intake, &frame_seeing(after(250), 1), &camera);
+        assert_eq!(map_stamp(&node), None);
+        take_frame(
+            &mut intake,
+            &frame_seeing(after(500), LOOK_FROM_MM),
+            &camera,
+        );
+        let outside = above([2.0, 2.0, 2.0]);
+        for (depth, pose) in [(0, &camera), (1, &camera), (LOOK_FROM_MM, &outside)] {
+            take_frame(&mut intake, &frame_seeing(after(1_000), depth), pose);
+            assert_eq!(map_stamp(&node), Some(after(500)));
+            assert_eq!(lock(&node.map).voxels.occupied().count(), 1);
+        }
+        take_frame(&mut intake, &frame_at(after(1_500)), &camera);
+        assert_eq!(map_stamp(&node), Some(after(1_500)));
+
+        // Joint feedback continues for ten minutes while the camera pauses.
+        measure_at(&node, after(601_500), still());
+        let path = path_of(LEFT, &[ready(LEFT)]);
+        let answer = check(&node, &path, an_hour_on()).expect("the last map remains available");
+        assert_eq!(answer.map_stamp, Some(after(1_500)));
     }
 
     // A frame encoded other than z16 marks nothing, and the map waits on it, naming the
@@ -4845,10 +5151,9 @@ mod tests {
     async fn the_intake_takes_the_newest_frame_and_never_one_it_replaced() {
         let (newest, mut frames) = watch::channel::<Newest>(None);
         for ms in [0, 100, 200] {
-            newest.send_replace(Some(Arc::new(frame_at(after(ms)))));
+            send_frame(&newest, ms);
         }
-        let stamp =
-            |frame: Option<Arc<depth_stream::Message>>| frame.map(|frame| frame.header.timestamp);
+        let stamp = |arrival: Newest| arrival.map(|arrival| arrival.frame.header.timestamp);
         assert_eq!(stamp(next_frame(&mut frames).await), Some(after(200)));
         assert!(
             tokio::time::timeout(Duration::ZERO, next_frame(&mut frames))
@@ -4856,7 +5161,7 @@ mod tests {
                 .is_err(),
             "the intake waits for a frame it has not taken"
         );
-        newest.send_replace(Some(Arc::new(frame_at(after(300)))));
+        send_frame(&newest, 300);
         assert_eq!(stamp(next_frame(&mut frames).await), Some(after(300)));
         drop(newest);
         assert_eq!(stamp(next_frame(&mut frames).await), None);

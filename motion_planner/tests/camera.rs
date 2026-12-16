@@ -14,9 +14,9 @@ use peppylib::testing::HarnessClock;
 
 mod common;
 use common::{
-    ALIGNED, CAMERA_FRAME, HEIGHT, RENDERED_DEPTHS_M, TIMEOUT, WIDTH, arms, at_ms, camera_rig,
-    check, describe_camera_reporting, describe_camera_with_depth_turned, facing_the_robot,
-    fix_frame, left_path, left_ready, move_the_camera, parameters, publish_arms, publish_frame,
+    ALIGNED, CAMERA_FRAME, RENDERED_DEPTHS_M, TIMEOUT, arms, at_ms, camera_rig, check,
+    describe_camera_reporting, describe_camera_with_depth_turned, facing_the_robot, fix_frame,
+    left_path, left_ready, move_the_camera, parameters, publish_arms, publish_frame,
     refused_naming, right_ready, robot_frame, start, wait_for_the_arms,
 };
 
@@ -63,11 +63,6 @@ async fn started_on(
     Ok((harness, mocks))
 }
 
-/// A depth frame of nothing in view.
-fn nothing() -> Vec<Option<[f64; 3]>> {
-    vec![None; (WIDTH * HEIGHT) as usize]
-}
-
 // A camera the tree moves is placed at the frame's stamp: the frame of 100 ms waits while
 // the tree holds the camera at 0 ms alone, and the map takes it once the camera's transform
 // of 100 ms arrives.
@@ -76,7 +71,7 @@ async fn a_depth_frame_waits_for_the_tree_to_place_its_camera() -> peppygen::Res
     let (harness, mocks) = started_waiting_up_to(TIMEOUT.as_secs_f64()).await?;
     let camera = facing_the_robot();
     move_the_camera(&mocks, at_ms(0), &camera).await?;
-    publish_frame(&mocks, at_ms(100), &nothing(), ALIGNED).await?;
+    publish_frame(&mocks, at_ms(100), &common::beyond_range(), ALIGNED).await?;
     let waiting = check(&harness, &left_path(None, &[left_ready()]))
         .await
         .expect_err("the frame waits for the camera's transform of 100 ms");
@@ -96,7 +91,7 @@ async fn the_depth_pose_takes_an_orientation_tf2_takes() -> peppygen::Result<()>
     let (harness, mocks) =
         started_with_depth_turned(TIMEOUT.as_secs_f64(), [0.0, 0.0, 0.0, 1.001]).await?;
     move_the_camera(&mocks, at_ms(100), &facing_the_robot()).await?;
-    publish_frame(&mocks, at_ms(100), &nothing(), ALIGNED).await?;
+    publish_frame(&mocks, at_ms(100), &common::beyond_range(), ALIGNED).await?;
     let taken = wait_for_the_arms(&harness, left_ready()).await;
     assert_eq!(taken.map_stamp, Some(at_ms(100)));
     harness.shutdown().await
@@ -109,7 +104,7 @@ async fn a_depth_frame_the_tree_cannot_place_is_skipped_naming_the_failure() -> 
 {
     let (harness, mocks) = started_waiting_up_to(0.0).await?;
     move_the_camera(&mocks, at_ms(0), &facing_the_robot()).await?;
-    publish_frame(&mocks, at_ms(100), &nothing(), ALIGNED).await?;
+    publish_frame(&mocks, at_ms(100), &common::beyond_range(), ALIGNED).await?;
     let skipped = refused_naming(
         &harness,
         &format!(
@@ -135,7 +130,7 @@ async fn a_depth_frame_in_a_frame_the_tree_does_not_hold_is_dropped_as_unknown_f
 -> peppygen::Result<()> {
     let (harness, mocks) = started_waiting_up_to(0.0).await?;
     fix_frame(&mocks, &robot_frame(), "table", &Isometry3::identity()).await?;
-    publish_frame(&mocks, at_ms(100), &nothing(), ALIGNED).await?;
+    publish_frame(&mocks, at_ms(100), &common::beyond_range(), ALIGNED).await?;
     refused_naming(
         &harness,
         &format!(
@@ -164,7 +159,7 @@ async fn a_depth_frames_wait_for_the_tree_ends_once_the_simulation_clock_passes_
     let mut now_s = 1_000;
     harness.clock.tick(now_s * NANOS_PER_SECOND).await?;
     fix_frame(&mocks, &robot_frame(), "table", &Isometry3::identity()).await?;
-    publish_frame(&mocks, at_ms(100), &nothing(), ALIGNED).await?;
+    publish_frame(&mocks, at_ms(100), &common::beyond_range(), ALIGNED).await?;
     let skipped = format!(
         "a depth frame was skipped: the robot's tree places no frame {CAMERA_FRAME} in {} at \
          its stamp: unknown_frame",

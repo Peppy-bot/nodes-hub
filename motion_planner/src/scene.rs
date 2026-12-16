@@ -526,7 +526,9 @@ mod tests {
             shape("mesh", None, Some(triangle), Some(vec![0, 1, 2])),
         ])
         .expect("every shape reads");
-        let fields: Vec<(&str, &[f64], &[f64], &[u32])> = (read.iter())
+        type Fields<'a> = (&'a str, &'a [f64], &'a [f64], &'a [u32]);
+        let fields: Vec<Fields<'_>> = read
+            .iter()
             .map(|shape| {
                 (
                     shape.kind.as_str(),
@@ -536,7 +538,7 @@ mod tests {
                 )
             })
             .collect();
-        let expected: [(&str, &[f64], &[f64], &[u32]); 4] = [
+        let expected: [Fields<'_>; 4] = [
             ("box", &[0.1, 0.2, 0.3], &[], &[]),
             ("sphere", &[0.05], &[], &[]),
             ("cylinder", &[0.2, 0.05], &[], &[]),
