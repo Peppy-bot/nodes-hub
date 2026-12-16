@@ -1529,8 +1529,9 @@ mod tests {
     // the body when the goal is taken and 4.8 mm when the path would start.
     #[tokio::test]
     async fn a_path_whose_arm_moved_while_judged_is_judged_again_before_it_plays() {
-        use std::sync::Arc;
         use std::time::{Duration, Instant};
+
+        use peppylib::runtime::CancellationToken;
 
         use crate::arm_order::ArmOrder;
         use crate::failure::PathFailure;
@@ -1554,7 +1555,7 @@ mod tests {
         let mut planners = PerArm::from_fn(|arm| planner_holding(arm, taken.arms[arm]));
         let arms = ArmOrder::parse(&["left_arm"]).expect("the left arm");
         let (_, claims) = claimed(&arms);
-        let (reply, mut done_rx) = share_reply(&Arc::new(AtomicBool::new(false)));
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
         let settle = Settle {
             tolerance: vec![0.1; ARM_DOF],
             timeout: Duration::from_secs(1),
@@ -1577,6 +1578,7 @@ mod tests {
             &guard,
             &mut checker,
             &NO_STOP,
+            Instant::now(),
         );
         assert_eq!(verdict, Ok(()), "the path passes from where the arm stood");
         let now = Instant::now();
@@ -1590,7 +1592,14 @@ mod tests {
             panic!("the path is judged again from where the arm stands");
         };
         let guard = g.guard_at(run);
-        let verdict = judge_path(&again.plan, again.arms, &guard, &mut checker, &NO_STOP);
+        let verdict = judge_path(
+            &again.plan,
+            again.arms,
+            &guard,
+            &mut checker,
+            &NO_STOP,
+            Instant::now(),
+        );
         let failure = verdict
             .clone()
             .expect_err("from where the arm stands, the guard holds the path");
@@ -1619,6 +1628,7 @@ mod tests {
     fn a_path_of_both_arms_into_each_other_fails_its_judgment_unreachable() {
         use crate::failure::PathFailure;
         use crate::planner::{PathPlan, judge_path};
+        use std::time::Instant;
 
         let mut g = v2_governor(true);
         let mut checker = g.path_checker();
@@ -1633,11 +1643,18 @@ mod tests {
             std::time::Duration::ZERO,
         );
         for alone in [PathArms::One(LEFT), PathArms::One(RIGHT)] {
-            let judged = judge_path(&plan, alone, &guard, &mut checker, &NO_STOP);
+            let judged = judge_path(&plan, alone, &guard, &mut checker, &NO_STOP, Instant::now());
             assert!(judged.is_ok(), "{alone:?} alone stays clear: {judged:?}");
         }
-        let judged = judge_path(&plan, PathArms::Both, &guard, &mut checker, &NO_STOP)
-            .expect_err("the hands meet on the path");
+        let judged = judge_path(
+            &plan,
+            PathArms::Both,
+            &guard,
+            &mut checker,
+            &NO_STOP,
+            Instant::now(),
+        )
+        .expect_err("the hands meet on the path");
         let PathFailure::Unreachable(message) = judged else {
             panic!("the path is judged unreachable: {judged:?}");
         };
@@ -2404,7 +2421,14 @@ max={} us | over budget {over}/{}",
                 .last()
                 .expect("a leg runs within the ceiling");
             let plan = plan_of(legs);
-            let judged = judge_path(&plan, PathArms::Both, &guard, &mut checker, &NO_STOP);
+            let judged = judge_path(
+                &plan,
+                PathArms::Both,
+                &guard,
+                &mut checker,
+                &NO_STOP,
+                Instant::now(),
+            );
             assert!(judged.is_ok(), "the path runs whole: {judged:?}");
             println!(
                 "TIMING judge_path: {legs} legs of both arms, {:.1} s at the launcher's limits",
@@ -2415,7 +2439,15 @@ max={} us | over budget {over}/{}",
                 5,
                 Box::new(move || {
                     std::hint::black_box(
-                        judge_path(&plan, PathArms::Both, &guard, &mut checker, &NO_STOP).is_ok(),
+                        judge_path(
+                            &plan,
+                            PathArms::Both,
+                            &guard,
+                            &mut checker,
+                            &NO_STOP,
+                            Instant::now(),
+                        )
+                        .is_ok(),
                     );
                 }),
             );
@@ -3717,11 +3749,11 @@ max={} us | over budget {over}/{}",
     // sized.
     #[hegel::test(test_cases = 12, seed = Some(2))]
     fn a_stream_holds_the_linear_cap_and_the_velocity_limits(tc: hegel::TestCase) {
+        use crate::goal_queue::goal_queue;
         use crate::planner::{PlanConfig, Planner};
         use crate::test_support::{claimed_move_slot, clear_hold, plan_config};
         use crate::upstream::Upstream;
         use srs_model::JointVec;
-        use tokio::sync::mpsc;
 
         const VELOCITY_RAD_S: JointVec = [
             16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
@@ -3753,7 +3785,7 @@ max={} us | over budget {over}/{}",
             Upstream::Joints(far)
         };
         let mut governor = v2_governor(false);
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         let (move_slot, _claim) = claimed_move_slot();
         let t0 = std::time::Instant::now();
         let period = std::time::Duration::from_secs_f64(DT);
@@ -3809,12 +3841,12 @@ max={} us | over budget {over}/{}",
     // velocity limit takes in a control period.
     #[test]
     fn a_teleop_stream_through_the_straight_arm_steps_within_the_velocity_limits() {
+        use crate::goal_queue::goal_queue;
         use crate::planner::{PlanConfig, Planner};
         use crate::test_support::{claimed_move_slot, clear_hold, plan_config};
         use crate::upstream::Upstream;
         use srs_model::chain_kinematics::{PRECISION_M, pose_miss};
         use srs_model::{ELBOW, JointVec};
-        use tokio::sync::mpsc;
 
         const VELOCITY_RAD_S: JointVec = [
             16.754666, 16.754666, 5.445426, 5.445426, 20.943946, 20.943946, 20.943946,
@@ -3852,7 +3884,7 @@ max={} us | over budget {over}/{}",
                 [Upstream::Joints(straight), Upstream::Joints(start[RIGHT])]
             };
             let mut governor = v2_governor(true);
-            let (_goal_tx, mut goals) = mpsc::channel(1);
+            let (_goal_tx, mut goals) = goal_queue(1);
             let (move_slot, _claim) = claimed_move_slot();
             let t0 = std::time::Instant::now();
             let period = std::time::Duration::from_secs_f64(DT);

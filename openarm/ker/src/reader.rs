@@ -11,7 +11,7 @@
 //! read the engagement it folds into each sample, so an arm and its gripper
 //! always agree. The policy itself lives in engage.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::report_once::ReportOnce;
 use control_core::time::block_until_unless_cancelled;
@@ -53,16 +53,22 @@ pub struct KerSample {
     pub gripper_openings: PerArm<f64, ARMS>,
     pub engaged: PerArm<bool, ARMS>,
     pub received_at: Instant,
+    /// When the frame was received, on the clock the node stamps its messages
+    /// with, or why that clock gave no time: the stamp of every setpoint the
+    /// sample streams.
+    pub captured: Result<SystemTime, String>,
 }
 
 impl KerSample {
-    /// One mapped frame plus the engagement the latch folded in.
+    /// One mapped frame plus the engagement the latch folded in, received at
+    /// `received_at` and stamped with the node's clock now.
     fn from_mapped(mapped: MappedFrame, engaged: PerArm<bool, ARMS>, received_at: Instant) -> Self {
         Self {
             joints: mapped.joints,
             gripper_openings: mapped.gripper_openings,
             engaged,
             received_at,
+            captured: peppygen::clock::now().map_err(|e| e.to_string()),
         }
     }
 }

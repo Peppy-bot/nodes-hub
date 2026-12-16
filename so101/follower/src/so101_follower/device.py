@@ -2,17 +2,21 @@
 
 Built on control_core_py's DeviceThread: one OS thread owns the serial bus for the
 process lifetime, and the asyncio side exchanges data through latest-wins
-slots. A failed read leaves the last position sample standing with its old
-capture stamp, so staleness shows downstream.
+slots. Each position sample the thread captures goes to `on_capture` as it is
+captured; a failed read captures nothing, and the last sample stands with its
+old capture stamp, so staleness shows downstream.
 """
 
 from __future__ import annotations
 
 import math
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+import peppygen.clock
 from control_core_py.device import DeviceThread, LatestSlot
 from control_core_py.runtime import Latch, RateMeter
 from so101.device import (
@@ -30,6 +34,9 @@ from so101_follower.health import HEALTH_RATE_HZ, describe_faults
 # Present_Load arrives sign-decoded by lerobot (direction bit already folded
 # into the sign); the magnitude is per-mille of stall torque.
 _LOAD_PER_MILLE = 1000.0
+
+# How many control periods after a target the next one is overdue.
+OVERDUE_AFTER_PERIODS = 2
 
 
 # One health read: temps_c, |load| stall fractions, torque_enabled, fault_bits.
@@ -127,17 +134,29 @@ class LerobotFollower:
 
 
 class DeviceLoop(DeviceThread):
-    """The follower's hardware loop: write fresh targets, read state, and
-    read health decimated off the motion path."""
+    """The follower's hardware loop. An arm target ticks it on arrival, so the
+    bus gets each target once. While the next target is overdue the loop ticks
+    every control period. Each tick writes the fresh targets and reads state,
+    and reads health when it is due."""
 
     stop_warning = "device thread did not stop; torque may still be enabled"
 
-    def __init__(self, hardware: FollowerHardware, control_rate_hz: int):
-        super().__init__(hardware, 1.0 / control_rate_hz, thread_name="so101-device")
+    def __init__(
+        self,
+        hardware: FollowerHardware,
+        control_rate_hz: int,
+        on_capture: Callable[[PositionSample], None],
+    ):
+        super().__init__(
+            hardware,
+            peppygen.clock.PeppyClock.wall(),
+            1.0 / control_rate_hz,
+            thread_name="so101-device",
+        )
+        self._on_capture = on_capture
         self._rate = RateMeter("device loop", control_rate_hz)
-        # Floored so the actual read rate never lands below HEALTH_RATE_HZ
-        # on odd ratios.
-        self._health_every_ticks = control_rate_hz // HEALTH_RATE_HZ
+        self._health_period_s = 1.0 / HEALTH_RATE_HZ
+        self._health_due_s = 0.0
         # Setpoints that arrived longer ago than this stop being written; the
         # servo PID holds the last goal.
         self._stale_timeout_s = COMMAND_SILENCE_LIMIT_S
@@ -146,7 +165,13 @@ class DeviceLoop(DeviceThread):
         self._gripper_target = LatestSlot()
         self._sample = LatestSlot()
         self._health = LatestSlot()
-        self._tick_count = 0
+        self._target_arrived = threading.Event()
+        # Held while a target is stored with its arrival, and while a tick
+        # takes both.
+        self._targets_lock = threading.Lock()
+        self._overdue_after_s = OVERDUE_AFTER_PERIODS * self._period_s
+        # When the loop ticks if no target arrives before.
+        self._tick_due_s = 0.0
         self._write_failing = Latch()
         self._read_failing = Latch()
         self._missed_health_reads = 0
@@ -154,10 +179,18 @@ class DeviceLoop(DeviceThread):
         self._readings_captured_monotonic = 0.0
 
     def submit_arm_target(self, positions_deg: tuple[float, ...]) -> None:
-        self._arm_target.put(positions_deg)
+        with self._targets_lock:
+            self._arm_target.put(positions_deg)
+            self._target_arrived.set()
 
     def submit_gripper_target(self, percent: float) -> None:
-        self._gripper_target.put(percent)
+        """The leader sends a step's gripper target ahead of its arm target,
+        whose tick writes both. While no arm target streams, the gripper's
+        ticks the loop."""
+        with self._targets_lock:
+            self._gripper_target.put(percent)
+            if self._arm_target.fresh(self._overdue_after_s) is None:
+                self._target_arrived.set()
 
     def latest_sample(self) -> PositionSample | None:
         return self._sample.get()
@@ -187,20 +220,37 @@ class DeviceLoop(DeviceThread):
         self._last_health_readings = (temps_c, load_fractions, torque_enabled, fault_bits)
         self._readings_captured_monotonic = time.monotonic()
 
+    def _wait_for_next_tick(self) -> None:
+        """Wait until a target arrives or the next tick is due. A tick that is
+        due when the loop asks late comes at once, and the next one a period
+        later."""
+        now = time.monotonic()
+        due = max(self._tick_due_s, now)
+        self._target_arrived.wait(due - now)
+        self._tick_due_s = due + self._period_s
+
     def _tick(self) -> None:
         self._rate.tick()
         self._write_fresh_targets()
         self._read_sample()
-        if self._tick_count % self._health_every_ticks == 0:
+        now = time.monotonic()
+        if now >= self._health_due_s:
+            # On a grid, so the reads keep their rate whatever the ticks'
+            # spacing; one later than a control period moves the grid.
+            grid_s = max(self._health_due_s, now - self._period_s)
+            self._health_due_s = grid_s + self._health_period_s
             self._read_health()
-        self._tick_count += 1
 
     def _write_fresh_targets(self) -> None:
+        with self._targets_lock:
+            if self._target_arrived.is_set():
+                self._target_arrived.clear()
+                self._tick_due_s = time.monotonic() + self._overdue_after_s
+            arm = self._arm_target.fresh(self._stale_timeout_s)
+            gripper = self._gripper_target.fresh(self._stale_timeout_s)
         goals: dict[str, float] = {}
-        arm = self._arm_target.fresh(self._stale_timeout_s)
         if arm is not None:
             goals.update(zip(JOINT_NAMES, arm, strict=True))
-        gripper = self._gripper_target.fresh(self._stale_timeout_s)
         if gripper is not None:
             goals[GRIPPER_NAME] = gripper
         if not goals:
@@ -225,6 +275,7 @@ class DeviceLoop(DeviceThread):
             return
         self._read_failing.clear()
         self._sample.put(sample)
+        self._on_capture(sample)
 
     def _read_health_validated(self) -> HealthReadings:
         """One health read, refused unless every scalar is finite: a corrupt

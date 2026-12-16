@@ -110,8 +110,7 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   whose wait runs out is skipped and logged with the lookup's failure kind, such as
   `unknown_frame` for a frame the tree does not hold, the refusal of a plan or a check
   naming it. A clock that goes back drops the stamps of every moving transform of the
-  tree. The end of the ticks of the planner's simulation clock ends the node with an
-  error for its restart policy.
+  tree.
 - The robot and the planning scene's objects are drawn into the camera's image at each
   frame, as MoveIt's mesh filter draws them for its depth image updater: each arm's
   collision meshes at the joint positions, and its fingers' at the gripper's opening, it
@@ -187,13 +186,13 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   no depth model, or a `min_depth_m` below 0 or at or past `max_depth_m`, or a
   `max_depth_m` at or short of the near plane, naming its values, or a frame skipped and
   why.
-- `occupancy_map` publishes the map `occupancy_map_rate_hz` times a second, whether or
-  not it changed: the center of each occupied voxel in `frame`, the robot frame, the side
-  of the voxels, and, while the map holds no frame of a camera it reads, what it waits on,
-  each message at `timestamp`, the time of the robot frame's newest place in the robot's
-  tree when the node read the map, or, where no moving transform places the robot frame,
-  the time the node read it on its clock. A read waits on a frame's intake, which holds the
-  map.
+- `occupancy_map` publishes the map at once, in a simulation at the clock's first tick, and
+  then `occupancy_map_rate_hz` times a second on the machine's clock, whether or not it
+  changed: the center of each occupied voxel in `frame`, the robot frame, the side of the
+  voxels, and, while the map holds no frame of a camera it reads, what it waits on, each
+  message at `timestamp`, the time of the robot frame's newest place in the robot's tree
+  when the node read the map, or, where no moving transform places the robot frame, the
+  time the node read it on its clock. A read waits on a frame's intake, which holds the map.
 
 The cut-out step by step beside MoveIt's depth image updater (moveit2 2.15.2, paths
 under `moveit_ros/perception`; geometric_shapes 2.3.4), and the parameters that set each
@@ -261,7 +260,8 @@ there at the latest time, at `timestamp`, the time of the robot frame's place in
 answer that placed them (the oldest of the answers, for objects in several roots), or of the
 robot frame's newest place in the tree where the scene holds no such object, or, where no
 moving transform places the robot frame, the time the node read the scene on its clock; and
-each attached object in `frame`, the link that carries it.
+each attached object in `frame`, the link that carries it. In a simulation the node serves
+`get_planning_scene` from the clock's first tick on.
 
 ## A plan
 

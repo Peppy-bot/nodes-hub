@@ -10,7 +10,7 @@
 //! from the same rectification, computed once when the pipeline opens.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use camera_core::controls::{
     AutoManualControl, AutoManualSetting, ControlDevice, VALUE_UNAVAILABLE, set_level,
@@ -86,13 +86,6 @@ struct FrameSet {
     timestamp: SystemTime,
     left_rgb: Vec<u8>,
     depth_z16: Vec<u8>,
-}
-
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-fn clock_now() -> std::result::Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| e.to_string())?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
 }
 
 /// Validates the parameters, opens the pipeline on its own thread, and serves
@@ -246,7 +239,7 @@ fn run_pipeline(
             Grab::Frame { captured } => captured,
         };
         let monotonic_now = capture::monotonic_now();
-        let Ok(now) = clock_now() else {
+        let Ok(now) = peppygen::clock::now() else {
             continue; // clock not ready yet: skip rather than mis-stamp
         };
         let stamped = captured.and_then(|captured| captured_at(now, monotonic_now?, captured));
@@ -737,7 +730,7 @@ mod tests {
 
     #[test]
     fn both_pictures_of_a_frameset_name_the_camera_frame_and_one_capture_index() {
-        let timestamp = UNIX_EPOCH + Duration::from_secs(1_780_000_000);
+        let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_000);
         let (color, depth) = picture_headers(CAMERA_FRAME, 7, timestamp);
         for (frame, capture_index, at, align_mode) in [
             (

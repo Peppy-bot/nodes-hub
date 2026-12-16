@@ -315,12 +315,13 @@ fn run(node_runner: &Arc<NodeRunner>, config: Config, model: &str, fault: Fault)
     Ok(())
 }
 
+/// The launch this crate's tests share.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
     use super::*;
 
     /// A launch the node accepts, one field per parameter the manifest names.
-    fn params() -> Parameters {
+    pub(crate) fn params() -> Parameters {
         Parameters {
             command_rate_hz: 100,
             device_path: "/dev/openarm/ker".to_string(),
@@ -332,6 +333,12 @@ mod tests {
             transport: "usb".to_string(),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::params;
+    use super::*;
 
     fn refusal(params: Parameters) -> String {
         let error = parse_config(&params).expect_err("refused");

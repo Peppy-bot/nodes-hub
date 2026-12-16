@@ -22,15 +22,14 @@ use tokio::sync::oneshot;
 use tracing::{error, info};
 
 use control_core::fault::Fault;
-use control_core::motor_health::{NOT_DRIVING_ESCALATE_AFTER, Ratings};
-use control_core::pacer::Pacer;
+use control_core::motor_health::{NotDriving, Ratings};
+use control_core::setpoint_steps::SetpointSteps;
 use control_core::sync::lock_ignoring_poison;
-use control_core::time;
 
 use crate::drive;
 use crate::friction;
 use crate::health::Monitor;
-use crate::stream::{GovernedSetpoint, MeasuredState, StreamWiring};
+use crate::stream::{GovernedSetpoint, StreamWiring};
 use openarm_can::{ARM_DOF, ArmCan, CanErrorThrottle, ReceivePass};
 
 /// Set when the loop stops on a hard fault: is_ready answers not ready from then
@@ -126,12 +125,14 @@ async fn supervise(
     token.cancel();
 }
 
-/// The single motor-owning control loop. Each tick reads the measured state, reports
-/// it upward, and commands the motors to the latest governed setpoint (clamped) with
-/// the feedforward at that setpoint's velocity, holding the measured pose until the
-/// first governed setpoint arrives or whenever the stream is empty, and the setpoint's
-/// position once its stream goes silent. On cancellation it disables the motors and
-/// signals `signals.stopped`.
+/// The single motor-owning control loop. It ticks at each governed setpoint as it
+/// arrives, so the motors get each one once, and every cycle period while the next is
+/// overdue. Each tick reads the measured state, stamped with the time of the read, and
+/// commands the motors to the latest governed setpoint (clamped) with the feedforward
+/// at that setpoint's velocity, holding the measured pose until the first governed
+/// setpoint arrives or whenever the stream is empty, and the setpoint's position once
+/// its stream goes silent, then publishes the state it read. On cancellation it
+/// disables the motors and signals `signals.stopped`.
 async fn run_control(
     arm: Arc<Mutex<ArmCan>>,
     cfg: ControlConfig,
@@ -145,13 +146,16 @@ async fn run_control(
         stopped,
         fault,
     } = signals;
-    let mut pacer =
-        Pacer::new(cfg.cycle_period).expect("parse_launch's period_from_hz refuses a zero period");
+    let StreamWiring {
+        governed,
+        states,
+        health,
+    } = wiring;
+    let mut steps = SetpointSteps::new(governed, cfg.cycle_period);
     let receive = ReceivePass::new(cfg.cycle_period);
     let mut can_errors = CanErrorThrottle::new(cfg.cycle_period);
-    let mut monitor = Monitor::new(cfg.ratings, cfg.cycle_period);
-    let escalate_after_ticks = time::ticks_within(NOT_DRIVING_ESCALATE_AFTER, cfg.cycle_period);
-    let mut not_driving = [0u32; ARM_DOF];
+    let mut monitor = Monitor::new(cfg.ratings);
+    let mut not_driving = [NotDriving::default(); ARM_DOF];
     info!("control loop started (MIT follower of governed setpoints, in-process feedforward)");
     // Readiness gates on this: the loop is entered, not merely spawned, and
     // never acknowledged into a shutdown already in progress.
@@ -160,22 +164,20 @@ async fn run_control(
     }
     let _ = started.send(());
     loop {
+        // Biased so a cancelled token always wins over an already-due (overrun)
+        // tick: on shutdown break out and disable the motors below.
+        let governed = tokio::select! {
+            biased;
+            _ = token.cancelled() => break,
+            governed = steps.next_step() => governed,
+        };
         let (state, read) = read_state(&arm, receive);
-        let (q, qdot) = (state.positions, state.velocities);
-        wiring.measured.send_replace(Some(MeasuredState {
-            positions: q,
-            velocities: qdot,
-            torques: state.torques,
-            captured: Instant::now(),
-        }));
-        let silent = monitor.observe(&state, &wiring.health);
+        let captured = peppygen::clock::now();
+        let now = Instant::now();
+        let q = state.positions;
+        let silent = monitor.observe(&state, now, &health);
 
-        match drive::assess(
-            &state.statuses,
-            &silent,
-            &mut not_driving,
-            escalate_after_ticks,
-        ) {
+        match drive::assess(&state.statuses, &silent, &mut not_driving, now) {
             drive::Verdict::Continue => {}
             drive::Verdict::Reenable(_) => reenable_motors(&arm, &token),
             drive::Verdict::HardFault(reason) => {
@@ -190,15 +192,7 @@ async fn run_control(
             }
         }
 
-        let governed = *wiring.governed.borrow();
-        let tick = tick_command(
-            &model,
-            &cfg.friction,
-            &q,
-            governed,
-            &cfg.limits,
-            Instant::now(),
-        );
+        let tick = tick_command(&model, &cfg.friction, &q, governed, &cfg.limits, now);
 
         // A driver fault costs this tick's frames, not the loop: the motors
         // hold their last commanded pose, the next tick re-sends an absolute
@@ -210,13 +204,7 @@ async fn run_control(
             Ok(()) => can_errors.success(CONTEXT),
             Err(e) => can_errors.failure(CONTEXT, &e),
         }
-        // Biased so a cancelled token always wins over an already-due (overrun)
-        // tick: on shutdown break out and disable the motors below.
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => break,
-            _ = pacer.pace() => {}
-        }
+        states.publish(&state, captured).await;
     }
 
     // Cancelled: disable the motors and let the arm go limp. A graceful, collision-
@@ -603,14 +591,6 @@ mod tests {
         assert_eq!(
             dqc[1], 0.0,
             "outward velocity exactly at the lower stop is zeroed"
-        );
-    }
-
-    #[test]
-    fn the_not_driving_escalation_spans_a_hundred_ticks_at_100_hz() {
-        assert_eq!(
-            time::ticks_within(NOT_DRIVING_ESCALATE_AFTER, Duration::from_millis(10)),
-            100
         );
     }
 }

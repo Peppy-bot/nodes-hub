@@ -12,6 +12,7 @@ use peppygen::fixtures::exposed_services::camera::{
 use peppygen::fixtures::harness::{Config, Harness};
 use peppygen::mock::deps::sensor_mounts::describe_sensors::ResponseData;
 use peppygen::parameters::video::{Video, VideoResolution};
+use peppylib::testing::HarnessClock;
 
 /// Bounds every wait for a request or a picture. Generous: the assertions are about what
 /// arrives, never about how fast.
@@ -26,6 +27,9 @@ const CAMERA_FRAME: &str = "wrist_left_color_optical_frame";
 
 /// How many pictures each test reads.
 const PICTURES: usize = 3;
+
+/// The first tick of the instance's clock in a test that ticks it.
+const FIRST_TICK_NS: u64 = 1_000_000_000_000;
 
 /// A small picture, so each test decodes and sends little.
 fn parameters() -> Parameters {
@@ -254,6 +258,28 @@ async fn a_wrong_mode_or_setpoint_is_rejected_with_what_to_send() -> peppygen::R
         message: "`mode` must be \"auto\" or \"manual\", got \"Auto\"",
         set_exposure => exposure("Auto", None),
         set_white_balance => white_balance("Auto", None),
+    );
+    harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pictures_keep_coming_on_the_machines_clock_while_the_instances_clock_stands_still()
+-> peppygen::Result<()> {
+    let config = Config {
+        sensor_mounts_vacant: true,
+        clock: HarnessClock::Consumer,
+        ..config(CAMERA)
+    };
+    let (mut harness, _mocks) = Harness::start_with(config, uvc_camera_rust_mock::setup).await?;
+    setup_returned(&harness).await;
+    // One tick gives the pictures a time to carry; the instance's clock then
+    // stands still, and the frame loop steps on the machine's clock.
+    harness.clock.tick(FIRST_TICK_NS).await?;
+
+    let pictures = next_pictures(&mut harness).await;
+    assert!(
+        pictures.windows(2).all(|pair| pair[0].1 < pair[1].1),
+        "the capture index rises from picture to picture: {pictures:?}"
     );
     harness.shutdown().await
 }

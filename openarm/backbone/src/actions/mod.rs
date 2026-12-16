@@ -19,15 +19,17 @@ pub mod stop;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use control_core::halt::HaltState;
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::positive_finite::PositiveFinite;
+use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use tokio::sync::mpsc;
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, GRIPPER_BUSY};
+use crate::goal_queue::Cancellable;
 use crate::robot::{ARMS, LIMBS};
 use crate::settle::ContactGap;
 use crate::streams::LeaderActivity;
@@ -124,7 +126,7 @@ fn claim_slots(
         .collect()
 }
 
-/// Admit a move on one limb: [`check_fleet_hold`] of `hold`, then
+/// Admit a move on one limb at `now`: [`check_fleet_hold`] of `hold`, then
 /// [`check_limb_free`], then claim the limb's move slot, or
 /// `precondition_failed` while the limb executes another move. The goal
 /// carries the release of the claim, and the move that runs it then.
@@ -134,37 +136,38 @@ fn admit_limb(
     leader: &LeaderActivity,
     move_slot: &MoveSlot,
     words: &LimbWords,
+    now: Instant,
 ) -> Result<SlotRelease, Failure> {
     check_fleet_hold(hold)?;
-    check_limb_free(fresh.load(Ordering::Acquire), leader.streaming(), words)?;
+    check_limb_free(fresh.load(Ordering::Acquire), leader.streaming(now), words)?;
     move_slot
         .claim()
         .ok_or_else(|| Failure::new(FailureKind::PreconditionFailed, words.busy))
 }
 
+/// What `work` gives, the cancel of `goal` cancelling `cancelled`, which its
+/// shares watch, while it runs.
+async fn relaying_cancel<T>(
+    goal: &impl Cancellable,
+    cancelled: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> T {
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        output = &mut work => return output,
+        () = goal.cancelled() => cancelled.cancel(),
+    }
+    work.await
+}
+
 /// The ends the shares of a goal report on `ends`, once `pending` have
-/// reported or every share's sender is gone. The goal's cancel,
-/// `cancel_signal`, raises `cancelled`, which the shares poll.
-async fn collect_ends<T>(
-    pending: usize,
-    ends: &mut mpsc::Receiver<T>,
-    cancel_signal: impl Future<Output = ()>,
-    cancelled: &AtomicBool,
-) -> Vec<T> {
-    let mut cancel_signal = std::pin::pin!(cancel_signal);
-    let mut cancel_seen = false;
+/// reported or every share's sender is gone.
+async fn collect_ends<T>(pending: usize, ends: &mut mpsc::Receiver<T>) -> Vec<T> {
     let mut received = Vec::with_capacity(pending);
-    while received.len() < pending {
-        tokio::select! {
-            () = &mut cancel_signal, if !cancel_seen => {
-                cancel_seen = true;
-                cancelled.store(true, Ordering::Release);
-            }
-            end = ends.recv() => match end {
-                Some(end) => received.push(end),
-                None => break,
-            },
-        }
+    while received.len() < pending
+        && let Some(end) = ends.recv().await
+    {
+        received.push(end);
     }
     received
 }
@@ -197,11 +200,27 @@ mod tests {
         let fresh = AtomicBool::new(true);
         let idle = LeaderActivity::default();
         let move_slot = MoveSlot::default();
-        let release = admit_limb(&HaltState::Clear, &fresh, &idle, &move_slot, &ARM_WORDS)
-            .expect("a free limb");
+        let now = Instant::now();
+        let release = admit_limb(
+            &HaltState::Clear,
+            &fresh,
+            &idle,
+            &move_slot,
+            &ARM_WORDS,
+            now,
+        )
+        .expect("a free limb");
         assert!(move_slot.is_claimed(), "the move holds the limb");
         assert_eq!(
-            admit_limb(&HaltState::Clear, &fresh, &idle, &move_slot, &ARM_WORDS).err(),
+            admit_limb(
+                &HaltState::Clear,
+                &fresh,
+                &idle,
+                &move_slot,
+                &ARM_WORDS,
+                now
+            )
+            .err(),
             Some(Failure::new(FailureKind::PreconditionFailed, ARM_BUSY))
         );
         drop(release);
@@ -210,7 +229,7 @@ mod tests {
         let stale = AtomicBool::new(false);
         let free = MoveSlot::default();
         assert_eq!(
-            admit_limb(&HaltState::Clear, &stale, &idle, &free, &ARM_WORDS)
+            admit_limb(&HaltState::Clear, &stale, &idle, &free, &ARM_WORDS, now)
                 .err()
                 .map(|f| f.kind),
             Some(FailureKind::ResourceUnavailable)
@@ -225,13 +244,15 @@ mod tests {
     #[test]
     fn the_fleet_hold_refuses_a_goal_before_its_limb_is_checked() {
         let stale = AtomicBool::new(false);
-        let streamed = LeaderActivity::streaming_always();
+        let now = Instant::now();
+        let streamed = LeaderActivity::default();
+        streamed.note(now);
         let move_slot = MoveSlot::default();
         let halted = HaltState::Halted {
             by: "mcp_inst".to_string(),
         };
         assert_eq!(
-            admit_limb(&halted, &stale, &streamed, &move_slot, &ARM_WORDS).err(),
+            admit_limb(&halted, &stale, &streamed, &move_slot, &ARM_WORDS, now).err(),
             Some(Failure::new(
                 FailureKind::Halted,
                 "the stack is halted by mcp_inst until peppy stack clear-halt"
@@ -243,7 +264,8 @@ mod tests {
                 &stale,
                 &streamed,
                 &move_slot,
-                &GRIPPER_WORDS
+                &GRIPPER_WORDS,
+                now
             )
             .err(),
             Some(Failure::new(

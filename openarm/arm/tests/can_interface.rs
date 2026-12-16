@@ -36,7 +36,6 @@ fn on_the_missing_interface() -> Parameters {
         kp5: 10.0,
         kp6: 10.0,
         kp7: 10.0,
-        state_rate_hz: 100,
     }
 }
 

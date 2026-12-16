@@ -30,6 +30,7 @@ use workflow_documents::{
 
 use crate::Snapshot;
 use crate::checker;
+use crate::clock;
 use crate::director::{Caller, Director, RunRequest, RunView, Source, TeachHold, parses};
 use crate::engine::failure::{PRECONDITION_FAILED, REJECTED};
 use crate::engine::host::Event;
@@ -40,8 +41,6 @@ use crate::trial::{
     EndingJudged, Next, TrialCommand, TrialRecord, TrialStep, settings_of, trial_number,
 };
 
-/// How often a goal that follows a run gives its progress, in wall time.
-const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 /// The pause after a member stops before it serves again, so a broken
 /// transport cannot spin a loop or flood the log.
 const RETRY_BACKOFF: Duration = Duration::from_secs(1);
@@ -763,7 +762,7 @@ async fn forward_until<G: RunGoal>(
 }
 
 /// Follows `run` for `goal`: each of its events as feedback, its progress
-/// every [`PROGRESS_EVERY`], and the end of the goal as the run ends.
+/// every [`clock::PROGRESS_EVERY`], and the end of the goal as the run ends.
 async fn follow<G: RunGoal>(
     goal: G,
     run: String,
@@ -775,7 +774,7 @@ async fn follow<G: RunGoal>(
         Follow::ToSuspension { commands } => commands.clone(),
         Follow::ToEnd => None,
     };
-    let mut progress = progress_ticks();
+    let mut progress = clock::progress_steps();
     let mut cancel_sent = false;
     loop {
         tokio::select! {
@@ -806,7 +805,7 @@ async fn follow<G: RunGoal>(
                     return;
                 }
             },
-            _ = progress.tick() => goal.feedback(&run, &progress_of(&phase)).await,
+            _ = progress.next_step() => goal.feedback(&run, &progress_of(&phase)).await,
             _ = goal.cancelled(), if aborts.is_some() && !cancel_sent => {
                 cancel_sent = true;
                 if let Some(commands) = &aborts {
@@ -815,12 +814,6 @@ async fn follow<G: RunGoal>(
             },
         }
     }
-}
-
-/// The ticks of the progress of a goal: the first comes a period after the
-/// goal, since the first event of the run is its own.
-fn progress_ticks() -> tokio::time::Interval {
-    tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY)
 }
 
 /// The progress of a run in `phase`: how the run stands.
@@ -839,7 +832,7 @@ fn progress_of(phase: &watch::Receiver<Phase>) -> Event {
 /// Waits for the answer of the engine to a command of `run`, which can come
 /// minutes later: a jump answers once the reset of the robots ended. In the
 /// meantime, `goal` gets the progress of the run (`phase`) every
-/// [`PROGRESS_EVERY`], and its cancel aborts the run once. Gives the answer,
+/// [`clock::PROGRESS_EVERY`], and its cancel aborts the run once. Gives the answer,
 /// and whether the cancel sent the abort.
 async fn wait_for_the_answer<G: RunGoal, A>(
     goal: &G,
@@ -848,13 +841,13 @@ async fn wait_for_the_answer<G: RunGoal, A>(
     phase: &watch::Receiver<Phase>,
     commands: &mpsc::UnboundedSender<RunCommand>,
 ) -> (Result<A, oneshot::error::RecvError>, bool) {
-    let mut progress = progress_ticks();
+    let mut progress = clock::progress_steps();
     let mut cancel_sent = false;
     tokio::pin!(answer);
     loop {
         tokio::select! {
             answered = &mut answer => return (answered, cancel_sent),
-            _ = progress.tick() => goal.feedback(run, &progress_of(phase)).await,
+            _ = progress.next_step() => goal.feedback(run, &progress_of(phase)).await,
             () = goal.cancelled(), if !cancel_sent => {
                 cancel_sent = true;
                 let _ = commands.send(RunCommand::Abort);

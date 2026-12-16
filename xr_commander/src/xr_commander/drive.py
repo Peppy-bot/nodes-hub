@@ -12,12 +12,12 @@ from types import ModuleType
 from typing import Literal, Protocol
 
 from control_core_py.halt import halt_reason
+from peppygen.clock import PeppyClock
 
 from xr_commander import grip_world
 from xr_commander.bus import (
-    REAL_CLOCK,
+    MACHINE_CLOCK,
     Answered,
-    Clock,
     Failed,
     FlashNote,
     Latch,
@@ -176,7 +176,7 @@ class Driver:
         *,
         timing: Timing,
         on_change: Callable[[], None],
-        clock: Clock = REAL_CLOCK,
+        clock: PeppyClock = MACHINE_CLOCK,
     ) -> None:
         self._world = World.start(me)
         self._calls = calls
@@ -273,7 +273,7 @@ class Driver:
         self.step(PostureResult(robot, start, Finished(note)))
 
     async def _retry(self, robot: str, timer: int) -> None:
-        await self._clock.sleep(self._timing.retry_s)
+        await self._clock.sleep_until(self._clock.monotonic() + self._timing.retry_s)
         self.step(RetryDue(robot, timer))
 
     def _refresh(self) -> None:

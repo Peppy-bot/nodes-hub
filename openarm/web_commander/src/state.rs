@@ -32,14 +32,12 @@ const GRIPPER_CLOSED: f64 = 0.0;
 
 #[derive(Clone, Debug)]
 pub struct ArmTarget {
+    // The streamed target: the first measured pose sets it, then only streaming and
+    // discrete moves move it.
     pub joints: JointVec,
+    // The latest measured pose: `None` until the first since the launch, or since the
+    // instance's clock went back.
     pub last_feedback: Option<JointVec>,
-    // Whether `joints` has been initialized from a real measured pose yet. Set once,
-    // from the first joint_states feedback, so the target starts where the arm is
-    // instead of at every joint 0; thereafter only streaming and discrete moves
-    // move it. Prevents re-seeding the gravity-sagged measured every disable, which
-    // ratcheted the arm down across enable/disable cycles.
-    pub established: bool,
     pub in_flight: bool,
     // Cancels the in-flight goal so a new move preempts instead of being
     // rejected by the arm's single-flight gate.
@@ -51,12 +49,11 @@ pub struct ArmTarget {
 }
 
 impl ArmTarget {
-    /// A target no measured pose has established yet: every joint at 0.
+    /// A target no measured pose has set yet: every joint at 0.
     pub fn unmeasured() -> Self {
         Self {
             joints: [0.0; ARM_DOF],
             last_feedback: None,
-            established: false,
             in_flight: false,
             preempt: None,
             jog: None,
@@ -375,7 +372,8 @@ impl<const MOTORS: usize> HealthReport<MOTORS> {
 
 /// The backbone's reported nearest checked pair: signed surface distance (m, positive
 /// is clearance), the two link names, the governor's disposition of the commanded
-/// motion, and the local time it was received (for the readout's staleness check).
+/// motion, and the instance's monotonic time it was received (for the readout's
+/// staleness check).
 #[derive(Clone, Debug)]
 pub struct Proximity {
     pub distance: f64,

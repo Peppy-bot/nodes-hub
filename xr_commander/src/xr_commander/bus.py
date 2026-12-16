@@ -4,34 +4,19 @@ goal, the outcomes of service calls and bus receive."""
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from peppygen.clock import PeppyClock
 
-class Clock(Protocol):
-    """Where the node reads time: the ticks of its loops, the freshness of a
-    frame and of a measured pose, the release burst, the panel notes and the
-    retries toward the daemon. Tests inject their own. The alert, motor
-    health and sensor hold stores read the time through a `monotonic`
-    callable of their own."""
-
-    def monotonic(self) -> float: ...
-    async def sleep(self, seconds: float) -> None: ...
-
-
-class RealClock:
-    """The host's monotonic clock and the event loop's sleep."""
-
-    def monotonic(self) -> float:
-        return time.monotonic()
-
-    async def sleep(self, seconds: float) -> None:
-        await asyncio.sleep(seconds)
-
-
-REAL_CLOCK = RealClock()
+# The machine's clock: the steps of the node's loops, the freshness of a
+# frame, the release burst, the panel notes and the retries toward the
+# daemon. Tests inject their own. The measured poses, the bases' reports and
+# the wait for a posture move's result read the instance's clock, and the
+# alert, motor health and sensor hold stores the machine's through a
+# `monotonic` callable of their own.
+MACHINE_CLOCK = PeppyClock.wall()
 
 # The tasks that `spawn` started, until each ends: the event loop keeps a weak
 # reference to a task only.
@@ -109,7 +94,7 @@ FLASH_S = 3.0
 class FlashNote:
     """A line that shows for `FLASH_S` after it is set, then clears."""
 
-    def __init__(self, clock: Clock = REAL_CLOCK) -> None:
+    def __init__(self, clock: PeppyClock = MACHINE_CLOCK) -> None:
         self._clock = clock
         self._text = ""
         self._until_monotonic = 0.0
@@ -219,31 +204,6 @@ async def next_message(subscription: Subscription, token: CancellationToken) -> 
         cancelled.cancel()
         if receive is not None:
             receive.cancel()
-
-
-async def ticks(
-    period_s: float, token: CancellationToken, clock: Clock = REAL_CLOCK
-) -> AsyncIterator[None]:
-    """Yield once per `period_s` until the token cancels.
-
-    Deadline-paced so the cadence does not drift; a slipped tick resyncs
-    instead of bursting, and a saturated loop still yields to the rest of the
-    event loop.
-    """
-    deadline = clock.monotonic()
-    while not token.is_cancelled():
-        deadline += period_s
-        delay = deadline - clock.monotonic()
-        if delay > 0.0:
-            await clock.sleep(delay)
-        else:
-            deadline = clock.monotonic()
-            await asyncio.sleep(0)
-        # Re-checked after the sleep: a shutdown that lands mid-wait must not
-        # buy one more tick of work.
-        if token.is_cancelled():
-            return
-        yield
 
 
 async def subscribe_or_log(node_runner, topic_module, label: str):

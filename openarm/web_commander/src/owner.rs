@@ -6,13 +6,15 @@
 //!   - the state streams (arm/gripper/collision/motor health/alerts), the
 //!     follow of the fleet's changes and the discrete goal tasks send measured
 //!     state, the halt of the stack and goal outcomes as `Feedback`;
-//!   - the owner publishes the browser snapshot (pre-serialized) and the per-tick
-//!     `CommandFrame` (the setpoints to stream) on two watch channels.
+//!   - the owner publishes the `CommandFrame` (the setpoints to stream) after each
+//!     step and each operator command, and the browser snapshot (pre-serialized)
+//!     once per snapshot period of the machine's clock, on two watch channels.
 //!
-//! The owner is also the single motion authority: once per tick it advances each
-//! arm's joint jog and republishes the frame. Because it is the only writer, the
-//! tick decision and every reducer are ordinary synchronous functions on owned
-//! state, with no lock discipline to reason about.
+//! The owner is also the single motion authority: once per step of the command
+//! period on the instance's clock it advances the playing gesture and each arm's
+//! joint jog and republishes the frame. Because it is the only writer, the step
+//! and every reducer are ordinary synchronous functions on owned state, with no
+//! lock discipline to reason about.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,11 +23,11 @@ use control_core::geometry::Pose;
 use control_core::halt::HaltState;
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::{ARM_DOF, JointVec};
 use tokio::sync::{mpsc, watch};
-use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken as GoalToken;
 
 use crate::command_stream::CommandFrame;
@@ -41,9 +43,10 @@ use crate::state::{
 use crate::ui::Command;
 use crate::{alerts, motor_health, move_arm, move_arm_joints, move_gripper, record};
 
-/// The browser snapshot cadence (10 Hz); the command tick runs far faster, so the
-/// FK-heavy snapshot is built here rather than every tick.
-const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+/// The browser snapshot cadence (10 Hz) on the machine's clock, which serves the
+/// panel while the instance's clock stands still. The FK-heavy snapshot is built at
+/// this cadence, far slower than the command step.
+const SNAPSHOT_PERIOD: Duration = Duration::from_millis(100);
 
 /// Operator input to the owner: a decoded wire command, or the WS closing (which drops
 /// the deadman and restores the governor default, same as a released panel).
@@ -166,14 +169,16 @@ pub struct Channels {
 }
 
 /// Run the owner until shutdown. Owns `state`; every other task holds only a channel
-/// end, so this is the one place `UiState` is read or written.
+/// end, so this is the one place `UiState` is read or written. Each step of
+/// `command_period` on the instance's `clock` advances the playing gesture and the
+/// jogs by that period, and a tick that takes the clock back ends them.
 pub async fn run(
     state: UiState,
     models: ArmModels,
     registry: Registry,
     runner: Arc<NodeRunner>,
+    mut clock: PeppyClock,
     command_period: Duration,
-    token: CancellationToken,
     channels: Channels,
 ) {
     let Channels {
@@ -183,6 +188,7 @@ pub async fn run(
         frame_tx,
         snapshot_tx,
     } = channels;
+    let token = runner.cancellation_token().clone();
     let mut owner = Owner {
         state,
         models,
@@ -203,29 +209,50 @@ pub async fn run(
     // Publish the starting frame and snapshot before the first tick, so the publishers
     // and any already-connected browser see real state at once rather than after a tick.
     let _ = frame_tx.send(CommandFrame::from_state(&owner.state));
-    if let Ok(json) =
-        build_snapshot_json(&owner.state, Instant::now(), &owner.models, &owner.registry)
-    {
+    if let Ok(json) = build_snapshot_json(
+        &owner.state,
+        Instant::now(),
+        clock.monotonic(),
+        &owner.models,
+        &owner.registry,
+    ) {
         let _ = snapshot_tx.send(json);
     }
 
-    // The jog integrator steps by exactly the tick it is driven at, so both come
-    // from the one period parsed at startup rather than from the rate twice.
     let tick_dt_s = command_period.as_secs_f64();
-    let mut command_tick = interval(command_period);
-    command_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut snapshot_tick = interval(SNAPSHOT_INTERVAL);
-    snapshot_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut command_steps = clock
+        .steps(command_period)
+        .expect("Launch::parse's period_from_hz refuses a zero period");
+    let mut snapshot_steps = PeppyClock::wall()
+        .steps(SNAPSHOT_PERIOD)
+        .expect("SNAPSHOT_PERIOD is non-zero");
+    let mut steps_back = clock.steps_back();
 
     loop {
         tokio::select! {
+            // A tick is read ahead of the steps it reaches, so a clock that went back
+            // ends the motion before a step advances it.
+            biased;
             _ = token.cancelled() => return,
+            _ = clock.next_tick() => {
+                let read_steps_back = clock.steps_back();
+                if read_steps_back != steps_back {
+                    steps_back = read_steps_back;
+                    start_over(&mut owner.state);
+                    let _ = frame_tx.send(CommandFrame::from_state(&owner.state));
+                }
+            }
             msg = command_rx.recv() => match msg {
-                Some(msg) => owner.reduce_ui(msg),
+                Some(msg) => {
+                    owner.reduce_ui(msg);
+                    // A command reaches the frame at once, so the streams' next
+                    // steps carry it.
+                    let _ = frame_tx.send(CommandFrame::from_state(&owner.state));
+                }
                 None => return, // the WS server is gone; nothing left to command
             },
             Some(fb) = feedback_rx.recv() => owner.reduce_feedback(fb),
-            _ = command_tick.tick() => {
+            _ = command_steps.next_step() => {
                 let gesture_finished = owner.advance_gesture(tick_dt_s);
                 owner.advance_jogs(tick_dt_s);
                 let _ = frame_tx.send(CommandFrame::from_state(&owner.state));
@@ -233,8 +260,8 @@ pub async fn run(
                     owner.finish_gesture();
                 }
             }
-            _ = snapshot_tick.tick() => {
-                match build_snapshot_json(&owner.state, Instant::now(), &owner.models, &owner.registry) {
+            _ = snapshot_steps.next_step() => {
+                match build_snapshot_json(&owner.state, Instant::now(), clock.monotonic(), &owner.models, &owner.registry) {
                     Ok(json) => { let _ = snapshot_tx.send(json); }
                     Err(e) => tracing::warn!(error = %e, "serialize snapshot"),
                 }
@@ -649,13 +676,12 @@ impl Owner {
     fn reduce_feedback(&mut self, fb: Feedback) {
         match fb {
             Feedback::ArmMeasured { arm, joints } => {
-                self.state.arms[arm].last_feedback = Some(joints);
+                let arm = &mut self.state.arms[arm];
                 // Initialize the streamed target from the first measured pose so the
                 // panel starts where the arm is, then leave it: tracking measured while
                 // disabled re-seeded the gravity-sagged pose and ratcheted the arm down.
-                if !self.state.arms[arm].established {
-                    self.state.arms[arm].joints = joints;
-                    self.state.arms[arm].established = true;
+                if arm.last_feedback.replace(joints).is_none() {
+                    arm.joints = joints;
                 }
             }
             Feedback::GripperMeasured {
@@ -895,16 +921,35 @@ fn start_gesture(
     Ok(format!("gesture '{label}': lead-in"))
 }
 
-// Reset on operator disconnect: drop the streaming deadman for every arm (each stream's
-// timeout then releases to hold; the enabled gate also stops advancing their jogs) and
-// restore the governor enable to its launch default, so an operator who left avoidance
-// off cannot latch the backbone ungoverned, while a launch-ungoverned deployment is not
-// force-armed either.
-fn reset_on_disconnect(s: &mut UiState) {
+// Drop the streaming deadman for every arm (each stream's timeout then releases to
+// hold; the enabled gate also stops advancing their jogs) and end the playing gesture.
+fn stop_streaming(s: &mut UiState) {
     s.enabled = PerArm::from_fn(|_| false);
-    // No operator, no show: a gesture must not keep dancing after the panel is gone.
     s.gesture = None;
+}
+
+// Reset on operator disconnect: stop streaming (no operator, no show: a gesture must not
+// keep dancing after the panel is gone) and restore the governor enable to its launch
+// default, so an operator who left avoidance off cannot latch the backbone ungoverned,
+// while a launch-ungoverned deployment is not force-armed either.
+fn reset_on_disconnect(s: &mut UiState) {
+    stop_streaming(s);
     s.governor.collision_enabled = s.collision_enabled_default;
+}
+
+// Start over once the instance's clock went back, as when a simulation starts over and
+// the robot stands elsewhere: stop streaming and forget the measured poses, so an arm is
+// enabled again only from a pose measured since, which its target then starts from.
+fn start_over(s: &mut UiState) {
+    stop_streaming(s);
+    for arm in PerArm::<(), ARMS>::ids() {
+        s.arms[arm].last_feedback = None;
+        s.grippers[arm].last_feedback = None;
+    }
+    s.set_status(
+        "the clock went back, as when a simulation starts over: every arm is disabled; \
+         enable an arm or play a gesture to move again",
+    );
 }
 
 // --------------------------- per-tick jog advance ---------------------------
@@ -1117,6 +1162,22 @@ mod tests {
         start_gesture(&mut s, &m, registry().find("wave").unwrap()).expect("starts");
         reset_on_disconnect(&mut s);
         assert!(s.gesture.is_none(), "no operator, no show");
+    }
+
+    #[test]
+    fn a_clock_that_went_back_ends_the_motion_and_forgets_the_measured_poses() {
+        let m = models();
+        let mut s = measured_state();
+        start_gesture(&mut s, &m, registry().find("wave").unwrap()).expect("starts");
+        s.enabled[LEFT] = true;
+        start_over(&mut s);
+        assert!(s.gesture.is_none(), "the gesture ends");
+        let frame = CommandFrame::from_state(&s);
+        for arm in PerArm::<(), ARMS>::ids() {
+            assert!(frame.arms[arm].is_none() && frame.grippers[arm].is_none());
+            assert_eq!(s.arms[arm].last_feedback, None);
+            assert_eq!(s.grippers[arm].last_feedback, None);
+        }
     }
 
     #[test]

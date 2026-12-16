@@ -111,7 +111,8 @@
       // Dataset identity written into meta/info.json (e.g. "openarm_bimanual").
       robot_type: "string",
       // Dataset rate (Hz). Frame timestamps are exactly k/fps; every source is
-      // sampled latest-value onto this grid.
+      // sampled latest-value onto this grid, which runs on the instance's
+      // clock (simulated time in a simulation).
       fps: "u32",
       // Absolute host directory sessions land in, bind-mounted same-path
       // above; each run creates <storage_root>/<utc_ts>/. Not a top-level

@@ -68,27 +68,37 @@ async fn a_zero_control_rate_is_refused_by_name() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_zero_follower_rate_is_refused_by_name() {
-    // Four periods of a zero rate is an infinite window: the watchdog would
-    // never fire and an unseen limb would be driven indefinitely.
-    refusal_names("follower_state_rate_hz", |p| p.follower_state_rate_hz = 0).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_follower_rate_whose_window_is_under_one_control_period_is_refused_by_name() {
-    // Deliveries are observed once per tick, so a follower delivering every
-    // tick would still read as stale.
-    refusal_names("follower_state_rate_hz", |p| {
-        p.follower_state_rate_hz = 8 * p.control_rate_hz
+async fn a_non_finite_follower_stale_timeout_is_refused_by_name() {
+    // An infinite window never fires: an unseen limb would be driven
+    // indefinitely.
+    refusal_names("follower_stale_timeout_s", |p| {
+        p.follower_stale_timeout_s = f64::INFINITY
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_follower_rate_whose_window_passes_the_ceiling_is_refused_by_name() {
-    // Four periods at 1 Hz is a 4 s window, which disarms the deadman rather
-    // than tuning it.
-    refusal_names("follower_state_rate_hz", |p| p.follower_state_rate_hz = 1).await;
+async fn a_follower_stale_timeout_under_one_control_period_is_refused_by_name() {
+    // Deliveries are observed once per tick, so a follower delivering every
+    // tick would still read as stale. The refusal says what to type, in
+    // so101_backbone's words.
+    let text = refusal(|p| p.follower_stale_timeout_s = 0.5 / f64::from(p.control_rate_hz)).await;
+    assert!(
+        text.starts_with(
+            "follower_stale_timeout_s is 0.01: set it from 0.02 s, one period of \
+             control_rate_hz 50, to 0.5 s"
+        ),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_stale_timeout_past_the_ceiling_is_refused_by_name() {
+    // A 4 s window lets an unseen limb be driven for 4 s.
+    refusal_names("follower_stale_timeout_s", |p| {
+        p.follower_stale_timeout_s = 4.0
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

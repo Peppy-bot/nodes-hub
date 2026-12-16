@@ -1,18 +1,19 @@
 """The reader loop: the leader's positions out, nothing in.
 
 Built on control_core_py's DeviceThread. Read-only: the leader is passive (torque
-disabled by lerobot's SOLeader), so the thread polls positions and keeps the
-newest sample in a latest-wins slot. A failed read leaves the last sample
-standing with its old stamp, so the publish side's staleness gate is the
-deadman.
+disabled by lerobot's SOLeader), so the thread polls positions and hands each
+sample to `on_capture` as it captures it. A failed read captures nothing, so
+the stream goes silent: silence is the deadman.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Protocol
 
-from control_core_py.device import DeviceThread, LatestSlot
+import peppygen.clock
+from control_core_py.device import DeviceThread
 from control_core_py.runtime import Latch, RateMeter, log
 from so101.device import (
     PositionSample,
@@ -23,7 +24,7 @@ from so101.device import (
 
 # Sustained read failure before a reconnect attempt, and the pace of further
 # attempts: USB serial adapters drop and re-enumerate under the same udev
-# symlink, and the staleness deadman keeps the follower safe meanwhile.
+# symlink, and the silent stream keeps the follower holding meanwhile.
 RECONNECT_AFTER_S = 1.0
 RECONNECT_BACKOFF_S = 5.0
 
@@ -97,22 +98,29 @@ class LerobotLeader:
 
 
 class DeviceLoop(DeviceThread):
-    """The leader's read loop: one validated position poll per period."""
+    """The leader's read loop: one validated position poll per step of the
+    machine's clock at the read rate."""
 
     stop_warning = "reader thread did not stop cleanly"
 
-    def __init__(self, hardware: LeaderHardware, read_rate_hz: int):
-        super().__init__(hardware, 1.0 / read_rate_hz, thread_name="so101-leader")
+    def __init__(
+        self,
+        hardware: LeaderHardware,
+        read_rate_hz: int,
+        on_capture: Callable[[PositionSample], None],
+    ):
+        super().__init__(
+            hardware,
+            peppygen.clock.PeppyClock.wall(),
+            1.0 / read_rate_hz,
+            thread_name="so101-leader",
+        )
+        self._on_capture = on_capture
         self._rate = RateMeter("read loop", read_rate_hz)
-        self._sample = LatestSlot()
         self._read_failing = Latch()
         self._reconnect_failing = Latch()
         self._last_success_monotonic = 0.0
         self._last_reconnect_monotonic = 0.0
-
-    def fresh_sample(self, stale_timeout_s: float) -> PositionSample | None:
-        """The newest sample, or None once it is older than the deadman gate."""
-        return self._sample.fresh(stale_timeout_s)
 
     def _verify_first_read(self) -> None:
         self._read_sample(raise_on_error=True)
@@ -150,11 +158,11 @@ class DeviceLoop(DeviceThread):
         except Exception as e:
             if raise_on_error:
                 raise
-            # The stale gate downstream is the deadman; nothing to fabricate.
+            # Silence downstream is the deadman; nothing to fabricate.
             # Logged once, so an unplugged leader leaves evidence beyond
             # wire silence.
             self._read_failing.trip(f"read failing: {e!r}")
             return
         self._read_failing.clear()
         self._last_success_monotonic = time.monotonic()
-        self._sample.put(sample)
+        self._on_capture(sample)

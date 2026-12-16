@@ -4,8 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from control_core_py_testing.clock import ManualClock
 
-from tests.helpers import default_parameters
+from tests.helpers import PEER, POSE, default_parameters, reported
 from xr_commander import __main__ as wiring
 
 
@@ -127,3 +128,24 @@ async def test_the_nodes_shutdown_steps_the_worlds_shutdown(wired, monkeypatch):
         )
         await let_go()
     step.assert_called_with(wiring.grip_world.Shutdown())
+
+
+@pytest.mark.asyncio
+async def test_setup_times_the_follower_poses_and_the_base_reports_on_the_instance_clock(
+    wired, monkeypatch
+):
+    instance = ManualClock()
+    monkeypatch.setattr(wiring.peppygen.clock, "init", AsyncMock(return_value=instance))
+    stream_base = AsyncMock()
+    monkeypatch.setattr(wiring.base, "stream_base", stream_base)
+
+    async with set_up(MagicMock()):
+        holders = [
+            call.args[2] for call in wiring.publish.drain_pose_states.await_args_list
+        ]
+        reports = stream_base.await_args.kwargs["reports"]
+        for holder in holders:
+            holder.set(PEER, reported(POSE))
+        await instance.advance(1.0)
+        assert [holder.fresh(PEER, 0.5) for holder in holders] == [None, None]
+        assert reports.mark() == 1.0

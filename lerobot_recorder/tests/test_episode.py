@@ -12,6 +12,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from peppygen.clock import PeppyClock
 from peppygen.exposed_actions.recording import record_episode
 from peppygen.exposed_services.recording import finish_session, resume_session
 
@@ -25,7 +26,15 @@ from lerobot_recorder.recording import (
     SourceSchema,
 )
 from lerobot_recorder.sink import ResumeManifest, VideoShortfall
-from tests.support import ARM0, STALENESS_S, joint_entry, make_plan
+from tests.support import (
+    ARM0,
+    STALENESS_S,
+    TickedClock,
+    empty_cache,
+    joint_entry,
+    make_plan,
+    wall_clock_stamped_by,
+)
 
 
 async def no_depth_units(_node_runner, _plan):
@@ -225,8 +234,8 @@ class FakeToken:
 
 
 def recorder_with(plan, sink, tmp_path, mirror=None, **overrides) -> tuple[Recorder, Cache]:
-    cache = Cache.for_plan(plan)
-    overrides.setdefault("now_ns", time.time_ns)
+    cache = empty_cache(plan)
+    overrides.setdefault("clock", PeppyClock.wall())
     overrides.setdefault("depth_probe", no_depth_units)
     session = Session(directory=tmp_path, sink=sink, mirror=mirror)
     recorder = Recorder(plan, cache, session, STALENESS_S, 1 << 30, **overrides)
@@ -291,24 +300,18 @@ def test_a_too_short_failure_reports_the_shortfall_and_what_ended_it():
 def test_a_one_frame_episode_fails_and_is_discarded(tmp_path):
     # The library's episode stats change dtype below two samples, so saving
     # this would write a schema every later episode is rejected against.
-    plan = arm_plan()
-    sink = FakeSink(fps=1)
-    recorder, cache = recorder_with(plan, sink, tmp_path)
+    sink = FakeSink(fps=100)
+    recorder = recorder_on_a_still_clock(tmp_path, sink)
+    ctx = StopAtFrame(1, lambda ctx: ctx.request_cancel())
 
-    async def run():
-        cache.links[ARM0] = fresh_joints()
-        recorder._schema = capture_now(cache, plan)
-        ctx = FakeCtx()
-        await recorder._record(ctx, FakeToken())
-        ending, kind, message = ctx.ending()
-        assert (ending, kind) == ("failed", ATTEMPT_FAILED)
-        assert "too short to save: 1 frame(s), need 3" in message
-        # What ended it survives alongside the shortfall.
-        assert "stale" in message
-        assert sink.saves == 0
-        assert sink.discards == 1
-
-    asyncio.run(run())
+    asyncio.run(recorder._record(ctx, FakeToken()))
+    ending, kind, message = ctx.ending()
+    assert (ending, kind) == ("failed", ATTEMPT_FAILED)
+    assert "too short to save: 1 frame(s), need 3" in message
+    # What ended it survives alongside the shortfall.
+    assert "cancelled by its caller" in message
+    assert sink.saves == 0
+    assert sink.discards == 1
 
 
 def test_a_too_short_episode_leaves_the_session_recordable(tmp_path):
@@ -503,7 +506,9 @@ def test_goal_refused_before_the_clock_is_ready(tmp_path):
     def unstarted_clock():
         raise RuntimeError("peppy clock not initialized")
 
-    recorder, _ = recorder_with(arm_plan(), FakeSink(), tmp_path, now_ns=unstarted_clock)
+    recorder, _ = recorder_with(
+        arm_plan(), FakeSink(), tmp_path, clock=wall_clock_stamped_by(unstarted_clock)
+    )
     decision = recorder._decide(goal_request())
     assert decision.refusal.kind is PRECONDITION_FAILED
     assert "clock not ready" in decision.refusal.message
@@ -579,12 +584,12 @@ def test_contain_episode_failure_fails_the_goal(tmp_path):
 
 
 def test_tick_report_prints_only_overruns(capsys):
-    report = episode._TickReport(0.01)
-    report.record(0.0, sample_s=0.001, append_s=0.002)
+    report = episode._TickReport()
+    report.record(0.0, sample_s=0.001, append_s=0.040, overran=False)
     report.flush()
     assert capsys.readouterr().out == ""
-    report.record(0.0, sample_s=0.020, append_s=0.005)
-    report.record(0.1, sample_s=0.001, append_s=0.030)
+    report.record(0.0, sample_s=0.020, append_s=0.005, overran=True)
+    report.record(0.1, sample_s=0.001, append_s=0.030, overran=True)
     report.flush()
     out = capsys.readouterr().out
     assert "2 tick overrun(s)" in out
@@ -626,14 +631,18 @@ class StopAtFrame(FakeCtx):
             self._stop(self)
 
 
-def recorder_on_a_still_clock(tmp_path, sink):
-    """A recorder whose clock stands at the stamp of its one fresh sample, so
-    no source goes stale whatever the host's speed: only the test ends the
-    episode, before its 100-frame bound."""
+def recorder_on_a_still_clock(tmp_path, sink, clock=None):
+    """A recorder on `clock`, by default the machine's time standing where
+    it is now, with one sample fresh at the clock's reading, so no source
+    goes stale whatever the host's speed: only the test ends the episode,
+    before its 100-frame bound."""
     plan = arm_plan()
-    stamp = time.time_ns()
+    if clock is None:
+        now_ns = time.time_ns()
+        clock = wall_clock_stamped_by(lambda: now_ns)
+    stamp = clock.now_ns()
     recorder, cache = recorder_with(
-        plan, sink, tmp_path, now_ns=lambda: stamp, timing=Timing(max_episode_s=1.0)
+        plan, sink, tmp_path, clock=clock, timing=Timing(max_episode_s=1.0)
     )
     cache.links[ARM0] = JointSample(
         positions=(0.0, 0.0), velocities=(0.0, 0.0), efforts=(), timestamp_ns=stamp
@@ -676,6 +685,89 @@ def test_a_shutdown_saves_the_episode_and_ends_the_goal_cancelled(tmp_path):
         0,
     )
     assert sink.saves == 1
+
+
+# The frame period of the recordings on a simulated clock (s).
+TICKED_PERIOD_S = 0.01
+
+
+def record_on_ticks(
+    tmp_path, spans_s, fps=round(1 / TICKED_PERIOD_S), append=lambda _clock: None
+) -> FakeCtx:
+    """A recording on a simulated clock ticked by each of `spans_s`, each
+    tick once the recorder waits on the clock, then cancelled at the wait
+    that follows: the goal context it ended. `append` runs on the clock as
+    each frame is written."""
+    clock = TickedClock(time.time_ns())
+
+    class TickedSink(FakeSink):
+        def add_frame(self, row, task) -> None:
+            append(clock)
+            super().add_frame(row, task)
+
+    sink = TickedSink(fps=fps)
+    recorder = recorder_on_a_still_clock(tmp_path, sink, clock)
+    ctx = FakeCtx()
+
+    async def run():
+        recording_task = asyncio.create_task(recorder._record(ctx, FakeToken()))
+        for span_s in spans_s:
+            await clock.tick(span_s)
+        await clock.waiting()
+        ctx.request_cancel()
+        await recording_task
+
+    asyncio.run(asyncio.wait_for(run(), 10.0))
+    return ctx
+
+
+def test_a_recording_takes_its_first_frame_at_the_start_of_its_grid(tmp_path):
+    """The first frame is due at the grid's start: on a simulated clock that
+    has not ticked since, the recorder takes it, then waits on the clock."""
+    ctx = record_on_ticks(tmp_path, [])
+    assert [frames for frames, _free in ctx.feedbacks] == [1]
+    assert ctx.ending() == (
+        "failed",
+        ATTEMPT_FAILED,
+        "too short to save: 1 frame(s), need 3 (cancelled by its caller)",
+    )
+
+
+def test_a_recording_takes_one_frame_per_period_of_simulated_time(tmp_path):
+    """On a simulated clock the recorder takes the frame at the grid's start,
+    then one frame per period the clock ticks and none while it stands: once
+    it waits on the clock again, a cancel saves those frames alone."""
+    ticked_periods = 5
+    recorded = 1 + ticked_periods
+    ctx = record_on_ticks(tmp_path, [TICKED_PERIOD_S] * ticked_periods)
+    assert [frames for frames, _free in ctx.feedbacks] == list(range(1, recorded + 1))
+    assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, recorded, 0)
+
+
+def test_a_recording_behind_its_grid_takes_the_frames_it_owes_back_to_back(tmp_path):
+    """After the frame at the grid's start, a tick of three periods leaves
+    the recorder three frames behind its grid: it takes them back to back,
+    then waits on the clock."""
+    ctx = record_on_ticks(tmp_path, [3 * TICKED_PERIOD_S])
+    assert [frames for frames, _free in ctx.feedbacks] == [1, 2, 3, 4]
+    assert ctx.ending() == ("cancelled", "cancelled by its caller", 0, 4, 0)
+
+
+def test_a_frame_that_ends_before_the_next_is_due_is_no_overrun(tmp_path, capsys):
+    """At a frame each microsecond, a frame costs the machine more than its
+    period. On a simulated clock that stands meanwhile it ends before the
+    next one is due: nothing is logged."""
+    record_on_ticks(tmp_path, [], fps=1_000_000)
+    assert "overrun" not in capsys.readouterr().out
+
+
+def test_a_frame_that_ends_past_the_next_frames_time_is_an_overrun(tmp_path, capsys):
+    """The first frame's writing takes a period and a half of simulated
+    time, so it ends past the time of the second, whatever it cost the
+    machine; the second, taken at once, ends before the third is due."""
+    spans_s = iter([1.5 * TICKED_PERIOD_S])
+    record_on_ticks(tmp_path, [], append=lambda clock: clock.pass_time(next(spans_s, 0.0)))
+    assert "1 tick overrun(s)" in capsys.readouterr().out
 
 
 def test_a_cancel_before_any_frame_fails_the_goal_with_nothing_saved(tmp_path):

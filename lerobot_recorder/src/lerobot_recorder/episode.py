@@ -130,22 +130,21 @@ async def _end_goal(end, *args) -> None:
 
 class _TickReport:
     """Per-second aggregate of frame-loop overruns, printed only when a tick
-    exceeded the frame period; healthy episodes log nothing. `sample` is the
+    overran: it ended past the time of the next frame. Healthy episodes log
+    nothing. What a tick cost is in the machine's seconds: `sample` is the
     on-loop cache read, `append` the off-loop decode and dataset write."""
 
-    def __init__(self, period_s: float):
-        self._period_s = period_s
+    def __init__(self):
         self._window_started: float | None = None
         self._overruns = 0
         self._worst = (0.0, 0.0, 0.0)
 
-    def record(self, now_s: float, sample_s: float, append_s: float) -> None:
+    def record(self, now_s: float, sample_s: float, append_s: float, overran: bool) -> None:
         if self._window_started is None:
             self._window_started = now_s
-        total = sample_s + append_s
-        if total > self._period_s:
+        if overran:
             self._overruns += 1
-            self._worst = max(self._worst, (total, sample_s, append_s))
+            self._worst = max(self._worst, (sample_s + append_s, sample_s, append_s))
         if now_s - self._window_started >= 1.0:
             self.flush()
             self._window_started = now_s
@@ -156,7 +155,7 @@ class _TickReport:
             log(
                 f"{self._overruns} tick overrun(s): worst "
                 f"{total * 1000:.0f} ms (sample {sample_s * 1000:.0f} ms, "
-                f"append {append_s * 1000:.0f} ms) against {self._period_s * 1000:.0f} ms"
+                f"append {append_s * 1000:.0f} ms)"
             )
         self._overruns = 0
         self._worst = (0.0, 0.0, 0.0)
@@ -176,7 +175,7 @@ class Recorder:
         open_session: Callable[[], Session] | None = None,
         open_existing: Callable[[str], Session] | None = None,
         *,
-        now_ns=peppygen.clock.now_ns,
+        clock: peppygen.clock.PeppyClock,
         disk_usage=shutil.disk_usage,
         depth_probe=_poll_depth_units,
         timing: Timing = Timing(),
@@ -195,7 +194,7 @@ class Recorder:
         # sources differ from the ones this launch binds. None disables
         # resume_session.
         self._open_existing = open_existing
-        self._now_ns = now_ns
+        self._clock = clock
         self._disk_usage = disk_usage
         self._depth_probe = depth_probe
         self._timing = timing
@@ -500,7 +499,7 @@ class Recorder:
 
     def _refuse_reason(self) -> str | None:
         try:
-            now_ns = self._now_ns()
+            now_ns = self._clock.now_ns()
         except RuntimeError as e:
             return f"recorder clock not ready: {e}"
         free = self._disk_usage(self._session.directory).free
@@ -558,7 +557,7 @@ class Recorder:
             self._cache,
             self._plan,
             await self._depth_probe(node_runner, self._plan),
-            self._now_ns(),
+            self._clock.now_ns(),
             self._max_staleness_s,
         )
 
@@ -566,15 +565,22 @@ class Recorder:
         assert self._schema is not None
         task = ctx.request().data.task
         episode_index = self._session.sink.episodes_saved
-        period = 1.0 / self._session.sink.fps
-        max_frames = self._timing.max_episode_s * self._session.sink.fps
+        fps = self._session.sink.fps
+        period = 1.0 / fps
+        max_frames = self._timing.max_episode_s * fps
         frames = 0
+        # The frame grid on the instance's clock, simulated time in a
+        # simulation: the first frame is due at the grid's start and each
+        # later one a period after the one before. Each frame waits for its
+        # deadline, and a recorder behind the grid takes the frames it owes
+        # back to back until it is on it.
+        deadline = self._clock.monotonic()
+        wait = None
         loop = asyncio.get_running_loop()
-        next_tick = loop.time()
         # Due immediately: the first frame both seeds disk_free and checks the
         # floor, so a disk that filled since goal-accept trips at frame one.
         next_disk_check = loop.time()
-        report = _TickReport(period)
+        report = _TickReport()
         cancel = asyncio.ensure_future(ctx.cancel_signal())
         shutdown = asyncio.ensure_future(token.cancelled())
         # Why the episode ends: the cause of a cancel, or the recorder's own
@@ -582,11 +588,21 @@ class Recorder:
         ended_because: str
         try:
             while True:
+                # The wait yields, so the drains run even on an overdue frame;
+                # a cancel or a shutdown ends it while the clock stands.
+                wait = asyncio.ensure_future(self._clock.sleep_until(deadline))
+                await asyncio.wait(
+                    [wait, cancel, shutdown], return_when=asyncio.FIRST_COMPLETED
+                )
                 if cancel.done() or ctx.is_cancelled():
                     ended_because = ctx.cancel_reason()
                     break
                 if shutdown.done():
                     ended_because = "recorder shutting down"
+                    break
+                behind_s = self._clock.monotonic() - deadline
+                if behind_s > self._timing.max_schedule_lag_s:
+                    ended_because = f"cannot sustain {fps} fps (sampling {behind_s:.2f}s behind)"
                     break
                 tick_started = loop.time()
                 try:
@@ -594,7 +610,7 @@ class Recorder:
                         self._cache,
                         self._schema,
                         self._plan,
-                        self._now_ns(),
+                        self._clock.now_ns(),
                         self._max_staleness_s,
                     )
                 except (SampleGap, RuntimeError) as e:
@@ -617,8 +633,14 @@ class Recorder:
                     )
                     return
                 frames += 1
+                deadline += period
                 now = loop.time()
-                report.record(now, sample_s=sampled - tick_started, append_s=now - sampled)
+                report.record(
+                    now,
+                    sample_s=sampled - tick_started,
+                    append_s=now - sampled,
+                    overran=self._clock.monotonic() > deadline,
+                )
                 # The slow field rides the per-frame feedback once per
                 # DISK_CHECK_PERIOD_S and repeats in between.
                 fresh_measurement = now >= next_disk_check
@@ -635,18 +657,10 @@ class Recorder:
                 if frames >= max_frames:
                     ended_because = "max episode length reached"
                     break
-                next_tick += period
-                delay = next_tick - loop.time()
-                if delay < -self._timing.max_schedule_lag_s:
-                    ended_because = (
-                        f"cannot sustain {self._session.sink.fps} fps "
-                        f"(sampling {-delay:.2f}s behind)"
-                    )
-                    break
-                # Always yields, so the drain tasks run even on an overrun tick.
-                await asyncio.sleep(max(delay, 0.0))
         finally:
             report.flush()
+            if wait is not None:
+                wait.cancel()
             cancel.cancel()
             shutdown.cancel()
 

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use control_core::latched_log::LatchedLog;
+use control_core::node_clock::duration_ns;
 use control_core::sync::lock_ignoring_poison;
 use peppygen::NodeRunner;
 use peppygen::emitted_topics::room_map::map_poses;
@@ -21,7 +22,7 @@ use tracing::warn;
 use crate::geometry::on_floor;
 use crate::inputs::{FactsRead, Inputs, Mount};
 use crate::lidar::{ArrivedScan, Measurement};
-use crate::messages::{duration_ns, orientation_of, position_of, time_of};
+use crate::messages::{orientation_of, position_of, time_of};
 use crate::odometry::KEPT_NS;
 use crate::rooms::members::MAP_FRAME;
 use crate::rooms::state::{Answer, RoomState};

@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+from control_core_py_testing.clock import ManualClock
 from peppygen.consumed_services.sensor_streams import hold as sensor_streams_hold
 from peppygen.consumed_services.sensor_streams import (
     release as sensor_streams_release,
@@ -23,16 +24,6 @@ HELD = 9000
 REFUSED = sensor_streams_hold.Failure(
     sensor_streams_hold.FailureKind.RESOURCE_UNAVAILABLE, "no robot named alpha stands"
 )
-
-
-class FakeClock:
-    """A monotonic clock the test moves by hand."""
-
-    def __init__(self):
-        self.now = 100.0
-
-    def __call__(self):
-        return self.now
 
 
 class FakeStreams:
@@ -63,7 +54,7 @@ class FakeStreams:
 
 
 def holding(streams, clock=None, timing=Timing()):
-    return ChosenRobotHold(streams, timing, clock or FakeClock())
+    return ChosenRobotHold(streams, timing, (clock or ManualClock()).monotonic)
 
 
 @pytest.mark.asyncio
@@ -90,18 +81,18 @@ async def test_a_changed_choice_releases_the_robot_held_before_it_holds_the_next
 @pytest.mark.asyncio
 async def test_the_hold_is_renewed_a_third_of_the_way_through_its_hold_length():
     streams = FakeStreams()
-    clock = FakeClock()
+    clock = ManualClock()
     hold = holding(streams, clock)
     await hold.follow("alpha")
 
-    clock.now += 2.875
+    await clock.advance(2.875)
     await hold.follow("alpha")
     assert streams.calls == [("hold", "alpha")]
 
     # A 9 s hold is renewed after 3 s, then 3 s after that renewal.
-    clock.now += 0.125
+    await clock.advance(0.125)
     await hold.follow("alpha")
-    clock.now += 3.0
+    await clock.advance(3.0)
     await hold.follow("alpha")
     assert streams.calls == [("hold", "alpha")] * 3
 
@@ -109,16 +100,16 @@ async def test_the_hold_is_renewed_a_third_of_the_way_through_its_hold_length():
 @pytest.mark.asyncio
 async def test_a_short_hold_is_renewed_no_faster_than_the_choice_is_read():
     streams = FakeStreams(holds=[0])
-    clock = FakeClock()
+    clock = ManualClock()
     # Steps that are exact in binary, so the sum lands on the period.
     timing = Timing(follow_period_s=0.25)
     hold = holding(streams, clock, timing)
     await hold.follow("alpha")
 
-    clock.now += 0.125
+    await clock.advance(0.125)
     await hold.follow("alpha")
     assert streams.calls == [("hold", "alpha")]
-    clock.now += 0.125
+    await clock.advance(0.125)
     await hold.follow("alpha")
     assert streams.calls == [("hold", "alpha")] * 2
 
@@ -126,12 +117,12 @@ async def test_a_short_hold_is_renewed_no_faster_than_the_choice_is_read():
 @pytest.mark.asyncio
 async def test_no_robot_releases_the_robot_held_before_and_holds_nothing():
     streams = FakeStreams()
-    clock = FakeClock()
+    clock = ManualClock()
     hold = holding(streams, clock)
     await hold.follow("alpha")
 
     await hold.follow(None)
-    clock.now += 60.0
+    await clock.advance(60.0)
     await hold.follow(None)
 
     assert streams.calls == [("hold", "alpha"), ("release", "alpha")]
@@ -153,15 +144,15 @@ async def test_a_hold_error_reply_is_logged_once_and_tried_again_after_the_retry
     capsys,
 ):
     streams = FakeStreams(holds=[REFUSED, REFUSED])
-    clock = FakeClock()
+    clock = ManualClock()
     hold = holding(streams, clock, Timing(retry_s=1.0))
     await hold.follow("alpha")
 
-    clock.now += 0.875
+    await clock.advance(0.875)
     await hold.follow("alpha")
     assert streams.calls == [("hold", "alpha")]
 
-    clock.now += 0.125
+    await clock.advance(0.125)
     await hold.follow("alpha")
     assert streams.calls == [("hold", "alpha")] * 2
     log = capsys.readouterr().out
@@ -173,7 +164,7 @@ async def test_a_hold_error_reply_is_logged_once_and_tried_again_after_the_retry
     )
 
     # The third try is accepted, and the log says that the robot is held.
-    clock.now += 1.0
+    await clock.advance(1.0)
     await hold.follow("alpha")
     assert "holding the sensors of alpha" in capsys.readouterr().out
     assert streams.calls == [("hold", "alpha")] * 3
@@ -182,14 +173,14 @@ async def test_a_hold_error_reply_is_logged_once_and_tried_again_after_the_retry
 @pytest.mark.asyncio
 async def test_a_failed_hold_call_is_tried_again_after_the_retry_wait(capsys):
     streams = FakeStreams(holds=[TimeoutError("no answer")])
-    clock = FakeClock()
+    clock = ManualClock()
     hold = holding(streams, clock, Timing(retry_s=1.0))
     await hold.follow("alpha")
     assert "sensor hold of alpha failed: TimeoutError('no answer')" in (
         capsys.readouterr().out
     )
 
-    clock.now += 1.0
+    await clock.advance(1.0)
     await hold.follow("alpha")
 
     assert streams.calls == [("hold", "alpha")] * 2
@@ -245,12 +236,12 @@ async def test_a_failed_release_does_not_stop_the_next_hold(capsys):
 @pytest.mark.asyncio
 async def test_stop_releases_the_hold_and_no_hold_follows_it():
     streams = FakeStreams()
-    clock = FakeClock()
+    clock = ManualClock()
     hold = holding(streams, clock)
     await hold.follow("alpha")
 
     await hold.stop()
-    clock.now += 60.0
+    await clock.advance(60.0)
     await hold.follow("alpha")
 
     assert streams.calls == [("hold", "alpha"), ("release", "alpha")]
@@ -288,36 +279,37 @@ async def test_stop_waits_for_a_hold_in_flight_so_no_hold_lands_after_the_releas
     assert streams.calls == [("hold", "alpha"), ("release", "alpha")]
 
 
-def test_the_headset_drives_the_chosen_robot_only_while_a_page_is_in_session():
-    clock = FakeClock()
+@pytest.mark.asyncio
+async def test_the_headset_drives_the_chosen_robot_only_while_a_page_is_in_session():
+    clock = ManualClock()
     frames = [None]
-    driven = driven_robot(lambda: "alpha", lambda: frames[0], 5.0, clock)
+    driven = driven_robot(lambda: "alpha", lambda: frames[0], 5.0, clock.monotonic)
     # No page sent a frame: nobody wears the headset.
     assert driven() is None
-    frames[0] = XrFrame(received_monotonic_s=clock.now, hands={})
+    frames[0] = XrFrame(received_monotonic_s=clock.monotonic(), hands={})
     assert driven() == "alpha"
     # A gap up to the timeout keeps the session.
-    clock.now += 5.0
+    await clock.advance(5.0)
     assert driven() == "alpha"
-    clock.now += 0.001
+    await clock.advance(0.001)
     assert driven() is None
 
 
 def test_a_session_without_a_robot_paired_drives_none():
-    clock = FakeClock()
-    frame = XrFrame(received_monotonic_s=clock.now, hands={})
-    assert driven_robot(lambda: None, lambda: frame, 5.0, clock)() is None
+    clock = ManualClock()
+    frame = XrFrame(received_monotonic_s=clock.monotonic(), hands={})
+    assert driven_robot(lambda: None, lambda: frame, 5.0, clock.monotonic)() is None
 
 
 @pytest.mark.asyncio
 async def test_the_end_of_the_session_releases_the_robot_held():
     streams = FakeStreams()
-    clock = FakeClock()
-    frames = [XrFrame(received_monotonic_s=clock.now, hands={})]
+    clock = ManualClock()
+    frames = [XrFrame(received_monotonic_s=clock.monotonic(), hands={})]
     hold = holding(streams, clock)
-    driven = driven_robot(lambda: "alpha", lambda: frames[0], 5.0, clock)
+    driven = driven_robot(lambda: "alpha", lambda: frames[0], 5.0, clock.monotonic)
     await hold.follow(driven())
-    clock.now += 6.0
+    await clock.advance(6.0)
     await hold.follow(driven())
     assert streams.calls == [("hold", "alpha"), ("release", "alpha")]
 
@@ -386,7 +378,7 @@ async def test_the_hold_and_its_release_reach_the_simulation_over_the_wire():
 async def test_an_error_reply_over_the_wire_is_tried_again(capsys):
     async with boot() as h:
         mock = h.mocks.deps.sensor_streams
-        clock = FakeClock()
+        clock = ManualClock()
         hold = holding(wired_streams(h), clock, Timing(retry_s=1.0))
 
         following = asyncio.create_task(hold.follow("alpha"))
@@ -401,7 +393,7 @@ async def test_an_error_reply_over_the_wire_is_tried_again(capsys):
         )
 
         mock.hold.enqueue_response(sensor_state(sensor_streams_hold))
-        clock.now += 1.0
+        await clock.advance(1.0)
         await hold.follow("alpha")
 
         assert [request.robot for request in mock.hold.captured()] == ["alpha"] * 2

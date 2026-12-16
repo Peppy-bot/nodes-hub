@@ -21,17 +21,18 @@
 
 mod actions;
 mod arm_order;
-mod clock;
 mod coordinator;
 mod failure;
 mod fleet;
 mod follow;
+mod goal_queue;
 mod governor;
 mod gripper_move;
 mod identity;
 mod liveness;
 mod node;
 mod path_checks;
+mod placement;
 mod planner;
 mod publish;
 mod robot;

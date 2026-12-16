@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import peppygen.clock
@@ -100,7 +101,7 @@ def _route_link(cache: Cache, kind: plan_mod.LinkKind, parse_sample):
         # to write into and its messages are not recorded.
         key = plan_mod.source_key(source)
         if key in cache.links:
-            cache.links[key] = sample
+            cache.links[key] = replace(sample, steps_back=cache.steps_back())
 
     return route
 
@@ -119,7 +120,9 @@ def _link_routes(cache: Cache) -> list:
     ]
 
 
-def _route_frames(slots: list[CameraFrame | None], index: dict[plan_mod.ProducerKey, int]):
+def _route_frames(
+    cache: Cache, slots: list[CameraFrame | None], index: dict[plan_mod.ProducerKey, int]
+):
     def route(producer, m):
         slot = index.get(plan_mod.producer_key(producer))
         if slot is None:
@@ -133,6 +136,7 @@ def _route_frames(slots: list[CameraFrame | None], index: dict[plan_mod.Producer
             height=m.height,
             data=m.data,
             timestamp_ns=timestamp,
+            steps_back=cache.steps_back(),
         )
 
     return route
@@ -238,8 +242,9 @@ async def setup(
         )
 
     # Staleness ages producer timestamps against this daemon-resolved clock (sim
-    # time under a simulated clock); producers stamp from the same clock.
-    await clock_init(node_runner)
+    # time under a simulated clock); producers stamp from the same clock, and
+    # the frame grid steps on it.
+    clock = await clock_init(node_runner)
 
     # The boot config seeds every observer slot with the launch's membership,
     # so the robot's shape is readable right here in setup.
@@ -279,7 +284,7 @@ async def setup(
         return session_at(_resolve_existing_session(target, name, plan), name)
 
     session = open_session()
-    cache = Cache.for_plan(plan)
+    cache = Cache.for_plan(plan, clock.steps_back)
     recorder = Recorder(
         plan,
         cache,
@@ -288,6 +293,7 @@ async def setup(
         params.min_remaining_disk_bytes,
         open_session,
         open_existing,
+        clock=clock,
     )
     recorder_task = asyncio.create_task(recorder.run(node_runner))
     warmup_task = asyncio.create_task(recorder.warm_up(node_runner))
@@ -324,7 +330,7 @@ async def setup(
 
     token = _DrainToken(node_runner)
     camera_drains = [
-        _drain(topic_module, _route_frames(slots, index), token, label)
+        _drain(topic_module, _route_frames(cache, slots, index), token, label)
         for topic_module, slots, index, label in (
             (color_cameras_video_stream, cache.color, plan.color_index, "color camera"),
             (rgbd_cameras_video_stream, cache.rgbd_video, plan.rgbd_index, "rgbd camera"),

@@ -19,11 +19,11 @@
 //! both arms' joints, each arm's planner following its arm's share of it
 //! ([`path`]): the one mode an arm's planner shares with the other arm's.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use peppygen::clock::PeppyClock;
 use peppygen::exposed_actions::limb_motion::{move_arm, move_arm_joints};
+use peppylib::runtime::CancellationToken;
 
 use control_core::chase::{chase_along, chase_step};
 use control_core::geometry::pose_arrays;
@@ -42,8 +42,8 @@ use tracing::{error, info};
 
 use crate::failure::{ARM_BUSY, Failure, FailureKind, PathFailure};
 use crate::fleet::{HoldReader, take_goal};
+use crate::goal_queue::{Cancellable, Cancelled, GoalQueue};
 use crate::governor::{HandBasis, PathArms};
-use crate::publish::clock_now;
 use crate::robot::LIMBS;
 use crate::settle::{
     ContactGap, PoseTolerance, Settle, Verdict, joint_shortfall, pose_shortfall, verdict,
@@ -83,8 +83,8 @@ const ANOTHER_MOVE_IN_FLIGHT: &str = "another move is in flight";
 /// The posture action ends its goal with the reason of its own cancel.
 const POSTURE_CANCELLED: &str = "its posture goal was cancelled";
 
-/// Per-arm static configuration for the planner (the motion limits relocated
-/// from the arm). Cloned per arm.
+/// Per-arm configuration for the planner: the motion limits relocated from
+/// the arm, and the clock it reads. Cloned per arm.
 #[derive(Clone)]
 pub struct PlanConfig {
     pub cycle_period: Duration,
@@ -102,6 +102,9 @@ pub struct PlanConfig {
     /// The robot frame, the root link of the robot's URDF: the frame of every
     /// pose the arm model gives, and of each Cartesian result.
     pub robot_frame: &'static str,
+    /// The instance's clock, on whose monotonic reading a Cartesian move's
+    /// planning is timed.
+    pub clock: PeppyClock,
 }
 
 /// Why an arm has no fresh measurement of its joints.
@@ -163,12 +166,12 @@ pub const POSTURE_SETTLE: Settle<JointVec> = Settle {
 };
 
 /// One limb's share of a posture goal (move_to_ready or move_to_home): where
-/// its terminal reports, and the cancel flag the posture action raises on
-/// the goal's cancel. The share of an arm is its move to the posture; the
-/// share of a gripper is its close ahead of the move to home.
+/// its terminal reports, and the token the posture action cancels on the
+/// goal's cancel. The share of an arm is its move to the posture; the share of
+/// a gripper is its close ahead of the move to home.
 pub struct PostureShare {
     pub done_tx: mpsc::Sender<Outcome>,
-    pub cancelled: Arc<AtomicBool>,
+    pub cancelled: CancellationToken,
 }
 
 /// Where a joint move reports its terminal: the move_arm_joints action goal
@@ -186,15 +189,11 @@ pub enum JointReply {
 }
 
 impl JointReply {
-    /// The reason of the cancel the move received, or `None` before one: the
-    /// cause of the move_arm_joints goal's cancel signal, or the cancel of
-    /// the posture goal, which its action flags.
-    fn cancel_reason(&self) -> Option<String> {
+    /// The goal the move runs for.
+    fn goal(&self) -> &dyn Cancellable {
         match self {
-            Self::MoveArmJoints { ctx, .. } => {
-                ctx.cancel_cause().map(|cause| cause.reason().to_string())
-            }
-            Self::Posture(share) => share.cancel_reason(),
+            Self::MoveArmJoints { ctx, .. } => &**ctx,
+            Self::Posture(share) => share,
         }
     }
 
@@ -291,15 +290,19 @@ impl JointReply {
     }
 }
 
-impl PostureShare {
-    /// The reason of the cancel of the posture goal, which its action flags,
-    /// or `None` before one.
-    pub fn cancel_reason(&self) -> Option<String> {
-        self.cancelled
-            .load(Ordering::Acquire)
-            .then(|| POSTURE_CANCELLED.to_string())
+impl Cancellable for PostureShare {
+    fn cancelled(&self) -> Cancelled<'_> {
+        Box::pin(self.cancelled.cancelled())
     }
 
+    fn cancel_reason(&self) -> Option<String> {
+        self.cancelled
+            .is_cancelled()
+            .then(|| POSTURE_CANCELLED.to_string())
+    }
+}
+
+impl PostureShare {
     /// Report how the share of `limb` ended, its failure labelled with the
     /// limb: the name of an arm or of a gripper.
     pub async fn report(self, limb: impl std::fmt::Display, outcome: Outcome) {
@@ -359,9 +362,17 @@ impl Goal {
             duration: Duration::from_secs(1),
             reply: JointReply::Posture(PostureShare {
                 done_tx,
-                cancelled: Arc::new(AtomicBool::new(false)),
+                cancelled: CancellationToken::new(),
             }),
             move_slot,
+        }
+    }
+
+    /// The goal its action accepted.
+    fn accepted(&self) -> &dyn Cancellable {
+        match self {
+            Goal::Joint { reply, .. } => reply.goal(),
+            Goal::Cartesian { ctx, .. } => &**ctx,
         }
     }
 
@@ -373,8 +384,8 @@ impl Goal {
         }
     }
 
-    /// End unstarted as cancelled by the robot stop, for `reason`, which
-    /// names the stop, reporting `measured`, freeing the move slot.
+    /// End unstarted as cancelled for `reason`, the robot stop's or the one
+    /// of the goal's own cancel, reporting `measured`, freeing the move slot.
     pub async fn stop(self, reason: &str, measured: Measurement, planner: &Planner) {
         let outcome = Outcome::Cancelled(reason.to_string());
         match self {
@@ -383,6 +394,16 @@ impl Goal {
                 planner.finish_cartesian(&ctx, outcome, measured, 0.0).await
             }
         }
+    }
+}
+
+impl Cancellable for Goal {
+    fn cancelled(&self) -> Cancelled<'_> {
+        self.accepted().cancelled()
+    }
+
+    fn cancel_reason(&self) -> Option<String> {
+        self.accepted().cancel_reason()
     }
 }
 
@@ -400,12 +421,18 @@ enum Mode {
 
 struct JointMove {
     traj: JointTrajectory<ARM_DOF>,
+    /// When the motion started, on the machine's clock: `action_time` counts
+    /// from here.
+    started: tokio::time::Instant,
     reply: JointReply,
     _move_slot: SlotRelease,
 }
 
 struct CartesianMove {
     traj: JointTrajectory<ARM_DOF>,
+    /// When the motion started, on the machine's clock: `action_time` counts
+    /// from here.
+    started: tokio::time::Instant,
     ctx: Box<move_arm::GoalContext>,
     /// The commanded pose the settle judges the measured grasp point against.
     target: Isometry3<f64>,
@@ -629,6 +656,16 @@ impl Planner {
         }
     }
 
+    /// The goal whose move the arm runs, if it runs one.
+    pub fn goal(&self) -> Option<&dyn Cancellable> {
+        match &self.mode {
+            Mode::Follow => None,
+            Mode::JointMove(m) => Some(m.reply.goal()),
+            Mode::CartesianMove(m) => Some(&*m.ctx),
+            Mode::PathShare(m) => Some(m.goal()),
+        }
+    }
+
     /// Whether the arm runs a move that the loop took before the change of
     /// robot_stop's fleet hold of the count `made`.
     pub fn runs_a_move_taken_before(&self, made: u64) -> bool {
@@ -714,14 +751,14 @@ impl Planner {
         &mut self,
         measured: ArmState,
         command: Option<Upstream>,
-        goals: &mut mpsc::Receiver<Goal>,
+        goals: &mut GoalQueue<Goal>,
         move_slot: &MoveSlot,
         fleet_hold: &HoldReader,
         now: Instant,
     ) -> Tick {
         let mut mode = std::mem::replace(&mut self.mode, Mode::Follow);
         // Drain fully: every queued goal is answered, never left parked.
-        while let Ok(goal) = goals.try_recv() {
+        while let Some(goal) = goals.take() {
             match take_goal(move_slot, fleet_hold) {
                 Err(reason) => goal.stop(&reason, Ok(measured), self).await,
                 Ok(made) if matches!(mode, Mode::Follow) => {
@@ -793,35 +830,35 @@ impl Planner {
         }
     }
 
-    /// End the active move for the robot stop: its goal ends cancelled
-    /// for `reason`, which names the stop, reporting `measured`, the joints
-    /// measured when the stop came. The arm holds where it stands, as after
-    /// a cancel ([`Planner::hold_where_it_stands`]); the command of an arm
-    /// with no fresh measurement, and of a share whose path had not started
-    /// to play, stays where it was last governed. The move slot releases
-    /// with the mode. Whether a move was in flight.
-    pub async fn stop_active(&mut self, reason: &str, measured: Measurement, now: Instant) -> bool {
-        let outcome = Outcome::Cancelled(reason.to_string());
+    /// End the active move on `outcome`: cancelled for its caller's cancel,
+    /// robot_stop's stop or fleet hold, or failed as when the clock goes back, reporting
+    /// `measured`, the joints measured when it ended. The arm holds where it
+    /// stands, as after a cancel ([`Planner::hold_where_it_stands`]); the
+    /// command of an arm with no fresh measurement, and of a share whose path
+    /// had not started to play, stays where it was last governed. The move
+    /// slot releases with the mode. Whether a move was in flight.
+    pub async fn end_active(&mut self, outcome: Outcome, measured: Measurement) -> bool {
         let played = match std::mem::replace(&mut self.mode, Mode::Follow) {
             Mode::Follow => return false,
             Mode::JointMove(JointMove {
-                traj,
+                started,
                 reply,
                 _move_slot,
+                ..
             }) => {
-                let elapsed = traj.clock().elapsed_secs(now);
-                reply.finish(self, outcome, measured, elapsed).await;
+                reply
+                    .finish(self, outcome, measured, started.elapsed().as_secs_f64())
+                    .await;
                 true
             }
             Mode::CartesianMove(m) => {
-                let elapsed = m.traj.clock().elapsed_secs(now);
-                self.finish_cartesian(&m.ctx, outcome, measured, elapsed)
+                self.finish_cartesian(&m.ctx, outcome, measured, m.started.elapsed().as_secs_f64())
                     .await;
                 true
             }
             Mode::PathShare(m) => {
                 let played = m.runs();
-                m.end(self, outcome, measured, now);
+                m.end(self, outcome, measured);
                 played
             }
         };
@@ -831,18 +868,22 @@ impl Planner {
         true
     }
 
-    /// Whether a `move_arm` goal of `request` has a plan from the held setpoint,
-    /// without moving: the time the move would take, or the words of its failure.
-    /// Refused while a move executes, as a second goal is, with
+    /// Whether a `move_arm` goal of `request` has a plan from the held setpoint
+    /// at `now`, without moving: the time the move would take, or the words of
+    /// its failure. Refused while a move executes, as a second goal is, with
     /// `precondition_failed`; the check claims no slot and changes no state.
-    pub fn check_cartesian(&mut self, request: &ArmMoveRequest) -> Result<PlanCheck, Failure> {
+    pub fn check_cartesian(
+        &mut self,
+        request: &ArmMoveRequest,
+        now: Instant,
+    ) -> Result<PlanCheck, Failure> {
         if !matches!(self.mode, Mode::Follow) {
             return Err(Failure::new(FailureKind::PreconditionFailed, ARM_BUSY));
         }
         let Some(walk) = plan_line(&self.model, &self.line_goal(request), self.setpoint) else {
             return Ok(PlanCheck::Unreachable(NOT_PLANNED.to_string()));
         };
-        let traj = self.line_trajectory(&walk, request.duration, Instant::now());
+        let traj = self.line_trajectory(&walk, request.duration, now);
         Ok(
             match path::check_move_time(&traj, "move", SPLIT_INTO_SHORTER_MOVES) {
                 Ok(()) => PlanCheck::Reachable(traj.clock().duration()),
@@ -940,11 +981,12 @@ impl Planner {
         let measured_q = measured.positions;
         let JointMove {
             traj,
+            started,
             reply,
             _move_slot,
         } = m;
         let q_des = traj.sample(now);
-        let outcome = match reply.cancel_reason() {
+        let outcome = match reply.goal().cancel_reason() {
             Some(reason) => Some(Outcome::Cancelled(reason)),
             None => {
                 let contact =
@@ -957,15 +999,17 @@ impl Planner {
                 target: q_des,
                 next_mode: Mode::JointMove(JointMove {
                     traj,
+                    started,
                     reply,
                     _move_slot,
                 }),
                 origin: Origin::PlannedMove,
             };
         };
-        let elapsed = traj.clock().elapsed_secs(now);
         let end = self.end_move(&outcome, q_des, Some(measured_q));
-        reply.finish(self, outcome, Ok(measured), elapsed).await;
+        reply
+            .finish(self, outcome, Ok(measured), started.elapsed().as_secs_f64())
+            .await;
         end
     }
 
@@ -982,8 +1026,8 @@ impl Planner {
     ) -> Advance {
         let measured_q = measured.positions;
         let q_des = m.traj.sample(now);
-        let outcome = match m.ctx.cancel_cause() {
-            Some(cause) => Some(Outcome::Cancelled(cause.reason().to_string())),
+        let outcome = match m.ctx.cancel_reason() {
+            Some(reason) => Some(Outcome::Cancelled(reason)),
             None => {
                 let shortfall = || {
                     let measured = self.model.root_ee_pose(&measured_q);
@@ -1006,10 +1050,14 @@ impl Planner {
                 origin: Origin::PlannedMove,
             };
         };
-        let elapsed = m.traj.clock().elapsed_secs(now);
         let end = self.end_move(&outcome, q_des, Some(measured_q));
-        self.finish_cartesian(&m.ctx, outcome, Ok(measured), elapsed)
-            .await;
+        self.finish_cartesian(
+            &m.ctx,
+            outcome,
+            Ok(measured),
+            m.started.elapsed().as_secs_f64(),
+        )
+        .await;
         end
     }
 
@@ -1080,6 +1128,7 @@ impl Planner {
                 info!("{}: joint move start", LIMBS.arm_name(self.arm));
                 Mode::JointMove(JointMove {
                     traj,
+                    started: tokio::time::Instant::now(),
                     reply,
                     _move_slot: move_slot,
                 })
@@ -1109,7 +1158,7 @@ impl Planner {
         move_slot: SlotRelease,
         now: Instant,
     ) -> Mode {
-        let planning = Instant::now();
+        let planning = self.cfg.clock.monotonic();
         let target = self.line_goal(&request);
         let Some(walk) = plan_line(&self.model, &target, self.setpoint) else {
             let failure = PathFailure::Unreachable(NOT_PLANNED.to_string());
@@ -1120,7 +1169,8 @@ impl Planner {
         };
         // The clock starts once the plan is ready: the time planning took is no part
         // of the motion.
-        let traj = self.line_trajectory(&walk, request.duration, now + planning.elapsed());
+        let planned = self.cfg.clock.monotonic();
+        let traj = self.line_trajectory(&walk, request.duration, now + (planned - planning));
         if let Err(failure) = path::check_move_time(&traj, "move", SPLIT_INTO_SHORTER_MOVES) {
             self.fail_cartesian(&ctx, failure.into()).await;
             return Mode::Follow;
@@ -1132,6 +1182,7 @@ impl Planner {
         );
         Mode::CartesianMove(CartesianMove {
             traj,
+            started: tokio::time::Instant::now(),
             ctx,
             target,
             settle,
@@ -1155,7 +1206,7 @@ impl Planner {
             pose_arrays(&self.root_ee_pose(&self.reported_joints(measured)));
         let timestamp = match measured {
             Ok(state) => state.timestamp,
-            Err(_) => clock_now().map_err(|reason| {
+            Err(_) => peppygen::clock::now().map_err(|reason| {
                 Failure::new(
                     FailureKind::AttemptFailed,
                     format!("the grasp point of the joints commanded last has no time: {reason}"),
@@ -1271,6 +1322,7 @@ pub(crate) fn cancelled_reason(reason: String, measured: &Measurement) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal_queue::goal_queue;
 
     use control_core::geometry::Pose;
     use robot_description::{PerArm, states};
@@ -1280,8 +1332,8 @@ mod tests {
 
     use crate::robot::ARMS;
     use crate::test_support::{
-        LEFT, POSE_TEST_Q, RIGHT, V1, V2, bundled_arm, claimed_move_slot, clear_hold, plan_config,
-        planner_holding, postures, standing_at,
+        LEFT, POSE_TEST_Q, RIGHT, V1, V2, already_cancelled, bundled_arm, claimed_move_slot,
+        clear_hold, plan_config, planner_holding, postures, standing_at, stopped_by,
     };
 
     /// The slack the stream test reads its arrival against.
@@ -1326,7 +1378,7 @@ mod tests {
     async fn failing_the_active_move_fails_it_and_frees_the_move_slot() {
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         goal_tx
             .send(Goal::posture_share([0.5; ARM_DOF], done_tx, claim))
@@ -1368,7 +1420,7 @@ mod tests {
         let held = [0.0; ARM_DOF];
         let mut planner = test_planner(held);
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         move_slot.stop_unstarted("stopped: operator");
         goal_tx
@@ -1399,7 +1451,7 @@ mod tests {
         let held = [0.0; ARM_DOF];
         let mut planner = test_planner(held);
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         goal_tx
             .send(Goal::posture_share([0.5; ARM_DOF], done_tx, claim))
@@ -1421,7 +1473,7 @@ mod tests {
         let measured_at_stop = [0.1; ARM_DOF];
         let now = start + Duration::from_millis(300);
         let stopped = planner
-            .stop_active("stopped: operator", Ok(standing_at(measured_at_stop)), now)
+            .end_active(stopped_by("operator"), Ok(standing_at(measured_at_stop)))
             .await;
         assert!(stopped, "a move was in flight");
         let outcome = done_rx.recv().await.expect("the stopped move reports");
@@ -1431,7 +1483,7 @@ mod tests {
         // With nothing active a stop ends nothing and moves no command.
         assert!(
             !planner
-                .stop_active("stopped: again", Ok(standing_at([0.3; ARM_DOF])), now)
+                .end_active(stopped_by("again"), Ok(standing_at([0.3; ARM_DOF])))
                 .await
         );
         let later = now + Duration::from_secs(1);
@@ -1481,7 +1533,7 @@ mod tests {
             },
         );
         planner.commit(held);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         let (done_tx, mut done_rx) = mpsc::channel(1);
         goal_tx
@@ -1522,7 +1574,7 @@ mod tests {
         let held = [0.0; ARM_DOF];
         let target = [0.5; ARM_DOF];
         let mut planner = test_planner(held);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
 
         // The governor holds every step: no candidate is committed.
@@ -1649,13 +1701,13 @@ mod tests {
     async fn started_share(
         planner: &mut Planner,
         target: JointVec,
-        cancelled: &Arc<AtomicBool>,
+        cancelled: &CancellationToken,
         move_slot: &MoveSlot,
         claim: SlotRelease,
         now: Instant,
     ) -> (mpsc::Receiver<Outcome>, Instant, Instant) {
         let (done_tx, done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let share = PostureShare {
             done_tx,
             cancelled: cancelled.clone(),
@@ -1700,7 +1752,7 @@ mod tests {
         move_slot: &MoveSlot,
         now: Instant,
     ) -> JointVec {
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         tick_measuring_with(planner, measured, &mut goals, move_slot, now).await
     }
 
@@ -1710,7 +1762,7 @@ mod tests {
     async fn tick_measuring_with(
         planner: &mut Planner,
         measured: JointVec,
-        goals: &mut mpsc::Receiver<Goal>,
+        goals: &mut GoalQueue<Goal>,
         move_slot: &MoveSlot,
         now: Instant,
     ) -> JointVec {
@@ -1783,7 +1835,7 @@ mod tests {
         let stood = [0.1; ARM_DOF];
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let never = Arc::new(AtomicBool::new(false));
+        let never = CancellationToken::new();
         let (mut done_rx, motion_start, planned_end) = started_share(
             &mut planner,
             target,
@@ -1840,7 +1892,7 @@ mod tests {
         let stood = [0.1; ARM_DOF];
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let (_done_rx, motion_start, planned_end) = started_share(
             &mut planner,
             target,
@@ -1856,11 +1908,11 @@ mod tests {
             at += cycle;
             tick_measuring(&mut planner, stood, &move_slot, at).await;
         }
-        cancelled.store(true, Ordering::Release);
+        cancelled.cancel();
         let held_at = planner.setpoint();
 
         // The governor holds every step: the planner's proposals go nowhere.
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         let mut proposals = 0;
         for k in 1..=50 {
             let tick = planner
@@ -1895,7 +1947,7 @@ mod tests {
         let ended_short = async || {
             let mut planner = test_planner([0.0; ARM_DOF]);
             let (move_slot, claim) = claimed_move_slot();
-            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancelled = CancellationToken::new();
             let (_done_rx, motion_start, planned_end) = started_share(
                 &mut planner,
                 [0.5; ARM_DOF],
@@ -1911,7 +1963,7 @@ mod tests {
                 at += cycle;
                 tick_measuring(&mut planner, stood, &move_slot, at).await;
             }
-            cancelled.store(true, Ordering::Release);
+            cancelled.cancel();
             let first = tick_measuring(&mut planner, stood, &move_slot, at + cycle).await;
             assert_ne!(first, stood, "the command is on its way");
             (planner, move_slot, at + cycle)
@@ -1922,7 +1974,7 @@ mod tests {
         let claim = move_slot
             .claim()
             .expect("the next goal's admission claims the slot");
-        let never = Arc::new(AtomicBool::new(false));
+        let never = CancellationToken::new();
         let target = [0.5; ARM_DOF];
         let (mut done_rx, _, planned_end) =
             started_share(&mut planner, target, &never, &move_slot, claim, at + cycle).await;
@@ -1948,7 +2000,7 @@ mod tests {
 
         let (mut planner, move_slot, at) = ended_short().await;
         let on_the_way = planner.setpoint();
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         let streamed = planner
             .tick(
                 standing_at(stood),
@@ -1974,7 +2026,7 @@ mod tests {
         let stood = [0.03; ARM_DOF];
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let (mut done_rx, motion_start, planned_end) = started_share(
             &mut planner,
             [0.5; ARM_DOF],
@@ -1992,7 +2044,7 @@ mod tests {
             "the command runs ahead of the arm"
         );
 
-        cancelled.store(true, Ordering::Release);
+        cancelled.cancel();
         let cycle = plan_config().cycle_period;
         tick_measuring(&mut planner, stood, &move_slot, halfway + cycle).await;
         assert!(
@@ -2007,10 +2059,10 @@ mod tests {
         let mut planner = test_planner(held);
         let (move_slot, claim) = claimed_move_slot();
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let share = PostureShare {
             done_tx,
-            cancelled: Arc::new(AtomicBool::new(true)),
+            cancelled: already_cancelled(),
         };
         goal_tx
             .send(Goal::Joint {
@@ -2042,7 +2094,7 @@ mod tests {
         let cycle = plan_config().cycle_period;
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let (_done_rx, motion_start, planned_end) = started_share(
             &mut planner,
             [0.5; ARM_DOF],
@@ -2057,7 +2109,7 @@ mod tests {
             at += cycle;
             tick_measuring(&mut planner, stood, &move_slot, at).await;
         }
-        cancelled.store(true, Ordering::Release);
+        cancelled.cancel();
         at += cycle;
         tick_measuring(&mut planner, stood, &move_slot, at).await;
         assert_ne!(planner.setpoint(), stood, "the command is on its way");
@@ -2066,10 +2118,10 @@ mod tests {
             .claim()
             .expect("the next goal's admission claims the slot");
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let share = PostureShare {
             done_tx,
-            cancelled: Arc::new(AtomicBool::new(true)),
+            cancelled: already_cancelled(),
         };
         goal_tx
             .send(Goal::Joint {
@@ -2095,7 +2147,7 @@ mod tests {
     async fn a_stop_without_a_fresh_measurement_holds_the_last_command() {
         let mut planner = test_planner([0.0; ARM_DOF]);
         let (move_slot, claim) = claimed_move_slot();
-        let never = Arc::new(AtomicBool::new(false));
+        let never = CancellationToken::new();
         let now = Instant::now();
         let (_done_rx, motion_start, planned_end) =
             started_share(&mut planner, [0.5; ARM_DOF], &never, &move_slot, claim, now).await;
@@ -2103,7 +2155,7 @@ mod tests {
         let commanded = tick_measuring(&mut planner, [0.1; ARM_DOF], &move_slot, halfway).await;
 
         let stopped = planner
-            .stop_active("stopped: operator", Err(Unmeasured::Stale), halfway)
+            .end_active(stopped_by("operator"), Err(Unmeasured::Stale))
             .await;
         assert!(stopped, "a move was in flight");
         assert_eq!(planner.setpoint(), commanded);
@@ -2233,7 +2285,7 @@ mod tests {
     #[tokio::test]
     async fn a_goal_behind_a_move_in_flight_fails_and_the_move_goes_on() {
         let mut planner = test_planner([0.0; ARM_DOF]);
-        let (goal_tx, mut goals) = mpsc::channel(2);
+        let (goal_tx, mut goals) = goal_queue(2);
         let (running_tx, mut running_rx) = mpsc::channel(1);
         let (second_tx, mut second_rx) = mpsc::channel(1);
         let (move_slot, claim) = claimed_move_slot();
@@ -2319,7 +2371,7 @@ mod tests {
             (start.translation.vector + Vector3::new(0.05, 0.0, 0.0)).into(),
             start.rotation,
         );
-        let checked = planner.check_cartesian(&request_to(near));
+        let checked = planner.check_cartesian(&request_to(near), Instant::now());
         let Ok(PlanCheck::Reachable(duration)) = checked else {
             panic!("a pose 5 cm ahead has a plan: {checked:?}");
         };
@@ -2330,7 +2382,7 @@ mod tests {
             (start.translation.vector + Vector3::new(2.0, 0.0, 0.0)).into(),
             start.rotation,
         );
-        let checked = planner.check_cartesian(&request_to(far));
+        let checked = planner.check_cartesian(&request_to(far), Instant::now());
         let Ok(PlanCheck::Unreachable(reason)) = checked else {
             panic!("a pose 2 m away has no plan: {checked:?}");
         };
@@ -2342,7 +2394,7 @@ mod tests {
 
         // While a move executes, the check is refused as a goal is.
         let (done_tx, _done_rx) = mpsc::channel(1);
-        let (goal_tx, mut goals) = mpsc::channel(1);
+        let (goal_tx, mut goals) = goal_queue(1);
         let (move_slot, claim) = claimed_move_slot();
         goal_tx
             .send(Goal::posture_share(POSE_TEST_Q, done_tx, claim))
@@ -2359,7 +2411,7 @@ mod tests {
             )
             .await;
         assert_eq!(
-            planner.check_cartesian(&request_to(near)),
+            planner.check_cartesian(&request_to(near), Instant::now()),
             Err(Failure::new(FailureKind::PreconditionFailed, ARM_BUSY))
         );
     }
@@ -2541,7 +2593,7 @@ mod tests {
             start.rotation,
         );
         planner.cfg.max_joint_velocity_rad_s = [1e-4; ARM_DOF];
-        let checked = planner.check_cartesian(&request_to(target));
+        let checked = planner.check_cartesian(&request_to(target), Instant::now());
         let Ok(PlanCheck::Unreachable(reason)) = checked else {
             panic!("the limits cannot run this line within a minute: {checked:?}");
         };
@@ -2559,13 +2611,13 @@ mod tests {
             (start.translation.vector + Vector3::new(0.05, 0.0, 0.0)).into(),
             UnitQuaternion::from_axis_angle(&Vector3::x_axis(), 3.0) * start.rotation,
         );
-        let named = planner.check_cartesian(&request_to(target));
+        let named = planner.check_cartesian(&request_to(target), Instant::now());
         assert!(matches!(named, Ok(PlanCheck::Unreachable(_))), "{named:?}");
         let alone = ArmMoveRequest {
             orientation: None,
             ..request_to(target)
         };
-        let checked = planner.check_cartesian(&alone);
+        let checked = planner.check_cartesian(&alone, Instant::now());
         assert!(
             matches!(checked, Ok(PlanCheck::Reachable(_))),
             "{checked:?}"
@@ -2580,7 +2632,7 @@ mod tests {
         let mut planner = launcher_planner(RIGHT, held);
         let mut lift = planner.root_ee_pose(&held);
         lift.translation.vector.z += 0.01;
-        let checked = planner.check_cartesian(&request_to(lift));
+        let checked = planner.check_cartesian(&request_to(lift), Instant::now());
         let Ok(PlanCheck::Reachable(duration)) = checked else {
             panic!("a 1 cm lift from ready has a plan: {checked:?}");
         };
@@ -2617,7 +2669,7 @@ mod tests {
     #[tokio::test]
     async fn a_streamed_steps_hand_basis_starts_at_the_setpoint() {
         let mut planner = pose_planner();
-        let (_goal_tx, mut goals) = mpsc::channel(1);
+        let (_goal_tx, mut goals) = goal_queue(1);
         let lagging = POSE_TEST_Q.map(|q| q + 0.3);
         let tick = planner
             .tick(
@@ -2646,7 +2698,7 @@ mod tests {
         let target = planner.root_ee_pose(&goal_q);
         let walk = plan_line(&planner.model, &target, start_q).expect("the line tracks");
         assert!(walk[0][WRIST_BEND] * walk[walk.len() - 1][WRIST_BEND] < 0.0);
-        let checked = planner.check_cartesian(&request_to(target));
+        let checked = planner.check_cartesian(&request_to(target), Instant::now());
         assert!(
             matches!(checked, Ok(PlanCheck::Reachable(_))),
             "{checked:?}"
@@ -2678,7 +2730,7 @@ mod tests {
         let mut planner = Planner::new(arm, model, cfg);
         planner.commit(start_q);
         let target = planner.root_ee_pose(&goal_q);
-        let checked = planner.check_cartesian(&request_to(target));
+        let checked = planner.check_cartesian(&request_to(target), Instant::now());
         assert!(
             matches!(checked, Ok(PlanCheck::Unreachable(_))),
             "the goal has no line: {checked:?}"
@@ -2838,7 +2890,7 @@ mod tests {
         let mut straight = ready;
         straight[ELBOW] = planner.cfg.limits[ELBOW].lo;
         let out_to = planner.root_ee_pose(&straight);
-        let checked = planner.check_cartesian(&request_to(out_to));
+        let checked = planner.check_cartesian(&request_to(out_to), Instant::now());
         assert!(
             matches!(checked, Ok(PlanCheck::Reachable(_))),
             "{checked:?}"
@@ -2905,14 +2957,14 @@ mod tests {
             .block_on(async {
                 let mut planner = launcher_planner(arm, start);
                 let (done_tx, _done_rx) = mpsc::channel(1);
-                let (goal_tx, mut goals) = mpsc::channel(1);
+                let (goal_tx, mut goals) = goal_queue(1);
                 let (move_slot, claim) = claimed_move_slot();
                 let goal = Goal::Joint {
                     target,
                     duration: Duration::ZERO,
                     reply: JointReply::Posture(PostureShare {
                         done_tx,
-                        cancelled: Arc::new(AtomicBool::new(false)),
+                        cancelled: CancellationToken::new(),
                     }),
                     move_slot: claim,
                 };

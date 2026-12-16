@@ -58,9 +58,7 @@ contract gives them, and a message naming the cause:
 
 The node's clock is read at each message and at each lookup. When it reads a
 time before the one before it, as when a simulation starts over, the node drops
-the stamps of every moving transform and keeps the static ones. When the ticks
-of its simulation clock end, the node exits with an error for its restart policy
-to start it again.
+the stamps of every moving transform and keeps the static ones.
 
 ## Build
 
@@ -77,8 +75,6 @@ cargo test
 ```
 
 - `src/lib.rs`: a `cache_window_s` the node refuses, naming it.
-- `src/clock.rs`: the end of a simulation clock's ticks, which raises the node's fault
-  and stops it.
 - `src/lookup.rs`: the checks of a request, the failure kind of each failure of a
   lookup, the record and the time of an answer, and on a simulation clock ticked by
   hand, a wait that fails once the clock passes its deadline and one a node that stops

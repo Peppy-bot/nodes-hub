@@ -1,14 +1,14 @@
 """Shared fixtures:
 
 - a config, and a coordinator and an action layer built on one, out of the
-  fleet hold, as after the first listing of a stack that is not halted;
+  fleet hold, as after the first listing of a stack that is not halted, on a
+  clock that moves only when a test moves it;
 - the daemon's answers to the backbone's check_move, a feedback of its
   follow of the fleet, who halts the stack, and the reasons of the fleet
   hold;
 - wide limits;
 - the measured joints;
 - a fake kinematics;
-- a follower whose liveness does not ride the host's clock;
 - one gripper control tick;
 - an execute_joint_path goal, and the joints of its result;
 - the targets and checks of the workspace tests;
@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-import math
+import asyncio
 import time
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
@@ -36,6 +36,7 @@ from control_core_py.halt import (
     confirm_fleet_halt,
     halt_reason,
 )
+from control_core_py_testing.clock import ManualClock
 from peppygen.exposed_actions.limb_motion import execute_joint_path
 
 from so101_backbone.actions import ActionLayer
@@ -76,6 +77,10 @@ MAX_JOINT_ACCELERATION_RAD_S2 = 40.0
 # How long (s) a robot stop waits for the control loop in the tests: a hang
 # guard, which only the test of a stop that no tick takes runs out.
 STOP_ANSWER_TIMEOUT_S = 10.0
+
+# How long (s) the coordinator drives a limb on its follower's last state in
+# the tests: the launchers' value.
+FOLLOWER_STALE_TIMEOUT_S = 0.1
 
 # The sentence each workspace answer of this robot, which has no perception
 # camera, ends with.
@@ -166,24 +171,34 @@ def make_config(**overrides) -> Config:
         "max_gripper_rate_frac_s": 1e9,
         "start_tolerance_rad": START_TOLERANCE_RAD,
         "stop_answer_timeout_s": STOP_ANSWER_TIMEOUT_S,
+        "follower_stale_timeout_s": FOLLOWER_STALE_TIMEOUT_S,
     }
     return Config(**{**base, **overrides})
 
 
-def _coordinator_on(config, kinematics, limits, reach) -> Coordinator:
+def _coordinator_on(config, kinematics, limits, reach, clock) -> Coordinator:
     """A coordinator on `config`, a FakeKinematics unless `kinematics` is
-    given, in the fleet hold it starts in."""
-    return Coordinator(config, kinematics or FakeKinematics(), limits, reach)
+    given, and `clock`, a ManualClock standing at 0 unless given, in the
+    fleet hold it starts in."""
+    return Coordinator(
+        config,
+        kinematics or FakeKinematics(),
+        limits,
+        reach,
+        clock or ManualClock(),
+    )
 
 
-def make_coordinator(kinematics=None, limits=WIDE_LIMITS, reach=WIDE_REACH, **config_overrides):
+def make_coordinator(
+    kinematics=None, limits=WIDE_LIMITS, reach=WIDE_REACH, clock=None, **config_overrides
+):
     """A coordinator on make_config(**config_overrides), a FakeKinematics
-    unless `kinematics` is given, wide limits, an unbounded reach, and joint
-    velocity limits a stream's jump does not reach, unless overridden, out of
-    the fleet hold."""
+    unless `kinematics` is given, wide limits, an unbounded reach, `clock`, a
+    ManualClock standing at 0 unless given, and joint velocity limits a
+    stream's jump does not reach, unless overridden, out of the fleet hold."""
     transparent = {"max_joint_velocity_rad_s": (1e9,) * 5}
     config = make_config(**{**transparent, **config_overrides})
-    coordinator = _coordinator_on(config, kinematics, limits, reach)
+    coordinator = _coordinator_on(config, kinematics, limits, reach, clock)
     coordinator.leave_fleet_hold()
     return coordinator
 
@@ -242,17 +257,45 @@ def follow(layer: ActionLayer, event: FeedEvent) -> None:
     layer.act_on(_GATES[layer].follow(event))
 
 
+class RestartingClock(ManualClock):
+    """The clock of a simulation that `restart` starts over, which no other
+    tick moves."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._restarts = 0
+        self._restarted = asyncio.Event()
+
+    def restart(self) -> None:
+        self._restarts += 1
+        self._restarted.set()
+
+    def steps_back(self) -> int:
+        return self._restarts
+
+    async def next_tick(self) -> int:
+        await self._restarted.wait()
+        self._restarted.clear()
+        return self.now_ns()
+
+
 def make_layer(
-    kinematics=None, limits=WIDE_LIMITS, now_s=time.time, daemon=None, **config_overrides
+    kinematics=None,
+    limits=WIDE_LIMITS,
+    now_s=time.time,
+    daemon=None,
+    clock=None,
+    **config_overrides,
 ):
     """A coordinator and the action layer over it, both on one
     make_config(**config_overrides) config, with a FakeKinematics unless
     `kinematics` is given, wide limits, an unbounded reach, `now_s` the
-    node's clock and `daemon` the daemon's answers to check_move, a Daemon
-    with no answer unless given. The layer heard the first listing of a
+    instance's clock, `daemon` the daemon's answers to check_move, a Daemon
+    with no answer unless given, and `clock` the coordinator's, a ManualClock
+    standing at 0 unless given. The layer heard the first listing of a
     follow of the fleet, at FIRST_REVISION, of a stack that is not halted."""
     config = make_config(**config_overrides)
-    coordinator = _coordinator_on(config, kinematics, limits, WIDE_REACH)
+    coordinator = _coordinator_on(config, kinematics, limits, WIDE_REACH, clock)
     daemon = daemon if daemon is not None else Daemon()
     layer = ActionLayer(
         coordinator, config, limits, RobotFramePlacer(), now_s, daemon.gate, daemon.confirm
@@ -328,16 +371,6 @@ def path_result_joints(arms) -> list[float]:
 @pytest.fixture
 def fake_kinematics():
     return FakeKinematics()
-
-
-@pytest.fixture
-def follower_never_stale(monkeypatch):
-    """Keep every measured sample fresh however long the host takes. The
-    gripper settle tests hand gripper_tick their own instants, while follower
-    liveness is judged on the host's clock; pinning it keeps a scheduling
-    pause between a sample and the tick that reads it from failing the plan
-    as stale."""
-    monkeypatch.setattr("so101_backbone.coordinator.STALE_FOLLOWER_TIMEOUT_S", math.inf)
 
 
 # The tolerance, in meters and radians, within which limb_state holds a

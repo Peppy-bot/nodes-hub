@@ -5,17 +5,22 @@ surface, the fleet hold and the workspace services end to end."""
 import asyncio
 import contextlib
 import inspect
+import itertools
 import math
 import re
 import time
+from types import SimpleNamespace
 
 import peppygen
+import peppygen.clock
+import peppylib.clock
 import pytest
 import robot_description_py
 from conftest import (
     CLOSE,
     FAR,
     FAR_SHORT_BY_MORE_THAN,
+    FOLLOWER_STALE_TIMEOUT_S,
     HALTED,
     HALTER,
     MAX_JOINT_ACCELERATION_RAD_S2,
@@ -25,11 +30,14 @@ from conftest import (
     START_TOLERANCE_RAD,
     STOP_ANSWER_TIMEOUT_S,
     TREE_TOLERANCE,
+    RestartingClock,
     assert_rectangle_inside_reach,
     joint_path_goal,
+    make_layer,
     path_result_joints,
     place_in_robot_frame,
 )
+from control_core_py_testing.clock import ManualClock
 from control_core_py_testing.fleet import (
     MoveAsk,
     ScriptedFleet,
@@ -95,12 +103,17 @@ from peppygen.paired_topics.leader_pose import pose_setpoints as leader_pose_top
 from peppygen.parameters import Parameters
 from workspace_core_py import REACH_TOLERANCE
 
-from so101.staleness import WIRE_AGE_LIMIT_S
+from so101.staleness import COMMAND_SILENCE_LIMIT_S, WIRE_AGE_LIMIT_S
 
 from so101_backbone import __main__ as backbone
 from so101_backbone import description_check, placement, postures
 from so101_backbone.__main__ import setup
-from so101_backbone.coordinator import GRIPPER_STILL_WINDOW_S
+from so101_backbone.actions import ARM_WORDS
+from so101_backbone.coordinator import (
+    CLOCK_WENT_BACK,
+    GRIPPER_STILL_WINDOW_S,
+    Coordinator,
+)
 from so101_backbone.kinematics import LINE_POSITION_BAR_M, Kinematics
 from so101_backbone.model import ARM, DESCRIPTION, MODEL, ROBOT_FRAME, urdf_path
 
@@ -134,6 +147,7 @@ def make_parameters(**overrides) -> Parameters:
         "start_tolerance_rad": START_TOLERANCE_RAD,
         "lookup_timeout_s": 0.1,
         "stop_answer_timeout_s": STOP_ANSWER_TIMEOUT_S,
+        "follower_stale_timeout_s": FOLLOWER_STALE_TIMEOUT_S,
     }
     return Parameters(**{**base, **overrides})
 
@@ -197,10 +211,13 @@ class BaseTree:
     is refused with unknown_frame, and a time the base holds no stamp of with
     extrapolation. The answer's timestamp is that of the target frame's
     place, None for one that holds at every time. An empty `base_at` is a robot
-    on no base: its robot frame alone, which holds at every time."""
+    on no base: its robot frame alone, which holds at every time. Each lookup
+    waits for `answers`, which a test clears to hold them."""
 
     def __init__(self, base_at=None):
         self.base_at = dict(base_at or {})
+        self.answers = asyncio.Event()
+        self.answers.set()
 
     def _resolved(self, timestamp: float | None) -> float | None:
         if timestamp is not None or not self.base_at:
@@ -249,6 +266,7 @@ async def serve_tree(h, tree: BaseTree) -> None:
             request, responder = await lookups.next_request(TIMEOUT_S)
         except TimeoutError:
             continue
+        await tree.answers.wait()
         try:
             answer = tree.answer(request)
         except lookup_transform.Failure as failure:
@@ -361,15 +379,18 @@ async def setup_returned(h):
         await asyncio.sleep(0.01)
 
 
-async def publish_measured(h, positions=MEASURED, opening=0.0):
+async def publish_measured(h, positions=MEASURED, opening=0.0, stamp_s=None):
+    """Publish the follower's state, stamped `stamp_s`, or the time of the
+    machine's clock now when None."""
+    stamp_s = time.time() if stamp_s is None else stamp_s
     await h.mocks.pairings.arm.joint_states.publish(
         arm_states_topic.Message(
-            timestamp=time.time(), positions=positions, velocities=[], efforts=[]
+            timestamp=stamp_s, positions=positions, velocities=[], efforts=[]
         )
     )
     await h.mocks.pairings.gripper.gripper_states.publish(
         gripper_states_topic.Message(
-            timestamp=time.time(), opening=opening, effort=0.0, max_effort=0.0
+            timestamp=stamp_s, opening=opening, effort=0.0, max_effort=0.0
         )
     )
 
@@ -394,6 +415,112 @@ async def feeding_measured(h, positions=MEASURED, opening=0.0) -> asyncio.Task:
         feeder.cancel()
         raise
     return feeder
+
+
+NS_PER_S = 1_000_000_000
+# The time of the first tick of the tests' simulations (ns since the epoch),
+# and the ticks of a simulated second: the 60 of Isaac, unless a test runs
+# the 100 of MuJoCo and Waldo.
+SIMULATION_START_NS = 1_700_000_000 * NS_PER_S
+TICKS_PER_S = 60
+# The control rate of the launchers' so101_backbone (Hz).
+LAUNCHER_CONTROL_RATE_HZ = 60
+# The most simulated time (s) a test's simulation runs for: a hang guard.
+SIMULATION_LIMIT_S = 30.0
+
+
+class Simulation:
+    """The simulator of the clock domain of a node booted with
+    clock="consumer": it ticks the instance's clock 1/`ticks_per_s` of
+    simulated time apart and reports the follower's state at a tick's time,
+    the follower standing at `positions` and `opening`, which a test moves.
+    A leader streams the joints `led_to` at each report, None for no leader.
+    `taken` lists the setpoints an obeying follower took (see simulating)."""
+
+    def __init__(self, h, positions, opening, ticks_per_s: int) -> None:
+        self._h = h
+        self.ticks_per_s = ticks_per_s
+        self.ticks = 0
+        self.positions = list(positions)
+        self.opening = opening
+        self.led_to: list[float] | None = None
+        self.taken: list[tuple[str, object]] = []
+
+    @property
+    def now_s(self) -> float:
+        """The time of the newest tick, as the instance's clock reads it."""
+        return self._time_ns() / NS_PER_S
+
+    def _time_ns(self) -> int:
+        return SIMULATION_START_NS + round(self.ticks * NS_PER_S / self.ticks_per_s)
+
+    async def tick(self, ticks: int = 1) -> None:
+        """Tick the clock `ticks` ticks on, or back for a negative count, in
+        one tick, which returns once the instance's clock reads it."""
+        self.ticks += ticks
+        await self._h.clock.tick(self._time_ns())
+
+    async def report(self) -> None:
+        """Report the follower's state at the newest tick, and return once the
+        node holds it, which it relays up the leader slots."""
+        if self.led_to is not None:
+            await publish_leader_target(self._h, self.led_to, self.now_s)
+        await publish_measured(self._h, self.positions, self.opening, self.now_s)
+        pairings = self._h.mocks.pairings
+        await asyncio.wait_for(pairings.leader_arm.joint_states.next(), TIMEOUT_S)
+        await asyncio.wait_for(pairings.leader_gripper.gripper_states.next(), TIMEOUT_S)
+
+    async def frame(self) -> None:
+        """A tick, then the follower's state at it."""
+        await self.tick()
+        await self.report()
+
+    async def run_until(self, awaitable):
+        """What `awaitable` gives, frames running until it gives it, for at
+        most SIMULATION_LIMIT_S of simulated time."""
+        waiting = asyncio.ensure_future(awaitable)
+        try:
+            while not waiting.done():
+                assert self.ticks < SIMULATION_LIMIT_S * self.ticks_per_s, "the simulation ran out"
+                await self.frame()
+            return waiting.result()
+        finally:
+            waiting.cancel()
+
+
+@contextlib.asynccontextmanager
+async def simulating(h, positions=MEASURED, opening=0.0, obeys=False, ticks_per_s=TICKS_PER_S):
+    """The Simulation of `h` at `ticks_per_s`, from its first tick, at which
+    the follower reports its state. With `obeys`, the follower stands on each
+    setpoint it takes, which `taken` lists in the order it took them, each as
+    ("arm", positions) or ("gripper", opening)."""
+    simulation = Simulation(h, positions, opening, ticks_per_s)
+
+    async def take_arm_setpoints():
+        while True:
+            setpoint = await h.mocks.pairings.arm.joint_setpoints.next()
+            simulation.positions = list(setpoint.positions)
+            simulation.taken.append(("arm", simulation.positions))
+
+    async def take_gripper_setpoints():
+        while True:
+            setpoint = await h.mocks.pairings.gripper.gripper_setpoints.next()
+            simulation.opening = setpoint.opening
+            simulation.taken.append(("gripper", setpoint.opening))
+
+    takers = (
+        [asyncio.create_task(take()) for take in (take_arm_setpoints, take_gripper_setpoints)]
+        if obeys
+        else []
+    )
+    try:
+        # The first tick, at the domain's start.
+        await simulation.tick(0)
+        await simulation.report()
+        yield simulation
+    finally:
+        for taker in takers:
+            taker.cancel()
 
 
 async def next_arm_setpoint_where(h, matches) -> list[float]:
@@ -617,15 +744,23 @@ async def test_pose_mode_streams_downstream_under_the_leader_capture_stamp():
             feeder.cancel()
 
 
-async def _stream_leader_target(h, target, stamps: list[float]):
-    while True:
-        stamp = time.time()
-        stamps.append(stamp)
-        await h.mocks.pairings.leader_arm.joint_setpoints.publish(
-            leader_setpoints_topic.Message(
-                timestamp=stamp, positions=target, velocities=[], efforts=[]
-            )
+async def publish_leader_target(h, target, stamp_s: float) -> None:
+    """Publish `target` on the leader's joint stream, stamped `stamp_s`."""
+    await h.mocks.pairings.leader_arm.joint_setpoints.publish(
+        leader_setpoints_topic.Message(
+            timestamp=stamp_s, positions=list(target), velocities=[], efforts=[]
         )
+    )
+
+
+async def _stream_leader_target(h, target, stamps: list[float], stamp_of=time.time):
+    """Publish `target` on the leader's joint stream every 20 ms until
+    cancelled, each stamped at the time `stamp_of` gives as it is sent,
+    appended to `stamps`."""
+    while True:
+        stamp = stamp_of()
+        stamps.append(stamp)
+        await publish_leader_target(h, target, stamp)
         await asyncio.sleep(0.02)
 
 
@@ -814,7 +949,7 @@ async def test_a_joint_path_outside_its_tolerances_fails_with_timeout():
 
 async def test_second_goal_is_refused_while_busy_and_a_cancel_ends_the_first():
     async with started() as h:
-        # The in-flight goal outlives STALE_FOLLOWER_TIMEOUT_S, and a plan
+        # The in-flight goal outlives follower_stale_timeout_s, and a plan
         # failed for staleness would cancel before cancel_goal ever runs.
         feeder = await feeding_measured(h)
         try:
@@ -960,133 +1095,87 @@ async def test_posture_and_gripper_actions():
             feeder.cancel()
 
 
-async def test_a_posture_result_names_the_arm_and_its_measured_grasp_point(
-    follower_never_stale,
-):
+async def test_a_posture_result_names_the_arm_and_its_measured_grasp_point():
     # One scenario for two facts of the result of each posture move:
     # - the result names the arm;
     # - it gives the grasp point of the measured joints, not of the posture.
     # The mocked follower measures the arm 0.05 rad off the posture in every
-    # joint, inside the posture's settle. follower_never_stale keeps a pause
-    # of the event loop from making the measured joints stale.
+    # joint, inside the posture's settle.
     kinematics = Kinematics(urdf_path())
-    async with started() as h:
+    async with started(clock="consumer") as h, simulating(h) as simulation:
         for production, fixture, posture in (
             (move_to_ready_prod, move_to_ready_fx, postures.READY_POSITIONS_RAD),
             (move_to_home_prod, move_to_home_fx, postures.HOME_POSITIONS_RAD),
         ):
             near = [p + 0.05 for p in posture]
             measured_position, measured_orientation = kinematics.forward_kinematics(near)
-            feeder = await feeding_measured(h, positions=near)
-            try:
-                goal = await fixture.send_goal(
-                    h,
-                    production.GoalRequestData(duration_s=0.0),
-                    TIMEOUT_S,
-                )
-                assert goal.accepted
-                result = await goal.get_result(TIMEOUT_S)
-                assert result.status == fixture.ResultStatus.COMPLETED
-                assert (result.data.frame, result.data.arm_names) == (ROBOT_FRAME, ["arm"])
-                assert result.data.timestamp > 0.0, "the capture time of the measurement"
-                (grasp_point,) = result.data.grasp_points
-                assert grasp_point.position == pytest.approx(list(measured_position))
-                assert grasp_point.orientation == pytest.approx(list(measured_orientation))
-                posture_position, _orientation = kinematics.forward_kinematics(posture)
-                assert math.dist(grasp_point.position, posture_position) > 1e-3
-            finally:
-                feeder.cancel()
+            simulation.positions = near
+            await simulation.frame()
+            goal = await fixture.send_goal(
+                h,
+                production.GoalRequestData(duration_s=0.0),
+                TIMEOUT_S,
+            )
+            assert goal.accepted
+            result = await simulation.run_until(goal.get_result(TIMEOUT_S))
+            assert result.status == fixture.ResultStatus.COMPLETED
+            assert (result.data.frame, result.data.arm_names) == (ROBOT_FRAME, ["arm"])
+            assert result.data.timestamp > 0.0, "the capture time of the measurement"
+            (grasp_point,) = result.data.grasp_points
+            assert grasp_point.position == pytest.approx(list(measured_position))
+            assert grasp_point.orientation == pytest.approx(list(measured_orientation))
+            posture_position, _orientation = kinematics.forward_kinematics(posture)
+            assert math.dist(grasp_point.position, posture_position) > 1e-3
 
 
-@contextlib.asynccontextmanager
-async def obedient_follower(h, positions, opening):
-    """Play a follower that stands on each setpoint it takes, from
-    `positions` and `opening`, and measures the arm and the gripper there.
-    Gives the setpoints it took, in the order it took them, each as
-    ("arm", positions) or ("gripper", opening). The node holds the
-    follower's state once this is entered."""
-    stands = {"positions": list(positions), "opening": opening}
-    taken = []
-
-    async def measure():
-        while True:
-            await publish_measured(h, stands["positions"], stands["opening"])
-            await asyncio.sleep(0.01)
-
-    async def take_arm_setpoints():
-        while True:
-            setpoint = await h.mocks.pairings.arm.joint_setpoints.next()
-            stands["positions"] = list(setpoint.positions)
-            taken.append(("arm", stands["positions"]))
-
-    async def take_gripper_setpoints():
-        while True:
-            setpoint = await h.mocks.pairings.gripper.gripper_setpoints.next()
-            stands["opening"] = setpoint.opening
-            taken.append(("gripper", setpoint.opening))
-
-    tasks = [
-        asyncio.create_task(play())
-        for play in (measure, take_arm_setpoints, take_gripper_setpoints)
-    ]
-    try:
-        await asyncio.wait_for(h.mocks.pairings.leader_arm.joint_states.next(), TIMEOUT_S)
-        await asyncio.wait_for(h.mocks.pairings.leader_gripper.gripper_states.next(), TIMEOUT_S)
-        yield taken
-    finally:
-        for task in tasks:
-            task.cancel()
-
-
-async def test_move_to_home_closes_the_gripper_before_the_arm_moves(follower_never_stale):
+async def test_move_to_home_closes_the_gripper_before_the_arm_moves():
     # The mocked follower stands on each setpoint, from Ready with the
     # gripper fully open. The goal completes once the arm stands at Home, so
     # every setpoint that counts is taken when its result comes.
-    async with started() as h:
-        async with obedient_follower(h, postures.READY_POSITIONS_RAD, 1.0) as taken:
-            goal = await move_to_home_fx.send_goal(
-                h,
-                move_to_home_prod.GoalRequestData(duration_s=0.0),
-                TIMEOUT_S,
-            )
-            assert goal.accepted
-            result = await goal.get_result(TIMEOUT_S)
-            assert result.status == move_to_home_fx.ResultStatus.COMPLETED
-            assert result.data.arm_names == ["arm"]
+    async with (
+        started(clock="consumer") as h,
+        simulating(h, postures.READY_POSITIONS_RAD, 1.0, obeys=True) as simulation,
+    ):
+        goal = await move_to_home_fx.send_goal(
+            h,
+            move_to_home_prod.GoalRequestData(duration_s=0.0),
+            TIMEOUT_S,
+        )
+        assert goal.accepted
+        result = await simulation.run_until(goal.get_result(TIMEOUT_S))
+        assert result.status == move_to_home_fx.ResultStatus.COMPLETED
+        assert result.data.arm_names == ["arm"]
 
-            limbs = [limb for limb, _setpoint in taken]
-            assert "arm" in limbs, "move_to_home sent the arm no setpoint"
-            arm_starts = limbs.index("arm")
-            assert "gripper" not in limbs[arm_starts:], "the arm moved before the close ended"
-            # The close ramps the gripper down from fully open to closed.
-            openings = [setpoint for limb, setpoint in taken if limb == "gripper"]
-            assert openings, "move_to_home sent the gripper no opening"
-            assert openings == sorted(openings, reverse=True)
-            assert openings[-1] == 0.0
-            # The arm then leaves Ready and stands at Home, within the
-            # tolerance of a posture move.
-            arm_setpoints = [setpoint for limb, setpoint in taken if limb == "arm"]
-            assert arm_setpoints[-1] == pytest.approx(postures.HOME_POSITIONS_RAD, abs=0.1)
+        taken = simulation.taken
+        limbs = [limb for limb, _setpoint in taken]
+        assert "arm" in limbs, "move_to_home sent the arm no setpoint"
+        arm_starts = limbs.index("arm")
+        assert "gripper" not in limbs[arm_starts:], "the arm moved before the close ended"
+        # The close ramps the gripper down from fully open to closed.
+        openings = [setpoint for limb, setpoint in taken if limb == "gripper"]
+        assert openings, "move_to_home sent the gripper no opening"
+        assert openings == sorted(openings, reverse=True)
+        assert openings[-1] == 0.0
+        # The arm then leaves Ready and stands at Home, within the
+        # tolerance of a posture move.
+        arm_setpoints = [setpoint for limb, setpoint in taken if limb == "arm"]
+        assert arm_setpoints[-1] == pytest.approx(postures.HOME_POSITIONS_RAD, abs=0.1)
 
 
-async def test_a_posture_the_arm_does_not_reach_fails_with_timeout(follower_never_stale):
+async def test_a_posture_the_arm_does_not_reach_fails_with_timeout():
     # The mocked follower always measures MEASURED, as an arm that an object
     # holds where it stands: move_to_ready fails, naming the joint.
-    async with started() as h:
-        feeder = await feeding_measured(h)
-        try:
-            goal = await move_to_ready_fx.send_goal(
-                h,
-                move_to_ready_prod.GoalRequestData(duration_s=0.0),
-                TIMEOUT_S,
-            )
-            assert goal.accepted
-            result = await goal.get_result(TIMEOUT_S)
-            assert result.status == move_to_ready_fx.ResultStatus.FAILED
-            assert result.failure.kind is move_to_ready_fx.FailureKind.TIMEOUT
-            assert " rad from the target at joint 5, " in result.failure.message
-        finally:
-            feeder.cancel()
+    async with started(clock="consumer") as h, simulating(h) as simulation:
+        goal = await move_to_ready_fx.send_goal(
+            h,
+            move_to_ready_prod.GoalRequestData(duration_s=0.0),
+            TIMEOUT_S,
+        )
+        assert goal.accepted
+        result = await simulation.run_until(goal.get_result(TIMEOUT_S))
+        assert result.status == move_to_ready_fx.ResultStatus.FAILED
+        assert result.failure.kind is move_to_ready_fx.FailureKind.TIMEOUT
+        assert " rad from the target at joint 5, " in result.failure.message
 
 
 async def test_a_max_effort_is_accepted_and_ignored():
@@ -1371,6 +1460,61 @@ async def assert_announced(h, reason: str) -> None:
     assert announced.sender_instance == harness.FIXTURE_INSTANCE_ID
 
 
+async def test_a_step_sends_the_grippers_setpoint_before_the_arms(monkeypatch):
+    # What each step of the control loop sent, in order.
+    steps = []
+    both_sent = asyncio.Event()
+    arm_tick = Coordinator.arm_tick
+
+    def beginning_a_step(self, now):
+        steps.append([])
+        return arm_tick(self, now)
+
+    def recording(limb, published):
+        def record(self, delivered, command):
+            steps[-1].append(limb)
+            if len(steps[-1]) == 2:
+                both_sent.set()
+            published(self, delivered, command)
+
+        return record
+
+    monkeypatch.setattr(Coordinator, "arm_tick", beginning_a_step)
+    for limb in ("arm", "gripper"):
+        name = f"{limb}_published"
+        monkeypatch.setattr(Coordinator, name, recording(limb, getattr(Coordinator, name)))
+    # A gripper rate of 0.1 per second keeps the full-travel gripper move in
+    # flight while the arm moves.
+    async with started(parameters=make_parameters(max_gripper_rate_frac_s=0.1)) as h:
+        feeder = await feeding_measured(h)
+        try:
+            jaws = await move_gripper_fx.send_goal(
+                h,
+                move_gripper_prod.GoalRequestData(
+                    gripper_name="gripper", opening=1.0, max_effort=None, settle_timeout_s=2.0
+                ),
+                TIMEOUT_S,
+            )
+            assert jaws.accepted
+            arm = await move_arm_joints_fx.send_goal(
+                h,
+                move_arm_joints_prod.GoalRequestData(
+                    arm_name="arm",
+                    joint_positions=[p + 0.5 for p in MEASURED],
+                    duration_s=5.0,
+                    settle_tolerances_rad=[0.1] * 5,
+                    settle_timeout_s=2.0,
+                    contact_gap_m=None,
+                ),
+                TIMEOUT_S,
+            )
+            assert arm.accepted
+            await asyncio.wait_for(both_sent.wait(), TIMEOUT_S)
+            assert next(sent for sent in steps if len(sent) == 2) == ["gripper", "arm"]
+        finally:
+            feeder.cancel()
+
+
 async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():
     # A gripper rate of 0.1 per second gives the full-travel gripper move
     # below a planned end 10 s out, so the stop finds it in flight.
@@ -1480,101 +1624,91 @@ async def test_a_stop_with_no_reason_or_an_empty_one_runs_and_is_announced_with_
             feeder.cancel()
 
 
-async def test_the_plan_check_answers_without_moving(follower_never_stale):
-    # follower_never_stale keeps a pause of the event loop from making the
-    # measured joints stale.
+async def test_the_plan_check_answers_without_moving():
     position, orientation = MEASURED_POSE
-    async with started() as h:
-        feeder = await feeding_measured(h)
-        try:
-            check = check_arm_move_prod.RequestData(
-                arm_name="arm",
-                target=robot_frame_target(
-                    [position[0], position[1], position[2] + 0.02], list(orientation), check_arm_move_prod.RequestDataTarget
-                ),
-                duration_s=0.0,
-            )
-            answer = await check_arm_move_fx.poll(h, check, TIMEOUT_S)
-            assert (answer.reachable, answer.reason) == (True, "")
-            assert answer.duration_s > 0.0
+    async with started(clock="consumer") as h, simulating(h) as simulation:
+        check = check_arm_move_prod.RequestData(
+            arm_name="arm",
+            target=robot_frame_target(
+                [position[0], position[1], position[2] + 0.02], list(orientation), check_arm_move_prod.RequestDataTarget
+            ),
+            duration_s=0.0,
+        )
+        answer = await check_arm_move_fx.poll(h, check, TIMEOUT_S)
+        assert (answer.reachable, answer.reason) == (True, "")
+        assert answer.duration_s > 0.0
 
-            far = check_arm_move_prod.RequestData(
-                arm_name="arm",
-                target=robot_frame_target(
-                    [position[0] + 2.0, position[1], position[2]], list(orientation), check_arm_move_prod.RequestDataTarget
-                ),
-                duration_s=0.0,
-            )
-            answer = await check_arm_move_fx.poll(h, far, TIMEOUT_S)
-            assert not answer.reachable
-            assert answer.reason.startswith("goal pose not planned")
-            assert answer.duration_s == 0.0
+        far = check_arm_move_prod.RequestData(
+            arm_name="arm",
+            target=robot_frame_target(
+                [position[0] + 2.0, position[1], position[2]], list(orientation), check_arm_move_prod.RequestDataTarget
+            ),
+            duration_s=0.0,
+        )
+        answer = await check_arm_move_fx.poll(h, far, TIMEOUT_S)
+        assert not answer.reachable
+        assert answer.reason.startswith("goal pose not planned")
+        assert answer.duration_s == 0.0
 
-            # Nothing streamed downstream: the checks moved nothing.
-            with pytest.raises(TimeoutError):
-                await asyncio.wait_for(h.mocks.pairings.arm.joint_setpoints.next(), 0.5)
+        # Nothing streamed downstream over the steps after them: the checks
+        # moved nothing.
+        for _ in range(3):
+            await simulation.frame()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(h.mocks.pairings.arm.joint_setpoints.next(), 0.5)
 
-            # A check that move_arm would refuse gets an error reply with the
-            # kind of that refusal.
-            unknown = check_arm_move_prod.RequestData(
-                arm_name="left_arm",
-                target=robot_frame_target(
-                    list(position), list(orientation), check_arm_move_prod.RequestDataTarget
-                ),
-                duration_s=0.0,
-            )
-            with pytest.raises(check_arm_move_fx.Failure) as raised:
-                await check_arm_move_fx.poll(h, unknown, TIMEOUT_S)
-            assert raised.value.kind is check_arm_move_fx.FailureKind.REJECTED
-            assert "unknown arm_name" in raised.value.message
-        finally:
-            feeder.cancel()
+        # A check that move_arm would refuse gets an error reply with the
+        # kind of that refusal.
+        unknown = check_arm_move_prod.RequestData(
+            arm_name="left_arm",
+            target=robot_frame_target(
+                list(position), list(orientation), check_arm_move_prod.RequestDataTarget
+            ),
+            duration_s=0.0,
+        )
+        with pytest.raises(check_arm_move_fx.Failure) as raised:
+            await check_arm_move_fx.poll(h, unknown, TIMEOUT_S)
+        assert raised.value.kind is check_arm_move_fx.FailureKind.REJECTED
+        assert "unknown arm_name" in raised.value.message
 
 
-async def test_a_move_arm_goal_with_no_plan_fails_with_unreachable(follower_never_stale):
-    # follower_never_stale keeps a pause of the event loop from making the
-    # measured joints stale.
+async def test_a_move_arm_goal_with_no_plan_fails_with_unreachable():
     position, orientation = MEASURED_POSE
-    async with started() as h:
-        feeder = await feeding_measured(h)
-        try:
-            goal = await move_arm_fx.send_goal(
-                h,
-                move_arm_prod.GoalRequestData(
-                    arm_name="arm",
-                    target=robot_frame_target([position[0] + 2.0, position[1], position[2]], list(orientation)),
-                    duration_s=0.0,
-                    settle_position_tolerance_m=0.01,
-                    settle_orientation_tolerance_rad=0.5,
-                    settle_timeout_s=2.0,
-                    contact_gap_m=None,
-                ),
-                TIMEOUT_S,
-            )
-            assert goal.accepted
-            result = await goal.get_result(TIMEOUT_S)
-            assert result.status == move_arm_fx.ResultStatus.FAILED
-            assert result.data is None
-            assert result.failure.kind is move_arm_fx.FailureKind.UNREACHABLE
-            assert result.failure.message.startswith("goal pose not planned")
-        finally:
-            feeder.cancel()
+    async with started(clock="consumer") as h, simulating(h):
+        goal = await move_arm_fx.send_goal(
+            h,
+            move_arm_prod.GoalRequestData(
+                arm_name="arm",
+                target=robot_frame_target([position[0] + 2.0, position[1], position[2]], list(orientation)),
+                duration_s=0.0,
+                settle_position_tolerance_m=0.01,
+                settle_orientation_tolerance_rad=0.5,
+                settle_timeout_s=2.0,
+                contact_gap_m=None,
+            ),
+            TIMEOUT_S,
+        )
+        assert goal.accepted
+        result = await goal.get_result(TIMEOUT_S)
+        assert result.status == move_arm_fx.ResultStatus.FAILED
+        assert result.data is None
+        assert result.failure.kind is move_arm_fx.FailureKind.UNREACHABLE
+        assert result.failure.message.startswith("goal pose not planned")
 
 
-async def test_a_streaming_leader_refuses_goals_and_checks_with_leader_streaming(
-    follower_never_stale,
-):
+async def test_a_streaming_leader_refuses_goals_and_checks_with_leader_streaming():
     # The node refuses for no fresh follower state before it looks at the
-    # leader, so follower_never_stale keeps a pause of the event loop from
-    # turning the refusal into RESOURCE_UNAVAILABLE.
+    # leader, and the follower's state stays fresh while the clock stands
+    # still: the refusal is the leader's.
     position, orientation = MEASURED_POSE
-    async with started() as h:
-        feeder = await feeding_measured(h)
-        streamer = asyncio.create_task(_stream_leader_target(h, list(MEASURED), []))
+    async with started(clock="consumer") as h, simulating(h) as simulation:
+        streamer = asyncio.create_task(
+            _stream_leader_target(h, list(MEASURED), [], lambda: simulation.now_s)
+        )
         try:
             # The leader's target reached the follower: the node follows the
             # leader, which holds the arm while it streams.
-            await asyncio.wait_for(h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S)
+            await simulation.run_until(h.mocks.pairings.arm.joint_setpoints.next())
 
             posture = await move_to_ready_fx.send_goal(
                 h, move_to_ready_prod.GoalRequestData(duration_s=0.0), TIMEOUT_S
@@ -1594,7 +1728,6 @@ async def test_a_streaming_leader_refuses_goals_and_checks_with_leader_streaming
             assert raised.value.kind is check_arm_move_fx.FailureKind.LEADER_STREAMING
         finally:
             streamer.cancel()
-            feeder.cancel()
 
 
 async def test_a_streaming_leader_refuses_a_joint_path_with_leader_streaming():
@@ -1763,9 +1896,7 @@ def pose_goal(frame, timestamp, pose):
     )
 
 
-async def test_a_goal_is_placed_where_its_frame_stood_at_its_time_as_the_base_moves(
-    follower_never_stale,
-):
+async def test_a_goal_is_placed_where_its_frame_stood_at_its_time_as_the_base_moves():
     # Against a tree whose odom to robot frame moves between a pose's time
     # and its goal's acceptance, the backbone places a pose given in odom,
     # and the same pose in the robot frame with the time of that pose, at one
@@ -1775,52 +1906,48 @@ async def test_a_goal_is_placed_where_its_frame_stood_at_its_time_as_the_base_mo
     in_robot, in_odom, in_robot_then = the_place()
     tree = BaseTree({THEN: BASE_THEN, NOW: BASE_NOW})
     kinematics = Kinematics(urdf_path())
-    async with started(tree=tree) as h:
-        feeder = await feeding_measured(h)
-        try:
-            checked = []
-            for frame, timestamp, pose in (
-                ("odom", None, in_odom),
-                ("odom", THEN, in_odom),
-                (ROBOT_FRAME, THEN, in_robot_then),
-                (ROBOT_FRAME, None, in_robot_then),
-            ):
-                request = points_in(frame, timestamp, (pose[0],))
-                answer = await check_positions_fx.poll(h, request, WORKSPACE_TIMEOUT_S)
-                checked.extend(answer.results)
-            odom_latest, odom_then, robot_then, robot_latest = checked
-            for result in (odom_latest, odom_then, robot_then):
-                assert result.position == pytest.approx(list(in_robot[0]), abs=1e-9)
-                assert (result.frame, result.timestamp) == (ROBOT_FRAME, NOW)
-            assert robot_latest.position == pytest.approx(list(in_robot_then[0]), abs=1e-9)
-            assert math.dist(in_robot_then[0], in_robot[0]) > 0.05, (
-                "the base moves far enough between the two times to tell the places apart"
-            )
+    async with started(clock="consumer", tree=tree) as h, simulating(h) as simulation:
+        checked = []
+        for frame, timestamp, pose in (
+            ("odom", None, in_odom),
+            ("odom", THEN, in_odom),
+            (ROBOT_FRAME, THEN, in_robot_then),
+            (ROBOT_FRAME, None, in_robot_then),
+        ):
+            request = points_in(frame, timestamp, (pose[0],))
+            answer = await check_positions_fx.poll(h, request, WORKSPACE_TIMEOUT_S)
+            checked.extend(answer.results)
+        odom_latest, odom_then, robot_then, robot_latest = checked
+        for result in (odom_latest, odom_then, robot_then):
+            assert result.position == pytest.approx(list(in_robot[0]), abs=1e-9)
+            assert (result.frame, result.timestamp) == (ROBOT_FRAME, NOW)
+        assert robot_latest.position == pytest.approx(list(in_robot_then[0]), abs=1e-9)
+        assert math.dist(in_robot_then[0], in_robot[0]) > 0.05, (
+            "the base moves far enough between the two times to tell the places apart"
+        )
 
-            for frame, timestamp, pose in (
-                (ROBOT_FRAME, THEN, in_robot_then),
-                ("odom", None, in_odom),
-                (ROBOT_FRAME, None, in_robot),
-            ):
-                await commands_the_grasp_point_to(
+        for frame, timestamp, pose in (
+            (ROBOT_FRAME, THEN, in_robot_then),
+            ("odom", None, in_odom),
+            (ROBOT_FRAME, None, in_robot),
+        ):
+            await simulation.run_until(
+                commands_the_grasp_point_to(
                     h, kinematics, pose_goal(frame, timestamp, pose), in_robot[0]
                 )
-            asked = [
-                (r.source_frame, r.source_timestamp, r.target_frame, r.target_timestamp)
-                for r in h.mocks.deps.transform_lookup.lookup_transform.captured()
-            ][-3:]
-            assert asked == [
-                (ROBOT_FRAME, THEN, ROBOT_FRAME, None),
-                ("odom", None, ROBOT_FRAME, None),
-                (ROBOT_FRAME, None, ROBOT_FRAME, None),
-            ]
-        finally:
-            feeder.cancel()
+            )
+        asked = [
+            (r.source_frame, r.source_timestamp, r.target_frame, r.target_timestamp)
+            for r in h.mocks.deps.transform_lookup.lookup_transform.captured()
+        ][-3:]
+        assert asked == [
+            (ROBOT_FRAME, THEN, ROBOT_FRAME, None),
+            ("odom", None, ROBOT_FRAME, None),
+            (ROBOT_FRAME, None, ROBOT_FRAME, None),
+        ]
 
 
-async def test_a_goal_the_tree_cannot_place_is_refused_before_the_arm_moves(
-    follower_never_stale,
-):
+async def test_a_goal_the_tree_cannot_place_is_refused_before_the_arm_moves():
     # A goal in a frame the tree does not hold is refused with unknown_frame,
     # and one in the robot frame at a time older than the tree holds with
     # extrapolation, each when the backbone decides on the goal, before
@@ -1830,65 +1957,61 @@ async def test_a_goal_the_tree_cannot_place_is_refused_before_the_arm_moves(
     # extrapolation too.
     in_robot, _in_odom, _in_robot_then = the_place()
     tree = BaseTree({THEN: BASE_THEN, NOW: BASE_NOW})
-    async with started(tree=tree) as h:
-        feeder = await feeding_measured(h)
+    async with started(clock="consumer", tree=tree) as h, simulating(h) as simulation:
+        for frame, timestamp, kind, cause in (
+            ("nowhere", None, move_arm_fx.FailureKind.UNKNOWN_FRAME,
+             "the target: no transform of the tree names the frame nowhere"),
+            (ROBOT_FRAME, THEN - 20.0, move_arm_fx.FailureKind.EXTRAPOLATION,
+             f"the target: the transform odom -> {ROBOT_FRAME} has no value"),
+            (None, THEN - 20.0, move_arm_fx.FailureKind.EXTRAPOLATION,
+             f"the target: the transform odom -> {ROBOT_FRAME} has no value"),
+        ):
+            goal = await move_arm_fx.send_goal(h, pose_goal(frame, timestamp, in_robot), TIMEOUT_S)
+            assert goal.refusal is not None, "a goal the tree cannot place is refused"
+            assert goal.refusal.kind is kind, goal.refusal
+            assert goal.refusal.message.startswith(cause), goal.refusal.message
+
+        for frame, timestamp, kind in (
+            ("nowhere", None, check_arm_move_fx.FailureKind.UNKNOWN_FRAME),
+            (None, THEN - 20.0, check_arm_move_fx.FailureKind.EXTRAPOLATION),
+        ):
+            check = check_arm_move_prod.RequestData(
+                arm_name="arm",
+                target=check_arm_move_prod.RequestDataTarget(
+                    frame=frame,
+                    timestamp=timestamp,
+                    position=list(in_robot[0]),
+                    orientation=list(in_robot[1]),
+                ),
+                duration_s=0.0,
+            )
+            with pytest.raises(check_arm_move_fx.Failure) as raised:
+                await check_arm_move_fx.poll(h, check, TIMEOUT_S)
+            assert raised.value.kind is kind, raised.value
+
+        with pytest.raises(check_positions_fx.Failure) as raised:
+            await check_positions_fx.poll(h, points_in(None, THEN - 20.0, (NEAR,)), TIMEOUT_S)
+        assert raised.value.kind is check_positions_fx.FailureKind.EXTRAPOLATION, raised.value
+
+        points = points_in("nowhere", None, (NEAR, CLOSE))
+        with pytest.raises(check_positions_fx.Failure) as raised:
+            await check_positions_fx.poll(h, points, TIMEOUT_S)
+        assert raised.value.kind is check_positions_fx.FailureKind.UNKNOWN_FRAME
+        assert raised.value.message.startswith(
+            "the points: no transform of the tree names the frame nowhere"
+        ), raised.value.message
+
+        # The refusals commanded nothing: the first setpoint downstream
+        # after them is the leader's.
+        stamps: list[float] = []
+        leader = asyncio.create_task(
+            _stream_leader_target(h, MEASURED, stamps, lambda: simulation.now_s)
+        )
         try:
-            for frame, timestamp, kind, cause in (
-                ("nowhere", None, move_arm_fx.FailureKind.UNKNOWN_FRAME,
-                 "the target: no transform of the tree names the frame nowhere"),
-                (ROBOT_FRAME, THEN - 20.0, move_arm_fx.FailureKind.EXTRAPOLATION,
-                 f"the target: the transform odom -> {ROBOT_FRAME} has no value"),
-                (None, THEN - 20.0, move_arm_fx.FailureKind.EXTRAPOLATION,
-                 f"the target: the transform odom -> {ROBOT_FRAME} has no value"),
-            ):
-                goal = await move_arm_fx.send_goal(h, pose_goal(frame, timestamp, in_robot), TIMEOUT_S)
-                assert goal.refusal is not None, "a goal the tree cannot place is refused"
-                assert goal.refusal.kind is kind, goal.refusal
-                assert goal.refusal.message.startswith(cause), goal.refusal.message
-
-            for frame, timestamp, kind in (
-                ("nowhere", None, check_arm_move_fx.FailureKind.UNKNOWN_FRAME),
-                (None, THEN - 20.0, check_arm_move_fx.FailureKind.EXTRAPOLATION),
-            ):
-                check = check_arm_move_prod.RequestData(
-                    arm_name="arm",
-                    target=check_arm_move_prod.RequestDataTarget(
-                        frame=frame,
-                        timestamp=timestamp,
-                        position=list(in_robot[0]),
-                        orientation=list(in_robot[1]),
-                    ),
-                    duration_s=0.0,
-                )
-                with pytest.raises(check_arm_move_fx.Failure) as raised:
-                    await check_arm_move_fx.poll(h, check, TIMEOUT_S)
-                assert raised.value.kind is kind, raised.value
-
-            with pytest.raises(check_positions_fx.Failure) as raised:
-                await check_positions_fx.poll(h, points_in(None, THEN - 20.0, (NEAR,)), TIMEOUT_S)
-            assert raised.value.kind is check_positions_fx.FailureKind.EXTRAPOLATION, raised.value
-
-            points = points_in("nowhere", None, (NEAR, CLOSE))
-            with pytest.raises(check_positions_fx.Failure) as raised:
-                await check_positions_fx.poll(h, points, TIMEOUT_S)
-            assert raised.value.kind is check_positions_fx.FailureKind.UNKNOWN_FRAME
-            assert raised.value.message.startswith(
-                "the points: no transform of the tree names the frame nowhere"
-            ), raised.value.message
-
-            # The refusals commanded nothing: the first setpoint downstream
-            # after them is the leader's.
-            stamps: list[float] = []
-            leader = asyncio.create_task(_stream_leader_target(h, MEASURED, stamps))
-            try:
-                first = await asyncio.wait_for(
-                    h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S
-                )
-            finally:
-                leader.cancel()
-            assert _one_of(stamps, first.timestamp), "a refused goal commanded the arm"
+            first = await simulation.run_until(h.mocks.pairings.arm.joint_setpoints.next())
         finally:
-            feeder.cancel()
+            leader.cancel()
+        assert _one_of(stamps, first.timestamp), "a refused goal commanded the arm"
 
 
 async def asked_to_place(h, frame) -> None:
@@ -1899,6 +2022,23 @@ async def asked_to_place(h, frame) -> None:
     while not any(r.source_frame == frame for r in lookups.captured()):
         assert time.monotonic() < deadline, f"the node did not ask to place {frame}"
         await asyncio.sleep(0.01)
+
+
+async def test_a_lookup_in_flight_is_waited_for_however_much_simulated_time_passes():
+    tree = BaseTree()
+    async with (
+        started(at_the_launchers_rate(), tree, clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        tree.answers.clear()
+        check = asyncio.create_task(
+            check_arm_move_fx.poll(h, plan_check_of_measured_pose(), TIMEOUT_S)
+        )
+        await asked_to_place(h, ROBOT_FRAME)
+        await simulation.tick(60 * TICKS_PER_S)
+        await simulation.report()
+        tree.answers.set()
+        assert (await check).reachable
 
 
 async def test_a_pose_setpoint_is_placed_by_its_frame_and_one_the_tree_cannot_place_is_dropped():
@@ -2058,10 +2198,9 @@ async def test_a_pose_setpoint_whose_handling_fails_is_dropped_and_the_stream_go
             feeder.cancel()
 
 
-async def a_tick_of_the_control_loop(h) -> None:
-    """Return once the control loop has computed its commands in a tick it
-    started after the call: it takes a robot stop at the start of a tick, and
-    the stop's answer goes out after the commands of that tick are computed."""
+async def the_control_loop_runs(h) -> None:
+    """Return once the control loop takes and answers a robot stop, which it
+    does as the stop arrives."""
     answer = await robot_stop_fx.poll(
         h, robot_stop_prod.RequestData(reason="a tick of the test"), TIMEOUT_S
     )
@@ -2189,7 +2328,7 @@ async def test_a_halt_holds_the_arm_against_its_leader_and_the_clear_lets_it_lea
             # The arm, which the leader led, is commanded where it stands,
             # and the control loop runs on while the leader streams.
             await commanded_where_it_stands(h)
-            await a_tick_of_the_control_loop(h)
+            await the_control_loop_runs(h)
             # Something pushes the arm, and the node measures it there before
             # the clear.
             feeder.cancel()
@@ -2232,13 +2371,9 @@ async def test_a_goal_checked_after_a_clear_the_node_has_not_heard_goes_through(
             feeder.cancel()
 
 
-async def test_a_lease_holders_goal_after_a_clear_the_node_has_not_heard_runs_to_its_end(
-    follower_never_stale,
-):
-    # follower_never_stale keeps a pause of the event loop from failing the
-    # move on a stale follower.
-    async with started_on_fleet(fleet=halted_fleet()) as (h, fleet):
-        async with obedient_follower(h, MEASURED, 0.0):
+async def test_a_lease_holders_goal_after_a_clear_the_node_has_not_heard_runs_to_its_end():
+    async with started_on_fleet(clock="consumer", fleet=halted_fleet()) as (h, fleet):
+        async with simulating(h, obeys=True) as simulation:
             # The stack is cleared and a lease holder takes the robot, and
             # the feed keeps both from the node. The daemon refuses the
             # backbone, which holds no lease, with `leased`.
@@ -2253,7 +2388,7 @@ async def test_a_lease_holders_goal_after_a_clear_the_node_has_not_heard_runs_to
             # The follow gives the changes late: none of them ends the move.
             fleet.release_feed()
 
-            result = await admitted.get_result(TIMEOUT_S)
+            result = await simulation.run_until(admitted.get_result(TIMEOUT_S))
             assert result.status == move_arm_joints_fx.ResultStatus.COMPLETED
 
 
@@ -2395,7 +2530,7 @@ async def test_a_halt_leaves_the_gripper_where_it_is_commanded():
             assert result.status == move_gripper_fx.ResultStatus.CANCELLED
             assert result.cancel_reason == HALTED
             # The control loop runs on through the halt.
-            await a_tick_of_the_control_loop(h)
+            await the_control_loop_runs(h)
 
             # A goal after a clear the node has not heard opens the jaws from
             # where they stand.
@@ -2417,3 +2552,643 @@ async def test_a_halt_leaves_the_gripper_where_it_is_commanded():
             assert reopening == pytest.approx(on_object + 0.001)
         finally:
             feeder.cancel()
+
+
+# The node on the clock of a simulation: booted with clock="consumer" at the
+# launchers' control rate, its time moved by the tests' ticks alone.
+
+
+def at_the_launchers_rate(**overrides) -> Parameters:
+    """make_parameters at the launchers' control rate."""
+    return make_parameters(control_rate_hz=LAUNCHER_CONTROL_RATE_HZ, **overrides)
+
+
+async def leader_streams(h) -> None:
+    """Return once the node holds a sample of the leader's arm stream: its
+    plan check refuses with leader_streaming."""
+    while True:
+        try:
+            await check_arm_move_fx.poll(h, plan_check_of_measured_pose(), TIMEOUT_S)
+        except check_arm_move_fx.Failure as refused:
+            assert refused.kind is check_arm_move_fx.FailureKind.LEADER_STREAMING, refused
+            return
+
+
+def steps_reached(ticks: int, control_rate_hz: int, ticks_per_s: int) -> int:
+    """How many steps of a loop at `control_rate_hz` a clock that ticks
+    `ticks_per_s` times a second reaches in `ticks` ticks after its first."""
+    return ticks * control_rate_hz // ticks_per_s
+
+
+def control_steps(clock, period_s, coordinator, layer):
+    """The steps of the control loop on `clock`, their body the test's."""
+    running = SimpleNamespace(cancelled=lambda: asyncio.Event().wait())
+    return contextlib.aclosing(
+        backbone._steps_taking_stops(clock, period_s, coordinator, layer, running)
+    )
+
+
+async def test_a_step_whose_body_overruns_the_next_steps_time_gets_that_step_late_and_now(
+    monkeypatch,
+):
+    # The steps of the machine's clock, 0.01 s apart, read its time from the
+    # test's clock. The body of the first step suspends on a publish and runs
+    # on 0.035 s past its time, 0.025 s past the second step's: the loop asks
+    # for the second step once the body has run, and takes it at once, late.
+    machine_time = ManualClock()
+    monkeypatch.setattr(peppylib.clock, "time", machine_time)
+    coordinator, layer = make_layer()
+    clock = peppygen.clock.PeppyClock.wall()
+    async with control_steps(clock, 0.01, coordinator, layer) as taken:
+        waiting = asyncio.create_task(anext(taken))
+        await machine_time.advance(0.01)
+        first = await asyncio.wait_for(waiting, TIMEOUT_S)
+        assert (first.at, first.late) == (0.01, 0.0)
+        await asyncio.sleep(0)
+        overran_to_s = await machine_time.advance(0.035)
+        second = await asyncio.wait_for(anext(taken), TIMEOUT_S)
+        assert second.at == overran_to_s
+        assert second.late == pytest.approx(0.025)
+
+
+async def test_follower_states_one_tick_apart_stay_fresh_and_a_move_runs():
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h, obeys=True) as simulation,
+    ):
+        goal = await move_arm_joints_fx.send_goal(
+            h, joints_goal_data(LED, duration_s=0.5), TIMEOUT_S
+        )
+        assert goal.accepted
+        result = await simulation.run_until(goal.get_result(TIMEOUT_S))
+        assert result.status == move_arm_joints_fx.ResultStatus.COMPLETED
+        assert result.data.final_joint_positions == pytest.approx(LED, abs=0.1)
+
+
+async def test_follower_states_further_apart_than_the_window_are_stale_and_a_move_is_refused():
+    window_ticks = round(FOLLOWER_STALE_TIMEOUT_S * TICKS_PER_S)
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        # The state of the first tick stays fresh through the window: the
+        # plan check answers.
+        await simulation.tick(window_ticks)
+        answer = await check_arm_move_fx.poll(h, plan_check_of_measured_pose(), TIMEOUT_S)
+        assert answer.reachable
+        # A tick past it the state is stale, and a move is refused.
+        await simulation.tick()
+        refused = await move_arm_joints_fx.send_goal(h, joints_goal_data(LED), TIMEOUT_S)
+        assert (refused.refusal.kind, refused.refusal.message) == (
+            move_arm_joints_fx.FailureKind.RESOURCE_UNAVAILABLE,
+            ARM_WORDS.no_fresh_state,
+        )
+
+
+@pytest.mark.parametrize(
+    ("control_rate_hz", "ticks_per_s"),
+    [(100, TICKS_PER_S), (LAUNCHER_CONTROL_RATE_HZ, TICKS_PER_S), (LAUNCHER_CONTROL_RATE_HZ, 100)],
+    ids=["coarser", "equal", "finer"],
+)
+async def test_a_clock_coarser_or_finer_than_the_control_period_keeps_every_cap(
+    control_rate_hz, ticks_per_s
+):
+    # The leader streams a target 1 rad off along the first joint, capped at
+    # 0.5 rad/s, the end effector's cap lifted: every step the ticks reach
+    # moves the joint its cap for one control period, whether a tick reaches
+    # no step, one or more, so a simulated second moves it 0.5 rad.
+    cap = 0.5
+    target = [MEASURED[0] + 1.0, *MEASURED[1:]]
+    period_s = 1.0 / control_rate_hz
+    parameters = make_parameters(control_rate_hz=control_rate_hz, max_joint_velocity_rad_s_1=cap)
+    async with (
+        started(parameters, clock="consumer") as h,
+        simulating(h, ticks_per_s=ticks_per_s) as simulation,
+    ):
+        await publish_leader_target(h, target, simulation.now_s)
+        await leader_streams(h)
+        commanded = MEASURED[0]
+        for tick in range(1, ticks_per_s + 1):
+            await publish_leader_target(h, target, simulation.now_s)
+            await simulation.frame()
+            due = steps_reached(tick, control_rate_hz, ticks_per_s) - steps_reached(
+                tick - 1, control_rate_hz, ticks_per_s
+            )
+            for _ in range(due):
+                setpoint = await asyncio.wait_for(
+                    h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S
+                )
+                assert setpoint.positions[0] - commanded <= cap * period_s * (1.0 + 1e-9)
+                commanded = setpoint.positions[0]
+        assert commanded == pytest.approx(MEASURED[0] + cap, abs=1e-9)
+
+
+@pytest.mark.parametrize("jumped_s", [0.1, 0.9])
+async def test_a_target_that_comes_after_a_jump_of_the_clock_moves_a_limb_by_a_tenth_of_a_second_at_most(
+    jumped_s,
+):
+    # Both limbs hold where they stand on their leader's stream when one tick
+    # jumps the clock. The follower's state and a target far off come before
+    # the control loop takes the steps of that tick.
+    cap = 0.5
+    period_s = 1.0 / LAUNCHER_CONTROL_RATE_HZ
+    stands, opening = MEASURED, 0.2
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        clock = await peppygen.clock.init(h.node_runner)
+        coordinator, layer = make_layer(
+            clock=clock,
+            control_rate_hz=LAUNCHER_CONTROL_RATE_HZ,
+            max_joint_velocity_rad_s=(cap,) * 5,
+            max_gripper_rate_frac_s=cap,
+        )
+
+        def led_to(joints, target_opening) -> None:
+            coordinator.measured_joints.set(stands)
+            coordinator.measured_gripper.set(opening)
+            coordinator.leader_joints.set(joints)
+            coordinator.leader_gripper.set(target_opening)
+
+        # Each step's command of the arm's joints and the gripper's opening.
+        commands = [(*stands, opening)]
+        async with control_steps(clock, period_s, coordinator, layer) as steps:
+
+            async def take_step():
+                step = await anext(steps)
+                arm, gripper = coordinator.arm_tick(step.at), coordinator.gripper_tick(step.at)
+                coordinator.arm_published(True, arm)
+                coordinator.gripper_published(True, gripper)
+                commands.append((*arm, gripper))
+                return step
+
+            led_to(stands, opening)
+            holding = asyncio.create_task(take_step())
+            await asyncio.sleep(0)
+            await simulation.tick()
+            step = await asyncio.wait_for(holding, TIMEOUT_S)
+            assert commands[-1] == pytest.approx(commands[0])
+
+            await simulation.tick(round(jumped_s * TICKS_PER_S))
+            led_to([joint + 1.0 for joint in stands], 1.0)
+            while clock.monotonic() - step.at > period_s / 2:
+                step = await asyncio.wait_for(take_step(), TIMEOUT_S)
+
+        def travel(before, after) -> float:
+            return max(abs(b - a) for a, b in zip(before, after, strict=True))
+
+        for before, after in itertools.pairwise(commands):
+            assert travel(before, after) <= cap * period_s + 1e-9
+        assert 0.0 < travel(commands[0], commands[-1]) <= cap * 0.1 + 1e-9
+
+
+async def test_a_leader_that_stops_streaming_loses_the_limb_after_its_window_of_simulated_time():
+    window_ticks = round(COMMAND_SILENCE_LIMIT_S * TICKS_PER_S)
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        await publish_leader_target(h, MEASURED, simulation.now_s)
+        await leader_streams(h)
+        # The leader's one sample keeps the arm through the deadman's window.
+        for _ in range(window_ticks):
+            await simulation.frame()
+        with pytest.raises(check_arm_move_fx.Failure) as raised:
+            await check_arm_move_fx.poll(h, plan_check_of_measured_pose(), TIMEOUT_S)
+        assert raised.value.kind is check_arm_move_fx.FailureKind.LEADER_STREAMING
+        # A tick past it the leader has let go: the plan check answers.
+        await simulation.frame()
+        answer = await check_arm_move_fx.poll(h, plan_check_of_measured_pose(), TIMEOUT_S)
+        assert answer.reachable
+
+
+async def test_a_move_that_does_not_settle_fails_at_its_settle_timeout_of_simulated_time():
+    # An object holds the arm at MEASURED, where the follower measures it
+    # all along. The move plays its 0.5 s from its first step at the
+    # earliest, then gives the arm the settle timeout's 2.0 s.
+    timeout_ticks = round((0.5 + 2.0) * TICKS_PER_S)
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        goal = await move_arm_joints_fx.send_goal(
+            h, joints_goal_data(LED, duration_s=0.5), TIMEOUT_S
+        )
+        assert goal.accepted
+        accepted_at = simulation.ticks
+        for _ in range(timeout_ticks - 1):
+            await simulation.frame()
+        busy = await move_arm_joints_fx.send_goal(h, joints_goal_data(MEASURED), TIMEOUT_S)
+        assert (busy.refusal.kind, busy.refusal.message) == (
+            move_arm_joints_fx.FailureKind.PRECONDITION_FAILED,
+            ARM_WORDS.busy,
+        ), "the move failed before its settle timeout of simulated time"
+        result = await simulation.run_until(goal.get_result(TIMEOUT_S))
+        assert simulation.ticks >= accepted_at + timeout_ticks
+        assert result.status == move_arm_joints_fx.ResultStatus.FAILED
+        assert result.failure.kind is move_arm_joints_fx.FailureKind.TIMEOUT
+        assert re.fullmatch(
+            r"still 0\.300 rad from the target at joint [1-5], 2\.0 s after the planned end",
+            result.failure.message,
+        ), result.failure.message
+
+
+async def test_a_gripper_move_completes_once_the_jaws_stand_still_for_the_window_of_simulated_time():
+    # An object holds the jaws at 0.6 while the goal closes them: the jaws
+    # stand still from the first tick on, and the goal completes where they
+    # stand once they stood still for the still window past the end of the
+    # ramp.
+    still_ticks = round(GRIPPER_STILL_WINDOW_S * TICKS_PER_S)
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h, opening=0.6) as simulation,
+    ):
+        goal = await move_gripper_fx.send_goal(h, gripper_goal_data(0.0), TIMEOUT_S)
+        assert goal.accepted
+        accepted_at = simulation.ticks
+        result = await simulation.run_until(goal.get_result(TIMEOUT_S))
+        assert simulation.ticks >= accepted_at + still_ticks
+        assert result.status == move_gripper_fx.ResultStatus.COMPLETED
+        assert (result.data.settled, result.data.final_opening) == (True, 0.6)
+
+
+async def test_a_stop_is_answered_while_the_clock_stands_still():
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        goal = await move_arm_joints_fx.send_goal(
+            h, joints_goal_data(LED, duration_s=1.0), TIMEOUT_S
+        )
+        assert goal.accepted
+        await simulation.run_until(h.mocks.pairings.arm.joint_setpoints.next())
+        # No tick comes from here on.
+        answer = await robot_stop_fx.poll(
+            h, robot_stop_prod.RequestData(reason="the operator asked"), TIMEOUT_S
+        )
+        assert answer.stopped == ["arm"]
+        result = await goal.get_result(TIMEOUT_S)
+        assert result.status == move_arm_joints_fx.ResultStatus.CANCELLED
+        assert result.cancel_reason == "stopped: the operator asked"
+
+
+async def test_a_clock_that_steps_back_ends_the_move_in_flight():
+    # An object holds the arm at MEASURED. The simulation restarts during
+    # the move: its clock steps back, which fails the move, and the arm is
+    # commanded the joints it measures since.
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        goal = await move_arm_joints_fx.send_goal(
+            h, joints_goal_data(LED, duration_s=1.0), TIMEOUT_S
+        )
+        assert goal.accepted
+
+        def at_measured(positions) -> bool:
+            return positions == pytest.approx(list(MEASURED))
+
+        await simulation.run_until(
+            next_arm_setpoint_where(h, lambda positions: not at_measured(positions))
+        )
+        await simulation.tick(-3)
+        result = await simulation.run_until(goal.get_result(TIMEOUT_S))
+        assert result.status == move_arm_joints_fx.ResultStatus.FAILED
+        assert (result.failure.kind, result.failure.message) == (
+            move_arm_joints_fx.FailureKind.RESOURCE_UNAVAILABLE,
+            CLOCK_WENT_BACK.message,
+        )
+        await simulation.run_until(next_arm_setpoint_where(h, at_measured))
+
+
+# A restart of the simulation, in ticks of its clock: 10 s back, so each stamp
+# after it lies before SIMULATION_START_NS.
+RESTART_TICKS = -10 * TICKS_PER_S
+
+
+async def test_a_clock_that_steps_back_and_stands_there_ends_the_moves_in_flight():
+    # The simulation restarts during a move of each limb, with the arm at
+    # PUSHED and the jaws wide open, and stands at its start.
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        commands = (
+            h.mocks.pairings.arm.joint_setpoints,
+            h.mocks.pairings.gripper.gripper_setpoints,
+        )
+
+        async def accepted_moves():
+            arm = await move_arm_joints_fx.send_goal(
+                h, joints_goal_data(LED, duration_s=1.0), TIMEOUT_S
+            )
+            gripper = await move_gripper_fx.send_goal(h, gripper_goal_data(0.5), TIMEOUT_S)
+            assert arm.accepted and gripper.accepted
+            return (move_arm_joints_fx, arm), (move_gripper_fx, gripper)
+
+        moves = await accepted_moves()
+        for setpoints in commands:
+            await simulation.run_until(setpoints.next())
+        # Each step that the ticks reached has run once both limbs' commands
+        # of the newest tick are out.
+        for setpoints in commands:
+            while (
+                await asyncio.wait_for(setpoints.next(), TIMEOUT_S)
+            ).timestamp != pytest.approx(simulation.now_s, abs=1e-6):
+                pass
+
+        await simulation.tick(RESTART_TICKS)
+        for action, goal in moves:
+            result = await goal.get_result(TIMEOUT_S)
+            assert result.status == action.ResultStatus.FAILED
+            assert (result.failure.kind, result.failure.message) == (
+                action.FailureKind.RESOURCE_UNAVAILABLE,
+                CLOCK_WENT_BACK.message,
+            )
+
+        simulation.positions, simulation.opening = PUSHED, 1.0
+        await simulation.report()
+        await accepted_moves()
+        arm, gripper = [await simulation.run_until(setpoints.next()) for setpoints in commands]
+        assert arm.positions == pytest.approx(PUSHED, abs=0.01)
+        # The gripper's moves open it to 0.5 before the restart, and close it
+        # to 0.5 since.
+        assert gripper.opening > 0.5
+
+
+# The ticks a test sends while the simulation's clock stands still.
+STANDING_TICKS = 20
+
+
+async def test_no_setpoint_goes_out_at_a_restart_until_time_passes():
+    # One tick holds two steps of the control loop. The simulation restarts
+    # once the loop took the first, and the follower, at PUSHED, and the
+    # leader report at the start, where the clock stands.
+    step_rad = _STREAMED.max_joint_velocity_rad_s_1 / LAUNCHER_CONTROL_RATE_HZ
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        clock = await peppygen.clock.init(h.node_runner)
+        coordinator, layer = make_layer(
+            clock=clock,
+            control_rate_hz=LAUNCHER_CONTROL_RATE_HZ,
+            max_joint_velocity_rad_s=(_STREAMED.max_joint_velocity_rad_s_1,) * 5,
+        )
+        async with control_steps(
+            clock, 1.0 / LAUNCHER_CONTROL_RATE_HZ, coordinator, layer
+        ) as steps:
+
+            async def next_setpoint():
+                return coordinator.arm_tick((await anext(steps)).at)
+
+            async def starting_over():
+                while coordinator.clock_went_back():
+                    await asyncio.sleep(0)
+
+            first = asyncio.create_task(next_setpoint())
+            await asyncio.sleep(0)
+            await simulation.tick(2)
+            await asyncio.wait_for(first, TIMEOUT_S)
+            await simulation.tick(RESTART_TICKS)
+            coordinator.measured_joints.set(PUSHED)
+            coordinator.leader_joints.set(LED)
+
+            setpoint = asyncio.create_task(next_setpoint())
+            for _ in range(STANDING_TICKS):
+                await simulation.tick(0)
+            await asyncio.wait_for(starting_over(), TIMEOUT_S)
+            assert not setpoint.done()
+            await simulation.tick()
+            assert await asyncio.wait_for(setpoint, TIMEOUT_S) == pytest.approx(
+                [pushed + step_rad for pushed in PUSHED]
+            )
+
+
+@pytest.mark.parametrize("comes", ["with the restart", "after it"])
+async def test_a_step_due_before_the_clock_went_back_drives_nothing(monkeypatch, comes):
+    # A leader leads both limbs, and a step of the run before the restart is on
+    # its way to the loop. The follower and the leader report again where the
+    # clock stands, a full step of each limb away from one another.
+    clock = RestartingClock()
+    due = asyncio.Queue()
+    runs = iter([SimpleNamespace(next_step=due.get)])
+    steps = clock.steps
+    monkeypatch.setattr(clock, "steps", lambda period_s: next(runs, None) or steps(period_s))
+    coordinator, layer = make_layer(
+        clock=clock, max_joint_velocity_rad_s=(2.0,) * 5, max_gripper_rate_frac_s=1.0
+    )
+
+    def deliver(positions):
+        coordinator.measured_joints.set(positions)
+        coordinator.leader_joints.set(LED)
+        coordinator.measured_gripper.set(0.5)
+        coordinator.leader_gripper.set(0.0)
+
+    async with control_steps(clock, 0.01, coordinator, layer) as taken:
+        deliver(MEASURED)
+        due.put_nowait(peppygen.clock.Step(await clock.advance(0.01), 0.0))
+        first = await asyncio.wait_for(anext(taken), TIMEOUT_S)
+        coordinator.arm_published(True, coordinator.arm_tick(first.at))
+        coordinator.gripper_published(True, coordinator.gripper_tick(first.at))
+
+        waiting = asyncio.create_task(anext(taken))
+        before = peppygen.clock.Step(await clock.advance(0.01), 0.0)
+        clock.restart()
+        deliver(PUSHED)
+        if comes == "after it":
+            await clock.advance(0.0)
+        due.put_nowait(before)
+        restarted_at = await clock.advance(0.0)
+        assert not waiting.done()
+        # Once the loop has started over, nothing waits on the steps before.
+        assert due.empty() == (comes == "with the restart")
+
+        await clock.advance(0.01)
+        step = await asyncio.wait_for(waiting, TIMEOUT_S)
+        assert step.at == pytest.approx(restarted_at + 0.01)
+        assert coordinator.arm_tick(step.at) == pytest.approx([p + 0.02 for p in PUSHED])
+        assert coordinator.gripper_tick(step.at) == pytest.approx(0.49)
+
+
+@pytest.mark.parametrize(
+    ("goes_back_in", "sends"),
+    [("tick", []), ("delivered send", ["gripper"]), ("failed send", ["gripper"])],
+)
+async def test_a_step_the_clock_goes_back_in_sends_no_more_and_completes_no_move(
+    monkeypatch, goes_back_in, sends
+):
+    # The gripper's move completes on the delivery of the step's setpoint, and
+    # the arm follows a leader. The simulation restarts in the gripper's tick,
+    # or while the gripper's setpoint is on its way, delivered or failed since.
+    clock = RestartingClock()
+    coordinator, layer = make_layer(clock=clock)
+    coordinator.measured_joints.set(MEASURED)
+    coordinator.leader_joints.set(LED)
+    coordinator.measured_gripper.set(0.5)
+    assert coordinator.try_claim_gripper()
+    move = coordinator.adopt_gripper_plan(0.5, settle_timeout_s=0.0, chase_base=0.5)
+    gripper_tick = coordinator.gripper_tick
+    sent = []
+    restarted = asyncio.Event()
+
+    def ticking(now):
+        command = gripper_tick(now)
+        if goes_back_in == "tick":
+            clock.restart()
+        return command
+
+    async def send_gripper(_message):
+        sent.append("gripper")
+        await restarted.wait()
+        if goes_back_in == "failed send":
+            raise RuntimeError("the send failed")
+
+    async def send_arm(_message):
+        sent.append("arm")
+
+    def declaring(send):
+        async def declare_publisher(_node_runner):
+            return SimpleNamespace(publish=send)
+
+        return declare_publisher
+
+    monkeypatch.setattr(coordinator, "gripper_tick", ticking)
+    for topic, send in (
+        (backbone.follower_gripper_setpoints, send_gripper),
+        (backbone.follower_joint_setpoints, send_arm),
+    ):
+        monkeypatch.setattr(topic, "declare_publisher", declaring(send))
+    running = SimpleNamespace(cancelled=lambda: asyncio.Event().wait())
+    loop = asyncio.create_task(
+        backbone._run_control(None, clock, coordinator, layer, 0.01, running)
+    )
+    await clock.advance(0.01)
+    if goes_back_in != "tick":
+        clock.restart()
+    restarted.set()
+    await clock.advance(0.0)
+    assert sent == sends
+    assert move.done.is_set() and move.failed == CLOCK_WENT_BACK
+    loop.cancel()
+
+
+async def test_a_stop_handed_as_the_clock_steps_back_ends_the_move_as_a_stop():
+    clock = RestartingClock()
+    coordinator, layer = make_layer(clock=clock)
+    coordinator.measured_gripper.set(1.0)
+    assert coordinator.try_claim_gripper()
+    move = coordinator.adopt_gripper_plan(0.5, settle_timeout_s=2.0, chase_base=1.0)
+    running = SimpleNamespace(cancelled=lambda: asyncio.Event().wait())
+    loop = asyncio.create_task(
+        anext(backbone._steps_taking_stops(clock, 0.01, coordinator, layer, running))
+    )
+    await asyncio.sleep(0)
+    stopping = asyncio.create_task(layer.request_stop("the operator asked"))
+    await asyncio.sleep(0)
+    clock.restart()
+    assert await asyncio.wait_for(stopping, TIMEOUT_S) == ["gripper"]
+    assert (move.stopped, move.failed) == ("stopped: the operator asked", None)
+    loop.cancel()
+
+
+async def test_a_streamed_arm_starts_over_where_it_measures_once_the_clock_steps_back():
+    # The leader holds LED, and its stream has brought the arm's command
+    # there when the simulation restarts with the arm at PUSHED.
+    step_rad = _STREAMED.max_joint_velocity_rad_s_1 / LAUNCHER_CONTROL_RATE_HZ
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        simulation.led_to = LED
+        await simulation.run_until(
+            next_arm_setpoint_where(h, lambda positions: positions == pytest.approx(LED))
+        )
+        await simulation.tick(RESTART_TICKS)
+        simulation.positions = PUSHED
+        await simulation.report()
+
+        async def first_since_the_restart():
+            while True:
+                setpoint = await h.mocks.pairings.arm.joint_setpoints.next()
+                if setpoint.timestamp < SIMULATION_START_NS / NS_PER_S:
+                    return setpoint
+
+        first = await simulation.run_until(first_since_the_restart())
+        for pushed, commanded in zip(PUSHED, first.positions, strict=True):
+            assert pushed < commanded <= pushed + step_rad + 1e-9
+
+
+async def test_the_state_the_follower_gave_before_the_clock_stepped_back_counts_no_more():
+    ticks_per_readout = round(backbone._READOUT_PERIOD_S * TICKS_PER_S)
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        await simulation.tick(ticks_per_readout)
+        await asyncio.wait_for(h.emitted.limb_state_limb_states.next(), TIMEOUT_S)
+        await simulation.report()
+        await simulation.tick(RESTART_TICKS)
+        refused = await move_arm_joints_fx.send_goal(h, joints_goal_data(LED), TIMEOUT_S)
+        assert not refused.accepted
+        assert (refused.refusal.kind, refused.refusal.message) == (
+            move_arm_joints_fx.FailureKind.RESOURCE_UNAVAILABLE,
+            ARM_WORDS.no_fresh_state,
+        )
+        # A step of the readouts comes with no state since the restart, and
+        # the next one with the state the follower reports after it.
+        await simulation.tick(ticks_per_readout)
+        await simulation.report()
+        reported_s = simulation.now_s
+        await simulation.tick(ticks_per_readout)
+        snapshot = await asyncio.wait_for(h.emitted.limb_state_limb_states.next(), TIMEOUT_S)
+        assert snapshot.timestamp == pytest.approx(reported_s, abs=1e-6)
+
+
+async def test_nothing_moves_before_the_first_tick():
+    # The follower reports and a leader streams before the clock's first
+    # tick, each stamped at its time.
+    first_tick_s = SIMULATION_START_NS / NS_PER_S
+    async with started(at_the_launchers_rate(), clock="consumer") as h:
+        await publish_measured(h, MEASURED, 0.0, first_tick_s)
+        await publish_leader_target(h, LED, first_tick_s)
+        # The node holds no state of the follower yet: a move is refused, and
+        # a robot stop finds nothing to end.
+        refused = await move_arm_joints_fx.send_goal(h, joints_goal_data(LED), TIMEOUT_S)
+        assert (refused.refusal.kind, refused.refusal.message) == (
+            move_arm_joints_fx.FailureKind.RESOURCE_UNAVAILABLE,
+            ARM_WORDS.no_fresh_state,
+        )
+        idle = await robot_stop_fx.poll(
+            h, robot_stop_prod.RequestData(reason="nothing yet"), TIMEOUT_S
+        )
+        assert idle.stopped == []
+        # From the first tick on, the node holds the follower's state, and
+        # the step after it follows the leader.
+        await h.clock.tick(SIMULATION_START_NS)
+        relayed = await asyncio.wait_for(h.mocks.pairings.leader_arm.joint_states.next(), TIMEOUT_S)
+        assert relayed.timestamp == first_tick_s
+        await h.clock.tick(SIMULATION_START_NS + NS_PER_S // TICKS_PER_S)
+        first = await asyncio.wait_for(h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S)
+        assert first.timestamp == first_tick_s, "the leader's sample led the arm"
+
+
+
+async def test_a_readout_comes_once_every_readout_period_of_simulated_time(monkeypatch):
+    # The machine's clock stands still. The follower reports at the tick
+    # before each step of the readouts, and the snapshot of that step carries
+    # the report's stamp.
+    monkeypatch.setattr(peppylib.clock, "time", ManualClock())
+    ticks_per_step = round(backbone._READOUT_PERIOD_S * TICKS_PER_S)
+    async with (
+        started(at_the_launchers_rate(), clock="consumer") as h,
+        simulating(h) as simulation,
+    ):
+        for _ in range(3):
+            await simulation.tick(ticks_per_step - 1)
+            await simulation.report()
+            reported_s = simulation.now_s
+            await simulation.tick()
+            snapshot = await asyncio.wait_for(h.emitted.limb_state_limb_states.next(), TIMEOUT_S)
+            assert snapshot.timestamp == pytest.approx(reported_s, abs=1e-6)

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppygen::consumed_topics::collision_status::collision_status;
 use peppylib::messaging::ProducerRef;
 use peppylib::runtime::CancellationToken;
@@ -19,6 +20,7 @@ use crate::state::{Disposition, Proximity};
 
 pub async fn run(
     runner: Arc<NodeRunner>,
+    clock: PeppyClock,
     feedback: mpsc::Sender<Feedback>,
     token: CancellationToken,
 ) {
@@ -29,7 +31,13 @@ pub async fn run(
             return;
         }
     };
-    forward_proximity(async move || subscription.next().await, feedback, token).await;
+    forward_proximity(
+        async move || subscription.next().await,
+        clock,
+        feedback,
+        token,
+    )
+    .await;
 }
 
 /// Forward the proximity each message `next_message` receives reports to
@@ -37,6 +45,7 @@ pub async fn run(
 async fn forward_proximity(
     next_message: impl AsyncFnMut()
         -> peppygen::Result<Option<(ProducerRef, collision_status::Message)>>,
+    clock: PeppyClock,
     feedback: mpsc::Sender<Feedback>,
     token: CancellationToken,
 ) {
@@ -45,19 +54,19 @@ async fn forward_proximity(
         token,
         feedback,
         next_message,
-        |_producer, msg| Ok(Feedback::Proximity(proximity(msg))),
+        move |_producer, msg| Ok(Feedback::Proximity(proximity(msg, clock.monotonic()))),
     )
     .await;
 }
 
-/// The proximity one collision_status message reports, received now.
-fn proximity(msg: &collision_status::Message) -> Proximity {
+/// The proximity one collision_status message reports, received at `received_at`.
+fn proximity(msg: &collision_status::Message, received_at: Instant) -> Proximity {
     Proximity {
         distance: msg.distance,
         link_a: msg.link_a.clone(),
         link_b: msg.link_b.clone(),
         disposition: Disposition::from_wire(msg.throttled, msg.stopped),
-        received_at: Instant::now(),
+        received_at,
     }
 }
 
@@ -83,7 +92,13 @@ mod tests {
                 .take()
                 .map(|msg| (ProducerRef::new("core", "collision_ctrl"), msg)))
         };
-        forward_proximity(next_message, feedback, CancellationToken::default()).await;
+        forward_proximity(
+            next_message,
+            PeppyClock::wall(),
+            feedback,
+            CancellationToken::default(),
+        )
+        .await;
         let Some(Feedback::Proximity(proximity)) = owner.recv().await else {
             panic!("the owner gets the message's proximity");
         };

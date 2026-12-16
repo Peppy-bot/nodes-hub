@@ -101,16 +101,25 @@ fn at_least_one<T>(name: &'static str, value: Option<T>) -> Result<T, ConfigErro
 }
 
 /// The time between two events at `name`, a rate a second: refused unless the rate is a
-/// finite number above 0 whose interval fits the clock.
+/// finite number above 0 whose interval is at least 1 ns and fits the clock.
 fn interval(name: &'static str, rate_hz: f64) -> Result<Duration, ConfigError> {
     let rate = positive(name, rate_hz)?;
-    Duration::try_from_secs_f64(1.0 / rate.get()).or_else(|_| {
-        refuse(
-            name,
-            rate.get(),
-            format!("it is more than 0 and its interval, 1 / {name} s, fits the clock"),
+    Duration::try_from_secs_f64(1.0 / rate.get())
+        .ok()
+        .filter(|interval| !interval.is_zero())
+        .map_or_else(
+            || {
+                refuse(
+                    name,
+                    rate.get(),
+                    format!(
+                        "it is more than 0 and its interval, 1 / {name} s, is at least 1 ns and \
+                         fits the clock"
+                    ),
+                )
+            },
+            Ok,
         )
-    })
 }
 
 /// A parse of seconds into a duration, refused naming the parameter `name`.
@@ -370,7 +379,7 @@ pub(crate) mod tests {
         assert_eq!(
             refused(glacial),
             "max_update_rate_hz is 0.00000000000000000001; it is more than 0 and its \
-             interval, 1 / max_update_rate_hz s, fits the clock"
+             interval, 1 / max_update_rate_hz s, is at least 1 ns and fits the clock"
         );
         let unpublished = Parameters {
             occupancy_map_rate_hz: f64::NAN,
@@ -387,7 +396,16 @@ pub(crate) mod tests {
         assert_eq!(
             refused(rare),
             "occupancy_map_rate_hz is 0.00000000000000000001; it is more than 0 and its \
-             interval, 1 / occupancy_map_rate_hz s, fits the clock"
+             interval, 1 / occupancy_map_rate_hz s, is at least 1 ns and fits the clock"
+        );
+        let unpaced = Parameters {
+            occupancy_map_rate_hz: 1e10,
+            ..parameters()
+        };
+        assert_eq!(
+            refused(unpaced),
+            "occupancy_map_rate_hz is 10000000000; it is more than 0 and its interval, 1 / \
+             occupancy_map_rate_hz s, is at least 1 ns and fits the clock"
         );
     }
 }

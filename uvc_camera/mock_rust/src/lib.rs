@@ -10,6 +10,7 @@ use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{Context as ScalerContext, Flags as ScalerFlags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
 use ffmpeg_next as ffmpeg;
+use peppygen::clock::PeppyClock;
 use peppygen::consumed_services::sensor_mounts::describe_sensors;
 use peppygen::emitted_topics::camera::video_stream::{self, MessageHeader};
 use peppygen::exposed_services::camera::{
@@ -20,14 +21,7 @@ use peppygen::{NodeRunner, Parameters, Result};
 use peppylib::runtime::CancellationToken;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-/// Timestamp from this instance's bound clock: the OS clock under wall time,
-/// the domain's instant under a clock domain.
-fn timestamp_now() -> Result<SystemTime> {
-    let ns = peppygen::clock::now_ns()?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
+use std::time::{Duration, Instant};
 
 /// Everything this mock refuses to run on, or stops for.
 ///
@@ -308,6 +302,8 @@ async fn run_video_loop(
 
     // Declare the publisher once; every publish below is then lock-free.
     let publisher = video_stream::declare_publisher(&node_runner).await?;
+    // A frame per step of the machine's clock, as a camera device publishes.
+    let mut steps = PeppyClock::wall().steps(frame_period)?;
 
     loop {
         let data = tokio::select! {
@@ -324,7 +320,7 @@ async fn run_video_loop(
             },
         };
 
-        let timestamp = match timestamp_now() {
+        let timestamp = match peppygen::clock::now() {
             Ok(timestamp) => timestamp,
             Err(e) => {
                 // Sim mode before the first tick: skip rather than mis-stamp.
@@ -361,7 +357,7 @@ async fn run_video_loop(
                 tracing::info!("Shutdown requested, stopping video loop");
                 return Ok(());
             }
-            _ = tokio::time::sleep(frame_period) => {}
+            _ = steps.next_step() => {}
         }
     }
 }

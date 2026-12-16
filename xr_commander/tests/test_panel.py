@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 import pytest
 from control_core_py.drive_link import FLEET_HOLD_CAUSES
+from control_core_py_testing.clock import ManualClock
 from peppygen.consumed_topics.alerts import alerts as alerts_topic
 
 from tests.helpers import (
@@ -241,7 +242,7 @@ def test_a_pair_established_after_boot_reaches_the_panel():
         handedness="left",
         clutch=HandClutch(1.0),
         grip=lambda: GripStatus(Idle(), frozenset(), ""),
-        measured=MeasuredPoses(),
+        measured=MeasuredPoses(ManualClock()),
         arm_peer=lambda: paired[0] if paired else None,
         gripper_peer=lambda: None,
     )
@@ -738,7 +739,7 @@ def test_a_refused_squeeze_flashes_its_cause_on_the_hand_that_squeezed():
         handedness="left",
         clutch=HandClutch(1.0),
         grip=lambda: GripStatus(Idle(), frozenset(), note),
-        measured=MeasuredPoses(),
+        measured=MeasuredPoses(ManualClock()),
         arm_peer=lambda: "peer",
         gripper_peer=lambda: None,
     )
@@ -828,7 +829,7 @@ def test_truncation_only_when_the_whole_text_cannot_fit_at_the_floor():
 LIMITS = BaseLimits(AxisLimits(-0.4, 0.8), AxisLimits(0.0, 0.0), AxisLimits(-1.5, 1.0))
 # A base's report as the panel reads it: following, standing, arrived at the
 # start of the instance's clock.
-FOLLOWING = BaseReport(FollowState.FOLLOWING, "standing", LIMITS, 0)
+FOLLOWING = BaseReport(FollowState.FOLLOWING, "standing", LIMITS, 0.0)
 
 
 def base_states(**overrides):
@@ -850,7 +851,7 @@ def base_state_of(**overrides) -> str:
 
 
 def holding(follow_state: FollowState, mode="standing") -> BaseReport:
-    return BaseReport(follow_state, mode, LIMITS, 0)
+    return BaseReport(follow_state, mode, LIMITS, 0.0)
 
 
 DROPPED = "max_rate nan is not 0 or above"
@@ -983,12 +984,12 @@ IDLE_BASE = GripStatus(Idle(), frozenset(), "")
 
 
 def base_source(
-    *, peer="base peer", reports=None, now_ns=0, status=IDLE_BASE
+    *, peer="base peer", reports=None, now_s=0.0, status=IDLE_BASE
 ) -> BaseSource:
     """The panel's view of a base paired as `peer`, reporting into
-    `reports`, on an instance clock at `now_ns`, with the base grip at
+    `reports`, on an instance clock at `now_s`, with the base grip at
     `status`."""
-    reports = reports if reports is not None else BaseReports(lambda: now_ns)
+    reports = reports if reports is not None else BaseReports(lambda: now_s)
     return BaseSource(
         grip=lambda: status,
         reports=reports,
@@ -997,11 +998,11 @@ def base_source(
     )
 
 
-def reported_base(peer, follow_state="following", *, at_ns=0):
+def reported_base(peer, follow_state="following", *, at_s=0.0):
     """A base's reports holding one drive_states of `peer` that arrived at
-    `at_ns` on the instance's clock, on a clock the test sets."""
-    clock = {"now_ns": at_ns}
-    reports = BaseReports(lambda: clock["now_ns"])
+    `at_s` on the instance's clock, on a clock the test sets."""
+    clock = {"now_s": at_s}
+    reports = BaseReports(lambda: clock["now_s"])
     reports.record(
         peer,
         SimpleNamespace(
@@ -1025,9 +1026,9 @@ def test_a_base_reports_for_half_a_second_of_the_instances_clock_after_its_repor
         return snapshot(session, [], 10.0, quiet(), no_health(), base=base).base
 
     assert row().state == "taking the robot"
-    clock["now_ns"] = 500_000_000
+    clock["now_s"] = 0.5
     assert row().state == "taking the robot"
-    clock["now_ns"] = 500_000_001
+    clock["now_s"] = 0.500000001
     assert row().state == "the base does not report: check its base node"
 
 

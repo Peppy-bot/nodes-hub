@@ -21,8 +21,10 @@ from typing import Protocol
 
 import cv2
 import numpy as np
+from control_core_py import runtime
 
 from xr_commander.bus import (
+    MACHINE_CLOCK,
     CancellationToken,
     Latch,
     latch_for,
@@ -30,7 +32,6 @@ from xr_commander.bus import (
     messages,
     producer_key,
     subscribe_or_log,
-    ticks,
 )
 from xr_commander.devices import Hand
 from xr_commander.robots import PairedRobots
@@ -262,7 +263,7 @@ async def feed_panels(
     token: CancellationToken,
 ) -> None:
     """Feed every shown panel at `TRACK_HZ` until shutdown."""
-    async for _ in ticks(1.0 / TRACK_HZ, token):
+    async for _ in runtime.steps(MACHINE_CLOCK.steps(1.0 / TRACK_HZ), token):
         panels.feed(chosen_robot())
 
 
@@ -291,7 +292,7 @@ async def follow_camera_panels(
     """Show the chosen robot's panels as its cameras and arms pair and as
     the choice changes, so a camera that joins late has a panel before its
     first frame, and a silent one reads NO SIGNAL."""
-    async for _ in ticks(period_s, token):
+    async for _ in runtime.steps(MACHINE_CLOCK.steps(period_s), token):
         panels.show_only(chosen_panels(node_runner, slot_modules, robots))
 
 
@@ -411,7 +412,7 @@ async def watch_camera_silence(
     chosen = chosen_robot()
     shown_since: dict[str, float] = {}
     dark: set[str] = set()
-    async for _ in ticks(poll_s, token):
+    async for _ in runtime.steps(MACHINE_CLOCK.steps(poll_s), token):
         now = time.monotonic()
         current = chosen_robot()
         if current != chosen:

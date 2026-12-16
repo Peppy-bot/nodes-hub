@@ -16,13 +16,11 @@ class Config:
     calibration_dir: str
     robot_id: str
     control_rate_hz: int
-    state_rate_hz: int
 
 
 def _require_control_rate(value) -> int:
-    """The control loop also carries the health read, decimated to
-    HEALTH_RATE_HZ; below that rate the decimation interval would floor to
-    zero ticks."""
+    """The control loop also carries the health read, at HEALTH_RATE_HZ: it
+    ticks at least that often while no target arrives."""
     rate = require_rate("control_rate_hz", value, BUS_MAX_RATE_HZ)
     if rate < HEALTH_RATE_HZ:
         raise ValueError(
@@ -37,5 +35,4 @@ def parse(params) -> Config:
         calibration_dir=require_non_empty("calibration_dir", params.calibration_dir),
         robot_id=require_non_empty("robot_id", params.robot_id),
         control_rate_hz=_require_control_rate(params.control_rate_hz),
-        state_rate_hz=require_rate("state_rate_hz", params.state_rate_hz, BUS_MAX_RATE_HZ),
     )

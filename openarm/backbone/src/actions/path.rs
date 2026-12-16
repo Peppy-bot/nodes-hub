@@ -17,6 +17,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::arm_order::ArmOrder;
 use crate::robot::{ARMS, LIMBS};
@@ -28,6 +29,7 @@ use peppygen::exposed_actions::limb_motion::execute_joint_path::{
     self, ExecuteJointPathResultArmsItem,
 };
 use peppygen::{NodeRunner, Result};
+use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, PerArm};
 use srs_model::ARM_DOF;
 use srs_model::{JointVec, Limit, take_targets};
@@ -37,15 +39,17 @@ use tracing::error;
 use crate::actions::arm::joint_tolerances_from_wire;
 use crate::actions::{
     ARM_WORDS, check_fleet_hold, check_limb_free, claim_slots, collect_ends, contact_gap_from_wire,
+    relaying_cancel,
 };
-use crate::coordinator::CoordinatorRequest;
+use crate::coordinator::{CoordinatorRequest, PathStart};
 use crate::failure::{Failure, FailureKind, PathFailure};
 use crate::fleet::FleetHold;
+use crate::goal_queue::Cancellable;
 use crate::planner::{
     JointPath, Outcome, PathGoal, PathOrder, ShareReply, ShareReport, cancelled_reason,
 };
 use crate::settle::{ContactGap, Settle};
-use crate::streams::LeaderActivity;
+use crate::streams::{LeaderActivity, Leaders};
 
 /// An `execute_joint_path` goal parsed off the wire: the path, the expected
 /// start of each arm and the settle each arm's share ends by, these two in
@@ -154,10 +158,10 @@ fn expected_start(
     Ok(Some(start))
 }
 
-/// Admit a goal on the arms `arms` names: let through by the fleet hold,
-/// `hold` its state ([`check_fleet_hold`]), then each arm free in the goal's
-/// order ([`check_limb_free`]), then each claimed ([`claim_slots`]), giving
-/// the release of each claim in the goal's order, or refused with
+/// Admit a goal on the arms `arms` names at `now`: let through by the fleet
+/// hold, `hold` its state ([`check_fleet_hold`]), then each arm free in the
+/// goal's order ([`check_limb_free`]), then each claimed ([`claim_slots`]),
+/// giving the release of each claim in the goal's order, or refused with
 /// `precondition_failed` for the first busy arm. On a goal of both arms a
 /// refusal of an arm names the arm ([`PathOrder::failure_of`]).
 fn admit_arms(
@@ -166,12 +170,13 @@ fn admit_arms(
     fresh: &PerArm<Arc<AtomicBool>, ARMS>,
     activity: &PerArm<LeaderActivity, ARMS>,
     move_slots: &PerArm<MoveSlot, ARMS>,
+    now: Instant,
 ) -> std::result::Result<Vec<SlotRelease>, Failure> {
     check_fleet_hold(hold)?;
     for &arm in arms.ids() {
         check_limb_free(
             fresh[arm].load(Ordering::Acquire),
-            activity[arm].streaming(),
+            activity[arm].streaming(now),
             &ARM_WORDS,
         )
         .map_err(|refusal| arms.failure_of(arm, refusal))?;
@@ -276,14 +281,12 @@ fn path_cancel_reason(reason: String, reports: &[ShareReport]) -> String {
 /// made on its arms in the order of its arms, to the coordinator, waiting for
 /// it however long the coordinator takes, and give how the goal ends: the
 /// coordinator's failure when it does not start the path, else as
-/// [`summarize`] judges the share reports. `cancel_signal` resolves on the
-/// goal's cancel, and `cancel_reason` reads its reason once the shares ended.
+/// [`summarize`] judges the share reports and the cancel of `ctx`, the goal.
 async fn run_path(
     requests: &mpsc::Sender<CoordinatorRequest>,
     goal: ExecuteJointPathGoal,
     move_slots: Vec<SlotRelease>,
-    cancel_signal: impl Future<Output = ()>,
-    cancel_reason: impl FnOnce() -> Option<String>,
+    ctx: &impl Cancellable,
 ) -> PathEnd {
     let ExecuteJointPathGoal {
         path,
@@ -293,7 +296,7 @@ async fn run_path(
     } = goal;
     let arms = path.arms.clone();
     let shares = arms.ids().len();
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = CancellationToken::new();
     let (done_tx, mut done_rx) = mpsc::channel(shares);
     let goal = PathGoal {
         move_slots,
@@ -310,19 +313,20 @@ async fn run_path(
     let (started, answer) = oneshot::channel();
     let gone = || Failure::new(FailureKind::AttemptFailed, "the coordinator is not running");
     if requests
-        .send(CoordinatorRequest::StartPath { goal, started })
+        .send(CoordinatorRequest::StartPath(PathStart { goal, started }))
         .await
         .is_err()
     {
         return PathEnd::Failed(gone().into());
     }
-    match answer.await {
-        Ok(Ok(())) => {}
-        Ok(Err(refusal)) => return PathEnd::Failed(refusal.into()),
-        Err(_) => return PathEnd::Failed(gone().into()),
+    let ends = async {
+        answer.await.unwrap_or_else(|_| Err(gone()))?;
+        Ok(collect_ends(shares, &mut done_rx).await)
+    };
+    match relaying_cancel(ctx, &cancelled, ends).await {
+        Ok(reports) => summarize(&arms, reports, ctx.cancel_reason()),
+        Err(failure) => PathEnd::Failed(Failure::into(failure)),
     }
-    let reports = collect_ends(shares, &mut done_rx, cancel_signal, &cancelled).await;
-    summarize(&arms, reports, cancel_reason())
 }
 
 /// Expose `execute_joint_path`: parse each goal and claim its arms, and run
@@ -334,7 +338,7 @@ pub async fn run_execute_joint_path(
     fleet: FleetHold,
     move_slots: PerArm<MoveSlot, ARMS>,
     fresh: PerArm<Arc<AtomicBool>, ARMS>,
-    activity: PerArm<LeaderActivity, ARMS>,
+    leaders: Leaders,
     limits: PerArm<[Limit; ARM_DOF], ARMS>,
     requests: mpsc::Sender<CoordinatorRequest>,
 ) -> Result<()> {
@@ -350,8 +354,9 @@ pub async fn run_execute_joint_path(
                             &goal.path.arms,
                             &fleet.confirmed(&runner),
                             &fresh,
-                            &activity,
+                            &leaders.activity,
                             &move_slots,
+                            leaders.clock.monotonic(),
                         )?;
                         Ok((goal, claims))
                     });
@@ -370,10 +375,7 @@ pub async fn run_execute_joint_path(
             .expect("the decider keeps the goal it accepts");
         let requests = requests.clone();
         tokio::spawn(async move {
-            let ending = run_path(&requests, goal, claims, ctx.cancel_signal(), || {
-                ctx.cancel_cause().map(|cause| cause.reason().to_string())
-            })
-            .await;
+            let ending = run_path(&requests, goal, claims, &ctx).await;
             let ended = match ending {
                 PathEnd::Failed(failure) => {
                     let (kind, message) = failure.for_member();
@@ -628,13 +630,14 @@ mod tests {
     fn the_fleet_hold_refuses_a_goal_of_both_arms_naming_no_arm() {
         let both = ArmOrder::parse(&["left_arm", "right_arm"]).expect("both arms");
         let move_slots = PerArm::from_fn(|_| MoveSlot::default());
+        let now = Instant::now();
         let stale = PerArm::from_fn(|_| Arc::new(AtomicBool::new(false)));
         let idle = PerArm::from_fn(|_| LeaderActivity::default());
         let halted = HaltState::Halted {
             by: "mcp_inst".to_string(),
         };
         assert_eq!(
-            admit_arms(&both, &halted, &stale, &idle, &move_slots).err(),
+            admit_arms(&both, &halted, &stale, &idle, &move_slots, now).err(),
             Some(Failure::new(
                 FailureKind::Halted,
                 "the stack is halted by mcp_inst until peppy stack clear-halt"
@@ -654,6 +657,7 @@ mod tests {
         let move_slots = PerArm::from_fn(|_| MoveSlot::default());
         let fresh = PerArm::from_fn(|_| Arc::new(AtomicBool::new(true)));
         let idle = PerArm::from_fn(|_| LeaderActivity::default());
+        let now = Instant::now();
 
         let right_stale = PerArm::new([
             Arc::new(AtomicBool::new(true)),
@@ -661,23 +665,40 @@ mod tests {
         ]);
         let stale = Failure::new(FailureKind::ResourceUnavailable, ARM_WORDS.no_fresh_state);
         assert_eq!(
-            admit_arms(&both, &HaltState::Clear, &right_stale, &idle, &move_slots).err(),
+            admit_arms(
+                &both,
+                &HaltState::Clear,
+                &right_stale,
+                &idle,
+                &move_slots,
+                now
+            )
+            .err(),
             Some(stale.clone().labelled(LIMBS.arm_name(RIGHT)))
         );
         assert_eq!(
-            admit_arms(&right, &HaltState::Clear, &right_stale, &idle, &move_slots).err(),
+            admit_arms(
+                &right,
+                &HaltState::Clear,
+                &right_stale,
+                &idle,
+                &move_slots,
+                now
+            )
+            .err(),
             Some(stale)
         );
 
         let left_streamed = PerArm::from_fn(|_| LeaderActivity::default());
-        left_streamed[LEFT].note();
+        left_streamed[LEFT].note(now);
         assert_eq!(
             admit_arms(
                 &both,
                 &HaltState::Clear,
                 &fresh,
                 &left_streamed,
-                &move_slots
+                &move_slots,
+                now
             )
             .err(),
             Some(
@@ -695,7 +716,7 @@ mod tests {
             .claim()
             .expect("another move holds the right arm");
         assert_eq!(
-            admit_arms(&both, &HaltState::Clear, &fresh, &idle, &right_busy).err(),
+            admit_arms(&both, &HaltState::Clear, &fresh, &idle, &right_busy, now).err(),
             Some(Failure::new(
                 FailureKind::PreconditionFailed,
                 "right_arm: arm is already executing a motion"
@@ -706,15 +727,15 @@ mod tests {
             "the refusal releases the left arm it claimed"
         );
         assert_eq!(
-            admit_arms(&right, &HaltState::Clear, &fresh, &idle, &right_busy).err(),
+            admit_arms(&right, &HaltState::Clear, &fresh, &idle, &right_busy, now).err(),
             Some(Failure::new(
                 FailureKind::PreconditionFailed,
                 ARM_WORDS.busy
             ))
         );
 
-        let claims =
-            admit_arms(&both, &HaltState::Clear, &fresh, &idle, &move_slots).expect("free arms");
+        let claims = admit_arms(&both, &HaltState::Clear, &fresh, &idle, &move_slots, now)
+            .expect("free arms");
         assert_eq!(claims.len(), 2);
         assert!(move_slots.iter().all(MoveSlot::is_claimed));
         drop(claims);

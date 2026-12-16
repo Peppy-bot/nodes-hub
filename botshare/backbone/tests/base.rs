@@ -1666,6 +1666,21 @@ async fn a_clock_whose_ticks_fall_between_the_steps_steps_the_base_and_drives_it
     rig.shutdown().await;
 }
 
+// Each tick of the simulation's clock wakes the base, a tick that reaches no
+// step of the limiter included: a tick between two steps that reaches the
+// stamp of a measurement gives its base_states, with no event after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tick_between_the_steps_publishes_the_measurement_it_reaches() {
+    let mut rig = Rig::start([0.0, 0.0]).await;
+    let between_ns = rig.now_ns + STEP_NS / 2;
+    rig.publish_wheels_stamped(between_ns).await;
+    rig.transforms_at(between_ns, &WHEEL_LINKS).await;
+    rig.now_ns = between_ns;
+    rig.tick().await;
+    assert_eq!(ns(rig.state_at(between_ns).await.timestamp), between_ns);
+    rig.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clock_that_goes_back_fails_the_goal_brings_the_base_to_rest_and_starts_the_odometry_over()
  {

@@ -165,7 +165,8 @@ convention (aws-cli, spark, smart_open).
 
 One `record_episode` goal is one episode, and the goal never completes. A
 goal is refused with `precondition_failed` until every observed source and
-camera has produced a fresh sample (`max_staleness_s`), the disk floor holds
+camera has produced a fresh sample (within `max_staleness_s`, and since a
+simulation's clock last stepped back), the disk floor holds
 (`min_remaining_disk_bytes`), and the dataset schema still matches the live
 sources, and while another episode records. The caller's cancel ends the
 episode with a save. So does the recorder itself when a source goes stale or
@@ -179,7 +180,11 @@ The streaming encoder drops video frames on a host that cannot encode at the
 capture rate (`streaming_encoding`). An episode with missing frames should
 not be trained on; the log names each camera whose video came up short.
 Feedback carries one message per recorded frame with `disk_free_bytes`
-riding along about once per second.
+riding along about once per second. The frame grid runs on the instance's
+clock: the first frame is taken as the episode starts, then one per `1/fps`,
+of simulated time in a simulation, and none while the simulation stands. A
+recorder behind its grid takes the frames it owes back to back until it is on
+the grid again.
 
 An episode that cannot be written or saved fails its goal with
 `attempt_failed`, and its frames are dropped. So does an episode of fewer

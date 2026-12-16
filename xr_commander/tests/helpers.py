@@ -1,7 +1,5 @@
 import asyncio
 import contextlib
-import heapq
-import itertools
 import math
 import time
 from collections.abc import Callable
@@ -14,6 +12,7 @@ import peppygen.consumed_actions.fleet.changes
 from control_core_py.geometry import Pose, Quaternion, Stamped
 from control_core_py.halt import halt_reason
 from control_core_py.robot_leases import ChangeKind
+from control_core_py_testing.clock import ManualClock
 from control_core_py_testing.fleet import (
     FleetState,
     FleetStep,
@@ -24,6 +23,7 @@ from control_core_py_testing.fleet import (
 )
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+from peppygen.clock import PeppyClock
 from peppygen.consumed_services.fleet import check_move, release, take
 from peppygen.consumed_services.robot_stop import stop
 from peppygen.consumed_topics.color_cameras import video_stream as color_video_stream
@@ -32,7 +32,7 @@ from peppygen.fixtures import harness
 from peppygen.parameters import Parameters
 
 from xr_commander import config
-from xr_commander.bus import REAL_CLOCK, Answered, Clock, Outcome
+from xr_commander.bus import MACHINE_CLOCK, Answered, Outcome
 from xr_commander.clutch import HandClutch
 from xr_commander.devices import HandSample, XrFrame
 from xr_commander.drive import (
@@ -172,7 +172,7 @@ class ScriptedHeadset:
     test drives itself."""
 
     def __init__(
-        self, clock: Clock = REAL_CLOCK, *, hands=None, age_s: float = 0.0
+        self, clock: PeppyClock = MACHINE_CLOCK, *, hands=None, age_s: float = 0.0
     ) -> None:
         self._clock = clock
         # How old each frame is when the stream reads it (s).
@@ -264,7 +264,7 @@ class NoWireSlot:
 def source(
     handedness, *, arm_bound=True, gripper_bound=None, fresh=True, engaged=False
 ):
-    measured = MeasuredPoses()
+    measured = MeasuredPoses(ManualClock())
     if fresh:
         measured.set(PEER, reported(POSE))
     clutch = HandClutch(1.0)
@@ -605,58 +605,6 @@ class FakeRobots:
         return True
 
 
-class ManualClock:
-    """A clock that moves only when a test advances it: each sleeper wakes,
-    in deadline order, once the time reaches its deadline."""
-
-    def __init__(self, start_s: float = 1000.0) -> None:
-        self._now = start_s
-        self._sleepers: list[tuple[float, int, asyncio.Future]] = []
-        self._order = itertools.count()
-        # The tasks asleep on this clock now.
-        self._asleep: set[asyncio.Task] = set()
-
-    def monotonic(self) -> float:
-        return self._now
-
-    async def sleep(self, seconds: float) -> None:
-        wake = asyncio.get_running_loop().create_future()
-        heapq.heappush(self._sleepers, (self._now + seconds, next(self._order), wake))
-        task = asyncio.current_task()
-        self._asleep.add(task)
-        try:
-            await wake
-        finally:
-            self._asleep.discard(task)
-
-    async def advance(self, seconds: float, *, parked=()) -> None:
-        """Wait until each task of `parked` sleeps on this clock or ended,
-        move the time on by `seconds`, wake each sleeper due by then, and
-        let the woken tasks run up to their next wait. With every loop of a
-        test parked, each advance by one period is one step of each loop."""
-        await settle()
-        await self._parked(lambda: parked)
-        self._now += seconds
-        while self._sleepers and self._sleepers[0][0] <= self._now:
-            _, _, wake = heapq.heappop(self._sleepers)
-            if not wake.done():
-                wake.set_result(None)
-        await settle()
-
-    async def idle(self) -> None:
-        """Wait until every other task of the loop sleeps on this clock or
-        ended: for a test with no wire, the tasks that the code under test
-        spawned have then done all they can before the time moves."""
-        me = asyncio.current_task()
-        await self._parked(lambda: asyncio.all_tasks() - {me})
-
-    async def _parked(self, tasks) -> None:
-        deadline = time.monotonic() + PARK_TIMEOUT_S
-        while not all(task.done() or task in self._asleep for task in tasks()):
-            assert time.monotonic() < deadline, "a task never came back to the clock"
-            await asyncio.sleep(PARK_POLL_S)
-
-
 @contextlib.asynccontextmanager
 async def parked(clock: ManualClock, *streams, period: float):
     """`streams` running on `clock`, each ticking every `period`: yields a
@@ -670,10 +618,6 @@ async def parked(clock: ManualClock, *streams, period: float):
         yield step
 
 
-# How long a loop may take to come back to the clock, on the wire, and how
-# often the test looks.
-PARK_TIMEOUT_S = 10.0
-PARK_POLL_S = 0.001
 # Each yield runs every task ready at that moment once; this many let a
 # woken task reach its next wait through a few awaits.
 SETTLE_YIELDS = 20
@@ -875,7 +819,7 @@ def _no_refresh() -> None:
 
 def unlisted_driver(
     *,
-    clock: Clock = REAL_CLOCK,
+    clock: PeppyClock = MACHINE_CLOCK,
     log: list | None = None,
     calls: LeaseCalls | None = None,
     stops: Stops | None = None,
@@ -952,7 +896,7 @@ def wire_stops(h, robots: PairedRobots) -> RobotStops:
 
 
 def driver_on_the_wire(
-    h, stops: Stops, clock: Clock, goals: Goals | None = None
+    h, stops: Stops, clock: PeppyClock, goals: Goals | None = None
 ) -> Driver:
     """A driver whose daemon is the harness's mock of the target `fleet`,
     whose backbones stop through `stops`, and whose posture goals are

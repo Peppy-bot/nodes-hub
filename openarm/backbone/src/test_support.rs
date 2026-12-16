@@ -13,11 +13,13 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use control_core::halt::{FeedEvent, HaltGate, HaltReading};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::path_timing::RoundedPath;
+use peppygen::clock::PeppyClock;
+use peppylib::runtime::CancellationToken;
 use robot_description::{ArmId, Driven, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, JointVec, Limit};
 use tokio::sync::mpsc;
@@ -27,7 +29,8 @@ use crate::arm_order::ArmOrder;
 use crate::fleet::HoldReader;
 use crate::governor::{GovState, GuardAt, PathArms};
 use crate::planner::{
-    JointPath, Measurement, PathGoal, PathGuard, PlanConfig, Planner, ShareReply, ShareReport,
+    JointPath, Measurement, Outcome, PathGoal, PathGuard, PlanConfig, Planner, ShareReply,
+    ShareReport,
 };
 use crate::robot::{self, ARMS};
 use crate::settle::{ContactGap, Settle};
@@ -109,8 +112,8 @@ pub(crate) fn postures(model: &str, state: &'static str) -> PerArm<JointVec, ARM
 }
 
 /// The planner config of the tests: a 10 ms period, 10 rad/s on every
-/// joint, [`A_MAX`], a 1 m/s stream cap, joint limits of +-10 rad, and a start
-/// tolerance of 0.01 rad.
+/// joint, [`A_MAX`], a 1 m/s stream cap, joint limits of +-10 rad, a start
+/// tolerance of 0.01 rad, and the machine's clock.
 pub(crate) fn plan_config() -> PlanConfig {
     PlanConfig {
         cycle_period: TEST_PERIOD,
@@ -123,7 +126,14 @@ pub(crate) fn plan_config() -> PlanConfig {
         }; ARM_DOF],
         start_tolerance_rad: 0.01,
         robot_frame: description(V1).root_link(),
+        clock: PeppyClock::wall(),
     }
+}
+
+/// How a move that robot_stop's stop of `who` ends ends: cancelled for the
+/// reason that names the stop.
+pub(crate) fn stopped_by(who: &str) -> Outcome {
+    Outcome::Cancelled(format!("stopped: {who}"))
 }
 
 /// An in-limit pose of v1's left arm, its elbow bent.
@@ -186,12 +196,13 @@ pub(crate) fn measured_at() -> SystemTime {
 }
 
 /// The joint state of an arm standing still at `positions`, measured at
-/// [`measured_at`].
+/// [`measured_at`] and received now.
 pub(crate) fn standing_at(positions: JointVec) -> ArmState {
     ArmState {
         positions,
         velocities: [0.0; ARM_DOF],
         timestamp: measured_at(),
+        received: Instant::now(),
     }
 }
 
@@ -244,10 +255,17 @@ pub(crate) fn claimed(arms: &ArmOrder) -> (PerArm<MoveSlot, ARMS>, Vec<SlotRelea
     (move_slots, claims)
 }
 
+/// The cancel of a goal that its caller cancelled already.
+pub(crate) fn already_cancelled() -> CancellationToken {
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    cancelled
+}
+
 /// Where the shares of a test path report, flagging the goal's cancel on
 /// `cancelled`, and the reports they send.
 pub(crate) fn share_reply(
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &CancellationToken,
 ) -> (ShareReply, mpsc::Receiver<ShareReport>) {
     let (done_tx, done_rx) = mpsc::channel(ARMS);
     let reply = ShareReply {

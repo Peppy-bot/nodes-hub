@@ -1,89 +1,62 @@
 //! The run clock of the director: wall time, or the simulation clock the
 //! launcher binds it to, and the watch for a simulation clock that stops
-//! while a run goes.
+//! while a run goes; and the steps of a goal's progress on the machine's
+//! clock.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use std::sync::Arc;
 
-use control_core::node_clock::{NodeClock, follow_ticks};
+use control_core::node_clock::{NodeClock, duration_ns};
 use peppygen::NodeRunner;
-use peppylib::messaging::TopicBuffer;
-use peppylib::runtime::CancellationToken;
+use peppygen::clock::{PeppyClock, Steps};
 use tokio::sync::{mpsc, watch};
 use workflow_documents::Name;
 
-use crate::Fault;
 use crate::engine::failure::{DirectorKind, Failure};
 use crate::engine::{Phase, RunCommand};
 
 /// How long the simulation clock may give no tick, in wall time, before a
-/// running lane fails with `clock_stopped`, and before a run that waits for
-/// its first tick is refused.
+/// running lane fails with `clock_stopped`, before a run that waits for its
+/// first tick is refused, and before a wait for a time to pass ends.
 const CLOCK_STOP: Duration = Duration::from_secs(10);
 
-/// The clock of the director.
+/// How often a goal that follows a run, and a trial, gives its progress, in
+/// wall time.
+pub const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// The steps of a goal's progress, every [`PROGRESS_EVERY`] on the machine's
+/// clock, which goes on while a simulation is paused: the first comes a
+/// period after the goal, since the first event of the run is its own.
+pub fn progress_steps() -> Steps {
+    PeppyClock::wall()
+        .steps(PROGRESS_EVERY)
+        .expect("PROGRESS_EVERY is longer than zero")
+}
+
+/// The clock of the director, with the simulation domain it reads.
 #[derive(Clone)]
-pub enum ClockSource {
-    Wall,
-    /// The simulation clock, 0 before its first tick, and its domain as the
-    /// fleet listing names it.
-    Simulation {
-        clock: NodeClock,
-        domain: String,
-    },
+pub struct ClockSource {
+    /// The node's clock: the simulation clock, 0 before its first tick, or
+    /// the wall clock.
+    pub clock: NodeClock,
+    /// The simulation domain as the fleet listing names it; none on wall
+    /// time.
+    pub domain: Option<String>,
 }
 
 impl ClockSource {
-    /// The clock the launcher binds the director to, with its domain for a simulation
-    /// clock. The end of a simulation clock's ticks raises `fault`, since the runs of the
-    /// node read that clock.
-    pub async fn of(runner: &Arc<NodeRunner>, fault: Fault) -> peppygen::Result<ClockSource> {
-        let clock = node_clock(runner, fault).await?;
-        Ok(match runner.processor().clock().domain() {
-            None => ClockSource::Wall,
-            Some(domain) => ClockSource::Simulation {
-                clock,
-                domain: domain.to_string(),
-            },
+    /// The node's clock that `node_clock!` gives the director, fed by the
+    /// instance's clock until the node stops, with the domain the launcher
+    /// binds the director to.
+    pub async fn of(runner: &Arc<NodeRunner>) -> peppygen::Result<ClockSource> {
+        let instance_clock = peppygen::clock::init(runner).await?;
+        Ok(ClockSource {
+            clock: control_core::node_clock!(runner, instance_clock),
+            domain: runner.processor().clock().domain().map(ToString::to_string),
         })
     }
-}
-
-/// Why the node ends when its simulation clock closes.
-const CLOCK_CLOSED: &str = "the simulation clock of the node closed: no run that reads it goes \
-                            on past its last tick, so the node exits for its restart policy to \
-                            subscribe again";
-
-/// The clock the launcher binds the node to. The end of a simulation clock's ticks raises
-/// `fault`, since the runs of the node read that clock.
-pub(crate) async fn node_clock(
-    runner: &Arc<NodeRunner>,
-    fault: Fault,
-) -> peppygen::Result<NodeClock> {
-    if runner.processor().clock().domain().is_none() {
-        return Ok(NodeClock::wall());
-    }
-    let mut subscription = peppylib::clock::subscribe(runner, TopicBuffer::KeepLatest).await?;
-    let (clock, feed) = NodeClock::simulation();
-    tokio::spawn(follow_ticks(
-        async move || {
-            subscription
-                .on_next_tick()
-                .await
-                .map(|tick| tick.map(|tick| tick.time()))
-        },
-        feed,
-        clock_closed(fault, runner.cancellation_token().clone()),
-    ));
-    Ok(clock)
-}
-
-/// What the end of the simulation clock's ticks does: it raises `fault` and stops the node
-/// that `stopping` cancels.
-fn clock_closed(fault: Fault, stopping: CancellationToken) -> impl FnOnce() {
-    move || fault.raise(&stopping, CLOCK_CLOSED)
 }
 
 /// Waits up to [`CLOCK_STOP`] of wall time for the first tick of `clock`; the
@@ -102,6 +75,31 @@ pub async fn first_tick(clock: &NodeClock) -> Result<(), String> {
             "the simulation clock gave no tick in {} s",
             CLOCK_STOP.as_secs()
         )),
+    }
+}
+
+/// Waits until `clock` advanced by `bound`, whatever steps back it takes, or
+/// until a simulation clock stood still for [`CLOCK_STOP`] of wall time.
+pub async fn passed(clock: &NodeClock, bound: Duration) {
+    let Some(mut ticks) = clock.ticks() else {
+        return tokio::time::sleep(bound).await;
+    };
+    let stopped_from_now = || tokio::time::Instant::now() + CLOCK_STOP;
+    let mut last_ns = clock.now_ns();
+    let mut left_ns = duration_ns(bound);
+    let mut stopped = stopped_from_now();
+    while let Ok(Ok(())) = tokio::time::timeout_at(stopped, ticks.changed()).await {
+        let now_ns = *ticks.borrow_and_update();
+        let advanced_ns = now_ns.saturating_sub(last_ns);
+        last_ns = now_ns;
+        if advanced_ns == 0 {
+            continue;
+        }
+        left_ns = left_ns.saturating_sub(advanced_ns);
+        if left_ns == 0 {
+            return;
+        }
+        stopped = stopped_from_now();
     }
 }
 
@@ -153,6 +151,8 @@ pub async fn watch_for_stops(
 
 #[cfg(test)]
 mod tests {
+    use peppygen::fixtures::harness::{Config, Harness};
+    use peppylib::testing::{HARNESS_CLOCK_DOMAIN, HarnessClock};
     use workflow_documents::result::Suspension;
 
     use super::*;
@@ -255,24 +255,100 @@ mod tests {
         watching.await.unwrap();
     }
 
-    /// The end of the simulation clock's ticks raises the fault and stops the
-    /// node.
-    #[tokio::test]
-    async fn the_end_of_the_simulation_clocks_ticks_raises_the_fault_and_stops_the_node() {
-        let fault = Fault::default();
-        let stopping = CancellationToken::new();
+    /// The clock of a director bound to a simulated domain reads the domain's
+    /// ticks, and names the domain as the fleet listing names the clock of a
+    /// robot that reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_clock_of_a_director_on_a_simulated_domain_reads_its_ticks() -> peppygen::Result<()>
+    {
+        const TICK_NS: u64 = 1_000_000_000_000;
+        let (given, taken) = tokio::sync::oneshot::channel();
+        let config = Config {
+            // The node boots with every parameter; the setup of the test reads none.
+            parameters: Some(peppygen::Parameters {
+                allowed_contracts: String::new(),
+                cancel_timeout_s: 1.0,
+                journal_max_mib: 1,
+                journal_max_runs: 1,
+                journal_root: String::new(),
+                poll_s: 1.0,
+            }),
+            clock: HarnessClock::Consumer,
+            ..Config::default()
+        };
+        let (harness, _mocks) = Harness::start_with(config, move |_, runner| async move {
+            let _ = given.send(ClockSource::of(&runner).await?);
+            Ok(())
+        })
+        .await?;
+        let source = taken.await.expect("the setup gives the clock");
+        harness.clock.tick(TICK_NS).await?;
+        let mut ticks = source.clock.ticks().expect("a simulation clock");
+        tokio::time::timeout(CLOCK_STOP, ticks.wait_for(|now| *now == TICK_NS))
+            .await
+            .expect("the clock reads the tick")
+            .expect("the clock stays open while the node runs");
+        let core_node = harness.node_runner().processor().bound_core_node();
+        assert_eq!(
+            source.domain,
+            Some(format!("{HARNESS_CLOCK_DOMAIN}@{core_node}"))
+        );
+        harness.shutdown().await
+    }
+
+    /// A time passes by what the simulation clock advances, however long that
+    /// takes on the machine's clock: a step back neither counts nor starts the
+    /// time again.
+    #[tokio::test(start_paused = true)]
+    async fn a_time_passes_by_what_the_run_clock_advances() {
+        const START_NS: u64 = 1_000_000_000_000;
+        const SECOND_NS: u64 = 1_000_000_000;
+        // Short enough for a tick, a step back and a tick within CLOCK_STOP.
+        let between_ticks = CLOCK_STOP / 2 - Duration::from_secs(1);
         let (clock, feed) = NodeClock::simulation();
-        let mut ticks = vec![Ok::<_, String>(Some(5)), Ok(None)].into_iter();
-        follow_ticks(
-            async || ticks.next().expect("a receive past the end"),
-            feed,
-            clock_closed(fault.clone(), stopping.clone()),
-        )
-        .await;
-        assert_eq!(clock.now_ns(), 5);
-        assert!(stopping.is_cancelled(), "the node stops");
-        let ended = fault.end().expect_err("the fault ends the node");
-        assert!(ended.to_string().contains(CLOCK_CLOSED), "{ended}");
+        feed.tick(START_NS);
+        let mut waiting = std::pin::pin!(passed(&clock, Duration::from_secs(3)));
+        for now_ns in [START_NS + 2 * SECOND_NS, 0, SECOND_NS - 1] {
+            let ended = tokio::time::timeout(between_ticks, &mut waiting).await;
+            assert!(ended.is_err(), "ended before the tick {now_ns}");
+            feed.tick(now_ns);
+        }
+        let ended = tokio::time::timeout(between_ticks, &mut waiting).await;
+        assert!(ended.is_err(), "ended 1 ns before the bound");
+        feed.tick(SECOND_NS);
+        let ended = tokio::time::timeout(Duration::ZERO, &mut waiting).await;
+        assert!(ended.is_ok(), "the tick at the bound ends the wait");
+    }
+
+    /// A wait ends [`CLOCK_STOP`] after the simulation clock last advanced:
+    /// with no tick, with ticks of one time, and with steps back.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_with_a_clock_that_stands_still() {
+        const START_NS: u64 = 1_000_000_000_000;
+        // What each tick, one a second, goes back by.
+        let standing = [
+            ("no tick", None),
+            ("ticks of one time", Some(0)),
+            ("steps back", Some(1)),
+        ];
+        for (name, back_ns) in standing {
+            let (clock, feed) = NodeClock::simulation();
+            feed.tick(START_NS);
+            let started = tokio::time::Instant::now();
+            let ticking = async {
+                for second in 1..=10 * CLOCK_STOP.as_secs() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if let Some(back_ns) = back_ns {
+                        feed.tick(START_NS - second * back_ns);
+                    }
+                }
+            };
+            tokio::select! {
+                () = passed(&clock, Duration::from_secs(3)) => {}
+                () = ticking => {}
+            }
+            assert_eq!(started.elapsed(), CLOCK_STOP, "{name}");
+        }
     }
 
     /// A clock that closed gives no first tick: a run refuses it. A clock

@@ -1,4 +1,5 @@
 import struct
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -36,6 +37,7 @@ from tests.support import (
     NOW_NS,
     STALENESS_S,
     action_entry,
+    empty_cache,
     gripper_entry,
     joint_entry,
     key,
@@ -109,7 +111,7 @@ def test_state_sample_parses_gripper_message():
 
 def test_schema_locks_layouts_and_derives_names():
     plan = make_plan(state=(joint_entry(), gripper_entry()))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7, efforts=True)
     cache.links[GRIP0] = grip()
     schema = capture(cache, plan)
@@ -129,7 +131,7 @@ def test_schema_locks_layouts_and_derives_names():
 
 def test_schema_then_sample_roundtrip():
     plan = make_plan(state=(joint_entry(), gripper_entry()), color=1)
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7, efforts=True)
     cache.links[GRIP0] = grip(opening=0.5, effort=0.3)
     cache.color = [rgb_frame()]
@@ -148,7 +150,7 @@ def test_schema_then_sample_roundtrip():
 
 def test_vectors_absent_when_wire_omits_them():
     plan = make_plan(state=(joint_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(2, velocities=False)
     schema = capture(cache, plan)
     assert schema.layouts == (LinkLayout(dims=2, has_velocities=False, has_efforts=False),)
@@ -159,7 +161,7 @@ def test_vectors_absent_when_wire_omits_them():
 
 def test_gripper_effort_recorded_even_without_arm_efforts():
     plan = make_plan(state=(joint_entry(), gripper_entry()))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     cache.links[GRIP0] = grip(effort=0.3)
     schema = capture(cache, plan)
@@ -171,7 +173,7 @@ def test_gripper_effort_recorded_even_without_arm_efforts():
 
 def test_schema_requires_every_link():
     plan = make_plan(state=(joint_entry(), gripper_entry()))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     with pytest.raises(NotReady, match="grip0"):
         capture(cache, plan)
@@ -179,7 +181,7 @@ def test_schema_requires_every_link():
 
 def test_schema_requires_fresh_links():
     plan = make_plan(state=(joint_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7, timestamp_ns=NOW_NS - 10_000_000_000)
     with pytest.raises(NotReady, match="stale"):
         capture(cache, plan)
@@ -187,7 +189,7 @@ def test_schema_requires_fresh_links():
 
 def test_layout_rejects_empty_joints():
     plan = make_plan(state=(joint_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = JointSample(positions=(), velocities=(), efforts=(), timestamp_ns=NOW_NS)
     with pytest.raises(NotReady, match="no joints"):
         capture(cache, plan)
@@ -195,7 +197,7 @@ def test_layout_rejects_empty_joints():
 
 def test_layout_rejects_mismatched_vector_lengths():
     plan = make_plan(state=(joint_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = JointSample(
         positions=(0.1,) * 7, velocities=(0.0,) * 3, efforts=(), timestamp_ns=NOW_NS
     )
@@ -205,7 +207,7 @@ def test_layout_rejects_mismatched_vector_lengths():
 
 def test_schema_requires_fresh_camera():
     plan = make_plan(state=(joint_entry(),), color=1)
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     cache.color = [rgb_frame(timestamp_ns=NOW_NS - 10_000_000_000)]
     with pytest.raises(NotReady, match="no fresh frame"):
@@ -214,7 +216,7 @@ def test_schema_requires_fresh_camera():
 
 def test_schema_mismatch_flags_layout_drift():
     plan = make_plan(state=(joint_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     locked = capture(cache, plan)
     cache.links[ARM0] = joints(8)
@@ -229,10 +231,33 @@ def test_sample_tolerates_future_timestamps():
     """Producer/recorder clock skew within the gate must not read as stale:
     a future timestamp ages as zero rather than negative."""
     plan = make_plan(state=(joint_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     schema = capture(cache, plan)
     cache.links[ARM0] = joints(7, timestamp_ns=NOW_NS + 10_000_000_000)
+    row, _pending = sample(cache, schema, plan, NOW_NS, STALENESS_S)
+    assert row.state.shape == (7,)
+
+
+def test_a_sample_from_before_the_clock_stepped_back_is_not_fresh():
+    """After the clock steps back, by however little, a source is fresh once
+    it samples again: here the link has, and the camera has not."""
+    clock = SimpleNamespace(steps_back=0)
+    plan = make_plan(state=(joint_entry(),), color=1)
+    cache = Cache.for_plan(plan, lambda: clock.steps_back)
+    cache.links[ARM0] = joints(7)
+    cache.color = [rgb_frame()]
+    schema = capture(cache, plan)
+
+    clock.steps_back = 1
+    cache.links[ARM0] = replace(joints(7), steps_back=1)
+    silent = r"camera cam0 silent \(last sampled before the clock stepped back\)"
+    with pytest.raises(SampleGap, match=silent):
+        sample(cache, schema, plan, NOW_NS, STALENESS_S)
+    with pytest.raises(NotReady, match="camera cam0 has no fresh frame"):
+        capture(cache, plan)
+
+    cache.color = [replace(rgb_frame(), steps_back=1)]
     row, _pending = sample(cache, schema, plan, NOW_NS, STALENESS_S)
     assert row.state.shape == (7,)
 
@@ -241,7 +266,7 @@ def test_action_holds_last_setpoint_regardless_of_age():
     """A setpoint is a latest-wins command: the last one stays the action
     until replaced, so age never gates it the way state staleness does."""
     plan = make_plan(state=(joint_entry(),), action=(action_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     cache.links[COMMANDED_ARM0] = joints(7, timestamp_ns=NOW_NS - 600_000_000_000)
     schema = capture(cache, plan)
@@ -259,7 +284,7 @@ def test_action_sample_reads_gripper_setpoints_without_effort():
 
 def test_sample_flags_stale_link_by_producer_timestamp():
     plan = make_plan(state=(joint_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     schema = capture(cache, plan)
     cache.links[ARM0] = joints(7, timestamp_ns=NOW_NS - 300_000_000)
@@ -269,7 +294,7 @@ def test_sample_flags_stale_link_by_producer_timestamp():
 
 def test_sample_flags_shape_change():
     plan = make_plan(state=(joint_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     schema = capture(cache, plan)
     cache.links[ARM0] = joints(8)
@@ -279,7 +304,7 @@ def test_sample_flags_shape_change():
 
 def test_sample_flags_dropped_velocities():
     plan = make_plan(state=(joint_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     schema = capture(cache, plan)
     cache.links[ARM0] = joints(7, velocities=False)
@@ -289,7 +314,7 @@ def test_sample_flags_dropped_velocities():
 
 def test_sample_flags_resolution_change():
     plan = make_plan(state=(joint_entry(),), color=1)
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     cache.color = [rgb_frame(w=4, h=2)]
     schema = capture(cache, plan)
@@ -307,7 +332,7 @@ def test_sample_flags_mjpeg_payload_header_mismatch():
     buffer = io.BytesIO()
     Image.new("RGB", (2, 2)).save(buffer, format="JPEG")
     plan = make_plan(state=(joint_entry(),), color=1)
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     # Header claims 4x4; the embedded JPEG is 2x2.
     cache.color = [
@@ -320,7 +345,7 @@ def test_sample_flags_mjpeg_payload_header_mismatch():
 
 def test_sample_flags_truncated_payload():
     plan = make_plan(state=(joint_entry(),), color=1)
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     cache.color = [rgb_frame()]
     schema = capture(cache, plan)
@@ -335,7 +360,7 @@ def test_sample_defers_decode_to_decode_images():
     """Camera payloads leave `sample` undecoded (the decode runs off the
     event loop) and `decode_images` fills every image key, depth included."""
     plan = make_plan(state=(joint_entry(),), rgbd=1)
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(2)
     cache.rgbd_video = [rgb_frame()]
     z16 = np.zeros((2, 4), dtype="<u2")
@@ -452,7 +477,7 @@ def test_action_falls_back_to_measured_until_commanded():
         state=(joint_entry(), gripper_entry()),
         action=(action_entry(), gripper_action_entry()),
     )
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     cache.links[GRIP0] = grip(opening=0.4, effort=0.3)
 
@@ -478,7 +503,7 @@ def test_action_layout_normalizes_optional_vectors():
     equal one captured through the fallback, or a mid-session first command
     would falsely read as a shape change."""
     plan = make_plan(state=(joint_entry(),), action=(action_entry(),))
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     fallback_schema = capture(cache, plan)
     cache.links[COMMANDED_ARM0] = joints(7, velocities=True, efforts=True)
@@ -494,7 +519,7 @@ def test_action_without_command_or_paired_state_still_refuses():
             SourceEntry(key=key("commanded_arm9"), kind=LinkKind.JOINT, feature_key="arm9"),
         ),
     )
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(7)
     with pytest.raises(NotReady, match="commanded_arm9/link has not produced"):
         capture(cache, plan)
@@ -514,7 +539,7 @@ def test_a_probe_before_creation_needs_no_depth_units():
     """A pre-creation liveness probe has no polled units; fabricating some
     would refuse the goal blaming a camera for a number it never sent."""
     plan = make_plan(state=(joint_entry(),), rgbd=1)
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(2)
     cache.rgbd_video = [rgb_frame()]
     cache.rgbd_depth = [rgb_frame()]
@@ -524,7 +549,7 @@ def test_a_probe_before_creation_needs_no_depth_units():
 
 def test_schema_rejects_degenerate_camera_geometry():
     plan = make_plan(state=(joint_entry(),), color=1)
-    cache = Cache.for_plan(plan)
+    cache = empty_cache(plan)
     cache.links[ARM0] = joints(2)
     cache.color = [CameraFrame(encoding="rgb8", width=0, height=0, data=b"", timestamp_ns=NOW_NS)]
     with pytest.raises(NotReady, match="0x0"):

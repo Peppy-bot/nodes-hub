@@ -11,7 +11,10 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from control_core_py import runtime
+
 from xr_commander.bus import (
+    MACHINE_CLOCK,
     CancellationToken,
     Latch,
     latch_for,
@@ -19,7 +22,6 @@ from xr_commander.bus import (
     messages,
     producer_key,
     subscribe_or_log,
-    ticks,
 )
 from xr_commander.motor_health import Level
 
@@ -219,7 +221,7 @@ async def follow_producers(
     leaves without publishing again is noticed before its set ages out.
     """
     failing = Latch()
-    async for _ in ticks(period_s, token):
+    async for _ in runtime.steps(MACHINE_CLOCK.steps(period_s), token):
         try:
             active.refresh()
             failing.clear()

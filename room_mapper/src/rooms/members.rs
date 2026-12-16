@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use control_core::geometry::Pose;
+use control_core::node_clock::duration_ns;
 use control_core::sync::{lock_ignoring_poison, wait_for};
 use mapping_core::{InitialPose, MapPose, OccupancyGrid};
 use tokio::sync::mpsc;
 
 use crate::geometry::on_floor;
 use crate::inputs::{BaseFacts, FactsRead, Inputs, Mount};
-use crate::messages::duration_ns;
 use crate::rooms::state::{
     GridChange, MapGrid, MapState, OdometryNow, Refusal, RoomState, SavedMap, ZoneChange,
 };
@@ -201,12 +201,7 @@ impl Members {
         };
         let deadline = self.source_deadline_ns();
         let mut answer = answer;
-        let answered = wait_for(async {
-            tokio::select! {
-                answer = &mut answer => Some(answer),
-                () = self.inputs.clock.until(deadline) => None,
-            }
-        });
+        let answered = wait_for(self.inputs.clock.timeout_at(deadline, &mut answer)).ok();
         // A scan that took the call before the deadline answers it, however long its match
         // runs: the source timeout bounds the wait for a scan alone.
         let answered = match answered {
@@ -255,14 +250,11 @@ impl Members {
     fn base_facts(&self) -> Result<BaseFacts, Refusal> {
         let mut read = self.inputs.facts.subscribe();
         let deadline = self.source_deadline_ns();
-        let answered = wait_for(async {
-            tokio::select! {
-                answered = read.wait_for(|facts| {
-                    matches!(facts, FactsRead::Read(_) | FactsRead::Refused(_))
-                }) => answered.ok().map(|facts| facts.clone()),
-                () = self.inputs.clock.until(deadline) => None,
-            }
-        });
+        let reading =
+            read.wait_for(|facts| matches!(facts, FactsRead::Read(_) | FactsRead::Refused(_)));
+        let answered = wait_for(self.inputs.clock.timeout_at(deadline, reading))
+            .ok()
+            .and_then(|answered| answered.ok().map(|facts| facts.clone()));
         let timeout_s = self.source_timeout.as_secs_f64();
         match answered.unwrap_or_else(|| read.borrow().clone()) {
             FactsRead::Read(facts) => Ok(facts),

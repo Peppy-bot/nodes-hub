@@ -1,23 +1,25 @@
 //! Always-on command publisher, the same shape as the commander's: for each
 //! arm, one task streams the arm setpoint at command_rate_hz on that limb's
 //! joint_link pairing slot and one streams the commanded gripper opening on
-//! its gripper_link slot (the slot is the limb, so no id demux); the backbone
-//! governs everything before it reaches a follower. A tick publishes nothing
+//! its gripper_link slot (the slot is the limb, so no id demux), each stamped
+//! with the time the reader received its frame; the backbone governs
+//! everything before it reaches a follower. A step publishes nothing
 //! when the newest sample is missing or stale, or its arm is not engaged, so
 //! that limb holds at its last governed setpoints: skipping is the deadman. Re-publishing an
-//! unchanged sample every tick keeps the stream trivially fresh for a backbone
+//! unchanged sample every step keeps the stream trivially fresh for a backbone
 //! that starts mid-session.
 //!
-//! Each limb's stream runs its own publish task on its own interval, owning
-//! its pairing slot's publisher. Honez publish resolves synchronously, and
-//! each task publishes on its own tick, so no limb's setpoint waits behind
-//! another's.
+//! Each limb's stream runs its own publish task on its own steps of the
+//! machine's clock, which a leader device streams on, owning its pairing slot's
+//! publisher. Honez publish resolves synchronously, and each task publishes on
+//! its own step, so no limb's setpoint waits behind another's.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use control_core::setpoint_stream::{SetpointSink, stream_setpoints};
 use peppygen::NodeRunner;
+use peppygen::clock::PeppyClock;
 use peppygen::paired_topics::{left_arm, left_gripper, right_arm, right_gripper};
 use peppylib::runtime::CancellationToken;
 use peppylib::{Payload, TopicPublisher};
@@ -26,13 +28,6 @@ use tokio::sync::watch;
 
 use crate::reader::KerSample;
 use crate::robot::{ARMS, LIMBS};
-
-/// Now on this instance's bound clock: the timeline its messages are
-/// stamped and aged on. Errors until the clock delivers its first tick.
-fn clock_now() -> Result<SystemTime, String> {
-    let ns = peppygen::clock::now_ns().map_err(|e| format!("clock not ready: {e}"))?;
-    Ok(UNIX_EPOCH + Duration::from_nanos(ns))
-}
 
 type BuildJointSetpoint = fn(SystemTime, Vec<f64>, Vec<f64>, Vec<f64>) -> peppygen::Result<Payload>;
 type BuildGripperSetpoint = fn(SystemTime, f64, f64) -> peppygen::Result<Payload>;
@@ -80,22 +75,33 @@ pub async fn run(
     let gripper_pubs = PerArm::new([left_gripper_pub, right_gripper_pub]);
 
     let mut tasks = tokio::task::JoinSet::new();
+    let limb_steps = || {
+        PeppyClock::wall()
+            .steps(command_period)
+            .expect("parse_config's period_from_hz refuses a zero period")
+    };
 
     for ((arm, arm_pub), gripper_pub) in PerArm::<(), ARMS>::ids().zip(arm_pubs).zip(gripper_pubs) {
         // Arm: velocities and efforts stay empty; the backbone shapes its own
         // velocity feedforward over the governed stream.
         let build_arm = BUILD_ARM_SETPOINT[arm];
         let sample_rx = rx.clone();
+        let mut steps = limb_steps();
         tasks.spawn(stream_setpoints(
             SetpointPublisher(arm_pub),
-            command_period,
+            async move || steps.next_step().await,
             cancelled(token.clone()),
             LIMBS.arm_name(arm).to_owned(),
             move || {
-                let target = streamable(&sample_rx, stale_timeout, arm)?.joints[arm];
-                Some(clock_now().and_then(|timestamp| {
-                    build_arm(timestamp, target.to_vec(), Vec::new(), Vec::new())
-                        .map_err(|e| e.to_string())
+                let sample = streamable(&sample_rx, stale_timeout, arm)?;
+                Some(sample.captured.and_then(|timestamp| {
+                    build_arm(
+                        timestamp,
+                        sample.joints[arm].to_vec(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .map_err(|e| e.to_string())
                 }))
             },
         ));
@@ -104,15 +110,17 @@ pub async fn run(
         // preference) leaves the follower's ceiling in charge.
         let build_gripper = BUILD_GRIPPER_SETPOINT[arm];
         let sample_rx = rx.clone();
+        let mut steps = limb_steps();
         tasks.spawn(stream_setpoints(
             SetpointPublisher(gripper_pub),
-            command_period,
+            async move || steps.next_step().await,
             cancelled(token.clone()),
             LIMBS.gripper_name(arm).to_owned(),
             move || {
-                let opening = streamable(&sample_rx, stale_timeout, arm)?.gripper_openings[arm];
-                Some(clock_now().and_then(|timestamp| {
-                    build_gripper(timestamp, opening, 0.0).map_err(|e| e.to_string())
+                let sample = streamable(&sample_rx, stale_timeout, arm)?;
+                Some(sample.captured.and_then(|timestamp| {
+                    build_gripper(timestamp, sample.gripper_openings[arm], 0.0)
+                        .map_err(|e| e.to_string())
                 }))
             },
         ));
@@ -127,7 +135,7 @@ pub async fn run(
 }
 
 /// The newest sample if `arm` should stream: present, that arm engaged, and
-/// fresher than the stale timeout. `None` skips the tick, which holds the limb.
+/// fresher than the stale timeout. `None` skips the step, which holds the limb.
 fn streamable(
     rx: &watch::Receiver<Option<KerSample>>,
     stale_timeout: Duration,
@@ -155,10 +163,14 @@ async fn cancelled(token: CancellationToken) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Instant, UNIX_EPOCH};
+
+    use peppygen::fixtures::harness::{Config, Harness};
+    use peppylib::testing::HarnessClock;
 
     use super::*;
     use crate::engage::fixtures::{BOTH_ENGAGED, STALE};
+    use crate::node::fixtures::params;
     use crate::robot::ARM_DOF;
     use crate::robot::fixtures::{LEFT, RIGHT};
 
@@ -169,12 +181,26 @@ mod tests {
     const LEFT_JOINTS: [f64; ARM_DOF] = [0.1; ARM_DOF];
     const RIGHT_JOINTS: [f64; ARM_DOF] = [0.2; ARM_DOF];
 
+    /// The command period of [`params`]' 100 Hz.
+    const COMMAND_PERIOD: Duration = Duration::from_millis(10);
+    /// A stale window longer than the test, so its one sample streams throughout.
+    const NEVER_STALE: Duration = Duration::from_secs(3600);
+    /// When a test sample's frame was received, and the instance's clock's one
+    /// tick after it, at which the clock then stands.
+    const CAPTURED_AT_NS: u64 = 1_000_000_000_000;
+    const STANDING_AT_NS: u64 = CAPTURED_AT_NS + 5_000_000;
+    /// The setpoints read while the instance's clock stands.
+    const SETPOINTS: usize = 5;
+    /// How long the test waits for each setpoint.
+    const SETPOINT_BUDGET: Duration = Duration::from_secs(10);
+
     fn sample(engaged: PerArm<bool, ARMS>, age: Duration) -> KerSample {
         KerSample {
             joints: PerArm::new([LEFT_JOINTS, RIGHT_JOINTS]),
             gripper_openings: PerArm::new([LEFT_OPENING, RIGHT_OPENING]),
             engaged,
             received_at: Instant::now() - age,
+            captured: Ok(UNIX_EPOCH + Duration::from_nanos(CAPTURED_AT_NS)),
         }
     }
 
@@ -232,5 +258,45 @@ mod tests {
         assert_eq!(right.gripper_openings[RIGHT], RIGHT_OPENING);
         assert_eq!(left.joints[LEFT], LEFT_JOINTS);
         assert_eq!(right.joints[RIGHT], RIGHT_JOINTS);
+    }
+
+    // A leader device streams on the machine's clock: while the instance's clock
+    // stands at its first tick, an engaged arm streams on, each setpoint stamped
+    // with the time its frame was received, before that tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engaged_arm_streams_its_captures_while_the_instance_clock_stands_still()
+    -> peppygen::Result<()> {
+        let (_, sample_rx) = watch::channel(Some(sample(BOTH_ENGAGED, Duration::ZERO)));
+        let (harness, mut mocks) = Harness::start_with(
+            Config {
+                parameters: Some(params()),
+                clock: HarnessClock::Consumer,
+                ..Config::default()
+            },
+            move |_parameters, runner| async move {
+                peppygen::clock::init(&runner).await?;
+                let token = runner.cancellation_token().clone();
+                tokio::spawn(run(runner, sample_rx, COMMAND_PERIOD, NEVER_STALE, token));
+                Ok(())
+            },
+        )
+        .await?;
+
+        harness.clock.tick(STANDING_AT_NS).await?;
+        for _ in 0..SETPOINTS {
+            let setpoint = tokio::time::timeout(
+                SETPOINT_BUDGET,
+                mocks.pairings.left_arm.joint_setpoints.next(),
+            )
+            .await
+            .expect("the engaged arm streams while the instance's clock stands still")?
+            .expect("the setpoint subscription is open");
+            assert_eq!(
+                setpoint.timestamp,
+                UNIX_EPOCH + Duration::from_nanos(CAPTURED_AT_NS),
+                "a setpoint is stamped with its frame's capture"
+            );
+        }
+        harness.shutdown().await
     }
 }

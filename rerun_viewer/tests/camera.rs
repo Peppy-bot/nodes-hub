@@ -1,6 +1,8 @@
 //! The camera over the wire: the color and depth frames become images, and the depth
 //! frames points in the robot frame, through the geometry the camera's services give and
-//! the frame each depth frame names, which the robot's tree places at that frame's time.
+//! the frame each depth frame names, which the robot's tree places at that frame's time,
+//! waiting up to lookup_timeout_s of the node's clock, the simulation clock in a
+//! simulation.
 
 mod common;
 
@@ -23,9 +25,10 @@ use peppygen::consumed_topics::transforms::static_transforms::{
 use peppygen::consumed_topics::transforms::transforms::{
     Message as Transforms, MessageTransformsItem as MovingTransform,
 };
-use peppygen::fixtures::harness::Mocks;
+use peppygen::fixtures::harness::{Config, Mocks};
 use peppygen::mock::deps::camera::depth_stream_info;
 use peppygen::mock::deps::geometry::{get_depth_intrinsics, get_depth_to_color_extrinsics};
+use peppylib::testing::HarnessClock;
 use rerun_viewer::config::default_parameters;
 use rerun_viewer::draw::camera::{COLOR_PATH, DEPTH_PATH, POINTS_PATH};
 use rerun_viewer::drawn::Drawn;
@@ -37,6 +40,12 @@ const ALIGN: &str = "depth_to_color";
 /// The links the points need: the camera, its geometry, the robot frame and the robot's
 /// tree.
 const CLOUD_LINKS: [&str; 4] = ["camera", "geometry", "sensor_mounts", "transforms"];
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+/// How long (s) a depth frame waits for its place on the node's clock in the test of the
+/// simulation clock: past every wait of the test on the machine's clock.
+const SIMULATED_LOOKUP_TIMEOUT_S: u32 = 600;
 
 /// A 4 by 3 depth stream in the frame `CAMERA_FRAME` with a focal length of 2 pixels and
 /// its principal point at (1.5, 1), half a meter a count, on the color frame; sensor_mounts
@@ -359,6 +368,48 @@ async fn a_depth_frame_in_a_frame_the_tree_does_not_hold_draws_no_points_and_log
     )
     .await?;
     logged(&["unknown_frame", WRIST_FRAME]).await?;
+    assert!(canvas.at(POINTS_PATH).is_empty());
+    harness.shutdown().await.map_err(|e| e.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_depth_frames_wait_for_its_place_ends_once_the_simulation_clock_passes_lookup_timeout_s()
+-> Result<(), String> {
+    const HAND_FRAME: &str = "hand_color_optical_frame";
+    let mut parameters = default_parameters();
+    parameters.lookup_timeout_s = f64::from(SIMULATED_LOOKUP_TIMEOUT_S);
+    let config = Config {
+        clock: HarnessClock::Consumer,
+        ..bound(&CLOUD_LINKS, parameters)
+    };
+    let (harness, mocks, canvas) = start(config).await?;
+    let mut now_s = 20;
+    harness
+        .clock
+        .tick(now_s * NANOS_PER_SECOND)
+        .await
+        .map_err(|e| e.to_string())?;
+    script_the_camera_in(&mocks, &canvas, HAND_FRAME).await?;
+    // The tree holds the chest camera's frame alone.
+    publish_fixed(&mocks, &[(ROBOT_FRAME, CAMERA_FRAME, [1.0, 0.0, 0.0])]).await?;
+    let camera = mocks.deps.camera.as_ref().expect("the camera is linked");
+    publish_once_subscribed(
+        camera.depth_stream.wait_for_subscriber(TIMEOUT),
+        camera.depth_stream.publish(&depth_frame_in(HAND_FRAME, 20)),
+    )
+    .await?;
+    // Each tick runs the simulation clock past the bound of a wait that began before it.
+    let failed = logged(&["unknown_frame", HAND_FRAME]);
+    tokio::pin!(failed);
+    loop {
+        now_s += u64::from(SIMULATED_LOOKUP_TIMEOUT_S);
+        tokio::select! {
+            failed = &mut failed => break failed?,
+            ticked = harness.clock.tick(now_s * NANOS_PER_SECOND) => {
+                ticked.map_err(|e| e.to_string())?;
+            }
+        }
+    }
     assert!(canvas.at(POINTS_PATH).is_empty());
     harness.shutdown().await.map_err(|e| e.to_string())
 }

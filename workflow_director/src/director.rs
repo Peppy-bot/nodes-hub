@@ -497,17 +497,18 @@ impl Director {
                 .end_released(run, 0, refuse(message), &taken, phase)
                 .await;
         }
-        let run_clock = match &self.clock {
-            ClockSource::Simulation {
-                clock: simulation,
-                domain,
-            } if reads_the_clock(domain, &plan, &snapshot.fleet) => {
-                if let Err(message) = clock::first_tick(simulation).await {
+        let ClockSource {
+            clock: node_clock,
+            domain,
+        } = &self.clock;
+        let run_clock = match domain {
+            Some(domain) if reads_the_clock(domain, &plan, &snapshot.fleet) => {
+                if let Err(message) = clock::first_tick(node_clock).await {
                     return self
                         .end_released(run, 0, refuse(message), &taken, phase)
                         .await;
                 }
-                simulation.clone()
+                node_clock.clone()
             }
             _ => NodeClock::wall(),
         };
