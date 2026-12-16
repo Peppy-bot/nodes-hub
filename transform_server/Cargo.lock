@@ -529,7 +529,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#b911b0fdd1586972671c2671fe2b85c33726b7d3"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#96af4c1b5b29977c5fd6afb156e8f6b10484b42e"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -1042,7 +1042,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#b911b0fdd1586972671c2671fe2b85c33726b7d3"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#96af4c1b5b29977c5fd6afb156e8f6b10484b42e"
 dependencies = [
  "thiserror 2.0.21",
 ]
