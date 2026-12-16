@@ -359,7 +359,7 @@ def _refuse_empty(field: str, value: str | None, absent: str) -> None:
     what leaving it out gives: `absent`."""
 
     if value == "":
-        raise _rejected(f"{field} must not be empty: leave it out {absent}")
+        raise _rejected(f"{field} is empty: leave it out {absent}")
 
 
 def _refuse_malformed_name(kind: str, text: str) -> None:

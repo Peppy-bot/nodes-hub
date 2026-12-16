@@ -258,7 +258,7 @@ def test_a_catalogue_filter_sent_empty_is_refused_naming_it(provider, field):
 
     refused = _refused(provider, lambda: provider.io._handle_get_assets(_assets_request(**{field: ""})), "rejected")
 
-    assert refused == f"{field} must not be empty: leave it out for no filter"
+    assert refused == f"{field} is empty: leave it out for no filter"
 
 
 def _asset_request(asset_id):
@@ -394,7 +394,7 @@ def test_an_inventory_filter_sent_empty_is_refused_naming_it(provider, field):
         provider, lambda: provider.io._handle_get_objects_list(_objects_request(**{field: ""})), "rejected"
     )
 
-    assert refused == f"{field} must not be empty: leave it out for no filter"
+    assert refused == f"{field} is empty: leave it out for no filter"
 
 
 def test_the_inventory_is_unavailable_with_the_captures_reason_until_a_capture(provider):
@@ -908,8 +908,8 @@ def test_a_spawn_with_only_a_feeder_is_named_after_its_asset(provider):
 
 
 @pytest.mark.parametrize(("field", "refusal"), [
-    ("name", "name must not be empty: leave it out and the simulation names the object from its asset"),
-    ("feeder", "feeder must not be empty: leave it out for a spawn of the setup"),
+    ("name", "name is empty: leave it out and the simulation names the object from its asset"),
+    ("feeder", "feeder is empty: leave it out for a spawn of the setup"),
 ])
 def test_a_spawn_sending_its_name_or_its_feeder_empty_is_refused_and_mints_nothing(provider, field, refusal):
     provider.io.set_assets(_CATALOGUE)
@@ -1491,9 +1491,9 @@ def _refusal(decision):
     ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "feeder": "Hopper-1"}),
      ("rejected", "feeder 'Hopper-1' is not a name: lowercase letters, digits and _")),
     ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "name": ""}),
-     ("rejected", "name must not be empty: leave it out and the simulation names the object from its asset")),
+     ("rejected", "name is empty: leave it out and the simulation names the object from its asset")),
     ("spawn_object", SimpleNamespace(**{**vars(_SPAWN.request), "feeder": ""}),
-     ("rejected", "feeder must not be empty: leave it out for a spawn of the setup")),
+     ("rejected", "feeder is empty: leave it out for a spawn of the setup")),
     ("move_robot", SimpleNamespace(robot="ghost", target=_target([0.0, 0.0, 0.0])),
      ("resource_unavailable", "no robot stands as 'ghost' in this simulation, which stands alpha")),
 ])
