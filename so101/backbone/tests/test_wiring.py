@@ -2920,6 +2920,68 @@ async def test_no_setpoint_goes_out_at_a_restart_until_time_passes():
             )
 
 
+@pytest.mark.parametrize(
+    ("goes_back_in", "sends"),
+    [("tick", []), ("delivered send", ["gripper"]), ("failed send", ["gripper"])],
+)
+async def test_a_step_the_clock_goes_back_in_sends_no_more_and_completes_no_move(
+    monkeypatch, goes_back_in, sends
+):
+    # The gripper's move completes on the delivery of the step's setpoint, and
+    # the arm follows a leader. The simulation restarts in the gripper's tick,
+    # or while the gripper's setpoint is on its way, delivered or failed since.
+    clock = RestartingClock()
+    coordinator, layer = make_layer(clock=clock)
+    coordinator.measured_joints.set(MEASURED)
+    coordinator.leader_joints.set(LED)
+    coordinator.measured_gripper.set(0.5)
+    assert coordinator.try_claim_gripper()
+    move = coordinator.adopt_gripper_plan(0.5, settle_timeout_s=0.0, chase_base=0.5)
+    gripper_tick = coordinator.gripper_tick
+    sent = []
+    restarted = asyncio.Event()
+
+    def ticking(now):
+        command = gripper_tick(now)
+        if goes_back_in == "tick":
+            clock.restart()
+        return command
+
+    async def send_gripper(_message):
+        sent.append("gripper")
+        await restarted.wait()
+        if goes_back_in == "failed send":
+            raise RuntimeError("the send failed")
+
+    async def send_arm(_message):
+        sent.append("arm")
+
+    def declaring(send):
+        async def declare_publisher(_node_runner):
+            return SimpleNamespace(publish=send)
+
+        return declare_publisher
+
+    monkeypatch.setattr(coordinator, "gripper_tick", ticking)
+    for topic, send in (
+        (backbone.follower_gripper_setpoints, send_gripper),
+        (backbone.follower_joint_setpoints, send_arm),
+    ):
+        monkeypatch.setattr(topic, "declare_publisher", declaring(send))
+    running = SimpleNamespace(cancelled=lambda: asyncio.Event().wait())
+    loop = asyncio.create_task(
+        backbone._run_control(None, clock, coordinator, layer, 0.01, running)
+    )
+    await clock.advance(0.01)
+    if goes_back_in != "tick":
+        clock.restart()
+    restarted.set()
+    await clock.advance(0.0)
+    assert sent == sends
+    assert move.done.is_set() and move.failed == CLOCK_WENT_BACK
+    loop.cancel()
+
+
 async def test_a_stop_handed_as_the_clock_steps_back_ends_the_move_as_a_stop():
     clock = RestartingClock()
     coordinator, layer = make_layer(clock=clock)

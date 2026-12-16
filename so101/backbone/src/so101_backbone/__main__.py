@@ -119,7 +119,6 @@ async def _steps_taking_stops(
     it has run, so a body that runs past the next step's time gets that step
     late."""
     steps = clock.steps(period_s)
-    steps_back = clock.steps_back()
     next_step = None
     tick = asyncio.ensure_future(clock.next_tick())
     stop = asyncio.ensure_future(layer.stops_handed())
@@ -139,9 +138,7 @@ async def _steps_taking_stops(
                 stop = asyncio.ensure_future(layer.stops_handed())
             if tick.done():
                 tick = asyncio.ensure_future(clock.next_tick())
-            went_back = clock.steps_back()
-            if went_back != steps_back:
-                steps_back = went_back
+            if coordinator.clock_went_back():
                 runtime.log(f"every move in flight ends: {CLOCK_WENT_BACK.message}")
                 coordinator.start_over()
             if next_step.done():
@@ -182,15 +179,22 @@ async def _run_control(
         plan lifecycle: a goal completes only when its final sample is
         delivered, and an undelivered mid-plan sample fails the plan it came
         from. The command travels through rather than being captured, so an
-        abort landing during the publish cannot change what gets reported."""
+        abort landing during the publish cannot change what gets reported.
+        Once the clock went back the step is of the run before: its setpoint
+        stays unsent, the fate of one on its way stays unreported, and the
+        start over ends the plan it came from."""
+        if coordinator.clock_went_back():
+            return
         try:
             await publisher.publish(build(command))
         except Exception as e:
             failing.trip(f"{label} publish failing: {e!r}")
-            report(False, None)
-            return
-        failing.clear()
-        report(True, command)
+            fate = (False, None)
+        else:
+            failing.clear()
+            fate = (True, command)
+        if not coordinator.clock_went_back():
+            report(*fate)
 
     async with contextlib.aclosing(
         _steps_taking_stops(clock, period_s, coordinator, layer, token)

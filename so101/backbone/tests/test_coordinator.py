@@ -755,6 +755,29 @@ def test_a_clock_that_went_back_fails_every_move_and_holds_the_arm_where_it_stan
     assert c.gripper_tick(PERIOD_S) is None
 
 
+def test_a_clock_that_went_back_fails_a_move_whose_last_command_has_no_reported_fate(
+    fake_kinematics,
+):
+    clock = RestartingClock()
+    c = make_coordinator(fake_kinematics, clock=clock)
+    c.measured_joints.set(MEASURED)
+    c.measured_gripper.set(0.5)
+    assert c.try_claim_arm() and c.try_claim_gripper()
+    arm_plan = c.adopt_arm_plan(plan(MEASURED, FAR_TARGET, 1.0, (100.0,) * 5), ANYWHERE, NO_CONTACT_CHECK_M)
+    gripper_plan = c.adopt_gripper_plan(0.5, settle_timeout_s=0.0, chase_base=0.5)
+    c.arm_published(True, c.arm_tick(0.0))
+    assert c.arm_tick(1.0) == FAR_TARGET
+    assert c.gripper_tick(1.0) == 0.5
+
+    clock.restart()
+    assert c.clock_went_back()
+    c.start_over()
+
+    assert not c.clock_went_back()
+    for failed in (arm_plan, gripper_plan):
+        assert failed.done.is_set() and failed.failed == CLOCK_WENT_BACK
+
+
 def test_a_clock_that_went_back_owes_no_hold_for_a_plan_that_had_not_started(fake_kinematics):
     c = make_coordinator(fake_kinematics)
     c.measured_joints.set(MEASURED)

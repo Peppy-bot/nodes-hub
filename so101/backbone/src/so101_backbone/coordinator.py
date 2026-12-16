@@ -436,6 +436,9 @@ class Coordinator:
         # The clock every behavior is timed on: the arrival of each input and
         # where a trajectory stands when it is cut.
         self._clock = clock
+        # How many times the clock had gone back when the limbs last started
+        # over.
+        self._steps_back = clock.steps_back()
         self.leader_joints = _LatestValue(clock)
         self.leader_pose = _LatestValue(clock)
         self.leader_gripper = _LatestValue(clock)
@@ -642,20 +645,26 @@ class Coordinator:
             stopped.append(ARM.gripper.name)
         return sorted(stopped)
 
+    def clock_went_back(self) -> bool:
+        """Whether the clock went back since the limbs last started over."""
+        return self._clock.steps_back() != self._steps_back
+
     def start_over(self) -> None:
         """The clock went back. Every goal in flight fails with
-        CLOCK_WENT_BACK, the unstarted arm goal among them, and each limb
-        forgets where it was commanded, so a leader's stream starts from the
-        state the follower reports since. An arm whose plan had started is
-        owed a hold where it stands then."""
-        arm_plan = self._arm.plan
+        CLOCK_WENT_BACK, among them the unstarted arm goal and a plan whose
+        last command has no reported fate, and each limb forgets where it was
+        commanded, so a leader's stream starts from the state the follower
+        reports since. An arm whose plan had started is owed a hold where it
+        stands then."""
+        self._steps_back = self._clock.steps_back()
+        arm_plan = self._arm.plan or self._arm.completing
         if arm_plan is not None:
             self._fail_arm_plan(arm_plan, CLOCK_WENT_BACK)
             self._arm.owes_hold = arm_plan.started_monotonic is not None
         if self._unstarted_arm_goal is not None:
             self._unstarted_arm_goal.failed = CLOCK_WENT_BACK
             self._unstarted_arm_goal = None
-        gripper_plan = self._gripper.plan
+        gripper_plan = self._gripper.plan or self._gripper.completing
         if gripper_plan is not None:
             self._fail_gripper_plan(gripper_plan, CLOCK_WENT_BACK)
         self._arm.held = None
