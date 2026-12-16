@@ -12,7 +12,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use camera_core::controls::{AutoManualControl, AutoManualSetting, VALUE_UNAVAILABLE, set_level};
+use camera_core::controls::{
+    AutoManualControl, AutoManualSetting, ControlDevice, VALUE_UNAVAILABLE, set_level,
+};
 use camera_core::encoding::{ColorEncoding, DEPTH_ENCODING};
 use camera_core::geometry::Z_DEPTH_MODEL;
 use camera_core::pinhole::Intrinsics;
@@ -618,6 +620,18 @@ const WHITE_BALANCE: AutoManualControl<u32> = AutoManualControl {
     setpoint_follows_auto: true,
 };
 
+/// Writes the white balance a request asks for to `device` and answers the
+/// temperature the device holds after the write, or -1 when it gives none.
+fn color_white_balance(
+    device: &mut impl ControlDevice<Control = u32>,
+    req: set_color_white_balance::Request,
+) -> std::result::Result<set_color_white_balance::Response, set_color_white_balance::Failure> {
+    AutoManualSetting::of_request(&req.data.mode, req.data.temperature, "temperature")
+        .and_then(|setting| WHITE_BALANCE.set(device, setting))
+        .map(set_color_white_balance::Response::new)
+        .map_err(|failure| camera_core::control_failure!(set_color_white_balance, failure))
+}
+
 fn spawn_set_color_white_balance(runner: Arc<NodeRunner>, camera: Camera) {
     tokio::spawn(async move {
         serving::serve(
@@ -625,18 +639,7 @@ fn spawn_set_color_white_balance(runner: Arc<NodeRunner>, camera: Camera) {
             runner.cancellation_token().cancelled(),
             || {
                 set_color_white_balance::handle_requests(&runner, |req| {
-                    AutoManualSetting::of_request(
-                        &req.data.mode,
-                        req.data.temperature,
-                        "temperature",
-                    )
-                    .and_then(|setting| {
-                        WHITE_BALANCE.set(&mut *lock_ignoring_poison(&camera), setting)
-                    })
-                    .map(set_color_white_balance::Response::new)
-                    .map_err(|failure| {
-                        camera_core::control_failure!(set_color_white_balance, failure)
-                    })
+                    color_white_balance(&mut *lock_ignoring_poison(&camera), req)
                 })
             },
         )
@@ -821,19 +824,34 @@ mod tests {
         assert!(unknown.message.contains("\"dim\""), "{}", unknown.message);
     }
 
+    fn white_balance_request(
+        mode: &str,
+        temperature: Option<i32>,
+    ) -> set_color_white_balance::Request {
+        set_color_white_balance::Request {
+            instance_id: "caller".to_string(),
+            core_node: "core".to_string(),
+            data: set_color_white_balance::RequestData {
+                mode: mode.to_string(),
+                temperature,
+            },
+        }
+    }
+
     #[test]
     fn auto_white_balance_answers_the_temperature_it_runs_at() {
         let mut device = FakeDevice::rounding_to(10).holding(CID_WHITE_BALANCE_TEMPERATURE, 5200);
-        let answer = WHITE_BALANCE.set(&mut device, AutoManualSetting::Auto);
-        assert_eq!(answer, Ok(5200));
+        let answer = color_white_balance(&mut device, white_balance_request("auto", None)).unwrap();
+        assert_eq!(answer.current_temperature, 5200);
         assert_eq!(device.writes(), [(CID_AUTO_WHITE_BALANCE, 1)]);
     }
 
     #[test]
     fn manual_white_balance_answers_the_temperature_the_driver_kept() {
         let mut device = FakeDevice::rounding_to(100);
-        let answer = WHITE_BALANCE.set(&mut device, AutoManualSetting::Manual(4630));
-        assert_eq!(answer, Ok(4600));
+        let answer =
+            color_white_balance(&mut device, white_balance_request("manual", Some(4630))).unwrap();
+        assert_eq!(answer.current_temperature, 4600);
         assert_eq!(
             device.writes(),
             [
@@ -841,6 +859,26 @@ mod tests {
                 (CID_WHITE_BALANCE_TEMPERATURE, 4630)
             ]
         );
+    }
+
+    #[test]
+    fn a_white_balance_mode_with_the_wrong_temperature_is_rejected_before_any_write() {
+        for (mode, temperature, message) in [
+            (
+                "auto",
+                Some(0),
+                "auto mode takes no `temperature`: leave it out",
+            ),
+            ("manual", None, "manual mode requires `temperature`"),
+        ] {
+            let mut device = FakeDevice::rounding_to(1);
+            let refused =
+                color_white_balance(&mut device, white_balance_request(mode, temperature))
+                    .unwrap_err();
+            assert_eq!(refused.kind, set_color_white_balance::FailureKind::Rejected);
+            assert_eq!(refused.message, message);
+            assert!(device.writes().is_empty());
+        }
     }
 
     #[test]

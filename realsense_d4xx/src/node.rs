@@ -21,7 +21,7 @@ use peppylib::runtime::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
 
-use camera_core::controls::AutoManualSetting;
+use camera_core::controls::{AutoManualSetting, ControlFailure};
 use camera_core::encoding::DEPTH_ENCODING;
 use camera_core::geometry::Z_DEPTH_MODEL;
 use camera_core::pinhole::Intrinsics;
@@ -538,11 +538,10 @@ spawn_geometry_service!(
 
 /// One service that writes a device option in an auto or a manual mode,
 /// with `$set` of the pipeline handle, and answers the value the device
-/// holds after the write, or -1 when it gives none. A mode other than "auto"
-/// and "manual", a setpoint `$value` in auto mode and none in manual mode
-/// give an error reply with `rejected`.
+/// holds after the write, or -1 when it gives none. A request that
+/// `$setting` refuses gets an error reply with `rejected`.
 macro_rules! spawn_mode_control_service {
-    ($fn_name:ident, $service:ident, $set:ident, $value:ident) => {
+    ($fn_name:ident, $service:ident, $set:ident, $setting:expr) => {
         fn $fn_name(runner: Arc<NodeRunner>, handle: Arc<PipelineHandle>) {
             tokio::spawn(async move {
                 serving::serve(
@@ -550,14 +549,10 @@ macro_rules! spawn_mode_control_service {
                     runner.cancellation_token().cancelled(),
                     || {
                         $service::handle_requests(&runner, |req| {
-                            AutoManualSetting::of_request(
-                                &req.data.mode,
-                                req.data.$value,
-                                stringify!($value),
-                            )
-                            .and_then(|setting| handle.$set(setting))
-                            .map($service::Response::new)
-                            .map_err(|failure| camera_core::control_failure!($service, failure))
+                            $setting(&req.data)
+                                .and_then(|setting| handle.$set(setting))
+                                .map($service::Response::new)
+                                .map_err(|failure| camera_core::control_failure!($service, failure))
                         })
                     },
                 )
@@ -567,17 +562,29 @@ macro_rules! spawn_mode_control_service {
     };
 }
 
+fn exposure_setting(
+    data: &set_color_exposure::RequestData,
+) -> std::result::Result<AutoManualSetting, ControlFailure> {
+    AutoManualSetting::of_request(&data.mode, data.value, "value")
+}
+
+fn white_balance_setting(
+    data: &set_color_white_balance::RequestData,
+) -> std::result::Result<AutoManualSetting, ControlFailure> {
+    AutoManualSetting::of_request(&data.mode, data.temperature, "temperature")
+}
+
 spawn_mode_control_service!(
     spawn_set_color_exposure,
     set_color_exposure,
     set_color_exposure,
-    value
+    exposure_setting
 );
 spawn_mode_control_service!(
     spawn_set_color_white_balance,
     set_color_white_balance,
     set_color_white_balance,
-    temperature
+    white_balance_setting
 );
 
 /// One service that writes a single device option, with `$set` of the
@@ -670,6 +677,51 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("depth_fps must be in 1..=255 (got 256)")
+        );
+    }
+
+    #[test]
+    fn manual_mode_requires_the_setpoint_and_auto_mode_takes_none() {
+        let exposure = |mode: &str, value| {
+            exposure_setting(&set_color_exposure::RequestData {
+                mode: mode.to_owned(),
+                value,
+            })
+        };
+        let white_balance = |mode: &str, temperature| {
+            white_balance_setting(&set_color_white_balance::RequestData {
+                mode: mode.to_owned(),
+                temperature,
+            })
+        };
+        let refused = |message: &str| Err(ControlFailure::rejected(message));
+
+        assert_eq!(exposure("auto", None), Ok(AutoManualSetting::Auto));
+        assert_eq!(
+            exposure("manual", Some(120)),
+            Ok(AutoManualSetting::Manual(120))
+        );
+        assert_eq!(
+            exposure("auto", Some(0)),
+            refused("auto mode takes no `value`: leave it out")
+        );
+        assert_eq!(
+            exposure("manual", None),
+            refused("manual mode requires `value`")
+        );
+
+        assert_eq!(white_balance("auto", None), Ok(AutoManualSetting::Auto));
+        assert_eq!(
+            white_balance("manual", Some(4600)),
+            Ok(AutoManualSetting::Manual(4600))
+        );
+        assert_eq!(
+            white_balance("auto", Some(0)),
+            refused("auto mode takes no `temperature`: leave it out")
+        );
+        assert_eq!(
+            white_balance("manual", None),
+            refused("manual mode requires `temperature`")
         );
     }
 
