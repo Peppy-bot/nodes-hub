@@ -1126,18 +1126,18 @@ async fn arm_joint_move(
     target: [f64; 7],
     duration_s: f64,
 ) -> peppygen::Result<move_arm_joints::ResultOutcome> {
-    arm_joint_move_within(harness, arm_name, target, duration_s, NO_CONTACT_CHECK_M).await
+    arm_joint_move_within(harness, arm_name, target, duration_s, None).await
 }
 
 /// Send one `move_arm_joints` goal for `arm_name` to `target` over
-/// `duration_s` with the contact gap `contact_gap_m`, assert that the node
-/// accepts it, and wait for how it ends.
+/// `duration_s` with the contact gap `contact_gap_m`, if any, assert that the
+/// node accepts it, and wait for how it ends.
 async fn arm_joint_move_within(
     harness: &Harness,
     arm_name: &str,
     target: [f64; 7],
     duration_s: f64,
-    contact_gap_m: f64,
+    contact_gap_m: Option<f64>,
 ) -> peppygen::Result<move_arm_joints::ResultOutcome> {
     let goal = move_arm_joints::send_goal(
         harness,
@@ -1163,9 +1163,9 @@ const SETTLE_TOLERANCE_RAD: f64 = 0.05;
 const SETTLE_POSITION_TOLERANCE_M: f64 = 0.005;
 const SETTLE_ORIENTATION_TOLERANCE_RAD: f64 = 0.05;
 const SETTLE_TIMEOUT_S: f64 = 0.5;
-/// The contact gap of a goal with no contact check: the move ends by its
-/// settle alone.
-const NO_CONTACT_CHECK_M: f64 = 0.0;
+/// The refusal of a contact gap of the placeholder 0.
+const CONTACT_GAP_REFUSAL: &str =
+    "`contact_gap_m` must be above 0, got 0: leave it out for no contact check";
 
 /// The seconds a settle timeout's message names after the planned end. The
 /// node formats the time it measured, so a stalled test host reads higher
@@ -1187,22 +1187,22 @@ fn seconds_after_planned_end(message: &str) -> f64 {
 const GRIPPER_SETTLE_TIMEOUT_S: f64 = 2.0;
 
 /// Send one `move_gripper` goal for the left gripper to `opening` under
-/// `max_effort`, and wait for the result it completes with.
+/// `max_effort`, if any, and wait for the result it completes with.
 async fn complete_left_gripper_move(
     harness: &Harness,
     opening: f64,
-    max_effort: f64,
+    max_effort: Option<f64>,
 ) -> peppygen::Result<move_gripper::ResultData> {
     complete_left_gripper_move_within(harness, opening, max_effort, GRIPPER_SETTLE_TIMEOUT_S).await
 }
 
 /// Send one `move_gripper` goal for the left gripper to `opening` under
-/// `max_effort` with `settle_timeout_s`, and wait for the result it
+/// `max_effort`, if any, with `settle_timeout_s`, and wait for the result it
 /// completes with.
 async fn complete_left_gripper_move_within(
     harness: &Harness,
     opening: f64,
-    max_effort: f64,
+    max_effort: Option<f64>,
     settle_timeout_s: f64,
 ) -> peppygen::Result<move_gripper::ResultData> {
     complete_gripper_move_within(
@@ -1216,13 +1216,13 @@ async fn complete_left_gripper_move_within(
 }
 
 /// Send one `move_gripper` goal for `gripper_name` to `opening` under
-/// `max_effort` with `settle_timeout_s`, and wait for the result it
+/// `max_effort`, if any, with `settle_timeout_s`, and wait for the result it
 /// completes with.
 async fn complete_gripper_move_within(
     harness: &Harness,
     gripper_name: &str,
     opening: f64,
-    max_effort: f64,
+    max_effort: Option<f64>,
     settle_timeout_s: f64,
 ) -> peppygen::Result<move_gripper::ResultData> {
     let goal = move_gripper::send_goal(
@@ -1345,7 +1345,7 @@ async fn a_goal_on_a_limb_with_no_fresh_follower_state_is_refused_at_admission()
             duration_s: 1.0,
             settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
             settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -1534,7 +1534,7 @@ async fn a_pose_move_that_cannot_settle_fails_and_a_cancelled_one_reports_the_me
         settle_position_tolerance_m: SETTLE_POSITION_TOLERANCE_M,
         settle_orientation_tolerance_rad: SETTLE_ORIENTATION_TOLERANCE_RAD,
         settle_timeout_s: SETTLE_TIMEOUT_S,
-        contact_gap_m: NO_CONTACT_CHECK_M,
+        contact_gap_m: None,
     };
     let goal = move_arm::send_goal(
         &harness,
@@ -1790,7 +1790,7 @@ async fn move_gripper_answers_with_the_opening_the_lagging_jaws_stopped_at() -> 
     // Close from half open: the commanded ramp covers the 0.4 travel in about
     // 70 ms, the lagging jaws need 40 state periods and then stand still.
     let target = 0.1;
-    let data = complete_left_gripper_move(&harness, target, 0.0).await?;
+    let data = complete_left_gripper_move(&harness, target, None).await?;
     assert!(data.settled, "the jaws stood still on the target: {data:?}");
     assert_eq!(
         data.final_opening, target,
@@ -1812,7 +1812,7 @@ async fn a_gripper_move_whose_jaws_are_not_still_by_its_timeout_completes_unsett
     let (harness, _) = start_with_left_followers(0.0).await?;
 
     let target = 0.1;
-    let data = complete_left_gripper_move_within(&harness, target, 0.0, 0.0).await?;
+    let data = complete_left_gripper_move_within(&harness, target, None, 0.0).await?;
     assert!(!data.settled, "the jaws cannot have stood still: {data:?}");
     assert!(
         (target..=0.5).contains(&data.final_opening),
@@ -1838,7 +1838,8 @@ async fn a_gripper_held_by_an_object_keeps_its_closing_command_after_the_move()
         opening: 0.0,
         max_effort: 1.5,
     };
-    let data = complete_left_gripper_move(&harness, squeeze.opening, squeeze.max_effort).await?;
+    let data =
+        complete_left_gripper_move(&harness, squeeze.opening, Some(squeeze.max_effort)).await?;
     assert!(data.settled, "the held jaws stood still: {data:?}");
     assert_eq!(data.final_opening, 0.3);
     let during = gripper.received_since(0);
@@ -2093,7 +2094,7 @@ async fn goals_for_unknown_limb_names_are_refused() -> peppygen::Result<()> {
             duration_s: 1.0,
             settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
             settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -2113,7 +2114,7 @@ async fn goals_for_unknown_limb_names_are_refused() -> peppygen::Result<()> {
         &move_gripper::GoalRequestData {
             gripper_name: "left_arm".to_string(),
             opening: 0.5,
-            max_effort: 0.0,
+            max_effort: None,
             settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
@@ -2148,7 +2149,7 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
     let idle = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "nothing to stop".to_string(),
+            reason: Some("nothing to stop".to_string()),
         },
         DEADLINE,
     )
@@ -2168,7 +2169,7 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
             duration_s: 30.0,
             settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
             settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -2180,7 +2181,7 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
         &move_gripper::GoalRequestData {
             gripper_name: "left_gripper".to_string(),
             opening: 0.1,
-            max_effort: 0.0,
+            max_effort: None,
             settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
@@ -2204,7 +2205,7 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -2238,6 +2239,60 @@ async fn a_stop_ends_every_move_in_flight_and_a_later_goal_runs() -> peppygen::R
     harness.shutdown().await
 }
 
+/// A stop request that gives no reason, and one whose reason is empty, both
+/// run: each ends the arm move in flight with the reason `stopped`, and each
+/// is announced on `stops` with an empty reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_with_no_reason_or_an_empty_one_runs_and_is_announced_with_an_empty_reason()
+-> peppygen::Result<()> {
+    use peppygen::fixtures::exposed_services::robot_stop::stop;
+
+    let (mut harness, LeftFollowers { arm, .. }) = start_with_left_followers(0.0).await?;
+    for reason in [None, Some(String::new())] {
+        let mut moving = arm.clone();
+        let stood = *moving.borrow();
+        let arm_goal = move_arm_joints::send_goal(
+            &harness,
+            &move_arm_joints::GoalRequestData {
+                arm_name: "left_arm".to_string(),
+                joint_positions: [0.0, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0],
+                duration_s: 30.0,
+                settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
+                settle_timeout_s: SETTLE_TIMEOUT_S,
+                contact_gap_m: None,
+            },
+            peppygen::DEFAULT_FEEDBACK_BOUND,
+            DEADLINE,
+        )
+        .await?;
+        assert!(arm_goal.accepted, "goal refused: {:?}", arm_goal.refusal);
+        tokio::time::timeout(
+            DEADLINE,
+            moving.wait_for(|q| distance_between(q, &stood) > 0.01),
+        )
+        .await
+        .expect("the arm never started moving")
+        .expect("follower watch open");
+        let answer = stop::poll(
+            &harness,
+            &stop::RequestData {
+                reason: reason.clone(),
+            },
+            DEADLINE,
+        )
+        .await?;
+        assert_eq!(answer.stopped, ["left_arm"], "reason {reason:?}");
+        assert_announced(&mut harness, "").await?;
+        match arm_goal.get_result(DEADLINE).await?.outcome {
+            move_arm_joints::ResultOutcome::Cancelled { reason: cancel, .. } => {
+                assert_eq!(cancel, "stopped", "reason {reason:?}");
+            }
+            other => panic!("the stopped arm move did not end cancelled: {other:?}"),
+        }
+    }
+    harness.shutdown().await
+}
+
 /// The next announcement on robot_stop's `stops`: the stop of `reason`,
 /// sent by the instance of the harness.
 async fn assert_announced(harness: &mut Harness, reason: &str) -> peppygen::Result<()> {
@@ -2266,7 +2321,7 @@ async fn a_stop_leaves_a_settled_gripper_closed() -> peppygen::Result<()> {
 
     let (harness, LeftFollowers { gripper, .. }) = start_with_left_followers(0.0).await?;
 
-    let data = complete_left_gripper_move(&harness, 0.1, 0.0).await?;
+    let data = complete_left_gripper_move(&harness, 0.1, None).await?;
     assert!(data.settled, "{data:?}");
     assert_eq!(*gripper.jaws.borrow(), 0.1);
 
@@ -2274,7 +2329,7 @@ async fn a_stop_leaves_a_settled_gripper_closed() -> peppygen::Result<()> {
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -2375,7 +2430,7 @@ async fn send_left_arm_move(
             duration_s,
             settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
             settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -2516,7 +2571,7 @@ async fn every_move_and_the_plan_check_are_refused_halted_while_the_stack_is_hal
             settle_position_tolerance_m: SETTLE_POSITION_TOLERANCE_M,
             settle_orientation_tolerance_rad: SETTLE_ORIENTATION_TOLERANCE_RAD,
             settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -2542,7 +2597,7 @@ async fn every_move_and_the_plan_check_are_refused_halted_while_the_stack_is_hal
         &move_gripper::GoalRequestData {
             gripper_name: "left_gripper".to_string(),
             opening: 0.1,
-            max_effort: 0.0,
+            max_effort: None,
             settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
@@ -2789,7 +2844,7 @@ async fn a_lost_follow_holds_the_robot_until_the_listing_of_the_next_follow() ->
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gripper_keeps_its_commanded_opening_through_a_halt() -> peppygen::Result<()> {
     let (harness, rig) = start_left_rig(0.3).await?;
-    complete_left_gripper_move(&harness, 0.1, 0.0).await?;
+    complete_left_gripper_move(&harness, 0.1, None).await?;
     assert_eq!(*rig.gripper.jaws.borrow(), 0.3, "an object stops the jaws");
 
     let before = rig.gripper.received_count();
@@ -2995,7 +3050,7 @@ async fn a_stopped_posture_reports_where_the_arms_stopped() -> peppygen::Result<
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -3091,7 +3146,7 @@ async fn move_to_ready_sends_the_grippers_no_command() -> peppygen::Result<()> {
         start_with_every_follower(params(), MODEL, LAGGING_GRIPPER_STEP, 0.0).await?;
     let gripper = &followers.left_gripper;
 
-    let data = complete_left_gripper_move(&harness, 0.2, 0.0).await?;
+    let data = complete_left_gripper_move(&harness, 0.2, None).await?;
     assert!(data.settled, "{data:?}");
     assert_eq!(*gripper.jaws.borrow(), 0.2);
     let after_move = gripper.received_count();
@@ -3124,7 +3179,7 @@ async fn home_closes_fully_open_grippers(model: &str) -> peppygen::Result<()> {
             &harness,
             gripper_name,
             1.0,
-            0.0,
+            None,
             GRIPPER_SETTLE_TIMEOUT_S,
         )
         .await?;
@@ -3183,7 +3238,7 @@ async fn home_closes_on_an_item(model: &str) -> peppygen::Result<()> {
         &harness,
         "left_gripper",
         0.0,
-        GRASP_EFFORT,
+        Some(GRASP_EFFORT),
         GRIPPER_SETTLE_TIMEOUT_S,
     )
     .await?;
@@ -3243,7 +3298,7 @@ async fn move_to_home_parks_the_arms_of_a_robot_whose_gripper_stopped_reporting(
             &move_gripper::GoalRequestData {
                 gripper_name: "right_gripper".to_string(),
                 opening: 0.5,
-                max_effort: 0.0,
+                max_effort: None,
                 settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
             },
             peppygen::DEFAULT_FEEDBACK_BOUND,
@@ -3317,7 +3372,7 @@ async fn a_stop_during_the_close_of_move_to_home_ends_it_before_the_arms_move()
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -3402,7 +3457,7 @@ async fn a_plan_check_answers_without_moving_the_arm() -> peppygen::Result<()> {
             settle_position_tolerance_m: SETTLE_POSITION_TOLERANCE_M,
             settle_orientation_tolerance_rad: SETTLE_ORIENTATION_TOLERANCE_RAD,
             settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -3472,7 +3527,7 @@ async fn a_position_goal_completes_at_the_turn_the_hand_starts_with() -> peppyge
             settle_position_tolerance_m: SETTLE_POSITION_TOLERANCE_M,
             settle_orientation_tolerance_rad: SETTLE_ORIENTATION_TOLERANCE_RAD,
             settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -4004,7 +4059,7 @@ fn path_arm(arm_name: &str, waypoints: &[[f64; 7]]) -> GoalArmsItem {
             .iter()
             .map(|&joint_positions| GoalArmsItemWaypointsItem { joint_positions })
             .collect(),
-        expected_start_joint_positions: Vec::new(),
+        expected_start_joint_positions: None,
         settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
     }
 }
@@ -4016,7 +4071,7 @@ fn joint_path(arms: Vec<GoalArmsItem>, duration_s: f64) -> execute_joint_path::G
         arms,
         duration_s,
         settle_timeout_s: SETTLE_TIMEOUT_S,
-        contact_gap_m: NO_CONTACT_CHECK_M,
+        contact_gap_m: None,
     }
 }
 
@@ -4088,7 +4143,7 @@ async fn a_move_arm_joints_goal_on_a_busy_arm_is_refused_in_the_words_of_a_busy_
         duration_s: 30.0,
         settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
         settle_timeout_s: SETTLE_TIMEOUT_S,
-        contact_gap_m: NO_CONTACT_CHECK_M,
+        contact_gap_m: None,
     };
     let send =
         || move_arm_joints::send_goal(&harness, &goal, peppygen::DEFAULT_FEEDBACK_BOUND, DEADLINE);
@@ -4223,35 +4278,36 @@ async fn an_arm_move_ends_by_its_contact_gap_and_a_blocked_arm_holds_where_it_st
     let ready = launched_posture("left_arm", states::READY);
     complete_left_arm_joint_move(&harness, ready, 0.0).await?;
 
-    let raise_by = async |harness: &mut Harness, from: [f64; 7], up_m: f64, contact_gap_m: f64| {
-        let snapshot = snapshot_measuring(harness, &from).await?;
-        let (mut position, orientation) = grasp_point_of(&snapshot, 0);
-        position[2] += up_m;
-        let goal = move_arm::send_goal(
-            harness,
-            &move_arm::GoalRequestData {
-                arm_name: "left_arm".to_string(),
-                target: robot_frame_target!(MoveArmTarget, position, Some(orientation)),
-                duration_s: 1.0,
-                settle_position_tolerance_m: SETTLE_POSITION_TOLERANCE_M,
-                settle_orientation_tolerance_rad: SETTLE_ORIENTATION_TOLERANCE_RAD,
-                settle_timeout_s: SETTLE_TIMEOUT_S,
-                contact_gap_m,
-            },
-            peppygen::DEFAULT_FEEDBACK_BOUND,
-            DEADLINE,
-        )
-        .await?;
-        assert!(goal.accepted, "goal refused: {:?}", goal.refusal);
-        let outcome = goal.get_result(DEADLINE).await?.outcome;
-        peppygen::Result::Ok(arm_move_end!(
-            move_arm,
-            outcome,
-            |data: &move_arm::ResultData| data.ended_on_contact
-        ))
-    };
+    let raise_by =
+        async |harness: &mut Harness, from: [f64; 7], up_m: f64, contact_gap_m: Option<f64>| {
+            let snapshot = snapshot_measuring(harness, &from).await?;
+            let (mut position, orientation) = grasp_point_of(&snapshot, 0);
+            position[2] += up_m;
+            let goal = move_arm::send_goal(
+                harness,
+                &move_arm::GoalRequestData {
+                    arm_name: "left_arm".to_string(),
+                    target: robot_frame_target!(MoveArmTarget, position, Some(orientation)),
+                    duration_s: 1.0,
+                    settle_position_tolerance_m: SETTLE_POSITION_TOLERANCE_M,
+                    settle_orientation_tolerance_rad: SETTLE_ORIENTATION_TOLERANCE_RAD,
+                    settle_timeout_s: SETTLE_TIMEOUT_S,
+                    contact_gap_m,
+                },
+                peppygen::DEFAULT_FEEDBACK_BOUND,
+                DEADLINE,
+            )
+            .await?;
+            assert!(goal.accepted, "goal refused: {:?}", goal.refusal);
+            let outcome = goal.get_result(DEADLINE).await?.outcome;
+            peppygen::Result::Ok(arm_move_end!(
+                move_arm,
+                outcome,
+                |data: &move_arm::ResultData| data.ended_on_contact
+            ))
+        };
     assert_eq!(
-        raise_by(&mut harness, ready, 0.008, CONTACT_GAP_M).await?,
+        raise_by(&mut harness, ready, 0.008, Some(CONTACT_GAP_M)).await?,
         ArmMoveEnd::Completed {
             ended_on_contact: false
         },
@@ -4272,9 +4328,9 @@ async fn an_arm_move_ends_by_its_contact_gap_and_a_blocked_arm_holds_where_it_st
         );
     };
     for (contact_gap_m, expected) in [
-        (NO_CONTACT_CHECK_M, ArmMoveEnd::TimedOut),
+        (None, ArmMoveEnd::TimedOut),
         (
-            CONTACT_GAP_M,
+            Some(CONTACT_GAP_M),
             ArmMoveEnd::Completed {
                 ended_on_contact: true,
             },
@@ -4288,7 +4344,7 @@ async fn an_arm_move_ends_by_its_contact_gap_and_a_blocked_arm_holds_where_it_st
             outcome,
             |data: &move_arm_joints::ResultData| data.ended_on_contact
         );
-        assert_eq!(ended, expected, "move_arm_joints, gap {contact_gap_m} m");
+        assert_eq!(ended, expected, "move_arm_joints, gap {contact_gap_m:?} m");
         held_again(before, &expected, "move_arm_joints").await;
 
         let before = arm.received().len();
@@ -4301,12 +4357,15 @@ async fn an_arm_move_ends_by_its_contact_gap_and_a_blocked_arm_holds_where_it_st
             run_joint_path(&harness, &path).await?,
             |data: &execute_joint_path::ResultData| data.arms[0].ended_on_contact
         );
-        assert_eq!(ended, expected, "execute_joint_path, gap {contact_gap_m} m");
+        assert_eq!(
+            ended, expected,
+            "execute_joint_path, gap {contact_gap_m:?} m"
+        );
         held_again(before, &expected, "execute_joint_path").await;
 
         let before = arm.received().len();
         let ended = raise_by(&mut harness, stood, 0.05, contact_gap_m).await?;
-        assert_eq!(ended, expected, "move_arm, gap {contact_gap_m} m");
+        assert_eq!(ended, expected, "move_arm, gap {contact_gap_m:?} m");
         held_again(before, &expected, "move_arm").await;
     }
     harness.shutdown().await
@@ -4562,7 +4621,7 @@ async fn an_expected_start_off_the_measured_arm_fails_the_path_before_it_moves()
     let mut expected = left_home();
     expected[1] -= 0.2;
     let mut goal = left_joint_path(&FIVE_WAYPOINTS[..1], 0.0);
-    goal.arms[0].expected_start_joint_positions = expected.to_vec();
+    goal.arms[0].expected_start_joint_positions = Some(expected.to_vec());
     let failure = fail_joint_path(&harness, &goal).await?;
     assert_eq!(
         failure,
@@ -4578,7 +4637,7 @@ async fn an_expected_start_off_the_measured_arm_fails_the_path_before_it_moves()
         arm.received()
     );
 
-    goal.arms[0].expected_start_joint_positions = Vec::new();
+    goal.arms[0].expected_start_joint_positions = None;
     complete_joint_path(&harness, &goal).await?;
     harness.shutdown().await
 }
@@ -4886,7 +4945,7 @@ async fn a_joint_path_ends_on_a_cancel_or_a_stop_and_takes_the_duration_asked()
     let answer = stop::poll(
         &harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -4929,10 +4988,83 @@ async fn a_joint_path_ends_on_a_cancel_or_a_stop_and_takes_the_duration_asked()
     harness.shutdown().await
 }
 
+/// The placeholder of an optional field of an arm or gripper goal is refused
+/// at admission with `rejected`, the message saying to leave the field out:
+/// a contact gap of 0 on move_arm_joints and move_arm, and an effort cap of 0
+/// on move_gripper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placeholder_of_an_arm_or_gripper_goal_is_refused_at_admission() -> peppygen::Result<()> {
+    use peppygen::fixtures::exposed_actions::limb_motion::move_arm;
+
+    let (harness, _followers) = start_with_left_followers(0.0).await?;
+
+    let joint_move = move_arm_joints::send_goal(
+        &harness,
+        &move_arm_joints::GoalRequestData {
+            arm_name: "left_arm".to_string(),
+            joint_positions: [0.0, -0.8, 0.0, 1.2, 0.0, 0.0, 0.0],
+            duration_s: 1.0,
+            settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
+            settle_timeout_s: SETTLE_TIMEOUT_S,
+            contact_gap_m: Some(0.0),
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
+    assert_eq!(
+        joint_move.refusal,
+        Some(move_arm_joints::Failure::new(
+            move_arm_joints::FailureKind::Rejected,
+            CONTACT_GAP_REFUSAL
+        ))
+    );
+
+    let pose_move = move_arm::send_goal(
+        &harness,
+        &move_arm::GoalRequestData {
+            contact_gap_m: Some(0.0),
+            ..left_arm_goal_to(robot_frame_target!(MoveArmTarget, [0.3, 0.2, 0.3], None))
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
+    assert_eq!(
+        pose_move.refusal,
+        Some(move_arm::Failure::new(
+            move_arm::FailureKind::Rejected,
+            CONTACT_GAP_REFUSAL
+        ))
+    );
+
+    let gripper_move = move_gripper::send_goal(
+        &harness,
+        &move_gripper::GoalRequestData {
+            gripper_name: "left_gripper".to_string(),
+            opening: 0.1,
+            max_effort: Some(0.0),
+            settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
+        },
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
+    assert_eq!(
+        gripper_move.refusal,
+        Some(move_gripper::Failure::new(
+            move_gripper::FailureKind::Rejected,
+            "`max_effort` must be above 0, got 0: leave it out for the configured ceiling"
+        ))
+    );
+    harness.shutdown().await
+}
+
 /// A goal the backbone does not take is refused at admission with
 /// `rejected`, before any arm moves: an arm named twice, arms through
-/// different numbers of waypoints, an expected start of the wrong length, a
-/// non-finite expected start, and a waypoint outside the joint limits.
+/// different numbers of waypoints, an expected start of the wrong length, the
+/// empty placeholder of an expected start, a non-finite expected start, the
+/// placeholder 0 of a contact gap, and a waypoint outside the joint limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_joint_path_goal_the_backbone_does_not_take_is_refused_at_admission()
 -> peppygen::Result<()> {
@@ -4953,9 +5085,15 @@ async fn a_joint_path_goal_the_backbone_does_not_take_is_refused_at_admission()
         0.0,
     );
     let mut short_start = left_joint_path(&[left_home()], 0.0);
-    short_start.arms[0].expected_start_joint_positions = left_home()[..6].to_vec();
+    short_start.arms[0].expected_start_joint_positions = Some(left_home()[..6].to_vec());
+    let mut placeholder_start = left_joint_path(&[left_home()], 0.0);
+    placeholder_start.arms[0].expected_start_joint_positions = Some(Vec::new());
     let mut not_finite = left_joint_path(&[left_home()], 0.0);
-    not_finite.arms[0].expected_start_joint_positions = vec![f64::NAN; 7];
+    not_finite.arms[0].expected_start_joint_positions = Some(vec![f64::NAN; 7]);
+    let placeholder_gap = execute_joint_path::GoalRequestData {
+        contact_gap_m: Some(0.0),
+        ..left_joint_path(&[left_home()], 0.0)
+    };
     let mut beyond = left_home();
     beyond[1] = 1.0;
     let past_limits = left_joint_path(&[beyond], 0.0);
@@ -4969,12 +5107,18 @@ async fn a_joint_path_goal_the_backbone_does_not_take_is_refused_at_admission()
         (
             short_start,
             "expected_start_joint_positions of left_arm holds 6 values, where the arm has 7 \
-             joints: give none, or one per joint",
+             joints: give one per joint, or leave it out for no start check",
+        ),
+        (
+            placeholder_start,
+            "expected_start_joint_positions of left_arm holds 0 values, where the arm has 7 \
+             joints: give one per joint, or leave it out for no start check",
         ),
         (
             not_finite,
             "expected_start_joint_positions of left_arm holds a non-finite value",
         ),
+        (placeholder_gap, CONTACT_GAP_REFUSAL),
     ];
     for (goal, reason) in refusals {
         let refused = send_path_goal(&harness, &goal).await?;
@@ -5200,8 +5344,8 @@ async fn an_expected_start_of_either_arm_off_its_tolerance_fails_the_path_before
     ];
     for ((left_start, right_start), arm) in off_starts {
         let mut goal = both_arms_path();
-        goal.arms[0].expected_start_joint_positions = right_start.to_vec();
-        goal.arms[1].expected_start_joint_positions = left_start.to_vec();
+        goal.arms[0].expected_start_joint_positions = Some(right_start.to_vec());
+        goal.arms[1].expected_start_joint_positions = Some(left_start.to_vec());
         let failure = fail_joint_path(&harness, &goal).await?;
         assert_eq!(
             failure,
@@ -5538,7 +5682,7 @@ fn left_arm_goal_to(
         settle_position_tolerance_m: SETTLE_POSITION_TOLERANCE_M,
         settle_orientation_tolerance_rad: SETTLE_ORIENTATION_TOLERANCE_RAD,
         settle_timeout_s: SETTLE_TIMEOUT_S,
-        contact_gap_m: NO_CONTACT_CHECK_M,
+        contact_gap_m: None,
     }
 }
 
@@ -6378,7 +6522,7 @@ async fn sent_left_joint_move(
             duration_s,
             settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
             settle_timeout_s,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -6448,7 +6592,7 @@ async fn follower_states_further_apart_than_the_window_are_stale_and_a_move_is_r
             duration_s: 0.5,
             settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
             settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -6705,7 +6849,7 @@ async fn a_leader_that_stops_streaming_loses_the_limb_after_its_window_of_simula
                 duration_s: 0.2,
                 settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
                 settle_timeout_s: SETTLE_TIMEOUT_S,
-                contact_gap_m: NO_CONTACT_CHECK_M,
+                contact_gap_m: None,
             },
             peppygen::DEFAULT_FEEDBACK_BOUND,
             DEADLINE,
@@ -6803,7 +6947,7 @@ async fn a_gripper_move_completes_once_the_jaws_stand_still_for_the_window_of_si
         &move_gripper::GoalRequestData {
             gripper_name: "left_gripper".to_string(),
             opening: 0.2,
-            max_effort: 0.0,
+            max_effort: None,
             settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
@@ -6852,7 +6996,7 @@ async fn a_stop_is_answered_while_the_clock_stands_still() -> peppygen::Result<(
     let answer = stop::poll(
         &rig.harness,
         &stop::RequestData {
-            reason: "the operator asked".to_string(),
+            reason: Some("the operator asked".to_string()),
         },
         DEADLINE,
     )
@@ -6902,7 +7046,7 @@ async fn a_cancel_is_answered_while_the_clock_stands_still() -> peppygen::Result
     let close = move_gripper::GoalRequestData {
         gripper_name: "left_gripper".to_string(),
         opening: 0.2,
-        max_effort: 0.0,
+        max_effort: None,
         settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
     };
     for in_flight in [false, true] {
@@ -6982,7 +7126,7 @@ async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
     let gripper_close = |gripper_name: &str| move_gripper::GoalRequestData {
         gripper_name: gripper_name.to_string(),
         opening: 0.2,
-        max_effort: 0.5,
+        max_effort: Some(0.5),
         settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
     };
     let left_move = send_left_arm_move(&rig.harness, left_elbow_bent(), 5.0).await?;
@@ -7092,7 +7236,7 @@ async fn a_leader_of_the_run_before_refuses_no_goal_and_one_of_this_run_does()
             &move_gripper::GoalRequestData {
                 gripper_name: "left_gripper".to_string(),
                 opening: HALF_OPEN,
-                max_effort: 0.0,
+                max_effort: None,
                 settle_timeout_s: GRIPPER_SETTLE_TIMEOUT_S,
             },
             peppygen::DEFAULT_FEEDBACK_BOUND,
@@ -7294,7 +7438,7 @@ async fn nothing_moves_before_the_first_tick() -> peppygen::Result<()> {
             duration_s: 0.5,
             settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
             settle_timeout_s: SETTLE_TIMEOUT_S,
-            contact_gap_m: NO_CONTACT_CHECK_M,
+            contact_gap_m: None,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,

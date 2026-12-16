@@ -16,3 +16,4 @@ v4l = "0.14"
 
 [dev-dependencies]
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
+camera_core_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "camera_core_testing" }

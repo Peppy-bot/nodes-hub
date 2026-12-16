@@ -569,17 +569,12 @@ fn a_workflow_of_the_brain_skills_alone_holds_with_only_their_contracts_allowed(
             "actions": { "alpha": { "tree": { "id": "find_and_grab", "sequence": [
                 { "id": "look", "timeout_s": 30, "retry": 2, "call": {
                     "member": "eyes.identify_item",
-                    "args": { "description": "the red block", "timeout_s": 0 },
+                    "args": { "description": "the red block" },
                     "as": "seen",
                 } },
                 { "id": "grab", "timeout_s": 60, "retry": 1, "call": {
                     "member": "hands.grab_item",
-                    "args": {
-                        "gripper_name": "",
-                        "item_id": { "$ref": "seen.item_id" },
-                        "target": { "position": [0.0, 0.0, 0.0] },
-                        "max_effort": 0,
-                    },
+                    "args": { "item_id": { "$ref": "seen.item_id" } },
                     "as": "held",
                 } },
             ] } } },

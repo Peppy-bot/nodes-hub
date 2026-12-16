@@ -14,7 +14,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use camera_core::controls::{AutoManualMode, ControlFailure, ControlFailureKind};
+use camera_core::controls::{
+    AutoManualControl, AutoManualSetting, ControlDevice, ControlFailure, ControlFailureKind,
+    set_level,
+};
 use camera_core::encoding::ColorEncoding;
 use control_core::sync::lock_ignoring_poison;
 use peppylib::runtime::CancellationToken;
@@ -114,6 +117,47 @@ fn option_write_failure(option: Rs2Option, error: OptionSetError) -> ControlFail
         kind,
         message: format!("set {option:?}: {error}"),
     }
+}
+
+/// The colour sensor's exposure, in microseconds.
+const EXPOSURE: AutoManualControl<Rs2Option> = AutoManualControl {
+    switch: Rs2Option::EnableAutoExposure,
+    auto: 1,
+    manual: 0,
+    setpoint: Rs2Option::Exposure,
+    setpoint_follows_auto: true,
+};
+
+/// The colour sensor's white balance, in kelvin.
+const WHITE_BALANCE: AutoManualControl<Rs2Option> = AutoManualControl {
+    switch: Rs2Option::EnableAutoWhiteBalance,
+    auto: 1,
+    manual: 0,
+    setpoint: Rs2Option::WhiteBalance,
+    setpoint_follows_auto: true,
+};
+
+/// The options of a sensor, in whole units of the device.
+struct SensorOptions<'a>(&'a mut Sensor);
+
+impl ControlDevice for SensorOptions<'_> {
+    type Control = Rs2Option;
+
+    fn write(&mut self, option: Rs2Option, value: i32) -> Result<(), ControlFailure> {
+        self.0
+            .set_option(option, value as f32)
+            .map_err(|error| option_write_failure(option, error))
+    }
+
+    fn read(&self, option: Rs2Option) -> Option<i32> {
+        self.0.get_option(option).map(whole_units)
+    }
+}
+
+/// The nearest whole number to the `reading` of an option, which librealsense
+/// gives as a float.
+fn whole_units(reading: f32) -> i32 {
+    reading.round() as i32
 }
 
 /// Handle for runtime control.
@@ -309,83 +353,58 @@ impl PipelineHandle {
             .map_err(Clone::clone)
     }
 
+    /// What `set` answers over the options of the `stream` sensor. One lock
+    /// holds its writes and its reading, so no other write lands between
+    /// them.
+    fn with_options(
+        &self,
+        stream: Stream,
+        set: impl FnOnce(&mut SensorOptions) -> Result<i32, ControlFailure>,
+    ) -> Result<i32, ControlFailure> {
+        let mut sensors = lock_ignoring_poison(&self.sensors);
+        set(&mut SensorOptions(sensors.get_mut(stream)))
+    }
+
+    /// Sets `option` of the `stream` sensor to `value` and answers the value
+    /// the device holds after the write.
     fn set_option(
         &self,
         stream: Stream,
         option: Rs2Option,
-        value: f32,
-    ) -> Result<(), ControlFailure> {
-        let mut sensors = lock_ignoring_poison(&self.sensors);
-        sensors
-            .get_mut(stream)
-            .set_option(option, value)
-            .map_err(|error| option_write_failure(option, error))
-    }
-
-    /// `mode = Auto` sets `EnableAutoExposure` on; `mode = Manual` sets
-    /// it off and writes `value` (microseconds) to `Exposure`.
-    pub fn set_color_exposure(
-        &self,
-        mode: AutoManualMode,
         value: i32,
-    ) -> Result<(), ControlFailure> {
-        self.set_color_auto_manual(
-            Rs2Option::EnableAutoExposure,
-            Rs2Option::Exposure,
-            mode,
-            value,
-        )
+    ) -> Result<i32, ControlFailure> {
+        self.with_options(stream, |options| set_level(options, option, value))
     }
 
-    /// `mode = Auto` sets `EnableAutoWhiteBalance`; `mode = Manual` writes
-    /// `temperature` (Kelvin) to `WhiteBalance`.
+    pub fn set_color_exposure(&self, setting: AutoManualSetting) -> Result<i32, ControlFailure> {
+        self.with_options(Stream::Color, |options| EXPOSURE.set(options, setting))
+    }
+
     pub fn set_color_white_balance(
         &self,
-        mode: AutoManualMode,
-        temperature: i32,
-    ) -> Result<(), ControlFailure> {
-        self.set_color_auto_manual(
-            Rs2Option::EnableAutoWhiteBalance,
-            Rs2Option::WhiteBalance,
-            mode,
-            temperature,
-        )
+        setting: AutoManualSetting,
+    ) -> Result<i32, ControlFailure> {
+        self.with_options(Stream::Color, |options| WHITE_BALANCE.set(options, setting))
     }
 
-    /// `mode = Auto` sets the colour option `auto_option` on; `mode = Manual`
-    /// sets it off and writes `value` to `setpoint_option`.
-    fn set_color_auto_manual(
-        &self,
-        auto_option: Rs2Option,
-        setpoint_option: Rs2Option,
-        mode: AutoManualMode,
-        value: i32,
-    ) -> Result<(), ControlFailure> {
-        if mode.is_auto() {
-            return self.set_option(Stream::Color, auto_option, 1.0);
-        }
-        self.set_option(Stream::Color, auto_option, 0.0)?;
-        self.set_option(Stream::Color, setpoint_option, value as f32)
+    pub fn set_color_gain(&self, value: i32) -> Result<i32, ControlFailure> {
+        self.set_option(Stream::Color, Rs2Option::Gain, value)
     }
 
-    pub fn set_color_gain(&self, value: i32) -> Result<(), ControlFailure> {
-        self.set_option(Stream::Color, Rs2Option::Gain, value as f32)
+    pub fn set_color_brightness(&self, value: i32) -> Result<i32, ControlFailure> {
+        self.set_option(Stream::Color, Rs2Option::Brightness, value)
     }
 
-    pub fn set_color_brightness(&self, value: i32) -> Result<(), ControlFailure> {
-        self.set_option(Stream::Color, Rs2Option::Brightness, value as f32)
+    pub fn set_color_contrast(&self, value: i32) -> Result<i32, ControlFailure> {
+        self.set_option(Stream::Color, Rs2Option::Contrast, value)
     }
 
-    pub fn set_color_contrast(&self, value: i32) -> Result<(), ControlFailure> {
-        self.set_option(Stream::Color, Rs2Option::Contrast, value as f32)
+    pub fn set_depth_gain(&self, value: i32) -> Result<i32, ControlFailure> {
+        self.set_option(Stream::Depth, Rs2Option::Gain, value)
     }
 
-    pub fn set_depth_gain(&self, value: i32) -> Result<(), ControlFailure> {
-        self.set_option(Stream::Depth, Rs2Option::Gain, value as f32)
-    }
-
-    pub fn set_depth_laser_power_mw(&self, value: i32) -> Result<(), ControlFailure> {
-        self.set_option(Stream::Depth, Rs2Option::LaserPower, value as f32)
+    pub fn set_depth_laser_power_mw(&self, value: i32) -> Result<i32, ControlFailure> {
+        self.set_option(Stream::Depth, Rs2Option::LaserPower, value)
     }
 }
 
@@ -610,12 +629,64 @@ fn device_serial(device: &realsense_rust::device::Device) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use camera_core::controls::VALUE_UNAVAILABLE;
+    use camera_core_testing::FakeDevice;
+
     use super::*;
 
     /// The depth stream opens in librealsense's Z16 format.
     #[test]
     fn the_depth_stream_opens_in_z16() {
         assert_eq!(DEPTH_RS2_FORMAT, Rs2Format::Z16);
+    }
+
+    #[test]
+    fn auto_mode_turns_the_switch_on_and_answers_the_value_the_sensor_runs_at() {
+        for (control, switch) in [
+            (EXPOSURE, Rs2Option::EnableAutoExposure),
+            (WHITE_BALANCE, Rs2Option::EnableAutoWhiteBalance),
+        ] {
+            let mut sensor = FakeDevice::rounding_to(1).holding(control.setpoint, 166);
+            let answer = control.set(&mut sensor, AutoManualSetting::Auto);
+            assert_eq!(answer, Ok(166), "{switch:?}");
+            assert_eq!(sensor.writes(), [(switch, 1)]);
+        }
+    }
+
+    #[test]
+    fn manual_mode_turns_the_switch_off_and_answers_the_setpoint_the_sensor_holds() {
+        for (control, switch, setpoint) in [
+            (EXPOSURE, Rs2Option::EnableAutoExposure, Rs2Option::Exposure),
+            (
+                WHITE_BALANCE,
+                Rs2Option::EnableAutoWhiteBalance,
+                Rs2Option::WhiteBalance,
+            ),
+        ] {
+            let mut sensor = FakeDevice::rounding_to(10);
+            let answer = control.set(&mut sensor, AutoManualSetting::Manual(4633));
+            assert_eq!(answer, Ok(4630), "{setpoint:?}");
+            assert_eq!(sensor.writes(), [(switch, 0), (setpoint, 4633)]);
+        }
+    }
+
+    #[test]
+    fn an_option_the_sensor_gives_no_reading_of_answers_minus_one() {
+        for setting in [AutoManualSetting::Auto, AutoManualSetting::Manual(166)] {
+            let mut sensor = FakeDevice::rounding_to(1).without_readings();
+            assert_eq!(
+                EXPOSURE.set(&mut sensor, setting),
+                Ok(VALUE_UNAVAILABLE),
+                "{setting:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reading_is_rounded_to_the_nearest_whole_unit() {
+        assert_eq!(whole_units(166.4), 166);
+        assert_eq!(whole_units(4599.6), 4600);
+        assert_eq!(whole_units(0.0), 0);
     }
 
     /// Every model librealsense names maps to this node's name for it, and a

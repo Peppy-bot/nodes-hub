@@ -110,9 +110,10 @@
           },
         },
         // The joint path pins each waypoint, the settle tolerances and the
-        // final joints of its one arm to the five joints the same way. An
-        // empty expected start is not checked, so that vector keeps its free
-        // length, and the handler refuses any length but 0 and 5.
+        // final joints of its one arm to the five joints the same way. The
+        // expected start keeps its free length: the handler refuses any
+        // length but 5, the empty placeholder included, with words that say
+        // to leave it out for no start check.
         {
           link_id: "limb_motion",
           name: "execute_joint_path",

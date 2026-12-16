@@ -49,13 +49,13 @@ fn stop_moves(
 }
 
 /// Announce the stop that `request` asks for on robot_stop's `stops`, with
-/// the instance that sent it, before the coordinator carries it out: a node
-/// that runs a sequence of moves for a goal of its own sees a stop that comes
-/// while none of its moves is in flight. An announcement that fails is
-/// logged, and the stop runs all the same.
-fn announce_stop(announcements: &TopicPublisher, request: &stop::Request) {
+/// `reason` and the instance that sent it, before the coordinator carries it
+/// out: a node that runs a sequence of moves for a goal of its own sees a stop
+/// that comes while none of its moves is in flight. An announcement that fails
+/// is logged, and the stop runs all the same.
+fn announce_stop(announcements: &TopicPublisher, request: &stop::Request, reason: &str) {
     let announcement = stops::build_message(
-        request.data.reason.clone(),
+        reason.to_owned(),
         request.core_node.clone(),
         request.instance_id.clone(),
     )
@@ -70,8 +70,11 @@ fn announce_stop(announcements: &TopicPublisher, request: &stop::Request) {
 
 /// Serve robot_stop's `stop` until `token` cancels: [`announce_stop`], then
 /// [`stop_moves`] within `answer_timeout`, answered with the limbs it
-/// stopped, or an error reply with `attempt_failed`. A publisher of `stops`
-/// that cannot be declared ends the task with its error.
+/// stopped, or an error reply with `attempt_failed`. A request that gives no
+/// reason is announced and carried out with the empty reason, which
+/// [`stop_reason`](control_core::stop_reason::stop_reason) names `stopped`.
+/// A publisher of `stops` that cannot be declared ends the task with its
+/// error.
 pub async fn run_robot_stop(
     runner: Arc<NodeRunner>,
     token: CancellationToken,
@@ -81,8 +84,9 @@ pub async fn run_robot_stop(
     let announcements = stops::declare_publisher(&runner).await?;
     serving::serve("robot_stop", token.cancelled(), || {
         stop::handle_requests(&runner, |request| {
-            announce_stop(&announcements, &request);
-            stop_moves(&requests, request.data.reason, answer_timeout)
+            let reason = request.data.reason.clone().unwrap_or_default();
+            announce_stop(&announcements, &request, &reason);
+            stop_moves(&requests, reason, answer_timeout)
                 .map(stop::Response::new)
                 .map_err(|reason| stop::Failure::new(stop::FailureKind::AttemptFailed, reason))
         })

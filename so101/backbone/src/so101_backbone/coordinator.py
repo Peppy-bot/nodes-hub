@@ -223,8 +223,8 @@ class PoseSettle:
 # arm that an object holds short of the posture fails with `timeout`.
 POSTURE_SETTLE = JointSettle(tolerances_rad=(0.1,) * len(ARM.joints), timeout_s=2.0)
 
-# The contact gap (m) of a plan with no contact check, as a goal's
-# contact_gap_m names it: the plan ends by its settle alone.
+# The contact gap (m) of a plan with no contact check, the plan of a goal
+# that leaves contact_gap_m out: the plan ends by its settle alone.
 NO_CONTACT_CHECK_M = 0.0
 
 

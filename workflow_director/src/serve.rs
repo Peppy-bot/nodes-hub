@@ -24,7 +24,8 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use workflow_documents::result::{Ending, RUN_SUSPENDED, RunRefusal, RunResult};
 use workflow_documents::{
-    EventKind, KnownLocation, Name, RobotName, RunArguments, Workflow, run_lease_name,
+    EventKind, KnownLocation, Name, RobotName, RunArguments, Workflow, given_start_stage,
+    run_lease_name,
 };
 
 use crate::Snapshot;
@@ -984,8 +985,8 @@ fn run_request(data: run::GoalRequestData, caller: &Caller) -> Result<RunRequest
 }
 
 /// Refuses a malformed `run` request with `rejected`: one that gives neither
-/// or both of a workflow and a bundle, and text that does not parse as
-/// JSON5.
+/// or both of a workflow and a bundle, text that does not parse as JSON5,
+/// and an empty `start_stage`.
 fn decide_run(request: &run::GoalRequest) -> peppygen::Result<run::GoalDecision> {
     let data = &request.data;
     let source = Source::of(data.workflow.as_deref(), data.bundle.as_deref()).err();
@@ -1001,7 +1002,10 @@ fn decide_run(request: &run::GoalRequest) -> peppygen::Result<run::GoalDecision>
             .and_then(|text| parses(text).err())
             .map(|reason| format!("{field}: {reason}"))
     });
-    Ok(match source.or(unparsed) {
+    let placeholder = given_start_stage(data.start_stage.as_deref())
+        .err()
+        .map(|refusal| refusal.to_string());
+    Ok(match source.or(unparsed).or(placeholder) {
         Some(message) => run::GoalDecision::refuse(run::FailureKind::Rejected, message),
         None => run::GoalDecision::accept(),
     })

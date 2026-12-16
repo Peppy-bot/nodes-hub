@@ -29,7 +29,8 @@ pub struct PoseTolerance {
 
 /// How far the measured grasp point of an arm may stand from the grasp point
 /// the arm is commanded to before its move ends on contact, as a goal's
-/// `contact_gap_m` names it: a gap in meters, or no contact check.
+/// `contact_gap_m` gives it: a gap in meters, or no contact check when the
+/// goal leaves it out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContactGap(Option<PositiveFinite>);
 

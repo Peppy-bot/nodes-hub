@@ -194,7 +194,7 @@ fn path_through(waypoints: &[[f64; ARM_DOF]]) -> check_joint_path::RequestData {
     check_joint_path::RequestData {
         arms: vec![CheckJointPathArmsItem {
             arm_name: arm().name.clone(),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
             waypoints: waypoints
                 .iter()
                 .map(|q| CheckJointPathArmsItemWaypointsItem {
@@ -221,7 +221,7 @@ fn goal_of(
     GoalRequestData {
         arms: vec![GoalArmsItem {
             arm_name: arm().name.clone(),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
         }],
         goal_joint_constraints: joints,
         goal_position_constraints: positions,
@@ -297,9 +297,9 @@ async fn enter_box(harness: &Harness, id: &str, center: [f64; 3], side_m: f64) {
                 orientation: Some([0.0, 0.0, 0.0, 1.0]),
                 shapes: Some(vec![Shape {
                     kind: "box".to_string(),
-                    dimensions: vec![side_m; 3],
-                    mesh_vertices: Vec::new(),
-                    mesh_triangles: Vec::new(),
+                    dimensions: Some(vec![side_m; 3]),
+                    mesh_vertices: None,
+                    mesh_triangles: None,
                     position: [0.0; 3],
                     orientation: [0.0, 0.0, 0.0, 1.0],
                 }]),
@@ -467,8 +467,8 @@ async fn a_held_object_keeps_clear_of_the_base() -> peppygen::Result<()> {
         &harness,
         &apply_attached_collision_object::RequestData {
             object_id: "held".to_string(),
-            link_name: arm().grasp_link.clone(),
-            touch_links: vec!["gripper_link".to_string(), jaw().to_string()],
+            link_name: Some(arm().grasp_link.clone()),
+            touch_links: Some(vec!["gripper_link".to_string(), jaw().to_string()]),
             operation: "attach".to_string(),
         },
         TIMEOUT,
@@ -505,7 +505,7 @@ async fn fraction_along(harness: &Harness, by: [f64; 3]) -> f64 {
     let pose = tool_pose(&START);
     let goal = cartesian::GoalRequestData {
         arm_name: arm().name.clone(),
-        start_joint_positions: Vec::new(),
+        start_joint_positions: None,
         link_name: arm().grasp_link.clone(),
         frame: Some(robot_frame()),
         timestamp: None,
@@ -557,11 +557,11 @@ async fn a_request_names_its_one_arm_and_its_five_joints() -> peppygen::Result<(
         }
     };
     let mut seven = joints_at(&ACROSS);
-    seven.arms[0].start_joint_positions = vec![0.0; 7];
+    seven.arms[0].start_joint_positions = Some(vec![0.0; 7]);
     assert_eq!(
         refused(seven).await,
-        "start_joint_positions of arm has 7 values; send one for each of its 5 joints, or none \
-         to start where the arm stands"
+        "start_joint_positions of arm has 7 values; send one for each of its 5 joints, or leave \
+         it out to start where the arm stands"
     );
     let mut other = joints_at(&ACROSS);
     other.arms[0].arm_name = "left_arm".to_string();

@@ -497,12 +497,28 @@ class _CameraControl:
     fields: Callable[[dict], dict]
 
 
+def _auto_or_manual(payload: dict, key: str) -> dict:
+    """The mode of a control with a setpoint and its setpoint `key`, which
+    manual mode requires and auto mode takes none of: an auto request leaves
+    `key` out (None)."""
+
+    mode = _mode(payload)
+
+    if mode == "manual":
+        return {"mode": mode, key: _whole(payload, key)}
+
+    if key in payload:
+        raise ValueError(f"auto mode takes no `{key}`: leave it out")
+
+    return {"mode": mode, key: None}
+
+
 def _exposure(payload: dict) -> dict:
-    return {"mode": _mode(payload), "value": _whole(payload, "value")}
+    return _auto_or_manual(payload, "value")
 
 
 def _white_balance(payload: dict) -> dict:
-    return {"mode": _mode(payload), "temperature": _whole(payload, "temperature")}
+    return _auto_or_manual(payload, "temperature")
 
 
 def _level(payload: dict) -> dict:
@@ -1189,10 +1205,23 @@ def _physics(payload: dict, key: str) -> str:
     return _one_of(payload, key, _PHYSICS)
 
 
+def _spawn_mass(payload: dict, physics: str) -> float | None:
+    """The mass of a spawn with `physics`. Only a dynamic spawn takes one,
+    and it may leave it out (None) for the mass of a real one at its
+    scale."""
+
+    if physics != "dynamic" and "mass" in payload:
+        raise ValueError(f"a spawn with physics {physics} takes no mass: leave it out")
+
+    return _optional(_number, payload, "mass", None)
+
+
 def _spawn_request(payload: dict):
     """The spawn_object goal the page's payload asks for, every field
-    parsed. A field it leaves out gives an object as authored, visual
-    only, with the page's default mass."""
+    parsed. A field it leaves out gives an object as authored and visual
+    only."""
+
+    physics = _optional(_physics, payload, "physics", "none")
 
     return spawn_object.GoalRequest(
         asset_id=_name(payload, "asset_id"),
@@ -1204,8 +1233,8 @@ def _spawn_request(payload: dict):
             orientation=_orientation_of_yaw(_optional(_number, payload, "yaw", 0.0)),
         ),
         scale=_optional(_number, payload, "scale", 1.0),
-        physics=_optional(_physics, payload, "physics", "none"),
-        mass=_optional(_number, payload, "mass", 0.1),
+        physics=physics,
+        mass=_spawn_mass(payload, physics),
         # The simulation names the object from its asset; the panel's spawns
         # are setup, by no feeder.
         name=None,
@@ -1245,16 +1274,17 @@ def _stamped(
     return lambda payload, _: _in_world(setter.RequestTarget, **{field: parse(payload, field)})
 
 
-def _text(payload: dict, key: str) -> str:
-    """A string the provider reads, which may be empty (an empty date or
-    hour keeps the daylight's own)."""
+def _optional_text(payload: dict, key: str) -> str | None:
+    """A string the payload may leave out or empty: None for either, which
+    the request leaves out. The page posts an input left empty as "", and a
+    date or an hour that the request leaves out keeps the daylight's own."""
 
-    value = payload.get(key)
+    value = payload.get(key, "")
 
     if not isinstance(value, str):
         raise ValueError(f"{key} must be a string")
 
-    return value
+    return None if value == "" else value
 
 
 @dataclass(frozen=True)
@@ -1350,7 +1380,7 @@ _PANELS = (
         json_field="daylight_json",
         targets=None,
         setters={
-            "time": (set_daylight_time, {"date": _text, "time": _text}),
+            "time": (set_daylight_time, {"date": _optional_text, "time": _optional_text}),
             "rate": (set_daylight_rate, {"rate": _number}),
             "weather": (set_weather, {"cloud_cover": _number, "rain_mm_h": _number}),
         },
@@ -1960,6 +1990,11 @@ button.danger {
     color: #aeb7c4;
 }
 
+input::placeholder {
+    color: #aeb7c4;
+    opacity: 1;
+}
+
 #assetCount,
 #objectCount {
     font-size: 12px;
@@ -2054,10 +2089,11 @@ select:disabled {
 </div>
 
 <div>
-<label>Mass</label>
-<input id="spawnMass" type="number" step="0.1" value="0.1">
+<label for="spawnMass">Mass (kg)</label>
+<input id="spawnMass" type="number" step="0.1" aria-describedby="spawnMassHint">
 </div>
 </div>
+<p id="spawnMassHint" class="small">Only a dynamic object takes a mass. If the catalogue gives the asset a mass, leave this empty for the mass of a real one at its scale. If it gives none, a dynamic object needs a mass here.</p>
 
 <label>Physics</label>
 <select id="spawnPhysics">
@@ -2191,6 +2227,11 @@ let objectList = [];
 // The provider may still be discovering its assets (Isaac lists its props
 // once the stage has loaded); ask again at this interval until it has them.
 const CATALOGUE_RETRY_MS = 3000;
+
+// The mass the form starts with for an asset whose catalogue entry gives none
+// (Isaac's give none): the simulation refuses a dynamic spawn of one that
+// leaves its mass out.
+const STARTING_MASS_KG = 0.1;
 
 const el = id => document.getElementById(id);
 
@@ -2391,9 +2432,10 @@ function selectAsset(resetDefaults = true) {
         a.kind === "object" && a.asset_id === el("assetSelect").value
     );
     showDescription("assetDescription", asset);
+    const mass = asset?.default_mass;
+    el("spawnMass").placeholder = mass ? `${mass} at scale 1` : "needed if dynamic";
     if (resetDefaults) {
-        const mass = Number(asset?.default_mass);
-        el("spawnMass").value = Number.isFinite(mass) && mass > 0 ? mass : 0.1;
+        el("spawnMass").value = mass ? "" : STARTING_MASS_KG;
         el("spawnPhysics").value = "dynamic";
     }
 }
@@ -2540,6 +2582,13 @@ async function clearScene() {
     }
 }
 
+// The mass a spawn posts: the one typed for a dynamic object, and none for an
+// empty input or for an object of other physics.
+function spawnMass() {
+    const mass = number("spawnMass");
+    return el("spawnPhysics").value === "dynamic" && !Number.isNaN(mass) ? { mass } : {};
+}
+
 async function spawnObject() {
     try {
         const assetId = el("assetSelect").value;
@@ -2556,7 +2605,7 @@ async function spawnObject() {
             yaw: number("spawnYaw"),
             scale: number("spawnScale"),
             physics: el("spawnPhysics").value,
-            mass: number("spawnMass")
+            ...spawnMass()
         }, {
             onProgress: progress => {
                 status(progressText(progress, `Loading ${assetId}`, `Building ${assetId}`));
@@ -3269,7 +3318,8 @@ async function resetDaylight() {
 }
 
 // The camera controls a profile may list, each with the request field its
-// setter takes; exposure and white balance carry a mode beside it. A
+// setter takes; exposure and white balance carry a mode beside it, and take
+// the field in manual mode alone. A
 // camera's elements are camera<index>_info, camera<index>_profile and, per
 // supported control, camera<index>_<control>_0 (its value),
 // camera<index>_<control>_mode and camera<index>_<control>_current.
@@ -3365,9 +3415,13 @@ async function refreshCameras() {
 async function applyCamera(index, name) {
     const camera = cameras[index];
     const control = CAMERA_CONTROLS[name];
-    const body = { [control.field]: number(`camera${index}_${name}_0`) };
+    const body = {};
     if (control.modes) {
         body.mode = el(`camera${index}_${name}_mode`).value;
+    }
+    // Auto mode takes no value: the camera runs the control on its own.
+    if (body.mode !== "auto") {
+        body[control.field] = number(`camera${index}_${name}_0`);
     }
 
     await postChange(`/api/cameras/${cameraPath(camera)}/${name}`, body, refreshCameras);

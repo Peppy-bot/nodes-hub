@@ -76,7 +76,7 @@ class SensorStreams:
         """Holds every sensor of `robot`, or renews that hold: how long the
         hold lasts from this call (ms). An error reply raises the hold
         module's Failure, a peppylib.FailureError."""
-        request = self._hold.Request(robot=robot, holder=HOLDER, sensors=[])
+        request = self._hold.Request(robot=robot, holder=HOLDER, sensors=None)
         response = await self._hold.poll(
             self._node_runner, self._target, request, self._timeout_s
         )

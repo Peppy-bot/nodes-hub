@@ -32,6 +32,7 @@ from conftest import (
 from control_core_py.geometry import angle_shortest_path
 from control_core_py.halt import Change, HaltReading, Listing, Lost, MoveCheck
 from control_core_py.robot_leases import MoveRefusalKind
+from control_core_py.runtime import Latch
 from control_core_py_testing.clock import ManualClock
 from path_timing_py import JOINT_PATH_CORNER_DEVIATION, MIN_JOINT_CHANGE_RAD, JointTrajectory
 from peppygen.exposed_actions.limb_motion import execute_joint_path
@@ -57,6 +58,7 @@ from so101_backbone.coordinator import (
     CLOCK_WENT_BACK,
     FOLLOWER_SILENT,
     GRIPPER_STILL_WINDOW_S,
+    NO_CONTACT_CHECK_M,
 )
 from so101_backbone.failures import FailureKind, Refusal
 from so101_backbone.kinematics import Kinematics
@@ -87,7 +89,7 @@ CORNERED = (
 
 
 def admit_joints(
-    layer, target, duration_s=0.0, tolerances=JOINT_TOLERANCES, timeout_s=2.0, contact_gap_m=0.0
+    layer, target, duration_s=0.0, tolerances=JOINT_TOLERANCES, timeout_s=2.0, contact_gap_m=None
 ):
     return layer._admit_arm_move(target, duration_s, tolerances, timeout_s, contact_gap_m)
 
@@ -101,7 +103,7 @@ def admit_path(layer, *waypoints, **fields):
     )
 
 
-def pose_goal_data(position, orientation, duration_s=0.0, settle=SETTLE, contact_gap_m=0.0):
+def pose_goal_data(position, orientation, duration_s=0.0, settle=SETTLE, contact_gap_m=None):
     """The data of a move_arm goal of these fields, its target in the robot
     frame at the latest time; an orientation of None is none."""
     position_tolerance_m, orientation_tolerance_rad, settle_timeout_s = settle
@@ -121,7 +123,7 @@ def pose_goal_data(position, orientation, duration_s=0.0, settle=SETTLE, contact
     )
 
 
-def admit_pose(layer, position, orientation, duration_s=0.0, settle=SETTLE, contact_gap_m=0.0):
+def admit_pose(layer, position, orientation, duration_s=0.0, settle=SETTLE, contact_gap_m=None):
     """Admit the move_arm goal of these fields, its target in the robot frame,
     where the robot-frame placer of the tests leaves it."""
     fields = actions._pose_fields(
@@ -160,7 +162,7 @@ def check_target(position, orientation):
 GRIPPER_SETTLE_TIMEOUT_S = 2.0
 
 
-def admit_gripper(layer, opening, max_effort=0.0, settle_timeout_s=GRIPPER_SETTLE_TIMEOUT_S):
+def admit_gripper(layer, opening, max_effort=None, settle_timeout_s=GRIPPER_SETTLE_TIMEOUT_S):
     return layer._admit_gripper_move(opening, max_effort, settle_timeout_s)
 
 
@@ -441,13 +443,13 @@ async def test_arm_and_gripper_claims_are_independent():
     coordinator.measured_gripper.set(0.0)
     admit_joints(layer, (0.1,) * 5, 0.0)
     # An arm move in flight must not block a gripper goal, and vice versa.
-    plan = admit_gripper(layer, 1.0, 0.0)
+    plan = admit_gripper(layer, 1.0)
     assert plan is not None
     with pytest.raises(Refusal, match="arm is already executing a motion") as raised:
         admit_joints(layer, (0.2,) * 5, 0.0)
     assert raised.value.kind is FailureKind.PRECONDITION_FAILED
     with pytest.raises(Refusal, match="gripper is already executing a move") as raised:
-        admit_gripper(layer, 0.5, 0.0)
+        admit_gripper(layer, 0.5)
     assert raised.value.kind is FailureKind.PRECONDITION_FAILED
 
 
@@ -1086,7 +1088,12 @@ ONE_ARM_ONCE = 'arms must name this robot\'s arm, "arm", once'
         (
             {"expected_start": (0.0,) * 4},
             "expected_start_joint_positions has 4 joint positions: give one per joint of the "
-            "arm, 5, or none to skip the check",
+            "arm, 5, or leave it out for no start check",
+        ),
+        (
+            {"expected_start": ()},
+            "expected_start_joint_positions has 0 joint positions: give one per joint of the "
+            "arm, 5, or leave it out for no start check",
         ),
         (
             {"duration_s": MAX_REQUESTED_DURATION_S + 1.0},
@@ -1101,8 +1108,8 @@ ONE_ARM_ONCE = 'arms must name this robot\'s arm, "arm", once'
             "settle_timeout_s must be a number of seconds from 0 to 60",
         ),
         (
-            {"contact_gap_m": -0.001},
-            "contact_gap_m must be 0 or a positive number of meters",
+            {"contact_gap_m": 0.0},
+            "`contact_gap_m` must be above 0, got 0: leave it out for no contact check",
         ),
     ],
     ids=[
@@ -1116,10 +1123,11 @@ ONE_ARM_ONCE = 'arms must name this robot\'s arm, "arm", once'
         "infinite joint",
         "nan expected start",
         "short expected start",
+        "placeholder expected start",
         "absurd duration",
         "zero settle tolerance",
         "negative settle timeout",
-        "negative contact gap",
+        "placeholder contact gap",
     ],
 )
 def test_a_joint_path_goal_this_robot_does_not_take_is_rejected(fields, refusal):
@@ -1340,12 +1348,13 @@ async def test_a_goal_refused_for_its_expected_start_commands_no_hold():
     assert commanded_while_failing == [None]
 
 
-async def test_an_empty_expected_start_is_not_checked():
+async def test_a_path_with_no_expected_start_is_not_checked():
     coordinator, layer = make_layer()
-    # The arm stands 0.5 rad from the target on joint 1. An empty expected
-    # start names no joints, so the path runs from where the arm stands.
+    # The arm stands 0.5 rad from the target on joint 1. A goal with no
+    # expected start names no joints, so the path runs from where the arm
+    # stands.
     coordinator.measured_joints.set(MEASURED)
-    move = admit_path(layer, CORNERED[0], expected_start=())
+    move = admit_path(layer, CORNERED[0], expected_start=None)
     assert move.goal.expected_start is None
     ctx, task, plan = await driving_path(coordinator, layer, move)
     assert (plan.profile.start, plan.profile.end) == (MEASURED, CORNERED[0])
@@ -1354,7 +1363,7 @@ async def test_an_empty_expected_start_is_not_checked():
     await task
 
 
-@pytest.mark.parametrize("expected_start", [(), MEASURED], ids=["unchecked", "checked"])
+@pytest.mark.parametrize("expected_start", [None, MEASURED], ids=["unchecked", "checked"])
 async def test_a_path_starts_from_the_measured_joints_when_the_last_setpoint_differs(
     expected_start
 ):
@@ -1441,7 +1450,7 @@ async def test_an_arm_that_moves_while_its_path_is_planned_fails_the_goal_and_in
 
 @pytest.mark.parametrize(
     "expected_start",
-    [(), (1.03, 0.1, 0.2, 0.3, 0.4)],
+    [None, (1.03, 0.1, 0.2, 0.3, 0.4)],
     ids=["unchecked", "checked against the measured joints"],
 )
 async def test_an_arm_past_a_limit_by_more_than_the_start_tolerance_runs_its_path(expected_start):
@@ -1627,7 +1636,7 @@ async def test_unknown_limb_names_are_refused():
             duration_s=0.0,
             settle_tolerances_rad=[0.1] * 5,
             settle_timeout_s=2.0,
-            contact_gap_m=0.0,
+            contact_gap_m=None,
         )
     )
     decision = await layer.decide_arm_joints(module, PendingSlot())(request)
@@ -1679,7 +1688,7 @@ async def test_a_goal_on_a_limb_a_leader_streams_is_refused_with_leader_streamin
     pose = SimpleNamespace(data=pose_goal_data([0.1, 0.0, 0.2], [0.0, 0.0, 0.0, 1.0]))
     gripper = SimpleNamespace(
         data=SimpleNamespace(
-            gripper_name="gripper", opening=0.2, max_effort=0.0, settle_timeout_s=2.0
+            gripper_name="gripper", opening=0.2, max_effort=None, settle_timeout_s=2.0
         )
     )
     posture = SimpleNamespace(data=SimpleNamespace(duration_s=0.0))
@@ -1904,11 +1913,54 @@ def test_absurd_duration_is_refused():
     assert coordinator.try_claim_arm()
 
 
-def test_gripper_effort_preference_is_admitted_and_ignored():
+def logged_lines_of_the_effort_latch(layer) -> list[str]:
+    """The lines that the layer's latch of ignored effort caps logs after
+    this call."""
+    lines = []
+    layer._effort_unsupported = Latch(lines.append)
+    return lines
+
+
+def test_a_gripper_effort_cap_is_admitted_and_ignored():
     coordinator, layer = make_layer()
     coordinator.measured_gripper.set(0.0)
+    logged = logged_lines_of_the_effort_latch(layer)
     plan = admit_gripper(layer, 0.5, 3.0)
     assert plan.target == 0.5
+    assert logged == [
+        "move_gripper max_effort ignored: gripper ceiling is fixed in firmware; suppressing repeats"
+    ]
+
+
+def test_a_gripper_goal_with_no_effort_cap_has_none_to_ignore():
+    coordinator, layer = make_layer()
+    coordinator.measured_gripper.set(0.0)
+    logged = logged_lines_of_the_effort_latch(layer)
+    plan = admit_gripper(layer, 0.5, None)
+    assert plan.target == 0.5
+    assert logged == []
+
+
+@pytest.mark.parametrize(
+    "bad, rule",
+    [
+        (0.0, "above 0, got 0"),
+        (-0.0, "above 0, got -0"),
+        (-1.0, "above 0, got -1"),
+        (math.nan, "a finite number, got NaN"),
+        (math.inf, "a finite number, got inf"),
+    ],
+)
+def test_a_gripper_effort_cap_that_is_no_cap_is_refused(bad, rule):
+    coordinator, layer = make_layer()
+    coordinator.measured_gripper.set(0.5)
+    with pytest.raises(Refusal) as raised:
+        admit_gripper(layer, 0.2, bad)
+    assert refusal_of(raised) == (
+        FailureKind.REJECTED,
+        f"`max_effort` must be {rule}: leave it out for the configured ceiling",
+    )
+    assert coordinator.try_claim_gripper(), "a refused effort cap must not hold the slot"
 
 
 async def test_pose_solver_surprise_still_reaches_a_terminal_result():
@@ -1977,18 +2029,51 @@ async def test_a_settle_timeout_that_is_no_duration_is_refused(bad):
     assert coordinator.try_claim_arm()
 
 
-@pytest.mark.parametrize("bad", [-0.001, -math.inf, math.nan, math.inf])
-async def test_a_contact_gap_that_is_no_gap_is_refused(bad):
+@pytest.mark.parametrize(
+    "bad, rule",
+    [
+        (0.0, "above 0, got 0"),
+        (-0.0, "above 0, got -0"),
+        (-0.001, "above 0, got -0.001"),
+        (-math.inf, "a finite number, got -inf"),
+        (math.nan, "a finite number, got NaN"),
+        (math.inf, "a finite number, got inf"),
+    ],
+)
+async def test_a_contact_gap_that_is_no_gap_is_refused(bad, rule):
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
-    refusal = "contact_gap_m must be 0 or a positive number of meters"
-    with pytest.raises(Refusal, match=refusal) as raised:
+    refused = (
+        FailureKind.REJECTED,
+        f"`contact_gap_m` must be {rule}: leave it out for no contact check",
+    )
+    with pytest.raises(Refusal) as raised:
         admit_pose(layer, (0.1, 0.0, 0.2), IDENTITY_QUAT, contact_gap_m=bad)
-    assert raised.value.kind is FailureKind.REJECTED
-    with pytest.raises(Refusal, match=refusal) as raised:
+    assert refusal_of(raised) == refused
+    with pytest.raises(Refusal) as raised:
         admit_joints(layer, (0.1,) * 5, contact_gap_m=bad)
-    assert raised.value.kind is FailureKind.REJECTED
+    assert refusal_of(raised) == refused
+    with pytest.raises(Refusal) as raised:
+        admit_path(layer, (0.1,) * 5, contact_gap_m=bad)
+    assert refusal_of(raised) == refused
     assert coordinator.try_claim_arm(), "a refused gap must not hold the slot"
+
+
+@pytest.mark.parametrize(
+    ("sent", "carried"), [(None, NO_CONTACT_CHECK_M), (0.004, 0.004)], ids=["absent", "a gap"]
+)
+async def test_each_arm_goal_carries_its_contact_gap_or_no_contact_check(sent, carried):
+    def admitted(admit):
+        coordinator, layer = make_layer()
+        coordinator.measured_joints.set((0.0,) * 5)
+        return admit(layer)
+
+    joints = admitted(lambda layer: admit_joints(layer, (0.1,) * 5, contact_gap_m=sent))
+    path = admitted(lambda layer: admit_path(layer, (0.1,) * 5, contact_gap_m=sent))
+    pose = admitted(
+        lambda layer: admit_pose(layer, (0.1, 0.0, 0.2), IDENTITY_QUAT, contact_gap_m=sent)
+    )
+    assert (joints.contact_gap_m, path.contact_gap_m, pose.contact_gap_m) == (carried,) * 3
 
 
 def tick_blocked_arm_plan_to_its_contact(coordinator, plan):
@@ -2358,7 +2443,7 @@ async def test_a_cancelled_path_ends_cancelled_with_the_reason_of_its_cause(caus
 async def test_a_stopped_gripper_plan_ends_cancelled_with_the_stops_reason():
     coordinator, layer = make_layer()
     coordinator.measured_gripper.set(0.0)
-    plan = admit_gripper(layer, 1.0, 0.0)
+    plan = admit_gripper(layer, 1.0)
     ctx = FakeGoalContext()
     driving = asyncio.create_task(layer.drive_gripper(ctx, plan))
     await asyncio.sleep(0)
@@ -2712,7 +2797,7 @@ async def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops():
         admit_pose(layer, *pose)
     assert refusal_of(raised) == (FailureKind.LEADER_STREAMING, ARM_WORDS.leader_streaming)
     with pytest.raises(Refusal) as raised:
-        admit_gripper(layer, 0.2, 0.0)
+        admit_gripper(layer, 0.2)
     assert refusal_of(raised) == (FailureKind.LEADER_STREAMING, GRIPPER_WORDS.leader_streaming)
     # The refusals held no slot.
     assert coordinator.try_claim_arm() and coordinator.try_claim_gripper()
@@ -2722,7 +2807,7 @@ async def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops():
     with pytest.raises(Refusal, match="leader is streaming arm"):
         admit_joints(layer, (0.1,) * 5, 0.0)
     with pytest.raises(Refusal, match="leader is streaming gripper"):
-        admit_gripper(layer, 0.2, 0.0)
+        admit_gripper(layer, 0.2)
     # The leader lets go: past the deadman, the limbs take goals again. The
     # follower state is refreshed so only the leader's age moves.
     await clock.advance(COMMAND_SILENCE_LIMIT_S + 0.01)
@@ -2731,7 +2816,7 @@ async def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops():
     assert admit_pose(layer, *pose) is not None
     coordinator.release_arm()
     assert admit_joints(layer, (0.1,) * 5, 0.0) is not None
-    assert admit_gripper(layer, 0.2, 0.0) is not None
+    assert admit_gripper(layer, 0.2) is not None
 
 
 async def test_the_move_check_refuses_in_the_goals_order():
@@ -2846,7 +2931,7 @@ def joints_goal(positions):
             duration_s=0.0,
             settle_tolerances_rad=list(JOINT_TOLERANCES),
             settle_timeout_s=2.0,
-            contact_gap_m=0.0,
+            contact_gap_m=None,
         )
     )
 
@@ -2860,7 +2945,7 @@ def every_move_goal():
     joints = joints_goal((0.0,) * 5)
     gripper = SimpleNamespace(
         data=SimpleNamespace(
-            gripper_name="gripper", opening=0.2, max_effort=0.0, settle_timeout_s=2.0
+            gripper_name="gripper", opening=0.2, max_effort=None, settle_timeout_s=2.0
         )
     )
     posture = SimpleNamespace(data=SimpleNamespace(duration_s=0.0))

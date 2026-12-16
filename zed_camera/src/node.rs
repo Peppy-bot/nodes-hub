@@ -12,7 +12,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use camera_core::controls::{AutoManualMode, ControlFailure, VALUE_UNAVAILABLE};
+use camera_core::controls::{
+    AutoManualControl, AutoManualSetting, ControlDevice, VALUE_UNAVAILABLE, set_level,
+};
 use camera_core::encoding::{ColorEncoding, DEPTH_ENCODING};
 use camera_core::geometry::Z_DEPTH_MODEL;
 use camera_core::pinhole::Intrinsics;
@@ -573,37 +575,19 @@ spawn_geometry_service!(
     camera_frame
 );
 
-/// Writes one control and reads it back: the value the driver kept, or why
-/// the write gave none.
-fn apply_control(
-    camera: &Camera,
-    cid: u32,
-    value: i32,
-) -> std::result::Result<i32, ControlFailure> {
-    let cam = lock_ignoring_poison(camera);
-    cam.set_control(cid, value)?;
-    Ok(cam.control(cid).unwrap_or(VALUE_UNAVAILABLE))
-}
-
-/// The auto/manual mode a request spells, or the refusal of any other
-/// spelling.
-fn parse_mode(mode: &str) -> std::result::Result<AutoManualMode, String> {
-    AutoManualMode::from_name(mode).ok_or_else(|| format!("mode must be auto|manual, got {mode:?}"))
-}
-
 /// The ZED runs auto exposure and exposes no exposure control over UVC: the
-/// service answers "auto" with the value of the request, and gives an error
-/// reply with `rejected` for any other mode.
+/// service answers "auto" with -1, the camera having no exposure to report,
+/// and gives an error reply with `rejected` for manual mode.
 fn color_exposure(
     req: set_color_exposure::Request,
 ) -> std::result::Result<set_color_exposure::Response, set_color_exposure::Failure> {
-    let refuse = |message: String| {
-        set_color_exposure::Failure::new(set_color_exposure::FailureKind::Rejected, message)
-    };
-    match parse_mode(&req.data.mode).map_err(refuse)? {
-        AutoManualMode::Auto => Ok(set_color_exposure::Response::new(req.data.value)),
-        AutoManualMode::Manual => Err(refuse(
-            "manual exposure is not available on the zed over uvc".to_string(),
+    let setting = AutoManualSetting::of_request(&req.data.mode, req.data.value, "value")
+        .map_err(|failure| camera_core::control_failure!(set_color_exposure, failure))?;
+    match setting {
+        AutoManualSetting::Auto => Ok(set_color_exposure::Response::new(VALUE_UNAVAILABLE)),
+        AutoManualSetting::Manual(_) => Err(set_color_exposure::Failure::new(
+            set_color_exposure::FailureKind::Rejected,
+            "manual exposure is not available on the zed over uvc",
         )),
     }
 }
@@ -619,25 +603,26 @@ fn spawn_set_color_exposure(runner: Arc<NodeRunner>) {
     });
 }
 
-/// "auto" turns auto white balance on and answers the temperature it runs
-/// at; "manual" turns it off and writes the temperature of the request.
+/// White balance, whose mode control is a boolean. Auto mode answers the
+/// temperature it runs at.
+const WHITE_BALANCE: AutoManualControl<u32> = AutoManualControl {
+    switch: CID_AUTO_WHITE_BALANCE,
+    auto: 1,
+    manual: 0,
+    setpoint: CID_WHITE_BALANCE_TEMPERATURE,
+    setpoint_follows_auto: true,
+};
+
+/// Writes the white balance a request asks for to `device` and answers the
+/// temperature the device holds after the write, or -1 when it gives none.
 fn color_white_balance(
-    camera: &Camera,
-    mode: &str,
-    temperature: i32,
-) -> std::result::Result<i32, ControlFailure> {
-    match parse_mode(mode).map_err(ControlFailure::rejected)? {
-        AutoManualMode::Auto => {
-            apply_control(camera, CID_AUTO_WHITE_BALANCE, 1)?;
-            Ok(lock_ignoring_poison(camera)
-                .control(CID_WHITE_BALANCE_TEMPERATURE)
-                .unwrap_or(VALUE_UNAVAILABLE))
-        }
-        AutoManualMode::Manual => {
-            apply_control(camera, CID_AUTO_WHITE_BALANCE, 0)?;
-            apply_control(camera, CID_WHITE_BALANCE_TEMPERATURE, temperature)
-        }
-    }
+    device: &mut impl ControlDevice<Control = u32>,
+    req: set_color_white_balance::Request,
+) -> std::result::Result<set_color_white_balance::Response, set_color_white_balance::Failure> {
+    AutoManualSetting::of_request(&req.data.mode, req.data.temperature, "temperature")
+        .and_then(|setting| WHITE_BALANCE.set(device, setting))
+        .map(set_color_white_balance::Response::new)
+        .map_err(|failure| camera_core::control_failure!(set_color_white_balance, failure))
 }
 
 fn spawn_set_color_white_balance(runner: Arc<NodeRunner>, camera: Camera) {
@@ -647,11 +632,7 @@ fn spawn_set_color_white_balance(runner: Arc<NodeRunner>, camera: Camera) {
             runner.cancellation_token().cancelled(),
             || {
                 set_color_white_balance::handle_requests(&runner, |req| {
-                    color_white_balance(&camera, &req.data.mode, req.data.temperature)
-                        .map(set_color_white_balance::Response::new)
-                        .map_err(|failure| {
-                            camera_core::control_failure!(set_color_white_balance, failure)
-                        })
+                    color_white_balance(&mut *lock_ignoring_poison(&camera), req)
                 })
             },
         )
@@ -669,7 +650,7 @@ macro_rules! spawn_cid_control_service {
                     runner.cancellation_token().cancelled(),
                     || {
                         $service::handle_requests(&runner, |req| {
-                            apply_control(&camera, $cid, req.data.value)
+                            set_level(&mut *lock_ignoring_poison(&camera), $cid, req.data.value)
                                 .map($service::Response::new)
                                 .map_err(|failure| camera_core::control_failure!($service, failure))
                         })
@@ -693,6 +674,7 @@ spawn_cid_control_service!(spawn_set_color_contrast, set_color_contrast, CID_CON
 #[cfg(test)]
 mod tests {
     use super::*;
+    use camera_core_testing::FakeDevice;
     use zed_camera::geometry::RectifiedLeft;
 
     /// The frame sensor_mounts gives the camera.
@@ -791,7 +773,7 @@ mod tests {
         assert!(pose.message.contains("focal lengths"));
     }
 
-    fn exposure_request(mode: &str, value: i32) -> set_color_exposure::Request {
+    fn exposure_request(mode: &str, value: Option<i32>) -> set_color_exposure::Request {
         set_color_exposure::Request {
             instance_id: "caller".to_string(),
             core_node: "core".to_string(),
@@ -803,23 +785,105 @@ mod tests {
     }
 
     #[test]
-    fn auto_exposure_is_answered_with_the_value_of_the_request() {
-        let response = color_exposure(exposure_request("auto", 120)).unwrap();
-        assert_eq!(response.current_value, 120);
+    fn auto_exposure_without_a_value_answers_that_the_camera_reports_none() {
+        let response = color_exposure(exposure_request("auto", None)).unwrap();
+        assert_eq!(response.current_value, VALUE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn auto_exposure_with_a_value_is_rejected_naming_the_field() {
+        let refused = color_exposure(exposure_request("auto", Some(120))).unwrap_err();
+        assert_eq!(refused.kind, set_color_exposure::FailureKind::Rejected);
+        assert_eq!(refused.message, "auto mode takes no `value`: leave it out");
     }
 
     #[test]
     fn manual_exposure_and_an_unknown_mode_are_rejected() {
-        let manual = color_exposure(exposure_request("manual", 120)).unwrap_err();
+        let manual = color_exposure(exposure_request("manual", Some(120))).unwrap_err();
         assert_eq!(manual.kind, set_color_exposure::FailureKind::Rejected);
         assert!(
             manual.message.contains("not available"),
             "{}",
             manual.message
         );
-        let unknown = color_exposure(exposure_request("dim", 120)).unwrap_err();
+        let without_value = color_exposure(exposure_request("manual", None)).unwrap_err();
+        assert_eq!(
+            without_value.kind,
+            set_color_exposure::FailureKind::Rejected
+        );
+        assert_eq!(without_value.message, "manual mode requires `value`");
+        let unknown = color_exposure(exposure_request("dim", Some(120))).unwrap_err();
         assert_eq!(unknown.kind, set_color_exposure::FailureKind::Rejected);
         assert!(unknown.message.contains("\"dim\""), "{}", unknown.message);
+    }
+
+    fn white_balance_request(
+        mode: &str,
+        temperature: Option<i32>,
+    ) -> set_color_white_balance::Request {
+        set_color_white_balance::Request {
+            instance_id: "caller".to_string(),
+            core_node: "core".to_string(),
+            data: set_color_white_balance::RequestData {
+                mode: mode.to_string(),
+                temperature,
+            },
+        }
+    }
+
+    #[test]
+    fn auto_white_balance_answers_the_temperature_it_runs_at() {
+        let mut device = FakeDevice::rounding_to(10).holding(CID_WHITE_BALANCE_TEMPERATURE, 5200);
+        let answer = color_white_balance(&mut device, white_balance_request("auto", None)).unwrap();
+        assert_eq!(answer.current_temperature, 5200);
+        assert_eq!(device.writes(), [(CID_AUTO_WHITE_BALANCE, 1)]);
+    }
+
+    #[test]
+    fn manual_white_balance_answers_the_temperature_the_driver_kept() {
+        let mut device = FakeDevice::rounding_to(100);
+        let answer =
+            color_white_balance(&mut device, white_balance_request("manual", Some(4630))).unwrap();
+        assert_eq!(answer.current_temperature, 4600);
+        assert_eq!(
+            device.writes(),
+            [
+                (CID_AUTO_WHITE_BALANCE, 0),
+                (CID_WHITE_BALANCE_TEMPERATURE, 4630)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_white_balance_mode_with_the_wrong_temperature_is_rejected_before_any_write() {
+        for (mode, temperature, message) in [
+            (
+                "auto",
+                Some(0),
+                "auto mode takes no `temperature`: leave it out",
+            ),
+            ("manual", None, "manual mode requires `temperature`"),
+        ] {
+            let mut device = FakeDevice::rounding_to(1);
+            let refused =
+                color_white_balance(&mut device, white_balance_request(mode, temperature))
+                    .unwrap_err();
+            assert_eq!(refused.kind, set_color_white_balance::FailureKind::Rejected);
+            assert_eq!(refused.message, message);
+            assert!(device.writes().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_white_balance_the_driver_gives_no_reading_of_answers_minus_one() {
+        for setting in [AutoManualSetting::Auto, AutoManualSetting::Manual(4600)] {
+            let mut device = FakeDevice::rounding_to(1).without_readings();
+            assert_eq!(
+                WHITE_BALANCE.set(&mut device, setting),
+                Ok(VALUE_UNAVAILABLE),
+                "{setting:?}"
+            );
+        }
     }
 }
 

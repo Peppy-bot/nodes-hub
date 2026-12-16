@@ -14,7 +14,7 @@ use v4l::prelude::*;
 use v4l::video::Capture as _;
 use v4l::{Format, FourCC};
 
-use camera_core::controls::ControlFailure;
+use camera_core::controls::{ControlDevice, ControlFailure};
 
 use crate::resolution::{LegalFrameRate, Resolution};
 
@@ -138,24 +138,27 @@ impl Capture {
             captured: capture_stamp(meta),
         }
     }
+}
 
-    /// Reads an integer control by CID.
-    pub fn control(&self, cid: u32) -> Result<i32, String> {
-        match self.device.control(cid).map_err(|e| e.to_string())?.value {
-            Value::Integer(value) => Ok(value as i32),
-            Value::Boolean(value) => Ok(value as i32),
-            other => Err(format!("control {cid:#x} has non-integer value {other:?}")),
-        }
-    }
+/// The integer controls of the camera, by their V4L2 ids.
+impl ControlDevice for Capture {
+    type Control = u32;
 
-    /// Writes an integer control by CID; the driver clamps to its range.
-    pub fn set_control(&self, cid: u32, value: i32) -> Result<(), ControlFailure> {
+    fn write(&mut self, cid: u32, value: i32) -> Result<(), ControlFailure> {
         self.device
             .set_control(Control {
                 id: cid,
                 value: Value::Integer(value as i64),
             })
             .map_err(|error| write_failure(cid, &error))
+    }
+
+    fn read(&self, cid: u32) -> Option<i32> {
+        match self.device.control(cid).ok()?.value {
+            Value::Integer(value) => Some(value as i32),
+            Value::Boolean(value) => Some(i32::from(value)),
+            _ => None,
+        }
     }
 }
 

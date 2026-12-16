@@ -57,6 +57,7 @@ use control_core::chase::rate_limited;
 use control_core::filters::LowPassFilter;
 use control_core::halt::HoldEdge;
 use control_core::move_slot::MoveSlot;
+use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::RobotTree;
 use control_core::stop_reason::stop_reason;
 use control_core::stream_window::StreamWindow;
@@ -272,7 +273,7 @@ pub async fn run(
     // The effort cap of the last setpoint each gripper got, `None` for no
     // preference and before the first setpoint: what a move that keeps the
     // effort of its gripper relays.
-    let mut sent_efforts: PerArm<Option<f64>, ARMS> = PerArm::from_fn(|_| None);
+    let mut sent_efforts: PerArm<Option<PositiveFinite>, ARMS> = PerArm::from_fn(|_| None);
 
     let dt = cycle_period.as_secs_f64();
     // One low-pass per joint per arm, smoothing the published desired velocity. `node`
@@ -1627,7 +1628,7 @@ fn follows_leader(leader: &LeaderActivity, fleet_hold: &HoldReader, now: Instant
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GripperTarget {
     frac: f64,
-    max_effort: Option<f64>,
+    max_effort: Option<PositiveFinite>,
 }
 
 /// The arm's target for the tick at `now`: an in-flight backbone-executed
@@ -1642,7 +1643,7 @@ fn gripper_target(
     mv: &Option<GripperMove>,
     channels: &ArmChannels,
     admission: Admission,
-    sent_effort: Option<f64>,
+    sent_effort: Option<PositiveFinite>,
     now: Instant,
 ) -> Option<GripperTarget> {
     if admission == Admission::Stale {
@@ -1812,15 +1813,16 @@ mod tests {
 
     #[test]
     fn follow_relays_the_effort_cap_unchanged() {
+        let max_effort = Some(PositiveFinite::parse(1.5).expect("a positive cap"));
         let command = Some(GripperCommand {
             opening: 0.5,
-            max_effort: Some(1.5),
+            max_effort,
         });
         assert_eq!(
             follow_gripper_target(&command),
             Some(GripperTarget {
                 frac: 0.5,
-                max_effort: Some(1.5),
+                max_effort,
             })
         );
     }

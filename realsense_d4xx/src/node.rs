@@ -21,6 +21,7 @@ use peppylib::runtime::CancellationToken;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
 
+use camera_core::controls::{AutoManualSetting, ControlFailure};
 use camera_core::encoding::DEPTH_ENCODING;
 use camera_core::geometry::Z_DEPTH_MODEL;
 use camera_core::pinhole::Intrinsics;
@@ -28,7 +29,7 @@ use camera_core::sensor_mounts::{CAMERA, DESCRIBE_SENSORS_TIMEOUT, DescribedSens
 use control_core::serving;
 
 use crate::frame::FrameSet;
-use crate::modes::{AlignMode, parse_color_format, parse_mode};
+use crate::modes::{AlignMode, parse_color_format};
 use crate::pipeline::{
     Capture, EMIT_CHANNEL_CAPACITY, PipelineConfig, PipelineHandle, PublishedGeometry,
     StreamSettings, open,
@@ -536,11 +537,11 @@ spawn_geometry_service!(
 );
 
 /// One service that writes a device option in an auto or a manual mode,
-/// with `$set` of the pipeline handle, and answers the value of the
-/// request. A mode other than "auto" and "manual" gives an error reply with
-/// `rejected`.
+/// with `$set` of the pipeline handle, and answers the value the device
+/// holds after the write, or -1 when it gives none. A request that
+/// `$setting` refuses gets an error reply with `rejected`.
 macro_rules! spawn_mode_control_service {
-    ($fn_name:ident, $service:ident, $set:ident, $value:ident, $label:literal) => {
+    ($fn_name:ident, $service:ident, $set:ident, $setting:expr) => {
         fn $fn_name(runner: Arc<NodeRunner>, handle: Arc<PipelineHandle>) {
             tokio::spawn(async move {
                 serving::serve(
@@ -548,12 +549,9 @@ macro_rules! spawn_mode_control_service {
                     runner.cancellation_token().cancelled(),
                     || {
                         $service::handle_requests(&runner, |req| {
-                            let mode = parse_mode(&req.data.mode, $label).map_err(|reason| {
-                                $service::Failure::new($service::FailureKind::Rejected, reason)
-                            })?;
-                            handle
-                                .$set(mode, req.data.$value)
-                                .map(|()| $service::Response::new(req.data.$value))
+                            $setting(&req.data)
+                                .and_then(|setting| handle.$set(setting))
+                                .map($service::Response::new)
                                 .map_err(|failure| camera_core::control_failure!($service, failure))
                         })
                     },
@@ -564,23 +562,34 @@ macro_rules! spawn_mode_control_service {
     };
 }
 
+fn exposure_setting(
+    data: &set_color_exposure::RequestData,
+) -> std::result::Result<AutoManualSetting, ControlFailure> {
+    AutoManualSetting::of_request(&data.mode, data.value, "value")
+}
+
+fn white_balance_setting(
+    data: &set_color_white_balance::RequestData,
+) -> std::result::Result<AutoManualSetting, ControlFailure> {
+    AutoManualSetting::of_request(&data.mode, data.temperature, "temperature")
+}
+
 spawn_mode_control_service!(
     spawn_set_color_exposure,
     set_color_exposure,
     set_color_exposure,
-    value,
-    "exposure"
+    exposure_setting
 );
 spawn_mode_control_service!(
     spawn_set_color_white_balance,
     set_color_white_balance,
     set_color_white_balance,
-    temperature,
-    "white_balance"
+    white_balance_setting
 );
 
 /// One service that writes a single device option, with `$set` of the
-/// pipeline handle, and answers the value of the request.
+/// pipeline handle, and answers the value the device holds after the write,
+/// or -1 when it gives none.
 macro_rules! spawn_value_control_service {
     ($fn_name:ident, $service:ident, $set:ident) => {
         fn $fn_name(runner: Arc<NodeRunner>, handle: Arc<PipelineHandle>) {
@@ -592,7 +601,7 @@ macro_rules! spawn_value_control_service {
                         $service::handle_requests(&runner, |req| {
                             handle
                                 .$set(req.data.value)
-                                .map(|()| $service::Response::new(req.data.value))
+                                .map($service::Response::new)
                                 .map_err(|failure| camera_core::control_failure!($service, failure))
                         })
                     },
@@ -668,6 +677,51 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("depth_fps must be in 1..=255 (got 256)")
+        );
+    }
+
+    #[test]
+    fn manual_mode_requires_the_setpoint_and_auto_mode_takes_none() {
+        let exposure = |mode: &str, value| {
+            exposure_setting(&set_color_exposure::RequestData {
+                mode: mode.to_owned(),
+                value,
+            })
+        };
+        let white_balance = |mode: &str, temperature| {
+            white_balance_setting(&set_color_white_balance::RequestData {
+                mode: mode.to_owned(),
+                temperature,
+            })
+        };
+        let refused = |message: &str| Err(ControlFailure::rejected(message));
+
+        assert_eq!(exposure("auto", None), Ok(AutoManualSetting::Auto));
+        assert_eq!(
+            exposure("manual", Some(120)),
+            Ok(AutoManualSetting::Manual(120))
+        );
+        assert_eq!(
+            exposure("auto", Some(0)),
+            refused("auto mode takes no `value`: leave it out")
+        );
+        assert_eq!(
+            exposure("manual", None),
+            refused("manual mode requires `value`")
+        );
+
+        assert_eq!(white_balance("auto", None), Ok(AutoManualSetting::Auto));
+        assert_eq!(
+            white_balance("manual", Some(4600)),
+            Ok(AutoManualSetting::Manual(4600))
+        );
+        assert_eq!(
+            white_balance("auto", Some(0)),
+            refused("auto mode takes no `temperature`: leave it out")
+        );
+        assert_eq!(
+            white_balance("manual", None),
+            refused("manual mode requires `temperature`")
         );
     }
 

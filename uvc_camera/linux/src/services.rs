@@ -6,11 +6,11 @@ use peppygen::exposed_services::camera::{
 };
 use std::sync::Arc;
 
-use camera_core::controls::ControlFailure;
+use camera_core::controls::{AutoManualSetting, ControlFailure};
 use camera_core::encoding::ColorEncoding;
 use control_core::serving;
 
-use crate::camera::controls::{CameraControlRequest, ControlResult, parse_mode};
+use crate::camera::controls::{CameraControlRequest, ControlResult};
 use crate::camera::v4l_device::{ControlHandle, StreamDescription};
 
 /// Listen for and handle video stream info service requests.
@@ -77,24 +77,23 @@ macro_rules! listen_for_control_requests {
     };
 }
 
-listen_for_control_requests!(listen_for_set_exposure_requests, set_exposure, |data| {
-    let mode = parse_mode(&data.mode, "exposure").map_err(ControlFailure::rejected)?;
-    Ok(CameraControlRequest::SetExposure {
-        mode,
-        value: data.value,
-    })
-});
+fn exposure_of(data: &set_exposure::RequestData) -> Result<CameraControlRequest, ControlFailure> {
+    AutoManualSetting::of_request(&data.mode, data.value, "value")
+        .map(CameraControlRequest::SetExposure)
+}
 
+fn white_balance_of(
+    data: &set_white_balance::RequestData,
+) -> Result<CameraControlRequest, ControlFailure> {
+    AutoManualSetting::of_request(&data.mode, data.temperature, "temperature")
+        .map(CameraControlRequest::SetWhiteBalance)
+}
+
+listen_for_control_requests!(listen_for_set_exposure_requests, set_exposure, exposure_of);
 listen_for_control_requests!(
     listen_for_set_white_balance_requests,
     set_white_balance,
-    |data| {
-        let mode = parse_mode(&data.mode, "white balance").map_err(ControlFailure::rejected)?;
-        Ok(CameraControlRequest::SetWhiteBalance {
-            mode,
-            temperature: data.temperature,
-        })
-    }
+    white_balance_of
 );
 
 listen_for_control_requests!(listen_for_set_gain_requests, set_gain, |data| {
@@ -108,3 +107,70 @@ listen_for_control_requests!(listen_for_set_brightness_requests, set_brightness,
 listen_for_control_requests!(listen_for_set_contrast_requests, set_contrast, |data| {
     Ok(CameraControlRequest::SetContrast { value: data.value })
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exposure(mode: &str, value: Option<i32>) -> Result<CameraControlRequest, ControlFailure> {
+        exposure_of(&set_exposure::RequestData {
+            mode: mode.to_owned(),
+            value,
+        })
+    }
+
+    fn white_balance(
+        mode: &str,
+        temperature: Option<i32>,
+    ) -> Result<CameraControlRequest, ControlFailure> {
+        white_balance_of(&set_white_balance::RequestData {
+            mode: mode.to_owned(),
+            temperature,
+        })
+    }
+
+    #[test]
+    fn manual_mode_requires_the_setpoint_and_auto_mode_takes_none() {
+        let refused = |message: &str| Err(ControlFailure::rejected(message.to_owned()));
+
+        assert_eq!(
+            exposure("auto", None),
+            Ok(CameraControlRequest::SetExposure(AutoManualSetting::Auto))
+        );
+        assert_eq!(
+            exposure("manual", Some(120)),
+            Ok(CameraControlRequest::SetExposure(
+                AutoManualSetting::Manual(120)
+            ))
+        );
+        assert_eq!(
+            exposure("auto", Some(0)),
+            refused("auto mode takes no `value`: leave it out")
+        );
+        assert_eq!(
+            exposure("manual", None),
+            refused("manual mode requires `value`")
+        );
+
+        assert_eq!(
+            white_balance("auto", None),
+            Ok(CameraControlRequest::SetWhiteBalance(
+                AutoManualSetting::Auto
+            ))
+        );
+        assert_eq!(
+            white_balance("manual", Some(4600)),
+            Ok(CameraControlRequest::SetWhiteBalance(
+                AutoManualSetting::Manual(4600)
+            ))
+        );
+        assert_eq!(
+            white_balance("auto", Some(0)),
+            refused("auto mode takes no `temperature`: leave it out")
+        );
+        assert_eq!(
+            white_balance("manual", None),
+            refused("manual mode requires `temperature`")
+        );
+    }
+}

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use control_core::geometry::{Pose, Stamped};
+use control_core::positive_finite::PositiveFinite;
 use control_core::receiving::{Tagged, receive, tagged};
 use control_core::robot_tree::Placer;
 use control_core::stream_window::StreamWindow;
@@ -46,7 +47,7 @@ use crate::upstream::Upstream;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GripperCommand {
     pub opening: f64,
-    pub max_effort: Option<f64>,
+    pub max_effort: Option<PositiveFinite>,
 }
 
 /// The latest measured joint state for one arm, fed by the joint_link
@@ -181,7 +182,7 @@ fn parse_gripper_command(opening: f64, max_effort: f64) -> Result<GripperCommand
     }
     Ok(GripperCommand {
         opening,
-        max_effort: (max_effort > 0.0).then_some(max_effort),
+        max_effort: PositiveFinite::parse(max_effort).ok(),
     })
 }
 
@@ -1053,7 +1054,7 @@ mod tests {
     fn gripper_command_parses_the_effort_cap() {
         let command = parse_gripper_command(0.5, 1.5).unwrap();
         assert_eq!(command.opening, 0.5);
-        assert_eq!(command.max_effort, Some(1.5));
+        assert_eq!(command.max_effort.map(PositiveFinite::get), Some(1.5));
         // The wire's 0 means no preference, not a zero-force cap.
         assert_eq!(parse_gripper_command(0.5, 0.0).unwrap().max_effort, None);
     }

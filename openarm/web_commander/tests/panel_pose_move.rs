@@ -176,7 +176,7 @@ async fn firing_a_pose_carries_the_settle_fields_and_reports_the_backbone_verdic
         "the goal must carry the operator's settle fields as typed"
     );
     assert_eq!(
-        pending.request.contact_gap_m, 0.0,
+        pending.request.contact_gap_m, None,
         "a panel move asks for no contact check"
     );
     let active = pending.accept().await?;

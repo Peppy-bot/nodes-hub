@@ -477,7 +477,7 @@ mod tests {
             duration_s: 1.0,
             settle_tolerances_rad: [0.01; ARM_DOF],
             settle_timeout_s: 1.0,
-            contact_gap_m: 0.0,
+            contact_gap_m: None,
         };
         let farther_out = elbow.lo - 1.1 * TARGET_SLACK;
         goal.joint_positions[3] = farther_out;

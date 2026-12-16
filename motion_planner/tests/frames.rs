@@ -34,10 +34,11 @@ use peppygen::fixtures::harness::{Harness, Mocks};
 use robot_description::ArmId;
 
 use common::{
-    ARM_DOF, Ended, LEFT, OPENARM_V2, PLANNING_TIME_S, RIGHT, TIMEOUT, arms, at_ms, check,
+    ARM_DOF, Ended, LEFT, OPENARM_V2, PLANNING_TIME_S, RIGHT, TIMEOUT, arms, at_ms, check, entry,
     left_elbow, left_path, left_ready, looking_at, move_frame, next_map_where, over_the_table,
-    parameters, plan, plan_to, publish_arms, render, right_ready, robot_frame, start_with_camera,
-    start_without_camera, start_without_the_rig, table_across, take_frame, under_the_table,
+    parameters, plan, plan_to, publish_arms, remove, render, right_ready, robot_frame,
+    start_with_camera, start_without_camera, start_without_the_rig, table_across, take_frame,
+    under_the_table,
 };
 
 /// The frame that holds still while the robot's base moves.
@@ -107,7 +108,7 @@ fn grasp_goal(
     GoalRequestData {
         arms: vec![GoalArmsItem {
             arm_name: model.name.clone(),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
         }],
         goal_joint_constraints: Vec::new(),
         goal_position_constraints: vec![GoalGoalPositionConstraintsItem {
@@ -217,7 +218,7 @@ async fn a_record_the_tree_cannot_place_is_refused_before_anything_moves() -> pe
         let (position, orientation) = pose_arrays(&grasp(LEFT, &left_ready()));
         let path = plan_cartesian_path::GoalRequestData {
             arm_name: model.name.clone(),
-            start_joint_positions: Vec::new(),
+            start_joint_positions: None,
             link_name: model.grasp_link.clone(),
             frame: Some(frame.clone()),
             timestamp,
@@ -260,30 +261,28 @@ async fn a_record_the_tree_cannot_place_is_refused_before_anything_moves() -> pe
     harness.shutdown().await
 }
 
-/// An `operation` on the box `id` of `sides` (m), centered at `center` in `frame` at
-/// `timestamp`, none for the latest time.
+/// An add of the box `id` of `sides` (m), centered at `center` in `frame` at `timestamp`,
+/// none for the latest time.
 fn box_in(
-    operation: &str,
     id: &str,
     (frame, timestamp): (&str, Option<SystemTime>),
     center: [f64; 3],
     sides: [f64; 3],
 ) -> ApplyCollisionObjectsObjectsItem {
     ApplyCollisionObjectsObjectsItem {
-        id: id.to_string(),
-        operation: operation.to_string(),
         frame: Some(frame.to_string()),
         timestamp,
         position: Some(center),
         orientation: Some([0.0, 0.0, 0.0, 1.0]),
         shapes: Some(vec![ApplyCollisionObjectsObjectsItemShapesItem {
             kind: "box".to_string(),
-            dimensions: sides.to_vec(),
-            mesh_vertices: Vec::new(),
-            mesh_triangles: Vec::new(),
+            dimensions: Some(sides.to_vec()),
+            mesh_vertices: None,
+            mesh_triangles: None,
             position: [0.0; 3],
             orientation: [0.0, 0.0, 0.0, 1.0],
         }]),
+        ..entry("add", id)
     }
 }
 
@@ -294,7 +293,7 @@ fn table_in(
     timestamp: Option<SystemTime>,
     position: [f64; 3],
 ) -> ApplyCollisionObjectsObjectsItem {
-    box_in("add", "table", (frame, timestamp), position, [0.1; 3])
+    box_in("table", (frame, timestamp), position, [0.1; 3])
 }
 
 /// When the robot frame stands `DRIVEN` past `MOVED` along `ODOM`'s x, after the base drove.
@@ -339,7 +338,7 @@ async fn an_object_stays_where_odom_holds_it_as_the_base_drives() -> peppygen::R
     apply_collision_objects::poll(&harness, &object, TIMEOUT)
         .await
         .expect("the object is added");
-    let standing = left_path(&[], &[left_ready()]);
+    let standing = left_path(None, &[left_ready()]);
     the_table_stands_at(&harness, moved_at(), hand + Vector3::from(DRIVEN)).await;
     let apart = check(&harness, &standing).await.expect("an answer");
     assert!(apart.clear, "{}", apart.reason);
@@ -387,7 +386,7 @@ async fn a_frame_cuts_an_object_out_where_it_stood_at_the_frames_stamp() -> pepp
         };
         apply_collision_objects::poll(&harness, &objects, TIMEOUT).await
     };
-    apply(box_in("add", "cover", in_odom, ahead, sides))
+    apply(box_in("cover", in_odom, ahead, sides))
         .await
         .expect("the box is added");
     let (start, seen) = (
@@ -401,12 +400,10 @@ async fn a_frame_cuts_an_object_out_where_it_stood_at_the_frames_stamp() -> pepp
         }
         Ok(())
     };
-    let straight = left_path(&[], &[over_the_table()]);
+    let straight = left_path(None, &[over_the_table()]);
 
     take_three(1_100).await?;
-    apply(box_in("remove", "cover", in_odom, ahead, sides))
-        .await
-        .expect("the box is removed");
+    apply(remove("cover")).await.expect("the box is removed");
     let passes = check(&harness, &straight).await.expect("an answer");
     assert!(passes.clear, "nothing marked inside the box: {passes:?}");
     take_three(2_000).await?;
@@ -431,7 +428,7 @@ fn held_in_the_other_hand(
         arms: [LEFT, RIGHT]
             .map(|arm| GoalArmsItem {
                 arm_name: OPENARM_V2.arms[arm].name.clone(),
-                start_joint_positions: Vec::new(),
+                start_joint_positions: None,
             })
             .to_vec(),
         goal_joint_constraints: (jointed_model.joint_names.iter().zip(to))
@@ -523,7 +520,7 @@ async fn a_standing_hands_orientation_is_held_in_the_moving_hands_frame() -> pep
         arms: [LEFT, RIGHT]
             .map(|arm| GoalArmsItem {
                 arm_name: OPENARM_V2.arms[arm].name.clone(),
-                start_joint_positions: Vec::new(),
+                start_joint_positions: None,
             })
             .to_vec(),
         path_orientation_constraints: vec![GoalPathOrientationConstraintsItem {

@@ -77,7 +77,7 @@ async fn a_depth_frame_waits_for_the_tree_to_place_its_camera() -> peppygen::Res
     let camera = facing_the_robot();
     move_the_camera(&mocks, at_ms(0), &camera).await?;
     publish_frame(&mocks, at_ms(100), &nothing(), ALIGNED).await?;
-    let waiting = check(&harness, &left_path(&[], &[left_ready()]))
+    let waiting = check(&harness, &left_path(None, &[left_ready()]))
         .await
         .expect_err("the frame waits for the camera's transform of 100 ms");
     assert!(waiting.message.starts_with(NO_DEPTH_FRAME), "{waiting}");

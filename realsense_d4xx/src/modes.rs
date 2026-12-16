@@ -1,13 +1,11 @@
 //! The modes the node parses from its parameters and requests: the colour
-//! encoding with its librealsense format, the RGB-D alignment mode, and the
-//! auto/manual mode of a sensor option with a setpoint (exposure,
-//! white_balance, ...).
+//! encoding with its librealsense format, and the RGB-D alignment mode.
 //!
-//! All public string forms are case-sensitive (`"auto"`, not `"Auto"`).
+//! All public string forms are case-sensitive: `"rgb8"` names an encoding and
+//! `"RGB8"` none.
 
 use std::fmt;
 
-use camera_core::controls::AutoManualMode;
 use camera_core::encoding::ColorEncoding;
 use realsense_rust::kind::Rs2Format;
 
@@ -94,13 +92,6 @@ impl fmt::Display for AlignMode {
     }
 }
 
-/// The auto/manual mode a request spells. `kind` names the parameter in the
-/// refusal of any other spelling (e.g. `"exposure"`, `"white_balance"`).
-pub fn parse_mode(s: &str, kind: &str) -> Result<AutoManualMode, String> {
-    AutoManualMode::from_name(s)
-        .ok_or_else(|| format!("unknown {kind} mode '{s}' (expected 'auto' or 'manual')"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,24 +127,5 @@ mod tests {
     fn align_mode_rejects_unknown() {
         assert!(AlignMode::try_from("color").is_err());
         assert!(AlignMode::try_from("").is_err());
-    }
-
-    #[test]
-    fn auto_manual_parses_known_strings() {
-        assert_eq!(parse_mode("auto", "x"), Ok(AutoManualMode::Auto));
-        assert_eq!(parse_mode("manual", "x"), Ok(AutoManualMode::Manual));
-    }
-
-    #[test]
-    fn auto_manual_is_case_sensitive() {
-        assert!(parse_mode("Auto", "x").is_err());
-        assert!(parse_mode("AUTO", "x").is_err());
-    }
-
-    #[test]
-    fn auto_manual_error_carries_kind() {
-        let err = parse_mode("foo", "exposure").unwrap_err();
-        assert!(err.contains("exposure"), "missing kind: {err}");
-        assert!(err.contains("foo"), "missing input: {err}");
     }
 }

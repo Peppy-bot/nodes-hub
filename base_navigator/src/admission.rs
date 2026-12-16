@@ -151,11 +151,23 @@ fn positive(field: &str, value: f64) -> Result<PositiveFinite, Failure> {
     PositiveFinite::parse_field(field, value).map_err(rejected)
 }
 
-/// A goal's `timeout_s`: none for 0, no bound; refused below 0 and when not
-/// finite.
-fn timeout(value: f64) -> Result<Option<i64>, Failure> {
-    let wait = wait_from_secs(value).map_err(|e| rejected(format!("timeout_s {e}")))?;
-    Ok((!wait.is_zero()).then(|| duration_ns(wait)))
+/// `value` of `field`, a field a goal may leave out for `when_absent`: none
+/// when it does, else a positive finite number.
+fn positive_if_given(
+    field: &str,
+    value: Option<f64>,
+    when_absent: &str,
+) -> Result<Option<PositiveFinite>, Failure> {
+    PositiveFinite::parse_optional_field(field, value, when_absent).map_err(rejected)
+}
+
+/// A goal's `timeout_s` in nanoseconds: none when the goal leaves it out, no
+/// bound; refused at or below 0 and when not finite.
+fn timeout(timeout_s: Option<f64>) -> Result<Option<i64>, Failure> {
+    let secs = positive_if_given("timeout_s", timeout_s, "no bound")?;
+    Ok(secs.map(|secs| {
+        duration_ns(wait_from_secs(secs.get()).expect("a finite number above 0 is a wait"))
+    }))
 }
 
 /// The refusal of the pose `name` that, in `frame`, the frame it runs in, lies
@@ -241,24 +253,26 @@ macro_rules! named_poses {
 }
 
 /// The goal's `max_speed_m_s` held to describe_base's limits along x: none
-/// for 0, the base's limits alone.
-fn max_speed(max_speed_m_s: f64, base: &Base) -> Result<Option<PositiveFinite>, Failure> {
-    let speed = finite("max_speed_m_s", max_speed_m_s)?;
+/// when the goal leaves it out, the base's limits alone.
+fn max_speed(max_speed_m_s: Option<f64>, base: &Base) -> Result<Option<PositiveFinite>, Failure> {
+    let Some(speed) = positive_if_given(
+        "max_speed_m_s",
+        max_speed_m_s,
+        "describe_base's limits alone",
+    )?
+    else {
+        return Ok(None);
+    };
     let largest = fastest(&base.linear_x);
     let deadband = base.linear_x.deadband();
-    if speed < 0.0 || speed > largest || (speed > 0.0 && speed < deadband) {
+    if speed.get() < deadband || speed.get() > largest {
         return Err(rejected(format!(
-            "max_speed_m_s must be 0, for the base's limits alone, or lie from describe_base's \
-             linear_limits deadband along x, {deadband} m/s, to the larger magnitude of its \
-             velocities along x, {largest} m/s, got {speed} m/s"
+            "max_speed_m_s must lie from describe_base's linear_limits deadband along x, \
+             {deadband} m/s, to the larger magnitude of its velocities along x, {largest} m/s, \
+             got {speed} m/s"
         )));
     }
-    if speed == 0.0 {
-        return Ok(None);
-    }
-    Ok(Some(
-        PositiveFinite::parse(speed).expect("a finite speed above 0"),
-    ))
+    Ok(Some(speed))
 }
 
 /// The controller's speed: the base's forward limit, at most the goal's
@@ -414,7 +428,7 @@ impl PlacedPoses {
 struct Ends {
     position_tolerance_m: f64,
     orientation_tolerance_rad: f64,
-    max_speed_m_s: f64,
+    max_speed_m_s: Option<f64>,
 }
 
 /// A goal that follows a path, as the checks admit it: its poses in the frame
@@ -919,7 +933,7 @@ impl Admission {
         direction: Direction,
         distance_m: f64,
         speed_m_s: f64,
-        timeout_s: f64,
+        timeout_s: Option<f64>,
     ) -> Result<(StraightRequest, Admitted), Failure> {
         let (base, newest) = self.base(Sent::Goal)?;
         let distance = positive("distance_m", distance_m)?;
@@ -1153,7 +1167,7 @@ mod tests {
     }
 
     /// A navigation 1 m ahead of the robot frame, in the frame `frame`.
-    fn goal(frame: Option<&str>, max_speed_m_s: f64) -> navigate_to_pose::GoalRequestData {
+    fn goal(frame: Option<&str>, max_speed_m_s: Option<f64>) -> navigate_to_pose::GoalRequestData {
         navigate_to_pose::GoalRequestData {
             target: navigate_to_pose::GoalTarget {
                 frame: frame.map(str::to_owned),
@@ -1201,7 +1215,7 @@ mod tests {
         let admission = admission(causes);
         let data = goal(
             causes.map.then_some(MAP_FRAME),
-            if causes.rejected { -0.1 } else { 0.0 },
+            causes.rejected.then_some(-0.1),
         );
         let admitted = runtime().block_on(async { admission.navigation(&data) });
         let refused = admitted
@@ -1242,7 +1256,7 @@ mod tests {
         };
         let message = |causes: Causes, frame: Option<&str>| {
             let admission = admission(causes);
-            let data = goal(frame, 0.0);
+            let data = goal(frame, None);
             runtime()
                 .block_on(async { admission.navigation(&data) })
                 .expect_err("a refusal")
@@ -1494,8 +1508,9 @@ mod tests {
         );
     }
 
-    // A max_speed_m_s of 0 sets no cap and drives at the forward limit; a
-    // speed inside the deadband, below 0 or above the limits is rejected.
+    // A goal that leaves out max_speed_m_s sets no cap and drives at the
+    // forward limit; a speed of 0 or below, inside the deadband or above the
+    // limits is rejected.
     #[test]
     fn a_navigation_speed_is_held_to_the_limits_along_x() {
         let base = Base::parse(&answer(1.0), &config()).expect("a base");
@@ -1507,15 +1522,72 @@ mod tests {
                 )
             })
         };
-        assert_eq!(speed(0.0), Ok((None, 0.5)));
-        assert_eq!(speed(0.3), Ok((Some(0.3), 0.3)));
-        for refused in [-0.1, 0.01, 0.51, f64::NAN] {
-            assert!(max_speed(refused, &base).is_err(), "{refused}");
+        assert_eq!(speed(None), Ok((None, 0.5)));
+        assert_eq!(speed(Some(0.3)), Ok((Some(0.3), 0.3)));
+        for refused in [0.0, -0.1, 0.01, 0.51, f64::NAN] {
+            assert!(max_speed(Some(refused), &base).is_err(), "{refused}");
         }
     }
 
+    // A navigate_to_pose, a navigate_through_poses and a follow_path that
+    // leave out max_speed_m_s drive at describe_base's forward limit, one that
+    // gives it drives at most at it, and one that gives the placeholder 0 is
+    // refused with rejected, the message saying to leave it out.
+    #[test]
+    fn a_goal_leaves_out_max_speed_m_s_for_the_bases_limits_alone() {
+        let admission = admission(NO_CAUSE);
+        let ahead = [([1.0, 0.0, 0.0], LEVEL)];
+        let speeds = |max_speed_m_s: Option<f64>| {
+            runtime().block_on(async {
+                [
+                    admission
+                        .navigation(&goal(None, max_speed_m_s))
+                        .map(|(goal, _)| goal.request.follow.speed_m_s.get()),
+                    admission
+                        .through_poses(&navigate_through_poses::GoalRequestData {
+                            max_speed_m_s,
+                            ..through(&ahead)
+                        })
+                        .map(|(goal, _)| goal.request.follow.speed_m_s.get()),
+                    admission
+                        .follow_path(&follow_path::GoalRequestData {
+                            max_speed_m_s,
+                            ..path(&ahead)
+                        })
+                        .map(|(goal, _)| goal.follow.speed_m_s.get()),
+                ]
+                .map(|admitted| admitted.map_err(refusal))
+            })
+        };
+        let zero = (
+            navigate_to_pose::FailureKind::Rejected,
+            "`max_speed_m_s` must be above 0, got 0: leave it out for describe_base's limits alone"
+                .to_string(),
+        );
+        for (max_speed_m_s, expected) in [
+            (None, Ok(0.5)),
+            (Some(0.3), Ok(0.3)),
+            (Some(0.0), Err(zero)),
+        ] {
+            for admitted in speeds(max_speed_m_s) {
+                assert_eq!(admitted, expected, "{max_speed_m_s:?}");
+            }
+        }
+        let cap = |max_speed_m_s| {
+            runtime()
+                .block_on(async { admission.navigation(&goal(None, max_speed_m_s)) })
+                .expect("admitted")
+                .0
+                .request
+                .max_speed_m_s
+                .map(PositiveFinite::get)
+        };
+        assert_eq!((cap(None), cap(Some(0.3))), (None, Some(0.3)));
+    }
+
     // A straight drive whose end leaves the grid centered on the base is
-    // rejected; a timeout of 0 sets no bound and one below 0 is rejected.
+    // rejected; a timeout left out sets no bound, and one of 0 or below or not
+    // finite is rejected.
     #[test]
     fn a_straight_drive_ends_inside_the_grid_and_takes_its_timeout() {
         let base = PlanarPose::new(1.0, 2.0, 0.5).unwrap();
@@ -1523,9 +1595,56 @@ mod tests {
         let center = [base.x(), base.y()];
         assert!(grid.square_holds(center, Direction::Backward.end_of(base, 2.0)));
         assert!(!grid.square_holds(center, Direction::Forward.end_of(base, 3.0)));
-        assert_eq!(timeout(0.0), Ok(None));
-        assert_eq!(timeout(1.5), Ok(Some(1_500_000_000)));
-        assert!(timeout(-1.0).is_err());
+        assert_eq!(timeout(None), Ok(None));
+        assert_eq!(timeout(Some(1.5)), Ok(Some(1_500_000_000)));
+        for refused in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(timeout(Some(refused)).is_err(), "{refused}");
+        }
+    }
+
+    // A spin, a drive_on_heading and a back_up that leave out timeout_s run
+    // with no bound, one that gives it runs within it, and one that gives the
+    // placeholder 0 is refused with rejected, the message saying to leave it
+    // out.
+    #[test]
+    fn a_move_leaves_out_timeout_s_for_no_bound() {
+        let admission = admission(NO_CAUSE);
+        let timeouts = |timeout_s: Option<f64>| {
+            runtime().block_on(async {
+                [
+                    admission
+                        .spin(&spin::GoalRequestData {
+                            angle_rad: 1.0,
+                            timeout_s,
+                        })
+                        .map(|(turn, _)| turn.timeout_ns),
+                    admission
+                        .drive_on_heading(&drive_on_heading::GoalRequestData {
+                            distance_m: 0.5,
+                            speed_m_s: 0.2,
+                            timeout_s,
+                        })
+                        .map(|(drive, _)| drive.timeout_ns),
+                    admission
+                        .back_up(&back_up::GoalRequestData {
+                            distance_m: 0.5,
+                            speed_m_s: 0.2,
+                            timeout_s,
+                        })
+                        .map(|(drive, _)| drive.timeout_ns),
+                ]
+            })
+        };
+        let zero = rejected("`timeout_s` must be above 0, got 0: leave it out for no bound");
+        for (timeout_s, expected) in [
+            (None, Ok(None)),
+            (Some(1.5), Ok(Some(1_500_000_000))),
+            (Some(0.0), Err(zero)),
+        ] {
+            for admitted in timeouts(timeout_s) {
+                assert_eq!(admitted, expected, "{timeout_s:?}");
+            }
+        }
     }
 
     /// No cause: every check passes.
@@ -1559,7 +1678,7 @@ mod tests {
                 .collect(),
             position_tolerance_m: 0.1,
             orientation_tolerance_rad: 0.2,
-            max_speed_m_s: 0.0,
+            max_speed_m_s: None,
         }
     }
 
@@ -1577,7 +1696,7 @@ mod tests {
                 .collect(),
             position_tolerance_m: 0.1,
             orientation_tolerance_rad: 0.2,
-            max_speed_m_s: 0.0,
+            max_speed_m_s: None,
         }
     }
 
@@ -1615,7 +1734,7 @@ mod tests {
         let admission = admission(NO_CAUSE);
         let (to_pose, through_one) = runtime().block_on(async {
             (
-                admission.navigation(&goal(None, 0.0)).expect("admitted").0,
+                admission.navigation(&goal(None, None)).expect("admitted").0,
                 admission
                     .through_poses(&through(&[([1.0, 0.0, 0.0], LEVEL)]))
                     .expect("admitted")

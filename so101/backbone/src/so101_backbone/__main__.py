@@ -418,15 +418,15 @@ async def _publish_readouts(
             failing.trip(f"readout publish failing: {e!r}")
 
 
-async def _announce_stop(announcements, request) -> None:
+async def _announce_stop(announcements, request, reason: str) -> None:
     """Announce the stop that `request` asks for on robot_stop's stops, with
-    the instance that sent it, before the control loop runs it: a node that
-    runs a sequence of moves for a goal of its own sees a stop that comes
-    while none of its moves is in flight. An announcement that fails is
-    logged, and the stop runs all the same."""
+    `reason` and the instance that sent it, before the control loop runs it:
+    a node that runs a sequence of moves for a goal of its own sees a stop
+    that comes while none of its moves is in flight. An announcement that
+    fails is logged, and the stop runs all the same."""
     try:
         await announcements.publish(
-            robot_stops.build_message(request.data.reason, request.core_node, request.instance_id)
+            robot_stops.build_message(reason, request.core_node, request.instance_id)
         )
     except Exception as e:
         runtime.log(f"stops: the stop of {request.instance_id} goes unannounced: {e!r}")
@@ -484,7 +484,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         opening = parse_gripper_setpoint(m.opening, m.max_effort)
         # The opening still streams, and the follower's states already
         # advertise max_effort 0 (no effort control).
-        note_ignored_max_effort(effort_unsupported, m.max_effort, "leader")
+        note_ignored_max_effort(effort_unsupported, m.max_effort > 0.0, "leader")
         coordinator.leader_gripper.set(opening, wire_timestamp_s=m.timestamp)
 
     tasks = [
@@ -585,13 +585,16 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     # robot_stop's stop, the robot stop the robot's MCP endpoint calls: it is
     # announced on stops with the instance that sent it, then the control
     # loop runs it, and a stop the loop does not take and answer in time gets
-    # an error reply with `attempt_failed`.
+    # an error reply with `attempt_failed`. A request that gives no reason is
+    # announced and run with the reason "", which stop_reason names
+    # `stopped`.
     stop_announcements = await robot_stops.declare_publisher(node_runner)
 
     async def on_robot_stop(request) -> robot_stop.Response:
-        await _announce_stop(stop_announcements, request)
+        reason = "" if request.data.reason is None else request.data.reason
+        await _announce_stop(stop_announcements, request, reason)
         try:
-            stopped = await layer.request_stop(request.data.reason)
+            stopped = await layer.request_stop(reason)
         except Refusal as e:
             raise robot_stop.Failure(e.kind, str(e)) from None
         return robot_stop.Response(stopped=stopped)

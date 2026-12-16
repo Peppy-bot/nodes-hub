@@ -801,7 +801,7 @@ async def test_move_arm_joints_completes_and_reports():
                 move_arm_joints_prod.GoalRequestData(
                     arm_name="arm", joint_positions=target, duration_s=0.0,
                     settle_tolerances_rad=[0.1] * 5, settle_timeout_s=2.0,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
@@ -870,7 +870,7 @@ async def test_move_arm_joints_outside_its_tolerances_fails_with_timeout():
                     duration_s=0.0,
                     settle_tolerances_rad=[0.1] * 5,
                     settle_timeout_s=0.3,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
@@ -961,7 +961,7 @@ async def test_second_goal_is_refused_while_busy_and_a_cancel_ends_the_first():
                     duration_s=5.0,
                     settle_tolerances_rad=[0.1] * 5,
                     settle_timeout_s=2.0,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
@@ -971,7 +971,7 @@ async def test_second_goal_is_refused_while_busy_and_a_cancel_ends_the_first():
                 move_arm_joints_prod.GoalRequestData(
                     arm_name="arm", joint_positions=MEASURED, duration_s=0.0,
                     settle_tolerances_rad=[0.1] * 5, settle_timeout_s=2.0,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
@@ -1010,7 +1010,7 @@ async def test_a_goal_of_either_joint_member_is_refused_while_a_path_runs():
                 move_arm_joints_prod.GoalRequestData(
                     arm_name="arm", joint_positions=MEASURED, duration_s=0.0,
                     settle_tolerances_rad=[0.1] * 5, settle_timeout_s=2.0,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
@@ -1035,7 +1035,7 @@ async def test_goal_without_follower_state_is_refused():
             move_arm_joints_prod.GoalRequestData(
                 arm_name="arm", joint_positions=MEASURED, duration_s=0.0,
                 settle_tolerances_rad=[0.1] * 5, settle_timeout_s=2.0,
-                contact_gap_m=0.0,
+                contact_gap_m=None,
             ),
             TIMEOUT_S,
         )
@@ -1067,7 +1067,7 @@ async def test_posture_and_gripper_actions():
             grip = await move_gripper_fx.send_goal(
                 h,
                 move_gripper_prod.GoalRequestData(
-                    gripper_name="gripper", opening=0.5, max_effort=0.0, settle_timeout_s=2.0
+                    gripper_name="gripper", opening=0.5, max_effort=None, settle_timeout_s=2.0
                 ),
                 TIMEOUT_S,
             )
@@ -1178,10 +1178,10 @@ async def test_a_posture_the_arm_does_not_reach_fails_with_timeout():
         assert " rad from the target at joint 5, " in result.failure.message
 
 
-async def test_nonzero_max_effort_is_accepted_and_ignored():
-    # Contract semantics: 0 = no preference, >0 = a preference the
-    # implementer may ignore; both the stream and the action run the
-    # opening, so generic limb_motion clients work unmodified.
+async def test_a_max_effort_is_accepted_and_ignored():
+    # Contract semantics: an absent max_effort is no preference, a positive
+    # one a preference the implementer may ignore; the action runs the
+    # opening either way, so generic limb_motion clients work unmodified.
     async with started() as h:
         feeder = await feeding_measured(h)
         try:
@@ -1238,7 +1238,7 @@ async def test_malformed_pose_goal_is_refused_and_the_server_survives():
                     settle_position_tolerance_m=0.01,
                     settle_orientation_tolerance_rad=0.5,
                     settle_timeout_s=2.0,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
@@ -1257,7 +1257,7 @@ async def test_malformed_pose_goal_is_refused_and_the_server_survives():
                     settle_position_tolerance_m=0.01,
                     settle_orientation_tolerance_rad=0.5,
                     settle_timeout_s=2.0,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
@@ -1275,7 +1275,7 @@ async def test_out_of_limit_goal_is_refused():
             move_arm_joints_prod.GoalRequestData(
                 arm_name="arm", joint_positions=[9.0] * 5, duration_s=0.0,
                 settle_tolerances_rad=[0.1] * 5, settle_timeout_s=2.0,
-                contact_gap_m=0.0,
+                contact_gap_m=None,
             ),
             TIMEOUT_S,
         )
@@ -1293,7 +1293,7 @@ async def test_unknown_arm_name_is_refused():
             move_arm_joints_prod.GoalRequestData(
                 arm_name="left_arm", joint_positions=MEASURED, duration_s=0.0,
                 settle_tolerances_rad=[0.1] * 5, settle_timeout_s=2.0,
-                contact_gap_m=0.0,
+                contact_gap_m=None,
             ),
             TIMEOUT_S,
         )
@@ -1321,12 +1321,18 @@ async def test_a_joint_path_goal_this_robot_does_not_take_is_refused():
                 joint_path_goal(MEASURED, arm_names=[]),
                 'arms must name this robot\'s arm, "arm", once',
             ),
-            # The manifest leaves the expected start free, since an empty one
-            # is not checked: the handler refuses another length.
+            # The manifest leaves the expected start free: the handler
+            # refuses another length, the empty placeholder included, saying
+            # to leave it out.
             (
                 joint_path_goal(MEASURED, expected_start=[0.0] * 4),
                 "expected_start_joint_positions has 4 joint positions: give one per joint of "
-                "the arm, 5, or none to skip the check",
+                "the arm, 5, or leave it out for no start check",
+            ),
+            (
+                joint_path_goal(MEASURED, expected_start=[]),
+                "expected_start_joint_positions has 0 joint positions: give one per joint of "
+                "the arm, 5, or leave it out for no start check",
             ),
         ):
             goal = await execute_joint_path_fx.send_goal(h, goal_data, TIMEOUT_S)
@@ -1358,7 +1364,7 @@ async def test_a_path_runs_on_its_expected_start_or_none_and_fails_away_from_it(
             ), failed.failure.message
             # The arm stands on the expected start, or the goal names none,
             # which is not checked: the path runs.
-            for expected_start in (MEASURED, []):
+            for expected_start in (MEASURED, None):
                 on = await execute_joint_path_fx.send_goal(
                     h, joint_path_goal(target, expected_start=expected_start), TIMEOUT_S
                 )
@@ -1485,7 +1491,7 @@ async def test_a_step_sends_the_grippers_setpoint_before_the_arms(monkeypatch):
             jaws = await move_gripper_fx.send_goal(
                 h,
                 move_gripper_prod.GoalRequestData(
-                    gripper_name="gripper", opening=1.0, max_effort=0.0, settle_timeout_s=2.0
+                    gripper_name="gripper", opening=1.0, max_effort=None, settle_timeout_s=2.0
                 ),
                 TIMEOUT_S,
             )
@@ -1498,7 +1504,7 @@ async def test_a_step_sends_the_grippers_setpoint_before_the_arms(monkeypatch):
                     duration_s=5.0,
                     settle_tolerances_rad=[0.1] * 5,
                     settle_timeout_s=2.0,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
@@ -1532,7 +1538,7 @@ async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():
                     duration_s=5.0,
                     settle_tolerances_rad=[0.1] * 5,
                     settle_timeout_s=2.0,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
@@ -1540,7 +1546,7 @@ async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():
             jaws = await move_gripper_fx.send_goal(
                 h,
                 move_gripper_prod.GoalRequestData(
-                    gripper_name="gripper", opening=1.0, max_effort=0.0, settle_timeout_s=2.0
+                    gripper_name="gripper", opening=1.0, max_effort=None, settle_timeout_s=2.0
                 ),
                 TIMEOUT_S,
             )
@@ -1572,13 +1578,48 @@ async def test_a_stop_ends_the_moves_in_flight_and_a_later_goal_runs():
                 move_arm_joints_prod.GoalRequestData(
                     arm_name="arm", joint_positions=MEASURED, duration_s=0.0,
                     settle_tolerances_rad=[0.1] * 5, settle_timeout_s=2.0,
-                    contact_gap_m=0.0,
+                    contact_gap_m=None,
                 ),
                 TIMEOUT_S,
             )
             assert later.accepted
             result = await later.get_result(TIMEOUT_S)
             assert result.status == move_arm_joints_fx.ResultStatus.COMPLETED
+        finally:
+            feeder.cancel()
+
+
+@pytest.mark.parametrize("reason", [None, ""], ids=["no reason", "an empty reason"])
+async def test_a_stop_with_no_reason_or_an_empty_one_runs_and_is_announced_with_an_empty_reason(reason):
+    # The robot stop never refuses its request for its reason: a request
+    # that gives none, or an empty one, ends the move in flight with the
+    # reason `stopped` and is announced with an empty reason.
+    async with started() as h:
+        feeder = await feeding_measured(h)
+        try:
+            slow = await move_arm_joints_fx.send_goal(
+                h,
+                move_arm_joints_prod.GoalRequestData(
+                    arm_name="arm",
+                    joint_positions=[p + 0.5 for p in MEASURED],
+                    duration_s=5.0,
+                    settle_tolerances_rad=[0.1] * 5,
+                    settle_timeout_s=2.0,
+                    contact_gap_m=None,
+                ),
+                TIMEOUT_S,
+            )
+            assert slow.accepted
+            await asyncio.wait_for(h.mocks.pairings.arm.joint_setpoints.next(), TIMEOUT_S)
+
+            answer = await robot_stop_fx.poll(
+                h, robot_stop_prod.RequestData(reason=reason), TIMEOUT_S
+            )
+            assert answer.stopped == ["arm"]
+            await assert_announced(h, "")
+            result = await slow.get_result(TIMEOUT_S)
+            assert result.status == move_arm_joints_fx.ResultStatus.CANCELLED
+            assert result.cancel_reason == "stopped"
         finally:
             feeder.cancel()
 
@@ -1643,7 +1684,7 @@ async def test_a_move_arm_goal_with_no_plan_fails_with_unreachable():
                 settle_position_tolerance_m=0.01,
                 settle_orientation_tolerance_rad=0.5,
                 settle_timeout_s=2.0,
-                contact_gap_m=0.0,
+                contact_gap_m=None,
             ),
             TIMEOUT_S,
         )
@@ -1851,7 +1892,7 @@ def pose_goal(frame, timestamp, pose):
         settle_position_tolerance_m=0.01,
         settle_orientation_tolerance_rad=0.5,
         settle_timeout_s=2.0,
-        contact_gap_m=0.0,
+        contact_gap_m=None,
     )
 
 
@@ -2196,13 +2237,13 @@ def joints_goal_data(positions, duration_s=0.0) -> move_arm_joints_prod.GoalRequ
         duration_s=duration_s,
         settle_tolerances_rad=[0.1] * 5,
         settle_timeout_s=2.0,
-        contact_gap_m=0.0,
+        contact_gap_m=None,
     )
 
 
 def gripper_goal_data(opening) -> move_gripper_prod.GoalRequestData:
     return move_gripper_prod.GoalRequestData(
-        gripper_name="gripper", opening=opening, max_effort=0.0, settle_timeout_s=2.0
+        gripper_name="gripper", opening=opening, max_effort=None, settle_timeout_s=2.0
     )
 
 

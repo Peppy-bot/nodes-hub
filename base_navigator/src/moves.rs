@@ -3,7 +3,7 @@
 //! by their distance, each from where the robot frame stands when it is
 //! accepted, in odom, as the [`Turn`] and the [`StraightDrive`] of the
 //! recoveries step and sweep. A move fails with `blocked` when its sweep meets
-//! an occupied cell, and with `timeout` when its timeout_s, above 0, passes
+//! an occupied cell, and with `timeout` when the timeout_s it gives passes
 //! before the odometry measures the whole turn or distance. It completes at
 //! the step the odometry measures it, as Nav2's Spin and DriveOnHeading
 //! succeed there (nav2_behaviors plugins/spin.cpp:119-121,

@@ -89,7 +89,7 @@ async fn panel_commands_drive_backbone_and_recorder() -> peppygen::Result<()> {
         "the goal must carry the operator's settle timeout as typed"
     );
     assert_eq!(
-        pending.request.contact_gap_m, 0.0,
+        pending.request.contact_gap_m, None,
         "a panel move asks for no contact check"
     );
     let goal_joints = pending.request.joint_positions;
@@ -142,7 +142,7 @@ async fn panel_commands_drive_backbone_and_recorder() -> peppygen::Result<()> {
             pending.request.max_effort,
             pending.request.settle_timeout_s
         ),
-        (GRIPPER_OPENING, 0.0, GRIPPER_SETTLE_TIMEOUT_S),
+        (GRIPPER_OPENING, None, GRIPPER_SETTLE_TIMEOUT_S),
         "the goal must carry the composed opening, no effort preference, and the operator's settle timeout"
     );
     let active = pending.accept().await?;

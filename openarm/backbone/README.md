@@ -231,10 +231,10 @@ field pose.
 
 | Action | Goal | Refused when (`rejected`, `leader_streaming`, `precondition_failed` for a busy arm; every goal also while the fleet hold holds the robot) |
 |---|---|---|
-| `move_arm_joints` | `arm_name`, 7 joint positions (rad), `duration_s`, `settle_tolerances_rad` (one per joint), `settle_timeout_s`, `contact_gap_m` (the limb_motion contract) | non-finite, a duration or timeout outside 0 to 60 s, a joint more than 0.001 rad outside its limits (one closer runs at the limit), a tolerance that is not positive or not one per joint, a negative contact gap, a leader streaming the arm, the arm busy |
-| `execute_joint_path` | `arms` (one arm or both, each once), each with its `arm_name`, one or more `waypoints` of 7 joint positions (rad), `expected_start_joint_positions` (empty, or 7 joint positions) and `settle_tolerances_rad` (one per joint); `duration_s`, `settle_timeout_s`, `contact_gap_m` (the limb_motion contract) | an unknown or repeated arm name, no waypoint, arms with different numbers of waypoints, an array that does not hold 7 values, a non-finite value, a waypoint joint more than 0.001 rad outside its arm's joint limits (one closer runs at the limit), a tolerance that is not positive, a duration or timeout outside 0 to 60 s, a negative contact gap, a leader streaming a named arm, a named arm busy |
-| `move_arm` | `arm_name`, a `target` in its `frame` (absent for the robot frame) at its `timestamp` (absent for the latest time): a position (m) and a quaternion `[x, y, z, w]`, or none; `duration_s`, the settle tolerances (position m, orientation rad), `settle_timeout_s`, `contact_gap_m` (the limb_motion contract) | non-finite, an empty frame, an orientation whose squared norm lies 0.01 or more from 1, a duration or timeout outside 0 to 60 s, a tolerance that is not positive, a negative contact gap; a target the robot's tree cannot place (`unknown_frame`, `no_chain`, `extrapolation`, `broken_tree`); a leader streaming the arm, the arm busy |
-| `move_gripper` | `gripper_name`, opening fraction in [0, 1], `max_effort`, `settle_timeout_s` (the limb_motion contract) | non-finite, out of range, negative effort cap, a timeout outside 0 to 60 s, a leader streaming the gripper, the gripper busy |
+| `move_arm_joints` | `arm_name`, 7 joint positions (rad), `duration_s`, `settle_tolerances_rad` (one per joint), `settle_timeout_s`, `contact_gap_m` (the limb_motion contract) | non-finite, a duration or timeout outside 0 to 60 s, a joint more than 0.001 rad outside its limits (one closer runs at the limit), a tolerance that is not positive or not one per joint, a contact gap that is not positive (leave it out for no contact check), a leader streaming the arm, the arm busy |
+| `execute_joint_path` | `arms` (one arm or both, each once), each with its `arm_name`, one or more `waypoints` of 7 joint positions (rad), `expected_start_joint_positions` (7 joint positions, or absent for no start check) and `settle_tolerances_rad` (one per joint); `duration_s`, `settle_timeout_s`, `contact_gap_m` (the limb_motion contract) | an unknown or repeated arm name, no waypoint, arms with different numbers of waypoints, an array that does not hold 7 values, a non-finite value, a waypoint joint more than 0.001 rad outside its arm's joint limits (one closer runs at the limit), a tolerance that is not positive, a duration or timeout outside 0 to 60 s, a contact gap that is not positive (leave it out for no contact check), a leader streaming a named arm, a named arm busy |
+| `move_arm` | `arm_name`, a `target` in its `frame` (absent for the robot frame) at its `timestamp` (absent for the latest time): a position (m) and a quaternion `[x, y, z, w]`, or none; `duration_s`, the settle tolerances (position m, orientation rad), `settle_timeout_s`, `contact_gap_m` (the limb_motion contract) | non-finite, an empty frame, an orientation whose squared norm lies 0.01 or more from 1, a duration or timeout outside 0 to 60 s, a tolerance that is not positive, a contact gap that is not positive (leave it out for no contact check); a target the robot's tree cannot place (`unknown_frame`, `no_chain`, `extrapolation`, `broken_tree`); a leader streaming the arm, the arm busy |
+| `move_gripper` | `gripper_name`, opening fraction in [0, 1], `max_effort`, `settle_timeout_s` (the limb_motion contract) | non-finite, out of range, an effort cap that is not positive (leave it out for the configured ceiling), a timeout outside 0 to 60 s, a leader streaming the gripper, the gripper busy |
 | `move_to_ready` | `duration_s` (the postures contract; both arms to the Ready posture, and no command to the grippers) | non-finite, a duration outside 0 to 60 s, a leader streaming either arm, either arm busy |
 | `move_to_home` | `duration_s`, the time of the arm move alone (the postures contract; both grippers closed, then both arms to the Home rest) | non-finite, a duration outside 0 to 60 s, a leader streaming either arm or either gripper, either arm or either gripper busy |
 
@@ -291,8 +291,8 @@ the robot frame, at the time the arm's follower stamped them; an arm with no
 fresh measurement reports the grasp point of the joints commanded last, at
 the time on the backbone's clock it reports them.
 
-A `move_arm_joints`, `execute_joint_path` or `move_arm` goal with
-`contact_gap_m` above 0 also ends on contact. On each tick of the move the
+A `move_arm_joints`, `execute_joint_path` or `move_arm` goal that gives
+`contact_gap_m` also ends on contact. On each tick of the move the
 arm's planner compares two grasp points: the one of the joints the arm
 measures, and the one of the joints the arm was commanded to last
 (`Planner::stands_on_contact`, one check for the three moves). An arm that an
@@ -301,7 +301,7 @@ stand farther apart than the gap, the move completes with `ended_on_contact`
 true, and its result gives where the arm stands. The ends of a move come in
 the order of the limb_motion contract (`settle::verdict`): a cancel or the
 stop, a settle, which completes the move with `ended_on_contact` false, a
-contact, and the settle timeout. A gap of 0 is no contact check.
+contact, and the settle timeout. A goal that gives no gap has no contact check.
 
 What the arm is commanded to after a move depends on how the move ended
 (`Planner::end_move`):
@@ -481,8 +481,8 @@ its failure leads with its arm's name (`right_arm: the follower stopped
 reporting`), and the goal fails with the failure of the share that failed
 first. The goal completes once every named arm settles, and gives each
 arm's joints as its share measured them when it ended, in the order of
-`arms`, and the time since the path started. A goal with `contact_gap_m`
-above 0 ends on contact for every named arm once one arm stands past the
+`arms`, and the time since the path started. A goal that gives `contact_gap_m`
+ends on contact for every named arm once one arm stands past the
 gap: both shares are judged on one reading of the contact of both arms
 (`planner::commit_both`), so on that tick that arm's share completes with
 `ended_on_contact` true, the other share with `ended_on_contact` false, and
@@ -566,8 +566,9 @@ fails with `attempt_failed`.
 ### Services of robot_stop and limb_motion
 
 `stop` of `robot_stop`, the robot stop the robot's MCP endpoint calls as
-`robot.stop`, is announced on robot_stop's `stops` with its reason and the
-instance that sent it as the node takes it, before the coordinator carries it
+`robot.stop`, is announced on robot_stop's `stops` with its reason, empty for
+a request that gives none, and the instance that sent it as the node takes it,
+before the coordinator carries it
 out, also when it ends nothing; an announcement that fails is logged and the
 stop runs all the same. It ends every planned move in flight, whoever started
 it: the arm moves through their planners, the gripper moves through their
@@ -578,7 +579,8 @@ coordinator has not taken when the stop comes ends when the coordinator takes
 it: the stop marks the move slot of the limb. This ends a goal on its way from
 its action to the coordinator, and a `move_to_home` goal between the end of
 its close and the moves of its arms. Each goal ends cancelled for the reason
-`stopped: <reason>` (`stopped` for an empty reason), a posture goal too. Each
+`stopped: <reason>` (`stopped` for a request with no reason or an empty one), a
+posture goal too. Each
 arm whose move the stop ends holds where it stands, as after a cancel: its
 command moves to the joints it measures on the stop's tick. An arm with no
 fresh measurement, and an arm whose joint path had not started to play, keeps

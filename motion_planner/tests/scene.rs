@@ -6,8 +6,8 @@
 //! arm; pairs let a held item rest on a table and the fingers close on an item; a closed
 //! mesh around the arm is a collision and an open mesh is refused; get_planning_scene
 //! gives exactly what was set, a replacing add, a move, an attach and a detach keep the
-//! pairs and a remove drops those that name the object; fields an operation does not read
-//! are not checked; an object that names no frame lies in the robot frame; with transforms
+//! pairs and a remove drops those that name the object; a field an operation does not read
+//! is refused; an object that names no frame lies in the robot frame; with transforms
 //! vacant no member waits on a lookup of the tree, an object in the robot frame taken and a
 //! value in another frame refused with unknown_frame at once; every
 //! refusal comes with rejected, or with precondition_failed before the arms are measured, and
@@ -42,10 +42,10 @@ use peppygen::fixtures::harness::{Harness, Mocks};
 
 use common::{
     ARM_DOF, CLEAR_OR_ALLOW_WAY_OUT, Ended, LEFT, OPENARM_V2, OWN_BODY_WAY_OUT, RIGHT, Solid,
-    TIMEOUT, arms, at_ms, check, left_path, left_ready, looking_at, over_the_table, parameters,
-    plan, plan_to, planned_waypoints, publish_arms, render, right_ready, robot_frame, start,
-    start_with_camera, start_without_camera, start_without_camera_with, table_across, take_frame,
-    under_the_table, vacant_camera_rig, wait_for_the_arms,
+    TIMEOUT, arms, at_ms, check, entry, left_path, left_ready, looking_at, over_the_table,
+    parameters, plan, plan_to, planned_waypoints, publish_arms, remove, render, right_ready,
+    robot_frame, start, start_with_camera, start_without_camera, start_without_camera_with,
+    table_across, take_frame, under_the_table, vacant_camera_rig, wait_for_the_arms,
 };
 
 /// The left arm's grasp link.
@@ -85,9 +85,9 @@ fn primitive(kind: &str, dimensions: &[f64], pose: &Isometry3<f64>) -> Shape {
     let (position, orientation) = pose_arrays(pose);
     Shape {
         kind: kind.to_string(),
-        dimensions: dimensions.to_vec(),
-        mesh_vertices: Vec::new(),
-        mesh_triangles: Vec::new(),
+        dimensions: Some(dimensions.to_vec()),
+        mesh_vertices: None,
+        mesh_triangles: None,
         position,
         orientation,
     }
@@ -97,12 +97,14 @@ fn primitive(kind: &str, dimensions: &[f64], pose: &Isometry3<f64>) -> Shape {
 fn mesh(vertices: &[[f64; 3]], triangles: &[[u32; 3]]) -> Shape {
     Shape {
         kind: "mesh".to_string(),
-        dimensions: Vec::new(),
-        mesh_vertices: vertices
-            .iter()
-            .map(|&position| Vertex { position })
-            .collect(),
-        mesh_triangles: triangles.iter().flatten().copied().collect(),
+        dimensions: None,
+        mesh_vertices: Some(
+            vertices
+                .iter()
+                .map(|&position| Vertex { position })
+                .collect(),
+        ),
+        mesh_triangles: Some(triangles.iter().flatten().copied().collect()),
         position: [0.0; 3],
         orientation: [0.0, 0.0, 0.0, 1.0],
     }
@@ -130,20 +132,6 @@ fn cube_mesh(side: f64) -> Shape {
         [3, 7, 5],
     ];
     mesh(&corners, &triangles)
-}
-
-/// An entry of apply_collision_objects: `operation` on the object `id`, every other field
-/// left out.
-fn entry(operation: &str, id: &str) -> Object {
-    Object {
-        id: id.to_string(),
-        operation: operation.to_string(),
-        frame: None,
-        timestamp: None,
-        position: None,
-        orientation: None,
-        shapes: None,
-    }
 }
 
 /// The entry of `operation` that places the object `id` at `pose` in the robot frame at the
@@ -182,11 +170,6 @@ fn move_to(id: &str, pose: &Isometry3<f64>) -> Object {
     placing("move", id, pose)
 }
 
-/// The removal of the object `id`.
-fn remove(id: &str) -> Object {
-    entry("remove", id)
-}
-
 /// A poll's answer: taken, or the failure the node replied with.
 fn answered<F>(
     polled: peppygen::Result<()>,
@@ -210,21 +193,21 @@ async fn apply(
     )
 }
 
-/// Attaches the object `id` to `link`, touching `touch_links`, or detaches it.
+/// Applies `operation` to the object `id`, with the link and the touch links it gives.
 async fn attachment(
     harness: &Harness,
     operation: &str,
     id: &str,
-    link: &str,
-    touch_links: &[String],
+    link: Option<&str>,
+    touch_links: Option<&[String]>,
 ) -> Result<(), apply_attached_collision_object::Failure> {
     answered(
         apply_attached_collision_object::poll(
             harness,
             &apply_attached_collision_object::RequestData {
                 object_id: id.to_string(),
-                link_name: link.to_string(),
-                touch_links: touch_links.to_vec(),
+                link_name: link.map(str::to_string),
+                touch_links: touch_links.map(<[String]>::to_vec),
                 operation: operation.to_string(),
             },
             TIMEOUT,
@@ -240,7 +223,7 @@ async fn attach(
     id: &str,
     touch_links: &[String],
 ) -> Result<(), apply_attached_collision_object::Failure> {
-    attachment(harness, "attach", id, GRASP_LINK, touch_links).await
+    attachment(harness, "attach", id, Some(GRASP_LINK), Some(touch_links)).await
 }
 
 /// Detaches the object `id`.
@@ -248,7 +231,7 @@ async fn detach(
     harness: &Harness,
     id: &str,
 ) -> Result<(), apply_attached_collision_object::Failure> {
-    attachment(harness, "detach", id, "", &[]).await
+    attachment(harness, "detach", id, None, None).await
 }
 
 /// Lets the object `name` touch `other_names`, or stops it.
@@ -290,7 +273,7 @@ async fn scene(harness: &Harness) -> get_planning_scene::Response {
 
 /// The check of the left arm standing where it was measured.
 async fn standing(harness: &Harness, q: [f64; ARM_DOF]) -> check_joint_path::Response {
-    check(harness, &left_path(&[], &[q]))
+    check(harness, &left_path(None, &[q]))
         .await
         .expect("an answer")
 }
@@ -305,7 +288,7 @@ async fn a_box_between_start_and_goal_is_avoided_until_it_is_removed() -> peppyg
     apply(&harness, vec![add_solid("box", box_across())])
         .await
         .expect("the box is added");
-    let straight = left_path(&[], &[over_the_table()]);
+    let straight = left_path(None, &[over_the_table()]);
     let through = check(&harness, &straight).await.expect("an answer");
     assert!(
         !through.clear
@@ -318,7 +301,7 @@ async fn a_box_between_start_and_goal_is_avoided_until_it_is_removed() -> peppyg
         .await
         .expect("a path around the box");
     let waypoints = planned_waypoints(&around);
-    let path = left_path(&around.arms[0].start_joint_positions, &waypoints);
+    let path = left_path(Some(&around.arms[0].start_joint_positions), &waypoints);
     let checked = check(&harness, &path).await.expect("an answer");
     assert!(
         checked.clear && checked.clear_waypoints as usize == waypoints.len(),
@@ -336,7 +319,7 @@ async fn a_box_between_start_and_goal_is_avoided_until_it_is_removed() -> peppyg
         .await
         .expect("a path");
     let free_path = left_path(
-        &free.arms[0].start_joint_positions,
+        Some(&free.arms[0].start_joint_positions),
         &planned_waypoints(&free),
     );
     apply(&harness, vec![add_solid("box", box_across())])
@@ -591,7 +574,7 @@ async fn an_attached_item_is_carried_around_the_box() -> peppygen::Result<()> {
     let waypoints = planned_waypoints(&carried);
     let checked = check(
         &harness,
-        &left_path(&carried.arms[0].start_joint_positions, &waypoints),
+        &left_path(Some(&carried.arms[0].start_joint_positions), &waypoints),
     )
     .await
     .expect("an answer");
@@ -721,9 +704,15 @@ async fn an_item_the_right_arm_holds_stands_where_it_holds_it() -> peppygen::Res
         )
         .await
         .expect("the item is added");
-        attachment(&harness, "attach", "item", right_grasp_link, &touch_links)
-            .await
-            .expect("the right arm holds the item");
+        attachment(
+            &harness,
+            "attach",
+            "item",
+            Some(right_grasp_link),
+            Some(&touch_links),
+        )
+        .await
+        .expect("the right arm holds the item");
         let standing_still = standing(&harness, under_the_table()).await;
         assert_eq!(
             standing_still.clear, clear,
@@ -931,7 +920,8 @@ async fn a_closed_mesh_about_the_arm_collides_and_an_open_one_is_refused() -> pe
         "the arm inside the cube: {inside:?}"
     );
     let mut open = cube_mesh(side);
-    open.mesh_triangles.truncate(open.mesh_triangles.len() - 3);
+    let triangles = open.mesh_triangles.as_mut().expect("a mesh's triangles");
+    triangles.truncate(triangles.len() - 3);
     let refused = apply(&harness, vec![add("open", &center, vec![open])])
         .await
         .expect_err("an open mesh is refused");
@@ -1016,7 +1006,7 @@ async fn the_scene_gives_exactly_what_was_set() -> peppygen::Result<()> {
     let kinds: Vec<&str> = table.shapes.iter().map(|s| s.kind.as_str()).collect();
     assert_eq!(kinds, ["box", "cylinder"]);
     for (got, sent) in table.shapes.iter().zip(&shapes) {
-        assert_eq!(got.dimensions, sent.dimensions);
+        assert_eq!(Some(&got.dimensions), sent.dimensions.as_ref());
         assert_pose(
             got.position,
             got.orientation,
@@ -1035,10 +1025,12 @@ async fn the_scene_gives_exactly_what_was_set() -> peppygen::Result<()> {
     let answered: Vec<[f64; 3]> = (cube.shapes[0].mesh_vertices.iter())
         .map(|v| v.position)
         .collect();
-    let sent_vertices: Vec<[f64; 3]> = sent.mesh_vertices.iter().map(|v| v.position).collect();
+    let sent_vertices: Vec<[f64; 3]> = (sent.mesh_vertices.iter().flatten())
+        .map(|v| v.position)
+        .collect();
     assert_eq!(
-        (answered, &cube.shapes[0].mesh_triangles),
-        (sent_vertices, &sent.mesh_triangles)
+        (answered, Some(&cube.shapes[0].mesh_triangles)),
+        (sent_vertices, sent.mesh_triangles.as_ref())
     );
     let [item] = answer.attached_objects.as_slice() else {
         panic!("one attached object: {:?}", answer.attached_objects);
@@ -1252,7 +1244,14 @@ async fn every_refusal_comes_with_its_kind_and_changes_nothing() -> peppygen::Re
     }
     let attachments = [
         (
-            attachment(&harness, "attach", "loose", "openarm_left_link4", &[]).await,
+            attachment(
+                &harness,
+                "attach",
+                "loose",
+                Some("openarm_left_link4"),
+                Some(&[]),
+            )
+            .await,
             "openarm_left_link4 is no arm's grasp_link",
         ),
         (
@@ -1260,8 +1259,8 @@ async fn every_refusal_comes_with_its_kind_and_changes_nothing() -> peppygen::Re
                 &harness,
                 "attach",
                 "loose",
-                GRASP_LINK,
-                &["nowhere".to_string()],
+                Some(GRASP_LINK),
+                Some(&["nowhere".to_string()]),
             )
             .await,
             "\"nowhere\" is no link of the robot",
@@ -1276,7 +1275,7 @@ async fn every_refusal_comes_with_its_kind_and_changes_nothing() -> peppygen::Re
             "no object of the scene is named \"nothing\"",
         ),
         (
-            attachment(&harness, "grab", "loose", GRASP_LINK, &[]).await,
+            attachment(&harness, "grab", "loose", Some(GRASP_LINK), None).await,
             "operation is \"grab\"; it is \"attach\" or \"detach\"",
         ),
     ];
@@ -1332,46 +1331,92 @@ async fn measure_arms(harness: &Harness, mocks: &Mocks) -> peppygen::Result<()> 
     Ok(())
 }
 
-// Fields an operation does not read are not checked: a move whose shapes cannot be built,
-// a detach that names no grasp link and a touch link the robot does not have, and a remove
-// at an orientation that is no unit quaternion each apply.
+// A field an operation does not read is refused with rejected, naming it, and changes
+// nothing: a move that gives shapes, a detach that gives a link and touch links, and a remove
+// that gives an orientation; and so is an attach that leaves out its link or its touch links.
+// After the refusals the object stands where it was added, attached to no link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fields_an_operation_does_not_read_are_not_checked() -> peppygen::Result<()> {
+async fn fields_an_operation_does_not_read_are_refused() -> peppygen::Result<()> {
     let (harness, _mocks) = start_without_camera(&arms(under_the_table(), right_ready())).await?;
     let here = Isometry3::translation(0.6, 0.0, 0.4);
     let block = vec![primitive("box", &[0.05; 3], &Isometry3::identity())];
     apply(&harness, vec![add("item", &here, block)])
         .await
         .expect("added");
-    let unbuilt = Object {
-        shapes: Some(vec![primitive("sphere", &[], &Isometry3::identity())]),
-        ..move_to("item", &here)
+    let shaped_move = Object {
+        shapes: Some(vec![primitive("sphere", &[0.05], &Isometry3::identity())]),
+        ..move_to("item", &Isometry3::translation(0.6, 0.2, 0.4))
     };
-    apply(&harness, vec![unbuilt])
+    let refused = apply(&harness, vec![shaped_move])
         .await
-        .expect("a move reads no shapes");
+        .expect_err("a move reads no shapes");
+    assert!(
+        refused.kind == apply_collision_objects::FailureKind::Rejected
+            && refused.message.contains(
+                "objects[0] (\"item\"): \"move\" reads id, frame, timestamp, position and \
+                 orientation: leave out shapes"
+            ),
+        "{refused}"
+    );
+    for (link, touch_links, send) in [
+        (None, Some(Vec::new()), "send link_name"),
+        (Some(GRASP_LINK), None, "send touch_links"),
+    ] {
+        let refused = attachment(&harness, "attach", "item", link, touch_links.as_deref())
+            .await
+            .expect_err("an attach reads its link and its touch links");
+        assert_eq!(
+            refused,
+            apply_attached_collision_object::Failure::new(
+                apply_attached_collision_object::FailureKind::Rejected,
+                format!(
+                    "\"attach\" reads link_name and touch_links, [] for none besides link_name: \
+                     {send}"
+                )
+            )
+        );
+    }
     attach(&harness, "item", &[]).await.expect("attached");
-    attachment(
+    let linked_detach = attachment(
         &harness,
         "detach",
         "item",
-        "openarm_left_link4",
-        &["nowhere".to_string()],
+        Some("openarm_left_link4"),
+        Some(&["nowhere".to_string()]),
     )
     .await
-    .expect("a detach reads no link and no touch links");
-    let unit_less = Object {
+    .expect_err("a detach reads no link and no touch links");
+    assert!(
+        linked_detach.kind == apply_attached_collision_object::FailureKind::Rejected
+            && linked_detach
+                .message
+                .contains("\"detach\" reads object_id alone: leave out link_name and touch_links"),
+        "{linked_detach}"
+    );
+    detach(&harness, "item").await.expect("detached");
+    let posed_removal = Object {
         orientation: Some([0.0; 4]),
         ..remove("item")
     };
-    apply(&harness, vec![unit_less])
+    let refused = apply(&harness, vec![posed_removal])
         .await
-        .expect("a remove reads no pose");
-    let answer = scene(&harness).await;
+        .expect_err("a remove reads no pose");
     assert!(
-        answer.objects.is_empty() && answer.attached_objects.is_empty(),
-        "{answer:?}"
+        refused.kind == apply_collision_objects::FailureKind::Rejected
+            && refused.message.contains(
+                "objects[0] (\"item\"): \"remove\" reads id alone: leave out orientation"
+            ),
+        "{refused}"
     );
+    let answer = scene(&harness).await;
+    let ids: Vec<&str> = answer.objects.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["item"], "{answer:?}");
+    assert_pose(
+        answer.objects[0].position,
+        answer.objects[0].orientation,
+        &here,
+    );
+    assert!(answer.attached_objects.is_empty(), "{answer:?}");
     harness.shutdown().await
 }
 
@@ -1491,7 +1536,7 @@ async fn objects_clear_the_map_and_their_points_mark_nothing() -> peppygen::Resu
     let (harness, mocks) = start_with_camera(&camera).await?;
     let start = arms(under_the_table(), right_ready());
     let seen = render(&camera, None, &[table]);
-    let straight = left_path(&[], &[over_the_table()]);
+    let straight = left_path(None, &[over_the_table()]);
     let blocked = |answer: check_joint_path::Response| {
         assert!(
             !answer.clear && answer.reason.contains(" from the map and the objects, "),
@@ -1600,7 +1645,7 @@ async fn depth_points_within_the_padding_of_an_object_mark_nothing() -> peppygen
     let (harness, mocks) = start_with_camera(&camera).await?;
     let start = arms(under_the_table(), right_ready());
     let seen = render(&camera, None, &[table]);
-    let straight = left_path(&[], &[over_the_table()]);
+    let straight = left_path(None, &[over_the_table()]);
     for (gap, from_ms, marked) in [
         (face_moved - 0.005, 0, false),
         (face_moved + 0.01, 1_000, true),

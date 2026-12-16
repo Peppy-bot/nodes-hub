@@ -8,7 +8,8 @@
 //! lets every path through and one that holds every path short, the guard
 //! the tests judge paths against, the stop of a judgment that runs to its
 //! end, the paths of a step no joint path moves, the gates of the fleet hold,
-//! and the node's parameter set the integration tests boot the harness with.
+//! the refusal of a contact gap, and the node's parameter set the integration
+//! tests boot the harness with.
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, LazyLock};
@@ -46,6 +47,17 @@ const A_MAX: JointVec = [5.0; ARM_DOF];
 
 /// The control period of the test planners.
 const TEST_PERIOD: Duration = Duration::from_millis(10);
+
+/// The refusal of a goal whose `contact_gap_m` is `gap_m`, no positive finite
+/// number.
+pub(crate) fn contact_gap_refusal(gap_m: f64) -> String {
+    let rule = if gap_m.is_finite() {
+        "above 0"
+    } else {
+        "a finite number"
+    };
+    format!("`contact_gap_m` must be {rule}, got {gap_m}: leave it out for no contact check")
+}
 
 /// The arms, in place order: the arm [`robot::LIMBS`] names first, then the second.
 pub(crate) const LEFT: ArmId = ArmId::new(0);

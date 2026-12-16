@@ -40,6 +40,7 @@ class Element {
         this.generatedIds = [];
         this.attributes = attributes;
         this.value = attributes.value || '';
+        this.placeholder = attributes.placeholder || '';
         this.textContent = '';
         this.hidden = Object.hasOwn(attributes, 'hidden');
         this.disabled = Object.hasOwn(attributes, 'disabled');
@@ -103,6 +104,8 @@ const block = {
     category: 'Basic', default_mass: 0.1,
     description: 'Small red cube for grasping and stacking.',
 };
+// An object whose catalogue entry gives no mass, as every one of Isaac's.
+const { default_mass: _, ...massless } = block;
 
 // The body of a streamed answer, fed by the test: each chunk it pushes is one
 // read of the page's reader. It holds the connection its request came on
@@ -490,28 +493,71 @@ test('catalogue names and descriptions remain literal text', async () => {
     assert.equal(ui.run('globalThis.injected'), undefined);
 });
 
-test('scene selection keeps catalogue object mass defaults and user mass edits', async () => {
+test('scene selection keeps the catalogue mass hint and user mass edits', async () => {
     const ui = await page();
-    assert.equal(Number(ui.element('spawnMass').value), cage.default_mass);
+    assert.equal(ui.element('spawnMass').value, '');
+    assert.equal(ui.element('spawnMass').placeholder, '40 at scale 1');
     assert.equal(ui.element('spawnPhysics').value, 'dynamic');
     ui.element('spawnMass').value = '55';
     await ui.selectScene(dynamicScene.asset_id);
     await ui.run('refreshAssets()');
     assert.equal(ui.element('assetSelect').value, cage.asset_id);
-    assert.equal(Number(ui.element('spawnMass').value), 55);
+    assert.equal(ui.element('spawnMass').value, '55');
+    assert.equal(ui.element('spawnMass').placeholder, '40 at scale 1');
 });
 
-
-test('asset selection exposes descriptions and applies each selected mass default', async () => {
-    const ui = await page([cage, carton]);
+test('asset selection exposes descriptions and hints at the mass of each selected asset', async () => {
+    const ui = await page([cage, carton, massless]);
     assert.equal(ui.element('assetDescription').textContent, cage.description);
     assert.equal(ui.element('assetDescription').hidden, false);
     assert.equal(ui.element('assetSelect').attributes['aria-describedby'], 'assetDescription');
 
     await ui.selectAsset(carton.asset_id);
     assert.equal(ui.element('assetDescription').textContent, carton.description);
-    assert.equal(Number(ui.element('spawnMass').value), carton.default_mass);
+    assert.equal(ui.element('spawnMass').placeholder, '2 at scale 1');
+
+    // The mass and the physics set for one asset are reset for the next.
+    ui.element('spawnMass').value = '7';
+    ui.element('spawnPhysics').value = 'static';
+    await ui.selectAsset(massless.asset_id);
+    assert.equal(Number(ui.element('spawnMass').value), 0.1);
+    assert.equal(ui.element('spawnMass').placeholder, 'needed if dynamic');
     assert.equal(ui.element('spawnPhysics').value, 'dynamic');
+
+    await ui.selectAsset(carton.asset_id);
+    assert.equal(ui.element('spawnMass').value, '');
+    assert.equal(ui.element('spawnMass').placeholder, '2 at scale 1');
+});
+
+test('the default spawn of an asset with no catalogue mass posts 0.1, and one with the mass emptied shows the refusal', async () => {
+    const ui = await page([massless]);
+    const spawns = () => ui.requests.filter(r => r.path === '/api/objects/spawn').map(r => r.body);
+    const body = { asset_id: massless.asset_id, position: [0.5, 0, 0.8], yaw: 0, scale: 1, physics: 'dynamic' };
+    await ui.run('spawnObject()');
+    assert.deepEqual(spawns(), [{ ...body, mass: 0.1 }]);
+
+    const refusal = `the catalogue gives ${massless.asset_id} no mass: give a dynamic spawn a mass`;
+    ui.element('spawnMass').value = '';
+    ui.refuse('/api/objects/spawn', 400, refusal);
+    await ui.run('spawnObject()');
+    assert.deepEqual(spawns().at(-1), body);
+    assert.equal(ui.element('status').textContent, refusal);
+});
+
+test('a spawn posts the mass typed for a dynamic object alone', async () => {
+    const ui = await page([block]);
+    const posted = async (physics, mass) => {
+        ui.element('spawnPhysics').value = physics;
+        ui.element('spawnMass').value = mass;
+        await ui.run('spawnObject()');
+        return ui.requests.findLast(r => r.path === '/api/objects/spawn').body;
+    };
+
+    const body = { asset_id: block.asset_id, position: [0.5, 0, 0.8], yaw: 0, scale: 1 };
+    assert.deepEqual(await posted('dynamic', '0.4'), { ...body, physics: 'dynamic', mass: 0.4 });
+    assert.deepEqual(await posted('dynamic', ''), { ...body, physics: 'dynamic' });
+    assert.deepEqual(await posted('static', '0.4'), { ...body, physics: 'static' });
+    assert.deepEqual(await posted('none', '0.4'), { ...body, physics: 'none' });
 });
 
 test('catalogue refresh updates descriptions while preserving selection, filters and spawn edits', async () => {
@@ -528,7 +574,8 @@ test('catalogue refresh updates descriptions while preserving selection, filters
     assert.equal(ui.element('categorySelect').value, 'Warehouse');
     assert.equal(ui.element('assetSearch').value, 'stacking');
     assert.equal(ui.element('assetDescription').textContent, 'Updated carton for stacking.');
-    assert.equal(Number(ui.element('spawnMass').value), 7);
+    assert.equal(ui.element('spawnMass').value, '7');
+    assert.equal(ui.element('spawnMass').placeholder, '3 at scale 1');
     assert.equal(ui.element('spawnPhysics').value, 'static');
 });
 
@@ -1424,6 +1471,11 @@ test('bound cameras render the controls their profile supports and route by robo
     await ui.run("applyCamera(0, 'exposure')");
     assert.deepEqual(ui.requests.slice(-2).map(r => r.path), ['/api/cameras/alpha/wrist_left/exposure', '/api/cameras']);
     assert.deepEqual(ui.requests.at(-2).body, { value: 8000, mode: 'manual' });
+
+    // Auto mode posts no value: the camera runs its exposure on its own.
+    ui.element('camera0_exposure_mode').value = 'auto';
+    await ui.run("applyCamera(0, 'exposure')");
+    assert.deepEqual(ui.requests.at(-2), { path: '/api/cameras/alpha/wrist_left/exposure', body: { mode: 'auto' } });
 
     ui.element('camera0_brightness_0').value = '200';
     await ui.run("applyCamera(0, 'brightness')");

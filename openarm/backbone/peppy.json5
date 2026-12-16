@@ -144,7 +144,9 @@
         // An OpenArm arm has seven joints, so the joint moves' generic joint
         // vectors are pinned to that length: a goal carrying any other count
         // is refused before the handler runs. An expected start of
-        // execute_joint_path stays open, since an empty one checks nothing.
+        // execute_joint_path stays open: the handler refuses another count,
+        // the empty placeholder among them, with words that say to leave it
+        // out for no start check.
         {
           link_id: "limb_motion",
           name: "move_arm_joints",

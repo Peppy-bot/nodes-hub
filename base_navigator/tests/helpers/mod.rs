@@ -467,7 +467,7 @@ pub fn goal(x: f64, y: f64) -> navigate_to_pose::GoalRequestData {
         target: in_odom(x, y, 0.0),
         position_tolerance_m: 0.1,
         orientation_tolerance_rad: 0.2,
-        max_speed_m_s: 0.0,
+        max_speed_m_s: None,
     }
 }
 
@@ -506,7 +506,7 @@ pub fn through(poses: &[PoseRecord]) -> navigate_through_poses::GoalRequestData 
         poses: poses_of!(navigate_through_poses, poses),
         position_tolerance_m: 0.1,
         orientation_tolerance_rad: 0.2,
-        max_speed_m_s: 0.0,
+        max_speed_m_s: None,
     }
 }
 
@@ -524,7 +524,7 @@ pub fn path_goal(
         poses: poses_of!(follow_path, poses),
         position_tolerance_m: 0.1,
         orientation_tolerance_rad: 0.2,
-        max_speed_m_s: 0.0,
+        max_speed_m_s: None,
     }
 }
 
@@ -551,16 +551,21 @@ pub fn path_from(start: PoseRecord, poses: &[PoseRecord]) -> compute_path::GoalR
     }
 }
 
-/// A spin of `angle_rad`, within `timeout_s` (0: no bound).
-pub fn spin_by(angle_rad: f64, timeout_s: f64) -> spin::GoalRequestData {
+/// A spin of `angle_rad`, within `timeout_s`, none for no bound.
+pub fn spin_by(angle_rad: f64, timeout_s: Option<f64>) -> spin::GoalRequestData {
     spin::GoalRequestData {
         angle_rad,
         timeout_s,
     }
 }
 
-/// A drive_on_heading of `distance_m` at `speed_m_s`, within `timeout_s`.
-pub fn ahead(distance_m: f64, speed_m_s: f64, timeout_s: f64) -> drive_on_heading::GoalRequestData {
+/// A drive_on_heading of `distance_m` at `speed_m_s`, within `timeout_s`,
+/// none for no bound.
+pub fn ahead(
+    distance_m: f64,
+    speed_m_s: f64,
+    timeout_s: Option<f64>,
+) -> drive_on_heading::GoalRequestData {
     drive_on_heading::GoalRequestData {
         distance_m,
         speed_m_s,
@@ -568,8 +573,9 @@ pub fn ahead(distance_m: f64, speed_m_s: f64, timeout_s: f64) -> drive_on_headin
     }
 }
 
-/// A back_up of `distance_m` at `speed_m_s`, within `timeout_s`.
-pub fn back(distance_m: f64, speed_m_s: f64, timeout_s: f64) -> back_up::GoalRequestData {
+/// A back_up of `distance_m` at `speed_m_s`, within `timeout_s`, none for no
+/// bound.
+pub fn back(distance_m: f64, speed_m_s: f64, timeout_s: Option<f64>) -> back_up::GoalRequestData {
     back_up::GoalRequestData {
         distance_m,
         speed_m_s,
@@ -2061,7 +2067,7 @@ impl Rig {
     /// runs.
     pub async fn fence(&mut self) -> i64 {
         let fence = self
-            .send_spin_when_ready(&spin_by(FENCE_TURN_RAD, 0.0))
+            .send_spin_when_ready(&spin_by(FENCE_TURN_RAD, None))
             .await;
         assert!(fence.accepted, "the fence spin: {:?}", fence.refusal);
         let first = self.step().await;

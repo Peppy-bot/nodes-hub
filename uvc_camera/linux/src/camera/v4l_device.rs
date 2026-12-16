@@ -19,14 +19,10 @@ use v4l::prelude::*;
 use v4l::video::Capture as _;
 use v4l::{Format, FourCC};
 
-use camera_core::controls::{AutoManualMode, ControlFailure, VALUE_UNAVAILABLE};
+use camera_core::controls::{ControlDevice, ControlFailure};
 use camera_core::encoding::ColorEncoding;
-use camera_core::v4l2::{
-    CID_AUTO_WHITE_BALANCE, CID_BRIGHTNESS, CID_CONTRAST, CID_EXPOSURE_ABSOLUTE, CID_EXPOSURE_AUTO,
-    CID_GAIN, CID_WHITE_BALANCE_TEMPERATURE, EXPOSURE_AUTO, EXPOSURE_MANUAL,
-};
 
-use crate::camera::controls::{CameraControlRequest, ControlResult};
+use crate::camera::controls::{CameraControlRequest, ControlResult, V4lControl};
 use crate::types::{CameraConfig, Error, Frame, Result};
 
 /// Buffers in the mmap queue: deep enough to ride out a scheduling hiccup,
@@ -87,25 +83,41 @@ pub struct ControlHandle {
 impl ControlHandle {
     /// Apply a control request, reporting the value the driver actually kept.
     pub fn apply(&self, request: &CameraControlRequest) -> ControlResult {
-        let device = self.device.as_ref();
-        match request {
-            CameraControlRequest::SetBrightness { value } => {
-                set_integer_control(device, CID_BRIGHTNESS, "brightness", *value)
-            }
-            CameraControlRequest::SetContrast { value } => {
-                set_integer_control(device, CID_CONTRAST, "contrast", *value)
-            }
-            CameraControlRequest::SetGain { value } => {
-                set_integer_control(device, CID_GAIN, "gain", *value)
-            }
-            CameraControlRequest::SetExposure { mode, value } => {
-                set_auto_manual(device, &EXPOSURE, *mode, *value)
-            }
-            CameraControlRequest::SetWhiteBalance { mode, temperature } => {
-                set_auto_manual(device, &WHITE_BALANCE, *mode, *temperature)
-            }
+        request.apply(&mut DeviceControls(&self.device))
+    }
+}
+
+/// The controls of the open device.
+struct DeviceControls<'a>(&'a Device);
+
+impl ControlDevice for DeviceControls<'_> {
+    type Control = V4lControl;
+
+    fn write(
+        &mut self,
+        control: V4lControl,
+        value: i32,
+    ) -> std::result::Result<(), ControlFailure> {
+        self.0
+            .set_control(Control {
+                id: control.cid,
+                value: Value::Integer(i64::from(value)),
+            })
+            .map_err(|error| refused_write(control.name, &error))
+    }
+
+    fn read(&self, control: V4lControl) -> Option<i32> {
+        match self.0.control(control.cid).ok()?.value {
+            Value::Integer(value) => Some(value as i32),
+            Value::Boolean(value) => Some(i32::from(value)),
+            _ => None,
         }
     }
+}
+
+/// The failure of a write of `name` that the driver refused with `error`.
+fn refused_write(name: &str, error: &std::io::Error) -> ControlFailure {
+    ControlFailure::of_refused_write(error, format!("Failed to set {name}: {error}"))
 }
 
 /// A V4L2 capture device, streaming once [`CameraDevice::open`] returns.
@@ -383,98 +395,6 @@ fn process_groups() -> Option<Vec<u32>> {
             .filter_map(|g| g.parse::<u32>().ok())
             .collect(),
     )
-}
-
-/// Set an integer control and read back what the driver kept.
-fn set_integer_control(device: &Device, cid: u32, name: &str, value: i32) -> ControlResult {
-    write_control(device, cid, name, i64::from(value))?;
-    // The driver clamps to its own range, so report what it kept rather than
-    // what was asked for.
-    Ok(read_control(device, cid).unwrap_or(value))
-}
-
-/// A control that runs on its own or at a setpoint: the control that switches
-/// its mode, with its value in each mode, and the control that holds the
-/// setpoint. Each name says which control in a failure.
-struct AutoManualControl {
-    mode_cid: u32,
-    mode_name: &'static str,
-    auto_value: i64,
-    manual_value: i64,
-    setpoint_cid: u32,
-    setpoint_name: &'static str,
-}
-
-/// Exposure, whose setpoint is the absolute exposure in 100 us units.
-const EXPOSURE: AutoManualControl = AutoManualControl {
-    mode_cid: CID_EXPOSURE_AUTO,
-    mode_name: "exposure mode",
-    auto_value: EXPOSURE_AUTO,
-    manual_value: EXPOSURE_MANUAL,
-    setpoint_cid: CID_EXPOSURE_ABSOLUTE,
-    setpoint_name: "exposure value (the mode is manual)",
-};
-
-/// White balance, whose mode control is a boolean and whose setpoint is the
-/// colour temperature.
-const WHITE_BALANCE: AutoManualControl = AutoManualControl {
-    mode_cid: CID_AUTO_WHITE_BALANCE,
-    mode_name: "white balance mode",
-    auto_value: 1,
-    manual_value: 0,
-    setpoint_cid: CID_WHITE_BALANCE_TEMPERATURE,
-    setpoint_name: "white balance temperature (the mode is manual)",
-};
-
-/// Set `control`'s mode and, in manual mode, its setpoint.
-fn set_auto_manual(
-    device: &Device,
-    control: &AutoManualControl,
-    mode: AutoManualMode,
-    setpoint: i32,
-) -> ControlResult {
-    let mode_value = match mode {
-        AutoManualMode::Auto => control.auto_value,
-        AutoManualMode::Manual => control.manual_value,
-    };
-    write_control(device, control.mode_cid, control.mode_name, mode_value)?;
-    match mode {
-        AutoManualMode::Auto => Ok(VALUE_UNAVAILABLE),
-        AutoManualMode::Manual => set_integer_control(
-            device,
-            control.setpoint_cid,
-            control.setpoint_name,
-            setpoint,
-        ),
-    }
-}
-
-/// Write one control; `name` says which in the failure.
-fn write_control(
-    device: &Device,
-    cid: u32,
-    name: &str,
-    value: i64,
-) -> std::result::Result<(), ControlFailure> {
-    device
-        .set_control(Control {
-            id: cid,
-            value: Value::Integer(value),
-        })
-        .map_err(|error| refused_write(name, &error))
-}
-
-/// The failure of a write of `name` that the driver refused with `error`.
-fn refused_write(name: &str, error: &std::io::Error) -> ControlFailure {
-    ControlFailure::of_refused_write(error, format!("Failed to set {name}: {error}"))
-}
-
-fn read_control(device: &Device, cid: u32) -> Option<i32> {
-    match device.control(cid).ok()?.value {
-        Value::Integer(value) => Some(value as i32),
-        Value::Boolean(value) => Some(i32::from(value)),
-        _ => None,
-    }
 }
 
 /// The pixel format to request for a [`ColorEncoding`].

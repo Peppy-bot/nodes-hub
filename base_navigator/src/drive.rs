@@ -176,8 +176,8 @@ pub struct NavigationRequest {
     /// How a refusal or a failure names a pose of `goals`.
     pub names: PoseNames,
     pub follow: FollowRequest,
-    /// The goal's max_speed_m_s, none for 0: the fastest the base may move,
-    /// as the norm of its linear_velocity.
+    /// The goal's max_speed_m_s, none when the goal leaves it out: the
+    /// fastest the base may move, as the norm of its linear_velocity.
     pub max_speed_m_s: Option<PositiveFinite>,
     /// The period (ns) of the plans while it follows: the action's planning
     /// rate.

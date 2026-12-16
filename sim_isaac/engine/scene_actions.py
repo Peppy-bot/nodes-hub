@@ -136,6 +136,10 @@ _LONGEST_PUSH_S = 30.0
 # The physics a spawned object may have, as spawn_object names them.
 _PHYSICS = ("none", "static", "dynamic")
 
+# The mass (kg) of a static or visual-only object, which simulates none: the
+# mass its records report.
+_UNSIMULATED_MASS_KG = 0.0
+
 # How a spawned object stands when its target gives no orientation: as
 # authored.
 _AS_AUTHORED = UnitQuaternion.IDENTITY
@@ -187,6 +191,8 @@ class _Spawn:
     pose: Pose
     scale: float
     physics: str
+    # The mass (kg) of a dynamic object, and _UNSIMULATED_MASS_KG for one
+    # that simulates none.
     mass: float
     # The object's name: the one the spawn asked for, or the one the stage
     # gave it.
@@ -301,6 +307,30 @@ def _positive_of(payload: dict, name: str) -> float:
     return value
 
 
+def _mass_of(payload: dict, physics: str) -> float:
+    """The mass (kg) a spawn_object goal of `physics` gives its object. A
+    dynamic spawn reads mass, a finite number above zero; Isaac's catalogue
+    gives no asset a mass, so a dynamic spawn that leaves it out is refused
+    with `rejected`. A static or visual-only spawn reads no mass and is
+    refused with `rejected` when it gives one: its object takes
+    _UNSIMULATED_MASS_KG."""
+    mass_given = payload.get("mass") is not None
+
+    if physics != "dynamic":
+        if mass_given:
+            raise _rejected(
+                f"mass is read by a dynamic spawn alone: leave it out for physics {physics}"
+            )
+        return _UNSIMULATED_MASS_KG
+
+    if not mass_given:
+        raise _rejected(
+            f"the catalogue gives {payload['asset_id']} no mass: give a dynamic spawn a mass"
+        )
+
+    return _positive_of(payload, "mass")
+
+
 def _physics_of(payload: dict) -> str:
     physics = str(payload["physics"]).lower()
 
@@ -324,6 +354,14 @@ def _duration_of(payload: dict) -> float:
 _NAME = re.compile(r"[a-z0-9_]+")
 
 
+def _refuse_empty(field: str, value: str | None, absent: str) -> None:
+    """Refuses with `rejected` the request field `field` sent empty, saying
+    what leaving it out gives: `absent`."""
+
+    if value == "":
+        raise _rejected(f"{field} is empty: leave it out {absent}")
+
+
 def _refuse_malformed_name(kind: str, text: str) -> None:
     """Refuses with `rejected` `text`, the `kind` a spawn names, when it is
     not a name."""
@@ -336,11 +374,12 @@ def _refuse_malformed_name(kind: str, text: str) -> None:
 
 def _object_name(asked: str | None, asset_id: str, taken: set[str]) -> str:
     """The name a spawn gets: the one it asks for, refused with `rejected`
-    when it is not a name or is taken; with none, or an empty one, a name
-    made from the last segment of the asset id, with `_2`, `_3`, ... until
-    it is free."""
+    when it is empty, is not a name or is taken; with none, a name made from
+    the last segment of the asset id, with `_2`, `_3`, ... until it is
+    free."""
 
-    if asked:
+    if asked is not None:
+        _refuse_empty("name", asked, "and the simulation names the object from its asset")
         _refuse_malformed_name("object name", asked)
         if asked in taken:
             raise _rejected(
@@ -379,10 +418,14 @@ def _answering(module: ModuleType, handler: Callable) -> Callable:
     return answer
 
 
-def _filter(value: str | None) -> str | None:
-    """A request's filter: a field left out, or sent empty, is no filter."""
+def _filter(data, field: str) -> str | None:
+    """The filter `field` of a request's `data`: None for a field left out,
+    which narrows nothing. One sent empty is refused with `rejected`."""
 
-    return value or None
+    value = getattr(data, field)
+    _refuse_empty(field, value, "for no filter")
+
+    return value
 
 
 def _matches(
@@ -771,16 +814,18 @@ class SceneActionIO:
         request,
     ) -> get_assets_list.Response:
         """The catalogue, narrowed by every filter the request sets: a
-        kind other than scene, object and template is refused, and the text
-        is looked for in an entry's id, name and description whatever the
-        case. The catalogue holds no template, so the kind template lists
-        nothing."""
+        filter sent empty and a kind other than scene, object and template
+        are refused, and the text is looked for in an entry's id, name and
+        description whatever the case. The catalogue holds no template, so
+        the kind template lists nothing, and Isaac keeps no work surface of
+        an asset, so a kind of work surface lists nothing."""
 
         self._require_catalogue()
 
-        kind = _filter(request.data.kind)
-        category = _filter(request.data.category)
-        query = _filter(request.data.query)
+        kind = _filter(request.data, "kind")
+        category = _filter(request.data, "category")
+        query = _filter(request.data, "query")
+        work_surface_kind = _filter(request.data, "work_surface_kind")
 
         if kind is not None and kind not in _ASSET_KINDS:
             raise _rejected("kind must be scene, object or template")
@@ -788,7 +833,7 @@ class SceneActionIO:
         assets = [
             asset
             for asset in self._public_assets()
-            if _matches(asset, kind, category, query)
+            if work_surface_kind is None and _matches(asset, kind, category, query)
         ]
 
         return get_assets_list.Response(
@@ -856,12 +901,13 @@ class SceneActionIO:
     ) -> get_objects_list.Response:
         """What stands on the stage and where, from the latest capture: every
         object a caller spawned, in its asset's category, narrowed by the
-        request's source and category. The stage places no object of its own
-        when it loads a scene and places no riser, so a request for the
-        scene's objects or for the risers lists nothing."""
+        request's source and category, each refused when sent empty. The
+        stage places no object of its own when it loads a scene and places no
+        riser, so a request for the scene's objects or for the risers lists
+        nothing."""
 
-        source = _filter(request.data.source)
-        category = _filter(request.data.category)
+        source = _filter(request.data, "source")
+        category = _filter(request.data, "category")
 
         if source is not None and source not in _OBJECT_SOURCES:
             raise _rejected("source must be spawned, scene or riser")
@@ -1263,12 +1309,16 @@ class SceneActionIO:
         asset = self._catalogue_asset(payload["asset_id"], "object")
         feeder = payload.get("feeder")
 
-        # Absent or empty, the spawn names no feeder.
-        if feeder:
+        # Absent, the spawn names no feeder.
+        if feeder is not None:
+            _refuse_empty("feeder", feeder, "for a spawn of the setup")
             _refuse_malformed_name("feeder", feeder)
 
         with self._lock:
             taken = {obj["name"] for obj in self._objects.values()}
+
+        scale = _positive_of(payload, "scale")
+        physics = _physics_of(payload)
 
         return _Spawn(
             asset_id=payload["asset_id"],
@@ -1277,9 +1327,9 @@ class SceneActionIO:
                 target.position,
                 _AS_AUTHORED if target.orientation is None else target.orientation,
             ),
-            scale=_positive_of(payload, "scale"),
-            physics=_physics_of(payload),
-            mass=_positive_of(payload, "mass"),
+            scale=scale,
+            physics=physics,
+            mass=_mass_of(payload, physics),
             name=_object_name(payload.get("name"), payload["asset_id"], taken),
         )
 

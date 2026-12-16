@@ -37,6 +37,7 @@ nix = { version = "0.29", optional = true, features = ["time"] }
 [dev-dependencies]
 tempfile = "3"
 peppygen = { path = ".peppy/libs/peppygen", features = ["testing"] }
+camera_core_testing = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "camera_core_testing" }
 
 [[bin]]
 name = "zed_camera"

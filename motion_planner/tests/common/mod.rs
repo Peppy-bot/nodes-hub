@@ -2,8 +2,8 @@
 //! time each plan asks for and what a refused start says to do, OpenArm v2's model, a depth
 //! camera and the frames it renders of the robot and of boxes, a table across the left arm's
 //! motion and the node with the arm under it once the camera has seen it, the node over the
-//! generated harness with that camera linked or vacant, and the plans and checks of the left
-//! arm.
+//! generated harness with that camera linked or vacant, the plans and checks of the left arm,
+//! and the entries that change the planning scene's objects.
 //!
 //! Each integration test is its own crate, so items unused by one suite are expected;
 //! the allow keeps clippy's -D warnings gate meaningful for the rest.
@@ -32,6 +32,7 @@ use peppygen::consumed_topics::camera::depth_stream::{Message as DepthFrame, Mes
 use peppygen::exposed_actions::motion_planning::plan_joint_path::{
     GoalArmsItem, GoalGoalJointConstraintsItem,
 };
+use peppygen::exposed_services::motion_planning::apply_collision_objects::ApplyCollisionObjectsObjectsItem;
 use peppygen::fixtures::emitted_topics::motion_planning::occupancy_map::Message;
 use peppygen::fixtures::exposed_actions::motion_planning::plan_joint_path::{
     Failure, GoalRequestData, ResultData, ResultOutcome, send_goal,
@@ -581,7 +582,7 @@ pub async fn wait_for_the_arms(
     harness: &Harness,
     left: [f64; ARM_DOF],
 ) -> check_joint_path::Response {
-    let still = left_path(&[], &[left]);
+    let still = left_path(None, &[left]);
     for _ in 0..TIMEOUT.as_secs() {
         match check(harness, &still).await {
             Ok(answer) => return answer,
@@ -618,7 +619,7 @@ pub async fn next_map_where(harness: &mut Harness, wanted: impl Fn(&Message) -> 
 
 /// The refusal of a check of the left arm standing still, once its message holds `text`.
 pub async fn refused_naming(harness: &Harness, text: &str) -> check_joint_path::Failure {
-    let still = left_path(&[], &[left_ready()]);
+    let still = left_path(None, &[left_ready()]);
     for _ in 0..TIMEOUT.as_secs() {
         match check(harness, &still).await {
             Err(failure) if failure.message.contains(text) => return failure,
@@ -926,16 +927,16 @@ pub async fn publish_frame(
 
 /// A plan of the left arm from where it stands to every joint within 0.01 of `q`.
 pub fn plan_to(q: &[f64; ARM_DOF]) -> GoalRequestData {
-    plan_from(&[], q)
+    plan_from(None, q)
 }
 
-/// A plan of the left arm from `start` (empty: where it stands) to every joint within
-/// 0.01 of `q`.
-pub fn plan_from(start: &[f64], q: &[f64; ARM_DOF]) -> GoalRequestData {
+/// A plan of the left arm from `start`, or from where it stands for none, to every joint
+/// within 0.01 of `q`.
+pub fn plan_from(start: Option<&[f64]>, q: &[f64; ARM_DOF]) -> GoalRequestData {
     GoalRequestData {
         arms: vec![GoalArmsItem {
             arm_name: "left_arm".to_string(),
-            start_joint_positions: start.to_vec(),
+            start_joint_positions: start.map(<[f64]>::to_vec),
         }],
         goal_joint_constraints: OPENARM_V2.arms[LEFT]
             .joint_names
@@ -1000,16 +1001,19 @@ pub fn planned_waypoints(result: &ResultData) -> Vec<[f64; ARM_DOF]> {
         .collect()
 }
 
-/// The check of the left arm's path from `start` (empty: where it stands) through
+/// The check of the left arm's path from `start`, or from where it stands for none, through
 /// `waypoints`.
-pub fn left_path(start: &[f64], waypoints: &[[f64; ARM_DOF]]) -> check_joint_path::RequestData {
+pub fn left_path(
+    start: Option<&[f64]>,
+    waypoints: &[[f64; ARM_DOF]],
+) -> check_joint_path::RequestData {
     use peppygen::exposed_services::motion_planning::check_joint_path::{
         CheckJointPathArmsItem, CheckJointPathArmsItemWaypointsItem,
     };
     check_joint_path::RequestData {
         arms: vec![CheckJointPathArmsItem {
             arm_name: "left_arm".to_string(),
-            start_joint_positions: start.to_vec(),
+            start_joint_positions: start.map(<[f64]>::to_vec),
             waypoints: waypoints
                 .iter()
                 .map(|q| CheckJointPathArmsItemWaypointsItem {
@@ -1052,7 +1056,7 @@ pub async fn take_frame_aligned(
     left: [f64; ARM_DOF],
     align_mode: &str,
 ) -> peppygen::Result<()> {
-    let probe = left_path(&[], &[left]);
+    let probe = left_path(None, &[left]);
     for _ in 0..TIMEOUT.as_secs() {
         publish_frame(mocks, at, render, align_mode).await?;
         match check(harness, &probe).await {
@@ -1067,4 +1071,23 @@ pub async fn take_frame_aligned(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     panic!("the map never took in the frame of {at:?}");
+}
+
+/// An entry of apply_collision_objects: `operation` on the object `id`, every other field
+/// left out.
+pub fn entry(operation: &str, id: &str) -> ApplyCollisionObjectsObjectsItem {
+    ApplyCollisionObjectsObjectsItem {
+        id: id.to_string(),
+        operation: operation.to_string(),
+        frame: None,
+        timestamp: None,
+        position: None,
+        orientation: None,
+        shapes: None,
+    }
+}
+
+/// The removal of the object `id`.
+pub fn remove(id: &str) -> ApplyCollisionObjectsObjectsItem {
+    entry("remove", id)
 }

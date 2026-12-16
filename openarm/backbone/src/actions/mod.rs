@@ -43,15 +43,12 @@ const COORDINATOR_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// ([`ask_loop`](control_core::asking::ask_loop)).
 const COORDINATOR: &str = "coordinator";
 
-/// Parse the `contact_gap_m` of an arm goal off the wire: 0 for no contact
-/// check, a positive finite number of meters for a gap, or the refusal.
-fn contact_gap_from_wire(value: f64) -> Result<ContactGap, String> {
-    if value == 0.0 {
-        return Ok(ContactGap::NONE);
-    }
-    PositiveFinite::parse(value)
-        .map(ContactGap::of)
-        .map_err(|_| "contact_gap_m must be 0 or a positive number of meters".to_string())
+/// Parse the `contact_gap_m` of an arm goal off the wire: absent for no
+/// contact check, a positive finite number of meters for a gap, or the
+/// refusal.
+fn contact_gap_from_wire(value: Option<f64>) -> Result<ContactGap, String> {
+    PositiveFinite::parse_optional_field("contact_gap_m", value, "no contact check")
+        .map(|gap_m| gap_m.map_or(ContactGap::NONE, ContactGap::of))
 }
 
 /// The words of the refusals of a move on one kind of limb.
@@ -178,7 +175,7 @@ async fn collect_ends<T>(pending: usize, ends: &mut mpsc::Receiver<T>) -> Vec<T>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LEFT, RIGHT};
+    use crate::test_support::{LEFT, RIGHT, contact_gap_refusal};
 
     /// A limb with no fresh state is unavailable whatever its leader does;
     /// a fresh limb a leader streams is the leader's.
@@ -300,38 +297,41 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators as gs;
 
-    // A contact gap off the wire is exactly 0, for no contact check, or a
-    // positive finite number of meters, carried as that gap.
+    // A contact gap off the wire is a positive finite number of meters,
+    // carried as that gap; every other value is refused.
     #[hegel::test]
-    fn a_contact_gap_is_accepted_exactly_at_0_or_positive_and_finite(tc: TestCase) {
+    fn a_contact_gap_is_accepted_exactly_when_positive_and_finite(tc: TestCase) {
         let value: f64 = tc.draw(gs::floats());
-        match contact_gap_from_wire(value) {
+        match contact_gap_from_wire(Some(value)) {
             Ok(gap) => {
-                let expected =
-                    PositiveFinite::parse(value).map_or(ContactGap::NONE, ContactGap::of);
-                assert!(value.is_finite() && value >= 0.0, "{value} m was accepted");
-                assert_eq!(gap, expected);
+                let parsed = PositiveFinite::parse(value).expect("an accepted gap is positive");
+                assert_eq!(gap, ContactGap::of(parsed));
             }
             Err(refusal) => {
-                assert!(
-                    !(value.is_finite() && value >= 0.0),
-                    "{value} m was refused"
-                );
-                assert_eq!(
-                    refusal,
-                    "contact_gap_m must be 0 or a positive number of meters"
-                );
+                assert!(!(value.is_finite() && value > 0.0), "{value} m was refused");
+                assert_eq!(refusal, contact_gap_refusal(value));
             }
         }
     }
 
+    /// An absent contact gap asks for no contact check, its placeholder 0 is
+    /// refused with the words that say to leave it out, and a gap in meters
+    /// is that gap.
     #[test]
-    fn a_contact_gap_of_0_asks_for_no_contact_check_and_a_negative_one_is_refused() {
-        assert_eq!(contact_gap_from_wire(0.0), Ok(ContactGap::NONE));
-        assert_eq!(contact_gap_from_wire(-0.0), Ok(ContactGap::NONE));
+    fn an_absent_contact_gap_asks_for_no_contact_check_and_its_placeholder_is_refused() {
+        assert_eq!(contact_gap_from_wire(None), Ok(ContactGap::NONE));
+        for placeholder in [0.0, -0.0] {
+            assert_eq!(
+                contact_gap_from_wire(Some(placeholder)),
+                Err(contact_gap_refusal(placeholder)),
+                "gap {placeholder}"
+            );
+        }
+        let gap = PositiveFinite::parse(0.005).expect("a positive gap");
+        assert_eq!(contact_gap_from_wire(Some(0.005)), Ok(ContactGap::of(gap)));
         for bad in [-1e-9, -0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(
-                contact_gap_from_wire(bad).is_err(),
+                contact_gap_from_wire(Some(bad)).is_err(),
                 "gap {bad} must be refused"
             );
         }
