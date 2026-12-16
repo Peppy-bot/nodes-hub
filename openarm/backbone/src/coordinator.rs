@@ -10,10 +10,10 @@
 //! governed result is fed back so the next tick chases from where each DOF was
 //! actually allowed to go.
 //!
-//! An arm whose follower has stopped delivering state is frozen at its held
+//! A limb whose follower has stopped delivering state is frozen at its held
 //! setpoint and its wire goes silent, and the first delivery after the gap
 //! re-anchors that setpoint on the measured pose, so a follower that restarts
-//! is never handed a target that drifted while nobody could see the arm.
+//! is never handed a target that drifted while nobody could see the limb.
 //!
 //! While robot_stop's fleet hold holds the robot ([`crate::fleet`]), the loop
 //! takes no goal and follows no leader: at the start of the hold every
@@ -330,7 +330,7 @@ pub async fn run(
                     &mut gripper_liveness,
                 )
                 .await;
-                warn!("the clock went back; the moves of {ended:?} end, and each arm holds until its follower reports");
+                warn!("the clock went back; the moves of {ended:?} end, and each limb holds until its follower reports");
                 dq_filters = PerArm::from_fn(|_| [filter; ARM_DOF]);
                 sent_efforts = PerArm::from_fn(|_| None);
                 last_step = (PerArm::from_fn(|_| Admission::Stale), clock.monotonic());
