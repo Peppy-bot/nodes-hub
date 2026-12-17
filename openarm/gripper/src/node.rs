@@ -8,7 +8,7 @@
 //! assembly.
 
 use crate::follow::{self, FollowConfig};
-use crate::geometry::driven_finger;
+use crate::geometry::{OpeningLimit, driven_finger};
 use crate::hardware::{DRIVEN_MODELS, Gripper, Mechanism, PosForceLimits};
 use crate::{health, stream};
 use control_core::component_model::ComponentModel;
@@ -58,6 +58,9 @@ const MAX_RATE_HZ: u32 = 1_000;
 /// energised.
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
+    #[error("set max_opening_fraction to a value above 0 and at most 1, got {0}")]
+    OpeningLimit(f64),
+
     #[error("parameter control_rate_hz")]
     ControlRate(#[source] RateOutOfRange),
 
@@ -118,6 +121,7 @@ impl From<NodeError> for peppygen::Error {
 #[derive(Debug)]
 struct Launch {
     cycle_period: Duration,
+    opening_limit: OpeningLimit,
 }
 
 /// What the robot's model resolves to for this gripper, built on the first
@@ -158,6 +162,8 @@ fn gripper_at(
 /// cannot drive a gripper.
 fn parse_launch(params: &Parameters) -> NodeResult<Launch> {
     Ok(Launch {
+        opening_limit: OpeningLimit::new(params.max_opening_fraction)
+            .ok_or(NodeError::OpeningLimit(params.max_opening_fraction))?,
         cycle_period: period_from_hz(params.control_rate_hz, MAX_RATE_HZ)
             .map_err(NodeError::ControlRate)?,
     })
@@ -392,7 +398,10 @@ async fn bring_up(
     ready: &AtomicBool,
     fault: &Fault,
 ) -> NodeResult {
-    let Launch { cycle_period } = launch;
+    let Launch {
+        cycle_period,
+        opening_limit,
+    } = launch;
     let Config {
         model,
         mechanism,
@@ -406,8 +415,8 @@ async fn bring_up(
     info!("config: {gripper_name} of {model} ({mechanism:?})");
     if mechanism == Mechanism::PinchFingers {
         info!(
-            "config: POS_FORCE speed={} rad/s grip-force ceiling={} N*m at the shaft",
-            params.speed_rad_s, params.max_effort_nm
+            "config: POS_FORCE speed={} rad/s grip-force ceiling={} N*m at the shaft max_opening_fraction={}",
+            params.speed_rad_s, params.max_effort_nm, params.max_opening_fraction
         );
     }
 
@@ -417,7 +426,7 @@ async fn bring_up(
     // Hardware bringup, mirroring the ROS2 reference's on_init / on_configure
     // / on_activate: opening writes this mechanism's control mode into the
     // motor and consumes the reply, so the bus is quiet on return.
-    let gripper = Gripper::open(mechanism, &finger, interface, limits)?;
+    let gripper = Gripper::open(mechanism, &finger, interface, limits, opening_limit)?;
     let gripper = Arc::new(Mutex::new(gripper));
 
     // Motor-disable hook, registered before the motor is ever enabled and
@@ -566,6 +575,7 @@ pub(crate) mod fixtures {
             control_rate_hz: 100,
             gripper_id: 0,
             max_effort_nm: 3.0,
+            max_opening_fraction: 0.95,
             speed_rad_s: 25.0,
         }
     }
@@ -616,6 +626,26 @@ mod tests {
             config.gripper_name,
             description_of(MODEL).arms()[0].gripper.name
         );
+    }
+
+    #[test]
+    fn launch_accepts_only_positive_opening_limits_up_to_full_travel() {
+        let launch = |max_opening_fraction| {
+            parse_launch(&Parameters {
+                max_opening_fraction,
+                ..params()
+            })
+        };
+        for limit in [0.8, 0.95, 1.0] {
+            assert_eq!(
+                launch(limit).unwrap().opening_limit,
+                OpeningLimit::new(limit).unwrap()
+            );
+        }
+        for limit in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let message = reading(launch(limit).unwrap_err());
+            assert!(message.contains("max_opening_fraction"), "{message}");
+        }
     }
 
     /// Every gripper of every model this node drives configures: its mechanism,

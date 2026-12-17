@@ -23,6 +23,7 @@ fn on_the_missing_interface() -> Parameters {
         control_rate_hz: 100,
         gripper_id: 0,
         max_effort_nm: 3.0,
+        max_opening_fraction: 0.95,
         speed_rad_s: 25.0,
     }
 }
