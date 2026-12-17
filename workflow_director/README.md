@@ -29,8 +29,10 @@ leases end with it, ends the node with an error, and its restart policy
 `on_failure` starts it again with a new lease goal. Each change of the listing
 reads the document of each new contract pin. The director reads the model
 and the links of a running robot from its `robot_identity:v1`. It keeps those
-answers while the robot's entry stays the same. If the initializer is still
-starting, the director asks again after one second. A run asks for any
+answers while the robot's entry stays the same. If the fleet stream ends,
+the director keeps the last listing, leases and contracts and reads the
+model and links again on reconnect. If the initializer is still starting,
+the director asks again after one second. A run asks for any
 missing answers when it reads the fleet. `robots` gives that snapshot, with
 the contracts of each robot filtered to the allowed ones.
 

@@ -461,10 +461,22 @@ impl Snapshot {
         })
     }
 
+    fn has_same_entry(&self, robot: &Robot) -> bool {
+        self.fleet.robots.get(&robot.name) == Some(robot)
+    }
+
     fn known_model(&self, robot: &Robot) -> Option<&String> {
         self.models
             .get(&robot.name)
-            .filter(|_| self.fleet.robots.get(&robot.name) == Some(robot))
+            .filter(|_| self.has_same_entry(robot))
+    }
+
+    fn log_missing_answer(&self, robot: &Robot, field: &str, reason: &str) {
+        if self.has_same_entry(robot) {
+            tracing::debug!("the {field} of {}: {reason}", robot.name);
+        } else {
+            tracing::info!("the {field} of {}: {reason}", robot.name);
+        }
     }
 }
 
@@ -486,7 +498,7 @@ async fn models_of(
             Ok(model) => {
                 models.insert(robot.name.clone(), model);
             }
-            Err(reason) => tracing::info!("the model of {}: {reason}", robot.name),
+            Err(reason) => latest.log_missing_answer(robot, "model", &reason),
         }
     }
     models
@@ -562,7 +574,7 @@ async fn links_of(
         let response = match result {
             Ok(response) => response,
             Err(reason) => {
-                tracing::info!("the description of {}: {reason}", robot.name);
+                latest.log_missing_answer(robot, "description", &reason);
                 continue;
             }
         };
@@ -595,7 +607,7 @@ enum KnownLinks<'s> {
 /// or that it gave none; for a new robot, or one whose entry changed, as at a
 /// repin or a new model, nothing.
 fn known_links<'s>(latest: &'s Snapshot, robot: &Robot) -> KnownLinks<'s> {
-    if latest.fleet.robots.get(&robot.name) != Some(robot) {
+    if !latest.has_same_entry(robot) {
         return KnownLinks::Unasked;
     }
     match latest.links.get(&robot.name) {
@@ -792,10 +804,14 @@ pub async fn follow(runner: Arc<NodeRunner>, snapshots: watch::Sender<Arc<Snapsh
                 continue;
             }
         };
-        let mut latest = Arc::new(Snapshot::default());
+        let mut latest = Arc::new(Snapshot {
+            contracts: snapshots.borrow().contracts.clone(),
+            ..Snapshot::default()
+        });
         loop {
             let snapshot = tokio::select! {
                 biased;
+                _ = runner.cancellation_token().cancelled() => return,
                 feedback = goal.on_next_feedback_message() => match feedback {
                     Ok(feedback) => {
                         let fleet = fleet_of!(&feedback.listing);
@@ -820,7 +836,15 @@ pub async fn follow(runner: Arc<NodeRunner>, snapshots: watch::Sender<Arc<Snapsh
             latest = Arc::new(snapshot);
             snapshots.send_replace(Arc::clone(&latest));
         }
-        snapshots.send_replace(Arc::new(Snapshot::default()));
+        if latest.ready {
+            // The lease goal is independent. A robot can restart under
+            // the same name during a gap in the listing stream.
+            let snapshot = Arc::make_mut(&mut latest);
+            snapshot.models.clear();
+            snapshot.links.clear();
+            snapshot.unread_links.clear();
+            snapshots.send_replace(latest);
+        }
         tokio::time::sleep(RETRY_BACKOFF).await;
     }
 }

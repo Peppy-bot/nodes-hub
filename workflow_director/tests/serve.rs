@@ -234,16 +234,8 @@ fn grab_in_the_robot_frame() -> String {
     workflow.to_string()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_late_initializer_reaches_robots_and_check_without_a_fleet_change() -> peppygen::Result<()>
-{
-    let (rig, online) = Rig::with_late_initializer().await?;
-    let revision = rig.fleet.now().revision;
-    let request = check::RequestData {
-        workflow: grab_in_the_robot_frame(),
-        roles: Some(on_alpha()),
-    };
-    let unavailable = check::poll(&rig.harness, &request, WIRE).await?;
+async fn missing_model_and_frame(rig: &Rig, request: &check::RequestData) -> peppygen::Result<()> {
+    let unavailable = check::poll(&rig.harness, request, WIRE).await?;
     assert!(!unavailable.passed);
     assert!(
         unavailable
@@ -257,13 +249,20 @@ async fn a_late_initializer_reaches_robots_and_check_without_a_fleet_change() ->
             .iter()
             .any(|error| error.at == "arm.grab")
     );
+    Ok(())
+}
 
-    online.store(true, Ordering::SeqCst);
+async fn until_model_and_frame(
+    rig: &Rig,
+    request: &check::RequestData,
+    lease: &str,
+) -> peppygen::Result<()> {
     tokio::time::timeout(WIRE, async {
         loop {
-            let listed = listed_robots(&rig).await?;
+            let listed = listed_robots(rig).await?;
             if listed.robots[0].model == "openarm_v2"
-                && check::poll(&rig.harness, &request, WIRE).await?.passed
+                && listed.robots[0].lease_name == lease
+                && check::poll(&rig.harness, request, WIRE).await?.passed
             {
                 return Ok::<_, peppygen::Error>(());
             }
@@ -271,8 +270,63 @@ async fn a_late_initializer_reaches_robots_and_check_without_a_fleet_change() ->
         }
     })
     .await
-    .expect("the model and frame appear while the fleet stays the same")?;
+    .expect("the model and frame appear on the listed robot")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_initializer_reaches_robots_and_check_without_a_fleet_change() -> peppygen::Result<()>
+{
+    let (rig, online) = Rig::with_late_initializer().await?;
+    let revision = rig.fleet.now().revision;
+    let request = check::RequestData {
+        workflow: grab_in_the_robot_frame(),
+        roles: Some(on_alpha()),
+    };
+    missing_model_and_frame(&rig, &request).await?;
+    online.store(true, Ordering::SeqCst);
+    until_model_and_frame(&rig, &request, "").await?;
     assert_eq!(rig.fleet.now().revision, revision);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_fleet_stream_keeps_the_listing_and_lease_until_the_initializer_answers_again()
+-> peppygen::Result<()> {
+    let (rig, online) = Rig::with_late_initializer().await?;
+    online.store(true, Ordering::SeqCst);
+    let mut goal = run_on_alpha(&rig, home_workflow_to_confirm()).await?;
+    until_it_waits_for_its_confirmation(&mut goal).await?;
+    let request = check::RequestData {
+        workflow: grab_in_the_robot_frame(),
+        roles: Some(on_alpha()),
+    };
+    until_model_and_frame(&rig, &request, "run r1").await?;
+    rig.fleet.silence();
+    rig.fleet.lose_follow();
+    tokio::time::timeout(WIRE, async {
+        loop {
+            let listed = robots::poll(&rig.harness, WIRE).await?;
+            let robot = &listed.robots[0];
+            assert_eq!(robot.lease_name, "run r1");
+            assert_eq!(listed.documents[0].sha256, ARM_PIN);
+            if robot.model.is_empty() {
+                return Ok::<_, peppygen::Error>(());
+            }
+            tokio::time::sleep(SETTLE).await;
+        }
+    })
+    .await
+    .expect("a lost fleet invalidates the model")?;
+    assert!(runs::poll(&rig.harness, WIRE).await?.runs[0].robots[0].leased);
+    missing_model_and_frame(&rig, &request).await?;
+
+    rig.fleet.answer_again();
+    until_model_and_frame(&rig, &request, "run r1").await?;
+    assert_eq!(kind_of_confirm(&rig, "r1", "clear").await, None);
+    feedback_of(&mut goal).await;
+    let ended = goal.get_result(WIRE).await?;
+    assert!(matches!(ended.outcome, run::ResultOutcome::Completed(_)));
+    assert_eq!(*rig.arm.goals.lock().unwrap(), 1);
     rig.harness.shutdown().await
 }
 
