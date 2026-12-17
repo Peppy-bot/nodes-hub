@@ -58,6 +58,7 @@ from peppygen.exposed_services.scene import (
     get_objects_list,
     get_robots_list,
     get_scene,
+    get_uncontained_liquid,
 )
 from sim_robot_core.object_state import ObjectStateSnapshot
 from sim_robot_core.world import WORLD, UnknownFrame, base_target, failure_kind_of, in_world
@@ -237,6 +238,13 @@ def _refuse_snap(payload: dict) -> None:
         raise _rejected(
             "this simulation keeps no landmark of an object, so it places "
             "nothing by a snap: give the goal a target instead of snap_to"
+        )
+
+
+def _refuse_fill(payload: dict) -> None:
+    if payload.get("fill") is not None:
+        raise _rejected(
+            "this simulation simulates no contained liquid: leave fill out"
         )
 
 
@@ -503,6 +511,7 @@ _NO_OBJECT_STATE = {
     "breakage": None,
     "contents": None,
     "membranes": None,
+    "absorbed": None,
     "crush": None,
     "heat": None,
     "heaters": None,
@@ -671,6 +680,7 @@ class SceneActionIO:
             (get_asset_categories, self._handle_get_asset_categories),
             (get_objects_list, self._handle_get_objects_list),
             (get_object, self._handle_get_object),
+            (get_uncontained_liquid, self._handle_get_uncontained_liquid),
             (get_scene, self._handle_get_scene),
             (get_object_states, self._handle_get_object_states),
             (get_robots_list, self._handle_get_robots),
@@ -977,6 +987,17 @@ class SceneActionIO:
             scale=record.scale,
             landmarks=[],
             **_NO_OBJECT_STATE,
+        )
+
+    def _handle_get_uncontained_liquid(
+        self,
+        _request,
+    ) -> get_uncontained_liquid.Response:
+        snapshot = self._latest_snapshot()
+        return get_uncontained_liquid.Response(
+            frame=WORLD,
+            timestamp=snapshot.timestamp_s,
+            pools=[],
         )
 
     def _handle_get_scene(
@@ -1305,6 +1326,7 @@ class SceneActionIO:
 
     def _spawn_of(self, payload: dict) -> _Spawn:
         _refuse_snap(payload)
+        _refuse_fill(payload)
         target = _target_of(payload)
         asset = self._catalogue_asset(payload["asset_id"], "object")
         feeder = payload.get("feeder")

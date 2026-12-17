@@ -408,8 +408,8 @@ def test_the_inventory_is_unavailable_with_the_captures_reason_until_a_capture(p
 # What a get_object answer holds besides its pose: this stage keeps no
 # landmark and simulates no state of an object.
 _NO_LANDMARK_AND_NO_STATE = {
-    "landmarks": [], "bounds": None, "breakage": None, "contents": None, "membranes": None, "crush": None,
-    "heat": None, "heaters": None,
+    "landmarks": [], "bounds": None, "breakage": None, "contents": None, "membranes": None, "absorbed": None,
+    "crush": None, "heat": None, "heaters": None,
 }
 
 
@@ -1814,3 +1814,27 @@ def test_a_service_gives_a_scene_failure_as_an_error_reply_of_its_own_member(pro
     (failure,) = replies
     assert failure.kind == "precondition_failed"
     assert "still discovering its asset catalogue" in failure.message
+
+
+def test_uncontained_liquid_reports_no_pools_and_needs_a_capture(provider):
+    unavailable = _refused(
+        provider, lambda: provider.io._handle_get_uncontained_liquid(SimpleNamespace()), "precondition_failed"
+    )
+    assert "has not captured its object state yet" in unavailable
+
+    provider.io.capture_object_states()
+    response = provider.io._handle_get_uncontained_liquid(SimpleNamespace())
+    assert vars(response) == {"frame": "world", "timestamp": 10.0, "pools": []}
+
+
+def test_a_spawn_with_fill_is_refused_with_rejected(provider):
+    provider.io.set_assets(_CATALOGUE)
+    provider.launcher.reset_mock()
+    fill = SimpleNamespace(fluid="water", fraction=0.5)
+
+    refusal = _refused(provider, lambda: provider.io._execute(
+        provider.launcher, "spawn_object", _spawn_request(**_STATIC, fill=fill),
+    ), "rejected")
+
+    assert refusal == "this simulation simulates no contained liquid: leave fill out"
+    assert provider.launcher.mock_calls == []

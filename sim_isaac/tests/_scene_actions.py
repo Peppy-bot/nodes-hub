@@ -25,7 +25,7 @@ _ACTIONS = (
 _SERVICES = {
     "scene": (
         "get_assets_list", "get_asset", "get_asset_categories", "get_objects_list", "get_object", "get_robots_list",
-        "get_scene",
+        "get_scene", "get_uncontained_liquid",
     ),
     "objects": ("get_object_states",),
 }
