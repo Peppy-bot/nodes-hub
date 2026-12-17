@@ -24,7 +24,7 @@ use openarm_can::{
 };
 use robot_description::{DrivenModels, Finger};
 
-use crate::geometry::Geometry;
+use crate::geometry::{Geometry, OpeningLimit};
 
 /// The gripper mechanism the driver runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +56,10 @@ impl Mechanism {
     /// parallel jaws' motor stands at [`v10::GRIPPER_OPEN_RAD`] at full open,
     /// signed the way the finger opens, and the pinch fingers' motor turns its
     /// finger one to one.
-    pub fn geometry(self, finger: &Finger) -> Geometry {
+    pub fn geometry(self, finger: &Finger, limit: OpeningLimit) -> Geometry {
         match self {
             Self::ParallelJaws => Geometry::new(v10::GRIPPER_OPEN_RAD, finger),
-            Self::PinchFingers => Geometry::one_to_one(finger),
+            Self::PinchFingers => Geometry::one_to_one(finger, limit),
         }
     }
 }
@@ -315,6 +315,7 @@ impl Gripper {
         finger: &Finger,
         interface: CanInterface,
         limits: PosForceLimits,
+        opening_limit: OpeningLimit,
     ) -> Result<Self, CanError> {
         let drive = match mechanism {
             Mechanism::ParallelJaws => Drive::Mit(GripperCan::open_mit(
@@ -335,21 +336,17 @@ impl Gripper {
         };
         Ok(Self {
             drive,
-            geometry: mechanism.geometry(finger),
+            geometry: mechanism.geometry(finger, opening_limit),
         })
     }
 
-    /// Drive toward `opening` (fraction, 0 = closed, 1 = fully open), capping
-    /// the effort at `max_effort` where the mode can. The clamp saturates at
-    /// the calibrated travel, which is the wanted behaviour rather than a
-    /// distrust of the caller. MIT carries no cap, so the parallel jaws
-    /// ignore it.
+    /// Drive toward the bounded opening. POS_FORCE also caps the grip effort.
     pub fn command(
         &mut self,
         opening: f64,
         max_effort: Option<MaxEffortNm>,
     ) -> Result<(), CanError> {
-        let motor_rad = self.geometry.fraction_to_motor_rad(opening.clamp(0.0, 1.0));
+        let motor_rad = self.geometry.command_rad(opening);
         match &mut self.drive {
             Drive::Mit(can) => can.mit_control(MIT_KP, MIT_KD, motor_rad, 0.0, 0.0),
             Drive::PosForce { can, limits } => {
