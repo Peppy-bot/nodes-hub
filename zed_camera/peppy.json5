@@ -11,6 +11,7 @@
       "Use the Linux uvcvideo default, uvcvideo.clock=monotonic. Both streams carry the same capture time. The node skips incomplete or corrupt frames and frames without a valid monotonic start-of-exposure timestamp.",
       "Each picture names in its header's frame the camera's frame, read once at its start: with the sensor_mounts link bound to the robot that carries the camera, whose robot_identity implementer serves it, the frame that sensor_mounts' describe_sensors gives for the name the camera runs under; with the link vacant, for a camera that no robot carries, that name, a frame no robot's tree holds. get_depth_to_color_extrinsics names the same frame.",
       "video_stream is the rectified left eye; depth_stream (z16, millimetres) is computed in that same frame, so the pair is always color-aligned and align_mode is depth_to_color. The device runs auto exposure; there is no manual exposure control.",
+      "The stereo matcher extends each eye's edge across the rectification border to avoid false matches on a blank surface. Depth is zero for a match outside either sensor.",
       "The same calibration answers camera_geometry: the colour stream is the rectified left eye, so its pinhole model has no distortion; the depth stream is that same view resized by depth.downscale, so its model is the colour one rescaled, and the depth-to-colour transform is the identity.",
     ],
     implements: [

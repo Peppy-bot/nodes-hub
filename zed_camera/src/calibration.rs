@@ -218,6 +218,16 @@ fn parse_ini(text: &str) -> HashMap<(String, String), &str> {
         .1
 }
 
+/// The HD sections and the stereo block of the ZED Mini SN 10383163's
+/// factory calibration: each eye writes k1 to k4 and no tangential term.
+#[cfg(test)]
+pub(crate) const FISHEYE_HD: &str = "[LEFT_CAM_HD]\nfx=772.22\nfy=772.19\ncx=636.985\ncy=361.008\n\
+    k1=-0.029395\nk2=-0.00488804\nk3=0.0369709\nk4=-0.0227607\n\
+    [RIGHT_CAM_HD]\nfx=770.885\nfy=770.635\ncx=644.655\ncy=345.6635\n\
+    k1=-0.0325864\nk2=0.0139434\nk3=-0.00241467\nk4=0.00409011\n\
+    [STEREO]\nBaseline=62.902\nTY=0.0623366\nTZ=-0.000617955\n\
+    RX_HD=-0.00230597\nCV_HD=0.0046253\nRZ_HD=-0.000490389\n";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,15 +338,6 @@ mod tests {
             assert!(err.contains(expected_error), "got: {err}");
         }
     }
-
-    /// The HD sections and the stereo block of the ZED Mini SN 10383163's
-    /// factory calibration: each eye writes k1 to k4 and no tangential term.
-    const FISHEYE_HD: &str = "[LEFT_CAM_HD]\nfx=772.22\nfy=772.19\ncx=636.985\ncy=361.008\n\
-        k1=-0.029395\nk2=-0.00488804\nk3=0.0369709\nk4=-0.0227607\n\
-        [RIGHT_CAM_HD]\nfx=770.885\nfy=770.635\ncx=644.655\ncy=345.6635\n\
-        k1=-0.0325864\nk2=0.0139434\nk3=-0.00241467\nk4=0.00409011\n\
-        [STEREO]\nBaseline=62.902\nTY=0.0623366\nTZ=-0.000617955\n\
-        RX_HD=-0.00230597\nCV_HD=0.0046253\nRZ_HD=-0.000490389\n";
 
     #[test]
     fn refuses_bad_focal_lengths_and_malformed_lens_coefficients() {
