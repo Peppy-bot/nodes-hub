@@ -594,22 +594,22 @@ fn a_workflow_of_the_brain_skills_alone_holds_with_only_their_contracts_allowed(
         }],
     });
     let workflow = workflow(&value);
-    let found = |binding: Option<&BTreeMap<Name, RobotName>>| -> Vec<String> {
-        check(&workflow, &fleet, &allowed, binding)
-            .iter()
-            .map(ToString::to_string)
-            .collect()
-    };
-    assert_eq!(found(None), Vec::<String>::new());
-    assert_eq!(found(Some(&alpha())), Vec::<String>::new());
-    let planned = plan(
-        Arc::new(workflow.clone()),
-        &fleet,
-        &allowed,
-        &alpha(),
-        choices(Attendance::Attended),
-    );
-    assert!(planned.is_ok(), "{:#?}", planned.err());
+    let mut starting = fleet.clone();
+    starting.links.clear();
+    for snapshot in [&fleet, &starting] {
+        for binding in [None, Some(&alpha())] {
+            let errors = check(&workflow, snapshot, &allowed, binding);
+            assert!(errors.is_empty(), "{errors:#?}");
+        }
+        let planned = plan(
+            Arc::new(workflow.clone()),
+            snapshot,
+            &allowed,
+            &alpha(),
+            choices(Attendance::Attended),
+        );
+        assert!(planned.is_ok(), "{:#?}", planned.err());
+    }
 }
 
 /// A lane reaches for an item with no assumption on the reach of the item and

@@ -2,13 +2,14 @@
 //! workflow from its goal to its end, with the calls it makes of the fleet and of the robot in order.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use peppygen::DEFAULT_FEEDBACK_BOUND;
 use peppygen::exposed_actions::director::locations::GoalTeachItem;
 use peppygen::fixtures::exposed_actions::director::{abort, jump_to_stage, locations, resume, run};
 use peppygen::fixtures::exposed_services::director::{
-    confirm, journal, robots, runs, status, suspend,
+    check, confirm, journal, robots, runs, status, suspend,
 };
 use serde_json::{Value, json};
 
@@ -222,6 +223,102 @@ async fn the_robots_are_the_robots_of_the_listing_with_the_allowed_contracts_and
         [ARM_PIN]
     );
     assert!(!listed.halted);
+    rig.harness.shutdown().await
+}
+
+fn grab_in_the_robot_frame() -> String {
+    let mut grab = grab_of_the_seen_block();
+    grab["call"]["args"]["target"] = json!({"frame": ROBOT_FRAME, "position": [0.3, 0.0, 0.1]});
+    let mut workflow: Value = serde_json::from_str(&look_then(&[grab])).unwrap();
+    workflow["roles"]["arm"]["model"] = json!("openarm_v2");
+    workflow.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_initializer_reaches_robots_and_check_without_a_fleet_change() -> peppygen::Result<()>
+{
+    let (rig, online) = Rig::with_late_initializer().await?;
+    let revision = rig.fleet.now().revision;
+    let request = check::RequestData {
+        workflow: grab_in_the_robot_frame(),
+        roles: Some(on_alpha()),
+    };
+    let unavailable = check::poll(&rig.harness, &request, WIRE).await?;
+    assert!(!unavailable.passed);
+    assert!(
+        unavailable
+            .errors
+            .iter()
+            .any(|error| error.at == "roles.arm")
+    );
+    assert!(
+        unavailable
+            .errors
+            .iter()
+            .any(|error| error.at == "arm.grab")
+    );
+
+    online.store(true, Ordering::SeqCst);
+    tokio::time::timeout(WIRE, async {
+        loop {
+            let listed = listed_robots(&rig).await?;
+            if listed.robots[0].model == "openarm_v2"
+                && check::poll(&rig.harness, &request, WIRE).await?.passed
+            {
+                return Ok::<_, peppygen::Error>(());
+            }
+            tokio::time::sleep(SETTLE).await;
+        }
+    })
+    .await
+    .expect("the model and frame appear while the fleet stays the same")?;
+    assert_eq!(rig.fleet.now().revision, revision);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_reads_the_robot_frame_after_a_late_initializer() -> peppygen::Result<()> {
+    let (rig, online) = Rig::with_late_initializer().await?;
+    let revision = rig.fleet.now().revision;
+    let mut refused = run_on_alpha(&rig, grab_in_the_robot_frame()).await?;
+    feedback_of(&mut refused).await;
+    let ended = refused.get_result(WIRE).await?;
+    let run::ResultOutcome::Failed(failure) = ended.outcome else {
+        panic!("{:?}", ended.outcome)
+    };
+    assert_eq!(failure.kind.to_string(), "run_refused");
+    assert!(
+        failure.message.contains("reports no model"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains("gives no URDF"),
+        "{}",
+        failure.message
+    );
+    assert!(rig.arm.grabbed.lock().unwrap().is_empty());
+    assert_eq!(rig.fleet.now().revision, revision);
+
+    online.store(true, Ordering::SeqCst);
+    rig.arm.finds.add_permits(2);
+    rig.arm.grabs.add_permits(1);
+    let mut goal = run_on_alpha(&rig, grab_in_the_robot_frame()).await?;
+    feedback_of(&mut goal).await;
+    let ended = goal.get_result(WIRE).await?;
+    assert!(
+        matches!(ended.outcome, run::ResultOutcome::Completed(_)),
+        "{:?}",
+        ended.outcome
+    );
+    assert_eq!(rig.arm.grabbed.lock().unwrap().len(), 1);
+    assert_eq!(rig.fleet.now().revision, revision + 2);
+    let calls = rig.fleet.calls();
+    let leases: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("take ") || call.starts_with("release "))
+        .collect();
+    assert_eq!(leases, ["take alpha run r2", "release alpha"]);
     rig.harness.shutdown().await
 }
 
