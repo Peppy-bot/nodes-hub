@@ -4,6 +4,7 @@
 //! a helper that only one of them calls is unused in the others.
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +41,8 @@ pub const ARM_PIN: &str = "11111111111111111111111111111111111111111111111111111
 /// The contract of the locations the arm knows, as the hub gives it, and its pin in the listing.
 pub const LOCATIONS: &str = include_str!("../fixtures/locations.json5");
 pub const LOCATIONS_PIN: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+const IDENTITY_PIN: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+const IDENTITY: &str = include_str!("../fixtures/robot_identity.json5");
 /// The robot of the tests.
 pub const ROBOT: &str = "alpha";
 /// The robot frame of the arm, in which `find` gives the point of the block.
@@ -581,7 +584,76 @@ pub struct Rig {
     pub fault: Fault,
 }
 
+async fn serve_late_initializer(
+    harness: &Harness,
+    core: &str,
+    online: &Arc<AtomicBool>,
+) -> peppygen::Result<()> {
+    let contract =
+        PeppyContractParser::from_content(IDENTITY).expect("the identity contract parses");
+    let urdf = format!(r#"<robot name="arm"><link name="{ROBOT_FRAME}"/></robot>"#);
+    for (member, answer) in [
+        (
+            "get_identity",
+            json!({"robot": ROBOT, "model": "openarm_v2", "core_node": core}),
+        ),
+        (
+            "get_description",
+            json!({
+                "urdf": urdf,
+                "srdf": "<robot name='arm'/>",
+                "meshes": [],
+                "digest": "0".repeat(64),
+            }),
+        ),
+    ] {
+        let service = MockServiceCore::listen(
+            harness.session(),
+            core,
+            ARM_INSTANCE,
+            SenderTarget::contract("robot_identity", "v1")?,
+            member,
+        )
+        .await?;
+        let format = contract
+            .message_format(InterfaceKind::Service, member, MessageSide::Response)
+            .unwrap();
+        let codec = MessageCodec::new(member, format).unwrap();
+        let payload = codec.encode(&answer).unwrap();
+        let online = Arc::clone(online);
+        tokio::spawn(async move {
+            while let Ok((_, responder)) = service.next_request(IDLE).await {
+                if online.load(Ordering::SeqCst) {
+                    let _ = responder.respond(Payload::from(payload.clone())).await;
+                } else {
+                    let kind = FailureKindName::parse("resource_unavailable").unwrap();
+                    let _ = responder
+                        .respond_failure(Failure::new(kind, "initializer starting".to_owned()))
+                        .await;
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 impl Rig {
+    pub async fn with_late_initializer() -> peppygen::Result<(Rig, Arc<AtomicBool>)> {
+        let journals = tempfile::tempdir().expect("a temporary directory");
+        let online = Arc::new(AtomicBool::new(false));
+        let rig = Rig::start_on_build(
+            Home::AtOnce,
+            &[],
+            journals,
+            JOURNAL_MAX_RUNS,
+            RELEASE,
+            Some(&online),
+        )
+        .await?;
+        assert_eq!(listed_robots(&rig).await?.robots[0].model, "");
+        Ok((rig, online))
+    }
+
     pub async fn start(home: Home) -> peppygen::Result<Rig> {
         Rig::knowing(home, &[]).await
     }
@@ -612,14 +684,14 @@ impl Rig {
         journals: tempfile::TempDir,
         journal_max_runs: u32,
     ) -> peppygen::Result<Rig> {
-        Rig::start_on_build(home, known, journals, journal_max_runs, RELEASE).await
+        Rig::start_on_build(home, known, journals, journal_max_runs, RELEASE, None).await
     }
 
     /// A director over a stack that runs a peppy build that is not a release, whose version the listing gives
     /// as `unknown`.
     pub async fn start_on_unreleased_build(home: Home) -> peppygen::Result<Rig> {
         let journals = tempfile::tempdir().expect("a temporary directory");
-        Rig::start_on_build(home, &[], journals, JOURNAL_MAX_RUNS, UNKNOWN_PEPPY).await
+        Rig::start_on_build(home, &[], journals, JOURNAL_MAX_RUNS, UNKNOWN_PEPPY, None).await
     }
 
     /// A director over the journals in `journals` that keeps those of `journal_max_runs` ended runs, on a stack
@@ -630,6 +702,7 @@ impl Rig {
         journals: tempfile::TempDir,
         journal_max_runs: u32,
         version: &str,
+        initializer: Option<&Arc<AtomicBool>>,
     ) -> peppygen::Result<Rig> {
         // The codec writes the Cap'n Proto compiler the process carries into
         // this directory, once per process.
@@ -651,8 +724,24 @@ impl Rig {
             .processor()
             .bound_core_node()
             .to_owned();
-        let stack = the_stack(core_node.clone(), harness.instance_id(), version);
-        let fleet = ScriptedFleet::launch(stack, vec![alpha(RobotKind::Simulated)]);
+        let mut stack = the_stack(core_node.clone(), harness.instance_id(), version);
+        let mut robot = alpha(RobotKind::Simulated);
+        if let Some(online) = initializer {
+            serve_late_initializer(&harness, &core_node, online).await?;
+            stack.documents.push(ScriptedDocument {
+                name: "robot_identity".to_owned(),
+                tag: "v1".to_owned(),
+                sha256: IDENTITY_PIN.to_owned(),
+                document: IDENTITY.to_owned(),
+            });
+            robot.contracts.push(ScriptedContract {
+                name: "robot_identity".to_owned(),
+                tag: "v1".to_owned(),
+                sha256: IDENTITY_PIN.to_owned(),
+                instances: vec![ARM_NAME.to_owned()],
+            });
+        }
+        let fleet = ScriptedFleet::launch(stack, vec![robot]);
         serve_the_fleet(deps.fleet, &fleet);
         let arm = ScriptedArm::serve(&harness, &core_node, home, known).await?;
         Ok(Rig {

@@ -28,6 +28,9 @@ pub const LOCATIONS: (&str, &str) = ("locations", "v1");
 /// How long a skill has to teach or list its locations.
 const SKILL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The pause before asking an unavailable fleet or initializer again.
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
 /// How long a robot has to give its model.
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -90,6 +93,13 @@ impl Robot {
             .flat_map(|c| c.instances.iter())
             .filter_map(|instance| self.instances.iter().find(|i| &i.name == instance))
             .collect()
+    }
+
+    fn initializer(&self) -> Option<&Instance> {
+        match self.instances_of(ROBOT_IDENTITY.0, ROBOT_IDENTITY.1)[..] {
+            [instance] if self.is_running() => Some(instance),
+            _ => None,
+        }
     }
 
     /// The entry of `name:tag` that lists the instance named `instance` in
@@ -339,8 +349,8 @@ pub struct Snapshot {
     /// The links of each robot whose description gave them, as its URDF
     /// names them, by robot name.
     pub links: BTreeMap<String, RobotLinks>,
-    /// The robots whose description gave no links, by name: the director
-    /// asks such a robot again when the listing gives its entry otherwise.
+    /// Robots that answered with a malformed description. A missing
+    /// response stays eligible for another read.
     pub unread_links: BTreeSet<String>,
     /// Whether the director has read the listing yet.
     pub ready: bool,
@@ -435,29 +445,60 @@ impl RobotLinks {
 /// its robots, each taken from `latest` when it holds it.
 pub async fn snapshot_described(runner: &NodeRunner, fleet: Fleet, latest: &Snapshot) -> Snapshot {
     let mut snapshot = snapshot_of(runner, fleet, &latest.contracts).await;
-    snapshot.models = models_of(runner, &snapshot, &latest.models).await;
-    (snapshot.links, snapshot.unread_links) = links_of(runner, &snapshot, latest).await;
+    (snapshot.models, (snapshot.links, snapshot.unread_links)) = tokio::join!(
+        models_of(runner, &snapshot, latest),
+        links_of(runner, &snapshot, latest)
+    );
     snapshot
 }
 
-/// The model of each robot of `snapshot`: from `known` for a robot of the
-/// same name, else from `robot_identity.get_identity` of the robot.
+impl Snapshot {
+    fn needs_initializer(&self) -> bool {
+        self.fleet.robots.values().any(|robot| {
+            robot.initializer().is_some()
+                && (!self.models.contains_key(&robot.name)
+                    || known_links(self, robot) == KnownLinks::Unasked)
+        })
+    }
+
+    fn has_same_entry(&self, robot: &Robot) -> bool {
+        self.fleet.robots.get(&robot.name) == Some(robot)
+    }
+
+    fn known_model(&self, robot: &Robot) -> Option<&String> {
+        self.models
+            .get(&robot.name)
+            .filter(|_| self.has_same_entry(robot))
+    }
+
+    fn log_missing_answer(&self, robot: &Robot, field: &str, reason: &str) {
+        if self.has_same_entry(robot) {
+            tracing::debug!("the {field} of {}: {reason}", robot.name);
+        } else {
+            tracing::info!("the {field} of {}: {reason}", robot.name);
+        }
+    }
+}
+
 async fn models_of(
     runner: &NodeRunner,
     snapshot: &Snapshot,
-    known: &BTreeMap<String, String>,
+    latest: &Snapshot,
 ) -> BTreeMap<String, String> {
     let mut models = BTreeMap::new();
     for robot in snapshot.fleet.robots.values() {
-        if let Some(model) = known.get(&robot.name) {
+        let Some(instance) = robot.initializer() else {
+            continue;
+        };
+        if let Some(model) = latest.known_model(robot) {
             models.insert(robot.name.clone(), model.clone());
             continue;
         }
-        match model_of(runner, snapshot, robot).await {
+        match model_of(runner, snapshot, robot, instance).await {
             Ok(model) => {
                 models.insert(robot.name.clone(), model);
             }
-            Err(reason) => tracing::info!("the model of {}: {reason}", robot.name),
+            Err(reason) => latest.log_missing_answer(robot, "model", &reason),
         }
     }
     models
@@ -467,11 +508,31 @@ async fn model_of(
     runner: &NodeRunner,
     snapshot: &Snapshot,
     robot: &Robot,
+    instance: &Instance,
 ) -> Result<String, String> {
-    let response =
-        identity_answer(runner, snapshot, robot, "get_identity", IDENTITY_TIMEOUT).await?;
+    let response = identity_answer(
+        runner,
+        snapshot,
+        robot,
+        instance,
+        "get_identity",
+        IDENTITY_TIMEOUT,
+    )
+    .await?;
+    reported_model(&response, robot, instance)
+}
+
+fn reported_model(
+    response: &serde_json::Value,
+    robot: &Robot,
+    instance: &Instance,
+) -> Result<String, String> {
+    if response["robot"] != robot.name || response["core_node"] != instance.core_node {
+        return Err("get_identity named a different robot or core node".to_owned());
+    }
     response["model"]
         .as_str()
+        .filter(|model| !model.trim().is_empty())
         .map(str::to_owned)
         .ok_or("get_identity gave no model".to_owned())
 }
@@ -487,22 +548,44 @@ async fn links_of(
     let mut links = BTreeMap::new();
     let mut unread = BTreeSet::new();
     for robot in snapshot.fleet.robots.values() {
+        let Some(instance) = robot.initializer() else {
+            continue;
+        };
         match known_links(latest, robot) {
             KnownLinks::Read(known) => {
                 links.insert(robot.name.clone(), known.clone());
+                continue;
             }
             KnownLinks::Unread => {
                 unread.insert(robot.name.clone());
+                continue;
             }
-            KnownLinks::Unasked => match links_of_robot(runner, snapshot, robot).await {
-                Ok(of_robot) => {
-                    links.insert(robot.name.clone(), of_robot);
-                }
-                Err(reason) => {
-                    tracing::info!("the links of {}: {reason}", robot.name);
-                    unread.insert(robot.name.clone());
-                }
-            },
+            KnownLinks::Unasked => {}
+        }
+        let result = identity_answer(
+            runner,
+            snapshot,
+            robot,
+            instance,
+            "get_description",
+            DESCRIPTION_TIMEOUT,
+        )
+        .await;
+        let response = match result {
+            Ok(response) => response,
+            Err(reason) => {
+                latest.log_missing_answer(robot, "description", &reason);
+                continue;
+            }
+        };
+        match links_in(&response) {
+            Ok(of_robot) => {
+                links.insert(robot.name.clone(), of_robot);
+            }
+            Err(reason) => {
+                tracing::info!("the links of {}: {reason}", robot.name);
+                unread.insert(robot.name.clone());
+            }
         }
     }
     (links, unread)
@@ -524,7 +607,7 @@ enum KnownLinks<'s> {
 /// or that it gave none; for a new robot, or one whose entry changed, as at a
 /// repin or a new model, nothing.
 fn known_links<'s>(latest: &'s Snapshot, robot: &Robot) -> KnownLinks<'s> {
-    if latest.fleet.robots.get(&robot.name) != Some(robot) {
+    if !latest.has_same_entry(robot) {
         return KnownLinks::Unasked;
     }
     match latest.links.get(&robot.name) {
@@ -534,19 +617,7 @@ fn known_links<'s>(latest: &'s Snapshot, robot: &Robot) -> KnownLinks<'s> {
     }
 }
 
-async fn links_of_robot(
-    runner: &NodeRunner,
-    snapshot: &Snapshot,
-    robot: &Robot,
-) -> Result<RobotLinks, String> {
-    let response = identity_answer(
-        runner,
-        snapshot,
-        robot,
-        "get_description",
-        DESCRIPTION_TIMEOUT,
-    )
-    .await?;
+fn links_in(response: &serde_json::Value) -> Result<RobotLinks, String> {
     let urdf = response["urdf"]
         .as_str()
         .ok_or("get_description gave no URDF")?;
@@ -559,13 +630,10 @@ async fn identity_answer(
     runner: &NodeRunner,
     snapshot: &Snapshot,
     robot: &Robot,
+    instance: &Instance,
     member: &str,
     bound: Duration,
 ) -> Result<serde_json::Value, String> {
-    let (name, tag) = ROBOT_IDENTITY;
-    let [instance] = robot.instances_of(name, tag)[..] else {
-        return Err("it has no single instance of robot_identity:v1".to_owned());
-    };
     call_skill(
         runner,
         snapshot,
@@ -711,7 +779,8 @@ async fn fetch_document(
 }
 
 /// Follows the fleet with a `fleet.changes` goal for the life of the node,
-/// and publishes a snapshot at each change; a lost goal starts again.
+/// and publishes a snapshot at each change. Fleet changes take priority
+/// over a retry of an unavailable initializer. A lost goal starts again.
 pub async fn follow(runner: Arc<NodeRunner>, snapshots: watch::Sender<Arc<Snapshot>>) {
     loop {
         let daemon = changes::bound_producer(&runner);
@@ -726,27 +795,57 @@ pub async fn follow(runner: Arc<NodeRunner>, snapshots: watch::Sender<Arc<Snapsh
             Ok(goal) if goal.accepted => goal,
             Ok(goal) => {
                 tracing::warn!("the daemon refused fleet.changes: {:?}", goal.refusal);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(RETRY_BACKOFF).await;
                 continue;
             }
             Err(error) => {
                 tracing::warn!("fleet.changes did not start: {error}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(RETRY_BACKOFF).await;
                 continue;
             }
         };
+        let mut latest = Arc::new(Snapshot {
+            contracts: snapshots.borrow().contracts.clone(),
+            ..Snapshot::default()
+        });
         loop {
-            let feedback = match goal.on_next_feedback_message().await {
-                Ok(feedback) => feedback,
-                Err(error) => {
-                    tracing::warn!("fleet.changes ended: {error}");
-                    break;
-                }
+            let snapshot = tokio::select! {
+                biased;
+                _ = runner.cancellation_token().cancelled() => return,
+                feedback = goal.on_next_feedback_message() => match feedback {
+                    Ok(feedback) => {
+                        let fleet = fleet_of!(&feedback.listing);
+                        snapshot_described(&runner, fleet, &latest).await
+                    }
+                    Err(error) => {
+                        tracing::warn!("fleet.changes ended: {error}");
+                        break;
+                    }
+                },
+                updated = async {
+                    tokio::time::sleep(RETRY_BACKOFF).await;
+                    snapshot_described(&runner, latest.fleet.clone(), &latest).await
+                }, if latest.needs_initializer() => {
+                    if updated.models == latest.models && updated.links == latest.links
+                        && updated.unread_links == latest.unread_links {
+                        continue;
+                    }
+                    updated
+                },
             };
-            let latest = Arc::clone(&snapshots.borrow());
-            let snapshot = snapshot_described(&runner, fleet_of!(&feedback.listing), &latest).await;
-            snapshots.send_replace(Arc::new(snapshot));
+            latest = Arc::new(snapshot);
+            snapshots.send_replace(Arc::clone(&latest));
         }
+        if latest.ready {
+            // The lease goal is independent. A robot can restart under
+            // the same name during a gap in the listing stream.
+            let snapshot = Arc::make_mut(&mut latest);
+            snapshot.models.clear();
+            snapshot.links.clear();
+            snapshot.unread_links.clear();
+            snapshots.send_replace(latest);
+        }
+        tokio::time::sleep(RETRY_BACKOFF).await;
     }
 }
 
@@ -824,6 +923,39 @@ mod tests {
         let mut repinned_eyes = robot("eyes");
         repinned_eyes.contracts[0].sha256 = "b".repeat(64);
         assert_eq!(known_links(&latest, &repinned_eyes), KnownLinks::Unasked);
+    }
+
+    #[test]
+    fn a_cached_model_belongs_to_the_same_robot_entry() {
+        let mut arm = robot("arm");
+        assert!(!crate::testing::snapshot(vec![arm.clone()]).needs_initializer());
+        arm.contracts[0].name = ROBOT_IDENTITY.0.into();
+        let mut latest = crate::testing::snapshot(vec![arm.clone()]);
+        assert!(latest.needs_initializer());
+        latest.models.insert("arm".into(), "openarm_v2".into());
+        assert!(!latest.needs_initializer());
+        assert_eq!(latest.known_model(&arm), latest.models.get("arm"));
+        arm.instances[0].instance = "replacement".into();
+        assert_eq!(latest.known_model(&arm), None);
+        assert_eq!(known_links(&latest, &arm), KnownLinks::Unasked);
+        arm.software = "stopped".into();
+        assert!(!crate::testing::snapshot(vec![arm]).needs_initializer());
+    }
+
+    #[test]
+    fn a_model_requires_the_listed_robot_and_provider() {
+        let arm = robot("arm");
+        let provider = &arm.instances[0];
+        let identity = serde_json::json!({"robot": arm.name, "core_node": provider.core_node, "model": "openarm_v2"});
+        assert_eq!(
+            reported_model(&identity, &arm, provider).unwrap(),
+            "openarm_v2"
+        );
+        for (field, bad) in [("model", " "), ("robot", "other"), ("core_node", "other")] {
+            let mut response = identity.clone();
+            response[field] = serde_json::json!(bad);
+            assert!(reported_model(&response, &arm, provider).is_err());
+        }
     }
 
     /// Each instance of a contract that a robot lists at two pins serves the
