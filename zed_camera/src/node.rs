@@ -226,7 +226,7 @@ fn run_pipeline(
     let mut depth_mm = vec![0u16; (depth.width * depth.height) as usize];
     let mut capture_index: u32 = 0;
     let processing_failures = LatchedLog::warn("depth processing");
-    let capture_stamps = LatchedLog::warn("capture stamps");
+    let capture_failures = LatchedLog::warn("stereo capture");
 
     while !cancel.is_cancelled() {
         let grabbed = lock_ignoring_poison(&camera).grab(&mut yuyv, GRAB_TIMEOUT);
@@ -242,18 +242,9 @@ fn run_pipeline(
         let Ok(now) = peppygen::clock::now() else {
             continue; // clock not ready yet: skip rather than mis-stamp
         };
-        let stamped = captured.and_then(|captured| captured_at(now, monotonic_now?, captured));
-        let timestamp = match stamped {
-            Ok(at) => {
-                capture_stamps.success();
-                at
-            }
-            Err(reason) => {
-                capture_stamps.failure(format!(
-                    "{reason}; frames carry the instant they were dequeued"
-                ));
-                now
-            }
+        let Some(timestamp) = frame_timestamp(captured, monotonic_now, now, &capture_failures)
+        else {
+            continue;
         };
         if let Err(e) = matcher.process(&yuyv, &mut left_rgb, &mut depth_mm) {
             processing_failures.failure(e);
@@ -270,6 +261,24 @@ fn run_pipeline(
         capture_index = capture_index.wrapping_add(1);
         // Latest-value semantics: drop the frame if the emitter is behind.
         let _ = frame_tx.try_send(frame);
+    }
+}
+
+fn frame_timestamp(
+    captured: std::result::Result<Duration, String>,
+    monotonic_now: std::result::Result<Duration, String>,
+    now: SystemTime,
+    failures: &LatchedLog,
+) -> Option<SystemTime> {
+    match captured.and_then(|captured| captured_at(now, monotonic_now?, captured)) {
+        Ok(at) => {
+            failures.success();
+            Some(at)
+        }
+        Err(reason) => {
+            failures.failure(format!("skipping frame pair: {reason}"));
+            None
+        }
     }
 }
 
@@ -679,6 +688,18 @@ mod tests {
 
     /// The frame sensor_mounts gives the camera.
     const CAMERA_FRAME: &str = "chest_color_optical_frame";
+
+    #[test]
+    fn only_a_valid_capture_stamp_reaches_the_publisher() {
+        let failures = LatchedLog::warn("stereo capture");
+        let clock = Duration::from_secs(500);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let stamp = |captured| frame_timestamp(captured, Ok(clock), now, &failures);
+        assert_eq!(stamp(Err("unknown clock".into())), None);
+        assert_eq!(stamp(Ok(clock + Duration::from_secs(1))), None);
+        let delay = Duration::from_millis(40);
+        assert_eq!(stamp(Ok(clock - delay)), Some(now - delay));
+    }
 
     fn session() -> SessionGeometry {
         Geometry::new(

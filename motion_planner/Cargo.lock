@@ -397,7 +397,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "camera_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -469,7 +469,7 @@ dependencies = [
 [[package]]
 name = "chain_kinematics"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -572,7 +572,7 @@ dependencies = [
 [[package]]
 name = "collision_geometry"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "chain_kinematics",
  "nalgebra",
@@ -633,7 +633,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "frame_tree",
  "nalgebra",
@@ -667,10 +667,10 @@ dependencies = [
  "capnp",
  "capnpc",
  "gix-url",
+ "json5 1.3.8",
  "libc",
  "peppy-config-model",
  "serde",
- "serde_json5",
  "thiserror 2.0.21",
  "url",
 ]
@@ -1228,7 +1228,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -1625,7 +1625,7 @@ dependencies = [
  "honez-transport",
  "honez-util",
  "itertools 0.14.0",
- "json5",
+ "json5 0.4.1",
  "lazy_static",
  "nonempty-collections",
  "once_cell",
@@ -1682,7 +1682,7 @@ dependencies = [
  "honez-protocol",
  "honez-result",
  "honez-util",
- "json5",
+ "json5 0.4.1",
  "nonempty-collections",
  "num_cpus",
  "secrecy",
@@ -2559,6 +2559,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "json5"
+version = "1.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c1d229cedc4e210dd2e2a6cdc59e36ce28e7338fb69367d0d2566e26de7d599"
+dependencies = [
+ "serde",
+ "ucd-trie",
+]
+
+[[package]]
 name = "jsonschema"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2834,13 +2844,12 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "urdf-rs",
 ]
 
 [[package]]
 name = "motion_planning_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "camera_core",
  "chain_kinematics",
@@ -3053,7 +3062,7 @@ dependencies = [
 [[package]]
 name = "occupancy_map"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "camera_core",
  "collision_geometry",
@@ -3076,7 +3085,7 @@ dependencies = [
 [[package]]
 name = "ompl_bridge"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "cc",
  "cxx",
@@ -3183,9 +3192,9 @@ dependencies = [
  "clap",
  "honez-keyexpr",
  "indexmap 2.14.2",
+ "json5 1.3.8",
  "serde",
  "serde_json",
- "serde_json5",
  "serde_path_to_error",
  "sha2",
  "thiserror 2.0.21",
@@ -3215,6 +3224,7 @@ dependencies = [
  "core-node-api",
  "flume 0.12.0",
  "futures",
+ "json5 1.3.8",
  "jsonschema",
  "libc",
  "peppy-config-model",
@@ -3223,7 +3233,6 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "serde_json5",
  "sha2",
  "thiserror 2.0.21",
  "tokio",
@@ -3847,7 +3856,7 @@ dependencies = [
 [[package]]
 name = "robot_description"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "chain_kinematics",
  "frame_tree",
@@ -4147,7 +4156,7 @@ dependencies = [
 [[package]]
 name = "self_collision_model"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "chain_kinematics",
  "collision_geometry",
@@ -4227,17 +4236,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "serde_json5"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d34d03f54462862f2a42918391c9526337f53171eaa4d8894562be7f252edd3"
-dependencies = [
- "pest",
- "pest_derive",
- "serde",
 ]
 
 [[package]]
@@ -4494,7 +4492,7 @@ dependencies = [
 [[package]]
 name = "srs_model"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bea5f08e7d33b7240f968f528b832dd7ff6eb440"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#d02cdf65695b0402fa584c7babe20505a57f564c"
 dependencies = [
  "chain_kinematics",
  "nalgebra",
@@ -5273,7 +5271,7 @@ version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "869a93e8a7286e339e1128630051d82babbcd75d585975af07b9f3327220e60e"
 dependencies = [
- "json5",
+ "json5 0.4.1",
  "serde",
  "serde_json",
  "validated_struct_macros",

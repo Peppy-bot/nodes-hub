@@ -67,7 +67,8 @@ until the gripper closes.
 An SO-101 has one arm, folded onto itself as it rests: its links touch in its self model, so
 a plan from there is refused, `start_in_collision`, the message saying to move the arms to
 the home posture with `move_to_home`, which stands out of contact, and plan from there.
-With no depth camera its launchers leave the four camera slots vacant.
+Its launchers leave `camera` and `geometry` vacant and bind `transforms` to the initializer
+and backbone.
 
 Five joints hold few orientations at a position, so a goal of the grasp point, or of a link
 every joint moves, on an arm of fewer than six joints is sampled by these options:
@@ -145,13 +146,15 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
 - Adding, moving or attaching an object clears every voxel it intersects where it then
   stands: a call of `apply_collision_objects` clears where it leaves each object it adds
   or moves, and nothing for one it then removes.
-- A frame waits for the joint positions at its stamp. Two frames wait at most: the
-  oldest that has arrived since the map last took one, and the newest after it; a frame
-  between them is never taken. The map takes the newer of the two whose stamp a
-  `limb_states` message has reached, so frames come while `limb_states` lags the camera
-  by more than a frame interval. While a frame waits, a refused plan or check names it
-  and how far the newest `limb_states` message lags it. A frame stamped before the
-  oldest joint positions the history holds is skipped.
+- A frame waits for the joint positions at its stamp. At most two frames wait.
+  Of these the map takes the latest capture whose stamp `limb_states` has reached.
+  A delayed arrival cannot displace a newer capture whose joints are ready or
+  interrupt its transform lookup. A stamp ahead of the joints lets an earlier
+  usable capture through. While a frame waits, a refusal names it and how far
+  `limb_states` lags it. A frame older than the joint history is skipped.
+- The planner takes measured joint positions and gripper openings together. A
+  `limb_states` sample must name each arm and gripper once and give the expected
+  number of finite joint positions and one finite opening per gripper.
 - A `limb_states` message stamped before the newest, as after a clock that steps back,
   restarts the history and clears the map at its stamp: the map waits on its next
   frame, a frame stamped at or before the restart marks nothing, and the frames that
@@ -163,8 +166,19 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   the node takes. Which frames the map takes (the rate, the wait for the joint
   positions, the cut-off of a clear) and where the fingers hang at each frame's
   openings are the node's.
-- The map takes in at most `max_update_rate_hz` frames a second, one at a time; the
-  frames that arrive while it takes one in wait as the bullet above says.
+- Each frame must be at least `1 / max_update_rate_hz` seconds newer than the last
+  frame that updated the map. A clear or a joint clock restart resets this comparison.
+  A restart also discards frames already received, including those being placed.
+- A frame advances `map_stamp` only when at least one measurement updates a voxel
+  in the map. A ray that only clears space counts, even at the lowest log-odds.
+  All-zero frames, ignored readings and rays entirely outside the map leave the stamp
+  unchanged. With a camera bound, the node refuses collision checks and plans
+  that check collisions until an update after startup or a clear. If the camera
+  stops, the last map remains available without an age limit. Use the result's
+  `map_stamp` to tell when the camera captured the last frame the map used.
+- The lens, `depth_stream_info` and each image must agree on width and height.
+  A mismatch triggers a new camera description. The stream must describe `z16`
+  samples with a finite positive `depth_unit` in meters.
 - A frame's `align_mode` is the one the camera's `get_depth_intrinsics` and
   `get_depth_to_color_extrinsics` describe. A frame with another is skipped and the
   node asks the camera again; so does a pair of answers that name different ones. A
@@ -202,7 +216,7 @@ step here:
 |---|---|---|
 | Padding | Each vertex moves along its normal, weighted by the angles of its triangles, by `padding_offset` plus `padding_scale` times 0.125 / (525 * 0.075) times its depth squared (`mesh_filter/src/stereo_camera_model.cpp`, lines 51, 111 and 122-124; `mesh_filter/src/mesh_filter_base.cpp`, lines 326-328; geometric_shapes `src/shapes.cpp`, lines 511-559). A shape is drawn as its mesh, a box of 8 corners (`depth_image_octomap_updater/src/depth_image_octomap_updater.cpp`, lines 205-217; geometric_shapes `src/mesh_operations.cpp`, lines 393-438). | The same; `padding_offset_m`, `padding_scale`. |
 | Drawing | The triangles that face the camera, between the near and the far clipping plane, the nearest at each pixel (`mesh_filter_base.cpp`, lines 314-337; `depth_image_octomap_updater.cpp`, line 145): each triangle clipped at the near plane (`mesh_filter/src/gl_renderer.cpp`, line 121), the faces that face away from the camera culled (`mesh_filter_base.cpp`, lines 320-321). | Both drawings use the faces toward the camera, with the parts closer than the near plane drawn on that plane. Padded depths strictly below `near + min(padding_offset_m, shadow_threshold_m)` before clamping form a separate span at each pixel. |
-| Pixel | The filter labels each pixel of the depth image in place: the drawing is sampled at the pixel's center, half a pixel past its index along each axis, where the frustum's edges put it (`mesh_filter/src/gl_renderer.cpp`, lines 112-127), and the pixel's point stands on the ray of its index (`depth_image_octomap_updater.cpp`, lines 446-450). | Each point is projected through the lens and takes the nearest pixel, the one it was read from; the drawing is sampled there as MoveIt samples it. |
+| Pixel | The filter labels each pixel of the depth image in place: the drawing is sampled at the pixel's center, half a pixel past its index along each axis, where the frustum's edges put it (`mesh_filter/src/gl_renderer.cpp`, lines 112-127), and the pixel's point stands on the ray of its index (`depth_image_octomap_updater.cpp`, lines 446-450). | Rectified images use MoveIt's pixel centers. With distortion, each measurement samples the drawing along the ray given by its lens. |
 | Near | The near plane, the updater's `near_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 100), "The minimum distance before lack of visibility" (MoveIt's perception tutorial, https://moveit.picknik.ai/main/doc/examples/perception_pipeline/perception_pipeline_tutorial.html). A depth no deeper than it: `NEAR_CLIP`, skipped (`stereo_camera_model.cpp`, lines 159-163; `mesh_filter_base.cpp`, lines 362-380; `mesh_filter/include/moveit/mesh_filter/mesh_filter_base.hpp`, line 76). | The near plane lies `padding_offset_m` short of the least depth the camera's depth stream reports, camera_geometry:v1's `min_depth_m`, at least 1 cm from the lens. A depth no deeper than it marks and clears nothing. |
 | In front | In front of the drawn depth, short of the far plane: `BACKGROUND`, an occupied cell (`stereo_camera_model.cpp`, lines 168-170; `mesh_filter_base.hpp`, line 74; `depth_image_octomap_updater.cpp`, lines 551-558). | A reading in front of the nearest face that casts a shadow and outside the close padding's span is a hit. |
 | Shadow | More than `shadow_threshold` behind the drawn depth: `SHADOW`, skipped (`stereo_camera_model.cpp`, lines 171-173; `mesh_filter_base.hpp`, line 75). | Only the nearest face outside the close padding casts a shadow. A reading more than `shadow_threshold_m` behind that face marks and clears nothing. |
@@ -578,12 +592,23 @@ sampling, which departs too, is in "The robot".
   before MoveIt's at the same padding: over the 27 drawn cases where it does, MoveIt's last state
   stood 0 to 39 mm from the obstacle, 21 mm at the median, and no state here after the start comes
   nearer than the clearance.
+- MoveIt limits depth updates by the time the callback runs and looks up the
+  transform at the image stamp (moveit2 2.15.2,
+  `moveit_ros/perception/depth_image_octomap_updater/src/depth_image_octomap_updater.cpp`,
+  lines 262-268 and 319-320). Here both use capture time. The rate limit counts
+  only frames that update the map.
+- MoveIt's joint monitor rejects mismatched names and positions and reads known
+  joints individually (moveit2 2.15.2,
+  `moveit_ros/planning/planning_scene_monitor/src/current_state_monitor.cpp`,
+  lines 326-351). Here a single `limb_states` message supplies all arms and grippers
+  at the same stamp, so the history keeps only complete samples.
 - The depth frame's points: MoveIt places each point of a depth image by `fx`, `fy`, `cx`
   and `cy` alone (moveit2 2.15.2, `moveit_ros/perception`,
   `depth_image_octomap_updater/src/depth_image_octomap_updater.cpp`, lines 421-450 and
   551-558), as it draws the robot (`mesh_filter/src/stereo_camera_model.cpp`, line 106).
-  Here the robot is drawn the same way, and each point stands along the ray the camera's
-  lens gives its pixel, the lens's distortion included. The ZED's depth stream has none.
+  Here a rectified image uses the same grid. With lens distortion, each depth
+  point and the mesh filter use the same deprojected ray. The ZED's depth stream
+  is rectified.
 - The near clipping plane: MoveIt's depth image updater takes it as one parameter,
   `near_clipping_plane_distance` (`depth_image_octomap_updater.cpp`, line 100), set in
   practice shorter than the camera's minimum range. Here it is the camera's

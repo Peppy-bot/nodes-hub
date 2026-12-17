@@ -126,8 +126,8 @@ async fn a_path_that_checks_collisions_waits_for_a_depth_frame_and_one_that_does
         );
     }
 
-    let nothing = vec![None; (common::WIDTH * common::HEIGHT) as usize];
-    take_frame(&harness, &mocks, at_ms(0), &nothing, left_ready()).await?;
+    let clear = common::beyond_range();
+    take_frame(&harness, &mocks, at_ms(0), &clear, left_ready()).await?;
     let checked = path(&harness, &path_through(&poses, true))
         .await
         .expect("a path");
