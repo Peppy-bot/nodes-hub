@@ -6,8 +6,8 @@
     "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
   },
   "robot": {
-    "image": "peppybot/openarm-isaac-sim@sha256:9f211611ca550299cd8ae2c755a3f2cedd654bb453e5ed328e23f15518ebe195",
-    "layer_sha256": "134b50f295e6987db05dc5a5e875d9891ef239b7e7ae88771ed82741c1758668",
+    "image": "ghcr.io/peppy-bot/openarm-isaac-sim@sha256:3ccbaf4380642c004f1fe995d7f69635e09c1bf6f8f00a33432aab94bb77d786",
+    "layer_sha256": "2ae030a7bd10b0133f8fdabfeb081cdefe594be3a910a9abde2ed9851e311fff",
     "directory": "/opt/robot_assets/openarm/isaac",
     "files": {
       "openarm_bimanual.usd": "a5b18e8292d70b7d7767c49137c7f4bc9eea2d697466be7d34bbb335f2b3478e",
