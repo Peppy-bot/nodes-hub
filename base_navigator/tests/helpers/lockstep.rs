@@ -1,16 +1,12 @@
-//! The rig's side of the node's lockstep ([`base_navigator::Lockstep`]): the readings the
-//! rig published, the node's reports that it took them, ran a step, took a goal from the
-//! start gate, and that a plan was asked of its planner and that one ended, and the waits
-//! on those reports.
+//! The rig tracks published readings and waits for [`base_navigator::Lockstep`]
+//! reports on intake, steps, goal admission and planning.
 //!
-//! The rig waits for a reading it published once the node takes it without its clock: a
-//! drive_states or a grid of a map at once, and a reading the node places by the robot's
-//! tree, a depth frame, a scan or a map_poses, when the transforms odom to base_footprint the
-//! rig published in the odometry they started span the times the reading is placed at, and
-//! the node took every earlier reading of the same stream. Any other reading waits in its
-//! intake on the node's clock, as when the odometry lags the sensors or a scan's sweep starts
-//! before the odometry's first transform, and the rig does not wait for it, nor for the
-//! readings of its stream after it, until the node took it.
+//! The rig waits immediately for drive states, map grids and map poses. For a
+//! depth frame or scan, the current odometry's transforms from odom to
+//! base_footprint must cover the reading's timestamps, and the node must have
+//! taken every earlier reading on that stream. Otherwise intake may need the
+//! node's clock to advance. The rig defers waiting for that reading and all
+//! later readings on its stream until the node takes it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -158,6 +154,8 @@ pub struct NodeLock {
     plans_asked: u64,
     plans_ended: u64,
     plans_let_run: u64,
+    fleet_hold: Option<bool>,
+    base_wait: Option<i64>,
 }
 
 impl NodeLock {
@@ -169,6 +167,8 @@ impl NodeLock {
             awaited,
             newest_step: None,
             goals_started: 0,
+            fleet_hold: None,
+            base_wait: None,
             plans_asked: 0,
             plans_ended: 0,
             plans_let_run: if plans_held { 0 } else { u64::MAX },
@@ -183,7 +183,9 @@ impl NodeLock {
     fn absorb(&mut self, report: Report) {
         match report {
             Report::Step { at_ns, streams } => self.newest_step = Some((at_ns, streams)),
+            Report::FleetHold(held) => self.fleet_hold = Some(held),
             Report::GoalStarted => self.goals_started += 1,
+            Report::BaseWait { deadline_ns } => self.base_wait = Some(deadline_ns),
             Report::PlanAsked => self.plans_asked += 1,
             Report::PlanEnded => self.plans_ended += 1,
             Report::DriveStates(stamp) => self.awaited.took(Stream::DriveStates, stamp),
@@ -193,6 +195,23 @@ impl NodeLock {
             Report::Scan { lidar, stamp } => self.awaited.took(Stream::Scans(lidar), stamp),
             Report::MapPoses(stamp) => self.awaited.took(Stream::MapPoses, stamp),
             Report::MapGrid(stamp) => self.awaited.took(Stream::MapGrids, stamp),
+        }
+    }
+
+    pub async fn until_base_wait(&mut self) -> i64 {
+        self.absorb_sent();
+        self.base_wait = None;
+        loop {
+            self.absorb_next("admission to wait for the base").await;
+            if let Some(deadline) = self.base_wait {
+                return deadline;
+            }
+        }
+    }
+
+    pub async fn until_fleet(&mut self, held: bool) {
+        while self.fleet_hold != Some(held) {
+            self.absorb_next("the fleet listing").await;
         }
     }
 
@@ -247,6 +266,10 @@ impl NodeLock {
         };
         self.absorb_sent();
         streams
+    }
+
+    pub fn hold_after_feedback(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.rig.hold_after_feedback()
     }
 
     /// Let one accepted goal pass the start gate, and wait until the control loop took it.

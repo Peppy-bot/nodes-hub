@@ -161,3 +161,19 @@ fn a_base_whose_root_link_is_not_base_footprint_is_refused() {
         "its root link is base_link: the root link of a mobile base is its robot frame, base_footprint, which odom places on transforms; name the URDF's root link base_footprint"
     );
 }
+
+#[test]
+fn a_base_with_an_unmeasured_lift_or_arm_is_refused() {
+    for (name, kind) in [("lift", "prismatic"), ("shoulder", "revolute")] {
+        let parts = format!(
+            r#"{CHASSIS}{}<link name="payload"><collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision></link>
+               <joint name="{name}" type="{kind}"><parent link="base_footprint"/><child link="payload"/>
+                 <axis xyz="0 0 1"/><limit lower="0" upper="1" effort="10" velocity="1"/></joint>"#,
+            two_wheels()
+        );
+        assert!(
+            matches!(BaseModel::parse(base(&parts)), Err(BaseError::MovingPart { joint }) if joint == name),
+            "{name}"
+        );
+    }
+}

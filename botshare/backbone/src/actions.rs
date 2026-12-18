@@ -84,7 +84,9 @@ fn admit<R>(
 ) -> std::result::Result<(R, Admitted), TargetFailure> {
     let placed_by = status.odometry_start();
     let request = place()?;
-    let _edge = wait_for(control_core::confirm_fleet_halt!(*runner, status.gate()));
+    if status.remember_hold() {
+        let _edge = wait_for(control_core::confirm_fleet_halt!(*runner, status.gate()));
+    }
     let admitted = status.admit(clock::now_ns(), placed_by, slot)?;
     Ok((request, admitted))
 }

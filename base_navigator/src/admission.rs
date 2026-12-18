@@ -20,18 +20,17 @@
 //!    while no map is loaded or the base is not localized in it;
 //!    `precondition_failed` while room_map's set_initial_pose waits; and
 //!    `not_localized` when, within the source timeout of get_map_state's
-//!    answer on the node's clock, no map_poses of the loaded map that reports
-//!    the base localized, placed in the base's odometry, arrives after
-//!    get_map_state is asked, or no map_grids of the loaded map arrives, as
-//!    Nav2's planner plans on no static layer before its first map. The goal
-//!    runs on the load of its map's newest grid. Each `not_localized` names
+//!    answer on the node's clock, no fresh map_poses reports the base
+//!    localized in its current odometry after get_map_state is asked, or
+//!    there is no grid. Both must match the map load get_map_state gives.
+//!    Each `not_localized` names
 //!    load_map, then set_initial_pose or reinitialize_global_localization;
 //! 4. poses in another frame: each placed in odom by the robot's tree at the
 //!    goal's timestamp, and refused with the lookup's kind, then `rejected`
 //!    when a placed pose is not planar or lies outside the grid centered on
 //!    the base;
-//! 5. `resource_unavailable` while more than 0.5 s passed since the newest
-//!    drive_states arrived, while it reports base_silence, and while a sensor
+//! 5. `resource_unavailable` while the newest drive_states has expired by
+//!    measurement or arrival, while it reports base_silence, and while a sensor
 //!    the grid reads is silent, the refusal naming each that holds;
 //! 6. `precondition_failed` while the newest drive_states reports base_mode,
 //!    parts_within_footprint false, fleet_hold, robot_stop or follower_goal.
@@ -42,7 +41,7 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use control_core::drive_link::{FLEET_HOLD_CAUSES, FollowState};
 use control_core::geometry::{GeometryError, Pose, Stamped, pose_off_the_floor};
@@ -69,10 +68,10 @@ use crate::failure::{
 use crate::follow::{MAP_FRAME, odometry_frame};
 use crate::following::FollowRequest;
 use crate::grid::GridSlot;
-use crate::link::{Link, Received};
+use crate::link::{DriveWatch, Link, Received};
 use crate::planning::{Path, Sent};
-use crate::recovery::{Direction, SpinRequest, StraightRequest};
-use crate::room_map::{AdmittedMap, LoadedMap, MapRun, MapState, RoomLink};
+use crate::recovery::{Direction, SpinRequest, StraightRequest, check_drive_end};
+use crate::room_map::{LoadedMap, MapRun, MapState, RoomLink};
 use crate::sensors::Sensors;
 
 /// What a goal refused with `not_localized` tells its caller to call, as
@@ -98,15 +97,23 @@ fn after_a_hold(sent: Sent) -> String {
 /// when it was accepted.
 #[derive(Clone, Debug)]
 pub struct Admitted {
+    pub accepted: Instant,
+    pub watch: DriveWatch,
+    pub clearance: Clearance,
     pub base: Arc<Base>,
     pub at: Received,
 }
+
+/// One uninterrupted interval when the navigator's fleet listing is clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clearance(pub u64);
 
 /// What the goals' checks and the control loop share: the navigator's
 /// settings, the node's clock, drive_states, the grid of the floor and its
 /// sensors, and the room_map link, none while it is vacant.
 #[derive(Clone)]
 pub struct Shared {
+    pub fleet: tokio::sync::watch::Receiver<Option<Clearance>>,
     pub config: Arc<NavigatorConfig>,
     pub clock: NodeClock,
     pub link: Arc<Mutex<Link>>,
@@ -134,6 +141,15 @@ fn precondition_failed(message: impl Into<String>) -> Failure {
 
 fn resource_unavailable(message: impl Into<String>) -> Failure {
     Failure::new(FailureKind::ResourceUnavailable, message)
+}
+
+pub(crate) fn check_odometry(at: &Received, start: SystemTime, sent: Sent) -> Result<(), Failure> {
+    if at.state.odometry_start != start {
+        return Err(resource_unavailable(format!(
+            "the base's odometry started over: send the {sent} again"
+        )));
+    }
+    Ok(())
 }
 
 /// `value` of `field`, a finite number.
@@ -332,8 +348,8 @@ fn on_the_map(
     poses: &[(PoseName, PlanarPose)],
     map: &LoadedMap,
     outside_map: &str,
-) -> Result<AdmittedMap, NavigationFailure> {
-    let name = &map.name;
+) -> Result<MapRun, NavigationFailure> {
+    let name = &map.load.map_name;
     let Some(extent) = map.extent else {
         return Err(of_navigation(rejected(format!(
             "the loaded map {name} has no extent yet: its mapping has read no scan: drive the \
@@ -351,8 +367,9 @@ fn on_the_map(
              {x_min} m to {x_max} m and y {y_min} m to {y_max} m: send a {noun} inside it"
         ))));
     }
-    Ok(AdmittedMap {
-        name: name.clone(),
+    Ok(MapRun {
+        admitted_after: 0,
+        load: map.load.clone(),
         extent,
         cell_size_m: map.cell_size_m,
     })
@@ -370,7 +387,7 @@ pub fn map_admission(
     state: &MapState,
     sent: Sent,
     outside_map: &str,
-) -> Result<AdmittedMap, NavigationFailure> {
+) -> Result<MapRun, NavigationFailure> {
     let map = state
         .map
         .as_ref()
@@ -390,7 +407,7 @@ pub fn map_admission(
         return Err(not_localized(format!(
             "the base is not localized in map {}: call set_initial_pose or \
              reinitialize_global_localization; for another map, {TO_LOCALIZE}{waits}",
-            map.name
+            map.load.map_name
         )));
     }
     if state.waiting {
@@ -482,6 +499,21 @@ pub struct ComputeGoal {
     pub at: Received,
 }
 
+impl Shared {
+    pub fn forward_view(&self) -> Result<(), Failure> {
+        if lock_ignoring_poison(&self.grid)
+            .grid_mut()
+            .is_some_and(|grid| grid.obscured())
+        {
+            return Err(Failure::new(
+                FailureKind::Blocked,
+                "The forward depth camera lost sight of a nearby surface. Check the path and camera, then send a new goal when the view clears.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Admission {
     /// Check 3: `poses` in map: the map they run on, and the load of that
     /// map they are admitted on. Its wait for a map_poses and a grid
@@ -498,14 +530,14 @@ impl Admission {
         };
         let clock = &self.shared.clock;
         let source_timeout_ns = self.shared.config.stop.source_timeout_ns();
-        let (state, arrivals) = wait_for(room.state(clock, source_timeout_ns))
+        let (state, query) = wait_for(room.state(clock, source_timeout_ns))
             .map_err(|why| not_localized(format!("{why}; then {TO_LOCALIZE}")))?;
         let answered_ns = clock::now_ns(clock);
-        let map = map_admission(poses, &state, sent, outside_map)?;
+        let mut map = map_admission(poses, &state, sent, outside_map)?;
         let deadline_ns = answered_ns.saturating_add(source_timeout_ns);
-        let loaded_at = wait_for(room.map.admitted_load(
-            &map.name,
-            arrivals,
+        map.admitted_after = wait_for(room.map.admitted_load(
+            &map.load,
+            query,
             &self.shared.link,
             clock,
             deadline_ns,
@@ -517,14 +549,14 @@ impl Admission {
                 seconds(source_timeout_ns)
             ))
         })?;
-        Ok(MapRun { map, loaded_at })
+        Ok(map)
     }
 
     /// Check 1: describe_base's read for the newest start of the odometry,
     /// and the newest drive_states, for the caller that `sent` a goal or a
     /// request.
     fn base(&self, sent: Sent) -> Result<(Arc<Base>, Received), Failure> {
-        let (base, newest) = self.base_read()?;
+        let (base, newest) = self.base_read(sent)?;
         if base.odometry == OdometrySource::Commanded {
             return Err(precondition_failed(format!(
                 "describe_base names commanded odometry: a {sent} of base_navigation needs a \
@@ -536,44 +568,83 @@ impl Admission {
 
     /// describe_base's read for the newest start of the odometry, waited for
     /// within the source timeout, and the newest drive_states.
-    fn base_read(&self) -> Result<(Arc<Base>, Received), Failure> {
+    fn base_read(&self, sent: Sent) -> Result<(Arc<Base>, Received), Failure> {
         let mut reads = self.base_reads.clone();
-        let base = wait_for(reads.newest(self.shared.config.stop.source_timeout_ns()))?;
-        Ok((base, self.newest_drive_states()))
+        let (base, start) = wait_for(reads.newest(self.shared.config.stop.source_timeout_ns()))?;
+        Ok((base, self.newest_drive_states(start, sent)?.0))
     }
 
-    /// The newest drive_states, which arrived before describe_base was read.
-    fn newest_drive_states(&self) -> Received {
-        lock_ignoring_poison(&self.shared.link)
+    /// The newest drive_states in the odometry of the describe_base read.
+    fn newest_drive_states(
+        &self,
+        start: SystemTime,
+        sent: Sent,
+    ) -> Result<(Received, DriveWatch), Failure> {
+        let (at, watch) = lock_ignoring_poison(&self.shared.link)
+            .watch()
+            .expect("describe_base is read once drive_states arrived");
+        check_odometry(&at, start, sent)?;
+        Ok((at, watch))
+    }
+
+    /// Capture both independently delivered stop signals before a goal can wait.
+    fn motion_clearance(&self) -> (Option<Clearance>, u64) {
+        let fleet = *self.shared.fleet.borrow();
+        let start = lock_ignoring_poison(&self.shared.link)
             .newest()
-            .expect("describe_base is read once drive_states arrived")
+            .map_or(0, |at| at.motion_start);
+        (fleet, start)
     }
 
     /// Checks 5 and 6: drive_states, the sensors, and the holds, with the
     /// newest drive_states the goal is admitted at.
-    fn follows(&self, base: Arc<Base>) -> Result<Admitted, Failure> {
-        let at = self.fresh(Sent::Goal)?;
+    fn follows(
+        &self,
+        base: Arc<Base>,
+        start: SystemTime,
+        (before, motion_start): (Option<Clearance>, u64),
+    ) -> Result<Admitted, Failure> {
+        let accepted = Instant::now();
+        let (at, watch) = self.fresh(Sent::Goal, start, accepted)?;
         Self::holds(&at)?;
-        Ok(Admitted { base, at })
+        let clearance = before.filter(|_| before == *self.shared.fleet.borrow()).ok_or_else(|| {
+            precondition_failed("fleet_hold interrupted navigation or the navigator has no clear fleet listing. Check `peppy stack list` and send the goal again once the stack is clear.")
+        })?;
+        if at.state.motion_epoch == 0 || motion_start != at.motion_start {
+            return Err(precondition_failed(
+                "drive_states reports a missing or changed motion_epoch. Check the base and send the goal again once it follows with a nonzero motion_epoch.",
+            ));
+        }
+        Ok(Admitted {
+            accepted,
+            watch,
+            base,
+            at,
+            clearance,
+        })
     }
 
     /// Check 5: the newest drive_states, refused with `resource_unavailable`
-    /// while the base sends none, reports a silence of its motion sensing, or
+    /// while the report has expired, reports silent motion sensing, or
     /// a sensor sends no reading, in words for the caller that `sent` a goal
     /// or a request.
-    fn fresh(&self, sent: Sent) -> Result<Received, Failure> {
+    fn fresh(
+        &self,
+        sent: Sent,
+        start: SystemTime,
+        accepted: Instant,
+    ) -> Result<(Received, DriveWatch), Failure> {
         let now_ns = clock::now_ns(&self.shared.clock);
-        let at = self.newest_drive_states();
+        let (at, watch) = self.newest_drive_states(start, sent)?;
+        if !self.shared.sensors.cameras_live_since(accepted) {
+            return Err(resource_unavailable(crate::streams::WAITING));
+        }
         let state = at.state;
         let silent = lock_ignoring_poison(&self.shared.grid)
             .silent_sensors(now_ns, self.shared.sensors.count().get());
         let waits: Vec<String> = [
-            at.silent_at(now_ns).then(|| {
-                format!(
-                    "the base sent no drive_states for {} s: wait for the base",
-                    seconds(now_ns - at.arrived_ns)
-                )
-            }),
+            at.stale_reason(now_ns)
+                .map(|reason| format!("{reason}: wait for the base to send a current report")),
             (state.follow == FollowState::BaseSilence).then(|| {
                 format!(
                     "drive_states reports follow_state base_silence, a silence of the base's \
@@ -596,7 +667,7 @@ impl Admission {
         if !waits.is_empty() {
             return Err(resource_unavailable(waits.join("; ")));
         }
-        Ok(at)
+        Ok((at, watch))
     }
 
     /// Check 6: whether the base may move, by the drive_states `at`: refused
@@ -752,6 +823,7 @@ impl Admission {
         ends: Ends,
     ) -> Result<PathGoal, TargetFailure> {
         let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
+        let before = self.motion_clearance();
         let (base, newest) = self.base(Sent::Goal).map_err(navigation)?;
         let stamped = self.stamped(frame, timestamp, poses).map_err(navigation)?;
         let position_tolerance_m =
@@ -767,7 +839,10 @@ impl Admission {
         };
         let base_at = [newest.state.pose.x(), newest.state.pose.y()];
         let placed = self.placed(stamped, None, base_at, Sent::Goal)?;
-        let admitted = self.follows(base).map_err(navigation)?;
+        let admitted = self
+            .follows(base, newest.state.odometry_start, before)
+            .map_err(navigation)?;
+        self.shared.forward_view().map_err(navigation)?;
         Ok(PathGoal {
             poses: placed.goals,
             frame: placed.frame,
@@ -865,7 +940,9 @@ impl Admission {
             .map_err(navigation)?;
         let base_at = [newest.state.pose.x(), newest.state.pose.y()];
         let placed = self.placed(goals, start, base_at, Sent::Request)?;
-        let at = self.fresh(Sent::Request).map_err(navigation)?;
+        let (at, _) = self
+            .fresh(Sent::Request, newest.state.odometry_start, Instant::now())
+            .map_err(navigation)?;
         Ok(ComputeGoal {
             start: placed.start,
             goals: placed.goals,
@@ -882,7 +959,7 @@ impl Admission {
     /// refused with the lookup's kind.
     pub fn get_grid(&self, frame: Option<&str>) -> Result<GridRequest, TargetFailure> {
         let navigation = |failure: Failure| TargetFailure::from(of_navigation(failure));
-        let (base, _) = self.base_read().map_err(navigation)?;
+        let (base, newest) = self.base_read(Sent::Request).map_err(navigation)?;
         let frame = self.placer.frame_of(frame);
         let run = if frame == MAP_FRAME {
             RunFrame::Map(self.map_run(&[], Sent::Request, GRID_OUTSIDE_MAP)?)
@@ -898,13 +975,17 @@ impl Admission {
         Ok(GridRequest {
             frame: run,
             base,
-            at: self.newest_drive_states(),
+            at: self
+                .newest_drive_states(newest.state.odometry_start, Sent::Request)
+                .map_err(navigation)?
+                .0,
         })
     }
 
     /// A spin goal, checked in base_navigation's order.
     pub fn spin(&self, data: &spin::GoalRequestData) -> Result<(SpinRequest, Admitted), Failure> {
-        let (base, _) = self.base(Sent::Goal)?;
+        let before = self.motion_clearance();
+        let (base, newest) = self.base(Sent::Goal)?;
         let angle_rad = finite("angle_rad", data.angle_rad)?;
         let timeout_ns = timeout(data.timeout_s)?;
         let (clockwise, counterclockwise) = base.angular.velocity_range();
@@ -915,7 +996,7 @@ impl Admission {
                  send a turn the base executes"
             )));
         }
-        let admitted = self.follows(base)?;
+        let admitted = self.follows(base, newest.state.odometry_start, before)?;
         Ok((
             SpinRequest {
                 angle_rad,
@@ -935,6 +1016,7 @@ impl Admission {
         speed_m_s: f64,
         timeout_s: Option<f64>,
     ) -> Result<(StraightRequest, Admitted), Failure> {
+        let before = self.motion_clearance();
         let (base, newest) = self.base(Sent::Goal)?;
         let distance = positive("distance_m", distance_m)?;
         let speed = positive("speed_m_s", speed_m_s)?;
@@ -952,18 +1034,16 @@ impl Admission {
                 speed.get()
             )));
         }
-        let pose = newest.state.pose;
-        let grid = &self.shared.config.grid;
-        let half_side_m = grid.half_side_m();
-        let end = direction.end_of(pose, distance.get());
-        if !grid.square_holds([pose.x(), pose.y()], end) {
-            return Err(rejected(format!(
-                "distance_m {} m ends the drive outside the grid of the floor centered on the \
-                 base, {half_side_m} m from it along odom's x and y: send a shorter distance",
-                distance.get()
-            )));
+        check_drive_end(
+            newest.state.pose.yaw(),
+            distance.get(),
+            self.shared.config.grid.half_side_m(),
+        )
+        .map_err(rejected)?;
+        let admitted = self.follows(base, newest.state.odometry_start, before)?;
+        if matches!(direction, Direction::Forward) {
+            self.shared.forward_view()?;
         }
-        let admitted = self.follows(base)?;
         Ok((
             StraightRequest {
                 distance_m: distance,
@@ -1022,9 +1102,17 @@ mod tests {
     use crate::grid::tests::grid;
     use crate::link::Mode;
     use crate::link::tests::state;
+    use crate::room_map::MapLoad;
     use crate::sensors::tests::{camera_slot, sensors_of};
 
     const NOW_NS: i64 = 10_000_000_000;
+
+    fn lab() -> MapLoad {
+        MapLoad {
+            map_name: "lab".to_string(),
+            loaded_at: SystemTime::UNIX_EPOCH,
+        }
+    }
 
     /// The holds a test reports, at most one: drive_states carry one
     /// follow_state.
@@ -1139,7 +1227,7 @@ mod tests {
         };
         live.insert_depth_frame(
             0,
-            &[],
+            &Vec::new().into(),
             PlanarPose::IDENTITY,
             frame_tree::Transform::IDENTITY,
             PositiveFinite::parse(4.0).unwrap(),
@@ -1150,6 +1238,7 @@ mod tests {
         slot.set(live);
         Admission {
             shared: Shared {
+                fleet: watch::channel(Some(Clearance(1))).1,
                 config: Arc::new(config()),
                 clock: clock.clone(),
                 link: Arc::new(Mutex::new(link)),
@@ -1158,6 +1247,7 @@ mod tests {
                 room: None,
             },
             base_reads: BaseReads {
+                reporter: Default::default(),
                 starts,
                 reads,
                 clock,
@@ -1239,21 +1329,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn motion_clearance_allows_a_first_report_but_no_intervening_epoch() {
+        let admission = admission(NO_CAUSE);
+        let link = &admission.shared.link;
+        let (base, first) = runtime()
+            .block_on(async { admission.base(Sent::Goal) })
+            .unwrap();
+        *lock_ignoring_poison(link) = Link::default();
+        let before = admission.motion_clearance();
+        let at = first.state;
+        lock_ignoring_poison(link).take(at, NOW_NS);
+        let check = |before| admission.follows(base.clone(), at.odometry_start, before);
+        check(before).expect("a first report");
+        let held = crate::link::DriveState {
+            follow: FollowState::FleetHold,
+            motion_epoch: 0,
+            ..at
+        };
+        lock_ignoring_poison(link).take(held, NOW_NS);
+        lock_ignoring_poison(link).take(at, NOW_NS);
+        let refused = check(before).expect_err("a late report cannot restore an interrupted epoch");
+        assert_eq!(refused.kind, FailureKind::PreconditionFailed);
+        check(admission.motion_clearance()).expect("a new goal in a clear interval");
+    }
+
     // The refusals of a hold say when to send the goal again, that of a map
     // target with the room_map link vacant says what to launch and to call,
     // and that of resources names each the goal waits for.
     #[test]
     fn the_refusals_say_what_to_do() {
-        let no_cause = Causes {
-            no_read: false,
-            commanded: false,
-            rejected: false,
-            map: false,
-            silent_link: false,
-            silent_sensor: false,
-            parts_outside: false,
-            hold: Hold::None,
-        };
         let message = |causes: Causes, frame: Option<&str>| {
             let admission = admission(causes);
             let data = goal(frame, None);
@@ -1266,7 +1371,7 @@ mod tests {
         let stop = message(
             Causes {
                 hold: Hold::RobotStop,
-                ..no_cause
+                ..NO_CAUSE
             },
             None,
         );
@@ -1274,7 +1379,7 @@ mod tests {
         let fleet = message(
             Causes {
                 hold: Hold::Fleet,
-                ..no_cause
+                ..NO_CAUSE
             },
             None,
         );
@@ -1286,7 +1391,7 @@ mod tests {
         let silence = message(
             Causes {
                 hold: Hold::BaseSilence,
-                ..no_cause
+                ..NO_CAUSE
             },
             None,
         );
@@ -1294,7 +1399,7 @@ mod tests {
         let mode = message(
             Causes {
                 hold: Hold::BaseMode,
-                ..no_cause
+                ..NO_CAUSE
             },
             None,
         );
@@ -1302,7 +1407,7 @@ mod tests {
             mode.contains("damped") && mode.contains("emergency stop"),
             "{mode}"
         );
-        let map = message(no_cause, Some(MAP_FRAME));
+        let map = message(NO_CAUSE, Some(MAP_FRAME));
         for part in [
             "no map is loaded",
             "room_map link vacant",
@@ -1314,7 +1419,7 @@ mod tests {
         let sensor = message(
             Causes {
                 silent_sensor: true,
-                ..no_cause
+                ..NO_CAUSE
             },
             None,
         );
@@ -1324,7 +1429,7 @@ mod tests {
                 silent_link: true,
                 silent_sensor: true,
                 hold: Hold::BaseSilence,
-                ..no_cause
+                ..NO_CAUSE
             },
             None,
         );
@@ -1388,7 +1493,7 @@ mod tests {
         let cell_size_m = PositiveFinite::parse(0.05).unwrap();
         let state = MapState {
             map: c.loaded.then(|| LoadedMap {
-                name: "lab".to_string(),
+                load: lab(),
                 cell_size_m,
                 extent: c.extent.then_some(extent),
             }),
@@ -1428,8 +1533,9 @@ mod tests {
             }
             (None, Ok(map)) => assert_eq!(
                 map,
-                AdmittedMap {
-                    name: "lab".to_string(),
+                MapRun {
+                    admitted_after: 0,
+                    load: lab(),
                     extent,
                     cell_size_m,
                 }
@@ -1445,7 +1551,7 @@ mod tests {
     fn a_later_pose_outside_the_loaded_map_is_rejected_naming_its_place() {
         let state = MapState {
             map: Some(LoadedMap {
-                name: "lab".to_string(),
+                load: lab(),
                 cell_size_m: PositiveFinite::parse(0.05).unwrap(),
                 extent: Some(MapExtent::parse([-1.0, 2.0, -3.0, 0.5]).unwrap()),
             }),
@@ -1472,7 +1578,7 @@ mod tests {
     #[test]
     fn a_refusal_to_send_poses_in_another_frame_names_the_target_or_the_poses() {
         let no_extent = LoadedMap {
-            name: "lab".to_string(),
+            load: lab(),
             cell_size_m: PositiveFinite::parse(0.05).unwrap(),
             extent: None,
         };
@@ -1590,11 +1696,9 @@ mod tests {
     // finite is rejected.
     #[test]
     fn a_straight_drive_ends_inside_the_grid_and_takes_its_timeout() {
-        let base = PlanarPose::new(1.0, 2.0, 0.5).unwrap();
-        let grid = config().grid;
-        let center = [base.x(), base.y()];
-        assert!(grid.square_holds(center, Direction::Backward.end_of(base, 2.0)));
-        assert!(!grid.square_holds(center, Direction::Forward.end_of(base, 3.0)));
+        let half = config().grid.half_side_m();
+        assert!(check_drive_end(0.5, 2.0, half).is_ok());
+        assert!(check_drive_end(0.5, 3.0, half).is_err());
         assert_eq!(timeout(None), Ok(None));
         assert_eq!(timeout(Some(1.5)), Ok(Some(1_500_000_000)));
         for refused in [0.0, -1.0, f64::NAN, f64::INFINITY] {
@@ -1658,6 +1762,18 @@ mod tests {
         parts_outside: false,
         hold: Hold::None,
     };
+
+    #[test]
+    fn a_request_refuses_a_read_from_before_the_odometry_restart() {
+        let admission = admission(NO_CAUSE);
+        let restarted = state(1, 10, 0.0, FollowState::Following);
+        lock_ignoring_poison(&admission.shared.link).take(restarted, NOW_NS);
+        let refusal = runtime()
+            .block_on(async { admission.base_read(Sent::Request) })
+            .expect_err("the read describes the base before the restart");
+        assert_eq!(refusal.kind, FailureKind::ResourceUnavailable);
+        assert!(refusal.message.contains("send the request again"));
+    }
 
     const LEVEL: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 

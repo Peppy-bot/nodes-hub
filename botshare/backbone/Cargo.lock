@@ -324,6 +324,7 @@ version = "0.1.0"
 dependencies = [
  "control_core",
  "frame_tree",
+ "getrandom 0.4.3",
  "hegeltest",
  "peppygen",
  "peppylib",

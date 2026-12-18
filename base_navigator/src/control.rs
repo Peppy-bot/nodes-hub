@@ -19,7 +19,7 @@
 //! following, fleet_hold, robot_stop and follower_goal cancelling it with the
 //! result where drive_states first reported it, base_mode `attempt_failed`,
 //! base_silence `resource_unavailable`; the odometry starting over,
-//! `resource_unavailable`; more than 0.5 s with no drive_states,
+//! `resource_unavailable`; an expired drive_states,
 //! `resource_unavailable`; a silent sensor, `resource_unavailable`;
 //! parts_within_footprint false, `attempt_failed`; the passing of the goal's
 //! timeout_s, `timeout`; a goal in map that room_map's loaded map does not
@@ -61,7 +61,6 @@ use control_core::planar_pose::PlanarPose;
 use control_core::release_burst::ReleaseBurst;
 use control_core::robot_tree;
 use control_core::sync::lock_ignoring_poison;
-use control_core::time::seconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::quaternion_of_yaw;
 use navigation_core::filters::keepout::KeepoutParams;
@@ -76,7 +75,7 @@ use peppylib::TopicPublisher;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
-use crate::admission::{Admitted, Shared};
+use crate::admission::{Admitted, Shared, check_odometry};
 use crate::base::Base;
 use crate::clock;
 use crate::config::ZoneSettings;
@@ -90,7 +89,7 @@ use crate::failure::{
 use crate::follow::{MAP_FRAME, ODOMETRY_FRAME};
 use crate::following::PathFollow;
 use crate::grid::{GridSlot, Rolling, not_on_the_maps_grid, waits_for_describe_base};
-use crate::link::{DriveState, Received, Reports};
+use crate::link::{DriveState, DriveWatch, Received, Reports};
 use crate::lockstep::{Report, Reporter};
 use crate::moves::{Move, MoveFeedback, MoveInputs, MoveStep};
 use crate::planning::{MapLayers, PlanGrid, PlanSource, Planning, Sent};
@@ -249,7 +248,7 @@ enum Cause {
     Hold,
     /// drive_states reports a new odometry_start_timestamp.
     OdometryStartedOver,
-    /// More than 0.5 s passed with no drive_states.
+    /// The drive_states measurement or arrival is over 0.5 s old.
     DriveStatesLost,
     /// No reading of a sensor the grid reads went into the grid within the
     /// source timeout.
@@ -345,28 +344,15 @@ fn shared_endings(
 ) -> Vec<Ending<FailureKind>> {
     let state = at.state;
     let ending = |cause, finish| Ending { cause, finish };
-    let limb = reports.limb_outside.unwrap_or(*at).state;
     [
         hold_ending(&reports.hold.unwrap_or(*at)),
-        (state.odometry_start != odometry_start).then(|| {
-            ending(
-                Cause::OdometryStartedOver,
-                failed(
-                    FailureKind::ResourceUnavailable,
-                    "the base's odometry started over: send the goal again",
-                ),
-            )
-        }),
-        at.silent_at(now_ns).then(|| {
+        check_odometry(at, odometry_start, Sent::Goal)
+            .err()
+            .map(|failure| ending(Cause::OdometryStartedOver, Finish::Failed(failure))),
+        at.stale_reason(now_ns).map(|reason| {
             ending(
                 Cause::DriveStatesLost,
-                failed(
-                    FailureKind::ResourceUnavailable,
-                    format!(
-                        "the base sent no drive_states for {} s",
-                        seconds(now_ns - at.arrived_ns)
-                    ),
-                ),
+                failed(FailureKind::ResourceUnavailable, reason),
             )
         }),
         silent.map(|waits| {
@@ -381,7 +367,7 @@ fn shared_endings(
                 ),
             )
         }),
-        (!limb.parts_within_footprint).then(|| {
+        (reports.limb_outside || !state.parts_within_footprint).then(|| {
             ending(
                 Cause::LimbOutsideFootprint,
                 failed(
@@ -408,7 +394,7 @@ fn shared_endings(
 /// `attempt_failed` and base_silence with `resource_unavailable`.
 fn hold_ending(at: &Received) -> Option<Ending<FailureKind>> {
     let state = at.state;
-    let first_report = Located::of(&at.left_following.unwrap_or(state));
+    let first_report = Located::of(&state);
     let reported = format!(
         "drive_states reports follow_state {}",
         state.follow.as_str()
@@ -493,25 +479,15 @@ where
 #[derive(Default)]
 struct SetpointStream {
     newest_setpoint_ns: Option<i64>,
-    burst: Option<ReleaseBurst<i64>>,
+    burst: Option<(ReleaseBurst<i64>, DriveWatch)>,
 }
 
 impl SetpointStream {
-    /// Whether a release burst may stream at `now_ns`, the newest
-    /// drive_states reporting `follow`: while at most 0.5 s have passed since
-    /// the newest setpoint and the base follows.
-    fn bursts_at(&self, now_ns: i64, follow: Option<FollowState>) -> bool {
-        LEADER_STREAM.streams(self.newest_setpoint_ns, now_ns)
-            && follow == Some(FollowState::Following)
-    }
-
-    /// A goal ended at `now_ns`, the newest drive_states reporting `follow`:
-    /// the burst starts from this ending, a burst that runs included, while a
-    /// burst may stream.
-    fn goal_ended(&mut self, now_ns: i64, follow: Option<FollowState>) {
-        self.burst = self
-            .bursts_at(now_ns, follow)
-            .then(|| ReleaseBurst::starting_at(now_ns));
+    /// A new ending starts or restarts the burst if the stream is live and
+    /// the base follows. Its first hold ends the burst even across a clear.
+    fn goal_ended(&mut self, now_ns: i64, watch: DriveWatch) {
+        self.burst = (LEADER_STREAM.streams(self.newest_setpoint_ns, now_ns) && !watch.held())
+            .then(|| (ReleaseBurst::starting_at(now_ns), watch));
     }
 
     /// Whether a release burst runs.
@@ -519,22 +495,14 @@ impl SetpointStream {
         self.burst.is_some()
     }
 
-    /// The setpoint the step at `now_ns` streams, the newest drive_states
-    /// reporting `follow`: the goal's `command`, which ends a burst, or else
-    /// the burst's zero while it may stream; none otherwise. A burst that may
-    /// not stream ends.
-    fn setpoint(
-        &mut self,
-        command: Option<PlanarTwist>,
-        now_ns: i64,
-        follow: Option<FollowState>,
-    ) -> Option<PlanarTwist> {
+    /// The first setpoint of the next goal ends the release burst.
+    fn setpoint(&mut self, command: Option<PlanarTwist>, now_ns: i64) -> Option<PlanarTwist> {
         let setpoint = match command {
             Some(command) => {
                 self.burst = None;
                 Some(command)
             }
-            None => self.burst_setpoint(now_ns, follow),
+            None => self.burst_setpoint(now_ns),
         };
         if setpoint.is_some() {
             self.newest_setpoint_ns = Some(now_ns);
@@ -543,12 +511,12 @@ impl SetpointStream {
     }
 
     /// The burst's zero at `now_ns` while the burst may stream.
-    fn burst_setpoint(&mut self, now_ns: i64, follow: Option<FollowState>) -> Option<PlanarTwist> {
-        let burst = self
-            .burst
-            .take()
-            .filter(|_| self.bursts_at(now_ns, follow))?;
-        self.burst = burst.after_send(now_ns);
+    fn burst_setpoint(&mut self, now_ns: i64) -> Option<PlanarTwist> {
+        let (burst, watch) = self.burst.take()?;
+        if watch.held() || !LEADER_STREAM.streams(self.newest_setpoint_ns, now_ns) {
+            return None;
+        }
+        self.burst = burst.after_send(now_ns).map(|next| (next, watch));
         Some(PlanarTwist::ZERO)
     }
 }
@@ -612,12 +580,12 @@ enum Motion {
 /// runs on, when it was accepted on the wall clock, and the frame its
 /// feedback and results give the robot frame's pose in.
 struct RunningGoal {
+    clearance: crate::admission::Clearance,
+    motion_start: u64,
     motion: Motion,
     base: Arc<Base>,
     odometry_start: SystemTime,
-    /// The number of the newest drive_states the goal read: the one it was
-    /// accepted at, then the newest at each of its steps.
-    read_through: u64,
+    watch: DriveWatch,
     accepted: Instant,
     results_in: ResultFrame,
 }
@@ -800,7 +768,17 @@ impl RouteContext {
     }
 }
 
+const MOTION_CHANGED: &str = "drive_states reports a changed motion_epoch";
+
 impl RunningGoal {
+    async fn cancel_for_fleet(self, at: &DriveState) {
+        let reason = self
+            .cancel_reason()
+            .unwrap_or_else(|| "fleet_hold interrupted navigation".into());
+        self.finish(Finish::Cancelled(reason, Located::of(at)))
+            .await;
+    }
+
     fn cancel_reason(&self) -> Option<String> {
         match &self.motion {
             Motion::Route { ctx, .. } => ctx.cancel_reason(),
@@ -839,10 +817,10 @@ enum GoalStep {
 }
 
 /// The grid a goal steps on: its occupancy, and whether every sensor's
-/// reading went in since its newest clearing.
+/// reading went in since its latest refresh.
 struct StepGrid {
     occupancy: Arc<CostGrid>,
-    read_since_clearing: bool,
+    read_since_refresh: bool,
 }
 
 /// Where the frame a navigation runs in stands at a step: odom, or map, where
@@ -869,13 +847,12 @@ pub(crate) fn placement<'r>(
     let Some(run) = run else {
         return Ok(RunPlacement::Odometry);
     };
-    let source_timeout_ns = shared.config.stop.source_timeout_ns();
     shared
         .room
         .as_ref()
         .expect("a goal in map is admitted only while room_map is bound")
         .map
-        .place(run, odometry_start, now_ns, source_timeout_ns)
+        .place(run, odometry_start, now_ns)
         .map(|placed| RunPlacement::Map { run, placed })
         .map_err(|why| NavigationFailure::new(NavigationKind::NotLocalized, why))
 }
@@ -1059,15 +1036,6 @@ impl Navigator {
         let newest = lock_ignoring_poison(&self.shared.link)
             .newest()
             .expect("a goal is admitted once drive_states arrived");
-        let follow = Some(newest.state.follow);
-        if let Some(running) = self.goal.take() {
-            let finish = match running.cancel_reason() {
-                Some(reason) => Finish::Cancelled(reason, Located::of(&newest.state)),
-                None => replaced(&admitted.at),
-            };
-            running.finish(finish).await;
-            self.goal_ended(now_ns, follow);
-        }
         let state = admitted.at.state;
         let start = state.pose;
         let (motion, results_in) = match goal {
@@ -1137,32 +1105,60 @@ impl Navigator {
             }
         };
         let running = RunningGoal {
+            clearance: admitted.clearance,
+            motion_start: admitted.at.motion_start,
             motion,
             base: admitted.base,
             odometry_start: state.odometry_start,
-            read_through: admitted.at.seq,
-            accepted: Instant::now(),
+            watch: admitted.watch,
+            accepted: admitted.accepted,
             results_in,
         };
+        // Handlers for different actions can hand off their accepted goals
+        // out of order. A stale goal must leave a fresh goal alone.
+        if Some(running.clearance) != *self.shared.fleet.borrow() {
+            running.cancel_for_fleet(&newest.state).await;
+            return;
+        }
+        if running.watch.held()
+            || running.motion_start != newest.motion_start
+            || !self.shared.sensors.cameras_live_since(running.accepted)
+        {
+            let endings = self.shared_endings(&running, &newest, now_ns);
+            let ending = first_ending(endings)
+                .expect("a hold, changed epoch or camera interruption ends a goal");
+            running.finish(ending.finish).await;
+            return;
+        }
+        if let Some(running) = self.goal.take() {
+            let finish = match running.cancel_reason() {
+                Some(reason) => Finish::Cancelled(reason, Located::of(&newest.state)),
+                None => replaced(&admitted.at),
+            };
+            running.finish(finish).await;
+            self.goal_ended(now_ns);
+        }
         let centered = lock_ignoring_poison(&self.shared.grid).roll_from([start.x(), start.y()]);
         if let Err(e) = centered {
             let why = format!("the grid cannot be centered on the base: {e}");
             running
                 .finish(failed(FailureKind::AttemptFailed, why))
                 .await;
-            return self.goal_ended(now_ns, follow);
+            self.goal_ended(now_ns);
+            return;
         }
         self.goal = Some(running);
     }
 
-    /// A goal ended at `now_ns`, the newest drive_states reporting `follow`:
-    /// its plan is forgotten, the release burst follows as
-    /// [`SetpointStream::goal_ended`] says, and the grid rolls on while the
-    /// burst streams.
-    fn goal_ended(&mut self, now_ns: i64, follow: Option<FollowState>) {
+    /// End the goal and start the release burst on the current drive report.
+    fn goal_ended(&mut self, now_ns: i64) -> Received {
         self.planning.forget();
-        self.stream.goal_ended(now_ns, follow);
+        let (at, watch) = lock_ignoring_poison(&self.shared.link)
+            .watch()
+            .expect("a goal has a drive_states");
+        self.stream.goal_ended(now_ns, watch);
         self.stop_rolling_once_idle();
+        at
     }
 
     /// The grid rolls with the base while a goal runs or the release burst
@@ -1182,9 +1178,24 @@ impl Navigator {
         }
     }
 
+    /// A clear can follow a halt before the next step or drive_states.
+    /// A goal may only run within the clearance that admitted it.
+    async fn fleet_changed(&mut self) {
+        let clearance = *self.shared.fleet.borrow_and_update();
+        let Some(goal) = self.goal.take_if(|goal| Some(goal.clearance) != clearance) else {
+            return;
+        };
+        let newest = lock_ignoring_poison(&self.shared.link)
+            .newest()
+            .expect("a goal has a drive_states");
+        let now_ns = clock::now_ns(&self.shared.clock);
+        goal.cancel_for_fleet(&newest.state).await;
+        self.goal_ended(now_ns);
+    }
+
     /// Run the latest step due on the node's clock, if it has not run: the
-    /// setpoint it streams, if any, and the step's time.
-    pub async fn advance(&mut self) -> Option<(PlanarTwist, i64)> {
+    /// setpoint it streams, if any, the step time and its motion epoch.
+    pub async fn advance(&mut self) -> Option<(PlanarTwist, i64, u64)> {
         let now_ns = clock::now_ns(&self.shared.clock);
         let period = self.shared.config.step_ns;
         let due = now_ns.div_euclid(period) * period;
@@ -1194,46 +1205,82 @@ impl Navigator {
             }
             if due < last_ns {
                 warn!("the node's clock went back to {now_ns} ns: the steps start over from it");
+                if let Some((burst, _)) = &mut self.stream.burst {
+                    *burst = ReleaseBurst::starting_at(due);
+                }
             }
         }
         self.last_step_ns = Some(due);
         let setpoint = self.step(due).await;
+        // A feedback publish in this step can cross a halt and clear.
+        let setpoint = if self.shared.fleet.borrow().has_changed() {
+            self.fleet_changed().await;
+            None
+        } else {
+            setpoint
+        };
         self.reporter.report(|| Report::Step {
             at_ns: due,
             streams: setpoint.is_some(),
         });
-        setpoint.map(|setpoint| (setpoint, due))
+        setpoint.map(|(setpoint, epoch)| (setpoint, due, epoch))
     }
 
     /// One step at `now_ns`: the goal in flight steps or ends, and the step
     /// gives its setpoint, the goal's or the release burst's, if any.
-    async fn step(&mut self, now_ns: i64) -> Option<PlanarTwist> {
-        let newest = lock_ignoring_poison(&self.shared.link).newest();
-        let follow = newest.map(|newest| newest.state.follow);
+    async fn step(&mut self, now_ns: i64) -> Option<(PlanarTwist, u64)> {
+        let mut newest = lock_ignoring_poison(&self.shared.link).newest();
         let command = match self.goal.take() {
             Some(goal) => {
-                let newest = newest.expect("a goal is admitted once drive_states arrived");
-                match self.goal_step(goal, &newest, now_ns).await {
+                let at = newest.expect("a goal is admitted once drive_states arrived");
+                match self.goal_step(goal, &at, now_ns).await {
                     GoalStep::Runs(goal, command) => {
                         self.goal = Some(*goal);
                         command
                     }
                     GoalStep::Ended => {
-                        self.goal_ended(now_ns, follow);
+                        newest = Some(self.goal_ended(now_ns));
                         None
                     }
                 }
             }
             None => None,
         };
-        let setpoint = self.stream.setpoint(command, now_ns, follow);
+        let setpoint = self.stream.setpoint(command, now_ns);
         self.stop_rolling_once_idle();
-        setpoint
+        Some((setpoint?, newest?.state.motion_epoch))
+    }
+
+    fn shared_endings(
+        &self,
+        goal: &RunningGoal,
+        at: &Received,
+        now_ns: i64,
+    ) -> Vec<Ending<FailureKind>> {
+        let reports = lock_ignoring_poison(&self.shared.link).reports_since(&goal.watch);
+        let mut endings = shared_endings(
+            at,
+            &reports,
+            now_ns,
+            goal.odometry_start,
+            goal.cancel_reason(),
+            self.silent_sensors(now_ns, goal.accepted),
+        );
+        if goal.motion_start != at.motion_start && endings.is_empty() {
+            endings.push(Ending {
+                cause: Cause::Hold,
+                finish: Finish::Cancelled(MOTION_CHANGED.into(), Located::of(&at.state)),
+            });
+        }
+        endings
     }
 
     /// What a goal waits for of the sensors silent at `now_ns`, each by
     /// name in the sensors' order; none while every sensor reads.
-    fn silent_sensors(&self, now_ns: i64) -> Option<String> {
+    fn silent_sensors(&self, now_ns: i64, accepted: Instant) -> Option<String> {
+        if !self.shared.sensors.cameras_live_since(accepted) {
+            return Some(crate::streams::WAITING.into());
+        }
         let sensors = &self.shared.sensors;
         let silent =
             lock_ignoring_poison(&self.shared.grid).silent_sensors(now_ns, sensors.count().get());
@@ -1292,16 +1339,23 @@ impl Navigator {
         })?;
         Ok(StepGrid {
             occupancy,
-            read_since_clearing: grid.read_since_clearing(),
+            read_since_refresh: grid.read_since_refresh(),
         })
     }
 
-    /// `command` as the stop passes it at `now_ns`, the base at `pose` in
+    /// `command` as the stop passes it at `now_ns`, the base at `state` in
     /// odom: zero velocity when the stop cannot read the grid.
-    fn stopped(&self, command: PlanarTwist, pose: PlanarPose, now_ns: i64) -> PlanarTwist {
+    fn stopped(
+        &self,
+        base: &Base,
+        command: PlanarTwist,
+        state: &DriveState,
+        now_ns: i64,
+    ) -> PlanarTwist {
+        let command = base.fit_velocity(command, state.velocity);
         let slowed = lock_ignoring_poison(&self.shared.grid)
             .grid_mut()
-            .map(|grid| grid.slowed(command, pose, now_ns));
+            .map(|grid| grid.slowed(command, state.pose, now_ns));
         match slowed {
             Some(Ok(decision)) => decision.velocity(),
             Some(Err(e)) => {
@@ -1319,22 +1373,16 @@ impl Navigator {
     async fn goal_step(&mut self, goal: RunningGoal, at: &Received, now_ns: i64) -> GoalStep {
         let state = at.state;
         let located = Located::of(&state);
-        let reports = lock_ignoring_poison(&self.shared.link).reports_after(goal.read_through);
-        let shared = shared_endings(
-            at,
-            &reports,
-            now_ns,
-            goal.odometry_start,
-            goal.cancel_reason(),
-            self.silent_sensors(now_ns),
-        );
+        let shared = self.shared_endings(&goal, at, now_ns);
         let RunningGoal {
+            watch,
+            clearance,
+            motion_start,
             motion,
             base,
             odometry_start,
             accepted,
             results_in,
-            ..
         } = goal;
         let footprint = base.padded_footprint.clone();
         let action_time = accepted.elapsed().as_secs_f64();
@@ -1376,7 +1424,7 @@ impl Navigator {
                             velocity: state.velocity,
                             grid: &floor,
                             footprint: &footprint,
-                            read_since_clearing: grid.read_since_clearing,
+                            read_since_refresh: grid.read_since_refresh,
                             plan,
                             zones: step_zones,
                         });
@@ -1395,8 +1443,8 @@ impl Navigator {
                 if let (Some(zones), Some(path)) = (zones, &step.new_path) {
                     zones.take_path(path.poses().to_vec());
                 }
-                if step.clear_grid {
-                    lock_ignoring_poison(&self.shared.grid).clear();
+                if step.refresh_grid {
+                    lock_ignoring_poison(&self.shared.grid).refresh();
                 }
                 if let Some(request) = step.plan {
                     let source = StepSource {
@@ -1422,7 +1470,7 @@ impl Navigator {
                 }
                 let setpoint = step
                     .command
-                    .map(|command| self.stopped(command, state.pose, now_ns));
+                    .map(|command| self.stopped(&base, command, &state, now_ns));
                 let motion = Motion::Route { route, frame, ctx };
                 (motion, setpoint, results_in)
             }
@@ -1431,6 +1479,7 @@ impl Navigator {
                     motion.step(&MoveInputs {
                         now_ns,
                         pose: state.pose,
+                        velocity: state.velocity,
                         grid: &grid.occupancy,
                         footprint: &footprint,
                     })
@@ -1448,19 +1497,57 @@ impl Navigator {
                 }
                 let setpoint = step
                     .command
-                    .map(|command| self.stopped(command, state.pose, now_ns));
+                    .map(|command| self.stopped(&base, command, &state, now_ns));
                 (Motion::Move { motion, ctx }, setpoint, results_in)
             }
         };
         let goal = RunningGoal {
+            clearance,
+            motion_start,
             motion,
             base,
             odometry_start,
-            read_through: at.seq,
+            watch,
             accepted,
             results_in,
         };
-        GoalStep::Runs(Box::new(goal), setpoint)
+        // Drive, camera and map updates can interrupt feedback.
+        // A pending fleet change takes precedence in advance.
+        self.reporter.after_feedback().await;
+        let updated = lock_ignoring_poison(&self.shared.link).newest_if_received_since(at.seq);
+        if (updated.is_some() || !self.shared.sensors.cameras_live_since(goal.accepted))
+            && !self.shared.fleet.borrow().has_changed()
+            && let Some(ending) =
+                first_ending(self.shared_endings(&goal, updated.as_ref().unwrap_or(at), now_ns))
+        {
+            goal.finish(ending.finish).await;
+            return GoalStep::Ended;
+        }
+        match goal.motion {
+            Motion::Route {
+                route,
+                frame: RouteFrame::Map { ref run, .. },
+                ctx,
+            } if !self.shared.fleet.borrow().has_changed()
+                && let Err(lost) = placement(
+                    &self.shared,
+                    Some(run),
+                    goal.odometry_start,
+                    clock::now_ns(&self.shared.clock),
+                ) =>
+            {
+                log_end(ctx.end(Finish::Failed(lost), route.driven_m(), action_time)).await;
+                GoalStep::Ended
+            }
+            _ if (state.velocity.linear_x() > 0.
+                || setpoint.is_some_and(|v| v.linear_x() > 0.))
+                && let Err(blocked) = self.shared.forward_view() =>
+            {
+                goal.finish(Finish::Failed(blocked)).await;
+                GoalStep::Ended
+            }
+            _ => GoalStep::Runs(Box::new(goal), setpoint),
+        }
     }
 }
 
@@ -1468,12 +1555,18 @@ impl Navigator {
 /// stamped with `now_ns`, the time of its step on the node's clock, which is
 /// the clock of transforms: a velocity in the robot frame stands in it at any
 /// time, as drive_link states.
-async fn publish(setpoints: &TopicPublisher, velocity: PlanarTwist, now_ns: i64) {
+async fn publish(
+    setpoints: &TopicPublisher,
+    velocity: PlanarTwist,
+    now_ns: i64,
+    motion_epoch: u64,
+) {
     let message = drive_setpoints::build_message(
         None,
         Some(wire_from_ns(now_ns)),
         [velocity.linear_x(), velocity.linear_y(), 0.0],
         [0.0, 0.0, velocity.angular_z()],
+        motion_epoch,
     );
     let sent = match message {
         Ok(message) => setpoints.publish(message).await,
@@ -1501,14 +1594,21 @@ pub async fn run(
         tokio::select! {
             biased;
             () = &mut cancelled => return,
+            changed = navigator.shared.fleet.changed() => {
+                if changed.is_err() { return; }
+                navigator.fleet_changed().await;
+            }
             event = events.recv() => match event {
                 Some(event) => navigator.handle(event).await,
                 None => return,
             },
-            () = clock.until(due_ns) => {}
+            () = clock::until_step(&clock, now_ns.unsigned_abs(), due_ns) => {}
         }
-        if let Some((velocity, at_ns)) = navigator.advance().await {
-            publish(&setpoints, velocity, at_ns).await;
+        if navigator.shared.fleet.has_changed().unwrap_or(true) {
+            navigator.fleet_changed().await;
+        }
+        if let Some((velocity, at_ns, epoch)) = navigator.advance().await {
+            publish(&setpoints, velocity, at_ns, epoch).await;
         }
     }
 }
@@ -1548,12 +1648,13 @@ mod tests {
     /// The newest drive_states, arrived at NOW_NS: after one at 8 s that
     /// reported following with the robot frame at x 1.0, one at 9 s at x 2.0
     /// and one at 10 s at x 3.0 report `follow`.
-    fn received(follow: FollowState) -> Received {
+    fn received(follow: FollowState) -> (Received, Reports) {
         let mut link = Link::default();
         link.take(state(5, 8, 1.0, FollowState::Following), NOW_NS - 200);
+        let (_, watch) = link.watch().unwrap();
         link.take(state(5, 9, 2.0, follow), NOW_NS - 100);
         link.take(state(5, 10, 3.0, follow), NOW_NS);
-        link.newest().expect("a state")
+        (link.newest().expect("a state"), link.reports_since(&watch))
     }
 
     /// The odometry start of [`received`]'s drive_states.
@@ -1576,14 +1677,8 @@ mod tests {
     #[test]
     fn each_follow_state_ends_the_goal_by_its_own_rule() {
         let ending = |follow, cancel| {
-            first_ending(shared_endings(
-                &received(follow),
-                &Reports::default(),
-                NOW_NS,
-                start(),
-                cancel,
-                None,
-            ))
+            let (at, reports) = received(follow);
+            first_ending(shared_endings(&at, &reports, NOW_NS, start(), cancel, None))
         };
         let failure_of = |follow| ending(follow, None).and_then(|ending| kind(&ending.finish));
         assert_eq!(
@@ -1643,7 +1738,7 @@ mod tests {
     fn a_report_a_later_drive_states_replaced_ends_the_goal() {
         let mut link = Link::default();
         link.take(state(5, 8, 1.0, FollowState::Following), NOW_NS);
-        let admitted = link.newest().expect("a state").seq;
+        let (_, admitted) = link.watch().unwrap();
         link.take(state(5, 9, 2.0, FollowState::RobotStop), NOW_NS);
         let limb_outside = DriveState {
             parts_within_footprint: false,
@@ -1659,7 +1754,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(endings(&Reports::default()), Vec::new());
-        let reports = link.reports_after(admitted);
+        let reports = link.reports_since(&admitted);
         assert_eq!(
             endings(&reports),
             vec![Cause::Hold, Cause::LimbOutsideFootprint]
@@ -1745,7 +1840,7 @@ mod tests {
 
     // One step that gives a goal several endings ends it by the first of
     // the caller's cancel, a follow_state other than following, a new
-    // odometry_start_timestamp, more than 0.5 s with no drive_states, a
+    // odometry_start_timestamp, an expired drive_states, a
     // silent sensor, parts_within_footprint false, the passing of its
     // timeout_s, a map-frame navigation's not_localized, its completion and
     // another failure; a goal with no ending runs on.
@@ -1772,7 +1867,7 @@ mod tests {
             unplaced: draw(),
             own: [Own::RunsOn, Own::Fails, Own::TimesOut, Own::Reaches][own],
         };
-        let mut at = received(met.follow);
+        let (mut at, reports) = received(met.follow);
         at.state.parts_within_footprint = !met.limb_outside;
         let odometry_start = if met.odometry_over {
             state(4, 0, 0.0, FollowState::Following).odometry_start
@@ -1797,14 +1892,7 @@ mod tests {
             Own::TimesOut => Some(Ended::TimedOut("timeout_s passed".to_string())),
             Own::Reaches => Some(Ended::Completed),
         };
-        let shared = shared_endings(
-            &at,
-            &Reports::default(),
-            now_ns,
-            odometry_start,
-            cancel,
-            silent,
-        );
+        let shared = shared_endings(&at, &reports, now_ns, odometry_start, cancel, silent);
         let taken = if met.unplaced {
             let not_localized = NavigationFailure::new(NavigationKind::NotLocalized, "unplaced");
             let ending = unplaced(shared, not_localized);
@@ -1823,7 +1911,7 @@ mod tests {
     // its own kinds; a goal with no ending runs on by its own step.
     #[test]
     fn a_goal_with_no_grid_fails_after_the_shared_endings() {
-        let at = received(FollowState::Following);
+        let (at, _) = received(FollowState::Following);
         let located = Located::of(&at.state);
         let no_grid = Failure::new(FailureKind::ResourceUnavailable, "no grid");
         let alone = decide::<(), FailureKind>(Vec::new(), Err(no_grid.clone()), |_| None, located);
@@ -1861,7 +1949,8 @@ mod tests {
     // was accepted.
     #[test]
     fn a_replaced_goal_ends_at_the_newest_drive_states_of_the_acceptance() {
-        let Finish::Cancelled(reason, located) = replaced(&received(FollowState::Following)) else {
+        let Finish::Cancelled(reason, located) = replaced(&received(FollowState::Following).0)
+        else {
             panic!("a replaced goal ends cancelled");
         };
         assert_eq!(
@@ -1870,23 +1959,31 @@ mod tests {
         );
     }
 
+    fn following_link() -> Link {
+        let mut link = Link::default();
+        link.take(state(5, 10, 0.0, FollowState::Following), 0);
+        link
+    }
+
+    fn following_watch() -> DriveWatch {
+        following_link().watch().unwrap().1
+    }
+
     /// A stream whose goal streamed its newest setpoint at 0.
     fn streaming() -> SetpointStream {
         let mut stream = SetpointStream::default();
         let ahead = PlanarTwist::new(0.3, 0.0, 0.0).expect("a finite twist");
-        let streamed = stream.setpoint(Some(ahead), 0, Some(FollowState::Following));
+        let streamed = stream.setpoint(Some(ahead), 0);
         assert_eq!(streamed, Some(ahead));
         stream
     }
 
-    /// The steps, one each STEP_NS from `from_ns`, at which `stream` streams
-    /// the burst's zero with no goal streaming, the newest drive_states
-    /// reporting `follow`, until it streams nothing.
-    fn burst(stream: &mut SetpointStream, from_ns: i64, follow: FollowState) -> Vec<i64> {
+    /// The steps at which `stream` sends the burst's zeros with no new goal.
+    fn burst(stream: &mut SetpointStream, from_ns: i64) -> Vec<i64> {
         (0..100)
             .map(|k| from_ns + k * STEP_NS)
             .map_while(|now_ns| {
-                let zero = stream.setpoint(None, now_ns, Some(follow))?;
+                let zero = stream.setpoint(None, now_ns)?;
                 assert_eq!(zero, PlanarTwist::ZERO);
                 Some(now_ns)
             })
@@ -1909,19 +2006,16 @@ mod tests {
     #[test]
     fn a_goals_end_brings_the_release_burst() {
         let mut ended = streaming();
-        ended.goal_ended(STEP_NS, Some(FollowState::Following));
+        ended.goal_ended(STEP_NS, following_watch());
         assert_eq!(
-            burst(&mut ended, STEP_NS, FollowState::Following),
+            burst(&mut ended, STEP_NS),
             steps(STEP_NS, STEP_NS + BURST_NS)
         );
         let mut slow = streaming();
-        slow.goal_ended(0, Some(FollowState::Following));
+        slow.goal_ended(0, following_watch());
         let slow_steps: Vec<bool> = [0, 300_000_000, 600_000_000, 900_000_000]
             .into_iter()
-            .map(|now_ns| {
-                slow.setpoint(None, now_ns, Some(FollowState::Following))
-                    .is_some()
-            })
+            .map(|now_ns| slow.setpoint(None, now_ns).is_some())
             .collect();
         assert_eq!(slow_steps, [true, true, true, false], "three past 0.25 s");
     }
@@ -1933,38 +2027,31 @@ mod tests {
     #[test]
     fn the_burst_streams_only_while_the_stream_lives_and_the_base_follows() {
         let mut late = streaming();
-        late.goal_ended(WINDOW_NS + 1, Some(FollowState::Following));
-        assert_eq!(
-            burst(&mut late, WINDOW_NS + 1, FollowState::Following),
-            NO_STEPS
-        );
+        late.goal_ended(WINDOW_NS + 1, following_watch());
+        assert_eq!(burst(&mut late, WINDOW_NS + 1), NO_STEPS);
         let mut held = streaming();
-        held.goal_ended(STEP_NS, Some(FollowState::RobotStop));
-        assert_eq!(burst(&mut held, STEP_NS, FollowState::Following), NO_STEPS);
+        let mut link = following_link();
+        let (_, watch) = link.watch().unwrap();
+        link.take(state(5, 11, 0.0, FollowState::RobotStop), STEP_NS);
+        held.goal_ended(STEP_NS, watch);
+        assert_eq!(burst(&mut held, STEP_NS), NO_STEPS);
         let mut interrupted = streaming();
-        interrupted.goal_ended(STEP_NS, Some(FollowState::Following));
+        let mut link = following_link();
+        interrupted.goal_ended(STEP_NS, link.watch().unwrap().1);
+        assert_eq!(interrupted.setpoint(None, STEP_NS), Some(PlanarTwist::ZERO));
+        link.take(state(5, 11, 0.0, FollowState::RobotStop), 2 * STEP_NS);
+        assert_eq!(interrupted.setpoint(None, 2 * STEP_NS), None);
         assert_eq!(
-            interrupted.setpoint(None, STEP_NS, Some(FollowState::Following)),
-            Some(PlanarTwist::ZERO)
-        );
-        assert_eq!(
-            interrupted.setpoint(None, 2 * STEP_NS, Some(FollowState::RobotStop)),
-            None
-        );
-        assert_eq!(
-            burst(&mut interrupted, 3 * STEP_NS, FollowState::Following),
+            burst(&mut interrupted, 3 * STEP_NS),
             NO_STEPS,
             "a hold report ended the burst"
         );
         let mut skipped = streaming();
-        skipped.goal_ended(STEP_NS, Some(FollowState::Following));
-        assert_eq!(
-            skipped.setpoint(None, STEP_NS, Some(FollowState::Following)),
-            Some(PlanarTwist::ZERO)
-        );
+        skipped.goal_ended(STEP_NS, following_watch());
+        assert_eq!(skipped.setpoint(None, STEP_NS), Some(PlanarTwist::ZERO));
         let past_ns = STEP_NS + WINDOW_NS + 1;
         assert_eq!(
-            burst(&mut skipped, past_ns, FollowState::Following),
+            burst(&mut skipped, past_ns),
             NO_STEPS,
             "a step past 0.5 s ended the burst"
         );
@@ -1975,21 +2062,15 @@ mod tests {
     #[test]
     fn a_replaced_goals_burst_runs_until_the_new_goals_first_setpoint() {
         let mut stream = streaming();
-        stream.goal_ended(STEP_NS / 5, Some(FollowState::Following));
+        stream.goal_ended(STEP_NS / 5, following_watch());
         let planning: Vec<Option<PlanarTwist>> = [STEP_NS, 2 * STEP_NS]
             .into_iter()
-            .map(|now_ns| stream.setpoint(None, now_ns, Some(FollowState::Following)))
+            .map(|now_ns| stream.setpoint(None, now_ns))
             .collect();
         assert_eq!(planning, [Some(PlanarTwist::ZERO); 2]);
         let first = PlanarTwist::new(0.2, 0.0, 0.1).expect("a finite twist");
-        assert_eq!(
-            stream.setpoint(Some(first), 3 * STEP_NS, Some(FollowState::Following)),
-            Some(first)
-        );
-        assert_eq!(
-            burst(&mut stream, 4 * STEP_NS, FollowState::Following),
-            NO_STEPS
-        );
+        assert_eq!(stream.setpoint(Some(first), 3 * STEP_NS), Some(first));
+        assert_eq!(burst(&mut stream, 4 * STEP_NS), NO_STEPS);
     }
 
     // A goal that ends during a burst starts the burst again from that
@@ -1997,16 +2078,16 @@ mod tests {
     #[test]
     fn a_goal_that_ends_during_a_burst_starts_it_again() {
         let mut stream = streaming();
-        stream.goal_ended(STEP_NS, Some(FollowState::Following));
+        stream.goal_ended(STEP_NS, following_watch());
         let before: Vec<Option<PlanarTwist>> = steps(STEP_NS, 3 * STEP_NS)
             .into_iter()
-            .map(|now_ns| stream.setpoint(None, now_ns, Some(FollowState::Following)))
+            .map(|now_ns| stream.setpoint(None, now_ns))
             .collect();
         assert_eq!(before, [Some(PlanarTwist::ZERO); 3]);
         let later_ns = 4 * STEP_NS;
-        stream.goal_ended(later_ns, Some(FollowState::Following));
+        stream.goal_ended(later_ns, following_watch());
         assert_eq!(
-            burst(&mut stream, later_ns, FollowState::Following),
+            burst(&mut stream, later_ns),
             steps(later_ns, later_ns + BURST_NS)
         );
     }
@@ -2017,13 +2098,13 @@ mod tests {
     /// drive_states reports following.
     fn after_a_goal_streamed() -> Navigator {
         let config = Arc::new(config());
-        let mut link = Link::default();
-        link.take(state(5, 10, 0.0, FollowState::Following), 0);
+        let link = following_link();
         let mut slot = GridSlot::default();
         slot.set(grid());
         slot.roll_from([0.0, 0.0])
             .expect("the grid centers on the base");
         let shared = Shared {
+            fleet: tokio::sync::watch::channel(Some(crate::admission::Clearance(1))).1,
             config: config.clone(),
             clock: NodeClock::simulation().0,
             link: Arc::new(Mutex::new(link)),
@@ -2048,8 +2129,8 @@ mod tests {
             reporter: lockstep.reporter.clone(),
             ..after_a_goal_streamed()
         };
-        bursting.goal_ended(0, Some(FollowState::Following));
-        assert_eq!(bursting.advance().await, Some((PlanarTwist::ZERO, 0)));
+        bursting.goal_ended(0);
+        assert_eq!(bursting.advance().await, Some((PlanarTwist::ZERO, 0, 1)));
         let streamed = Report::Step {
             at_ns: 0,
             streams: true,
@@ -2086,10 +2167,10 @@ mod tests {
     #[tokio::test]
     async fn a_reading_during_the_release_burst_centers_the_grid_on_the_base() {
         let mut navigator = after_a_goal_streamed();
-        navigator.goal_ended(STEP_NS, Some(FollowState::Following));
+        navigator.goal_ended(STEP_NS);
         assert_eq!(
             navigator.step(STEP_NS).await,
-            Some(PlanarTwist::ZERO),
+            Some((PlanarTwist::ZERO, 1)),
             "the burst streams"
         );
         assert!(a_reading_centers_the_grid(&navigator));
@@ -2102,11 +2183,11 @@ mod tests {
     #[tokio::test]
     async fn a_reading_once_the_burst_ends_leaves_the_grid_where_it_stands() {
         let mut ran_out = after_a_goal_streamed();
-        ran_out.goal_ended(STEP_NS, Some(FollowState::Following));
+        ran_out.goal_ended(STEP_NS);
         for now_ns in steps(STEP_NS, STEP_NS + BURST_NS) {
             assert_eq!(
                 ran_out.step(now_ns).await,
-                Some(PlanarTwist::ZERO),
+                Some((PlanarTwist::ZERO, 1)),
                 "at {now_ns} ns"
             );
         }
@@ -2114,8 +2195,8 @@ mod tests {
         assert!(!a_reading_centers_the_grid(&ran_out), "after the burst");
 
         let mut held = after_a_goal_streamed();
-        held.goal_ended(STEP_NS, Some(FollowState::Following));
-        assert_eq!(held.step(STEP_NS).await, Some(PlanarTwist::ZERO));
+        held.goal_ended(STEP_NS);
+        assert_eq!(held.step(STEP_NS).await, Some((PlanarTwist::ZERO, 1)));
         lock_ignoring_poison(&held.shared.link)
             .take(state(5, 11, 0.0, FollowState::RobotStop), 2 * STEP_NS);
         assert_eq!(
@@ -2126,7 +2207,9 @@ mod tests {
         assert!(!a_reading_centers_the_grid(&held), "after the hold");
 
         let mut no_burst = after_a_goal_streamed();
-        no_burst.goal_ended(STEP_NS, Some(FollowState::RobotStop));
+        lock_ignoring_poison(&no_burst.shared.link)
+            .take(state(5, 11, 0.0, FollowState::RobotStop), STEP_NS);
+        no_burst.goal_ended(STEP_NS);
         assert!(
             !a_reading_centers_the_grid(&no_burst),
             "after an ending during a hold"

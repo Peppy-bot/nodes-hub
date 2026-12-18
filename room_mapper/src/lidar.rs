@@ -25,6 +25,8 @@ pub struct Arrival(pub u64);
 /// A scan of lidar_2d's scan_stream as it arrived.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrivedScan {
+    /// When the listener received the scan on the node's clock.
+    pub received_ns: u64,
     pub arrival: Arrival,
     /// The time (ns) of ray 0, on the clock of transforms.
     pub stamp_ns: i64,
@@ -56,7 +58,9 @@ pub struct MeasuredScan {
 pub enum Measurement {
     Measured(MeasuredScan),
     /// The odometry may yet enclose the scan's sweep.
-    Waiting,
+    Waiting {
+        last_ray_ns: i64,
+    },
     /// No odometry encloses the scan's sweep, and none will.
     Never,
     /// The scan's timestamp and its sweep add to a time past the range of the clock's
@@ -64,7 +68,15 @@ pub enum Measurement {
     PastTheClock,
 }
 
+fn inverted(mount: &Transform) -> bool {
+    mount.orientation().rotate([0.0, 0.0, 1.0])[2] < 0.0
+}
+
 impl ArrivedScan {
+    fn angle_rad(&self, index: usize) -> f64 {
+        f64::from(self.min_angle_rad) + index as f64 * f64::from(self.angle_increment_rad)
+    }
+
     /// The scan with each ray that ends within `footprint`, placed in base_footprint by
     /// `mount`, marked unmeasured, so the mapping and the localization read nothing of it.
     pub fn laser_scan(
@@ -72,7 +84,7 @@ impl ArrivedScan {
         mount: &Transform,
         footprint: &PaddedFootprint,
     ) -> Result<LaserScan, LaserScanError> {
-        let ranges: Vec<f32> = self
+        let mut ranges: Vec<f32> = self
             .ranges
             .iter()
             .enumerate()
@@ -81,8 +93,7 @@ impl ArrivedScan {
                 if !measured {
                     return range;
                 }
-                let angle = f64::from(self.min_angle_rad)
-                    + index as f64 * f64::from(self.angle_increment_rad);
+                let angle = self.angle_rad(index);
                 let end = [
                     f64::from(range) * angle.cos(),
                     f64::from(range) * angle.sin(),
@@ -96,10 +107,21 @@ impl ArrivedScan {
                 }
             })
             .collect();
+        // An inverted mount reflects bearings. The last ray has the smallest
+        // bearing about the base's +Z, and the rays run in reverse time order.
+        let (first_angle, time_increment) = if inverted(mount) {
+            ranges.reverse();
+            (
+                -self.angle_rad(ranges.len().saturating_sub(1)) as f32,
+                -self.time_increment_s,
+            )
+        } else {
+            (self.min_angle_rad, self.time_increment_s)
+        };
         LaserScan::parse(
-            self.min_angle_rad,
+            first_angle,
             self.angle_increment_rad,
-            self.time_increment_s,
+            time_increment,
             self.min_range_m,
             self.max_range_m,
             &ranges,
@@ -107,17 +129,28 @@ impl ArrivedScan {
     }
 
     /// The scan measured in `odometry`, its rays as [`ArrivedScan::laser_scan`] gives them:
-    /// at the time of ray 0, the scan's timestamp, and of its last ray, `laser`'s sweep
-    /// after it, before it for a lidar that sweeps clockwise.
+    /// the timestamp and base pose belong to the original ray 0 for either mount.
     pub fn measure(&self, laser: LaserScan, mount: &Transform, odometry: &Odometry) -> Measurement {
-        let Some(last_ray) = self.stamp_ns.checked_add(nanoseconds(laser.sweep_s())) else {
+        let reversed = inverted(mount);
+        let sweep = if reversed {
+            -laser.sweep_s()
+        } else {
+            laser.sweep_s()
+        };
+        let Some(last_ray) = self.stamp_ns.checked_add(nanoseconds(sweep)) else {
             return Measurement::PastTheClock;
         };
         match odometry.span(&[self.stamp_ns, last_ray]) {
-            Span::Waiting => Measurement::Waiting,
+            Span::Waiting => Measurement::Waiting {
+                last_ray_ns: last_ray,
+            },
             Span::Never => Measurement::Never,
             Span::Enclosed { start, poses } => {
-                let [base_first, base_last] = [poses[0], poses[1]];
+                let [first, last] = if reversed {
+                    [poses[1], poses[0]]
+                } else {
+                    [poses[0], poses[1]]
+                };
                 // A placement past the finite numbers places no ray, as no odometry does.
                 let placed = || {
                     Some(MeasuredScan {
@@ -126,10 +159,10 @@ impl ArrivedScan {
                         start,
                         laser,
                         sensor: Sweep {
-                            first_ray: on_floor(&base_first.compose(mount))?,
-                            last_ray: on_floor(&base_last.compose(mount))?,
+                            first_ray: on_floor(&first.compose(mount))?,
+                            last_ray: on_floor(&last.compose(mount))?,
                         },
-                        base: on_floor(&base_first)?,
+                        base: on_floor(&poses[0])?,
                     })
                 };
                 placed().map_or(Measurement::Never, Measurement::Measured)
@@ -162,6 +195,7 @@ mod tests {
     /// A scan of four rays a quarter turn apart from straight ahead, each of `ranges`.
     fn scan(time_increment_s: f32, ranges: [f32; 4]) -> ArrivedScan {
         ArrivedScan {
+            received_ns: 1_000_000_000,
             arrival: Arrival(1),
             stamp_ns: 1_000_000_000,
             frame: "lidar_frame".into(),
@@ -199,11 +233,75 @@ mod tests {
     }
 
     #[test]
+    fn both_mounts_place_each_hit_at_its_own_time_in_both_sweep_directions() {
+        let (sin, cos) = (0.6_f64 / 2.0).sin_cos();
+        let upside_down = UnitQuaternion::parse([cos, sin, 0.0, 0.0]).expect("a half turn and yaw");
+        let upright = UnitQuaternion::from_yaw(0.6).expect("a yaw");
+        let mut odometry = Odometry::default();
+        for step in -1..=1 {
+            let yaw = UnitQuaternion::from_yaw(0.2 * step as f64).expect("a yaw");
+            let at_ns = 1_000_000_000 + step * 100_000_000;
+            odometry.take(
+                OdometryStart(7),
+                Measured {
+                    at_ns,
+                    received_ns: at_ns as u64,
+                    odom_from_base: Transform::new([0.1 * step as f64, 0.0, 0.0], yaw)
+                        .expect("a moving base"),
+                },
+            );
+        }
+        for orientation in [upright, upside_down] {
+            let mount = Transform::new([0.1, 0.0, 0.3], orientation).expect("a mount");
+            for (rays, increment) in [(1, 0.01), (2, -0.01), (4, -0.01), (4, 0.0), (4, 0.01)] {
+                let mut arrived = scan(increment, [1.0, 2.0, 3.0, 4.0]);
+                arrived.ranges.truncate(rays);
+                let laser = arrived.laser_scan(&mount, &footprint()).expect("a scan");
+                let Measurement::Measured(measured) = arrived.measure(laser, &mount, &odometry)
+                else {
+                    panic!("the odometry encloses the sweep");
+                };
+                assert_eq!(measured.stamp_ns, arrived.stamp_ns);
+                assert_eq!(measured.base, PlanarPose::IDENTITY);
+                let scan_at = measured.sensor;
+                let mut hits = measured.laser.placed_hits(&Sweep {
+                    first_ray: scan_at.first_ray.to_transform(),
+                    last_ray: scan_at.last_ray.to_transform(),
+                });
+                assert_eq!(hits.len(), arrived.ranges.len());
+                let raw = arrived
+                    .laser_scan(&Transform::IDENTITY, &footprint())
+                    .expect("a scan");
+                if orientation == upside_down {
+                    hits.reverse();
+                    assert_eq!(measured.laser.sweep_s(), -raw.sweep_s());
+                } else {
+                    assert_eq!(measured.laser, raw);
+                }
+                let last = arrived.stamp_ns + nanoseconds(raw.sweep_s());
+                let Span::Enclosed { poses, .. } = odometry.span(&[arrived.stamp_ns, last]) else {
+                    panic!("the odometry encloses both endpoints");
+                };
+                let expected = raw.placed_hits(&Sweep {
+                    first_ray: poses[0].compose(&mount),
+                    last_ray: poses[1].compose(&mount),
+                });
+                for (hit, original) in hits.iter().zip(expected) {
+                    let [x, y, _] = hit.placed;
+                    let [ox, oy, _] = original.placed;
+                    assert!((x - ox).hypot(y - oy) < 1e-6, "{hit:?} vs {original:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_scan_is_measured_once_the_odometry_encloses_its_sweep() {
         let mut odometry = Odometry::default();
         let start = OdometryStart(7);
         let at = |at_ns: i64, x: f64, yaw: f64| Measured {
             at_ns,
+            received_ns: at_ns as u64,
             odom_from_base: Transform::new(
                 [x, 0.0, 0.0],
                 UnitQuaternion::from_yaw(yaw).expect("a finite yaw"),
@@ -215,7 +313,7 @@ mod tests {
         odometry.take(start, at(960_000_000, 0.0, 0.0));
         assert!(matches!(
             arrived.measure(laser(), &mount(), &odometry),
-            Measurement::Waiting
+            Measurement::Waiting { .. }
         ));
         odometry.take(start, at(1_010_000_000, 1.0, 0.0));
         let Measurement::Measured(measured) = arrived.measure(laser(), &mount(), &odometry) else {

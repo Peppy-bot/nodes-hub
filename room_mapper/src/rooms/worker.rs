@@ -2,9 +2,9 @@
 //! encloses its sweep and handed to the room, and map_poses and the transform map to odom
 //! of each answer published. A scan waits for base_states that enclose its sweep and for
 //! the read of describe_base at a new odometry start; it is dropped while the lidar's place
-//! on the base is unknown or describe_base gave no footprint, and once it lies further than
-//! the odometry's kept window behind the newest scan. A search that no scan reaches within
-//! the source timeout ends.
+//! on the base is unknown or describe_base gave no footprint. A scan waits for odometry
+//! while its sweep lies within the odometry window around the node clock. A search that
+//! no scan reaches within the source timeout ends.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,7 @@ use crate::geometry::on_floor;
 use crate::inputs::{FactsRead, Inputs, Mount};
 use crate::lidar::{ArrivedScan, Measurement};
 use crate::messages::{orientation_of, position_of, time_of};
-use crate::odometry::KEPT_NS;
+use crate::odometry::{BASE_TIMEOUT_NS, KEPT_NS};
 use crate::rooms::members::MAP_FRAME;
 use crate::rooms::state::{Answer, RoomState};
 
@@ -44,6 +44,12 @@ pub async fn run(
     let publish = async |answer: Answer| {
         let stamp = time_of(answer.map_pose.stamp_ns);
         let pose = answer.map_pose;
+        let transform = transforms::MessageTransformsItem {
+            frame: MAP_FRAME.to_string(),
+            child_frame: ODOMETRY_FRAME.to_string(),
+            position: position_of(answer.map_from_odometry),
+            orientation: orientation_of(answer.map_from_odometry),
+        };
         let pose_message = map_poses::build_message(
             MAP_FRAME.to_string(),
             stamp,
@@ -53,16 +59,19 @@ pub async fn run(
             pose.deviations.position_std_m,
             pose.deviations.yaw_std_rad,
             pose.localized,
+            time_of(answer.load_unix_ns),
+            time_of(answer.odometry_start.0),
+            map_poses::MessageMapFromOdometry {
+                frame: transform.frame.clone(),
+                child_frame: transform.child_frame.clone(),
+                position: transform.position,
+                orientation: transform.orientation,
+            },
         );
         let transform_message = transforms::build_message(
             stamp,
-            vec![transforms::MessageTransformsItem {
-                frame: MAP_FRAME.to_string(),
-                child_frame: ODOMETRY_FRAME.to_string(),
-                position: position_of(answer.map_from_odometry),
-                orientation: orientation_of(answer.map_from_odometry),
-            }],
-            time_of(answer.start_unix_ns),
+            vec![transform],
+            time_of(answer.transform_start_unix_ns),
         );
         for (topic, message, publisher) in [
             ("map_poses", pose_message, &map_poses),
@@ -89,9 +98,8 @@ pub async fn run(
             biased;
             arrived = scans.recv() => match arrived {
                 Some(scan) => {
-                    scanned_ns = inputs.arrival_of(scan.stamp_ns);
+                    scanned_ns = scan.received_ns;
                     waiting.push_back(scan);
-                    drop_stale(&mut waiting, &inputs.facts.borrow(), &dropped);
                 }
                 None => return Ok(()),
             },
@@ -114,23 +122,15 @@ pub async fn run(
     }
 }
 
-/// Drops the waiting scans stamped further than the odometry's kept window before the
-/// newest: no base_states kept encloses their sweep once newer ones arrive. `facts` is the
-/// read of describe_base when they are dropped.
-fn drop_stale(waiting: &mut VecDeque<ArrivedScan>, facts: &FactsRead, dropped: &LatchedLog) {
-    let Some(newest_ns) = waiting.back().map(|scan| scan.stamp_ns) else {
-        return;
-    };
-    let stale = |scan: &ArrivedScan| newest_ns.saturating_sub(scan.stamp_ns) > KEPT_NS;
-    while waiting.front().is_some_and(stale) {
-        waiting.pop_front();
-        dropped.failure(stale_reason(facts));
-    }
+/// A waiting sweep can reach back over retained odometry and lead the clock by
+/// as much as a pending base measurement. The next scan waits behind it.
+fn within_window(now_ns: u64, first_ray_ns: i64, last_ray_ns: i64) -> bool {
+    let now = i64::try_from(now_ns).unwrap_or(i64::MAX);
+    let window = now - KEPT_NS..=now.saturating_add(BASE_TIMEOUT_NS as i64);
+    window.contains(&first_ray_ns) && window.contains(&last_ray_ns)
 }
 
-/// Why a scan that waited longer than the odometry's kept window is dropped, by the read
-/// of describe_base at its drop: while the read runs, the scan waits for its answer, and
-/// under any other, for base_states that enclose its sweep.
+/// What a dropped scan was waiting for.
 fn stale_reason(facts: &FactsRead) -> &'static str {
     match facts {
         FactsRead::Reading(_) => {
@@ -138,8 +138,8 @@ fn stale_reason(facts: &FactsRead) -> &'static str {
              base's node"
         }
         FactsRead::NoOdometry | FactsRead::Read(_) | FactsRead::Refused(_) => {
-            "the base's odometry does not enclose their sweep within the odometry's kept \
-             window: check that the base's node publishes base_states"
+            "the sweep lies outside the wait for odometry, 10 s behind to 0.5 s ahead of the \
+             node clock. Check the lidar clock and that the base's node publishes base_states"
         }
     }
 }
@@ -161,9 +161,16 @@ fn take(
         // No scan is taken without the lidar's place on the base.
         _ => return Some(None),
     };
+    let wait = |last_ray_ns, facts: &FactsRead| {
+        if within_window(inputs.clock.now_ns(), scan.stamp_ns, last_ray_ns) {
+            return None;
+        }
+        dropped.failure(stale_reason(facts));
+        Some(None)
+    };
     let footprint = match &*inputs.facts.borrow() {
         FactsRead::Read(facts) => facts.footprint.clone(),
-        FactsRead::Reading(_) => return None,
+        facts @ FactsRead::Reading(_) => return wait(scan.stamp_ns, facts),
         FactsRead::NoOdometry | FactsRead::Refused(_) => return Some(None),
     };
     let laser = match scan.laser_scan(&mount, &footprint) {
@@ -178,7 +185,9 @@ fn take(
     let (measured, kept) = {
         let odometry = lock_ignoring_poison(&inputs.odometry);
         let measured = match scan.measure(laser, &mount, &odometry) {
-            Measurement::Waiting => return None,
+            Measurement::Waiting { last_ray_ns } => {
+                return wait(last_ray_ns, &inputs.facts.borrow());
+            }
             Measurement::Never => {
                 dropped.failure(
                     "the base's odometry kept does not hold their time: the worker falls behind \
@@ -211,6 +220,18 @@ fn take(
 mod tests {
     use super::*;
     use crate::odometry::OdometryStart;
+
+    #[test]
+    fn either_end_of_a_waiting_sweep_can_reach_the_odometry_window() {
+        let now = 2 * KEPT_NS;
+        let waits = |first, last| within_window(now as u64, first, last);
+        for edge in [now - KEPT_NS, now + BASE_TIMEOUT_NS as i64] {
+            assert!(waits(now, edge) && waits(edge, now));
+            let outside = edge + (edge - now).signum();
+            assert!(!waits(now, outside) && !waits(outside, now));
+        }
+        assert!(!within_window((now + KEPT_NS + 1) as u64, now, now));
+    }
 
     #[test]
     fn a_stale_scan_names_describe_base_while_its_read_runs_and_base_states_otherwise() {

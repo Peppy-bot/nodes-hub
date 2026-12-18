@@ -43,10 +43,15 @@ frame in `base_footprint`, asked again at each scan until it succeeds. Until the
 node takes no scan. A lookup left unanswered fails after 2 s on the machine's clock. During
 the first lookup of a frame, `start_mapping` answers `resource_unavailable` and says the
 lookup is in progress. If it fails, the node records the failure before logging it.
-Refusals name the latest failure for that frame even while the next lookup runs. A scan or a
-`base_states` counts as
-arrived no earlier than its timestamp, as a simulation's clock reaches the node on a topic
-of its own, behind the messages stamped on it.
+Refusals name the latest failure for that frame even while the next lookup runs. For
+`start_mapping`, the newest lidar scan's ray 0 timestamp and its arrival on the node's
+clock must both be within `source_timeout_s`. The lidar and mapper share a clock.
+For `start_mapping` and `set_initial_pose`, the newest accepted `base_states` pose must
+be measured and received within 0.5 s on that clock. The simulation clock arrives on
+a separate topic. Poses up to 0.5 s ahead wait for their ticks in timestamp order.
+A new report for an earlier time supersedes later pending poses. The mapper drops
+reports more than 0.5 s ahead. Duplicate and out-of-order reports leave the accepted
+pose's age intact.
 
 The node keeps `base_states` for the current odometry start and the one before it, back
 10 s from the newest, tf2's default cache time. It takes a scan once two measurements of
@@ -54,7 +59,16 @@ one start enclose its whole sweep, its earliest ray to its latest, a clockwise s
 ray before its timestamp, and places each ray where the base stood at the ray's time,
 interpolated as `transforms` interpolates. A ray that ends within `describe_base`'s
 footprint grown by `footprint_padding_m` is read as unmeasured. Scans wait in arrival order
-for their odometry; a scan that no start will enclose is dropped and logged.
+for their odometry. The node drops and logs a scan that no odometry start can enclose.
+A scan waiting for odometry can reach 10 s into the past. Both ends of its sweep
+may lead the node clock by at most 0.5 s, the lead allowed for pending base poses.
+The worker drops sweeps outside these limits so current scans can advance. A late
+scan that retained odometry already encloses needs no wait.
+The queue has no count limit when the clock pauses or the inputs are overloaded.
+
+For a horizontal lidar mounted upside down, the mapper reverses the ranges and the
+sensor poses at the ends of the sweep. Each ray keeps its measurement time. The scan
+timestamp and the base pose refer to the original ray 0.
 
 When the odometry starts over, the estimate goes on in the frame it began in: the base
 counts as still between the newest scan before the new start and the first scan after it,
@@ -80,7 +94,7 @@ frame is the odometry frame where mapping started. Maps are saved by name in
   first to answer.
 - The deviations of `set_initial_pose`'s match and of each update of the localization are
   those of the scan's match against the loaded map's own scans near its pose
-  (`mapping_core`'s `Localization`), and the base is localized while they lie within
+  (`mapping_core`'s `Localization`), and localization requires deviations within
   `matching_limits`. slam_toolbox publishes the covariance of karto's sequential match
   against its running buffer, which after a start holds the map's scan nearest the start
   alone (lib/karto_sdk/src/Mapper.cpp:2820-2829).
@@ -88,17 +102,44 @@ frame is the odometry frame where mapping started. Maps are saved by name in
   frame's, fits much of the scan within `matching_limits`, the call answers with that pose,
   as slam_toolbox's matcher takes such a match; `mapping_core`'s tests pin one such
   L-shaped room.
-- A base moved where no odometry follows it keeps its estimate where the odometry carries it,
-  and stays localized while the deviations lie within `matching_limits`, as `room_map` states.
-  In `ros_reference`'s spliced drives of the L-shaped room, the base 2.2 to 3.3 m from its
-  estimate, the mean deviation after the splice is 0.19 m in one scenario, within the
-  launcher's `matching_limits`, and 0.49 m and 0.74 m in the two others.
+- `mapping_core` compares consecutive scans in the estimate's frame through
+  `PlacedScan::contradicts_motion`, including
+  across an odometry restart and between matcher updates. It discounts changes
+  within the matching position limit plus sensor travel and the arc length of
+  the farther hit during the turn. Paired readings must cover at least 90 degrees
+  after removing missing, masked and maximum-range returns from both scans.
+  Even a 360-degree fan can fall short. The mapper counts one fewer angular
+  step than the number of paired rays. It marks the estimate unlocalized
+  if longer and shorter readings each cover at least 45 degrees by the same
+  measure, or if more than half the rays in the fan change.
+  Wheel odometry carries the estimate until `set_initial_pose` matches or a
+  global search finds the base again. A large moving screen can also trigger
+  this check. A limited view or a symmetric room can conceal a move.
+  Keep the base stopped during relocation. After a lift or tow, call `load_map` with
+  the saved map's name. A successful reload clears the estimate even for the same name.
+  Check that `get_map_state` reports `localized` as false and a new
+  `map_load_timestamp`.
+  Call `set_initial_pose` with the known pose or `reinitialize_global_localization`
+  to search the map. Verify the new pose against the room before resuming navigation.
 - `reinitialize_global_localization` runs AMCL's global localization on the node's one
-  drand48 stream, seeded once with `amcl.random_seed`, as AMCL's node seeds its stream; the
+  drand48 stream, seeded once with `amcl.random_seed`, as AMCL's node seeds its stream.
+  Set `amcl.max_particles` to at least 2 and `amcl.z_hit` above zero. A scan that
+  gives all particles of positive weight equal likelihood leaves the search unchanged.
+  Each scan starts the source timeout when it arrives, even if the lidar stamps it
+  ahead of the clock. With each update, the global
   search hands the pose to the localization once its deviations lie within the search
   limits, and ends when no scan arrives within the source timeout.
-- Each scan an estimate takes answers `map_poses`: an update's own pose, or the newest
-  update carried by the odometry. `map` to `odom` starts over at the first answer after a
+- Each accepted scan publishes the updated pose or the newest estimate carried by
+  odometry on `map_poses`. Each pose carries the `odometry_start_timestamp` of the
+  measurements that enclose the scan and the `map_from_odometry` transform published
+  on `transforms` for that scan. The pose, `map_grids` and the loaded map in
+  `get_map_state` share a `map_load_timestamp`. Compare the odometry start with
+  `base_states` and the map load with `map_grids` by equality. The base and mapper
+  stamp these identifiers on their own wall clocks. The scan timestamp uses the
+  clock of `transforms`.
+  A scan the mapper refuses, such as a scan with different range limits during
+  localization, refreshes neither `map_poses` nor the transform
+  from `map` to `odom`. The transform starts over at the first answer after a
   `load_map` or a `start_mapping`, and at each answer whose scan's odometry start differs from
   the one before.
 - `map_grids` carries the loaded map's grid at once at each `load_map`, `start_mapping`
@@ -168,8 +209,9 @@ ends; a lidar that a part carries; `describe_base` asked again until it answers)
 waiting set_initial_pose, mapping running, commanded odometry, a silent base, a
 `describe_base` that does not answer after the odometry starts over, and a `describe_base`
 answer the node refuses) and `tests/localization.rs` (`set_initial_pose`'s match and refusals,
-a second call, no scan within the source timeout, `get_map_state`'s flags, `map` to `odom`
-across an odometry that starts over, and a node whose timeouts lie past its clock's range) and
+a second call, no scan within the source timeout, `get_map_state`'s flags, a late scan
+from the previous odometry, the pose and transform across a restart and a reload of the
+same map, and a node whose timeouts lie past its clock's range) and
 `tests/zones.rs` (zones added to a saved map given again after a restart and a `load_map`,
 carried on `map_grids` with the timestamps of the message before, and gone with `remove_map`;
 each zone `add_zones` refuses named while it takes the others; a whole call refused for a map

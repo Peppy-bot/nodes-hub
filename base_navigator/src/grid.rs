@@ -38,17 +38,18 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use camera_core::laser_scan::{LaserScan, Sweep};
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
 use control_core::twist::PlanarTwist;
-use frame_tree::Transform;
+use frame_tree::{Stamp, Transform};
 use navigation_core::costmap::{ComposeError, compose};
 use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
 use navigation_core::obstacles::{
-    GridPoses, LiveObstacles, LiveObstaclesError, ObstacleLayer, PlacementNotFinite,
+    DepthImage, GridPoses, LiveObstacles, LiveObstaclesError, ObstacleLayer, PlacementNotFinite,
 };
 use navigation_core::stop::{Stop, StopCause, StopDecision, StopError, StopParams, UnknownSource};
 use occupancy_map::Bounds;
@@ -143,8 +144,10 @@ pub struct LiveGrid {
     settings: GridSettings,
     center: [f64; 2],
     /// For each sensor, whether a reading of it went in since the newest
-    /// clearing, or since the grid was made.
-    read_since_clearing: Vec<bool>,
+    /// refresh, or since the grid was made.
+    read_since_refresh: Vec<bool>,
+    /// Last frame or scan inserted per sensor for this odometry.
+    last_measurement: Vec<Option<Stamp>>,
     /// The occupancy as built, none until the next query after a change.
     occupancy: Option<Arc<CostGrid>>,
 }
@@ -178,7 +181,8 @@ impl LiveGrid {
             inflation: base.inflation.clone(),
             settings,
             center,
-            read_since_clearing: vec![false; sensors.get()],
+            read_since_refresh: vec![false; sensors.get()],
+            last_measurement: vec![None; sensors.get()],
             occupancy: None,
         })
     }
@@ -204,31 +208,33 @@ impl LiveGrid {
         })
     }
 
+    pub fn obscured(&self) -> bool {
+        self.live.obscured()
+    }
+
     /// Insert the points of a depth frame of `source`, in the sensor's frame,
     /// the base at `base` in odom and the sensor at `sensor_on_base` in the
     /// robot frame at the frame's time, a point farther than `range` clearing
-    /// to it; the frame arrived at `arrived_ns` on the node's clock, the
-    /// source's newest reading for the stop.
+    /// to it. The stop ages the reading from `freshness_start_ns`.
     pub fn insert_depth_frame(
         &mut self,
         source: usize,
-        points: &[[f32; 3]],
+        image: &DepthImage,
         base: PlanarPose,
         sensor_on_base: Transform,
         range: PositiveFinite,
-        arrived_ns: i64,
+        freshness_start_ns: i64,
     ) -> Result<(), UnknownSource> {
         self.live
-            .insert_depth_frame(source, points, base, sensor_on_base, range)?;
-        self.reading_went_in(source, arrived_ns)
+            .insert_depth_frame(source, image, base, sensor_on_base, range)?;
+        self.reading_went_in(source, freshness_start_ns)
     }
 
     /// Insert the hits of a scan of `source`, the base at `base`'s poses in
     /// odom at the scan's first and last rays and the sensor at
     /// `sensor_on_base` in the robot frame, each hit placed at its ray's time
-    /// and `range`, the scan's farthest range, bounding its rays; the scan
-    /// arrived at `arrived_ns` on the node's clock, the source's newest reading
-    /// for the stop.
+    /// and `range`, the scan's farthest range, bounding its rays. The stop
+    /// ages the reading from `freshness_start_ns`.
     pub fn insert_laser_scan(
         &mut self,
         source: usize,
@@ -236,34 +242,41 @@ impl LiveGrid {
         base: Sweep<PlanarPose>,
         sensor_on_base: Transform,
         range: PositiveFinite,
-        arrived_ns: i64,
+        freshness_start_ns: i64,
     ) -> Result<(), UnknownSource> {
         self.live
             .insert_laser_scan(source, scan, base, sensor_on_base, range)?;
-        self.reading_went_in(source, arrived_ns)
+        self.reading_went_in(source, freshness_start_ns)
     }
 
-    /// A reading of `source` that arrived at `arrived_ns` went in: the stop's
-    /// newest of the source, read since the newest clearing, and a change of
-    /// the occupancy.
-    fn reading_went_in(&mut self, source: usize, arrived_ns: i64) -> Result<(), UnknownSource> {
-        self.stop.reading_arrived(&self.live, source, arrived_ns)?;
-        self.read_since_clearing[source] = true;
+    fn reading_went_in(
+        &mut self,
+        source: usize,
+        freshness_start_ns: i64,
+    ) -> Result<(), UnknownSource> {
+        self.stop
+            .reading_arrived(&self.live, source, freshness_start_ns)?;
+        self.read_since_refresh[source] = true;
         self.occupancy = None;
         Ok(())
     }
 
-    /// Empty the grid, as clear_grid empties it: every cell counts as never
-    /// seen. Each sensor's newest reading stays the stop's until its next.
-    pub fn clear(&mut self) {
+    /// The stop keeps the latest points from each sensor until its next reading.
+    fn clear(&mut self) {
         self.live.clear();
-        self.read_since_clearing.fill(false);
         self.occupancy = None;
+        self.refresh();
     }
 
-    /// Whether every sensor's reading went in since the newest clearing.
-    pub fn read_since_clearing(&self) -> bool {
-        self.read_since_clearing.iter().all(|read| *read)
+    /// A retry requires new readings. Only observations can tell whether
+    /// an obstacle outside the current field of view has moved.
+    fn refresh(&mut self) {
+        self.read_since_refresh.fill(false);
+    }
+
+    /// Whether every sensor's reading went in since the newest refresh.
+    pub fn read_since_refresh(&self) -> bool {
+        self.read_since_refresh.iter().all(|read| *read)
     }
 
     /// The occupancy of the grid as it stands: what the sensors have seen,
@@ -343,9 +356,17 @@ impl Rolling {
     }
 }
 
+/// The start identifies the odometry on the base's wall clock. The first
+/// drive_states measurement bounds sensor times on the node's clock.
+struct Odometry {
+    start: SystemTime,
+    first_state: SystemTime,
+}
+
 /// The grid between the tasks: none while the grid waits for describe_base.
 #[derive(Default)]
 pub struct GridSlot {
+    odometry: Option<Odometry>,
     grid: Option<LiveGrid>,
     rolling: Rolling,
 }
@@ -366,14 +387,20 @@ impl GridSlot {
 
     /// Hold no grid: the odometry started over, and describe_base is read
     /// again.
-    pub fn empty(&mut self) {
+    pub fn start_odometry(&mut self, start: SystemTime, first_state: SystemTime) {
+        self.odometry = Some(Odometry { start, first_state });
         self.grid = None;
     }
 
-    /// Empty the grid, as clear_grid empties it.
     pub fn clear(&mut self) {
         if let Some(grid) = self.grid.as_mut() {
             grid.clear();
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        if let Some(grid) = self.grid.as_mut() {
+            grid.refresh();
         }
     }
 
@@ -387,10 +414,50 @@ impl GridSlot {
             .map_or(Ok(()), |grid| grid.center_on(base))
     }
 
+    /// Check the start and measurement times before changing the grid or
+    /// stop points. A clockwise sweep measures its last ray before its header
+    /// stamp. A depth frame has the same time for every ray.
+    pub fn insert_reading(
+        &mut self,
+        source: usize,
+        start: SystemTime,
+        stamp: Stamp,
+        last_ray: Stamp,
+        base: PlanarPose,
+        insert: impl FnOnce(&mut LiveGrid) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(odometry) = &self.odometry else {
+            return Err("the grid waits for its first drive_states".to_owned());
+        };
+        if start != odometry.start {
+            return Err("the odometry changed since the reading arrived".to_owned());
+        }
+        if stamp.min(last_ray).time() < odometry.first_state {
+            return Err("the reading begins before this odometry's first drive_states".to_owned());
+        }
+        if let Some(last) = self
+            .grid
+            .as_ref()
+            .and_then(|grid| grid.last_measurement[source])
+            && stamp <= last
+        {
+            return Err(format!(
+                "measurement at {stamp} repeats or predates the latest at {last}: check the sensor clock and send a newer reading"
+            ));
+        }
+        let grid = self
+            .grid_for_reading(base)
+            .map_err(|e| format!("the grid centered on the base: {e}"))?
+            .ok_or("the grid waits for describe_base's footprint")?;
+        insert(grid)?;
+        grid.last_measurement[source] = Some(stamp);
+        Ok(())
+    }
+
     /// The grid a reading taken with the base at `base` in odom goes into:
     /// centered on `base` while the grid rolls; none while the grid waits for
     /// describe_base.
-    pub fn grid_for_reading(
+    fn grid_for_reading(
         &mut self,
         base: PlanarPose,
     ) -> Result<Option<&mut LiveGrid>, LiveObstaclesError> {
@@ -458,22 +525,24 @@ pub(crate) mod tests {
             let cell = occupancy.geometry().cell_of([1.0, 0.0]).expect("a cell");
             occupancy.cost(cell) == LETHAL
         };
-        assert!(!grid.read_since_clearing());
+        assert!(!grid.read_since_refresh());
         grid.insert_depth_frame(
             0,
-            &wall_ahead(),
+            &wall_ahead().into(),
             PlanarPose::IDENTITY,
             sensor_on_base(),
             range(),
             0,
         )
         .expect("source 0");
-        assert!(wall(&mut grid) && grid.read_since_clearing());
+        assert!(wall(&mut grid) && grid.read_since_refresh());
+        grid.refresh();
+        assert!(wall(&mut grid) && !grid.read_since_refresh());
         grid.clear();
-        assert!(!wall(&mut grid) && !grid.read_since_clearing());
+        assert!(!wall(&mut grid) && !grid.read_since_refresh());
         grid.insert_depth_frame(
             0,
-            &wall_ahead(),
+            &wall_ahead().into(),
             PlanarPose::IDENTITY,
             sensor_on_base(),
             range(),
@@ -489,8 +558,15 @@ pub(crate) mod tests {
     fn a_sensor_is_silent_without_a_reading_within_the_source_timeout() {
         let mut grid = grid();
         assert_eq!(grid.silent_sensors(0), [0]);
-        grid.insert_depth_frame(0, &[], PlanarPose::IDENTITY, sensor_on_base(), range(), 0)
-            .expect("source 0");
+        grid.insert_depth_frame(
+            0,
+            &Vec::new().into(),
+            PlanarPose::IDENTITY,
+            sensor_on_base(),
+            range(),
+            0,
+        )
+        .expect("source 0");
         let timeout_ns = config().stop.source_timeout_ns();
         assert!(grid.silent_sensors(timeout_ns).is_empty());
         assert_eq!(grid.silent_sensors(timeout_ns + 1), [0]);
@@ -510,7 +586,7 @@ pub(crate) mod tests {
         slot.grid_for_reading(at)
             .expect("the grid recenters")
             .expect("a grid")
-            .insert_depth_frame(0, points, at, sensor_on_base(), range(), 0)
+            .insert_depth_frame(0, &points.to_vec().into(), at, sensor_on_base(), range(), 0)
             .expect("source 0");
     }
 
@@ -542,7 +618,7 @@ pub(crate) mod tests {
         let mut grid = grid();
         grid.insert_depth_frame(
             0,
-            &wall_ahead(),
+            &wall_ahead().into(),
             PlanarPose::IDENTITY,
             sensor_on_base(),
             range(),
@@ -622,5 +698,39 @@ pub(crate) mod tests {
         let far = grid.seen_around([4.0, 0.0]).expect("a view");
         let far = far.floor().expect("the view's occupancy");
         assert_eq!(far.geometry().cell_of(wall_at), None);
+    }
+
+    #[test]
+    fn retries_keep_a_drop_until_an_explicit_clear_or_an_odometry_restart() {
+        let mut slot = GridSlot::default();
+        let sensor = Transform::new([0.225, 0.0, 0.30], Transform::IDENTITY.orientation()).unwrap();
+        let mark = |slot: &mut GridSlot| {
+            let mut live = grid();
+            live.insert_depth_frame(
+                0,
+                &vec![[1.0, 0.025, -0.55]; 3].into(),
+                PlanarPose::IDENTITY,
+                sensor,
+                range(),
+                0,
+            )
+            .unwrap();
+            slot.set(live);
+        };
+        let marked = |slot: &mut GridSlot| {
+            let grid = slot.grid_mut().unwrap().occupancy().unwrap();
+            let crossing = grid.geometry().cell_of([0.77, 0.025]).unwrap();
+            grid.cost(crossing) == LETHAL
+        };
+        mark(&mut slot);
+        assert!(marked(&mut slot));
+        slot.refresh();
+        assert!(marked(&mut slot));
+        assert!(!slot.grid_mut().unwrap().read_since_refresh());
+        slot.clear();
+        assert!(!marked(&mut slot));
+        mark(&mut slot);
+        slot.start_odometry(SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH);
+        assert!(slot.grid_mut().is_none());
     }
 }

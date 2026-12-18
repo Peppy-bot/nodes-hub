@@ -19,6 +19,7 @@ use control_core::node_clock::NodeClock;
 use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
+use control_core::twist::PlanarTwist;
 use navigation_core::inflation::{Inflation, InflationBelowInscribed};
 use navigation_core::{PaddedFootprint, PaddingError};
 use peppygen::NodeRunner;
@@ -31,6 +32,7 @@ use crate::config::{NavigatorConfig, StopSettings};
 use crate::failure::{Failure, FailureKind};
 use crate::follow::ROBOT_FRAME;
 use crate::grid::{GridSlot, LiveGrid};
+use crate::lockstep::{Report, Reporter};
 
 /// How long one ask waits for its answer on the wall clock: describe_base's and a depth
 /// camera's geometry and stream info, each asked again when it runs out, and
@@ -54,6 +56,10 @@ pub struct Base {
     pub linear_x: AxisLimits,
     /// The limits of the turn, counterclockwise positive.
     pub angular: AxisLimits,
+    /// The largest measured speeds that count as rest along x and y (m/s).
+    rest_velocity_m_s: [NonNegativeFinite; 2],
+    /// The largest measured turn rate that counts as rest (rad/s).
+    pub rest_rate_rad_s: NonNegativeFinite,
     pub padded_footprint: PaddedFootprint,
     pub inflation: Inflation,
 }
@@ -114,12 +120,18 @@ struct AxisAnswer {
     deadband: f64,
 }
 
+fn parse_limit(
+    axis: &'static str,
+    name: &'static str,
+    value: f64,
+) -> Result<NonNegativeFinite, BaseError> {
+    NonNegativeFinite::parse(value).map_err(|_| BaseError::Limit { axis, name, value })
+}
+
 impl AxisAnswer {
     fn parse(self) -> Result<AxisLimits, BaseError> {
         let axis = self.axis;
-        let limit = |name: &'static str, value: f64| {
-            NonNegativeFinite::parse(value).map_err(|_| BaseError::Limit { axis, name, value })
-        };
+        let limit = |name, value| parse_limit(axis, name, value);
         AxisLimits::parse(AxisLimitsParams {
             min_velocity: self.min_velocity,
             max_velocity: self.max_velocity,
@@ -169,6 +181,7 @@ impl Base {
             deadband: linear.deadband[0],
         }
         .parse()?;
+        let [rest_x, rest_y] = linear.rest_velocity;
         let turn = &answer.angular_limits;
         let angular = AxisAnswer {
             axis: "angular_limits",
@@ -200,6 +213,11 @@ impl Base {
             odometry,
             linear_x,
             angular,
+            rest_velocity_m_s: [
+                parse_limit("linear_limits along x", "rest_velocity", rest_x)?,
+                parse_limit("linear_limits along y", "rest_velocity", rest_y)?,
+            ],
+            rest_rate_rad_s: parse_limit("angular_limits", "rest_rate", turn.rest_rate)?,
             padded_footprint,
             inflation,
         })
@@ -208,6 +226,28 @@ impl Base {
     /// The fastest forward speed (m/s) the base executes.
     pub fn forward_speed_m_s(&self) -> f64 {
         self.linear_x.velocity_range().1
+    }
+
+    /// Brake translation before a turn in place. For an arc, scale both
+    /// speeds together to preserve the curvature the controller checks.
+    pub fn fit_velocity(&self, command: PlanarTwist, measured: PlanarTwist) -> PlanarTwist {
+        if command.linear_x() == 0.0
+            && (measured.linear_x().abs() > self.rest_velocity_m_s[0].get()
+                || measured.linear_y().abs() > self.rest_velocity_m_s[1].get())
+        {
+            return PlanarTwist::ZERO;
+        }
+        let scale = [
+            (command.linear_x(), self.linear_x.velocity_range()),
+            (command.angular_z(), self.angular.velocity_range()),
+        ]
+        .into_iter()
+        .filter(|(speed, _)| *speed != 0.0)
+        .map(|(speed, (min, max))| speed.clamp(min, max) / speed)
+        .fold(1.0, f64::min);
+        command
+            .map_axes(|_, speed| speed * scale)
+            .expect("a scale between zero and one keeps a finite command finite")
     }
 
     /// The longer of the times (s) that the deceleration along x and the
@@ -248,29 +288,32 @@ pub struct BaseReads {
     pub starts: watch::Receiver<Option<SystemTime>>,
     pub reads: watch::Receiver<Option<BaseRead>>,
     pub clock: NodeClock,
+    pub reporter: Reporter,
 }
 
 impl BaseReads {
-    /// The base of the read for the newest start of the odometry: at once
+    /// The base and the odometry start of its newest read: at once
     /// when it is read, or once it is, waiting up to `timeout_ns` on the
     /// node's clock; refused with `resource_unavailable` when the wait runs
     /// out and when the answer describes a base the navigator cannot drive.
-    pub async fn newest(&mut self, timeout_ns: i64) -> Result<Arc<Base>, Failure> {
+    pub async fn newest(&mut self, timeout_ns: i64) -> Result<(Arc<Base>, SystemTime), Failure> {
         let deadline_ns = clock::now_ns(&self.clock).saturating_add(timeout_ns);
         loop {
             let start = *self.starts.borrow_and_update();
             let read = self.reads.borrow_and_update().clone();
             if let Some(read) = read.filter(|read| Some(read.odometry_start) == start) {
-                return read.answer.map_err(|reason| {
+                let base = read.answer.map_err(|reason| {
                     unavailable(format!(
                         "describe_base's answer describes a base the navigator cannot drive: \
                          {reason}"
                     ))
-                });
+                })?;
+                return Ok((base, read.odometry_start));
             }
             if clock::now_ns(&self.clock) >= deadline_ns {
                 return Err(unavailable(unanswered(start.is_some(), timeout_ns)));
             }
+            self.reporter.report(|| Report::BaseWait { deadline_ns });
             let deadline = u64::try_from(deadline_ns).unwrap_or(u64::MAX);
             tokio::select! {
                 () = self.clock.until(deadline) => {}
@@ -460,12 +503,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_turn_within_the_bases_speed_limits_keeps_the_requested_curvature() {
+        let mut description = answer(1.0);
+        description.angular_limits.min_rate = -0.5;
+        let base = Base::parse(&description, &config()).expect("a base");
+        let twist = |v, w| PlanarTwist::new(v, 0.0, w).unwrap();
+        for (requested, expected) in [
+            (twist(0.2, -1.0), twist(0.1, -0.5)),
+            (twist(0.2, 1.0), twist(0.2, 1.0)),
+            (twist(-1.0, 1.0), twist(-0.5, 0.5)),
+            (twist(0.0, 3.0), twist(0.0, 1.5)),
+            (PlanarTwist::ZERO, PlanarTwist::ZERO),
+        ] {
+            assert_eq!(base.fit_velocity(requested, PlanarTwist::ZERO), expected);
+        }
+    }
+
+    #[test]
+    fn a_turn_in_place_waits_for_both_linear_velocities_to_reach_their_rest_limits() {
+        let base = base(1.0);
+        let turn = PlanarTwist::new(0.0, 0.0, 0.5).unwrap();
+        let arc = PlanarTwist::new(0.2, 0.0, 0.5).unwrap();
+        for (x, y) in [(-0.02, 0.0), (0.0, -0.01)] {
+            let moving = PlanarTwist::new(x, y, 0.0).unwrap();
+            assert_eq!(base.fit_velocity(turn, moving), PlanarTwist::ZERO);
+            assert_eq!(base.fit_velocity(arc, moving), arc);
+        }
+        let steady = PlanarTwist::new(0.01, 0.0, 0.5).unwrap();
+        assert_eq!(base.fit_velocity(turn, steady), turn);
+    }
+
+    #[test]
     fn a_base_is_its_odometry_limits_and_padded_footprint() {
         let base = base(1.0);
         assert_eq!(base.name, "base");
         assert_eq!(base.odometry, OdometrySource::Measured);
         assert_eq!(base.forward_speed_m_s(), 0.5);
         assert_eq!(fastest(&base.angular), 1.5);
+        assert_eq!(
+            base.rest_velocity_m_s.map(NonNegativeFinite::get),
+            [0.01, 0.0]
+        );
+        assert_eq!(base.rest_rate_rad_s.get(), 0.01);
         // The tests' padding of 0.01 m grows the 0.40 m wide outline.
         assert!((base.padded_footprint.inscribed_radius_m() - 0.21).abs() < 1e-9);
     }
@@ -527,6 +606,7 @@ pub(crate) mod tests {
         let (starts_tx, starts) = watch::channel(None);
         let (reads_tx, reads) = watch::channel(None);
         let mut base_reads = BaseReads {
+            reporter: Reporter::default(),
             starts,
             reads,
             clock,
@@ -559,7 +639,8 @@ pub(crate) mod tests {
             odometry_start: new,
             answer: Ok(Arc::new(base(2.0))),
         }));
-        let read = base_reads.newest(0).await.expect("the newest read");
+        let (read, start) = base_reads.newest(0).await.expect("the newest read");
+        assert_eq!(start, new);
         assert_eq!(read.time_to_stop_s(), 0.75);
     }
 }

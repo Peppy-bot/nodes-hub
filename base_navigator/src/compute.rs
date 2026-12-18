@@ -31,7 +31,7 @@ use tokio::sync::oneshot;
 use tracing::error;
 
 use crate::actions::next_admitted;
-use crate::admission::{Admission, ComputeGoal, PoseName, PoseNames, Shared};
+use crate::admission::{Admission, ComputeGoal, PoseName, PoseNames, Shared, check_odometry};
 use crate::clock;
 use crate::control::{self, RunPlacement, position_and_orientation};
 use crate::drive::RunFrame;
@@ -327,11 +327,8 @@ async fn planned_ending(
     let newest = lock_ignoring_poison(&shared.link)
         .newest()
         .expect("a request is admitted once drive_states arrived");
-    if newest.state.odometry_start != at.odometry_start {
-        return failed(
-            FailureKind::ResourceUnavailable,
-            "the base's odometry started over: send the request again",
-        );
+    if let Err(failure) = check_odometry(&newest, at.odometry_start, Sent::Request) {
+        return Ending::Failed(of_navigation(failure));
     }
     let still_placed = control::placement(
         shared,

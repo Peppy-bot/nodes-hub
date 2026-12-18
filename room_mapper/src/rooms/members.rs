@@ -14,15 +14,12 @@ use tokio::sync::mpsc;
 
 use crate::geometry::on_floor;
 use crate::inputs::{BaseFacts, FactsRead, Inputs, Mount};
+use crate::odometry::Measurement;
 use crate::rooms::state::{
     GridChange, MapGrid, MapState, OdometryNow, Refusal, RoomState, SavedMap, ZoneChange,
 };
 use crate::rooms::zones::RequestedZone;
 use navigation_core::zones::Zone;
-
-/// How long (ns) after the newest base_states arrived the base still counts as heard,
-/// as room_map's members name it: 0.5 s.
-const BASE_HEARD_NS: u64 = 500_000_000;
 
 /// The frame of every pose of room_map.
 pub const MAP_FRAME: &str = "map";
@@ -227,7 +224,7 @@ impl Members {
         room.refuse_mapping()?;
         room.refuse_waiting()?;
         refuse_commanded(&facts)?;
-        let now = self
+        let (now, _) = self
             .newest_odometry()
             .expect("describe_base was read at a start of the base's odometry");
         room.reinitialize(now)
@@ -270,31 +267,28 @@ impl Members {
         }
     }
 
-    /// The base's newest odometry, refused with resource_unavailable while the newest
-    /// base_states arrived more than 0.5 s ago.
+    /// The newest pose while both its measurement and receipt are current.
     fn odometry_now(&self) -> Result<OdometryNow, Refusal> {
-        let heard = self
-            .inputs
-            .since_base()
-            .is_some_and(|since| since <= BASE_HEARD_NS);
         match self.newest_odometry() {
-            Some(now) if heard => Ok(now),
+            Some((now, measurement)) if measurement.current_at(self.inputs.clock.now_ns()) => {
+                Ok(now)
+            }
             _ => Err(Refusal::ResourceUnavailable(
-                "more than 0.5 s have passed since the newest base_states arrived: check the \
-                 base's node"
+                "the newest base_states must be measured and received within 0.5 s: check the \
+                 base's node and its clock"
                     .to_string(),
             )),
         }
     }
 
-    /// The base's newest odometry, which the read of describe_base found.
-    fn newest_odometry(&self) -> Option<OdometryNow> {
+    fn newest_odometry(&self) -> Option<(OdometryNow, Measurement)> {
         let (start, measurement) = lock_ignoring_poison(&self.inputs.odometry).newest()?;
-        Some(OdometryNow {
+        let now = OdometryNow {
             start,
             base: on_floor(&measurement.odom_from_base)?,
             arrived: self.inputs.scans_arrived(),
-        })
+        };
+        Some((now, measurement))
     }
 
     /// A single read of the mount decides both availability and the reason for refusal.
@@ -305,8 +299,8 @@ impl Members {
             .is_none_or(|since| since > self.source_timeout_ns())
         {
             return Some(format!(
-                "the lidar is silent: no scan arrived within the source timeout ({} s); check \
-                 the lidar's node",
+                "the lidar is silent: the newest scan must be measured and received within the \
+                 source timeout ({} s). Check the lidar's clock and connection",
                 self.source_timeout.as_secs_f64()
             ));
         }

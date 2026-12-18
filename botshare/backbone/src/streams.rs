@@ -2,10 +2,10 @@
 //! pair, with the instance that sent them, and the leader's velocity
 //! setpoints on the `leader_base` pair, each handed to the control loop in
 //! arrival order. A measurement with a value that is not finite is dropped. A
-//! setpoint is placed in the robot frame by the robot's tree, at its timestamp
-//! or at the latest time for none, and is dropped, as drive_link counts it as
-//! no setpoint, when a value is not finite, when the tree cannot place it, and
-//! when, placed, its linear_velocity's z or its angular_velocity's x or y lies
+//! nonzero setpoint needs a current timestamp. The robot's tree places the
+//! setpoint at its timestamp, or at the latest time for an unstamped zero.
+//! The follower drops a setpoint when a value is not finite, the tree cannot
+//! place it, or its placed linear_velocity's z or angular_velocity's x or y lies
 //! farther than 1e-9 from 0. A setpoint's y reaches the limiter, whose range
 //! along y on a differential base is 0 alone. Each stream logs at most one
 //! dropped message per [`LOG_WINDOW`] ([`warn_dropped`]).
@@ -15,7 +15,9 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
+use control_core::drive_link;
 use control_core::geometry::{Stamped, Twist};
+use control_core::move_slot::MoveSlot;
 use control_core::receiving::receive;
 use control_core::robot_tree::Placer;
 use control_core::throttle::{LOG_WINDOW, Throttle};
@@ -29,9 +31,14 @@ use tracing::{error, warn};
 use crate::clock;
 use crate::control::{Event, WheelState};
 use crate::goal::velocity_off_the_floor;
+use crate::status::BaseStatus;
 
 /// Receive the wheels' measured angles until the node cancels.
-pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: mpsc::Sender<Event>) {
+pub async fn run_wheel_listener(
+    runner: Arc<NodeRunner>,
+    clock: peppygen::clock::PeppyClock,
+    events: mpsc::Sender<Event>,
+) {
     let mut subscription = match joint_states::subscribe(&runner).await {
         Ok(subscription) => subscription,
         Err(e) => return error!("wheel joint_states subscribe: {e}"),
@@ -52,9 +59,16 @@ pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: mpsc::Sender<Ev
                 );
                 return ControlFlow::Continue(());
             };
+            let steps_back = clock.steps_back();
+            let received_ns = clock::now_ns();
+            if clock.steps_back() != steps_back {
+                return ControlFlow::Continue(());
+            }
             let state = WheelState {
                 positions: message.positions,
                 timestamp_ns,
+                received_ns,
+                steps_back,
                 follower: peer.producer.instance_id,
             };
             match events.send(Event::Wheels(state)).await {
@@ -72,6 +86,8 @@ pub async fn run_wheel_listener(runner: Arc<NodeRunner>, events: mpsc::Sender<Ev
 pub async fn run_setpoint_listener(
     runner: Arc<NodeRunner>,
     placer: Arc<Placer>,
+    status: BaseStatus,
+    slot: MoveSlot,
     events: mpsc::Sender<Event>,
 ) {
     let mut subscription = match drive_setpoints::subscribe(&runner).await {
@@ -87,8 +103,11 @@ pub async fn run_setpoint_listener(
             let Some(received_ns) = clock::now_ns() else {
                 return ControlFlow::Continue(());
             };
-            let velocity = match placed_setpoint(&placer, message).await {
-                Ok(velocity) => velocity,
+            let Some(permit) = status.setpoint_permit(&slot, message.motion_epoch) else {
+                return ControlFlow::Continue(());
+            };
+            let (velocity, stamp_ns) = match placed_setpoint(&placer, message, received_ns).await {
+                Ok(placed) => placed,
                 Err(reason) => {
                     warn_dropped(
                         &mut drop_log,
@@ -100,7 +119,9 @@ pub async fn run_setpoint_listener(
             };
             let event = Event::Setpoint {
                 velocity,
+                stamp_ns,
                 received_ns,
+                permit,
             };
             match events.send(event).await {
                 Ok(()) => ControlFlow::Continue(()),
@@ -119,12 +140,31 @@ fn warn_dropped(drop_log: &mut Throttle, now: Instant, dropped: impl Display) {
     }
 }
 
-/// The velocity of `message` placed in the robot frame on the floor plane, or
-/// why drive_link counts the setpoint as no setpoint.
+/// A zero brings the base to rest even when its leader has lost feedback.
+fn command_stamp(
+    message: &drive_setpoints::Message,
+    received_ns: i64,
+) -> Result<i64, &'static str> {
+    if message.linear_velocity == [0.0; 3] && message.angular_velocity == [0.0; 3] {
+        return Ok(received_ns);
+    }
+    let stamp_ns = message
+        .timestamp
+        .and_then(clock::ns_from_wire)
+        .ok_or("send a timestamp on the base's clock with a nonzero velocity")?;
+    if stamp_ns > received_ns || !drive_link::LEADER_STREAM.streams(Some(stamp_ns), received_ns) {
+        return Err("send a timestamp from the last 0.5 s on the base's clock");
+    }
+    Ok(stamp_ns)
+}
+
+/// The velocity in the robot frame and the start of the limiter's timeout.
 async fn placed_setpoint(
     placer: &Placer,
     message: drive_setpoints::Message,
-) -> Result<PlanarTwist, String> {
+    received_ns: i64,
+) -> Result<(PlanarTwist, i64), String> {
+    let stamp_ns = command_stamp(&message, received_ns)?;
     let stamped = Twist::parse(message.linear_velocity, message.angular_velocity)
         .and_then(|twist| {
             Stamped::parse(
@@ -138,9 +178,10 @@ async fn placed_setpoint(
         .place_velocity(&stamped)
         .await
         .map_err(|e| format!("the robot's tree cannot place it: {e}"))?;
-    placed
+    let velocity = placed
         .planar()
-        .map_err(|refusal| velocity_off_the_floor(&refusal))
+        .map_err(|refusal| velocity_off_the_floor(&refusal))?;
+    Ok((velocity, stamp_ns))
 }
 
 #[cfg(test)]
@@ -152,6 +193,35 @@ mod tests {
 
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    #[test]
+    fn motion_needs_a_current_stamp_and_zero_can_always_stop_it() {
+        use control_core::node_clock::wire_from_ns;
+        let now = 2 * drive_link::WINDOW_NS;
+        let oldest = now - drive_link::WINDOW_NS;
+        let mut message = drive_setpoints::Message {
+            frame: None,
+            timestamp: None,
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            motion_epoch: 1,
+        };
+        for stamp in [None, Some(oldest - 1), Some(now + 1)] {
+            message.timestamp = stamp.map(wire_from_ns);
+            assert_eq!(command_stamp(&message, now), Ok(now));
+            message.angular_velocity[2] = 0.5;
+            assert!(command_stamp(&message, now).is_err());
+            message.angular_velocity[2] = 0.0;
+            message.linear_velocity[0] = -0.2;
+            assert!(command_stamp(&message, now).is_err());
+            message.linear_velocity[0] = 0.0;
+        }
+        message.linear_velocity[0] = 0.2;
+        for stamp in [oldest, now] {
+            message.timestamp = Some(wire_from_ns(stamp));
+            assert_eq!(command_stamp(&message, now), Ok(stamp));
+        }
+    }
 
     /// Counts the events logged under it.
     struct Counted(Arc<AtomicUsize>);

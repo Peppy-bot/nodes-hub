@@ -6,6 +6,7 @@
     tag: "v1",
     description: [
       "Drives a robot's mobile base to a pose, or through poses in their order, around what its 2-D lidars and depth cameras see, follows a path a caller gives, plans the path of a navigation with nothing moved, turns the base in place, and drives it straight ahead or back clear of the same, as Nav2's NavigateToPose, NavigateThroughPoses, FollowPath, ComputePathToPose, ComputePathThroughPoses, Spin, DriveOnHeading and BackUp do: it implements base_navigation on navigation_core and leads the base over drive_link.",
+      "When sensor_streams is bound, the navigator holds each simulated depth camera at its live rate until shutdown. The first hold and every reacquisition require a new frame from each camera. A lost hold interrupts motion.",
       "The grid of the floor reads every depth camera of its cameras slot, an rgbd_camera bound with its camera_geometry under the same name, and every 2-D lidar of its lidars slot, a lidar_2d, each a sensor that sensor_mounts' describe_sensors names fixed to the base, one or more sensors in all. Every depth camera sees the floor: a reading's rays that read the floor deeper than max_step_down_m, within obstacle_max_range_m of the camera along the floor, mark a drop. A 2-D lidar marks what its scan plane meets, each ray from where the lidar stood at the ray's time, and sees the floor only where its rays cross the floor's plane, its rays there voting for a drop as a camera's do: a lidar whose scan plane is level marks no drop. It keeps the grid in the base's odometry frame, plans a navigation in odom on it with Smac 2D when the navigation starts and again at replan_rate_hz, a navigate_through_poses at through_poses.replan_rate_hz, follows the path with regulated pure pursuit, and slows and stops the base before an obstacle the grid or a sensor's newest reading holds.",
       "It reads what the base is from base_state's describe_base, again at each start of the base's odometry, the odometry, the mode and whether the base follows it from drive_link's drive_states, and places each goal in odom or the robot frame, each depth frame and each scan by the robot's tree, which transforms and static_transforms fill.",
       "A navigation whose target is in map, a follow_path whose path is in map and a compute_path whose poses are in map run in map on room_map's loaded map: the node reads the map's grid from map_grids, the robot frame's place in it from map_poses, and the map state from get_map_state at each such goal and request. It plans in map with Smac 2D over the loaded map's whole grid, its occupied cells and the grid of the floor's obstacles in one cost grid, and follows, stops and turns on the grid of the floor, which holds what the sensors see alone, as Nav2's local costmap holds no static layer; a kept path's poses beyond the grid of the floor are judged on the grid in map its plan ran on. It holds the loaded map's zones from map_grids in a goal in map, as Nav2's keepout filter and speed filter hold their masks: the keepout cells over the plan's grid and over a copy of the grid of the floor that the follow, the turns and the back-ups read, and the speed limit under the base for the controller. get_grid gives the cost grid a plan in its frame reads. With its room_map link vacant, no map is loaded.",
@@ -32,6 +33,7 @@
         // and the lens and the offset that place each sample (geometry), one
         // camera under one name in both slots.
         { name: "rgbd_camera", tag: "v1", link_id: "cameras", cardinality: "zero_or_more" },
+        { name: "sim_sensor_streams", tag: "v1", link_id: "sensor_streams", cardinality: "zero_or_one" },
         { name: "camera_geometry", tag: "v1", link_id: "geometry", cardinality: "zero_or_more" },
         // The 2-D lidars the grid reads: their scans. The cameras and the
         // lidars give the grid one sensor or more, each under a name of its
@@ -44,6 +46,9 @@
         // map.
         { name: "room_map", tag: "v1", link_id: "room_map", cardinality: "zero_or_one" },
       ],
+      daemon: [
+        { name: "robot_leases", tag: "v1", link_id: "fleet" },
+      ],
       pairings: [
         // The navigator leads the base: it streams the velocity of each
         // controller step while a goal runs, and reads the base's odometry,
@@ -54,6 +59,9 @@
   },
   interfaces: {
     actions: {
+      consumes: [
+        { link_id: "fleet", name: "changes" },
+      ],
       exposes: [
         { link_id: "base_navigation", name: "navigate_to_pose" },
         { link_id: "base_navigation", name: "navigate_through_poses" },
@@ -70,6 +78,8 @@
         { link_id: "base_navigation", name: "get_grid" },
       ],
       consumes: [
+        { link_id: "sensor_streams", name: "hold" },
+        { link_id: "sensor_streams", name: "release" },
         { link_id: "base_state", name: "describe_base" },
         { link_id: "sensor_mounts", name: "describe_sensors" },
         { link_id: "cameras", name: "depth_stream_info" },
@@ -241,15 +251,14 @@
       // The stop (Nav2's collision monitor, approach): the least time (s) it
       // projects the padded footprint along the commanded velocity, which
       // describe_base's limits lengthen to source_timeout_s and the time the
-      // base takes to rest from its fastest velocity; its step (s); and how
-      // long (s) a sensor, a depth camera or a 2-D lidar, may go with no
-      // reading of it in the grid, a reading the robot's tree cannot place
-      // going into none, before it is silent, which stops the base, refuses a
-      // goal and fails the goal in flight. It also bounds the wait for
-      // get_map_state's answer, for a localized map_poses and for a grid of
-      // the loaded map at a map-frame goal, and how long a map-frame
-      // navigation runs on with no map_poses placed in the base's odometry
-      // before it fails with not_localized.
+      // base takes to rest from its fastest velocity; its step (s); and the age
+      // limit (s) for both the header timestamp and the arrival of each
+      // sensor's newest reading in the grid. A missing or expired reading
+      // stops the base, refuses a goal and fails the goal in flight.
+      // The timeout also bounds the wait for get_map_state's answer, for a
+      // localized map_poses and for a grid of that same map load. At admission
+      // and while navigating in map, the pose must match the current odometry
+      // and neither its timestamp nor its arrival may exceed this age limit.
       time_before_collision_s: "f64",
       simulation_time_step_s: "f64",
       source_timeout_s: "f64",

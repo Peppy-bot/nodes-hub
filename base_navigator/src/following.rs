@@ -478,7 +478,7 @@ mod tests {
             velocity: PlanarTwist::ZERO,
             grid,
             footprint: &footprint,
-            read_since_clearing: true,
+            read_since_refresh: true,
             plan: None,
         })
     }

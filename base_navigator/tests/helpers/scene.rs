@@ -188,7 +188,7 @@ pub fn pit(min: [f64; 2], max: [f64; 2]) -> Box3 {
 }
 
 /// A pinhole depth camera: its image size and lens (pixels), its unit (m a
-/// count) and the farthest depth it reports (m).
+/// count) and the depth interval it reports (m).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DepthLens {
     pub width: u32,
@@ -198,13 +198,14 @@ pub struct DepthLens {
     pub cx: f64,
     pub cy: f64,
     pub unit_m: f32,
+    pub min_depth_m: f64,
     pub max_depth_m: f64,
 }
 
 impl DepthLens {
     /// The z16 frame the camera whose optical frame stands at `optical` in
-    /// the world renders of `scene` and `turned`, row by row: a pixel whose
-    /// ray enters no box within the farthest depth reads 0.
+    /// the world renders of `scene` and `turned`, row by row: a pixel reads 0 if
+    /// its first return is outside the depth interval or its ray misses every box.
     pub fn render(&self, optical: &Pose3, scene: &Scene, turned: &[TurnedBox]) -> Vec<u8> {
         let origin = optical.position;
         (0..self.height)
@@ -218,7 +219,7 @@ impl DepthLens {
                     1.0,
                 ]);
                 let depth = scene.first_entry(turned, origin, direction);
-                let sample = if depth <= self.max_depth_m {
+                let sample = if (self.min_depth_m..=self.max_depth_m).contains(&depth) {
                     (depth / f64::from(self.unit_m)).round() as u16
                 } else {
                     0

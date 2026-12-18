@@ -829,7 +829,7 @@ def test_truncation_only_when_the_whole_text_cannot_fit_at_the_floor():
 LIMITS = BaseLimits(AxisLimits(-0.4, 0.8), AxisLimits(0.0, 0.0), AxisLimits(-1.5, 1.0))
 # A base's report as the panel reads it: following, standing, arrived at the
 # start of the instance's clock.
-FOLLOWING = BaseReport(FollowState.FOLLOWING, "standing", LIMITS, 0.0)
+FOLLOWING = BaseReport(FollowState.FOLLOWING, "standing", LIMITS, 0.0, 1, 0.0)
 
 
 def base_states(**overrides):
@@ -851,7 +851,7 @@ def base_state_of(**overrides) -> str:
 
 
 def holding(follow_state: FollowState, mode="standing") -> BaseReport:
-    return BaseReport(follow_state, mode, LIMITS, 0.0)
+    return BaseReport(follow_state, mode, LIMITS, 0.0, 1, 0.0)
 
 
 DROPPED = "max_rate nan is not 0 or above"
@@ -1007,6 +1007,8 @@ def reported_base(peer, follow_state="following", *, at_s=0.0):
         peer,
         SimpleNamespace(
             follow_state=follow_state,
+            motion_epoch=1,
+            timestamp=at_s,
             mode="standing",
             linear_limits=SimpleNamespace(
                 min_velocity=[-0.4, 0.0], max_velocity=[0.8, 0.0]

@@ -5,14 +5,13 @@
 //! the odometry frame; and the frame of room_map's loaded map.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use control_core::geometry::{Point, Pose};
 use control_core::planar_pose::PlanarPose;
 use control_core::robot_tree::{RobotTree, follow_moving, follow_static};
 use frame_tree::{
-    FrameName, LookupError, LookupTime, MovingMessage, Publisher, Stamp, StaticMessage,
-    TransformRecord,
+    FrameName, LookupError, MovingMessage, Publisher, Stamp, StaticMessage, TransformRecord,
 };
 use peppygen::consumed_topics::transforms::{static_transforms, transforms};
 use peppygen::{NodeRunner, ProducerRef};
@@ -47,19 +46,25 @@ pub(crate) fn unplaced(what: &str, error: &LookupError) -> String {
 pub(crate) async fn robot_in_odom(
     tree: &RobotTree,
     stamp: Stamp,
+    odometry_start: SystemTime,
     timeout: Duration,
     when: &str,
 ) -> Result<PlanarPose, String> {
     let placement = tree
-        .lookup_within(
+        .lookup_moving_within(
             &odometry_frame(),
             &robot_frame(),
-            LookupTime::At(stamp),
+            stamp,
+            odometry_start,
             timeout,
         )
         .await
-        .map_err(|e| unplaced(&format!("the robot frame at {when}"), &e))?
-        .placement;
+        .map_err(|e| {
+            unplaced(
+                &format!("the robot frame at {when} for odometry start {odometry_start:?}"),
+                &e,
+            )
+        })?;
     Point::parse(placement.position())
         .map(|position| Pose::new(position, placement.orientation()))
         .and_then(Pose::planar)

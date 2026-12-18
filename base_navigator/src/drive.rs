@@ -2,9 +2,8 @@
 //! order, as base_navigation states it and as Nav2's NavigateToPose and
 //! NavigateThroughPoses run their default behavior trees: tries, each a plan
 //! and a follow, and the recoveries between them. A navigation reads time and
-//! the world as arguments and touches no wire: the control loop hands each
-//! step its inputs, runs the plans it asks for on the planner's task, empties
-//! the grid when it asks, and sends what the step gives.
+//! the world as arguments. The control loop runs plans, requests fresh
+//! sensor readings for retries and sends the command for each step.
 //!
 //! A navigation runs in odom, or in map on room_map's loaded map ([`RunFrame`]).
 //! Its poses, its path and its feedback are in the frame it runs in; it places
@@ -41,10 +40,9 @@
 //! search distance from the pose the decision before found, or from the first
 //! pose of a new path, and while no pose of the path from its pose nearest
 //! the robot frame's origin over the whole path, the last of equally near
-//! poses, to the goal is in collision or off the grid that judges it. That
-//! grid is the grid of the floor, with the newest readings, where a pose lies
-//! on it; for a navigation in map, a pose off the grid of
-//! the floor is judged on the grid in map the plan of its path ran on, which
+//! poses, to the goal is in collision or has a blocked padded outline.
+//! The live grid judges each pose. For a navigation in map, an outline
+//! extending beyond it also uses the grid in map the plan ran on, which
 //! each plan that finds a path replaces. So the newest readings count near
 //! the base and the map of that plan beyond. Nav2's ValidatePath judges the
 //! path left on the planner's global costmap, whose obstacle layer goes on
@@ -55,16 +53,11 @@
 //! keep, as Nav2's ComputePathToPose writes an empty path when it aborts
 //! (nav2_behavior_tree plugins/action/compute_path_to_pose_action.cpp:71-77)
 //! and IsGoalNearby fails on an empty path
-//! (plugins/condition/is_goal_nearby_condition.cpp:45-47). The try that the
-//! clearing recovery starts reads that rule on the grid the clearing empties,
-//! where no pose is in collision, as Nav2's tree checks the path on the
-//! cleared costmap (nav2_bt_navigator behavior_trees
-//! navigate_to_pose_w_replanning_and_recovery.xml:19-26, :51-54), and follows
-//! the path it keeps from the step after the clearing, on the emptied grid,
-//! as Nav2's FollowPath (:36) runs once the ClearingActions end. A plan that
-//! finds no path empties the grid and plans once more on the readings that
-//! arrive after the clearing; a follow that fails empties the grid the same
-//! way and follows the navigation's path once more. Its replanning runs on
+//! (plugins/condition/is_goal_nearby_condition.cpp:45-47). The refresh
+//! recovery checks the path on the next step. A plan that finds no path
+//! waits for fresh readings from all sensors and plans once more. A failed
+//! follow waits for the same readings and follows the path once more.
+//! New readings update the existing grid. Replanning runs on
 //! meanwhile, as Nav2's tree ticks ComputePathToPose under its RateController
 //! (:16-34) while FollowPath's RecoveryNode (:35-41) retries, both in a
 //! PipelineSequence (:10-42) that ticks each child at each tick
@@ -77,7 +70,7 @@
 //! the next recovery runs when the newest follow had failed or the newest
 //! plan found no path; otherwise the navigation fails: `start_in_collision`,
 //! `unreachable`, or `attempt_failed`.
-//! The recoveries run in [`RECOVERIES`]' order, each once: after the clearing,
+//! The recoveries run in [`RECOVERIES`]' order, each once: after the refresh,
 //! the turn or the wait a new try starts, a turn that fails passes to the
 //! wait, and once the back-up ends the navigation fails, `blocked` when the
 //! newest follow had failed and `no_path` otherwise.
@@ -249,8 +242,8 @@ pub struct NavigationInputs<'a> {
     pub grid: &'a CostGrid,
     pub footprint: &'a PaddedFootprint,
     /// Whether every sensor's reading went into the grid since its newest
-    /// clearing.
-    pub read_since_clearing: bool,
+    /// refresh.
+    pub read_since_refresh: bool,
     /// The plan that finished since the step before, if one did.
     pub plan: Option<PlanDone>,
     /// What a goal in map reads of the loaded map's zones; none in odom.
@@ -278,11 +271,11 @@ pub struct NavigationFeedback {
 /// What one step of a navigation gives.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavigationStep {
-    /// The command of the step, before the stop; none while it plans before
-    /// a follow, at the step the clearing recovery starts, and once it ends.
+    /// The command before the stop. A step that leaves motion for a
+    /// refresh or a plan commands zero. An ended navigation gives none.
     pub command: Option<PlanarTwist>,
     /// Empty the grid before the next step.
-    pub clear_grid: bool,
+    pub refresh_grid: bool,
     /// Start this plan on the planner's task.
     pub plan: Option<PlanRequest>,
     pub feedback: NavigationFeedback,
@@ -306,11 +299,11 @@ pub enum RouteFeedback {
 }
 
 /// What one step of a route gives: a navigation's step, or a path follow's,
-/// which asks for no clearing and no plan.
+/// which asks for no refresh and no plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteStep {
     pub command: Option<PlanarTwist>,
-    pub clear_grid: bool,
+    pub refresh_grid: bool,
     pub plan: Option<PlanRequest>,
     pub feedback: RouteFeedback,
     pub ended: Option<Ended<NavigationKind>>,
@@ -336,7 +329,7 @@ impl Route {
                 let step = navigation.step(inputs);
                 RouteStep {
                     command: step.command,
-                    clear_grid: step.clear_grid,
+                    refresh_grid: step.refresh_grid,
                     plan: step.plan,
                     feedback: RouteFeedback::Navigation(step.feedback),
                     ended: step.ended,
@@ -351,7 +344,7 @@ impl Route {
                 } = follow.step(&inputs);
                 RouteStep {
                     command,
-                    clear_grid: false,
+                    refresh_grid: false,
                     plan: None,
                     feedback: RouteFeedback::Path(feedback),
                     ended,
@@ -374,12 +367,12 @@ enum NewestPlan {
 /// The newest plan of a navigation whose plan found no path.
 const FOUND_NO_PATH: NewestPlan = NewestPlan::Refused(NavigationKind::NoPath);
 
-/// What a step asks of the loop: its command, before the stop, a clearing,
+/// What a step asks of the loop: its command, before the stop, a refresh,
 /// a plan, and the navigation's ending.
 #[derive(Default)]
 struct StepAsks {
     command: Option<PlanarTwist>,
-    clear_grid: bool,
+    refresh_grid: bool,
     plan: Option<PlanRequest>,
     ended: Option<Ended<NavigationKind>>,
     new_path: Option<Path>,
@@ -387,12 +380,12 @@ struct StepAsks {
 
 /// What a navigation does now.
 enum Phase {
-    /// A try's plan: it waits for every sensor's reading after a clearing
-    /// while `after_clearing`, then asks, then waits for the plan it asked;
+    /// A try's plan: it waits for every sensor's reading after a refresh
+    /// while `after_refresh`, then asks, then waits for the plan it asked;
     /// `retry` once the plan's one retry runs.
     Planning {
         retry: bool,
-        after_clearing: bool,
+        after_refresh: bool,
         asked: Option<u64>,
     },
     /// A try's follow: the follower, whether the follow's one retry ran, and
@@ -403,15 +396,13 @@ enum Phase {
         replan: Replan,
     },
     /// A failed follow's retry: its replanning runs on, and once every
-    /// sensor's reading after the clearing is in, it follows the
+    /// sensor's reading after the refresh is in, it follows the
     /// navigation's path once more.
     RetryingFollow {
         replan: Replan,
     },
-    /// The try of the clearing recovery that keeps its path: it takes no
-    /// follow step at the step that clears, and follows the path from the
-    /// next step on, on the grid the clearing emptied.
-    FollowAfterClearing(Path),
+    /// Check the path on the first grid after the refresh recovery.
+    AfterRefresh,
     Turning(Turn),
     Waiting {
         until_ns: i64,
@@ -427,35 +418,49 @@ enum Replan {
     Due { due_ns: i64 },
     /// A plan runs; `retry` for the plan's one retry.
     Asked { id: u64, retry: bool },
-    /// A plan found no path: the grid is emptied, and the retry waits for
-    /// every sensor's reading after the clearing.
+    /// A plan found no path: the retry waits for
+    /// every sensor's reading after the refresh.
     AwaitingReadings,
 }
 
-/// Whether `pose`, in `grid`'s frame, is in collision on `grid`: an occupied
-/// cell lies within the padded footprint's inscribed radius of it, which the
-/// inflated grid marks at least inscribed; a pose off the grid counts in
-/// collision, as Nav2's ValidatePath counts a pose off its costmap lethal
-/// (nav2_planner is_path_valid_service.hpp:262-266), and so does one whose
-/// place in that frame is not finite.
-fn in_collision(grid: &CostGrid, pose: Option<PlanarPose>) -> bool {
-    pose.and_then(|pose| grid.geometry().cell_of([pose.x(), pose.y()]))
-        .is_none_or(|cell| matches!(grid.cost(cell), INSCRIBED | LETHAL))
+/// Inflation marks the center when the inscribed circle meets an obstacle.
+/// The outline check handles corners and poses outside the grid.
+fn center_blocked(grid: &CostGrid, pose: PlanarPose) -> bool {
+    grid.geometry()
+        .cell_of([pose.x(), pose.y()])
+        .is_some_and(|cell| matches!(grid.cost(cell), INSCRIBED | LETHAL))
 }
 
-/// Whether `pose`, in `grid`'s frame, lies off `grid`, as one whose place in
-/// that frame is not finite does.
-fn off_grid(grid: &CostGrid, pose: Option<PlanarPose>) -> bool {
-    pose.and_then(|pose| grid.geometry().cell_of([pose.x(), pose.y()]))
-        .is_none()
+/// A map path can cross the edge of the live grid. Where the outline
+/// straddles that edge, check the visible part of its bounding box for
+/// lethal cells as well as checking the whole outline on the map.
+fn lethal_in_visible_box(grid: &CostGrid, corners: &[[f64; 2]]) -> bool {
+    let geometry = grid.geometry();
+    let span = |axis: usize, size: u32| {
+        let origin = geometry.origin()[axis];
+        let index = |value: f64| ((value - origin) / geometry.resolution_m()).floor() as i64;
+        let indices = corners.iter().map(|point| index(point[axis]));
+        let low = indices.clone().min().expect("a footprint has vertices");
+        let high = indices.max().expect("a footprint has vertices");
+        low.max(0)..=high.min(i64::from(size) - 1)
+    };
+    let xs = span(0, geometry.size_x());
+    span(1, geometry.size_y()).any(|y| {
+        xs.clone().any(|x| {
+            let cell = geometry
+                .cell(x as u32, y as u32)
+                .expect("clipped to the grid");
+            grid.cost(cell) == LETHAL
+        })
+    })
 }
 
 /// Whether every sensor's reading went into the grid since its newest
-/// clearing, at `inputs` and after the clearing `step` asks for: the loop
-/// empties the grid after the step, so a step that clears has no reading
-/// since that clearing.
-fn read_since_clearing(inputs: &NavigationInputs, step: &StepAsks) -> bool {
-    inputs.read_since_clearing && !step.clear_grid
+/// refresh, at `inputs` and after the refresh `step` asks for: the loop
+/// requests new readings after the step, so that step has no reading
+/// since that refresh.
+fn read_since_refresh(inputs: &NavigationInputs, step: &StepAsks) -> bool {
+    inputs.read_since_refresh && !step.refresh_grid
 }
 
 /// The path a navigation has; for a navigation in map, the grid in map its
@@ -496,7 +501,7 @@ pub struct Navigation {
     progress: PathProgress,
     /// How many of [`RECOVERIES`] have run.
     recoveries_run: usize,
-    /// The clearings, turns, waits and back-ups started, the clearing of each
+    /// The refreshes, turns, waits and back-ups started, the refresh of each
     /// retry included.
     recoveries: u32,
     newest_plan: NewestPlan,
@@ -534,7 +539,7 @@ impl Navigation {
             config,
             phase: Phase::Planning {
                 retry: false,
-                after_clearing: false,
+                after_refresh: false,
                 asked: None,
             },
             path: None,
@@ -582,40 +587,39 @@ impl Navigation {
         }
     }
 
-    /// The path the navigation keeps with the base at `base`, if it keeps the
-    /// one it has ([`Navigation::kept_path_unless`]), each pose it checks
-    /// judged `blocked` on the grid that judges the pose. That is `floor`, the
-    /// grid of the floor in odom, with the newest readings, where the pose lies
-    /// on it. For a navigation in map, a pose off `floor` is judged on the grid
-    /// in map its plan ran on, which holds the map beyond the grid of the
-    /// floor, as `zoned` gives it with the newest zones over it, as Nav2's
-    /// ValidatePath reads the live global cost map; `zoned` runs at the first
-    /// pose a decision judges off the floor, and then never again.
-    ///
-    /// `blocked` is [`in_collision`] at a try's start and at a replan, as
-    /// Nav2's ValidatePath checks the path left on the planner's global
-    /// costmap (nav2_bt_navigator
-    /// navigate_to_pose_w_replanning_and_recovery.xml:23-25), and [`off_grid`]
-    /// once a clearing empties the grid of the floor, where no pose is in
-    /// collision.
+    /// Check the path against the live floor grid. For a map-frame path,
+    /// check outlines extending beyond the floor grid on the plan's map. Apply the
+    /// latest zones once, at the first outline that extends beyond the grid.
     fn kept_path_judged(
         &mut self,
         base: BasePose,
         floor: &CostGrid,
         zoned: impl Fn(&Arc<CostGrid>) -> Arc<CostGrid>,
-        blocked: fn(&CostGrid, Option<PlanarPose>) -> bool,
     ) -> Option<&Path> {
         let map = self.path.as_ref()?.map_grid.clone();
         let filtered: OnceCell<Arc<CostGrid>> = OnceCell::new();
-        let off_the_floor = |map: &Arc<CostGrid>| Arc::clone(filtered.get_or_init(|| zoned(map)));
-        self.kept_path_unless(base, |on_path| {
-            let in_odom = base.to_odom(on_path);
-            match map.as_ref() {
-                Some(map) if off_grid(floor, in_odom) => {
-                    blocked(&off_the_floor(map), Some(on_path))
-                }
-                _ => blocked(floor, in_odom),
+        self.kept_path_unless(base, |on_path, outline| {
+            let Some(pose) = base.to_odom(on_path) else {
+                return true;
+            };
+            if center_blocked(floor, pose) {
+                return true;
             }
+            if !outline.collides_at(floor, pose) {
+                return false;
+            }
+            let Some(map) = &map else { return true };
+            let corners = outline.placed_at(pose);
+            if corners
+                .iter()
+                .all(|&point| floor.geometry().cell_of(point).is_some())
+            {
+                return true;
+            }
+            let grid = filtered.get_or_init(|| zoned(map));
+            center_blocked(grid, on_path)
+                || outline.collides_at(grid, on_path)
+                || lethal_in_visible_box(floor, &corners)
         })
     }
 
@@ -627,13 +631,13 @@ impl Navigation {
     fn kept_path_unless(
         &mut self,
         base: BasePose,
-        blocks: impl Fn(PlanarPose) -> bool,
+        blocks: impl Fn(PlanarPose, &PaddedFootprint) -> bool,
     ) -> Option<&Path> {
         let held = self.path.as_mut()?;
         let kept = held.nearby.tick(base.in_run)
             && !checked_poses(held.path.poses(), base.in_run)
                 .iter()
-                .any(|&on_path| blocks(on_path));
+                .any(|&on_path| blocks(on_path, &self.base.padded_footprint));
         kept.then_some(&held.path)
     }
 
@@ -668,12 +672,8 @@ impl Navigation {
     /// base at `base`: none once a pose was dropped since the decision
     /// before, as Nav2's tree plans once its goals change
     /// (globally_updated_goal_condition.cpp), and else the path it has while
-    /// [`Navigation::kept_path_judged`] keeps it with `blocked`.
-    fn keeps_path(
-        &mut self,
-        inputs: &NavigationInputs,
-        blocked: fn(&CostGrid, Option<PlanarPose>) -> bool,
-    ) -> Option<Path> {
+    /// [`Navigation::kept_path_judged`] keeps it.
+    fn keeps_path(&mut self, inputs: &NavigationInputs) -> Option<Path> {
         if std::mem::take(&mut self.goals_changed) {
             return None;
         }
@@ -685,7 +685,7 @@ impl Navigation {
             Some(keepout) => Arc::new(keepout.filtered(map)),
             None => Arc::clone(map),
         };
-        self.kept_path_judged(inputs.base, inputs.grid, zoned, blocked)
+        self.kept_path_judged(inputs.base, inputs.grid, zoned)
             .cloned()
     }
 
@@ -726,29 +726,15 @@ impl Navigation {
         }
     }
 
-    /// The start of a try at `inputs`: the path it keeps, followed at once,
-    /// or a plan.
-    fn start_try(&mut self, inputs: &NavigationInputs) -> Phase {
-        if let Some(path) = self.keeps_path(inputs, in_collision) {
+    /// Follow a valid path immediately. A new plan after a refresh waits
+    /// for a reading from every sensor.
+    fn start_try(&mut self, inputs: &NavigationInputs, after_refresh: bool) -> Phase {
+        if let Some(path) = self.keeps_path(inputs) {
             return self.follow(path, inputs);
         }
         Phase::Planning {
             retry: false,
-            after_clearing: false,
-            asked: None,
-        }
-    }
-
-    /// The start of the clearing recovery's try at `inputs`, the step that
-    /// clears: the path it keeps, followed from the next step on, or a plan
-    /// on the readings after the clearing.
-    fn start_try_after_clearing(&mut self, inputs: &NavigationInputs) -> Phase {
-        if let Some(path) = self.keeps_path(inputs, off_grid) {
-            return Phase::FollowAfterClearing(path);
-        }
-        Phase::Planning {
-            retry: false,
-            after_clearing: true,
+            after_refresh,
             asked: None,
         }
     }
@@ -761,6 +747,21 @@ impl Navigation {
         Ended::Failed(NavigationFailure::new(kind.into(), message))
     }
 
+    fn plan_failed(
+        &mut self,
+        failure: PlanTaken,
+        inputs: &NavigationInputs,
+        step: &mut StepAsks,
+    ) -> Option<Phase> {
+        match failure {
+            PlanTaken::Refused(why) => self.try_failed(why, inputs, step),
+            PlanTaken::Unplanned(why) => {
+                step.ended = Some(Self::failed(FailureKind::AttemptFailed, why));
+                None
+            }
+        }
+    }
+
     /// What a try that failed for `why` runs: the next recovery, as its
     /// phase, when the newest follow had failed or the newest plan found no
     /// path, or the navigation's failure.
@@ -770,6 +771,8 @@ impl Navigation {
         inputs: &NavigationInputs,
         step: &mut StepAsks,
     ) -> Option<Phase> {
+        // The follow may have asked for a replan on this same step.
+        step.plan = None;
         if !(self.newest_follow_failed || self.newest_plan == FOUND_NO_PATH) {
             let kind = match self.newest_plan {
                 NewestPlan::Refused(kind) => kind,
@@ -797,9 +800,9 @@ impl Navigation {
         self.recoveries += 1;
         let recoveries = self.config.recoveries;
         match recovery {
-            Recovery::Clear => {
-                step.clear_grid = true;
-                Some(self.start_try_after_clearing(inputs))
+            Recovery::Refresh => {
+                step.refresh_grid = true;
+                Some(Phase::AfterRefresh)
             }
             Recovery::Turn => {
                 let turn = SpinRequest {
@@ -849,7 +852,7 @@ impl Navigation {
     /// The navigation's failure once its back-up ended: `blocked` when the
     /// newest follow had failed, and `no_path` otherwise.
     fn after_back_up(&self, why: String) -> Ended<NavigationKind> {
-        let message = format!("after the clearing, the turn, the wait and the back-up: {why}");
+        let message = format!("after the refresh, the turn, the wait and the back-up: {why}");
         if self.newest_follow_failed {
             return Self::failed(FailureKind::Blocked, message);
         }
@@ -896,13 +899,18 @@ impl Navigation {
         let speed_m_s = inputs.velocity.linear_x().hypot(inputs.velocity.linear_y());
         let mut asks = StepAsks::default();
         let phase = std::mem::replace(&mut self.phase, Phase::Ended);
+        let stop = matches!(
+            phase,
+            Phase::Following { .. } | Phase::Turning(_) | Phase::BackingUp(_)
+        )
+        .then_some(PlanarTwist::ZERO);
         self.phase = self
             .advance(phase, &inputs, &mut asks)
             .unwrap_or(Phase::Ended);
         let ended = asks.ended.is_some();
         NavigationStep {
-            command: asks.command.filter(|_| !ended),
-            clear_grid: asks.clear_grid,
+            command: asks.command.or(stop).filter(|_| !ended),
+            refresh_grid: asks.refresh_grid,
             plan: asks.plan,
             // The step may have taken a new path, from which the feedback
             // reads the length left.
@@ -925,13 +933,13 @@ impl Navigation {
             phase = match phase {
                 Phase::Planning {
                     retry,
-                    after_clearing,
+                    after_refresh,
                     asked,
                 } => {
-                    if after_clearing && !read_since_clearing(inputs, step) {
+                    if after_refresh && !read_since_refresh(inputs, step) {
                         return Some(Phase::Planning {
                             retry,
-                            after_clearing,
+                            after_refresh,
                             asked,
                         });
                     }
@@ -946,7 +954,7 @@ impl Navigation {
                         step.plan = Some(request);
                         return Some(Phase::Planning {
                             retry,
-                            after_clearing: false,
+                            after_refresh: false,
                             asked: Some(id),
                         });
                     };
@@ -954,28 +962,24 @@ impl Navigation {
                     let Some(done) = inputs.plan.clone().filter(|done| done.id == id) else {
                         return Some(Phase::Planning {
                             retry,
-                            after_clearing,
+                            after_refresh,
                             asked,
                         });
                     };
                     match self.take_plan(done, step) {
                         Ok(path) => self.follow(path, inputs),
-                        Err(PlanTaken::Unplanned(why)) => {
-                            step.ended = Some(Self::failed(FailureKind::AttemptFailed, why));
-                            return None;
-                        }
                         Err(PlanTaken::Refused(_))
                             if self.newest_plan == FOUND_NO_PATH && !retry =>
                         {
-                            step.clear_grid = true;
+                            step.refresh_grid = true;
                             self.recoveries += 1;
                             Phase::Planning {
                                 retry: true,
-                                after_clearing: true,
+                                after_refresh: true,
                                 asked: None,
                             }
                         }
-                        Err(PlanTaken::Refused(why)) => self.try_failed(why, inputs, step)?,
+                        Err(failure) => self.plan_failed(failure, inputs, step)?,
                     }
                 }
                 Phase::Following {
@@ -986,11 +990,11 @@ impl Navigation {
                 Phase::RetryingFollow { replan } => {
                     return self.retrying_follow(replan, inputs, step);
                 }
-                Phase::FollowAfterClearing(path) => {
-                    if step.clear_grid {
-                        return Some(Phase::FollowAfterClearing(path));
+                Phase::AfterRefresh => {
+                    if step.refresh_grid {
+                        return Some(Phase::AfterRefresh);
                     }
-                    self.follow(path, inputs)
+                    self.start_try(inputs, true)
                 }
                 Phase::Turning(turn) => {
                     let mut turn = turn;
@@ -1001,12 +1005,12 @@ impl Navigation {
                             step.command = Some(command);
                             return Some(Phase::Turning(turn));
                         }
-                        MotionStep::Done => self.start_try(inputs),
+                        MotionStep::Done => self.start_try(inputs, false),
                         // A turn that fails passes straight to the wait, the
                         // recovery after it.
-                        MotionStep::Blocked(why) | MotionStep::TimedOut(why) => {
-                            self.recover(why, inputs, step)?
-                        }
+                        MotionStep::Blocked(why)
+                        | MotionStep::Rejected(why)
+                        | MotionStep::TimedOut(why) => self.recover(why, inputs, step)?,
                     }
                 }
                 Phase::Waiting { until_ns } => {
@@ -1014,11 +1018,17 @@ impl Navigation {
                         step.command = Some(PlanarTwist::ZERO);
                         return Some(Phase::Waiting { until_ns });
                     }
-                    self.start_try(inputs)
+                    self.start_try(inputs, false)
                 }
                 Phase::BackingUp(mut drive) => {
                     let in_odom = inputs.base.in_odom;
-                    match drive.step(in_odom, inputs.now_ns, inputs.grid, inputs.footprint) {
+                    match drive.step(
+                        in_odom,
+                        inputs.now_ns,
+                        inputs.grid,
+                        inputs.footprint,
+                        inputs.velocity,
+                    ) {
                         MotionStep::Command(command) => {
                             step.command = Some(command);
                             return Some(Phase::BackingUp(drive));
@@ -1029,7 +1039,9 @@ impl Navigation {
                             );
                             return None;
                         }
-                        MotionStep::Blocked(why) | MotionStep::TimedOut(why) => {
+                        MotionStep::Blocked(why)
+                        | MotionStep::Rejected(why)
+                        | MotionStep::TimedOut(why) => {
                             step.ended = Some(self.after_back_up(format!("the back-up: {why}")));
                             return None;
                         }
@@ -1059,8 +1071,8 @@ impl Navigation {
                 }
                 replan
             }
-            Err(why) => {
-                let phase = self.try_failed(why, inputs, step)?;
+            Err(failure) => {
+                let phase = self.plan_failed(failure, inputs, step)?;
                 return self.advance(phase, inputs, step);
             }
         };
@@ -1098,7 +1110,7 @@ impl Navigation {
                     let phase = self.try_failed(why, inputs, step)?;
                     return self.advance(phase, inputs, step);
                 }
-                step.clear_grid = true;
+                step.refresh_grid = true;
                 self.recoveries += 1;
                 step.command = Some(PlanarTwist::ZERO);
                 return Some(Phase::RetryingFollow { replan });
@@ -1113,7 +1125,7 @@ impl Navigation {
 
     /// The step of a failed follow's retry at `inputs`: its replanning
     /// first, whose plans change the navigation's path, then, once every
-    /// sensor's reading after the clearing is in, the follow of that path
+    /// sensor's reading after the refresh is in, the follow of that path
     /// once more; with no path, the try fails.
     fn retrying_follow(
         &mut self,
@@ -1123,12 +1135,12 @@ impl Navigation {
     ) -> Option<Phase> {
         let replan = match self.replanned(replan, inputs, step) {
             Ok((replan, _)) => replan,
-            Err(why) => {
-                let phase = self.try_failed(why, inputs, step)?;
+            Err(failure) => {
+                let phase = self.plan_failed(failure, inputs, step)?;
                 return self.advance(phase, inputs, step);
             }
         };
-        if !read_since_clearing(inputs, step) {
+        if !read_since_refresh(inputs, step) {
             step.command = Some(PlanarTwist::ZERO);
             return Some(Phase::RetryingFollow { replan });
         }
@@ -1145,19 +1157,19 @@ impl Navigation {
 
     /// The replanning of a follow at `inputs`, and the path a plan found at
     /// it: a plan asked when one is due and the path is not kept, a plan
-    /// taken into the navigation's path, a no-path's clearing and retry, or
+    /// taken into the navigation's path, a no-path's refresh and retry, or
     /// why the try fails.
     fn replanned(
         &mut self,
         replan: Replan,
         inputs: &NavigationInputs,
         step: &mut StepAsks,
-    ) -> Result<(Replan, Option<Path>), String> {
+    ) -> Result<(Replan, Option<Path>), PlanTaken> {
         let due = self.replan_due(inputs.now_ns);
         match replan {
             Replan::Due { due_ns } if inputs.now_ns < due_ns => Ok((Replan::Due { due_ns }, None)),
             Replan::Due { .. } => {
-                if self.keeps_path(inputs, in_collision).is_some() {
+                if self.keeps_path(inputs).is_some() {
                     return Ok((due, None));
                 }
                 let request = self.ask(inputs.base);
@@ -1168,7 +1180,7 @@ impl Navigation {
                 step.plan = Some(request);
                 Ok((asked, None))
             }
-            Replan::AwaitingReadings if !read_since_clearing(inputs, step) => {
+            Replan::AwaitingReadings if !read_since_refresh(inputs, step) => {
                 Ok((Replan::AwaitingReadings, None))
             }
             Replan::AwaitingReadings => {
@@ -1188,13 +1200,12 @@ impl Navigation {
                 };
                 match self.take_plan(done, step) {
                     Ok(path) => Ok((due, Some(path))),
-                    Err(PlanTaken::Unplanned(why)) => Err(why),
                     Err(PlanTaken::Refused(_)) if self.newest_plan == FOUND_NO_PATH && !retry => {
-                        step.clear_grid = true;
+                        step.refresh_grid = true;
                         self.recoveries += 1;
                         Ok((Replan::AwaitingReadings, None))
                     }
-                    Err(PlanTaken::Refused(why)) => Err(why),
+                    Err(failure) => Err(failure),
                 }
             }
         }
@@ -1318,14 +1329,14 @@ mod tests {
     }
 
     /// The step at `now_ns` of the base resting at the origin on `grid`,
-    /// every sensor's reading in since the newest clearing when
-    /// `read_since_clearing`, with the plan `plan` finished.
+    /// every sensor's reading in since the newest refresh when
+    /// `read_since_refresh`, with the plan `plan` finished.
     fn step(
         navigation: &mut Navigation,
         now_ns: i64,
         grid: &CostGrid,
         plan: Option<PlanDone>,
-        read_since_clearing: bool,
+        read_since_refresh: bool,
     ) -> NavigationStep {
         step_at(
             navigation,
@@ -1333,7 +1344,7 @@ mod tests {
             PlanarPose::IDENTITY,
             grid,
             plan,
-            read_since_clearing,
+            read_since_refresh,
         )
     }
 
@@ -1345,7 +1356,7 @@ mod tests {
         pose: PlanarPose,
         grid: &CostGrid,
         plan: Option<PlanDone>,
-        read_since_clearing: bool,
+        read_since_refresh: bool,
     ) -> NavigationStep {
         let footprint = base(1.0).padded_footprint;
         navigation.step(NavigationInputs {
@@ -1355,7 +1366,7 @@ mod tests {
             velocity: PlanarTwist::ZERO,
             grid,
             footprint: &footprint,
-            read_since_clearing,
+            read_since_refresh,
             plan,
         })
     }
@@ -1377,8 +1388,8 @@ mod tests {
 
     /// The steps from `now_ns`, the base resting at `pose` on `grid`, of a
     /// plan, `request`, and its retry, which each find no path: the refusal
-    /// of `request` empties the grid, and the retry is asked on the readings
-    /// after the clearing. The step of the retry's refusal is returned, with
+    /// of `request` requests a refresh, and the retry is asked on the readings
+    /// after the refresh. The step of the retry's refusal is returned, with
     /// the time of the step after it.
     fn both_refused(
         navigation: &mut Navigation,
@@ -1387,11 +1398,11 @@ mod tests {
         pose: PlanarPose,
         grid: &CostGrid,
     ) -> (NavigationStep, i64) {
-        let cleared = step_at(navigation, now_ns, pose, grid, no_path(request), true);
-        assert!(cleared.clear_grid, "{cleared:?}");
+        let refreshed = step_at(navigation, now_ns, pose, grid, no_path(request), true);
+        assert!(refreshed.refresh_grid, "{refreshed:?}");
         let retry = step_at(navigation, now_ns + STEP_NS, pose, grid, None, true)
             .plan
-            .expect("the retry, on the readings after the clearing");
+            .expect("the retry, on the readings after the refresh");
         let refused = step_at(
             navigation,
             now_ns + 2 * STEP_NS,
@@ -1445,7 +1456,7 @@ mod tests {
         assert_eq!(ended.command, None);
         let after = step(&mut navigation, 2 * STEP_NS, &on_the_goal, None, true);
         assert_eq!(
-            (after.command, after.clear_grid, after.plan, after.ended),
+            (after.command, after.refresh_grid, after.plan, after.ended),
             (None, false, None, None),
             "an ended navigation asks for nothing"
         );
@@ -1476,7 +1487,7 @@ mod tests {
     /// The recovery that `taken` started, read from the phase it left
     /// `navigation` in, for a recovery that runs past the step that starts it:
     /// none when the step held the recoveries count at `before`, and none for a
-    /// plan's retry, whose clearing raises the count too. A step holds the
+    /// plan's retry, whose refresh raises the count too. A step holds the
     /// count or raises it by one.
     fn recovery_started(
         navigation: &Navigation,
@@ -1491,9 +1502,9 @@ mod tests {
                 "a step moved the recoveries count from {before} to {after}: a step holds it or raises it by one: {taken:?}"
             ),
         }
-        match (&navigation.phase, taken.clear_grid) {
+        match (&navigation.phase, taken.refresh_grid) {
             (Phase::Planning { retry: true, .. }, true) => None,
-            (Phase::Planning { .. } | Phase::FollowAfterClearing(_), true) => Some(Recovery::Clear),
+            (Phase::AfterRefresh, true) => Some(Recovery::Refresh),
             (Phase::Turning(_), false) => Some(Recovery::Turn),
             (Phase::Waiting { .. }, false) => Some(Recovery::Wait),
             (Phase::BackingUp(_), false) => Some(Recovery::BackUp),
@@ -1502,7 +1513,7 @@ mod tests {
     }
 
     // In a pen around the goal, each try plans and retries its plan, both
-    // finding no path, and the next recovery runs: the clearing, the turn, the
+    // finding no path, and the next recovery runs: the refresh, the turn, the
     // wait and the back-up, in order, each once. The turn, which the base at
     // rest never completes, fails and passes straight to the wait, with no try
     // between. The base is commanded backward in the back-up alone, and the
@@ -1517,16 +1528,16 @@ mod tests {
         let mut recoveries = 0;
         let mut backward_from = None;
         let mut now_ns = 0;
-        let mut read_since_clearing = true;
+        let mut read_since_refresh = true;
         let ended = loop {
             let taken = step(
                 &mut navigation,
                 now_ns,
                 &pen,
                 pending.take(),
-                read_since_clearing,
+                read_since_refresh,
             );
-            read_since_clearing = !taken.clear_grid;
+            read_since_refresh = !taken.refresh_grid;
             started
                 .extend(recovery_started(&navigation, &taken, recoveries).map(Started::Recovery));
             recoveries = taken.feedback.recoveries;
@@ -1548,7 +1559,7 @@ mod tests {
             [
                 Plan,
                 Plan,
-                Started::Recovery(Recovery::Clear),
+                Started::Recovery(Recovery::Refresh),
                 Plan,
                 Plan,
                 Started::Recovery(Recovery::Turn),
@@ -1566,13 +1577,13 @@ mod tests {
         assert_eq!(backward_from, Some(ended.1), "backward only in the back-up");
     }
 
-    // A plan that finds no path empties the grid and plans once more on the
-    // readings that arrive after the clearing, and so does the new try of
-    // the clearing recovery, which has no path to keep: no plan is asked in
-    // the step that clears, nor while a sensor's reading after the clearing
+    // A plan that finds no path requests a refresh and plans once more on the
+    // readings that arrive after the refresh, and so does the new try of
+    // the refresh recovery, which has no path to keep: no plan is asked in
+    // the step that requests a refresh, nor while a sensor's reading after the refresh
     // has not arrived.
     #[test]
-    fn a_plan_after_a_clearing_waits_for_the_readings_after_it() {
+    fn a_plan_after_a_refresh_waits_for_the_readings_after_it() {
         let mut navigation = navigation();
         let pen = penned();
         let first = step(&mut navigation, 0, &pen, None, true)
@@ -1581,15 +1592,15 @@ mod tests {
         let mut now_ns = STEP_NS;
         let mut pending = Some(planned(first, &pen));
         for recoveries in [1, 2] {
-            let cleared = step(&mut navigation, now_ns, &pen, pending.take(), true);
-            assert!(cleared.clear_grid);
-            assert_eq!(cleared.feedback.recoveries, recoveries);
-            assert_eq!(cleared.plan, None, "a plan in the clearing's step");
+            let refreshed = step(&mut navigation, now_ns, &pen, pending.take(), true);
+            assert!(refreshed.refresh_grid);
+            assert_eq!(refreshed.feedback.recoveries, recoveries);
+            assert_eq!(refreshed.plan, None, "a plan in the refresh's step");
             now_ns += STEP_NS;
             let lagging = step(&mut navigation, now_ns, &pen, None, false);
             assert_eq!(
                 lagging.plan, None,
-                "a plan before the readings after the clearing"
+                "a plan before the readings after the refresh"
             );
             now_ns += STEP_NS;
             let read = step(&mut navigation, now_ns, &pen, None, true);
@@ -1599,15 +1610,15 @@ mod tests {
         }
     }
 
-    /// The step at which the clearing recovery of `navigation`, the base
+    /// The step at which the refresh recovery of `navigation`, the base
     /// resting at `pose` on `walled`, starts its try, and the time of the
     /// step after it. The first plan gives the straight path to the goal,
     /// which `walled` blocks ahead of the base, so the follow finds no valid
-    /// command past the failure tolerance, empties the grid and follows the
-    /// path once more on the readings after the clearing, and that retry
-    /// fails the same way. No step before the clearing recovery's asks for a
+    /// command past the failure tolerance, requests a refresh and follows the
+    /// path once more on the readings after the refresh, and that retry
+    /// fails the same way. No step before the refresh recovery's asks for a
     /// plan or commands more than zero velocity.
-    fn the_clearings_step(
+    fn refresh_step(
         navigation: &mut Navigation,
         pose: PlanarPose,
         walled: &CostGrid,
@@ -1621,7 +1632,7 @@ mod tests {
             map_grid: None,
         });
         let mut now_ns = STEP_NS;
-        let mut read_since_clearing = true;
+        let mut read_since_refresh = true;
         loop {
             let taken = step_at(
                 navigation,
@@ -1629,7 +1640,7 @@ mod tests {
                 pose,
                 walled,
                 plan.take(),
-                read_since_clearing,
+                read_since_refresh,
             );
             assert_eq!(taken.ended, None);
             assert!(
@@ -1639,11 +1650,11 @@ mod tests {
                 "at {now_ns} ns"
             );
             now_ns += STEP_NS;
-            if taken.clear_grid && taken.feedback.recoveries == 2 {
+            if taken.refresh_grid && taken.feedback.recoveries == 2 {
                 return (taken, now_ns);
             }
-            assert_eq!(taken.plan, None, "a plan before the clearing recovery");
-            read_since_clearing = !taken.clear_grid;
+            assert_eq!(taken.plan, None, "a plan before the refresh recovery");
+            read_since_refresh = !taken.refresh_grid;
             assert!(
                 now_ns < 2_000_000_000,
                 "the follows fail within their tolerance"
@@ -1652,21 +1663,22 @@ mod tests {
     }
 
     // A follow that finds no valid command past the failure tolerance
-    // empties the grid and follows the path once more, with zero velocity
+    // requests a refresh and follows the path once more, with zero velocity
     // meanwhile; when the retry fails too, the try fails and the first
-    // recovery, the clearing, runs. Its try keeps no path longer than the
+    // recovery, the refresh, runs. Its try keeps no path longer than the
     // near-goal distance: it plans on the readings that arrive after the
-    // clearing.
+    // refresh.
     #[test]
-    fn a_failed_follow_retries_once_then_the_clearing_runs() {
+    fn a_failed_follow_retries_once_then_the_refresh_runs() {
         let mut navigation = navigation();
         let walled = grid(|[x, y]| (0.4..0.5).contains(&x) && y.abs() < 0.5);
-        let (cleared, now_ns) = the_clearings_step(&mut navigation, PlanarPose::IDENTITY, &walled);
-        assert_eq!((cleared.command, cleared.plan), (None, None));
+        let (refreshed, now_ns) = refresh_step(&mut navigation, PlanarPose::IDENTITY, &walled);
+        assert_eq!(refreshed.command, Some(PlanarTwist::ZERO));
+        assert_eq!(refreshed.plan, None);
         let lagging = step(&mut navigation, now_ns, &walled, None, false);
         assert_eq!(
             lagging.plan, None,
-            "a plan before the readings after the clearing"
+            "a plan before the readings after the refresh"
         );
         let read = step(&mut navigation, now_ns + STEP_NS, &walled, None, true);
         let request = read.plan.expect("a plan once the readings arrive");
@@ -1676,20 +1688,13 @@ mod tests {
         );
     }
 
-    // base_navigation's near-goal distance after the clearing recovery: the
-    // try it starts keeps a path shorter than the near-goal distance from
-    // its pose nearest the robot frame's origin, every pose of it on the
-    // grid, which the clearing empties of every pose in collision. The step
-    // that clears commands nothing, and the follow runs from the next step
-    // on, on the grid the clearing emptied, before the readings after the
-    // clearing. With a pose of that path off the grid, the try waits for
-    // those readings and plans.
     #[test]
-    fn the_clearings_try_keeps_a_near_path_on_the_grid_and_follows_it_on_the_emptied_grid() {
+    fn the_refresh_recovery_follows_a_near_path_only_if_the_refreshed_grid_allows_it() {
         let walled = grid(wall_ahead);
         let mut kept = navigation();
-        let (cleared, now_ns) = the_clearings_step(&mut kept, near(), &walled);
-        assert_eq!((cleared.command, cleared.plan), (None, None));
+        let (refreshed, now_ns) = refresh_step(&mut kept, near(), &walled);
+        assert_eq!(refreshed.command, Some(PlanarTwist::ZERO));
+        assert_eq!(refreshed.plan, None);
         let emptied = grid(|_| false);
         let followed = step_at(&mut kept, now_ns, near(), &emptied, None, false);
         assert!(
@@ -1700,10 +1705,18 @@ mod tests {
             "{followed:?}"
         );
 
+        let mut blocked = navigation();
+        let (_, now_ns) = refresh_step(&mut blocked, near(), &walled);
+        let waiting = step_at(&mut blocked, now_ns, near(), &walled, None, false);
+        assert_eq!((waiting.command, waiting.plan), (None, None));
+        let read = step_at(&mut blocked, now_ns + STEP_NS, near(), &walled, None, true);
+        assert!(read.plan.is_some(), "the retained obstacle requires a plan");
+
         let cut = cut_short(wall_ahead);
         let mut planned = navigation();
-        let (cleared, now_ns) = the_clearings_step(&mut planned, near(), &cut);
-        assert_eq!((cleared.command, cleared.plan), (None, None));
+        let (refreshed, now_ns) = refresh_step(&mut planned, near(), &cut);
+        assert_eq!(refreshed.command, Some(PlanarTwist::ZERO));
+        assert_eq!(refreshed.plan, None);
         let lagging = step_at(&mut planned, now_ns, near(), &cut, None, false);
         assert_eq!((lagging.command, lagging.plan), (None, None));
         let read = step_at(&mut planned, now_ns + STEP_NS, near(), &cut, None, true);
@@ -1738,40 +1751,84 @@ mod tests {
         (replan, replan_due_ns + STEP_NS)
     }
 
-    /// The step at which the clearing recovery of `navigation` starts its
+    /// The step at which the refresh recovery of `navigation` starts its
     /// try after [`the_replan`] on `blocking` and the replan's retry find no
     /// path, and the time of the step after it.
-    fn the_clearings_step_after_a_refused_replan(
+    fn refresh_step_after_a_refused_replan(
         navigation: &mut Navigation,
         blocking: &CostGrid,
     ) -> (NavigationStep, i64) {
         let (replan, now_ns) = the_replan(navigation, blocking);
-        let (cleared, now_ns) = both_refused(navigation, replan, now_ns, near(), blocking);
+        let (refreshed, now_ns) = both_refused(navigation, replan, now_ns, near(), blocking);
         assert!(
-            cleared.clear_grid && cleared.feedback.recoveries == 2,
-            "{cleared:?}"
+            refreshed.refresh_grid && refreshed.feedback.recoveries == 2,
+            "{refreshed:?}"
         );
-        (cleared, now_ns)
+        (refreshed, now_ns)
+    }
+
+    #[test]
+    fn losing_the_replan_task_after_a_refusal_ends_navigation_without_recovery() {
+        let mut navigation = navigation();
+        let walled = grid(wall_ahead);
+        let (replan, now_ns) = the_replan(&mut navigation, &walled);
+        let refused = step_at(
+            &mut navigation,
+            now_ns,
+            near(),
+            &walled,
+            no_path(replan),
+            true,
+        );
+        assert!(refused.refresh_grid);
+        let retry = step_at(
+            &mut navigation,
+            now_ns + STEP_NS,
+            near(),
+            &walled,
+            None,
+            true,
+        )
+        .plan
+        .expect("retry after fresh readings");
+        let lost = planning::NoPlan::Lost;
+        let why = lost.message(Sent::Goal);
+        let done = PlanDone {
+            id: retry.id,
+            planned: Planned::CouldNotRun(lost),
+            map_grid: None,
+        };
+        let failed = step_at(
+            &mut navigation,
+            now_ns + 2 * STEP_NS,
+            near(),
+            &walled,
+            Some(done),
+            true,
+        );
+        assert_eq!(
+            failed.ended,
+            Some(Navigation::failed(FailureKind::AttemptFailed, why))
+        );
+        assert!(!failed.refresh_grid && failed.plan.is_none());
     }
 
     // A plan that the planner refuses leaves the navigation no path to
     // keep, as Nav2's ComputePathToPose writes an empty path when it
     // aborts: once the replan of a near path and the replan's retry find no
-    // path, the clearing recovery's try, with no path to keep on the
-    // emptied grid, commands nothing and plans on the readings after the
-    // clearing.
+    // path, the refresh recovery commands zero and plans after fresh readings.
     #[test]
-    fn after_a_refused_replan_the_clearings_try_plans_on_the_readings_after_it() {
+    fn after_a_refused_replan_the_following_try_plans_on_the_readings_after_it() {
         let mut navigation = navigation();
         let walled = grid(wall_ahead);
-        let (cleared, now_ns) = the_clearings_step_after_a_refused_replan(&mut navigation, &walled);
-        assert_eq!((cleared.command, cleared.plan), (None, None));
-        let emptied = grid(|_| false);
-        let lagging = step_at(&mut navigation, now_ns, near(), &emptied, None, false);
+        let (refreshed, now_ns) = refresh_step_after_a_refused_replan(&mut navigation, &walled);
+        assert_eq!(refreshed.command, Some(PlanarTwist::ZERO));
+        assert_eq!(refreshed.plan, None);
+        let lagging = step_at(&mut navigation, now_ns, near(), &walled, None, false);
         assert_eq!(
             (lagging.command, lagging.plan),
             (None, None),
-            "before the readings after the clearing"
+            "before the readings after the refresh"
         );
         let read = step_at(
             &mut navigation,
@@ -1785,20 +1842,19 @@ mod tests {
     }
 
     // The same for the tries after the turn and the wait: once the
-    // clearing recovery's try, on a grid with a pose of the near path off
-    // it, plans and finds no path twice, the turn runs; the try after it,
-    // with no path to keep on a free grid, plans at once, and once that plan
-    // finds no path twice, the wait runs, and the try after it plans at
-    // once too.
+    // refresh recovery's try, on a grid with a pose of the near path off
+    // it, plans and finds no path twice, the turn runs. It commands zero
+    // as the next try plans on a free grid with no path to keep. Once that
+    // plan finds no path twice, the wait runs and its try plans at once.
     #[test]
     fn after_refused_plans_the_tries_after_the_turn_and_the_wait_plan() {
         let mut navigation = navigation();
         let cut = cut_short(|_| false);
-        let (_, now_ns) = the_clearings_step_after_a_refused_replan(&mut navigation, &cut);
+        let (_, now_ns) = refresh_step_after_a_refused_replan(&mut navigation, &cut);
         let free = grid(|_| false);
         let plan = step_at(&mut navigation, now_ns, near(), &free, None, true)
             .plan
-            .expect("the clearing's try plans on the readings after it");
+            .expect("the refresh's try plans on the readings after it");
         let (turning, now_ns) =
             both_refused(&mut navigation, plan, now_ns + STEP_NS, near(), &free);
         assert!(
@@ -1812,7 +1868,7 @@ mod tests {
         let turn_angle_rad = config().recoveries.turn_angle_rad.get();
         let turned = PlanarPose::new(near().x(), near().y(), turn_angle_rad + 0.1).unwrap();
         let after_turn = step_at(&mut navigation, now_ns, turned, &free, None, true);
-        assert_eq!(after_turn.command, None);
+        assert_eq!(after_turn.command, Some(PlanarTwist::ZERO));
         let plan = after_turn.plan.expect("the turn's try plans at once");
 
         let (waiting, now_ns) =
@@ -1840,7 +1896,7 @@ mod tests {
         loop {
             let taken = step_at(navigation, now_ns, near(), walled, None, true);
             now_ns += STEP_NS;
-            if taken.clear_grid {
+            if taken.refresh_grid {
                 return (taken, now_ns);
             }
             assert!(
@@ -1861,12 +1917,12 @@ mod tests {
 
     // A replan that finds no path leaves the navigation no path, so when
     // the follow then fails and no plan gives it one while its retry waits
-    // for the readings after its clearing, the retry has none to follow: the
+    // for the readings after its refresh, the retry has none to follow: the
     // try fails at the retry, as Nav2's controller server refuses the empty
-    // path that ComputePathToPose leaves, and the clearing recovery's try
-    // plans on the readings after the clearing.
+    // path that ComputePathToPose leaves, and the refresh recovery's try
+    // plans on the readings after the refresh.
     #[test]
-    fn a_follows_retry_with_no_path_fails_and_the_clearings_try_plans() {
+    fn a_follows_retry_with_no_path_fails_and_the_following_try_plans() {
         let mut navigation = navigation();
         let walled = grid(wall_ahead);
         let (replan, now_ns) = the_replan(&mut navigation, &walled);
@@ -1878,7 +1934,7 @@ mod tests {
             no_path(replan),
             true,
         );
-        assert!(refused.clear_grid, "{refused:?}");
+        assert!(refused.refresh_grid, "{refused:?}");
         let (failed, now_ns) = the_follows_failure(&mut navigation, now_ns + STEP_NS, &walled);
         assert_eq!(
             (failed.command, failed.plan, failed.feedback.recoveries),
@@ -1888,9 +1944,9 @@ mod tests {
         assert_eq!(
             (retried.command, retried.plan, retried.feedback.recoveries),
             (None, None, 3),
-            "the clearing recovery, at the retry"
+            "the refresh recovery, at the retry"
         );
-        assert!(retried.clear_grid);
+        assert!(retried.refresh_grid);
         let read = step_at(
             &mut navigation,
             now_ns + STEP_NS,
@@ -1903,7 +1959,7 @@ mod tests {
     }
 
     // While a failed follow's retry waits for the readings after its
-    // clearing, the replan running goes on, as Nav2's ComputePathToPose
+    // refresh, the replan running goes on, as Nav2's ComputePathToPose
     // runs on while FollowPath's RecoveryNode retries: the path a plan finds
     // then replaces the path, and the retry follows it.
     #[test]
@@ -1961,7 +2017,7 @@ mod tests {
             true,
         )
         .plan
-        .expect("the replan's retry, on the readings after its clearing");
+        .expect("the replan's retry, on the readings after its refresh");
         let (_, now_ns) = the_follows_failure(&mut navigation, now_ns + 2 * STEP_NS, &walled);
         let found = PlanDone {
             id: retry.id,
@@ -1988,10 +2044,10 @@ mod tests {
         );
     }
 
-    // A replan that finds no path while the follow's retry waits empties
+    // A replan that finds no path while the follow's retry waits clears
     // the navigation's path, as a refused plan does at any step: the
-    // replan's own retry clears the grid, and the follow's retry, with no
-    // path, fails the try at the readings after the clearing.
+    // replan's own retry requests a refresh, and the follow's retry, with no
+    // path, fails the try at the readings after the refresh.
     #[test]
     fn a_path_refused_while_the_follows_retry_waits_leaves_it_none() {
         let mut navigation = navigation();
@@ -2009,7 +2065,7 @@ mod tests {
         assert_eq!(
             (
                 refused.command,
-                refused.clear_grid,
+                refused.refresh_grid,
                 refused.feedback.recoveries
             ),
             (Some(PlanarTwist::ZERO), true, 2)
@@ -2025,22 +2081,23 @@ mod tests {
         assert_eq!(
             (
                 retried.command,
-                retried.clear_grid,
-                retried.feedback.recoveries
+                retried.refresh_grid,
+                retried.feedback.recoveries,
+                retried.plan
             ),
-            (None, true, 3),
-            "the clearing recovery, at the retry"
+            (None, true, 3, None),
+            "the refresh recovery, at the retry"
         );
     }
 
-    // A replan asked before the clearing recovery, refused in the step after
-    // it, leaves the path the clearing's try keeps: the follow runs on it.
+    // A replan asked before the refresh recovery, refused in the step after
+    // it, leaves the path the refresh's try keeps: the follow runs on it.
     #[test]
-    fn a_plan_refused_after_the_clearing_leaves_the_kept_path_followed() {
+    fn a_plan_refused_after_the_refresh_leaves_the_kept_path_followed() {
         let mut navigation = navigation();
         let walled = grid(wall_ahead);
         let (replan, mut now_ns) = the_replan(&mut navigation, &walled);
-        let mut read_since_clearing = true;
+        let mut read_since_refresh = true;
         loop {
             let taken = step_at(
                 &mut navigation,
@@ -2048,13 +2105,13 @@ mod tests {
                 near(),
                 &walled,
                 None,
-                read_since_clearing,
+                read_since_refresh,
             );
             now_ns += STEP_NS;
-            if taken.clear_grid && taken.feedback.recoveries == 2 {
+            if taken.refresh_grid && taken.feedback.recoveries == 2 {
                 break;
             }
-            read_since_clearing = !taken.clear_grid;
+            read_since_refresh = !taken.refresh_grid;
             assert!(
                 now_ns < 4_000_000_000,
                 "the follow and its retry fail within their tolerance"
@@ -2100,7 +2157,7 @@ mod tests {
             velocity: PlanarTwist::new(0.1, 0.0, 0.0).unwrap(),
             grid: &free,
             footprint: &footprint,
-            read_since_clearing: true,
+            read_since_refresh: true,
             plan: Some(path),
         });
         assert_eq!(
@@ -2137,7 +2194,7 @@ mod tests {
                     velocity: PlanarTwist::ZERO,
                     grid: &free,
                     footprint: &footprint,
-                    read_since_clearing: true,
+                    read_since_refresh: true,
                     plan: None,
                 })
                 .plan
@@ -2149,6 +2206,32 @@ mod tests {
             plan_at_the_replan(PlanarPose::IDENTITY).is_some(),
             "a plan from 1.5 m out"
         );
+    }
+
+    #[test]
+    fn a_lethal_cell_at_a_corner_invalidates_a_near_path() {
+        let clear = grid(|_| false);
+        let mut run = navigation();
+        let request = step(&mut run, 0, &clear, None, true).plan.unwrap();
+        let done = PlanDone {
+            id: request.id,
+            planned: Planned::Path(straight_to_the_goal()),
+            map_grid: None,
+        };
+        step(&mut run, STEP_NS, &clear, Some(done), true);
+        let at_goal_corner = grid(|[x, y]| (1.70..1.75).contains(&x) && (0.2..0.25).contains(&y));
+        assert!(!center_blocked(&at_goal_corner, goal()));
+        assert!(
+            run.base
+                .padded_footprint
+                .collides_at(&at_goal_corner, goal())
+        );
+        let mut kept = |grid| {
+            run.kept_path_judged(BasePose::in_odometry(near()), grid, Arc::clone)
+                .is_some()
+        };
+        assert!(kept(&clear));
+        assert!(!kept(&at_goal_corner));
     }
 
     // A decision whether to keep the path gives the newest zones over the grid
@@ -2175,13 +2258,16 @@ mod tests {
                 Arc::clone(map)
             };
             let kept = navigation
-                .kept_path_judged(BasePose::in_odometry(pose), floor, zoned, in_collision)
+                .kept_path_judged(BasePose::in_odometry(pose), floor, zoned)
                 .is_some();
             (asked.get(), kept)
         };
         let near_x = goal().x() - config().near_goal.proximity_threshold_m.get() / 2.0;
         let near = PlanarPose::new(near_x, 0.0, 0.0).unwrap();
         let short = cut_short(|_| false);
+        let edge = cut_short(|[x, y]| (1.0..1.05).contains(&x) && (0.2..0.25).contains(&y));
+        assert!(!center_blocked(&edge, near));
+        assert!(!zoned_at(near, &edge).1, "the live corner at the map seam");
         assert_eq!(
             zoned_at(near, &short),
             (1, true),
@@ -2221,7 +2307,7 @@ mod tests {
                 velocity: PlanarTwist::ZERO,
                 grid,
                 footprint: &footprint,
-                read_since_clearing: true,
+                read_since_refresh: true,
                 plan,
             };
             let request = navigation
@@ -2553,11 +2639,11 @@ mod tests {
             .plan
             .expect("the first step asks for a plan");
         assert_eq!(request.first_place, 1, "the first pose is dropped");
-        let cleared = step(&mut navigation, STEP_NS, &free, no_path(request), true);
-        assert!(cleared.clear_grid, "{cleared:?}");
+        let refreshed = step(&mut navigation, STEP_NS, &free, no_path(request), true);
+        assert!(refreshed.refresh_grid, "{refreshed:?}");
         let retry = step(&mut navigation, 2 * STEP_NS, &free, None, true)
             .plan
-            .expect("the retry, on the readings after the clearing");
+            .expect("the retry, on the readings after the refresh");
         let taken_ns = 3 * STEP_NS;
         take_the_plan(&mut navigation, retry, taken_ns, PlanarPose::IDENTITY);
         let period = config().through_poses.replan_period_ns;
@@ -2633,7 +2719,7 @@ mod tests {
         let before = step_at(&mut navigation, period, at(0.5, 0.0), &free, None, true);
         assert_eq!(before.plan, None, "a step short of the period");
         assert!(
-            !before.clear_grid && before.ended.is_none(),
+            !before.refresh_grid && before.ended.is_none(),
             "the follow runs on: {before:?}"
         );
         let due = step_at(
@@ -2674,7 +2760,7 @@ mod tests {
             };
             (
                 step.command,
-                step.clear_grid,
+                step.refresh_grid,
                 step.plan,
                 step.feedback,
                 failure,
@@ -2827,7 +2913,7 @@ mod tests {
             velocity: PlanarTwist::ZERO,
             grid: &free,
             footprint: &footprint,
-            read_since_clearing: true,
+            read_since_refresh: true,
             plan: None,
         });
         assert_eq!(

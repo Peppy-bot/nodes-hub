@@ -15,8 +15,8 @@ use camera_core::laser_scan::Sweep;
 use control_core::planar_pose::PlanarPose;
 use mapping_core::{
     Drand48, FinishError, GlobalLocalization, GridExtent, InitialPose, InitialPoseFailure,
-    Localization, MapName, MapPose, MapStore, MapSummary, Mapping, OccupancyGrid, PlacedScan,
-    RoomMap, SearchStep, StoreError,
+    Localization, MapName, MapPose, MapStore, MapSummary, Mapping, MappingError, OccupancyGrid,
+    PlacedScan, RoomMap, SearchStep, StoreError,
 };
 use navigation_core::saved_grid::MapExtent;
 use navigation_core::zones::Zone;
@@ -87,9 +87,8 @@ enum Estimate {
     Mapping,
     Matching(Box<Localization>),
     Searching(Box<GlobalLocalization>),
-    /// A search that no scan reached within the source timeout ended: its newest update
-    /// stays, carried by the odometry alone, not localized.
-    SearchEnded,
+    /// Wheel odometry carries the last estimate until a match or search places the base.
+    Unlocalized,
 }
 
 /// The newest update of the estimate, with the base's pose in the estimate's odometry
@@ -134,15 +133,16 @@ pub struct OdometryNow {
     pub arrived: Arrival,
 }
 
-/// An answer of the estimate to a scan: the loaded map's name, the pose map_poses carries,
-/// the transform map to odom of that scan's odometry, and the start of that transform (ns,
-/// wall clock), each read under one hold of the room.
+/// The pose and transform of one scan, with the map load and odometry start
+/// they belong to, read under one hold of the room.
 #[derive(Clone, Debug)]
 pub struct Answer {
     pub map_name: String,
+    pub load_unix_ns: i64,
+    pub odometry_start: OdometryStart,
     pub map_pose: MapPose,
     pub map_from_odometry: PlanarPose,
-    pub start_unix_ns: i64,
+    pub transform_start_unix_ns: i64,
 }
 
 /// A map as room_map's map object gives it, with the extent its kind of map has.
@@ -216,7 +216,7 @@ pub struct ZoneChange {
 /// get_map_state's answer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapState {
-    pub map: Option<LoadedMap>,
+    pub map: Option<(LoadedMap, i64)>,
     pub mapping: bool,
     pub searching: bool,
     pub waiting: bool,
@@ -241,6 +241,7 @@ pub struct RoomState {
     /// arrive after it alone.
     estimate_after: Arrival,
     newest: Option<Update>,
+    last_sweep: Option<PlacedScan>,
     waiting: Option<WaitingPose>,
     stream: Drand48,
     carrier: Option<Carrier>,
@@ -258,6 +259,7 @@ impl RoomState {
             estimate: Estimate::None,
             estimate_after: Arrival::default(),
             newest: None,
+            last_sweep: None,
             waiting: None,
             stream,
             carrier: None,
@@ -278,34 +280,34 @@ impl RoomState {
         }
     }
 
-    /// The loaded map's name; none while no map is loaded.
-    pub fn loaded_name(&self) -> Option<&MapName> {
-        match &self.loaded {
-            Loaded::None => None,
-            Loaded::Building { name, .. } | Loaded::Saved { name, .. } => Some(name),
-        }
-    }
-
-    fn map_object(&self) -> Option<LoadedMap> {
+    fn map_object(&self) -> Option<(LoadedMap, i64)> {
         match &self.loaded {
             Loaded::None => None,
             Loaded::Building {
                 name,
                 mapping,
                 mapping_start_unix_ns,
+                load_unix_ns,
+            } => Some((
+                MapObject {
+                    name: name.to_string(),
+                    resolution_m: self.settings.mapping.resolution,
+                    extent: mapping
+                        .extent()
+                        .inspect_err(|e| warn!("mapping: its scans make no grid: {e}"))
+                        .ok()
+                        .flatten(),
+                    scans: mapping.scans(),
+                    mapping_start_unix_ns: *mapping_start_unix_ns,
+                },
+                *load_unix_ns,
+            )),
+            Loaded::Saved {
+                name,
+                map,
+                load_unix_ns,
                 ..
-            } => Some(MapObject {
-                name: name.to_string(),
-                resolution_m: self.settings.mapping.resolution,
-                extent: mapping
-                    .extent()
-                    .inspect_err(|e| warn!("mapping: its scans make no grid: {e}"))
-                    .ok()
-                    .flatten(),
-                scans: mapping.scans(),
-                mapping_start_unix_ns: *mapping_start_unix_ns,
-            }),
-            Loaded::Saved { name, map, .. } => Some(object_of(name, &map.summary()).into()),
+            } => Some((object_of(name, &map.summary()).into(), *load_unix_ns)),
         }
     }
 
@@ -432,6 +434,7 @@ impl RoomState {
         self.estimate = Estimate::Mapping;
         self.estimate_after = now.arrived;
         self.newest = None;
+        self.last_sweep = None;
         self.carrier = Some(Carrier {
             start: now.start,
             from_odometry: PlanarPose::IDENTITY,
@@ -524,8 +527,7 @@ impl RoomState {
             return Ok(());
         }
         self.refuse_unsaved_name(name)?;
-        let loaded =
-            self.loaded_name() == Some(name) && matches!(self.loaded, Loaded::Saved { .. });
+        let loaded = matches!(&self.loaded, Loaded::Saved { name: saved, .. } if saved == name);
         if loaded {
             self.refuse_waiting()?;
         }
@@ -727,7 +729,7 @@ impl RoomState {
     /// extent's rectangle: any point on a new map whose mapping has read no scan, whose grid
     /// covers no point. Refuses nothing while no map is loaded.
     pub fn refuse_outside(&self, point: [f64; 2]) -> Result<(), Refusal> {
-        let Some(object) = self.map_object() else {
+        let Some((object, _)) = self.map_object() else {
             return Ok(());
         };
         let [x, y] = point;
@@ -786,6 +788,7 @@ impl RoomState {
         let search = GlobalLocalization::start(map, self.settings.search, &mut self.stream)
             .map_err(|e| Refusal::AttemptFailed(e.to_string()))?;
         self.estimate = Estimate::Searching(Box::new(search));
+        self.last_sweep = None;
         self.estimate_after = now.arrived;
         self.newest = None;
         self.carrier = Some(Carrier {
@@ -802,23 +805,29 @@ impl RoomState {
     pub fn search_went_silent(&mut self) {
         if matches!(self.estimate, Estimate::Searching(_)) {
             warn!("the search ends: no lidar scan arrived within the source timeout");
-            self.estimate = Estimate::SearchEnded;
-            if let Some(newest) = &mut self.newest {
-                newest.answer.localized = false;
-            }
+            self.lose_localization();
+        }
+    }
+
+    fn lose_localization(&mut self) {
+        self.estimate = Estimate::Unlocalized;
+        self.last_sweep = None;
+        if let Some(newest) = &mut self.newest {
+            newest.answer.localized = false;
         }
     }
 
     fn forget_estimate(&mut self) {
         self.estimate = Estimate::None;
         self.newest = None;
+        self.last_sweep = None;
         self.carrier = None;
     }
 
     /// Takes `scan` into the waiting set_initial_pose and the estimate: map_poses' pose of
     /// the base at the scan with the transform map to odom, while an estimate exists. An
-    /// update answers with its own pose; any other scan with the newest update carried by
-    /// the odometry to it.
+    /// update answers with its own pose. An accepted scan between updates carries the
+    /// newest update by odometry. A refused scan publishes nothing.
     pub fn take_scan(
         &mut self,
         scan: &MeasuredScan,
@@ -830,14 +839,29 @@ impl RoomState {
         if !matched && scan.arrival <= self.estimate_after {
             return None;
         }
-        let map_name = self.loaded_name()?.to_string();
         let carrier = self.carry(scan)?;
         let placed = placed_in(scan, carrier.from_odometry)?;
+        let limit = self.settings.localization.matching_limits.position_std_m;
+        if !matched
+            && matches!(self.estimate, Estimate::Matching(_))
+            && self
+                .last_sweep
+                .as_ref()
+                .is_some_and(|prior| placed.contradicts_motion(prior, limit))
+        {
+            warn!(
+                "lidar ranges disagree with wheel odometry. Use set_initial_pose or reinitialize_global_localization to locate the base"
+            );
+            self.lose_localization();
+        }
         let updated = if scan.arrival > self.estimate_after {
             self.estimate_takes(&placed)
+                .inspect_err(|reason| warn!("a scan is refused: {reason}"))
+                .ok()?
         } else {
             None
         };
+        self.carrier = Some(carrier);
         if let Some(answer) = updated {
             self.newest = Some(Update {
                 answer,
@@ -847,21 +871,41 @@ impl RoomState {
         let map_pose = updated.or_else(|| self.carried_to(&placed))?;
         let odometry_undone = PlanarPose::IDENTITY.seen_from(placed.odometry()).ok()?;
         let map_from_estimate_frame = map_pose.pose.compose(odometry_undone).ok()?;
+        if matches!(self.estimate, Estimate::Mapping | Estimate::Matching(_))
+            && (matched
+                || self
+                    .last_sweep
+                    .as_ref()
+                    .is_none_or(|prior| prior.stamp_ns() < placed.stamp_ns()))
+        {
+            self.last_sweep = Some(placed);
+        }
+        let (name, load_unix_ns) = match &self.loaded {
+            Loaded::None => return None,
+            Loaded::Building {
+                name, load_unix_ns, ..
+            }
+            | Loaded::Saved {
+                name, load_unix_ns, ..
+            } => (name, *load_unix_ns),
+        };
         Some(Answer {
-            map_name,
+            map_name: name.to_string(),
+            load_unix_ns,
+            odometry_start: scan.start,
             map_pose,
             map_from_odometry: map_from_estimate_frame
                 .compose(carrier.from_odometry)
                 .ok()?,
-            start_unix_ns: self.transform_started(scan.start),
+            transform_start_unix_ns: self.transform_started(scan.start),
         })
     }
 
     /// The carrier at `scan`: a new odometry start carries the frame on from the newest
     /// scan before it, the base counted as still between the two scans. None while no
     /// estimate exists, and for a carry past the finite numbers, which leaves the carrier.
-    fn carry(&mut self, scan: &MeasuredScan) -> Option<Carrier> {
-        let carrier = self.carrier.as_mut()?;
+    fn carry(&self, scan: &MeasuredScan) -> Option<Carrier> {
+        let mut carrier = self.carrier?;
         if carrier.start != scan.start {
             let base_undone = PlanarPose::IDENTITY.seen_from(scan.base).ok()?;
             let from_odometry = carrier
@@ -875,7 +919,7 @@ impl RoomState {
             carrier.start = scan.start;
         }
         carrier.base = scan.base;
-        Some(*carrier)
+        Some(carrier)
     }
 
     /// The transform map to odom's start (ns, wall clock) at a scan of `start`.
@@ -1018,12 +1062,12 @@ impl RoomState {
     }
 
     /// The estimate's update at `placed`: the mapping's, the matching's or the search's.
-    fn estimate_takes(&mut self, placed: &PlacedScan) -> Option<MapPose> {
+    fn estimate_takes(&mut self, placed: &PlacedScan) -> Result<Option<MapPose>, MappingError> {
         match std::mem::replace(&mut self.estimate, Estimate::None) {
             Estimate::Searching(search) => match search.add(placed, &mut self.stream) {
                 SearchStep::Searching(search, answered) => {
                     self.estimate = Estimate::Searching(search.into());
-                    answered
+                    Ok(answered)
                 }
                 SearchStep::Found(localization, found) => {
                     info!(
@@ -1032,24 +1076,16 @@ impl RoomState {
                         found.pose.y()
                     );
                     self.estimate = Estimate::Matching(Box::new(localization));
-                    Some(found)
+                    Ok(Some(found))
                 }
             },
             estimate => {
                 self.estimate = estimate;
-                let taken = match (&mut self.estimate, &mut self.loaded) {
-                    (Estimate::Mapping, Loaded::Building { mapping, .. }) => {
-                        mapping.add(placed).map_err(|e| format!("mapping: {e}"))
-                    }
-                    (Estimate::Matching(localization), _) => localization
-                        .add(placed)
-                        .map_err(|e| format!("localization: {e}")),
-                    _ => return None,
-                };
-                taken
-                    .inspect_err(|reason| warn!("a scan is refused: {reason}"))
-                    .ok()
-                    .flatten()
+                match (&mut self.estimate, &mut self.loaded) {
+                    (Estimate::Mapping, Loaded::Building { mapping, .. }) => mapping.add(placed),
+                    (Estimate::Matching(localization), _) => localization.add(placed),
+                    _ => Ok(None),
+                }
             }
         }
     }

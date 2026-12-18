@@ -256,6 +256,28 @@ async fn against_a_base_whose_odometry_is_commanded_the_estimate_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_mapping_refuses_a_base_report_measured_more_than_half_a_second_ago() {
+    let rig = Rig::start("late_base", "measured", "").await;
+    rig.enqueue_mount();
+    rig.publish_scan(rig.now_s.get(), &common::DRAWN_FAN, vec![1.0; common::RAYS])
+        .await;
+    rig.publish_base_state(rig.now_s.get() - 0.6, rig.pose.get())
+        .await;
+    let failure = rig
+        .start_mapping_when_placed("lab")
+        .await
+        .expect_err("stale odometry");
+    assert_eq!(
+        failure.kind,
+        start_mapping::FailureKind::ResourceUnavailable
+    );
+    assert!(
+        failure.message.contains("base_states") && failure.message.contains("0.5 s"),
+        "{failure:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_base_refuses_the_members_that_read_its_odometry() {
     let mut rig = Rig::mapped_and_loaded("silent_base").await;
     // More than 0.5 s of the clock since the newest base_states. The grid that a load

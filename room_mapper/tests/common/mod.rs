@@ -237,9 +237,8 @@ impl Rig {
         self.enqueue_lookup(self.mount_answer());
     }
 
-    /// A rig whose base has mapped the room's loop as `lab` and loaded it, its base where
-    /// the loop ended, with no estimate.
-    pub async fn mapped_and_loaded(label: &str) -> Rig {
+    /// The loop saved as `lab`, still tracking from the end of mapping.
+    pub async fn mapped(label: &str) -> Rig {
         let rig = Rig::start(label, "measured", "").await;
         rig.enqueue_mount();
         rig.start_mapping("lab").await.expect("mapping starts");
@@ -247,6 +246,13 @@ impl Rig {
         finish_mapping::poll(&rig.harness, WIRE)
             .await
             .expect("the map is saved");
+        rig
+    }
+
+    /// A rig whose base has mapped the room's loop as `lab` and loaded it, its base where
+    /// the loop ended, with no estimate.
+    pub async fn mapped_and_loaded(label: &str) -> Rig {
+        let rig = Rig::mapped(label).await;
         load_map::poll(
             &rig.harness,
             &load_map::RequestData {
@@ -308,6 +314,15 @@ impl Rig {
         }
     }
 
+    pub async fn map_load_timestamp(&self) -> SystemTime {
+        get_map_state::poll(&self.harness, WIRE)
+            .await
+            .expect("a state")
+            .map
+            .expect("a loaded map")
+            .map_load_timestamp
+    }
+
     /// get_map_state's answer once `holds` accepts it, asked again until it does; the hang
     /// guard ends a test whose node never reports it.
     pub async fn until_state(
@@ -345,7 +360,7 @@ impl Rig {
         let maps = maps_directory(label);
         let (harness, mocks, fault) =
             boot(&maps, odometry_source, carried_by, answers, as_given).await;
-        Rig {
+        let rig = Rig {
             harness,
             mocks,
             maps,
@@ -356,7 +371,9 @@ impl Rig {
             odometry_offset: Cell::new([0.0; 3]),
             captures: Cell::new(0),
             fault,
-        }
+        };
+        rig.tick_to(CLOCK_START_S).await;
+        rig
     }
 
     /// The node stopped and started again on the same maps, the robot as it stands, its
@@ -377,17 +394,14 @@ impl Rig {
         self.harness.shutdown().await.expect("the node stops");
         let (harness, mocks, fault) =
             boot(&self.maps, odometry_source, carried_by, answers, tune).await;
-        harness
-            .clock
-            .tick((self.now_s.get() * NANOS_PER_SECOND) as u64)
-            .await
-            .expect("the clock ticks");
-        Rig {
+        let rig = Rig {
             harness,
             mocks,
             fault,
             ..self
-        }
+        };
+        rig.tick_to(rig.now_s.get()).await;
+        rig
     }
 
     pub async fn tick(&self, seconds: f64) {
@@ -397,9 +411,10 @@ impl Rig {
     /// The clock at `seconds` (s).
     pub async fn tick_to(&self, seconds: f64) {
         self.now_s.set(seconds);
+        let tick = Duration::from_secs_f64(seconds).as_nanos();
         self.harness
             .clock
-            .tick((seconds * NANOS_PER_SECOND) as u64)
+            .tick(u64::try_from(tick).expect("a time on the simulation clock"))
             .await
             .expect("the clock ticks");
     }

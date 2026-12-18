@@ -1,21 +1,19 @@
 //! drive_link as the leader reads it: each drive_states the base streams back,
 //! where its odometry places the robot frame in odom, the velocity it executes,
 //! when its odometry started, its mode, whether its limbs stand within its
-//! footprint, and whether it follows the navigator. [`Link`] numbers each
-//! state in arrival order and keeps the newest with its arrival on the node's
-//! clock and the first state that reported the base not following since it
-//! last followed, and the states of the last drive_link window that reported
-//! an ending of a goal, so a goal reads each report once, and the base's
-//! measured speed, the magnitude of its velocity along x averaged over the
-//! drive_states of the newest 0.3 s, as Nav2's speed filter reads its odometry
-//! smoother ([`MeasuredSpeed`]); [`run_listener`]
+//! footprint, and whether it follows the navigator. [`Link`] numbers arrivals
+//! and records the first hold and any footprint warning for each admitted
+//! goal. Within a motion epoch it keeps the latest measurement and its
+//! arrival time. [`MeasuredSpeed`] reads the magnitude
+//! of forward velocity averaged over 0.3 s, as Nav2's speed filter reads its odometry
+//! smoother. [`run_listener`]
 //! feeds it and, when the odometry starts over, empties the grid of the floor
 //! and hands the new start to describe_base's reader, and reports each
 //! drive_states it took or dropped to a test rig's lockstep.
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use control_core::drive_link::{FollowState, WINDOW_NS};
@@ -26,7 +24,9 @@ use control_core::planar_pose::PlanarPose;
 use control_core::receiving::receive;
 use control_core::stream_window::StreamWindow;
 use control_core::sync::lock_ignoring_poison;
+use control_core::time::seconds;
 use control_core::twist::PlanarTwist;
+use frame_tree::Stamp;
 use peppygen::NodeRunner;
 use peppygen::paired_topics::base::drive_states;
 use tokio::sync::watch;
@@ -76,9 +76,7 @@ impl MeasuredSpeed {
     }
 }
 
-/// The navigator's deadman on drive_states: the base counts silent once more
-/// than 0.5 s pass with no drive_states, on the node's clock, which refuses a
-/// goal and fails the goal in flight.
+/// Drive reports expire 0.5 s after measurement or arrival, whichever comes first.
 const DRIVE_STATES_DEADMAN: StreamWindow<i64> = StreamWindow::new(WINDOW_NS);
 
 /// What the base can do, as base_state names its modes.
@@ -153,6 +151,7 @@ pub struct DriveState {
     pub mode: Mode,
     pub parts_within_footprint: bool,
     pub follow: FollowState,
+    pub motion_epoch: u64,
 }
 
 impl DriveState {
@@ -163,22 +162,35 @@ impl DriveState {
     }
 }
 
-/// A drive_states as the link took it: its number in arrival order, when it
-/// arrived on the node's clock, and, while it reports a follow_state other
-/// than following, the first drive_states that reported the base not
-/// following since it last followed, under the same odometry.
+/// A drive_states with its arrival order and time on the node clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Received {
     pub state: DriveState,
     pub seq: u64,
-    pub arrived_ns: i64,
-    pub left_following: Option<DriveState>,
+    arrived_ns: i64,
+    /// Sequence of the first report in this uninterrupted motion epoch.
+    pub motion_start: u64,
 }
 
 impl Received {
-    /// Whether this drive_states arrived more than 0.5 s before `now_ns`.
-    pub fn silent_at(&self, now_ns: i64) -> bool {
-        !DRIVE_STATES_DEADMAN.streams(Some(self.arrived_ns), now_ns)
+    /// Why the report has expired by its arrival or measurement on the node clock.
+    pub fn stale_reason(&self, now_ns: i64) -> Option<String> {
+        if !DRIVE_STATES_DEADMAN.streams(Some(self.arrived_ns), now_ns) {
+            return Some(format!(
+                "the base sent no drive_states for {} s",
+                seconds(now_ns - self.arrived_ns)
+            ));
+        }
+        let Ok(stamp) = Stamp::from_time(self.state.timestamp) else {
+            return Some("the drive_states timestamp is outside the robot clock's range".into());
+        };
+        let since = clock::freshness_start_ns(self.arrived_ns, stamp);
+        (!DRIVE_STATES_DEADMAN.streams(Some(since), now_ns)).then(|| {
+            format!(
+                "the newest drive_states measurement is {} s old",
+                seconds(now_ns - since)
+            )
+        })
     }
 }
 
@@ -192,14 +204,27 @@ pub enum Taken {
     Started(SystemTime),
 }
 
-/// The first drive_states after a given one that reported each ending of a
-/// goal a drive_states gives.
+/// Goals and release bursts that start in the same following interval share
+/// its first hold. A later clear starts a fresh record for new admissions.
+#[derive(Clone, Debug)]
+pub struct DriveWatch {
+    admitted: u64,
+    first_hold: Arc<OnceLock<Received>>,
+}
+
+impl DriveWatch {
+    pub fn held(&self) -> bool {
+        self.first_hold.get().is_some()
+    }
+}
+
+/// What the drive_states since admission reported.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Reports {
     /// The first that reported a follow_state other than following.
     pub hold: Option<Received>,
-    /// The first that reported parts_within_footprint false.
-    pub limb_outside: Option<Received>,
+    /// Whether any reported parts_within_footprint false.
+    pub limb_outside: bool,
 }
 
 /// drive_states as the navigator keeps them.
@@ -208,9 +233,9 @@ pub struct Link {
     newest: Option<Received>,
     /// How many drive_states the link took.
     taken: u64,
-    /// The drive_states that reported an ending of a goal and arrived within
-    /// the deadman's 0.5 s of the newest, oldest first.
-    reports: VecDeque<Received>,
+    first_hold: Arc<OnceLock<Received>>,
+    /// A goal can wait longer than the deadman's window before its first step.
+    last_limb_outside: Option<u64>,
     speed: MeasuredSpeed,
 }
 
@@ -219,21 +244,35 @@ impl Link {
         self.newest
     }
 
+    /// The newest measurement if any report arrived after `after`. Even a
+    /// delayed report that leaves the measurement unchanged can end a goal.
+    pub fn newest_if_received_since(&self, after: u64) -> Option<Received> {
+        self.newest.filter(|_| self.taken > after + 1)
+    }
+
     /// The base's measured speed (m/s).
     pub fn measured_speed_m_s(&self) -> f64 {
         self.speed.m_s()
     }
 
-    /// The reports of the drive_states taken after the one numbered `after`.
-    pub fn reports_after(&self, after: u64) -> Reports {
-        let later = || self.reports.iter().filter(move |report| report.seq > after);
+    /// Capture the measurement and its hold record in the same read.
+    pub fn watch(&self) -> Option<(Received, DriveWatch)> {
+        let at = self.newest?;
+        Some((
+            at,
+            DriveWatch {
+                admitted: at.seq,
+                first_hold: self.first_hold.clone(),
+            },
+        ))
+    }
+
+    pub fn reports_since(&self, watch: &DriveWatch) -> Reports {
         Reports {
-            hold: later()
-                .find(|report| report.state.follow != FollowState::Following)
-                .copied(),
-            limb_outside: later()
-                .find(|report| !report.state.parts_within_footprint)
-                .copied(),
+            hold: watch.first_hold.get().copied(),
+            limb_outside: self
+                .last_limb_outside
+                .is_some_and(|seq| seq > watch.admitted),
         }
     }
 
@@ -241,33 +280,42 @@ impl Link {
     pub fn take(&mut self, state: DriveState, arrived_ns: i64) -> Taken {
         let previous = self.newest;
         let started = previous.is_none_or(|p| p.state.odometry_start != state.odometry_start);
-        let left_following = match (state.follow, previous) {
-            (FollowState::Following, _) => None,
-            (_, Some(p)) if p.state.follow != FollowState::Following && !started => {
-                p.left_following
-            }
-            _ => Some(state),
-        };
         let received = Received {
             state,
             seq: self.taken,
+            motion_start: match previous {
+                Some(p) if p.state.motion_epoch == state.motion_epoch => p.motion_start,
+                _ => self.taken,
+            },
             arrived_ns,
-            left_following,
         };
         self.taken += 1;
+        if !state.parts_within_footprint {
+            self.last_limb_outside = Some(received.seq);
+        }
+        if state.follow != FollowState::Following {
+            self.first_hold.get_or_init(|| received);
+        }
+        // A delayed report can end a running goal. It cannot undo a newer
+        // warning or authorize a goal at the same instant as that warning.
+        if !started
+            && let Some(last) = previous
+            && last.state.motion_epoch == state.motion_epoch
+            && (last.state.timestamp > state.timestamp
+                || (last.state.timestamp == state.timestamp
+                    && last.state.reports_an_ending()
+                    && !state.reports_an_ending()))
+        {
+            return Taken::Continued;
+        }
+        if state.follow == FollowState::Following && self.first_hold.get().is_some() {
+            self.first_hold = Arc::default();
+        }
         self.newest = Some(received);
         if started {
             self.speed = MeasuredSpeed::default();
         }
         self.speed.take(state.timestamp, state.velocity);
-        if state.reports_an_ending() {
-            self.reports.push_back(received);
-        }
-        while self.reports.front().is_some_and(|report| {
-            !DRIVE_STATES_DEADMAN.streams(Some(report.arrived_ns), arrived_ns)
-        }) {
-            self.reports.pop_front();
-        }
         if started {
             Taken::Started(state.odometry_start)
         } else {
@@ -299,6 +347,7 @@ fn parse(message: &drive_states::Message) -> Result<DriveState, String> {
     let follow = FollowState::parse(&message.follow_state).map_err(|e| e.to_string())?;
     Ok(DriveState {
         timestamp: message.timestamp,
+        motion_epoch: message.motion_epoch,
         odometry_start: message.odometry_start_timestamp,
         pose,
         velocity,
@@ -343,7 +392,7 @@ pub async fn run_listener(
             let taken = lock_ignoring_poison(&link).take(state, arrived_ns);
             if let Taken::Started(start) = taken {
                 info!("the base's odometry started at {start:?}: the grid starts empty");
-                lock_ignoring_poison(&grid).empty();
+                lock_ignoring_poison(&grid).start_odometry(start, state.timestamp);
                 starts.send_replace(Some(start));
             }
             reporter.report(|| Report::DriveStates(state.timestamp));
@@ -369,6 +418,7 @@ pub(crate) mod tests {
             pose: PlanarPose::new(x, 0.0, 0.0).expect("a finite pose"),
             velocity: PlanarTwist::ZERO,
             mode: Mode::Standing,
+            motion_epoch: 1,
             parts_within_footprint: true,
             follow,
         }
@@ -389,51 +439,89 @@ pub(crate) mod tests {
         assert_eq!(link.take(over, 30), Taken::Started(over.odometry_start));
     }
 
-    // The first state that reports the base not following stays the one a
-    // cancelled goal measures, until the base follows again.
     #[test]
-    fn the_first_state_that_leaves_following_is_kept_until_following() {
+    fn a_delayed_clear_report_cannot_override_a_footprint_warning() {
         let mut link = Link::default();
-        link.take(state(5, 10, 1.0, FollowState::Following), 10);
-        link.take(state(5, 20, 2.0, FollowState::RobotStop), 20);
-        link.take(state(5, 30, 3.0, FollowState::FollowerGoal), 30);
-        let left = link.newest().and_then(|l| l.left_following);
-        assert_eq!(left.map(|s| s.pose.x()), Some(2.0));
-        link.take(state(5, 40, 4.0, FollowState::Following), 40);
-        assert_eq!(link.newest().and_then(|l| l.left_following), None);
+        let clear = |stamp| state(5, stamp, 1.0, FollowState::Following);
+        let warning = DriveState {
+            parts_within_footprint: false,
+            ..clear(10)
+        };
+        link.take(warning, 1);
+        let blocked = link.newest();
+        for stamp in [9, 10] {
+            link.take(clear(stamp), 2);
+            assert_eq!(link.newest(), blocked);
+        }
+        let newer = clear(11);
+        link.take(newer, 3);
+        let (released, watch) = link.watch().unwrap();
+        assert_eq!(released.state, newer);
+
+        link.take(warning, 4);
+        assert_eq!(link.newest(), Some(released));
+        assert!(link.reports_since(&watch).limb_outside);
+        assert_eq!(link.newest_if_received_since(released.seq), Some(released));
+
+        let reset = DriveState {
+            motion_epoch: 2,
+            ..clear(0)
+        };
+        link.take(reset, 5);
+        assert_eq!(link.newest().unwrap().state, reset);
     }
 
-    // Each report of an ending after a given drive_states is read once a
-    // later one replaced it, the first of each kind, and a report goes once
-    // it lies more than the deadman's 0.5 s before the newest.
     #[test]
-    fn the_first_report_of_each_ending_after_a_state_is_kept() {
+    fn each_goal_keeps_its_first_hold_through_later_holds_and_clears() {
         let mut link = Link::default();
-        let following = |stamp_s| state(5, stamp_s, 0.0, FollowState::Following);
-        link.take(state(5, 1, 0.0, FollowState::RobotStop), 0);
-        link.take(following(2), 0);
-        let admitted = link.newest().expect("a state").seq;
-        link.take(state(5, 3, 0.0, FollowState::BaseMode), 0);
-        let limb_outside = DriveState {
-            parts_within_footprint: false,
-            ..following(4)
-        };
-        link.take(limb_outside, 0);
-        link.take(state(5, 5, 0.0, FollowState::RobotStop), 0);
-        link.take(following(6), 0);
-        let reports = link.reports_after(admitted);
-        assert_eq!(
-            reports.hold.map(|report| (report.state.follow, report.seq)),
-            Some((FollowState::BaseMode, admitted + 1))
+        let following = |stamp| state(5, stamp, 0.0, FollowState::Following);
+        link.take(following(10), 0);
+        let (_, first) = link.watch().unwrap();
+        let stop = state(5, 11, 1.0, FollowState::RobotStop);
+        link.take(stop, 0);
+        link.take(state(5, 12, 2.0, FollowState::BaseMode), 0);
+        link.take(following(13), WINDOW_NS + 1);
+        let (_, second) = link.watch().unwrap();
+        assert_eq!(link.reports_since(&second), Reports::default());
+        let other = state(5, 14, 3.0, FollowState::FollowerGoal);
+        link.take(other, WINDOW_NS + 2);
+        link.take(following(15), 3 * WINDOW_NS);
+        assert_eq!(link.reports_since(&first).hold.unwrap().state, stop);
+        assert_eq!(link.reports_since(&second).hold.unwrap().state, other);
+        let (_, third) = link.watch().unwrap();
+        assert_eq!(link.reports_since(&third), Reports::default());
+    }
+
+    #[test]
+    fn a_delayed_hold_interrupts_the_goal_without_replacing_the_newest_measurement() {
+        let mut link = Link::default();
+        let clear = state(5, 10, 1.0, FollowState::Following);
+        link.take(clear, 0);
+        let (at, watch) = link.watch().unwrap();
+        let stop = state(5, 9, 0.0, FollowState::RobotStop);
+        link.take(stop, 1);
+        assert_eq!(link.newest_if_received_since(at.seq), Some(at));
+        link.take(state(5, 11, 2.0, FollowState::Following), WINDOW_NS + 2);
+        assert_eq!(link.reports_since(&watch).hold.unwrap().state, stop);
+    }
+
+    #[test]
+    fn a_footprint_warning_stays_with_the_goal_past_the_drive_window() {
+        let mut link = Link::default();
+        let following = |stamp| state(5, stamp, 0.0, FollowState::Following);
+        link.take(following(10), 0);
+        let (_, admitted) = link.watch().unwrap();
+        link.take(
+            DriveState {
+                parts_within_footprint: false,
+                ..following(11)
+            },
+            0,
         );
-        assert_eq!(
-            reports.limb_outside.map(|report| report.state),
-            Some(limb_outside)
-        );
-        let newest = link.newest().expect("a state").seq;
-        assert_eq!(link.reports_after(newest), Reports::default());
-        link.take(following(7), WINDOW_NS + 1);
-        assert_eq!(link.reports_after(admitted), Reports::default());
+        link.take(following(12), WINDOW_NS + 1);
+        assert!(link.reports_since(&admitted).limb_outside);
+        let (_, next) = link.watch().unwrap();
+        assert_eq!(link.reports_since(&next), Reports::default());
     }
 
     #[test]
@@ -441,8 +529,21 @@ pub(crate) mod tests {
         let mut link = Link::default();
         link.take(state(5, 10, 0.0, FollowState::Following), 1_000);
         let newest = link.newest().expect("a state");
-        assert!(!newest.silent_at(1_000 + WINDOW_NS));
-        assert!(newest.silent_at(1_001 + WINDOW_NS));
+        assert!(newest.stale_reason(1_000 + WINDOW_NS).is_none());
+        assert!(newest.stale_reason(1_001 + WINDOW_NS).is_some());
+        let stamp_ns = 10_000_000_000;
+        link.take(
+            state(5, 10, 0.0, FollowState::Following),
+            stamp_ns + WINDOW_NS,
+        );
+        let repeated = link.newest().expect("a repeated state");
+        assert!(repeated.stale_reason(stamp_ns + WINDOW_NS).is_none());
+        assert!(
+            repeated
+                .stale_reason(stamp_ns + WINDOW_NS + 1)
+                .unwrap()
+                .contains("measurement")
+        );
     }
 
     #[test]

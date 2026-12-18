@@ -49,9 +49,9 @@ use crate::failure::{Failure, FailureKind};
 use crate::follower::Follower;
 use crate::goal::{DriveRequest, MoveRequest};
 use crate::move_control::MoveController;
-use crate::reports::{PendingReports, StateReport};
+use crate::reports::{PendingWheels, StateReport};
 use crate::rest::{RestWindow, Stillness};
-use crate::status::{Admitted, BaseStatus};
+use crate::status::{Admitted, BaseStatus, SetpointPermit};
 use crate::transforms::{self, TransformsError};
 
 /// The base's part name: the link id of its wheels' pairing slot, the name
@@ -66,7 +66,7 @@ pub const SILENT_AFTER_NS: i64 = 500_000_000;
 /// Whether a measurement stamped `stamp_ns` is at most [`SILENT_AFTER_NS`]
 /// old at `at_ns`.
 pub fn fresh_at(stamp_ns: i64, at_ns: i64) -> bool {
-    at_ns - stamp_ns <= SILENT_AFTER_NS
+    (0..=SILENT_AFTER_NS).contains(&(at_ns - stamp_ns))
 }
 
 /// The longest the base goes without a base_states while the wheels report
@@ -76,11 +76,22 @@ const REPORT_PERIOD_NS: i64 = 100_000_000;
 /// A measurement of both wheels, [left, right]: their angles (rad), when the
 /// wheels measured them on the node's clock (ns), and the instance of the
 /// wheel follower that sent it.
-#[derive(Clone, Debug)]
 pub struct WheelState {
     pub positions: [f64; 2],
     pub timestamp_ns: i64,
+    /// Receipt on the node clock, counting a simulator's pre-tick reading at its tick.
+    pub received_ns: Option<i64>,
+    pub steps_back: u64,
     pub follower: String,
+}
+
+impl WheelState {
+    pub fn fresh_at(&self, now_ns: i64) -> bool {
+        fresh_at(self.timestamp_ns, now_ns)
+            && self
+                .received_ns
+                .is_some_and(|receipt| fresh_at(receipt, now_ns))
+    }
 }
 
 /// A goal the action handlers accepted, with the claim on the base it holds.
@@ -100,11 +111,12 @@ pub enum AcceptedGoal {
 /// What the loop receives, in arrival order.
 pub enum Event {
     Wheels(WheelState),
-    /// A setpoint of the leader, finite, received at `received_ns` on the
-    /// node's clock.
+    /// The limiter counts from the stamp, stream ownership from receipt.
     Setpoint {
         velocity: PlanarTwist,
+        stamp_ns: i64,
         received_ns: i64,
+        permit: SetpointPermit,
     },
     Goal(AcceptedGoal),
     /// The robot stop, answering the base's name when it ended a goal or the
@@ -113,6 +125,23 @@ pub enum Event {
         reason: String,
         reply: oneshot::Sender<Vec<String>>,
     },
+}
+
+impl Event {
+    /// A velocity first applies at the grid point on or after receipt.
+    /// Catch up earlier steps with the old command. Stops take effect at once.
+    fn catch_up_before(&self, last_step_ns: Option<i64>, step_ns: i64) -> Option<i64> {
+        let Self::Setpoint {
+            velocity,
+            received_ns,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let through_ns = grid_point_at_or_before(*received_ns - 1, step_ns);
+        (*velocity != PlanarTwist::ZERO && last_step_ns? < through_ns).then_some(through_ns)
+    }
 }
 
 /// A receipt time that puts a setpoint past drive_link's 0.5 s at `now_ns`:
@@ -670,6 +699,8 @@ pub struct Base {
     /// to stays here closed ([`Epoch`]) until the next measurement starts
     /// one.
     epoch: Option<Epoch>,
+    /// The zero-rate hold sent before the first clock tick.
+    startup_hold: Option<[f64; 2]>,
     /// Whether the last step found the wheels silent, with no measurement
     /// taken since.
     silent: bool,
@@ -683,8 +714,8 @@ pub struct Base {
     /// executed a velocity other than 0, on the node's clock (ns): `None`
     /// while it executes 0.
     executing_since_ns: Option<i64>,
-    /// The reports of the epoch's measurements that no publish has taken.
-    pending: PendingReports,
+    /// Wheel measurements waiting for the clock to reach them.
+    pending: PendingWheels,
     published: Option<Published>,
     rest: RestWindow,
     publishers: Publishers,
@@ -706,12 +737,13 @@ impl Base {
             config,
             status,
             epoch: None,
+            startup_hold: None,
             silent: false,
             goal: None,
             slot,
             last_step_ns: None,
             executing_since_ns: None,
-            pending: PendingReports::default(),
+            pending: PendingWheels::default(),
             published: None,
             rest: RestWindow::default(),
             publishers,
@@ -730,7 +762,7 @@ impl Base {
     }
 
     /// Where the odometry places the robot frame in odom, at the time of the
-    /// newest wheel measurement.
+    /// newest reached wheel measurement.
     fn located(&self) -> Located {
         let measured_ns = self
             .epoch
@@ -765,7 +797,7 @@ impl Base {
     fn set_reporting(&mut self, reporting: bool, now_ns: i64) {
         self.status.set_wheels_report(reporting);
         match reporting {
-            true => self.follower.silence_ends(now_ns),
+            true => self.follower.silence_ends(),
             false => self.follower.silence_starts(now_ns),
         }
     }
@@ -783,13 +815,11 @@ impl Base {
         start
     }
 
-    /// Whether the wheels' newest measurement, by its stamp, is at most
-    /// [`SILENT_AFTER_NS`] old at `now_ns`; one stamped after `now_ns`
-    /// reports.
+    /// Only a reached measurement can keep the wheels reporting.
     fn wheels_report_at(&self, now_ns: i64) -> bool {
         self.epoch
             .as_ref()
-            .is_some_and(|epoch| !epoch.closed && fresh_at(epoch.last.timestamp_ns, now_ns))
+            .is_some_and(|epoch| !self.silent && !epoch.closed && epoch.last.fresh_at(now_ns))
     }
 
     /// End the goal in flight on `outcome` at once, wherever the base
@@ -840,8 +870,10 @@ impl Base {
             Event::Wheels(state) => self.take_wheels(state).await,
             Event::Setpoint {
                 velocity,
+                stamp_ns,
                 received_ns,
-            } => self.take_setpoint(velocity, received_ns),
+                permit,
+            } => self.take_setpoint(velocity, stamp_ns, received_ns, permit),
             Event::Goal(goal) => self.start_goal(goal).await,
             Event::Stop { reason, reply } => {
                 let _ = reply.send(self.stop(&reason));
@@ -849,43 +881,38 @@ impl Base {
         }
     }
 
-    /// Take a wheel measurement: into the odometry over the time since the
-    /// last one when it continues the epoch, else as the start of a new
-    /// epoch. A measurement the odometry refuses, stamped within a
-    /// microsecond after the last one, is dropped. The wheel joints'
-    /// transforms at the measurement go out, the wheels then report when the
-    /// measurement is at most [`SILENT_AFTER_NS`] old at the last step's
-    /// time, and its report waits for a publish to take it.
+    /// Hold a follower that can still be running a previous node's
+    /// command, even before the simulation clock starts. Wheel transforms
+    /// carry the sensor stamp. Odometry waits for the clock to reach it.
     async fn take_wheels(&mut self, state: WheelState) {
-        let continues = self.epoch.as_ref().is_some_and(|epoch| {
-            epoch.continues_with(&state, |dt_s| self.config.wheel_reach_rad(dt_s))
-        });
-        if !continues {
-            self.start_epoch(state.clone()).await;
-        } else if !self.continue_epoch(&state) {
-            return;
+        if self.epoch.is_none() && self.startup_hold.is_none() && state.received_ns.is_none() {
+            self.publish_wheel_setpoint(state.timestamp_ns, state.positions, [0.0; 2])
+                .await;
+            self.startup_hold = Some(state.positions);
         }
         let wheels = self
             .config
             .joint_transforms
             .message_at(wire_from_ns(state.timestamp_ns), state.positions);
         self.publish_transforms(wheels).await;
-        let judged_ns = self.last_step_ns.unwrap_or(state.timestamp_ns);
-        if self.wheels_report_at(judged_ns) {
-            self.set_reporting(true, judged_ns);
+        self.pending.push(state);
+    }
+
+    fn continues_epoch(&self, state: &WheelState) -> bool {
+        self.epoch.as_ref().is_some_and(|epoch| {
+            epoch.continues_with(state, |dt_s| self.config.wheel_reach_rad(dt_s))
+        })
+    }
+
+    /// Integrate each reached measurement once, in timestamp order.
+    async fn reach_wheels(&mut self, now_ns: i64) {
+        while let Some(state) = self.pending.take_reached(now_ns) {
+            if self.continues_epoch(&state) {
+                self.continue_epoch(state);
+            } else {
+                self.start_epoch(state).await;
+            }
         }
-        let odometry_start = self
-            .epoch
-            .as_ref()
-            .map(|epoch| epoch.odometry_start)
-            .expect("a measurement the odometry took belongs to an epoch");
-        self.pending.push(StateReport {
-            timestamp_ns: state.timestamp_ns,
-            odometry_start,
-            pose: self.pose(),
-            linear: self.odometry.linear(),
-            angular: self.odometry.angular(),
-        });
     }
 
     /// Start a new odometry epoch on `state`: the odometry starts at the
@@ -911,7 +938,7 @@ impl Base {
         // drives stop the base by themselves.
         self.limits = self.config.limiter.start();
         self.executing_since_ns = None;
-        self.status.set_resting(false);
+        self.status.start_epoch();
         let [left, right] = state.positions;
         self.odometry = self.config.odometry.clone();
         self.odometry
@@ -927,62 +954,79 @@ impl Base {
             closed: false,
         });
         self.silent = false;
-        self.pending.clear();
         self.published = None;
         self.rest.clear();
-        // A follower can still run the last setpoint of a node that ended
-        // before this one started: the hold stops it before any goal.
-        self.send_wheel_setpoint(PlanarTwist::ZERO, true, held_ns)
-            .await;
+        if self.startup_hold.take() != Some([left, right]) {
+            self.send_wheel_setpoint(PlanarTwist::ZERO, true, held_ns)
+                .await;
+        }
     }
 
     /// Integrate `state` into the odometry over the time since the epoch's
     /// last measurement, a silence included; after a silence, the wheel
-    /// setpoints anchor on its angles. False, taking nothing, when the
-    /// odometry refuses it.
-    fn continue_epoch(&mut self, state: &WheelState) -> bool {
+    /// setpoints anchor on its angles.
+    fn continue_epoch(&mut self, state: WheelState) {
         let Some(epoch) = self.epoch.as_mut() else {
-            return false;
+            return;
         };
         let [left, right] = state.positions;
         let dt = seconds(state.timestamp_ns - epoch.last.timestamp_ns);
         if !self.odometry.update_from_positions(left, right, dt) {
-            return false;
+            return;
         }
-        epoch.last = state.clone();
+        epoch.last = state;
         if self.silent {
             epoch.sent = None;
             self.silent = false;
         }
-        true
     }
 
-    /// A setpoint of the leader, received at `received_ns`, counts for the
-    /// follower's rules and the goals' admission, and becomes the limiter's
-    /// setpoint when the base follows it. A setpoint received after the time
-    /// the clock reads now, as one in flight while the clock went back, takes
-    /// that time, as [`Follower::clock_went_back`] gives the newest one.
-    fn take_setpoint(&mut self, velocity: PlanarTwist, received_ns: i64) {
-        let received_ns = clock::now_ns().map_or(received_ns, |now_ns| received_ns.min(now_ns));
-        self.status.note_setpoint(received_ns);
-        if self.follower.setpoint(received_ns, self.slot.is_claimed()) {
-            self.limits.take_setpoint(velocity, received_ns);
+    fn apply_fleet_hold(&mut self, now_ns: i64) {
+        let unstarted = self.goal.is_none().then_some(&self.slot);
+        if let Some(reason) = self.status.take_hold(unstarted) {
+            self.cancel_running_goal(reason);
+            self.bring_to_rest(now_ns);
+        }
+    }
+
+    /// Motion can expire during transform placement or in the event queue.
+    fn take_setpoint(
+        &mut self,
+        velocity: PlanarTwist,
+        stamp_ns: i64,
+        received_ns: i64,
+        permit: SetpointPermit,
+    ) {
+        let now_ns = clock::now_ns().unwrap_or(received_ns);
+        if velocity != PlanarTwist::ZERO
+            && (received_ns > now_ns || !drive_link::LEADER_STREAM.streams(Some(stamp_ns), now_ns))
+        {
+            return;
+        }
+        let received_ns = received_ns.min(now_ns);
+        self.apply_fleet_hold(received_ns);
+        let current = self.status.note_setpoint(received_ns, permit);
+        if self.follower.setpoint(received_ns, self.slot.is_claimed()) && current {
+            self.limits.take_setpoint(velocity, stamp_ns.min(now_ns));
         }
     }
 
     /// Start an accepted goal in the robot frame where the base stands, or
     /// end it at once: cancelled for a stop that came while it was on its
     /// way to the loop, and failed when the base's clock reads earlier than
-    /// its admission or the odometry it was placed by has started over.
+    /// its admission or its odometry resets by the next limiter step.
     async fn start_goal(&mut self, accepted: AcceptedGoal) {
         let goal = RunningGoal::new(accepted, self.pose());
         let admitted_ns = goal.claim.admitted_ns();
         let clock_went_back = clock::now_ns().is_some_and(|now_ns| now_ns < admitted_ns);
+        let reset_pending = self.pending.first().is_some_and(|state| {
+            state.timestamp_ns - admitted_ns <= self.config.step_ns && !self.continues_epoch(state)
+        });
         let odometry_start = self.epoch.as_ref().map(|epoch| epoch.odometry_start);
         let refusal = refusal_at_start(
             self.slot.take_stop(),
             clock_went_back,
-            Some(goal.claim.odometry_start()) != odometry_start,
+            reset_pending || Some(goal.claim.odometry_start()) != odometry_start,
         );
         match refusal {
             None => self.goal = Some(goal),
@@ -1018,59 +1062,72 @@ impl Base {
     }
 
     /// Run every step due on the node's clock, then publish the report of the
-    /// newest measurement the clock has reached. A clock that reads earlier
-    /// than the last step starts the base's timing over first. With no step
+    /// newest measurement the clock has reached. A rewind starts the base's
+    /// timing over, even between two steps of the limiter. With no step
     /// yet, the first falls on the grid point at or before the clock's time,
     /// so a clock that reads between grid points steps the base at once.
-    async fn advance(&mut self) {
-        let Some(now_ns) = clock::now_ns() else {
-            return;
-        };
-        if self.last_step_ns.is_some_and(|last_ns| now_ns < last_ns) {
-            self.start_timing_over(now_ns).await;
+    async fn advance(&mut self, now_ns: i64, steps_back: u64, rewound: bool) {
+        let old_pending = self.pending.discard_before(steps_back);
+        if let Some(last_ns) = self
+            .last_step_ns
+            .filter(|&last_ns| rewound || now_ns < last_ns)
+        {
+            self.start_timing_over(last_ns, now_ns, old_pending).await;
         }
+        self.run_steps(now_ns, now_ns).await;
+        self.reach_wheels(now_ns).await;
+        self.publish_reports(now_ns).await;
+    }
+
+    /// Judge early wheel arrivals at the clock time even when a command
+    /// splits the steps due on the same tick.
+    async fn run_steps(&mut self, now_ns: i64, through_ns: i64) {
+        self.pending.advance(self.last_step_ns, now_ns);
         let step_ns = self.config.step_ns;
         let mut next_ns = self.last_step_ns.map_or_else(
             || grid_point_at_or_before(now_ns, step_ns),
             |last_ns| last_ns + step_ns,
         );
-        while next_ns <= now_ns {
+        while next_ns <= through_ns {
             self.step(next_ns).await;
             next_ns += step_ns;
         }
-        self.publish_reports(now_ns).await;
     }
 
-    /// The base's clock reads `now_ns`, earlier than the last step: the
-    /// base's timing starts over on that time. A goal in flight fails with
+    /// The base's timing starts over at `now_ns` after a rewind. A goal
+    /// in flight fails with
     /// `resource_unavailable` and the base comes to rest through the
     /// limiter, the steps fall on the grid of the new time, the leader's
     /// stream and the robot stop's hold last on from `now_ns`, and an epoch
-    /// whose last measurement lies after `now_ns` closes, so the wheels
+    /// with an unreached or queued measurement closes, so the wheels
     /// start a new epoch on their next measurement.
-    async fn start_timing_over(&mut self, now_ns: i64) {
+    async fn start_timing_over(&mut self, last_step_ns: i64, now_ns: i64, old_pending: bool) {
         warn!("the base's clock went back to {now_ns} ns: its timing starts over");
         let failure = Failure::new(FailureKind::ResourceUnavailable, CLOCK_WENT_BACK);
         self.fail_goal_now(failure, now_ns).await;
         self.bring_to_rest(now_ns);
-        self.last_step_ns = None;
+        // Run each grid point at most once when the rewind stays between steps.
+        self.last_step_ns = (last_step_ns == grid_point_at_or_before(now_ns, self.config.step_ns))
+            .then_some(last_step_ns);
         self.executing_since_ns = None;
-        self.follower.clock_went_back(now_ns);
+        self.follower.clock_went_back(last_step_ns, now_ns);
         self.status.clock_went_back(now_ns);
         if let Some(epoch) = self
             .epoch
             .as_mut()
-            .filter(|epoch| epoch.last.timestamp_ns > now_ns)
+            .filter(|epoch| epoch.last.timestamp_ns > now_ns || old_pending)
         {
             epoch.closed = true;
             self.published = None;
             self.rest.clear();
             self.set_reporting(false, now_ns);
         }
+        self.startup_hold = None;
     }
 
     /// One step of the limiter at `now_ns`, the wheels judged at that time.
     async fn step(&mut self, now_ns: i64) {
+        self.reach_wheels(now_ns).await;
         self.last_step_ns = Some(now_ns);
         let reporting = self.wheels_report_at(now_ns);
         self.set_reporting(reporting, now_ns);
@@ -1085,13 +1142,7 @@ impl Base {
             // included.
             self.bring_to_rest(now_ns);
         }
-        // robot_stop's fleet hold: the goal in flight ends cancelled for the
-        // hold's reason and the base comes to rest, at each step while the
-        // halt gate holds it, as the follower drops the leader's setpoints.
-        if let Some(reason) = self.status.gate().state().hold_reason() {
-            self.cancel_running_goal(reason);
-            self.bring_to_rest(now_ns);
-        }
+        self.apply_fleet_hold(now_ns);
         let dt = seconds(self.config.step_ns);
         let pose = self.pose();
         let velocity = self.limits.last_velocity();
@@ -1160,12 +1211,13 @@ impl Base {
         };
         let setpoint = WheelSetpoint::next(epoch.sent, measured, rates, bound, dt);
         epoch.sent = Some(setpoint);
-        let message = joint_setpoints::build_message(
-            wire_from_ns(now_ns),
-            setpoint.positions,
-            setpoint.rates,
-            Vec::new(),
-        );
+        self.publish_wheel_setpoint(now_ns, setpoint.positions, setpoint.rates)
+            .await;
+    }
+
+    async fn publish_wheel_setpoint(&mut self, now_ns: i64, positions: [f64; 2], rates: [f64; 2]) {
+        let message =
+            joint_setpoints::build_message(wire_from_ns(now_ns), positions, rates, Vec::new());
         self.publishers.wheels.publish(message).await;
     }
 
@@ -1208,19 +1260,26 @@ impl Base {
         if !self.wheels_report_at(now_ns) {
             return;
         }
-        if let Some(report) = self.pending.take_newest_reached(now_ns) {
-            self.rest
-                .note(report.timestamp_ns, [report.linear, 0.0, report.angular]);
-            return self.publish(report, now_ns).await;
-        }
-        let Some(Published { report, at_ns }) = self.published else {
-            return;
-        };
-        if fresh_at(report.timestamp_ns, now_ns)
-            && now_ns - at_ns + self.config.step_ns > REPORT_PERIOD_NS
+        let epoch = self.epoch.as_ref().expect("reporting wheels have an epoch");
+        if let Some(Published { report, at_ns }) = self.published
+            && report.timestamp_ns == epoch.last.timestamp_ns
         {
-            self.publish(report, now_ns).await;
+            if now_ns - at_ns + self.config.step_ns > REPORT_PERIOD_NS {
+                self.publish(report, now_ns).await;
+            }
+            return;
         }
+        let report = StateReport {
+            timestamp_ns: epoch.last.timestamp_ns,
+            odometry_start: epoch.odometry_start,
+            pose: self.pose(),
+            linear: self.odometry.linear(),
+            angular: self.odometry.angular(),
+        };
+        self.set_reporting(true, now_ns);
+        self.rest
+            .note(report.timestamp_ns, [report.linear, 0.0, report.angular]);
+        self.publish(report, now_ns).await;
     }
 
     /// Publish `report` at `now_ns`: first the transform odom to
@@ -1273,7 +1332,8 @@ impl Base {
             true,
         );
         self.publishers.base_states.publish(base).await;
-        let follow_state = self.follower.state(now_ns, self.slot.is_claimed());
+        let (follow_state, motion_epoch) =
+            self.status.drive_state(&self.follower, now_ns, &self.slot);
         let MotionLimits {
             linear: linear_limits,
             angular: angular_limits,
@@ -1310,6 +1370,7 @@ impl Base {
                 rest_rate: angular_limits.rest_rate,
             },
             follow_state.as_str().to_string(),
+            motion_epoch,
         );
         self.publishers.drive_states.publish(drive).await;
     }
@@ -1328,6 +1389,7 @@ pub async fn run(
 ) {
     let mut cancelled = std::pin::pin!(cancelled);
     let step = Duration::from_nanos(base.config.step_ns.unsigned_abs());
+    let mut steps_back = clock.steps_back();
     let mut steps = clock
         .steps(step)
         .expect("control_core's limiter steps every 1 to 50 ms");
@@ -1336,13 +1398,32 @@ pub async fn run(
             biased;
             () = &mut cancelled => return,
             event = events.recv() => match event {
-                Some(event) => base.handle(event).await,
+                Some(event) => {
+                    let step_ns = base.config.step_ns;
+                    if let Some(through_ns) = event.catch_up_before(base.last_step_ns, step_ns)
+                        && let Some(now_ns) = clock::now_ns()
+                        && through_ns <= now_ns
+                        && clock.steps_back() == steps_back
+                    {
+                        base.run_steps(now_ns, through_ns).await;
+                    }
+                    base.handle(event).await;
+                }
                 None => return,
             },
             _ = clock.next_tick() => {}
             _ = steps.next_step() => {}
         }
-        base.advance().await;
+        let count = clock.steps_back();
+        let Some(now_ns) = clock::now_ns() else {
+            continue;
+        };
+        if clock.steps_back() != count {
+            // A new tick is waiting. Read its time and rewind count together.
+            continue;
+        }
+        base.advance(now_ns, count, count != steps_back).await;
+        steps_back = count;
     }
 }
 

@@ -172,6 +172,7 @@ pub const ROBOT: &str = "base";
 pub type BaseState = peppygen::fixtures::emitted_topics::base_state::base_states::Message;
 
 pub struct Rig {
+    pub motion_epoch: Option<u64>,
     pub harness: Harness,
     pub pairings: PairingMocks,
     /// The robot's initializer, as the node asks it for the robot.
@@ -286,6 +287,7 @@ impl Rig {
             fault,
             now_ns: 0,
             origin_ns: START_NS,
+            motion_epoch: None,
             wheels,
         }
     }
@@ -442,7 +444,7 @@ impl Rig {
     /// The node's first drive_states of time `t_ns` or later.
     pub async fn drive_state_at(&mut self, t_ns: i64) -> leader_base::drive_states::Message {
         let states = &mut self.pairings.leader_base.drive_states;
-        tokio::time::timeout(ANSWER_BUDGET, async {
+        let drive = tokio::time::timeout(ANSWER_BUDGET, async {
             loop {
                 let state = states
                     .next()
@@ -455,7 +457,9 @@ impl Rig {
             }
         })
         .await
-        .expect("the node publishes drive_states at the time")
+        .expect("the node publishes drive_states at the time");
+        self.motion_epoch = Some(drive.motion_epoch);
+        drive
     }
 
     /// Step with the wheels reporting: their measurement of the next step,
@@ -565,15 +569,24 @@ impl Rig {
     }
 
     /// Publish the leader's setpoint on drive_link.
-    pub async fn lead(&self, linear_velocity: [f64; 3], yaw_rate: f64) {
+    pub async fn lead(&mut self, linear_velocity: [f64; 3], yaw_rate: f64) {
+        self.lead_aged(linear_velocity, yaw_rate, 0).await;
+    }
+
+    async fn lead_aged(&mut self, linear_velocity: [f64; 3], yaw_rate: f64, age_ns: i64) {
+        let motion_epoch = match self.motion_epoch {
+            Some(epoch) => epoch,
+            None => self.drive_state_at(START_NS).await.motion_epoch,
+        };
         self.pairings
             .leader_base
             .drive_setpoints
             .publish(&leader_base::drive_setpoints::Message {
                 frame: None,
-                timestamp: Some(wire(self.now_ns)),
+                timestamp: Some(wire(self.now_ns - age_ns)),
                 linear_velocity,
                 angular_velocity: [0.0, 0.0, yaw_rate],
+                motion_epoch,
             })
             .await
             .expect("the leader publishes");
@@ -587,10 +600,20 @@ impl Rig {
     /// setpoint arrived keeps it from the base, as drive_link states: the rig
     /// ends that probe and the leader's stream, then leads again.
     pub async fn lead_until_it_drives(&mut self, linear_velocity: [f64; 3], yaw_rate: f64) {
+        self.lead_until_it_drives_with_age(linear_velocity, yaw_rate, 0)
+            .await;
+    }
+
+    pub async fn lead_until_it_drives_with_age(
+        &mut self,
+        linear_velocity: [f64; 3],
+        yaw_rate: f64,
+        age_ns: i64,
+    ) {
         /// How many leads the rig sends before it gives up on the node.
         const LEADS: usize = 10;
         for _ in 0..LEADS {
-            self.lead(linear_velocity, yaw_rate).await;
+            self.lead_aged(linear_velocity, yaw_rate, age_ns).await;
             let Some(probe) = self.probe_until_the_stream_refuses().await else {
                 self.origin_ns = self.now_ns;
                 return;
