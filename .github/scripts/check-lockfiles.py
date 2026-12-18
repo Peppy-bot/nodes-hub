@@ -17,7 +17,7 @@ def main() -> int:
     reports = []
     for project in projects:
         # Resolve with the same toolchain and system libraries as the test run.
-        image = derive_test_image(project, "peppybot/rust-cargo-base:latest")
+        image = derive_test_image(project, "ghcr.io/peppy-bot/rust-cargo-base:latest")
         command = container_command(
             project, image,
             binds=[cargo_home_bind(cache), os.environ["PEPPY_HOME"]],

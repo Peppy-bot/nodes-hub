@@ -40,7 +40,7 @@ Isaac Sim base image:
 nvcr.io/nvidia/isaac-sim:6.2.0.1
 ```
 
-The node builds on `peppybot/sim-isaac`, which
+The node builds on `ghcr.io/peppy-bot/sim-isaac`, which
 `sim_base_images/build_base_images.sh` produces from that image with the robot
 assets, the NGX core library, `sim_robot_core` and `control_core_py` baked in. The robot assets
 sit one directory per robot under `/opt/robot_assets` (`openarm/`, `so101/`,
@@ -54,7 +54,7 @@ Systems with less RAM may require additional swap during image build or startup.
 ```text
 sim_isaac/
   peppy.json5          the node: its contracts, its six slots, its parameters
-  apptainer.def        the node image, on peppybot/sim-isaac
+  apptainer.def        the node image, on ghcr.io/peppy-bot/sim-isaac
   engine/              the engine, copied to /opt/sim_isaac/engine
     launch.py          the entry point
     models/            one entry per model this engine stands

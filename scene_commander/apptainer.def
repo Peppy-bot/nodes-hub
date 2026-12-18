@@ -1,5 +1,5 @@
 Bootstrap: docker
-From: peppybot/python-uv-base:latest
+From: ghcr.io/peppy-bot/python-uv-base:latest
 
 %labels
     Name scene_commander

@@ -16,7 +16,7 @@
 # rebuilds, pushes, and rewrites the sibling sim nodes' apptainer.def From:
 # tags to match, so the tag is never edited by hand in two places.
 #
-# Requires a Docker Hub login (docker login) and a Docker daemon with buildx.
+# Requires GHCR package write access (docker login ghcr.io) and buildx.
 # The script provisions QEMU binfmt handlers and a docker-container buildx
 # builder so the amd64 host can cross-build the arm64 layers.
 #
@@ -36,7 +36,8 @@ NODES_DIR="$(cd "${IMAGES_DIR}/.." && pwd)"
 ISAAC_VERSION="6.2.0.1"  # mirrors nvcr.io/nvidia/isaac-sim upstream version
 ISAAC_IMAGE_REV="24"     # bump when Isaac image content changes without an upstream version bump
 MUJOCO_IMAGE_REV="24"    # bump when MuJoCo image content changes without an upstream version bump
-IMAGE_NAMESPACE="peppybot"  # Docker Hub namespace these base images are pushed to
+IMAGE_NAMESPACE="ghcr.io/peppy-bot"
+SOURCE_LABEL="org.opencontainers.image.source=https://github.com/Peppy-bot/nodes-hub"
 # The mujoco PyPI version that the MuJoCo image installs: the pin of
 # requirements.mujoco.txt, read here so that the tag of the image cannot name
 # another version than the image holds.
@@ -134,6 +135,7 @@ done
 # ─────────────────────────────────────────────────────────────────────────────
 
 if (( BUILD_ISAAC )); then
+    # Recompress the inherited NVIDIA layer too. Its gzip blob exceeds 10 GB.
     echo "==> Building + pushing Isaac base image (${ISAAC_IMAGE}) [${ISAAC_PLATFORMS}]..."
     docker buildx build \
         --builder "${BUILDX_BUILDER}" \
@@ -145,7 +147,8 @@ if (( BUILD_ISAAC )); then
         --build-arg ISAAC_VERSION="${ISAAC_VERSION}" \
         -t "${ISAAC_IMAGE}" \
         -f "${IMAGES_DIR}/Dockerfile.isaac" \
-        --push \
+        --label "${SOURCE_LABEL}" \
+        --output type=image,push=true,oci-mediatypes=true,compression=zstd,compression-level=9,force-compression=true \
         "${IMAGES_DIR}"
 else
     echo "==> Skipping Isaac base image build."
@@ -160,6 +163,7 @@ if (( BUILD_MUJOCO )); then
         --network=host \
         -t "${MUJOCO_IMAGE}" \
         -f "${IMAGES_DIR}/Dockerfile.mujoco" \
+        --label "${SOURCE_LABEL}" \
         --push \
         "${IMAGES_DIR}"
 else

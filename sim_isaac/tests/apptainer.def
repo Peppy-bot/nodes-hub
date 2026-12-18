@@ -1,5 +1,5 @@
 Bootstrap: docker
-From: peppybot/python-uv-base:latest
+From: ghcr.io/peppy-bot/python-uv-base:latest
 
 # The image CI runs this suite in (.github/scripts/ci_containers.py derives it
 # from the From: line and the %post below). Not the node's own image: the

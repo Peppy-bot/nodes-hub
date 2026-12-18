@@ -21,7 +21,7 @@ _NODE_DIR = Path(__file__).resolve().parents[1]
 # Where the base images of both simulation nodes are built from.
 _IMAGES_DIR = _NODE_DIR.parent / "sim_base_images"
 _REQUIREMENTS = (_IMAGES_DIR / "requirements.mujoco.txt").read_text()
-_IMAGE = "peppybot/sim-mujoco"
+_IMAGE = "ghcr.io/peppy-bot/sim-mujoco"
 
 # What the publisher reads back from docker: the host-network entitlement of
 # its builder, and the platforms that builder offers.
@@ -39,8 +39,8 @@ def _from_tags(definition: str) -> list[str]:
     return re.findall(r"^From:\s+(.*)$", definition, re.MULTILINE)
 
 
-def _publish(tmp_path, requirements: str = _REQUIREMENTS):
-    """Runs the publisher for the MuJoCo image on a copy of the tree that
+def _publish(tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco"):
+    """Runs the publisher on a copy of the tree that
     holds `requirements`. Returns its result, the tags it asked docker to
     build and push, and the node's def as it left it."""
     images_dir = tmp_path / "sim_base_images"
@@ -48,21 +48,25 @@ def _publish(tmp_path, requirements: str = _REQUIREMENTS):
     script = images_dir / "build_base_images.sh"
     shutil.copyfile(_IMAGES_DIR / script.name, script)
     (images_dir / "requirements.mujoco.txt").write_text(requirements)
-    definition = tmp_path / "sim_mujoco" / "apptainer.def"
+    definition = tmp_path / f"sim_{engine}" / "apptainer.def"
     definition.parent.mkdir()
-    shutil.copyfile(_NODE_DIR / definition.name, definition)
+    shutil.copyfile(_NODE_DIR.parent / f"sim_{engine}" / definition.name, definition)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     docker = bin_dir / "docker"
     docker.write_text(f"#!{sys.executable}\n{_FAKE_DOCKER}")
     docker.chmod(0o755)
     docker_log = tmp_path / "docker.jsonl"
+    secrets = {}
+    if engine == "isaac":
+        secrets = {"WALDO_R2_ACCESS_KEY_ID": "key", "WALDO_R2_SECRET_ACCESS_KEY": "secret"}
     result = subprocess.run(
-        ["bash", str(script), "--mujoco-only"],
+        ["bash", str(script), f"--{engine}-only"],
         cwd=tmp_path,
         env={
             "PATH": f"{bin_dir}{os.pathsep}{os.defpath}",
             "MOCK_DOCKER_LOG": str(docker_log),
+            **secrets,
         },
         capture_output=True,
         text=True,
@@ -77,6 +81,18 @@ def _publish(tmp_path, requirements: str = _REQUIREMENTS):
         call[call.index("-t") + 1] for call in calls if call[:2] == ["buildx", "build"]
     ]
     return result, tags, definition.read_text()
+
+
+def test_isaac_publisher_recompresses_the_upstream_layer_for_ghcr(tmp_path):
+    result, tags, stamped = _publish(tmp_path, engine="isaac")
+    assert result.returncode == 0, result.stderr
+    assert tags == _from_tags(stamped)
+    [tag] = tags
+    assert tag.startswith("ghcr.io/peppy-bot/sim-isaac:")
+    calls = [json.loads(line) for line in (tmp_path / "docker.jsonl").read_text().splitlines()]
+    [build] = [call for call in calls if call[:2] == ["buildx", "build"]]
+    output = build[build.index("--output") + 1].split(",")
+    assert {"type=image", "push=true", "oci-mediatypes=true", "compression=zstd", "force-compression=true"} <= set(output)
 
 
 def test_image_tag_names_the_mujoco_the_image_installs(tmp_path):
