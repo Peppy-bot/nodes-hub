@@ -190,7 +190,7 @@ class SimTopicIO:
         # The latest setpoint of each limb and base of each robot admitted to
         # the scene, whose models say how many joints each of their arms and
         # bases takes a setpoint for.
-        self.setpoints = Setpoints(self._pairs, robots)
+        self.setpoints = Setpoints(self._pairs, robots, self._base_clocks)
         # Held while a camera's or a lidar's guard is made, on the physics
         # thread.
         self._guards_lock = threading.Lock()
@@ -360,6 +360,17 @@ class SimTopicIO:
         self._clock_latched_ns = None
         if latched_ns is not None:
             self._publish_clock_tick_on_loop(latched_ns)
+
+    def _base_clocks(self, now_s: float) -> tuple[int, int | None]:
+        """Engine and joint_states time at this physics step, including
+        the first step before the engine has published a tick."""
+        step_ns = _wire_ns(max(now_s, _MIN_ENGINE_TIME_S))
+        if self._clock_publisher is not None:
+            return step_ns, step_ns
+        try:
+            return step_ns, clock.now_ns()
+        except RuntimeError:  # A bound clock can still be waiting for its first tick.
+            return step_ns, None
 
     def timestamp_s(self) -> float:
         """The instant this engine stamps its own state with: its engine clock
