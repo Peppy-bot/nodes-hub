@@ -1088,7 +1088,7 @@ def test_spawn_object_reports_the_minted_object_id(commander, caplog):
     # panel turns an object by its yaw alone.
     assert spawn.goals == [SimpleNamespace(
         asset_id="props/blocks/red_block", target=_in_world(position=[0.5, 0.0, 0.8], orientation=_IDENTITY), scale=1.0,
-        physics="dynamic", mass=0.2, name=None, feeder=None, snap_to=None,
+        physics="dynamic", mass=0.2, name=None, feeder=None, snap_to=None, fill=None,
     )]
     assert _node_log(commander, caplog) == [(logging.INFO, done, None)]
 
@@ -1141,7 +1141,7 @@ def test_a_spawn_naming_only_its_asset_and_position_takes_the_defaults(commander
     # Visual only, the spawn reads no mass.
     assert commander.actions.spawn_object.goals == [SimpleNamespace(
         asset_id="props/furniture/desk", target=_in_world(position=[1.0, 0.0, 0.0], orientation=_IDENTITY), scale=1.0,
-        physics="none", mass=None, name=None, feeder=None, snap_to=None,
+        physics="none", mass=None, name=None, feeder=None, snap_to=None, fill=None,
     )]
 
 
