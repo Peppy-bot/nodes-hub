@@ -9,9 +9,9 @@
 # PyOpenGL-accelerate, is x86_64 only and is left out on arm64. It is an
 # optional accelerator; see requirements.mujoco.txt.
 #
-# To bump Isaac Sim: update ISAAC_VERSION below and rerun. To bump MuJoCo:
-# update the mujoco pin of requirements.mujoco.txt and rerun. The image
-# installs that file, and its tag names the version the file pins. This
+# Set ISAAC_VERSION here or the mujoco pin in requirements.mujoco.txt.
+# Commit the build inputs before publishing. Both images build from the
+# committed sim_base_images tree and record its revision. This
 # manifest is the single source of truth for the base image tags; the script
 # rebuilds, pushes, and rewrites the sibling sim nodes' apptainer.def From:
 # tags to match, so the tag is never edited by hand in two places.
@@ -39,15 +39,6 @@ ISAAC_IMAGE_REV="24"     # bump when Isaac image content changes without an upst
 MUJOCO_IMAGE_REV="24"    # bump when MuJoCo image content changes without an upstream version bump
 IMAGE_NAMESPACE="ghcr.io/peppy-bot"
 SOURCE_LABEL="org.opencontainers.image.source=https://github.com/Peppy-bot/nodes-hub"
-# The mujoco PyPI version that the MuJoCo image installs: the pin of
-# requirements.mujoco.txt, read here so that the tag of the image cannot name
-# another version than the image holds.
-MUJOCO_VERSION="$(sed -nE 's/^mujoco==([^[:space:]]+)$/\1/p' "${IMAGES_DIR}/requirements.mujoco.txt")"
-if [[ ! "${MUJOCO_VERSION}" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
-    echo "ERROR: requirements.mujoco.txt must pin one mujoco version as 'mujoco==<version>'" >&2
-    echo "       (found '${MUJOCO_VERSION}')." >&2
-    exit 1
-fi
 
 # Target platforms. MuJoCo ships wheels for both arches; Isaac Sim is amd64 only.
 MUJOCO_PLATFORMS="linux/amd64,linux/arm64"
@@ -80,9 +71,36 @@ if (( BUILD_ISAAC )); then
             exit 1
         fi
     done
-    REVISION="$(git -C "${NODES_DIR}" rev-parse HEAD)"
+    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+        echo "ERROR: Python 3.11 or newer is required to publish Isaac." >&2
+        exit 1
+    fi
     export WALDO_R2_ACCESS_KEY_ID="${WALDO_R2_ACCESS_KEY_ID:?WALDO_R2_ACCESS_KEY_ID must be set to build the Isaac image}"
     export WALDO_R2_SECRET_ACCESS_KEY="${WALDO_R2_SECRET_ACCESS_KEY:?WALDO_R2_SECRET_ACCESS_KEY must be set to build the Isaac image}"
+fi
+
+REVISION="$(git -C "$NODES_DIR" rev-parse HEAD)"
+changes="$(git -C "$NODES_DIR" status --porcelain --untracked-files=all -- sim_base_images)"
+if [[ -n "$changes" ]]; then
+    echo "ERROR: commit the sim_base_images inputs before publishing." >&2
+    echo "$changes" >&2
+    exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+context="$work/context"
+mkdir "$context"
+git -C "$NODES_DIR" archive "$REVISION:sim_base_images" | tar -x -C "$context"
+
+# The mujoco PyPI version that the MuJoCo image installs: the pin of
+# requirements.mujoco.txt, read here so that the tag of the image cannot name
+# another version than the image holds.
+MUJOCO_VERSION="$(sed -nE 's/^mujoco==([^[:space:]]+)$/\1/p' "$context/requirements.mujoco.txt")"
+if [[ ! "${MUJOCO_VERSION}" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+    echo "ERROR: requirements.mujoco.txt must pin one mujoco version as 'mujoco==<version>'" >&2
+    echo "       (found '${MUJOCO_VERSION}')." >&2
+    exit 1
 fi
 
 ISAAC_IMAGE="${IMAGE_NAMESPACE}/sim-isaac:${ISAAC_VERSION}-${ISAAC_IMAGE_REV}"
@@ -142,10 +160,7 @@ for platform in ${ISAAC_PLATFORMS//,/ } ${MUJOCO_PLATFORMS//,/ }; do
 done
 # ─────────────────────────────────────────────────────────────────────────────
 
-publish_isaac() (
-    local work layout expected published
-    work="$(mktemp -d)"
-    trap 'rm -rf -- "$work"' EXIT
+if (( BUILD_ISAAC )); then
     layout="$work/layout"
     echo "==> Building + pushing Isaac base image (${ISAAC_IMAGE}) [${ISAAC_PLATFORMS}]..."
     docker buildx build \
@@ -157,14 +172,14 @@ publish_isaac() (
         --secret id=rclone_secret,env=WALDO_R2_SECRET_ACCESS_KEY \
         --build-arg ISAAC_VERSION="${ISAAC_VERSION}" \
         -t "${ISAAC_IMAGE}" \
-        -f "${IMAGES_DIR}/Dockerfile.isaac" \
+        -f "$context/Dockerfile.isaac" \
         --label "${SOURCE_LABEL}" \
         --label "org.opencontainers.image.revision=${REVISION}" \
         --provenance=false \
         --output "type=oci,tar=false,dest=$layout" \
-        "${IMAGES_DIR}"
+        "$context"
 
-    expected="$(python3 "${IMAGES_DIR}/isaac_layers.py" "$layout")"
+    expected="$(python3 "$context/isaac_layers.py" "$layout")"
     regctl image copy "ocidir://$layout:${ISAAC_IMAGE##*:}" "$ISAAC_IMAGE"
     published="$(regctl image digest "$ISAAC_IMAGE")"
     if [[ "$published" != "$expected" ]]; then
@@ -172,10 +187,6 @@ publish_isaac() (
         exit 1
     fi
     echo "Published $ISAAC_IMAGE@$published from $REVISION"
-)
-
-if (( BUILD_ISAAC )); then
-    publish_isaac
 else
     echo "==> Skipping Isaac base image build."
 fi
@@ -188,10 +199,11 @@ if (( BUILD_MUJOCO )); then
         --allow network.host \
         --network=host \
         -t "${MUJOCO_IMAGE}" \
-        -f "${IMAGES_DIR}/Dockerfile.mujoco" \
+        -f "$context/Dockerfile.mujoco" \
         --label "${SOURCE_LABEL}" \
+        --label "org.opencontainers.image.revision=${REVISION}" \
         --push \
-        "${IMAGES_DIR}"
+        "$context"
 else
     echo "==> Skipping MuJoCo base image build."
 fi

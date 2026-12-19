@@ -39,7 +39,10 @@ def _from_tags(definition: str) -> list[str]:
     return re.findall(r"^From:\s+(.*)$", definition, re.MULTILINE)
 
 
-def _publish(tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco", remote_digest=None):
+def _publish(
+    tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco",
+    remote_digest=None, dirty=None, old_python=False,
+):
     """Runs the publisher on a copy of the tree that
     holds `requirements`. Returns its result, the tags it asked docker to
     build and push, and the node's def as it left it."""
@@ -62,11 +65,13 @@ def _publish(tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco", re
         secrets = {"WALDO_R2_ACCESS_KEY_ID": "key", "WALDO_R2_SECRET_ACCESS_KEY": "secret"}
         digest = "sha256:" + "a" * 64
         (images_dir / "isaac_layers.py").write_text(f"print({digest!r})")
-        (bin_dir / "python3").symlink_to(sys.executable)
+        python = bin_dir / "python3"
+        if old_python:
+            python.write_text("#!/bin/sh\nexit 1\n")
+            python.chmod(0o755)
+        else:
+            python.symlink_to(sys.executable)
         (bin_dir / "zstd").symlink_to(docker)
-        git = bin_dir / "git"
-        git.write_text("#!/bin/sh\necho " + "c" * 40 + "\n")
-        git.chmod(0o755)
         regctl = bin_dir / "regctl"
         regctl.write_text(
             "#!/bin/sh\n"
@@ -74,14 +79,32 @@ def _publish(tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco", re
             f'if [ "$2" = digest ]; then echo "{remote_digest or digest}"; fi\n'
         )
         regctl.chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.defpath}",
+        "MOCK_DOCKER_LOG": str(docker_log),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        **secrets,
+    }
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, env=env, check=True)
+
+    git("init", "--quiet")
+    git("add", "sim_base_images")
+    git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+        "commit", "--quiet", "-m", "Build inputs")
+    if dirty in ("staged", "unstaged"):
+        (images_dir / "requirements.mujoco.txt").write_text("# local edit")
+        if dirty == "staged":
+            git("add", "sim_base_images")
+    elif dirty == "untracked":
+        (images_dir / "untracked").touch()
+
     result = subprocess.run(
         ["bash", str(script), f"--{engine}-only"],
         cwd=tmp_path,
-        env={
-            "PATH": f"{bin_dir}{os.pathsep}{os.defpath}",
-            "MOCK_DOCKER_LOG": str(docker_log),
-            **secrets,
-        },
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -97,6 +120,23 @@ def _publish(tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco", re
     return result, tags, definition.read_text()
 
 
+@pytest.mark.parametrize("dirty", ["staged", "unstaged", "untracked"])
+def test_uncommitted_inputs_stop_publication_before_docker(tmp_path, dirty):
+    result, tags, _ = _publish(tmp_path, engine="isaac", dirty=dirty)
+    assert result.returncode != 0
+    assert "commit the sim_base_images inputs" in result.stderr
+    assert not tags
+    assert not (tmp_path / "docker.jsonl").exists()
+
+
+def test_unsupported_python_stops_isaac_before_docker(tmp_path):
+    result, tags, _ = _publish(tmp_path, engine="isaac", old_python=True)
+    assert result.returncode != 0
+    assert "Python 3.11" in result.stderr
+    assert not tags
+    assert not (tmp_path / "docker.jsonl").exists()
+
+
 def test_isaac_publisher_checks_the_prepared_digest_before_stamping(tmp_path):
     result, tags, stamped = _publish(tmp_path, engine="isaac")
     assert result.returncode == 0, result.stderr
@@ -105,6 +145,8 @@ def test_isaac_publisher_checks_the_prepared_digest_before_stamping(tmp_path):
     assert tag.startswith("ghcr.io/peppy-bot/sim-isaac:")
     calls = [json.loads(line) for line in (tmp_path / "docker.jsonl").read_text().splitlines()]
     [build] = [call for call in calls if call[:2] == ["buildx", "build"]]
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+    assert f"org.opencontainers.image.revision={revision}" in build
     output = build[build.index("--output") + 1].split(",")
     assert output[:2] == ["type=oci", "tar=false"]
     assert "--provenance=false" in build
@@ -114,6 +156,7 @@ def test_isaac_publisher_checks_the_prepared_digest_before_stamping(tmp_path):
         f"image copy ocidir://{layout}:{tag.split(':')[-1]} {tag}",
         f"image digest {tag}",
     ]
+    assert Path(build[-1]) == Path(layout).parent / "context"
     assert not Path(layout).parent.exists()
 
 
