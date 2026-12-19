@@ -369,11 +369,11 @@ export PEPPY_ISAAC_STREAM_PORT=47998
 ```
 
 Under a stack, a launch gives the node no variable of the shell that
-launches or of the daemon's environment: write the three in the `env_vars`
-of the simulator's instance in the launcher
+launches, and only the proxy variables of the daemon's environment: write
+the three in the `env_vars` of the simulator's instance in the launcher
 (`env_vars: { PEPPY_ISAAC_PUBLIC_IP: "<YOUR_HOST_IP>" }`). The simulator can
-run on another machine than the one that launches, so its instance names no
-launch variable.
+run on another machine than the one that launches, where no launch variable
+reaches it, so its instance names none.
 
 ## Run
 

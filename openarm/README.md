@@ -185,7 +185,7 @@ For example:
 192.168.1.120
 ```
 
-The simulator reads the address and its two ports from the environment of its own instance: `PEPPY_ISAAC_PUBLIC_IP`, `PEPPY_ISAAC_SIGNAL_PORT` (49100 when unset) and `PEPPY_ISAAC_STREAM_PORT` (47998 when unset). A launch gives an instance the `env_vars` its launcher writes for it, and no variable of the shell that launches or of the daemon's environment, so the address goes in a launcher file. In a checkout of `launchers-hub` on the machine that launches, add the variables to the simulator's instance in `simulation/fragments/isaac_sim.json5`:
+The simulator reads the address and its two ports from the environment of its own instance: `PEPPY_ISAAC_PUBLIC_IP`, `PEPPY_ISAAC_SIGNAL_PORT` (49100 when unset) and `PEPPY_ISAAC_STREAM_PORT` (47998 when unset). A launch gives an instance the `env_vars` its launcher writes for it, no variable of the shell that launches, and only the proxy variables of the daemon's environment, so the address goes in a launcher file. In a checkout of `launchers-hub` on the machine that launches, add the variables to the simulator's instance in `simulation/fragments/isaac_sim.json5`:
 
 ```json5
 instances: [{

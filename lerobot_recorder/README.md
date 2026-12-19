@@ -146,10 +146,12 @@ them in the `env_from_launch` of the recorder's instance, each as optional.
 The daemon reads their values once, from the shell of `peppy stack launch`,
 and gives the recorder of the launch and of each later join the ones that
 shell held: a `peppy stack join` starts a recorder with the same values,
-whatever its own shell holds. No other variable of that shell or of the
-daemon's environment reaches the node. An instance with launch variables
-runs on the machine that launches the stack. `peppy node run`, which starts
-the node alone, gives it the environment of the shell that runs it.
+whatever its own shell holds. No other variable of that shell reaches the
+node, and of the daemon's environment it gets the proxy variables alone. A
+launch variable stays on the machine that launches the stack: a recorder
+that runs on another machine gets none of them, and takes its credentials
+from the `env_vars` of its instance. `peppy node run`, which starts the node
+alone, gives it the environment of the shell that runs it.
 
 Example R2 environment, in the shell that launches the stack:
 
