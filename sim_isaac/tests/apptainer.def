@@ -12,7 +12,7 @@ From: ghcr.io/peppy-bot/python-uv-base:latest
     # dependencies; the base image has no git. gcc and libc6-dev link
     # robot_description_py, a Rust extension that uv builds from its source.
     apt-get update -qq
-    apt-get install -qqy --no-install-recommends git gcc libc6-dev
+    apt-get install -qqy --no-install-recommends git gcc libc6-dev zstd
     rm -rf /var/lib/apt/lists/*
     # The Rust toolchain that builds robot_description_py: rustup's minimal
     # profile under /opt/rust, and the toolchain's own cargo and rustc on the

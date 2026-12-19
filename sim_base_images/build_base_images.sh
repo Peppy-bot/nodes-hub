@@ -17,6 +17,7 @@
 # tags to match, so the tag is never edited by hand in two places.
 #
 # Requires GHCR package write access (docker login ghcr.io) and buildx.
+# The Isaac publisher also needs Python 3.11+, regctl and zstd.
 # The script provisions QEMU binfmt handlers and a docker-container buildx
 # builder so the amd64 host can cross-build the arm64 layers.
 #
@@ -73,6 +74,13 @@ case "${1:-}" in
 esac
 
 if (( BUILD_ISAAC )); then
+    for tool in python3 regctl zstd; do
+        if ! command -v "$tool" >/dev/null; then
+            echo "ERROR: $tool is required to publish the Isaac image." >&2
+            exit 1
+        fi
+    done
+    REVISION="$(git -C "${NODES_DIR}" rev-parse HEAD)"
     export WALDO_R2_ACCESS_KEY_ID="${WALDO_R2_ACCESS_KEY_ID:?WALDO_R2_ACCESS_KEY_ID must be set to build the Isaac image}"
     export WALDO_R2_SECRET_ACCESS_KEY="${WALDO_R2_SECRET_ACCESS_KEY:?WALDO_R2_SECRET_ACCESS_KEY must be set to build the Isaac image}"
 fi
@@ -134,8 +142,11 @@ for platform in ${ISAAC_PLATFORMS//,/ } ${MUJOCO_PLATFORMS//,/ }; do
 done
 # ─────────────────────────────────────────────────────────────────────────────
 
-if (( BUILD_ISAAC )); then
-    # Recompress the inherited NVIDIA layer too. Its gzip blob exceeds 10 GB.
+publish_isaac() (
+    local work layout expected published
+    work="$(mktemp -d)"
+    trap 'rm -rf -- "$work"' EXIT
+    layout="$work/layout"
     echo "==> Building + pushing Isaac base image (${ISAAC_IMAGE}) [${ISAAC_PLATFORMS}]..."
     docker buildx build \
         --builder "${BUILDX_BUILDER}" \
@@ -148,8 +159,23 @@ if (( BUILD_ISAAC )); then
         -t "${ISAAC_IMAGE}" \
         -f "${IMAGES_DIR}/Dockerfile.isaac" \
         --label "${SOURCE_LABEL}" \
-        --output type=image,push=true,oci-mediatypes=true,compression=zstd,compression-level=9,force-compression=true \
+        --label "org.opencontainers.image.revision=${REVISION}" \
+        --provenance=false \
+        --output "type=oci,tar=false,dest=$layout" \
         "${IMAGES_DIR}"
+
+    expected="$(python3 "${IMAGES_DIR}/isaac_layers.py" "$layout")"
+    regctl image copy "ocidir://$layout:${ISAAC_IMAGE##*:}" "$ISAAC_IMAGE"
+    published="$(regctl image digest "$ISAAC_IMAGE")"
+    if [[ "$published" != "$expected" ]]; then
+        echo "ERROR: $ISAAC_IMAGE resolves to $published, expected $expected." >&2
+        exit 1
+    fi
+    echo "Published $ISAAC_IMAGE@$published from $REVISION"
+)
+
+if (( BUILD_ISAAC )); then
+    publish_isaac
 else
     echo "==> Skipping Isaac base image build."
 fi

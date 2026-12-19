@@ -716,15 +716,21 @@ aws --endpoint-url "$WALDO_R2_JURISDICTION_ENDPOINT" s3api put-object \
 
 Download the published object and verify its SHA-256 before setting
 `ISAAC_ASSETS_KEY` and `ISAAC_ASSETS_SHA256` in `isaac_assets.env`. Bump
-`ISAAC_IMAGE_REV` in `build_base_images.sh`, then use an authenticated Docker
-builder to publish the base image. The build reads the bundles from R2 with
-`WALDO_R2_ACCESS_KEY_ID` and `WALDO_R2_SECRET_ACCESS_KEY`:
+`ISAAC_IMAGE_REV` in `build_base_images.sh`. Use Docker buildx, Python 3.11+,
+zstd and [regctl](https://regclient.org/install/) on the publishing host.
+Sign in with `docker login ghcr.io` using an account with package write access.
+The build reads the bundles from R2 with `WALDO_R2_ACCESS_KEY_ID` and
+`WALDO_R2_SECRET_ACCESS_KEY`. Allow space in `TMPDIR` for the OCI image, the
+uncompressed NVIDIA layer and its compressed parts (at least 45 GB for 6.2).
 
 ```bash
 bash sim_base_images/build_base_images.sh --isaac-only
 ```
 
-The publisher stamps the node's `From:` tag. Commit the pin and tag together,
+The publisher splits oversized gzip layers at tar entry boundaries and
+compresses the parts with zstd. It checks the layer contents against the
+original image configuration and verifies the published digest before
+stamping the node's `From:` tag. Commit the pin and tag together,
 then restage the node with `peppy node add sim_isaac -sb --force`.
 
 ### The SO-101 stage

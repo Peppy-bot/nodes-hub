@@ -39,7 +39,7 @@ def _from_tags(definition: str) -> list[str]:
     return re.findall(r"^From:\s+(.*)$", definition, re.MULTILINE)
 
 
-def _publish(tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco"):
+def _publish(tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco", remote_digest=None):
     """Runs the publisher on a copy of the tree that
     holds `requirements`. Returns its result, the tags it asked docker to
     build and push, and the node's def as it left it."""
@@ -60,6 +60,20 @@ def _publish(tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco"):
     secrets = {}
     if engine == "isaac":
         secrets = {"WALDO_R2_ACCESS_KEY_ID": "key", "WALDO_R2_SECRET_ACCESS_KEY": "secret"}
+        digest = "sha256:" + "a" * 64
+        (images_dir / "isaac_layers.py").write_text(f"print({digest!r})")
+        (bin_dir / "python3").symlink_to(sys.executable)
+        (bin_dir / "zstd").symlink_to(docker)
+        git = bin_dir / "git"
+        git.write_text("#!/bin/sh\necho " + "c" * 40 + "\n")
+        git.chmod(0o755)
+        regctl = bin_dir / "regctl"
+        regctl.write_text(
+            "#!/bin/sh\n"
+            'echo "$@" >> "$PWD/regctl.log"\n'
+            f'if [ "$2" = digest ]; then echo "{remote_digest or digest}"; fi\n'
+        )
+        regctl.chmod(0o755)
     result = subprocess.run(
         ["bash", str(script), f"--{engine}-only"],
         cwd=tmp_path,
@@ -83,7 +97,7 @@ def _publish(tmp_path, requirements: str = _REQUIREMENTS, *, engine="mujoco"):
     return result, tags, definition.read_text()
 
 
-def test_isaac_publisher_recompresses_the_upstream_layer_for_ghcr(tmp_path):
+def test_isaac_publisher_checks_the_prepared_digest_before_stamping(tmp_path):
     result, tags, stamped = _publish(tmp_path, engine="isaac")
     assert result.returncode == 0, result.stderr
     assert tags == _from_tags(stamped)
@@ -92,7 +106,22 @@ def test_isaac_publisher_recompresses_the_upstream_layer_for_ghcr(tmp_path):
     calls = [json.loads(line) for line in (tmp_path / "docker.jsonl").read_text().splitlines()]
     [build] = [call for call in calls if call[:2] == ["buildx", "build"]]
     output = build[build.index("--output") + 1].split(",")
-    assert {"type=image", "push=true", "oci-mediatypes=true", "compression=zstd", "force-compression=true"} <= set(output)
+    assert output[:2] == ["type=oci", "tar=false"]
+    assert "--provenance=false" in build
+    assert "--push" not in build
+    layout = output[2].removeprefix("dest=")
+    assert (tmp_path / "regctl.log").read_text().splitlines() == [
+        f"image copy ocidir://{layout}:{tag.split(':')[-1]} {tag}",
+        f"image digest {tag}",
+    ]
+    assert not Path(layout).parent.exists()
+
+
+def test_isaac_publisher_rejects_a_different_registry_digest(tmp_path):
+    result, _, _ = _publish(tmp_path, engine="isaac", remote_digest="sha256:" + "b" * 64)
+    assert result.returncode != 0
+    assert "resolves to" in result.stderr
+    assert "Syncing sim node" not in result.stdout
 
 
 def test_image_tag_names_the_mujoco_the_image_installs(tmp_path):
