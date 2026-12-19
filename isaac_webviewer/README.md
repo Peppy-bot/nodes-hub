@@ -67,7 +67,8 @@ session signaling, not a request to log in to Peppy or NVIDIA.
    mismatch.
 4. Verify Isaac exposes TCP 49100 and that the browser can reach it. If signaling
    succeeds but media does not, check UDP 47998 and the address Isaac advertises.
-   `PEPPY_ISAAC_PUBLIC_IP` in the simulator process can select an address reachable
+   `PEPPY_ISAAC_PUBLIC_IP` in the simulator process, which a launcher writes in
+   the `env_vars` of the simulator's instance, can select an address reachable
    over the intended network interface. Keep the simulator's ports consistent
    with the compiled viewer's 49100/47998 configuration.
 

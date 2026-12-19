@@ -366,14 +366,16 @@ def _run_isaac(handoff: _SimHandoff) -> None:
     # address must be fixed, for example when connecting from
     # another host.
     #
-    # Example:
+    # The node reads the three from its own environment: the
+    # `env_vars` of its instance in a launcher, or the shell of
+    # `peppy node run`.
     #
-    #   export PEPPY_ISAAC_PUBLIC_IP=<YOUR_HOST_IP>
+    #   PEPPY_ISAAC_PUBLIC_IP=<YOUR_HOST_IP>
     #
     # Optional port overrides:
     #
-    #   export PEPPY_ISAAC_SIGNAL_PORT=49100
-    #   export PEPPY_ISAAC_STREAM_PORT=47998
+    #   PEPPY_ISAAC_SIGNAL_PORT=49100
+    #   PEPPY_ISAAC_STREAM_PORT=47998
 
     public_ip = os.environ.get(
         "PEPPY_ISAAC_PUBLIC_IP",

@@ -351,9 +351,11 @@ peppy node add . \
 
 ## WebRTC Streaming
 
-Host IP is intentionally not hard-coded.
+Host IP is intentionally not hard-coded. The node reads it, and the two
+ports, from its own environment.
 
-Set it before starting node:
+For `peppy node run`, which gives the node the environment of the shell that
+runs it, set it before starting the node:
 
 ```bash
 export PEPPY_ISAAC_PUBLIC_IP=<YOUR_HOST_IP>
@@ -365,6 +367,13 @@ Optional port overrides:
 export PEPPY_ISAAC_SIGNAL_PORT=49100
 export PEPPY_ISAAC_STREAM_PORT=47998
 ```
+
+Under a stack, a launch gives the node no variable of the shell that
+launches or of the daemon's environment: write the three in the `env_vars`
+of the simulator's instance in the launcher
+(`env_vars: { PEPPY_ISAAC_PUBLIC_IP: "<YOUR_HOST_IP>" }`). The simulator can
+run on another machine than the one that launches, so its instance names no
+launch variable.
 
 ## Run
 
@@ -896,7 +905,7 @@ grep -E \
 - Runtime task primitives may still need explicit collision, rigid-body and mass configuration for contact-rich manipulation.
 - Converted OBJ assets may not preserve source materials or textures automatically.
 - Runtime USD paths must be visible inside the Isaac Sim container.
-- WebRTC requires the correct host IP to be supplied through `PEPPY_ISAAC_PUBLIC_IP`.
+- WebRTC requires the correct host IP to be supplied through `PEPPY_ISAAC_PUBLIC_IP` in the node's environment (see [WebRTC Streaming](#webrtc-streaming)).
 - Isaac Sim can require substantial RAM, swap, disk space and GPU memory.
 - Isaac Sim holds no template, so it refuses each `load_template` goal with `rejected`.
 - Isaac Sim resizes no object where it stands, so it refuses each `resize_object` goal with `rejected`.
