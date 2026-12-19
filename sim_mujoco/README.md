@@ -74,9 +74,9 @@ A lidar's frame stands at its pose in its parent link, as the description places
 
 ## Base image
 
-The node builds on `peppybot/sim-mujoco`, which `sim_base_images/build_base_images.sh` produces for `linux/amd64` and `linux/arm64` with MuJoCo, `sim_robot_core`, `robot_description_py`, `control_core_py` and the pinned release of Waldo's catalogue baked in, read from the public store with no token. The script stamps the tag into `apptainer.def`.
+The node builds on `ghcr.io/peppy-bot/sim-mujoco`, which `sim_base_images/build_base_images.sh` produces for `linux/amd64` and `linux/arm64` with MuJoCo, `sim_robot_core`, `robot_description_py`, `control_core_py` and the pinned release of Waldo's catalogue baked in, read from the public store with no token. The script stamps the tag into `apptainer.def`.
 
-`sim_base_images/requirements.mujoco.txt` pins the MuJoCo the image installs, and the script reads the version in the tag out of that file. To move the node to another MuJoCo, change the pin there and in `tests/pyproject.toml`, write the lock of the suites again and run the script. `tests/test_base_image.py` holds the tag, `apptainer.def` and the pins of the suites to that file.
+`sim_base_images/requirements.mujoco.txt` pins the MuJoCo the image installs, and the script reads the version in the tag out of that file. To move the node to another MuJoCo, change the pin there and in `tests/pyproject.toml`, regenerate the test lockfile and commit the inputs. The publisher uses the committed `sim_base_images` tree and refuses pending changes in that directory. Run the script and commit the stamped definition in the same pull request. `tests/test_base_image.py` holds the tag, `apptainer.def` and the pins of the suites to that file.
 
 ## Tests
 

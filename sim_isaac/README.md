@@ -40,7 +40,7 @@ Isaac Sim base image:
 nvcr.io/nvidia/isaac-sim:6.2.0.1
 ```
 
-The node builds on `peppybot/sim-isaac`, which
+The node builds on `ghcr.io/peppy-bot/sim-isaac`, which
 `sim_base_images/build_base_images.sh` produces from that image with the robot
 assets, the NGX core library, `sim_robot_core` and `control_core_py` baked in. The robot assets
 sit one directory per robot under `/opt/robot_assets` (`openarm/`, `so101/`,
@@ -54,7 +54,7 @@ Systems with less RAM may require additional swap during image build or startup.
 ```text
 sim_isaac/
   peppy.json5          the node: its contracts, its six slots, its parameters
-  apptainer.def        the node image, on peppybot/sim-isaac
+  apptainer.def        the node image, on ghcr.io/peppy-bot/sim-isaac
   engine/              the engine, copied to /opt/sim_isaac/engine
     launch.py          the entry point
     models/            one entry per model this engine stands
@@ -324,8 +324,8 @@ it through PhysX articulation views, so the USD:
 2. Publish the model's USD bundle, pin its key and SHA-256 in
    `sim_base_images/isaac_assets.env`, and add it to the bundles
    `sim_base_images/download_assets.sh` stages, which the image bakes under
-   `/opt/robot_assets/<robot>/`. Bump `ISAAC_IMAGE_REV` and run
-   `sim_base_images/build_base_images.sh`.
+   `/opt/robot_assets/<robot>/`. Bump `ISAAC_IMAGE_REV`, commit the build
+   inputs, then run `sim_base_images/build_base_images.sh --isaac-only`.
 3. Write `engine/models/<model>.json5`.
 4. Cover it in `tests/test_isaac_models.py`.
 
@@ -725,16 +725,24 @@ aws --endpoint-url "$WALDO_R2_JURISDICTION_ENDPOINT" s3api put-object \
 
 Download the published object and verify its SHA-256 before setting
 `ISAAC_ASSETS_KEY` and `ISAAC_ASSETS_SHA256` in `isaac_assets.env`. Bump
-`ISAAC_IMAGE_REV` in `build_base_images.sh`, then use an authenticated Docker
-builder to publish the base image. The build reads the bundles from R2 with
-`WALDO_R2_ACCESS_KEY_ID` and `WALDO_R2_SECRET_ACCESS_KEY`:
+`ISAAC_IMAGE_REV` in `build_base_images.sh` and commit the recipe and pins.
+The publisher builds from the committed `sim_base_images` tree and rejects
+pending changes in that directory. Use Docker buildx, Python 3.11+,
+zstd and [regctl](https://regclient.org/install/) on the publishing host.
+Sign in with `docker login ghcr.io` using an account with package write access.
+The build reads the bundles from R2 with `WALDO_R2_ACCESS_KEY_ID` and
+`WALDO_R2_SECRET_ACCESS_KEY`. Allow space in `TMPDIR` for the OCI image, the
+uncompressed NVIDIA layer and its compressed parts (at least 45 GB for 6.2).
 
 ```bash
 bash sim_base_images/build_base_images.sh --isaac-only
 ```
 
-The publisher stamps the node's `From:` tag. Commit the pin and tag together,
-then restage the node with `peppy node add sim_isaac -sb --force`.
+The publisher splits oversized gzip layers at tar entry boundaries and
+compresses the parts with zstd. It checks the layer contents against the
+original image configuration and verifies the published digest before
+stamping the node's `From:` tag. Commit the stamped definition in the same
+pull request, then restage the node with `peppy node add sim_isaac -sb --force`.
 
 ### The SO-101 stage
 

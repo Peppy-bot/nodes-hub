@@ -21,7 +21,7 @@ def main() -> int:
 
     failed = []
     for project in projects:
-        image = derive_test_image(project, "peppybot/python-uv-base:latest")
+        image = derive_test_image(project, "ghcr.io/peppy-bot/python-uv-base:latest")
         for path in (cache / "uv/cache", cache / "uv/python", cache / "uv/home", temporary / "uv-environments"):
             path.mkdir(parents=True, exist_ok=True)
         # Downloads can be cached, but environments must be private to this run

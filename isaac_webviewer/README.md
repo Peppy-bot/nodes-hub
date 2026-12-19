@@ -76,7 +76,7 @@ session signaling, not a request to log in to Peppy or NVIDIA.
 
 The Apptainer recipe packages the Python server and browser diagnostics script
 alongside the node launcher. Rebuilding the node artifact picks up these files;
-no rebuild of `peppybot/openarm-isaac-webviewer:2` is required.
+no rebuild of `ghcr.io/peppy-bot/openarm-isaac-webviewer:2` is required.
 
 From the `nodes-hub` repository root:
 

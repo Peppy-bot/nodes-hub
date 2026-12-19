@@ -64,7 +64,7 @@ def main() -> int:
     prune_target_dirs(cache, (temporary / "shard-rust-projects.txt").read_text().splitlines())
     failed = []
     for project in projects:
-        image = derive_test_image(project, "peppybot/rust-cargo-base:latest")
+        image = derive_test_image(project, "ghcr.io/peppy-bot/rust-cargo-base:latest")
         target = target_dir(cache, project)
         target.mkdir(parents=True, exist_ok=True)
         command = container_command(
