@@ -129,9 +129,8 @@ local copy: `aws s3 sync <session dir> s3://bucket/prefix/<session>`.
 
 ### S3 / R2 credentials
 
-Credentials come from the standard AWS environment variables, never from
-launch parameters. The node refuses to start with `s3_uri` set and no
-credentials in the environment.
+Credentials come from the standard AWS variables of the node's environment,
+never from launch parameters.
 
 | Variable | Required | Notes |
 |---|---|---|
@@ -142,7 +141,19 @@ credentials in the environment.
 | `AWS_DEFAULT_REGION` | recommended | R2 uses `auto` |
 | `AWS_SESSION_TOKEN` | no | only for temporary STS credentials |
 
-Example R2 environment:
+A launcher gives the recorder these variables as launch variables: it names
+them in the `env_from_launch` of the recorder's instance, each as optional.
+The daemon reads their values once, from the shell of `peppy stack launch`,
+and gives the recorder of the launch and of each later join the ones that
+shell held: a `peppy stack join` starts a recorder with the same values,
+whatever its own shell holds. No other variable of that shell reaches the
+node, and of the daemon's environment it gets the proxy variables alone. A
+launch variable stays on the machine that launches the stack: a recorder
+that runs on another machine gets none of them, and takes its credentials
+from the `env_vars` of its instance. `peppy node run`, which starts the node
+alone, gives it the environment of the shell that runs it.
+
+Example R2 environment, in the shell that launches the stack:
 
 ```sh
 export AWS_ACCESS_KEY_ID=<r2-access-key-id>
@@ -154,11 +165,22 @@ export AWS_DEFAULT_REGION=auto
 Any S3-compatible store works the same way through `AWS_ENDPOINT_URL`
 (`boto3 >= 1.34` reads it natively).
 
+The launch is refused for none of these variables: the node decides what
+it does with the ones it gets.
+
+| `s3_uri` | The node's environment holds | The node |
+|---|---|---|
+| empty | anything | Records with no mirror, and reads no credential. |
+| set | `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` | Mirrors to AWS. |
+| set | both keys and `AWS_ENDPOINT_URL` | Mirrors to the store at that endpoint. |
+| set | one of the two keys alone | Stops at its start: `s3_uri is set, and AWS_ACCESS_KEY_ID is set and AWS_SECRET_ACCESS_KEY is not: set both in the node's environment, or neither`, or the same with the two names exchanged. |
+| set | no credentials | Stops at its start: `s3_uri is set and the node has no credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the node's environment, or leave s3_uri empty to record with no mirror`. |
+
 At startup a mirroring target logs the fully resolved destination
-(endpoint, bucket, prefix), so a wrong or missing endpoint environment is
-visible at launch instead of at the first upload. The `s3_uri` netloc is
-the bucket, never a host: the URI names a location inside whatever store
-the environment points the client at, which is the standard `s3://`
+(endpoint, bucket, prefix), so a wrong or missing endpoint is visible at
+launch instead of at the first upload. The `s3_uri` netloc is the bucket,
+never a host: the URI names a location inside whatever store the
+environment points the client at, which is the standard `s3://`
 convention (aws-cli, spark, smart_open).
 
 ## Episodes

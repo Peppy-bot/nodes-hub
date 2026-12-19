@@ -92,17 +92,68 @@ def test_assign_camera_names_two_rgbd_collision():
     assert len(keys) == len(set(keys))
 
 
-def test_probe_credentials_without_mirror_is_noop(tmp_path):
-    probe_credentials(StorageTarget(root=tmp_path, s3=None))
+KEY_PAIR = {
+    "AWS_ACCESS_KEY_ID": "test-access-key",
+    "AWS_SECRET_ACCESS_KEY": "test-secret",
+}
+R2_ENDPOINT = "https://account.r2.example"
+
+
+def _refused_lookup():
+    raise AssertionError("the credentials are not looked up")
+
+
+@pytest.mark.parametrize("env", [{}, {"AWS_ACCESS_KEY_ID": "test-access-key"}])
+def test_probe_credentials_without_mirror_reads_no_credentials(tmp_path, env):
+    target = StorageTarget(root=tmp_path, s3=None)
+    probe_credentials(target, lookup=_refused_lookup, env=env)
 
 
 def test_probe_credentials_fails_without_creds(tmp_path):
-    """The injected lookup keeps this independent of botocore's provider
-    chain; ambient credentials (env, ~/.boto, IMDS) cannot flip the result."""
+    """The injected lookup and environment keep this independent of
+    botocore's provider chain; ambient credentials (env, ~/.boto, IMDS)
+    cannot flip the result."""
     target = parse_storage(str(tmp_path), "s3://bucket/x")
-    with pytest.raises(RuntimeError, match="credentials"):
-        probe_credentials(target, lookup=lambda: None)
-    probe_credentials(target, lookup=lambda: object())
+    with pytest.raises(RuntimeError) as refusal:
+        probe_credentials(target, lookup=lambda: None, env={})
+    assert str(refusal.value) == (
+        "s3_uri is set and the node has no credentials: set AWS_ACCESS_KEY_ID "
+        "and AWS_SECRET_ACCESS_KEY in the node's environment, or leave s3_uri "
+        "empty to record with no mirror"
+    )
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        KEY_PAIR,
+        {**KEY_PAIR, "AWS_ENDPOINT_URL": R2_ENDPOINT, "AWS_DEFAULT_REGION": "auto"},
+        # Credentials from outside the environment: a shared file or a role.
+        {},
+    ],
+)
+def test_probe_credentials_passes_with_usable_credentials(tmp_path, env):
+    target = parse_storage(str(tmp_path), "s3://bucket/x")
+    probe_credentials(target, lookup=lambda: object(), env=env)
+
+
+@pytest.mark.parametrize(
+    "held, missing",
+    [
+        ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
+        ("AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID"),
+    ],
+)
+def test_probe_credentials_refuses_one_key_of_the_pair_alone(tmp_path, held, missing):
+    target = parse_storage(str(tmp_path), "s3://bucket/x")
+    env = {held: "sentinel-not-a-key-0451", missing: "", "AWS_ENDPOINT_URL": R2_ENDPOINT}
+    with pytest.raises(RuntimeError) as refusal:
+        probe_credentials(target, lookup=_refused_lookup, env=env)
+    assert str(refusal.value) == (
+        f"s3_uri is set, and {held} is set and {missing} is not: "
+        f"set both in the node's environment, or neither"
+    )
+    assert "sentinel" not in str(refusal.value)
 
 
 def test_build_features_shapes():
