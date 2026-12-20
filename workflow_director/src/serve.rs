@@ -203,7 +203,12 @@ fn answer_robots(
             document: shape.document.clone(),
         })
         .collect();
-    Ok(robots::Response::new(fleet.halted, robots, documents))
+    Ok(robots::Response::new(
+        fleet.halted,
+        robots,
+        documents,
+        allowed.list(),
+    ))
 }
 
 fn answer_check(
