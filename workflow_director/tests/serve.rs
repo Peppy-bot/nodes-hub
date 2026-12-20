@@ -222,7 +222,31 @@ async fn the_robots_are_the_robots_of_the_listing_with_the_allowed_contracts_and
             .collect::<Vec<_>>(),
         [ARM_PIN]
     );
+    assert_eq!(listed.allowed_contracts, ["test_arm:v1"]);
     assert!(!listed.halted);
+    rig.harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn robots_returns_allowed_contracts_when_fleet_is_empty() -> peppygen::Result<()> {
+    let rig = Rig::start(Home::AtOnce).await?;
+    let _ = listed_robots(&rig).await?;
+    rig.fleet.leave(ROBOT);
+    let deadline = tokio::time::Instant::now() + WIRE;
+    let listed = loop {
+        let answer = robots::poll(&rig.harness, WIRE).await?;
+        if answer.robots.is_empty() {
+            break answer;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the director did not observe the empty fleet in time: {:?}",
+            answer.robots
+        );
+        tokio::time::sleep(SETTLE).await;
+    };
+    assert!(listed.robots.is_empty());
+    assert_eq!(listed.allowed_contracts, ["test_arm:v1"]);
     rig.harness.shutdown().await
 }
 
