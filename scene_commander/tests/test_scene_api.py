@@ -2314,6 +2314,32 @@ _WHOLE_GOALS = [
 ]
 
 
+def test_a_page_that_closes_cancels_its_push_while_the_viewer_makes_progress(commander):
+    app, transports, returned = _page_that_closes(commander)
+    action = _running(commander.actions.apply_force)
+    path = "/api/objects/force"
+
+    async def scenario(client):
+        answer = asyncio.create_task(_post(client, path, {"object_id": "obj_1", "force": [0, 0, 20]}))
+        goal = await action.fired()
+        await goal.settled()
+        goal.report_message(SimpleNamespace(holding_for_viewer=True))
+        await goal.settled()
+        assert not goal.cancels
+        transports[0].close()
+        goal.report_message(SimpleNamespace(holding_for_viewer=True))
+        commander.clock.advance(commander.module.PAGE_CHECK_S)
+        await commander.clock.until(lambda: goal.cancels)
+        goal.end(_cancelled(_BY_ITS_CALLER))
+        await commander.clock.until(lambda: path in returned)
+        await asyncio.gather(answer, return_exceptions=True)
+        return goal
+
+    goal = _call(commander, scenario, app)
+    assert goal.cancels == [10.0]
+    assert returned == [path]
+
+
 def test_force_waits_for_viewer_progress_and_cancels_on_silence(commander):
     action = _running(commander.actions.apply_force)
 

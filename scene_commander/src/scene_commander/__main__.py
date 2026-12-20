@@ -97,6 +97,7 @@ ACTION_TIMEOUT_S = 60.0
 # The longest a load or a spawn may go without a progress message; each
 # message starts the window again.
 PROGRESS_TIMEOUT_S = 60.0
+PAGE_CHECK_S = 0.1
 
 
 class SceneCatalogueUnavailable(RuntimeError):
@@ -891,9 +892,17 @@ def _orientation_of_yaw(yaw: float) -> list[float]:
     return list(quaternion_of_yaw(yaw))
 
 
-async def _action_apply_force(
-    node_runner: NodeRunner, payload: dict, silence: Callable[[float], Awaitable[None]],
-) -> dict:
+async def _cancel_abandoned_force(page: web.Request, goal: _Goal) -> None:
+    while goal.cancel_answer is None:
+        transport = page.transport
+        if transport is None or transport.is_closing():
+            with contextlib.suppress(CancelNotDelivered):
+                await goal.cancel(Canceller.PAGE, "the page closed its force request")
+            return
+        await page.app[_SILENCE](PAGE_CHECK_S)
+
+
+async def _action_apply_force(page: web.Request, payload: dict) -> dict:
     force = [float(value) for value in payload["force"]]
 
     if len(force) != 3:
@@ -908,7 +917,7 @@ async def _action_apply_force(
 
     goal = await _fire_goal(
         apply_force,
-        node_runner,
+        page.app[_NODE_RUNNER],
         request,
         object_id=request.object_id,
         frame=request.frame,
@@ -916,12 +925,17 @@ async def _action_apply_force(
         force=force,
         duration_s=request.duration_s,
     )
+    watching = asyncio.create_task(_cancel_abandoned_force(page, goal))
     try:
-        return await _follow_progress(goal, silence, None)
+        return await _follow_progress(goal, page.app[_SILENCE], None)
     except asyncio.CancelledError:
         with contextlib.suppress(CancelNotDelivered):
             await goal.cancel(Canceller.COMMANDER, "force request cancelled")
         raise
+    finally:
+        watching.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watching
 
 
 async def _action_move_object(node_runner: NodeRunner, payload: dict) -> dict:
@@ -1572,7 +1586,7 @@ async def _api_apply_force(request: web.Request) -> web.Response:
         payload["force"] = [float(value) for value in force]
         payload["duration_s"] = float(payload.get("duration_s", 0.5))
 
-        result = await _action_apply_force(request.app[_NODE_RUNNER], payload, request.app[_SILENCE])
+        result = await _action_apply_force(request, payload)
 
     except Exception as exc:
         return _json_error(request, exc)
