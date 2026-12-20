@@ -98,6 +98,7 @@ ACTION_TIMEOUT_S = 60.0
 # message starts the window again.
 PROGRESS_TIMEOUT_S = 60.0
 PAGE_CHECK_S = 0.1
+CANCEL_RETRY_S = 1.0
 
 
 class SceneCatalogueUnavailable(RuntimeError):
@@ -895,11 +896,13 @@ def _orientation_of_yaw(yaw: float) -> list[float]:
 async def _cancel_abandoned_force(page: web.Request, goal: _Goal) -> None:
     while goal.cancel_answer is None:
         transport = page.transport
-        if transport is None or transport.is_closing():
-            with contextlib.suppress(CancelNotDelivered):
-                await goal.cancel(Canceller.PAGE, "the page closed its force request")
-            return
-        await page.app[_SILENCE](PAGE_CHECK_S)
+        if transport is not None and not transport.is_closing():
+            await page.app[_SILENCE](PAGE_CHECK_S)
+            continue
+        try:
+            await goal.cancel(Canceller.PAGE, "the page closed its force request")
+        except CancelNotDelivered:
+            await page.app[_SILENCE](CANCEL_RETRY_S)
 
 
 async def _action_apply_force(page: web.Request, payload: dict) -> dict:
