@@ -2310,12 +2310,30 @@ _WHOLE_GOALS = [
         "move_object(object_id=obj_1, frame=world, position=[1.0, 0.0, 0.0])",
     ),
     ("remove_object", "/api/objects/remove", {"object_id": "obj_1"}, "remove_object(object_id=obj_1)"),
-    (
-        "apply_force", "/api/objects/force", {"object_id": "obj_1", "force": [0, 0, 20]},
-        "apply_force(object_id=obj_1, frame=world, force=[0.0, 0.0, 20.0], duration_s=0.5)",
-    ),
     ("move_robot", "/api/robot/move", _MOVE_ROBOT, _MOVE_ROBOT_SUMMARY),
 ]
+
+
+def test_force_waits_for_viewer_progress_and_cancels_on_silence(commander):
+    action = _running(commander.actions.apply_force)
+
+    async def scenario(client):
+        answer = asyncio.create_task(_post(client, "/api/objects/force", {"object_id": "obj_1", "force": [0, 0, 20]}))
+        goal = await action.fired()
+        for _ in range(3):
+            await goal.settled()
+            commander.clock.advance(40)
+            goal.report_message(SimpleNamespace(holding_for_viewer=True))
+        await goal.settled()
+        assert not goal.cancels
+        commander.clock.advance(commander.module.PROGRESS_TIMEOUT_S)
+        await commander.clock.until(lambda: goal.cancels)
+        goal.end(_cancelled("cancelled"))
+        return await answer, goal
+
+    answer, goal = _call(commander, scenario)
+    assert answer[0] == 400
+    assert goal.cancels == [10.0]
 
 
 async def _whole_goal_bound_passes(commander, goal):
