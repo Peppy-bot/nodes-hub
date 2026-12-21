@@ -41,6 +41,8 @@
 //! pose of a new path, and while no pose of the path from its pose nearest
 //! the robot frame's origin over the whole path, the last of equally near
 //! poses, to the goal is in collision or has a blocked padded outline.
+//! The check includes the turn onto a requested goal heading. A lethal
+//! cell ahead or a blocked turn near the goal can prompt an earlier plan.
 //! The live grid judges each pose. For a navigation in map, an outline
 //! extending beyond it also uses the grid in map the plan ran on, which
 //! each plan that finds a path replaces. So the newest readings count near
@@ -100,6 +102,7 @@ use navigation_core::goals::Goals;
 use navigation_core::grid::{CostGrid, INSCRIBED, LETHAL};
 use navigation_core::kept_path::{GoalNearby, GoalNearbyParams, checked_poses};
 use navigation_core::path_progress::PathProgress;
+use navigation_core::planner::goal_turn_blocked;
 
 use crate::admission::PoseNames;
 use crate::base::Base;
@@ -414,8 +417,8 @@ enum Phase {
 
 /// The replanning of a follow.
 enum Replan {
-    /// The next plan is due at `due_ns`.
-    Due { due_ns: i64 },
+    /// The planning period starts when the path is accepted or kept.
+    Scheduled { since_ns: i64 },
     /// A plan runs; `retry` for the plan's one retry.
     Asked { id: u64, retry: bool },
     /// A plan found no path: the retry waits for
@@ -634,10 +637,16 @@ impl Navigation {
         blocks: impl Fn(PlanarPose, &PaddedFootprint) -> bool,
     ) -> Option<&Path> {
         let held = self.path.as_mut()?;
+        let outline = &self.base.padded_footprint;
+        let blocked = |pose| blocks(pose, outline);
+        let poses = held.path.poses();
         let kept = held.nearby.tick(base.in_run)
-            && !checked_poses(held.path.poses(), base.in_run)
+            && !checked_poses(poses, base.in_run)
                 .iter()
-                .any(|&on_path| blocks(on_path, &self.base.padded_footprint));
+                .copied()
+                .any(blocked)
+            && (self.config.planner.use_final_approach_orientation
+                || !goal_turn_blocked(poses, outline, self.config.grid.voxel_m, blocked));
         kept.then_some(&held.path)
     }
 
@@ -689,17 +698,12 @@ impl Navigation {
             .cloned()
     }
 
-    /// The replan due a planning period after `now_ns`.
-    fn replan_due(&self, now_ns: i64) -> Replan {
-        Replan::Due {
-            due_ns: now_ns + self.request.replan_period_ns,
-        }
-    }
-
     /// A try's follow of `path` from `inputs`, its first replan due a
     /// planning period on.
     fn follow(&mut self, path: Path, inputs: &NavigationInputs) -> Phase {
-        let replan = self.replan_due(inputs.now_ns);
+        let replan = Replan::Scheduled {
+            since_ns: inputs.now_ns,
+        };
         self.follow_with(path, inputs, false, replan)
     }
 
@@ -1052,6 +1056,61 @@ impl Navigation {
         }
     }
 
+    /// A newly lethal cell in the next footprint diameter can cut off the
+    /// route before the next scheduled plan. A blocked turn near the goal
+    /// needs a new approach while the base still has room to turn.
+    fn check_ahead(
+        &mut self,
+        closest: usize,
+        inputs: &NavigationInputs,
+        replan: &mut Replan,
+        step: &mut StepAsks,
+    ) -> bool {
+        let Some(held) = &self.path else { return false };
+        let poses = held.path.poses();
+        let base = inputs.base;
+        let reach = 2.0 * inputs.footprint.circumscribed_radius_m();
+        let cut_off = poses
+            .iter()
+            .skip(closest)
+            .take_while(|p| base.in_run.distance_to(**p) <= reach)
+            .filter_map(|&p| base.to_odom(p))
+            .filter_map(|p| inputs.grid.geometry().cell_of([p.x(), p.y()]))
+            .any(|c| inputs.grid.cost(c) == LETHAL);
+        // A multi-pose plan can have a longer period. Check the turn
+        // after one single-goal period and while a plan is pending.
+        let waiting = matches!(replan, Replan::Asked { .. }) && step.plan.is_none();
+        let check_turn = match *replan {
+            Replan::Scheduled { since_ns } => {
+                inputs.now_ns - since_ns >= self.config.replan_period_ns
+            }
+            Replan::Asked { .. } | Replan::AwaitingReadings => waiting,
+        };
+        let turn = check_turn
+            && !self.config.planner.use_final_approach_orientation
+            && base
+                .in_run
+                .distance_to(*poses.last().expect("a path has a goal"))
+                <= reach
+            && goal_turn_blocked(poses, inputs.footprint, self.config.grid.voxel_m, |p| {
+                base.to_odom(p)
+                    .is_some_and(|q| inputs.footprint.collides_at(inputs.grid, q))
+            });
+        if (cut_off || turn) && matches!(replan, Replan::Scheduled { .. }) {
+            *replan = self.request_replan(base, step, false);
+        }
+        // A blocked center stops the current command. A blocked final
+        // turn stops the follow if the new approach misses the next tick.
+        cut_off || turn && waiting
+    }
+
+    fn request_replan(&mut self, base: BasePose, step: &mut StepAsks, retry: bool) -> Replan {
+        let request = self.ask(base);
+        let id = request.id;
+        step.plan = Some(request);
+        Replan::Asked { id, retry }
+    }
+
     /// The step of a follow at `inputs`: its replanning first, then the
     /// follower's command.
     fn following(
@@ -1062,7 +1121,7 @@ impl Navigation {
         inputs: &NavigationInputs,
         step: &mut StepAsks,
     ) -> Option<Phase> {
-        let replan = match self.replanned(replan, inputs, step) {
+        let mut replan = match self.replanned(replan, inputs, step) {
             Ok((replan, found)) => {
                 if let Some(path) = found {
                     follower
@@ -1088,7 +1147,11 @@ impl Navigation {
             )
             .map_err(FollowEnd::from);
         match followed {
-            Ok(Followed::Command(command)) => step.command = Some(command),
+            Ok(Followed::Command(command)) => {
+                let hold = command != PlanarTwist::ZERO
+                    && self.check_ahead(follower.closest_index(), inputs, &mut replan, step);
+                step.command = Some(if hold { PlanarTwist::ZERO } else { command })
+            }
             Ok(Followed::NoCommand) => step.command = Some(PlanarTwist::ZERO),
             Ok(Followed::Reached) => {
                 step.ended = Some(Ended::Completed);
@@ -1165,33 +1228,27 @@ impl Navigation {
         inputs: &NavigationInputs,
         step: &mut StepAsks,
     ) -> Result<(Replan, Option<Path>), PlanTaken> {
-        let due = self.replan_due(inputs.now_ns);
+        let scheduled = Replan::Scheduled {
+            since_ns: inputs.now_ns,
+        };
         match replan {
-            Replan::Due { due_ns } if inputs.now_ns < due_ns => Ok((Replan::Due { due_ns }, None)),
-            Replan::Due { .. } => {
+            Replan::Scheduled { since_ns }
+                if (0..self.request.replan_period_ns).contains(&(inputs.now_ns - since_ns)) =>
+            {
+                Ok((replan, None))
+            }
+            Replan::Scheduled { .. } => {
                 if self.keeps_path(inputs).is_some() {
-                    return Ok((due, None));
+                    return Ok((scheduled, None));
                 }
-                let request = self.ask(inputs.base);
-                let asked = Replan::Asked {
-                    id: request.id,
-                    retry: false,
-                };
-                step.plan = Some(request);
-                Ok((asked, None))
+                Ok((self.request_replan(inputs.base, step, false), None))
             }
             Replan::AwaitingReadings if !read_since_refresh(inputs, step) => {
                 Ok((Replan::AwaitingReadings, None))
             }
             Replan::AwaitingReadings => {
                 self.goals_changed = false;
-                let request = self.ask(inputs.base);
-                let asked = Replan::Asked {
-                    id: request.id,
-                    retry: true,
-                };
-                step.plan = Some(request);
-                Ok((asked, None))
+                Ok((self.request_replan(inputs.base, step, true), None))
             }
             Replan::Asked { id, retry } => {
                 self.drop_passed(inputs.base.in_run);
@@ -1199,7 +1256,7 @@ impl Navigation {
                     return Ok((Replan::Asked { id, retry }, None));
                 };
                 match self.take_plan(done, step) {
-                    Ok(path) => Ok((due, Some(path))),
+                    Ok(path) => Ok((scheduled, Some(path))),
                     Err(PlanTaken::Refused(_)) if self.newest_plan == FOUND_NO_PATH && !retry => {
                         step.refresh_grid = true;
                         self.recoveries += 1;
@@ -2175,7 +2232,7 @@ mod tests {
         let free = grid(|_| false);
         let footprint = base(1.0).padded_footprint;
         let replan_due_ns = STEP_NS + config().replan_period_ns;
-        let plan_at_the_replan = |pose: PlanarPose| {
+        let plan_at = |pose: PlanarPose, now_ns| {
             let mut navigation = navigation();
             let request = step(&mut navigation, 0, &free, None, true)
                 .plan
@@ -2189,7 +2246,7 @@ mod tests {
             navigation
                 .step(NavigationInputs {
                     zones: None,
-                    now_ns: replan_due_ns,
+                    now_ns,
                     base: BasePose::in_odometry(pose),
                     velocity: PlanarTwist::ZERO,
                     grid: &free,
@@ -2201,9 +2258,14 @@ mod tests {
         };
         let near_x = goal().x() - config().near_goal.proximity_threshold_m.get() / 2.0;
         let near = PlanarPose::new(near_x, 0.0, 0.0).unwrap();
-        assert_eq!(plan_at_the_replan(near), None, "the near path is kept");
+        assert_eq!(plan_at(near, replan_due_ns), None, "the near path is kept");
+        assert_eq!(plan_at(PlanarPose::IDENTITY, replan_due_ns - 1), None);
         assert!(
-            plan_at_the_replan(PlanarPose::IDENTITY).is_some(),
+            plan_at(PlanarPose::IDENTITY, 0).is_some(),
+            "a clock rewind starts a new planning period"
+        );
+        assert!(
+            plan_at(PlanarPose::IDENTITY, replan_due_ns).is_some(),
             "a plan from 1.5 m out"
         );
     }

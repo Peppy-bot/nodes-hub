@@ -103,7 +103,8 @@ beyond the bumper.
 
 A forward camera can lose sight of a low obstacle as it approaches. The grid retains
 obstacles below the camera within one voxel of its minimum depth when three adjacent
-columns each see them in at least three of the bottom five rows. If a strip of visible
+columns each see them in at least three of the bottom five rows. A strip cut off by a
+side of the image gets one voxel of margin on that side. If a strip of visible
 floor or low obstacle a voxel across loses depth readings, forward motion stops with
 `blocked`. The base can still detour around a low obstacle that disappears at the
 near limit while the grid retains it and the image still supplies points.
@@ -223,8 +224,22 @@ so a plan still running delays no controller step, or keeps the path it has, and
 from its pose nearest the base, searched within `near_goal_search_distance_m` along the path from
 the pose found at the decision before, or from the first pose of a new path, is shorter than
 `near_goal_distance_m`, and no pose from the path's pose nearest the base over the whole path, the
-last of equally near poses, to the goal is in collision or has a blocked padded outline. The
-feedback's `distance_remaining_m` runs along the path from the first pose of its segment nearest the
+last of equally near poses, to the goal is in collision or has a blocked padded outline.
+
+For a requested goal heading, the planner and the kept path check sample the turn from
+the approach direction. They take that direction from the last path pose at least one
+padded footprint radius from the goal. When the grid covers a blocked turn, the planner
+looks for a clear approach with room to turn earlier. It checks the straights and turns
+against the grid and keeps the original path if it finds no such approach.
+
+Before sending a nonzero follow command, the navigator checks the next path poses within
+one padded footprint diameter of the base. A lethal cell at a pose center stops the command
+and triggers a replan. Within that distance of the goal it also checks for a blocked final
+turn once the single-goal planning period has elapsed. The controller can issue its checked command on the
+step that requests a new approach. It commands zero while the plan is still pending and
+the turn remains blocked.
+
+The feedback's `distance_remaining_m` runs along the path from the first pose of its segment nearest the
 base, searched within `feedback_search_window_m` along the path from the segment found before, as
 Nav2's navigators measure it (navigation_core's `PathProgress`); with no path it is the straight
 distance to the goal, where Nav2's navigators give none. Both searches take a distance of 0 or more,

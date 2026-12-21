@@ -812,13 +812,17 @@ async fn a_navigation_drives_around_a_seen_box_to_a_goal_behind_it_without_conta
     rig.shutdown().await;
 }
 
-/// botshare's footprint, 0.78 m long and 0.58 m wide about the robot frame's
-/// origin, which the 0.01 m padding grows to 0.80 m by 0.60 m.
-const BOTSHARE_FOOTPRINT: [[f64; 2]; 4] =
-    [[0.39, -0.29], [0.39, 0.29], [-0.39, 0.29], [-0.39, -0.29]];
+/// The chassis collision box in base_footprint, including the fixed equipment.
+const BOTSHARE_FOOTPRINT: [[f64; 2]; 4] = [
+    [0.424, -0.291],
+    [0.424, 0.291],
+    [-0.400, 0.291],
+    [-0.400, -0.291],
+];
 
-/// The padded footprint's corners about the robot frame's origin.
-const BOTSHARE_PADDED_CORNERS: [[f64; 2]; 4] = [[0.4, -0.3], [0.4, 0.3], [-0.4, 0.3], [-0.4, -0.3]];
+/// The centered base used for the close post and the approach to the slab edge.
+const CENTERED_FOOTPRINT: [[f64; 2]; 4] =
+    [[0.39, -0.29], [0.39, 0.29], [-0.39, 0.29], [-0.39, -0.29]];
 
 /// botshare's depth camera at its front, 0.144 m up, pitched 10 degrees
 /// down.
@@ -830,10 +834,12 @@ const BOTSHARE_FRONT: Mount = Mount {
     lens: LENS,
 };
 
-/// describe_base's answer for the rig's base with botshare's footprint.
-fn botshare_answer() -> peppygen::consumed_services::base_state::describe_base::ResponseData {
+/// The rig's measured base with the supplied footprint.
+fn measured_rectangle(
+    footprint: [[f64; 2]; 4],
+) -> peppygen::consumed_services::base_state::describe_base::ResponseData {
     let mut answer = measured();
-    answer.footprint.points = BOTSHARE_FOOTPRINT
+    answer.footprint.points = footprint
         .iter()
         .map(|&[x, y]| {
             peppygen::consumed_services::base_state::describe_base::ResponseDataFootprintPointsItem {
@@ -846,10 +852,10 @@ fn botshare_answer() -> peppygen::consumed_services::base_state::describe_base::
 
 /// How far along odom's x the padded footprint of botshare reaches where
 /// `base` stands.
-fn padded_reach_x(base: &MockBase) -> f64 {
+fn padded_reach_x(base: &MockBase, padded: &[[f64; 2]]) -> f64 {
     let Planar { x, yaw, .. } = base.odometry;
     let (sin, cos) = yaw.sin_cos();
-    BOTSHARE_PADDED_CORNERS
+    padded
         .iter()
         .map(|[px, py]| x + cos * px - sin * py)
         .fold(f64::NEG_INFINITY, f64::max)
@@ -857,9 +863,8 @@ fn padded_reach_x(base: &MockBase) -> f64 {
 
 /// The base of `rig`, botshare's, drives to a goal 2.1 m ahead, 0.45 m inside
 /// the edge of the grid centered on the start, and turns there by a quarter
-/// turn to the goal's heading, -pi/2. Its padded footprint's corners lie 0.5 m
-/// from the robot frame's origin, so they leave that square during the turn,
-/// and the navigation completes within its tolerances.
+/// turn to the goal's heading, -pi/2. Its padded front corners sweep beyond
+/// that square during the turn, and navigation completes within tolerance.
 async fn turn_at_a_goal_near_the_grids_first_edge(mut rig: Rig) {
     let quarter_turn = GoalRequestData {
         target: in_odom(2.1, 0.0, -FRAC_PI_2),
@@ -867,8 +872,9 @@ async fn turn_at_a_goal_near_the_grids_first_edge(mut rig: Rig) {
         ..goal(2.1, 0.0)
     };
     let handle = rig.send_when_ready(&quarter_turn).await;
+    let padded = padded_rectangle(BOTSHARE_FOOTPRINT);
     let mut reach = f64::NEG_INFINITY;
-    rig.run_checking(|base| reach = reach.max(padded_reach_x(base)))
+    rig.run_checking(|base| reach = reach.max(padded_reach_x(base, &padded)))
         .await;
     let result = outcome::navigate_to_pose::result_of(&handle).await;
     let data = outcome::navigate_to_pose::completed(&result);
@@ -896,7 +902,7 @@ async fn a_navigation_turning_at_a_goal_near_the_grids_first_edge_completes() {
         params(),
         Scene::open(),
         &[BOTSHARE_FRONT],
-        botshare_answer(),
+        measured_rectangle(BOTSHARE_FOOTPRINT),
     )
     .await;
     turn_at_a_goal_near_the_grids_first_edge(rig).await;
@@ -985,7 +991,7 @@ async fn navigate_around_pit(
     rig.world.base = MockBase::new(limits, ODOMETRY_STARTED_AT_NS);
     let mut answer = base_answer(limits, "measured");
     if matches!(rig_type, PitRig::Botshare) {
-        answer.footprint = botshare_answer().footprint;
+        answer.footprint = measured_rectangle(BOTSHARE_FOOTPRINT).footprint;
     }
     rig.answer_describe_base(answer);
     rig.step().await;
@@ -1032,7 +1038,13 @@ async fn a_goal_beyond_a_seen_step_down_is_reached_around_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn botshare_stays_clear_of_a_step_down_that_overlaps_the_target() {
-    navigate_around_pit(PitRig::Botshare, WIDE_PIT, 2.3, Some(FailureKind::NoPath)).await;
+    navigate_around_pit(
+        PitRig::Botshare,
+        WIDE_PIT,
+        2.3,
+        Some(FailureKind::Unreachable),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1117,7 +1129,7 @@ fn around_a_drop() -> (Scene, [Box3; 2]) {
 /// obstacle range, cross the floor's plane, placed by the level body, in
 /// cells 0.025 m to 0.225 m inside the edge, (2.175, -1.675) and
 /// (2.325, -1.675) among them, 0.25 m and 0.29 m from the goal: within the
-/// padded footprint's inscribed radius, 0.30 m. The cells that hold the edge
+/// padded footprint's inscribed radius, 0.301 m. The cells that hold the edge
 /// itself, 0.025 m inside it, lie 0.45 m or more from the goal, outside it.
 const NEAR_THE_EAST_EDGE: [f64; 2] = [2.175, -1.425];
 
@@ -1127,28 +1139,68 @@ const NEAR_THE_EAST_EDGE: [f64; 2] = [2.175, -1.425];
 // navigation to a goal 0.475 m inside that edge is accepted and completes there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tilted_base_reaches_a_goal_near_a_slabs_far_edge() {
+    reach_slab_edge(BOTSHARE_FOOTPRINT).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_centered_tilted_base_reaches_the_same_slab_edge() {
+    reach_slab_edge(CENTERED_FOOTPRINT).await;
+}
+
+async fn on_slabs(footprint: [[f64; 2]; 4]) -> (Rig, impl Fn(&MockBase)) {
     let (scene, drops) = around_a_drop();
     let mut rig = Rig::booted(params(), scene, &[BOTSHARE_BASE_CAMERA]).await;
     rig.world.body_pitch_up_rad = WALDO_REST_PITCH_UP_RAD;
-    rig.answer_describe_base(botshare_answer());
+    rig.answer_describe_base(measured_rectangle(footprint));
     rig.step().await;
-    let handle = rig.send_when_ready(&to(NEAR_THE_EAST_EDGE)).await;
-    assert!(handle.accepted, "{:?}", handle.refusal);
-    rig.run_checking(|base| {
+    let padded = padded_rectangle(footprint);
+    let check = move |base: &MockBase| {
         for drop in &drops {
             assert!(
-                !outline_touches(BOTSHARE_PADDED_CORNERS, base.truth, drop),
+                !outline_touches(padded, base.truth, drop),
                 "the padded footprint reached the drop: {:?}",
                 base.truth
             );
         }
-    })
-    .await;
+    };
+    (rig, check)
+}
+
+fn assert_slab_arrival(base: &MockBase) {
+    let [x, y] = NEAR_THE_EAST_EDGE;
+    let pose = base.truth;
+    assert!((pose.x - x).hypot(pose.y - y) <= 0.1, "{pose:?}");
+    assert!(pose.yaw.abs() <= 0.2, "{pose:?}");
+}
+
+async fn reach_slab_edge(footprint: [[f64; 2]; 4]) {
+    let (mut rig, clear_of_drops) = on_slabs(footprint).await;
+    let handle = rig.send_when_ready(&to(NEAR_THE_EAST_EDGE)).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_checking(clear_of_drops).await;
     let result = outcome::navigate_to_pose::result_of(&handle).await;
     let data = outcome::navigate_to_pose::completed(&result);
     let [x, y, _] = data.final_pose.position;
     let [goal_x, goal_y] = NEAR_THE_EAST_EDGE;
     assert!((x - goal_x).hypot(y - goal_y) <= 0.1, "{data:?}");
+    assert_slab_arrival(&rig.world.base);
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn through_poses_replans_before_a_newly_visible_drop() {
+    let (mut rig, clear_of_drops) = on_slabs(BOTSHARE_FOOTPRINT).await;
+    let [x, y] = NEAR_THE_EAST_EDGE;
+    let request = through(&[floor_pose(0.0, 0.0, 0.0), floor_pose(x, y, 0.0)]);
+    let handle = rig.send_through_when_ready(&request).await;
+    assert!(handle.accepted, "{:?}", handle.refusal);
+    rig.run_checking(clear_of_drops).await;
+    let result = outcome::navigate_through_poses::result_of(&handle).await;
+    assert_completed_at(
+        outcome::navigate_through_poses::completed(&result),
+        NEAR_THE_EAST_EDGE,
+    );
+    assert_slab_arrival(&rig.world.base);
     rig.shutdown().await;
 }
 
@@ -1675,7 +1727,7 @@ async fn a_lidar_only_grid_rolls_with_the_base_while_a_goal_runs() {
         Scene::open(),
         &[],
         &[BOTSHARE_LIDAR],
-        botshare_answer(),
+        measured_rectangle(BOTSHARE_FOOTPRINT),
     )
     .await;
     turn_at_a_goal_near_the_grids_first_edge(rig).await;
@@ -3071,23 +3123,42 @@ async fn a_back_up_reversing_a_drive_covers_its_distance_from_its_start() {
 // brakes from 0.5 m/s swings the front corner into it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spin_replacing_a_drive_brakes_before_turning_beside_a_post() {
-    let post = Box3::new([0.655, 0.312, 0.0], [0.695, 0.352, 0.5]);
+    brake_beside_post(CENTERED_FOOTPRINT, 0.312).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offset_chassis_brakes_before_turning_beside_a_post() {
+    brake_beside_post(BOTSHARE_FOOTPRINT, 0.312 + CELL_M).await;
+}
+
+async fn brake_beside_post(footprint: [[f64; 2]; 4], side: f64) {
+    let post = Box3::new([0.655, side, 0.0], [0.695, side + 0.04, 0.5]);
+    let padded = padded_rectangle(footprint);
     let mut rig = Rig::start_with_lidars(
         params(),
         Scene::with(&[post]),
         &[],
         &[BOTSHARE_LIDAR],
-        botshare_answer(),
+        measured_rectangle(footprint),
     )
     .await;
     let _drive = rig.send_drive_when_ready(&ahead(1.5, 0.5, None)).await;
-    rig.run_until(|base| base.odometry.x > 0.18).await;
+    rig.run_until(|base| {
+        assert!(
+            !outline_touches(padded, base.truth, &post),
+            "{:?}",
+            base.truth
+        );
+        base.odometry.x > 0.18
+    })
+    .await;
     assert!(rig.world.base.velocity.linear_x() > 0.48);
     let spin = rig.send_spin(&spin_by(FRAC_PI_2, Some(1.8))).await;
     assert!(spin.accepted, "{:?}", spin.refusal);
     rig.run_checking(|base| {
+        assert_eq!(base.truth.yaw, 0.0, "the base turns beside the post");
         assert!(
-            !outline_touches(BOTSHARE_FOOTPRINT, base.truth, &post),
+            !outline_touches(padded, base.truth, &post),
             "{:?}",
             base.truth
         );
