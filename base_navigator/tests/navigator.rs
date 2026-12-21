@@ -567,6 +567,28 @@ async fn losing_the_visible_floor_stops_forward_motion_until_a_fresh_view_and_go
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_the_floor_while_braking_a_drive_allows_a_spin_or_back_up() {
+    for spin in [true, false] {
+        let mut rig = Rig::start(Scene::open()).await;
+        let _drive = rig.send_drive_when_ready(&ahead(1.7, 0.5, None)).await;
+        rig.run_until(|base| base.velocity.linear_x() > 0.48).await;
+        rig.world.scene = Scene::default();
+        if spin {
+            let turn = rig.send_spin(&spin_by(0.2, None)).await;
+            assert!(turn.accepted, "{:?}", turn.refusal);
+            rig.run_until_ended().await;
+            outcome::spin::completed(&outcome::spin::result_of(&turn).await);
+        } else {
+            let reverse = rig.send_back_up(&back(0.1, 0.15, None)).await;
+            assert!(reverse.accepted, "{:?}", reverse.refusal);
+            rig.run_until_ended().await;
+            outcome::back_up::completed(&outcome::back_up::result_of(&reverse).await);
+        }
+        rig.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delayed_empty_frame_cannot_erase_a_newer_obstacle() {
     let mut rig = Rig::start(Scene::open()).await;
     rig.ready().await;

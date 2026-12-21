@@ -1539,8 +1539,7 @@ impl Navigator {
                 log_end(ctx.end(Finish::Failed(lost), route.driven_m(), action_time)).await;
                 GoalStep::Ended
             }
-            _ if (state.velocity.linear_x() > 0.
-                || setpoint.is_some_and(|v| v.linear_x() > 0.))
+            _ if setpoint.is_some_and(|v| v.linear_x() > 0.)
                 && let Err(blocked) = self.shared.forward_view() =>
             {
                 goal.finish(Finish::Failed(blocked)).await;
