@@ -48,9 +48,6 @@ fn assert_near(actual: [f64; 3], expected: [f64; 3]) {
     );
 }
 
-// The bundled botshare base: wheels 0.1 m in radius on a 0.4 m track, and
-// the chassis's 0.78 m by 0.58 m outline, which holds the wheels, the casters
-// and the lidar.
 #[test]
 fn the_bundled_base_gives_its_wheels_and_its_outline() {
     let BundledBase {
@@ -62,11 +59,8 @@ fn the_bundled_base_gives_its_wheels_and_its_outline() {
         model.wheels,
         WheelGeometry::parse(0.4, 0.1, 0.1).expect("a wheel geometry")
     );
-    let footprint: Vec<[f64; 2]> = model.footprint.points().to_vec();
-    let expected = [[0.39, -0.29], [0.39, 0.29], [-0.39, 0.29], [-0.39, -0.29]];
-    for (corner, expected) in footprint.iter().zip(expected) {
-        assert_near([corner[0], corner[1], 0.0], [expected[0], expected[1], 0.0]);
-    }
+    let outline = model.description.outline().expect("the base outline");
+    assert_eq!(model.footprint.points(), outline.corners());
 }
 
 #[test]

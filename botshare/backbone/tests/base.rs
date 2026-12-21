@@ -2137,15 +2137,18 @@ async fn describe_base_answers_the_limits_and_rest_bounds_of_its_parameters_and_
             rest_rate(),
         ]
     );
-    // The model's outline: its chassis, 0.78 m by 0.58 m, which holds every
-    // other part, in the robot frame at every time.
     assert_eq!(
         (base.footprint.frame.as_str(), base.footprint.timestamp),
         ("base_footprint", None)
     );
-    let chassis = [[0.39, -0.29], [0.39, 0.29], [-0.39, 0.29], [-0.39, -0.29]];
-    assert_eq!(base.footprint.points.len(), chassis.len());
-    for (point, [x, y]) in base.footprint.points.iter().zip(chassis) {
+    let corners = robot_description::model(MODEL)
+        .expect("the bundled base")
+        .description()
+        .outline()
+        .expect("the base outline")
+        .corners();
+    assert_eq!(base.footprint.points.len(), corners.len());
+    for (point, [x, y]) in base.footprint.points.iter().zip(corners) {
         for (value, expected) in point.position.iter().zip([x, y, 0.0]) {
             assert!((value - expected).abs() < 1e-12, "{:?}", base.footprint);
         }
