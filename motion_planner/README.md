@@ -79,10 +79,10 @@ every joint moves, on an arm of fewer than six joints is sampled by these option
   constraints decide on each end it offers.
 - A goal of a position and an orientation departs from MoveIt, whose sampler offers converged
   ends alone: a descent weighs the orientation's rows at 0.01, and the goal's constraints
-  decide on each end it offers. Of 100 goals at 1 mm, tilted 0.05 rad and held within 0.1 rad, or
-  held at 0.02 rad, it meets 100, where `position_only_ik` with converged ends meets 94 and
-  45. Of 100 goals turned 0.8 rad about an axis held within 0.1 rad, the frame free about it,
-  it meets 96, and 4 with no axis free.
+  decide on each end it offers. On 100 goals at 1 mm in `motion_planning_core`'s
+  `five_joints` tests, it meets all 100 tilted 0.05 rad and held within 0.1 rad,
+  and all 100 held at 0.02 rad. Of 100 goals turned 0.8 rad about the x axis held
+  within 0.1 rad, it meets all 100 with that axis free and 6 with no axis free.
 - A Cartesian path solves each step as on any chain: it ends where five joints cannot keep
   the precision, a line across the arm's plane holding an orientation among them.
 
@@ -302,9 +302,10 @@ each attached object in `frame`, the link that carries it. In a simulation the n
   sampling volume, and accepts a goal sample only when the other links' constraints hold
   by chance. Goals are sampled as MoveIt's `ConstrainedGoalSampler` samples them: each
   sample sets out from the last goal found, from the start for the first, through
-  motion_planning_core's port of MoveIt's KDL inverse kinematics, and each attempt keeps
-  up to `goal_samples` goals within its time. A sample of both arms samples each arm in
-  turn, in `motion_planning_core`'s order (the section on frames), as MoveIt's
+  motion_planning_core's inverse kinematics. A stalled descent restarts with a new
+  pose and configuration. Its best point must meet the original constraints and pass
+  the clearance check. Each attempt keeps up to `goal_samples` goals within its time.
+  A sample of both arms samples each arm in turn, in `motion_planning_core`'s order (the section on frames), as MoveIt's
   `UnionConstraintSampler` samples a group, each arm's configurations checked with the
   arm sampled first at its sampled joints and the other arm at the last goal's, from the
   start for the first: the whole state from a start that keeps `min_clearance_m`, as
@@ -407,9 +408,9 @@ each attached object in `frame`, the link that carries it. In a simulation the n
   keeps one copy of the self-collision model for each attempt that runs at once, at most
   `ompl_bridge::PLANNING_THREADS` (4), and each check of the robot's own body runs on a
   copy no other check holds.
-- A plan is seeded from the map's stamp, so the same request from the same start on
-  the same map and planning scene gives the same path when no part of the plan ends at
-  its deadline, as a plan that finds its path in its time.
+- Goal sampling draws from the request seed independently of the map stamp. The map
+  still decides clearance. The stamp joins the seed for OMPL's path search and CHOMP,
+  so the same request on the same stamped scene repeats when it finishes in time.
 - A cancel stops the plan at any part of it, and the goal ends cancelled, whatever the
   plan answers after it.
 
@@ -701,9 +702,8 @@ sampling, which departs too, is in "The robot".
   stay 12.9 mm and 18.5 mm apart.
 - Attempts: as MoveIt's, but for the departures `ompl_bridge`'s README lists under
   Attempts.
-- Repeatability: a plan is seeded from the map's stamp, so a request repeats on the same
-  map and planning scene when no part of the plan ends at its deadline; MoveIt's
-  samplers draw from the process's seed generator.
+- Goal sampling repeats its draws across map stamps. OMPL and CHOMP take the stamp
+  into account. MoveIt's samplers draw from the process's seed generator.
 
 | Refusal or failure | When |
 |---|---|
@@ -711,7 +711,7 @@ sampling, which departs too, is in "The robot".
 | `unknown_frame`, `no_chain`, `extrapolation`, `broken_tree` | The robot's tree cannot place a constraint or a waypoint at its timestamp, or an object of the planning scene in the robot frame; the message names the cause, after the objects by their ids for objects of the planning scene. |
 | `precondition_failed` | The camera is linked and the map has taken in no depth frame since the node started or the map was cleared, the message naming what the map waits on; or no joint positions have been measured; or a plan's start lies outside a joint limit by more than `start_tolerance_rad`, the message naming the joint. |
 | `start_in_collision` | A plan's start touches the map, an object of the planning scene or the robot's own body, or stands nearer than `min_clearance_m` to the map or an object no arm holds; the message names the pair, how far apart it stands, and what to do. |
-| `unreachable` | No configuration meets the goal before the goal sampling ends (once the samples since the last goal found reach 1000 less the goals found so far, as MoveIt's `max_goal_sampling_attempts` bounds the samples its sampling function makes before it returns a goal, counting from the goals OMPL has taken) or within the time allowed, the message naming in a plan of both arms the first arm that met its goal in no sample; or every configuration, or state of both arms, that the goal sampling tried comes nearer than the plan's clearance, which the message names with the pair that the one falling short least falls short against: two links, a link or a carried object and the map or an object, a carried object and a link, or two objects the two arms carry. The message says so when the deadline ended the sampling, and that more time may find a goal. |
+| `unreachable` | No configuration meets the goal before sampling ends or within the time allowed. A pose search ends after 48 empty samples per attempt. A candidate for the last arm or a rejection on any arm restores MoveIt's usual 1000 limit less the goals found so far. For a plan of both arms, the message names the first arm that met its goal in no sample. If every candidate came nearer than the plan's clearance, the message gives the count and the nearest pair for the candidate that fell short least. The message says so when the deadline ended the sampling, and that more time may find a goal. |
 | `no_path` | The planner finds no path within the time and the iterations allowed, or the start rule leaves no motion from the start; a planned waypoint falls short of the plan's clearance, or a corner's rounding does however near it the added waypoints lie; the planned path fails its check, simplified and as planned; the time allowed ends before the plan answers; or a start or a goal breaks a path orientation, or no configuration that meets the goal keeps them. The message names the plan's clearance where it falls short, and the link where a path orientation breaks. |
 | `timeout` | A check has a walk of a run or an arc left at 10 s. |
 | `attempt_failed` | The planner fails on its own: OMPL reports an error, or the plan's task ends without an answer. |

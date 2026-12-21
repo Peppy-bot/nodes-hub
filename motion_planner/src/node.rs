@@ -90,8 +90,8 @@ const CHECK_TIME: Duration = Duration::from_secs(10);
 const HISTORY_SPAN: Duration = Duration::from_secs(2);
 /// The pause before asking the camera again for its description.
 const RETRY: Duration = Duration::from_secs(1);
-/// The seed of every plan, joined by the map's stamp: the same request from the same
-/// start on the same map gives the same path when no part of the plan ends at its
+/// The seed of every goal search. The map's stamp joins it for OMPL and CHOMP.
+/// The same request on the same stamped map repeats when no part ends at its
 /// deadline. An `rrt_star` plan plans until its deadline, so its path depends on how far
 /// it got by then.
 const PLAN_SEED: u32 = 1;

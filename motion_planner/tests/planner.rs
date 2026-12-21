@@ -769,11 +769,8 @@ async fn a_start_or_a_goal_that_breaks_a_path_orientation_fails_with_no_path()
 /// A grasp point 5 m before the robot, out of either arm's reach.
 const OUT_OF_REACH: [f64; 3] = [5.0, 0.0, 1.0];
 
-// A cancel of a plan that nothing else ends before it arrives ends the goal cancelled, its
-// empty result in the robot frame: the plan's goal sampling searches for a grasp point out of
-// reach, which no search meets, until its 1000 samples or its deadline, the longest a plan may
-// take. The stop the cancel sets ends the plan itself
-// (`node::tests::a_set_stop_ends_the_plan_stopped`).
+// Cancel while the sampler searches for a grasp point out of reach. The stop the
+// cancel sets ends the plan itself (`node::tests::a_set_stop_ends_the_plan_stopped`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_ends_the_goal_cancelled() -> peppygen::Result<()> {
     let (harness, _mocks) =
