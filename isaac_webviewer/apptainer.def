@@ -1,5 +1,5 @@
 Bootstrap: docker
-From: peppybot/openarm-isaac-webviewer:2
+From: ghcr.io/peppy-bot/openarm-isaac-webviewer:2
 
 %labels
     Name isaac-webviewer

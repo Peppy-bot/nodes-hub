@@ -6,7 +6,9 @@ sessions persist on the host by contract rather than by runtime accident.
 With `s3_uri` set, the same root doubles as the staging area: the dataset is
 mirrored to the bucket after every saved episode plus once at shutdown, and
 the root keeps the local copy. Credentials and a custom endpoint (R2) come
-from the standard AWS environment variables, never from launch parameters.
+from the standard AWS variables of the node's environment, never from
+launch parameters: a launcher names them as launch variables of the
+recorder's instance.
 """
 
 from __future__ import annotations
@@ -100,16 +102,39 @@ def _boto_credentials():
     return boto3.session.Session().get_credentials()
 
 
-def probe_credentials(target: StorageTarget, lookup=_boto_credentials) -> None:
-    """Fail an s3 mirror at startup, not at the first upload mid-session.
-    The lookup is injectable so tests exercise the refusal without depending
-    on botocore's full provider chain (env vars, files, IMDS)."""
+ACCESS_KEY_VARIABLE = "AWS_ACCESS_KEY_ID"
+SECRET_KEY_VARIABLE = "AWS_SECRET_ACCESS_KEY"
+
+
+def probe_credentials(
+    target: StorageTarget,
+    lookup=_boto_credentials,
+    env: Mapping[str, str] = os.environ,
+) -> None:
+    """Fail an s3 mirror at startup, not at the first upload mid-session:
+    one variable of the key pair without the other, then no credentials at
+    all. A node with no mirror reads neither. The lookup is injectable so
+    tests exercise the refusal without depending on botocore's full provider
+    chain (env vars, files, IMDS)."""
     if target.s3 is None:
         return
+    has_access_key = bool(env.get(ACCESS_KEY_VARIABLE))
+    has_secret_key = bool(env.get(SECRET_KEY_VARIABLE))
+    if has_access_key != has_secret_key:
+        held, missing = (
+            (ACCESS_KEY_VARIABLE, SECRET_KEY_VARIABLE)
+            if has_access_key
+            else (SECRET_KEY_VARIABLE, ACCESS_KEY_VARIABLE)
+        )
+        raise RuntimeError(
+            f"s3_uri is set, and {held} is set and {missing} is not: "
+            f"set both in the node's environment, or neither"
+        )
     if lookup() is None:
         raise RuntimeError(
-            "s3_uri needs credentials in the environment "
-            "(AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)"
+            f"s3_uri is set and the node has no credentials: set "
+            f"{ACCESS_KEY_VARIABLE} and {SECRET_KEY_VARIABLE} in the node's "
+            f"environment, or leave s3_uri empty to record with no mirror"
         )
 
 

@@ -48,6 +48,11 @@ impl AllowedContracts {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Each allowed contract as `name:tag`, in sorted order.
+    pub fn list(&self) -> Vec<String> {
+        self.0.iter().map(NameTag::to_string).collect()
+    }
 }
 
 impl fmt::Display for AllowedContracts {
@@ -117,6 +122,10 @@ mod tests {
         assert_eq!(
             AllowedContracts::parse(&allowed.to_string()).unwrap(),
             allowed
+        );
+        assert_eq!(
+            allowed.list(),
+            ["item_perception:v1", "limb_motion:v1", "postures:v1"]
         );
         assert!(allowed.allows_name_tag("postures", "v1"));
         assert!(!allowed.allows_name_tag("postures", "v2"));

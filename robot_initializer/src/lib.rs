@@ -26,6 +26,7 @@ use std::time::Duration;
 use peppygen::{NodeRunner, Parameters, Result};
 use robot_description::Model;
 
+mod capabilities;
 mod description;
 mod guide;
 mod identity;
@@ -70,6 +71,7 @@ pub async fn setup_with_clock<C: StandClock>(
     let identity = Identity::of(&runner, model.id());
     identity::serve(identity.clone(), runner.clone());
     description::serve(model, runner.clone());
+    capabilities::serve(model.capabilities(), runner.clone());
     guide::serve(Guide::of(&description), runner.clone());
     sensors::serve(SensorMounts::of(&description), runner.clone());
     static_transforms::publish(&description, &runner).await?;

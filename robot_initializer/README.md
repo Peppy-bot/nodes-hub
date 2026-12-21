@@ -120,6 +120,13 @@ The robot's backbone compares the digest with the one of the description it
 was built with, and does not start on another. The answer is fixed when the
 node starts.
 
+## The robot's capabilities
+
+The node exposes `get_capabilities` of the `robot_capabilities` contract:
+locomotion, arms, and sensors computed from the model's bundled
+`<id>.capabilities.json5` and its URDF/SRDF description. The answer is fixed
+when the node starts and served whether or not the robot is ready.
+
 ## The robot's guide
 
 The node exposes `get_guide` of the `robot_guide` contract: the `park` state

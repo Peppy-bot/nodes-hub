@@ -2310,12 +2310,64 @@ _WHOLE_GOALS = [
         "move_object(object_id=obj_1, frame=world, position=[1.0, 0.0, 0.0])",
     ),
     ("remove_object", "/api/objects/remove", {"object_id": "obj_1"}, "remove_object(object_id=obj_1)"),
-    (
-        "apply_force", "/api/objects/force", {"object_id": "obj_1", "force": [0, 0, 20]},
-        "apply_force(object_id=obj_1, frame=world, force=[0.0, 0.0, 20.0], duration_s=0.5)",
-    ),
     ("move_robot", "/api/robot/move", _MOVE_ROBOT, _MOVE_ROBOT_SUMMARY),
 ]
+
+
+@pytest.mark.parametrize("failure", [None, TimeoutError("no answer"), ConnectionError("unreachable")])
+def test_a_page_that_closes_cancels_its_push_while_the_viewer_makes_progress(commander, failure):
+    app, transports, returned = _page_that_closes(commander)
+    action = _running(commander.actions.apply_force)
+    path = "/api/objects/force"
+
+    async def scenario(client):
+        answer = asyncio.create_task(_post(client, path, {"object_id": "obj_1", "force": [0, 0, 20]}))
+        goal = await action.fired()
+        await goal.settled()
+        goal.report_message(SimpleNamespace(holding_for_viewer=True))
+        await goal.settled()
+        assert not goal.cancels
+        if failure:
+            goal.cancel_replies.append(failure)
+        transports[0].close()
+        goal.report_message(SimpleNamespace(holding_for_viewer=True))
+        commander.clock.advance(commander.module.PAGE_CHECK_S)
+        await commander.clock.until(lambda: goal.cancels)
+        if failure:
+            await goal.settled()
+            goal.report_message(SimpleNamespace(holding_for_viewer=True))
+            commander.clock.advance(commander.module.CANCEL_RETRY_S)
+            await commander.clock.until(lambda: len(goal.cancels) == 2)
+        goal.end(_cancelled(_BY_ITS_CALLER))
+        await commander.clock.until(lambda: path in returned)
+        await asyncio.gather(answer, return_exceptions=True)
+        return goal
+
+    goal = _call(commander, scenario, app)
+    assert goal.cancels == ([10.0, 10.0] if failure else [10.0])
+    assert returned == [path]
+
+
+def test_force_waits_for_viewer_progress_and_cancels_on_silence(commander):
+    action = _running(commander.actions.apply_force)
+
+    async def scenario(client):
+        answer = asyncio.create_task(_post(client, "/api/objects/force", {"object_id": "obj_1", "force": [0, 0, 20]}))
+        goal = await action.fired()
+        for _ in range(3):
+            await goal.settled()
+            commander.clock.advance(40)
+            goal.report_message(SimpleNamespace(holding_for_viewer=True))
+        await goal.settled()
+        assert not goal.cancels
+        commander.clock.advance(commander.module.PROGRESS_TIMEOUT_S)
+        await commander.clock.until(lambda: goal.cancels)
+        goal.end(_cancelled("cancelled"))
+        return await answer, goal
+
+    answer, goal = _call(commander, scenario)
+    assert answer[0] == 400
+    assert goal.cancels == [10.0]
 
 
 async def _whole_goal_bound_passes(commander, goal):
