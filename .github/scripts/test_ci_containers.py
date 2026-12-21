@@ -17,10 +17,10 @@ from ci_containers import ImageReference, RegistryError
 
 DIGEST = "sha256:" + "a" * 64
 OTHER_DIGEST = "sha256:" + "b" * 64
-TOKEN_REALM = "https://auth.example.com/token"
+TOKEN_REALM = "https://ghcr.io/token"
 CHALLENGE = (
-    f'Bearer realm="{TOKEN_REALM}",service="registry.example.com",'
-    'scope="repository:peppybot/python-uv-base:pull"'
+    f'Bearer realm="{TOKEN_REALM}",service="ghcr.io",'
+    'scope="repository:peppy-bot/python-uv-base:pull"'
 )
 
 
@@ -80,19 +80,22 @@ def registry(fake):
 
 
 class ParseImageReference(unittest.TestCase):
-    def test_a_docker_hub_reference_is_located_in_the_registry_api(self):
+    def test_an_image_reference_is_located_in_the_registry_api(self):
         cases = {
-            "peppybot/python-uv-base:latest": (
-                "peppybot/python-uv-base", "registry-1.docker.io", "peppybot/python-uv-base", "latest", None,
+            "ghcr.io/peppy-bot/python-uv-base:latest": (
+                "ghcr.io/peppy-bot/python-uv-base", "ghcr.io", "peppy-bot/python-uv-base", "latest", None,
             ),
             # No tag names `latest`.
+            "ghcr.io/peppy-bot/rust-cargo-base": (
+                "ghcr.io/peppy-bot/rust-cargo-base", "ghcr.io", "peppy-bot/rust-cargo-base", "latest", None,
+            ),
             "peppybot/rust-cargo-base": (
                 "peppybot/rust-cargo-base", "registry-1.docker.io", "peppybot/rust-cargo-base", "latest", None,
             ),
             # An official image lives under `library/`.
             "ubuntu:24.04": ("ubuntu", "registry-1.docker.io", "library/ubuntu", "24.04", None),
-            "docker.io/peppybot/sim-mujoco:3.17.0-1": (
-                "docker.io/peppybot/sim-mujoco", "registry-1.docker.io", "peppybot/sim-mujoco", "3.17.0-1", None,
+            "ghcr.io/peppy-bot/sim-mujoco:3.17.0-1": (
+                "ghcr.io/peppy-bot/sim-mujoco", "ghcr.io", "peppy-bot/sim-mujoco", "3.17.0-1", None,
             ),
             "index.docker.io/ubuntu": ("index.docker.io/ubuntu", "registry-1.docker.io", "library/ubuntu", "latest", None),
         }
@@ -117,19 +120,19 @@ class ParseImageReference(unittest.TestCase):
                 self.assertEqual((reference.api_host, reference.repository, reference.tag), expected)
 
     def test_a_reference_keeps_the_digest_it_names(self):
-        reference = ImageReference.parse(f"peppybot/python-uv-base:latest@{DIGEST}")
+        reference = ImageReference.parse(f"ghcr.io/peppy-bot/python-uv-base:latest@{DIGEST}")
 
         self.assertEqual(reference.digest, DIGEST)
-        self.assertEqual(reference.name, "peppybot/python-uv-base")
+        self.assertEqual(reference.name, "ghcr.io/peppy-bot/python-uv-base")
 
     def test_a_pinned_reference_names_the_digest_and_no_tag(self):
-        reference = ImageReference.parse("docker.io/peppybot/python-uv-base:latest")
+        reference = ImageReference.parse("ghcr.io/peppy-bot/python-uv-base:latest")
 
-        self.assertEqual(reference.pinned(DIGEST), f"docker.io/peppybot/python-uv-base@{DIGEST}")
+        self.assertEqual(reference.pinned(DIGEST), f"ghcr.io/peppy-bot/python-uv-base@{DIGEST}")
 
     def test_text_in_another_form_is_refused(self):
-        for text in ["", ":latest", "peppybot/base:", "peppybot/base@sha256:abc", "peppybot/base@md5:" + "a" * 32,
-                     "peppybot/base latest"]:
+        for text in ["", ":latest", "ghcr.io/peppy-bot/base:", "ghcr.io/peppy-bot/base@sha256:abc", "ghcr.io/peppy-bot/base@md5:" + "a" * 32,
+                     "ghcr.io/peppy-bot/base latest"]:
             with self.subTest(text=text), self.assertRaises(ValueError):
                 ImageReference.parse(text)
 
@@ -137,10 +140,10 @@ class ParseImageReference(unittest.TestCase):
 class RegistryDigest(unittest.TestCase):
     def test_the_digest_is_asked_with_a_head_request_and_an_anonymous_token(self):
         with registry(FakeRegistry()) as fake:
-            digest = ci_containers.registry_digest(ImageReference.parse("peppybot/python-uv-base:latest"))
+            digest = ci_containers.registry_digest(ImageReference.parse("ghcr.io/peppy-bot/python-uv-base:latest"))
 
         self.assertEqual(digest, DIGEST)
-        manifest_url = "https://registry-1.docker.io/v2/peppybot/python-uv-base/manifests/latest"
+        manifest_url = "https://ghcr.io/v2/peppy-bot/python-uv-base/manifests/latest"
         (first_method, first_url, first_headers), (token_method, token_url, _), (second_method, second_url, second_headers) = fake.requests
         self.assertEqual((first_method, first_url), ("HEAD", manifest_url))
         self.assertNotIn("authorization", first_headers)
@@ -148,7 +151,7 @@ class RegistryDigest(unittest.TestCase):
         self.assertEqual(token_method, "GET")
         self.assertEqual(
             token_url,
-            f"{TOKEN_REALM}?service=registry.example.com&scope=repository%3Apeppybot%2Fpython-uv-base%3Apull",
+            f"{TOKEN_REALM}?service=ghcr.io&scope=repository%3Apeppy-bot%2Fpython-uv-base%3Apull",
         )
         self.assertEqual((second_method, second_url), ("HEAD", manifest_url))
         self.assertEqual(second_headers["authorization"], "Bearer t0k")
@@ -170,7 +173,7 @@ class RegistryDigest(unittest.TestCase):
         for digest in [None, "", "sha256:abc", "md5:" + "a" * 32]:
             with self.subTest(digest=digest), registry(FakeRegistry(digest=digest)):
                 with self.assertRaises(RegistryError):
-                    ci_containers.registry_digest(ImageReference.parse("peppybot/python-uv-base"))
+                    ci_containers.registry_digest(ImageReference.parse("ghcr.io/peppy-bot/python-uv-base"))
 
     def test_an_error_other_than_a_challenge_is_raised(self):
         def not_found(request, timeout):
@@ -178,7 +181,7 @@ class RegistryDigest(unittest.TestCase):
 
         with mock.patch.object(ci_containers.urllib.request, "urlopen", not_found):
             with self.assertRaises(urllib.error.HTTPError):
-                ci_containers.registry_digest(ImageReference.parse("peppybot/python-uv-base:nope"))
+                ci_containers.registry_digest(ImageReference.parse("ghcr.io/peppy-bot/python-uv-base:nope"))
 
 
 class AnonymousToken(unittest.TestCase):
@@ -205,15 +208,22 @@ class PinnedBaseImage(unittest.TestCase):
     def test_a_tag_is_pinned_to_the_digest_the_registry_gives_it(self):
         with registry(FakeRegistry()):
             self.assertEqual(
-                ci_containers.pinned_base_image("peppybot/python-uv-base:latest"),
-                f"peppybot/python-uv-base@{DIGEST}",
+                ci_containers.pinned_base_image("ghcr.io/peppy-bot/python-uv-base:latest"),
+                f"ghcr.io/peppy-bot/python-uv-base@{DIGEST}",
             )
 
     def test_a_reference_with_a_digest_is_kept_without_a_request(self):
-        pinned = f"peppybot/python-uv-base@{DIGEST}"
+        pinned = f"ghcr.io/peppy-bot/python-uv-base@{DIGEST}"
         with registry(FakeRegistry()) as fake:
             self.assertEqual(ci_containers.pinned_base_image(pinned), pinned)
         self.assertEqual(fake.requests, [])
+
+    def test_a_ghcr_failure_cannot_use_a_cached_tag_or_another_registry(self):
+        with mock.patch.object(ci_containers.urllib.request, "urlopen", side_effect=TimeoutError("timed out")) as request:
+            with self.assertRaisesRegex(RegistryError, "timed out"):
+                ci_containers.pinned_base_image("ghcr.io/peppy-bot/rust-cargo-base:latest")
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[0].host, "ghcr.io")
 
     def test_a_registry_that_cannot_be_read_keeps_the_tag_with_a_warning(self):
         failures = [
@@ -228,21 +238,21 @@ class PinnedBaseImage(unittest.TestCase):
             with self.subTest(failure=failure), mock.patch.object(ci_containers.urllib.request, "urlopen", fail):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):
-                    base = ci_containers.pinned_base_image("peppybot/python-uv-base:latest")
+                    base = ci_containers.pinned_base_image("custom/python-base:latest")
 
-                self.assertEqual(base, "peppybot/python-uv-base:latest")
+                self.assertEqual(base, "custom/python-base:latest")
                 self.assertTrue(stderr.getvalue().startswith(
-                    "::warning::cannot read the digest of peppybot/python-uv-base:latest"
+                    "::warning::cannot read the digest of custom/python-base:latest"
                 ))
 
     def test_a_from_line_in_another_form_is_an_error(self):
         with registry(FakeRegistry()), self.assertRaises(ValueError):
-            ci_containers.pinned_base_image("peppybot/base:")
+            ci_containers.pinned_base_image("ghcr.io/peppy-bot/base:")
 
 
 DEF_FILE = """\
 Bootstrap: docker
-From: peppybot/rust-cargo-base:latest
+From: ghcr.io/peppy-bot/rust-cargo-base:latest
 
 %files
     . /opt/camera
@@ -271,7 +281,7 @@ class TestImageDefinition(unittest.TestCase):
         self.assertEqual(
             definition,
             "Bootstrap: docker\n"
-            "From: <peppybot/rust-cargo-base:latest>\n\n"
+            "From: <ghcr.io/peppy-bot/rust-cargo-base:latest>\n\n"
             "%post\n"
             "    set -eux\n"
             "    apt-get update\n"
@@ -281,10 +291,10 @@ class TestImageDefinition(unittest.TestCase):
 
     def test_a_project_without_a_definition_gets_the_fallback_base(self):
         definition = ci_containers.test_image_definition(
-            self.project, "peppybot/python-uv-base:latest", lambda base: f"<{base}>"
+            self.project, "ghcr.io/peppy-bot/python-uv-base:latest", lambda base: f"<{base}>"
         )
 
-        self.assertEqual(definition, "Bootstrap: docker\nFrom: <peppybot/python-uv-base:latest>\n")
+        self.assertEqual(definition, "Bootstrap: docker\nFrom: <ghcr.io/peppy-bot/python-uv-base:latest>\n")
 
 
 class DeriveTestImage(unittest.TestCase):
@@ -327,7 +337,7 @@ class DeriveTestImage(unittest.TestCase):
 
         self.assertEqual(first, second)
         self.assertEqual(len(self.builds), 1)
-        self.assertIn(f"From: peppybot/rust-cargo-base@{DIGEST}\n", self.builds[0])
+        self.assertIn(f"From: ghcr.io/peppy-bot/rust-cargo-base@{DIGEST}\n", self.builds[0])
 
     def test_a_moved_tag_builds_the_image_again(self):
         first = self.derive(DIGEST)
@@ -335,7 +345,7 @@ class DeriveTestImage(unittest.TestCase):
 
         self.assertNotEqual(first, second)
         self.assertEqual(len(self.builds), 2)
-        self.assertIn(f"From: peppybot/rust-cargo-base@{OTHER_DIGEST}\n", self.builds[1])
+        self.assertIn(f"From: ghcr.io/peppy-bot/rust-cargo-base@{OTHER_DIGEST}\n", self.builds[1])
         self.assertTrue(first.is_file() and second.is_file())
 
 

@@ -119,9 +119,10 @@
       // system directory (peppy refuses those as mount sources).
       storage_root: "string",
       // Optional s3://bucket[/prefix] mirror (R2 included; endpoint +
-      // credentials come from the standard AWS env vars, never from launch
-      // parameters). Uploads stream in the background; storage_root keeps
-      // the local copy. Empty disables mirroring.
+      // credentials come from the standard AWS variables of the node's
+      // environment, which a launcher names as launch variables, never from
+      // launch parameters). Uploads stream in the background; storage_root
+      // keeps the local copy. Empty disables mirroring.
       s3_uri: { $type: "string", $default: "" },
       // Encoder threads the dataset library uses per session. More keeps
       // high camera counts inside the fps grid; fewer leaves CPU for the

@@ -321,37 +321,6 @@ jobs:
       - name: Name the caches this run reuses
         run: python3 .github/scripts/configure-build-cache.py
 
-      # Every node image bootstraps from a public `peppybot/*` base on Docker
-      # Hub, and an anonymous pull is charged against a quota tied to the
-      # address it comes from, which a run that has to build images the cache
-      # does not hold yet can exhaust partway through. Docker Hub reports the
-      # overage by refusing a token with `unauthorized: incorrect username or
-      # password`, which reads like a credential fault but is a quota.
-      # Authenticating raises the ceiling and charges it to the account
-      # instead of the address.
-      #
-      # Apptainer reads these two variables for every `docker://` bootstrap,
-      # the pulls the daemon makes on its own included. They are exported only
-      # when both secrets carry a value: a pull request from a fork is given
-      # no secrets, and an empty username would have apptainer send empty
-      # credentials and be refused outright, which is worse than the anonymous
-      # pull it would otherwise have made.
-      - name: Authenticate the base image pulls against Docker Hub
-        env:
-          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
-          DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -n "${DOCKER_USERNAME:-}" ] && [ -n "${DOCKER_TOKEN:-}" ]; then
-            {
-              echo "APPTAINER_DOCKER_USERNAME=$DOCKER_USERNAME"
-              echo "APPTAINER_DOCKER_PASSWORD=$DOCKER_TOKEN"
-            } >> "$GITHUB_ENV"
-            echo "Base image pulls authenticate as $DOCKER_USERNAME."
-          else
-            echo "No Docker Hub credentials in scope; pulls stay anonymous and count against this runner's address."
-          fi
-
       # The job `scope` ran the tests of discovery and planned the shards
       # on the same commit. This one writes the lists of this shard that
       # the steps below read.

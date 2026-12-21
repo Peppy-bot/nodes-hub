@@ -142,9 +142,8 @@ def pinned_base_image(base: str) -> str:
 
     A test image is cached under the hash of its definition, so a definition
     that names a tag keeps its image when the tag moves to another image.
-    Pinned, the definition changes with the image. When the registry cannot be
-    read, *base* stays as it is, with a warning, and the image cached for it
-    is used.
+    Pinned, the definition changes with the image. When the digest lookup
+    fails, only custom bases can reuse a tag.
     """
     reference = ImageReference.parse(base)
     if reference.digest:
@@ -152,6 +151,8 @@ def pinned_base_image(base: str) -> str:
     try:
         return reference.pinned(registry_digest(reference))
     except (OSError, ValueError, RegistryError) as error:
+        if reference.api_host == "ghcr.io" and reference.repository.startswith("peppy-bot/"):
+            raise RegistryError(f"cannot read the digest of {base}: {error}") from error
         print(f"::warning::cannot read the digest of {base}, so the test image is cached under its tag: {error}", file=sys.stderr, flush=True)
         return base
 

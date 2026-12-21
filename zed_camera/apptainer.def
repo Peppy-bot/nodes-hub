@@ -1,5 +1,5 @@
 Bootstrap: docker
-From: peppybot/rust-cargo-base
+From: ghcr.io/peppy-bot/rust-cargo-base
 
 %files
     . /opt/zed_camera

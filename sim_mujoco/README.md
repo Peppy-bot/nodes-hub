@@ -64,7 +64,7 @@ To add a model: ship its description in `robot_description`, and its camera rend
 
 With `cameras_enabled`, the engine renders the cameras of every standing robot's own model, each on the pair of the relay named after it, and a model with no camera renders none. A camera hangs from the body its parent link is in the model's MJCF, at its optical frame, unless the MJCF defines a camera under its name: that camera is then the one rendered, where the file puts it, at the field of view of its render, and one that projects through a `sensorsize` of its own is refused. The botshare base's MJCF, written from its description, carries `base_camera` so, on the body that holds every link fixed joints join to its root, and `tests/test_release_models.py` holds it where the description puts the optical frame. Rendering is selected at launch: a launcher's rendered camera rig sets the parameter.
 
-The cameras render through EGL, on the first device MuJoCo can open. Where the NVIDIA driver names the CUDA device behind each EGL device, MuJoCo tries those devices first: in the order of `CUDA_VISIBLE_DEVICES` when the node's environment holds it, and in the order of their CUDA ids otherwise. `MUJOCO_EGL_DEVICE_ID` selects one device and no other is tried: its place in `CUDA_VISIBLE_DEVICES` or its CUDA id, and where the driver names no CUDA device, its place in EGL's own order. Both variables reach the node from the environment of the `peppy` command that launches it, when the node runs on the machine of that command.
+The cameras render through EGL, on the first device MuJoCo can open. Where the NVIDIA driver names the CUDA device behind each EGL device, MuJoCo tries those devices first: in the order of `CUDA_VISIBLE_DEVICES` when the node's environment holds it, and in the order of their CUDA ids otherwise. `MUJOCO_EGL_DEVICE_ID` selects one device and no other is tried: its place in `CUDA_VISIBLE_DEVICES` or its CUDA id, and where the driver names no CUDA device, its place in EGL's own order. Both variables reach the node from the `env_vars` of its instance in the launcher: a launch gives the node no variable of the shell that launches, and only the proxy variables of the daemon's environment. `peppy node run` gives the node the environment of the shell that runs it.
 
 ## Lidars
 
@@ -74,9 +74,9 @@ A lidar's frame stands at its pose in its parent link, as the description places
 
 ## Base image
 
-The node builds on `peppybot/sim-mujoco`, which `sim_base_images/build_base_images.sh` produces for `linux/amd64` and `linux/arm64` with MuJoCo, `sim_robot_core`, `robot_description_py`, `control_core_py` and the pinned release of Waldo's catalogue baked in, read from the public store with no token. The script stamps the tag into `apptainer.def`.
+The node builds on `ghcr.io/peppy-bot/sim-mujoco`, which `sim_base_images/build_base_images.sh` produces for `linux/amd64` and `linux/arm64` with MuJoCo, `sim_robot_core`, `robot_description_py`, `control_core_py` and the pinned release of Waldo's catalogue baked in, read from the public store with no token. The script stamps the tag into `apptainer.def`.
 
-`sim_base_images/requirements.mujoco.txt` pins the MuJoCo the image installs, and the script reads the version in the tag out of that file. To move the node to another MuJoCo, change the pin there and in `tests/pyproject.toml`, write the lock of the suites again and run the script. `tests/test_base_image.py` holds the tag, `apptainer.def` and the pins of the suites to that file.
+`sim_base_images/requirements.mujoco.txt` pins the MuJoCo the image installs, and the script reads the version in the tag out of that file. To move the node to another MuJoCo, change the pin there and in `tests/pyproject.toml`, regenerate the test lockfile and commit the inputs. The publisher uses the committed `sim_base_images` tree and refuses pending changes in that directory. Run the script and commit the stamped definition in the same pull request. `tests/test_base_image.py` holds the tag, `apptainer.def` and the pins of the suites to that file.
 
 ## Tests
 

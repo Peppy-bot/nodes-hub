@@ -1,5 +1,5 @@
 Bootstrap: docker
-From: peppybot/rust-cargo-base:latest
+From: ghcr.io/peppy-bot/rust-cargo-base:latest
 
 %labels
     Name uvc_camera_rust_mock

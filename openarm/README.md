@@ -171,6 +171,8 @@ The Isaac stack streams to a plain browser over WebRTC and adds two browser tool
 
 ## Configure Isaac WebRTC
 
+Isaac finds the address it advertises to the browser on its own. Fix the address only when a browser on another machine cannot reach the one Isaac picks.
+
 Find the LAN IP address of the machine running Isaac Sim:
 
 ```bash
@@ -183,33 +185,33 @@ For example:
 192.168.1.120
 ```
 
-Configure the address Isaac should advertise to the browser (do this before launching the stack, then restart peppy so the daemon environment picks it up):
+The simulator reads the address and its two ports from the environment of its own instance: `PEPPY_ISAAC_PUBLIC_IP`, `PEPPY_ISAAC_SIGNAL_PORT` (49100 when unset) and `PEPPY_ISAAC_STREAM_PORT` (47998 when unset). A launch gives an instance the `env_vars` its launcher writes for it, no variable of the shell that launches, and only the proxy variables of the daemon's environment, so the address goes in a launcher file. In a checkout of `launchers-hub` on the machine that launches, add the variables to the simulator's instance in `simulation/fragments/isaac_sim.json5`:
 
-```bash
-systemctl --user set-environment \
-  APPTAINERENV_PEPPY_ISAAC_PUBLIC_IP=192.168.1.120 \
-  APPTAINERENV_PEPPY_ISAAC_SIGNAL_PORT=49100 \
-  APPTAINERENV_PEPPY_ISAAC_STREAM_PORT=47998
-
-systemctl --user restart peppy.service
+```json5
+instances: [{
+  instance_id: "simulation_inst",
+  env_vars: {
+    PEPPY_ISAAC_PUBLIC_IP: "192.168.1.120",
+    PEPPY_ISAAC_SIGNAL_PORT: "49100",
+    PEPPY_ISAAC_STREAM_PORT: "47998",
+  },
+  arguments: { cameras_enabled: false, state_rate_hz: 60, robot_pair_grace_ms: 10000 },
+}],
 ```
 
-Replace `192.168.1.120` with the actual IP of the Isaac machine. Verify:
+Replace `192.168.1.120` with the actual IP of the Isaac machine, then launch the file of that checkout by its path:
 
 ```bash
-systemctl --user show-environment \
-| grep APPTAINERENV_PEPPY_ISAAC
+peppy stack launch /path/to/launchers-hub/openarm_simulation.json5 --with isaac_sim
 ```
 
-Expected:
+Verify in the simulator's log, which names what it advertises:
 
 ```text
-APPTAINERENV_PEPPY_ISAAC_PUBLIC_IP=192.168.1.120
-APPTAINERENV_PEPPY_ISAAC_SIGNAL_PORT=49100
-APPTAINERENV_PEPPY_ISAAC_STREAM_PORT=47998
+WebRTC streaming configuration: publicIp=192.168.1.120 signalPort=49100 streamPort=47998
 ```
 
-Do not hard-code the IP address in the repository. The address may change when using DHCP or Wi-Fi.
+Do not commit the IP address to the repository. The address may change when using DHCP or Wi-Fi.
 
 ## Open the Isaac browser viewer
 

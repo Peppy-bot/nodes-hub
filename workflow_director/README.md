@@ -34,7 +34,8 @@ the director keeps the last listing, leases and contracts and reads the
 model and links again on reconnect. If the initializer is still starting,
 the director asks again after one second. A run asks for any
 missing answers when it reads the fleet. `robots` gives that snapshot, with
-the contracts of each robot filtered to the allowed ones.
+the contracts of each robot filtered to the allowed ones and the director's
+`allowed_contracts` list even when zero robots are running.
 
 ## Checking
 

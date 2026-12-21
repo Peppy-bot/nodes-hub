@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 import tarfile
@@ -322,8 +323,11 @@ def test_maintenance_sources_pin_meshes_robot_stages_and_license():
         len(source["sha256"]) == 64 and "/visual/" in source["path"]
         for source in manifest["meshes"].values()
     )
-    assert "@sha256:" in manifest["robot"]["image"]
-    assert len(manifest["robot"]["layer_sha256"]) == 64
+    assert re.fullmatch(
+        r"ghcr\.io/peppy-bot/openarm-isaac-sim@sha256:[a-f0-9]{64}",
+        manifest["robot"]["image"],
+    )
+    assert re.fullmatch(r"[a-f0-9]{64}", manifest["robot"]["layer_sha256"])
     assert len(manifest["robot"]["files"]) == 5
     assert all(len(checksum) == 64 for checksum in manifest["robot"]["files"].values())
     assert prepare.sha256(_SCRIPTS / "openarm_description.LICENSE.txt") == manifest["license"]["sha256"]
