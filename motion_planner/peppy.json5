@@ -222,6 +222,24 @@
       // or a top face it looked down on, unseen space counts free: 0 or more,
       // 0 for none.
       free_above_seen_m: { $type: "f64", $default: 0.0 },
+      // With unseen_space "occupied", for a depth camera fixed in the robot
+      // frame: how far (m), along the camera's forward direction, a column the
+      // camera has not seen down to a surface looks ahead for one whose highest
+      // voxel seen occupied is a top face it looked down on: 0 or more, 0 for
+      // none. Where the column lies under the camera's view at that face's
+      // height (past the edge of the picture nearest the point straight below
+      // the camera, and a voxel or more inside its other edges), it counts free
+      // up to free_above_seen_m above the highest such face of the first
+      // column ahead that shows a surface and of the columns on either side of
+      // it, as the face continued back toward the robot below the edge of the
+      // picture. Below the face it stays occupied, unless a known-free box or
+      // path frees it. It assumes nothing unseen
+      // stands in that strip above the face: something wholly inside the
+      // strip and lower than the picture's bottom edge there, or a thin bar or
+      // pillar the walk ahead does not meet, can be counted free. Set it to the
+      // depth of the strip in front of the robot's body that the camera's
+      // picture leaves out.
+      top_under_view_m: { $type: "f64", $default: 0.0 },
     },
   },
 }

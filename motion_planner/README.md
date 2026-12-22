@@ -248,13 +248,36 @@ step here:
      the picture's edge cuts it off: the columns behind such a side stay unseen, so a body
      thinner than a voxel or two that rays pass around is the case this rule does not
      cover);
-  4. occupied elsewhere.
+  4. in a column the camera has not seen down to a surface, free up to `free_above_seen_m`
+     above a top face the camera looked down on, the highest voxel it saw occupied in a
+     column: the highest such face of the first column within `top_under_view_m` ahead
+     along the camera's forward direction that shows a surface, and of the columns on
+     either side of that one, where the column lies under the camera's view at the face's
+     height: past the edge of the picture nearest the point straight below the camera, and
+     a voxel or more inside its other edges. The face continues back toward the robot below
+     the edge of the picture. Rule 4 frees nothing below the face, which stays occupied
+     unless an earlier rule frees it, such as a known-free box or path. A column beside the
+     picture takes nothing, and neither does one whose first column ahead to show a
+     surface, or a column beside that one, shows a surface that is no such top, or space
+     seen free down to the map's floor;
+  5. occupied elsewhere.
 
   A voxel a ray has reached keeps what it holds. The published map and
   `get_planning_scene` hold the map as the camera saw it. The band assumes open space
   above what the camera saw: over a surface at the far edge of its view, something hanging
   above the surface outside the view is not known. An underside the camera looked up at
   takes no band, and neither does an occupied top before the map has taken a frame.
+  Rule 4 assumes that nothing unseen stands above the continued face in the strip it
+  frees: up to `top_under_view_m` deep behind the first column that shows the face, as
+  wide as the picture at the face's height less a voxel on each side, and
+  `free_above_seen_m` high. It can still free wrongly something that stands wholly inside
+  the strip and lower than the picture's bottom edge there, such as an object set down
+  against the robot's body or a lip along a near edge, and a thin bar or pillar that the
+  walk straight ahead, with the columns beside it, does not meet. Set `top_under_view_m`
+  to the strip's depth in front of the robot's body, from the camera's pose and the
+  bottom edge of its picture. The rule reads the view of the newest frame only, so it is
+  for a camera fixed in the robot frame. It frees nothing when the point straight below
+  the camera lies in its picture, which the node logs once.
 - The margin is `min_clearance_m` plus half of `voxel_size_m`, from a body to a voxel's
   box, as the clearance check measures them. A task takes each arm's newest measured state
   every 50 ms, and each plan and check takes the newest one: the straight joint motion
@@ -790,8 +813,8 @@ sampling, which departs too, is in "The robot".
 
 See `peppy.json5` for the commented list. Every parameter but `cache_window_s` (10 s by
 default), `occupancy_map_rate_hz` (1.0), `unseen_space` ("free"), `known_free_joint_paths`
-and `known_free_boxes` (none) and `free_above_seen_m` (0) is required, and the launcher sets
-each one. `min_clearance_m` stands at or above the backbone's
+and `known_free_boxes` (none), `free_above_seen_m` and `top_under_view_m` (0) is required,
+and the launcher sets each one. `min_clearance_m` stands at or above the backbone's
 `d_safe_m`, so the backbone's guard does not slow the arm on a planned path. A
 parameter outside its range stops the node with a message that names it.
 

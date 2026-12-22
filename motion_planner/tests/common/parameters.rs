@@ -29,6 +29,7 @@ pub fn parameters() -> Parameters {
         planning_attempts: 1,
         shadow_threshold_m: 0.1,
         start_tolerance_rad: 0.05,
+        top_under_view_m: 0.0,
         unseen_space: "free".to_string(),
         voxel_size_m: 0.02,
     }

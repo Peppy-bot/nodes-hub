@@ -12,7 +12,15 @@
 //!    to a configured height above the highest voxel the camera has seen in its column,
 //!    where it saw that voxel free, or occupied more than a voxel below the camera: a top
 //!    face it looked down on;
-//! 4. occupied elsewhere.
+//! 4. in a column the camera has not seen down to a surface, free up to that height above
+//!    a top face it looked down on, the highest voxel it saw occupied in a column: the
+//!    highest such face of the first column a configured distance or less ahead along its
+//!    forward direction that shows a surface and of the columns on either side of that one,
+//!    where the column lies under the camera's view at the face's height, a voxel or more
+//!    inside the picture's side edges ([`View::under`]): the face continued back toward the
+//!    robot, below the edge of the picture. It frees nothing below the face, which stays
+//!    occupied unless an earlier rule frees it;
+//! 5. occupied elsewhere.
 //!
 //! A voxel a ray has reached keeps what it holds. The margin is the clearance plus half a
 //! voxel ([`margin`]), from a body to a voxel's box, as the clearance check measures it.
@@ -87,6 +95,30 @@ impl VoxelGrid {
                 .contains(&offset)
                 .then(|| index * self.dims[i] + offset as usize)
         })
+    }
+
+    /// The column of the grid that holds the point at `x`, `y`, when it holds one, as a
+    /// planning map counts its columns.
+    fn column_at(&self, x: f64, y: f64) -> Option<usize> {
+        let offset = |coordinate: f64, axis: usize| {
+            let key = (coordinate / self.size).floor() as i64 - i64::from(self.lo[axis]);
+            (0..self.dims[axis] as i64)
+                .contains(&key)
+                .then_some(key as usize)
+        };
+        Some(offset(x, 0)? * self.dims[1] + offset(y, 1)?)
+    }
+
+    /// The center of the voxel `z` of `column`, as a planning map counts them.
+    fn column_center(&self, column: usize, z: f64) -> Point3<f64> {
+        let at = |axis: usize, offset: usize| {
+            (f64::from(self.lo[axis]) + offset as f64 + 0.5) * self.size
+        };
+        Point3::new(
+            at(0, column / self.dims[1]),
+            at(1, column % self.dims[1]),
+            at(2, 0) + z * self.size,
+        )
     }
 
     /// The center of the voxel of key `key` along each axis.
@@ -601,10 +633,98 @@ enum Seen {
     Occupied,
 }
 
+/// Where the camera stood when the map took its newest depth frame, in the robot frame: its
+/// origin, its optical axis, and the planes through its origin and the edges of its image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    /// The unit normal of each plane through the origin and an edge of the image, toward
+    /// the image.
+    edges: [Vector3<f64>; 4],
+}
+
+impl View {
+    /// The view of a camera whose optical frame, +z along its view, stands at `pose` in the
+    /// robot frame, and whose image's corners, in order around it, lie on the rays through
+    /// (x, y, 1) for each (x, y) of `corners`.
+    pub fn of(pose: &Isometry3<f64>, corners: [[f64; 2]; 4]) -> Self {
+        let rays = corners.map(|[x, y]| Vector3::new(x, y, 1.0));
+        let inside: Vector3<f64> = rays.iter().sum();
+        let edges = std::array::from_fn(|k| {
+            let normal = rays[k].cross(&rays[(k + 1) % 4]);
+            let toward = if normal.dot(&inside) < 0.0 {
+                -normal
+            } else {
+                normal
+            };
+            pose.rotation * toward.normalize()
+        });
+        Self {
+            origin: Point3::from(pose.translation.vector),
+            axis: pose.rotation * Vector3::z(),
+            edges,
+        }
+    }
+
+    /// The height of the camera's origin.
+    pub fn height(&self) -> f64 {
+        self.origin.z
+    }
+
+    /// Whether `point` lies under the view: in front of the camera, past an edge of the image
+    /// that the point straight below the camera lies past, and `margin` or more inside each
+    /// of its other edges: below the edge nearest the camera's own feet, not beside the
+    /// image.
+    pub fn under(&self, point: &Point3<f64>, margin: f64) -> bool {
+        let to = point - self.origin;
+        if to.dot(&self.axis) <= 0.0 {
+            return false;
+        }
+        let mut past = false;
+        for edge in &self.edges {
+            let inside = to.dot(edge);
+            if edge.z > 0.0 {
+                past |= inside < 0.0;
+            } else if inside < margin {
+                return false;
+            }
+        }
+        past
+    }
+
+    /// Whether anything can lie under the view: the point straight below the camera lies
+    /// past an edge of its image, and the camera looks ahead along the floor.
+    pub fn leaves_out_below(&self) -> bool {
+        self.forward().is_some() && self.edges.iter().any(|edge| edge.z > 0.0)
+    }
+
+    /// The camera's forward direction along the floor, a unit vector of x and y; none for a
+    /// camera that looks straight down or up.
+    fn forward(&self) -> Option<[f64; 2]> {
+        let length = self.axis.x.hypot(self.axis.y);
+        (length > 1e-6).then(|| [self.axis.x / length, self.axis.y / length])
+    }
+}
+
+/// What a column of the map shows to a column behind it the camera has not seen down to a
+/// surface: by its highest voxel seen occupied, a top face, by the voxel just above it;
+/// nothing, as no ray has reached it; space seen free above space no ray has reached, cut
+/// off by the edge of the image or hidden; or else some other surface, or space seen free
+/// at the map's floor, which ends the search.
+#[derive(Clone, Copy, PartialEq)]
+enum Shows {
+    Top(usize),
+    Nothing,
+    CutOff,
+    Other,
+}
+
 /// What the planner counts free of the space no ray has reached, besides what the robot's
 /// measured bodies sweep: the robot's fixed body, the arms along the known-free joint paths,
-/// and the band above the highest voxel seen in each column, where it was seen free or is a
-/// top face the camera looked down on.
+/// the band above the highest voxel seen in each column, where it was seen free or is a top
+/// face the camera looked down on, and the band above such a face continued back under the
+/// camera's view.
 #[derive(Debug, Clone)]
 pub struct KnownFree {
     pub grid: VoxelGrid,
@@ -619,18 +739,22 @@ pub struct KnownFree {
     /// How far above the highest voxel seen in its column, where it was seen free or is a top
     /// face the camera looked down on, a voxel counts free (m).
     pub free_above_seen_m: f64,
+    /// How far (m), along the camera's forward direction, a column the camera has not seen
+    /// down to a surface looks ahead for a top face whose band it takes, where it lies under
+    /// the camera's view at the face's height: 0 for none.
+    pub top_under_view_m: f64,
 }
 
 impl KnownFree {
     /// The map a plan runs on: `map` with each voxel no ray has reached counted by the rules
     /// of the module, `measured` holding the voxels the robot's measured bodies swept, the
-    /// fixed body's among them, and `sensor_height` the height of the camera's origin when
-    /// the map took its newest frame, none before any; and what it counted.
+    /// fixed body's among them, and `view` the camera's view when the map took its newest
+    /// frame, none before any; and what it counted.
     pub fn planning_map(
         &self,
         map: &VoxelMap,
         measured: &VoxelSet,
-        sensor_height: Option<f64>,
+        view: Option<&View>,
     ) -> (VoxelMap, Counted) {
         let grid = &self.grid;
         let mut seen = vec![Seen::Unknown; grid.len()];
@@ -650,8 +774,9 @@ impl KnownFree {
         };
         let looked_down_on = |z: usize| {
             let center = (f64::from(grid.lo[2]) + z as f64 + 0.5) * grid.size;
-            sensor_height.is_some_and(|sensor| center < sensor - grid.size)
+            view.is_some_and(|view| center < view.height() - grid.size)
         };
+        let continued = view.and_then(|view| self.under_view(&seen, view, band, &looked_down_on));
         for (column, voxels) in seen.chunks_exact(height).enumerate() {
             let top_seen = voxels
                 .iter()
@@ -666,7 +791,10 @@ impl KnownFree {
                         let at = column * height + z;
                         let in_band = top_seen.is_some_and(|top| z > top && z - top <= band);
                         let free = measured.contains(at)
-                            || (!seen_occupied_above && (self.assumed.contains(at) || in_band));
+                            || (!seen_occupied_above
+                                && (self.assumed.contains(at)
+                                    || in_band
+                                    || continued.as_ref().is_some_and(|free| free[at])));
                         if free {
                             counted.freed += 1;
                         } else {
@@ -681,6 +809,76 @@ impl KnownFree {
         planning.occupy_unknown(|key| occupy[index(key)]);
         (planning, counted)
     }
+
+    /// The voxels of the grid that rule 4 of the module frees, by `seen`, what each holds;
+    /// none for a view under which nothing can lie ([`View::leaves_out_below`]), or with no
+    /// distance to look ahead or no band. A voxel seen occupied tops a face where
+    /// `looked_down_on` holds of it.
+    fn under_view(
+        &self,
+        seen: &[Seen],
+        view: &View,
+        band: usize,
+        looked_down_on: &dyn Fn(usize) -> bool,
+    ) -> Option<Vec<bool>> {
+        let grid = &self.grid;
+        let steps = (self.top_under_view_m / grid.size + ROUNDING).floor() as usize;
+        let forward = view
+            .forward()
+            .filter(|_| steps > 0 && band > 0 && view.leaves_out_below())?;
+        let height = grid.dims[2];
+        let shows: Vec<Shows> = seen
+            .chunks_exact(height)
+            .map(|voxels| {
+                if voxels.iter().all(|voxel| *voxel == Seen::Unknown) {
+                    return Shows::Nothing;
+                }
+                match voxels.iter().rposition(|voxel| *voxel == Seen::Occupied) {
+                    Some(z) if looked_down_on(z) => Shows::Top(z + 1),
+                    None if voxels[0] == Seen::Unknown => Shows::CutOff,
+                    _ => Shows::Other,
+                }
+            })
+            .collect();
+        let mut free = vec![false; seen.len()];
+        for (column, shown) in shows.iter().enumerate() {
+            if !matches!(shown, Shows::Nothing | Shows::CutOff) {
+                continue;
+            }
+            let from = grid.column_center(column, 0.0);
+            let at = |ahead: f64, aside: f64| {
+                grid.column_at(
+                    from.x + ahead * forward[0] - aside * forward[1],
+                    from.y + ahead * forward[1] + aside * forward[0],
+                )
+            };
+            for k in 1..=steps {
+                let ahead = k as f64 * grid.size;
+                let Some(other) = at(ahead, 0.0) else {
+                    break;
+                };
+                if matches!(shows[other], Shows::Nothing | Shows::CutOff) {
+                    continue;
+                }
+                let face = [0.0, -grid.size, grid.size]
+                    .into_iter()
+                    .filter_map(|aside| at(ahead, aside))
+                    .try_fold(0, |face, other| match shows[other] {
+                        Shows::Top(above) => Some(face.max(above)),
+                        Shows::Nothing | Shows::CutOff => Some(face),
+                        Shows::Other => None,
+                    });
+                if let Some(above) = face
+                    && view.under(&grid.column_center(column, above as f64 - 0.5), grid.size)
+                {
+                    let first = column * height + above;
+                    free[first..column * height + (above + band).min(height)].fill(true);
+                }
+                break;
+            }
+        }
+        Some(free)
+    }
 }
 
 #[cfg(test)]
@@ -689,6 +887,7 @@ mod tests {
 
     use std::time::Instant;
 
+    use chain_kinematics::nalgebra::{Translation3, UnitQuaternion as Rotation};
     use collision_geometry::chain::Rider;
     use control_core::positive_finite::PositiveFinite;
     use frame_tree::{FrameName, Transform, UnitQuaternion};
@@ -752,7 +951,16 @@ mod tests {
             margin: margin(0.02, 0.02),
             assumed,
             free_above_seen_m,
+            top_under_view_m: 0.0,
         }
+    }
+
+    /// The view of a camera at `origin` that looks straight down, its picture 90 degrees
+    /// across.
+    fn looking_down_from(origin: [f64; 3]) -> View {
+        let down = Rotation::from_axis_angle(&Vector3::x_axis(), std::f64::consts::PI);
+        let pose = Isometry3::from_parts(Translation3::from(Vector3::from(origin)), down);
+        View::of(&pose, [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
     }
 
     /// The left arm at Ready with its elbow at `angle`.
@@ -1022,14 +1230,208 @@ mod tests {
             assert_eq!(map.voxel(above(hit)), Voxel::Unknown);
             let grid = VoxelGrid::of(&map, &bounds);
             let empty = VoxelSet::empty(&grid);
-            let (planning, _) =
-                known_free(grid, VoxelSet::empty(&grid), 0.05).planning_map(&map, &empty, told);
+            let view = told.map(|z| looking_down_from([0.09, 0.01, z]));
+            let (planning, _) = known_free(grid, VoxelSet::empty(&grid), 0.05).planning_map(
+                &map,
+                &empty,
+                view.as_ref(),
+            );
             planning.voxel(above(hit)) == Voxel::Unknown
         };
         assert!(banded(0.55, Some(0.55)), "a top face looked down on");
         assert!(!banded(0.55, None), "before any frame");
         assert!(!banded(0.51, Some(0.51)), "a voxel at the camera's height");
         assert!(!banded(0.47, Some(0.47)), "an underside looked up at");
+    }
+
+    /// A camera at `origin` that looks ahead along +x and down, its optical axis 30 degrees
+    /// off the vertical, its picture 26 degrees each way from the axis up and down and 0.4
+    /// each way across per unit of depth: the edge of its picture nearest its feet stands 4
+    /// degrees ahead of the vertical.
+    fn looking_ahead_from(origin: [f64; 3]) -> View {
+        let tilt =
+            Rotation::from_euler_angles(-150.0_f64.to_radians(), 0.0, -std::f64::consts::FRAC_PI_2);
+        let pose = Isometry3::from_parts(Translation3::from(Vector3::from(origin)), tilt);
+        let (across, down) = (0.4, 26.0_f64.to_radians().tan());
+        View::of(
+            &pose,
+            [
+                [-across, -down],
+                [across, -down],
+                [across, down],
+                [-across, down],
+            ],
+        )
+    }
+
+    // Under the view of a camera that looks ahead and down lies what the edge of its picture
+    // nearest its feet leaves out: the point straight below it, and one a little behind
+    // that; not a point in its picture, nor one beside it, behind the camera or above it.
+    // Within the margin inside a side edge a point counts as beside the picture. Nothing
+    // lies under the view of a camera that looks straight down.
+    #[test]
+    fn under_the_view_lies_what_the_picture_leaves_out_below_the_camera() {
+        let view = looking_ahead_from(STRIP_CAMERA);
+        assert!(view.leaves_out_below());
+        let under = |point: [f64; 3]| view.under(&Point3::from(point), 0.02);
+        assert!(under([0.09, 0.01, 0.31]));
+        assert!(under([0.05, 0.01, 0.31]));
+        assert!(!under([0.30, 0.01, 0.31]), "in the picture");
+        assert!(!under([0.05, 0.30, 0.31]), "beside the picture");
+        assert!(!under([-0.60, 0.01, 0.75]), "behind the camera");
+        assert!(!under([0.09, 0.01, 0.95]), "above the camera");
+        // Below the camera, 0.5 m down, the side edge stands 0.4 * 0.433 m across; a point
+        // 1 cm inside it, measured square to the edge's plane, is within the margin.
+        let edge = 0.4 * 0.5 * 30.0_f64.to_radians().cos();
+        let inside = |by: f64| [0.09, 0.01 + edge - by * 1.16_f64.sqrt(), 0.31];
+        assert!(view.under(&Point3::from(inside(0.01)), 0.0));
+        assert!(!under(inside(0.01)), "within the margin");
+        assert!(under(inside(0.03)));
+        let straight_down = looking_down_from(STRIP_CAMERA);
+        assert!(!straight_down.leaves_out_below());
+        assert!(!straight_down.under(&Point3::new(0.09, 0.01, 0.31), 0.0));
+        assert!(!straight_down.under(&Point3::new(0.09, 0.95, 0.31), 0.0));
+    }
+
+    /// Where the camera of the strip's tests stands.
+    const STRIP_CAMERA: [f64; 3] = [0.09, 0.01, 0.81];
+
+    /// A map of the camera at `STRIP_CAMERA` that saw a surface at the height `surface(x, y)`
+    /// for x from 0.13 m to 0.45 m and y within 0.21 m, every 2 cm, and each of `more`; and
+    /// its bounds, from 0 m up.
+    fn strip_seen(surface: impl Fn(f64, f64) -> f64, more: &[[f64; 3]]) -> (VoxelMap, Bounds) {
+        let bounds = Bounds {
+            min: [-0.1, -0.3, 0.0],
+            max: [0.5, 0.3, 1.0],
+        };
+        let mut map = map_over(bounds);
+        let points: Vec<[f32; 3]> = (0..17)
+            .flat_map(|i| (0..22).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                let (x, y) = (0.13 + 0.02 * f64::from(i), -0.21 + 0.02 * f64::from(j));
+                [x, y, surface(x, y)]
+            })
+            .chain(more.iter().copied())
+            .map(|point| std::array::from_fn(|k| (point[k] - STRIP_CAMERA[k]) as f32))
+            .collect();
+        scanned(&mut map, STRIP_CAMERA, &points);
+        (map, bounds)
+    }
+
+    /// The planning map of `seen` under `view`, with `top_under_view_m` of `reach` and a band
+    /// of 0.1 m.
+    fn strip_planned(seen: &(VoxelMap, Bounds), reach: f64, view: Option<&View>) -> VoxelMap {
+        let (map, bounds) = seen;
+        let grid = VoxelGrid::of(map, bounds);
+        let known = KnownFree {
+            top_under_view_m: reach,
+            ..known_free(grid, VoxelSet::empty(&grid), 0.1)
+        };
+        known.planning_map(map, &VoxelSet::empty(&grid), view).0
+    }
+
+    fn free_at(map: &VoxelMap, point: [f64; 3]) -> bool {
+        !map.is_occupied(map.key(point).expect("a voxel of the map"))
+    }
+
+    // The camera sees a top at 0.31 m from 0.13 m ahead on, where the edge of its picture
+    // meets the top, and nothing behind 0.08 m. With `top_under_view_m` of 8 cm, a column it
+    // has not seen down to a surface takes the band above the top face seen at most 8 cm
+    // ahead of it, past the columns the picture's edge cut off, where it lies under the view
+    // at the face's height: free above the face for the band, occupied below the face and
+    // above the band. A column beside the picture at the face's height, one farther back
+    // than 8 cm, and every column with the setting at 0 or before any view keep it occupied.
+    #[test]
+    fn a_top_seen_ahead_continues_back_under_the_view() {
+        let seen = strip_seen(|_, _| 0.31, &[]);
+        let view = looking_ahead_from(STRIP_CAMERA);
+        let continued = strip_planned(&seen, 0.08, Some(&view));
+        assert!(
+            free_at(&continued, [0.05, 0.01, 0.33]),
+            "just above the face"
+        );
+        assert!(
+            free_at(&continued, [0.07, 0.01, 0.41]),
+            "the top of the band"
+        );
+        assert!(!free_at(&continued, [0.05, 0.01, 0.43]), "above the band");
+        assert!(!free_at(&continued, [0.05, 0.01, 0.29]), "below the face");
+        assert!(
+            !free_at(&continued, [0.07, 0.21, 0.33]),
+            "beside the picture"
+        );
+        assert!(
+            !free_at(&continued, [0.03, 0.01, 0.33]),
+            "farther back than 8 cm"
+        );
+        assert!(free_at(&continued, [0.13, 0.01, 0.33]), "seen free");
+        let off = strip_planned(&seen, 0.0, Some(&view));
+        assert!(!free_at(&off, [0.05, 0.01, 0.33]));
+        assert!(!free_at(
+            &strip_planned(&seen, 0.08, None),
+            [0.05, 0.01, 0.33]
+        ));
+    }
+
+    // A column beside the first column ahead that shows a surface shows a higher top: the
+    // strip takes the higher face, occupied below it and free above it.
+    #[test]
+    fn a_higher_top_beside_the_first_column_ahead_wins() {
+        let raised = |x: f64, y: f64| (0.12..0.18).contains(&x) && (0.02..0.04).contains(&y);
+        let seen = strip_seen(|x, y| if raised(x, y) { 0.39 } else { 0.31 }, &[]);
+        assert!(
+            seen.0
+                .is_occupied(seen.0.key([0.13, 0.03, 0.39]).expect("in the map"))
+        );
+        let continued = strip_planned(&seen, 0.08, Some(&looking_ahead_from(STRIP_CAMERA)));
+        assert!(
+            !free_at(&continued, [0.05, 0.01, 0.33]),
+            "below the higher face"
+        );
+        assert!(
+            !free_at(&continued, [0.05, 0.01, 0.39]),
+            "below the higher face"
+        );
+        assert!(
+            free_at(&continued, [0.05, 0.01, 0.41]),
+            "above the higher face"
+        );
+        assert!(
+            free_at(&continued, [0.05, -0.05, 0.33]),
+            "beside it, the lower face"
+        );
+    }
+
+    // A column ahead whose highest voxel seen occupied stands at the camera's height, so it
+    // is no top face the camera looked down on, ends the walk: the strip behind it stays
+    // occupied, and beside it the top continues back.
+    #[test]
+    fn a_surface_that_is_no_top_ends_the_walk() {
+        let seen = strip_seen(|_, _| 0.31, &[[0.11, 0.01, 0.80]]);
+        let continued = strip_planned(&seen, 0.08, Some(&looking_ahead_from(STRIP_CAMERA)));
+        assert!(!free_at(&continued, [0.05, 0.01, 0.33]));
+        assert!(free_at(&continued, [0.05, -0.07, 0.33]));
+    }
+
+    // Space seen free down to the map's floor ahead does not continue back: with the floor
+    // below the map, the strip stays occupied.
+    #[test]
+    fn the_floor_seen_ahead_does_not_continue_back() {
+        let seen = strip_seen(|_, _| -0.05, &[]);
+        assert!(
+            !seen
+                .0
+                .is_occupied(seen.0.key([0.15, 0.01, 0.01]).expect("in the map"))
+        );
+        assert_ne!(
+            seen.0
+                .voxel(seen.0.key([0.15, 0.01, 0.01]).expect("in the map")),
+            Voxel::Unknown
+        );
+        let continued = strip_planned(&seen, 0.08, Some(&looking_ahead_from(STRIP_CAMERA)));
+        for z in [0.05, 0.21, 0.39] {
+            assert!(!free_at(&continued, [0.05, 0.01, z]), "at {z}");
+        }
     }
 
     // A sweep takes nothing while the arm stands, or moves less than an eighth of a voxel,

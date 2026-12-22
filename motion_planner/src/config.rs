@@ -48,6 +48,9 @@ pub struct KnownFreeParameters {
     pub boxes: Vec<[[f64; 3]; 2]>,
     /// How far above the highest voxel seen in its column unseen space counts free (m).
     pub free_above_seen_m: f64,
+    /// How far ahead along the camera's forward direction a column the camera has not seen
+    /// down to a surface looks for a top face to take the band of, under its view (m).
+    pub top_under_view_m: f64,
 }
 
 /// The planner's settings, from the node's parameters.
@@ -272,6 +275,7 @@ impl Config {
                 joint_paths: joint_paths(&params.known_free_joint_paths)?,
                 boxes: known_free_boxes(&params.known_free_boxes)?,
                 free_above_seen_m: distance("free_above_seen_m", params.free_above_seen_m)?.get(),
+                top_under_view_m: distance("top_under_view_m", params.top_under_view_m)?.get(),
             },
         })
     }
@@ -412,6 +416,7 @@ pub(crate) mod tests {
                 joint_paths: BTreeMap::new(),
                 boxes: Vec::new(),
                 free_above_seen_m: 0.0,
+                top_under_view_m: 0.0,
             }
         );
         let occupied = Config::parse(&Parameters {
@@ -420,6 +425,7 @@ pub(crate) mod tests {
                 .to_string(),
             known_free_boxes: "[[[-0.3, -0.4, 0.45], [0.06, 0.4, 0.95]]]".to_string(),
             free_above_seen_m: 0.1,
+            top_under_view_m: 0.08,
             ..parameters()
         })
         .expect("a config");
@@ -436,6 +442,7 @@ pub(crate) mod tests {
                 ]),
                 boxes: vec![[[-0.3, -0.4, 0.45], [0.06, 0.4, 0.95]]],
                 free_above_seen_m: 0.1,
+                top_under_view_m: 0.08,
             }
         );
         let unknown = Parameters {
@@ -490,6 +497,14 @@ pub(crate) mod tests {
         assert_eq!(
             refused(below),
             "free_above_seen_m is -0.1; it is a finite distance of 0 or more (m)"
+        );
+        let behind = Parameters {
+            top_under_view_m: -0.1,
+            ..parameters()
+        };
+        assert_eq!(
+            refused(behind),
+            "top_under_view_m is -0.1; it is a finite distance of 0 or more (m)"
         );
     }
 

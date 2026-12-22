@@ -14,7 +14,7 @@ use camera_core::depth_camera::{
 };
 use camera_core::encoding::DEPTH_ENCODING;
 use camera_core::geometry::depth_unit_is_valid;
-use camera_core::pinhole::PixelRays;
+use camera_core::pinhole::{Pinhole, PixelRays};
 use chain_kinematics::ChainFrame;
 use chain_kinematics::nalgebra::Isometry3;
 use collision_geometry::chain::BodyGeometry;
@@ -66,7 +66,7 @@ use crate::follow::follow_tree;
 use crate::history::{ArmJoints, History, Measured};
 use crate::intake::robot_meshes;
 use crate::known_free::{
-    ArmSweep, Carrying, KnownFree, VoxelGrid, VoxelSet, add_joint_path, joint_path_states,
+    ArmSweep, Carrying, KnownFree, View, VoxelGrid, VoxelSet, add_joint_path, joint_path_states,
     opening_steps, sweep_step,
 };
 use crate::own_body::OwnBody;
@@ -195,9 +195,9 @@ fn tree_bound(runner: &NodeRunner) -> bool {
 struct Map {
     voxels: VoxelMap,
     stamp: Option<SystemTime>,
-    /// The height in the robot frame of the camera's origin at the newest depth frame the map
-    /// took, which a clear keeps; none before any.
-    sensor_height: Option<f64>,
+    /// Where the camera stood at the newest depth frame the map took, which a clear keeps;
+    /// none before any.
+    view: Option<View>,
     waiting: Waiting,
     cleared_at: Option<SystemTime>,
     /// How many times the map has been cleared.
@@ -854,7 +854,7 @@ fn start<const N: usize, const D: usize, const K: usize>(
         map: Mutex::new(Map {
             voxels,
             stamp: None,
-            sensor_height: None,
+            view: None,
             waiting: Waiting::Passing(AWAITING_FRAME.to_string()),
             cleared_at: None,
             clears: 0,
@@ -947,6 +947,7 @@ fn known_free<const N: usize, const K: usize>(
         body,
         assumed,
         free_above_seen_m: config.known_free.free_above_seen_m,
+        top_under_view_m: config.known_free.top_under_view_m,
     })
 }
 
@@ -1151,6 +1152,20 @@ fn check_size(
         ));
     }
     Ok(())
+}
+
+/// The rays of the outer corners of the image of `lens`, in order around it: (x, y) of the
+/// ray through (x, y, 1) in the optical frame, half a pixel past the centers of the corner
+/// pixels.
+fn image_corners(lens: &Pinhole) -> [[f64; 2]; 4] {
+    let (right, bottom) = (
+        f64::from(lens.width()) - 0.5,
+        f64::from(lens.height()) - 0.5,
+    );
+    [(-0.5, -0.5), (right, -0.5), (right, bottom), (-0.5, bottom)].map(|(u, v)| {
+        let (x, y) = lens.ray(u, v);
+        [x, y]
+    })
 }
 
 /// The stream and geometry must describe the same pixels before the node caches their rays.
@@ -1658,6 +1673,8 @@ struct Intake<const N: usize, const D: usize, const K: usize> {
     own: OwnBody<N, K>,
     /// The frames the map skips.
     skipped: LatchedLog,
+    /// Whether the intake has said that nothing can lie under the camera's view.
+    told_nothing_under: bool,
 }
 
 impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
@@ -1667,6 +1684,7 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
             node,
             camera,
             skipped: LatchedLog::warn("depth frame intake"),
+            told_nothing_under: false,
         }
     }
 
@@ -1751,7 +1769,23 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
             return self.skip("no ray of the depth frame updates the map");
         }
         map.stamp = Some(at);
-        map.sensor_height = Some(depth.sensor.position()[2]);
+        let view = View::of(
+            &Isometry3::from(&depth.sensor),
+            image_corners(&self.camera.geometry.lens),
+        );
+        if self.node.unseen.is_some()
+            && self.node.config.known_free.top_under_view_m > 0.0
+            && !view.leaves_out_below()
+            && !self.told_nothing_under
+        {
+            info!(
+                "top_under_view_m is set, but nothing can lie under the depth camera's view: \
+                 the point straight below the camera lies in its picture, or the camera looks \
+                 straight down, so no top face continues back under it"
+            );
+            self.told_nothing_under = true;
+        }
+        map.view = Some(view);
         self.skipped.success();
     }
 
@@ -1977,8 +2011,8 @@ struct Snapshot<const N: usize, const D: usize, const K: usize> {
     scene: PlanningScene,
     voxels: VoxelMap,
     stamp: Option<SystemTime>,
-    /// The height of the camera's origin at the newest frame the map took.
-    sensor_height: Option<f64>,
+    /// Where the camera stood at the newest frame the map took.
+    view: Option<View>,
     measured: ArmJoints<N, K>,
     own: OwnBody<N, K>,
     /// With unseen space counted occupied, the voxels the robot's measured bodies swept
@@ -2008,16 +2042,11 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
         own: OwnBody<N, K>,
     ) -> std::result::Result<Self, PlacingRefusal> {
         let placed = placements(node, LookupTime::Latest)?;
-        let (scene, voxels, stamp, sensor_height) = {
+        let (scene, voxels, stamp, view) = {
             let (mut held, map) = node.scene_and_map();
             framed(node, &map)?;
             placed.move_into(&mut held);
-            (
-                held.scene.clone(),
-                map.voxels.clone(),
-                map.stamp,
-                map.sensor_height,
-            )
+            (held.scene.clone(), map.voxels.clone(), map.stamp, map.view)
         };
         let swept = match (&node.unseen, &latest) {
             (Some(unseen), Some(at)) => Some(
@@ -2034,7 +2063,7 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
             scene,
             voxels,
             stamp,
-            sensor_height,
+            view,
             measured,
             own,
             swept,
@@ -2067,7 +2096,7 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
             (MapOf::Planning, Some(unseen), Some(swept)) => Some(unseen.known.planning_map(
                 &self.voxels,
                 swept,
-                self.sensor_height,
+                self.view.as_ref(),
             )),
             _ => None,
         };
@@ -3503,7 +3532,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use crate::request::{Named, Planner, Refiner};
-    use chain_kinematics::nalgebra::{Translation3, UnitQuaternion, Vector3};
+    use chain_kinematics::nalgebra::{Point3, Translation3, UnitQuaternion, Vector3};
     use collision_geometry::chain::RiderBody;
     use control_core::geometry::Point;
     use control_core::node_clock::NodeClock;
@@ -3523,7 +3552,7 @@ mod tests {
     };
 
     use crate::config::tests::parameters;
-    use camera_core::pinhole::{DepthModel, Intrinsics, Pinhole};
+    use camera_core::pinhole::{DepthModel, Intrinsics};
 
     /// The node for an OpenArm v2 from `params`, the camera linked or not, on the wall clock,
     /// with no publisher of the robot's tree bound: the robot frame is the root of its own
@@ -4523,20 +4552,27 @@ mod tests {
         lock(&node.map).stamp
     }
 
-    // A frame the map takes notes the height of the camera's origin, which a clear keeps.
+    // A frame the map takes notes where the camera stood, which a clear keeps: the height
+    // of its origin, and its view. Nothing lies under the view of a camera that looks
+    // straight down: neither the point it looks at nor one below that.
     #[test]
-    fn the_map_notes_the_height_of_the_camera_at_its_newest_frame() {
+    fn the_map_notes_where_the_camera_stood_at_its_newest_frame() {
         let node = measured_node(0, 2_000);
         let mut intake = intake(node.clone());
-        assert_eq!(lock(&node.map).sensor_height, None);
+        assert_eq!(lock(&node.map).view, None);
         take_clearing_frame(&mut intake, after(1_000));
-        let height = lock(&node.map).sensor_height.expect("a height");
+        let view = lock(&node.map).view.expect("a view");
         assert!(
-            (height - (BESIDE[2] + look_from_m())).abs() < 1e-6,
-            "{height}"
+            (view.height() - (BESIDE[2] + look_from_m())).abs() < 1e-6,
+            "{}",
+            view.height()
         );
+        let below = [BESIDE[0], BESIDE[1], BESIDE[2] - 0.1];
+        assert!(!view.leaves_out_below());
+        assert!(!view.under(&Point3::from(BESIDE), 0.0));
+        assert!(!view.under(&Point3::from(below), 0.0));
         clear(&node);
-        assert_eq!(lock(&node.map).sensor_height, Some(height));
+        assert_eq!(lock(&node.map).view, Some(view));
     }
 
     // The map accepts the next frame at one interval or later.
@@ -5359,7 +5395,7 @@ mod tests {
                 let (planning, _) =
                     unseen
                         .known
-                        .planning_map(&map.voxels, &swept, map.sensor_height);
+                        .planning_map(&map.voxels, &swept, map.view.as_ref());
                 planning.is_occupied(key)
             });
             (after_the_move, known(&node), counted_occupied)
@@ -6138,7 +6174,7 @@ mod tests {
                 let swept = lock(&unseen.sweep).swept.clone();
                 unseen
                     .known
-                    .planning_map(&map.voxels, &swept, map.sensor_height)
+                    .planning_map(&map.voxels, &swept, map.view.as_ref())
                     .0
             };
             let model = &node.arms[LEFT];
@@ -6292,6 +6328,174 @@ mod tests {
                 "unseen_space {}: check, plan {times:?}",
                 params.unseen_space
             );
+        }
+    }
+
+    /// The pose of a camera on the robot's chest, 0.79 m up, that looks ahead 28 degrees
+    /// off straight down.
+    fn chest_pose() -> Transform {
+        let rotation =
+            UnitQuaternion::from_euler_angles(-2.6529002323, 0.0, -std::f64::consts::FRAC_PI_2);
+        Transform::try_from(&Isometry3::from_parts(
+            Translation3::new(0.0792, 0.0315, 0.7941),
+            rotation,
+        ))
+        .expect("a finite pose")
+    }
+
+    /// The lens of the chest camera: 640 by 360 pixels, 52 degrees from the top of its
+    /// picture to the bottom.
+    fn chest_lens() -> Pinhole {
+        let focal = 180.0 / 26.0_f64.to_radians().tan();
+        Pinhole::parse(&Intrinsics {
+            width: 640,
+            height: 360,
+            fx: focal,
+            fy: focal,
+            cx: 319.5,
+            cy: 179.5,
+            distortion_model: "none",
+            distortion: &[],
+        })
+        .expect("a pinhole model")
+    }
+
+    /// The intake of `node` from the chest camera, which leaves out the robot's bodies.
+    fn chest_intake(node: Arc<Node>) -> Intake<ARM_DOF, DUAL_DOF, ARMS> {
+        let lens = chest_lens();
+        let mesh_filter =
+            mesh_filter_between_the_depths(&node.config.mesh_filter, 0.1, 15.0).expect("range");
+        Intake::new(
+            node,
+            DepthStream {
+                rays: PixelRays::of(&lens),
+                geometry: depth_camera::DepthCamera {
+                    lens,
+                    depth_model: DepthModel::Z,
+                    frame: FrameName::parse(CAMERA_FRAME).expect("a frame name"),
+                    depth_in_color: Transform::IDENTITY,
+                    align_mode: "depth_to_color".to_string(),
+                },
+                depth_unit: 0.001,
+                mesh_filter,
+            },
+        )
+    }
+
+    /// A box in the robot frame, by its lowest and its highest corner.
+    type Solid = ([f64; 3], [f64; 3]);
+
+    /// How far along `d` from `origin`, in lengths of `d`, the ray first meets the box
+    /// `lo`-`hi`, if it does.
+    fn slab(origin: Vector3<f64>, d: Vector3<f64>, lo: [f64; 3], hi: [f64; 3]) -> Option<f64> {
+        let (mut near, mut far) = (0.0_f64, f64::INFINITY);
+        for i in 0..3 {
+            if d[i].abs() < 1e-12 {
+                if origin[i] < lo[i] || origin[i] > hi[i] {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((lo[i] - origin[i]) / d[i], (hi[i] - origin[i]) / d[i]);
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+        }
+        (near <= far).then_some(near)
+    }
+
+    /// The frame the chest camera takes at `at` of a floor at height 0 and `solids` on it.
+    fn chest_frame(at: SystemTime, solids: &[Solid]) -> depth_stream::Message {
+        let lens = chest_lens();
+        let pose = Isometry3::from(&chest_pose());
+        let origin = pose.translation.vector;
+        let mut data = Vec::with_capacity(640 * 360 * 2);
+        for v in 0..360_u32 {
+            for u in 0..640_u32 {
+                let (x, y) = lens.ray(f64::from(u), f64::from(v));
+                let d = pose.rotation * Vector3::new(x, y, 1.0);
+                let mut t = f64::INFINITY;
+                if d.z < 0.0 {
+                    t = t.min(-origin.z / d.z);
+                }
+                for (lo, hi) in solids {
+                    if let Some(hit) = slab(origin, d, *lo, *hi) {
+                        t = t.min(hit);
+                    }
+                }
+                let mm = if t.is_finite() && t * 1000.0 < 65000.0 {
+                    (t * 1000.0).round() as u16
+                } else {
+                    0
+                };
+                data.extend_from_slice(&mm.to_le_bytes());
+            }
+        }
+        depth_stream::Message {
+            header: depth_stream::MessageHeader {
+                timestamp: at,
+                frame: CAMERA_FRAME.to_string(),
+                capture_index: 0,
+                align_mode: "depth_to_color".to_string(),
+            },
+            encoding: "z16".to_string(),
+            width: 640,
+            height: 360,
+            data,
+        }
+    }
+
+    // A low table flush against the robot: the chest camera sees its top from where the
+    // bottom edge of its picture meets it, 0.10 m ahead of the robot's center, on. A
+    // top-down grasp of each arm over it, and the left arm's ready posture, reach into the
+    // strip in front of the body that the picture leaves out. With top_under_view_m of
+    // 0.08 m the strip continues the top: each of them checks clear, and the strip stays
+    // occupied below the top and is free above it. A column beside the picture stays
+    // occupied. With 0 they are refused, and the strip is occupied above the top too.
+    #[test]
+    fn a_low_top_seen_ahead_continues_back_to_the_robot() {
+        const TOP: f64 = 0.29;
+        let solids: [Solid; 1] = [([0.05, -0.6, 0.0], [0.9, 0.6, TOP])];
+        let reaching = [
+            (LEFT, [-0.975, -0.054, 1.568, 0.927, 0.483, 0.07, -1.193]),
+            (RIGHT, [-0.012, 0.014, 0.454, 1.662, 1.571, 0.785, -1.571]),
+            (LEFT, ready(LEFT)),
+        ];
+        for reach in [0.0, 0.08] {
+            let params = unseen_occupied(|params| {
+                params.known_free_boxes = ENVELOPE.to_string();
+                params.free_above_seen_m = 0.4;
+                params.top_under_view_m = reach;
+            });
+            let node = Arc::new(started(&params, false));
+            measured_on_the_route(&node, 1_000, LEFT, &ROUTE[0], 0.0);
+            let mut intake = chest_intake(node.clone());
+            take_frame(
+                &mut intake,
+                &chest_frame(after(1_000), &solids),
+                &chest_pose(),
+            );
+            for (arm, q) in reaching {
+                let mut request = path_of(arm, &[q]);
+                request.arms[0].start_joint_positions = Some(q.to_vec());
+                let checked = check(&node, &request, an_hour_on()).expect("an answer");
+                assert_eq!(
+                    checked.clear,
+                    reach > 0.0,
+                    "{} at {q:?}, top_under_view_m {reach}: {}",
+                    arm_name(arm),
+                    checked.reason
+                );
+            }
+            let unseen = node.unseen.as_ref().expect("unseen space occupied");
+            let map = lock(&node.map);
+            let swept = lock(&unseen.sweep).swept.clone();
+            let (planning, _) = unseen
+                .known
+                .planning_map(&map.voxels, &swept, map.view.as_ref());
+            let occupied = |p: [f64; 3]| planning.is_occupied(planning.key(p).expect("in the map"));
+            assert!(occupied([0.07, 0.29, TOP - 0.03]));
+            assert_eq!(occupied([0.07, 0.29, TOP + 0.05]), reach == 0.0);
+            assert!(occupied([0.05, 0.45, TOP + 0.05]));
         }
     }
 }
