@@ -13,11 +13,10 @@ pair for on the engine clock (exts.lidar_sensor).
 
 Every robot is commanded through its own limb and base pairs and publishes
 its state back on them; the copy a pair carries is the robot it belongs to,
-and the parts it is driven by are its own model's. A base's wheels run at the
-rates of its pair's latest setpoint, and at rate 0 while it holds none; once
-a reading of the pairs finds that pair gone, or the setpoint outlives its
-leader's window on the engine's clock, they are held where they stand, the
-integral of each wheel's loop cleared (sim_robot_core.setpoints). Transport is
+and the parts it is driven by are its own model's. A base's wheels follow
+the latest valid rates, or rate 0 while the base has no setpoint. When
+sim_robot_core.setpoints reports a lost pair or an expired command, the
+engine clears each wheel's integral and holds it where it stands. Transport is
 typed peppygen via SimTopicIO; there is no JSON and no raw peppylib on the
 path.
 """
@@ -468,8 +467,8 @@ class IsaacBridgeExtension:
         if states is None:
             return
         positions, _ = states
-        setpoint = self._io.setpoints.base(robot, now_s)
-        if self._io.setpoints.take_base_release(robot):
+        setpoint, released = self._io.setpoints.base(robot, now_s)
+        if released:
             self._let_go_of_wheels(robot)
         rates = (0.0,) * len(wheels) if setpoint is None else setpoint.velocities
         loops = tuple(

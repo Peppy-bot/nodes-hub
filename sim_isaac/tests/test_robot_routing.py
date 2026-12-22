@@ -610,8 +610,10 @@ class TestSetpoints:
         assert scene.io.setpoints.arm("bravo", "left_arm") == _arm([0.9] * 7)
 
 
-def _base_setpoint(sender, positions, velocities=()):
-    return sender.info, SimpleNamespace(positions=list(positions), velocities=list(velocities))
+def _base_setpoint(sender, positions, velocities=(), timestamp=0.0):
+    return sender.info, SimpleNamespace(
+        positions=list(positions), velocities=list(velocities), timestamp=timestamp
+    )
 
 
 class TestBases:
@@ -622,10 +624,37 @@ class TestBases:
         pair("bases", DELTA_BASE)
         return scene
 
+    @pytest.mark.parametrize("publisher", [True, False])
+    def test_delayed_wheel_rates_expire_on_the_clock_that_stamps_their_state(
+        self, rolling, monkeypatch, publisher
+    ):
+        epoch_s = 1_700_000_000
+        stamp = 0.0 if publisher else epoch_s + 0.125
+        _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, -1.0], stamp)])
+        io = rolling.io
+        if publisher:
+            io._clock_publisher = object()
+        now_ns = epoch_s * 10**9 + 625_000_000
+        monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: now_ns)
+        assert io.setpoints.base("delta", 0.5)[0] is not None
+        now_ns += 1
+        assert io.setpoints.base("delta", 0.500000001 if publisher else 0.5) == (None, True)
+
+    def test_motion_before_the_first_bound_tick_stays_dropped(self, rolling, monkeypatch):
+        def no_tick():
+            raise RuntimeError("no clock tick yet")
+
+        _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, 1.0])])
+        setpoints = rolling.io.setpoints
+        monkeypatch.setattr(sim_topics.clock, "now_ns", no_tick)
+        assert setpoints.base("delta", 0.0) == (None, True)
+        monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: 1)
+        assert setpoints.base("delta", 0.1) == (None, False)
+
     def test_a_base_setpoint_reaches_its_robots_wheels_at_its_velocities(self, rolling):
         _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, -1.0])])
 
-        assert rolling.io.setpoints.base("delta", 0.0) == _arm([0.0, 0.0], [1.0, -1.0])
+        assert rolling.io.setpoints.base("delta", 0.0) == (_arm([0.0, 0.0], [1.0, -1.0]), False)
         assert rolling.io.held_by("delta") == Held(bases=frozenset({"base"}))
 
     @pytest.mark.parametrize(
@@ -642,7 +671,7 @@ class TestBases:
     def test_a_base_setpoint_the_shared_parse_refuses_never_reaches_the_wheels(self, rolling, positions, velocities):
         _serve(rolling, bases=[_base_setpoint(DELTA_BASE, positions, velocities)])
 
-        assert rolling.io.setpoints.base("delta", 0.0) is None
+        assert rolling.io.setpoints.base("delta", 0.0) == (None, False)
 
     def test_a_base_the_robot_lacks_or_names_otherwise_drives_nothing(self, scene):
         _admit(scene, "charlo", "so101")
@@ -659,8 +688,8 @@ class TestBases:
             ],
         )
 
-        assert scene.io.setpoints.base("charlo", 0.0) is None
-        assert scene.io.setpoints.base("delta", 0.0) is None
+        assert scene.io.setpoints.base("charlo", 0.0) == (None, False)
+        assert scene.io.setpoints.base("delta", 0.0) == (None, False)
 
     def test_once_its_pair_is_gone_the_wheels_hold_and_a_returning_pair_drives_nothing_until_it_sends(
         self, rolling
@@ -668,24 +697,24 @@ class TestBases:
         _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, 1.0])])
 
         rolling.io.setpoints.keep_paired_bases()
-        assert rolling.io.setpoints.base("delta", 0.0) is not None
+        assert rolling.io.setpoints.base("delta", 0.0)[0] is not None
         pair("bases")
         rolling.io.setpoints.keep_paired_bases()
-        assert rolling.io.setpoints.base("delta", 0.0) is None
+        assert rolling.io.setpoints.base("delta", 0.0) == (None, True)
         pair("bases", DELTA_BASE)
         rolling.io.setpoints.keep_paired_bases()
-        assert rolling.io.setpoints.base("delta", 0.0) is None
+        assert rolling.io.setpoints.base("delta", 0.0) == (None, False)
 
     def test_a_dropped_setpoint_holds_the_wheels_and_a_robot_that_left_takes_its_own(self, rolling):
         _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, 1.0])])
 
         rolling.io.setpoints.drop_base("delta")
-        assert rolling.io.setpoints.base("delta", 0.0) is None
+        assert rolling.io.setpoints.base("delta", 0.0) == (None, False)
 
         _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [0.5, 0.5])])
-        assert rolling.io.setpoints.base("delta", 0.0) is not None
+        assert rolling.io.setpoints.base("delta", 0.0)[0] is not None
         rolling.io.setpoints.forget("delta")
-        assert rolling.io.setpoints.base("delta", 0.0) is None
+        assert rolling.io.setpoints.base("delta", 0.0) == (None, False)
 
     def test_the_wheels_state_goes_back_on_the_bases_pair(self, rolling):
         _serve(rolling)

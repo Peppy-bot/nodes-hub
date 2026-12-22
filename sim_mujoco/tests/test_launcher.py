@@ -82,10 +82,7 @@ class _NoSetpoints:
         return None
 
     def base(self, robot, now_s):
-        return None
-
-    def take_base_release(self, robot):
-        return False
+        return None, False
 
 
 class FakeIO:

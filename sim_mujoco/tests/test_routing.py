@@ -71,8 +71,10 @@ def _admit(scene, name: str, model: str) -> None:
     scene.robots.admit(name, entry, Caller("sim16", f"{name}_init"))
 
 
-def _arm_setpoint(sender, positions, velocities=()):
-    return sender.info, SimpleNamespace(positions=list(positions), velocities=list(velocities))
+def _arm_setpoint(sender, positions, velocities=(), timestamp=0.0):
+    return sender.info, SimpleNamespace(
+        positions=list(positions), velocities=list(velocities), timestamp=timestamp
+    )
 
 
 def _arm(positions, velocities=()) -> JointSetpoint:
@@ -544,13 +546,46 @@ class TestSetpoints:
 
 
 class TestTheBase:
+    @pytest.mark.parametrize("publisher", [True, False])
+    def test_delayed_wheel_rates_expire_on_the_clock_that_stamps_their_state(
+        self, scene, monkeypatch, publisher
+    ):
+        _admit(scene, "india", "botshare_base")
+        pair("bases", INDIA_BASE)
+        epoch_s = 1_700_000_000
+        stamp = 0.0 if publisher else epoch_s + 0.125
+        _serve(scene, bases=[_arm_setpoint(INDIA_BASE, [0.0, 0.0], [1.0, -1.0], stamp)])
+        io = scene.io
+        if publisher:
+            io._clock_publisher = object()
+        now_ns = epoch_s * 10**9 + 625_000_000
+        monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: now_ns)
+        assert io.setpoints.base("india", 0.5)[0] is not None
+        now_ns += 1
+        assert io.setpoints.base("india", 0.500000001 if publisher else 0.5) == (None, True)
+
+    def test_motion_before_the_first_bound_tick_stays_dropped(self, scene, monkeypatch):
+        def no_tick():
+            raise RuntimeError("no clock tick yet")
+
+        _admit(scene, "india", "botshare_base")
+        pair("bases", INDIA_BASE)
+        _serve(scene, bases=[_arm_setpoint(INDIA_BASE, [0.0, 0.0], [1.0, 1.0])])
+        setpoints = scene.io.setpoints
+        monkeypatch.setattr(sim_topics.clock, "now_ns", no_tick)
+        assert setpoints.base("india", 0.0) == (None, True)
+        monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: 1)
+        assert setpoints.base("india", 0.1) == (None, False)
+
     def test_a_base_setpoint_reaches_the_base_of_the_copy_it_carries(self, scene):
         _admit(scene, "india", "botshare_base")
         pair("bases", INDIA_BASE)
 
         _serve(scene, bases=[_arm_setpoint(INDIA_BASE, [0.0, 0.0], [1.0, 1.5])])
 
-        assert scene.io.setpoints.base("india", 0.0) == JointSetpoint((0.0, 0.0), (1.0, 1.5))
+        assert scene.io.setpoints.base("india", 0.0) == (
+            JointSetpoint((0.0, 0.0), (1.0, 1.5)), False
+        )
         assert scene.io.held_by("india") == Held(bases=frozenset({"base"}))
 
     @pytest.mark.parametrize(
@@ -571,7 +606,7 @@ class TestTheBase:
 
         _serve(scene, bases=[_arm_setpoint(INDIA_BASE, positions, velocities)])
 
-        assert scene.io.setpoints.base("india", 0.0) is None
+        assert scene.io.setpoints.base("india", 0.0) == (None, False)
 
     def test_a_base_pair_of_a_robot_with_no_base_drives_nothing(self, scene):
         _admit(scene, "charlo", "so101")
@@ -580,7 +615,7 @@ class TestTheBase:
 
         _serve(scene, bases=[_arm_setpoint(stray, [0.0, 0.0], [1.0, 1.0])])
 
-        assert scene.io.setpoints.base("charlo", 0.0) is None
+        assert scene.io.setpoints.base("charlo", 0.0) == (None, False)
 
     def test_the_wheels_hold_at_rate_0_once_a_reading_finds_their_pair_gone(self, scene):
         _admit(scene, "india", "botshare_base")
@@ -588,12 +623,11 @@ class TestTheBase:
         _serve(scene, bases=[_arm_setpoint(INDIA_BASE, [0.0, 0.0], [1.0, 1.5])])
 
         scene.io.setpoints.keep_paired_bases()
-        assert scene.io.setpoints.base("india", 0.0) is not None
+        assert scene.io.setpoints.base("india", 0.0)[0] is not None
         pair("bases")
         scene.io.setpoints.keep_paired_bases()
 
-        assert scene.io.setpoints.base("india", 0.0) is None
-        assert scene.io.setpoints.take_base_release("india")
+        assert scene.io.setpoints.base("india", 0.0) == (None, True)
 
     def test_a_base_pair_that_comes_back_drives_nothing_until_its_leader_sends(self, scene):
         _admit(scene, "india", "botshare_base")
@@ -604,12 +638,13 @@ class TestTheBase:
         back = member("india_base_inst", "base", "india", core_node="sim17")
         pair("bases", back)
         scene.io.setpoints.keep_paired_bases()
-        assert scene.io.setpoints.base("india", 0.0) is None
-        assert scene.io.setpoints.take_base_release("india"), "its wheels are held where they stand"
+        assert scene.io.setpoints.base("india", 0.0) == (None, True)
 
         _serve(scene, bases=[_arm_setpoint(back, [0.0, 0.0], [0.5, 0.5])])
         scene.io.setpoints.keep_paired_bases()
-        assert scene.io.setpoints.base("india", 0.0) == JointSetpoint((0.0, 0.0), (0.5, 0.5))
+        assert scene.io.setpoints.base("india", 0.0) == (
+            JointSetpoint((0.0, 0.0), (0.5, 0.5)), False
+        )
 
     def test_a_robot_that_left_takes_its_base_setpoint_with_it(self, scene):
         _admit(scene, "india", "botshare_base")
@@ -618,7 +653,7 @@ class TestTheBase:
 
         scene.io.setpoints.forget("india")
 
-        assert scene.io.setpoints.base("india", 0.0) is None
+        assert scene.io.setpoints.base("india", 0.0) == (None, False)
 
     def test_the_wheel_state_goes_back_on_the_base_pair_of_its_robot(self, scene):
         _admit(scene, "india", "botshare_base")

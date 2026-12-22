@@ -136,10 +136,7 @@ class _BaseSetpoint:
         self.latest: JointSetpoint | None = None
 
     def base(self, _robot, _now_s):
-        return self.latest
-
-    def take_base_release(self, _robot) -> bool:
-        return False
+        return self.latest, False
 
     def arm(self, _robot, _arm):
         return None

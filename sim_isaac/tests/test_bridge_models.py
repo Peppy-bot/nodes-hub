@@ -482,8 +482,7 @@ def _rolling(engine, monkeypatch):
     registry.standing.return_value = {"delta": Mock()}
     io.camera_robots.return_value = set()
     io.lidar_pairs.return_value = set()
-    io.setpoints.base.return_value = None
-    io.setpoints.take_base_release.return_value = False
+    io.setpoints.base.return_value = (None, False)
     objects = Mock()
     objects.capture_object_states.return_value = None
     bridge = engine.IsaacBridgeExtension(world, io, registry, objects, state_rate_hz=60, renders=False)
@@ -524,7 +523,9 @@ class TestDrivingABase:
         """The integral clamps at the cap over ki, so the target velocity
         stands at most the cap over kp above the rate, each wheel by its own
         loop."""
-        rolling._io.setpoints.base.return_value = JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, -2.0))
+        rolling._io.setpoints.base.return_value = (
+            JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, -2.0)), False
+        )
         for step in range(120):
             _step_at(rolling, step * _STEP_S)
 
@@ -535,7 +536,9 @@ class TestDrivingABase:
         }
 
     def test_each_wheel_follows_the_rate_of_its_setpoint_through_its_loop(self, engine, rolling):
-        rolling._io.setpoints.base.return_value = JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, -1.0))
+        rolling._io.setpoints.base.return_value = (
+            JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, -1.0)), False
+        )
 
         _step_at(rolling, 0.0)
         # A first read anchors each loop at rest: the drive's target is the rate.
@@ -568,7 +571,9 @@ class TestDrivingABase:
         """A stalled wheel stores its loop's integral at the clamp; once its
         setpoint is dropped and its wheels released, the drive's target is 0,
         and the loop holds the wheel at its angle from there."""
-        rolling._io.setpoints.base.return_value = JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, -2.0))
+        rolling._io.setpoints.base.return_value = (
+            JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, -2.0)), False
+        )
         for step in range(120):
             _step_at(rolling, step * _STEP_S)
         assert [loop.integral for loop in rolling._wheels["delta"]] == [
@@ -576,13 +581,12 @@ class TestDrivingABase:
             pytest.approx(-12.0 / 32.0),
         ]
 
-        rolling._io.setpoints.base.return_value = None
-        rolling._io.setpoints.take_base_release.return_value = True
+        rolling._io.setpoints.base.return_value = (None, True)
         _step_at(rolling, 120 * _STEP_S)
 
         _wheel_targets(engine).assert_called_with(dict.fromkeys(_WHEELS, 0.0))
         assert [loop.integral for loop in rolling._wheels["delta"]] == [0.0, 0.0]
-        rolling._io.setpoints.take_base_release.return_value = False
+        rolling._io.setpoints.base.return_value = (None, False)
         _step_at(rolling, 121 * _STEP_S, left=0.01)
         (targets,) = _wheel_targets(engine).call_args.args
         assert targets["left_wheel_joint"] == pytest.approx(64.0 / 128.0 * -0.01), "pushed back to where it stood"
@@ -614,7 +618,9 @@ class TestDrivingABase:
         assert (linear, angular) == ((0.2, 0.0, 0.0), (0.0, 0.0, 0.1))
 
     def test_a_robot_moved_since_the_last_step_is_set_down_at_rest(self, engine, rolling):
-        rolling._io.setpoints.base.return_value = JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, 2.0))
+        rolling._io.setpoints.base.return_value = (
+            JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, 2.0)), False
+        )
         _step_at(rolling, 0.0)
         _step_at(rolling, _STEP_S, left=0.01, right=0.01)
         rolling._world.take_set_down.return_value = {"delta"}
@@ -631,7 +637,9 @@ class TestDrivingABase:
     def test_a_moved_robot_whose_set_down_is_refused_keeps_its_setpoint_and_its_loops(
         self, engine, rolling, monkeypatch
     ):
-        rolling._io.setpoints.base.return_value = JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, 2.0))
+        rolling._io.setpoints.base.return_value = (
+            JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, 2.0)), False
+        )
         _step_at(rolling, 0.0)
         _step_at(rolling, _STEP_S, left=0.01, right=0.01)
         monkeypatch.setattr(rolling._limbs["delta"].articulation, "set_down_at", lambda position, orientation: False)
@@ -663,7 +671,9 @@ class TestDrivingABase:
     ):
         """A prim removal drops the views and takes them again with the
         timeline playing: the wheels stand where they turned."""
-        rolling._io.setpoints.base.return_value = JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, 2.0))
+        rolling._io.setpoints.base.return_value = (
+            JointSetpoint(positions=(0.0, 0.0), velocities=(2.0, 2.0)), False
+        )
         _step_at(rolling, 0.0, left=0.5)
         _step_at(rolling, _STEP_S, left=0.51)
         integral = rolling._wheels["delta"][0].integral

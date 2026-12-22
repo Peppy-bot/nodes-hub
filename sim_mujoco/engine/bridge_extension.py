@@ -10,11 +10,10 @@ stands, and sweeps the lidars of the robots standing against the geometry
 the step computed (exts.lidar_sensor).
 
 Every robot is driven through its own limb and base pairs and publishes its
-state back on them. A base's wheels run at the rates of its pair's latest
-setpoint, and at rate 0 while it holds none; once a reading of the pairs
-finds that pair gone, or the setpoint outlives its leader's window on the
-engine's clock, they are held where they stand, the integral of each wheel's
-rate loop cleared (sim_robot_core.setpoints). A robot's joints, actuators,
+state back on them. A base's wheels follow the latest valid rates, or rate
+0 while the base has no setpoint. When sim_robot_core.setpoints reports a
+lost pair or an expired command, the engine clears each wheel's integral
+and holds it where it stands. A robot's joints, actuators,
 cameras and bodies carry its own prefix in the scene, which is what tells one
 robot's limbs and lidars from another's when two robots of the same model
 stand together.
@@ -415,8 +414,8 @@ class MujocoBridgeExtension:
                     limbs.actuator.write_controls(controls)
 
             if limbs.wheels is not None:
-                setpoint = setpoints.base(robot, now_s)
-                if setpoints.take_base_release(robot):
+                setpoint, released = setpoints.base(robot, now_s)
+                if released:
                     limbs.wheels.hold()
                 stopped = (0.0,) * len(limbs.entry.wheel_joints())
                 limbs.wheels.drive(stopped if setpoint is None else setpoint.velocities)
