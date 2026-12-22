@@ -6,7 +6,9 @@ frames in the robot frame and a planning scene of collision objects, objects att
 an arm's grasp link and pairs allowed to touch, as MoveIt's planning scene holds them; it
 plans the arms' path with OMPL, keeping a clearance from the map, the objects, the
 robot's own body and between the arms, computes straight lines of a link by inverse
-kinematics, and checks paths from other sources the same way.
+kinematics, and checks paths from other sources the same way. Space the camera has not
+seen counts free, or, as an option, occupied but where the robot itself shows it clear
+(Unseen space).
 It implements `motion_planning:v1` and moves nothing: a caller runs a plan with
 limb_motion's `execute_joint_path`, passing every arm of the answer and each arm's
 `start_joint_positions` as its `expected_start_joint_positions`.
@@ -145,7 +147,9 @@ A pose `move_arm` refuses for its orientation plans here, with the slack named i
   - Any other reading marks its voxel occupied and its ray clears the space before it.
 - Adding, moving or attaching an object clears every voxel it intersects where it then
   stands: a call of `apply_collision_objects` clears where it leaves each object it adds
-  or moves, and nothing for one it then removes.
+  or moves, and nothing for one it then removes. With `unseen_space` "occupied", it first
+  makes unknown again the voxels each object it removes, moves or replaces cleared where
+  it stood ([Unseen space](#unseen-space)).
 - A frame waits for the joint positions at its stamp. At most two frames wait.
   Of these the map takes the latest capture whose stamp `limb_states` has reached.
   A delayed arrival cannot displace a newer capture whose joints are ready or
@@ -224,6 +228,72 @@ step here:
 | Seen | Else the label of the mesh drawn at the pixel, a model cell (`stereo_camera_model.cpp`, lines 177-179; `depth_image_octomap_updater.cpp`, lines 561-569). | Cut out, including readings in the close padding's span outside any shadow. |
 | Model cells | Kept out of the occupied cells, set to the lowest log-odds, and their rays cleared (`depth_image_octomap_updater.cpp`, lines 613-615; `lazy_free_space_updater/src/lazy_free_space_updater.cpp`, lines 152-161 and 186-188). | Within `max_range_m` the same. Beyond that range both hits and cutouts clear their rays up to the range and mark nothing. |
 | Values | Near 0.3 m, far 5.0 m, shadow 0.04 m, padding scale 0.0 and offset 0.02 m by default (`depth_image_octomap_updater.cpp`, lines 68-72); the near plane above 0 and nearer than the far one (`mesh_filter/src/sensor_model.cpp`, lines 59-68). | The launchers give MoveIt's padding scale. OpenArm v2's padding offset is 0.06 m, since the arm's external cables read up to 7 cm off its collision model. The guide in launchers-hub's `openarm/README.md` says how to route them. SO-101's is 0. The launchers set `shadow_threshold_m` to 0.1 m on OpenArm v2 and 0.04 m on SO-101. MoveIt's perception tutorial pairs the depth image updater with a shadow threshold of 0.2 m (moveit2_tutorials 2cdf9511, `doc/examples/perception_pipeline/config/sensors_3d.yaml`, line 19). A camera whose `min_depth_m` lies below 0 or at or past its `max_depth_m`, or whose `max_depth_m` lies at or short of the near plane, is described again a second later, and a refused plan or check names its values. |
+
+## Unseen space
+
+- By default (`unseen_space` "free") a voxel no ray of the camera has reached counts free,
+  as MoveIt's octomap counts an unknown cell. With `unseen_space` "occupied", plans and
+  checks run on a copy of the map in which such a voxel counts, by the first rule that
+  takes it:
+  1. free within the margin of a body of the robot measured there: its fixed body, and
+     each arm's links, its fingers at the measured openings and the objects attached to
+     its grasp link, through the states measured since the map was last cleared;
+  2. occupied below a voxel the camera has seen occupied in its column: a seen surface
+     stands solid down to the floor;
+  3. free within the margin of an arm moved along its path of `known_free_joint_paths`,
+     with its center in a box of `known_free_boxes`, or up to `free_above_seen_m` above the
+     highest voxel the camera has seen in its column, where it saw that voxel free, or
+     occupied with its center more than a voxel below the camera's origin at the newest
+     frame the map took (a top face the camera looked down on, or the side of a body where
+     the picture's edge cuts it off: the columns behind such a side stay unseen, so a body
+     thinner than a voxel or two that rays pass around is the case this rule does not
+     cover);
+  4. occupied elsewhere.
+
+  A voxel a ray has reached keeps what it holds. The published map and
+  `get_planning_scene` hold the map as the camera saw it. The band assumes open space
+  above what the camera saw: over a surface at the far edge of its view, something hanging
+  above the surface outside the view is not known. An underside the camera looked up at
+  takes no band, and neither does an occupied top before the map has taken a frame.
+- The margin is `min_clearance_m` plus half of `voxel_size_m`, from a body to a voxel's
+  box, as the clearance check measures them. A task takes each arm's newest measured state
+  every 50 ms, and each plan and check takes the newest one: the straight joint motion
+  from the state taken before, in steps that move no point of the arm more than a quarter
+  of a voxel, a state less than an eighth of a voxel from the one taken before passed
+  over. A state measured more than 0.25 s after the arm was last measured where the sweep
+  took it, after a pause in the measurements, is taken alone. A known-free path is swept
+  as a joint path runs it, along its legs and around the arcs that round its corners, from
+  either end, in the same steps, with the fingers at every opening of the gripper in steps
+  that move no point of them more than a quarter of a voxel. Every state of a run through the states taken lies within a quarter of a voxel
+  of one, so a repeat of a measured motion, or a run along a known-free path, keeps
+  `min_clearance_m` plus a quarter of a voxel from every voxel counted occupied, more than
+  a plan's clearance. A clear of the map, or a restart of the history on a clock that went
+  back, starts the sweep again from the fixed body when every arm stands within
+  `start_tolerance_rad` of the first position of its known-free path, or has none, at the
+  next state taken; when an arm stands elsewhere, the sweep stays, so the arm can go back
+  the way it came.
+- `known_free_joint_paths` and `known_free_boxes` are taken on trust: they state space
+  that the robot's placement keeps clear, in the robot frame, such as the space about its
+  shoulders where its own camera cannot see. A box asserts that nothing stands in it that
+  the camera has not seen: a work top, shelf or wall that reaches into a box outside the
+  camera's view counts free there, so a box leaves out every place where the robot may be
+  set beside such a surface. A malformed box, or one with a minimum above its maximum,
+  stops the node naming the parameter.
+- An object that `apply_collision_objects` removes, moves or replaces leaves the voxels it
+  cleared unknown, as no ray had reached them: they count occupied again until the camera
+  sees them or the robot shows them clear. An attach leaves them cleared, the object going
+  with the hand, which sweeps its space.
+- An object allowed to touch `occupancy_map` (`set_allowed_collision`) is exempt from the
+  voxels the camera saw occupied, and keeps `min_clearance_m` from those counted occupied
+  because no ray has reached them.
+- A refusal whose request passes on the map as the camera saw it says that space the
+  camera has not seen is the cause: a check that gets further there, a start refused only
+  here, and a plan with no goal or no path that plans there within 1 s. A Cartesian path
+  that unseen space stops short logs it at info, its result carrying no message.
+- A search for a path rarely finds one that must stay within the margin of a measured
+  motion or a known-free path alone; `check_joint_path` checks a run along it.
+- Each plan and check logs at info how many voxels it counted occupied and free, and the
+  time it took to build the map and its distance field.
 
 ## Frames
 
@@ -719,7 +789,9 @@ sampling, which departs too, is in "The robot".
 ## Parameters and links
 
 See `peppy.json5` for the commented list. Every parameter but `cache_window_s` (10 s by
-default) and `occupancy_map_rate_hz` (1.0) is required, and the launcher sets each one. `min_clearance_m` stands at or above the backbone's
+default), `occupancy_map_rate_hz` (1.0), `unseen_space` ("free"), `known_free_joint_paths`
+and `known_free_boxes` (none) and `free_above_seen_m` (0) is required, and the launcher sets
+each one. `min_clearance_m` stands at or above the backbone's
 `d_safe_m`, so the backbone's guard does not slow the arm on a planned path. A
 parameter outside its range stops the node with a message that names it.
 

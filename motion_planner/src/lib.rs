@@ -10,6 +10,7 @@ pub mod fingers;
 mod follow;
 pub mod history;
 pub mod intake;
+pub mod known_free;
 pub mod node;
 pub mod own_body;
 pub mod request;

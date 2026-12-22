@@ -8,7 +8,10 @@ use peppygen::Parameters;
 pub fn parameters() -> Parameters {
     Parameters {
         cache_window_s: 10.0,
+        free_above_seen_m: 0.0,
         goal_samples: 10,
+        known_free_boxes: String::new(),
+        known_free_joint_paths: String::new(),
         map_max_x_m: 0.66,
         map_max_y_m: 0.82,
         map_max_z_m: 1.36,
@@ -26,6 +29,7 @@ pub fn parameters() -> Parameters {
         planning_attempts: 1,
         shadow_threshold_m: 0.1,
         start_tolerance_rad: 0.05,
+        unseen_space: "free".to_string(),
         voxel_size_m: 0.02,
     }
 }

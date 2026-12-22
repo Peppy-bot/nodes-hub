@@ -28,11 +28,11 @@ use control_core::sync::wait_for;
 use control_core::{asking, receiving, serving};
 use frame_tree::{FrameName, LookupTime, Stamp, Transform};
 use motion_planning_core::{
-    Arm, ArmGoal, Arms, AttachRequest, CartesianFailure, CartesianRequest, CheckFailure,
+    Arm, ArmGoal, Arms, AttachRequest, Body, CartesianFailure, CartesianRequest, CheckFailure,
     CheckRequest, Collisions, Contact, DepthCamera, Goal, Holder, IkGoalSampler, ObjectRequest,
     PathCheck, PathFault, PathOrientation, PlanFailure, PlanRequest, PlanningScene, Reference,
-    RobotLinks, RobotPart, Scene, SceneError, SelfModel, StartFault, cartesian_path, check_path,
-    insert_cut_out, iteration_bound, plan_path, start_inside_limits,
+    RobotLinks, RobotPart, Scene, SceneError, SelfModel, StartFault, Vacated, cartesian_path,
+    check_path, insert_cut_out, iteration_bound, plan_path, start_inside_limits,
 };
 use occupancy_map::{DistanceField, MeshFilterSettings, Scan, VoxelMap};
 use ompl_bridge::PLANNING_THREADS;
@@ -60,11 +60,15 @@ use robot_description::{ArmId, OnShape, PerArm, RobotDescription, on_shape};
 use tokio::sync::watch;
 use tracing::{error, info};
 
-use crate::config::{Config, MeshFilterParameters};
+use crate::config::{Config, MeshFilterParameters, UnseenSpace};
 use crate::fingers::{FingerFault, riders_of_the_arms, with_held_objects};
 use crate::follow::follow_tree;
 use crate::history::{ArmJoints, History, Measured};
 use crate::intake::robot_meshes;
+use crate::known_free::{
+    ArmSweep, Carrying, KnownFree, VoxelGrid, VoxelSet, add_joint_path, joint_path_states,
+    opening_steps, sweep_step,
+};
 use crate::own_body::OwnBody;
 use crate::request::{
     ArmGoals, ArmStarts, CartesianQuery, CheckQuery, PlanQuery, RequestError, listed,
@@ -90,6 +94,11 @@ const CHECK_TIME: Duration = Duration::from_secs(10);
 const HISTORY_SPAN: Duration = Duration::from_secs(2);
 /// The pause before asking the camera again for its description.
 const RETRY: Duration = Duration::from_secs(1);
+/// How often the sweep of the space the robot shows clear takes its newest measured state.
+const SWEEP_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a plan refused on space the camera has not seen is tried again on the map as
+/// the camera saw it, to tell whether that space is the cause.
+const UNSEEN_PROBE_TIME: Duration = Duration::from_secs(1);
 /// The seed of every goal search. The map's stamp joins it for OMPL and CHOMP.
 /// The same request on the same stamped map repeats when no part ends at its
 /// deadline. An `rrt_star` plan plans until its deadline, so its path depends on how far
@@ -118,6 +127,11 @@ const OWN_BODY_WAY_OUT: &str = "move the arms to the home posture with move_to_h
 /// the clearance from it, tells the caller to do.
 const CLEAR_OR_ALLOW_WAY_OUT: &str = "move the arms clear first, or allow the pair with \
                                       set_allowed_collision";
+/// What a refusal says after its fault when, with unseen_space "occupied", the request
+/// passes on the map as the camera saw it.
+const UNSEEN_CAUSE: &str = "the cause is space the camera has not seen, which counts as \
+                            occupied: let the camera see it first, or move through space it \
+                            has seen";
 
 /// The links of the depth camera the map reads. The transforms link, bound to every
 /// publisher of the robot's tree, is bound too.
@@ -181,8 +195,13 @@ fn tree_bound(runner: &NodeRunner) -> bool {
 struct Map {
     voxels: VoxelMap,
     stamp: Option<SystemTime>,
+    /// The height in the robot frame of the camera's origin at the newest depth frame the map
+    /// took, which a clear keeps; none before any.
+    sensor_height: Option<f64>,
     waiting: Waiting,
     cleared_at: Option<SystemTime>,
+    /// How many times the map has been cleared.
+    clears: u64,
 }
 
 /// What the map waits on while it holds no frame.
@@ -206,6 +225,7 @@ impl Map {
     fn clear_at(&mut self, at: Option<SystemTime>) {
         self.voxels.clear();
         self.cleared_at = at;
+        self.clears += 1;
         if self.stamp.take().is_some() {
             self.wait_on(Waiting::Passing(AWAITING_FRAME.to_string()));
         }
@@ -252,6 +272,115 @@ struct Node<const N: usize, const D: usize, const K: usize> {
     restarts: AtomicU64,
     /// Whether the launcher bound a slot of the depth camera.
     camera_linked: bool,
+    /// What plans and checks count free of the space no ray has reached, with unseen_space
+    /// "occupied"; none with "free".
+    unseen: Option<UnseenOccupied<N, K>>,
+}
+
+/// What plans and checks count free of the space no ray of the camera has reached, which
+/// counts occupied elsewhere: what the robot's fixed body and the known-free joint paths
+/// hold, and what the robot's measured bodies swept since the map was last cleared.
+struct UnseenOccupied<const N: usize, const K: usize> {
+    known: KnownFree,
+    sweep: Mutex<Sweep<N, K>>,
+}
+
+/// The voxels the robot's measured bodies swept, its fixed body's among them, since the
+/// map's `clears`-th clear, and each arm's sweep.
+struct Sweep<const N: usize, const K: usize> {
+    clears: u64,
+    swept: VoxelSet,
+    arms: PerArm<ArmSweep<N>, K>,
+}
+
+impl<const N: usize, const K: usize> Sweep<N, K> {
+    /// The sweep after the map's `clears`-th clear: the robot's fixed body alone.
+    fn after(known: &KnownFree, clears: u64) -> Self {
+        Self {
+            clears,
+            swept: known.body.clone(),
+            arms: PerArm::from_fn(|_| ArmSweep::default()),
+        }
+    }
+}
+
+impl<const N: usize, const K: usize> UnseenOccupied<N, K> {
+    /// The sweep with the robot at `measured`, the newest measurement, taken in, each arm's
+    /// links carrying the fingers of `own` and the objects `scene` attaches to its grasp
+    /// link. After a clear of the map it starts again from the fixed body while every arm
+    /// stands at the start of its known-free joint path, or has none; an arm that stands
+    /// elsewhere keeps the sweep, the space it came through among it.
+    fn take<const D: usize>(
+        &self,
+        node: &Node<N, D, K>,
+        measured: &Measured<N, K>,
+        own: &OwnBody<N, K>,
+        scene: &PlanningScene,
+    ) -> std::result::Result<MutexGuard<'_, Sweep<N, K>>, FingerFault> {
+        let mut sweep = lock(&self.sweep);
+        let clears = lock(&node.map).clears;
+        if sweep.clears != clears {
+            if at_known_free_starts(node, measured) {
+                *sweep = Sweep::after(&self.known, clears);
+            } else {
+                sweep.clears = clears;
+            }
+        }
+        let at = node.history.borrow().latest_at();
+        let Sweep { swept, arms, .. } = &mut *sweep;
+        for model in node.arms.iter() {
+            let riders = with_held_objects(own.fingers(model.id, &model.geometry)?, model, scene);
+            let arm = Arm::new(&model.name, &model.geometry).riding(&riders)?;
+            let q = &measured.arms[model.id];
+            let carrying = Carrying::of(&arm, q, measured.openings[model.id]);
+            arms[model.id].take(
+                swept,
+                &self.known.grid,
+                &arm,
+                (q, at),
+                &carrying,
+                self.known.margin,
+            );
+        }
+        Ok(sweep)
+    }
+
+    /// Whether the sweep took each arm last where `measured` has it, its gripper at the same
+    /// opening; if so, each arm stood there at `at`.
+    fn stands_at(&self, measured: &Measured<N, K>, at: Option<SystemTime>) -> bool {
+        let mut sweep = lock(&self.sweep);
+        let stands = PerArm::<(), K>::ids()
+            .all(|arm| sweep.arms[arm].took(&measured.arms[arm], measured.openings[arm]));
+        if stands && let Some(at) = at {
+            for arm in PerArm::<(), K>::ids() {
+                sweep.arms[arm].stood_at(at);
+            }
+        }
+        stands
+    }
+}
+
+/// Whether each arm of `node` stands where `measured` has it within the start tolerance of
+/// the first position of its known-free joint path, or has no such path.
+fn at_known_free_starts<const N: usize, const D: usize, const K: usize>(
+    node: &Node<N, D, K>,
+    measured: &Measured<N, K>,
+) -> bool {
+    let tolerance = node.config.start_tolerance.get();
+    node.arms.iter().all(|model| {
+        let start = node
+            .config
+            .known_free
+            .joint_paths
+            .get(&model.name)
+            .and_then(|path| path.first());
+        start.is_none_or(|start| {
+            start
+                .iter()
+                .zip(&measured.arms[model.id])
+                .all(|(start, q)| (start - q).abs() <= tolerance)
+        })
+    })
 }
 
 /// The planning scene as the node holds it: the scene, and where each object no link carries
@@ -564,6 +693,9 @@ fn serve_robot<const N: usize, const D: usize, const K: usize>(
         }
     };
     tokio::spawn(follow_limb_states(runner.clone(), node.clone()));
+    if node.unseen.is_some() {
+        tokio::spawn(follow_sweep(runner.clone(), node.clone()));
+    }
     match slots {
         CameraSlots::Linked(links) => {
             tokio::spawn(follow_depth(runner.clone(), node.clone(), links));
@@ -695,6 +827,16 @@ fn start<const N: usize, const D: usize, const K: usize>(
         config.min_clearance_m,
         config.planning_attempts
     );
+    let unseen = match config.known_free.unseen_space {
+        UnseenSpace::Free => None,
+        UnseenSpace::Occupied => {
+            let known = known_free(&config, &voxels, &arms, &own)?;
+            Some(UnseenOccupied {
+                sweep: Mutex::new(Sweep::after(&known, 0)),
+                known,
+            })
+        }
+    };
     let history = History::new(HISTORY_SPAN);
     Ok(Node {
         config,
@@ -712,12 +854,99 @@ fn start<const N: usize, const D: usize, const K: usize>(
         map: Mutex::new(Map {
             voxels,
             stamp: None,
+            sensor_height: None,
             waiting: Waiting::Passing(AWAITING_FRAME.to_string()),
             cleared_at: None,
+            clears: 0,
         }),
         history: watch::Sender::new(history),
         restarts: AtomicU64::new(0),
         camera_linked,
+        unseen,
+    })
+}
+
+/// What plans and checks count free of the space no ray has reached before any
+/// measurement, on the map `voxels`: the voxels within the margin of the robot's fixed body,
+/// of each arm along its known-free joint path as a joint path plays it either way, its
+/// fingers at every opening of its gripper, in steps from shut to fully open, and each voxel
+/// whose center lies in a known-free box. Refused, naming known_free_joint_paths, for a path
+/// of an arm the robot does not have, or a position of another count of joints than its
+/// arm's.
+fn known_free<const N: usize, const K: usize>(
+    config: &Config,
+    voxels: &VoxelMap,
+    arms: &PerArm<ArmModel<N>, K>,
+    own: &OwnBody<N, K>,
+) -> std::result::Result<KnownFree, Box<dyn std::error::Error + Send + Sync>> {
+    let started = Instant::now();
+    let grid = VoxelGrid::of(voxels, &config.bounds);
+    let margin = crate::known_free::margin(config.min_clearance_m, voxels.voxel_size());
+    let mut body = VoxelSet::empty(&grid);
+    for (_, pieces) in own.model.clone().fixed_pieces_in_root() {
+        body.add_bodies(&grid, pieces.into_iter().map(Body::Piece), margin);
+    }
+    let mut assumed = VoxelSet::empty(&grid);
+    for (name, positions) in &config.known_free.joint_paths {
+        let Some(model) = arms.iter().find(|arm| arm.name == *name) else {
+            let names: Vec<&str> = arms.iter().map(|arm| arm.name.as_str()).collect();
+            return Err(format!(
+                "known_free_joint_paths names {name:?}, no arm of the robot; its arms are {}",
+                names.join(", ")
+            )
+            .into());
+        };
+        let positions = positions
+            .iter()
+            .map(|q| <[f64; N]>::try_from(q.as_slice()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| {
+                format!(
+                    "known_free_joint_paths gives {name} a position of other than its {N} joints"
+                )
+            })?;
+        let Some(first) = positions.first() else {
+            continue;
+        };
+        let fingers_at = |opening: f64| {
+            let mut own = own.clone();
+            own.set_openings(&PerArm::from_fn(|_| opening));
+            own.fingers(model.id, &model.geometry)
+        };
+        let step = sweep_step(voxels.voxel_size());
+        let (shut, open) = (fingers_at(0.0)?, fingers_at(1.0)?);
+        let count = opening_steps(
+            &Arm::new(&model.name, &model.geometry).riding(&shut)?,
+            &Arm::new(&model.name, &model.geometry).riding(&open)?,
+            first,
+            step,
+        );
+        let fingers = (0..=count)
+            .map(|k| fingers_at(k as f64 / count as f64))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let at_openings = fingers
+            .iter()
+            .map(|riders| Arm::new(&model.name, &model.geometry).riding(riders))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let states = joint_path_states(&at_openings[0], &positions, step);
+        add_joint_path(&mut assumed, &grid, &at_openings, &states, margin);
+    }
+    for [min, max] in &config.known_free.boxes {
+        assumed.add_box(&grid, *min, *max);
+    }
+    info!(
+        "unseen space counts occupied: the fixed body frees {} voxels, and the known-free joint \
+         paths within {margin} m and the known-free boxes {}, in {:?}",
+        body.count(),
+        assumed.count(),
+        started.elapsed()
+    );
+    Ok(KnownFree {
+        grid,
+        margin,
+        body,
+        assumed,
+        free_above_seen_m: config.known_free.free_above_seen_m,
     })
 }
 
@@ -743,6 +972,49 @@ async fn follow_limb_states<const N: usize, const D: usize, const K: usize>(
         },
     )
     .await;
+}
+
+/// Takes the robot's newest measured state into the sweep of the space it shows clear every
+/// `SWEEP_INTERVAL`, off the path that records limb_states, while unseen space counts
+/// occupied.
+async fn follow_sweep<const N: usize, const D: usize, const K: usize>(
+    runner: Arc<NodeRunner>,
+    node: Arc<Node<N, D, K>>,
+) {
+    let Some(unseen) = &node.unseen else {
+        return;
+    };
+    let token = runner.cancellation_token().clone();
+    let faults = LatchedLog::warn("the sweep of the robot's measured bodies");
+    let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => return,
+            _ = ticks.tick() => {}
+        }
+        match tokio::task::block_in_place(|| sweep_newest(&node, unseen)) {
+            Ok(()) => faults.success(),
+            Err(fault) => faults.failure(fault),
+        }
+    }
+}
+
+/// Takes the robot's newest measured state into the sweep of `unseen`, unless it took it
+/// last.
+fn sweep_newest<const N: usize, const D: usize, const K: usize>(
+    node: &Node<N, D, K>,
+    unseen: &UnseenOccupied<N, K>,
+) -> std::result::Result<(), FingerFault> {
+    let Some(measured) = node.latest() else {
+        return Ok(());
+    };
+    if unseen.stands_at(&measured, node.history.borrow().latest_at()) {
+        return Ok(());
+    }
+    let scene = lock(&node.scene).scene.clone();
+    let own = node.own_at(Some(&measured));
+    unseen.take(node, &measured, &own, &scene).map(drop)
 }
 
 /// Records one limb_states message in the history, at its stamp: each arm's joint
@@ -1479,6 +1751,7 @@ impl<const N: usize, const D: usize, const K: usize> Intake<N, D, K> {
             return self.skip("no ray of the depth frame updates the map");
         }
         map.stamp = Some(at);
+        map.sensor_height = Some(depth.sensor.position()[2]);
         self.skipped.success();
     }
 
@@ -1704,8 +1977,23 @@ struct Snapshot<const N: usize, const D: usize, const K: usize> {
     scene: PlanningScene,
     voxels: VoxelMap,
     stamp: Option<SystemTime>,
+    /// The height of the camera's origin at the newest frame the map took.
+    sensor_height: Option<f64>,
     measured: ArmJoints<N, K>,
     own: OwnBody<N, K>,
+    /// With unseen space counted occupied, the voxels the robot's measured bodies swept
+    /// since the map was last cleared, these arms and openings among them.
+    swept: Option<VoxelSet>,
+}
+
+/// The map a plan or a check runs on.
+#[derive(Clone, Copy, PartialEq)]
+enum MapOf {
+    /// The map as plans and checks count it: with unseen_space "occupied", the space no ray
+    /// has reached counted occupied where the robot does not show it clear.
+    Planning,
+    /// The map as the camera saw it.
+    Seen,
 }
 
 impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
@@ -1720,32 +2008,50 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
         own: OwnBody<N, K>,
     ) -> std::result::Result<Self, PlacingRefusal> {
         let placed = placements(node, LookupTime::Latest)?;
-        let (scene, voxels, stamp) = {
+        let (scene, voxels, stamp, sensor_height) = {
             let (mut held, map) = node.scene_and_map();
             framed(node, &map)?;
             placed.move_into(&mut held);
-            (held.scene.clone(), map.voxels.clone(), map.stamp)
+            (
+                held.scene.clone(),
+                map.voxels.clone(),
+                map.stamp,
+                map.sensor_height,
+            )
+        };
+        let swept = match (&node.unseen, &latest) {
+            (Some(unseen), Some(at)) => Some(
+                unseen
+                    .take(node, at, &own, &scene)
+                    .map_err(|e| Refusal::AttemptFailed(format!("the robot's fingers: {e}")))?
+                    .swept
+                    .clone(),
+            ),
+            _ => None,
         };
         let measured = measured_arms(latest)?;
         Ok(Self {
             scene,
             voxels,
             stamp,
+            sensor_height,
             measured,
             own,
+            swept,
         })
     }
 
     /// Runs `run` on the arms of `group`, `G` joints in all, as a plan or a check moves
-    /// them: each arm's fingers carried by its hand at the gripper's opening and the objects
-    /// attached to its grasp link carried with them, the robot's own body checked by
-    /// `self_model`, the scene's other objects where they stand or where an arm the plan
-    /// does not move holds them, and the pieces of the robot it does not move, which a
-    /// carried object keeps clear of, each arm at its joints of `standing`. A finger that
-    /// does not fit its arm, which the robot's model refuses at start, runs nothing.
+    /// them, on the map `on` names: each arm's fingers carried by its hand at the gripper's
+    /// opening and the objects attached to its grasp link carried with them, the robot's own
+    /// body checked by `self_model`, the scene's other objects where they stand or where an
+    /// arm the plan does not move holds them, and the pieces of the robot it does not move,
+    /// which a carried object keeps clear of, each arm at its joints of `standing`. A finger
+    /// that does not fit its arm, which the robot's model refuses at start, runs nothing.
     fn run<const G: usize, T>(
         &self,
         node: &Node<N, D, K>,
+        on: MapOf,
         group: Group<K>,
         standing: &ArmJoints<N, K>,
         self_model: &dyn SelfModel<G>,
@@ -1756,7 +2062,25 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
             .into_iter()
             .map(|arm| &node.arms[arm])
             .collect();
-        let field = DistanceField::of(&self.voxels);
+        let started = Instant::now();
+        let planning = match (on, &node.unseen, &self.swept) {
+            (MapOf::Planning, Some(unseen), Some(swept)) => Some(unseen.known.planning_map(
+                &self.voxels,
+                swept,
+                self.sensor_height,
+            )),
+            _ => None,
+        };
+        let map = planning.as_ref().map_or(&self.voxels, |(map, _)| map);
+        let field = DistanceField::of(map);
+        if let Some((_, counted)) = &planning {
+            info!(
+                "unseen space: {} voxels counted occupied, {} free; the map and its field in {:?}",
+                counted.occupied,
+                counted.freed,
+                started.elapsed()
+            );
+        }
         let carried = models
             .iter()
             .map(|model| {
@@ -1783,11 +2107,16 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
             .stamp
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos() as u64);
+        let objects = if planning.is_some() {
+            objects.objects(&parts).seen_as(&self.voxels)
+        } else {
+            objects.objects(&parts)
+        };
         let scene = Scene {
-            map: &self.voxels,
+            map,
             field: &field,
             stamp: stamp_ns,
-            objects: objects.objects(&parts),
+            objects,
         };
         Ok(run(&arms, &scene))
     }
@@ -1914,12 +2243,14 @@ fn start_tolerance<const G: usize>(config: &Config) -> [f64; G] {
     [config.start_tolerance.get(); G]
 }
 
-/// The check on `snapshot` of the path of the arms of `group`, `G` joints in all, each from
-/// its joints of `standing` through its waypoints of `paths`, against `self_model`, ending by
-/// `deadline`.
+/// The check on the map `on` names of `snapshot` of the path of the arms of `group`, `G`
+/// joints in all, each from its joints of `standing` through its waypoints of `paths`,
+/// against `self_model`, ending by `deadline`.
+#[allow(clippy::too_many_arguments)]
 fn check_group<const N: usize, const D: usize, const K: usize, const G: usize>(
     node: &Node<N, D, K>,
     snapshot: &Snapshot<N, D, K>,
+    on: MapOf,
     group: Group<K>,
     standing: &ArmJoints<N, K>,
     self_model: &dyn SelfModel<G>,
@@ -1936,7 +2267,7 @@ fn check_group<const N: usize, const D: usize, const K: usize, const G: usize>(
     let waypoints: Vec<[f64; G]> = (0..count)
         .map(|k| group.state::<N, G>(|arm| path_of(arm)[k]))
         .collect();
-    snapshot.run(node, group, standing, self_model, |arms, scene| {
+    snapshot.run(node, on, group, standing, self_model, |arms, scene| {
         check_path(
             arms,
             scene,
@@ -2048,8 +2379,13 @@ fn apply_objects<const N: usize, const D: usize, const K: usize>(
     let requests: Vec<ObjectRequest> = entries.iter().map(|entry| entry.request.clone()).collect();
     tokio::task::block_in_place(|| {
         let (mut held, mut map) = node.scene_and_map();
+        let vacated = if node.unseen.is_some() {
+            Vacated::Forgotten
+        } else {
+            Vacated::Cleared
+        };
         held.scene
-            .apply_collision_objects(&requests, &mut map.voxels)
+            .apply_collision_objects(&requests, &mut map.voxels, vacated)
             .map_err(Refusal::from)?;
         for ObjectEntry { request, in_root } in entries {
             let id = request.id().to_string();
@@ -2368,50 +2704,69 @@ fn check<const N: usize, const D: usize, const K: usize>(
         .collect();
     let moved: Vec<ArmId> = named.iter().copied().filter(|arm| !still(*arm)).collect();
     let group = Group::of(if moved.is_empty() { &named } else { &moved });
-    let checked = match group {
-        Group::One(arm) => {
-            let self_model = snapshot.own.of_one_arm(NonZeroUsize::MIN, arm, &standing);
-            check_group::<N, D, K, N>(
-                node,
-                &snapshot,
-                group,
-                &standing,
-                &self_model,
-                &paths,
-                deadline,
-            )
+    let check_on = |on: MapOf| {
+        match group {
+            Group::One(arm) => {
+                let self_model = snapshot.own.of_one_arm(NonZeroUsize::MIN, arm, &standing);
+                check_group::<N, D, K, N>(
+                    node,
+                    &snapshot,
+                    on,
+                    group,
+                    &standing,
+                    &self_model,
+                    &paths,
+                    deadline,
+                )
+            }
+            Group::Every => {
+                let self_model = snapshot.own.of_every_arm(NonZeroUsize::MIN);
+                check_group::<N, D, K, D>(
+                    node,
+                    &snapshot,
+                    on,
+                    group,
+                    &standing,
+                    &self_model,
+                    &paths,
+                    deadline,
+                )
+            }
         }
-        Group::Every => {
-            let self_model = snapshot.own.of_every_arm(NonZeroUsize::MIN);
-            check_group::<N, D, K, D>(
-                node,
-                &snapshot,
-                group,
-                &standing,
-                &self_model,
-                &paths,
-                deadline,
-            )
-        }
-    }
-    .map_err(|fault| Refusal::AttemptFailed(fault.to_string()))?
-    .map_err(|failure| match failure {
-        CheckFailure::Request(e) => Refusal::Rejected(e.to_string()),
-        CheckFailure::TimeEnded => Refusal::TimedOut(format!(
-            "the check of the path ran past {CHECK_TIME:?}: send a path of fewer waypoints"
-        )),
-    })?;
+        .map_err(|fault| Refusal::AttemptFailed(fault.to_string()))?
+        .map_err(|failure| match failure {
+            CheckFailure::Request(e) => Refusal::Rejected(e.to_string()),
+            CheckFailure::TimeEnded => Refusal::TimedOut(format!(
+                "the check of the path ran past {CHECK_TIME:?}: send a path of fewer waypoints"
+            )),
+        })
+    };
+    let checked = check_on(MapOf::Planning)?;
+    let unseen_caused = checked.fault.is_some()
+        && snapshot.swept.is_some()
+        && check_on(MapOf::Seen).is_ok_and(|seen| progress(&seen) > progress(&checked));
     Ok(check_joint_path::Response::new(
         checked.fault.is_none(),
         u32::try_from(checked.clear_waypoints).expect("as many waypoints as a request carries"),
         checked
             .fault
             .map_or_else(String::new, |fault| match &fault {
+                _ if unseen_caused => format!("{fault}; {UNSEEN_CAUSE}"),
                 PathFault::Start(start) => with_way_out(fault.to_string(), Some(start)),
                 _ => fault.to_string(),
             }),
         snapshot.stamp,
     ))
+}
+
+/// How far along its path a check gets: past its start, then past each waypoint, to the
+/// end of a path that passes.
+fn progress(checked: &PathCheck) -> usize {
+    match &checked.fault {
+        None => usize::MAX,
+        Some(PathFault::Start(_)) => 0,
+        Some(_) => checked.clear_waypoints + 1,
+    }
 }
 
 /// Gives `$serve`, which serves the action `$member`: `$admit` refuses a goal that does
@@ -2635,7 +2990,9 @@ type PlanResult = (String, Vec<PlanJointPathResultArmsItem>, Option<SystemTime>)
 /// move at its start as many times as the others' waypoints, their grasp-point poses in the
 /// robot frame, which follow from the joint positions alone; and the stamp of the map's
 /// newest frame. The attempts that run at once ask the self model
-/// from their threads, each on a copy no other holds.
+/// from their threads, each on a copy no other holds. With unseen space counted occupied, a
+/// plan refused for its start, its goal or its path that the map as the camera saw it
+/// passes says that unseen space is the cause.
 fn plan<const N: usize, const D: usize, const K: usize>(
     node: &Node<N, D, K>,
     taken: &Taken<N, D, K>,
@@ -2648,27 +3005,52 @@ fn plan<const N: usize, const D: usize, const K: usize>(
         ..
     } = taken;
     let copies = self_model_copies(node.config.planning_attempts);
-    let planned = match &query.arm_goals {
+    if let ArmGoals::One { arm, .. } = &query.arm_goals
+        && let Some(fault) = standing_arms_fault(node, taken, *arm)
+    {
+        return Err(PlanEnd::Failed(FailureKind::NoPath, fault));
+    }
+    let plan_on = |on: MapOf| match &query.arm_goals {
         ArmGoals::One { arm, goal } => {
-            if let Some(fault) = standing_arms_fault(node, taken, *arm) {
-                return Err(PlanEnd::Failed(FailureKind::NoPath, fault));
-            }
             let self_model = snapshot.own.of_one_arm(copies, *arm, standing);
-            plan_group::<N, D, K, N>(node, taken, Group::One(*arm), &self_model, &|_| goal, stop)
+            plan_group::<N, D, K, N>(
+                node,
+                taken,
+                on,
+                Group::One(*arm),
+                &self_model,
+                &|_| goal,
+                stop,
+            )
         }
         ArmGoals::Every(goals) => {
             let self_model = snapshot.own.of_every_arm(copies);
             plan_group::<N, D, K, D>(
                 node,
                 taken,
+                on,
                 Group::Every,
                 &self_model,
                 &|arm| &goals[arm],
                 stop,
             )
         }
-    }
-    .map_err(|fault| PlanEnd::Failed(FailureKind::AttemptFailed, fault.to_string()))?;
+    };
+    let unseen_caused = |failure: &PlanFailure| {
+        let seen = || plan_on(MapOf::Seen).ok();
+        snapshot.swept.is_some()
+            && match failure {
+                PlanFailure::Start(
+                    StartFault::InCollision(_) | StartFault::InsideClearance { .. },
+                ) => seen().is_some_and(|seen| !matches!(seen, Err(PlanFailure::Start(_)))),
+                PlanFailure::Unreachable(_) | PlanFailure::NoPath(_) => {
+                    seen().is_some_and(|seen| seen.is_ok())
+                }
+                _ => false,
+            }
+    };
+    let planned = plan_on(MapOf::Planning)
+        .map_err(|fault| PlanEnd::Failed(FailureKind::AttemptFailed, fault.to_string()))?;
     planned
         .map(|paths| {
             let count = paths
@@ -2703,6 +3085,9 @@ fn plan<const N: usize, const D: usize, const K: usize>(
                 PlanFailure::NoPath(_) => FailureKind::NoPath,
                 PlanFailure::Planner(_) => FailureKind::AttemptFailed,
             };
+            if unseen_caused(&failure) {
+                return PlanEnd::Failed(kind, format!("{failure}; {UNSEEN_CAUSE}"));
+            }
             let start = match &failure {
                 PlanFailure::Start(fault) => Some(fault),
                 _ => None,
@@ -2756,14 +3141,17 @@ fn standing_arms_fault<const N: usize, const D: usize, const K: usize>(
         })
 }
 
-/// The plan of the arms of `group`, `G` joints in all, which `taken` takes, each from its
-/// joints of where they stand to the goal `goal_of` gives it, against `self_model`: each
-/// arm's waypoints from its start, none for an arm the plan does not move. The plan holds the
-/// path orientations of its arms, and those of an arm it leaves where it starts in a frame of
-/// an arm it moves, that arm's link standing where its start puts it.
+/// The plan on the map `on` names of the arms of `group`, `G` joints in all, which `taken`
+/// takes, each from its joints of where they stand to the goal `goal_of` gives it, against
+/// `self_model`: each arm's waypoints from its start, none for an arm the plan does not move.
+/// The plan holds the path orientations of its arms, and those of an arm it leaves where it
+/// starts in a frame of an arm it moves, that arm's link standing where its start puts it.
+/// On the map as the camera saw it, which tells whether unseen space refused a plan, it
+/// ends by `UNSEEN_PROBE_TIME` from now, or by the goal's time limit when that is shorter.
 fn plan_group<'g, const N: usize, const D: usize, const K: usize, const G: usize>(
     node: &Node<N, D, K>,
     taken: &Taken<N, D, K>,
+    on: MapOf,
     group: Group<K>,
     self_model: &dyn SelfModel<G>,
     goal_of: &dyn Fn(ArmId) -> &'g Goal,
@@ -2808,20 +3196,29 @@ fn plan_group<'g, const N: usize, const D: usize, const K: usize, const G: usize
         });
     let path_orientations: Vec<PathOrientation> = of_the_plan.chain(standing).collect();
     let start = group.state::<N, G>(|arm| taken.standing[arm]);
-    taken
-        .snapshot
-        .run(node, group, &taken.standing, self_model, |arms, scene| {
+    let deadline = match on {
+        MapOf::Planning => taken.deadline,
+        MapOf::Seen => Instant::now() + UNSEEN_PROBE_TIME.min(taken.query.time_limit),
+    };
+    taken.snapshot.run(
+        node,
+        on,
+        group,
+        &taken.standing,
+        self_model,
+        |arms, scene| {
             let request = plan_request(
                 &node.config,
                 &taken.query,
                 start,
                 goals,
                 &path_orientations,
-                taken.deadline,
+                deadline,
                 stop,
             );
             plan_path(arms, scene, &request).map(|path| split(&path, group))
-        })
+        },
+    )
 }
 
 /// The request of a plan by the planner `query` names, its path refined by its refiner, of
@@ -2963,28 +3360,35 @@ fn cartesian<const N: usize, const D: usize, const K: usize>(
     } = taken;
     let id = query.arm;
     let model = &node.arms[id];
-    let path = match snapshot {
-        Some(snapshot) => {
-            let self_model = snapshot.own.of_one_arm(NonZeroUsize::MIN, id, standing);
-            snapshot
-                .run::<N, _>(
-                    node,
-                    Group::One(id),
-                    standing,
-                    &self_model,
-                    |arms, scene| {
-                        let collisions = Collisions::Checked {
-                            scene,
-                            min_clearance_m: node.config.min_clearance_m,
-                        };
-                        cartesian_path(
-                            arms,
-                            &cartesian_request(&node.config, taken, collisions, stop),
-                        )
-                    },
+    let checked_on = |snapshot: &Snapshot<N, D, K>, on: MapOf| {
+        let self_model = snapshot.own.of_one_arm(NonZeroUsize::MIN, id, standing);
+        snapshot.run::<N, _>(
+            node,
+            on,
+            Group::One(id),
+            standing,
+            &self_model,
+            |arms, scene| {
+                let collisions = Collisions::Checked {
+                    scene,
+                    min_clearance_m: node.config.min_clearance_m,
+                };
+                cartesian_path(
+                    arms,
+                    &cartesian_request(&node.config, taken, collisions, stop),
                 )
-                .map_err(|fault| PlanEnd::Failed(Kind::AttemptFailed, fault.to_string()))?
-        }
+            },
+        )
+    };
+    let seen = || {
+        snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.swept.is_some())
+            .and_then(|snapshot| checked_on(snapshot, MapOf::Seen).ok())
+    };
+    let path = match snapshot {
+        Some(snapshot) => checked_on(snapshot, MapOf::Planning)
+            .map_err(|fault| PlanEnd::Failed(Kind::AttemptFailed, fault.to_string()))?,
         None => {
             let arms = Arms::new(vec![Arm::new(&model.name, &model.geometry)], None);
             let unchecked = cartesian_request(&node.config, taken, Collisions::Unchecked, stop);
@@ -3004,8 +3408,23 @@ fn cartesian<const N: usize, const D: usize, const K: usize>(
             CartesianFailure::Start(fault) => Some(fault),
             _ => None,
         };
+        if kind == Kind::StartInCollision
+            && seen().is_some_and(|seen| !matches!(seen, Err(CartesianFailure::Start(_))))
+        {
+            return PlanEnd::Failed(kind, format!("{failure}; {UNSEEN_CAUSE}"));
+        }
         PlanEnd::Failed(kind, with_way_out(failure.to_string(), start))
     })?;
+    if path.fraction < 1.0
+        && let Some(Ok(seen)) = seen()
+        && seen.fraction > path.fraction
+    {
+        info!(
+            "a Cartesian path covers {:.3} of its way, stopped by space the camera has not \
+             seen, which counts as occupied; on the map as the camera saw it, it covers {:.3}",
+            path.fraction, seen.fraction
+        );
+    }
     let waypoints = path
         .waypoints
         .iter()
@@ -3093,7 +3512,8 @@ mod tests {
     use motion_planning_core::Overlap;
     use occupancy_map::Voxel;
     use peppygen::exposed_actions::motion_planning::plan_joint_path::{
-        GoalArmsItem, GoalGoalJointConstraintsItem,
+        GoalArmsItem, GoalGoalJointConstraintsItem, GoalGoalOrientationConstraintsItem,
+        GoalGoalPositionConstraintsItem,
     };
     use peppygen::exposed_services::motion_planning::apply_collision_objects::{
         ApplyCollisionObjectsObjectsItem, ApplyCollisionObjectsObjectsItemShapesItem,
@@ -4103,6 +4523,22 @@ mod tests {
         lock(&node.map).stamp
     }
 
+    // A frame the map takes notes the height of the camera's origin, which a clear keeps.
+    #[test]
+    fn the_map_notes_the_height_of_the_camera_at_its_newest_frame() {
+        let node = measured_node(0, 2_000);
+        let mut intake = intake(node.clone());
+        assert_eq!(lock(&node.map).sensor_height, None);
+        take_clearing_frame(&mut intake, after(1_000));
+        let height = lock(&node.map).sensor_height.expect("a height");
+        assert!(
+            (height - (BESIDE[2] + look_from_m())).abs() < 1e-6,
+            "{height}"
+        );
+        clear(&node);
+        assert_eq!(lock(&node.map).sensor_height, Some(height));
+    }
+
     // The map accepts the next frame at one interval or later.
     #[test]
     fn the_map_accepts_a_frame_at_one_interval_but_no_earlier() {
@@ -4898,6 +5334,43 @@ mod tests {
         );
     }
 
+    // With unseen_space "occupied", an object taken away leaves unknown the voxels it cleared,
+    // which count occupied again where nothing shows them clear: a box added over voxels no
+    // ray has reached, moved, and then removed leaves none of them known. By default they
+    // stay cleared.
+    #[test]
+    fn with_unseen_space_occupied_an_object_taken_away_leaves_its_voxels_unknown() {
+        let cleared_where_it_stood = |params: &Parameters| {
+            let node = started(params, false);
+            measure_at(&node, after(1_000), still());
+            let elsewhere = [BESIDE[0], BESIDE[1], BESIDE[2] + 0.4];
+            let key = lock(&node.map).voxels.key(BESIDE).expect("inside the map");
+            let known = |node: &Node| lock(&node.map).voxels.voxel(key) != Voxel::Unknown;
+            assert!(!known(&node));
+            applied(&node, &objects(vec![cube("add", "box", BESIDE)])).expect("added");
+            assert!(known(&node), "cleared under the box");
+            applied(&node, &objects(vec![cube_moved("box", elsewhere)])).expect("moved");
+            let after_the_move = known(&node);
+            applied(&node, &objects(vec![cube("add", "box", BESIDE)])).expect("added again");
+            applied(&node, &objects(vec![removed("box")])).expect("removed");
+            let counted_occupied = node.unseen.as_ref().map(|unseen| {
+                let map = lock(&node.map);
+                let swept = lock(&unseen.sweep).swept.clone();
+                let (planning, _) =
+                    unseen
+                        .known
+                        .planning_map(&map.voxels, &swept, map.sensor_height);
+                planning.is_occupied(key)
+            });
+            (after_the_move, known(&node), counted_occupied)
+        };
+        assert_eq!(cleared_where_it_stood(&parameters()), (true, true, None));
+        assert_eq!(
+            cleared_where_it_stood(&unseen_occupied(|_| {})),
+            (false, false, Some(true))
+        );
+    }
+
     /// Every voxel of the map of `node` a ray has reached, by its center, with what it holds.
     fn known_voxels(node: &Node) -> Vec<([f64; 3], Voxel)> {
         let map = lock(&node.map);
@@ -5165,5 +5638,660 @@ mod tests {
         assert_eq!(stamp(next_frame(&mut frames).await), Some(after(300)));
         drop(newest);
         assert_eq!(stamp(next_frame(&mut frames).await), None);
+    }
+
+    /// The test parameters with unseen space counted occupied, and `edit`ed.
+    fn unseen_occupied(edit: impl FnOnce(&mut Parameters)) -> Parameters {
+        let mut params = Parameters {
+            unseen_space: "occupied".to_string(),
+            ..parameters()
+        };
+        edit(&mut params);
+        params
+    }
+
+    /// The right arm at Ready with its elbow `share` of the way from Ready's to 1.3 rad.
+    fn bending(share: f64) -> [f64; ARM_DOF] {
+        let from = ready(RIGHT)[3];
+        elbow_at(RIGHT, from + (1.3 - from) * share)
+    }
+
+    /// Measures the right arm through the bend, the left at Ready, each state taken into
+    /// the sweep as its task takes the newest one, then both arms back at Ready.
+    fn measure_the_bend(node: &Node, from_ms: u64) {
+        let unseen = node.unseen.as_ref().expect("unseen space counts occupied");
+        for k in 1..=5_u32 {
+            let mut measured = still();
+            measured.arms[RIGHT] = bending(f64::from(k) / 5.0);
+            measure_at(node, after(from_ms + 100 * u64::from(k)), measured);
+            sweep_newest(node, unseen).expect("the sweep takes the state");
+        }
+        measure_at(node, after(from_ms + 600), still());
+    }
+
+    // By default, space no ray has reached counts free, and the node keeps no sweep. With
+    // unseen_space "occupied", the right elbow's bend from Ready, which passes on the plain
+    // map, is refused through space the camera has not seen, saying so; once the arm has
+    // been measured through it, it passes; a clear of the map takes the sweep with it.
+    #[test]
+    fn with_unseen_space_occupied_the_arms_move_where_the_robot_has_been() {
+        let plain = started(&parameters(), false);
+        assert!(plain.unseen.is_none());
+        measure_at(&plain, after(0), still());
+        let request = path_of(RIGHT, &[bending(1.0)]);
+        assert!(
+            check(&plain, &request, an_hour_on())
+                .expect("an answer")
+                .clear
+        );
+        let node = started(&unseen_occupied(|_| {}), false);
+        measure_at(&node, after(0), still());
+        let refused = check(&node, &request, an_hour_on()).expect("an answer");
+        assert!(!refused.clear);
+        assert!(
+            refused.reason.ends_with(UNSEEN_CAUSE),
+            "the reason names the unseen space: {}",
+            refused.reason
+        );
+        measure_the_bend(&node, 0);
+        let passed = check(&node, &request, an_hour_on()).expect("an answer");
+        assert!(passed.clear, "{passed:?}");
+        clear(&node);
+        assert!(
+            !check(&node, &request, an_hour_on())
+                .expect("an answer")
+                .clear
+        );
+    }
+
+    // A clear of the map while an arm stands away from the start of its known-free joint
+    // path keeps the sweep, so the arm goes back the way it came; a clear with every arm at
+    // the start of its path starts the sweep again from the fixed body.
+    #[test]
+    fn a_clear_while_an_arm_stands_out_keeps_the_sweep() {
+        let home = serde_json::json!({ "right_arm": [ready(RIGHT).to_vec()] }).to_string();
+        let node = started(
+            &unseen_occupied(|params| params.known_free_joint_paths = home),
+            false,
+        );
+        let unseen = node.unseen.as_ref().expect("unseen space counts occupied");
+        for k in 0..=5_u32 {
+            let mut measured = still();
+            measured.arms[RIGHT] = bending(f64::from(k) / 5.0);
+            measure_at(&node, after(100 * u64::from(k)), measured);
+            sweep_newest(&node, unseen).expect("the sweep takes the state");
+        }
+        clear(&node);
+        let back = check(&node, &path_of(RIGHT, &[ready(RIGHT)]), an_hour_on());
+        assert!(back.expect("an answer").clear, "back along the sweep");
+        measure_at(&node, after(600), still());
+        sweep_newest(&node, unseen).expect("the sweep takes the state");
+        let out = path_of(RIGHT, &[bending(1.0)]);
+        assert!(check(&node, &out, an_hour_on()).expect("an answer").clear);
+        clear(&node);
+        let refused = check(&node, &out, an_hour_on()).expect("an answer");
+        assert!(!refused.clear);
+        assert!(refused.reason.ends_with(UNSEEN_CAUSE), "{}", refused.reason);
+    }
+
+    /// A goal for the right arm of `node` from where it stands to every joint within 1 mrad
+    /// of `q`, in 2 s: a goal sampled that near `q` moves no point of the arm a quarter of a
+    /// voxel from where `q` puts it.
+    fn near_goal(node: &Node, q: &[f64; ARM_DOF]) -> GoalRequestData {
+        let mut goal = joint_goal(node, RIGHT, q);
+        for constraint in &mut goal.goal_joint_constraints {
+            constraint.tolerance_above = 0.001;
+            constraint.tolerance_below = 0.001;
+        }
+        GoalRequestData {
+            allowed_planning_time_s: 2.0,
+            ..goal
+        }
+    }
+
+    /// Marks seen, as a ray straight down from the top of the map to 5 cm above the floor
+    /// would, each column of the map within 10 cm of the right arm's bodies through the
+    /// bend.
+    fn see_the_bend(node: &Node) {
+        let model = &node.arms[RIGHT];
+        let fingers = node
+            .own
+            .fingers(RIGHT, &model.geometry)
+            .expect("the fingers");
+        let arm = Arm::new(&model.name, &model.geometry)
+            .riding(&fingers)
+            .expect("the fingers ride the arm");
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for k in 0..=10 {
+            for (_, body) in arm.bodies(&bending(f64::from(k) / 10.0)) {
+                let (center, radius) = body.bounding_sphere();
+                for i in 0..2 {
+                    lo[i] = lo[i].min(center[i] - radius - 0.1);
+                    hi[i] = hi[i].max(center[i] + radius + 0.1);
+                }
+            }
+        }
+        let frame = node.frame.clone();
+        let mut map = lock(&node.map);
+        let columns = |i: usize| {
+            (0..)
+                .map(move |k| lo[i] + 0.02 * f64::from(k))
+                .take_while(move |c| *c <= hi[i])
+        };
+        for x in columns(0) {
+            for y in columns(1) {
+                let sensor = Transform::new([x, y, 1.35], frame_tree::UnitQuaternion::IDENTITY)
+                    .expect("a pose");
+                map.voxels
+                    .insert(
+                        &Scan {
+                            frame: &frame,
+                            sensor,
+                            points: &[[0.0, 0.0, -1.3]],
+                            max_range_m: PositiveFinite::parse(2.0).expect("positive"),
+                        },
+                        None,
+                    )
+                    .expect("the map's frame");
+            }
+        }
+    }
+
+    // With unseen_space "occupied", a plan of the right elbow's bend is refused while the
+    // camera has not seen the space it passes, saying that space is the cause, and plans
+    // once the camera has seen it.
+    #[test]
+    fn with_unseen_space_occupied_a_plan_refused_on_unseen_space_says_so() {
+        let node = started(&unseen_occupied(|_| {}), false);
+        measure_at(&node, after(0), still());
+        let bent = bending(1.0);
+        let taken = admit(&node, &near_goal(&node, &bent)).expect("the goal is taken");
+        let refusal = match plan(&node, &taken, &AtomicBool::new(false)) {
+            Err(PlanEnd::Failed(_, message)) => message,
+            Err(PlanEnd::Stopped) => panic!("nothing stops the plan"),
+            Ok(planned) => panic!("a plan through unseen space: {planned:?}"),
+        };
+        assert!(refusal.ends_with(UNSEEN_CAUSE), "{refusal}");
+        see_the_bend(&node);
+        let taken = admit(&node, &near_goal(&node, &bent)).expect("the goal is taken");
+        let planned = plan(&node, &taken, &AtomicBool::new(false));
+        assert!(
+            planned.is_ok(),
+            "{:?}",
+            planned.err().map(|end| match end {
+                PlanEnd::Failed(_, message) => message,
+                PlanEnd::Stopped => "stopped".to_string(),
+            })
+        );
+    }
+
+    // A known-free joint path frees the arm's sweep along it before any motion: the bend
+    // along it passes. One naming an arm the robot lacks, or a position of other than
+    // seven joints, stops the node naming the parameter.
+    #[test]
+    fn a_known_free_joint_path_lets_the_arm_move_along_it() {
+        let path = |positions: &[[f64; ARM_DOF]]| {
+            let positions: Vec<Vec<f64>> = positions.iter().map(|q| q.to_vec()).collect();
+            serde_json::json!({ "right_arm": positions }).to_string()
+        };
+        let along = path(&[ready(RIGHT), bending(1.0)]);
+        let node = started(
+            &unseen_occupied(|params| params.known_free_joint_paths = along),
+            false,
+        );
+        measure_at(&node, after(0), still());
+        let checked = check(&node, &path_of(RIGHT, &[bending(1.0)]), an_hour_on());
+        assert!(checked.expect("an answer").clear);
+        let refusal = |paths: String| {
+            let config = Config::parse(&unseen_occupied(|params| {
+                params.known_free_joint_paths = paths
+            }))
+            .expect("a config");
+            let model = Described::bundled("openarm_v2")
+                .model::<ARM_DOF, DUAL_DOF, ARMS>()
+                .expect("OpenArm v2's model");
+            let tree = RobotTree::new(config.cache_window, NodeClock::wall()).expect("a window");
+            match start(
+                config,
+                (Arc::new(tree), PeppyClock::wall()),
+                "openarm_v2",
+                model,
+                false,
+                false,
+            ) {
+                Ok(_) => panic!("the node starts"),
+                Err(e) => e.to_string(),
+            }
+        };
+        assert_eq!(
+            refusal(r#"{"third_arm": []}"#.to_string()),
+            "known_free_joint_paths names \"third_arm\", no arm of the robot; its arms are \
+             left_arm, right_arm"
+        );
+        assert_eq!(
+            refusal(r#"{"left_arm": [[0, 0, 0]]}"#.to_string()),
+            "known_free_joint_paths gives left_arm a position of other than its 7 joints"
+        );
+    }
+
+    /// A route of the left arm from near its home out to the side and down, with two
+    /// corners on its way.
+    const ROUTE: [[f64; ARM_DOF]; 4] = [
+        [0.0, -0.09, 0.0, 0.05, 0.0, 0.0, 0.0],
+        [0.15, -0.148, 0.3, 0.107, 0.4, 0.1, -0.029],
+        [0.9, -0.08, 1.03, 1.04, 1.0, 0.1, 0.0],
+        [1.29, 0.067, 1.465, 1.71, 1.31, 0.68, 0.0],
+    ];
+
+    /// `q` of the left arm mirrored to the right: each joint but the fourth turned the
+    /// other way.
+    fn mirrored(q: &[f64; ARM_DOF]) -> [f64; ARM_DOF] {
+        std::array::from_fn(|i| if i == 3 { q[i] } else { -q[i] })
+    }
+
+    /// The test parameters with unseen space counted occupied, 0.4 m free above the highest
+    /// seen voxel of a column, and `ROUTE` and its mirror the arms' known-free paths.
+    fn on_the_route() -> Parameters {
+        let path = |route: Vec<[f64; ARM_DOF]>| -> Vec<Vec<f64>> {
+            route.iter().map(|q| q.to_vec()).collect()
+        };
+        let paths = serde_json::json!({
+            "left_arm": path(ROUTE.to_vec()),
+            "right_arm": path(ROUTE.iter().map(mirrored).collect()),
+        });
+        unseen_occupied(|params| {
+            params.known_free_joint_paths = paths.to_string();
+            params.free_above_seen_m = 0.4;
+        })
+    }
+
+    /// `node` measured at `at_ms` with the arm `arm` at `q` of its known-free path, its
+    /// mirror on the right, the other arm at the start of its path, and both grippers at
+    /// `opening`; with unseen space counted occupied, the sweep takes the state.
+    fn measured_on_the_route(
+        node: &Node,
+        at_ms: u64,
+        arm: ArmId,
+        q: &[f64; ARM_DOF],
+        opening: f64,
+    ) {
+        let (left, right) = if arm == LEFT {
+            (*q, mirrored(&ROUTE[0]))
+        } else {
+            (ROUTE[0], mirrored(q))
+        };
+        let measured = Measured {
+            arms: PerArm::new([left, right]),
+            openings: PerArm::new([opening, opening]),
+        };
+        measure_at(node, after(at_ms), measured);
+        if let Some(unseen) = &node.unseen {
+            sweep_newest(node, unseen).expect("the sweep takes the state");
+        }
+    }
+
+    // On a map no ray has reached, each arm runs its known-free path, its legs and the arcs
+    // that round its corners, from either end and in part. With the gripper shut every
+    // check passes; at other openings each check answers as it does where unseen space
+    // counts free, where the arm's own links come nearer each other on some legs.
+    #[test]
+    fn each_arm_runs_its_known_free_path_however_its_gripper_stands() {
+        let reversed: Vec<[f64; ARM_DOF]> = ROUTE.iter().rev().copied().collect();
+        let free = started(&parameters(), false);
+        for route in [ROUTE.to_vec(), reversed] {
+            let node = started(&on_the_route(), false);
+            let mut at_ms = 0;
+            for arm in [LEFT, RIGHT] {
+                let along = |waypoints: &[[f64; ARM_DOF]]| -> Vec<[f64; ARM_DOF]> {
+                    if arm == LEFT {
+                        waypoints.to_vec()
+                    } else {
+                        waypoints.iter().map(mirrored).collect()
+                    }
+                };
+                for opening in [0.0, 0.5, 1.0] {
+                    at_ms += 1000;
+                    for measured in [&node, &free] {
+                        measured_on_the_route(measured, at_ms, arm, &route[0], opening);
+                    }
+                    for waypoints in [&route[1..2], &route[1..3], &route[1..], &route[..]] {
+                        let path = path_of(arm, &along(waypoints));
+                        let checked = check(&node, &path, an_hour_on()).expect("an answer");
+                        let context = format!(
+                            "{} from {:?} through {} waypoints, the gripper at {opening}",
+                            arm_name(arm),
+                            route[0],
+                            waypoints.len()
+                        );
+                        if opening == 0.0 {
+                            assert!(checked.clear, "{context}: {}", checked.reason);
+                        } else {
+                            let plain = check(&free, &path, an_hour_on()).expect("an answer");
+                            assert_eq!(
+                                checked.clear, plain.clear,
+                                "{context}: {} where unseen space counts free: {}",
+                                checked.reason, plain.reason
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The boxes in which unseen space counts free in front of OpenArm v2's shoulders: the
+    /// column beside and behind the robot, and the wedge in front of the shoulders above
+    /// the forearms at Ready.
+    const BOXES: &str = "[[[-0.30, -0.42, 0.45], [0.06, 0.42, 0.95]], \
+                          [[0.06, -0.30, 0.60], [0.30, 0.30, 0.95]]]";
+
+    /// Marks seen, as a ray straight down from the top of the map would, a top at `top_z`
+    /// over every column of the map from `from_x` on, with the space above it free.
+    fn see_a_top(node: &Node, from_x: f64, top_z: f64) {
+        let frame = node.frame.clone();
+        let bounds = node.config.bounds;
+        let mut map = lock(&node.map);
+        let size = map.voxels.voxel_size();
+        let steps = |lo: f64, hi: f64| {
+            (0..)
+                .map(move |k| lo + size / 2.0 + size * f64::from(k))
+                .take_while(move |c| *c < hi)
+        };
+        for x in steps(from_x, bounds.max[0]) {
+            for y in steps(bounds.min[1], bounds.max[1]) {
+                let from = bounds.max[2] - size;
+                let sensor = Transform::new([x, y, from], frame_tree::UnitQuaternion::IDENTITY)
+                    .expect("a pose");
+                map.voxels
+                    .insert(
+                        &Scan {
+                            frame: &frame,
+                            sensor,
+                            points: &[[0.0, 0.0, (top_z - from) as f32]],
+                            max_range_m: PositiveFinite::parse(2.0).expect("positive"),
+                        },
+                        None,
+                    )
+                    .expect("the map's frame");
+            }
+        }
+    }
+
+    // The known-free boxes free at start each voxel whose center lies in one: 5 by 5 by 5
+    // voxels of 2 cm in a box 10 cm on a side, its faces on voxel faces.
+    #[test]
+    fn the_known_free_boxes_free_the_voxels_in_them() {
+        let assumed = |boxes: &str| {
+            let node = started(
+                &unseen_occupied(|params| params.known_free_boxes = boxes.to_string()),
+                false,
+            );
+            let unseen = node.unseen.as_ref().expect("unseen space counts occupied");
+            unseen.known.assumed.count()
+        };
+        assert_eq!(assumed(""), 0);
+        assert_eq!(assumed("[[[0.1, 0.1, 0.5], [0.2, 0.2, 0.6]]]"), 125);
+    }
+
+    /// The left hand's goal over the top in front: its grasp point at `position`, pointing
+    /// down, turned about its approach axis as the plan finds, planned in 3 s.
+    fn hand_down_at(node: &Node, position: [f64; 3]) -> GoalRequestData {
+        let tcp = node.arms[LEFT].grasp_link.clone();
+        GoalRequestData {
+            goal_joint_constraints: Vec::new(),
+            goal_position_constraints: vec![GoalGoalPositionConstraintsItem {
+                link_name: tcp.clone(),
+                frame: None,
+                timestamp: None,
+                position,
+                tolerance_m: 0.01,
+            }],
+            goal_orientation_constraints: vec![GoalGoalOrientationConstraintsItem {
+                link_name: tcp,
+                frame: None,
+                timestamp: None,
+                orientation: [1.0, 0.0, 0.0, 0.0],
+                tolerance_rad: 0.1,
+                free_axis: "z".to_string(),
+            }],
+            allowed_planning_time_s: 3.0,
+            ..joint_goal(node, LEFT, &ROUTE[3])
+        }
+    }
+
+    /// The left arm's path of the plan of `goal` on `node` from where it stands, its start
+    /// first, or the refusal, with the time the plan took.
+    fn planned_left(
+        node: &Node,
+        goal: &GoalRequestData,
+    ) -> (std::result::Result<Vec<[f64; ARM_DOF]>, String>, Duration) {
+        let started = Instant::now();
+        let planned = on_a_runtime(|| {
+            let taken = admit(node, goal).expect("the goal is taken");
+            plan(node, &taken, &AtomicBool::new(false))
+        });
+        let path = match planned {
+            Ok((_, arms, _)) => {
+                let positions = |q: &[f64]| <[f64; ARM_DOF]>::try_from(q).expect("seven joints");
+                let arm = &arms[0];
+                Ok(std::iter::once(positions(&arm.start_joint_positions))
+                    .chain(arm.waypoints.iter().map(|w| positions(&w.joint_positions)))
+                    .collect())
+            }
+            Err(PlanEnd::Failed(_, message)) => Err(message),
+            Err(PlanEnd::Stopped) => panic!("nothing stops the plan"),
+        };
+        (path, started.elapsed())
+    }
+
+    /// `path` as a joint path runs it, its corners rounded, at `count` + 1 evenly spaced
+    /// states.
+    fn run_along(path: &[[f64; ARM_DOF]], count: u32) -> Vec<[f64; ARM_DOF]> {
+        let vectors: Vec<Vec<f64>> = path.iter().map(|q| q.to_vec()).collect();
+        let rounded = control_core::path_timing::RoundedPath::joint_path(&vectors);
+        (0..=count)
+            .map(|k| {
+                let s = rounded.length() * f64::from(k) / f64::from(count);
+                rounded.at(s).try_into().expect("seven joints")
+            })
+            .collect()
+    }
+
+    // A probe, which prints what it finds: from the end of the left arm's known-free route,
+    // its gripper shut, with unseen space counted occupied but in the known-free boxes and
+    // a top seen in front, whether RRTConnect plans the hand down over the top within 3 s,
+    // and back to the route's end once the arm has been measured along the way out. For a
+    // plan refused, the links that the plan found where unseen space counts free bring
+    // nearer than the clearance to space counted occupied, and where.
+    #[test]
+    #[ignore = "a probe: run with --ignored --nocapture"]
+    fn a_departure_from_the_route_end_probe() {
+        let with_unseen = |unseen_space: &str| {
+            let node = started(
+                &Parameters {
+                    known_free_boxes: BOXES.to_string(),
+                    unseen_space: unseen_space.to_string(),
+                    ..on_the_route()
+                },
+                false,
+            );
+            see_a_top(&node, 0.30, 0.49);
+            measured_on_the_route(&node, 1_000, LEFT, &ROUTE[3], 0.0);
+            node
+        };
+        let (node, plain) = (with_unseen("occupied"), with_unseen("free"));
+        let goal = hand_down_at(&node, [0.40, 0.15, 0.62]);
+        let (out, took) = planned_left(&node, &goal);
+        eprintln!(
+            "out from the route's end in {took:?}: {:?}",
+            out.as_ref().map(Vec::len)
+        );
+        let (seen_out, took) = planned_left(&plain, &goal);
+        eprintln!(
+            "out where unseen space counts free in {took:?}: {:?}",
+            seen_out.as_ref().map(Vec::len)
+        );
+        if let (Err(_), Ok(path)) = (&out, &seen_out) {
+            let unseen = node.unseen.as_ref().expect("unseen space counts occupied");
+            let planning = {
+                let map = lock(&node.map);
+                let swept = lock(&unseen.sweep).swept.clone();
+                unseen
+                    .known
+                    .planning_map(&map.voxels, &swept, map.sensor_height)
+                    .0
+            };
+            let model = &node.arms[LEFT];
+            let fingers = node
+                .own_at(node.latest().as_ref())
+                .fingers(LEFT, &model.geometry)
+                .expect("the fingers");
+            let arm = Arm::new(&model.name, &model.geometry)
+                .riding(&fingers)
+                .expect("the fingers ride the arm");
+            let states = run_along(path, 20);
+            for (k, q) in states.iter().enumerate() {
+                for (link, distance, voxel) in
+                    crate::known_free::nearest_occupied(&arm, q, &planning, 0.021)
+                {
+                    eprintln!(
+                        "  {}%: {link} {distance:.3} m from the voxel at {voxel:.2?}",
+                        k * 5
+                    );
+                }
+            }
+        }
+        if let Ok(path) = out.as_ref().or(seen_out.as_ref()) {
+            for (k, q) in (1_u64..).zip(run_along(path, 200)) {
+                measured_on_the_route(&node, 1_000 + 20 * k, LEFT, &q, 0.0);
+            }
+            let back = GoalRequestData {
+                allowed_planning_time_s: 3.0,
+                ..joint_goal(&node, LEFT, &ROUTE[3])
+            };
+            let (back, took) = planned_left(&node, &back);
+            eprintln!(
+                "back to the route's end in {took:?}: {:?}",
+                back.map(|path| path.len())
+            );
+        }
+    }
+
+    /// The left arm's way on from the end of `ROUTE` to the front: the hand high in front of
+    /// the chest, pointing forward and down, every body within the known-free boxes of
+    /// `ENVELOPE` or the space `ROUTE` sweeps.
+    const FRONT: [[f64; ARM_DOF]; 11] = [
+        [1.394, -0.201, 0.211, 1.483, 0.903, 0.179, 0.52],
+        [1.316, -0.112, -0.006, 1.597, 0.637, 0.258, 0.761],
+        [1.338, -0.039, -0.31, 1.745, 0.556, 0.094, 1.152],
+        [1.274, 0.057, -0.397, 1.727, 0.777, 0.037, 1.223],
+        [1.339, 0.167, -0.722, 1.828, 0.711, -0.017, 1.272],
+        [1.374, 0.012, -0.69, 1.939, 0.686, -0.004, 1.238],
+        [1.351, 0.096, -1.079, 2.119, 0.674, -0.078, 1.334],
+        [1.275, -0.401, -1.497, 2.348, 0.386, 0.466, 0.647],
+        [0.41, -2.301, -0.606, 2.323, -0.03, -0.146, 0.464],
+        [-0.191, -1.743, -0.495, 2.327, -0.47, -0.329, 0.162],
+        [-0.341, -2.121, -0.556, 2.299, -0.408, 0.115, -1.409],
+    ];
+
+    /// The boxes in which unseen space counts free about OpenArm v2: beside and behind the
+    /// body from 0.30 m up, and in front from 0.60 m up to 0.30 m ahead.
+    const ENVELOPE: &str = "[[[-0.30, -0.47, 0.30], [0.03, 0.47, 0.95]], \
+                             [[0.03, -0.47, 0.60], [0.30, 0.47, 0.95]]]";
+
+    /// The test parameters with unseen space counted occupied, 0.4 m free above the highest
+    /// seen voxel of a column, the boxes of `ENVELOPE`, and `ROUTE` on to `FRONT` and its
+    /// mirror the arms' known-free paths.
+    fn on_the_front_route() -> Parameters {
+        let route: Vec<[f64; ARM_DOF]> = ROUTE.iter().chain(&FRONT).copied().collect();
+        let path = |route: &[[f64; ARM_DOF]]| -> Vec<Vec<f64>> {
+            route.iter().map(|q| q.to_vec()).collect()
+        };
+        let mirror: Vec<[f64; ARM_DOF]> = route.iter().map(mirrored).collect();
+        let paths = serde_json::json!({ "left_arm": path(&route), "right_arm": path(&mirror) });
+        Parameters {
+            known_free_joint_paths: paths.to_string(),
+            known_free_boxes: ENVELOPE.to_string(),
+            ..on_the_route()
+        }
+    }
+
+    /// The check of the left arm's `path` from its first state through the others.
+    fn checked_left(node: &Node, path: &[[f64; ARM_DOF]]) -> check_joint_path::Response {
+        let mut request = path_of(LEFT, &path[1..]);
+        request.arms[0].start_joint_positions = Some(path[0].to_vec());
+        check(node, &request, an_hour_on()).expect("an answer")
+    }
+
+    // With unseen space counted occupied, a plan from the end of the left arm's known-free
+    // route over a top seen in front, and the plan back from where the arm settled, 0.01 rad
+    // off the first plan's end in each joint as a settle tolerance allows, each pass the
+    // check of the path they answer from the start they answer: that start and every
+    // waypoint after it. The plan back's path with its first waypoint after the start left
+    // out cuts its corner through space counted occupied, and the check refuses it.
+    #[test]
+    fn a_plan_passes_its_own_check_from_where_it_starts() {
+        let node = started(&on_the_front_route(), false);
+        see_a_top(&node, 0.30, 0.49);
+        let front = FRONT[FRONT.len() - 1];
+        measured_on_the_route(&node, 1_000, LEFT, &front, 0.0);
+        let mut over = GoalRequestData {
+            allowed_planning_time_s: 10.0,
+            ..hand_down_at(&node, [0.43, 0.03, 0.64])
+        };
+        over.goal_position_constraints[0].tolerance_m = 0.03;
+        over.goal_orientation_constraints[0].tolerance_rad = 0.6;
+        let (out, _) = planned_left(&node, &over);
+        let out = out.expect("a plan over the top");
+        let checked = checked_left(&node, &out);
+        assert!(checked.clear, "out: {}", checked.reason);
+        let settled = out[out.len() - 1].map(|q| q + 0.01);
+        measured_on_the_route(&node, 2_000, LEFT, &settled, 0.0);
+        let back = GoalRequestData {
+            allowed_planning_time_s: 10.0,
+            ..joint_goal(&node, LEFT, &front)
+        };
+        let (back, _) = planned_left(&node, &back);
+        let back = back.expect("a plan back");
+        assert_eq!(back[0], settled);
+        let checked = checked_left(&node, &back);
+        assert!(checked.clear, "back: {}", checked.reason);
+        assert!(back.len() > 2, "a corner on the way back");
+        let cut: Vec<[f64; ARM_DOF]> = std::iter::once(back[0])
+            .chain(back[2..].iter().copied())
+            .collect();
+        let checked = checked_left(&node, &cut);
+        assert!(!checked.clear);
+        assert_eq!(checked.clear_waypoints, 0, "{}", checked.reason);
+    }
+
+    // How long a check and a plan of the right elbow's bend take on the plain map and with
+    // unseen space counted occupied, the camera having seen the columns about the bend:
+    // printed, for the record.
+    #[test]
+    #[ignore = "a timing: run with --ignored --nocapture"]
+    fn the_added_time_of_unseen_space() {
+        let bent = bending(1.0);
+        for params in [parameters(), unseen_occupied(|_| {})] {
+            let node = started(&params, false);
+            measure_at(&node, after(0), still());
+            see_the_bend(&node);
+            let times: Vec<(Duration, Duration)> = (0..5)
+                .map(|_| {
+                    let asked = Instant::now();
+                    let checked = check(&node, &path_of(RIGHT, &[bent]), an_hour_on());
+                    assert!(checked.expect("an answer").clear);
+                    let checked = asked.elapsed();
+                    let asked = Instant::now();
+                    let taken = admit(&node, &near_goal(&node, &bent)).expect("taken");
+                    assert!(plan(&node, &taken, &AtomicBool::new(false)).is_ok());
+                    (checked, asked.elapsed())
+                })
+                .collect();
+            eprintln!(
+                "unseen_space {}: check, plan {times:?}",
+                params.unseen_space
+            );
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! The node's parameters, parsed once at start: a parameter outside its range stops the
 //! node with a message that names it and the range.
 
+use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
@@ -24,6 +25,29 @@ pub struct MeshFilterParameters {
     pub shadow_threshold: NonNegativeFinite,
     pub padding_offset: NonNegativeFinite,
     pub padding_scale: NonNegativeFinite,
+}
+
+/// How plans and checks count the voxels of the map's box that no ray of the depth camera
+/// has reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnseenSpace {
+    /// Free: nothing to keep clear of.
+    Free,
+    /// Occupied, but where the robot shows it clear (`known_free`).
+    Occupied,
+}
+
+/// What plans and checks count of the space no ray has reached, from the node's parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnownFreeParameters {
+    pub unseen_space: UnseenSpace,
+    /// Each arm's known-free joint path, by the arm's name: its joint positions, in order.
+    pub joint_paths: BTreeMap<String, Vec<Vec<f64>>>,
+    /// The boxes known to be clear, each its lowest and its highest corner in the robot
+    /// frame (m).
+    pub boxes: Vec<[[f64; 3]; 2]>,
+    /// How far above the highest voxel seen in its column unseen space counts free (m).
+    pub free_above_seen_m: f64,
 }
 
 /// The planner's settings, from the node's parameters.
@@ -50,6 +74,7 @@ pub struct Config {
     pub goal_samples: NonZeroUsize,
     pub max_iterations: NonZeroU64,
     pub planning_attempts: NonZeroU32,
+    pub known_free: KnownFreeParameters,
 }
 
 /// A parameter outside its range.
@@ -131,6 +156,59 @@ fn seconds_of(
     parse(seconds).map_err(|error| ConfigError::Duration { name, error })
 }
 
+/// How plans and checks count unseen space, as `unseen_space` names it.
+fn unseen_space(value: &str) -> Result<UnseenSpace, ConfigError> {
+    match value {
+        "free" => Ok(UnseenSpace::Free),
+        "occupied" => Ok(UnseenSpace::Occupied),
+        _ => refuse(
+            "unseen_space",
+            format!("{value:?}"),
+            "it is \"free\" or \"occupied\"",
+        ),
+    }
+}
+
+/// The known-free joint paths `value` gives: none when it is empty, else a JSON object from
+/// an arm's name to a list of its joint positions, each a list of numbers. The robot's model
+/// checks the names and the joint counts at start.
+fn joint_paths(value: &str) -> Result<BTreeMap<String, Vec<Vec<f64>>>, ConfigError> {
+    if value.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_str(value).or_else(|error| {
+        refuse(
+            "known_free_joint_paths",
+            value,
+            format!(
+                "it is empty, or a JSON object from an arm's name to a list of its joint \
+                 positions, each a list of numbers: {error}"
+            ),
+        )
+    })
+}
+
+/// The known-free boxes `value` gives: none when it is empty, else a JSON list of boxes,
+/// each its lowest and its highest corner, none of the lowest's coordinates above the
+/// highest's.
+fn known_free_boxes(value: &str) -> Result<Vec<[[f64; 3]; 2]>, ConfigError> {
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let rule = "it is empty, or a JSON list of boxes, each its lowest and its highest corner, \
+                [[x_min, y_min, z_min], [x_max, y_max, z_max]] (m), each minimum at or below \
+                its maximum";
+    let boxes: Vec<[[f64; 3]; 2]> = serde_json::from_str(value)
+        .or_else(|error| refuse("known_free_boxes", value, format!("{rule}: {error}")))?;
+    if boxes
+        .iter()
+        .any(|[min, max]| (0..3).any(|axis| min[axis] > max[axis]))
+    {
+        return refuse("known_free_boxes", value, rule);
+    }
+    Ok(boxes)
+}
+
 /// The map's box from its lowest and its highest corner: each coordinate finite, and
 /// each of the lowest below the highest's.
 fn map_bounds(min: [f64; 3], max: [f64; 3]) -> Result<Bounds, ConfigError> {
@@ -189,6 +267,12 @@ impl Config {
                 "planning_attempts",
                 NonZeroU32::new(params.planning_attempts),
             )?,
+            known_free: KnownFreeParameters {
+                unseen_space: unseen_space(&params.unseen_space)?,
+                joint_paths: joint_paths(&params.known_free_joint_paths)?,
+                boxes: known_free_boxes(&params.known_free_boxes)?,
+                free_above_seen_m: distance("free_above_seen_m", params.free_above_seen_m)?.get(),
+            },
         })
     }
 }
@@ -313,6 +397,100 @@ pub(crate) mod tests {
                 format!("padding_scale is {value}; it is a finite number of 0 or more")
             );
         }
+    }
+
+    // Unseen space counts free unless the parameters say occupied; the known-free paths
+    // parse from a JSON object of each arm's joint positions, and the band above the seen
+    // voxels is 0 or more. Each refusal names the parameter and what it takes.
+    #[test]
+    fn unseen_space_and_its_known_free_space_parse() {
+        let config = Config::parse(&parameters()).expect("a config");
+        assert_eq!(
+            config.known_free,
+            KnownFreeParameters {
+                unseen_space: UnseenSpace::Free,
+                joint_paths: BTreeMap::new(),
+                boxes: Vec::new(),
+                free_above_seen_m: 0.0,
+            }
+        );
+        let occupied = Config::parse(&Parameters {
+            unseen_space: "occupied".to_string(),
+            known_free_joint_paths: r#"{"left_arm": [[0, 1], [0.5, -1]], "right_arm": []}"#
+                .to_string(),
+            known_free_boxes: "[[[-0.3, -0.4, 0.45], [0.06, 0.4, 0.95]]]".to_string(),
+            free_above_seen_m: 0.1,
+            ..parameters()
+        })
+        .expect("a config");
+        assert_eq!(
+            occupied.known_free,
+            KnownFreeParameters {
+                unseen_space: UnseenSpace::Occupied,
+                joint_paths: BTreeMap::from([
+                    (
+                        "left_arm".to_string(),
+                        vec![vec![0.0, 1.0], vec![0.5, -1.0]]
+                    ),
+                    ("right_arm".to_string(), Vec::new()),
+                ]),
+                boxes: vec![[[-0.3, -0.4, 0.45], [0.06, 0.4, 0.95]]],
+                free_above_seen_m: 0.1,
+            }
+        );
+        let unknown = Parameters {
+            unseen_space: "unknown".to_string(),
+            ..parameters()
+        };
+        assert_eq!(
+            refused(unknown),
+            r#"unseen_space is "unknown"; it is "free" or "occupied""#
+        );
+        for malformed in [
+            "[1, 2]",
+            r#"{"left_arm": [1]}"#,
+            r#"{"left_arm": [["a"]]}"#,
+            "{",
+        ] {
+            let refusal = refused(Parameters {
+                known_free_joint_paths: malformed.to_string(),
+                ..parameters()
+            });
+            assert!(
+                refusal.starts_with(&format!(
+                    "known_free_joint_paths is {malformed}; it is empty, or a JSON object from \
+                     an arm's name to a list of its joint positions, each a list of numbers: "
+                )),
+                "{refusal}"
+            );
+        }
+        for malformed in [
+            "[[0, 0, 0], [1, 1, 1]]",
+            "[[[0, 0], [1, 1]]]",
+            r#"[[["a", 0, 0], [1, 1, 1]]]"#,
+            "[[[0, 0, 0.5], [1, 1, 0.4]]]",
+        ] {
+            let refusal = refused(Parameters {
+                known_free_boxes: malformed.to_string(),
+                ..parameters()
+            });
+            assert!(
+                refusal.starts_with(&format!(
+                    "known_free_boxes is {malformed}; it is empty, or a JSON list of boxes, \
+                     each its lowest and its highest corner, [[x_min, y_min, z_min], \
+                     [x_max, y_max, z_max]] (m), each minimum at or below its maximum"
+                )),
+                "{refusal}"
+            );
+        }
+        let below = Parameters {
+            free_above_seen_m: -0.1,
+            ..parameters()
+        };
+        assert_eq!(
+            refused(below),
+            "free_above_seen_m is -0.1; it is a finite distance of 0 or more (m)"
+        );
     }
 
     // Each parameter outside its range stops the node with a message that names it and

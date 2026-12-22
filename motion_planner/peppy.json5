@@ -184,6 +184,44 @@
       // paths they find join into their hybrid, as MoveIt joins the attempts
       // of a request whose num_planning_attempts is above 1.
       planning_attempts: "u32",
+      // How plans and checks count the voxels of the map's box that no ray of
+      // the depth camera has reached: "free", nothing to keep clear of, or
+      // "occupied". With "occupied", the arms move through space the camera
+      // has seen free and space the robot itself shows clear. A voxel no ray
+      // has reached counts free when it lies within min_clearance_m plus half
+      // a voxel of a body of the robot measured there since the map was last
+      // cleared: an arm's links, its fingers at their measured openings and
+      // the objects attached to its grasp link, swept between the measured
+      // positions, and the robot's fixed body. Otherwise it counts occupied
+      // below a voxel the camera has seen occupied in its column, as a seen
+      // surface stands solid down to the floor. Otherwise it counts free
+      // within that margin of an arm moved along known_free_joint_paths, in
+      // a box of known_free_boxes, or up to free_above_seen_m above the
+      // highest voxel the camera has seen in its column where it saw that
+      // voxel free, or occupied more than a voxel below the camera (a top face
+      // it looked down on, or a side the picture's edge cuts off), and
+      // occupied elsewhere. A refusal that space the
+      // camera has not seen causes says so. The published map and
+      // get_planning_scene hold the map as the camera saw it.
+      unseen_space: { $type: "string", $default: "free" },
+      // With unseen_space "occupied": paths of the arms known to be clear, a
+      // JSON object from an arm's name, as describe_arms names it, to a list
+      // of its joint positions (rad, or m for a prismatic joint), each in
+      // describe_arms' joint order; each arm's links, and its fingers at
+      // every opening, sweep the path as a joint path through the positions
+      // runs it, its corners rounded, from either end. Empty for none.
+      known_free_joint_paths: { $type: "string", $default: "" },
+      // With unseen_space "occupied": boxes known to be clear, a JSON list of
+      // boxes in the robot frame, each its lowest and its highest corner,
+      // [[x_min, y_min, z_min], [x_max, y_max, z_max]] (m). A voxel whose
+      // center lies in a box counts free as one along a known-free path does.
+      // Empty for none.
+      known_free_boxes: { $type: "string", $default: "" },
+      // With unseen_space "occupied": how far (m) above the highest voxel the
+      // camera has seen in a column of the map, where it saw that voxel free
+      // or a top face it looked down on, unseen space counts free: 0 or more,
+      // 0 for none.
+      free_above_seen_m: { $type: "f64", $default: 0.0 },
     },
   },
 }
