@@ -125,7 +125,10 @@ fn tool_point(q: &[f64; ARM_DOF]) -> [f64; 3] {
 fn so101_parameters() -> Parameters {
     Parameters {
         cache_window_s: 10.0,
+        free_above_seen_m: 0.0,
         goal_samples: 10,
+        known_free_boxes: String::new(),
+        known_free_joint_paths: String::new(),
         map_max_x_m: 0.50,
         map_max_y_m: 0.46,
         map_max_z_m: 0.54,
@@ -143,6 +146,8 @@ fn so101_parameters() -> Parameters {
         planning_attempts: 1,
         shadow_threshold_m: 0.04,
         start_tolerance_rad: 0.05,
+        top_under_view_m: 0.0,
+        unseen_space: "free".to_string(),
         voxel_size_m: 0.02,
     }
 }

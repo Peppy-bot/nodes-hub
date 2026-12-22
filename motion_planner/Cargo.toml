@@ -11,6 +11,7 @@ tracing-subscriber = "0.3"
 tempfile = "3"
 peppygen = { path = ".peppy/libs/peppygen" }
 peppylib = { path = ".peppy/libs/peppylib" }
+serde_json = "1"
 camera_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "camera_core" }
 chain_kinematics = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "chain_kinematics" }
 collision_geometry = { git = "https://github.com/Peppy-bot/public-peppy-libs", package = "collision_geometry" }
