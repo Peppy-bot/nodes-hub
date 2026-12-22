@@ -18,12 +18,25 @@ pub const KEPT_NS: i64 = 10_000_000_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OdometryStart(pub i64);
 
-/// One measurement of base_states: when it holds (ns, the clock of transforms) and where
-/// it places base_footprint in odom.
+/// How long room_map accepts a base_states measurement and its reception as current.
+pub(crate) const BASE_TIMEOUT_NS: u64 = 500_000_000;
+
+/// One base_states pose and its measurement and reception times on the robot clock.
 #[derive(Debug, Clone, Copy)]
 pub struct Measurement {
     pub at_ns: i64,
+    pub received_ns: u64,
     pub odom_from_base: Transform,
+}
+
+impl Measurement {
+    pub fn current_at(&self, now_ns: u64) -> bool {
+        self.received_ns <= now_ns
+            && now_ns - self.received_ns <= BASE_TIMEOUT_NS
+            && now_ns
+                .checked_sub(self.at_ns as u64)
+                .is_some_and(|age| age <= BASE_TIMEOUT_NS)
+    }
 }
 
 /// The measurements kept of one odometry start, in time order.
@@ -64,6 +77,8 @@ pub struct Odometry {
     /// Every start the odometry has taken, one more each time the base's odometry starts
     /// over.
     seen: HashSet<OdometryStart>,
+    /// Reports that precede their clock ticks, in increasing timestamp order.
+    pending: VecDeque<(OdometryStart, Measurement)>,
 }
 
 impl Odometry {
@@ -72,7 +87,52 @@ impl Odometry {
     /// before that is not the current one, or one no newer than its start's newest, is
     /// dropped.
     pub fn take(&mut self, start: OdometryStart, measurement: Measurement) -> bool {
-        if let Some((_, measurements)) = self
+        if measurement.at_ns as u64 > measurement.received_ns.saturating_add(BASE_TIMEOUT_NS) {
+            tracing::warn!(
+                "base_states is over 0.5 s ahead of the mapper. Synchronize the base and mapper clocks"
+            );
+            return false;
+        }
+        if measurement.at_ns as u64 > measurement.received_ns {
+            if self.seen.contains(&start)
+                && self
+                    .starts
+                    .back()
+                    .is_some_and(|(latest, _)| *latest != start)
+            {
+                return false;
+            }
+            let at = self
+                .pending
+                .partition_point(|(_, next)| next.at_ns < measurement.at_ns);
+            if self
+                .pending
+                .get(at)
+                .is_none_or(|(_, next)| next.at_ns != measurement.at_ns)
+            {
+                self.pending.truncate(at);
+                self.pending.push_back((start, measurement));
+            }
+            return false;
+        }
+        self.accept(start, measurement)
+    }
+
+    pub fn pending_ns(&self) -> Option<u64> {
+        self.pending.front().map(|(_, next)| next.at_ns as u64)
+    }
+
+    /// Makes a report visible at its tick and returns any odometry start it begins.
+    pub fn advance(&mut self, now_ns: u64) -> Option<OdometryStart> {
+        if self.pending_ns()? > now_ns {
+            return None;
+        }
+        let (start, measurement) = self.pending.pop_front()?;
+        self.accept(start, measurement).then_some(start)
+    }
+
+    fn accept(&mut self, start: OdometryStart, measurement: Measurement) -> bool {
+        let started = if let Some((_, measurements)) = self
             .starts
             .back_mut()
             .filter(|(current, _)| *current == start)
@@ -80,21 +140,27 @@ impl Odometry {
             let newer = measurements
                 .back()
                 .is_none_or(|newest| measurement.at_ns > newest.at_ns);
-            if newer {
-                measurements.push_back(measurement);
-                prune(measurements);
+            if !newer {
+                return false;
             }
-            return false;
+            measurements.push_back(measurement);
+            prune(measurements);
+            false
+        } else {
+            if !self.seen.insert(start) {
+                return false;
+            }
+            self.starts
+                .push_back((start, VecDeque::from([measurement])));
+            if self.starts.len() > 2 {
+                self.starts.pop_front();
+            }
+            true
+        };
+        if measurement.at_ns as u64 <= measurement.received_ns {
+            self.pending.clear();
         }
-        if !self.seen.insert(start) {
-            return false;
-        }
-        self.starts
-            .push_back((start, VecDeque::from([measurement])));
-        if self.starts.len() > 2 {
-            self.starts.pop_front();
-        }
-        true
+        started
     }
 
     /// The newest measurement and its start.
@@ -194,11 +260,123 @@ mod tests {
     fn measured(at_ns: i64, x: f64, yaw: f64) -> Measurement {
         Measurement {
             at_ns,
+            received_ns: at_ns as u64,
             odom_from_base: Transform::new(
                 [x, 0.0, 0.0],
                 UnitQuaternion::from_yaw(yaw).expect("a finite yaw"),
             )
             .expect("a transform"),
+        }
+    }
+
+    #[test]
+    fn a_base_report_expires_half_a_second_after_the_earlier_of_measurement_and_receipt() {
+        for (stamp, receipt) in [(10, 20), (20, 10)] {
+            let report = Measurement {
+                received_ns: receipt,
+                ..measured(stamp, 1.0, 0.0)
+            };
+            assert!(report.current_at(20));
+            assert!(report.current_at(500_000_010));
+            assert!(!report.current_at(500_000_011));
+            assert!(!report.current_at(19));
+        }
+    }
+
+    #[test]
+    fn ignored_reports_leave_the_accepted_pose_and_its_receipt_time_together() {
+        let mut odometry = Odometry::default();
+        odometry.take(FIRST, measured(1, 0.0, 0.0));
+        let report = |stamp, receipt| Measurement {
+            received_ns: receipt,
+            ..measured(stamp, stamp as f64, 0.0)
+        };
+        assert!(odometry.take(SECOND, report(30, 30)));
+        for (start, stamp) in [(SECOND, 29), (SECOND, 30), (FIRST, 31)] {
+            odometry.take(start, report(stamp, 500_000_031));
+            let (start, saved) = odometry.newest().unwrap();
+            assert_eq!((start, saved.at_ns, saved.received_ns), (SECOND, 30, 30));
+            assert!(!saved.current_at(500_000_031));
+        }
+    }
+
+    #[test]
+    fn a_report_ahead_of_its_tick_waits_with_its_original_receipt_time() {
+        let mut odometry = Odometry::default();
+        let report = Measurement {
+            received_ns: 10,
+            ..measured(20, 1.0, 0.0)
+        };
+        assert!(!odometry.take(FIRST, report));
+        assert_eq!(odometry.pending_ns(), Some(20));
+        assert!(!odometry.take(
+            FIRST,
+            Measurement {
+                received_ns: 15,
+                ..report
+            }
+        ));
+        odometry.take(
+            FIRST,
+            Measurement {
+                at_ns: 21,
+                ..report
+            },
+        );
+        assert_eq!(odometry.advance(19), None);
+        assert!(odometry.newest().is_none());
+        assert_eq!(odometry.advance(20), Some(FIRST));
+        assert_eq!(odometry.newest().unwrap().1.received_ns, 10);
+        assert_eq!(odometry.pending_ns(), Some(21));
+        assert_eq!(odometry.advance(21), None);
+        assert_eq!(odometry.newest().unwrap().1.at_ns, 21);
+        assert_eq!(odometry.pending_ns(), None);
+        assert!(odometry.take(SECOND, measured(21, 0.0, 0.0)));
+        odometry.take(
+            SECOND,
+            Measurement {
+                at_ns: 30,
+                received_ns: 21,
+                ..report
+            },
+        );
+        odometry.take(
+            FIRST,
+            Measurement {
+                at_ns: 25,
+                received_ns: 21,
+                ..report
+            },
+        );
+        assert_eq!(odometry.pending_ns(), Some(30));
+    }
+
+    #[test]
+    fn a_current_report_supersedes_one_half_a_second_ahead() {
+        let mut odometry = Odometry::default();
+        assert!(odometry.take(FIRST, measured(1, 0.0, 0.0)));
+        let ahead = Measurement {
+            received_ns: 10,
+            ..measured(500_000_011, 9.0, 0.0)
+        };
+        assert!(!odometry.take(SECOND, ahead));
+        assert_eq!(odometry.pending_ns(), None);
+        for start in [FIRST, SECOND] {
+            assert!(!odometry.take(
+                start,
+                Measurement {
+                    at_ns: 500_000_010,
+                    ..ahead
+                }
+            ));
+            assert_eq!(odometry.pending_ns(), Some(500_000_010));
+            assert!(matches!(odometry.span(&[16]), Span::Waiting));
+            let current = if start == FIRST { 10 } else { 11 };
+            odometry.take(FIRST, measured(current, 1.0, 0.0));
+            assert_eq!(odometry.pending_ns(), None);
+            assert_eq!(odometry.advance(500_000_010), None);
+            let (start, saved) = odometry.newest().unwrap();
+            assert_eq!((start, saved.at_ns), (FIRST, current));
         }
     }
 

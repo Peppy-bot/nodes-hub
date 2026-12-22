@@ -48,11 +48,13 @@ filter holds per simulated second. Each tick (one step), in order:
 2. **Apply controls** - the commander's live `governor_control` stream retunes
    the enable toggle, the band, and the EE speed cap; invalid values are
    rejected, keeping the last good ones.
-3. **Admit the followers** (`liveness`) - a follower whose last measured state
-   came longer than `follower_stale_timeout_s` ago freezes its limb at the held
-   setpoint and its slot goes silent; the first delivery back re-anchors the
-   setpoint on the measured pose, so a restarted follower is never handed the
-   drift it accumulated while nobody could see the arm.
+3. **Admit the followers** (`liveness`). Each arm and gripper reports its
+   measurement time on the clock of transforms. A state must advance its
+   follower's timestamp. Capture and receipt must both be within
+   `follower_stale_timeout_s`. A simulation can deliver a reading before its
+   tick. The backbone waits until its timestamp before using it. A stale
+   follower's limb freezes at its held setpoint and its slot goes silent.
+   The first fresh measurement re-anchors it.
 4. **Follow the fleet hold** (`follow_the_hold`) - at the start of the
    fleet hold ([The fleet hold](#the-fleet-hold)) every planned move in
    flight that the loop took before it ends, as at a stop, for the hold's

@@ -429,13 +429,16 @@ async def test_a_slow_call_holds_no_tick():
     instance_s["now"] = 0.6
     reports.record(alpha_base, FOLLOWING)
     left()
-    assert base() == (alpha_base, (None, None, [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]))
+    assert base() == (
+        alpha_base,
+        (None, FOLLOWING.timestamp, [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1),
+    )
     # Bravo chosen: the left arm and the base linger on alpha, and the right
     # squeeze asks for bravo, whose take does not answer yet.
     takes = calls.takes_on_cue()
     assert robots.choose("bravo")
     measured_pose = (ROBOT_FRAME, 0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
-    still = (None, None, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    still = (None, None, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1)
     assert left() == (alpha_left, measured_pose)
     assert base() == (alpha_base, still)
     session.hands = {Hand.LEFT: driving_left, Hand.RIGHT: squeezing_right}

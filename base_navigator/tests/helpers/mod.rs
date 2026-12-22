@@ -162,6 +162,7 @@ pub const LENS: DepthLens = DepthLens {
     cx: 59.5,
     cy: 44.5,
     unit_m: 0.001,
+    min_depth_m: 0.05,
     max_depth_m: 8.0,
 };
 
@@ -729,6 +730,7 @@ pub struct OdometryReport {
     mode: &'static str,
     parts_within_footprint: bool,
     follow_state: FollowState,
+    motion_epoch: u64,
 }
 
 /// The mocks the steps publish on and read from, and the ones that answered
@@ -782,7 +784,7 @@ pub struct World {
     /// The fake room_map, while the rig binds the room_map link.
     pub room: Option<FakeRoomMap>,
     /// The node's reports, which the rig steps in lock with.
-    lock: NodeLock,
+    pub lock: NodeLock,
     /// The readings the rig published that the node takes before the rig goes on.
     awaited: Awaited,
     /// Every setpoint the node streamed that arrived, by its stamp on the
@@ -838,6 +840,14 @@ impl World {
         rig_ns - self.clock_lag_ns
     }
 
+    /// Start a new clock timeline. Setpoints from the old one cannot
+    /// satisfy a wait for a setpoint on the new one.
+    pub fn rewind_to(&mut self, now_ns: i64) {
+        assert!(now_ns < self.now_ns);
+        self.now_ns = now_ns;
+        self.streamed.clear();
+    }
+
     /// The setpoint stamped `at_ns` that arrived, if one did.
     pub fn setpoint_at(&self, at_ns: i64) -> Option<&Setpoint> {
         self.streamed.get(&at_ns)
@@ -871,6 +881,7 @@ impl World {
             mode: self.base.mode(),
             parts_within_footprint: self.base.parts_within_footprint,
             follow_state: self.base.follow_state,
+            motion_epoch: self.base.motion_epoch,
         }
     }
 
@@ -940,6 +951,7 @@ impl World {
                 mode: report.mode.to_string(),
                 parts_within_footprint: report.parts_within_footprint,
                 follow_state: report.follow_state.as_str().to_string(),
+                motion_epoch: report.motion_epoch,
             })
             .await
             .expect("the base publishes drive_states");
@@ -975,10 +987,10 @@ impl World {
             .collect()
     }
 
-    /// Publish each camera's frame of the newest step, rendered from where the
+    /// Publish each camera's frame stamped at `stamp_ns`, rendered from where the
     /// base stands in the world, each awaited as [`Awaited::published_placed`]
     /// says.
-    async fn publish_frames(&mut self) {
+    pub async fn publish_frames_at(&mut self, stamp_ns: i64) {
         let truth = self.base.truth;
         let body = self.body(truth);
         let deck = self.deck(truth);
@@ -991,7 +1003,7 @@ impl World {
                 .depth_stream
                 .publish(&depth_stream::Message {
                     header: MessageHeader {
-                        timestamp: wire(self.now_ns),
+                        timestamp: wire(stamp_ns),
                         frame: mount.frame(),
                         capture_index: sent.try_into().expect("a capture index"),
                         align_mode: ALIGNED.to_string(),
@@ -1005,10 +1017,9 @@ impl World {
                 .expect("the camera publishes its frame");
             let frame = Reading {
                 stream: Stream::DepthFrames(mount.name.to_string()),
-                stamp_ns: self.now_ns,
+                stamp_ns,
             };
-            self.awaited
-                .published_placed(frame, self.now_ns, self.now_ns);
+            self.awaited.published_placed(frame, stamp_ns, stamp_ns);
             self.lock.until_taken().await;
         }
         self.frames_sent = sent;
@@ -1078,13 +1089,12 @@ impl World {
             let report = self.reports.pop_front().expect("a report waits");
             self.publish_report(&report).await;
             if let Some(room) = &self.room {
-                room.follow_report(wire(report.stamp_ns), report.truth)
-                    .await;
+                room.follow_report(report).await;
                 self.lock.until_taken().await;
             }
         }
         if self.cameras_on {
-            self.publish_frames().await;
+            self.publish_frames_at(self.now_ns).await;
         }
         if self.lidars_on {
             self.publish_scans().await;
@@ -1150,13 +1160,8 @@ impl World {
         }
     }
 
-    /// Once the node took every reading the rig awaits and each plan it asked
-    /// for that may run ended, tick the node's clock to the newest step's
-    /// time, wait until the control loop ran its step of
-    /// that time, and see that step: the feedback, or the end, of the goal in
-    /// flight, and the setpoints that arrived, the step's own waited for when
-    /// its report says it streams one.
-    pub async fn tick_and_see(&mut self, clock: &MockClock) -> StepSeen {
+    /// Tick the clock once the node took the readings and finished its plans.
+    async fn tick(&mut self, clock: &MockClock) -> i64 {
         self.lock.until_taken().await;
         self.lock.until_plans_ended().await;
         let at_ns = self.node_ns(self.now_ns);
@@ -1164,6 +1169,28 @@ impl World {
             .tick(u64::try_from(at_ns).expect("a time after the clock's origin"))
             .await
             .expect("the clock ticks");
+        at_ns
+    }
+
+    /// Stop the next step after feedback. Dropping the permit lets it finish.
+    pub async fn step_to_feedback(
+        &mut self,
+        clock: &MockClock,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        let held = self.lock.hold_after_feedback();
+        self.advance();
+        self.publish_inputs().await;
+        self.tick(clock).await;
+        let goal = self.in_flight.as_ref().expect("a goal in flight");
+        within("the goal's feedback", goal.next_step())
+            .await
+            .expect("the goal runs");
+        held
+    }
+
+    /// Tick and see the goal's feedback or end and the step's setpoint, if any.
+    pub async fn tick_and_see(&mut self, clock: &MockClock) -> StepSeen {
+        let at_ns = self.tick(clock).await;
         let streams = self.lock.until_stepped(at_ns).await;
         let (feedback, goal_ended) = match &self.in_flight {
             Some(goal) => match within("the goal's step", goal.next_step()).await {
@@ -1229,6 +1256,12 @@ pub enum Plans {
     Held,
 }
 
+#[derive(Default)]
+struct OptionalLinks {
+    room: Option<RoomState>,
+    live_cameras: bool,
+}
+
 /// The node, booted, and what its setup was handed.
 struct Booted {
     harness: Harness,
@@ -1246,7 +1279,7 @@ async fn boot(
     params: peppygen::Parameters,
     mounts: &[Mount],
     lidars: &[LidarMount],
-    room_map: bool,
+    links: &OptionalLinks,
     plans: Plans,
 ) -> Booted {
     let names: Vec<String> = mounts.iter().map(|mount| mount.name.to_string()).collect();
@@ -1266,7 +1299,8 @@ async fn boot(
             cameras_instance_ids: names.clone(),
             geometry_instance_ids: names,
             lidars_instance_ids: lidar_names,
-            room_map_vacant: !room_map,
+            sensor_streams_vacant: !links.live_cameras,
+            room_map_vacant: links.room.is_none(),
             transforms_instance_ids: vec![BACKBONE.to_string(), INITIALIZER.to_string()],
             ..Config::default()
         },
@@ -1322,7 +1356,7 @@ fn describe_cameras(mounts: &[Mount], cameras: &[cameras::Mock], geometry: &[geo
                 distortion_model: "none".to_string(),
                 distortion: Vec::new(),
                 depth_model: "z".to_string(),
-                min_depth_m: 0.05,
+                min_depth_m: mount.lens.min_depth_m,
                 max_depth_m: mount.lens.max_depth_m,
                 align_mode: ALIGNED.to_string(),
             })
@@ -1375,6 +1409,8 @@ async fn fix_the_sensors(initializer: &transforms::Mock, mounts: &[Mount], lidar
 }
 
 pub struct Rig {
+    pub streams: Option<peppygen::mock::deps::sensor_streams::Mock>,
+    pub fleet: control_core::test_support::fleet::ScriptedFleet,
     pub harness: Harness,
     pub world: World,
 }
@@ -1608,11 +1644,35 @@ impl Rig {
         clock_lag_ns: i64,
         plans: Plans,
     ) -> Self {
-        Self::booted_in(params, scene, mounts, lidars, clock_lag_ns, plans, None).await
+        Self::booted_in(
+            params,
+            scene,
+            mounts,
+            lidars,
+            clock_lag_ns,
+            plans,
+            OptionalLinks::default(),
+        )
+        .await
     }
 
-    /// [`Rig::booted_with`] with the room_map link bound to a fake that gives
-    /// `room`, vacant for none.
+    pub async fn with_live_camera() -> Self {
+        let links = OptionalLinks {
+            live_cameras: true,
+            ..OptionalLinks::default()
+        };
+        Self::booted_in(
+            params(),
+            Scene::open(),
+            &[FRONT],
+            &[],
+            0,
+            Plans::AtOnce,
+            links,
+        )
+        .await
+    }
+
     async fn booted_in(
         params: peppygen::Parameters,
         scene: Scene,
@@ -1620,25 +1680,33 @@ impl Rig {
         lidars: &[LidarMount],
         clock_lag_ns: i64,
         plans: Plans,
-        room: Option<RoomState>,
+        links: OptionalLinks,
     ) -> Self {
         let Booted {
             harness,
             mocks,
             gate,
             lockstep,
-        } = boot(params, mounts, lidars, room.is_some(), plans).await;
+        } = boot(params, mounts, lidars, &links, plans).await;
         let Mocks { deps, pairings, .. } = mocks;
+        let fleet = control_core::test_support::fleet::ScriptedFleet::open("botshare");
+        control_core::serve_fleet_changes!(deps.fleet.changes, &fleet);
         let awaited = Awaited::default();
-        let room = room.map(|state| {
+        let room = links.room.map(|state| {
             let mock = deps.room_map.expect("the harness binds the room_map mock");
             FakeRoomMap::new(mock, state, awaited.clone())
         });
+        // Camera requests can arrive as soon as the node learns the mounts.
+        // Answer the first describe_sensors call even if it arrived during boot.
+        describe_cameras(mounts, &deps.cameras, &deps.geometry);
         deps.sensor_mounts
             .describe_sensors
-            .enqueue_response(sensors_answer(mounts, lidars))
-            .expect("sensor_mounts takes its answer");
-        describe_cameras(mounts, &deps.cameras, &deps.geometry);
+            .next_request(ANSWER_BUDGET)
+            .await
+            .expect("the node asks describe_sensors")
+            .respond(sensors_answer(mounts, lidars))
+            .await
+            .expect("sensor_mounts answers");
         let [backbone, initializer] = <[_; 2]>::try_from(deps.transforms)
             .unwrap_or_else(|_| panic!("the rig binds the backbone and the initializer"));
         fix_the_sensors(&initializer, mounts, lidars).await;
@@ -1681,7 +1749,13 @@ impl Rig {
         };
         // The node's clock reads a time before the base's first state arrives.
         world.tick_and_see(&harness.clock).await;
-        Self { harness, world }
+        world.lock.until_fleet(false).await;
+        Self {
+            harness,
+            world,
+            streams: deps.sensor_streams,
+            fleet,
+        }
     }
 
     /// [`Rig::booted`], then the base's first step with describe_base
@@ -1744,7 +1818,19 @@ impl Rig {
         plans: Plans,
         room: RoomState,
     ) -> Self {
-        let mut rig = Self::booted_in(params, scene, mounts, lidars, 0, plans, Some(room)).await;
+        let mut rig = Self::booted_in(
+            params,
+            scene,
+            mounts,
+            lidars,
+            0,
+            plans,
+            OptionalLinks {
+                room: Some(room),
+                ..OptionalLinks::default()
+            },
+        )
+        .await;
         rig.first_step(measured()).await;
         rig
     }
@@ -2183,32 +2269,40 @@ pub mod outcome {
     outcomes!(follow_path: result_of, completed, failure, cancelled);
     outcomes!(compute_path: result_of, completed, failure, cancelled, cancel);
     outcomes!(spin: result_of, completed, failure, cancelled, cancel);
-    outcomes!(drive_on_heading: result_of, completed);
+    outcomes!(drive_on_heading: result_of, completed, failure);
     outcomes!(back_up: result_of, completed);
 }
 
-/// The base's footprint outline in the world where `base` stands, 20 points
-/// along each edge.
-pub fn outline(base: &MockBase) -> Vec<[f64; 2]> {
-    let Planar { x, y, yaw } = base.truth;
-    let (sin, cos) = yaw.sin_cos();
-    let place = |[px, py]: [f64; 2]| [x + cos * px - sin * py, y + sin * px + cos * py];
-    (0..FOOTPRINT.len())
-        .flat_map(|i| {
-            let (a, b) = (FOOTPRINT[i], FOOTPRINT[(i + 1) % FOOTPRINT.len()]);
-            (0..20).map(move |k| {
-                let t = f64::from(k) / 20.0;
-                [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
-            })
-        })
-        .map(place)
-        .collect()
+/// Whether the base touches the box at this step's true pose.
+pub fn touches(base: &MockBase, obstacle: &scene::Box3) -> bool {
+    footprint_touches(base.truth, obstacle)
 }
 
-/// Whether the footprint's outline where `base` stands meets `obstacle`'s
-/// outline on the floor.
-pub fn touches(base: &MockBase, obstacle: &scene::Box3) -> bool {
-    outline(base).iter().any(|point| obstacle.covers(*point))
+pub fn footprint_touches(pose: Planar, obstacle: &scene::Box3) -> bool {
+    outline_touches(FOOTPRINT, pose, obstacle)
+}
+
+/// The two rectangles intersect if their projections overlap on both edge
+/// normals of each rectangle. A shared boundary counts as contact.
+pub fn outline_touches(footprint: [[f64; 2]; 4], pose: Planar, obstacle: &scene::Box3) -> bool {
+    let (sin, cos) = pose.yaw.sin_cos();
+    let footprint =
+        footprint.map(|[x, y]| [pose.x + cos * x - sin * y, pose.y + sin * x + cos * y]);
+    let [left, bottom, _] = obstacle.min;
+    let [right, top, _] = obstacle.max;
+    let corners = [[left, bottom], [right, bottom], [right, top], [left, top]];
+    let axes = [[1.0, 0.0], [0.0, 1.0], [cos, sin], [-sin, cos]];
+    axes.into_iter().all(|[u, v]| {
+        let span = |points: [[f64; 2]; 4]| {
+            let projected = points.map(|[x, y]| x * u + y * v);
+            let low = projected.into_iter().fold(f64::INFINITY, f64::min);
+            let high = projected.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            (low, high)
+        };
+        let (base_min, base_max) = span(footprint);
+        let (box_min, box_max) = span(corners);
+        base_min <= box_max && box_min <= base_max
+    })
 }
 
 /// The yaw (rad) of a result's or feedback's orientation.

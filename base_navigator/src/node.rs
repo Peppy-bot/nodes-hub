@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::actions;
-use crate::admission::{Admission, Shared};
+use crate::admission::{Admission, Clearance, Shared};
 use crate::base::{self, BaseReads};
 use crate::compute;
 use crate::config::{ConfigError, NavigatorConfig};
@@ -36,9 +36,10 @@ use crate::intake::{self, Intake};
 use crate::link::{self, Link};
 use crate::lockstep::{Lockstep, Reporter};
 use crate::planning::{Planner, Planning};
-use crate::room_map::{self, PoseFollower, RoomLink};
+use crate::room_map::{self, RoomLink};
 use crate::sensors::{SensorKind, read_slots, run_descriptions};
 use crate::services;
+use control_core::halt::{HaltGate, HoldEdge};
 
 /// Everything this node refuses to run on, by name, or the runtime's own
 /// failure, passed through unchanged. A refusal `setup` returns runs the
@@ -148,12 +149,37 @@ async fn assemble(
     // One event waits for the control loop at a time: each source waits for
     // the loop to take its last event before it hands it the next.
     let (events_tx, events_rx) = mpsc::channel(1);
-    let room = get_map_state::bound_producer(&runner)
-        .map(|producer| Arc::new(RoomLink::new(runner.clone(), producer.clone())));
+    let room = get_map_state::bound_producer(&runner).map(|producer| {
+        Arc::new(RoomLink::new(
+            runner.clone(),
+            producer.clone(),
+            config.stop.source_timeout_ns(),
+            &clock,
+        ))
+    });
     if room.is_none() {
         info!("base navigator: its room_map link is vacant: no map is loaded");
     }
+    let (clearances, fleet) = watch::channel(None);
+    let mut generation = 0;
+    let fleet_reporter = reporter.clone();
+    let changes =
+        control_core::follow_fleet_changes!(runner.clone(), HaltGate::default(), move |edge| {
+            if let Some(edge) = edge {
+                let clearance = match edge {
+                    HoldEdge::Entered(_) => None,
+                    HoldEdge::Cleared => {
+                        generation += 1;
+                        Some(Clearance(generation))
+                    }
+                };
+                clearances.send_replace(clearance);
+                fleet_reporter.report(|| crate::lockstep::Report::FleetHold(clearance.is_none()));
+            }
+            std::future::ready(())
+        })?;
     let shared = Shared {
+        fleet,
         config: config.clone(),
         clock: clock.clone(),
         link: link.clone(),
@@ -171,6 +197,7 @@ async fn assemble(
     let admission = Admission {
         shared,
         base_reads: BaseReads {
+            reporter: reporter.clone(),
             starts: starts_rx.clone(),
             reads: reads_rx,
             clock: clock.clone(),
@@ -180,6 +207,10 @@ async fn assemble(
 
     let token = runner.cancellation_token().clone();
     let mut set = JoinSet::new();
+    if let Some(task) = crate::streams::start(&runner, &sensors, &clock) {
+        spawn_supervised(&mut set, task);
+    }
+    spawn_supervised(&mut set, changes);
     {
         let token = token.clone();
         spawn_supervised(&mut set, async move {
@@ -191,15 +222,15 @@ async fn assemble(
             &mut set,
             room_map::run_grid_listener(runner.clone(), room.map.clone(), reporter.clone()),
         );
-        let follower = PoseFollower {
-            room: room.map.clone(),
-            tree: tree.clone(),
-            link: link.clone(),
-            clock: clock.clone(),
-            lookup_timeout: config.lookup_timeout,
-            reporter: reporter.clone(),
-        };
-        spawn_supervised(&mut set, follower.run(runner.clone()));
+        spawn_supervised(
+            &mut set,
+            room_map::run_pose_listener(
+                runner.clone(),
+                room.map.clone(),
+                clock.clone(),
+                reporter.clone(),
+            ),
+        );
     }
     spawn_supervised(
         &mut set,
@@ -218,7 +249,7 @@ async fn assemble(
             runner.clone(),
             config.clone(),
             sensors.count(),
-            starts_rx,
+            starts_rx.clone(),
             reads_tx,
             grid.clone(),
         ),
@@ -256,12 +287,13 @@ async fn assemble(
             runner.clone(),
             clock.clone(),
             sensors.clone(),
+            starts_rx.clone(),
             frame_senders,
         ),
     );
     spawn_supervised(
         &mut set,
-        intake::run_scan_listener(runner.clone(), clock, sensors, scan_senders),
+        intake::run_scan_listener(runner.clone(), clock, sensors, starts_rx, scan_senders),
     );
     set.spawn(actions::run_navigate_to_pose(
         runner.clone(),

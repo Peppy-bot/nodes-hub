@@ -420,7 +420,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "camera_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#e0104cc066501a5329f0866b3cee093c0ca9d68b"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -492,7 +492,7 @@ dependencies = [
 [[package]]
 name = "chain_kinematics"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#e0104cc066501a5329f0866b3cee093c0ca9d68b"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -584,7 +584,7 @@ dependencies = [
 [[package]]
 name = "collision_geometry"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#e0104cc066501a5329f0866b3cee093c0ca9d68b"
 dependencies = [
  "chain_kinematics",
  "nalgebra",
@@ -645,7 +645,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#e0104cc066501a5329f0866b3cee093c0ca9d68b"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -1149,7 +1149,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#e0104cc066501a5329f0866b3cee093c0ca9d68b"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -2719,7 +2719,7 @@ dependencies = [
 [[package]]
 name = "libstdcxx_heap"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#e0104cc066501a5329f0866b3cee093c0ca9d68b"
 
 [[package]]
 name = "linux-raw-sys"
@@ -2882,7 +2882,7 @@ dependencies = [
 [[package]]
 name = "navigation_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#e0104cc066501a5329f0866b3cee093c0ca9d68b"
 dependencies = [
  "camera_core",
  "control_core",
@@ -3069,7 +3069,7 @@ dependencies = [
 [[package]]
 name = "occupancy_map"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#e0104cc066501a5329f0866b3cee093c0ca9d68b"
 dependencies = [
  "camera_core",
  "collision_geometry",

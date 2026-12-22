@@ -6,10 +6,31 @@
 //! streams carries its step's time on this clock.
 
 use control_core::node_clock::NodeClock;
+use frame_tree::Stamp;
+
+/// The reading expires when either its measurement or its arrival times out.
+pub fn freshness_start_ns(arrived_ns: i64, measured: Stamp) -> i64 {
+    let measured_ns = i64::try_from(measured.as_nanos()).unwrap_or(i64::MAX);
+    arrived_ns.min(measured_ns)
+}
 
 /// `clock` now, in nanoseconds as the node compares times.
 pub fn now_ns(clock: &NodeClock) -> i64 {
     i64::try_from(clock.now_ns()).unwrap_or(i64::MAX)
+}
+
+/// The control loop steps on the next deadline or a simulation reset.
+pub async fn until_step(clock: &NodeClock, start_ns: u64, due_ns: u64) {
+    let Some(mut ticks) = clock.ticks() else {
+        return clock.until(due_ns).await;
+    };
+    if ticks
+        .wait_for(|&now| now < start_ns || now >= due_ns)
+        .await
+        .is_err()
+    {
+        std::future::pending::<()>().await;
+    }
 }
 
 #[cfg(test)]

@@ -23,7 +23,9 @@ on a link that fixed joints alone join to its root link, each turning about
 distance between the two joints' origins, on one axle whose midpoint stands at
 the root link's origin, and a wheel's radius is the radius of its link's one
 collision cylinder about the joint's axis. The outline is the rectangle on the
-floor that holds every collision element of every link. A model whose URDF
+floor that holds every collision element of every link. Only the two wheel
+joints may move. The node refuses models with other movable joints, including
+a lift or arm, since it measures only the wheels. A model whose URDF
 gives no such base, or whose root link is not base_footprint, ends the node
 naming why, and so does another description of the model than the bundled one.
 The node senses no state of the base's drives, so its mode is standing or
@@ -71,9 +73,12 @@ that is due. Steps fall on whole multiples of `1 / smoothing_frequency_hz` of
 that clock, so a slow or paused simulation steps on its own time, and a loop
 that catches up several steps runs each at its own time. Each step, in order:
 
-1. **The wheels**: the step judges them at its time. They are silent before
-   their first measurement and while their newest measurement, by its stamp,
-   is older than base_state's 0.5 s.
+1. **The wheels**: the step uses the newest measurement its time has
+   reached for steering and wheel angles. The wheels are silent without
+   one or when it is older than base_state's 0.5 s. A late measurement
+   ages from capture. An early one ages from receipt (the first clock
+   reading if the clock has yet to tick), unless the clock reaches its
+   stamp before another step runs. Then it ages from that stamp.
 2. **The setpoint**: while the wheels report, a goal in flight hands the
    limiter the velocity it wants this step, and a goal that has its ending
    hands it zero. While they are silent, a goal in flight fails at once with
@@ -85,8 +90,8 @@ that catches up several steps runs each at its own time. Each step, in order:
    velocity toward the setpoint by at most an acceleration limit over the
    step, the axes scaled together so the base keeps the curvature it was asked
    for, and brings it to rest at the deceleration limits once the newest
-   setpoint is more than 0.5 s old. The leader's setpoint counts from when it
-   arrived. Once the base rests with no live setpoint, the limiter gives
+   setpoint is more than 0.5 s old. A leader's nonzero setpoint ages from
+   its timestamp. Once the base rests with no live setpoint, the limiter gives
    nothing, and the step sends nothing.
 4. **The wheel setpoint**: control_core's differential mix turns the
    velocity into the two wheel rates, and its `WheelSetpoint::next` gives
@@ -96,44 +101,57 @@ that catches up several steps runs each at its own time. Each step, in order:
    rest. During a silence the setpoints keep coming, each continuing from the
    last, and bring the base to rest at its deceleration limits. The first
    setpoint of an odometry epoch, and the first after a silence, take the
-   measured angles. Each epoch starts with the wheels held where they stand:
-   at its first measurement the node sends a setpoint of rate 0 at the
-   measured angles, before any goal, so a follower that still runs the last
-   setpoint of a node that ended stops, and the limiter starts over at rest,
-   so a goal or the leader's next setpoint moves the base from rest at the
-   acceleration limits, and the base comes to rest from no earlier goal.
+   measured angles. Each epoch starts at rest with a zero-rate hold at
+   the measured angles. Before the first clock tick the node sends that
+   hold at the first reading to stop any motion from a previous node.
+   A goal or the leader's next setpoint accelerates from rest.
 5. **The reports**: see below.
 6. **The goal's end**: a goal that completes or is cancelled ends once the
    base rests: nothing is commanded and base_state's rest holds. A goal past
    its settle fails at once with `timeout`, and the limiter brings the base to
    rest.
 
-A clock that reads earlier than the last step the loop ran, as a restarted
-simulation's clock does, starts the base's timing over: a goal in flight fails
+A clock rewind starts the base's timing over, even between limiter steps.
+The motion epoch changes and a goal in flight fails
 with `resource_unavailable`, its message `the base's clock went back`, the
 steps fall on the grid of the new time, the limiter brings the base to rest
 from its last command, the leader's newest setpoint and the robot stop, when
 they came after the new time, take it as their time, so the stream and the
-hold last on from it, and an odometry epoch whose last measurement is stamped
-after the new time ends. A goal admitted at a later time than the clock reads
-when it reaches the loop fails the same way, and so does a goal placed by an
-odometry that started over before the loop takes it, its message `the base's
-odometry started over`.
+hold last on from it. The node discards queued wheel samples received
+before the rewind. Silent wheels need a new measurement. The odometry
+epoch ends if samples were pending or its last stamp is after the new time.
+A goal admitted at a later time than the clock reads when it reaches the
+loop fails the same way. A goal placed before an odometry restart, including
+one pending within a limiter step of admission, fails with the message
+`the base's odometry started over`.
 
 ## The follower
 
-The node follows its one leader of drive_link by the arrival of each
-setpoint on the node's clock (`follower.rs`). The leader streams from each
-setpoint that arrives until more than 0.5 s pass with no setpoint. The base
-follows the leader's setpoints while no hold keeps the base from it; a
-setpoint that arrives during a hold is dropped, and counts for every 0.5 s
-rule. Four holds keep the base from the leader, and `drive_states` names the
-first that holds in its `follow_state`:
+A nonzero drive_link setpoint needs a timestamp on the base's clock.
+The base drops motion dated in the future or more than 0.5 s ago. It checks
+at receipt and again after placement and queuing. The limiter starts braking
+once the timestamp is more than 0.5 s old. A zero can omit its timestamp and
+stops the base even if the timestamp is old. A fresh setpoint can drive again
+immediately while the base follows the leader.
+
+The leader owns the stream for 0.5 s after each valid arrival (`follower.rs`).
+A hold drops a valid setpoint and counts it toward this window. Its arrival time determines whether a pause has elapsed, even when
+the next report goes out before the transform arrives. A setpoint waiting
+for a transform or the control loop expires if a fleet hold, a base goal,
+a wheel silence, a wheel reset or a clock rewind intervenes.
+
+The node starts with a random nonzero `motion_epoch` and changes it on
+a fleet hold, wheel reset or clock rewind. During a fleet hold it reports
+zero. Once clear, it drops commands with any other epoch than its current
+one before they can drive the wheels or extend the leader's stream.
+
+Four holds keep the base from the leader, and `drive_states` names the first that
+holds in its `follow_state`:
 
 - `fleet_hold`: robot_stop's fleet hold, while the stack is halted, or the
   base's node has no fleet listing: `peppy stack list` tells which. It ends
-  with no pause, so a leader that streams through it has the base again from
-  its next setpoint.
+  with no pause. A manual leader may drive from the next report's epoch.
+  An autonomous leader requires a new goal.
 - `base_silence`: the wheels' silence, during which the base comes to rest. When
   the leader streamed as the silence started, the hold lasts on after it ends
   until more than 0.5 s pass with no setpoint.
@@ -177,6 +195,10 @@ fails. Until the first listing the node serves nothing: it runs its goals,
 its streams and the robot stop from then on
 (`control_core::halt::serve_once_listed`, run in `node.rs`).
 
+The control loop remembers a hold that starts and ends between steps. It
+cancels the goal in flight and expires the leader's last setpoint. A goal
+admitted after the clear or a setpoint using the new epoch can drive again.
+
 While the gate holds the base, each step cancels the goal in flight for the
 hold's reason, `the stack is halted by <client> until peppy stack clear-halt`
 or ``the backbone has no fleet listing: it holds the robot until the daemon
@@ -203,6 +225,10 @@ leader's next setpoint, and goals are admitted, at once.
 The odometry is control_core's `Odometry` over the measured wheel angles,
 integrated over the time between the wheels' own stamps, a silence included: a
 measurement after a silence takes in the motion the wheels measured across it.
+The clock must reach each sample before the base integrates it. A sample
+replaces queued readings at or after its stamp. A reading more than 0.5 s
+beyond the earliest sample waiting for a tick leaves that sample in place.
+
 The odometry runs in epochs. The first measurement starts one, and so does a
 measurement of another wheel follower than the epoch's, one stamped before the
 epoch's last, or one with a wheel farther from its last angle than a wheel
@@ -220,7 +246,7 @@ its `follow_state`, report, once the node's clock reads a measurement's stamp,
 the newest measurement whose stamp the clock has reached as an odometry
 record, stamped with it: the pose of base_footprint in odom and its twist in
 base_footprint; an older one the clock reached with it goes unreported. The
-node holds the measurements no report has taken, back to 0.5 s before the
+node queues measurements while they wait for the clock, up to 0.5 s before the
 newest. A report's `mode` is `standing` while the base rests by the rule below
 as of the report, and `moving` otherwise; its `parts_within_footprint` is
 true, since the base carries no limb. While the wheels report and the clock
@@ -242,7 +268,7 @@ state's stamp and started at its `odometry_start_timestamp`, so it starts over
 with each epoch. The robot's tree takes it first, and the goals are placed by
 that odometry from then: a goal sent on a `base_states` is placed by the
 odometry it reports, and a goal placed by an odometry before a start-over
-fails as the loop takes it. At each measurement the odometry takes go the
+fails as the loop takes it. At each wheel measurement the node sends the
 transforms of the two wheel joints, each wheel's link at its joint's origin
 turned about its axle by its measured angle, under the measurement's stamp and
 started when the node started, so an epoch that starts over leaves their
@@ -355,9 +381,10 @@ base_state's 0.2 s of rest, as an obstacle holds it; a longer
 tolerances for one at rest.
 
 Each result gives `final_pose`, the robot frame's pose in odom at the time of
-the newest wheel measurement when the goal ended. A goal that a robot stop,
-the fleet hold or its caller's cancel ends comes to rest and ends cancelled
-with its result, the reason the robot stop's, the hold's or the cancel's.
+the newest wheel measurement the clock has reached when the goal ends.
+A goal that a robot stop, the fleet hold or its caller's cancel ends comes
+to rest and ends cancelled with its result, the reason the robot stop's,
+the hold's or the cancel's.
 When the base has not come to rest by the goal's settle timeout after the
 first step that found the robot stop, the hold or the cancel, as on a slope
 or with a measurement noisier than the rest velocity, the goal ends cancelled
@@ -390,7 +417,7 @@ its footprint, counterclockwise, in base_footprint at every time. Each
 | `control.rs` | the control loop: events, steps, the odometry epochs, the goal in flight, the wheel setpoints, the reports and the transforms |
 | `transforms.rs` | the messages of transforms: odom to base_footprint, and the wheel joints at their angles |
 | `follower.rs` | whether the base follows its leader of drive_link, and the holds that keep the base from it |
-| `reports.rs` | the reports that wait for a publish, and the newest one the clock has reached |
+| `reports.rs` | wheel measurements waiting for the clock and the state the base reports |
 | `rest.rs` | base_state's rest over the last 0.2 s of base_states |
 | `move_control.rs` | move_base's plan and its steering, pure |
 | `goal.rs` | the base_motion goals parsed off the wire, and their placed values held to the floor plane and the base's limits |

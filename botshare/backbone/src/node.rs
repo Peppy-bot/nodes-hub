@@ -38,6 +38,9 @@ use crate::transforms::robot_frame;
 /// returns runs the runtime's shutdown hooks.
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
+    #[error("cannot initialize the base motion epoch")]
+    MotionEpoch(#[from] getrandom::Error),
+
     #[error(transparent)]
     Config(#[from] ConfigError),
 
@@ -109,11 +112,11 @@ async fn assemble(
     let publishers = Publishers::declare(&runner, tree.clone()).await?;
     // The halt gate holds the base from the start until the follow of the
     // fleet gives its first listing.
-    let gate = HaltGate::default();
+    let status = BaseStatus::new(HaltGate::default(), getrandom::u64()?);
     let token = runner.cancellation_token().clone();
     tokio::spawn(fault.clone().raise_on_panic(
         "the follow of the fleet",
-        fleet::follow(runner.clone(), gate.clone())?,
+        fleet::follow(runner.clone(), status.clone())?,
         move || token.cancel(),
     ));
     let token = runner.cancellation_token().clone();
@@ -121,7 +124,7 @@ async fn assemble(
         runner,
         parameters,
         publishers,
-        gate,
+        status,
         fault.clone(),
         started,
         instance_clock,
@@ -135,14 +138,14 @@ async fn assemble(
 }
 
 /// Asks the robot's initializer for the model until it answers, then runs the base for
-/// it on the instance's `clock`, held by `gate`, once the fleet has given its first
+/// it on the instance's `clock` once the fleet has given its first
 /// listing and the robot is ready. A model whose URDF gives no differential base, or
 /// another description of it, raises `fault`. The node `started` on the wall clock.
 async fn run_once_identified(
     runner: Arc<NodeRunner>,
     parameters: BaseParameters,
     publishers: Publishers,
-    gate: HaltGate,
+    status: BaseStatus,
     fault: Fault,
     started: SystemTime,
     clock: PeppyClock,
@@ -170,28 +173,27 @@ async fn run_once_identified(
         runner.clone(),
         config.clone(),
     ));
-    let listed = gate.clone();
+    let listed = status.gate().clone();
     serve_once_listed(token.cancelled(), &listed, move || async move {
         if startup::wait_until_ready(&runner).await {
-            run(runner, config, placer, publishers, gate, clock).await;
+            run(runner, config, placer, publishers, status, clock).await;
         }
     })
     .await;
 }
 
 /// The control loop on the instance's `clock`, the stream listeners, the action handlers
-/// and the robot stop of the base `config` gives, held by `gate`, each meant to run for
+/// and the robot stop of the base `config` gives, each meant to run for
 /// the life of the node: the first to end ends the node.
 async fn run(
     runner: Arc<NodeRunner>,
     config: Arc<BaseConfig>,
     placer: Arc<Placer>,
     publishers: Publishers,
-    gate: HaltGate,
+    status: BaseStatus,
     clock: PeppyClock,
 ) {
     let token = runner.cancellation_token().clone();
-    let status = BaseStatus::new(gate);
     let slot = MoveSlot::default();
     // One event waits for the control loop at a time: each source waits for
     // the loop to take its last event before it hands it the next.
@@ -200,6 +202,7 @@ async fn run(
 
     let mut set = JoinSet::new();
     {
+        let clock = clock.clone();
         let token = token.clone();
         spawn_supervised(&mut set, async move {
             control::run(base, events_rx, clock, token.cancelled()).await;
@@ -207,11 +210,17 @@ async fn run(
     }
     spawn_supervised(
         &mut set,
-        streams::run_wheel_listener(runner.clone(), events_tx.clone()),
+        streams::run_wheel_listener(runner.clone(), clock, events_tx.clone()),
     );
     spawn_supervised(
         &mut set,
-        streams::run_setpoint_listener(runner.clone(), placer.clone(), events_tx.clone()),
+        streams::run_setpoint_listener(
+            runner.clone(),
+            placer.clone(),
+            status.clone(),
+            slot.clone(),
+            events_tx.clone(),
+        ),
     );
     set.spawn(actions::run_drive_base(
         runner.clone(),

@@ -143,6 +143,7 @@ pub struct MockBase {
     /// none stands still and reports a velocity of 0.
     pub executes: bool,
     pub follow_state: FollowState,
+    pub motion_epoch: u64,
     pub mode: ModeReport,
     pub parts_within_footprint: bool,
     /// When the odometry started (ns).
@@ -163,6 +164,7 @@ impl MockBase {
             velocity: PlanarTwist::ZERO,
             executes: true,
             follow_state: FollowState::Following,
+            motion_epoch: 1,
             mode: ModeReport::ByRest,
             parts_within_footprint: true,
             odometry_start_ns,
@@ -238,6 +240,7 @@ impl MockBase {
         assert_ne!(now_ns, self.odometry_start_ns, "a new start");
         self.odometry = Planar::default();
         self.odometry_start_ns = now_ns;
+        self.motion_epoch += 1;
     }
 }
 

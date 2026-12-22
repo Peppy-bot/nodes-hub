@@ -16,7 +16,55 @@ use peppygen::fixtures::exposed_services::room_map::{
 use peppygen::mock::deps::transform_lookup::lookup_transform;
 
 mod common;
-use common::{HANG, LOOP_SCANS, Rig, WIRE, at, distance_to_walls, first_after};
+use common::{
+    DRAWN_FAN, Fan, HANG, LOOP_SCANS, RAYS, Rig, WIRE, at, distance_to_walls, first_after,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_future_ray_cannot_evict_a_waiting_sweep_or_block_the_next_one() {
+    let mut rig = Rig::start("future_ray", "measured", "").await;
+    rig.enqueue_mount();
+    rig.start_mapping_unread("lab")
+        .await
+        .expect("mapping starts");
+    let start = rig.now_s.get();
+    // Faults at ray 0 and at the end of a sweep fall both inside and outside
+    // the 10 s history. The short sweeps wait for their closing base state.
+    let first = start + 0.125;
+    let second = start + 0.25;
+    for (stamp, time_increment_s) in [
+        (first, -0.0001),
+        (1000.0, 0.0),
+        (start + 9.0, 0.0),
+        (start + 0.2, 8.0 / RAYS as f32),
+        (start + 0.2, 1.0),
+        (second, 0.0001),
+    ] {
+        let fan = Fan {
+            time_increment_s,
+            ..DRAWN_FAN
+        };
+        rig.publish_scan(stamp, &fan, vec![1.0; RAYS]).await;
+    }
+    rig.tick(0.5).await;
+    rig.measure_base().await;
+    let expect_pose = async |rig: &mut Rig, stamp| {
+        let pose = tokio::time::timeout(WIRE, rig.harness.emitted.room_map_map_poses.next())
+            .await
+            .expect("a pose before the hang guard")
+            .expect("a pose")
+            .expect("the topic stays open");
+        assert_eq!(pose.timestamp, at(stamp));
+    };
+    expect_pose(&mut rig, first).await;
+    expect_pose(&mut rig, second).await;
+
+    // A late scan the retained odometry already encloses needs no wait.
+    let late = start + 0.375;
+    rig.tick(11.0).await;
+    rig.publish_scan(late, &DRAWN_FAN, vec![1.0; RAYS]).await;
+    expect_pose(&mut rig, late).await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_room_mapped_while_the_base_drives_is_saved_listed_and_loaded() {
@@ -124,6 +172,22 @@ async fn lidar_refusal(rig: &Rig) -> start_mapping::Failure {
         start_mapping::FailureKind::ResourceUnavailable
     );
     failure
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_mapping_refuses_a_scan_measured_before_the_source_timeout() {
+    let rig = Rig::start("late_scan", "measured", "").await;
+    rig.enqueue_mount();
+    rig.tick(3.0).await;
+    let failure = rig
+        .start_mapping_unread("lab")
+        .await
+        .expect_err("a delayed scan");
+    assert_eq!(
+        failure.kind,
+        start_mapping::FailureKind::ResourceUnavailable
+    );
+    assert!(failure.message.contains("lidar is silent"), "{failure:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -476,7 +540,9 @@ async fn load_lab(rig: &mut Rig) -> std::time::SystemTime {
     )
     .await
     .expect("the map loads");
-    next_grid(rig).await.map_load_timestamp
+    let loaded = next_grid(rig).await.map_load_timestamp;
+    assert_eq!(loaded, rig.map_load_timestamp().await);
+    loaded
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -485,6 +551,7 @@ async fn map_grids_carries_when_its_map_was_loaded() {
     rig.enqueue_mount();
     rig.start_mapping("lab").await.expect("mapping starts");
     let started = next_grid(&mut rig).await.map_load_timestamp;
+    assert_eq!(started, rig.map_load_timestamp().await);
     rig.scan().await;
     rig.wait_for_scans(1).await;
     // The grid of the first scan: the base stands still, so no later scan joins the graph.
@@ -500,6 +567,7 @@ async fn map_grids_carries_when_its_map_was_loaded() {
         (started, Some(finished.map.extent)),
         "finish_mapping keeps the stamp of its mapping"
     );
+    assert_eq!(saved.map_load_timestamp, rig.map_load_timestamp().await);
     let loaded = load_lab(&mut rig).await;
     assert!(loaded > started, "load_map: {loaded:?} after {started:?}");
     let reloaded = load_lab(&mut rig).await;

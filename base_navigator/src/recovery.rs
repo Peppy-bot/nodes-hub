@@ -1,26 +1,31 @@
 //! The recoveries of a navigation, those of Nav2 1.5.2's default behavior tree
 //! (nav2_bt_navigator navigate_to_pose_w_replanning_and_recovery.xml) in its
-//! order: a clearing of the grid, a turn in place counterclockwise, a wait and
+//! order: a refresh of the grid, a turn in place counterclockwise, a wait and
 //! a back-up, each once; and the two motions the recoveries and the moves of
 //! base_navigation share, a turn and a straight drive, each stepped at the
 //! controller's steps.
 //!
-//! A [`Turn`] steps as Nav2's Spin does (nav2_behaviors plugins/spin.cpp
+//! The sweeps assume pure rotation or pure translation. The base brakes
+//! any translation before it turns. A straight drive that must first brake
+//! a turn takes its starting pose once the measured rate is within the
+//! base's rest threshold. Both timeouts include braking.
+//!
+//! A [`Turn`] uses the rate and sweep of Nav2's Spin (nav2_behaviors plugins/spin.cpp
 //! `onCycleUpdate`, `isCollisionFree`): it fails once its timeout has passed,
-//! adds up the turn the odometry measures, and takes its rate from
+//! accumulates the signed turn measured by odometry and takes its rate from
 //! navigation_core's port of Spin's law (spin.cpp:118-125), which ends the
 //! turn within 1e-6 rad of its angle: the rate from which describe_base's
 //! angular max_deceleration brings the base to rest at the end of the turn,
 //! at least the larger of the slowest turn rate and the angular deadband and
 //! at most the limit in the turn's direction. Each step it sweeps the padded
 //! footprint turned at that rate a step at a time, up to the simulate-ahead
-//! time and to less than the turn made so far, so the first step checks no
-//! pose, and fails at the first pose that meets an occupied cell.
+//! time and to less than the turn measured so far. No pose is checked until
+//! the base turns. The first pose that meets an occupied cell ends the turn.
 //!
-//! A [`StraightDrive`] steps as Nav2's DriveOnHeading does
+//! A [`StraightDrive`] uses the speed and sweep of Nav2's DriveOnHeading
 //! (include/nav2_behaviors/plugins/drive_on_heading.hpp `onCycleUpdate`,
 //! `isCollisionFree`): it fails once its timeout has passed, is done once the
-//! robot frame's origin stands its distance from where it started, and takes
+//! base covers its distance along the requested axis at the start, and takes
 //! its speed from navigation_core's port of DriveOnHeading's law
 //! (drive_on_heading.hpp:142-164): its speed held within one step's change by
 //! describe_base's max_acceleration and max_deceleration along x of its last
@@ -47,8 +52,8 @@ use crate::config::{MoveSettings, NavigatorConfig};
 /// One recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
-    /// Empty the grid, as clear_grid does.
-    Clear,
+    /// Request fresh readings without discarding the obstacles outside the view.
+    Refresh,
     /// Turn in place counterclockwise by the recovery angle.
     Turn,
     /// Stream zero velocity for the wait time.
@@ -59,7 +64,7 @@ pub enum Recovery {
 
 /// The recoveries of a navigation, in the order they run.
 pub const RECOVERIES: [Recovery; 4] = [
-    Recovery::Clear,
+    Recovery::Refresh,
     Recovery::Turn,
     Recovery::Wait,
     Recovery::BackUp,
@@ -83,6 +88,19 @@ pub struct StraightRequest {
     pub timeout_ns: Option<i64>,
 }
 
+/// A drive ahead or back fits the square centered on its start when
+/// neither component of its displacement exceeds half the side.
+pub fn check_drive_end(yaw: f64, distance_m: f64, half_side_m: f64) -> Result<(), String> {
+    let (sin, cos) = yaw.sin_cos();
+    if distance_m * sin.abs().max(cos.abs()) <= half_side_m {
+        return Ok(());
+    }
+    Err(format!(
+        "distance_m {distance_m} m ends the drive outside the grid of the floor centered on the \
+         base, {half_side_m} m from it along odom's x and y: send a shorter distance"
+    ))
+}
+
 /// What one step of a turn or a straight drive gives.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MotionStep {
@@ -92,6 +110,8 @@ pub enum MotionStep {
     Done,
     /// The sweep meets an occupied cell: why.
     Blocked(String),
+    /// The straight drive no longer fits the grid after braking.
+    Rejected(String),
     /// The timeout passed first: why.
     TimedOut(String),
 }
@@ -188,10 +208,12 @@ impl Turn {
                 self.turned_rad, self.angle_rad
             ));
         }
-        let remaining = self.angle_rad.abs() - self.turned_rad.abs();
+        if self.angle_rad == 0.0 {
+            return MotionStep::Done;
+        }
+        let remaining = self.angle_rad.abs() - self.angle_rad.signum() * self.turned_rad;
         let Some(law) = &self.law else {
-            // The base turns at no rate: a turn of 0 is done, and any other
-            // commands 0 until its timeout.
+            // A base with no turn rate commands zero until the turn ends.
             if remaining > 0.0 {
                 return MotionStep::Command(PlanarTwist::ZERO);
             }
@@ -234,14 +256,6 @@ impl Direction {
         }
     }
 
-    /// The point in odom `distance_m` from the robot frame's origin at `start`
-    /// along its heading in this direction.
-    pub fn end_of(self, start: PlanarPose, distance_m: f64) -> [f64; 2] {
-        let (sin, cos) = start.yaw().sin_cos();
-        let along = self.sign() * distance_m;
-        [start.x() + along * cos, start.y() + along * sin]
-    }
-
     /// The fastest speed (m/s) `base` executes in this direction, a
     /// magnitude.
     pub fn fastest_m_s(self, base: &Base) -> f64 {
@@ -275,7 +289,10 @@ pub struct StraightDrive {
     /// first.
     last_command_m_s: f64,
     stepping: Stepping,
-    start: [f64; 2],
+    rest_rate_rad_s: NonNegativeFinite,
+    half_side_m: f64,
+    /// The initial pose, absent while the base brakes a preceding turn.
+    start: Option<PlanarPose>,
     timeout_end_ns: Option<i64>,
 }
 
@@ -311,7 +328,9 @@ impl StraightDrive {
             },
             last_command_m_s: 0.0,
             stepping: config.stepping(),
-            start: [start.x(), start.y()],
+            rest_rate_rad_s: base.rest_rate_rad_s,
+            half_side_m: config.grid.half_side_m(),
+            start: Some(start),
             timeout_end_ns: request
                 .timeout_ns
                 .map(|timeout_ns| now_ns.saturating_add(timeout_ns)),
@@ -327,10 +346,13 @@ impl StraightDrive {
         }
     }
 
-    /// The distance (m) of the robot frame's origin at `pose` from where the
-    /// drive started.
-    pub fn traveled_m(&self, pose: PlanarPose) -> f64 {
-        (pose.x() - self.start[0]).hypot(pose.y() - self.start[1])
+    /// Net displacement (m) along the requested direction at the start.
+    /// Motion against that direction counts backward.
+    pub fn progress_m(&self, pose: PlanarPose) -> f64 {
+        let Some(start) = self.start else {
+            return 0.0;
+        };
+        self.direction.sign() * start.apply_inverse([pose.x(), pose.y()])[0]
     }
 
     /// The step at `now_ns` of the base at `pose`, on `grid`, with the padded
@@ -341,15 +363,26 @@ impl StraightDrive {
         now_ns: i64,
         grid: &CostGrid,
         footprint: &PaddedFootprint,
+        velocity: PlanarTwist,
     ) -> MotionStep {
-        let traveled = self.traveled_m(pose);
+        let progress = self.progress_m(pose);
         if self.timeout_end_ns.is_some_and(|end_ns| now_ns > end_ns) {
             return MotionStep::TimedOut(format!(
-                "the base drove {traveled:.3} m of {:.3} m before the timeout passed",
+                "the base made {progress:.3} m of {:.3} m in the requested direction before the timeout passed",
                 self.distance_m
             ));
         }
-        let remaining = self.distance_m - traveled;
+        if self.last_command_m_s == 0.0 && velocity.angular_z().abs() > self.rest_rate_rad_s.get() {
+            self.start = None;
+            return MotionStep::Command(PlanarTwist::ZERO);
+        }
+        if self.start.is_none() {
+            if let Err(why) = check_drive_end(pose.yaw(), self.distance_m, self.half_side_m) {
+                return MotionStep::Rejected(why);
+            }
+            self.start = Some(pose);
+        }
+        let remaining = self.distance_m - progress;
         let sign = self.direction.sign();
         let Some(along) = self
             .law
@@ -509,10 +542,12 @@ pub(crate) mod tests {
         let footprint = base(1.0).padded_footprint;
         let free = grid(&[]);
         (0..steps)
-            .map(|_| match drive.step(pose, 0, &free, &footprint) {
-                MotionStep::Command(command) => command.linear_x(),
-                other => panic!("a free drive commands: {other:?}"),
-            })
+            .map(
+                |_| match drive.step(pose, 0, &free, &footprint, PlanarTwist::ZERO) {
+                    MotionStep::Command(command) => command.linear_x(),
+                    other => panic!("a free drive commands: {other:?}"),
+                },
+            )
             .collect()
     }
 
@@ -533,7 +568,9 @@ pub(crate) mod tests {
                 .all(|(got, want)| (got - want).abs() < 1e-12),
             "{ramp:?}"
         );
-        let MotionStep::Command(slowing) = back.step(at(-0.98, 0.0), 0, &free, &footprint) else {
+        let MotionStep::Command(slowing) =
+            back.step(at(-0.98, 0.0), 0, &free, &footprint, PlanarTwist::ZERO)
+        else {
             panic!("0.02 m to go");
         };
         assert!(
@@ -541,7 +578,7 @@ pub(crate) mod tests {
             "sqrt(2 x 1 m/s^2 x 0.02 m) = 0.2 m/s: {slowing:?}"
         );
         assert_eq!(
-            back.step(at(-1.0, 0.0), 0, &free, &footprint),
+            back.step(at(-1.0, 0.0), 0, &free, &footprint, PlanarTwist::ZERO),
             MotionStep::Done
         );
     }
@@ -569,7 +606,7 @@ pub(crate) mod tests {
         let ahead = grid(&[[0.6, 0.0]]);
         let steps = |mut drive: StraightDrive| -> Vec<MotionStep> {
             (0..6)
-                .map(|_| drive.step(at(0.0, 0.0), 0, &ahead, &footprint))
+                .map(|_| drive.step(at(0.0, 0.0), 0, &ahead, &footprint, PlanarTwist::ZERO))
                 .collect()
         };
         let toward = steps(drive(Direction::Forward, 1.0));

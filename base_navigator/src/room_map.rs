@@ -10,30 +10,24 @@
 //!   frame, with a cell off 0, 100 and 255, whose extent does not hold its cells, or with
 //!   cells and no extent, is dropped and logged, its reason kept until a grid reads, and
 //!   the grid before it stays.
-//!   The first grid of each load is logged. Its zones, each a polygon in map of 3
-//!   points or more inside the grid's closed extent, and a speed zone's speed
-//!   above 0, are the loaded map's ([`MapZones`]); a grid with no extent holds none.
-//!   Each grid whose zones differ from the zones of the grid before it is a new
-//!   generation of the zones.
-//! - map_poses: each map_poses in map is placed as it arrives ([`Estimate`]): the tree
-//!   gives the robot frame in odom at its timestamp, and `map_from_odom = map_pose ∘
-//!   odom_pose⁻¹` is the transform room_map publishes beside it. Each estimate records
-//!   the start of the base's odometry the newest drive_states reported when the tree
-//!   placed it, and its arrival on the node's clock. A map_poses the tree cannot place is
-//!   dropped and logged with the lookup's failure kind, and its reason stays until a
-//!   map_poses is placed.
+//!   The navigator logs the first grid of each load. Each zone is a polygon of at
+//!   least three points inside the grid's closed extent. Speed limits are positive.
+//!   A grid with no extent has no zones. Each change to the zones starts a new
+//!   generation.
+//! - map_poses: each estimate carries its map load, odometry start and the transform
+//!   from odom into map. Only a pose and transform in those frames on the floor plane
+//!   are taken. The source timeout applies to both the pose timestamp and its arrival.
 //!
 //! A map-frame goal or compute_path asks get_map_state, the generated poll raced against
-//! the source timeout on the node's clock ([`RoomLink::state`]), and waits, up to the
-//! source timeout from the answer, for a map_poses that arrives after the ask and for a
-//! grid of the answer's map ([`RoomMap::admitted_load`]), as Nav2's planner waits for its
-//! static layer's first map; it runs on the load of that map's newest grid. At each step
-//! of a map-frame goal, and before and after a compute_path's plan, [`RoomMap::place`]
-//! gives where map stands in odom, by the newest estimate of the odometry it runs on, and
-//! the map's newest grid; or why it ends with not_localized, in this order: the loaded
-//! map changed (the newest grid is of another load, or the estimate names another map),
-//! the base is not localized, or no map_poses of the odometry arrived within the source
-//! timeout. A plan of a navigation or a compute_path runs on [`PlanLattice`]: the map's
+//! the source timeout on the node's clock ([`RoomLink::state`]). It waits up to the
+//! source timeout from the answer for a fresh map_poses of the current odometry after
+//! the ask, and a grid, both of the load in the answer ([`RoomMap::admitted_load`]).
+//! At each step of a map-frame goal and before and after a compute_path's plan,
+//! [`RoomMap::place`] gives where map stands in odom by the newest estimate and
+//! the map's newest grid. It fails with not_localized if the grid or the estimate
+//! belongs to another load, the base is not localized, or the current odometry
+//! has no fresh map pose.
+//! A plan of a navigation or a compute_path runs on [`PlanLattice`]: the map's
 //! newest grid, padded with unknown cells out to the extent its poses were admitted
 //! against. The follow, the stop and the turns read the grid of the floor alone, which
 //! holds what the sensors see, for a goal in map too, as Nav2's controller, Spin and
@@ -42,16 +36,16 @@
 //! global costmap holds its static layer (:305).
 
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use control_core::geometry::Pose;
 use control_core::latched_log::LatchedLog;
-use control_core::node_clock::NodeClock;
+use control_core::node_clock::{BackSteps, NodeClock};
 use control_core::planar_pose::PlanarPose;
 use control_core::positive_finite::PositiveFinite;
 use control_core::receiving::receive;
-use control_core::robot_tree::RobotTree;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::seconds;
 use frame_tree::Stamp;
@@ -66,7 +60,7 @@ use tracing::{error, info};
 
 use crate::base::ANSWER_TIMEOUT;
 use crate::clock;
-use crate::follow::{MAP_FRAME, robot_in_odom};
+use crate::follow::{MAP_FRAME, ODOMETRY_FRAME};
 use crate::link::Link;
 use crate::lockstep::{Report, Reporter};
 
@@ -92,7 +86,7 @@ fn snapped(cells: f64) -> f64 {
 /// A load of room_map's loaded map, as map_grids gives it: the map's name, and when
 /// room_map loaded it, on the wall clock of the mapper's machine. Each load_map and each
 /// start_mapping is a new load; finish_mapping keeps its mapping's.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MapLoad {
     pub map_name: String,
     pub loaded_at: SystemTime,
@@ -308,21 +302,22 @@ impl PlanLattice {
     }
 }
 
-/// The loaded map a map-frame goal is admitted on: its name, the extent get_map_state
-/// gave it, and its cell's side.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AdmittedMap {
-    pub name: String,
-    pub extent: MapExtent,
-    pub cell_size_m: PositiveFinite,
+/// An interruption observed since a request began invalidates it even if both
+/// streams have recovered by the next control step or the end of a plan.
+#[derive(Clone, Copy, Debug)]
+struct Interruption {
+    sequence: u64,
+    reason: &'static str,
 }
 
-/// What a navigation in map runs on: its map, and when room_map loaded it, the
-/// map_load_timestamp of the map's newest grid at the navigation's admission.
+/// The map load and geometry get_map_state gives a navigation in map.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapRun {
-    pub map: AdmittedMap,
-    pub loaded_at: SystemTime,
+    /// Interruptions through this sequence precede admission.
+    pub admitted_after: u64,
+    pub load: MapLoad,
+    pub extent: MapExtent,
+    pub cell_size_m: PositiveFinite,
 }
 
 impl MapRun {
@@ -331,7 +326,7 @@ impl MapRun {
     /// get_map_state's cell, the fewest cells that hold the grid and the closed extent, a
     /// point on the extent's far edge in the last cell.
     pub fn plan_lattice(&self, grid: Option<&MapGrid>) -> Result<PlanLattice, String> {
-        let extent = self.map.extent;
+        let extent = self.extent;
         let (origin, cell, held) = match grid {
             Some(grid) => {
                 let geometry = grid.saved.grid().geometry();
@@ -341,7 +336,7 @@ impl MapRun {
                     [geometry.size_x(), geometry.size_y()].map(i64::from),
                 )
             }
-            None => (extent.min(), self.map.cell_size_m.get(), [0, 0]),
+            None => (extent.min(), self.cell_size_m.get(), [0, 0]),
         };
         let cell_of =
             |axis: usize, point: f64| snapped((point - origin[axis]) / cell).floor() as i64;
@@ -374,11 +369,11 @@ impl MapRun {
     }
 }
 
-/// get_map_state's loaded map, parsed: its name, its cell's side, and its extent, none
+/// get_map_state's loaded map, parsed: its load, its cell's side, and its extent, none
 /// while a new map's mapping has read no scan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadedMap {
-    pub name: String,
+    pub load: MapLoad,
     pub cell_size_m: PositiveFinite,
     pub extent: Option<MapExtent>,
 }
@@ -407,7 +402,10 @@ impl MapState {
                     .transpose()
                     .map_err(|e| e.to_string())?;
                 Ok::<_, String>(LoadedMap {
-                    name: map.map_name,
+                    load: MapLoad {
+                        map_name: map.map_name,
+                        loaded_at: map.map_load_timestamp,
+                    },
                     cell_size_m,
                     extent,
                 })
@@ -421,31 +419,26 @@ impl MapState {
     }
 }
 
-/// One map_poses, placed: its map, where map stands in odom and odom in map, whether it
-/// reports the base localized, the start of the base's odometry it was placed in, and its
-/// arrival, on the node's clock and in the order of the map_poses that arrived.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Estimate {
-    pub map_name: String,
-    pub map_from_odom: PlanarPose,
-    pub odom_from_map: PlanarPose,
-    pub localized: bool,
-    pub odometry_start: SystemTime,
-    pub arrived_ns: i64,
-    pub arrival: u64,
+/// The transform and localization status of one map_poses, bound to its map load
+/// and odometry start. Both identifiers are compared for equality on their own clocks.
+#[derive(Debug)]
+struct Estimate {
+    load: MapLoad,
+    map_from_odom: PlanarPose,
+    odom_from_map: PlanarPose,
+    localized: bool,
+    odometry_start: SystemTime,
+    latest_ns: i64,
+    arrived_ns: i64,
+    interruption: Option<Interruption>,
+    freshness_start_ns: i64,
+    arrival: u64,
 }
 
 impl Estimate {
-    /// The estimate of `message`, the robot frame at `odom_pose` in odom at its timestamp,
-    /// in the odometry started at `odometry_start`, the `arrival`th map_poses, at
-    /// `arrived_ns`: or why it is dropped.
-    pub fn placed(
-        message: &map_poses::Message,
-        odom_pose: PlanarPose,
-        odometry_start: SystemTime,
-        arrived_ns: i64,
-        arrival: u64,
-    ) -> Result<Self, String> {
+    fn parse(message: &map_poses::Message, arrived_ns: i64, arrival: u64) -> Result<Self, String> {
+        let stamp = Stamp::from_time(message.timestamp)
+            .map_err(|e| format!("the pose's timestamp: {e}"))?;
         if message.frame != MAP_FRAME {
             return Err(format!(
                 "the pose is in the frame {:?}, where room_map gives the robot frame's place in \
@@ -453,26 +446,42 @@ impl Estimate {
                 message.frame
             ));
         }
-        let map_pose = Pose::parse(message.position, message.orientation)
+        Pose::parse(message.position, message.orientation)
             .and_then(Pose::planar)
             .map_err(|e| format!("the pose in map: {e}"))?;
-        let not_finite = |e| format!("the transform map to odom: {e}");
-        let base_from_odom = PlanarPose::IDENTITY
-            .seen_from(odom_pose)
-            .map_err(not_finite)?;
-        let map_from_odom = map_pose.compose(base_from_odom).map_err(not_finite)?;
+        let transform = &message.map_from_odometry;
+        if transform.frame != MAP_FRAME || transform.child_frame != ODOMETRY_FRAME {
+            return Err(format!(
+                "map_from_odometry gives {:?} in {:?}, expected {ODOMETRY_FRAME:?} in {MAP_FRAME:?}",
+                transform.child_frame, transform.frame
+            ));
+        }
+        let map_from_odom = Pose::parse(transform.position, transform.orientation)
+            .and_then(Pose::planar)
+            .map_err(|e| format!("map_from_odometry: {e}"))?;
         let odom_from_map = PlanarPose::IDENTITY
             .seen_from(map_from_odom)
-            .map_err(not_finite)?;
+            .map_err(|e| format!("the inverse of map_from_odometry: {e}"))?;
         Ok(Self {
-            map_name: message.map_name.clone(),
+            load: MapLoad {
+                map_name: message.map_name.clone(),
+                loaded_at: message.map_load_timestamp,
+            },
             map_from_odom,
             odom_from_map,
             localized: message.localized,
-            odometry_start,
+            odometry_start: message.odometry_start_timestamp,
+            latest_ns: i64::try_from(stamp.as_nanos())
+                .map_err(|_| "the pose timestamp exceeds the navigator clock range")?,
             arrived_ns,
+            interruption: None,
+            freshness_start_ns: clock::freshness_start_ns(arrived_ns, stamp),
             arrival,
         })
+    }
+
+    fn fresh(&self, now_ns: i64, source_timeout_ns: i64) -> bool {
+        now_ns.saturating_sub(self.freshness_start_ns) <= source_timeout_ns
     }
 }
 
@@ -488,17 +497,19 @@ pub struct MapPlacement {
 }
 
 /// What the listeners hold.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Held {
+    back_steps: BackSteps,
+    sequence: u64,
+    interruption: Option<Interruption>,
     /// The newest grid that read, none before the first.
     grid: Option<LoadedGrid>,
     /// How many grids that read held zones other than those of the grid before them.
     zone_generation: u64,
     /// Why the newest map_grids was dropped, while none read after it.
     grid_dropped: Option<String>,
-    /// How many map_poses arrived.
-    arrivals: u64,
     newest: Option<Estimate>,
+    pending: Option<Estimate>,
     /// The newest estimate of the odometry before the newest estimate's.
     of_the_odometry_before: Option<Estimate>,
     /// Why the newest map_poses was dropped, while none was placed after it.
@@ -506,8 +517,81 @@ struct Held {
 }
 
 impl Held {
-    fn take_estimate(&mut self, estimate: Estimate) {
+    fn interrupted(&mut self, reason: &'static str) -> Interruption {
+        self.sequence += 1;
+        Interruption {
+            sequence: self.sequence,
+            reason,
+        }
+    }
+
+    fn advance(&mut self, now_ns: i64, source_timeout_ns: i64) {
+        if self.back_steps.went_back() {
+            self.interruption = Some(self.interrupted("the clock stepped back"));
+            self.newest = None;
+            self.of_the_odometry_before = None;
+            self.pending = None;
+        }
+        if let Some(due) = self.pending.take_if(|p| p.latest_ns <= now_ns) {
+            self.record(due, source_timeout_ns);
+        }
+    }
+
+    fn take_estimate(&mut self, mut estimate: Estimate, source_timeout_ns: i64) {
+        let now = estimate.arrived_ns;
+        self.advance(now, source_timeout_ns);
+        let stamp = estimate.latest_ns;
+        if estimate.localized && stamp > now {
+            if stamp > now.saturating_add(source_timeout_ns) {
+                self.dropped =
+                    Some("a pose is more than source_timeout_s ahead of the clock".into());
+            } else if self.pending.as_ref().is_none_or(|p| stamp < p.latest_ns) {
+                self.pending = Some(estimate);
+            }
+            return;
+        }
+        // Loss interrupts immediately. An early loss cannot withhold a subsequent recovery.
+        estimate.latest_ns = stamp.min(now);
+        self.record(estimate, source_timeout_ns);
+    }
+
+    fn record(&mut self, mut estimate: Estimate, source_timeout_ns: i64) {
         let odometry_start = estimate.odometry_start;
+        let previous = self.of_odometry(odometry_start);
+        if let Some(previous) = previous {
+            if estimate.localized
+                && (estimate.latest_ns < previous.latest_ns
+                    || (estimate.latest_ns == previous.latest_ns
+                        && !previous.localized
+                        && previous.load == estimate.load))
+            {
+                self.dropped = Some(
+                    "a localized pose predates a newer sample or repeats a loss timestamp"
+                        .to_string(),
+                );
+                return;
+            }
+            // A delayed loss still stops the run. Keep the latest measurement
+            // time so an older positive report cannot clear the loss.
+            estimate.latest_ns = estimate.latest_ns.max(previous.latest_ns);
+            estimate.interruption = previous.interruption;
+        }
+        let available_ns = estimate.arrived_ns.max(estimate.latest_ns);
+        let reason = match previous {
+            Some(p) if p.load != estimate.load => Some("the loaded map changed"),
+            Some(_) if !estimate.localized => Some("map_poses reported the base not localized"),
+            Some(p) if !p.fresh(available_ns, source_timeout_ns) => {
+                Some("no map_poses remained fresh within source_timeout_s")
+            }
+            None if self.of_the_odometry_before.is_some() => {
+                Some("the previous estimate of this odometry expired")
+            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            estimate.interruption = Some(self.interrupted(reason));
+        }
+        self.pending = None;
         let replaced = self.newest.replace(estimate);
         if let Some(older) = replaced.filter(|older| older.odometry_start != odometry_start) {
             self.of_the_odometry_before = Some(older);
@@ -523,30 +607,28 @@ impl Held {
             .find(|estimate| estimate.odometry_start == odometry_start)
     }
 
-    /// The load of the newest grid when it is of `map_name`, with an estimate of that map
-    /// placed in the odometry started at `odometry_start`, arrived after the first `after`
-    /// map_poses and reporting the base localized; or what a map-frame goal still waits
-    /// for, in words.
+    /// Check both streams against the map load get_map_state reports.
     fn admitted_load(
-        &self,
-        map_name: &str,
+        &mut self,
+        load: &MapLoad,
         odometry_start: SystemTime,
         after: u64,
-    ) -> Result<SystemTime, String> {
+        now_ns: i64,
+        source_timeout_ns: i64,
+    ) -> Result<u64, String> {
+        self.advance(now_ns, source_timeout_ns);
         let localized = self.newest.as_ref().is_some_and(|estimate| {
-            estimate.map_name == map_name
+            estimate.load == *load
                 && estimate.odometry_start == odometry_start
                 && estimate.arrival > after
                 && estimate.localized
+                && estimate.fresh(now_ns, source_timeout_ns)
         });
-        let loaded_at = self
-            .grid
-            .as_ref()
-            .filter(|grid| grid.load.map_name == map_name)
-            .map(|grid| grid.load.loaded_at);
-        if let (true, Some(loaded_at)) = (localized, loaded_at) {
-            return Ok(loaded_at);
+        let grid_matches = self.grid.as_ref().is_some_and(|grid| grid.load == *load);
+        if localized && grid_matches {
+            return Ok(self.sequence);
         }
+        let map_name = &load.map_name;
         let dropped = |what: &str, reason: &Option<String>| {
             reason
                 .as_ref()
@@ -556,14 +638,14 @@ impl Held {
         let waits: Vec<String> = [
             (!localized).then(|| {
                 format!(
-                    "no map_poses of map {map_name} reporting the base localized and placed in \
+                    "no map_poses of map {map_name} fresh and localized on this load in \
                      the base's odometry arrived after get_map_state was asked{}",
                     dropped("map_poses", &self.dropped)
                 )
             }),
-            loaded_at.is_none().then(|| {
+            (!grid_matches).then(|| {
                 format!(
-                    "no map_grids of map {map_name} arrived{}",
+                    "no map_grids of map {map_name} arrived for this load{}",
                     dropped("map_grids", &self.grid_dropped)
                 )
             }),
@@ -575,25 +657,89 @@ impl Held {
     }
 }
 
+/// Both phases of admission use the same timeline, starting at get_map_state.
+pub struct MapQuery {
+    after: u64,
+    back_steps: BackSteps,
+}
+
+impl MapQuery {
+    const REWOUND: &'static str = "the clock stepped back during map admission";
+
+    fn new(room: &RoomMap, clock: &NodeClock) -> Self {
+        Self {
+            back_steps: clock.back_steps(),
+            after: room.arrivals(),
+        }
+    }
+
+    fn now(&mut self, clock: &NodeClock) -> Result<i64, String> {
+        let now = clock::now_ns(clock);
+        if self.back_steps.went_back() {
+            return Err(Self::REWOUND.into());
+        }
+        Ok(now)
+    }
+
+    async fn wait<T>(
+        &mut self,
+        clock: &NodeClock,
+        deadline_ns: i64,
+        ready: impl Future<Output = T>,
+    ) -> Result<Option<T>, String> {
+        let rewind = async {
+            if let Some(mut ticks) = clock.ticks()
+                && ticks
+                    .wait_for(|_| self.back_steps.went_back())
+                    .await
+                    .is_ok()
+            {
+                return;
+            }
+            std::future::pending().await
+        };
+        let answer = tokio::select! {
+            () = rewind => return Err(Self::REWOUND.into()),
+            answer = clock.timeout_at(deadline_ns.unsigned_abs(), ready) => answer.ok(),
+        };
+        let now = self.now(clock)?;
+        Ok(answer.filter(|_| now <= deadline_ns))
+    }
+}
+
 /// The loaded map as the listeners hold it, shared with the goals' checks and the control
 /// loop; each map_poses' arrival, placed or dropped, and each grid that reads changes
 /// [`RoomMap::changes`].
 #[derive(Debug)]
 pub struct RoomMap {
+    /// Count callbacks before they can wait behind a grid update.
+    arrivals: AtomicU64,
+    source_timeout_ns: i64,
     held: Mutex<Held>,
     changes: watch::Sender<u64>,
 }
 
-impl Default for RoomMap {
-    fn default() -> Self {
+impl RoomMap {
+    fn new(source_timeout_ns: i64, clock: &NodeClock) -> Self {
         Self {
-            held: Mutex::default(),
+            source_timeout_ns,
+            arrivals: AtomicU64::new(0),
+            held: Mutex::new(Held {
+                back_steps: clock.back_steps(),
+                sequence: 0,
+                interruption: None,
+                grid: None,
+                zone_generation: 0,
+                grid_dropped: None,
+                newest: None,
+                pending: None,
+                of_the_odometry_before: None,
+                dropped: None,
+            }),
             changes: watch::Sender::new(0),
         }
     }
-}
 
-impl RoomMap {
     /// Take the grid of `message`, or why it is dropped, the grid before staying: for
     /// the first grid of its load, the map's name and its grid's size.
     pub fn take_grid(&self, message: map_grids::Message) -> Result<Option<String>, String> {
@@ -607,6 +753,9 @@ impl RoomMap {
             if zones_before != &taken.zones[..] {
                 held.zone_generation += 1;
             }
+            if first.is_some() && held.grid.is_some() {
+                held.interruption = Some(held.interrupted("the loaded map changed"));
+            }
             held.grid = Some(taken);
             held.grid_dropped = None;
             first
@@ -617,17 +766,15 @@ impl RoomMap {
 
     /// The number of a map_poses that arrived, in the order of their arrivals.
     fn arrived(&self) -> u64 {
-        let mut held = lock_ignoring_poison(&self.held);
-        held.arrivals += 1;
-        held.arrivals
+        self.arrivals.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Take a map_poses' estimate, or why it is dropped.
-    pub fn take_estimate(&self, placed: Result<Estimate, String>) {
+    fn take_estimate(&self, placed: Result<Estimate, String>) {
         {
             let mut held = lock_ignoring_poison(&self.held);
             match placed {
-                Ok(estimate) => held.take_estimate(estimate),
+                Ok(estimate) => held.take_estimate(estimate, self.source_timeout_ns),
                 Err(reason) => held.dropped = Some(reason),
             }
         }
@@ -636,22 +783,20 @@ impl RoomMap {
 
     /// How many map_poses arrived so far.
     pub fn arrivals(&self) -> u64 {
-        lock_ignoring_poison(&self.held).arrivals
+        self.arrivals.load(Ordering::Relaxed)
     }
 
-    /// The load a map-frame goal on `map_name` is admitted on: once a grid of `map_name`
-    /// is the newest grid and an estimate of `map_name` arrived after the first `after`
-    /// map_poses, placed in the odometry the newest drive_states of `link` reports and
-    /// reporting the base localized, the map_load_timestamp of that grid. Waits on `clock`
-    /// until it reads `deadline_ns`; then what the goal still waits for, in words.
+    /// Wait for the grid and a localized pose of this load, the pose from the
+    /// current odometry and received after get_map_state was asked. Read the
+    /// interruption sequence under the same lock as the matching pose and grid.
     pub async fn admitted_load(
         &self,
-        map_name: &str,
-        after: u64,
+        load: &MapLoad,
+        mut query: MapQuery,
         link: &Mutex<Link>,
         clock: &NodeClock,
         deadline_ns: i64,
-    ) -> Result<SystemTime, String> {
+    ) -> Result<u64, String> {
         let mut changes = self.changes.subscribe();
         loop {
             changes.borrow_and_update();
@@ -660,20 +805,29 @@ impl RoomMap {
                 .expect("a goal is checked once drive_states arrived")
                 .state
                 .odometry_start;
-            let admitted =
-                lock_ignoring_poison(&self.held).admitted_load(map_name, odometry_start, after);
-            let Err(waits) = admitted else {
-                return admitted;
+            let (admitted, next, now) = {
+                let mut held = lock_ignoring_poison(&self.held);
+                let now = query.now(clock)?;
+                let admitted = held.admitted_load(
+                    load,
+                    odometry_start,
+                    query.after,
+                    now,
+                    self.source_timeout_ns,
+                );
+                (admitted, held.pending.as_ref().map(|p| p.latest_ns), now)
             };
-            if clock::now_ns(clock) >= deadline_ns {
-                return Err(waits);
+            match admitted {
+                Ok(_) if now > deadline_ns => {
+                    return Err(
+                        "map_poses and map_grids did not match by the admission deadline".into(),
+                    );
+                }
+                Err(_) if now < deadline_ns => {}
+                _ => return admitted,
             }
-            let deadline = u64::try_from(deadline_ns).unwrap_or(u64::MAX);
-            tokio::select! {
-                () = clock.until(deadline) => {}
-                // The sender lives with `self`, so the wait never sees it close.
-                _ = changes.changed() => {}
-            }
+            let deadline = next.map_or(deadline_ns, |due| due.min(deadline_ns));
+            query.wait(clock, deadline, changes.changed()).await?;
         }
     }
 
@@ -681,38 +835,57 @@ impl RoomMap {
     /// odometry started at `odometry_start`, by the newest estimate placed in that
     /// odometry, and the map's newest grid; or why the navigation ends with not_localized,
     /// the first that holds of: the loaded map changed, the base is not localized, and no
-    /// map_poses of the odometry arrived within `source_timeout_ns`.
+    /// map_poses of the odometry remains fresh within `source_timeout_ns`.
     pub fn place(
         &self,
         run: &MapRun,
         odometry_start: SystemTime,
         now_ns: i64,
-        source_timeout_ns: i64,
     ) -> Result<MapPlacement, String> {
-        let held = lock_ignoring_poison(&self.held);
-        let map_name = &run.map.name;
+        let source_timeout_ns = self.source_timeout_ns;
+        let mut held = lock_ignoring_poison(&self.held);
+        held.advance(now_ns, source_timeout_ns);
+        let map_name = &run.load.map_name;
         if let Some(changed) = held
             .grid
             .as_ref()
-            .and_then(|grid| load_changed(run, &grid.load))
+            .and_then(|grid| load_changed(run, &grid.load, "map_grids gives"))
         {
             return Err(changed);
         }
         let estimate = held.of_odometry(odometry_start);
-        if let Some(changed) = estimate.and_then(|estimate| map_named_otherwise(run, estimate)) {
+        if let Some(changed) =
+            estimate.and_then(|estimate| load_changed(run, &estimate.load, "map_poses names"))
+        {
             return Err(changed);
         }
-        if estimate.is_some_and(|estimate| !estimate.localized) {
+        if estimate.is_some_and(|e| !e.localized) {
             return Err(format!(
                 "map_poses reports the base not localized in map {map_name}: its scans stop \
                  matching the map, or a search runs"
             ));
         }
-        let fresh = estimate.filter(|estimate| now_ns - estimate.arrived_ns <= source_timeout_ns);
+        for event in [held.interruption, estimate.and_then(|e| e.interruption)]
+            .into_iter()
+            .flatten()
+        {
+            if event.sequence > run.admitted_after {
+                return Err(format!(
+                    "{} while the request ran on map {map_name}",
+                    event.reason
+                ));
+            }
+        }
+        let fresh = estimate.filter(|estimate| estimate.fresh(now_ns, source_timeout_ns));
         let Some(estimate) = fresh else {
             let since = estimate.map_or_else(
                 || "since the base's odometry started".to_string(),
-                |estimate| format!("for {} s", seconds(now_ns - estimate.arrived_ns)),
+                |estimate| {
+                    format!(
+                        "for {} s",
+                        seconds(now_ns.saturating_sub(estimate.freshness_start_ns))
+                    )
+                },
             );
             let dropped = held
                 .dropped
@@ -720,7 +893,7 @@ impl RoomMap {
                 .map(|reason| format!("; the newest map_poses was dropped: {reason}"))
                 .unwrap_or_default();
             return Err(format!(
-                "no map_poses of map {map_name} placed in the base's odometry arrived {since}, \
+                "no map_poses of map {map_name} fresh in the base's odometry {since}, \
                  longer than source_timeout_s {} s: room_map holds no estimate, as after a \
                  remove_map or a load_map, or the lidar or the mapper is silent{dropped}",
                 seconds(source_timeout_ns)
@@ -755,35 +928,22 @@ fn first_of_its_load(taken: &LoadedGrid) -> String {
     )
 }
 
-/// Why `load`, the newest grid's, says the loaded map of the navigation `run` changed:
+/// Why `load`, from a grid or pose, says the loaded map of the navigation `run` changed:
 /// it is of another map, or of another load of the run's map, as a load_map or a
 /// start_mapping gives; none while it is the run's load.
-fn load_changed(run: &MapRun, load: &MapLoad) -> Option<String> {
-    let map_name = &run.map.name;
+fn load_changed(run: &MapRun, load: &MapLoad, source: &str) -> Option<String> {
+    let map_name = &run.load.map_name;
     if load.map_name != *map_name {
         return Some(format!(
-            "the loaded map changed: map_grids gives map {}, where the navigation runs on map \
+            "the loaded map changed: {source} map {}, where the navigation runs on map \
              {map_name}: a load_map or a start_mapping changed it",
             load.map_name
         ));
     }
-    (load.loaded_at != run.loaded_at).then(|| {
+    (load.loaded_at != run.load.loaded_at).then(|| {
         format!(
-            "the loaded map changed: map_grids gives map {map_name} loaded again, its \
+            "the loaded map changed: {source} map {map_name} loaded again, its \
              map_load_timestamp other than the navigation's: a load_map loaded it again"
-        )
-    })
-}
-
-/// Why `estimate` says the loaded map of the navigation `run` changed: it names another
-/// map; none while it names the run's.
-fn map_named_otherwise(run: &MapRun, estimate: &Estimate) -> Option<String> {
-    let map_name = &run.map.name;
-    (estimate.map_name != *map_name).then(|| {
-        format!(
-            "the loaded map changed: map_poses names map {}, where the navigation runs on map \
-             {map_name}: a load_map or a start_mapping changed it",
-            estimate.map_name
         )
     })
 }
@@ -797,26 +957,29 @@ pub struct RoomLink {
 }
 
 impl RoomLink {
-    pub fn new(runner: Arc<NodeRunner>, producer: ProducerRef) -> Self {
+    pub fn new(
+        runner: Arc<NodeRunner>,
+        producer: ProducerRef,
+        source_timeout_ns: i64,
+        clock: &NodeClock,
+    ) -> Self {
         Self {
-            map: Arc::default(),
+            map: Arc::new(RoomMap::new(source_timeout_ns, clock)),
             runner,
             producer,
         }
     }
 
-    /// get_map_state's answer, raced against `timeout_ns` on `clock`, with the number of
-    /// map_poses that had arrived when it was asked; or why it gives none.
+    /// The map state and the query that anchors admission to its clock and pose arrivals.
     pub async fn state(
         &self,
         clock: &NodeClock,
         timeout_ns: i64,
-    ) -> Result<(MapState, u64), String> {
-        let deadline =
-            u64::try_from(clock::now_ns(clock).saturating_add(timeout_ns)).unwrap_or(u64::MAX);
-        let arrivals = self.map.arrivals();
+    ) -> Result<(MapState, MapQuery), String> {
+        let mut query = MapQuery::new(&self.map, clock);
+        let deadline = query.now(clock)?.saturating_add(timeout_ns);
         let asked = get_map_state::poll(&self.runner, &self.producer, ANSWER_TIMEOUT);
-        let Ok(answer) = clock.timeout_at(deadline, asked).await else {
+        let Some(answer) = query.wait(clock, deadline, asked).await? else {
             return Err(format!(
                 "room_map's get_map_state gave no answer within source_timeout_s {} s: wait \
                  for the room mapper",
@@ -827,7 +990,7 @@ impl RoomLink {
             .map_err(|e| format!("room_map's get_map_state: {e}: wait for the room mapper"))?;
         let state = MapState::parse(answer.data)
             .map_err(|e| format!("room_map's get_map_state answers {e}"))?;
-        Ok((state, arrivals))
+        Ok((state, query))
     }
 }
 
@@ -861,91 +1024,56 @@ pub async fn run_grid_listener(runner: Arc<NodeRunner>, room: Arc<RoomMap>, repo
     .await;
 }
 
-/// What the map_poses listener places each map_poses by: the robot's tree, each lookup
-/// waiting up to `lookup_timeout`, drive_states for the odometry it is placed in, and the
-/// node's clock for its arrival; and where it reports each map_poses placed or dropped.
-pub struct PoseFollower {
-    pub room: Arc<RoomMap>,
-    pub tree: Arc<RobotTree>,
-    pub link: Arc<Mutex<Link>>,
-    pub clock: NodeClock,
-    pub lookup_timeout: Duration,
-    pub reporter: Reporter,
-}
-
-impl PoseFollower {
-    /// The estimate of `message`, the `arrival`th map_poses, at `arrived_ns`, or why it is
-    /// dropped.
-    async fn place(
-        &self,
-        message: &map_poses::Message,
-        arrived_ns: i64,
-        arrival: u64,
-    ) -> Result<Estimate, String> {
-        let stamp = Stamp::from_time(message.timestamp)
-            .map_err(|e| format!("the pose's timestamp: {e}"))?;
-        let odom_pose = robot_in_odom(
-            &self.tree,
-            stamp,
-            self.lookup_timeout,
-            "the pose's timestamp",
-        )
-        .await?;
-        let odometry_start = lock_ignoring_poison(&self.link)
-            .newest()
-            .ok_or("no drive_states arrived to give the base's odometry")?
-            .state
-            .odometry_start;
-        Estimate::placed(message, odom_pose, odometry_start, arrived_ns, arrival)
-    }
-
-    /// Receive map_poses until the node cancels, placing each as it arrives into the room,
-    /// logging each dropped map_poses, and reporting each placed or dropped.
-    pub async fn run(self, runner: Arc<NodeRunner>) {
-        let mut subscription = match map_poses::subscribe(&runner).await {
-            Ok(subscription) => subscription,
-            Err(e) => return error!("map_poses subscribe: {e}"),
-        };
-        let dropped = LatchedLog::warn("map_poses");
-        receive(
-            "map_poses",
-            runner.cancellation_token().cancelled(),
-            async move || subscription.next().await,
-            async move |(_producer, message): (ProducerRef, map_poses::Message)| {
-                let arrived_ns = clock::now_ns(&self.clock);
-                let arrival = self.room.arrived();
-                let placed = self.place(&message, arrived_ns, arrival).await;
-                match &placed {
-                    Ok(_) => dropped.success(),
-                    Err(reason) => dropped.failure(format!("dropping a map_poses: {reason}")),
-                }
-                self.room.take_estimate(placed);
-                self.reporter.report(|| Report::MapPoses(message.timestamp));
-                ControlFlow::Continue(())
-            },
-        )
-        .await;
-    }
+/// Receive each pose with its transform and generation identifiers together.
+pub async fn run_pose_listener(
+    runner: Arc<NodeRunner>,
+    room: Arc<RoomMap>,
+    clock: NodeClock,
+    reporter: Reporter,
+) {
+    let mut subscription = match map_poses::subscribe(&runner).await {
+        Ok(subscription) => subscription,
+        Err(e) => return error!("map_poses subscribe: {e}"),
+    };
+    let dropped = LatchedLog::warn("map_poses");
+    receive(
+        "map_poses",
+        runner.cancellation_token().cancelled(),
+        async move || subscription.next().await,
+        async move |(_producer, message): (ProducerRef, map_poses::Message)| {
+            let arrival = room.arrived();
+            let received_ns = clock::now_ns(&clock);
+            let placed = Estimate::parse(&message, received_ns, arrival);
+            match &placed {
+                Ok(_) => dropped.success(),
+                Err(reason) => dropped.failure(format!("dropping a map_poses: {reason}")),
+            }
+            room.take_estimate(placed);
+            reporter.report(|| Report::MapPoses(message.timestamp));
+            ControlFlow::Continue(())
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use std::time::Duration;
+
     use frame_tree::arithmetic::quaternion_of_yaw;
-    use frame_tree::{MovingMessage, Publisher, TransformRecord};
     use hegel::TestCase;
     use hegel::generators as gs;
     use navigation_core::grid::{FREE, LETHAL, UNKNOWN};
 
-    use control_core::drive_link::FollowState;
-
-    use crate::follow::{ODOMETRY_FRAME, ROBOT_FRAME};
-    use crate::link::tests::state;
-
     const NOW_NS: i64 = 10_000_000_000;
 
     const TIMEOUT_NS: i64 = 500_000_000;
+
+    fn room_map() -> RoomMap {
+        RoomMap::new(TIMEOUT_NS, &NodeClock::simulation().0)
+    }
 
     fn at(seconds: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
@@ -967,6 +1095,14 @@ mod tests {
             frame: MAP_FRAME.to_string(),
             timestamp: at(10),
             map_name: map_name.to_string(),
+            map_load_timestamp: at(3),
+            odometry_start_timestamp: at(1),
+            map_from_odometry: map_poses::MessageMapFromOdometry {
+                frame: MAP_FRAME.to_string(),
+                child_frame: ODOMETRY_FRAME.to_string(),
+                position: [map_from_odom().x(), map_from_odom().y(), 0.0],
+                orientation: quaternion_of_yaw(map_from_odom().yaw()),
+            },
             position: [pose.x(), pose.y(), 0.0],
             orientation: quaternion_of_yaw(pose.yaw()),
             position_std_m: 0.05,
@@ -1015,45 +1151,46 @@ mod tests {
             .expect("a grid of cells")
     }
 
-    fn admitted(map_name: &str, extent: [f64; 4]) -> AdmittedMap {
-        AdmittedMap {
-            name: map_name.to_string(),
+    fn admitted(map_name: &str, extent: [f64; 4]) -> MapRun {
+        MapRun {
+            admitted_after: 0,
+            load: MapLoad {
+                map_name: map_name.to_string(),
+                loaded_at: at(3),
+            },
             extent: MapExtent::parse(extent).expect("an extent"),
             cell_size_m: PositiveFinite::parse(0.5).unwrap(),
         }
     }
 
     fn run(map_name: &str) -> MapRun {
-        MapRun {
-            map: admitted(map_name, [-1.0, 1.0, -1.0, 0.5]),
-            loaded_at: at(3),
-        }
+        admitted(map_name, [-1.0, 1.0, -1.0, 0.5])
     }
 
     /// An estimate of map `map_name`, map in odom at [`map_from_odom`], placed in the
     /// odometry started at `odometry_s` and arrived at `arrived_ns`.
     fn estimate(map_name: &str, odometry_s: u64, arrived_ns: i64) -> Estimate {
         Estimate {
-            map_name: map_name.to_string(),
+            load: run(map_name).load,
             map_from_odom: map_from_odom(),
             odom_from_map: PlanarPose::IDENTITY.seen_from(map_from_odom()).unwrap(),
             localized: true,
             odometry_start: at(odometry_s),
+            latest_ns: arrived_ns,
             arrived_ns,
+            interruption: None,
+            freshness_start_ns: arrived_ns,
             arrival: 1,
         }
     }
 
-    // A map_poses placed by an odometry that stands off the map gives the transform
-    // room_map publishes beside it: map to odom, followed by odom to the robot frame,
-    // places the robot frame at the map_poses' pose.
+    // Map to odom followed by odom to the robot frame gives the reported map pose.
     #[hegel::test]
     fn a_map_poses_places_map_in_odom(tc: TestCase) {
         let draw = |low: f64, high: f64| tc.draw(gs::floats().min_value(low).max_value(high));
         let odom_pose = planar(draw(-5.0, 5.0), draw(-5.0, 5.0), draw(-3.0, 3.0));
         let in_map = map_from_odom().compose(odom_pose).unwrap();
-        let estimate = Estimate::placed(&map_pose("lab", in_map, true), odom_pose, at(1), 0, 1)
-            .expect("an estimate");
+        let estimate = Estimate::parse(&map_pose("lab", in_map, true), 0, 1).expect("an estimate");
         let placed = estimate.map_from_odom.compose(odom_pose).unwrap();
         assert!(
             placed.distance_to(in_map) < 1e-9 && placed.yaw_to(in_map).abs() < 1e-9,
@@ -1071,8 +1208,7 @@ mod tests {
             frame: ODOMETRY_FRAME.to_string(),
             ..odom.clone()
         };
-        let refused = Estimate::placed(&in_odom, PlanarPose::IDENTITY, at(1), 0, 1)
-            .expect_err("a pose in odom");
+        let refused = Estimate::parse(&in_odom, 0, 1).expect_err("a pose in odom");
         assert!(
             refused.contains("\"odom\"") && refused.contains("\"map\""),
             "{refused}"
@@ -1081,49 +1217,24 @@ mod tests {
             position: [0.0, 0.0, 0.3],
             ..odom
         };
-        let refused = Estimate::placed(&lifted, PlanarPose::IDENTITY, at(1), 0, 1)
-            .expect_err("a pose off the floor");
+        let refused = Estimate::parse(&lifted, 0, 1).expect_err("a pose off the floor");
         assert!(refused.contains("above the floor plane"), "{refused}");
     }
 
-    // A map_poses whose timestamp the tree holds no odometry at is dropped with the
-    // lookup's failure kind.
-    #[tokio::test]
-    async fn a_map_poses_the_tree_cannot_place_is_dropped_with_the_lookups_kind() {
-        let tree = RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window");
-        let backbone = Publisher {
-            core_node: "core".to_owned(),
-            instance_id: "backbone".to_owned(),
-        };
-        tree.take_moving(
-            &backbone,
-            &MovingMessage {
-                timestamp: at(20),
-                transforms: vec![TransformRecord::new(
-                    ODOMETRY_FRAME,
-                    ROBOT_FRAME,
-                    [1.0, 0.0, 0.0],
-                    quaternion_of_yaw(0.0),
-                )],
-                start_timestamp: at(1),
-            },
-        )
-        .expect("odom to the robot frame");
-        let mut link = Link::default();
-        link.take(state(1, 20, 1.0, FollowState::Following), 0);
-        let follower = PoseFollower {
-            room: Arc::default(),
-            tree: Arc::new(tree),
-            link: Arc::new(Mutex::new(link)),
-            clock: NodeClock::wall(),
-            lookup_timeout: Duration::ZERO,
-            reporter: Reporter::default(),
-        };
-        let refused = follower
-            .place(&map_pose("lab", PlanarPose::IDENTITY, true), 0, 1)
-            .await
-            .expect_err("no odometry at the map_poses' timestamp");
-        assert!(refused.starts_with("extrapolation: "), "{refused}");
+    #[test]
+    fn a_map_pose_requires_a_planar_transform_from_odom_into_map() {
+        let mut message = map_pose("lab", PlanarPose::IDENTITY, true);
+        for (frame, child, height) in [
+            ("world", ODOMETRY_FRAME, 0.0),
+            (MAP_FRAME, "robot", 0.0),
+            (MAP_FRAME, ODOMETRY_FRAME, 0.1),
+        ] {
+            message.map_from_odometry.frame = frame.to_string();
+            message.map_from_odometry.child_frame = child.to_string();
+            message.map_from_odometry.position[2] = height;
+            let why = Estimate::parse(&message, NOW_NS, 1).expect_err("invalid transform");
+            assert!(why.contains("map_from_odometry"), "{why}");
+        }
     }
 
     /// The causes a test sets, each true breaking one rule of a step's placement.
@@ -1168,16 +1279,19 @@ mod tests {
             silent: draw(),
             none_of_the_odometry: draw(),
         };
-        let room = RoomMap::default();
+        let room = room_map();
         let arrived_ns = if causes.silent {
             NOW_NS - TIMEOUT_NS - 1
         } else {
             NOW_NS - TIMEOUT_NS
         };
         let newest = Estimate {
-            map_name: if causes.other_map { "office" } else { "lab" }.to_string(),
             localized: !causes.not_localized,
-            ..estimate("lab", 1, arrived_ns)
+            ..estimate(
+                if causes.other_map { "office" } else { "lab" },
+                1,
+                arrived_ns,
+            )
         };
         room.take_estimate(Ok(newest));
         let grid = map_grids::Message {
@@ -1194,7 +1308,7 @@ mod tests {
         } else {
             at(1)
         };
-        let placed = room.place(&run("lab"), odometry_start, NOW_NS, TIMEOUT_NS);
+        let placed = room.place(&run("lab"), odometry_start, NOW_NS);
         match (first_cause(causes), placed) {
             (None, Ok(placement)) => {
                 assert_eq!(placement.map_from_odom, map_from_odom());
@@ -1207,22 +1321,302 @@ mod tests {
         }
     }
 
+    // The simulation clock can repeat or rewind while the odometry identifiers
+    // come from the wall clock. Neither ordering allows a mismatched placement.
+    #[test]
+    fn map_poses_require_the_current_odometry_across_a_clock_reset() {
+        let run = run("lab");
+        for (now_s, now_ns) in [(10, NOW_NS), (0, 0)] {
+            let room = room_map();
+            room.take_grid(grid_message("lab")).unwrap();
+            let admits = |start| {
+                lock_ignoring_poison(&room.held)
+                    .admitted_load(&run.load, start, 0, now_ns, TIMEOUT_NS)
+                    .is_ok()
+            };
+            let mut pose = map_pose("lab", PlanarPose::IDENTITY, true);
+            let old = at(1000);
+            let new = at(2000);
+            pose.odometry_start_timestamp = old;
+            room.take_estimate(Estimate::parse(&pose, now_ns, 1));
+            assert!(!admits(new), "a late old pose after the new drive_states");
+            assert!(room.place(&run, new, now_ns).is_err());
+
+            pose.odometry_start_timestamp = new;
+            pose.timestamp = at(now_s);
+            pose.map_from_odometry.position[0] = 7.0;
+            room.take_estimate(Estimate::parse(&pose, now_ns, 2));
+            assert!(!admits(old), "a new pose before the new drive_states");
+            assert!(admits(new));
+            let placement = room.place(&run, new, now_ns).unwrap();
+            assert_eq!(placement.map_from_odom.x(), 7.0);
+        }
+    }
+
+    #[test]
+    fn a_same_name_reload_requires_both_grid_and_pose_from_the_reported_load() {
+        let room = room_map();
+        let mut run = run("lab");
+        run.load.loaded_at = at(4);
+        let admits = || {
+            lock_ignoring_poison(&room.held)
+                .admitted_load(&run.load, at(1), 0, NOW_NS, TIMEOUT_NS)
+                .is_ok()
+        };
+        let mut pose = map_pose("lab", PlanarPose::IDENTITY, true);
+        room.take_estimate(Estimate::parse(&pose, NOW_NS, 1));
+        room.take_grid(grid_message("lab")).unwrap();
+        assert!(!admits(), "both old");
+        room.take_grid(map_grids::Message {
+            map_load_timestamp: at(4),
+            ..grid_message("lab")
+        })
+        .unwrap();
+        assert!(!admits(), "old pose");
+        let why = room.place(&run, at(1), NOW_NS).unwrap_err();
+        assert!(
+            why.contains("map_poses names map lab loaded again"),
+            "{why}"
+        );
+        pose.map_load_timestamp = at(4);
+        room.take_estimate(Estimate::parse(&pose, NOW_NS, 2));
+        assert!(admits());
+        room.take_grid(grid_message("lab")).unwrap();
+        assert!(!admits(), "old grid");
+    }
+
+    #[test]
+    fn a_future_pose_cannot_place_the_robot_or_delay_recovery_from_a_loss() {
+        for ahead in [1, 30_000_000_000] {
+            let room = room_map();
+            room.take_grid(grid_message("lab")).unwrap();
+            let send = |delay, arrival, localized| {
+                let mut pose = map_pose("lab", PlanarPose::IDENTITY, localized);
+                pose.timestamp += Duration::from_nanos(delay);
+                room.take_estimate(Estimate::parse(&pose, arrival, room.arrived()));
+            };
+            let admits = |now| {
+                lock_ignoring_poison(&room.held)
+                    .admitted_load(&run("lab").load, at(1), 0, now, TIMEOUT_NS)
+                    .is_ok()
+            };
+            send(ahead, NOW_NS, true);
+            assert!(!admits(NOW_NS), "early by {ahead} ns");
+            send(0, NOW_NS, true);
+            assert!(admits(NOW_NS));
+            send(ahead, NOW_NS, false);
+            assert!(!admits(NOW_NS));
+            send(1, NOW_NS + 1, true);
+            assert!(
+                admits(NOW_NS + 1),
+                "the next current pose allows a new goal"
+            );
+        }
+    }
+
+    fn admission_with_pending_pose(
+        late_ns: i64,
+        tick: impl FnOnce(&control_core::node_clock::TickFeed, u64),
+    ) -> Result<u64, String> {
+        use crate::link::tests::state;
+        use control_core::drive_link::FollowState;
+        use std::task::{Context, Poll, Waker};
+
+        let (clock, feed) = NodeClock::simulation();
+        let room = RoomMap::new(TIMEOUT_NS, &clock);
+        let mut link = Link::default();
+        link.take(state(1, 10, 0.0, FollowState::Following), NOW_NS);
+        let link = Mutex::new(link);
+        let load = run("lab").load;
+        let deadline = NOW_NS + TIMEOUT_NS;
+        feed.tick(NOW_NS as u64);
+        let query = MapQuery::new(&room, &clock);
+        let mut wait = std::pin::pin!(room.admitted_load(&load, query, &link, &clock, deadline));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        feed.tick((deadline - 1) as u64);
+        room.take_grid(grid_message("lab")).unwrap();
+        let mut pose = map_pose("lab", PlanarPose::IDENTITY, true);
+        pose.timestamp += Duration::from_nanos((TIMEOUT_NS + late_ns) as u64);
+        room.take_estimate(Estimate::parse(&pose, deadline - 1, room.arrived()));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        tick(&feed, deadline as u64);
+        let Poll::Ready(result) = wait.as_mut().poll(&mut cx) else {
+            panic!("a deadline or rewind ends admission");
+        };
+        result
+    }
+
+    #[test]
+    fn map_admission_accepts_a_pending_pose_at_the_deadline_but_not_after() {
+        for late in [0, 1] {
+            let result = admission_with_pending_pose(late, |feed, deadline| {
+                feed.tick(deadline + late as u64);
+            });
+            assert_eq!(result.is_ok(), late == 0, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn map_admission_ends_on_rewind_even_if_the_clock_catches_up() {
+        for catch_up in [false, true] {
+            let result = admission_with_pending_pose(0, |feed, deadline| {
+                feed.tick(0);
+                if catch_up {
+                    feed.tick(deadline);
+                }
+            });
+            assert!(result.unwrap_err().contains("clock stepped back"));
+        }
+    }
+
+    #[tokio::test]
+    async fn map_admission_rechecks_the_time_of_a_ready_answer() {
+        let (clock, feed) = NodeClock::simulation();
+        let room = RoomMap::new(TIMEOUT_NS, &clock);
+        for late in [0, 1] {
+            let mut query = MapQuery::new(&room, &clock);
+            let answer = query
+                .wait(&clock, NOW_NS, async {
+                    feed.tick(NOW_NS as u64 + late);
+                })
+                .await
+                .unwrap();
+            assert_eq!(answer.is_some(), late == 0);
+        }
+    }
+
+    #[test]
+    fn a_pending_pose_cannot_relocalize_after_a_loss() {
+        let room = room_map();
+        room.take_grid(grid_message("lab")).unwrap();
+        let mut pose = map_pose("lab", PlanarPose::IDENTITY, true);
+        room.take_estimate(Estimate::parse(&pose, NOW_NS, room.arrived()));
+        pose.timestamp += Duration::from_millis(50);
+        room.take_estimate(Estimate::parse(&pose, NOW_NS, room.arrived()));
+        assert!(room.place(&run("lab"), at(1), NOW_NS).is_ok());
+        pose.localized = false;
+        pose.timestamp = at(10);
+        room.take_estimate(Estimate::parse(&pose, NOW_NS, room.arrived()));
+        let admitted = lock_ignoring_poison(&room.held).admitted_load(
+            &run("lab").load,
+            at(1),
+            0,
+            NOW_NS + 50_000_000,
+            TIMEOUT_NS,
+        );
+        assert!(admitted.is_err());
+    }
+
+    #[test]
+    fn a_future_pose_cannot_bridge_a_gap_between_measurements() {
+        let room = room_map();
+        room.take_grid(grid_message("lab")).unwrap();
+        let mut pose = map_pose("lab", PlanarPose::IDENTITY, true);
+        room.take_estimate(Estimate::parse(&pose, NOW_NS, room.arrived()));
+        pose.timestamp += Duration::from_millis(600);
+        room.take_estimate(Estimate::parse(&pose, NOW_NS + 200_000_000, room.arrived()));
+        let later = NOW_NS + 600_000_000;
+        assert!(room.place(&run("lab"), at(1), later).is_err());
+        assert!(
+            lock_ignoring_poison(&room.held)
+                .admitted_load(&run("lab").load, at(1), 0, later, TIMEOUT_NS)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_delayed_loss_preserves_the_latest_scan_time_for_admission() {
+        let room = room_map();
+        room.take_grid(grid_message("lab")).unwrap();
+        let send = |age_ms, localized| {
+            let mut pose = map_pose("lab", PlanarPose::IDENTITY, localized);
+            pose.timestamp -= Duration::from_millis(age_ms);
+            room.take_estimate(Estimate::parse(&pose, NOW_NS, room.arrived()));
+        };
+        send(100, false);
+        send(300, false);
+        for age_ms in [200, 100, 0] {
+            let after = room.arrivals();
+            send(age_ms, true);
+            let admitted = lock_ignoring_poison(&room.held).admitted_load(
+                &run("lab").load,
+                at(1),
+                after,
+                NOW_NS,
+                TIMEOUT_NS,
+            );
+            assert_eq!(admitted.is_ok(), age_ms == 0, "age {age_ms} ms");
+        }
+    }
+
+    #[test]
+    fn an_evicted_odometry_cannot_restore_an_interrupted_request() {
+        let room = room_map();
+        let pose = || estimate("lab", 1, NOW_NS);
+        room.take_estimate(Ok(pose()));
+        let request = run("lab");
+        room.place(&request, at(1), NOW_NS).unwrap();
+        room.take_estimate(Ok(Estimate {
+            localized: false,
+            ..pose()
+        }));
+        for start in [2, 3, 1] {
+            room.take_estimate(Ok(estimate("lab", start, NOW_NS + 1)));
+        }
+        assert!(room.place(&request, at(1), NOW_NS + 1).is_err());
+    }
+
+    #[test]
+    fn a_clock_step_back_interrupts_a_request_even_after_the_clock_catches_up() {
+        let (clock, feed) = NodeClock::simulation();
+        let room = RoomMap::new(TIMEOUT_NS, &clock);
+        feed.tick(NOW_NS as u64);
+        let request = run("lab");
+        room.take_estimate(Ok(estimate("lab", 1, NOW_NS)));
+        room.place(&request, at(1), NOW_NS).unwrap();
+        feed.tick(0);
+        feed.tick(NOW_NS as u64);
+        room.take_estimate(Ok(estimate("lab", 1, NOW_NS)));
+        let why = room.place(&request, at(1), NOW_NS).unwrap_err();
+        assert!(why.contains("clock stepped back"), "{why}");
+    }
+
+    #[test]
+    fn map_poses_expire_by_measurement_and_arrival_at_admission_and_in_motion() {
+        let room = room_map();
+        room.take_grid(grid_message("lab")).unwrap();
+        let run = run("lab");
+        let pose = map_pose("lab", PlanarPose::IDENTITY, true);
+        for arrival_ns in [NOW_NS - 1, NOW_NS + 1] {
+            room.take_estimate(Estimate::parse(&pose, arrival_ns, 1));
+            let last = NOW_NS.min(arrival_ns) + TIMEOUT_NS;
+            for (now, expected) in [(last, true), (last + 1, false)] {
+                let admits = lock_ignoring_poison(&room.held)
+                    .admitted_load(&run.load, at(1), 0, now, TIMEOUT_NS)
+                    .is_ok();
+                assert_eq!(admits, expected);
+                assert_eq!(room.place(&run, at(1), now).is_ok(), expected);
+            }
+        }
+    }
+
     // A step reads the newest estimate of its own odometry: one placed in a newer
     // odometry before drive_states report it leaves the step its own.
     #[test]
     fn a_step_reads_the_newest_estimate_of_its_odometry() {
-        let room = RoomMap::default();
+        let room = room_map();
         room.take_estimate(Ok(estimate("lab", 1, NOW_NS)));
         room.take_estimate(Ok(Estimate {
             map_from_odom: PlanarPose::IDENTITY,
             ..estimate("lab", 2, NOW_NS)
         }));
         let placed = room
-            .place(&run("lab"), at(1), NOW_NS, TIMEOUT_NS)
+            .place(&run("lab"), at(1), NOW_NS)
             .expect("the estimate of odometry 1");
         assert_eq!(placed.map_from_odom, map_from_odom());
         let newer = room
-            .place(&run("lab"), at(2), NOW_NS, TIMEOUT_NS)
+            .place(&run("lab"), at(2), NOW_NS)
             .expect("the estimate of odometry 2");
         assert_eq!(newer.map_from_odom, PlanarPose::IDENTITY);
     }
@@ -1231,17 +1625,15 @@ mod tests {
     // drop's reason.
     #[test]
     fn the_silent_ending_names_the_seconds_and_the_newest_drop() {
-        let room = RoomMap::default();
+        let room = room_map();
         room.take_estimate(Ok(estimate("lab", 1, NOW_NS - 2 * TIMEOUT_NS)));
-        room.take_estimate(Err("extrapolation: the robot frame".to_string()));
-        let silent = room
-            .place(&run("lab"), at(1), NOW_NS, TIMEOUT_NS)
-            .expect_err("silent");
+        room.take_estimate(Err("map_from_odometry: invalid frame".to_string()));
+        let silent = room.place(&run("lab"), at(1), NOW_NS).expect_err("silent");
         for part in [
             "for 1 s",
             "source_timeout_s 0.5 s",
             "remove_map",
-            "dropped: extrapolation: the robot frame",
+            "dropped: map_from_odometry: invalid frame",
         ] {
             assert!(silent.contains(part), "{part}: {silent}");
         }
@@ -1404,16 +1796,14 @@ mod tests {
     // newest grid's zones with their generation.
     #[test]
     fn a_grid_of_other_zones_is_a_new_generation() {
-        let room = RoomMap::default();
+        let room = room_map();
         room.take_estimate(Ok(estimate("lab", 1, NOW_NS)));
         let zoned = map_grids::Message {
             keepout_zones: vec![keepout_record("stairs", MAP_FRAME, &TRIANGLE)],
             ..grid_message("lab")
         };
         let generation = |room: &RoomMap| {
-            let placed = room
-                .place(&run("lab"), at(1), NOW_NS, TIMEOUT_NS)
-                .expect("a placement");
+            let placed = room.place(&run("lab"), at(1), NOW_NS).expect("a placement");
             (placed.zone_generation, placed.zones.len())
         };
         room.take_grid(grid_message("lab")).expect("a grid");
@@ -1436,7 +1826,7 @@ mod tests {
     // cells, or with cells and no extent, is dropped, and the grid before it stays.
     #[test]
     fn a_grid_that_does_not_read_keeps_the_grid_before_it() {
-        let room = RoomMap::default();
+        let room = room_map();
         assert_eq!(
             room.take_grid(grid_message("lab")),
             Ok(Some("map lab, 4 by 3 cells of 0.5 m".to_string()))
@@ -1465,9 +1855,7 @@ mod tests {
             assert!(refused.contains(words), "{words}: {refused}");
         }
         room.take_estimate(Ok(estimate("lab", 1, NOW_NS)));
-        let placed = room
-            .place(&run("lab"), at(1), NOW_NS, TIMEOUT_NS)
-            .expect("a placement");
+        let placed = room.place(&run("lab"), at(1), NOW_NS).expect("a placement");
         assert!(placed.grid.is_some(), "the map's grid");
         assert_eq!(room.take_grid(grid_message("lab")), Ok(None));
     }
@@ -1477,7 +1865,7 @@ mod tests {
     // a load_map of the same map, a new load, is logged again.
     #[test]
     fn the_first_grid_of_each_load_is_logged_and_an_empty_grid_holds_no_cell() {
-        let room = RoomMap::default();
+        let room = room_map();
         assert_eq!(
             room.take_grid(empty_grid_message("lab")),
             Ok(Some(
@@ -1486,7 +1874,7 @@ mod tests {
         );
         room.take_estimate(Ok(estimate("lab", 1, NOW_NS)));
         let placed = room
-            .place(&run("lab"), at(1), NOW_NS, TIMEOUT_NS)
+            .place(&run("lab"), at(1), NOW_NS)
             .expect("a placement on the empty grid's load");
         assert!(placed.grid.is_none(), "{placed:?}");
         assert_eq!(room.take_grid(grid_message("lab")), Ok(None));
@@ -1500,13 +1888,19 @@ mod tests {
         );
     }
 
-    // A map-frame goal is admitted once a grid of its map is the newest and a localized
-    // map_poses of it arrived after the ask, on that grid's load; until then it names
-    // each it waits for, and the newest drop's reason.
+    // Admission names the missing sources and reports the newest drop's reason.
     #[test]
-    fn a_map_goal_is_admitted_on_the_load_of_its_maps_newest_grid() {
-        let room = RoomMap::default();
-        let admitted = |after| lock_ignoring_poison(&room.held).admitted_load("lab", at(1), after);
+    fn a_map_goal_waits_for_a_matching_grid_and_pose_after_the_ask() {
+        let room = room_map();
+        let admitted = |after| {
+            lock_ignoring_poison(&room.held).admitted_load(
+                &run("lab").load,
+                at(1),
+                after,
+                NOW_NS,
+                TIMEOUT_NS,
+            )
+        };
         let none = admitted(0).expect_err("nothing arrived");
         for part in ["no map_poses of map lab", "no map_grids of map lab arrived"] {
             assert!(none.contains(part), "{part}: {none}");
@@ -1526,7 +1920,7 @@ mod tests {
         room.take_grid(grid_message("office")).expect("a grid");
         assert!(admitted(0).is_err(), "the newest grid is of another map");
         room.take_grid(grid_message("lab")).expect("a grid");
-        assert_eq!(admitted(0), Ok(at(3)));
+        assert_eq!(admitted(0), Ok(1));
         assert!(
             admitted(1)
                 .expect_err("arrived by the ask")
@@ -1553,10 +1947,7 @@ mod tests {
     #[test]
     fn a_plans_lattice_pads_the_grid_out_to_the_admitted_extent() {
         let grid = map_grid(grid_message("lab"));
-        let wider = MapRun {
-            map: admitted("lab", [-2.0, 1.0, -1.0, 0.5]),
-            loaded_at: at(3),
-        };
+        let wider = admitted("lab", [-2.0, 1.0, -1.0, 0.5]);
         let lattice = wider.plan_lattice(Some(&grid)).expect("a lattice");
         let geometry = lattice.geometry;
         assert_eq!(
@@ -1584,10 +1975,7 @@ mod tests {
     // grid holds, its span counted without overflow.
     #[test]
     fn an_extent_past_the_range_of_a_cells_index_is_refused() {
-        let far = MapRun {
-            map: admitted("lab", [-1e300, 1e300, -1e300, 1e300]),
-            loaded_at: at(3),
-        };
+        let far = admitted("lab", [-1e300, 1e300, -1e300, 1e300]);
         let error = far
             .plan_lattice(None)
             .expect_err("no grid holds the extent");
@@ -1606,6 +1994,7 @@ mod tests {
                     extent,
                     scans: 3,
                     mapping_start_timestamp: at(1),
+                    map_load_timestamp: at(3),
                 }),
                 false,
                 false,
@@ -1618,7 +2007,7 @@ mod tests {
             state,
             MapState {
                 map: Some(LoadedMap {
-                    name: "lab".to_string(),
+                    load: run("lab").load,
                     cell_size_m: PositiveFinite::parse(0.05).unwrap(),
                     extent: Some(MapExtent::parse([-1.0, 1.0, -2.0, 2.0]).unwrap()),
                 }),

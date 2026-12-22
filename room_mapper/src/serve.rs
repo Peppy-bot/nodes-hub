@@ -108,13 +108,16 @@ pub fn serve(runner: &Arc<NodeRunner>, members: Members) {
     spawn!("get_map_state", get_map_state, |members: &Members, _| {
         let state = members.get_map_state();
         Ok(get_map_state::Response {
-            map: state.map.map(|object| get_map_state::ResponseMap {
-                map_name: object.name,
-                cell_size_m: object.resolution_m,
-                extent: object.extent.as_ref().map(extent_of),
-                scans: object.scans,
-                mapping_start_timestamp: time_of(object.mapping_start_unix_ns),
-            }),
+            map: state
+                .map
+                .map(|(object, load_unix_ns)| get_map_state::ResponseMap {
+                    map_name: object.name,
+                    cell_size_m: object.resolution_m,
+                    extent: object.extent.as_ref().map(extent_of),
+                    scans: object.scans,
+                    mapping_start_timestamp: time_of(object.mapping_start_unix_ns),
+                    map_load_timestamp: time_of(load_unix_ns),
+                }),
             mapping: state.mapping,
             searching: state.searching,
             waiting: state.waiting,

@@ -22,6 +22,7 @@ from control_core_py_testing.clock import ManualClock
 from peppygen.consumed_services.robot_stop import stop
 from peppygen.consumed_actions.postures import move_to_home
 from peppygen.paired_topics.base import drive_setpoints, drive_states
+from peppylib.encoding import convert_time, convert_time_from_capnp
 
 from tests.helpers import (
     CALL_S,
@@ -197,7 +198,8 @@ class Rig(TickedRig):
         )
 
     async def send_report(
-        self, follow_state="following", *, robot=ROBOT, mode="standing", limits=None
+        self, follow_state="following", *, robot=ROBOT, mode="standing", limits=None,
+        motion_epoch=1,
     ):
         """`robot`'s base sends one drive_states, stamped `stamp_offset_s` off
         the instance's clock, giving `limits`, else the rig's."""
@@ -220,17 +222,21 @@ class Rig(TickedRig):
                 linear_limits=given.linear_limits,
                 angular_limits=given.angular_limits,
                 follow_state=follow_state,
+                motion_epoch=motion_epoch,
             )
         )
 
     async def report(
-        self, follow_state="following", *, robot=ROBOT, mode="standing", limits=None
+        self, follow_state="following", *, robot=ROBOT, mode="standing", limits=None,
+        motion_epoch=1,
     ):
         """`robot`'s base reports once; wait until the headset keeps the
         report."""
         peer = self.peer(robot)
         before = self.reports.newest(peer)
-        await self.send_report(follow_state, robot=robot, mode=mode, limits=limits)
+        await self.send_report(
+            follow_state, robot=robot, mode=mode, limits=limits, motion_epoch=motion_epoch
+        )
         await eventually(
             lambda: self.reports.newest(peer) is not before,
             message=f"a report of {robot}",
@@ -539,10 +545,10 @@ async def test_a_stop_cut_short_is_noted_at_its_end():
 
 
 def test_a_following_more_than_half_a_second_after_the_answer_follows():
-    reported = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0.0)
+    reported = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0.0, 1, 0.0)
     assert not reported.follows_after(-base.STOP_HOLD_S)
     assert reported.follows_after(-base.STOP_HOLD_S - NS)
-    held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0.0)
+    held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0.0, 1, 0.0)
     assert not held.follows_after(-base.STOP_HOLD_S - NS)
 
 
@@ -617,7 +623,7 @@ async def test_follows_now_by_its_report_its_stops_and_half_a_second(
     report = (
         None
         if state is None
-        else BaseReport(state, "standing", limits_of(), STOP_ENDED_S + after_s)
+        else BaseReport(state, "standing", limits_of(), STOP_ENDED_S + after_s, 1, 0.0)
     )
     following = base.follows_now(
         report,
@@ -631,8 +637,8 @@ async def test_follows_now_by_its_report_its_stops_and_half_a_second(
 
 
 def test_base_ready_needs_a_pin_and_a_report():
-    following = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0.0)
-    held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0.0)
+    following = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0.0, 1, 0.0)
+    held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0.0, 1, 0.0)
     assert base.base_ready(None, following) == NotReady("no base pair")
     assert base.base_ready("peer", None) == NotReady("the base does not report")
     assert base.base_ready("peer", following) == Ready()
@@ -1086,7 +1092,7 @@ async def a_drive_stamped(stamp_offset_s: float) -> list:
 
 
 @pytest.mark.parametrize("stamp_offset_s", [-3600.0, 3600.0])
-async def test_reports_stamped_behind_or_ahead_of_the_instances_clock_change_nothing(
+async def test_report_clock_offsets_preserve_grip_timing_and_velocity(
     stamp_offset_s,
 ):
     on_time = await a_drive_stamped(0.0)
@@ -1106,6 +1112,47 @@ async def test_reports_stamped_behind_or_ahead_of_the_instances_clock_change_not
     assert len(rest_of_burst) + 1 >= publish.RELEASE_HOLD_MESSAGES
     assert set(rest_of_burst) == {(0.0, 0.0, 0.0)}
     assert await a_drive_stamped(stamp_offset_s) == on_time
+
+
+@pytest.mark.parametrize(
+    ("elapsed_ns", "second_zero"),
+    [(HALF_SECOND_NS, 72), (HALF_SECOND_NS + 1, 70)],
+)
+async def test_release_brakes_recent_commands_despite_late_reports(
+    elapsed_ns, second_zero
+):
+    async with rig() as r:
+        await r.squeeze_and_take()
+        r.hold(squeeze=True, forward=FULL)
+        await r.report(motion_epoch=72)
+        assert (await r.next_setpoint()).motion_epoch == 72
+        await r.clock_by(elapsed_ns)
+        # A late report drives two ticks. Another arrives just before release.
+        r.stamp_offset_s = -1.0
+        await r.report(motion_epoch=70)
+        for _ in range(2):
+            assert (await r.next_setpoint()).motion_epoch == 70
+        r.stamp_offset_s = -2.0
+        await r.report(motion_epoch=68)
+
+        r.hold()
+        for expected in (70, second_zero, 68, 70, second_zero, 68):
+            zero = await r.next_setpoint()
+            assert setpoint_of(zero) == (0.0, 0.0, 0.0)
+            assert zero.motion_epoch == expected
+
+
+async def test_the_stick_resumes_only_with_the_new_motion_epoch():
+    async with rig() as r:
+        await r.squeeze_and_take()
+        r.hold(squeeze=True, forward=HALF)
+        assert (await r.next_setpoint()).motion_epoch == 1
+        await r.report(motion_epoch=0)
+        assert setpoint_of(await r.next_setpoint()) == (0.0, 0.0, 0.0)
+        await r.report(motion_epoch=2**63 + 7)
+        resumed = await r.next_setpoint()
+        assert resumed.motion_epoch == 2**63 + 7
+        assert setpoint_of(resumed) == pytest.approx((0.4, 0.0, 0.0))
 
 
 async def test_new_limits_in_a_drive_states_change_the_scale_of_the_next_setpoint():
@@ -1195,17 +1242,47 @@ async def test_a_base_grip_released_before_the_take_answers_still_gets_its_stop(
         assert setpoint_of(await r.next_setpoint()) == pytest.approx((0.4, 0.0, 0.0))
 
 
-async def test_each_setpoint_gives_no_frame_or_timestamp_and_planar_velocity_alone():
+@pytest.mark.parametrize(
+    ("seconds", "nanoseconds", "sent_ns"),
+    [
+        (0, 0, 0),
+        (2**22, 1, 1),
+        (1_700_000_000, 120, 0),
+        (1_700_000_000, 999_999_999, 999_999_762),
+    ],
+)
+async def test_motion_timestamp_round_trips_without_advancing_base_time(
+    seconds, nanoseconds, sent_ns
+):
+    async with rig() as r:
+        await r.squeeze_and_take()
+        r.hold(squeeze=True, turn=HALF)
+        report = states()
+        report.timestamp = convert_time_from_capnp(seconds, nanoseconds)
+        r.reports.record(r.peer(), report)
+        sent = convert_time((await r.next_setpoint()).timestamp)
+        assert (sent.sec, sent.nsec) == (seconds, sent_ns)
+
+
+async def test_only_motion_echoes_the_latest_base_report_timestamp():
     async with rig() as r:
         r.limits = HOLONOMIC
         await r.squeeze_and_take()
         r.hold(squeeze=True, forward=FULL, sideways=HALF, turn=-HALF)
+        first = await r.next_setpoint()
+        assert first.timestamp == peppygen.clock.now()
+        r.stamp_offset_s = -0.125
+        await r.report(motion_epoch=9)
+        report_time = peppygen.clock.now() + r.stamp_offset_s
+        await r.clock_by(1)
         driving = await r.next_setpoint()
+        assert (driving.motion_epoch, driving.timestamp) == (9, report_time)
         r.hold()
         burst = [await r.next_setpoint() for _ in range(publish.RELEASE_HOLD_MESSAGES)]
         assert setpoint_of(driving) == pytest.approx((0.8, 0.3, -0.75))
-        for message in (driving, *burst):
-            assert (message.frame, message.timestamp) == (None, None)
+        assert all(message.timestamp is None for message in burst)
+        for message in (first, driving, *burst):
+            assert message.frame is None
             assert message.linear_velocity[2] == 0.0
             assert message.angular_velocity[:2] == [0.0, 0.0]
 

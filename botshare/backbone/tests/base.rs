@@ -1243,6 +1243,126 @@ async fn a_goal_fails_when_the_wheels_fall_silent_and_the_ramp_continues_from_th
     rig.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_wheel_measurement_keeps_only_its_remaining_time() {
+    let (mut rig, _goal) = driving_base().await;
+    let stamp = rig.now_ns + STEP_NS;
+    for _ in 0..REPORTING_SILENT_STEPS {
+        rig.step_silently().await;
+    }
+    rig.wheel_setpoint_at(rig.now_ns).await;
+    rig.publish_wheels_stamped(stamp).await;
+    assert_eq!(ns(rig.state_at(stamp).await.timestamp), stamp);
+    for speed in [0.2, 0.2 - SLOW_DOWN] {
+        rig.step_silently().await;
+        let setpoint = rig.wheel_setpoint_at(rig.now_ns).await;
+        assert_close(forward_speed(&setpoint), speed, "age counts from capture");
+    }
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn current_wheels_supersede_a_future_reading_without_resetting_the_drive() {
+    let (mut rig, _goal) = driving_base().await;
+    let before = rig.drive_state_at(rig.now_ns).await;
+    for skew in [STEP_NS, 500_000_000, 3_000_000_000] {
+        let ahead = rig.now_ns + skew;
+        rig.wheels = [20.0; 2];
+        rig.publish_wheels_stamped(ahead).await;
+        rig.transforms_at(ahead, &WHEEL_LINKS).await;
+        rig.wheels = [0.0; 2];
+        let state = rig.step().await;
+        assert_eq!(
+            state.odometry_start_timestamp,
+            before.odometry_start_timestamp
+        );
+        assert_eq!(state.pose.position, [0.0; 3]);
+        let drive = rig.drive_state_at(rig.now_ns).await;
+        assert_eq!(drive.motion_epoch, before.motion_epoch);
+        let command = rig.next_wheel_setpoint().await;
+        assert_eq!(ns(command.timestamp), rig.now_ns);
+        assert_close(forward_speed(&command), 0.2, "the drive keeps running");
+    }
+    rig.shutdown().await;
+}
+
+// The first stamp falls just before the first silent step, the second
+// well after it. Both have waited for over half a second at that step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_future_wheel_stamp_cannot_keep_a_drive_alive_through_silence() {
+    for skew in [500_000_001, 3_000_000_000] {
+        let (mut rig, goal) = driving_base().await;
+        let before = rig.drive_state_at(rig.now_ns).await;
+        let future_ns = rig.now_ns + skew;
+        rig.wheels = [0.7; 2];
+        rig.publish_wheels_stamped(future_ns).await;
+        rig.transforms_at(future_ns, &WHEEL_LINKS).await;
+
+        let mut last = [0.0; 2];
+        for _ in 0..REPORTING_SILENT_STEPS {
+            rig.step_silently().await;
+            let setpoint = rig.wheel_setpoint_at(rig.now_ns).await;
+            assert_close(
+                forward_speed(&setpoint),
+                0.2,
+                "the current wheels still report",
+            );
+            last = setpoint.positions;
+            for angle in last {
+                assert!(
+                    angle <= ANCHOR_BOUND_RAD + wheel_step(0.2),
+                    "future anchor at {angle}"
+                );
+            }
+        }
+        for speed in [0.2 - SLOW_DOWN, 0.0] {
+            rig.step_silently().await;
+            let setpoint = rig.wheel_setpoint_at(rig.now_ns).await;
+            assert_close(forward_speed(&setpoint), speed, "the base brakes on time");
+            for (angle, prior) in setpoint.positions.into_iter().zip(last) {
+                assert_close(
+                    angle,
+                    prior + wheel_step(speed),
+                    "braking continues from the last command",
+                );
+            }
+            last = setpoint.positions;
+            if speed > 0.0 && future_ns > rig.now_ns {
+                rig.publish_wheels_stamped(future_ns + STEP_NS).await;
+                rig.transforms_at(future_ns + STEP_NS, &WHEEL_LINKS).await;
+            }
+        }
+        let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+        let drive_base::ResultOutcome::Failed(failure) = result.outcome else {
+            panic!("a goal on silent wheels fails: {:?}", result.outcome);
+        };
+        assert_eq!(failure.kind, drive_base::FailureKind::ResourceUnavailable);
+        assert_eq!(failure.message, "the wheels stopped reporting");
+        let refused = refusal_of_drive(&rig, drive_goal(0.1, 1.0)).await;
+        assert_eq!(refused.kind, drive_base::FailureKind::ResourceUnavailable);
+
+        rig.wheels = [0.0; 2];
+        let at_rest = rig.step().await;
+        assert_eq!(
+            at_rest.odometry_start_timestamp,
+            before.odometry_start_timestamp
+        );
+        let next = rig.send_drive(&drive_goal(0.1, 1.0)).await;
+        assert!(next.accepted, "{:?}", next.refusal);
+        rig.step().await;
+        let resumed = rig.wheel_setpoint_at(rig.now_ns).await;
+        assert_close(
+            forward_speed(&resumed),
+            SPEED_UP,
+            "the next drive starts from rest",
+        );
+        for angle in resumed.positions {
+            assert_close(angle, wheel_step(SPEED_UP), "the first fresh anchor");
+        }
+        rig.shutdown().await;
+    }
+}
+
 // The wheels' silence holds the base, which comes to rest at its
 // deceleration limit. The leader streamed as the silence started, so the hold
 // lasts on once the wheels report again, until more than 0.5 s pass with no
@@ -1521,6 +1641,7 @@ async fn wheels_that_start_over_under_a_streaming_leader_speed_up_again_from_res
         ([20.0, 20.0], [0.0, 0.0]),
         "the start-over holds the wheels"
     );
+    rig.drive_state_at(rig.now_ns).await;
     rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
     rig.step().await;
     // The first setpoint after the hold that moves the base is the first
@@ -1678,6 +1799,91 @@ async fn a_tick_between_the_steps_publishes_the_measurement_it_reaches() {
     rig.now_ns = between_ns;
     rig.tick().await;
     assert_eq!(ns(rig.state_at(between_ns).await.timestamp), between_ns);
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewind_between_limiter_steps_invalidates_the_leaders_motion_epoch() {
+    let mut rig = Rig::start([0.0, 0.0]).await;
+    let start = rig.now_ns;
+    let before = rig.drive_state_at(start).await;
+    rig.now_ns = start + 3 * STEP_NS / 4;
+    rig.tick().await;
+    rig.now_ns = start + STEP_NS / 2;
+    rig.tick().await;
+
+    rig.now_ns = start + STEP_NS;
+    rig.report_wheels().await;
+    rig.tick().await;
+    let after = rig.drive_state_at(rig.now_ns).await;
+    assert_ne!(after.motion_epoch, before.motion_epoch);
+    assert_ne!(after.motion_epoch, 0);
+    assert_eq!(
+        after.odometry_start_timestamp,
+        before.odometry_start_timestamp
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rewinding_into_an_expired_wheel_samples_window_keeps_the_base_silent() {
+    let (mut rig, goal) = driving_base().await;
+    let last = rig.now_ns;
+    for _ in 0..REPORTING_SILENT_STEPS + 2 {
+        rig.step_silently().await;
+    }
+    let stopped = rig.wheel_setpoint_at(rig.now_ns).await;
+    assert_close(forward_speed(&stopped), 0.0, "the silent base stops");
+    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+    assert!(matches!(
+        result.outcome,
+        drive_base::ResultOutcome::Failed(_)
+    ));
+
+    rig.now_ns = last + STEP_NS;
+    rig.tick().await;
+    // Each stop passes through the control loop so it observes both ticks.
+    rig.stop(None).await;
+    rig.step_silently().await;
+    rig.stop(None).await;
+    let refused = refusal_of_drive(&rig, drive_goal(0.1, 1.0)).await;
+    assert_eq!(refused.kind, drive_base::FailureKind::ResourceUnavailable);
+    rig.step().await;
+    let fresh = rig.send_drive(&drive_goal(0.1, 1.0)).await;
+    assert!(fresh.accepted, "{:?}", fresh.refusal);
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewind_between_steps_discards_the_wheel_report_waiting_for_the_next_tick() {
+    let (mut rig, goal) = driving_base().await;
+    let before = rig.drive_state_at(rig.now_ns).await;
+    let queued = rig.now_ns + STEP_NS;
+    rig.publish_wheels_stamped(queued).await;
+    rig.transforms_at(queued, &WHEEL_LINKS).await;
+    rig.now_ns += 3 * STEP_NS / 4;
+    rig.tick().await;
+    rig.now_ns -= STEP_NS / 4;
+    rig.tick().await;
+    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+    let drive_base::ResultOutcome::Failed(failure) = result.outcome else {
+        panic!("the rewind ends the drive: {:?}", result.outcome);
+    };
+    assert_eq!(failure.message, "the base's clock went back");
+
+    rig.now_ns = queued;
+    rig.tick().await;
+    let slowing = rig.wheel_setpoint_at(queued).await;
+    assert_close(forward_speed(&slowing), 0.2 - SLOW_DOWN, "one braking step");
+    rig.now_ns += STEP_NS;
+    rig.report_wheels().await;
+    rig.tick().await;
+    let after = next_state(&mut rig).await;
+    assert_eq!(ns(after.timestamp), rig.now_ns);
+    assert_ne!(
+        after.odometry_start_timestamp,
+        before.odometry_start_timestamp
+    );
     rig.shutdown().await;
 }
 
@@ -1931,15 +2137,18 @@ async fn describe_base_answers_the_limits_and_rest_bounds_of_its_parameters_and_
             rest_rate(),
         ]
     );
-    // The model's outline: its chassis, 0.78 m by 0.58 m, which holds every
-    // other part, in the robot frame at every time.
     assert_eq!(
         (base.footprint.frame.as_str(), base.footprint.timestamp),
         ("base_footprint", None)
     );
-    let chassis = [[0.39, -0.29], [0.39, 0.29], [-0.39, 0.29], [-0.39, -0.29]];
-    assert_eq!(base.footprint.points.len(), chassis.len());
-    for (point, [x, y]) in base.footprint.points.iter().zip(chassis) {
+    let corners = robot_description::model(MODEL)
+        .expect("the bundled base")
+        .description()
+        .outline()
+        .expect("the base outline")
+        .corners();
+    assert_eq!(base.footprint.points.len(), corners.len());
+    for (point, [x, y]) in base.footprint.points.iter().zip(corners) {
         for (value, expected) in point.position.iter().zip([x, y, 0.0]) {
             assert!((value - expected).abs() < 1e-12, "{:?}", base.footprint);
         }
@@ -2421,7 +2630,17 @@ async fn a_goal_the_tree_cannot_place_is_refused_with_the_kind_of_the_lookup() {
     rig.shutdown().await;
 }
 
-// drive_link counts each 0.5 s from the arrival of setpoints on the node's
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_setpoint_has_only_its_remaining_motion_time() {
+    let mut rig = Rig::start([0.0, 0.0]).await;
+    rig.lead_until_it_drives_with_age([0.2, 0.0, 0.0], 0.0, drive_link::WINDOW_NS - STEP_NS)
+        .await;
+    assert_speeds(&mut rig, &[(DT, SPEED_UP), (2.0 * DT, 0.0)]).await;
+    assert_eq!(rig.stop(None).await, vec!["base".to_string()]);
+    rig.shutdown().await;
+}
+
+// drive_link counts stream ownership from the arrival of setpoints on the node's
 // clock. A simulation's clock reaches the node behind the leader's setpoints,
 // so it can stand while they arrive and then leap: a leap of more than 0.5 s
 // past the last arrival ends the stream at the leap, and the robot stop's hold
@@ -2451,16 +2670,31 @@ async fn a_clock_that_leaps_past_half_a_second_after_a_setpoint_ends_the_stream_
 /// The client that halts the stack in the tests of the fleet hold.
 const HALTED_BY: &str = "mcp_inst";
 
+async fn driving_base() -> (Rig, drive_base::GoalHandle) {
+    let mut rig = Rig::start([0.0, 0.0]).await;
+    let goal = rig.send_drive(&drive_goal(0.2, 5.0)).await;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    assert_speeds(&mut rig, &[(0.2, 0.2)]).await;
+    (rig, goal)
+}
+
+async fn assert_halted_drive(rig: &mut Rig, goal: drive_base::GoalHandle) {
+    assert_speeds(rig, &[(0.25, 0.2 - SLOW_DOWN), (0.3, 0.0)]).await;
+    rig.step_to(rig.at(0.5)).await;
+    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+    let drive_base::ResultOutcome::Cancelled { reason, .. } = result.outcome else {
+        panic!("a halted drive ends cancelled: {:?}", result.outcome);
+    };
+    assert_eq!(reason, halt_reason(HALTED_BY));
+}
+
 // robot_stop's fleet hold: a halt of the stack ends the goal in flight
 // cancelled for the halt and brings the base to rest at its deceleration
 // limits, a goal sent during it is refused with `halted`, saying who halted
 // the stack and what ends the halt, and a goal after the clear runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_halt_ends_the_goal_brings_the_base_to_rest_and_refuses_goals_until_the_clear() {
-    let mut rig = Rig::start([0.0, 0.0]).await;
-    let goal = rig.send_drive(&drive_goal(0.2, 5.0)).await;
-    assert!(goal.accepted, "{:?}", goal.refusal);
-    assert_speeds(&mut rig, &[(0.2, 0.2)]).await;
+    let (mut rig, goal) = driving_base().await;
     rig.fleet.halt(HALTED_BY);
     // The running drive refuses each probe until the node reads the halt.
     let refused = rig
@@ -2468,13 +2702,7 @@ async fn a_halt_ends_the_goal_brings_the_base_to_rest_and_refuses_goals_until_th
         .await;
     assert_eq!(refused.message, halt_reason(HALTED_BY));
     // From the next step the base slows at its deceleration limit to rest.
-    assert_speeds(&mut rig, &[(0.25, 0.2 - SLOW_DOWN), (0.3, 0.0)]).await;
-    rig.step_to(rig.at(0.5)).await;
-    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
-    let drive_base::ResultOutcome::Cancelled { reason, .. } = result.outcome else {
-        panic!("a halted drive ends cancelled: {:?}", result.outcome);
-    };
-    assert_eq!(reason, halt_reason(HALTED_BY));
+    assert_halted_drive(&mut rig, goal).await;
     // After the clear a goal runs, whether the follow of the fleet or the
     // daemon, asked for the goal, tells the node first.
     rig.fleet.clear_halt();
@@ -2484,6 +2712,44 @@ async fn a_halt_ends_the_goal_brings_the_base_to_rest_and_refuses_goals_until_th
         "a goal after the clear runs: {:?}",
         next.refusal
     );
+    rig.shutdown().await;
+}
+
+async fn halt_before_next_step(rig: &Rig) {
+    rig.fleet.halt(HALTED_BY);
+    rig.until_a_goal_is_refused(drive_base::FailureKind::Halted)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_halt_between_steps_cancels_the_goal_in_flight() {
+    let (mut rig, goal) = driving_base().await;
+    halt_before_next_step(&rig).await;
+    rig.fleet.hold_feed();
+    rig.fleet.clear_halt();
+    rig.until_a_goal_is_refused(drive_base::FailureKind::PreconditionFailed)
+        .await;
+    rig.fleet.release_feed();
+    assert_halted_drive(&mut rig, goal).await;
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_halt_between_steps_expires_the_leaders_last_setpoint() {
+    let mut rig = Rig::start([0.0, 0.0]).await;
+    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    assert_speeds(&mut rig, &[(0.2, 0.2)]).await;
+    halt_before_next_step(&rig).await;
+    rig.stop_answering_checks();
+    rig.fleet.clear_halt();
+    rig.until_a_goal_is_refused(drive_base::FailureKind::LeaderStreaming)
+        .await;
+    let old = rig.motion_epoch.expect("the epoch before the hold");
+    assert_speeds(&mut rig, &[(0.25, 0.2 - SLOW_DOWN), (0.3, 0.0)]).await;
+    let clear = rig.drive_state_at(rig.now_ns).await;
+    assert_eq!(clear.follow_state, "following");
+    assert_ne!(clear.motion_epoch, old);
+    assert_ne!(clear.motion_epoch, 0);
     rig.shutdown().await;
 }
 
@@ -2520,10 +2786,14 @@ async fn a_leader_that_streams_through_a_halt_drives_the_base_at_once_after_the_
         assert_eq!(follow_state(&mut rig).await, "fleet_hold", "step {step}");
     }
     rig.fleet.clear_halt();
+    assert_eq!(rig.motion_epoch, Some(0));
     let cleared_ns = rig.now_ns;
     // The leader's stream refuses each probe once the node reads the clear.
     rig.until_a_goal_is_refused(drive_base::FailureKind::LeaderStreaming)
         .await;
+    rig.step().await;
+    assert_eq!(follow_state(&mut rig).await, "following");
+    assert_ne!(rig.motion_epoch, Some(0));
     for _ in 0..4 {
         rig.lead([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;

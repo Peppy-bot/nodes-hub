@@ -20,14 +20,15 @@ use peppygen::consumed_topics::room_map::map_grids::{
     MessageKeepoutZonesItemPolygonPointsItem, MessageSpeedZonesItem, MessageSpeedZonesItemPolygon,
     MessageSpeedZonesItemPolygonPointsItem,
 };
+use peppygen::consumed_topics::room_map::map_poses::MessageMapFromOdometry;
 use peppygen::mock::deps::room_map::{self, map_grids, map_poses};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::lockstep::{Awaited, Reading, Stream};
 use super::mock_base::Planar;
-use super::ns;
 use super::scene::Box3;
+use super::{ODOMETRY_FRAME, OdometryReport, ns, wire};
 
 /// The map frame, as room_map names it.
 pub const MAP_FRAME: &str = "map";
@@ -227,6 +228,7 @@ impl FakeMap {
             extent: Some(self.extent()),
             scans: 120,
             mapping_start_timestamp: SystemTime::UNIX_EPOCH,
+            map_load_timestamp: self.loaded_at,
         }
     }
 }
@@ -236,6 +238,7 @@ impl FakeMap {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FakeEstimate {
     pub map_name: &'static str,
+    pub loaded_at: SystemTime,
     pub map_from_world: Planar,
     pub localized: bool,
 }
@@ -251,6 +254,8 @@ pub struct RoomState {
     pub estimate: Option<FakeEstimate>,
     /// Whether a map_poses follows each report of the base.
     pub poses_on: bool,
+    /// An earlier report to republish instead of the current one.
+    pub replay: Option<OdometryReport>,
     /// How many of the next reports of the base get no map_poses.
     pub skip_poses: usize,
     /// How many of the next map_poses report the base not localized.
@@ -272,19 +277,19 @@ impl RoomState {
             answers: true,
             estimate: Some(FakeEstimate {
                 map_name: map.name,
+                loaded_at: map.loaded_at,
                 map_from_world,
                 localized: true,
             }),
             poses_on: true,
+            replay: None,
             skip_poses: 0,
             unlocalized_poses: 0,
         }
     }
 
-    /// The map_poses of the report stamped `timestamp`, the robot frame truly
-    /// at `truth` in the world, if one goes out: the next skipped or the
-    /// estimate's, the next unlocalized reporting the base not localized.
-    fn next_pose(&mut self, timestamp: SystemTime, truth: Planar) -> Option<map_poses::Message> {
+    /// The next map_poses, if the fake publishes one for this report.
+    fn next_pose(&mut self, report: OdometryReport) -> Option<map_poses::Message> {
         if !self.poses_on {
             return None;
         }
@@ -295,7 +300,11 @@ impl RoomState {
         let estimate = self.estimate.as_ref()?;
         let unlocalized = self.unlocalized_poses > 0;
         self.unlocalized_poses = self.unlocalized_poses.saturating_sub(1);
-        Some(map_pose(estimate, timestamp, truth, !unlocalized))
+        Some(map_pose(
+            estimate,
+            self.replay.unwrap_or(report),
+            !unlocalized,
+        ))
     }
 }
 
@@ -310,18 +319,31 @@ pub fn placed(outer: Planar, inner: Planar) -> Planar {
     }
 }
 
-/// The map_poses of `estimate` stamped `timestamp`, the robot frame truly at
-/// `truth` in the world, reporting the base localized when `localized`.
+/// The map pose and transform at the same odometry sample.
 fn map_pose(
     estimate: &FakeEstimate,
-    timestamp: SystemTime,
-    truth: Planar,
+    report: OdometryReport,
     localized: bool,
 ) -> map_poses::Message {
-    let pose = placed(estimate.map_from_world, truth);
+    let pose = placed(estimate.map_from_world, report.truth);
+    let odom = report.odometry;
+    let yaw = pose.yaw - odom.yaw;
+    let (sin, cos) = yaw.sin_cos();
     map_poses::Message {
         frame: MAP_FRAME.to_string(),
-        timestamp,
+        timestamp: wire(report.stamp_ns),
+        map_load_timestamp: estimate.loaded_at,
+        odometry_start_timestamp: wire(report.start_ns),
+        map_from_odometry: MessageMapFromOdometry {
+            frame: MAP_FRAME.to_string(),
+            child_frame: ODOMETRY_FRAME.to_string(),
+            position: [
+                pose.x - cos * odom.x + sin * odom.y,
+                pose.y - sin * odom.x - cos * odom.y,
+                0.0,
+            ],
+            orientation: quaternion_of_yaw(yaw),
+        },
         map_name: estimate.map_name.to_string(),
         position: [pose.x, pose.y, 0.0],
         orientation: quaternion_of_yaw(pose.yaw),
@@ -418,22 +440,19 @@ impl FakeRoomMap {
         });
     }
 
-    /// Publish the map_poses that follows the report stamped `timestamp`, the
-    /// robot frame truly at `truth` in the world, if one goes out.
-    pub async fn follow_report(&self, timestamp: SystemTime, truth: Planar) {
-        let pose = lock_ignoring_poison(&self.state).next_pose(timestamp, truth);
+    /// Publish the map_poses that follows this report, if any.
+    pub async fn follow_report(&self, report: OdometryReport) {
+        let pose = lock_ignoring_poison(&self.state).next_pose(report);
         if let Some(pose) = pose {
             self.mock
                 .map_poses
                 .publish(&pose)
                 .await
                 .expect("the fake publishes map_poses");
-            let stamp_ns = ns(timestamp);
-            let reading = Reading {
+            self.awaited.published(Reading {
                 stream: Stream::MapPoses,
-                stamp_ns,
-            };
-            self.awaited.published_placed(reading, stamp_ns, stamp_ns);
+                stamp_ns: ns(pose.timestamp),
+            });
         }
     }
 }

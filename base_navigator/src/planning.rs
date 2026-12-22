@@ -748,7 +748,7 @@ pub(crate) mod tests {
     use crate::follow::MAP_FRAME;
     use crate::grid::tests::grid;
     use crate::lockstep::Lockstep;
-    use crate::room_map::{AdmittedMap, LoadedGrid, MapRun};
+    use crate::room_map::{LoadedGrid, MapLoad, MapRun};
 
     // A path holds at least one pose.
     #[test]
@@ -948,12 +948,13 @@ pub(crate) mod tests {
     pub(crate) fn walled_layers(zones: Vec<Zone>) -> MapLayers {
         let map = walled_map();
         let run = MapRun {
-            map: AdmittedMap {
-                name: "lab".to_string(),
-                extent: MapExtent::parse([0.0, 4.0, 0.0, 3.0]).unwrap(),
-                cell_size_m: PositiveFinite::parse(0.05).unwrap(),
+            admitted_after: 0,
+            load: MapLoad {
+                map_name: "lab".to_string(),
+                loaded_at: SystemTime::UNIX_EPOCH,
             },
-            loaded_at: SystemTime::UNIX_EPOCH,
+            extent: MapExtent::parse([0.0, 4.0, 0.0, 3.0]).unwrap(),
+            cell_size_m: PositiveFinite::parse(0.05).unwrap(),
         };
         let lattice = run.plan_lattice(Some(&map)).expect("a lattice");
         let obstacles = grid()

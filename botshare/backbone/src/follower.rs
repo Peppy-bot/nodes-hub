@@ -1,5 +1,5 @@
 //! Whether the base follows its leader of drive_link, by drive_link's rules,
-//! on the node's clock: the arrival of each setpoint counts, never its stamp.
+//! on the node's clock. Stream ownership counts from the arrival of each valid setpoint.
 //!
 //! The leader streams from each setpoint that arrives until more than
 //! [`drive_link::WINDOW_NS`] pass with no setpoint. The base follows the leader's
@@ -36,7 +36,7 @@ pub struct Follower {
     /// Whether the silence's hold lasts on until the leader's stream ends:
     /// the leader streamed as the silence started.
     silence_lingers: bool,
-    /// When the robot stop that holds the base came (ns), while it holds.
+    /// When the last robot stop came (ns), until a setpoint follows a pause.
     stop_ns: Option<i64>,
 }
 
@@ -58,31 +58,34 @@ impl Follower {
         drive_link::LEADER_STREAM.streams(self.last_ns, now_ns)
     }
 
-    /// Ends each hold whose pause has passed by `now_ns`, for good: a later
-    /// setpoint starts no hold again.
-    fn release(&mut self, now_ns: i64) {
-        if let Some(stop_ns) = self.stop_ns {
+    fn stop_holds(&self, now_ns: i64) -> bool {
+        self.stop_ns.is_some_and(|stop_ns| {
             let quiet_from = self.last_ns.map_or(stop_ns, |last_ns| last_ns.max(stop_ns));
-            if !drive_link::LEADER_STREAM.streams(Some(quiet_from), now_ns) {
-                self.stop_ns = None;
-            }
+            drive_link::LEADER_STREAM.streams(Some(quiet_from), now_ns)
+        })
+    }
+
+    /// A report can overtake a setpoint waiting for its transform. Only a
+    /// setpoint's arrival time or the end of a clock epoch settles the pause.
+    fn release(&mut self, now_ns: i64) {
+        if !self.stop_holds(now_ns) {
+            self.stop_ns = None;
         }
-        if self.silence_lingers && !self.silent && !self.streams_at(now_ns) {
+        if !self.silent && !self.streams_at(now_ns) {
             self.silence_lingers = false;
         }
     }
 
     /// What drive_states tells the leader at `now_ns`, `goal_holds` saying
     /// whether a goal of the node holds the base.
-    pub fn state(&mut self, now_ns: i64, goal_holds: bool) -> FollowState {
-        self.release(now_ns);
+    pub fn state(&self, now_ns: i64, goal_holds: bool) -> FollowState {
         if self.gate.holds() {
             return FollowState::FleetHold;
         }
-        if self.silent || self.silence_lingers {
+        if self.silent || (self.silence_lingers && self.streams_at(now_ns)) {
             return FollowState::BaseSilence;
         }
-        if self.stop_ns.is_some() {
+        if self.stop_holds(now_ns) {
             return FollowState::RobotStop;
         }
         if goal_holds {
@@ -102,22 +105,19 @@ impl Follower {
     /// The wheels fell silent at `now_ns`: the hold lasts on after the
     /// silence when the leader streams now.
     pub fn silence_starts(&mut self, now_ns: i64) {
-        self.release(now_ns);
         if !self.silent {
             self.silence_lingers = self.streams_at(now_ns);
             self.silent = true;
         }
     }
 
-    /// The wheels report again at `now_ns`.
-    pub fn silence_ends(&mut self, now_ns: i64) {
+    /// The wheels report again.
+    pub fn silence_ends(&mut self) {
         self.silent = false;
-        self.release(now_ns);
     }
 
     /// The robot stop at `now_ns`: whether the leader streamed at it.
     pub fn stop(&mut self, now_ns: i64) -> bool {
-        self.release(now_ns);
         self.stop_ns = Some(now_ns);
         self.streams_at(now_ns)
     }
@@ -125,7 +125,8 @@ impl Follower {
     /// The node's clock went back to `now_ns`: the leader's newest setpoint
     /// and the robot stop, when they came after it, take `now_ns` as their
     /// time, so the stream and each hold last on from it.
-    pub fn clock_went_back(&mut self, now_ns: i64) {
+    pub fn clock_went_back(&mut self, last_step_ns: i64, now_ns: i64) {
+        self.release(last_step_ns);
         self.last_ns = self.last_ns.map(|last_ns| last_ns.min(now_ns));
         self.stop_ns = self.stop_ns.map(|stop_ns| stop_ns.min(now_ns));
     }

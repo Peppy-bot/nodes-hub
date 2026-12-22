@@ -43,23 +43,33 @@ pub async fn follow_base(
     source_timeout: Duration,
 ) -> peppygen::Result<()> {
     let mut states = base_states::subscribe(&runner).await?;
-    while let Some((_, state)) = states.next().await? {
-        let start = OdometryStart(ns_of(state.odometry_start_timestamp));
-        let Ok(odom_from_base) =
-            Pose::parse(state.pose.position, state.pose.orientation).map(Pose::transform)
-        else {
-            warn!("a base_states holds a pose that is no transform; it is dropped");
-            continue;
+    loop {
+        let pending = lock_ignoring_poison(&inputs.odometry).pending_ns();
+        let started = tokio::select! {
+            biased;
+            () = inputs.clock.until(pending.unwrap_or_default()), if pending.is_some() => {
+                lock_ignoring_poison(&inputs.odometry).advance(inputs.clock.now_ns())
+            }
+            next = states.next() => {
+                let Some((_, state)) = next? else { break };
+                let received_ns = inputs.clock.now_ns();
+                let start = OdometryStart(ns_of(state.odometry_start_timestamp));
+                let Ok(odom_from_base) =
+                    Pose::parse(state.pose.position, state.pose.orientation).map(Pose::transform)
+                else {
+                    warn!("a base_states holds a pose that is no transform; it is dropped");
+                    continue;
+                };
+                let measurement = Measurement {
+                    at_ns: ns_of(state.timestamp),
+                    received_ns,
+                    odom_from_base,
+                };
+                lock_ignoring_poison(&inputs.odometry).take(start, measurement).then_some(start)
+            }
         };
-        let measurement = Measurement {
-            at_ns: ns_of(state.timestamp),
-            odom_from_base,
-        };
-        let arrived = inputs.arrival_of(measurement.at_ns);
-        let started = lock_ignoring_poison(&inputs.odometry).take(start, measurement);
-        *lock_ignoring_poison(&inputs.base_arrived_ns) = Some(arrived);
         inputs.changed.notify_one();
-        if started {
+        if let Some(start) = started {
             info!("the base's odometry started: describe_base is read");
             inputs.facts.send_replace(FactsRead::Reading(start));
             tokio::spawn(read_facts(
@@ -187,11 +197,11 @@ pub async fn follow_lidar(
     let mut scans = scan_stream::subscribe(&runner).await?;
     let mut fixed: Option<String> = None;
     while let Some((_, scan)) = scans.next().await? {
-        let arrival = inputs.scan_arrives();
+        let received_ns = inputs.clock.now_ns();
+        let stamp_ns = ns_of(scan.header.timestamp);
         let frame = scan.header.frame.clone();
         let lookup = lock_ignoring_poison(&inputs.mount).begin_lookup(&frame);
-        *lock_ignoring_poison(&inputs.scan_arrived_ns) =
-            Some(inputs.arrival_of(ns_of(scan.header.timestamp)));
+        let arrival = inputs.scan_arrives(stamp_ns, received_ns);
         if lookup {
             if fixed.as_ref() != Some(&frame) {
                 if !fixed_to_the_base(&runner, &inputs, &lidar, &frame, &fault).await {
@@ -202,8 +212,9 @@ pub async fn follow_lidar(
             place_lidar(&runner, &inputs, &frame).await;
         }
         let arrived = ArrivedScan {
+            received_ns,
             arrival,
-            stamp_ns: ns_of(scan.header.timestamp),
+            stamp_ns,
             frame,
             min_angle_rad: scan.min_angle_rad,
             angle_increment_rad: scan.angle_increment_rad,

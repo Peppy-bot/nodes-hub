@@ -113,10 +113,12 @@ one velocity per wheel. Any other is dropped with a warning naming the
 robot, the part and why, once until one of that part's setpoints fits. A
 base's wheels follow the velocities of its latest setpoint, as the base's
 driver runs them in profile velocity mode, and the positions go unread.
-They follow as `joint_link`'s follower of a velocity-mode device
-follows: from each setpoint that arrives until more than 0.5 s pass with no
-setpoint, on the engine clock, and then they are held where they stand,
-the integral of each wheel's loop cleared, at rate 0. The setpoint also
+The engine accepts nonzero wheel rates only while the setpoint is at
+most 0.5 s old on the `joint_states` clock. A future stamp, a missing
+clock or a step back on either clock cancels motion. The engine always
+accepts a valid all-zero rate command. A setpoint expires after 0.5 s of
+engine time from the first step that reads it. On expiry the engine
+clears each wheel's integral and holds the wheel at rate 0. The setpoint also
 belongs to the pair it came on: once a state tick reads the base's pairs
 without that pair, the log says so, naming the pair's leader, the wheels
 are held the same way, and a pair that comes back drives nothing until its

@@ -324,6 +324,7 @@ version = "0.1.0"
 dependencies = [
  "control_core",
  "frame_tree",
+ "getrandom 0.4.3",
  "hegeltest",
  "peppygen",
  "peppylib",
@@ -446,7 +447,7 @@ dependencies = [
 [[package]]
 name = "chain_kinematics"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#96af4c1b5b29977c5fd6afb156e8f6b10484b42e"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#945f4ffda5744e0b967b5d5819868856cb0fc59a"
 dependencies = [
  "nalgebra",
  "thiserror 2.0.21",
@@ -576,7 +577,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#96af4c1b5b29977c5fd6afb156e8f6b10484b42e"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#945f4ffda5744e0b967b5d5819868856cb0fc59a"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -1111,7 +1112,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#96af4c1b5b29977c5fd6afb156e8f6b10484b42e"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#945f4ffda5744e0b967b5d5819868856cb0fc59a"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3667,11 +3668,13 @@ dependencies = [
 [[package]]
 name = "robot_description"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#96af4c1b5b29977c5fd6afb156e8f6b10484b42e"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#945f4ffda5744e0b967b5d5819868856cb0fc59a"
 dependencies = [
  "chain_kinematics",
  "frame_tree",
+ "json5 1.3.8",
  "roxmltree",
+ "serde",
  "sha2",
  "thiserror 2.0.21",
  "urdf-rs",

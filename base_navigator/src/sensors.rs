@@ -221,6 +221,7 @@ pub enum SensorState {
 /// The sensors the grid reads, one or more, by name, what the navigator knows of each, and
 /// why the newest reading of each was dropped, none once a reading of it went into the grid.
 pub struct Sensors {
+    pub hold: Mutex<Option<crate::streams::CameraHold>>,
     slots: Vec<SensorSlot>,
     count: NonZeroUsize,
     states: Mutex<Vec<SensorState>>,
@@ -237,6 +238,7 @@ impl Sensors {
             .map(|_| SensorState::Describing("not asked yet".to_string()))
             .collect();
         Ok(Self {
+            hold: Mutex::new(None),
             dropped: Mutex::new(vec![None; slots.len()]),
             slots,
             count,
@@ -316,8 +318,8 @@ impl Sensors {
                          {reading}s arrive and are dropped, {reason}"
                     ),
                     (SensorState::Ready(_), None) => format!(
-                        "a reading of the {noun} {name} within source_timeout_s \
-                         {source_timeout_s} s"
+                        "a reading of the {noun} {name} measured and received \
+                         within source_timeout_s {source_timeout_s} s"
                     ),
                 }
             })
@@ -566,8 +568,8 @@ pub(crate) mod tests {
         assert_eq!(
             sensors.waits(&[0, 1, 2], 0.5),
             "the description of the depth camera front (not asked yet); the depth camera \
-             rear: a part carries it; a reading of the lidar lidar within source_timeout_s \
-             0.5 s"
+             rear: a part carries it; a reading of the lidar lidar measured and \
+             received within source_timeout_s 0.5 s"
         );
         sensors.reading_handled(2, Some("it names another frame".to_string()));
         assert_eq!(

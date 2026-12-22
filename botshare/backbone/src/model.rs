@@ -13,6 +13,7 @@
 
 use control_core::footprint::{Footprint, FootprintError};
 use control_core::odometry::{WheelGeometry, WheelGeometryError};
+use robot_description::urdf_rs::JointType;
 use robot_description::{Model, NoDifferentialBase, NoOutline, RobotDescription};
 
 use crate::transforms::ROBOT_FRAME;
@@ -45,6 +46,8 @@ pub enum BaseError {
         "its root link is {root}: the root link of a mobile base is its robot frame, base_footprint, which odom places on transforms; name the URDF's root link base_footprint"
     )]
     RobotFrame { root: String },
+    #[error("joint {joint} can move: use a model whose only movable joints are its two wheels")]
+    MovingPart { joint: String },
     #[error(transparent)]
     Wheels(#[from] WheelGeometryError),
     #[error(transparent)]
@@ -86,6 +89,14 @@ impl BaseModel {
                 root: root.to_owned(),
             });
         }
+        let wheel_joints = [base.left.joint, base.right.joint];
+        if let Some(part) = description.robot().joints.iter().find(|joint| {
+            joint.joint_type != JointType::Fixed && !wheel_joints.contains(&joint.name)
+        }) {
+            return Err(BaseError::MovingPart {
+                joint: part.name.clone(),
+            });
+        }
         let outline = description.outline()?;
         Ok(BaseModel {
             wheels: WheelGeometry::parse(
@@ -94,7 +105,7 @@ impl BaseModel {
                 base.right.radius_m,
             )?,
             footprint: Footprint::parse(&outline.corners()).map_err(BaseError::Footprint)?,
-            wheel_joints: [base.left.joint, base.right.joint],
+            wheel_joints,
             description,
         })
     }

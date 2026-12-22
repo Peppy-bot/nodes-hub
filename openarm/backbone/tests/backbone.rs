@@ -60,11 +60,21 @@ fn robot_frame() -> String {
     description(MODEL).root_link().to_owned()
 }
 
-/// When a test's left arm follower measures its joints: a time of its own,
-/// apart from the node's clock, so a report that gives it gives the time of
-/// the measurement.
-fn left_arm_measured_at() -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+/// Record the exact measurement times a follower sends to distinguish
+/// capture from relay time.
+#[derive(Clone, Default)]
+struct Captures(Arc<Mutex<Vec<SystemTime>>>);
+
+impl Captures {
+    fn stamp(&self) -> SystemTime {
+        let at = SystemTime::now();
+        self.0.lock().unwrap().push(at);
+        at
+    }
+
+    fn includes(&self, stamp: SystemTime) -> bool {
+        self.0.lock().unwrap().contains(&stamp)
+    }
 }
 
 /// A check_positions request of `positions` in `frame`, or in the robot frame
@@ -1501,9 +1511,11 @@ async fn a_pose_move_that_cannot_settle_fails_and_a_cancelled_one_reports_the_me
         Arc::new(AtomicBool::new(true)),
     );
     let ready = launched_posture("left_arm", states::READY);
+    let arm_captures = Captures::default();
+    let arm_clock = arm_captures.clone();
     pump_states!(mocks.pairings.left_arm.joint_states, || {
         peppygen::paired_topics::left_arm::joint_states::Message {
-            timestamp: left_arm_measured_at(),
+            timestamp: arm_clock.stamp(),
             positions: ready.to_vec(),
             velocities: vec![0.0; 7],
             efforts: Vec::new(),
@@ -1577,9 +1589,8 @@ async fn a_pose_move_that_cannot_settle_fails_and_a_cancelled_one_reports_the_me
     };
     assert_eq!(reason, "cancelled by its caller");
     assert_eq!(data.final_pose.frame, robot_frame());
-    assert_eq!(
-        data.final_pose.timestamp,
-        left_arm_measured_at(),
+    assert!(
+        arm_captures.includes(data.final_pose.timestamp),
         "the final pose holds at the time of the joints it comes from"
     );
     assert_all_close(
@@ -1617,9 +1628,11 @@ async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
     );
     let mut pose_states = mocks.pairings.leader_left_arm_pose.pose_states;
     let ready = launched_posture("left_arm", states::READY);
+    let arm_captures = Captures::default();
+    let arm_clock = arm_captures.clone();
     pump_states!(mocks.pairings.left_arm.joint_states, || {
         peppygen::paired_topics::left_arm::joint_states::Message {
-            timestamp: left_arm_measured_at(),
+            timestamp: arm_clock.stamp(),
             positions: ready.to_vec(),
             velocities: vec![0.0; 7],
             efforts: Vec::new(),
@@ -1638,9 +1651,8 @@ async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
         robot_frame(),
         "pose_states names the robot frame"
     );
-    assert_eq!(
-        state.timestamp,
-        left_arm_measured_at(),
+    assert!(
+        arm_captures.includes(state.timestamp),
         "pose_states holds at the time of the joints it comes from"
     );
     assert_all_close("pose_states position", &state.position, &position, 1e-9);
@@ -1664,17 +1676,21 @@ async fn relayed_states_carry_the_time_of_their_measurement() -> peppygen::Resul
     );
     let mut joint_states = mocks.pairings.leader_left_arm.joint_states;
     let mut gripper_states = mocks.pairings.leader_left_gripper.gripper_states;
+    let arm_captures = Captures::default();
+    let arm_clock = arm_captures.clone();
     pump_states!(mocks.pairings.left_arm.joint_states, || {
         peppygen::paired_topics::left_arm::joint_states::Message {
-            timestamp: left_arm_measured_at(),
+            timestamp: arm_clock.stamp(),
             positions: left_home().to_vec(),
             velocities: vec![0.0; 7],
             efforts: Vec::new(),
         }
     });
+    let gripper_captures = Captures::default();
+    let gripper_clock = gripper_captures.clone();
     pump_states!(mocks.pairings.left_gripper.gripper_states, || {
         peppygen::paired_topics::left_gripper::gripper_states::Message {
-            timestamp: left_arm_measured_at(),
+            timestamp: gripper_clock.stamp(),
             opening: 0.5,
             effort: 0.0,
             max_effort: 1.0,
@@ -1698,8 +1714,8 @@ async fn relayed_states_carry_the_time_of_their_measurement() -> peppygen::Resul
     let (Some(arm), Some(gripper)) = relayed else {
         panic!("a relay subscription closed");
     };
-    assert_eq!(arm.timestamp, left_arm_measured_at());
-    assert_eq!(gripper.timestamp, left_arm_measured_at());
+    assert!(arm_captures.includes(arm.timestamp));
+    assert!(gripper_captures.includes(gripper.timestamp));
     harness.shutdown().await
 }
 
@@ -1708,46 +1724,30 @@ async fn relayed_states_carry_the_time_of_their_measurement() -> peppygen::Resul
 /// state with its latest joint update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_snapshot_holds_at_the_newest_joint_state_time_of_its_arms() -> peppygen::Result<()> {
-    let left_at = left_arm_measured_at();
-    let right_at = left_at + Duration::from_secs(5);
-    let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    pump_is_ready(
-        mocks.deps.robot_init.is_ready,
-        Arc::new(AtomicBool::new(true)),
-    );
-    let left_ready = launched_posture("left_arm", states::READY);
-    pump_states!(mocks.pairings.left_arm.joint_states, || {
-        peppygen::paired_topics::left_arm::joint_states::Message {
-            timestamp: left_at,
-            positions: left_ready.to_vec(),
-            velocities: vec![0.0; 7],
-            efforts: Vec::new(),
+    let mut rig = SimRig::boot(simulated_params(), 0.5).await?;
+    let right_at = rig.now;
+    rig.left.deliver(right_at - STEP).await;
+    rig.right.deliver(right_at).await;
+    rig.left_gripper.deliver(right_at).await;
+    rig.right_gripper.deliver(right_at).await;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    let snapshot = loop {
+        rig.tick(STEP, Deliveries::Nobodys).await?;
+        if let Ok(snapshot) =
+            tokio::time::timeout(BRING_UP_POLL, next_snapshot(&mut rig.harness)).await
+        {
+            break snapshot?;
         }
-    });
-    let right_rest = right_home();
-    pump_states!(mocks.pairings.right_arm.joint_states, || {
-        peppygen::paired_topics::right_arm::joint_states::Message {
-            timestamp: right_at,
-            positions: right_rest.to_vec(),
-            velocities: vec![0.0; 7],
-            efforts: Vec::new(),
-        }
-    });
-    pump_gripper_half_open!(
-        mocks.pairings.left_gripper.gripper_states,
-        peppygen::paired_topics::left_gripper::gripper_states
-    );
-    pump_gripper_half_open!(
-        mocks.pairings.right_gripper.gripper_states,
-        peppygen::paired_topics::right_gripper::gripper_states
-    );
-
-    let snapshot = next_snapshot(&mut harness).await?;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no limb_states snapshot before the deadline"
+        );
+    };
     assert_eq!(
         snapshot.timestamp, right_at,
         "the snapshot holds at the right arm's joint time, the newer of the two"
     );
-    harness.shutdown().await
+    rig.harness.shutdown().await
 }
 
 /// Exposed gripper action end-to-end: `move_gripper` with the left gripper
@@ -6550,6 +6550,48 @@ async fn follower_states_one_tick_apart_stay_fresh_and_a_move_runs() -> peppygen
     rig.harness.shutdown().await
 }
 
+/// A steady stream of invalid measurements cannot keep a follower live.
+/// Both paired links report on the same simulation clock as the backbone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_replayed_and_future_limb_measurements_do_not_extend_the_window()
+-> peppygen::Result<()> {
+    let parameters = simulated_params();
+    let timeout = Duration::from_secs_f64(parameters.follower_stale_timeout_s);
+    let mut rig = SimRig::start(parameters, 0.5).await?;
+    for _ in 0..5 {
+        rig.step(STEP).await?;
+    }
+    let start = rig.now;
+    let last = start - STEP;
+    for i in 0..32 {
+        let stamp = match i % 4 {
+            0 => rig.now - timeout - STEP,
+            1 => last,
+            2 => last - STEP,
+            _ => rig.now + 5 * timeout,
+        };
+        rig.lead_gripper(0.0).await?;
+        rig.left.deliver(stamp).await;
+        rig.left_gripper.deliver(stamp).await;
+        rig.right.deliver(rig.now).await;
+        rig.right_gripper.deliver(rig.now).await;
+        rig.tick_at(rig.now + STEP).await?;
+        rig.right.setpoint_at(rig.now).await;
+    }
+    let expired = start + timeout;
+    let arm = rig.left.setpoints_so_far();
+    let gripper = rig.left_gripper.setpoints_so_far();
+    assert!(arm.iter().all(|(at, _)| *at <= expired), "{arm:?}");
+    assert!(gripper.iter().all(|(at, _)| *at <= expired), "{gripper:?}");
+    let sent = send_left_arm_move(&rig.harness, left_elbow_bent(), 0.5).await?;
+    assert_eq!(
+        sent.refusal.map(|failure| failure.kind),
+        Some(move_arm_joints::FailureKind::ResourceUnavailable)
+    );
+    rig.first_setpoints().await?;
+    rig.harness.shutdown().await
+}
+
 /// A follower that reports less often than the stale timeout of simulated
 /// time goes stale between its states: the node streams nothing to its arm
 /// and refuses a move on it with `resource_unavailable`.
@@ -7414,24 +7456,13 @@ async fn an_arm_silent_since_its_first_state_is_stale_as_the_loop_starts() -> pe
 /// `resource_unavailable`; its first steps come with the clock's ticks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_moves_before_the_first_tick() -> peppygen::Result<()> {
-    let (harness, mocks, _fault) = helpers::start(Config {
-        clock: HarnessClock::Consumer,
-        ..vacant(simulated_params())
-    })
-    .await?;
-    answer_robot_identity(&mocks, MODEL).await?;
-    pump_is_ready(
-        mocks.deps.robot_init.is_ready,
-        Arc::new(AtomicBool::new(true)),
-    );
-    let mut followed = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
-    )
-    .followed;
-    pump_right_arm_and_grippers!(mocks);
+    let mut rig = SimRig::boot(simulated_params(), 0.5).await?;
+    rig.left.deliver(rig.now).await;
+    rig.right.deliver(rig.now).await;
+    rig.left_gripper.deliver(rig.now).await;
+    rig.right_gripper.deliver(rig.now).await;
     let refusal = move_arm_joints::send_goal(
-        &harness,
+        &rig.harness,
         &move_arm_joints::GoalRequestData {
             arm_name: "left_arm".to_string(),
             joint_positions: left_elbow_bent(),
@@ -7451,28 +7482,13 @@ async fn nothing_moves_before_the_first_tick() -> peppygen::Result<()> {
         move_arm_joints::FailureKind::ResourceUnavailable
     );
     assert!(
-        tokio::time::timeout(READ_WINDOW, followed.changed())
+        tokio::time::timeout(READ_WINDOW, rig.left.setpoints.recv())
             .await
             .is_err(),
         "the node streamed before the clock's first tick"
     );
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    let mut at = SIMULATION_START_NS;
-    loop {
-        harness.clock.tick(at).await?;
-        at += u64::try_from(STEP.as_nanos()).expect("a step within u64 nanoseconds");
-        if tokio::time::timeout(BRING_UP_POLL, followed.changed())
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the node never streamed as the clock ticked"
-        );
-    }
-    harness.shutdown().await
+    rig.first_setpoints().await?;
+    rig.harness.shutdown().await
 }
 
 /// A goal's `action_time` counts the wall-clock time of the action, whatever

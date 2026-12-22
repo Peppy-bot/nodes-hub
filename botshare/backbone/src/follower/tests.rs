@@ -10,7 +10,7 @@ fn ms(ms: i64) -> i64 {
 /// A follower whose wheels report from `ms(0)` on, under `gate`.
 fn reporting_under(gate: HaltGate) -> Follower {
     let mut follower = Follower::new(gate);
-    follower.silence_ends(ms(0));
+    follower.silence_ends();
     follower
 }
 
@@ -81,7 +81,7 @@ fn a_silence_that_starts_while_the_leader_streams_holds_on_until_the_stream_ends
     follower.setpoint(ms(0), false);
     follower.silence_starts(ms(200));
     assert!(!follower.setpoint(ms(400), false));
-    follower.silence_ends(ms(500));
+    follower.silence_ends();
     assert!(
         !follower.setpoint(ms(800), false),
         "the stream that was live at the silence goes on"
@@ -95,7 +95,7 @@ fn a_silence_that_starts_with_no_stream_holds_the_base_only_while_it_lasts() {
     let mut follower = reporting();
     follower.silence_starts(ms(200));
     assert!(!follower.setpoint(ms(300), false));
-    follower.silence_ends(ms(400));
+    follower.silence_ends();
     assert!(follower.setpoint(ms(450), false));
 }
 
@@ -123,7 +123,7 @@ fn a_clock_that_went_back_keeps_the_stream_and_the_robot_stop_from_its_time() {
     let mut follower = reporting();
     follower.setpoint(ms(1_000), false);
     follower.stop(ms(1_000));
-    follower.clock_went_back(ms(100));
+    follower.clock_went_back(ms(1_000), ms(100));
     assert!(
         follower.streams_at(ms(600)),
         "the stream lasts 0.5 s from 100 ms"
@@ -163,4 +163,37 @@ fn the_fleet_hold_drops_setpoints_while_it_holds_and_ends_with_no_pause() {
         follower.setpoint(ms(200), false),
         "the first setpoint after the hold"
     );
+}
+
+#[test]
+fn a_report_cannot_release_a_setpoint_that_arrived_on_the_pause_boundary() {
+    let mut stopped = reporting();
+    stopped.stop(ms(0));
+    let mut silent = reporting();
+    silent.setpoint(ms(0), false);
+    silent.silence_starts(ms(50));
+    silent.silence_ends();
+
+    for (follower, hold) in [
+        (stopped, FollowState::RobotStop),
+        (silent, FollowState::BaseSilence),
+    ] {
+        assert_eq!(follower.state(ms(550), false), FollowState::Following);
+        assert!(follower.clone().setpoint(ms(500) + 1, false), "{hold:?}");
+        for arrival in [ms(500) - 1, ms(500)] {
+            let mut pending = follower.clone();
+            assert!(!pending.setpoint(arrival, false), "{hold:?}");
+            assert_eq!(pending.state(arrival + ms(500), false), hold);
+            assert!(pending.setpoint(arrival + ms(500) + 1, false));
+        }
+    }
+}
+
+#[test]
+fn a_clock_rewind_keeps_an_expired_stop_clear() {
+    let mut follower = reporting();
+    follower.stop(ms(0));
+    assert_eq!(follower.state(ms(550), false), FollowState::Following);
+    follower.clock_went_back(ms(550), ms(100));
+    assert!(follower.setpoint(ms(100), false));
 }

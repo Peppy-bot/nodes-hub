@@ -1,9 +1,9 @@
 //! The readings into the grid: each depth camera's frames and each 2-D lidar's scans. One
 //! subscription a slot receives the readings of every sensor of that slot, each stamped with
-//! its arrival on the node's clock and handed to its sensor's intake as that sensor's newest
-//! reading. An intake takes its newest reading once it is free and places it by the robot's
-//! tree, as sensor_mounts asks a consumer to place a measurement, each lookup waiting up to
-//! the lookup timeout for the tree:
+//! its arrival on the node's clock and the current odometry start. The grid checks that
+//! start at insertion, so a restart while the reading waits for placement invalidates it.
+//! Each intake places its newest reading by the robot's tree, as sensor_mounts asks a
+//! consumer to place a measurement, waiting up to the lookup timeout for each lookup.
 //!
 //! - a depth frame, held to the camera's alignment and frame: the camera by a lookup of the
 //!   frame the header names in the robot frame, and the robot frame by a lookup of it in odom,
@@ -16,9 +16,9 @@
 //!
 //! The intake then inserts the reading into the grid, centered on the base where it stood at
 //! the reading's time, a scan's first ray, while a goal runs or the release burst after it
-//! streams; the grid notes the reading's arrival for the stop. A reading the tree cannot place
-//! goes into none and is logged with the lookup's failure kind, unknown_frame among them, and
-//! its sensor records why. The intake reports each reading it inserted or dropped to a test
+//! streams; the stop ages the reading from the earlier of its header timestamp and arrival.
+//! The intake logs a failed placement with the lookup's failure kind and records the
+//! cause for that sensor. The intake reports each reading it inserted or dropped to a test
 //! rig's lockstep.
 
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use camera_core::laser_scan::{LaserScan, Sweep};
 use control_core::latched_log::LatchedLog;
@@ -38,7 +38,7 @@ use control_core::robot_tree::RobotTree;
 use control_core::sync::lock_ignoring_poison;
 use control_core::time::nanoseconds;
 use frame_tree::{FrameName, LookupTime, Stamp, Transform};
-use occupancy_map::depth_points;
+use navigation_core::obstacles::DepthImage;
 use peppygen::consumed_topics::cameras::depth_stream;
 use peppygen::consumed_topics::lidars::scan_stream;
 use peppygen::{NodeRunner, ProducerRef};
@@ -48,15 +48,23 @@ use tracing::error;
 use crate::cameras::Camera;
 use crate::clock;
 use crate::follow::{robot_frame, robot_in_odom, unplaced};
-use crate::grid::{GridSlot, LiveGrid};
+use crate::grid::GridSlot;
 use crate::lockstep::{Report, Reporter};
 use crate::sensors::Sensors;
 
-/// One reading and its arrival (ns) on the node's clock.
+/// One reading with its arrival (ns) and the odometry start known then.
 #[derive(Clone)]
 pub struct Arrived<M> {
     pub arrived_ns: i64,
+    pub odometry_start: Option<SystemTime>,
     pub reading: Arc<M>,
+}
+
+impl<M> Arrived<M> {
+    fn start(&self) -> Result<SystemTime, String> {
+        self.odometry_start
+            .ok_or_else(|| "the reading arrived before the first drive_states".to_string())
+    }
 }
 
 /// Where the newest reading of each sensor of one slot goes, by the sensor's source.
@@ -70,6 +78,7 @@ async fn hand_out<M, E: Display>(
     cancelled: impl Future<Output = ()>,
     clock: NodeClock,
     sensors: Arc<Sensors>,
+    starts: watch::Receiver<Option<SystemTime>>,
     newest: Newest<M>,
     next: impl AsyncFnMut() -> Result<Option<(ProducerRef, M)>, E>,
 ) {
@@ -83,6 +92,7 @@ async fn hand_out<M, E: Display>(
                 .and_then(|source| newest.get(&source));
             if let Some(sender) = sender {
                 sender.send_replace(Some(Arrived {
+                    odometry_start: *starts.borrow(),
                     arrived_ns: clock::now_ns(&clock),
                     reading: Arc::new(reading),
                 }));
@@ -99,6 +109,7 @@ pub async fn run_depth_listener(
     runner: Arc<NodeRunner>,
     clock: NodeClock,
     sensors: Arc<Sensors>,
+    starts: watch::Receiver<Option<SystemTime>>,
     newest: Newest<depth_stream::Message>,
 ) {
     let mut subscription = match depth_stream::subscribe(&runner).await {
@@ -110,6 +121,7 @@ pub async fn run_depth_listener(
         runner.cancellation_token().cancelled(),
         clock,
         sensors,
+        starts,
         newest,
         async move || subscription.next().await,
     )
@@ -122,6 +134,7 @@ pub async fn run_scan_listener(
     runner: Arc<NodeRunner>,
     clock: NodeClock,
     sensors: Arc<Sensors>,
+    starts: watch::Receiver<Option<SystemTime>>,
     newest: Newest<scan_stream::Message>,
 ) {
     let mut subscription = match scan_stream::subscribe(&runner).await {
@@ -133,6 +146,7 @@ pub async fn run_scan_listener(
         runner.cancellation_token().cancelled(),
         clock,
         sensors,
+        starts,
         newest,
         async move || subscription.next().await,
     )
@@ -176,8 +190,13 @@ pub struct Intake {
 impl Intake {
     /// The robot frame in odom at `stamp`, on the floor plane; `when` names the time in a
     /// refusal.
-    async fn base_at(&self, stamp: Stamp, when: &str) -> Result<PlanarPose, String> {
-        robot_in_odom(&self.tree, stamp, self.lookup_timeout, when).await
+    async fn base_at(
+        &self,
+        stamp: Stamp,
+        start: SystemTime,
+        when: &str,
+    ) -> Result<PlanarPose, String> {
+        robot_in_odom(&self.tree, stamp, start, self.lookup_timeout, when).await
     }
 
     /// `frame` in the robot frame at `stamp`; `what` names the lookup in a refusal.
@@ -200,21 +219,6 @@ impl Intake {
         Ok(found.placement.transform())
     }
 
-    /// Insert into the grid, by `insert`, a reading taken with the base at `base` in odom,
-    /// the grid centered on the base there while it rolls.
-    fn insert_reading(
-        &self,
-        base: PlanarPose,
-        insert: impl FnOnce(&mut LiveGrid) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let mut slot = lock_ignoring_poison(&self.grid);
-        let grid = slot
-            .grid_for_reading(base)
-            .map_err(|e| format!("the grid centered on the base: {e}"))?
-            .ok_or("the grid waits for describe_base's footprint")?;
-        insert(grid)
-    }
-
     /// Insert `arrived`, a frame of `camera`, into the grid, or why it is
     /// dropped.
     async fn take_depth_frame(
@@ -230,7 +234,8 @@ impl Intake {
             .map_err(|e| e.to_string())?;
         let stamp = Stamp::from_time(header.timestamp)
             .map_err(|e| format!("the frame's timestamp: {e}"))?;
-        let base = self.base_at(stamp, "the frame's timestamp").await?;
+        let start = arrived.start()?;
+        let base = self.base_at(stamp, start, "the frame's timestamp").await?;
         let color_in_robot = self
             .in_robot_frame(
                 &camera.depth.frame,
@@ -240,24 +245,39 @@ impl Intake {
             .await?;
         let sensor_on_base = camera.depth.depth_in_robot(&color_in_robot);
         tokio::task::block_in_place(|| {
-            let points = depth_points(
+            let image = DepthImage::read(
                 &frame.data,
                 &camera.rays,
                 camera.depth_unit.get(),
                 camera.depth.depth_model,
+                camera.min_depth_m,
             )
             .map_err(|e| e.to_string())?;
-            self.insert_reading(base, |grid| {
-                grid.insert_depth_frame(
+            lock_ignoring_poison(&self.grid).insert_reading(
+                self.source,
+                start,
+                stamp,
+                stamp,
+                base,
+                |grid| {
+                    grid.insert_depth_frame(
+                        self.source,
+                        &image,
+                        base,
+                        sensor_on_base,
+                        camera.range,
+                        clock::freshness_start_ns(arrived.arrived_ns, stamp),
+                    )
+                    .map_err(|e| e.to_string())
+                },
+            )?;
+            if let Some(hold) = lock_ignoring_poison(&self.sensors.hold).as_mut() {
+                hold.observed(
                     self.source,
-                    &points,
-                    base,
-                    sensor_on_base,
-                    camera.range,
-                    arrived.arrived_ns,
-                )
-                .map_err(|e| e.to_string())
-            })
+                    clock::freshness_start_ns(arrived.arrived_ns, stamp),
+                );
+            }
+            Ok(())
         })
     }
 
@@ -297,9 +317,12 @@ impl Intake {
                 scan.sweep_s()
             )
         })?;
+        let start = arrived.start()?;
         let base = Sweep {
-            first_ray: self.base_at(first_ray, "the scan's first ray").await?,
-            last_ray: self.base_at(last_ray, "the scan's last ray").await?,
+            first_ray: self
+                .base_at(first_ray, start, "the scan's first ray")
+                .await?,
+            last_ray: self.base_at(last_ray, start, "the scan's last ray").await?,
         };
         let lidar_on_base = self
             .in_robot_frame(
@@ -311,17 +334,24 @@ impl Intake {
         let range = PositiveFinite::parse(f64::from(scan.max_range_m()))
             .expect("a scan's max_range_m lies above its min_range_m, 0 or above, and below 10000");
         tokio::task::block_in_place(|| {
-            self.insert_reading(base.first_ray, |grid| {
-                grid.insert_laser_scan(
-                    self.source,
-                    &scan,
-                    base,
-                    lidar_on_base,
-                    range,
-                    arrived.arrived_ns,
-                )
-                .map_err(|e| e.to_string())
-            })
+            lock_ignoring_poison(&self.grid).insert_reading(
+                self.source,
+                start,
+                first_ray,
+                last_ray,
+                base.first_ray,
+                |grid| {
+                    grid.insert_laser_scan(
+                        self.source,
+                        &scan,
+                        base,
+                        lidar_on_base,
+                        range,
+                        clock::freshness_start_ns(arrived.arrived_ns, first_ray),
+                    )
+                    .map_err(|e| e.to_string())
+                },
+            )
         })
     }
 
@@ -412,7 +442,6 @@ mod tests {
     use super::*;
 
     use std::collections::BTreeSet;
-    use std::time::SystemTime;
 
     use camera_core::depth_camera::{DepthExtrinsics, DepthIntrinsics, read_depth_camera};
     use camera_core::pinhole::PixelRays;
@@ -459,6 +488,7 @@ mod tests {
         )
         .expect("a depth camera");
         Camera {
+            min_depth_m: control_core::non_negative_finite::NonNegativeFinite::parse(0.).unwrap(),
             rays: PixelRays::of(&depth.lens),
             depth,
             depth_unit: DepthUnit::parse(0.001).expect("a positive depth unit"),
@@ -484,6 +514,11 @@ mod tests {
             },
         )
         .expect("the sensor's mount");
+        add_odometry(&tree, at(1.0), odometry);
+        Arc::new(tree)
+    }
+
+    fn add_odometry(tree: &RobotTree, start_timestamp: SystemTime, odometry: &[(f64, f64)]) {
         for &(stamp_s, yaw) in odometry {
             tree.take_moving(
                 &publisher("backbone"),
@@ -495,12 +530,11 @@ mod tests {
                         [0.0; 3],
                         quaternion_of_yaw(yaw),
                     )],
-                    start_timestamp: at(1.0),
+                    start_timestamp,
                 },
             )
             .expect("the odometry");
         }
-        Arc::new(tree)
     }
 
     /// The intake of `slot`, the one sensor, described as `described`, on the grid of the
@@ -509,6 +543,7 @@ mod tests {
         let sensors = sensors_of(vec![slot]);
         sensors.set(0, SensorState::Ready(described));
         let mut grid_slot = GridSlot::default();
+        grid_slot.start_odometry(at(1.0), at(10.0));
         grid_slot.set(grid());
         Intake {
             source: 0,
@@ -529,19 +564,22 @@ mod tests {
             .expect("an occupancy")
     }
 
-    /// The intake of a camera 0.3 m above the robot frame's origin, looking along +x, the
-    /// robot frame at odom's origin from 10 s to 11 s.
-    fn intake() -> Intake {
-        let mount = TransformRecord::new(
+    fn camera_mount() -> TransformRecord {
+        TransformRecord::new(
             ROBOT_FRAME,
             CAMERA_FRAME,
             [0.0, 0.0, 0.3],
             [-0.5, 0.5, -0.5, 0.5],
-        );
+        )
+    }
+
+    /// The intake of a camera 0.3 m above the robot frame's origin, looking along +x, the
+    /// robot frame at odom's origin from 10 s to 11 s.
+    fn intake() -> Intake {
         intake_of(
             camera_slot("front"),
             Described::DepthCamera(Arc::new(camera())),
-            tree(mount, &[(10.0, 0.0), (11.0, 0.0)]),
+            tree(camera_mount(), &[(10.0, 0.0), (11.0, 0.0)]),
         )
     }
 
@@ -549,6 +587,7 @@ mod tests {
     /// 1.02 m deep.
     fn frame(frame: &str, stamp_s: f64) -> Arrived<depth_stream::Message> {
         Arrived {
+            odometry_start: Some(at(1.0)),
             arrived_ns: 0,
             reading: Arc::new(depth_stream::Message {
                 header: depth_stream::MessageHeader {
@@ -563,6 +602,190 @@ mod tests {
                 data: 1020_u16.to_le_bytes().repeat(16),
             }),
         }
+    }
+
+    fn restart(intake: &Intake, first_state_s: f64) {
+        add_odometry(&intake.tree, at(2.0), &[(10.0, 0.0), (11.0, 0.5)]);
+        let mut slot = lock_ignoring_poison(&intake.grid);
+        slot.start_odometry(at(2.0), at(first_state_s));
+        slot.set(grid());
+    }
+
+    fn without_mount(mut intake: Intake) -> Intake {
+        let (clock, _) = NodeClock::simulation();
+        intake.tree = Arc::new(RobotTree::new(Duration::from_secs(10), clock).unwrap());
+        add_odometry(&intake.tree, at(1.0), &[(10.0, 0.0), (11.0, 0.0)]);
+        intake.lookup_timeout = Duration::from_secs(1);
+        intake
+    }
+
+    async fn restart_during_mount_lookup(
+        intake: &Intake,
+        reading: impl Future<Output = Result<(), String>>,
+        mount: TransformRecord,
+    ) {
+        tokio::pin!(reading);
+        // Odometry is available. Only the sensor mount is missing.
+        tokio::select! {
+            biased;
+            result = &mut reading => panic!("expected the mount lookup to wait, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        // Both odometry starts cover this measurement time.
+        restart(intake, 10.0);
+        intake
+            .tree
+            .take_static(
+                &publisher("initializer"),
+                &StaticMessage {
+                    transforms: vec![mount],
+                },
+            )
+            .unwrap();
+        let result = reading.await;
+        let mut slot = lock_ignoring_poison(&intake.grid);
+        assert_eq!(
+            slot.silent_sensors(0, 1),
+            [0],
+            "old placement accepted: {result:?}"
+        );
+        assert!(!slot.grid_mut().unwrap().read_since_refresh());
+        assert!(result.is_err_and(|why| why.contains("odometry")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_depth_frame_placed_before_odometry_restarts_cannot_fill_the_new_grid() {
+        let intake = without_mount(intake());
+        let camera = camera();
+        let mut frame = frame(CAMERA_FRAME, 10.5);
+        restart_during_mount_lookup(
+            &intake,
+            intake.take_depth_frame(&camera, &frame),
+            camera_mount(),
+        )
+        .await;
+        frame.odometry_start = Some(at(2.0));
+        intake.take_depth_frame(&camera, &frame).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_placed_before_odometry_restarts_cannot_fill_the_new_grid() {
+        let intake = without_mount(lidar_intake());
+        let lidar = FrameName::parse(LIDAR_FRAME).unwrap();
+        let mut scan = wall_scan(true, LIDAR_FRAME);
+        restart_during_mount_lookup(&intake, intake.take_scan(&lidar, &scan), lidar_mount()).await;
+        scan.odometry_start = Some(at(2.0));
+        intake.take_scan(&lidar, &scan).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_state_bounds_depth_and_both_ends_of_the_sweep_when_odometry_restarts() {
+        let intake = intake();
+        restart(&intake, 10.5);
+        let camera = camera();
+        let early = Arrived {
+            odometry_start: None,
+            ..frame(CAMERA_FRAME, 10.5)
+        };
+        assert!(intake.take_depth_frame(&camera, &early).await.is_err());
+        let new_frame = |time| Arrived {
+            odometry_start: Some(at(2.0)),
+            ..frame(CAMERA_FRAME, time)
+        };
+        assert!(
+            intake
+                .take_depth_frame(&camera, &new_frame(10.4))
+                .await
+                .is_err_and(|why| why.contains("begins before"))
+        );
+        intake
+            .take_depth_frame(&camera, &new_frame(10.5))
+            .await
+            .unwrap();
+        let lidar = FrameName::parse(LIDAR_FRAME).unwrap();
+        for counterclockwise in [true, false] {
+            let mut scan = wall_scan(counterclockwise, LIDAR_FRAME);
+            scan.odometry_start = Some(at(2.0));
+            let intake = lidar_intake();
+            restart(&intake, SWEEP_STARTS_S + sweep_s() / 2.0);
+            assert!(
+                intake
+                    .take_scan(&lidar, &scan)
+                    .await
+                    .is_err_and(|why| why.contains("begins before"))
+            );
+            let intake = lidar_intake();
+            restart(&intake, SWEEP_STARTS_S);
+            intake.take_scan(&lidar, &scan).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_reading_needs_the_current_odometry_transform_at_an_overlapping_stamp() {
+        let intake = intake();
+        let yaw = std::f64::consts::FRAC_PI_2;
+        add_odometry(&intake.tree, at(1.0), &[(10.0, yaw), (11.0, yaw)]);
+        let camera = camera();
+        let start = at(2.0);
+        let frame = Arrived {
+            odometry_start: Some(start),
+            ..frame(CAMERA_FRAME, 10.5)
+        };
+        {
+            let mut slot = lock_ignoring_poison(&intake.grid);
+            slot.start_odometry(start, at(10.5));
+            slot.set(grid());
+        }
+        let stale = intake.take_depth_frame(&camera, &frame).await;
+        assert!(stale.is_err_and(|why| why.contains("odometry start")));
+        assert_eq!(lock_ignoring_poison(&intake.grid).silent_sensors(0, 1), [0]);
+        add_odometry(&intake.tree, start, &[(10.5, 0.0)]);
+        intake.take_depth_frame(&camera, &frame).await.unwrap();
+        let floor = occupancy(&intake);
+        let geometry = floor.geometry();
+        let walls: Vec<_> = geometry
+            .cells()
+            .filter(|&cell| floor.cost(cell) == LETHAL)
+            .map(|cell| geometry.center_of(cell))
+            .collect();
+        assert_eq!(walls.len(), 4);
+        assert!(walls.iter().all(|wall| wall[0] > 1.0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_cannot_mix_odometry_starts_between_its_first_and_last_rays() {
+        let mut intake = lidar_intake();
+        let (clock, ticks) = NodeClock::simulation();
+        intake.tree = Arc::new(RobotTree::new(Duration::from_secs(10), clock).unwrap());
+        intake.lookup_timeout = Duration::from_secs(1);
+        intake
+            .tree
+            .take_static(
+                &publisher("initializer"),
+                &StaticMessage {
+                    transforms: vec![lidar_mount()],
+                },
+            )
+            .unwrap();
+        add_odometry(&intake.tree, at(1.0), &[(SWEEP_STARTS_S, 0.0)]);
+
+        let scan = wall_scan(true, LIDAR_FRAME);
+        let lidar = FrameName::parse(LIDAR_FRAME).unwrap();
+        let reading = intake.take_scan(&lidar, &scan);
+        tokio::pin!(reading);
+        tokio::select! {
+            biased;
+            result = &mut reading => panic!("expected the last ray to wait, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        add_odometry(
+            &intake.tree,
+            at(2.0),
+            &[(SWEEP_STARTS_S + sweep_s(), SWEEP_TURN_RAD)],
+        );
+        ticks.tick(1_000_000_000);
+        assert!(reading.await.is_err_and(|why| why.contains("last ray")));
+        assert_eq!(lock_ignoring_poison(&intake.grid).silent_sensors(0, 1), [0]);
     }
 
     // A frame placed by the tree at its timestamp marks the wall it sees 1 m
@@ -633,7 +856,7 @@ mod tests {
             .await;
         assert_eq!(
             intake.sensors.waits(&[0], 0.5),
-            "a reading of the depth camera front within source_timeout_s 0.5 s"
+            "a reading of the depth camera front measured and received within source_timeout_s 0.5 s"
         );
     }
 
@@ -663,16 +886,19 @@ mod tests {
         f64::from(RAY_TIME_S) * (RAYS - 1) as f64
     }
 
-    /// The intake of a lidar 0.222 m above the robot frame's origin, as the botshare
-    /// base's lidar_frame stands, heading along it, while the base turns
-    /// [`SWEEP_TURN_RAD`] in place over one sweep.
-    fn lidar_intake() -> Intake {
-        let mount = TransformRecord::new(
+    fn lidar_mount() -> TransformRecord {
+        TransformRecord::new(
             ROBOT_FRAME,
             LIDAR_FRAME,
             [0.0, 0.0, 0.222],
             [0.0, 0.0, 0.0, 1.0],
-        );
+        )
+    }
+
+    /// The intake of a lidar 0.222 m above the robot frame's origin, as the botshare
+    /// base's lidar_frame stands, heading along it, while the base turns
+    /// [`SWEEP_TURN_RAD`] in place over one sweep.
+    fn lidar_intake() -> Intake {
         let odometry = [
             (SWEEP_STARTS_S, 0.0),
             (SWEEP_STARTS_S + sweep_s(), SWEEP_TURN_RAD),
@@ -680,7 +906,7 @@ mod tests {
         intake_of(
             lidar_slot("lidar"),
             Described::Lidar(FrameName::parse(LIDAR_FRAME).expect("a frame")),
-            tree(mount, &odometry),
+            tree(lidar_mount(), &odometry),
         )
     }
 
@@ -708,6 +934,7 @@ mod tests {
             .map(|index| (WALL_X / pointing(index, counterclockwise).cos()) as f32)
             .collect();
         Arrived {
+            odometry_start: Some(at(1.0)),
             arrived_ns: 0,
             reading: Arc::new(scan_stream::Message {
                 header: scan_stream::MessageHeader {
@@ -723,6 +950,28 @@ mod tests {
                 ranges,
                 intensities: Vec::new(),
             }),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_expires_from_the_earlier_of_ray_zero_and_arrival() {
+        let lidar = FrameName::parse(LIDAR_FRAME).unwrap();
+        let timeout_ns = crate::config::tests::config().stop.source_timeout_ns();
+        for counterclockwise in [true, false] {
+            let mut scan = wall_scan(counterclockwise, LIDAR_FRAME);
+            let stamp = Stamp::from_time(scan.reading.header.timestamp).unwrap();
+            let measured_ns = i64::try_from(stamp.as_nanos()).unwrap();
+            for offset_ns in [-1, 0, 1] {
+                let intake = lidar_intake();
+                scan.arrived_ns = measured_ns + offset_ns;
+                intake.take_scan(&lidar, &scan).await.unwrap();
+                let repeat = intake.take_scan(&lidar, &scan).await.unwrap_err();
+                assert!(repeat.contains("repeats or predates"), "{repeat}");
+                let last_live = measured_ns.min(scan.arrived_ns) + timeout_ns;
+                let grid = lock_ignoring_poison(&intake.grid);
+                assert!(grid.silent_sensors(last_live, 1).is_empty());
+                assert_eq!(grid.silent_sensors(last_live + 1, 1), [0]);
+            }
         }
     }
 
@@ -779,7 +1028,7 @@ mod tests {
             .await;
         assert_eq!(
             intake.sensors.waits(&[0], 0.5),
-            "a reading of the lidar lidar within source_timeout_s 0.5 s"
+            "a reading of the lidar lidar measured and received within source_timeout_s 0.5 s"
         );
     }
 }

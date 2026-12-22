@@ -8,7 +8,7 @@
     "minimum_time_interval": 0.5,
     "check_min_dist_and_heading_precisely": false,
     "min_laser_range": 0.05,
-    "max_laser_range": 12.0,
+    "max_laser_range": 40.0,
     "resolution": 0.05,
     "use_scan_barycenter": true,
     "minimum_travel_distance": 0.5,

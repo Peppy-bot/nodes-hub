@@ -36,7 +36,6 @@ use srs_model::JointVec;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-use crate::liveness::MAX_STALE_TIMEOUT;
 use crate::robot::{ARMS, LIMBS};
 use crate::upstream::Upstream;
 
@@ -55,8 +54,8 @@ pub struct GripperCommand {
 /// governor queries on position; the velocities ride along for the upstream
 /// state relay only. `timestamp` is the time of the measurement, as its
 /// follower stamps it on the clock of transforms: the time of each pose the
-/// backbone reports from these joints. `received` is when it came, on the
-/// clock's monotonic reading, which its freshness counts from.
+/// backbone reports from these joints. `received` is the earlier of capture
+/// and receipt on the monotonic clock, which starts its freshness window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArmState {
     pub positions: JointVec,
@@ -79,19 +78,145 @@ pub struct GripperState {
     pub received: Instant,
 }
 
-/// When a follower's state of `timestamp` came, now, on the monotonic reading
-/// of `clock`. Refuses one of before the clock went back, whose follower has
-/// yet to see its own clock go back: its stamp lies ahead of the clock's time
-/// by more than the longest silence of a live follower.
-fn receipt(clock: &PeppyClock, timestamp: SystemTime) -> Result<Instant, &'static str> {
-    let ahead = clock
-        .now()
-        .ok()
-        .and_then(|now| timestamp.duration_since(now).ok());
-    if clock.steps_back() > 0 && ahead.is_some_and(|ahead| ahead > MAX_STALE_TIMEOUT) {
-        return Err("a time of before the clock went back");
+struct Report<T> {
+    timestamp: SystemTime,
+    arrival: Instant,
+    payload: T,
+}
+
+/// One read from the wire and the nearest early report of each follower.
+/// The clock and a subscription may wake the listener together.
+struct FollowerReports<T> {
+    epoch: u64,
+    newest: PerArm<Option<SystemTime>, ARMS>,
+    early: PerArm<Option<Report<T>>, ARMS>,
+    incoming: Option<(ArmId, Report<T>)>,
+}
+
+impl<T> FollowerReports<T> {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            newest: PerArm::from_fn(|_| None),
+            early: PerArm::from_fn(|_| None),
+            incoming: None,
+        }
     }
-    Ok(clock.monotonic())
+
+    fn observe_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            *self = Self::new(epoch);
+        }
+    }
+
+    fn next(
+        &mut self,
+        epoch: u64,
+        now: Instant,
+        time: Option<SystemTime>,
+        simulated: bool,
+        window: StreamWindow<Duration>,
+    ) -> Option<(ArmId, Report<T>)> {
+        self.observe_epoch(epoch);
+        // Drain both reached slots before accepting another early reading.
+        for arm in slot_arms() {
+            let Some(report) = &self.early[arm] else {
+                continue;
+            };
+            if !window.streams(Some(report.arrival), now) {
+                self.early[arm] = None;
+            } else if time.is_some_and(|at| at >= report.timestamp) {
+                return Some((arm, self.early[arm].take().expect("a pending report")));
+            }
+        }
+        let (arm, report) = self.incoming.take()?;
+        if self.newest[arm].is_some_and(|stamp| report.timestamp <= stamp) {
+            return None;
+        }
+        if time.is_some_and(|at| report.timestamp <= at) {
+            return Some((arm, report));
+        }
+        if simulated
+            && time.is_none_or(|at| {
+                window.streams(
+                    Some(Duration::ZERO),
+                    report
+                        .timestamp
+                        .duration_since(at)
+                        .expect("an early report"),
+                )
+            })
+            && self.early[arm]
+                .as_ref()
+                .is_none_or(|prior| report.timestamp < prior.timestamp)
+        {
+            self.early[arm] = Some(report);
+        }
+        None
+    }
+}
+
+/// Follower clocks stamp measurements on the clock of transforms. Both
+/// capture and arrival must be within the same freshness window.
+async fn follow_states<Raw, Parsed>(
+    what: &'static str,
+    runner: Arc<NodeRunner>,
+    mut clock: PeppyClock,
+    window: StreamWindow<Duration>,
+    mut next_message: impl AsyncFnMut() -> Result<
+        Option<(ArmId, (SystemTime, Raw))>,
+        Tagged<ArmId, peppygen::Error>,
+    >,
+    parse: impl Fn(Instant, SystemTime, Raw) -> Result<Parsed, &'static str>,
+    latest: PerArm<watch::Sender<Option<Parsed>>, ARMS>,
+) {
+    let mut reports = FollowerReports::new(clock.steps_back());
+    let simulated = clock.origin().is_some();
+    let next_state = async move || loop {
+        let epoch = clock.steps_back();
+        let now = clock.monotonic();
+        let time = clock.now().ok();
+        if let Some((arm, report)) = reports.next(epoch, now, time, simulated, window) {
+            let age = time.and_then(|at| at.duration_since(report.timestamp).ok());
+            let Some(measured) = age.and_then(|age| now.checked_sub(age)) else {
+                continue;
+            };
+            let since = measured.min(report.arrival);
+            if !window.streams(Some(since), now) || epoch != clock.steps_back() {
+                continue;
+            }
+            let result = parse(since, report.timestamp, report.payload).map_err(str::to_owned);
+            if result.is_ok() {
+                reports.newest[arm] = Some(report.timestamp);
+            }
+            return Ok(Some((arm, result)));
+        }
+        let message = tokio::select! {
+            _ = clock.next_tick(), if reports.early.iter().any(Option::is_some) => continue,
+            next = next_message() => next?,
+        };
+        let Some((arm, (timestamp, payload))) = message else {
+            return Ok(None);
+        };
+        reports.observe_epoch(clock.steps_back());
+        reports.incoming = Some((
+            arm,
+            Report {
+                timestamp,
+                arrival: clock.monotonic(),
+                payload,
+            },
+        ));
+    };
+    follow_pair(
+        what,
+        runner.cancellation_token().cancelled(),
+        next_state,
+        ready,
+        latest,
+        None,
+    )
+    .await;
 }
 
 /// Parses one paired arm's inbound joint_states payload. This backbone drives
@@ -519,6 +644,7 @@ pub async fn run_gripper_command_listener(
 pub async fn run_joint_state_listener(
     runner: Arc<NodeRunner>,
     clock: PeppyClock,
+    window: StreamWindow<Duration>,
     latest: PerArm<watch::Sender<Option<ArmState>>, ARMS>,
 ) {
     const WHAT: &str = "joint_states";
@@ -532,22 +658,17 @@ pub async fn run_joint_state_listener(
     else {
         return;
     };
-    follow_pair(
+    follow_states(
         WHAT,
-        runner.cancellation_token().cancelled(),
+        runner,
+        clock,
+        window,
         async move || tokio::select! {
-            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))),
-            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.positions, msg.velocities)))),
+            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.positions, msg.velocities))))),
+            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.positions, msg.velocities))))),
         },
-        move |(timestamp, positions, velocities)| {
-            ready(
-                receipt(&clock, timestamp).and_then(|received| {
-                    parse_joint_state(received, timestamp, positions, velocities)
-                }),
-            )
-        },
+        |since, stamp, (positions, velocities)| parse_joint_state(since, stamp, positions, velocities),
         latest,
-        None,
     )
     .await;
 }
@@ -559,6 +680,7 @@ pub async fn run_joint_state_listener(
 pub async fn run_gripper_state_listener(
     runner: Arc<NodeRunner>,
     clock: PeppyClock,
+    window: StreamWindow<Duration>,
     latest: PerArm<watch::Sender<Option<GripperState>>, ARMS>,
 ) {
     const WHAT: &str = "gripper_states";
@@ -572,20 +694,17 @@ pub async fn run_gripper_state_listener(
     else {
         return;
     };
-    follow_pair(
+    follow_states(
         WHAT,
-        runner.cancellation_token().cancelled(),
+        runner,
+        clock,
+        window,
         async move || tokio::select! {
-            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.opening, msg.effort, msg.max_effort)))),
-            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, msg.opening, msg.effort, msg.max_effort)))),
+            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.opening, msg.effort, msg.max_effort))))),
+            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.opening, msg.effort, msg.max_effort))))),
         },
-        move |(timestamp, opening, effort, max_effort)| {
-            ready(receipt(&clock, timestamp).and_then(|received| {
-                parse_gripper_state(received, timestamp, opening, effort, max_effort)
-            }))
-        },
+        |since, stamp, (opening, effort, max_effort)| parse_gripper_state(since, stamp, opening, effort, max_effort),
         latest,
-        None,
     )
     .await;
 }
@@ -644,6 +763,66 @@ mod tests {
     use srs_model::nalgebra::{Isometry3, Vector3};
 
     use crate::test_support::{LEFT, RIGHT, measured_at};
+
+    #[test]
+    fn simultaneous_ticks_and_reports_keep_both_followers_in_order() {
+        let step = Duration::from_millis(10);
+        let at = measured_at();
+        let start = Instant::now();
+        let window = StreamWindow::new(10 * step);
+        let mut reports = FollowerReports::new(0);
+        let report = |i, arrival| Report {
+            timestamp: at + i * step,
+            arrival,
+            payload: i,
+        };
+        for arm in [LEFT, RIGHT] {
+            reports.incoming = Some((arm, report(1, start)));
+            assert!(reports.next(0, start, Some(at), true, window).is_none());
+            // A duplicate early reading cannot extend its deadline.
+            reports.incoming = Some((arm, report(1, start + step)));
+            assert!(
+                reports
+                    .next(0, start + step, Some(at), true, window)
+                    .is_none()
+            );
+        }
+        for i in 1..=30 {
+            let now = start + i * step;
+            let tick = Some(at + i * step);
+            reports.incoming = Some((LEFT, report(i + 1, now)));
+            for expected in [LEFT, RIGHT] {
+                let (arm, read) = reports
+                    .next(0, now, tick, true, window)
+                    .expect("a reached report");
+                assert_eq!(arm, expected);
+                assert_eq!(read.payload, i);
+                assert_eq!(read.arrival, now - step);
+                reports.newest[arm] = Some(read.timestamp);
+            }
+            assert!(reports.next(0, now, tick, true, window).is_none());
+            reports.incoming = Some((RIGHT, report(i + 1, now)));
+            assert!(reports.next(0, now, tick, true, window).is_none());
+            reports.incoming = Some((LEFT, report(i - 1, now)));
+            assert!(reports.next(0, now, tick, true, window).is_none());
+        }
+        let now = start + 31 * step;
+        let tick = Some(at + 31 * step);
+        assert!(reports.next(1, now, tick, true, window).is_none());
+        reports.incoming = Some((LEFT, report(1, now)));
+        assert!(reports.next(1, now, Some(at), false, window).is_none());
+        assert!(
+            reports
+                .next(1, now, Some(at + step), false, window)
+                .is_none()
+        );
+        reports.incoming = Some((LEFT, report(1, now)));
+        assert!(
+            reports
+                .next(1, now, Some(at + step), false, window)
+                .is_some()
+        );
+    }
 
     #[test]
     fn a_leader_streams_a_limb_for_the_window_after_its_last_command() {

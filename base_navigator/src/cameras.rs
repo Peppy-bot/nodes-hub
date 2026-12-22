@@ -11,6 +11,7 @@ use std::time::Duration;
 use camera_core::depth_camera::{DepthCamera, DepthExtrinsics, DepthIntrinsics, read_depth_camera};
 use camera_core::pinhole::PixelRays;
 use control_core::latched_log::LatchedLog;
+use control_core::non_negative_finite::NonNegativeFinite;
 use control_core::positive_finite::PositiveFinite;
 use control_core::time::sleep_unless_cancelled;
 use frame_tree::FrameName;
@@ -62,6 +63,7 @@ pub struct Camera {
     pub depth: DepthCamera,
     pub rays: PixelRays,
     pub depth_unit: DepthUnit,
+    pub min_depth_m: NonNegativeFinite,
     pub range: PositiveFinite,
 }
 
@@ -119,12 +121,14 @@ async fn describe(runner: &NodeRunner, slot: &CameraSlot, frame: &str) -> Result
     .map_err(|e| e.to_string())?;
     frames_agree(frame, depth.frame.as_str())?;
     let depth_unit = DepthUnit::parse(info.depth_unit)?;
-    let range = PositiveFinite::parse(intrinsics.max_depth_m).map_err(|_| {
-        format!(
-            "get_depth_intrinsics: max_depth_m {} is not a positive number of meters",
-            intrinsics.max_depth_m
-        )
-    })?;
+    if !camera_core::geometry::depth_range_is_valid(intrinsics.min_depth_m, intrinsics.max_depth_m)
+    {
+        return Err(format!(
+            "get_depth_intrinsics: give a finite range 0 <= min_depth_m < max_depth_m, got {} to {} m",
+            intrinsics.min_depth_m, intrinsics.max_depth_m
+        ));
+    }
+    let range = PositiveFinite::parse(intrinsics.max_depth_m).expect("a positive maximum depth");
     info!(
         "depth camera {}: depth {}x{} in {}, align_mode {:?}, range {} m",
         slot.name,
@@ -135,6 +139,8 @@ async fn describe(runner: &NodeRunner, slot: &CameraSlot, frame: &str) -> Result
         range.get()
     );
     Ok(Camera {
+        min_depth_m: NonNegativeFinite::parse(intrinsics.min_depth_m)
+            .expect("the depth range is valid"),
         rays: PixelRays::of(&depth.lens),
         depth,
         depth_unit,

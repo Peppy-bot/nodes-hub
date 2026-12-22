@@ -43,9 +43,9 @@ its age a setpoint that a stall held back.
 A measured pose in another frame than that anchor re-anchors the hand on the
 arm where it is measured, as a measured pose that jumps does. A gripper opening
 is a fraction of full travel, 0 closed to 1 fully open; `max_effort` 0 means
-the follower's configured ceiling. A base's setpoint is in the robot frame at
-the latest time, with no `frame` and no `timestamp`: `linear_velocity` is
-`[x, y, 0]` (m/s) and `angular_velocity` `[0, 0, turn]` (rad/s), each within
+the follower's configured ceiling. A base's setpoint omits `frame` to command
+the robot frame. It gives `linear_velocity` as `[x, y, 0]` (m/s) and
+`angular_velocity` as `[0, 0, turn]` (rad/s), each within
 the limits that the base's newest `drive_states` gives, as base_state's
 `describe_base` gives them.
 
@@ -232,9 +232,18 @@ whatever camera you bind.
   the base's node has no fleet listing, which `peppy stack list` tells apart;
   or its mode, a silence of its sensing, a robot stop or a goal of the base's
   node holds it), the headset streams it nothing but that burst, and once it
-  follows again a stick still held drives at once. After each stop of the
-  robot the headset sends, the base drives only from a `drive_states` that
-  arrives more than 0.5 s after the stop's answer, or its refusal.
+  follows again with a nonzero `motion_epoch`, a stick still held drives
+  at once. Each movement echoes the `motion_epoch` and `timestamp` of the
+  base report used to scale it. The base uses them to reject delayed motion.
+  When a floating-point timestamp spans multiple nanoseconds, the headset
+  sends the preceding representable time to account for rounding. Release
+  zeros omit `timestamp`. To cover a delayed report arriving as the stick
+  rests, they cycle through the last movement's epoch, the previous distinct
+  epoch used for movement within 0.5 s, and the newest report's epoch.
+  A missing or zero epoch in this cycle defaults to the last movement's
+  epoch. After a robot stop the headset sends, the base drives only from
+  a `drive_states` that arrives more than 0.5 s after the stop's answer
+  or refusal.
 - **Changing the robot**: choosing another robot releases both hands and the base. The previous robot stops where it is, and the next squeeze engages the new one. A grip held through the change drives nothing until it is released; the status panel says so.
 
 The mapping assumes you share the robot's facing (natural once your view is

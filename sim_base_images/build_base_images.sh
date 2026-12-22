@@ -35,8 +35,8 @@ NODES_DIR="$(cd "${IMAGES_DIR}/.." && pwd)"
 
 # ── Version manifest ──────────────────────────────────────────────────────────
 ISAAC_VERSION="6.2.0.1"  # mirrors nvcr.io/nvidia/isaac-sim upstream version
-ISAAC_IMAGE_REV="24"     # bump when Isaac image content changes without an upstream version bump
-MUJOCO_IMAGE_REV="24"    # bump when MuJoCo image content changes without an upstream version bump
+ISAAC_IMAGE_REV="25"     # bump when Isaac image content changes without an upstream version bump
+MUJOCO_IMAGE_REV="25"    # bump when MuJoCo image content changes without an upstream version bump
 IMAGE_NAMESPACE="ghcr.io/peppy-bot"
 SOURCE_LABEL="org.opencontainers.image.source=https://github.com/Peppy-bot/nodes-hub"
 

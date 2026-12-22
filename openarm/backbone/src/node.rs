@@ -777,12 +777,18 @@ fn run(
                 streams::run_joint_state_listener(
                     runner.clone(),
                     state_clock.clone(),
+                    follower_window,
                     measured_txs,
                 ),
             );
             spawn_supervised(
                 &mut set,
-                streams::run_gripper_state_listener(runner.clone(), state_clock, gripper_state_txs),
+                streams::run_gripper_state_listener(
+                    runner.clone(),
+                    state_clock,
+                    follower_window,
+                    gripper_state_txs,
+                ),
             );
             spawn_supervised(
                 &mut set,

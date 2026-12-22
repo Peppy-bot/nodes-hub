@@ -11,6 +11,38 @@ fn grid_points_fall_on_whole_periods() {
 }
 
 #[test]
+fn a_new_drive_cannot_accelerate_on_steps_before_receipt() {
+    let mut limiter = AXES.limiter_settings(20.0).unwrap().start();
+    let step = limiter.period_ns();
+    let velocity = PlanarTwist::new(0.2, 0.0, 0.0).unwrap();
+    let received = 4 * step;
+    let stamp = received - 2 * step;
+    let before = |velocity, received_ns| {
+        Event::Setpoint {
+            velocity,
+            stamp_ns: stamp.min(received_ns),
+            received_ns,
+            permit: SetpointPermit::Following(1),
+        }
+        .catch_up_before(Some(0), step)
+    };
+
+    let through = before(velocity, received).unwrap_or(0);
+    let mut speeds = Vec::new();
+    for tick in 1..=4 {
+        let now = tick * step;
+        if now == through + step {
+            limiter.take_setpoint(velocity, stamp);
+        }
+        speeds.push(limiter.tick(now).map(PlanarTwist::linear_x));
+    }
+    assert_eq!(speeds, [None, None, None, Some(0.05)]);
+    assert_eq!(before(velocity, received + 1), Some(received));
+    assert_eq!(before(velocity, step), None);
+    assert_eq!(before(PlanarTwist::ZERO, received), None);
+}
+
+#[test]
 fn a_ramp_reaches_its_target_up_to_rounding() {
     let target = PlanarTwist::new(0.3, 0.0, -1.0).unwrap();
     let rounded = PlanarTwist::new(0.1 + 0.2, 0.0, -1.0).unwrap();
@@ -40,6 +72,8 @@ fn an_epoch_goes_on_with_its_follower_at_or_after_its_last_stamp_within_the_whee
     let state = |follower: &str, timestamp_ns, angle| WheelState {
         positions: [angle; 2],
         timestamp_ns,
+        received_ns: Some(timestamp_ns),
+        steps_back: 0,
         follower: follower.to_string(),
     };
     let epoch = Epoch {

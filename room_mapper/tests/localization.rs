@@ -3,7 +3,7 @@
 //! `no_match` far from the base with the estimate unchanged, runs a second call once the
 //! first has answered, and fails `resource_unavailable` when no scan arrives; get_map_state
 //! reports what holds; map to odom places the base after the odometry starts over and starts
-//! over at a load_map; a stamped target that the odometry does not hold fails
+//! over at a load_map after displacement; a target outside the odometry history fails
 //! `extrapolation`; a search localizes the base as it turns in place, and ends when no scan
 //! arrives; and a node whose timeouts lie past its clock's range loads a map and matches.
 
@@ -16,7 +16,7 @@ use peppygen::fixtures::exposed_services::room_map::{
 };
 
 mod common;
-use common::{HANG, Rig, WIRE, at, first_after};
+use common::{DRAWN_FAN, HANG, RAYS, Rig, WIRE, at, first_after, logged};
 
 fn kind(answer: Result<set_initial_pose::Response, set_initial_pose::Failure>) -> String {
     format!("{:?}", answer.expect_err("a refusal").kind)
@@ -35,6 +35,23 @@ async fn map_pose_after(rig: &mut Rig, after: SystemTime) -> map_poses::Message 
                 .flatten()
         },
         |pose: &map_poses::Message| pose.timestamp,
+        after,
+    )
+    .await
+}
+
+async fn transform_after(rig: &mut Rig, after: SystemTime) -> transforms::Message {
+    first_after(
+        async || {
+            rig.harness
+                .emitted
+                .transforms_transforms
+                .next()
+                .await
+                .ok()
+                .flatten()
+        },
+        |placed: &transforms::Message| placed.timestamp,
         after,
     )
     .await
@@ -66,6 +83,79 @@ async fn set_initial_pose_matches_near_the_base_and_refuses_a_target_in_odom() {
     let [mx, my, _] = matched.current_pose.position;
     assert!((mx - x).hypot(my - y) < 0.1, "{matched:?} at ({x}, {y})");
     assert_eq!(matched.current_pose.frame, "map");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_from_another_laser_does_not_refresh_the_map_pose() {
+    let mut rig = Rig::mapped_and_loaded("another_laser").await;
+    rig.set_initial_pose(&rig.target("map", 0.1, 0.3))
+        .await
+        .expect("the scan matches near the base");
+    let before = at(rig.now_s.get());
+    let [x, y, yaw] = rig.pose.get();
+    rig.tick(0.05).await;
+    rig.publish_base_state(rig.now_s.get(), [x + 0.3, y, yaw])
+        .await;
+    rig.publish_scan(rig.now_s.get(), &DRAWN_FAN, vec![1.0; RAYS / 2])
+        .await;
+    logged("another laser than the map's").await;
+    let refused = at(rig.now_s.get());
+    rig.odometry_start_s.set(2_000.0);
+    rig.tick(0.05).await;
+    rig.scan().await;
+    let pose = map_pose_after(&mut rig, before).await;
+    assert!(pose.timestamp > refused && pose.localized, "{pose:?}");
+    assert_eq!(
+        transform_after(&mut rig, before).await.timestamp,
+        pose.timestamp
+    );
+    let [px, py, _] = pose.position;
+    assert!((px - x).hypot(py - y) < 0.1, "{pose:?} at ({x}, {y})");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmeasured_move_loses_localization_until_the_base_is_placed_again() {
+    for restart in [false, true] {
+        let mut rig = Rig::mapped(if restart { "tow_restart" } else { "tow" }).await;
+        if restart {
+            rig.set_initial_pose(&rig.target("map", 0.1, 0.3))
+                .await
+                .expect("the base is placed");
+        }
+        let state = get_map_state::poll(&rig.harness, WIRE)
+            .await
+            .expect("map state");
+        assert!(state.localized);
+        let [x, y, yaw] = rig.pose.get();
+        rig.pose.set([x + 2.0, y, yaw]);
+        if restart {
+            rig.odometry_start_s.set(2_000.0);
+            rig.odometry_offset.set(rig.pose.get());
+            rig.tick(1.0).await;
+        } else {
+            rig.odometry_offset.set([2.0, 0.0, 0.0]);
+        }
+        let stamp = at(rig.now_s.get());
+        rig.scan().await;
+        let lost = map_pose_after(&mut rig, stamp).await;
+        assert!(!lost.localized, "{lost:?}");
+        let state = get_map_state::poll(&rig.harness, WIRE)
+            .await
+            .expect("map state");
+        assert!(!state.localized && !state.searching);
+        rig.scan().await;
+        assert!(!map_pose_after(&mut rig, lost.timestamp).await.localized);
+        let placed = at(rig.now_s.get());
+        rig.set_initial_pose(&rig.target("map", 0.1, 0.3))
+            .await
+            .expect("the new pose matches");
+        let recovered = map_pose_after(&mut rig, placed).await;
+        assert!(
+            recovered.localized
+                && (recovered.position[0] - x - 2.0).hypot(recovered.position[1] - y) < 0.1,
+            "{recovered:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -265,6 +355,45 @@ async fn get_map_state_reports_searching_waiting_and_localized_as_each_holds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_scan_carries_the_odometry_start_that_encloses_it() {
+    let mut rig = Rig::start_with("late_scan", "measured", "", 1).await;
+    rig.enqueue_mount();
+    rig.start_mapping_unread("lab")
+        .await
+        .expect("mapping starts");
+    let first_start = at(rig.odometry_start_s.get());
+    let first = rig.now_s.get();
+    rig.tick(0.25).await;
+    rig.measure_base().await;
+    rig.tick(0.25).await;
+    rig.odometry_start_s.set(2_000.0);
+    rig.measure_base().await;
+    rig.mocks
+        .deps
+        .base
+        .describe_base
+        .next_request(HANG)
+        .await
+        .expect("the mapper has read the new odometry start")
+        .respond(common::base_answer("measured"))
+        .await
+        .expect("the base answers");
+
+    let late = first + 0.125;
+    rig.publish_scan(late, &DRAWN_FAN, vec![1.0; RAYS]).await;
+    let old = map_pose_after(&mut rig, at(first)).await;
+    assert_eq!(
+        (old.timestamp, old.odometry_start_timestamp),
+        (at(late), first_start)
+    );
+    assert_eq!(old.map_load_timestamp, rig.map_load_timestamp().await);
+    rig.scan().await;
+    let new = map_pose_after(&mut rig, old.timestamp).await;
+    assert_eq!(new.odometry_start_timestamp, at(rig.odometry_start_s.get()));
+    assert_eq!(new.map_load_timestamp, old.map_load_timestamp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn map_to_odom_places_the_base_after_its_odometry_starts_over() {
     let mut rig = Rig::mapped_and_loaded("start_over").await;
     rig.set_initial_pose(&rig.target("map", 0.1, 0.3))
@@ -276,28 +405,24 @@ async fn map_to_odom_places_the_base_after_its_odometry_starts_over() {
     let restarted = common::at(rig.now_s.get());
     rig.odometry_start_s.set(2_000.0);
     rig.odometry_offset.set([x, y, yaw]);
-    for _ in 0..3 {
-        rig.tick(1.0).await;
-        rig.scan().await;
-    }
+    rig.tick(1.0).await;
+    rig.scan().await;
     let pose = map_pose_after(&mut rig, restarted).await;
+    assert!(pose.localized, "{pose:?}");
+    assert_eq!(
+        pose.odometry_start_timestamp,
+        at(rig.odometry_start_s.get())
+    );
     let [px, py, _] = pose.position;
     assert!((px - x).hypot(py - y) < 0.1, "{pose:?} at ({x}, {y})");
-    let placed = first_after(
-        async || {
-            rig.harness
-                .emitted
-                .transforms_transforms
-                .next()
-                .await
-                .ok()
-                .flatten()
-        },
-        |placed: &transforms::Message| placed.timestamp,
-        restarted,
-    )
-    .await;
+    let placed = transform_after(&mut rig, restarted).await;
     let map_to_odom = &placed.transforms[0];
+    assert_eq!(pose.timestamp, placed.timestamp);
+    let embedded = pose.map_from_odometry;
+    assert_eq!(embedded.frame, map_to_odom.frame);
+    assert_eq!(embedded.child_frame, map_to_odom.child_frame);
+    assert_eq!(embedded.position, map_to_odom.position);
+    assert_eq!(embedded.orientation, map_to_odom.orientation);
     assert_eq!(
         (map_to_odom.frame.as_str(), map_to_odom.child_frame.as_str()),
         ("map", "odom")
@@ -319,23 +444,19 @@ async fn a_stamped_target_that_the_odometry_does_not_hold_fails_extrapolation() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn map_to_odom_starts_over_at_a_load_map() {
     let mut rig = Rig::mapped_and_loaded("transform_start").await;
+    let matched = at(rig.now_s.get());
     rig.set_initial_pose(&rig.target("map", 0.1, 0.3))
         .await
         .expect("the scan matches near the base");
-    let before = first_after(
-        async || {
-            rig.harness
-                .emitted
-                .transforms_transforms
-                .next()
-                .await
-                .ok()
-                .flatten()
-        },
-        |placed: &transforms::Message| placed.timestamp,
-        at(0.0),
-    )
-    .await;
+    let before = transform_after(&mut rig, matched).await;
+    let old = map_pose_after(&mut rig, matched).await;
+    assert!(old.localized);
+
+    // Move the base 2 m along map x with stationary wheels.
+    let [x, y, yaw] = rig.pose.get();
+    let displacement = 2.0;
+    rig.pose.set([x + displacement, y, yaw]);
+    rig.odometry_offset.set([displacement, 0.0, 0.0]);
     load_map::poll(
         &rig.harness,
         &load_map::RequestData {
@@ -345,24 +466,27 @@ async fn map_to_odom_starts_over_at_a_load_map() {
     )
     .await
     .expect("the map loads again");
+    let state = get_map_state::poll(&rig.harness, WIRE)
+        .await
+        .expect("the map state after reloading");
+    assert!(!state.localized && !state.searching, "{state:?}");
+
     let loaded = at(rig.now_s.get());
     rig.set_initial_pose(&rig.target("map", 0.1, 0.3))
         .await
         .expect("the scan matches near the base");
-    let after = first_after(
-        async || {
-            rig.harness
-                .emitted
-                .transforms_transforms
-                .next()
-                .await
-                .ok()
-                .flatten()
-        },
-        |placed: &transforms::Message| placed.timestamp,
-        loaded,
-    )
-    .await;
+    let after = transform_after(&mut rig, loaded).await;
+    let new = map_pose_after(&mut rig, loaded).await;
+    let [mx, my, _] = new.position;
+    assert!(
+        new.localized && (mx - x - displacement).hypot(my - y) < 0.1,
+        "{new:?}"
+    );
+    let [dx, dy, _] = new.map_from_odometry.position;
+    assert!((dx - displacement).hypot(dy) < 0.1, "{new:?}");
+    assert_eq!(old.odometry_start_timestamp, new.odometry_start_timestamp);
+    assert_ne!(new.map_load_timestamp, old.map_load_timestamp);
+    assert_eq!(new.map_load_timestamp, rig.map_load_timestamp().await);
     assert!(
         after.start_timestamp > before.start_timestamp,
         "{before:?} then {after:?}"
@@ -423,6 +547,24 @@ async fn a_search_ends_when_no_scan_arrives_within_the_source_timeout() {
         rig.tick(0.1).await;
         rig.measure_base().await;
     }
+    let ended = rig.until_state(|state| !state.searching).await;
+    assert!(!ended.localized, "{ended:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_future_stamp_cannot_extend_a_search_after_the_lidar_falls_silent() {
+    let rig = Rig::mapped_and_loaded("future_search").await;
+    reinitialize_global_localization::poll(&rig.harness, WIRE)
+        .await
+        .expect("a search starts");
+    rig.publish_scan(1000.0, &common::DRAWN_FAN, vec![1.0; common::RAYS])
+        .await;
+    common::logged("Check the lidar clock").await;
+    let state = get_map_state::poll(&rig.harness, WIRE)
+        .await
+        .expect("a state");
+    assert!(state.searching, "{state:?}");
+    rig.tick(2.1).await;
     let ended = rig.until_state(|state| !state.searching).await;
     assert!(!ended.localized, "{ended:?}");
 }

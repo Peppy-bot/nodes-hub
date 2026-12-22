@@ -135,12 +135,9 @@ class FakeSetpoints:
 
     def base(self, robot, now_s):
         self.base_reads.append(now_s)
-        return self.bases.get(robot)
-
-    def take_base_release(self, robot):
         released = robot in self.released
         self.released.discard(robot)
-        return released
+        return self.bases.get(robot), released
 
 
 class FakeIO:

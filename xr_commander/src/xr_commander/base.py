@@ -7,22 +7,24 @@ back along x and, on a base that drives sideways, along y; the right
 thumbstick's left and right give the turn. A full deflection gives the limit
 in its direction that the newest drive_states gives, as base_state's
 describe_base gives it, and a partial one that fraction, so every setpoint
-lies within the base's limits. Each setpoint is in the robot frame at the
-latest time: it carries no frame and no timestamp.
+lies within the base's limits. Each setpoint is in the robot frame.
+Movement carries the timestamp and motion epoch of the report that gives
+its limits. Release zeros carry only the epoch.
 
 The stream streams the commanded twist while the base grip is engaged, the
 base follows now and the twist is not zero. The base follows now while its
-newest drive_states, recorded within 0.5 s, reports following, no stop of
-its robot is in flight, and that report arrived more than 0.5 s after the
+newest drive_states, recorded within 0.5 s, reports following with a
+nonzero motion epoch, no stop of its robot is in flight, and that report
+arrived more than 0.5 s after the
 newest stop of the robot that was answered or refused. When the stream stops
 driving it streams zero velocity for the release burst, then nothing, and
 the grip holds the robot through that burst; a hold the base reports does
 not end the burst. A change of robot sends the burst to the base left
 behind; the new base engages on the next squeeze.
 
-The times of drive_states count by their arrival on the monotonic reading
-of the instance's clock, the clock of transforms, never by their
-timestamps; a step back of that clock passes no time on that reading.
+The headset measures report age from arrival on the monotonic reading
+of the instance's clock. A step back of that clock passes no time on that
+reading.
 """
 
 from __future__ import annotations
@@ -74,6 +76,7 @@ TURN_HAND = Hand.RIGHT
 # A base that has sent no drive_states for longer than this (s) on the
 # instance's clock does not report: base_state's bound of silence, 0.5 s.
 REPORT_SILENCE_S = 0.5
+_NS_PER_S = 1_000_000_000
 # How long after a stop's answer or refusal a following starts the stream
 # (s): a robot stop holds the base until more than 0.5 s pass, from the stop
 # on, with no setpoint, as drive_link states.
@@ -174,6 +177,8 @@ class BaseReport:
     limits: BaseLimits
     # When it arrived, on the monotonic reading of `BaseReports` (s).
     arrived_s: float
+    motion_epoch: int
+    timestamp_s: float
 
     def follows_after(self, answered_s: float) -> bool:
         """Whether the base follows after a stop answered or refused at
@@ -181,6 +186,7 @@ class BaseReport:
         `STOP_HOLD_S` after it."""
         return (
             self.follow_state is FollowState.FOLLOWING
+            and self.motion_epoch != 0
             and self.arrived_s - answered_s > STOP_HOLD_S
         )
 
@@ -213,6 +219,8 @@ class BaseReports:
             mode=message.mode,
             limits=limits,
             arrived_s=self._monotonic(),
+            motion_epoch=message.motion_epoch,
+            timestamp_s=message.timestamp,
         )
         self._dropped.pop(peer, None)
 
@@ -302,12 +310,11 @@ def _stick(frame: XrFrame | None, hand: Hand) -> Thumbstick:
     return sample.thumbstick if sample is not None else RESTING
 
 
-def _setpoint(topic_module, twist: Twist) -> bytes:
-    """`twist` as a setpoint of drive_link in the robot frame at the latest
-    time: no frame and no timestamp, as drive_link lets a leader give it."""
-    return topic_module.build_message(
-        None, None, [twist.x, twist.y, 0.0], [0.0, 0.0, twist.turn]
-    )
+def _motion_timestamp(timestamp_s: float) -> float:
+    """Echo the base's time. Where a float spans multiple nanoseconds,
+    decoding can round into the future, so use the preceding float."""
+    earlier = math.nextafter(timestamp_s, -math.inf)
+    return earlier if timestamp_s - earlier > 1 / _NS_PER_S else timestamp_s
 
 
 # Why the base grip's squeeze requests nothing.
@@ -373,6 +380,44 @@ async def stream_base(
     )
 
 
+@dataclass
+class _DriveEpochs:
+    """A late report can change the epoch just before or after the last
+    drive. The burst covers both recent commands and the newest report."""
+
+    pair: Hashable
+    last: tuple[int, int] | None = None
+    prior: tuple[int, int] | None = None
+    index: int = 0
+
+    def setpoint(
+        self, twist: Twist, report: BaseReport | None, now_s: float
+    ) -> tuple[int, float | None]:
+        """The epoch and optional base timestamp for this setpoint."""
+        # Keep the 0.5 s deadline inclusive on the instance's nanosecond clock.
+        now_ns = round(now_s * _NS_PER_S)
+        if not twist.is_zero:
+            assert report is not None and report.motion_epoch
+            if self.last is not None and self.last[0] != report.motion_epoch:
+                self.prior = self.last
+            self.last = report.motion_epoch, now_ns
+            self.index = 0
+            return report.motion_epoch, _motion_timestamp(report.timestamp_s)
+
+        assert self.last is not None, "only a drive starts a release burst"
+        last = self.last[0]
+        prior = last
+        if self.prior is not None:
+            epoch, at_ns = self.prior
+            if now_ns - at_ns <= REPORT_SILENCE_S * _NS_PER_S:
+                prior = epoch
+        newest = report.motion_epoch if report is not None else 0
+        epochs = (last, prior, newest or last)
+        epoch = epochs[self.index]
+        self.index = (self.index + 1) % len(epochs)
+        return epoch, None
+
+
 def base_tick(
     *,
     topic_module,
@@ -387,8 +432,10 @@ def base_tick(
     """One tick of the base stream: the base grip's `Tick`, the target, the
     burst, its `Streamed`, then the setpoint to send."""
     stream = GripStream[Twist](Slot.BASE)
+    epochs: _DriveEpochs | None = None
 
     def tick() -> tuple[object, bytes] | None:
+        nonlocal epochs
         frame = fresh_frame(session, settings.stale_timeout_s, clock)
         _names, chosen = robots.standing()
         base = robots.pairs(topic_module)
@@ -415,9 +462,15 @@ def base_tick(
         )
         driver.step(Streamed(BASE, streamed.burst_running))
         if streamed.send is None:
+            epochs = None
             return None
         pair, twist = streamed.send
-        return pair, _setpoint(topic_module, twist)
+        if epochs is None or epochs.pair != pair:
+            epochs = _DriveEpochs(pair)
+        epoch, timestamp = epochs.setpoint(twist, reported.get(pair), reports.mark())
+        return pair, topic_module.build_message(
+            None, timestamp, [twist.x, twist.y, 0.0], [0.0, 0.0, twist.turn], epoch
+        )
 
     return tick
 

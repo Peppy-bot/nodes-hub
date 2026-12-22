@@ -1030,6 +1030,8 @@ def states(follow_state="following", limits=DIFFERENTIAL):
     """A drive_states as the headset reads it."""
     return SimpleNamespace(
         follow_state=follow_state,
+        motion_epoch=1,
+        timestamp=REPORTED_AT_S,
         mode="standing",
         linear_limits=limits.linear_limits,
         angular_limits=limits.angular_limits,
@@ -1038,9 +1040,12 @@ def states(follow_state="following", limits=DIFFERENTIAL):
 
 def setpoint_sent(send) -> tuple[Peer, tuple[float, float, float]] | None:
     """A base tick's send as its pair and its setpoint's x, y and turn, None
-    for silence; the setpoint carries no frame and no timestamp."""
+    for silence. Only movement carries the report's timestamp."""
     if send is None:
         return None
-    pair, (frame, timestamp, linear, angular) = send
-    assert (frame, timestamp) == (None, None)
-    return pair, (linear[0], linear[1], angular[2])
+    pair, (frame, timestamp, linear, angular, motion_epoch) = send
+    assert motion_epoch == 1
+    velocity = (linear[0], linear[1], angular[2])
+    assert frame is None
+    assert timestamp == (REPORTED_AT_S if any(velocity) else None)
+    return pair, velocity

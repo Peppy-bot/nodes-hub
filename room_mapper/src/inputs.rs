@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use control_core::node_clock::{NodeClock, duration_ns};
+use control_core::node_clock::NodeClock;
 use control_core::sync::lock_ignoring_poison;
 use frame_tree::Transform;
 use navigation_core::PaddedFootprint;
@@ -70,39 +70,34 @@ pub struct Inputs {
     /// map_grids read.
     pub clock: NodeClock,
     pub odometry: Mutex<Odometry>,
-    /// When the newest base_states arrived (ns, the node's clock, no earlier than its
-    /// timestamp).
-    pub base_arrived_ns: Mutex<Option<u64>>,
     pub facts: watch::Sender<FactsRead>,
-    /// When the newest scan arrived (ns, the node's clock, no earlier than its timestamp).
-    pub scan_arrived_ns: Mutex<Option<u64>>,
+    /// The earlier of ray 0's timestamp and reception on the node's clock (ns).
+    scan_time_ns: Mutex<Option<u64>>,
     /// The number of scans arrived.
     scans_arrived: Mutex<Arrival>,
     pub mount: Mutex<Mount>,
-    /// How far past the node's clock a message's own time counts as its arrival (ns): the
-    /// source timeout.
-    credit_ns: u64,
     /// Told of each change that a scan waiting for its odometry or for describe_base reads.
     pub changed: Notify,
 }
 
 impl Inputs {
-    pub fn new(clock: NodeClock, source_timeout: std::time::Duration) -> Self {
+    pub fn new(clock: NodeClock) -> Self {
         Self {
-            credit_ns: duration_ns(source_timeout),
             clock,
             odometry: Mutex::default(),
-            base_arrived_ns: Mutex::default(),
             facts: watch::Sender::new(FactsRead::NoOdometry),
-            scan_arrived_ns: Mutex::default(),
+            scan_time_ns: Mutex::default(),
             scans_arrived: Mutex::default(),
             mount: Mutex::new(Mount::Unresolved),
             changed: Notify::new(),
         }
     }
 
-    /// Counts a scan arrived: its place in the order of arrival.
-    pub fn scan_arrives(&self) -> Arrival {
+    /// Records the age and order of a scan at the listener's receipt time.
+    pub fn scan_arrives(&self, stamp_ns: i64, received_ns: u64) -> Arrival {
+        *lock_ignoring_poison(&self.scan_time_ns) = u64::try_from(stamp_ns)
+            .ok()
+            .map(|stamp| received_ns.min(stamp));
         let mut arrived = lock_ignoring_poison(&self.scans_arrived);
         arrived.0 += 1;
         *arrived
@@ -113,32 +108,10 @@ impl Inputs {
         *lock_ignoring_poison(&self.scans_arrived)
     }
 
-    /// When a message stamped `stamp_ns` arrived (ns, the node's clock): the node's clock
-    /// now, or the message's own time while the node's clock has not reached it, at most the
-    /// source timeout past the clock. A message arrives no earlier than its timestamp, and a
-    /// simulation's clock reaches the node on a topic of its own, behind the messages stamped
-    /// on it; a stamp further ahead is a clock that disagrees with the node's, and earns no
-    /// more than that.
-    pub fn arrival_of(&self, stamp_ns: i64) -> u64 {
-        let now = self.clock.now_ns();
-        let stamp = u64::try_from(stamp_ns).unwrap_or(0);
-        now.max(stamp.min(now.saturating_add(self.credit_ns)))
-    }
-
-    /// The time (ns) since `arrived`, none for no arrival.
-    fn since(&self, arrived: &Mutex<Option<u64>>) -> Option<u64> {
-        let now = self.clock.now_ns();
-        lock_ignoring_poison(arrived).map(|at| now.saturating_sub(at))
-    }
-
-    /// The time (ns) since the newest base_states arrived.
-    pub fn since_base(&self) -> Option<u64> {
-        self.since(&self.base_arrived_ns)
-    }
-
-    /// The time (ns) since the newest scan arrived.
+    /// The age (ns) of the newest scan by measurement and reception, whichever is older.
     pub fn since_scan(&self) -> Option<u64> {
-        self.since(&self.scan_arrived_ns)
+        let now = self.clock.now_ns();
+        lock_ignoring_poison(&self.scan_time_ns).map(|at| now.saturating_sub(at))
     }
 }
 
@@ -167,37 +140,24 @@ mod tests {
     }
 
     #[test]
-    fn a_message_arrives_at_the_clock_or_at_its_own_time_when_the_clock_lags_it() {
+    fn the_scan_ages_from_the_earlier_of_ray_zero_and_reception() {
         let (clock, feed) = NodeClock::simulation();
+        let inputs = Inputs::new(clock);
         feed.tick(5_000);
-        let inputs = Inputs::new(clock, std::time::Duration::from_secs(2));
-        assert_eq!(
-            inputs.arrival_of(3_000),
-            5_000,
-            "measured before the clock's time"
-        );
-        assert_eq!(
-            inputs.arrival_of(9_000),
-            9_000,
-            "stamped past the lagging clock"
-        );
-        *lock_ignoring_poison(&inputs.scan_arrived_ns) = Some(inputs.arrival_of(9_000));
-        assert_eq!(
-            inputs.since_scan(),
-            Some(0),
-            "heard while the clock catches up"
-        );
+        inputs.scan_arrives(3_000, 5_000);
+        assert_eq!(inputs.since_scan(), Some(2_000));
+        inputs.scan_arrives(9_000, 5_000);
         feed.tick(10_000);
-        assert_eq!(inputs.since_scan(), Some(1_000));
+        assert_eq!(inputs.since_scan(), Some(5_000));
     }
 
     #[test]
     fn scans_count_in_their_order_of_arrival() {
         let (clock, _feed) = NodeClock::simulation();
-        let inputs = Inputs::new(clock, std::time::Duration::from_secs(2));
+        let inputs = Inputs::new(clock);
         assert_eq!(inputs.scans_arrived(), Arrival(0));
         assert_eq!(
-            [inputs.scan_arrives(), inputs.scan_arrives()],
+            [inputs.scan_arrives(5, 6), inputs.scan_arrives(3, 7)],
             [Arrival(1), Arrival(2)]
         );
         assert_eq!(inputs.scans_arrived(), Arrival(2));

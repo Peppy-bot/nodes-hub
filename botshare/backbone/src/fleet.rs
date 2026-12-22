@@ -13,14 +13,21 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use control_core::halt::HaltGate;
+use control_core::halt::HoldEdge;
 use peppygen::NodeRunner;
 
-/// The follow of the fleet into `gate` until the node stops, or the refusal
-/// of a second follow of the gate.
+use crate::status::BaseStatus;
+
+/// Follow the fleet into the halt gate until the node stops.
 pub fn follow(
     runner: Arc<NodeRunner>,
-    gate: HaltGate,
+    status: BaseStatus,
 ) -> peppygen::Result<impl Future<Output = ()> + Send + use<>> {
-    control_core::follow_fleet_changes!(runner, gate, |_edge| std::future::ready(()))
+    let gate = status.gate().clone();
+    control_core::follow_fleet_changes!(runner, gate, move |edge| {
+        if matches!(edge, Some(HoldEdge::Entered(_))) {
+            status.remember_hold();
+        }
+        std::future::ready(())
+    })
 }

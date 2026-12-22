@@ -1,13 +1,10 @@
-//! The moves of base_navigation that hold no pose: a spin turns the base in
-//! place by its angle, a drive_on_heading drives it ahead and a back_up back
-//! by their distance, each from where the robot frame stands when it is
-//! accepted, in odom, as the [`Turn`] and the [`StraightDrive`] of the
-//! recoveries step and sweep. A move fails with `blocked` when its sweep meets
-//! an occupied cell, and with `timeout` when the timeout_s it gives passes
-//! before the odometry measures the whole turn or distance. It completes at
-//! the step the odometry measures it, as Nav2's Spin and DriveOnHeading
-//! succeed there (nav2_behaviors plugins/spin.cpp:119-121,
-//! include/nav2_behaviors/plugins/drive_on_heading.hpp:131-133).
+//! The moves of base_navigation run in odom. A spin turns in place, a
+//! drive_on_heading drives ahead and a back_up drives backward. They share
+//! [`Turn`] and [`StraightDrive`] with the recoveries. A move completes
+//! when odometry measures its whole turn or distance in the requested
+//! direction. The timeout counts from acceptance, including any braking.
+//! A sweep that meets an occupied cell fails with `blocked`. A straight
+//! drive whose end falls outside the grid after braking fails with `rejected`.
 
 use control_core::planar_pose::PlanarPose;
 use control_core::twist::PlanarTwist;
@@ -31,7 +28,7 @@ enum Motion {
 pub enum MoveFeedback {
     /// A spin's angle turned (rad), by the odometry.
     AngleTurned(f64),
-    /// A drive's distance (m) from where it started, by the odometry.
+    /// A drive's progress (m) along its requested direction, floored at zero.
     DistanceTraveled(f64),
 }
 
@@ -40,6 +37,7 @@ pub enum MoveFeedback {
 pub struct MoveInputs<'a> {
     pub now_ns: i64,
     pub pose: PlanarPose,
+    pub velocity: PlanarTwist,
     pub grid: &'a CostGrid,
     pub footprint: &'a PaddedFootprint,
 }
@@ -93,7 +91,9 @@ impl Move {
     fn feedback(&self, pose: PlanarPose) -> MoveFeedback {
         match &self.motion {
             Motion::Turn(turn) => MoveFeedback::AngleTurned(turn.turned_rad()),
-            Motion::Straight(drive) => MoveFeedback::DistanceTraveled(drive.traveled_m(pose)),
+            Motion::Straight(drive) => {
+                MoveFeedback::DistanceTraveled(drive.progress_m(pose).max(0.0))
+            }
         }
     }
 
@@ -102,14 +102,17 @@ impl Move {
         if let Motion::Turn(turn) = &mut self.motion {
             turn.measure(inputs.pose.yaw());
         }
-        let feedback = self.feedback(inputs.pose);
         let motion_step = match &mut self.motion {
             Motion::Turn(turn) => {
                 turn.step(inputs.pose, inputs.now_ns, inputs.grid, inputs.footprint)
             }
-            Motion::Straight(drive) => {
-                drive.step(inputs.pose, inputs.now_ns, inputs.grid, inputs.footprint)
-            }
+            Motion::Straight(drive) => drive.step(
+                inputs.pose,
+                inputs.now_ns,
+                inputs.grid,
+                inputs.footprint,
+                inputs.velocity,
+            ),
         };
         let (command, ended) = match motion_step {
             MotionStep::Command(command) => (Some(command), None),
@@ -118,11 +121,15 @@ impl Move {
                 None,
                 Some(Ended::Failed(Failure::new(FailureKind::Blocked, why))),
             ),
+            MotionStep::Rejected(why) => (
+                None,
+                Some(Ended::Failed(Failure::new(FailureKind::Rejected, why))),
+            ),
             MotionStep::TimedOut(why) => (None, Some(Ended::TimedOut(why))),
         };
         MoveStep {
             command,
-            feedback,
+            feedback: self.feedback(inputs.pose),
             ended,
         }
     }
@@ -147,6 +154,7 @@ mod tests {
         MoveInputs {
             now_ns,
             pose,
+            velocity: PlanarTwist::ZERO,
             grid,
             footprint,
         }
@@ -187,6 +195,31 @@ mod tests {
                 Some(Ended::Completed)
             )
         );
+    }
+
+    #[test]
+    fn a_straight_drive_counts_only_progress_along_its_initial_axis() {
+        let (base, config, free) = (base(1.0), config(), grid(&[]));
+        let start = PlanarPose::new(0.0, 0.0, std::f64::consts::FRAC_PI_2).unwrap();
+        let request = StraightRequest {
+            distance_m: PositiveFinite::parse(0.5).unwrap(),
+            speed_m_s: PositiveFinite::parse(0.3).unwrap(),
+            timeout_ns: Some(2),
+        };
+        for (direction, sign) in [(Direction::Forward, 1.0), (Direction::Backward, -1.0)] {
+            let mut drive = Move::straight(direction, request, &base, &config, start, 0);
+            for (time, along, expected) in [(1, -0.6, 0.0), (2, 0.25, 0.25)] {
+                let pose = PlanarPose::new(0.6, sign * along, 1.0).unwrap();
+                let step = drive.step(&inputs(time, pose, &free, &base.padded_footprint));
+                assert!(step.ended.is_none(), "{step:?}");
+                let MoveFeedback::DistanceTraveled(m) = step.feedback else {
+                    panic!("a straight drive reports its distance");
+                };
+                assert!((m - expected).abs() < 1e-9, "{m}");
+            }
+            let late = drive.step(&inputs(3, start, &free, &base.padded_footprint));
+            assert!(matches!(late.ended, Some(Ended::TimedOut(_))));
+        }
     }
 
     // A spin completes at the step the odometry measures its angle; one
