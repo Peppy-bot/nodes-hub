@@ -9,35 +9,8 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 
+from project_reach import EXCLUDED_DIRECTORIES, owning_project, projects_of, reach_of
 import shard_plan
-from tracked_files import SETTINGS_DIRECTORIES
-
-
-EXCLUDED_DIRECTORIES = {
-    ".git", ".github", ".peppy", "target", "node_modules", ".venv", "venv", "dist", "build",
-    "__pycache__",
-} | SETTINGS_DIRECTORIES
-
-# The files under .github that .github/workflows/tests.yml runs or reads: the
-# workflow, the lockfile that pins the commits of its actions, its scripts and
-# the local actions. A name that ends with `/` is a directory.
-TEST_HARNESS = (
-    ".github/workflows/tests.yml",
-    ".github/workflows/actions.lock",
-    ".github/scripts/",
-    ".github/actions/",
-)
-
-# The suffixes of the source files that a job reads under .github too:
-# `python-syntax` compiles each tracked Python file, and
-# `javascript-typescript` runs each tracked Node test with the modules that it
-# imports. Such a file under .github is never metadata.
-SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
-
-# The files that no build and no test reads, by their lowercase name: the
-# licence, the notice and the MCP settings of the agents. A Markdown file is
-# metadata too. `.gitignore` is not: `peppy repo index` reads it.
-METADATA_FILES = {"license", "license.txt", "notice", "notice.txt", ".mcp.json"}
 
 
 @dataclass(frozen=True)
@@ -45,9 +18,9 @@ class Inventory:
     """Every suite the repository holds, and the projects that own them.
 
     A project is a directory this repository tests as a unit: a cargo workspace
-    or a node. Nothing finer, because a suite sits beside the project it covers
-    rather than inside it (`sim_isaac/tests/`), and the project is what owns the
-    image and the lockfile that suite runs against.
+    or a node (see project_reach.py). Nothing finer, because a suite sits beside
+    the project it covers rather than inside it (`sim_isaac/tests/`), and the
+    project is what owns the image and the lockfile that suite runs against.
     """
 
     rust_projects: list[str]
@@ -85,7 +58,7 @@ def take_inventory(root: Path = Path(".")) -> Inventory:
     """
     rust_projects = []
     python_tests = []
-    projects = set()
+    files = []
 
     for directory, subdirectories, filenames in os.walk(root, onerror=fail_walk):
         subdirectories[:] = [
@@ -96,10 +69,9 @@ def take_inventory(root: Path = Path(".")) -> Inventory:
             path = project / filename
             if (root / path).is_symlink() or not (root / path).is_file():
                 continue
+            files.append(path.as_posix())
             if filename == "Cargo.toml":
                 rust_projects.append(project.as_posix())
-            if filename in ("Cargo.toml", "peppy.json5"):
-                projects.add(project.as_posix())
             if fnmatch.fnmatchcase(filename, "test_*.py") or fnmatch.fnmatchcase(
                 filename, "*_test.py"
             ):
@@ -109,53 +81,8 @@ def take_inventory(root: Path = Path(".")) -> Inventory:
     return Inventory(
         rust_projects=sorted(rust_projects, key=os.fsencode),
         python_tests=sorted(python_tests, key=os.fsencode),
-        projects=sorted(projects, key=os.fsencode),
+        projects=projects_of(files),
     )
-
-
-def owning_project(path: str, projects: set[str]) -> str | None:
-    """The project a path belongs to: the longest of its ancestors, or itself,
-    that is one.
-
-    `None` for a path no project holds, which is what sends a root-level change
-    to every project.
-    """
-    candidate = PurePosixPath(path)
-    while True:
-        name = candidate.as_posix()
-        if name in projects:
-            return name
-        if name == ".":
-            return None
-        candidate = candidate.parent
-
-
-def is_test_harness(path: str) -> bool:
-    """Whether the test workflow runs or reads the file at `path`."""
-    return any(
-        path.startswith(entry) if entry.endswith("/") else path == entry
-        for entry in TEST_HARNESS
-    )
-
-
-def is_metadata(path: str) -> bool:
-    """Whether a path that no project holds is a file that no build and no
-    test reads.
-
-    Under .github, each file is metadata but the test harness and the source
-    files (see `SOURCE_SUFFIXES`): the code owners, the templates and the
-    other workflows. Outside it, documentation, the licence and each file in
-    a directory of settings (see `SETTINGS_DIRECTORIES`), which no job reads,
-    are. Each other file is not, so a file that no rule names puts every
-    project in scope.
-    """
-    if path.startswith(".github/"):
-        return not (is_test_harness(path) or path.lower().endswith(SOURCE_SUFFIXES))
-    parts = PurePosixPath(path).parts
-    if SETTINGS_DIRECTORIES.intersection(parts):
-        return True
-    name = parts[-1].lower()
-    return name.endswith(".md") or name in METADATA_FILES
 
 
 def changed_files() -> list[str] | None:
@@ -193,28 +120,16 @@ def everything(inventory: Inventory, scope: str) -> Selection:
 
 
 def select(inventory: Inventory, changed: list[str] | None) -> Selection:
-    """Narrow the inventory to the projects a change reaches.
-
-    A path no project holds reaches all of them: the test workflow, the
-    scripts it runs, anything at the root. Metadata is the exception (see
-    `is_metadata`), since nothing builds or tests it, so it is passed over
-    rather than escalated.
-    """
+    """Narrow the inventory to the projects a change reaches (see `reach_of`)."""
     if changed is None:
         return everything(inventory, "every project")
 
-    reached: set[str] = set()
-    projects = set(inventory.projects)
-    for path in changed:
-        project = owning_project(path, projects)
-        if project:
-            reached.add(project)
-            continue
-        if is_metadata(path):
-            continue
-        return everything(inventory, f"every project ({path} belongs to none of them)")
-
-    if not reached:
+    reach = reach_of(changed, inventory.projects)
+    if reach.unowned is not None:
+        return everything(
+            inventory, f"every project ({reach.unowned} belongs to none of them)"
+        )
+    if not reach.projects:
         return Selection(
             "nothing: this pull request only changes metadata outside every project",
             [],
@@ -226,10 +141,10 @@ def select(inventory: Inventory, changed: list[str] | None) -> Selection:
         rust_projects=[
             project
             for project in inventory.rust_projects
-            if owning_project(project, reached)
+            if owning_project(project, reach.projects)
         ],
         python_tests=[
-            test for test in inventory.python_tests if owning_project(test, reached)
+            test for test in inventory.python_tests if owning_project(test, reach.projects)
         ],
     )
 

@@ -54,33 +54,6 @@ REPOSITORY = inventory(
 )
 
 
-class OwningProject(unittest.TestCase):
-    def test_a_file_belongs_to_the_project_holding_it(self):
-        self.assertEqual(
-            discovery.owning_project("openarm/arm/src/main.rs", {"openarm/arm"}),
-            "openarm/arm",
-        )
-
-    def test_a_project_owns_itself(self):
-        self.assertEqual(
-            discovery.owning_project("zed_camera", {"zed_camera"}), "zed_camera"
-        )
-
-    def test_the_longest_ancestor_wins(self):
-        projects = {"openarm", "openarm/arm"}
-        self.assertEqual(
-            discovery.owning_project("openarm/arm/Cargo.toml", projects), "openarm/arm"
-        )
-
-    def test_a_path_no_project_holds_belongs_to_none(self):
-        self.assertIsNone(
-            discovery.owning_project(".github/workflows/tests.yml", {"openarm/arm"})
-        )
-
-    def test_a_project_at_the_root_holds_every_path(self):
-        self.assertEqual(discovery.owning_project("scripts/run.sh", {"."}), ".")
-
-
 class Select(unittest.TestCase):
     def test_a_run_with_no_diff_covers_every_project(self):
         selection = discovery.select(REPOSITORY, None)
@@ -230,83 +203,6 @@ class Select(unittest.TestCase):
             REPOSITORY, ["old_camera/Cargo.toml", "old_camera/README.md"]
         )
         self.assertEqual(selection.rust_projects, REPOSITORY.rust_projects)
-
-
-class IsMetadata(unittest.TestCase):
-    def test_files_under_github_other_than_the_test_harness_are_metadata(self):
-        for path in (
-            ".github/CODEOWNERS",
-            ".github/workflows/open-code-review.yml",
-            ".github/workflows/pr-title.yml",
-            ".github/pull_request_template.md",
-            ".github/ISSUE_TEMPLATE/bug.yml",
-            ".github/release.yml",
-        ):
-            with self.subTest(path=path):
-                self.assertTrue(discovery.is_metadata(path))
-
-    def test_the_test_harness_is_not_metadata(self):
-        for path in (
-            ".github/workflows/tests.yml",
-            ".github/workflows/actions.lock",
-            ".github/scripts/discover-tests.py",
-            ".github/scripts/README.md",
-            ".github/actions/setup/action.yml",
-        ):
-            with self.subTest(path=path):
-                self.assertFalse(discovery.is_metadata(path))
-
-    def test_documentation_licences_and_agent_settings_are_metadata(self):
-        for path in (
-            "README.md",
-            "docs/Guide.MD",
-            "CLAUDE.local.md",
-            "LICENSE",
-            "NOTICE",
-            ".mcp.json",
-            ".claude",
-            ".claude/settings.json",
-            "docs/.claude/commands/review.md",
-            ".opencodereview/rule.json",
-            ".vscode/settings.json",
-        ):
-            with self.subTest(path=path):
-                self.assertTrue(discovery.is_metadata(path))
-
-    def test_a_source_file_under_github_or_outside_settings_is_not_metadata(self):
-        for path in (
-            ".github/tools/report.py",
-            ".github/tools/report.test.ts",
-            ".github/hooks/run.cjs",
-            ".github/Example.PY",
-            "docs/example.mjs",
-        ):
-            with self.subTest(path=path):
-                self.assertFalse(discovery.is_metadata(path))
-
-    def test_each_file_in_a_settings_directory_is_metadata(self):
-        for path in (
-            ".claude/hooks/check.py",
-            ".claude/hooks/pyproject.toml",
-            ".claude/hooks/uv.lock",
-            ".vscode/tools/check.test.ts",
-            ".vscode/tools/package.json",
-            "docs/.opencodereview/rule.mjs",
-        ):
-            with self.subTest(path=path):
-                self.assertTrue(discovery.is_metadata(path))
-
-    def test_files_that_a_build_or_a_check_can_read_are_not_metadata(self):
-        for path in (
-            "peppy_repository.json5",
-            ".gitignore",
-            "scripts/relock.sh",
-            "license.py",
-            "Makefile",
-            "github/CODEOWNERS",
-        ):
-            with self.subTest(path=path):
-                self.assertFalse(discovery.is_metadata(path))
 
 
 def git(*arguments, cwd):
