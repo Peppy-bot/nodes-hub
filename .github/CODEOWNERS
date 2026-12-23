@@ -9,7 +9,9 @@
 #
 # The scripts of /.github/scripts/ have no owner: only test jobs, which name
 # no environment, run them. A path under /.github/ has no owner only when no
-# job that names an environment runs it.
+# job that names an environment runs it. So project_reach.py has an owner: the
+# merge-set bot of peppy runs the copy on `main` in its environment merge-set,
+# with a token that can write to every repository of a merge set.
 #
 # The App `peppy-open-code-review` approves a pull request of a set when no
 # finding of the set is open, and the author controls that approval: a user
@@ -37,6 +39,7 @@
 # that name, which .claude/ does not.
 /.github/ @Peppy-bot/peppy-super-admin
 /.github/scripts/
+/.github/scripts/project_reach.py @Peppy-bot/peppy-super-admin
 .claude/ @Peppy-bot/peppy-super-admin
 .claude @Peppy-bot/peppy-super-admin
 .mcp.json @Peppy-bot/peppy-super-admin

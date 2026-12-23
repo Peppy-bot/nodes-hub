@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from tracked_files import SETTINGS_DIRECTORIES
+from project_reach import SETTINGS_DIRECTORIES
 
 
 # Build output, installed packages and the directories of settings.
