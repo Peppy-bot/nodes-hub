@@ -498,9 +498,15 @@ pub async fn run(
             if arm_admission[arm] == Admission::Stale {
                 continue;
             }
-            publishers.arm_setpoints[arm]
+            // The contact check takes this arm's own send time: the send to
+            // the arm before may have taken a while.
+            let sending_at = clock.now()?;
+            let published = publishers.arm_setpoints[arm]
                 .send(sent_at, &governed_q, &dq)
                 .await;
+            if published {
+                planners[arm].note_sent(sending_at);
+            }
         }
 
         // Publish each active arm's governed opening fraction on its pairing

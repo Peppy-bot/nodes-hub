@@ -294,13 +294,34 @@ fresh measurement reports the grasp point of the joints commanded last, at
 the time on the backbone's clock it reports them.
 
 A `move_arm_joints`, `execute_joint_path` or `move_arm` goal that gives
-`contact_gap_m` also ends on contact. On each tick of the move the
-arm's planner compares two grasp points: the one of the joints the arm
-measures, and the one of the joints the arm was commanded to last
-(`Planner::stands_on_contact`, one check for the three moves). An arm that an
-object holds on its way falls behind its command. Once the two grasp points
-stand farther apart than the gap, the move completes with `ended_on_contact`
-true, and its result gives where the arm stands. The ends of a move come in
+`contact_gap_m` also ends on contact. On each control step of the move the
+arm's planner compares grasp points (`Planner::find_contact`, one check for the
+three moves): an arm that an object holds on its way falls behind its command.
+The move completes with `ended_on_contact` true, and its result gives where the
+arm stands, once the grasp point of the measured joints stands farther than the
+gap from that of either:
+
+- the setpoint that was in force when the arm measured them, the last one sent
+  by the measurement's timestamp (`SentCommands::in_force_at`, which looks back
+  at most 0.1 s), so one late measurement of a free arm is no contact;
+- the last setpoint, for more than 5 control steps in a row, whatever the
+  timestamp says;
+- the last setpoint, on any step once the plan of the move is over: at the
+  planned end of a `move_arm` or `move_arm_joints`, and for a joint path once
+  it has played to its end or its settle timeout has passed.
+
+A late measurement lets the command go on past the gap by at most the hand
+speed times min(its age, 0.1 s), and never by more than 5 control steps past
+the first setpoint beyond the gap: at 100 Hz and 0.05 m/s, 0.5 mm for each
+10 ms of age and 2.5 mm in all. A joint path sends one more step on the tick
+that ends it. An arm whose measurements all come so late that the command
+passes the gap meanwhile ends its move on contact too: its measurements are the
+same as those of an arm that drags behind its command with a clock that runs
+behind. The check starts over with each move and when a follower recovers. The
+move's end logs which of the three found the contact, both distances, the age
+of the measurement and the speed of the hand in it.
+
+The ends of a move come in
 the order of the limb_motion contract (`settle::verdict`): a cancel or the
 stop, a settle, which completes the move with `ended_on_contact` false, a
 contact, and the settle timeout. A goal that gives no gap has no contact check.
@@ -753,6 +774,7 @@ The robot's own body is not checked for hiding a point from the camera.
 | `goal_queue.rs` | the goals of a limb that wait for the loop, and what a goal's caller cancels (`Cancellable`), over every action's generated goal | the loop hears a cancel between its steps, whichever action's goal it ends |
 | `planner.rs` | per-arm mode machine (Follow / joint move / Cartesian move / share of an `execute_joint_path` path) -> one rate-limited candidate + the stream-tick Jacobian | knows one arm only, but for the path its share follows; never the collision model |
 | `planner/path.rs` | the shares of an `execute_joint_path` path: its start on the arms it names (`start_path`), its judgment (`judge_path`, `resume_judged_path`), the pace a committed step plays its clock at, one pace for the two clocks of a path of both arms (`commit_both`) | reaches the collision model only through the `PathGuard` `judge_path` is handed |
+| `planner/sent_commands.rs` | the setpoints an arm was sent over the last 0.1 s with their send times, and which of them was in force when the arm measured itself | the contact check compares what was measured and commanded at one time |
 | `planner/stream_smoothing.rs` | the smoothing of a streamed pose's steps: one Butterworth per joint at MoveIt Servo's default cutoff for the control period | a smoother can overshoot its input, so the planner holds its output to the velocity limit |
 | `path_checks.rs` | the judgments of `execute_joint_path` paths on a blocking thread, and the resumption of their shares on the tick each judgment comes | the loop never waits on a judgment |
 | `settle.rs` | `Settle`, `PoseTolerance` (the slack a Cartesian move settles within), `ContactGap` (the gap a goal names for a contact), the verdict an arm move gets on each tick, and how far a joint target or a grasp point still stands from its target | one rule for the joint move, the joint path and the Cartesian move |

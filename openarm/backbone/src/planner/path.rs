@@ -40,8 +40,8 @@ use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use super::{
-    ANOTHER_MOVE_IN_FLIGHT, Advance, Measurement, Mode, Origin, Outcome, Planner, Unmeasured,
-    planned_end,
+    ANOTHER_MOVE_IN_FLIGHT, Advance, Contact, Measurement, Mode, Origin, Outcome, Planner,
+    Unmeasured, planned_end,
 };
 use crate::arm_order::ArmOrder;
 use crate::failure::{Failure, FailureKind, PathFailure, stale_failure};
@@ -471,21 +471,21 @@ impl PathShare {
     }
 }
 
-/// What a tick finds of the contact of a path's arms: whether the share's own
-/// arm stands on contact, and whether an arm of the path does. A contact of
-/// one arm ends every share of its path on that tick.
+/// What a tick finds of the contact of a path's arms: the contact the share's
+/// own arm stands on, and whether an arm of the path stands on one. A contact
+/// of one arm ends every share of its path on that tick.
 #[derive(Clone, Copy)]
 pub(super) struct PathContact {
-    this_arm: bool,
+    this_arm: Option<Contact>,
     on_the_path: bool,
 }
 
 impl PathContact {
     /// The contact of a share whose path moves its arm alone.
-    pub(super) fn of_one(this_arm: bool) -> Self {
+    pub(super) fn of_one(this_arm: Option<Contact>) -> Self {
         Self {
             this_arm,
-            on_the_path: this_arm,
+            on_the_path: this_arm.is_some(),
         }
     }
 
@@ -494,7 +494,7 @@ impl PathContact {
     fn of_this_arm(self, outcome: Outcome) -> Outcome {
         match outcome {
             Outcome::Contact { .. } => Outcome::Contact {
-                this_arm: self.this_arm,
+                this_arm: self.this_arm.is_some(),
             },
             other => other,
         }
@@ -560,22 +560,25 @@ impl Planner {
         self.proposed.map(|step| step.pace(governed))
     }
 
-    /// Whether the arm of a share that follows its path stands on contact on
-    /// the step it proposed this tick: its measured grasp point past the
-    /// goal's contact gap from the grasp point of the joints the step
-    /// started from ([`Planner::stands_on_contact`]).
-    pub(super) fn stands_on_path_contact(&self) -> bool {
+    /// The contact the arm of a share that follows its path stands on, on the
+    /// step it proposed this tick and before its commit
+    /// ([`Planner::find_contact`]). The plan is over once the step plays the
+    /// path to its end, which a path that the guard holds back reaches after
+    /// its planned end, or once the settle timeout has passed.
+    pub(super) fn find_path_contact(&mut self) -> Option<Contact> {
+        let step = self.proposed?;
         let Mode::PathShare(PathShare {
-            stage: ShareStage::Following { .. },
+            stage: ShareStage::Following { traj, .. },
+            settle,
             contact,
             ..
         }) = &self.mode
         else {
-            return false;
+            return None;
         };
-        self.proposed.is_some_and(|step| {
-            self.stands_on_contact(*contact, &step.from, &step.measured.positions)
-        })
+        let (gap, clock) = (*contact, traj.clock());
+        let over = clock.fraction(step.at) >= 1.0 || step.at >= planned_end(clock) + settle.timeout;
+        self.find_contact(gap, &step.measured, over)
     }
 
     /// Adopt `governed`, play a joint path's clock on at `pace`, and end the
@@ -618,6 +621,9 @@ impl Planner {
         let Some(outcome) = judged.map(|outcome| contact.of_this_arm(outcome)) else {
             return;
         };
+        if let Some(found) = contact.this_arm.filter(|_| outcome.ended_on_contact()) {
+            self.log_contact(&found, &step.measured);
+        }
         if outcome.ended_short() {
             self.hold_where_it_stands(step.measured.positions);
         }
@@ -670,7 +676,7 @@ impl Planner {
 
     /// Start the arm's share that waits for `judgment`, if it holds one, on
     /// `traj`, the judged path, the arm's command moved onto `start`, the
-    /// arm's joints at the path's start.
+    /// arm's joints at the path's start, and its contact check started over.
     fn start_awaited(
         &mut self,
         judgment: JudgmentId,
@@ -687,6 +693,7 @@ impl Planner {
             };
         }
         self.setpoint = start;
+        self.reset_contact_check();
         self.stream_smoothing.reset();
     }
 
@@ -1164,8 +1171,8 @@ pub fn commit_both(planners: &mut PerArm<Planner, ARMS>, governed: &PerArm<Joint
         }
         return;
     };
-    let on_contact = PerArm::<_, ARMS>::from_fn(|arm| planners[arm].stands_on_path_contact());
-    let on_the_path = on_contact.iter().any(|on_contact| *on_contact);
+    let on_contact = PerArm::<_, ARMS>::from_fn(|arm| planners[arm].find_path_contact());
+    let on_the_path = on_contact.iter().any(Option::is_some);
     for arm in PerArm::<(), ARMS>::ids() {
         let contact = PathContact {
             this_arm: on_contact[arm],
@@ -1185,12 +1192,13 @@ mod tests {
 
     use control_core::positive_finite::PositiveFinite;
 
-    use crate::planner::Goal;
     use crate::planner::Tick;
+    use crate::planner::{Goal, MAX_STEPS_PAST_GAP};
     use crate::test_support::{
         ARMS_WOULD_MEET, BOTH_HELD, NO_STOP, OpenGuard, Refusing, claimed, claimed_move_slot,
-        clear_hold, distance_to_segment, measured_at_setpoints, path_goal_through, plan_config,
-        planner_holding, share_reply, standing_at, stopped_by, test_guard, test_settle,
+        clear_hold, distance_to_segment, measured_at, measured_at_setpoints, path_goal_through,
+        plan_config, planner_holding, share_reply, standing_at, stopped_by, test_guard,
+        test_settle,
     };
     use control_core::move_slot::{MoveSlot, SlotRelease};
 
@@ -1270,6 +1278,17 @@ mod tests {
         measured: &PerArm<JointVec, ARMS>,
         now: Instant,
     ) -> PerArm<Tick, ARMS> {
+        let measured = PerArm::from_fn(|arm| standing_at(measured[arm]));
+        tick_both_reporting(planners, measured, now).await
+    }
+
+    /// One tick of both planners at `now`, the latest state of each arm in
+    /// `states`, with no goal queued.
+    async fn tick_both_reporting(
+        planners: &mut PerArm<Planner, ARMS>,
+        states: PerArm<ArmState, ARMS>,
+        now: Instant,
+    ) -> PerArm<Tick, ARMS> {
         let (_goal_tx, mut goals) = goal_queue(1);
         let move_slot = MoveSlot::default();
         let mut ticks = Vec::new();
@@ -1277,7 +1296,7 @@ mod tests {
             ticks.push(
                 planners[arm]
                     .tick(
-                        standing_at(measured[arm]),
+                        states[arm],
                         None,
                         &mut goals,
                         &move_slot,
@@ -3043,6 +3062,283 @@ mod tests {
         assert_eq!(report.outcome, Outcome::Complete);
         let other = done_rx.try_recv().expect("both shares settle on one tick");
         assert_eq!(other.outcome, Outcome::Complete);
+    }
+
+    /// How the followers of a test report what their arms measure.
+    #[derive(Clone, Copy, Debug)]
+    enum Reports {
+        /// Each measurement comes this many ticks late, under its own stamp.
+        Late(u32),
+        /// Each measurement comes at once, its stamp standing still from this
+        /// tick on.
+        StampedUntil(u32),
+        /// Each measurement comes at once but the one after the tick `after`,
+        /// which comes `late` ticks late, and those behind it wait for it.
+        Stall { after: u32, late: u32 },
+    }
+
+    impl Reports {
+        /// The tick of the measurement that is the latest on tick `k`, and
+        /// the tick its stamp gives.
+        fn latest_on(self, k: u32) -> (u32, u32) {
+            match self {
+                Self::Late(ticks) => (k.saturating_sub(ticks), k.saturating_sub(ticks)),
+                Self::StampedUntil(last) => (k, k.min(last)),
+                Self::Stall { after, late } if k > after && k <= after + late => (after, after),
+                Self::Stall { .. } => (k, k),
+            }
+        }
+    }
+
+    /// A path of `arms` from [`BOTH_HELD`] to [`BOTH_TO`] that a test plays.
+    #[derive(Clone)]
+    struct Run<'a> {
+        arms: &'a [&'a str],
+        /// The least time the path takes.
+        duration: Duration,
+        gap_m: f64,
+        settle_timeout: Duration,
+        /// The ticks on which the collision guard holds the arms.
+        held: std::ops::Range<u32>,
+    }
+
+    impl<'a> Run<'a> {
+        /// As fast as the limits run it, with the contact gap [`GAP_M`].
+        fn fast(arms: &'a [&'a str]) -> Self {
+            Self {
+                arms,
+                duration: Duration::ZERO,
+                gap_m: GAP_M,
+                settle_timeout: Duration::from_secs(1),
+                held: 0..0,
+            }
+        }
+    }
+
+    /// How a path of [`play_sent`] ended.
+    struct Played {
+        ends: Vec<(ArmId, Outcome<PathFailure>)>,
+        /// The joints both arms were commanded to on each tick from the start
+        /// of the path on, that of the tick of the end last.
+        commands: Vec<PerArm<JointVec, ARMS>>,
+    }
+
+    impl Played {
+        /// How far (m) the grasp point of `arm` was commanded past the joints
+        /// `stood` by the tick of the end.
+        fn past_m(&self, arm: ArmId, stood: &JointVec) -> f64 {
+            let last = self.commands.last().expect("the tick of the end");
+            planner_holding(arm, *stood).grasp_points_apart_m(&last[arm], stood)
+        }
+
+        /// The farthest (m) the grasp point of `arm` was commanded in `ticks`
+        /// ticks.
+        fn farthest_m(&self, arm: ArmId, ticks: usize) -> f64 {
+            let planner = planner_holding(arm, BOTH_HELD[arm]);
+            let later = self.commands.iter().skip(ticks);
+            later
+                .zip(&self.commands)
+                .map(|(to, from)| planner.grasp_points_apart_m(&to[arm], &from[arm]))
+                .fold(0.0, f64::max)
+        }
+    }
+
+    /// Play `run` to its end as the loop does: a tick each cycle period, the
+    /// governor letting every step through but where it holds the arms, and
+    /// each setpoint sent on its tick. A tick later each arm stands where
+    /// `stands` puts an arm commanded there, and its follower reports that as
+    /// `reports` says.
+    async fn play_sent(
+        run: &Run<'_>,
+        reports: Reports,
+        stands: impl Fn(ArmId, JointVec) -> JointVec,
+    ) -> Played {
+        let arms = order(run.arms);
+        let mut planners = planners_holding(BOTH_HELD);
+        let (_, claims) = claimed(&arms);
+        let (reply, mut done_rx) = share_reply(&CancellationToken::new());
+        let t0 = Instant::now();
+        let mut goal = path_goal(&arms, &BOTH_TO, run.duration, reply, claims);
+        goal.contact = ContactGap::of(PositiveFinite::parse(run.gap_m).expect("a positive gap"));
+        goal.settle.timeout = run.settle_timeout;
+        start(&mut planners, goal, &mut OpenGuard, t0).expect("the path starts");
+
+        let period = plan_config().cycle_period;
+        let mut commands = vec![BOTH_HELD];
+        let mut ends = Vec::new();
+        for k in 1..=1000 {
+            let (taken, stamped) = reports.latest_on(k);
+            let commanded = commands[taken.saturating_sub(1) as usize];
+            let states = PerArm::from_fn(|arm| ArmState {
+                timestamp: measured_at() + period * stamped,
+                ..standing_at(stands(arm, commanded[arm]))
+            });
+            let ticks = tick_both_reporting(&mut planners, states, t0 + period * k).await;
+            let governed = PerArm::from_fn(|arm| {
+                if run.held.contains(&k) {
+                    planners[arm].setpoint()
+                } else {
+                    ticks[arm].candidate
+                }
+            });
+            commit_both(&mut planners, &governed);
+            for arm in PerArm::<(), ARMS>::ids() {
+                planners[arm].note_sent(measured_at() + period * k);
+            }
+            commands.push(PerArm::from_fn(|arm| planners[arm].setpoint()));
+            while let Ok(report) = done_rx.try_recv() {
+                ends.push((report.arm, report.outcome));
+            }
+            if ends.len() == arms.ids().len() {
+                return Played { ends, commands };
+            }
+        }
+        panic!("the path did not end in 1000 ticks");
+    }
+
+    /// Where an object blocks the arm `arm` on its way to [`BOTH_TO`]:
+    /// halfway.
+    fn blocked_at(arm: ArmId) -> JointVec {
+        std::array::from_fn(|j| 0.5 * (BOTH_HELD[arm][j] + BOTH_TO[arm][j]))
+    }
+
+    /// Where an arm commanded to `commanded` stands with an object at
+    /// [`blocked_at`]: on its command up to there.
+    fn blocked(arm: ArmId, commanded: JointVec) -> JointVec {
+        let from = BOTH_HELD[arm];
+        let block = blocked_at(arm);
+        let beyond =
+            (0..ARM_DOF).any(|j| (commanded[j] - from[j]).abs() > (block[j] - from[j]).abs());
+        if beyond { block } else { commanded }
+    }
+
+    /// A free arm of which one measurement comes late, wherever on a fast
+    /// path that is, runs the path to its end: in the time it takes, the
+    /// command goes on by three times the contact gap.
+    #[tokio::test]
+    async fn one_late_measurement_of_a_free_arm_ends_no_path_on_contact() {
+        const LATE: u32 = 6;
+        for arms in [&["left_arm"][..], &["left_arm", "right_arm"]] {
+            let run = Run::fast(arms);
+            let steady = [Reports::Late(0), Reports::Late(1)].into_iter();
+            let stalls = (1..60)
+                .step_by(3)
+                .map(|after| Reports::Stall { after, late: LATE });
+            for reports in steady.chain(stalls) {
+                let played = play_sent(&run, reports, |_, q| q).await;
+                assert_eq!(played.ends.len(), arms.len());
+                for (arm, outcome) in &played.ends {
+                    assert_eq!(*outcome, Outcome::Complete, "{arm:?}, {reports:?}");
+                }
+                let farthest_m = played.farthest_m(LEFT, LATE as usize);
+                assert!(farthest_m > 2.9 * GAP_M, "{farthest_m} m in {LATE} ticks");
+            }
+        }
+    }
+
+    /// A path that the collision guard holds for a while plays on past its
+    /// planned end, its command still moving: a late measurement of a free
+    /// arm ends it on no contact there either.
+    #[tokio::test]
+    async fn a_late_measurement_ends_no_path_that_plays_past_its_planned_end() {
+        let run = Run {
+            held: 20..80,
+            ..Run::fast(&["left_arm"])
+        };
+        for after in (81..100).step_by(3) {
+            let reports = Reports::Stall { after, late: 6 };
+            let played = play_sent(&run, reports, |_, q| q).await;
+            assert_eq!(played.ends, [(LEFT, Outcome::Complete)], "{reports:?}");
+        }
+    }
+
+    /// An arm that drags behind its command by more than the contact gap ends
+    /// its path on contact, though its follower's clock runs behind by as
+    /// much time as the arm does: the setpoint in force at each stamp is then
+    /// the one the arm stands at.
+    #[tokio::test]
+    async fn a_dragging_arm_ends_its_path_on_contact_though_its_clock_runs_behind() {
+        let arms = ["left_arm", "right_arm"];
+        let played = play_sent(&Run::fast(&arms), Reports::Late(5), |_, q| q).await;
+        let ends = [
+            (LEFT, Outcome::Contact { this_arm: true }),
+            (RIGHT, Outcome::Contact { this_arm: false }),
+        ];
+        assert_eq!(played.ends, ends);
+    }
+
+    /// A path on which an object blocks an arm ends on the contact of that
+    /// arm, however its measurements come, fast and at the 0.05 m/s of a
+    /// guarded line. With measurements on time the setpoint that ends the
+    /// path stands past the gap by a tick at most, and the path sends one
+    /// more on the tick of its end. Late measurements add the ticks they are
+    /// late, and at most [`MAX_STEPS_PAST_GAP`]: 2.5 mm at 0.05 m/s.
+    #[tokio::test]
+    async fn a_blocked_arm_ends_its_path_on_contact_however_its_measurements_come() {
+        let arms = ["left_arm", "right_arm"];
+        let fast = Run::fast(&arms);
+        let guarded = Run {
+            duration: Duration::from_secs(6),
+            ..fast.clone()
+        };
+        let mut cases = vec![
+            (&fast, Reports::Late(0), 0),
+            (&fast, Reports::Late(1), 1),
+            (&guarded, Reports::Late(0), 0),
+            (&guarded, Reports::Late(1), 1),
+            (&guarded, Reports::Late(5), 5),
+            (&guarded, Reports::StampedUntil(20), MAX_STEPS_PAST_GAP),
+        ];
+        // The arms reach the object on about the 30th tick of the fast path.
+        cases.extend((20..44).map(|after| (&fast, Reports::Stall { after, late: 5 }, 5)));
+        for (run, reports, added_ticks) in cases {
+            for arm in PerArm::<(), ARMS>::ids() {
+                let case = format!("{arm:?} blocked, {reports:?}, over {:?}", run.duration);
+                let stands = |a: ArmId, q: JointVec| if a == arm { blocked(a, q) } else { q };
+                let played = play_sent(run, reports, stands).await;
+                for (ended, outcome) in &played.ends {
+                    let this_arm = *ended == arm;
+                    assert_eq!(*outcome, Outcome::Contact { this_arm }, "{case}");
+                }
+                let past_m = played.past_m(arm, &blocked_at(arm));
+                let tick_m = played.farthest_m(arm, 1);
+                if !run.duration.is_zero() {
+                    assert!(tick_m <= 0.05 * 0.01, "{case}: {tick_m} m a tick");
+                }
+                assert!(past_m > GAP_M, "{case}: {past_m} m");
+                assert!(
+                    past_m <= GAP_M + tick_m * f64::from(2 + added_ticks),
+                    "{case}: {past_m} m, {tick_m} m a tick"
+                );
+            }
+        }
+    }
+
+    /// An arm that an object blocks, its command past the contact gap just
+    /// before the end of the path, ends the path on contact though its
+    /// measurements come 50 ms late, not on the settle timeout that passes on
+    /// the tick of the end.
+    #[tokio::test]
+    async fn a_contact_just_before_the_end_of_a_path_is_no_timeout() {
+        for (arm, name) in [(LEFT, "left_arm"), (RIGHT, "right_arm")] {
+            let arms = [name];
+            let free = play_sent(&Run::fast(&arms), Reports::Late(0), |_, q| q).await;
+            // The free arm settles on the tick after its command arrives.
+            let arrives = free
+                .commands
+                .iter()
+                .position(|commanded| commanded[arm] == BOTH_TO[arm])
+                .expect("the command arrives");
+            let run = Run {
+                gap_m: planner_holding(arm, BOTH_HELD[arm])
+                    .grasp_points_apart_m(&free.commands[arrives - 3][arm], &blocked_at(arm)),
+                settle_timeout: Duration::ZERO,
+                ..Run::fast(&arms)
+            };
+            let played = play_sent(&run, Reports::Late(5), blocked).await;
+            assert_eq!(played.ends, [(arm, Outcome::Contact { this_arm: true })]);
+            assert_eq!(played.commands.len(), arrives + 1, "on the tick of the end");
+        }
     }
 
     /// A share that waits for its path's judgment has moved no command: a
