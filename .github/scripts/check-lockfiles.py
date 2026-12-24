@@ -43,13 +43,14 @@ def main() -> int:
         "\n### Lockfiles do not resolve against the generated interfaces\n\n"
         f"`{installed}` generates a `.peppy/libs` these lockfiles cannot resolve against:\n"
         + "".join(f"- {project}\n" for project in stale)
-        + "\nRun `scripts/relock.sh` against that release and commit what it rewrites.\n"
+        + "\nRun `scripts/relock.sh` with the daemon of a dev build of peppy and commit what it rewrites.\n"
     )
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
         stream.write(summary)
     print(
         f"::error::{len(stale)} committed lockfile(s) do not resolve against "
-        f"{installed}'s generated interfaces: run scripts/relock.sh and commit what it rewrites"
+        f"{installed}'s generated interfaces: run scripts/relock.sh with the daemon of a dev build of peppy "
+        "and commit what it rewrites"
     )
     return 1
 

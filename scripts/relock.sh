@@ -4,18 +4,20 @@
 # resolve against it.
 #
 # A node builds against a `peppylib` and a `peppygen` generated into its
-# gitignored `.peppy/libs` by the peppy release installed on this machine, and
+# gitignored `.peppy/libs` by the peppy daemon that runs on this machine, and
 # both are path dependencies, so what they require is an input to resolution.
-# A release that changes those requirements leaves every committed lockfile in
-# the repository stale at once, whichever node the release touched, which is
+# A peppy build that changes those requirements leaves every committed lockfile
+# in the repository stale at once, whichever node the change touched, which is
 # what CI reports when it says the lockfiles no longer resolve against the
-# generated interfaces. This is the fix: run it against the release CI
-# installs and commit what it rewrites.
+# generated interfaces. This is the fix: run it with the daemon of a dev build
+# of peppy, the kind of build that CI installs, and commit what it rewrites.
 #
 # It needs a running daemon, because `peppy node sync` reaches the
 # node_generate service through it, and this checkout registered as a
 # repository (`peppy repo add .`), so a node's dependency on another node here
-# resolves to the working tree rather than to the published copy.
+# resolves to the working tree rather than to the published copy. It refuses
+# the daemon of a published release, whose generated crates name the honez tag
+# of that release where the committed lockfiles name the branch.
 set -euo pipefail
 
 for tool in peppy cargo uv; do
@@ -40,7 +42,27 @@ while IFS= read -r dir; do uv_dirs+=("$dir"); done < <(
     -exec dirname {} \; | sed 's|^\./||' | sort
 )
 
-echo "relocking against $(peppy --version)"
+# The daemon generates the interface code, so its version decides, not the one
+# of the CLI, which can be another build.
+if ! info=$(peppy info); then
+  printf '%s\n' "$info" >&2
+  echo "the relock needs a running daemon of a dev build of peppy: start one, then run this script again" >&2
+  exit 1
+fi
+daemon_version=$(sed -n '/^Daemon Info$/,/^Version: /s/^Version: //p' <<< "$info")
+if [ -z "$daemon_version" ]; then
+  printf '%s\n' "$info" >&2
+  echo "\`peppy info\` names no version of the daemon" >&2
+  exit 1
+fi
+# The rule of `PeppyBuild::from_git_tag` in peppy.
+if [[ "$daemon_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "the running daemon is the peppy release $daemon_version, but the relock needs a dev build of peppy:" \
+    "a release writes its own honez tag into each Cargo.lock, and CI, which installs a dev build, refuses such a lockfile" >&2
+  exit 1
+fi
+
+echo "relocking against $daemon_version"
 
 # Interface code is generated per node, so only a project that is a node has
 # any to generate: `sim_isaac/tests` is a uv project under a node and
@@ -55,7 +77,7 @@ done
 # `cargo metadata` resolves and writes the lockfile without compiling
 # anything, and rewrites only what the manifests now demand: every version the
 # committed lockfile still satisfies stays where it is, so the diff is the
-# release's doing and nothing else.
+# peppy build's doing and nothing else.
 for dir in "${crate_dirs[@]}"; do
   echo "relocking $dir"
   (cd "$dir" && cargo metadata --format-version 1 > /dev/null)

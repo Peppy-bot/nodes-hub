@@ -121,19 +121,14 @@ Rust tests run as `cargo test --locked --workspace`, including unit, integration
 tests for every workspace member. Python tests run as `uv run --locked --with pytest pytest` with
 all discovered files owned by that project. Both lockfiles must be committed current; CI supplies
 pytest, and a node needs no test dependency group of its own to be covered. CI runs `peppy node sync`
-before the tests and fails if it rewrites a manifest, which means the repository lags the peppy
-release CI installs: run the sync locally and commit the result.
+before the tests and fails if it rewrites a manifest, which means the repository lags the peppy dev
+build CI installs: run the sync locally with the daemon of a dev build and commit the result.
 
-## Relocking against a peppy release
+## Relocking against a peppy dev build
 
-The `peppylib` and `peppygen` a node builds against are generated into its gitignored `.peppy/libs`
-by the peppy release installed on the machine, and both are path dependencies, so what they require
-is an input to resolution. A release that changes those requirements leaves every lockfile in the
-repository stale at once, whichever node the release touched. CI checks this before it builds
-anything and names the release and every crate involved.
+The `peppylib` and `peppygen` a node builds against are generated into its gitignored `.peppy/libs` by the peppy daemon that runs on the machine, and both are path dependencies, so what they require is an input to resolution. A peppy build that changes those requirements leaves every lockfile in the repository stale at once, whichever node the change touched. CI checks this before it builds anything and names the build and every crate involved.
 
-The fix is one command, run against the same release, with a daemon up and this checkout registered
-as a repository (`peppy repo add .`):
+The fix is one command, run with the daemon of a dev build of peppy up and this checkout registered as a repository (`peppy repo add .`):
 
 ```sh
 scripts/relock.sh
@@ -141,6 +136,7 @@ scripts/relock.sh
 
 It syncs every node that locks something, refreshes each `Cargo.lock` and `uv.lock` against the
 interfaces it just generated, and prints what to commit. Only what the manifests now demand moves:
-every version the committed lockfile still satisfies stays where it is.
+every version the committed lockfile still satisfies stays where it is. The script stops before it
+changes a file when the running daemon is a published release, whatever build the `peppy` command is.
 
-CI installs a dev build of peppy, and the relock runs against a dev build too. A dev build generates crates that take honez from the branch `main` of its fork, and each committed `Cargo.lock` holds a commit of honez under that branch. A published release of peppy generates crates that name the tag of that release in place of the branch (`peppy-release/<version>`): its sync names the tag in a `Cargo.lock` that holds the honez commit of that release, and cargo resolves the tag for any other. Do not commit a `Cargo.lock` that names such a tag: the build that CI installs does not resolve it. A release tests the nodes before its tag is there, so each `Cargo.lock` has to hold the honez commit that the lockfiles of peppy hold: when a set moves that commit in peppy, move it in each `Cargo.lock` of this repository in the same set (`cargo update -p honez --precise <commit>` in the node).
+The relock needs a dev build because CI installs one. A dev build generates crates that take honez from the branch `main` of its fork, and each committed `Cargo.lock` holds a commit of honez under that branch. A published release of peppy generates crates that name the tag of that release in place of the branch (`peppy-release/<version>`): its sync names the tag in a `Cargo.lock` that holds the honez commit of that release, and cargo resolves the tag for any other. Do not commit a `Cargo.lock` that names such a tag: the build that CI installs does not resolve it. A release tests the nodes before its tag is there, so each `Cargo.lock` has to hold the honez commit that the lockfiles of peppy hold: when a set moves that commit in peppy, move it in each `Cargo.lock` of this repository in the same set (`cargo update -p honez --precise <commit>` in the node).
