@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -193,7 +193,7 @@ fn tree_bound(runner: &NodeRunner) -> bool {
 /// none, and the instant of the newest joint positions measured when it was last
 /// cleared: a frame stamped at or before that instant marks nothing.
 struct Map {
-    voxels: VoxelMap,
+    voxels: Voxels,
     stamp: Option<SystemTime>,
     /// Where the camera stood at the newest depth frame the map took, which a clear keeps;
     /// none before any.
@@ -202,6 +202,27 @@ struct Map {
     cleared_at: Option<SystemTime>,
     /// How many times the map has been cleared.
     clears: u64,
+}
+
+/// The voxels of the map and how many times they may have changed: any mutable access counts.
+struct Voxels {
+    map: VoxelMap,
+    changes: u64,
+}
+
+impl Deref for Voxels {
+    type Target = VoxelMap;
+
+    fn deref(&self) -> &VoxelMap {
+        &self.map
+    }
+}
+
+impl DerefMut for Voxels {
+    fn deref_mut(&mut self) -> &mut VoxelMap {
+        self.changes += 1;
+        &mut self.map
+    }
 }
 
 /// What the map waits on while it holds no frame.
@@ -275,6 +296,8 @@ struct Node<const N: usize, const D: usize, const K: usize> {
     /// What plans and checks count free of the space no ray has reached, with unseen_space
     /// "occupied"; none with "free".
     unseen: Option<UnseenOccupied<N, K>>,
+    /// The last map and field a plan or a check ran on, one of each `MapOf`.
+    counted: [Mutex<Option<Arc<CountedMap>>>; 2],
 }
 
 /// What plans and checks count free of the space no ray of the camera has reached, which
@@ -852,7 +875,10 @@ fn start<const N: usize, const D: usize, const K: usize>(
             roots: BTreeMap::new(),
         }),
         map: Mutex::new(Map {
-            voxels,
+            voxels: Voxels {
+                map: voxels,
+                changes: 0,
+            },
             stamp: None,
             view: None,
             waiting: Waiting::Passing(AWAITING_FRAME.to_string()),
@@ -863,6 +889,7 @@ fn start<const N: usize, const D: usize, const K: usize>(
         restarts: AtomicU64::new(0),
         camera_linked,
         unseen,
+        counted: [Mutex::new(None), Mutex::new(None)],
     })
 }
 
@@ -1010,7 +1037,8 @@ fn sweep_newest<const N: usize, const D: usize, const K: usize>(
     let Some(measured) = node.latest() else {
         return Ok(());
     };
-    if unseen.stands_at(&measured, node.history.borrow().latest_at()) {
+    let at = node.history.borrow().latest_at();
+    if unseen.stands_at(&measured, at) {
         return Ok(());
     }
     let scene = lock(&node.scene).scene.clone();
@@ -2010,6 +2038,8 @@ impl<const K: usize> Group<K> {
 struct Snapshot<const N: usize, const D: usize, const K: usize> {
     scene: PlanningScene,
     voxels: VoxelMap,
+    /// `Voxels::changes` when the voxels were taken.
+    changes: u64,
     stamp: Option<SystemTime>,
     /// Where the camera stood at the newest frame the map took.
     view: Option<View>,
@@ -2030,6 +2060,16 @@ enum MapOf {
     Seen,
 }
 
+/// A map as plans and checks count it, with its distances, and what it was made of.
+struct CountedMap {
+    changes: u64,
+    view: Option<View>,
+    /// None where the map counts as the camera saw it.
+    swept: Option<VoxelSet>,
+    map: VoxelMap,
+    field: DistanceField,
+}
+
 impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
     /// The snapshot of `node`'s planning scene and map now, each object no link carries
     /// placed in the robot frame at the latest time (`placements`), with the arms where
@@ -2042,11 +2082,17 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
         own: OwnBody<N, K>,
     ) -> std::result::Result<Self, PlacingRefusal> {
         let placed = placements(node, LookupTime::Latest)?;
-        let (scene, voxels, stamp, view) = {
+        let (scene, voxels, changes, stamp, view) = {
             let (mut held, map) = node.scene_and_map();
             framed(node, &map)?;
             placed.move_into(&mut held);
-            (held.scene.clone(), map.voxels.clone(), map.stamp, map.view)
+            (
+                held.scene.clone(),
+                map.voxels.map.clone(),
+                map.voxels.changes,
+                map.stamp,
+                map.view,
+            )
         };
         let swept = match (&node.unseen, &latest) {
             (Some(unseen), Some(at)) => Some(
@@ -2062,12 +2108,56 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
         Ok(Self {
             scene,
             voxels,
+            changes,
             stamp,
             view,
             measured,
             own,
             swept,
         })
+    }
+
+    /// The map `on` names and its distances: the ones the last plan or check ran on, while
+    /// the voxels, the camera's view and the swept space they were made of stand.
+    fn counted(&self, node: &Node<N, D, K>, on: MapOf) -> Arc<CountedMap> {
+        let counting = match (on, &node.unseen, &self.swept) {
+            (MapOf::Planning, Some(unseen), Some(swept)) => Some((unseen, swept)),
+            _ => None,
+        };
+        let swept = counting.map(|(_, swept)| swept);
+        let last = &node.counted[usize::from(counting.is_some())];
+        let made = lock(last).clone().filter(|made| {
+            made.changes == self.changes && made.view == self.view && made.swept.as_ref() == swept
+        });
+        if let Some(made) = made {
+            return made;
+        }
+        let started = Instant::now();
+        let map = match counting {
+            Some((unseen, swept)) => {
+                let (map, counted) =
+                    unseen
+                        .known
+                        .planning_map(&self.voxels, swept, self.view.as_ref());
+                info!(
+                    "unseen space: {} voxels counted occupied, {} free, in {:?}",
+                    counted.occupied,
+                    counted.freed,
+                    started.elapsed()
+                );
+                map
+            }
+            None => self.voxels.clone(),
+        };
+        let made = Arc::new(CountedMap {
+            changes: self.changes,
+            view: self.view,
+            swept: swept.cloned(),
+            field: DistanceField::of(&map),
+            map,
+        });
+        *lock(last) = Some(made.clone());
+        made
     }
 
     /// Runs `run` on the arms of `group`, `G` joints in all, as a plan or a check moves
@@ -2091,25 +2181,7 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
             .into_iter()
             .map(|arm| &node.arms[arm])
             .collect();
-        let started = Instant::now();
-        let planning = match (on, &node.unseen, &self.swept) {
-            (MapOf::Planning, Some(unseen), Some(swept)) => Some(unseen.known.planning_map(
-                &self.voxels,
-                swept,
-                self.view.as_ref(),
-            )),
-            _ => None,
-        };
-        let map = planning.as_ref().map_or(&self.voxels, |(map, _)| map);
-        let field = DistanceField::of(map);
-        if let Some((_, counted)) = &planning {
-            info!(
-                "unseen space: {} voxels counted occupied, {} free; the map and its field in {:?}",
-                counted.occupied,
-                counted.freed,
-                started.elapsed()
-            );
-        }
+        let counted = self.counted(node, on);
         let carried = models
             .iter()
             .map(|model| {
@@ -2136,14 +2208,14 @@ impl<const N: usize, const D: usize, const K: usize> Snapshot<N, D, K> {
             .stamp
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos() as u64);
-        let objects = if planning.is_some() {
+        let objects = if counted.swept.is_some() {
             objects.objects(&parts).seen_as(&self.voxels)
         } else {
             objects.objects(&parts)
         };
         let scene = Scene {
-            map,
-            field: &field,
+            map: &counted.map,
+            field: &counted.field,
             stamp: stamp_ns,
             objects,
         };
@@ -3658,6 +3730,84 @@ mod tests {
             arms: PerArm::new([ready(LEFT), ready(RIGHT)]),
             openings: PerArm::new([1.0, 1.0]),
         }
+    }
+
+    // Plans and checks on one map share its count and its distances, and any change of what
+    // they were made of (an object, the space the arms swept) makes them anew.
+    #[test]
+    fn the_counted_map_is_made_again_once_what_it_was_made_of_changes() {
+        let node = started(&unseen_occupied(|_| {}), false);
+        measure_at(&node, after(1_000), still());
+        let taken = || {
+            let latest = node.latest();
+            let own = node.own_at(latest.as_ref());
+            on_a_runtime(|| Snapshot::of(&node, latest, own))
+                .map_err(refused)
+                .expect("a snapshot")
+        };
+        let counted = |on: MapOf| {
+            let snapshot = taken();
+            let counted = snapshot.counted(&node, on);
+            let map = match (&node.unseen, on) {
+                (Some(unseen), MapOf::Planning) => {
+                    let swept = snapshot.swept.as_ref().expect("the swept space");
+                    unseen
+                        .known
+                        .planning_map(&snapshot.voxels, swept, snapshot.view.as_ref())
+                        .0
+                }
+                _ => snapshot.voxels.clone(),
+            };
+            let occupied = |map: &VoxelMap| map.occupied().map(|key| map.center(key)).collect();
+            let (held, fresh): (Vec<_>, Vec<_>) = (occupied(&counted.map), occupied(&map));
+            assert_eq!(held, fresh);
+            counted
+        };
+        let planning = counted(MapOf::Planning);
+        let seen = counted(MapOf::Seen);
+        assert!(Arc::ptr_eq(&planning, &counted(MapOf::Planning)));
+        assert!(Arc::ptr_eq(&seen, &counted(MapOf::Seen)));
+
+        applied(&node, &objects(vec![cube("add", "box", BESIDE)])).expect("added");
+        let with_a_box = counted(MapOf::Planning);
+        assert!(!Arc::ptr_eq(&planning, &with_a_box));
+        assert!(!Arc::ptr_eq(&seen, &counted(MapOf::Seen)));
+
+        let mut moved = still();
+        moved.arms = PerArm::new([elbow_at(LEFT, 1.0), ready(RIGHT)]);
+        measure_at(&node, after(2_000), moved);
+        assert!(!Arc::ptr_eq(&with_a_box, &counted(MapOf::Planning)));
+    }
+
+    // The follower of the sweep waits its turn for the sweep with nothing else in hand: the
+    // robot's measurements are recorded meanwhile, and whoever holds the sweep can read them.
+    #[test]
+    fn a_measurement_is_recorded_while_the_follower_waits_for_the_sweep() {
+        let node = Arc::new(started(&unseen_occupied(|_| {}), false));
+        measure_at(&node, after(1_000), still());
+        let unseen = node.unseen.as_ref().expect("unseen space counts occupied");
+        let sweep = lock(&unseen.sweep);
+        let follower = std::thread::spawn({
+            let node = node.clone();
+            move || sweep_newest(&node, node.unseen.as_ref().expect("the same"))
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let (recorded, records) = std::sync::mpsc::channel();
+        let recorder = std::thread::spawn({
+            let node = node.clone();
+            move || {
+                measure_at(&node, after(2_000), still());
+                recorded.send(()).expect("the test listens");
+            }
+        });
+        let in_time = records.recv_timeout(Duration::from_secs(5));
+        drop(sweep);
+        recorder.join().expect("the recorder ends");
+        follower
+            .join()
+            .expect("the follower ends")
+            .expect("the fingers fit");
+        in_time.expect("a measurement is recorded while the sweep is held");
     }
 
     fn snapshot(node: &Node) -> std::result::Result<(), Refusal> {
