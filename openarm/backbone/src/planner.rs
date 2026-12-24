@@ -19,7 +19,7 @@
 //! both arms' joints, each arm's planner following its arm's share of it
 //! ([`path`]): the one mode an arm's planner shares with the other arm's.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use peppygen::clock::PeppyClock;
 use peppygen::exposed_actions::limb_motion::{move_arm, move_arm_joints};
@@ -35,7 +35,7 @@ use control_core::timing::MotionClock;
 use robot_description::ArmId;
 use srs_model::ARM_DOF;
 use srs_model::chain_kinematics::{EeCaps, StepLimits, clamp_into, rate_step_toward};
-use srs_model::nalgebra::{Isometry3, Translation3, UnitQuaternion};
+use srs_model::nalgebra::{Isometry3, SVector, Translation3, UnitQuaternion};
 use srs_model::{Arm, JointVec, Limit, plan_line};
 use tokio::sync::mpsc;
 use tracing::{error, info};
@@ -52,8 +52,10 @@ use crate::streams::ArmState;
 use crate::upstream::Upstream;
 
 mod path;
+mod sent_commands;
 mod stream_smoothing;
 
+use sent_commands::SentCommands;
 use stream_smoothing::StreamSmoothing;
 
 pub use path::{
@@ -82,6 +84,50 @@ const ANOTHER_MOVE_IN_FLIGHT: &str = "another move is in flight";
 /// The reason a posture share ends with when its posture goal is cancelled.
 /// The posture action ends its goal with the reason of its own cancel.
 const POSTURE_CANCELLED: &str = "its posture goal was cancelled";
+
+/// How many control steps in a row a moving command may stand past the
+/// contact gap from where its arm measures before that is a contact, whatever
+/// the measurement's stamp says. The steps leave room for one late
+/// measurement of a free arm. They are counted, not timed, so the command
+/// goes on by no more of them on a clock that ticks many steps at once, or
+/// under stamps that run behind, repeat or stand still.
+const MAX_STEPS_PAST_GAP: u32 = 5;
+
+/// A contact of an arm, as a control step finds it
+/// ([`Planner::find_contact`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Contact {
+    rule: ContactRule,
+    /// How far (m) the measured grasp point stands from that of the setpoint
+    /// in force when it was measured.
+    from_in_force_m: f64,
+    /// How far (m) it stands from that of the last setpoint.
+    from_last_m: f64,
+}
+
+/// What a contact was found against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContactRule {
+    /// The setpoint in force when the arm was measured.
+    InForce,
+    /// The last setpoint, for more than [`MAX_STEPS_PAST_GAP`] steps in a row.
+    StepsPastGap,
+    /// The last setpoint, with the plan of the move over.
+    PlanOver,
+}
+
+impl std::fmt::Display for ContactRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InForce => write!(f, "the setpoint in force when measured"),
+            Self::StepsPastGap => write!(
+                f,
+                "the last setpoint for more than {MAX_STEPS_PAST_GAP} steps"
+            ),
+            Self::PlanOver => write!(f, "the last setpoint at the end of its plan"),
+        }
+    }
+}
 
 /// Per-arm configuration for the planner: the motion limits relocated from
 /// the arm, and the clock it reads. Cloned per arm.
@@ -547,6 +593,13 @@ pub struct Planner {
     mode: Mode,
     /// Last governed setpoint: the chase base and the value held when idle.
     setpoint: JointVec,
+    /// The setpoints the arm was sent lately in its move, which a contact is
+    /// judged against ([`Planner::find_contact`]).
+    sent: SentCommands,
+    /// How many control steps in a row found the measured arm past the
+    /// contact gap of its move from the held setpoint
+    /// ([`Planner::find_contact`]).
+    steps_past_gap: u32,
     /// The step a share of a path proposed this tick, which the commit of the
     /// governed setpoint plays the path's clock on by.
     proposed: Option<path::ProposedStep>,
@@ -574,6 +627,8 @@ impl Planner {
             cfg,
             mode: Mode::Follow,
             setpoint: [0.0; ARM_DOF],
+            sent: SentCommands::default(),
+            steps_past_gap: 0,
             proposed: None,
             hold: None,
             taken: 0,
@@ -586,8 +641,27 @@ impl Planner {
     /// governor allowed ([`Planner::commit_paced`]).
     pub fn commit(&mut self, governed: JointVec) {
         let pace = self.pace_of(&governed);
-        let contact = path::PathContact::of_one(self.stands_on_path_contact());
+        let contact = path::PathContact::of_one(self.find_path_contact());
         self.commit_paced(governed, pace, contact);
+    }
+
+    /// Record that the held setpoint was sent to the arm at `at`, on the clock
+    /// its follower stamps measurements on. An arm that runs no move keeps no
+    /// record, so nothing of a move that ended reaches the contact check of
+    /// the next one.
+    pub fn note_sent(&mut self, at: SystemTime) {
+        if matches!(self.mode, Mode::Follow) {
+            self.reset_contact_check();
+        } else {
+            self.sent.record(at, self.setpoint);
+        }
+    }
+
+    /// Start the contact check over: no setpoint sent, and no step past the
+    /// gap.
+    fn reset_contact_check(&mut self) {
+        self.sent.forget();
+        self.steps_past_gap = 0;
     }
 
     /// Seed the held setpoint from a measured pose of the arm, its first one
@@ -595,9 +669,11 @@ impl Planner {
     /// joint limits, the limits the arm clamps every command into: a power-up pose
     /// parked past a limit (e.g. the elbow a hair below its lower limit, the straight
     /// arm) seeds the setpoint at that limit, so the backbone's held setpoint and the
-    /// arm's pose agree from the first tick. The seed ends a hold under way.
+    /// arm's pose agree from the first tick. The seed ends a hold under way, and
+    /// starts the contact check over.
     pub fn seed_from_measured(&mut self, measured: JointVec) {
         self.setpoint = clamp_into(&self.cfg.limits, &measured);
+        self.reset_contact_check();
         self.hold = None;
     }
 
@@ -690,22 +766,88 @@ impl Planner {
         Some(Advance::holds(hold.stood))
     }
 
-    /// Whether the arm stands on contact for a goal whose contact gap is
-    /// `gap`: its measured grasp point, at the joints `measured`, farther
-    /// from the grasp point at `commanded`, the joints it was commanded to
-    /// last, than the gap allows. Every arm move asks this on every tick,
-    /// and a goal with no contact check gets its answer with no kinematics.
-    fn stands_on_contact(
-        &self,
+    /// The contact the arm stands on, as this control step finds it, for a
+    /// move whose contact gap is `gap`, or `None`. Its grasp point as
+    /// `measured` stands farther than the gap allows:
+    /// - from the setpoint in force when it was measured
+    ///   ([`SentCommands::in_force_at`]), the held one with none sent, so one
+    ///   late measurement of a free arm finds none; or
+    /// - from the held setpoint, the one the arm was commanded to last, for
+    ///   more than [`MAX_STEPS_PAST_GAP`] steps in a row, whatever the
+    ///   measurement's stamp says; or
+    /// - from the held setpoint, on any step once the plan of the move is
+    ///   `over`: the command stands still then, and a contact found any later
+    ///   would lose to the settle timeout.
+    ///
+    /// Every arm move asks this once on every control step, which counts the
+    /// steps. A goal with no contact check gets its answer with no
+    /// kinematics.
+    fn find_contact(
+        &mut self,
         gap: ContactGap,
-        commanded: &JointVec,
-        measured: &JointVec,
-    ) -> bool {
+        measured: &ArmState,
+        over: bool,
+    ) -> Option<Contact> {
         if gap == ContactGap::NONE {
-            return false;
+            return None;
         }
+        let in_force = self.sent.in_force_at(measured.timestamp);
+        let from_in_force_m =
+            self.grasp_points_apart_m(in_force.unwrap_or(&self.setpoint), &measured.positions);
+        let from_last_m = self.grasp_points_apart_m(&self.setpoint, &measured.positions);
+
+        let past_the_last = gap.is_exceeded_by(from_last_m);
+        self.steps_past_gap = if past_the_last {
+            self.steps_past_gap + 1
+        } else {
+            0
+        };
+        let rule = if over {
+            past_the_last.then_some(ContactRule::PlanOver)
+        } else if gap.is_exceeded_by(from_in_force_m) {
+            Some(ContactRule::InForce)
+        } else {
+            (self.steps_past_gap > MAX_STEPS_PAST_GAP).then_some(ContactRule::StepsPastGap)
+        };
+        rule.map(|rule| Contact {
+            rule,
+            from_in_force_m,
+            from_last_m,
+        })
+    }
+
+    /// How far (m) the grasp points at the joints `a` and `b` stand apart.
+    fn grasp_points_apart_m(&self, a: &JointVec, b: &JointVec) -> f64 {
         let grasp_point = |q: &JointVec| self.root_ee_pose(q).translation.vector;
-        gap.is_exceeded_by((grasp_point(commanded) - grasp_point(measured)).norm())
+        (grasp_point(a) - grasp_point(b)).norm()
+    }
+
+    /// Log the end of a move on `contact`, found with the arm as `measured`:
+    /// the rule that found it, how far the measured grasp point stands from
+    /// the setpoint in force when it was measured and from the last one, how
+    /// old the measurement is, and how fast the hand moved in it. A hand that
+    /// an object holds stands nearly still.
+    fn log_contact(&self, contact: &Contact, measured: &ArmState) {
+        let age = self
+            .cfg
+            .clock
+            .now()
+            .ok()
+            .and_then(|now| now.duration_since(measured.timestamp).ok())
+            .unwrap_or_default();
+        let twist = self.model.at(&measured.positions).jacobian()
+            * SVector::<f64, ARM_DOF>::from(measured.velocities);
+        info!(
+            "{}: move ends on contact, past the gap from {}: grasp point {:.4} m from the \
+             setpoint in force when measured, {:.4} m from the last one; measured {:.0} ms ago \
+             at {:.3} m/s",
+            LIMBS.arm_name(self.arm),
+            contact.rule,
+            contact.from_in_force_m,
+            contact.from_last_m,
+            age.as_secs_f64() * 1e3,
+            twist.fixed_rows::<3>(0).norm(),
+        );
     }
 
     /// The joints a move_arm or move_arm_joints result reports: the
@@ -986,13 +1128,11 @@ impl Planner {
             _move_slot,
         } = m;
         let q_des = traj.sample(now);
+        let over = now >= planned_end(traj.clock());
+        let contact = self.find_contact(reply.contact_gap(), &measured, over);
         let outcome = match reply.goal().cancel_reason() {
             Some(reason) => Some(Outcome::Cancelled(reason)),
-            None => {
-                let contact =
-                    self.stands_on_contact(reply.contact_gap(), &self.setpoint, &measured_q);
-                reply.settle_outcome(&measured_q, &q_des, contact, traj.clock(), now)
-            }
+            None => reply.settle_outcome(&measured_q, &q_des, contact.is_some(), traj.clock(), now),
         };
         let Some(outcome) = outcome else {
             return Advance {
@@ -1006,6 +1146,9 @@ impl Planner {
                 origin: Origin::PlannedMove,
             };
         };
+        if let (true, Some(contact)) = (outcome.ended_on_contact(), &contact) {
+            self.log_contact(contact, &measured);
+        }
         let end = self.end_move(&outcome, q_des, Some(measured_q));
         reply
             .finish(self, outcome, Ok(measured), started.elapsed().as_secs_f64())
@@ -1026,6 +1169,8 @@ impl Planner {
     ) -> Advance {
         let measured_q = measured.positions;
         let q_des = m.traj.sample(now);
+        let over = now >= planned_end(m.traj.clock());
+        let contact = self.find_contact(m.contact, &measured, over);
         let outcome = match m.ctx.cancel_reason() {
             Some(reason) => Some(Outcome::Cancelled(reason)),
             None => {
@@ -1035,7 +1180,7 @@ impl Planner {
                 };
                 verdict(
                     shortfall,
-                    self.stands_on_contact(m.contact, &self.setpoint, &measured_q),
+                    contact.is_some(),
                     planned_end(m.traj.clock()),
                     now,
                     m.settle.timeout,
@@ -1050,6 +1195,9 @@ impl Planner {
                 origin: Origin::PlannedMove,
             };
         };
+        if let (true, Some(contact)) = (outcome.ended_on_contact(), &contact) {
+            self.log_contact(contact, &measured);
+        }
         let end = self.end_move(&outcome, q_des, Some(measured_q));
         self.finish_cartesian(
             &m.ctx,
@@ -1100,9 +1248,10 @@ impl Planner {
     }
 
     /// Start an accepted goal in the mode that executes it, the mode taking
-    /// the release of the goal's claim.
+    /// the release of the goal's claim. Its contact check starts over.
     async fn start_goal(&mut self, goal: Goal, now: Instant) -> Mode {
         self.stream_smoothing.reset();
+        self.reset_contact_check();
         match goal {
             Goal::Joint {
                 target,
@@ -1333,7 +1482,7 @@ mod tests {
     use crate::robot::ARMS;
     use crate::test_support::{
         LEFT, POSE_TEST_Q, RIGHT, V1, V2, already_cancelled, bundled_arm, claimed_move_slot,
-        clear_hold, plan_config, planner_holding, postures, standing_at, stopped_by,
+        clear_hold, measured_at, plan_config, planner_holding, postures, standing_at, stopped_by,
     };
 
     /// The slack the stream test reads its arrival against.
@@ -2161,25 +2310,108 @@ mod tests {
         assert_eq!(planner.setpoint(), commanded);
     }
 
+    /// The contact gap `m` meters.
+    fn gap(m: f64) -> ContactGap {
+        ContactGap::of(PositiveFinite::parse(m).expect("a positive gap"))
+    }
+
+    /// [`POSE_TEST_Q`] with its elbow bent `by` rad further.
+    fn elbow_bent_by(by: f64) -> JointVec {
+        let mut bent = POSE_TEST_Q;
+        bent[ELBOW] += by;
+        bent
+    }
+
     /// The arm stands on contact once its measured grasp point stands
     /// farther from the commanded one than the goal's gap allows. Here the
     /// elbow stands 0.05 rad behind its command.
     #[test]
     fn an_arm_stands_on_contact_once_its_grasp_point_stands_past_the_gap() {
-        let planner = pose_planner();
-        let commanded = POSE_TEST_Q;
-        let mut measured = commanded;
-        measured[ELBOW] -= 0.05;
-        let apart = (planner.root_ee_pose(&commanded).translation.vector
-            - planner.root_ee_pose(&measured).translation.vector)
-            .norm();
+        let mut planner = pose_planner();
+        planner.commit(POSE_TEST_Q);
+        let behind = standing_at(elbow_bent_by(-0.05));
+        let apart = planner.grasp_points_apart_m(&POSE_TEST_Q, &behind.positions);
         assert!(apart > 1e-3, "the elbow moves the grasp point: {apart} m");
-        let gap = |m: f64| ContactGap::of(PositiveFinite::parse(m).expect("a positive gap"));
 
-        assert!(planner.stands_on_contact(gap(0.9 * apart), &commanded, &measured));
-        assert!(!planner.stands_on_contact(gap(1.1 * apart), &commanded, &measured));
-        assert!(!planner.stands_on_contact(gap(1e-9), &commanded, &commanded));
-        assert!(!planner.stands_on_contact(ContactGap::NONE, &commanded, &measured));
+        let found = planner.find_contact(gap(0.9 * apart), &behind, false);
+        let expected = Contact {
+            rule: ContactRule::InForce,
+            from_in_force_m: apart,
+            from_last_m: apart,
+        };
+        assert_eq!(found, Some(expected));
+        let on_it = standing_at(POSE_TEST_Q);
+        for (gap, measured) in [
+            (gap(1.1 * apart), behind),
+            (gap(1e-9), on_it),
+            (ContactGap::NONE, behind),
+        ] {
+            assert_eq!(planner.find_contact(gap, &measured, false), None);
+        }
+    }
+
+    /// A measurement is compared with the setpoint in force when it was
+    /// taken. Here the arm stands at the first setpoint, sent when it was
+    /// measured, and the command has gone on to a second one: the arm stands
+    /// on no contact as it was measured then, and on one as measured since
+    /// the second setpoint. A seed from a measured pose forgets both.
+    #[test]
+    fn a_contact_is_judged_against_the_setpoint_in_force_at_the_measurement() {
+        let mut planner = pose_planner();
+        let second = elbow_bent_by(0.05);
+        let sent_again = measured_at() + Duration::from_millis(10);
+        planner.sent.record(measured_at(), POSE_TEST_Q);
+        planner.sent.record(sent_again, second);
+        planner.commit(second);
+
+        let then = standing_at(POSE_TEST_Q);
+        let since = ArmState {
+            timestamp: sent_again,
+            ..then
+        };
+        assert_eq!(planner.find_contact(gap(1e-3), &then, false), None);
+        let found = planner.find_contact(gap(1e-3), &since, false);
+        assert_eq!(found.map(|found| found.rule), Some(ContactRule::InForce));
+
+        planner.seed_from_measured(POSE_TEST_Q);
+        assert_eq!(planner.sent.in_force_at(measured_at()), None);
+        assert_eq!(planner.steps_past_gap, 0);
+    }
+
+    /// A command that stands past the gap from the measured arm is a contact
+    /// on the sixth step in a row, though the measurement's stamp names a
+    /// setpoint the arm stands at, and at once with the plan of the move
+    /// over. A step within the gap starts the count over.
+    #[test]
+    fn a_command_past_the_gap_for_more_than_five_steps_is_a_contact() {
+        let mut planner = pose_planner();
+        let ahead = elbow_bent_by(0.05);
+        let sent_again = measured_at() + Duration::from_millis(10);
+        planner.sent.record(measured_at(), POSE_TEST_Q);
+        planner.sent.record(sent_again, ahead);
+        planner.commit(ahead);
+        let behind = standing_at(POSE_TEST_Q);
+        let caught_up = ArmState {
+            timestamp: sent_again,
+            ..standing_at(ahead)
+        };
+        let mut found = |measured: &ArmState, over: bool| {
+            let contact = planner.find_contact(gap(1e-3), measured, over);
+            contact.map(|contact| contact.rule)
+        };
+
+        for _ in 0..2 {
+            for _ in 0..MAX_STEPS_PAST_GAP {
+                assert_eq!(found(&behind, false), None);
+            }
+            assert_eq!(found(&caught_up, false), None);
+        }
+        assert_eq!(found(&behind, true), Some(ContactRule::PlanOver));
+        assert_eq!(found(&caught_up, true), None);
+        for _ in 0..MAX_STEPS_PAST_GAP {
+            assert_eq!(found(&behind, false), None);
+        }
+        assert_eq!(found(&behind, false), Some(ContactRule::StepsPastGap));
     }
 
     /// The rest posture puts each grasp point lower and closer to the

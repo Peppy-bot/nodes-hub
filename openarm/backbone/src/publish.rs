@@ -125,7 +125,13 @@ impl Publisher<JointBuild> {
     /// command, the time of the measurement of a relayed state. Efforts ride
     /// empty: this backbone neither commands nor measures them, which the
     /// contract spells as an empty list rather than a vector of zeros.
-    pub async fn send(&self, timestamp: SystemTime, positions: &JointVec, velocities: &JointVec) {
+    /// Whether it was published.
+    pub async fn send(
+        &self,
+        timestamp: SystemTime,
+        positions: &JointVec,
+        velocities: &JointVec,
+    ) -> bool {
         self.emit(timestamp, |timestamp| {
             (self.build)(
                 timestamp,
@@ -134,7 +140,8 @@ impl Publisher<JointBuild> {
                 Vec::new(),
             )
         })
-        .await;
+        .await
+        .is_some_and(|emitted| emitted.published)
     }
 }
 
@@ -233,6 +240,7 @@ impl Publisher<LimbStateBuild> {
             )
         })
         .await
+        .map(|emitted| emitted.timestamp)
     }
 }
 
@@ -257,6 +265,12 @@ impl Publisher<TransformsBuild> {
     }
 }
 
+/// A message formed under `timestamp`, and whether it was published.
+struct Emitted {
+    timestamp: SystemTime,
+    published: bool,
+}
+
 impl<Build> Publisher<Build> {
     /// Emit one failure line for this slot, at most once per throttle window.
     fn log_throttled(&self, emit: impl FnOnce()) {
@@ -269,12 +283,12 @@ impl<Build> Publisher<Build> {
     /// Build under `timestamp` and publish, naming the slot in either
     /// failure. A publish error is a transient wire condition; a build error
     /// means the message was never formed. Neither is fatal: the next tick
-    /// tries again. The stamp the message was formed under, once it was.
+    /// tries again. What became of the message, once it was formed.
     async fn emit(
         &self,
         timestamp: SystemTime,
         build: impl FnOnce(SystemTime) -> peppygen::Result<Payload>,
-    ) -> Option<SystemTime> {
+    ) -> Option<Emitted> {
         let msg = match build(timestamp) {
             Ok(msg) => msg,
             Err(e) => {
@@ -282,10 +296,14 @@ impl<Build> Publisher<Build> {
                 return None;
             }
         };
-        if let Err(e) = self.publisher.publish(msg).await {
+        let sent = self.publisher.publish(msg).await;
+        if let Err(e) = &sent {
             self.log_throttled(|| warn!("{} publish: {e}", self.what));
         }
-        Some(timestamp)
+        Some(Emitted {
+            timestamp,
+            published: sent.is_ok(),
+        })
     }
 }
 

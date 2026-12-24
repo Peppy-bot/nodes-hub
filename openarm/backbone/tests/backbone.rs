@@ -43,7 +43,7 @@ mod helpers;
 use control_core::halt::NO_LISTING_REASON;
 use control_core::test_support::fleet::{MoveAsk, ScriptedFleet};
 use helpers::MODEL;
-use helpers::fixtures::{contract_pose, description, posture};
+use helpers::fixtures::{contract_pose, description, posture, v1_left_arm};
 use helpers::params::params;
 use robot_description::states;
 
@@ -6506,13 +6506,25 @@ impl SimRig {
 }
 
 /// Send a `move_arm_joints` goal for the left arm to `target` over
-/// `duration_s`, settling within `settle_timeout_s`, assert that the node
-/// accepts it, and wait for how it ends on a task of its own.
+/// `duration_s` with no contact check, settling within `settle_timeout_s`,
+/// assert that the node accepts it, and wait for how it ends on a task of its
+/// own.
 async fn sent_left_joint_move(
     harness: &Harness,
     target: [f64; 7],
     duration_s: f64,
     settle_timeout_s: f64,
+) -> peppygen::Result<tokio::task::JoinHandle<peppygen::Result<move_arm_joints::ResultOutcome>>> {
+    sent_left_joint_move_within(harness, target, duration_s, settle_timeout_s, None).await
+}
+
+/// [`sent_left_joint_move`] with the contact gap `contact_gap_m`, if any.
+async fn sent_left_joint_move_within(
+    harness: &Harness,
+    target: [f64; 7],
+    duration_s: f64,
+    settle_timeout_s: f64,
+    contact_gap_m: Option<f64>,
 ) -> peppygen::Result<tokio::task::JoinHandle<peppygen::Result<move_arm_joints::ResultOutcome>>> {
     let goal = move_arm_joints::send_goal(
         harness,
@@ -6522,7 +6534,7 @@ async fn sent_left_joint_move(
             duration_s,
             settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
             settle_timeout_s,
-            contact_gap_m: None,
+            contact_gap_m,
         },
         peppygen::DEFAULT_FEEDBACK_BOUND,
         DEADLINE,
@@ -6547,6 +6559,253 @@ async fn follower_states_one_tick_apart_stay_fresh_and_a_move_runs() -> peppygen
         matches!(outcome, move_arm_joints::ResultOutcome::Completed(_)),
         "{outcome:?}"
     );
+    rig.harness.shutdown().await
+}
+
+/// A contact is judged between a state of the follower and the setpoint of
+/// that time. Here the left arm reports on every fifth step only, and between
+/// two reports its command moves on by more than the contact gap. A move of
+/// the free arm settles, and one of a braked arm ends on contact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_between_late_states_ends_on_contact_for_a_blocked_arm_alone() -> peppygen::Result<()>
+{
+    const GAP_M: f64 = 0.003;
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    for (target, braked) in [(left_elbow_bent(), false), (left_home(), true)] {
+        rig.left_braked.store(braked, Ordering::SeqCst);
+        let ended =
+            sent_left_joint_move_within(&rig.harness, target, 0.0, SETTLE_TIMEOUT_S, Some(GAP_M))
+                .await?;
+        for k in 0..500 {
+            if ended.is_finished() {
+                break;
+            }
+            if k % 5 == 0 {
+                rig.step(STEP).await?;
+                continue;
+            }
+            rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
+            // The arm stands on this setpoint before it reports next.
+            rig.left.setpoint_at(rig.now).await;
+        }
+        assert!(ended.is_finished(), "the move ran past 500 steps");
+        assert_eq!(completed_on_contact(ended).await?, braked);
+    }
+    rig.harness.shutdown().await
+}
+
+/// Whether the move whose end `ended` waits for completed on contact.
+async fn completed_on_contact(
+    ended: tokio::task::JoinHandle<peppygen::Result<move_arm_joints::ResultOutcome>>,
+) -> peppygen::Result<bool> {
+    match ended.await.expect("the goal's wait runs")? {
+        move_arm_joints::ResultOutcome::Completed(result) => Ok(result.ended_on_contact),
+        other => panic!("the move did not complete: {other:?}"),
+    }
+}
+
+/// How far (m) the left arm's grasp points at the joints `a` and `b` stand
+/// apart.
+fn left_grasp_points_apart_m(a: &[f64; 7], b: &[f64; 7]) -> f64 {
+    let arm = v1_left_arm();
+    let grasp_point = |q| arm.root_ee_pose(q).translation.vector;
+    (grasp_point(a) - grasp_point(b)).norm()
+}
+
+/// A guarded move of the left arm on a simulation clock that an object stops,
+/// its follower reporting on every step so far, and its last setpoint a step
+/// short of standing past the contact gap [`GUARDED_GAP_M`] from the arm.
+struct BlockedMove {
+    ended: tokio::task::JoinHandle<peppygen::Result<move_arm_joints::ResultOutcome>>,
+    /// Where the arm stands.
+    stood: [f64; 7],
+    /// How far (m) the grasp point is commanded on each step: at 0.05 m/s,
+    /// half a millimeter.
+    step_m: f64,
+}
+
+/// The contact gap of a [`BlockedMove`].
+const GUARDED_GAP_M: f64 = 0.015;
+
+impl BlockedMove {
+    async fn start(rig: &mut SimRig) -> peppygen::Result<Self> {
+        let ended = sent_left_joint_move_within(
+            &rig.harness,
+            left_elbow_bent(),
+            4.5,
+            SETTLE_TIMEOUT_S,
+            Some(GUARDED_GAP_M),
+        )
+        .await?;
+        let newest = |rig: &SimRig| {
+            rig.left_streamed
+                .expect("the node streams to the left arm")
+                .1
+        };
+        rig.step(STEP).await?;
+        while newest(rig)[3] < left_home()[3] + 0.1 {
+            rig.step(STEP).await?;
+        }
+        rig.left_braked.store(true, Ordering::SeqCst);
+        let stood = newest(rig);
+        let mut past_m = 0.0;
+        loop {
+            rig.step(STEP).await?;
+            let now_past_m = left_grasp_points_apart_m(&newest(rig), &stood);
+            let step_m = now_past_m - past_m;
+            past_m = now_past_m;
+            assert!((0.0..0.0006).contains(&step_m), "{step_m} m on a step");
+            if past_m + step_m > GUARDED_GAP_M {
+                assert!(past_m <= GUARDED_GAP_M);
+                return Ok(Self {
+                    ended,
+                    stood,
+                    step_m,
+                });
+            }
+        }
+    }
+}
+
+/// An arm that an object blocks and whose reports then stop, the last one
+/// coming again and again, ends its move on contact before its follower goes
+/// stale: the command does not stay out past the gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_arm_whose_reports_stop_ends_its_move_on_contact() -> peppygen::Result<()> {
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let BlockedMove { ended, .. } = BlockedMove::start(&mut rig).await?;
+    let last_report = rig.now - STEP;
+    for _ in 0..12 {
+        rig.left.deliver(last_report).await;
+        rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
+    }
+    assert!(completed_on_contact(ended).await?);
+    rig.harness.shutdown().await
+}
+
+/// A tick of the simulation clock that takes many steps at once, all sent at
+/// one time, commands a blocked arm no further past the contact gap than as
+/// many ticks of a step each: the move ends on contact within the tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tick_of_many_steps_commands_a_blocked_arm_no_further_past_the_gap()
+-> peppygen::Result<()> {
+    const STEPS: u32 = 9;
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let blocked = BlockedMove::start(&mut rig).await?;
+    rig.tick(STEPS * STEP, Deliveries::Every).await?;
+    let mut farthest_m: f64 = 0.0;
+    for _ in 0..STEPS {
+        let (at, setpoint) = tokio::time::timeout(DEADLINE, rig.left.setpoints.recv())
+            .await
+            .expect("the node streams each step")
+            .expect("the follower runs");
+        assert_eq!(at, rig.now, "every step of the tick is sent at its time");
+        farthest_m = farthest_m.max(left_grasp_points_apart_m(&setpoint, &blocked.stood));
+    }
+    // One step to pass the gap, and five more.
+    let most_m = GUARDED_GAP_M + 6.0 * 1.01 * blocked.step_m;
+    assert!(
+        (GUARDED_GAP_M..=most_m).contains(&farthest_m),
+        "commanded {farthest_m} m past the arm, {most_m} m at the most"
+    );
+    assert!(completed_on_contact(blocked.ended).await?);
+    rig.harness.shutdown().await
+}
+
+/// An arm that an object blocks, its command past the contact gap just before
+/// the end of its move, ends the move on contact though its reports come
+/// 50 ms late, and not on a settle timeout that passes with the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contact_just_before_the_end_of_a_move_is_no_timeout() -> peppygen::Result<()> {
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let newest = |rig: &SimRig| {
+        rig.left_streamed
+            .expect("the node streams to the left arm")
+            .1
+    };
+
+    // The move's setpoints with nothing in its way.
+    let free = sent_left_joint_move(&rig.harness, left_elbow_bent(), 0.0, SETTLE_TIMEOUT_S).await?;
+    let mut setpoints = Vec::new();
+    while !free.is_finished() {
+        rig.step(STEP).await?;
+        setpoints.push(newest(&rig));
+        assert!(setpoints.len() < 200, "the move ran past 200 steps");
+    }
+    let end = newest(&rig);
+    let arrives = setpoints.iter().position(|q| *q == end).expect("the end");
+    // Farther from the end than the settle tolerance.
+    let stood = *setpoints
+        .iter()
+        .find(|q| end[3] - q[3] < 2.0 * SETTLE_TOLERANCE_RAD)
+        .expect("a setpoint near the end");
+    let gap_m = left_grasp_points_apart_m(&setpoints[arrives - 3], &stood);
+    let back = sent_left_joint_move(&rig.harness, left_home(), 0.0, SETTLE_TIMEOUT_S).await?;
+    rig.step_until(&back, 200).await?;
+
+    let ended =
+        sent_left_joint_move_within(&rig.harness, left_elbow_bent(), 0.0, 0.0, Some(gap_m)).await?;
+    while newest(&rig)[3] < stood[3] - 1e-9 {
+        rig.step(STEP).await?;
+    }
+    rig.left_braked.store(true, Ordering::SeqCst);
+    for _ in 0..100 {
+        if ended.is_finished() {
+            break;
+        }
+        rig.left.deliver(rig.now - 5 * STEP).await;
+        rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
+    }
+    assert!(completed_on_contact(ended).await?);
+    rig.harness.shutdown().await
+}
+
+/// A move takes no contact from the one before it. Here a blocked arm's
+/// command stands past the contact gap of the second move as the first one is
+/// cancelled, and has come back to the arm as the second one starts, before
+/// the arm reports again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_after_a_cancelled_one_takes_no_contact_from_it() -> peppygen::Result<()> {
+    const GAP_M: f64 = 0.003;
+    let mut rig = SimRig::start(simulated_params(), 0.5).await?;
+    let newest = |rig: &SimRig| {
+        rig.left_streamed
+            .expect("the node streams to the left arm")
+            .1
+    };
+    let cancelled = send_left_arm_move(&rig.harness, left_elbow_bent(), 3.0).await?;
+    assert!(cancelled.accepted, "refused: {:?}", cancelled.refusal);
+    rig.step(STEP).await?;
+    while newest(&rig)[3] < left_home()[3] + 0.1 {
+        rig.step(STEP).await?;
+    }
+    rig.left_braked.store(true, Ordering::SeqCst);
+    let stood = newest(&rig);
+    while left_grasp_points_apart_m(&newest(&rig), &stood) < 2.0 * GAP_M {
+        rig.step(STEP).await?;
+    }
+    cancelled.cancel_goal(DEADLINE).await?;
+    cancel_reason(cancelled).await?;
+    let mut back = newest(&rig);
+    for _ in 0..3 {
+        rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
+        back = rig.left.setpoint_at(rig.now).await;
+    }
+    assert_eq!(back, stood, "the command comes back to the arm");
+    rig.left_braked.store(false, Ordering::SeqCst);
+
+    let ended = sent_left_joint_move_within(
+        &rig.harness,
+        left_home(),
+        0.0,
+        SETTLE_TIMEOUT_S,
+        Some(GAP_M),
+    )
+    .await?;
+    rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
+    rig.left.setpoint_at(rig.now).await;
+    rig.step_until(&ended, 200).await?;
+    assert!(!completed_on_contact(ended).await?);
     rig.harness.shutdown().await
 }
 
