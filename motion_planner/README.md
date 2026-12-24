@@ -315,8 +315,9 @@ step here:
   that unseen space stops short logs it at info, its result carrying no message.
 - A search for a path rarely finds one that must stay within the margin of a measured
   motion or a known-free path alone; `check_joint_path` checks a run along it.
-- Each plan and check logs at info how many voxels it counted occupied and free, and the
-  time it took to build the map and its distance field.
+- Plans and checks share the map they count and its distance field until the voxels, the
+  camera's view or the swept space change. Each map counted anew is logged at info: how
+  many voxels it counts occupied and free, and the time that took.
 
 ## Frames
 
