@@ -67,14 +67,15 @@ use navigation_core::filters::keepout::KeepoutParams;
 use navigation_core::grid::{CostGrid, GridGeometry};
 use navigation_core::inflation::Inflation;
 use navigation_core::obstacles::ObstacleLayer;
+use peppygen::emitted_topics::base::drive_setpoints;
 use peppygen::exposed_actions::base_navigation::{
     back_up, drive_on_heading, follow_path, navigate_through_poses, navigate_to_pose, spin,
 };
-use peppygen::paired_topics::base::drive_setpoints;
-use peppylib::TopicPublisher;
+use peppygen::{LinkedPublisher, ProducerRef};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
+use crate::access::NO_WRITE_ACCESS;
 use crate::admission::{Admitted, Shared, check_odometry};
 use crate::base::Base;
 use crate::clock;
@@ -250,6 +251,8 @@ enum Cause {
     OdometryStartedOver,
     /// The drive_states measurement or arrival is over 0.5 s old.
     DriveStatesLost,
+    /// The navigator has no write access to the base any more.
+    WriteAccessLost,
     /// No reading of a sensor the grid reads went into the grid within the
     /// source timeout.
     SilentSensor,
@@ -1246,7 +1249,10 @@ impl Navigator {
             }
             None => None,
         };
-        let setpoint = self.stream.setpoint(command, now_ns);
+        let setpoint = self
+            .stream
+            .setpoint(command, now_ns)
+            .filter(|_| *self.shared.access.borrow());
         self.stop_rolling_once_idle();
         Some((setpoint?, newest?.state.motion_epoch))
     }
@@ -1266,6 +1272,12 @@ impl Navigator {
             goal.cancel_reason(),
             self.silent_sensors(now_ns, goal.accepted),
         );
+        if !*self.shared.access.borrow() {
+            endings.push(Ending {
+                cause: Cause::WriteAccessLost,
+                finish: failed(FailureKind::ResourceUnavailable, NO_WRITE_ACCESS),
+            });
+        }
         if goal.motion_start != at.motion_start && endings.is_empty() {
             endings.push(Ending {
                 cause: Cause::Hold,
@@ -1550,16 +1562,17 @@ impl Navigator {
     }
 }
 
+/// drive_link's setpoints to the base of the navigator.
+pub struct Setpoints {
+    pub base: ProducerRef,
+    pub publisher: LinkedPublisher,
+}
+
 /// Publish `velocity` on `setpoints`, drive_link's, in the robot frame,
 /// stamped with `now_ns`, the time of its step on the node's clock, which is
 /// the clock of transforms: a velocity in the robot frame stands in it at any
 /// time, as drive_link states.
-async fn publish(
-    setpoints: &TopicPublisher,
-    velocity: PlanarTwist,
-    now_ns: i64,
-    motion_epoch: u64,
-) {
+async fn publish(setpoints: &Setpoints, velocity: PlanarTwist, now_ns: i64, motion_epoch: u64) {
     let message = drive_setpoints::build_message(
         None,
         Some(wire_from_ns(now_ns)),
@@ -1568,7 +1581,7 @@ async fn publish(
         motion_epoch,
     );
     let sent = match message {
-        Ok(message) => setpoints.publish(message).await,
+        Ok(message) => setpoints.publisher.publish(&setpoints.base, message).await,
         Err(e) => Err(e),
     };
     if let Err(e) = sent {
@@ -1581,7 +1594,7 @@ async fn publish(
 /// publishing each step's setpoint on `setpoints`.
 pub async fn run(
     mut navigator: Navigator,
-    setpoints: TopicPublisher,
+    setpoints: Setpoints,
     mut events: mpsc::Receiver<Event>,
     cancelled: impl Future<Output = ()>,
 ) {
@@ -2104,6 +2117,7 @@ mod tests {
             .expect("the grid centers on the base");
         let shared = Shared {
             fleet: tokio::sync::watch::channel(Some(crate::admission::Clearance(1))).1,
+            access: tokio::sync::watch::channel(true).1,
             config: config.clone(),
             clock: NodeClock::simulation().0,
             link: Arc::new(Mutex::new(link)),

@@ -155,6 +155,7 @@ pub struct NodeLock {
     plans_ended: u64,
     plans_let_run: u64,
     fleet_hold: Option<bool>,
+    write_access: bool,
     base_wait: Option<i64>,
 }
 
@@ -168,6 +169,7 @@ impl NodeLock {
             newest_step: None,
             goals_started: 0,
             fleet_hold: None,
+            write_access: false,
             base_wait: None,
             plans_asked: 0,
             plans_ended: 0,
@@ -184,6 +186,7 @@ impl NodeLock {
         match report {
             Report::Step { at_ns, streams } => self.newest_step = Some((at_ns, streams)),
             Report::FleetHold(held) => self.fleet_hold = Some(held),
+            Report::WriteAccess(held) => self.write_access = held,
             Report::GoalStarted => self.goals_started += 1,
             Report::BaseWait { deadline_ns } => self.base_wait = Some(deadline_ns),
             Report::PlanAsked => self.plans_asked += 1,
@@ -206,6 +209,13 @@ impl NodeLock {
             if let Some(deadline) = self.base_wait {
                 return deadline;
             }
+        }
+    }
+
+    /// The navigator has the write access to the base, or, not `held`, lost it.
+    pub async fn until_write_access(&mut self, held: bool) {
+        while self.write_access != held {
+            self.absorb_next("the write access to the base").await;
         }
     }
 

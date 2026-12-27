@@ -2742,6 +2742,43 @@ async fn drive_states_that_fall_silent_fail_the_navigation_and_the_burst_follows
     rig.shutdown().await;
 }
 
+// An operator that frees the base takes the navigator's write access away:
+// the navigation fails and nothing more is streamed, no release burst either,
+// while the base brings itself to rest. A goal that moves the base is refused,
+// and a plan, which moves nothing, is still made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_navigation_whose_base_is_freed_fails_and_streams_nothing_more() {
+    let mut rig = Rig::start(Scene::open()).await;
+    let handle = rig.send_when_ready(&goal(2.0, 0.0)).await;
+    rig.run_until(|base| base.velocity.linear_x() > 0.3).await;
+    rig.free_the_base().await;
+    let freed_ns = rig.world.now_ns;
+    let ran = rig.run_until_ended().await;
+    assert_eq!(ran.len(), 1, "the next step ends the navigation");
+    let result = outcome::navigate_to_pose::result_of(&handle).await;
+    let failure = outcome::navigate_to_pose::failure(&result);
+    assert_eq!(
+        failure.kind,
+        FailureKind::ResourceUnavailable,
+        "{failure:?}"
+    );
+    assert_names(&failure.message, &["write access", "peppy node free"]);
+    rig.steps(10).await;
+    assert_streams_nothing(
+        &rig.world.setpoints_in(freed_ns + 1..),
+        "after the base was freed",
+    );
+
+    let refusal = rig.refusal(&goal(1.0, 0.0)).await;
+    assert_eq!(refusal.kind, FailureKind::ResourceUnavailable);
+    assert_names(&refusal.message, &["write access", "peppy node free"]);
+    let plan = rig
+        .send_compute(&path_through(&[floor_pose(1.0, 0.0, 0.0)]))
+        .await;
+    assert!(plan.accepted, "{:?}", plan.refusal);
+    rig.shutdown().await;
+}
+
 // A mock base whose odometry_start_timestamp changes fails the navigation
 // with resource_unavailable, the setpoints falling to 0 in the burst, and
 // describe_base is read again: a goal waits for that read and is refused

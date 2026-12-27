@@ -32,12 +32,15 @@
 //! 5. `resource_unavailable` while the newest drive_states has expired by
 //!    measurement or arrival, while it reports base_silence, and while a sensor
 //!    the grid reads is silent, the refusal naming each that holds;
-//! 6. `precondition_failed` while the newest drive_states reports base_mode,
+//! 6. `resource_unavailable` while the navigator has no write access to the
+//!    base;
+//! 7. `precondition_failed` while the newest drive_states reports base_mode,
 //!    parts_within_footprint false, fleet_hold, robot_stop or follower_goal.
-//!    A compute_path moves no base and passes this check.
 //!
-//! base_navigation's `leader_streaming` holds while a leader that the
-//! navigator follows streams; this navigator follows no leader.
+//! A compute_path moves no base and passes the checks 6 and 7.
+//!
+//! base_navigation's `leader_streaming` holds while another writer drives the
+//! base; the navigator is its only writer for as long as it is linked.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -58,6 +61,7 @@ use peppygen::exposed_actions::base_navigation::{
     spin,
 };
 
+use crate::access::NO_WRITE_ACCESS;
 use crate::base::{Base, BaseReads, OdometrySource, fastest};
 use crate::clock;
 use crate::config::{NavigatorConfig, duration_ns};
@@ -108,12 +112,14 @@ pub struct Admitted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clearance(pub u64);
 
-/// What the goals' checks and the control loop share: the navigator's
+/// What the goals' checks and the control loop share: the fleet's clearance,
+/// whether the navigator has the write access to the base, the navigator's
 /// settings, the node's clock, drive_states, the grid of the floor and its
 /// sensors, and the room_map link, none while it is vacant.
 #[derive(Clone)]
 pub struct Shared {
     pub fleet: tokio::sync::watch::Receiver<Option<Clearance>>,
+    pub access: tokio::sync::watch::Receiver<bool>,
     pub config: Arc<NavigatorConfig>,
     pub clock: NodeClock,
     pub link: Arc<Mutex<Link>>,
@@ -596,8 +602,8 @@ impl Admission {
         (fleet, start)
     }
 
-    /// Checks 5 and 6: drive_states, the sensors, and the holds, with the
-    /// newest drive_states the goal is admitted at.
+    /// Checks 5 to 7: drive_states, the sensors, the write access to the base
+    /// and the holds, with the newest drive_states the goal is admitted at.
     fn follows(
         &self,
         base: Arc<Base>,
@@ -606,6 +612,9 @@ impl Admission {
     ) -> Result<Admitted, Failure> {
         let accepted = Instant::now();
         let (at, watch) = self.fresh(Sent::Goal, start, accepted)?;
+        if !*self.shared.access.borrow() {
+            return Err(resource_unavailable(NO_WRITE_ACCESS));
+        }
         Self::holds(&at)?;
         let clearance = before.filter(|_| before == *self.shared.fleet.borrow()).ok_or_else(|| {
             precondition_failed("fleet_hold interrupted navigation or the navigator has no clear fleet listing. Check `peppy stack list` and send the goal again once the stack is clear.")
@@ -670,7 +679,7 @@ impl Admission {
         Ok((at, watch))
     }
 
-    /// Check 6: whether the base may move, by the drive_states `at`: refused
+    /// Check 7: whether the base may move, by the drive_states `at`: refused
     /// with `precondition_failed` under a hold of the base's mode, a limb
     /// outside the footprint, the fleet hold, a robot stop, or a goal of the
     /// base's node.
@@ -714,7 +723,7 @@ impl Admission {
             FollowState::Following => Ok(()),
             FollowState::BaseMode => unreachable!("base_mode is refused before the limbs"),
             FollowState::BaseSilence => {
-                unreachable!("check 5 refuses base_silence before check 6 runs")
+                unreachable!("check 5 refuses base_silence before check 7 runs")
             }
         }
     }
@@ -1134,6 +1143,7 @@ mod tests {
         map: bool,
         silent_link: bool,
         silent_sensor: bool,
+        no_write_access: bool,
         parts_outside: bool,
         hold: Hold,
     }
@@ -1149,6 +1159,7 @@ mod tests {
             (c.silent_link, K::ResourceUnavailable),
             (c.hold == Hold::BaseSilence, K::ResourceUnavailable),
             (c.silent_sensor, K::ResourceUnavailable),
+            (c.no_write_access, K::ResourceUnavailable),
             (c.hold == Hold::BaseMode, K::PreconditionFailed),
             (c.parts_outside, K::PreconditionFailed),
             (c.hold == Hold::Fleet, K::PreconditionFailed),
@@ -1239,6 +1250,7 @@ mod tests {
         Admission {
             shared: Shared {
                 fleet: watch::channel(Some(Clearance(1))).1,
+                access: watch::channel(!c.no_write_access).1,
                 config: Arc::new(config()),
                 clock: clock.clone(),
                 link: Arc::new(Mutex::new(link)),
@@ -1299,6 +1311,7 @@ mod tests {
             map: draw(),
             silent_link: draw(),
             silent_sensor: draw(),
+            no_write_access: draw(),
             parts_outside: draw(),
             hold,
         };
@@ -1759,6 +1772,7 @@ mod tests {
         map: false,
         silent_link: false,
         silent_sensor: false,
+        no_write_access: false,
         parts_outside: false,
         hold: Hold::None,
     };

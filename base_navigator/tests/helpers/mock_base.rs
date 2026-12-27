@@ -1,4 +1,4 @@
-//! The base the rig drives: drive_link's follower and base_state's base in
+//! The base the rig drives: drive_link's and base_state's base in
 //! one, as botshare's backbone is both. While it follows, it commands the
 //! newest setpoint the navigator streamed through base_state's limiter,
 //! control_core's, from the step after the setpoint arrived; a hold drops each
@@ -104,7 +104,7 @@ fn axis(max: f64, acceleration: f64, deceleration: f64, deadband: f64) -> AxisLi
     .expect("the rig's axis")
 }
 
-/// base_state's limiter for `limits`, which drive_link's follower commands a
+/// base_state's limiter for `limits`, which drive_link's base commands a
 /// setpoint through.
 fn limiter(limits: &Limits) -> Limiter {
     Limiter::parse(LimiterParams {
@@ -154,7 +154,7 @@ pub struct MockBase {
 
 impl MockBase {
     /// The base of `limits` at rest at the world's origin, its odometry
-    /// started at `odometry_start_ns` there, following its leader.
+    /// started at `odometry_start_ns` there, following its writer.
     pub fn new(limits: Limits, odometry_start_ns: i64) -> Self {
         Self {
             limits,

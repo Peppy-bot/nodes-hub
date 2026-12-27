@@ -1,4 +1,4 @@
-//! drive_link as the leader reads it: each drive_states the base streams back,
+//! drive_link as its writer reads it: each drive_states the base streams back,
 //! where its odometry places the robot frame in odom, the velocity it executes,
 //! when its odometry started, its mode, whether its limbs stand within its
 //! footprint, and whether it follows the navigator. [`Link`] numbers arrivals
@@ -28,7 +28,7 @@ use control_core::time::seconds;
 use control_core::twist::PlanarTwist;
 use frame_tree::Stamp;
 use peppygen::NodeRunner;
-use peppygen::paired_topics::base::drive_states;
+use peppygen::consumed_topics::base::drive_states;
 use tokio::sync::watch;
 use tracing::{error, info};
 
@@ -378,7 +378,7 @@ pub async fn run_listener(
         "drive_states",
         runner.cancellation_token().cancelled(),
         async move || subscription.next().await,
-        async move |(_peer, message): (peppygen::PeerInfo, drive_states::Message)| {
+        async move |(_base, message): (peppygen::ProducerRef, drive_states::Message)| {
             let arrived_ns = clock::now_ns(&clock);
             let state = match parse(&message) {
                 Ok(state) => state,

@@ -1,6 +1,7 @@
 //! Node composition: parse every parameter, read the sensors of the three sensor
 //! slots into one list, the cameras paired by name, start the robot's tree on
-//! the node's clock, then spawn the control loop, the drive_states listener,
+//! the node's clock, then spawn the control loop, the listeners of the write
+//! access to the base and of drive_states,
 //! describe_base's reader, the sensors' descriptions, each sensor's intake, the
 //! depth listener and the scan listener, map_grids' and map_poses' listeners
 //! while the room_map link is bound, the handlers of the six actions that move
@@ -18,18 +19,20 @@ use std::sync::{Arc, Mutex};
 
 use control_core::robot_tree::{Placer, RobotTree};
 use peppygen::consumed_services::room_map::get_map_state;
-use peppygen::paired_topics::base::drive_setpoints;
+use peppygen::emitted_topics::base::drive_setpoints;
+use peppygen::write_access;
 use peppygen::{NodeRunner, Parameters, Result};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
+use crate::access;
 use crate::actions;
 use crate::admission::{Admission, Clearance, Shared};
 use crate::base::{self, BaseReads};
 use crate::compute;
 use crate::config::{ConfigError, NavigatorConfig};
-use crate::control::{self, Navigator};
+use crate::control::{self, Navigator, Setpoints};
 use crate::follow::{follow_tree, robot_frame};
 use crate::grid::GridSlot;
 use crate::intake::{self, Intake};
@@ -178,8 +181,10 @@ async fn assemble(
             }
             std::future::ready(())
         })?;
+    let (access_tx, access) = watch::channel(false);
     let shared = Shared {
         fleet,
+        access,
         config: config.clone(),
         clock: clock.clone(),
         link: link.clone(),
@@ -193,7 +198,10 @@ async fn assemble(
         Planning::new(planner.clone(), config.planner),
         reporter.clone(),
     );
-    let setpoints = drive_setpoints::declare_publisher(&runner).await?;
+    let setpoints = Setpoints {
+        base: write_access::base::bound_producer(&runner).clone(),
+        publisher: drive_setpoints::declare_publisher(&runner).await?,
+    };
     let admission = Admission {
         shared,
         base_reads: BaseReads {
@@ -211,6 +219,11 @@ async fn assemble(
         spawn_supervised(&mut set, task);
     }
     spawn_supervised(&mut set, changes);
+    set.spawn(access::run_listener(
+        runner.clone(),
+        access_tx,
+        reporter.clone(),
+    ));
     {
         let token = token.clone();
         spawn_supervised(&mut set, async move {

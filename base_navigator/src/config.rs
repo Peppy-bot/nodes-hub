@@ -31,7 +31,7 @@ use crate::grid::bounds_around;
 use crate::recovery::Stepping;
 
 /// The controller rate (Hz) the navigator steps above: drive_link brings the
-/// base to rest 0.5 s after a leader's last setpoint, so a goal streams more
+/// base to rest 0.5 s after a writer's last setpoint, so a goal streams more
 /// often than twice a second, which also gives the feedback its second.
 const SLOWEST_CONTROLLER_RATE_HZ: f64 = 2.0;
 
@@ -60,7 +60,7 @@ pub enum ConfigError {
 
     #[error(
         "controller_rate_hz must lie above {SLOWEST_CONTROLLER_RATE_HZ} Hz, as drive_link brings \
-         the base to rest 0.5 s after a leader's last setpoint, got {rate_hz} Hz"
+         the base to rest 0.5 s after a writer's last setpoint, got {rate_hz} Hz"
     )]
     ControllerTooSlow { rate_hz: f64 },
 
