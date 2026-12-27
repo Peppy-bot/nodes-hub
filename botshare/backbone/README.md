@@ -2,7 +2,7 @@
 
 The robot's backbone of a differential mobile base alone: a base on two driven
 wheels, left and right. One node sits between whatever drives the base (its
-leader on drive_link, or a client of base_motion) and the wheels, and every
+writer on drive_link, or a client of base_motion) and the wheels, and every
 velocity that reaches the wheels has passed through base_state's limiter at
 describe_base's limits. The node opens no device: its `base` link pairs with
 whatever follows joint_link for the wheels, the simulation's `bases` slot in
@@ -48,7 +48,7 @@ their own time, so a velocity in the robot frame stands in it at any time.
 
 ```text
    fleet (robot_leases): changes in, check_move asked: the fleet hold
-   leader_base (drive_link, follower, one leader)         base_motion: drive_base, move_base
+   drive_link, one writer at a time                       base_motion: drive_base, move_base
    drive_setpoints in, drive_states out                   robot_stop: stop
                  |                                                  |
                  v                                                  v
@@ -65,7 +65,7 @@ their own time, so a velocity in the robot frame stands in it at any time.
 ## The step
 
 `control::run` owns the loop. It takes every event in arrival order: a wheel
-measurement, a leader's setpoint, an accepted goal and a robot stop. After
+measurement, a writer's setpoint, an accepted goal and a robot stop. After
 each, at each tick of the simulation's clock and at each step of
 `1 / smoothing_frequency_hz` on the node's clock, it reads the node's clock
 (`peppygen::clock`, the simulation's clock in a simulation) and runs every step
@@ -83,14 +83,14 @@ that catches up several steps runs each at its own time. Each step, in order:
    limiter the velocity it wants this step, and a goal that has its ending
    hands it zero. While they are silent, a goal in flight fails at once with
    `resource_unavailable`, and the limiter takes a zero setpoint already past
-   drive_link's 0.5 s, so the leader drives no base whose wheels are silent.
+   drive_link's 0.5 s, so the writer drives no base whose wheels are silent.
    While the fleet hold holds the base, the goal in flight ends cancelled for
    the hold's reason, and the limiter takes such a zero setpoint too.
 3. **The limiter**: control_core's `Limiter` moves the executed
    velocity toward the setpoint by at most an acceleration limit over the
    step, the axes scaled together so the base keeps the curvature it was asked
    for, and brings it to rest at the deceleration limits once the newest
-   setpoint is more than 0.5 s old. A leader's nonzero setpoint ages from
+   setpoint is more than 0.5 s old. A writer's nonzero setpoint ages from
    its timestamp. Once the base rests with no live setpoint, the limiter gives
    nothing, and the step sends nothing.
 4. **The wheel setpoint**: control_core's differential mix turns the
@@ -104,7 +104,7 @@ that catches up several steps runs each at its own time. Each step, in order:
    measured angles. Each epoch starts at rest with a zero-rate hold at
    the measured angles. Before the first clock tick the node sends that
    hold at the first reading to stop any motion from a previous node.
-   A goal or the leader's next setpoint accelerates from rest.
+   A goal or the writer's next setpoint accelerates from rest.
 5. **The reports**: see below.
 6. **The goal's end**: a goal that completes or is cancelled ends once the
    base rests: nothing is commanded and base_state's rest holds. A goal past
@@ -115,7 +115,7 @@ A clock rewind starts the base's timing over, even between limiter steps.
 The motion epoch changes and a goal in flight fails
 with `resource_unavailable`, its message `the base's clock went back`, the
 steps fall on the grid of the new time, the limiter brings the base to rest
-from its last command, the leader's newest setpoint and the robot stop, when
+from its last command, the writer's newest setpoint and the robot stop, when
 they came after the new time, take it as their time, so the stream and the
 hold last on from it. The node discards queued wheel samples received
 before the rewind. Silent wheels need a new measurement. The odometry
@@ -125,38 +125,51 @@ loop fails the same way. A goal placed before an odometry restart, including
 one pending within a limiter step of admission, fails with the message
 `the base's odometry started over`.
 
-## The follower
+## The writer
+
+The node implements drive_link, whose `drive_setpoints` its consumers emit.
+The daemon gives one of them at a time a turn: the node takes the setpoints of
+that turn and no other. It needs no writer to run, and any node can read
+`drive_states`. Goals and `drive_states` go on across a change of writer.
+
+A setpoint can wait for a transform or for the control loop while its turn
+ends, so the loop takes each one under a permit of its turn
+(`Turn::try_apply`): the next turn starts after every permit is closed, and a
+setpoint of an ended turn changes no velocity, extends no stream and refuses
+no goal. The base comes to rest at the end of a turn by itself, since the last
+zero of a writer can be lost. A robot stop and a fleet hold outlive the turn.
 
 A nonzero drive_link setpoint needs a timestamp on the base's clock.
 The base drops motion dated in the future or more than 0.5 s ago. It checks
 at receipt and again after placement and queuing. The limiter starts braking
 once the timestamp is more than 0.5 s old. A zero can omit its timestamp and
 stops the base even if the timestamp is old. A fresh setpoint can drive again
-immediately while the base follows the leader.
+immediately while the base follows the writer.
 
-The leader owns the stream for 0.5 s after each valid arrival (`follower.rs`).
-A hold drops a valid setpoint and counts it toward this window. Its arrival time determines whether a pause has elapsed, even when
-the next report goes out before the transform arrives. A setpoint waiting
+The writer owns the stream for 0.5 s after each valid arrival (`follower.rs`).
+The end of its turn ends the stream at once. A hold drops a valid setpoint and
+counts it toward this window. Its arrival time determines whether a pause has
+elapsed, even when the next report goes out before the transform arrives. A setpoint waiting
 for a transform or the control loop expires if a fleet hold, a base goal,
 a wheel silence, a wheel reset or a clock rewind intervenes.
 
 The node starts with a random nonzero `motion_epoch` and changes it on
 a fleet hold, wheel reset or clock rewind. During a fleet hold it reports
 zero. Once clear, it drops commands with any other epoch than its current
-one before they can drive the wheels or extend the leader's stream.
+one before they can drive the wheels or extend the writer's stream.
 
-Four holds keep the base from the leader, and `drive_states` names the first that
+Four holds keep the base from the writer, and `drive_states` names the first that
 holds in its `follow_state`:
 
 - `fleet_hold`: robot_stop's fleet hold, while the stack is halted, or the
   base's node has no fleet listing: `peppy stack list` tells which. It ends
-  with no pause. A manual leader may drive from the next report's epoch.
-  An autonomous leader requires a new goal.
+  with no pause. A manual writer may drive from the next report's epoch.
+  An autonomous writer requires a new goal.
 - `base_silence`: the wheels' silence, during which the base comes to rest. When
-  the leader streamed as the silence started, the hold lasts on after it ends
+  the writer streamed as the silence started, the hold lasts on after it ends
   until more than 0.5 s pass with no setpoint.
 - `robot_stop`: a robot stop, from the stop until more than 0.5 s pass, from
-  the stop on, with no setpoint.
+  the stop on, with no setpoint, whichever writer sends it.
 - `follower_goal`: a base_motion goal while it runs, from its admission to
   its end.
 
@@ -174,8 +187,8 @@ and the instance that sent it, as it takes it and before the loop carries it
 out, also one that ends nothing; an announcement that fails is
 logged, and the stop runs all the same. It cancels the goal in flight with the
 reason `stopped: <reason>` (`stopped` for a request with no reason or an empty
-one), holds the base against the leader, and brings the base to rest. The
-robot stop answers `["base"]` when it changed how a goal ends or the leader
+one), holds the base against the writer, and brings the base to rest. The
+robot stop answers `["base"]` when it changed how a goal ends or the writer
 streamed, and an empty list otherwise; a goal that a cancel ended before keeps
 that cancel's reason. A goal admitted but not yet in the loop when the robot
 stop arrives ends cancelled for it as it arrives. A robot stop that the loop
@@ -196,7 +209,7 @@ its streams and the robot stop from then on
 (`control_core::halt::serve_once_listed`, run in `node.rs`).
 
 The control loop remembers a hold that starts and ends between steps. It
-cancels the goal in flight and expires the leader's last setpoint. A goal
+cancels the goal in flight and expires the writer's last setpoint. A goal
 admitted after the clear or a setpoint using the new epoch can drive again.
 
 While the gate holds the base, each step cancels the goal in flight for the
@@ -207,7 +220,7 @@ machine again from the coordinator (`peppy stack launch LAUNCHER --place
 NAME@CORE_NODE`, or `--join OPTION:NAME@CORE_NODE` for a robot that joined);
 `peppy stack list` tells whether the stack is halted or the backbone has no
 fleet listing``, and brings the base to rest at its deceleration limits; the
-follower drops the leader's setpoints, and `drive_states` reports
+follower drops the writer's setpoints, and `drive_states` reports
 `fleet_hold`; and each goal is refused, with
 `halted` while the stack is halted and with `resource_unavailable` while the
 node has no fleet listing, the message the hold's reason. Before a handler
@@ -218,7 +231,7 @@ after a `peppy stack clear-halt` that the follow has not given yet is
 admitted, and a halt that the follow gives at that revision or earlier ends
 nothing. A check with no answer keeps the refusal. The hold ends once the
 stack is not halted and the node reads the fleet: the follower follows the
-leader's next setpoint, and goals are admitted, at once.
+writer's next setpoint, and goals are admitted, at once.
 
 ## The odometry and the reports
 
@@ -241,7 +254,7 @@ new, and a goal in flight fails with `resource_unavailable`, its message `the
 base's odometry started over`. A measurement stamped less than a microsecond
 after the last one is dropped.
 
-`base_states`, and `drive_states` to the leader with the base's limits and
+`base_states`, and `drive_states` to the writer with the base's limits and
 its `follow_state`, report, once the node's clock reads a measurement's stamp,
 the newest measurement whose stamp the clock has reached as an odometry
 record, stamped with it: the pose of base_footprint in odom and its twist in
@@ -291,7 +304,7 @@ it, claiming the base's move slot (control_core's `MoveSlot`):
   node has no fleet listing (see "The fleet hold");
 - `resource_unavailable` while the wheels are silent, and before
   `base_states` reports their odometry;
-- `leader_streaming` while the leader streams, followed or held;
+- `leader_streaming` while the writer streams, followed or held;
 - `precondition_failed` while another goal holds the slot: while it runs, and
   while the base still comes to rest from it.
 
@@ -398,7 +411,7 @@ pairing slot, its odometry source, `measured`, its linear_limits along x and
 y, y 0 to 0, and its angular_limits, each with its rest bound, the turn's
 derived from `linear_limits.rest_velocity` as above, and the four corners of
 its footprint, counterclockwise, in base_footprint at every time. Each
-`drive_states` gives the leader the same `linear_limits` and
+`drive_states` gives the writer the same `linear_limits` and
 `angular_limits`: `describe_base` and `drive_states` take them from
 `BaseConfig::motion_limits` (`config.rs`).
 
@@ -416,7 +429,7 @@ its footprint, counterclockwise, in base_footprint at every time. Each
 | `model.rs` | the base a model's URDF gives: its wheels and its outline |
 | `control.rs` | the control loop: events, steps, the odometry epochs, the goal in flight, the wheel setpoints, the reports and the transforms |
 | `transforms.rs` | the messages of transforms: odom to base_footprint, and the wheel joints at their angles |
-| `follower.rs` | whether the base follows its leader of drive_link, and the holds that keep the base from it |
+| `follower.rs` | whether the base follows its writer of drive_link, by the writer's turn and the holds that keep the base from it |
 | `reports.rs` | wheel measurements waiting for the clock and the state the base reports |
 | `rest.rs` | base_state's rest over the last 0.2 s of base_states |
 | `move_control.rs` | move_base's plan and its steering, pure |
@@ -441,7 +454,8 @@ each above 0, the turn's overshoot bound at most 0.25 rad, Nav2's default
 goal yaw tolerance), how long a robot stop waits for the control loop, and
 how long a placement waits for the robot's tree.
 `cache_window_s` keeps tf2's 10 s by default. The `base` slot is required and
-names the wheels' follower; the `leader_base` slot holds one leader or none.
+names the wheels' follower. A controller of the base links its own `base` slot
+to this node's drive_link; a launcher names nothing here for it.
 `robot_init`, `robot_identity` and `other_transforms` bind to the robot's
 initializer. `fleet` is the daemon's robot_leases target, whose `changes` and
 `check_move` the node reads.

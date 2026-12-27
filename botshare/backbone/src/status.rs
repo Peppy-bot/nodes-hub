@@ -1,6 +1,6 @@
 //! What the goal handlers place and admit a goal on: the halt gate, which
 //! the follow of the fleet and the handlers' checks of the daemon write;
-//! whether the wheels report, when the leader's newest setpoint arrived,
+//! whether the wheels report, the newest setpoint of drive_link,
 //! whether the base comes to rest from an earlier goal and the odometry the
 //! robot's tree places by, all written by the control loop; and the base's
 //! move slot. A goal handler claims the slot when it admits a goal, at the
@@ -15,11 +15,11 @@ use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::sync::lock_ignoring_poison;
 
 use crate::failure::{Failure, FailureKind};
-use crate::follower::Follower;
+use crate::follower::{Arrival, Follower};
 
 const WHEELS_SILENT: &str = "the base's wheels are silent: retry once base_states reports";
 const NO_ODOMETRY: &str = "the base's odometry has no report yet: retry once base_states reports";
-const LEADER_STREAMS: &str = "the leader of drive_link streams to the base: stop the leader, or wait until 0.5 s pass after its last setpoint, then retry";
+const WRITER_STREAMS: &str = "the writer of drive_link streams to the base: stop the writer, or wait until 0.5 s pass after its last setpoint, then retry";
 const GOAL_RUNS: &str =
     "the base runs another goal, or still comes to rest from one: wait for it to end, then retry";
 
@@ -28,11 +28,10 @@ struct BaseStatusState {
     wheels_report: bool,
     // A hold can start and end between two steps of the limiter.
     pending_hold: Option<String>,
-    leader_generation: u64,
+    writer_generation: u64,
     motion_epoch: u64,
-    /// When the leader's newest setpoint arrived on the node's clock (ns),
-    /// followed or dropped.
-    setpoint_ns: Option<i64>,
+    /// The newest setpoint of drive_link, followed or dropped.
+    setpoint: Option<Arrival>,
     /// The odometry_start_timestamp of the transform odom to base_footprint
     /// the robot's tree took last, ahead of the base_states that reports it:
     /// the odometry a goal is placed by. `None` before the first base_states.
@@ -46,7 +45,7 @@ struct BaseStatusState {
 
 impl BaseStatusState {
     fn invalidate_motion(&mut self) {
-        self.leader_generation += 1;
+        self.writer_generation += 1;
         self.motion_epoch = self.motion_epoch.wrapping_add(1).max(1);
     }
 }
@@ -119,7 +118,7 @@ impl BaseStatus {
     /// the refusal, in base_motion's order: the halt gate holds the base
     /// (`halted` while the stack is halted, `resource_unavailable` with no
     /// fleet listing), the wheels are silent, or base_states has reported
-    /// none of their odometry yet (`resource_unavailable`), the leader
+    /// none of their odometry yet (`resource_unavailable`), the writer
     /// streams, as drive_link defines it (`leader_streaming`), the base comes
     /// to rest from an earlier goal, or another goal holds the slot, running
     /// or coming to rest (`precondition_failed`).
@@ -142,8 +141,12 @@ impl BaseStatus {
         let Some(odometry_start) = placed_by else {
             return Err(Failure::new(FailureKind::ResourceUnavailable, NO_ODOMETRY));
         };
-        if drive_link::LEADER_STREAM.streams(state.setpoint_ns, now_ns) {
-            return Err(Failure::new(FailureKind::LeaderStreaming, LEADER_STREAMS));
+        if state
+            .setpoint
+            .as_ref()
+            .is_some_and(|setpoint| setpoint.streams_at(now_ns))
+        {
+            return Err(Failure::new(FailureKind::LeaderStreaming, WRITER_STREAMS));
         }
         if state.resting {
             return Err(Failure::new(FailureKind::PreconditionFailed, GOAL_RUNS));
@@ -153,7 +156,7 @@ impl BaseStatus {
         };
         // An admitted goal starts after every hold that has already cleared.
         state.pending_hold = None;
-        state.leader_generation += 1;
+        state.writer_generation += 1;
         Ok(Admitted {
             _release: release,
             admitted_ns: now_ns,
@@ -178,7 +181,7 @@ impl BaseStatus {
     pub fn set_wheels_report(&self, report: bool) {
         let mut state = lock_ignoring_poison(&self.state);
         if state.wheels_report && !report {
-            state.leader_generation += 1;
+            state.writer_generation += 1;
         }
         state.wheels_report = report;
     }
@@ -212,26 +215,28 @@ impl BaseStatus {
             return None;
         }
         Some(if state.wheels_report && !slot.is_claimed() {
-            SetpointPermit::Following(state.leader_generation)
+            SetpointPermit::Following(state.writer_generation)
         } else {
             SetpointPermit::Held
         })
     }
 
     /// A placed setpoint counts for the stream even if a hold invalidated it.
-    pub fn note_setpoint(&self, received_ns: i64, permit: SetpointPermit) -> bool {
+    pub fn note_setpoint(&self, setpoint: Arrival, permit: SetpointPermit) -> bool {
         let mut state = lock_ignoring_poison(&self.state);
-        state.setpoint_ns = Some(received_ns);
-        permit == SetpointPermit::Following(state.leader_generation)
+        state.setpoint = Some(setpoint);
+        permit == SetpointPermit::Following(state.writer_generation)
     }
 
-    /// The base's clock went back to `now_ns`: the leader's newest setpoint,
+    /// The base's clock went back to `now_ns`: the writer's newest setpoint,
     /// when it came after it, takes `now_ns` as its time, as the follower's
     /// does ([`crate::follower::Follower::clock_went_back`]).
     pub fn clock_went_back(&self, now_ns: i64) {
         let mut state = lock_ignoring_poison(&self.state);
         state.invalidate_motion();
-        state.setpoint_ns = state.setpoint_ns.map(|received_ns| received_ns.min(now_ns));
+        if let Some(setpoint) = &mut state.setpoint {
+            setpoint.clock_went_back(now_ns);
+        }
     }
 
     /// Whether the base comes to rest from an earlier goal.
@@ -265,12 +270,22 @@ impl Admitted {
 mod tests {
     use super::*;
 
+    use control_core::drive_link;
     use control_core::halt::{FeedEvent, HaltReading};
+    use peppylib::testing::MockTurns;
 
-    use crate::test_rig::clear_gate;
+    use crate::test_rig::{active_turn, clear_gate};
 
     /// The odometry_start_timestamp of an odometry the base reported.
     const REPORTED: Option<SystemTime> = Some(SystemTime::UNIX_EPOCH);
+
+    /// A setpoint that arrived at `at_ns`, of a writer whose turn goes on.
+    fn at(at_ns: i64) -> Arrival {
+        Arrival {
+            at_ns,
+            turn: active_turn(),
+        }
+    }
 
     fn epoch_of(status: &BaseStatus) -> u64 {
         lock_ignoring_poison(&status.state).motion_epoch
@@ -327,13 +342,13 @@ mod tests {
     }
 
     #[test]
-    fn a_goal_is_refused_by_the_wheels_first_then_the_leader_then_the_goal() {
+    fn a_goal_is_refused_by_the_wheels_first_then_the_writer_then_the_goal() {
         let (status, slot) = (BaseStatus::new(clear_gate(), 1), MoveSlot::default());
         let (streaming_ns, free_ns) = (
             1_000 + drive_link::WINDOW_NS,
             1_000 + drive_link::WINDOW_NS + 1,
         );
-        assert!(!status.note_setpoint(1_000, permit(&status, &slot)));
+        assert!(!status.note_setpoint(at(1_000), permit(&status, &slot)));
         assert_eq!(
             kind(status.admit(Some(1_000), REPORTED, &slot)),
             Some(FailureKind::ResourceUnavailable)
@@ -346,7 +361,7 @@ mod tests {
         assert_eq!(
             kind(status.admit(Some(streaming_ns), REPORTED, &slot)),
             Some(FailureKind::LeaderStreaming),
-            "the leader streams until more than 0.5 s pass"
+            "the writer streams until more than 0.5 s pass"
         );
         let claim = status
             .admit(Some(free_ns), REPORTED, &slot)
@@ -392,11 +407,29 @@ mod tests {
         assert_eq!(claim.odometry_start(), placed_by);
     }
 
+    #[tokio::test]
+    async fn a_goal_is_admitted_once_the_turn_of_the_streaming_writer_ended() {
+        let (status, slot) = (BaseStatus::new(clear_gate(), 1), MoveSlot::default());
+        status.set_wheels_report(true);
+        let turns = MockTurns::default();
+        let setpoint = Arrival {
+            at_ns: 1_000,
+            turn: turns.start("writer").await,
+        };
+        assert!(status.note_setpoint(setpoint, permit(&status, &slot)));
+        assert_eq!(
+            kind(status.admit(Some(1_000), REPORTED, &slot)),
+            Some(FailureKind::LeaderStreaming)
+        );
+        turns.end().await;
+        assert!(status.admit(Some(1_000), REPORTED, &slot).is_ok());
+    }
+
     #[test]
     fn a_setpoint_after_a_clock_that_went_back_streams_from_the_new_time() {
         let (status, slot) = (BaseStatus::new(clear_gate(), 1), MoveSlot::default());
         status.set_wheels_report(true);
-        assert!(status.note_setpoint(2_000, permit(&status, &slot)));
+        assert!(status.note_setpoint(at(2_000), permit(&status, &slot)));
         assert_eq!(
             kind(status.admit(Some(1_000), REPORTED, &slot)),
             Some(FailureKind::LeaderStreaming),
@@ -413,7 +446,7 @@ mod tests {
             status
                 .admit(Some(streaming_ns + 1), REPORTED, &slot)
                 .is_ok(),
-            "then the leader streams no more"
+            "then the writer streams no more"
         );
     }
 
@@ -437,15 +470,15 @@ mod tests {
             halted_by: None,
         }));
         assert!(status.take_hold(Some(&slot)).is_some());
-        assert!(!status.note_setpoint(1_000, before));
-        assert!(!status.note_setpoint(1_000, during));
+        assert!(!status.note_setpoint(at(1_000), before));
+        assert!(!status.note_setpoint(at(1_000), during));
         assert!(status.setpoint_permit(&slot, epoch).is_none());
         assert!(status.setpoint_permit(&slot, 0).is_none());
         assert_eq!(
             kind(status.admit(Some(1_000), REPORTED, &slot)),
             Some(FailureKind::LeaderStreaming)
         );
-        assert!(status.note_setpoint(1_000, permit(&status, &slot)));
+        assert!(status.note_setpoint(at(1_000), permit(&status, &slot)));
     }
 
     #[test]
@@ -456,20 +489,20 @@ mod tests {
         let goal = status.admit(Some(1_000), REPORTED, &slot).expect("free");
         let during = permit(&status, &slot);
         drop(goal);
-        assert!(!status.note_setpoint(1_000, before));
-        assert!(!status.note_setpoint(1_000, during));
+        assert!(!status.note_setpoint(at(1_000), before));
+        assert!(!status.note_setpoint(at(1_000), during));
 
         let queued = permit(&status, &slot);
         status.set_wheels_report(false);
         let silent = permit(&status, &slot);
         status.set_wheels_report(true);
-        assert!(!status.note_setpoint(1_000, queued));
-        assert!(!status.note_setpoint(1_000, silent));
+        assert!(!status.note_setpoint(at(1_000), queued));
+        assert!(!status.note_setpoint(at(1_000), silent));
         let queued = permit(&status, &slot);
         let epoch = epoch_of(&status);
         status.clock_went_back(0);
         assert!(status.setpoint_permit(&slot, epoch).is_none());
-        assert!(!status.note_setpoint(0, queued));
+        assert!(!status.note_setpoint(at(0), queued));
     }
 
     #[test]
@@ -480,8 +513,8 @@ mod tests {
         let epoch = epoch_of(&status);
         status.start_epoch();
         assert!(status.setpoint_permit(&slot, epoch).is_none());
-        assert!(!status.note_setpoint(1_000, queued));
-        assert!(status.note_setpoint(1_001, permit(&status, &slot)));
+        assert!(!status.note_setpoint(at(1_000), queued));
+        assert!(status.note_setpoint(at(1_001), permit(&status, &slot)));
     }
 
     #[test]

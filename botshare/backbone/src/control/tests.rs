@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::test_rig::AXES;
+use crate::test_rig::{AXES, active_turn};
 
 #[test]
 fn grid_points_fall_on_whole_periods() {
@@ -23,6 +23,7 @@ fn a_new_drive_cannot_accelerate_on_steps_before_receipt() {
             stamp_ns: stamp.min(received_ns),
             received_ns,
             permit: SetpointPermit::Following(1),
+            turn: active_turn(),
         }
         .catch_up_before(Some(0), step)
     };
@@ -107,7 +108,7 @@ fn an_epoch_goes_on_with_its_follower_at_or_after_its_last_stamp_within_the_whee
 }
 
 // While the wheels are silent, each step hands the limiter a zero setpoint
-// past drive_link's 0.5 s after any leader's setpoint: the base slows at the
+// past drive_link's 0.5 s after any writer's setpoint: the base slows at the
 // deceleration limit, 0.1 m/s a step here, and once at rest the limiter gives
 // nothing.
 #[test]
@@ -159,3 +160,5 @@ fn a_goal_on_its_way_ends_for_a_stop_then_a_clock_back_then_an_odometry_start_ov
     );
     assert!(refusal_at_start(None, false, false).is_none());
 }
+
+mod turns;

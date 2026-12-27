@@ -1,10 +1,10 @@
 //! The control loop: it owns the velocity limiter, the follower of
-//! drive_link's leader, the odometry, the wheel stream, the goal in flight
+//! drive_link's writer, the odometry, the wheel stream, the goal in flight
 //! and every publisher of the wheels, the base's state and its transforms,
 //! and it runs every event the node receives and every step on the node's
 //! clock.
 //!
-//! Events run in arrival order: a wheel measurement, the leader's setpoint, an
+//! Events run in arrival order: a wheel measurement, the writer's setpoint, an
 //! accepted goal, a robot stop. After each event, at each tick of the node's
 //! clock and at each of its steps, the loop runs every step that is due on
 //! that clock. The rules each step, measurement and goal follow are the
@@ -35,10 +35,10 @@ use frame_tree::arithmetic::normalize_angle;
 use frame_tree::{MovingMessage, Publisher as TreePublisher};
 use peppygen::clock::PeppyClock;
 use peppygen::emitted_topics::base_state::base_states;
+use peppygen::emitted_topics::drive_link::drive_states;
 use peppygen::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::paired_topics::base::joint_setpoints;
-use peppygen::paired_topics::leader_base::drive_states;
-use peppygen::{NodeRunner, Result};
+use peppygen::{NodeRunner, Result, Turn};
 use peppylib::{Payload, TopicPublisher};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
@@ -46,7 +46,7 @@ use tracing::{error, info, warn};
 use crate::clock;
 use crate::config::{BaseConfig, MotionLimits};
 use crate::failure::{Failure, FailureKind};
-use crate::follower::Follower;
+use crate::follower::{Arrival, Follower};
 use crate::goal::{DriveRequest, MoveRequest};
 use crate::move_control::MoveController;
 use crate::reports::{PendingWheels, StateReport};
@@ -117,10 +117,11 @@ pub enum Event {
         stamp_ns: i64,
         received_ns: i64,
         permit: SetpointPermit,
+        turn: Turn,
     },
     Goal(AcceptedGoal),
     /// The robot stop, answering the base's name when it ended a goal or the
-    /// leader streamed.
+    /// writer streamed.
     Stop {
         reason: String,
         reply: oneshot::Sender<Vec<String>>,
@@ -693,6 +694,9 @@ pub struct Base {
     status: BaseStatus,
     limits: Limiter,
     follower: Follower,
+    /// The turn of the setpoint that the limiter took last from the writer,
+    /// until the base comes to rest for the end of that turn.
+    written_in: Option<Turn>,
     odometry: Odometry,
     /// The odometry epoch: `None` before the first measurement. An epoch
     /// whose last measurement lies after a time the base's clock went back
@@ -733,6 +737,7 @@ impl Base {
         Self {
             limits: config.limiter.start(),
             follower: Follower::new(status.gate().clone()),
+            written_in: None,
             odometry: config.odometry.clone(),
             config,
             status,
@@ -873,7 +878,8 @@ impl Base {
                 stamp_ns,
                 received_ns,
                 permit,
-            } => self.take_setpoint(velocity, stamp_ns, received_ns, permit),
+                turn,
+            } => self.take_setpoint(velocity, stamp_ns, received_ns, permit, turn),
             Event::Goal(goal) => self.start_goal(goal).await,
             Event::Stop { reason, reply } => {
                 let _ = reply.send(self.stop(&reason));
@@ -919,7 +925,7 @@ impl Base {
     /// origin, anchored on its angles, the wheel setpoints anchor on them,
     /// the wheels hold where they stand, a setpoint of rate 0 at the measured
     /// angles sent at once, the limiter starts over at rest, so no step
-    /// moves the base again before a goal or the leader asks it to, and
+    /// moves the base again before a goal or the writer asks it to, and
     /// base_states' rest and reports start over. When an open epoch ran, the
     /// wheels' positions started over, and a goal in flight fails with
     /// `resource_unavailable`. The goals are placed by the new odometry from
@@ -989,14 +995,30 @@ impl Base {
         }
     }
 
-    /// Motion can expire during transform placement or in the event queue.
+    /// The last setpoint of a writer can be lost, so the end of its turn
+    /// brings the base to rest by itself. A goal in flight sets its own
+    /// velocity after this, in the same step.
+    fn rest_after_an_ended_turn(&mut self, now_ns: i64) {
+        if self.written_in.take_if(|turn| !turn.is_active()).is_some() {
+            self.bring_to_rest(now_ns);
+        }
+    }
+
+    /// Motion can expire during transform placement or in the event queue, and
+    /// so can the turn of its writer: a setpoint of a turn that ended counts
+    /// for nothing. The permit keeps the turn from ending before the setpoint
+    /// is taken as a whole.
     fn take_setpoint(
         &mut self,
         velocity: PlanarTwist,
         stamp_ns: i64,
         received_ns: i64,
         permit: SetpointPermit,
+        turn: Turn,
     ) {
+        let Some(_applying) = turn.try_apply() else {
+            return;
+        };
         let now_ns = clock::now_ns().unwrap_or(received_ns);
         if velocity != PlanarTwist::ZERO
             && (received_ns > now_ns || !drive_link::LEADER_STREAM.streams(Some(stamp_ns), now_ns))
@@ -1005,9 +1027,14 @@ impl Base {
         }
         let received_ns = received_ns.min(now_ns);
         self.apply_fleet_hold(received_ns);
-        let current = self.status.note_setpoint(received_ns, permit);
-        if self.follower.setpoint(received_ns, self.slot.is_claimed()) && current {
+        let arrival = Arrival {
+            at_ns: received_ns,
+            turn: turn.clone(),
+        };
+        let current = self.status.note_setpoint(arrival.clone(), permit);
+        if self.follower.setpoint(arrival, self.slot.is_claimed()) && current {
             self.limits.take_setpoint(velocity, stamp_ns.min(now_ns));
+            self.written_in = Some(turn.clone());
         }
     }
 
@@ -1037,9 +1064,9 @@ impl Base {
     /// The robot stop: a goal that runs, or that completed and still comes
     /// to rest, comes to rest and ends cancelled for the stop; a goal
     /// admitted and on its way to the loop ends cancelled for it as it
-    /// arrives. The follower holds the base against the leader, and the
+    /// arrives. The follower holds the base against the writer, and the
     /// limiter brings the base to rest. Answers the base's name when the
-    /// stop changed how a goal ends or the leader streamed.
+    /// stop changed how a goal ends or the writer streamed.
     fn stop(&mut self, reason: &str) -> Vec<String> {
         let reason = stop_reason(reason);
         info!("robot stop: {reason}");
@@ -1097,7 +1124,7 @@ impl Base {
     /// The base's timing starts over at `now_ns` after a rewind. A goal
     /// in flight fails with
     /// `resource_unavailable` and the base comes to rest through the
-    /// limiter, the steps fall on the grid of the new time, the leader's
+    /// limiter, the steps fall on the grid of the new time, the writer's
     /// stream and the robot stop's hold last on from `now_ns`, and an epoch
     /// with an unreached or queued measurement closes, so the wheels
     /// start a new epoch on their next measurement.
@@ -1138,11 +1165,12 @@ impl Base {
                 "the wheels stopped reporting",
             );
             self.fail_goal_now(failure, now_ns).await;
-            // A base on silent wheels takes no setpoint, the leader's
+            // A base on silent wheels takes no setpoint, the writer's
             // included.
             self.bring_to_rest(now_ns);
         }
         self.apply_fleet_hold(now_ns);
+        self.rest_after_an_ended_turn(now_ns);
         let dt = seconds(self.config.step_ns);
         let pose = self.pose();
         let velocity = self.limits.last_velocity();
@@ -1286,7 +1314,7 @@ impl Base {
     /// base_footprint on transforms, which the robot's tree takes, the goals
     /// placed by the report's odometry from then
     /// ([`BaseStatus::odometry_start`]); then base_states, and drive_states to
-    /// the leader with the limits describe_base answers
+    /// the writer with the limits describe_base answers
     /// ([`BaseConfig::motion_limits`]) and its follow_state. A goal sent on a
     /// base_states is so placed by the odometry it reports. The mode is
     /// standing while the base rests by base_state's rule as of the report and

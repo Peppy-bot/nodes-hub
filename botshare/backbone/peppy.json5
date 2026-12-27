@@ -6,10 +6,10 @@
     tag: "v1",
     description: [
       "The robot's backbone of a differential mobile base alone: a base on two driven wheels, left and right, that moves along its forward axis and turns. It opens no device: it leads the wheels over joint_link, paired with whatever follows joint_link for them, the simulation's bases slot in a simulation, so it runs the same in a simulation and on hardware.",
-      "Every velocity it executes, streamed by its leader of drive_link or planned for a base_motion goal, passes base_state's limiter, control_core's, at the base's limits, stepped on the node's clock (the simulation clock in a simulation), and becomes two wheel rates. Each wheel setpoint is a wheel angle plus the wheel rate over one step, with the rate as its feedforward velocity. The measured wheel angles give the base's odometry, which base_state and drive_link report, transforms places as odom to base_footprint, and base_motion's moves steer by, and they place the wheels' links on transforms.",
+      "Every velocity it executes, streamed by its writer of drive_link or planned for a base_motion goal, passes base_state's limiter, control_core's, at the base's limits, stepped on the node's clock (the simulation clock in a simulation), and becomes two wheel rates. Each wheel setpoint is a wheel angle plus the wheel rate over one step, with the rate as its feedforward velocity. The measured wheel angles give the base's odometry, which base_state and drive_link report, transforms places as odom to base_footprint, and base_motion's moves steer by, and they place the wheels' links on transforms.",
       "It asks the robot's initializer for the robot's model on robot_identity and drives the bundled model the initializer names, holding the digest of the description the initializer serves to the one it was built with; the model's URDF in robot_description gives the base: its two wheels, their radius and the distance between them, and the outline of its parts on the floor. It runs its goals once the initializer reports the robot ready on robot_ready.",
       "It places each goal by the robot's tree, as base_motion states: the transforms of the robot's initializer (the model's fixed joints) and of the other publishers bound to other_transforms, and the transforms it publishes itself, odom to base_footprint and its wheel joints, taken into the tree as it publishes them.",
-      "It holds the base in robot_stop's fleet hold: it follows the fleet with robot_leases' changes and serves nothing until its first listing, and while the stack is halted (`peppy stack halt`) or it has no fleet listing it ends the goal in flight, brings the base to rest, drops the leader's setpoints and refuses goals; once the stack is not halted (`peppy stack clear-halt`) and it reads the fleet, it follows the leader and takes goals again at once.",
+      "It holds the base in robot_stop's fleet hold: it follows the fleet with robot_leases' changes and serves nothing until its first listing, and while the stack is halted (`peppy stack halt`) or it has no fleet listing it ends the goal in flight, brings the base to rest, drops the writer's setpoints and refuses goals; once the stack is not halted (`peppy stack clear-halt`) and it reads the fleet, it follows the writer and takes goals again at once.",
     ],
     implements: [
       // The measured motion of the base and what the base is: its odometry
@@ -20,11 +20,14 @@
       // move to a pose near the robot, both run by this node.
       { name: "base_motion", tag: "v1", link_id: "base_motion" },
       // The robot stop: it ends every base goal and holds the base
-      // against the leader of drive_link.
+      // against the writer of drive_link.
       { name: "robot_stop", tag: "v1", link_id: "robot_stop" },
       // The transforms the base measures: odom to base_footprint with each
       // base_states, and its wheel joints' at each wheel measurement.
       { name: "transforms", tag: "v1", link_id: "transforms" },
+      // The velocity stream of the base's writer, and the base's state and
+      // limits, with whether the base follows the writer, for every consumer.
+      { name: "drive_link", tag: "v1", link_id: "drive_link" },
     ],
     depends_on: {
       contracts: [
@@ -43,10 +46,6 @@
         { name: "transforms", tag: "v1", link_id: "other_transforms", cardinality: "one_or_more" },
       ],
       pairings: [
-        // The velocity stream of the base's one leader of drive_link, which
-        // gets the base's state and limits back with whether the base follows
-        // it.
-        { name: "drive_link", tag: "v1", role: "follower", link_id: "leader_base", cardinality: "zero_or_one" },
         // The exclusive command loop with the wheels' follower: the base
         // plays the leader role, streams the wheel angle setpoints down
         // joint_setpoints and reads the measured wheel angles back on
@@ -98,10 +97,9 @@
         { link_id: "transforms", name: "static_transforms" },
         // The announcement of each robot stop that the node takes.
         { link_id: "robot_stop", name: "stops" },
-        // The follower role's state back-channel to the leader: the same
-        // measurement as base_states, the limits describe_base answers, and
-        // whether the base follows it.
-        { link_id: "leader_base", name: "drive_states" },
+        // The same measurement as base_states, the limits describe_base
+        // answers, and whether the base follows its writer.
+        { link_id: "drive_link", name: "drive_states" },
         // The wheel setpoint of each step, [left, right]: angles (rad) and
         // the wheel rates (rad/s) as feedforward velocities.
         {
@@ -111,8 +109,8 @@
         },
       ],
       consumes: [
-        // The leader's body velocity setpoints.
-        { link_id: "leader_base", name: "drive_setpoints" },
+        // The writer's body velocity setpoints.
+        { link_id: "drive_link", name: "drive_setpoints" },
         // The measured wheel angles (rad), [left, right].
         {
           link_id: "base",
@@ -151,7 +149,7 @@
     parameters: {
       // The limits of the base's motion along x, forward (m/s, m/s^2), and
       // of its turn, counterclockwise (rad/s, rad/s^2), which describe_base
-      // answers, and drive_states gives the leader, as the x of its
+      // answers, and drive_states gives the writer, as the x of its
       // linear_limits and as its angular_limits, and base_state's limiter
       // holds every velocity to: the range, its lowest value 0 or below and
       // its highest 0 or above, not both 0; the acceleration and the

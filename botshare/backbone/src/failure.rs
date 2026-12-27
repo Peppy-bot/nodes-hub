@@ -27,7 +27,7 @@ pub enum FailureKind {
     Halted,
     /// A goal did not settle by its settle timeout.
     Timeout,
-    /// A leader streams setpoints to the base.
+    /// A writer streams setpoints to the base.
     LeaderStreaming,
 }
 
