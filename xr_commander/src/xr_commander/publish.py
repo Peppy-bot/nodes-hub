@@ -17,7 +17,7 @@ it streams; no tick awaits a call.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Awaitable, Callable, Hashable, Mapping
 from dataclasses import dataclass, replace
 from typing import Generic, TypeVar
 
@@ -277,6 +277,11 @@ async def drain_pose_states(
     await drain(node_runner, topic_module, f"{label} pose_states", keep, token)
 
 
+async def _send_to_pair(publisher, peer, payload: bytes) -> None:
+    """Send `payload` to the pair of `peer`."""
+    await publisher.publish_to(peer, payload)
+
+
 async def run_stream(
     node_runner,
     topic_module,
@@ -285,10 +290,11 @@ async def run_stream(
     token: CancellationToken,
     build: Callable[[], tuple[object, bytes] | None],
     clock: PeppyClock,
+    send: Callable[[object, object, bytes], Awaitable[None]] = _send_to_pair,
 ) -> None:
-    """Every `period` seconds publish the `(peer, payload)` that `build()`
-    returns to that peer, skipping ticks that return None. A peer that
-    left between the build and the send is a logged refusal."""
+    """Every `period` seconds `send` the `(to, payload)` that `build()`
+    returns, skipping ticks that return None. A peer that left between the
+    build and the send is a logged refusal."""
     try:
         publisher = await topic_module.declare_publisher(node_runner)
     except Exception as e:
@@ -308,9 +314,9 @@ async def run_stream(
         if built is None:
             continue
 
-        peer, payload = built
+        to, payload = built
         try:
-            await publisher.publish_to(peer, payload)
+            await send(publisher, to, payload)
             publishing.clear()
         except Exception as e:
             publishing.trip(f"{label} publish failing: {e!r}")

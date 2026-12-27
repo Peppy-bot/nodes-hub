@@ -160,13 +160,13 @@ class HandSource:
 @dataclass(frozen=True)
 class BaseSource:
     """Everything the panel reads for the base: its grip, the bases' reports,
-    the headset's stops, and the chosen robot's pair on the base slot, read
-    live each snapshot."""
+    the headset's stops, and the chosen robot's linked base, read live each
+    snapshot."""
 
     grip: Callable[[], GripStatus]
     reports: BaseReports
     stops: NotedStops
-    peer: Callable[[], object | None]
+    chosen: Callable[[], object | None]
 
 
 @dataclass(frozen=True)
@@ -217,7 +217,7 @@ class PanelState:
     hands: tuple[Row, ...]
     # The chosen robot and who holds it; None draws no robot row.
     robot: Row | None = None
-    # The base's row; None while the chosen robot pairs no base.
+    # The base's row; None while the chosen robot has no linked base.
     base: Row | None = None
     # Worst first, capped at what the canvas holds.
     alerts: tuple[PanelLine, ...] = ()
@@ -364,18 +364,18 @@ def base_line(
     return Row(_BASE_LABEL, "driving", _DRIVING)
 
 
-def _row_of_base(base: BaseSource, chosen_pair, frame: XrFrame | None) -> Row:
-    """The base's row as `base` and `frame` give it, on the pair of the base
-    grip's phase while it has one, else the chosen robot's."""
-    status = base.grip()
-    phase_pair = pin_on(driven_pins(status.phase), Slot.BASE)
-    pair = phase_pair if phase_pair is not None else chosen_pair
-    report = base.reports.newest(pair)
+def _row_of_base(source: BaseSource, chosen, frame: XrFrame | None) -> Row:
+    """The base's row as `source` and `frame` give it, on the base of the base
+    grip's phase while it has one, else on `chosen`, the chosen robot's."""
+    status = source.grip()
+    driven = pin_on(driven_pins(status.phase), Slot.BASE)
+    base = driven if driven is not None else chosen
+    report = source.reports.newest(base)
     squeezing_hands = frozenset(hand for hand in Hand if hand_squeezing(frame, hand))
     tracked = frame is not None and bool(frame.hands)
     engaged = isinstance(status.phase, Engaged)
     return base_line(
-        dropped=base.reports.dropped(pair),
+        dropped=source.reports.dropped(base),
         report=report,
         tracked=tracked,
         squeezing=bool(squeezing_hands),
@@ -384,8 +384,8 @@ def _row_of_base(base: BaseSource, chosen_pair, frame: XrFrame | None) -> Row:
         following=engaged
         and follows_now(
             report,
-            stops_in_flight=base.stops.in_flight(status.phase.robot),
-            stop_ended_s=base.stops.ended_at(status.phase.robot),
+            stops_in_flight=source.stops.in_flight(status.phase.robot),
+            stop_ended_s=source.stops.ended_at(status.phase.robot),
         ),
         note=status.note or None,
     )
@@ -448,14 +448,14 @@ def snapshot(
     The posture buttons are the right controller's, so their state goes on
     the right hand's row, or on the only row when the right hand has none.
     A hand's own note, why its squeeze was refused, comes first. The base
-    gets a row while the chosen robot pairs one."""
+    gets a row while the chosen robot has one."""
     frame = fresh_frame(session, stale_timeout_s, clock)
-    base_peer = base.peer() if base is not None else None
+    chosen_base = base.chosen() if base is not None else None
     # Only hands something listens to get a row; with nothing wired at all,
     # every hand shows so a misconfigured stack says why nothing drives.
     bound = [hand.bound() for hand in hands]
     wired = [binding for binding in bound if binding.wired]
-    shown = wired if wired or base_peer is not None else bound
+    shown = wired if wired or chosen_base is not None else bound
     has_posture_hand = any(b.hand.handedness == POSTURE_HAND for b in shown)
     noted = (
         POSTURE_HAND
@@ -486,7 +486,9 @@ def snapshot(
         )
     recorder_line = recorder_row(recorder)
     robot_line = robot_row(robot) if robot is not None else None
-    base_row = _row_of_base(base, base_peer, frame) if base_peer is not None else None
+    base_row = (
+        _row_of_base(base, chosen_base, frame) if chosen_base is not None else None
+    )
     extra_rows = (recorder_line, robot_line, base_row)
     assert len(rows) + sum(row is not None for row in extra_rows) <= _MAX_STATUS_ROWS
     return PanelState(

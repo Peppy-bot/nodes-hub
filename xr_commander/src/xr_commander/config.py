@@ -74,9 +74,8 @@ def _host(name: str, value) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
 _MAX_COMMAND_RATE_HZ = 1000
 # Wider than any sensor this node should be asked to relay.
 _MAX_VIEW_WIDTH_PX = 8192
-# drive_link's window: the leader streams from each setpoint until more
-# than 0.5 s pass with no setpoint, then the follower brings the base to rest
-# (drive_link.json5:9).
+# drive_link's window: the writer streams from each setpoint until more than
+# 0.5 s pass with no setpoint, then the base comes to rest.
 _DRIVE_LINK_WINDOW_S = 0.5
 # The lowest whole rate whose tick is shorter than drive_link's window, as
 # the base stream sends its setpoints at this rate.
@@ -92,21 +91,21 @@ def _command_rate_hz(value) -> int:
         raise ValueError(
             f"command_rate_hz must be at least {_MIN_COMMAND_RATE_HZ}, got {rate}: "
             "the base stream sends its setpoints at this rate, and drive_link "
-            f"asks its leader for one more often than every {_DRIVE_LINK_WINDOW_S} s"
+            f"asks its writer for one more often than every {_DRIVE_LINK_WINDOW_S} s"
         )
     return _int_in("command_rate_hz", rate, _MIN_COMMAND_RATE_HZ, _MAX_COMMAND_RATE_HZ)
 
 
 def _stale_timeout_s(value) -> float:
     """How old a frame or a measured pose may be and still count: positive,
-    and at most drive_link's window, as long as a silent leader's stream
+    and at most drive_link's window, as long as a silent writer's stream
     runs."""
     stale = _positive("stale_timeout_s", value)
     if stale > _DRIVE_LINK_WINDOW_S:
         raise ValueError(
             f"stale_timeout_s must be at most {_DRIVE_LINK_WINDOW_S}, got {stale!r}: "
             "the base streams a frozen headset's last thumbsticks until its frames "
-            "are this old, and drive_link brings a silent leader's base to rest "
+            "are this old, and drive_link brings a silent writer's base to rest "
             f"after {_DRIVE_LINK_WINDOW_S} s"
         )
     return stale

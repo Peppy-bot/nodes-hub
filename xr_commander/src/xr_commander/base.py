@@ -2,7 +2,7 @@
 drive_link while a grip of either hand is held.
 
 A squeeze takes the robot as it does for an arm (`grip_world`): the lease,
-then robot_stop's stop. The left thumbstick gives the velocity forward and
+the write access of its base, then robot_stop's stop. The left thumbstick gives the velocity forward and
 back along x and, on a base that drives sideways, along y; the right
 thumbstick's left and right give the turn. A full deflection gives the limit
 in its direction that the newest drive_states gives, as base_state's
@@ -19,7 +19,8 @@ arrived more than 0.5 s after the
 newest stop of the robot that was answered or refused. When the stream stops
 driving it streams zero velocity for the release burst, then nothing, and
 the grip holds the robot through that burst; a hold the base reports does
-not end the burst. A change of robot sends the burst to the base left
+not end the burst. The write access then goes back, and the lease after it.
+A change of robot sends the burst to the base left
 behind; the new base engages on the next squeeze.
 
 The headset measures report age from arrival on the monotonic reading
@@ -29,15 +30,26 @@ reading.
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections import Counter
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from types import ModuleType
 
 from peppygen.clock import PeppyClock
+from peppylib import WriteAccessHeld, WriteAccessRefused
 
-from xr_commander.bus import MACHINE_CLOCK, CancellationToken
+from xr_commander.bus import (
+    MACHINE_CLOCK,
+    Answered,
+    CancellationToken,
+    Failed,
+    Outcome,
+    Unanswered,
+    log,
+)
 from xr_commander.config import Settings
 from xr_commander.devices import (
     RESTING,
@@ -49,6 +61,7 @@ from xr_commander.devices import (
     hand_squeezing,
 )
 from xr_commander.drive import Driver, Stops
+from xr_commander.fleet import Timing
 from xr_commander.grip_world import (
     BASE,
     Engaged,
@@ -192,7 +205,7 @@ class BaseReport:
 
 
 class BaseReports:
-    """Each paired base's newest drive_states, by the peer that reported it,
+    """Each linked base's newest drive_states, by the producer it is,
     timed on `monotonic`, the instance's monotonic reading. Every call runs
     on the loop: the drain records, the stream and the panel read."""
 
@@ -203,8 +216,8 @@ class BaseReports:
         # kept.
         self._dropped: dict[object, str] = {}
 
-    def record(self, peer, message) -> None:
-        """`message`, a drive_states of `peer`, as it arrives now. One whose
+    def record(self, base, message) -> None:
+        """`message`, a drive_states of `base`, as it arrives now. One whose
         follow_state drive_link does not give, or whose limits base_state
         does not allow, is dropped: ValueError naming the value, which
         `dropped` gives until a later one is kept."""
@@ -212,9 +225,9 @@ class BaseReports:
             follow_state = _follow_state(message.follow_state)
             limits = BaseLimits.parse(message)
         except ValueError as e:
-            self._dropped[peer] = str(e)
+            self._dropped[base] = str(e)
             raise
-        self._newest[peer] = BaseReport(
+        self._newest[base] = BaseReport(
             follow_state=follow_state,
             mode=message.mode,
             limits=limits,
@@ -222,27 +235,66 @@ class BaseReports:
             motion_epoch=message.motion_epoch,
             timestamp_s=message.timestamp,
         )
-        self._dropped.pop(peer, None)
+        self._dropped.pop(base, None)
 
     def mark(self) -> float:
         """Now on the monotonic reading the reports arrive on (s)."""
         return self._monotonic()
 
-    def newest(self, peer) -> BaseReport | None:
-        """`peer`'s newest report while the base reports: None before its
-        first, for no peer, and once more than `REPORT_SILENCE_S` passed
-        since it arrived."""
-        report = self._newest.get(peer) if peer is not None else None
+    def newest(self, base) -> BaseReport | None:
+        """`base`'s newest report while it reports: None before its first,
+        for no base, and once more than `REPORT_SILENCE_S` passed since it
+        arrived."""
+        report = self._newest.get(base) if base is not None else None
         if report is None:
             return None
         if self._monotonic() - report.arrived_s > REPORT_SILENCE_S:
             return None
         return report
 
-    def dropped(self, peer) -> str | None:
-        """Why `peer`'s newest drive_states was dropped, None while it was
+    def dropped(self, base) -> str | None:
+        """Why `base`'s newest drive_states was dropped, None while it was
         kept."""
-        return self._dropped.get(peer) if peer is not None else None
+        return self._dropped.get(base) if base is not None else None
+
+
+class BaseAccess:
+    """The write access of the bases of the slot `access` is the generated
+    module of. One node at a time has the access of a base."""
+
+    def __init__(self, node_runner, access: ModuleType, timing: Timing) -> None:
+        self._node_runner = node_runner
+        self._access = access
+        self._timeout_s = timing.call_timeout_s
+
+    async def acquire(self, base) -> Outcome:
+        """The grant of `base`, or why it is refused: at once while another
+        node has it."""
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                return Answered(await self._access.acquire(self._node_runner, base))
+        except WriteAccessHeld as held:
+            return Failed(f"{held.holder.instance.instance_id} drives the base")
+        except WriteAccessRefused as refused:
+            return Failed(str(refused))
+        except Exception as e:
+            log(f"the write access of {base} unanswered: {e!r}")
+            return Unanswered()
+
+    async def give_back(self, grant) -> Outcome:
+        """The access of `grant` goes back: answered once the base takes no
+        setpoint of it any more. With no answer in time the return goes on."""
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                await grant.release()
+        except TimeoutError:
+            log(f"the return of the write access of {grant.device} unanswered")
+            return Unanswered()
+        return Answered(None)
+
+    async def ended(self, grant) -> None:
+        """Wait until the access of `grant` ended."""
+        await grant.ended()
 
 
 class NotedStops:
@@ -318,15 +370,15 @@ def _motion_timestamp(timestamp_s: float) -> float:
 
 
 # Why the base grip's squeeze requests nothing.
-NO_BASE_PAIR = "no base pair"
+NO_BASE = "no base linked"
 NOT_REPORTING = "the base does not report"
 
 
 def base_ready(pin: Hashable | None, report: BaseReport | None) -> Readiness:
-    """The base grip's readiness: a base pin with a report recorded within
+    """The base grip's readiness: a linked base with a report recorded within
     0.5 s."""
     if pin is None:
-        return NotReady(NO_BASE_PAIR)
+        return NotReady(NO_BASE)
     if report is None:
         return NotReady(NOT_REPORTING)
     return Ready()
@@ -345,6 +397,11 @@ def follows_now(
     return report.follows_after(stop_ended_s)
 
 
+async def _send_under_grant(publisher, grant, payload: bytes) -> None:
+    """Send `payload` to the base of `grant`."""
+    await publisher.publish(grant, payload)
+
+
 async def stream_base(
     node_runner,
     *,
@@ -358,8 +415,8 @@ async def stream_base(
     token: CancellationToken,
     clock: PeppyClock = MACHINE_CLOCK,
 ) -> None:
-    """Drive the chosen robot's pair on the base slot from the thumbsticks
-    while a grip of either hand is held, as the module states."""
+    """Drive the chosen robot's base from the thumbsticks while a grip of
+    either hand is held, as the module states."""
     await run_stream(
         node_runner,
         topic_module,
@@ -377,6 +434,7 @@ async def stream_base(
             clock=clock,
         ),
         clock,
+        send=_send_under_grant,
     )
 
 
@@ -385,7 +443,7 @@ class _DriveEpochs:
     """A late report can change the epoch just before or after the last
     drive. The burst covers both recent commands and the newest report."""
 
-    pair: Hashable
+    base: Hashable
     last: tuple[int, int] | None = None
     prior: tuple[int, int] | None = None
     index: int = 0
@@ -430,7 +488,8 @@ def base_tick(
     clock: PeppyClock,
 ) -> Callable[[], tuple[object, bytes] | None]:
     """One tick of the base stream: the base grip's `Tick`, the target, the
-    burst, its `Streamed`, then the setpoint to send."""
+    burst, its `Streamed`, then the grant and the setpoint to send under it.
+    The burst ends once the headset lost the write access of its base."""
     stream = GripStream[Twist](Slot.BASE)
     epochs: _DriveEpochs | None = None
 
@@ -438,12 +497,12 @@ def base_tick(
         nonlocal epochs
         frame = fresh_frame(session, settings.stale_timeout_s, clock)
         _names, chosen = robots.standing()
-        base = robots.pairs(topic_module)
-        reported = {peer: reports.newest(peer) for peer in base.peers}
+        bases = robots.bases()
+        reported = {base: reports.newest(base) for base in bases.peers}
         stops_in_flight = stops.in_flight(chosen) if chosen is not None else 0
         stop_ended_s = stops.ended_at(chosen) if chosen is not None else None
         now_s = clock.monotonic()
-        peers, pins = slot_pins({Slot.BASE: base}, chosen)
+        peers, pins = slot_pins({Slot.BASE: bases}, chosen)
         pin = pin_on(pins, Slot.BASE)
         readings = {hand: reading_of(hand_squeezing(frame, hand)) for hand in Hand}
         phase_pin = pin_on(driven_pins(driver.world.grips.base.phase), Slot.BASE)
@@ -455,20 +514,23 @@ def base_tick(
             base_ready(pin, reported.get(pin)),
             base_ready(phase_pin, reported.get(phase_pin)),
         )
-        phase = driver.step(Tick(BASE, inputs)).grips.base.phase
+        world = driver.step(Tick(BASE, inputs))
+        phase, write = world.grips.base.phase, world.base_write()
         target = _target(phase, frame, reported, stops_in_flight, stop_ended_s)
+        writable = bases.peers if write is not None else frozenset()
         streamed = stream.step(
-            phase, target=target, held=STILL, peers=base.peers, now_s=now_s
+            phase, target=target, held=STILL, peers=writable, now_s=now_s
         )
         driver.step(Streamed(BASE, streamed.burst_running))
         if streamed.send is None:
             epochs = None
             return None
-        pair, twist = streamed.send
-        if epochs is None or epochs.pair != pair:
-            epochs = _DriveEpochs(pair)
-        epoch, timestamp = epochs.setpoint(twist, reported.get(pair), reports.mark())
-        return pair, topic_module.build_message(
+        base, twist = streamed.send
+        assert write is not None, "a setpoint goes out under a write access"
+        if epochs is None or epochs.base != base:
+            epochs = _DriveEpochs(base)
+        epoch, timestamp = epochs.setpoint(twist, reported.get(base), reports.mark())
+        return write.grant, topic_module.build_message(
             None, timestamp, [twist.x, twist.y, 0.0], [0.0, 0.0, twist.turn], epoch
         )
 

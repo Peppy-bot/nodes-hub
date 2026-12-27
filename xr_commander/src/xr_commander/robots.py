@@ -1,11 +1,13 @@
 """The robots paired into the headset, and the one it drives.
 
 One headset serves a stack: the backbone of every robot the headset leads
-pairs into its slots as the robot joins, each pair carrying the copy its
-robot runs in. The hands drive one robot at a time, the one chosen on the
-headset's page, and are silent toward every other pair. With no choice, or
-the chosen robot not paired, the hands stay on the robot they drive while
-it is paired, and otherwise go to the robot that first paired.
+pairs into its slots as the robot joins, and the base of a robot is linked to
+the headset, each carrying the copy its robot runs in. A robot is paired
+while it has a pair or a linked base. The hands drive one robot at a time,
+the one chosen on the headset's page, and are silent toward every other one.
+With no choice, or the chosen robot not paired, the hands stay on the robot
+they drive while it is paired, and otherwise go to the robot that first
+paired.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from xr_commander.devices import Hand
 
 # How the operator joins a robot the headset leads, as a copy the fleet
 # listing names: an arm robot with robot_commander=none pairs its arms, and a
-# botshare base with navigator=none pairs its base.
+# botshare base with navigator=none is linked.
 JOIN_COMMAND = (
     "join an OpenArm or an SO-101 with robot_commander=none, or a botshare"
     " base with navigator=none, such as with peppy stack join openarm_sim:bravo"
@@ -41,7 +43,8 @@ def robot_of_producer(member) -> str:
 
 @dataclass(frozen=True)
 class SlotPairs:
-    """One read of a slot: each pair with its robot, in delivered order."""
+    """One read of a slot: each pair, or linked base, with its robot, in
+    delivered order."""
 
     pairs: tuple[tuple[str, Hashable], ...]
 
@@ -73,11 +76,13 @@ class PairedRobots:
         grippers: Mapping[Hand, ModuleType],
         base: ModuleType,
     ) -> None:
-        """`arms` and `grippers` are the pose and gripper slots' modules by
-        the hand that drives them, and `base` the base slot's module."""
+        """`arms` and `grippers` are the pose and gripper pairing slots'
+        modules by the hand that drives them, and `base` a module of the
+        contract slot of the bases."""
         self._node_runner = node_runner
         self._arms = dict(arms)
-        self._slots = (*arms.values(), *grippers.values(), base)
+        self._slots = (*arms.values(), *grippers.values())
+        self._base = base
         self._lock = threading.Lock()
         self._choice: str | None = None
         # The robot the hands drove at the last read.
@@ -96,6 +101,7 @@ class PairedRobots:
             for module in self._slots
             for member in module.peers(self._node_runner)
         }
+        paired.update(robot for robot, _base in self.bases().pairs)
         self._first_paired.extend(
             name for name in sorted(paired) if name not in self._first_paired
         )
@@ -131,6 +137,11 @@ class PairedRobots:
         return SlotPairs(
             tuple((robot_of_peer(m), m.info) for m in module.peers(self._node_runner))
         )
+
+    def bases(self) -> SlotPairs:
+        """One read of the bases linked to the headset."""
+        members = self._base.bound_members(self._node_runner)
+        return SlotPairs(tuple((robot_of_producer(m), m.producer) for m in members))
 
     def peer_of(self, module: ModuleType, robot: str | None) -> Hashable | None:
         """`robot`'s first pair on `module`'s slot, None while it has none

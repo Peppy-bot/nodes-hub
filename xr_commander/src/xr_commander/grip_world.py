@@ -3,20 +3,24 @@ facts, as one world that each event steps.
 
 A squeeze on a robot that the headset does not drive yet takes the robot.
 The headset takes its lease, or, while another client opened its lease for a
-take-over, asks the daemon whether it may move it. It then stops the planned
-moves in flight on the robot, and only then streams. A press of a posture
-button takes the robot the same way for the time of its move.
+take-over, asks the daemon whether it may move it. For the base it then takes
+the write access of that base, which one node at a time has. It then stops the
+planned moves in flight on the robot, and only then streams. A press of a
+posture button takes the robot the same way for the time of its move.
 
 The headset holds a robot while a hand drives its arm or its base, through
 the release burst of the last of them, and while a posture move of its own
-runs; then it releases the lease. It lets go at once, as at a grip release,
+runs; then it releases the lease. The write access of a base goes back after
+the release burst and before the lease. It lets go at once, as at a grip release,
 when its lease ends, at a halt, when the open lease it drives under closes
 or ends, and when a goal of the fleet ends. A lease that the newest listing
 shows the headset holding on a robot it neither holds nor works on is
 released, so a take the daemon served late does not stay with the headset.
 One squeeze is one claim: a squeeze held through a let-go of the chosen
 robot, a refusal, a change of robot, the loss of its pair or a halt drives
-nothing until it is released.
+nothing until it is released. A write access that is refused, or that ends
+from outside, is the base's alone: the base drives nothing until a new squeeze,
+and a hand's drive, the lease and a posture move go on.
 
 `step` is a pure function of the world and the event: the shell (`drive`)
 turns each effect into a call, a timer, a note or a refresh, and each
@@ -67,6 +71,8 @@ GRIP_JUST_RELEASED = "the grip was just released"
 GOALS_ENDED = "a goal of the fleet ended"
 # The cause of a lease end whose feedback gives none.
 LEASE_ENDED = "the lease ended"
+# Why the headset lets go of a base whose write access it did not return.
+WRITE_ENDED = "its write access ended: the base stopped, or an operator freed it"
 # Why a posture start whose goal send got no answer refuses: the move may run.
 GOAL_UNSENT = "the goal could not be sent (see log)"
 # Why the headset lets go of every robot as the node stops.
@@ -95,8 +101,8 @@ def reading_of(squeezing: bool | None) -> Reading:
 
 
 class Slot(StrEnum):
-    """A pairing slot a grip drives: an arm grip's arm and gripper slots, the
-    base grip's base slot."""
+    """A slot a grip drives: an arm grip's arm and gripper pairing slots, the
+    base grip's contract slot of the bases."""
 
     ARM = "arm"
     GRIPPER = "gripper"
@@ -105,8 +111,8 @@ class Slot(StrEnum):
 
 @dataclass(frozen=True)
 class Pin:
-    """A pair on one slot; `peer` is the pair's `PeerInfo`, compared by
-    value."""
+    """A pair, or a linked base, on one slot; `peer` is the pair's `PeerInfo`
+    or the base's `ProducerRef`, compared by value."""
 
     slot: Slot
     peer: Hashable
@@ -288,12 +294,14 @@ def driven_pins(phase: Phase) -> Pins:
 
 @dataclass(frozen=True)
 class Grip:
-    """One grip as the world keeps it: its phase, and the last reading other
+    """One grip as the world keeps it: its phase, the last reading other
     than `UNKNOWN` that its own ticks took of each hand, which gives it its
-    own rising edge."""
+    own rising edge, and the hands whose squeeze counts for this grip no more
+    until a fresh `RELEASED`, while it counts for the others."""
 
     phase: Phase = Idle()
     seen: ByHand[Reading | None] = ByHand(None, None)
+    must_release: frozenset[Hand] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -410,16 +418,19 @@ class Requester:
 
 
 class TakeStage(StrEnum):
-    """Where a `Take` is: its admit call, then its stop."""
+    """Where a `Take` is: its admit call, the write access of the base while
+    the base is among its requesters, then its stop."""
 
     ADMIT = "admit"
+    WRITE = "write"
     STOP = "stop"
 
 
 @dataclass(frozen=True)
 class Take:
     """An acquisition with no hold: `take(r)`, or `check_move(r)` under
-    another holder's open lease, then `stop(r)`."""
+    another holder's open lease, then the write access of the base it is for,
+    then `stop(r)`."""
 
     id: int
     epoch: int
@@ -429,19 +440,25 @@ class Take:
     stage: TakeStage
     call: int
     took: bool = False
+    # The base whose write access the `WRITE` stage asks for.
+    base: Hashable | None = None
 
 
 class JoinStage(StrEnum):
-    """Where a `Join` is: its move check, then its stop."""
+    """Where a `Join` is: its move check, the write access of the base while
+    the base is among its requesters, then its stop."""
 
     CHECK = "check"
+    WRITE = "write"
     STOP = "stop"
 
 
 @dataclass(frozen=True)
 class Join:
-    """An acquisition beside a hold that needs calls: `check_move(r)` unless
-    a posture move was in the hold at its start, then `stop(r)`."""
+    """An acquisition beside a hold that needs calls: `check_move(r)` under an
+    open lease that no grip drives, the write access of the base it is for,
+    then `stop(r)` while a move of another client or of the headset may run
+    on the robot (`_moves_excluded`)."""
 
     id: int
     epoch: int
@@ -450,6 +467,8 @@ class Join:
     requesters: tuple[Requester, ...]
     stage: JoinStage
     call: int
+    # The base whose write access the `WRITE` stage asks for.
+    base: Hashable | None = None
 
 
 class PostureStage(StrEnum):
@@ -523,12 +542,27 @@ Queued = Requester | QueuedPosture | QueuedConfirm
 
 
 @dataclass(frozen=True)
+class Write:
+    """The write access of `base` that call `call` got: `grant` sends its
+    setpoints. `returning` is the call that gives it back, None while the
+    base grip uses it."""
+
+    call: int
+    base: Hashable
+    grant: object
+    returning: int | None = None
+
+
+@dataclass(frozen=True)
 class Robot:
     """One robot as the world keeps it."""
 
     name: str
     hold: Hold | None = None
     op: Op | None = None
+    # The write access of its base: the one the base grip uses, and each one
+    # on its way back. The lease goes back after the last of them.
+    writes: tuple[Write, ...] = ()
     queue: tuple[Queued, ...] = ()
     release_owed: bool = False
     # The timer of a release that waits for its `RetryDue`.
@@ -614,6 +648,23 @@ class World:
         """`name`'s state, a fresh `Robot` for one the world holds none of."""
         return next((robot for robot in self.robots if robot.name == name), Robot(name))
 
+    def base_write(self) -> Write | None:
+        """The write access under which the base grip's phase drives, or is
+        about to; None without one."""
+        phase = self.grips.base.phase
+        r = robot_of_phase(phase)
+        if r is None:
+            return None
+        base = pin_on(phase.pins, Slot.BASE)
+        return next(
+            (
+                write
+                for write in self.robot(r).writes
+                if write.base == base and write.returning is None
+            ),
+            None,
+        )
+
     def with_robot(self, robot: Robot) -> World:
         """The world with `robot` in place, in name order."""
         others = tuple(kept for kept in self.robots if kept.name != robot.name)
@@ -642,6 +693,20 @@ class ReleaseLease:
 
 
 @dataclass(frozen=True)
+class AcquireWrite:
+    """The write access of `base`, which one node at a time has."""
+
+    base: Hashable
+
+
+@dataclass(frozen=True)
+class ReturnWrite:
+    """The write access of a base goes back: `grant` sends nothing more."""
+
+    grant: object
+
+
+@dataclass(frozen=True)
 class CheckMoveInstance:
     """`check_move` of the posture producer `instance` the goal goes to."""
 
@@ -657,7 +722,14 @@ class FireGoal:
 
 
 CallRequest = (
-    TakeLease | CheckMove | StopMoves | ReleaseLease | CheckMoveInstance | FireGoal
+    TakeLease
+    | CheckMove
+    | AcquireWrite
+    | ReturnWrite
+    | StopMoves
+    | ReleaseLease
+    | CheckMoveInstance
+    | FireGoal
 )
 
 
@@ -738,6 +810,15 @@ class LeaseEnded:
 
 
 @dataclass(frozen=True)
+class WriteEnded:
+    """The write access that call `call` of `robot` got ended: the base
+    stopped, an operator freed it, or it went back."""
+
+    robot: str
+    call: int
+
+
+@dataclass(frozen=True)
 class GoalsStatusChanged:
     """A write of the goals' status changed it."""
 
@@ -787,6 +868,7 @@ Event = (
     | RetryDue
     | Listing
     | LeaseEnded
+    | WriteEnded
     | GoalsStatusChanged
     | GoalsEnded
     | GoalsStarted
@@ -813,6 +895,15 @@ class Watch:
     start: int
     label: str
     goal: object
+
+
+@dataclass(frozen=True)
+class WatchWrite:
+    """Watch the write access that call `call` of `robot` got for its end."""
+
+    robot: str
+    call: int
+    grant: object
 
 
 @dataclass(frozen=True)
@@ -845,18 +936,21 @@ class Changed:
     """A hold or the fleet facts changed: the page and the panel refresh."""
 
 
-Effect = Call | Watch | CancelGoal | Note | StartRetry | Changed
+Effect = Call | Watch | WatchWrite | CancelGoal | Note | StartRetry | Changed
 Effects = tuple[Effect, ...]
 
 
 def step(world: World, event: Event) -> tuple[World, Effects]:
     """The world after `event`, and the effects to run in order. Every step
-    but `Shutdown`'s ends with the lease reconcile and the next ops."""
+    but `Shutdown`'s ends with the return of each write access that the base
+    grip uses no more, the lease reconcile and the next ops."""
     after, applied = _apply(world, event)
     after, followed = _follow_hands(after, note=None)
     started: Effects = ()
     if not isinstance(event, Shutdown):
+        after, returned = _return_writes(after)
         after, started = _next_ops(_reconcile(after))
+        started = returned + started
     assert after.fleet.view is None or after.fleet.goals_run, (
         "a listing stands only while the goals run"
     )
@@ -878,6 +972,8 @@ def _apply(world: World, event: Event) -> tuple[World, Effects]:
             return _listing(world, view)
         case LeaseEnded(robot=robot, why=why):
             return _lease_ended(world, robot, why)
+        case WriteEnded(robot=robot, call=call):
+            return _write_ended(world, robot, call)
         case GoalsStatusChanged(status=status):
             return _goals_status_changed(world, status), ()
         case GoalsEnded(why=why):
@@ -978,21 +1074,31 @@ def _interrupt(world: World, hands: Iterable[Hand]) -> World:
     return replace(world, hands=states)
 
 
+def must_release(world: World, g: GripName) -> frozenset[Hand]:
+    """The hands of `g` whose squeeze counts for it no more until they are
+    released."""
+    interrupted = (h for h in hands_of(g) if world.hands.of(h).must_release)
+    return world.grips.of(g).must_release.union(interrupted)
+
+
+def _counting_hands(world: World, g: GripName) -> tuple[Hand, ...]:
+    """The hands of `g` whose squeeze counts for it."""
+    owed = must_release(world, g)
+    return tuple(h for h in hands_of(g) if h not in owed)
+
+
 def _is_held(world: World, g: GripName, inputs: TickInputs) -> bool:
-    """Whether a hand of `g` reads a squeeze at this tick with no
-    `must_release`."""
+    """Whether a hand of `g` reads a squeeze at this tick that counts."""
     return any(
-        inputs.readings[h] is Reading.SQUEEZE and not world.hands.of(h).must_release
-        for h in hands_of(g)
+        inputs.readings[h] is Reading.SQUEEZE for h in _counting_hands(world, g)
     )
 
 
 def _still_held(world: World, g: GripName) -> bool:
-    """Whether a hand of `g` last read a squeeze and has no `must_release`."""
+    """Whether a hand of `g` last read a squeeze that counts."""
     return any(
         world.hands.of(h).last_fresh is Reading.SQUEEZE
-        and not world.hands.of(h).must_release
-        for h in hands_of(g)
+        for h in _counting_hands(world, g)
     )
 
 
@@ -1027,15 +1133,18 @@ def _read_hands(
 ) -> tuple[World, Effects]:
     """Each fresh reading of the grip's hands; while down, a squeeze read is
     an interruption, noted at the grip's own rising edge."""
-    hands, seen = world.hands, world.grips.of(g).seen
+    hands, grip = world.hands, world.grips.of(g)
+    seen, owed = grip.seen, grip.must_release
     for h in hands_of(g):
         reading = inputs.readings[h]
         if reading is Reading.UNKNOWN:
             continue
-        must_release = hands.of(h).must_release and reading is not Reading.RELEASED
-        hands = hands.with_hand(h, HandState(reading, must_release))
+        interrupted = hands.of(h).must_release and reading is not Reading.RELEASED
+        hands = hands.with_hand(h, HandState(reading, interrupted))
         seen = seen.with_hand(h, reading)
-    grip = replace(world.grips.of(g), seen=seen)
+        if reading is Reading.RELEASED:
+            owed -= {h}
+    grip = replace(grip, seen=seen, must_release=owed)
     world = replace(world, hands=hands, grips=world.grips.with_grip(g, grip))
     down = world.fleet.down_cause()
     if down is None:
@@ -1062,14 +1171,21 @@ def _see_choice(world: World, chosen: str | None) -> World:
 
 
 def _check_pins(world: World, g: GripName, inputs: TickInputs) -> World:
-    """A pin of the grip's phase that left its slot, or a request whose tick
-    reads no pin, interrupts the grip's hands."""
+    """A pin of the grip's phase that left its slot, or a request that lost
+    what it is for, interrupts the grip's hands."""
     match world.grips.of(g).phase:
         case Engaged(pins=pins) | Lingering(pins=pins) if not pins <= inputs.peers:
             return _interrupt(world, hands_of(g))
-        case Requesting() if not inputs.pins:
+        case Requesting(pins=pins) if not _still_for(g, pins, inputs):
             return _interrupt(world, hands_of(g))
     return world
+
+
+def _still_for(g: GripName, pins: Pins, inputs: TickInputs) -> bool:
+    """Whether a request of `g` with `pins` stands at this tick: a hand's
+    takes the pins of its latest tick, and the base's is for one base, whose
+    write access it takes."""
+    return inputs.pins == pins if g == BASE else bool(inputs.pins)
 
 
 def _tick_phase(
@@ -1086,8 +1202,8 @@ def _tick_phase(
             if held and chosen == r and pins <= inputs.peers:
                 return world, ()
             return _set_phase(world, g, Lingering(r, pins, e)), ()
-        case Requesting(robot=r, request=q):
-            if held and chosen == r and inputs.pins:
+        case Requesting(robot=r, request=q, pins=pins):
+            if held and chosen == r and _still_for(g, pins, inputs):
                 return _set_phase(world, g, Requesting(r, q, inputs.pins)), ()
             return _withdraw(_set_phase(world, g, Idle()), r, q), ()
         case Lingering(robot=r, pins=pins, epoch=e):
@@ -1118,10 +1234,8 @@ def _idle_tick(
         world = _set_phase(world, g, Requesting(chosen, q, inputs.pins))
         return _request(world, chosen, g, q)
     rising = any(
-        inputs.readings[h] is Reading.SQUEEZE
-        and previous[h] is not Reading.SQUEEZE
-        and not world.hands.of(h).must_release
-        for h in hands_of(g)
+        inputs.readings[h] is Reading.SQUEEZE and previous[h] is not Reading.SQUEEZE
+        for h in _counting_hands(world, g)
     )
     match inputs.ready:
         case NotReady(why=why) if rising:
@@ -1177,6 +1291,28 @@ def _refuse(
     return world, effects + followed
 
 
+def _refuse_base(world: World, r: str, why: str) -> tuple[World, Effects]:
+    """The base's request turns `Idle` with the note `why` and leaves its
+    acquisition or the queue; every other request and drive goes on."""
+    phase = world.grips.base.phase
+    assert isinstance(phase, Requesting) and phase.robot == r, (
+        "a refused base requests its robot"
+    )
+    world = _withdraw(_set_phase(world, BASE, Idle()), r, phase.request)
+    return _spend_base_squeezes(world), (Note(BASE, _squeeze_refused(why)),)
+
+
+def _spend_base_squeezes(world: World) -> World:
+    """Each hand whose last fresh reading is a squeeze must be released before
+    its squeeze counts for the base again; for its arm it still counts."""
+    squeezing = (
+        h for h in hands_of(BASE) if world.hands.of(h).last_fresh is Reading.SQUEEZE
+    )
+    grip = world.grips.base
+    grip = replace(grip, must_release=grip.must_release.union(squeezing))
+    return replace(world, grips=world.grips.with_grip(BASE, grip))
+
+
 def _let_go_grips(world: World, r: str, why: str) -> tuple[World, Effects]:
     """Every grip on `r`: a request turns `Idle` with the note `why`, an
     engaged grip lingers. A let-go of the chosen robot interrupts both
@@ -1205,6 +1341,11 @@ def _request_of(op: Op) -> CallRequest:
             | PostureStart(stage=PostureStage.ADMIT, mode=mode)
         ):
             return CheckMove() if isinstance(mode, UnderOpen) else TakeLease()
+        case (
+            Take(stage=TakeStage.WRITE, base=base)
+            | Join(stage=JoinStage.WRITE, base=base)
+        ):
+            return AcquireWrite(base)
         case (
             Take(stage=TakeStage.STOP)
             | Join(stage=JoinStage.STOP)
@@ -1261,9 +1402,19 @@ def _call_done(
     robot = world.robot(r)
     if robot.lost_stop == call:
         return _lost_stop_done(world, r, outcome)
+    if any(write.returning == call for write in robot.writes):
+        kept = tuple(write for write in robot.writes if write.returning != call)
+        return _update_robot(world, r, writes=kept), ()
     assert robot.op is not None and robot.op.call == call, "a call ends its own op"
-    world = _take_facts(world, r, robot.op, outcome)
-    op = world.robot(r).op
+    world, watched = _call_facts(world, r, robot.op, outcome)
+    world, effects = _op_done(world, r, world.robot(r).op, outcome)
+    return world, watched + effects
+
+
+def _op_done(
+    world: World, r: str, op: Op, outcome: CallOutcome
+) -> tuple[World, Effects]:
+    """The call of `op` ended, and its facts stand."""
     if isinstance(op, Take | Join) and not op.requesters:
         return _end_requesterless(world, r, op), ()
     if isinstance(op, Release):
@@ -1283,20 +1434,25 @@ def _call_done(
             return _confirm_done(world, r, op, outcome, lost, moved)
 
 
-def _take_facts(world: World, r: str, op: Op, outcome: CallOutcome) -> World:
-    """The facts of a `take(r)` call, whatever its op's state: an answer
-    took the lease and owes no release, and a take that may have reached
-    the daemon owes one."""
-    if not isinstance(_request_of(op), TakeLease):
-        return world
-    match outcome:
-        case Answered():
+def _call_facts(
+    world: World, r: str, op: Op, outcome: CallOutcome
+) -> tuple[World, Effects]:
+    """The facts of a call, whatever its op's state. A `take(r)` that was
+    answered took the lease and owes no release, and one that may have
+    reached the daemon owes one. An answered acquire got the write access of
+    its base; one with no answer got nothing, as the runtime returns whatever
+    the daemon granted it."""
+    match _request_of(op), outcome:
+        case TakeLease(), Answered():
             world = _update_robot(world, r, op=replace(op, took=True))
-            return _update_robot(world, r, release_owed=False, retry=None)
-        case Unanswered() | Raised():
-            return _owe_release(world, r)
-        case Failed():
-            return world
+            return _update_robot(world, r, release_owed=False, retry=None), ()
+        case TakeLease(), Unanswered() | Raised():
+            return _owe_release(world, r), ()
+        case AcquireWrite(base=base), Answered(response=grant):
+            writes = (*world.robot(r).writes, Write(op.call, base, grant))
+            world = _update_robot(world, r, writes=writes)
+            return world, (WatchWrite(r, op.call, grant),)
+    return world, ()
 
 
 def _end_requesterless(world: World, r: str, op: Take | Join) -> World:
@@ -1315,12 +1471,15 @@ def _call_next(world: World, r: str, op: Op) -> tuple[World, Effects]:
     return _update_robot(world, r, op=op), (Call(r, call, _request_of(op)),)
 
 
-def _stop_after_admit(world: World, r: str) -> tuple[World, Effects]:
-    """A `Take` or `PostureStart` whose admit was answered stops the
-    robot."""
-    op = world.robot(r).op
-    stage = TakeStage.STOP if isinstance(op, Take) else PostureStage.STOP
-    return _call_next(world, r, replace(op, stage=stage))
+def _base_to_acquire(
+    world: World, r: str, requesters: tuple[Requester, ...]
+) -> Hashable | None:
+    """The base whose write access an acquisition for `requesters` lacks,
+    None while the base is not among them or has it."""
+    base = next((q for q in requesters if q.grip == BASE), None)
+    if base is None or world.base_write() is not None:
+        return None
+    return pin_on(_requesting(world, base, r).pins, Slot.BASE)
 
 
 def _take_done(
@@ -1335,14 +1494,34 @@ def _take_done(
     if lost is not None:
         return _refuse_take(world, r, op, lost)
     if not isinstance(outcome, Answered):
-        return _refuse_take(world, r, op, _why(_request_of(op), outcome))
-    if op.stage is TakeStage.ADMIT:
-        return _stop_after_admit(world, r)
+        why = _why(_request_of(op), outcome)
+        if op.stage is not TakeStage.WRITE:
+            return _refuse_take(world, r, op, why)
+        world, refused = _refuse_base(world, r, why)
+        world, effects = _take_next(world, r)
+        return world, refused + effects
+    if op.stage is not TakeStage.STOP:
+        return _take_next(world, r)
+    assert _base_to_acquire(world, r, op.requesters) is None, (
+        "the base has its write access before the stop"
+    )
     epoch = world.robot(r).epoch + 1
     reasons = frozenset(Brought(q.grip, q.request) for q in op.requesters)
     hold = Hold(op.mode, reasons, epoch)
     world = _update_robot(world, r, hold=hold, epoch=epoch, op=None)
     return _engage(world, r, op.requesters, epoch), ()
+
+
+def _take_next(world: World, r: str) -> tuple[World, Effects]:
+    """An admitted take goes on: with the write access its base lacks, else
+    with the stop; with no requester left it ends."""
+    op = world.robot(r).op
+    if not op.requesters:
+        return _end_requesterless(world, r, op), ()
+    base = _base_to_acquire(world, r, op.requesters)
+    if base is not None:
+        return _call_next(world, r, replace(op, stage=TakeStage.WRITE, base=base))
+    return _call_next(world, r, replace(op, stage=TakeStage.STOP))
 
 
 def _refuse_take(world: World, r: str, op: Take, why: str) -> tuple[World, Effects]:
@@ -1363,15 +1542,36 @@ def _join_done(
         "a let-go withdraws the requesters of a join, and every loss lets go"
     )
     if not isinstance(outcome, Answered):
-        world, effects = _refuse(
-            world, r, op.requesters, _why(_request_of(op), outcome)
-        )
+        why = _why(_request_of(op), outcome)
+        if op.stage is JoinStage.WRITE:
+            world, refused = _refuse_base(world, r, why)
+            world, effects = _join_next(world, r)
+            return world, refused + effects
+        world, effects = _refuse(world, r, op.requesters, why)
         return _update_robot(world, r, op=None), effects
-    if op.stage is JoinStage.CHECK:
+    if op.stage is not JoinStage.STOP:
+        return _join_next(world, r)
+    return _end_join(world, r, op), ()
+
+
+def _join_next(world: World, r: str) -> tuple[World, Effects]:
+    """A checked join goes on: with the write access its base lacks, else with
+    the stop of the moves that may run, else it ends."""
+    op = world.robot(r).op
+    if not op.requesters:
+        return _end_requesterless(world, r, op), ()
+    base = _base_to_acquire(world, r, op.requesters)
+    if base is not None:
+        return _call_next(world, r, replace(op, stage=JoinStage.WRITE, base=base))
+    if not _moves_excluded(world, r):
         return _call_next(world, r, replace(op, stage=JoinStage.STOP))
-    epoch = world.robot(r).hold.epoch
+    return _end_join(world, r, op), ()
+
+
+def _end_join(world: World, r: str, op: Join) -> World:
+    """Each requester of the join drives under the hold it joined."""
     world = _update_robot(world, r, op=None)
-    return _engage(world, r, op.requesters, epoch), ()
+    return _engage(world, r, op.requesters, world.robot(r).hold.epoch)
 
 
 def _end_posture_start(
@@ -1403,7 +1603,7 @@ def _posture_start_done(
     if not isinstance(outcome, Answered):
         return _end_posture_start(world, r, op, _why(_request_of(op), outcome))
     if op.stage is PostureStage.ADMIT:
-        return _stop_after_admit(world, r)
+        return _call_next(world, r, replace(op, stage=PostureStage.STOP))
     epoch = world.robot(r).epoch + 1
     hold = Hold(op.mode, frozenset({Brought(POSTURE, op.id)}), epoch)
     moving = world.posture_moving
@@ -1509,19 +1709,39 @@ def _running_acquisition(world: World, r: str) -> bool:
     )
 
 
-def _joins_at_once(world: World, r: str, g: GripName) -> bool:
-    """Whether `g` joins the hold of `r` with no call: no `Confirm` runs, and
-    another grip is engaged on `r`, or the hold is taken with no posture
-    move."""
-    robot = world.robot(r)
-    hold = robot.hold
-    if hold is None or isinstance(robot.op, Confirm):
-        return False
-    beside = any(
-        other != g and isinstance(grip.phase, Engaged) and grip.phase.robot == r
-        for other, grip in world.grips.items()
+def _moves_excluded(world: World, r: str) -> bool:
+    """Whether no planned move can run on the held robot `r`: a grip drives
+    it, or the hold is taken with no posture move."""
+    driven = any(
+        isinstance(grip.phase, Engaged) and grip.phase.robot == r
+        for _, grip in world.grips.items()
     )
-    return beside or (isinstance(hold.mode, Taken) and not hold.has(POSTURE))
+    hold = world.robot(r).hold
+    return driven or (isinstance(hold.mode, Taken) and not hold.has(POSTURE))
+
+
+def _joins_at_once(world: World, r: str, g: GripName) -> bool:
+    """Whether `g`, which drives nothing now, joins the hold of `r` with no
+    call: no `Confirm` runs, no planned move can run on `r`, and the base has
+    its write access."""
+    robot = world.robot(r)
+    if robot.hold is None or isinstance(robot.op, Confirm):
+        return False
+    if g == BASE and world.base_write() is None:
+        return False
+    return _moves_excluded(world, r)
+
+
+def _takes_along(world: World, r: str, g: GripName) -> bool:
+    """Whether the acquisition of `r` that runs takes a request of `g` along:
+    the base's until the stop, which its write access comes before, and a
+    hand's unless the hand joins at once beside the write access of a base."""
+    if not _running_acquisition(world, r):
+        return False
+    stage = world.robot(r).op.stage
+    if g == BASE:
+        return stage not in (TakeStage.STOP, JoinStage.STOP)
+    return not (stage is JoinStage.WRITE and _joins_at_once(world, r, g))
 
 
 def _request(world: World, r: str, g: GripName, q: int) -> tuple[World, Effects]:
@@ -1529,7 +1749,7 @@ def _request(world: World, r: str, g: GripName, q: int) -> tuple[World, Effects]
     assert world.fleet.down_cause() is None, "no grip is held while down"
     robot = world.robot(r)
     requester = Requester(g, q)
-    if _running_acquisition(world, r):
+    if _takes_along(world, r, g):
         op = robot.op
         joined = replace(op, requesters=(*op.requesters, requester))
         world = _update_robot(world, r, op=joined)
@@ -1593,13 +1813,7 @@ def _start_join(
 ) -> tuple[World, Effects]:
     robot = world.robot(r)
     hold = robot.hold
-    if hold.has(POSTURE):
-        stage = JoinStage.STOP
-    else:
-        assert isinstance(hold.mode, UnderOpen), (
-            "a taken hold with no posture move joins at once"
-        )
-        stage = JoinStage.CHECK
+    checked = hold.has(POSTURE) or _moves_excluded(world, r)
     for requester in requesters:
         hold = hold.with_reason(requester.grip, requester.request)
     world, call, join_id = _new_call_and_op(world)
@@ -1609,10 +1823,13 @@ def _start_join(
         world.fleet.generation,
         hold.mode,
         requesters,
-        stage,
+        JoinStage.CHECK,
         call,
     )
     world = _update_robot(world, r, hold=hold, op=op)
+    if checked:
+        return _join_next(world, r)
+    assert isinstance(hold.mode, UnderOpen), "a taken hold needs no move check"
     return world, (Call(r, call, _request_of(op)),)
 
 
@@ -1801,10 +2018,46 @@ def _next_ops(world: World) -> tuple[World, Effects]:
     return world, effects
 
 
+def _write_ended(world: World, r: str, call: int) -> tuple[World, Effects]:
+    """The end of a write access from outside is the base's alone: a request
+    is refused, and a drive lets go of the base. One that the headset returned
+    changes nothing."""
+    ended = world.base_write()
+    if ended is None or ended.call != call:
+        return world, ()
+    kept = tuple(write for write in world.robot(r).writes if write.call != call)
+    world = _update_robot(world, r, writes=kept)
+    match world.grips.base.phase:
+        case Requesting():
+            return _refuse_base(world, r, WRITE_ENDED)
+        case Engaged(pins=pins, epoch=e):
+            world = _set_phase(world, BASE, Lingering(r, pins, e))
+            note = f"let go of the base: {WRITE_ENDED}"
+            return _spend_base_squeezes(world), (Note(BASE, note),)
+    return world, ()
+
+
+def _return_writes(world: World) -> tuple[World, Effects]:
+    """Each write access that the base grip uses no more goes back."""
+    used = world.base_write()
+    effects: Effects = ()
+    for robot in world.robots:
+        writes: tuple[Write, ...] = ()
+        for write in robot.writes:
+            if write.returning is None and write is not used:
+                world, call = _new_id(world)
+                write = replace(write, returning=call)
+                effects += (Call(robot.name, call, ReturnWrite(write.grant)),)
+            writes += (write,)
+        world = _update_robot(world, robot.name, writes=writes)
+    return world, effects
+
+
 def _release_due(world: World, robot: Robot) -> bool:
     return (
         robot.release_owed
         and robot.hold is None
+        and not robot.writes
         and robot.retry is None
         and world.fleet.goals_run
     )
