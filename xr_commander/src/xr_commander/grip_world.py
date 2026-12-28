@@ -1293,11 +1293,11 @@ def _refuse(
 
 def _refuse_base(world: World, r: str, why: str) -> tuple[World, Effects]:
     """The base's request turns `Idle` with the note `why` and leaves its
-    acquisition or the queue; every other request and drive goes on."""
+    acquisition or the queue; every other request and drive goes on. A base
+    that let go while its call ran has no request to refuse."""
     phase = world.grips.base.phase
-    assert isinstance(phase, Requesting) and phase.robot == r, (
-        "a refused base requests its robot"
-    )
+    if not isinstance(phase, Requesting) or phase.robot != r:
+        return world, ()
     world = _withdraw(_set_phase(world, BASE, Idle()), r, phase.request)
     return _spend_base_squeezes(world), (Note(BASE, _squeeze_refused(why)),)
 

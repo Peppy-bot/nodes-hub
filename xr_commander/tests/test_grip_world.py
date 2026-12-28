@@ -2852,6 +2852,43 @@ def test_a_write_access_refused_after_the_release_gives_back_the_lease_alone():
     assert requests(effects) == [ReleaseLease()]
 
 
+@pytest.mark.parametrize(
+    ("outcome", "goes_back"),
+    [
+        (Failed(HELD), []),
+        (Unanswered(), []),
+        (Raised(RAISED), []),
+        (None, [ReturnWrite]),
+    ],
+    ids=["refused", "unanswered", "raised", "granted"],
+)
+@pytest.mark.parametrize(
+    ("start", "admissions"),
+    [(lambda world: world, 1), (posture_held, 0)],
+    ids=["a take", "a join"],
+)
+def test_the_answer_to_a_base_that_let_go_leaves_the_waiting_hand_its_drive(
+    start, admissions, outcome, goes_back
+):
+    world, _ = run(
+        start(listed_world(ALPHA)),
+        Tick(BASE, inputs(BASE, right=SQUEEZE)),
+        Tick(LEFT, inputs(LEFT)),
+    )
+    for _ in range(admissions):
+        world, _ = answer(world, ALPHA)
+    assert asks_for_write(world, ALPHA)
+    world, _ = base_released(world, RIGHT)
+    assert phase(world, BASE) == Idle()
+    assert isinstance(phase(world, LEFT), Requesting)
+    world, effects = answer(world, ALPHA, outcome)
+    assert notes(effects) == []
+    assert [type(request) for request in requests(effects)] == [StopMoves, *goes_back]
+    world, _ = answer(world, ALPHA)
+    assert isinstance(phase(world, LEFT), Engaged)
+    assert phase(world, BASE) == Idle()
+
+
 def test_a_failed_stop_gives_back_the_write_access_then_the_lease():
     world, _ = tick(listed_world(ALPHA), BASE, left=SQUEEZE)
     for _ in ("the lease", "the write access"):
