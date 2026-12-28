@@ -20,6 +20,8 @@ from sim_robot_core.cameras import (
     pinhole,
 )
 
+from render_products import RenderProducts, set_updates_enabled
+
 logger = logging.getLogger(__name__)
 
 
@@ -50,6 +52,10 @@ _CLIPPING_RANGE_M = (0.02, 100.0)
 _MAX_CAPTURE_FAILURES = 300
 
 
+def _size(camera: CameraConfig) -> tuple[int, int]:
+    return camera.width, camera.height
+
+
 class IsaacCameraSensor:
     """Renders the cameras of one robot's model through Replicator render
     products and publishes their frames, each camera only while something is
@@ -69,7 +75,9 @@ class IsaacCameraSensor:
     half-resolution depth.
     """
 
-    def __init__(self, robot: str, root_prim: str, known, io) -> None:
+    def __init__(
+        self, robot: str, root_prim: str, known, io, products: RenderProducts
+    ) -> None:
         # The robot this rig is mounted on, which offers its cameras.
         self._robot = robot
         self._root = root_prim
@@ -79,6 +87,7 @@ class IsaacCameraSensor:
         cameras = list(known.entry.cameras)
         self._cameras = {camera.name: camera for camera in cameras}
         self._io = io
+        self._products = products
         self._ready = False
         self._render_products: dict[tuple[str, str], object] = {}
         self._annotators: dict[tuple[str, str], object] = {}
@@ -114,9 +123,7 @@ class IsaacCameraSensor:
 
         for camera in self._cameras.values():
             camera_path = self._define_camera_prim(stage, root, camera)
-            render_product = rep.create.render_product(
-                camera_path, (camera.width, camera.height)
-            )
+            render_product = self._products.lend(camera_path, _size(camera))
             color_annotator = rep.AnnotatorRegistry.get_annotator("rgb")
             color_annotator.attach(render_product)
             self._render_products[(camera.name, "color")] = render_product
@@ -135,13 +142,13 @@ class IsaacCameraSensor:
         # Evaluate every product (no short-circuit) so none is left paused if
         # support were ever mixed across products.
         paused = [
-            self._set_updates_enabled(rp, False)
+            set_updates_enabled(rp, False)
             for rp in self._render_products.values()
         ]
         self._throttled = all(paused)
         if not self._throttled:
             for rp in self._render_products.values():
-                self._set_updates_enabled(rp, True)
+                set_updates_enabled(rp, True)
             logger.warning(
                 "render product throttling unavailable; cameras render every update"
             )
@@ -179,26 +186,16 @@ class IsaacCameraSensor:
         usd_camera.CreateClippingRangeAttr(Gf.Vec2f(*_CLIPPING_RANGE_M))
         return str(camera_path)
 
-    @staticmethod
-    def _set_updates_enabled(render_product, enabled: bool) -> bool:
-        hydra_texture = getattr(render_product, "hydra_texture", None)
-        setter = getattr(hydra_texture, "set_updates_enabled", None)
-        if setter is None:
-            return False
-        setter(enabled)
-        return True
-
     def teardown(self) -> None:
+        """Lets go of the cameras. Their render products go back to
+        RenderProducts, so no prim leaves the stage."""
         for annotator in self._annotators.values():
             try:
                 annotator.detach()
             except Exception as exc:
                 logger.warning(f"annotator detach failed: {exc}")
-        for render_product in self._render_products.values():
-            try:
-                render_product.destroy()
-            except Exception as exc:
-                logger.warning(f"render product destroy failed: {exc}")
+        for (name, _kind), render_product in self._render_products.items():
+            self._products.take_back(render_product, _size(self._cameras[name]))
         self._annotators.clear()
         self._render_products.clear()
         self._armed.clear()
@@ -267,7 +264,7 @@ class IsaacCameraSensor:
         for kind in ("color", "depth"):
             render_product = self._render_products.get((name, kind))
             if render_product is not None:
-                self._set_updates_enabled(render_product, enabled)
+                set_updates_enabled(render_product, enabled)
 
     def _tracked_capture(self, name: str) -> bool:
         """Capture, and report whether the renderer produced a frame. The

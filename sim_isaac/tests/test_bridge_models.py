@@ -108,7 +108,7 @@ class _Views:
         self.sensors[(prim, tuple(finger_joints))] = built
         return built
 
-    def rig(self, robot, root_prim, known, io):
+    def rig(self, robot, root_prim, known, io, products):
         built = Mock(spec=["setup", "teardown", "step"])
         built.setup.return_value = True
         self.rigs.append((robot, root_prim, known))

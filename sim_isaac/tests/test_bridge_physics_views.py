@@ -118,20 +118,17 @@ def test_the_cameras_outlive_the_views_they_stand_beside(bridge, monkeypatch):
     module.IsaacCameraSensor.assert_not_called()
 
 
-def test_bind_drops_the_rig_of_a_robot_gone_from_the_stage_before_it_builds_a_view(
-    bridge, monkeypatch
-):
+def test_bind_drops_the_rig_of_a_robot_gone_from_the_stage(bridge, monkeypatch):
     bridge.unbind()
     trace = _trace_views(bridge, monkeypatch)
-    bridge._camera_sensors["alpha"].teardown.side_effect = lambda: trace.append("drop alpha's rig")
+    rig = bridge._camera_sensors["alpha"]
     bridge._world.robots.return_value = [Mock(instance="bravo")]
 
     bridge.bind()
 
-    # The drop removes a prim, and a view built before it loses its PhysX
-    # view to it.
-    assert trace == ["drop alpha's rig", "view of bravo"]
-    assert "alpha" not in bridge._camera_sensors
+    rig.teardown.assert_called_once_with()
+    assert trace == ["view of bravo"]
+    assert bridge._camera_sensors == {}
 
 
 def test_a_removal_lets_every_view_go_before_it_and_takes_them_again_after(bridge, monkeypatch):
@@ -157,7 +154,7 @@ def test_the_views_a_bind_took_wait_for_a_resolve(bridge, monkeypatch):
     assert not bridge.views_to_read
 
 
-def test_a_rig_dropped_while_its_robot_stands_takes_every_view_again(bridge, monkeypatch):
+def test_a_rig_dropped_while_its_robot_stands_leaves_every_view_as_it_is(bridge, monkeypatch):
     trace = _trace_views(bridge, monkeypatch)
     bridge._camera_sensors["alpha"].teardown.side_effect = lambda: trace.append("drop alpha's rig")
     monkeypatch.setattr(type(bridge), "_engine_time_s", lambda self: 0.0)
@@ -169,14 +166,9 @@ def test_a_rig_dropped_while_its_robot_stands_takes_every_view_again(bridge, mon
     bridge._io.filmed_robots.return_value = set()
     bridge.step()
 
-    # The tick publishes off the views it read, then the drop takes them all
-    # again for the loop to resolve before its next step.
-    assert trace == [
-        "publish", "let go of alpha", "let go of bravo", "drop alpha's rig",
-        "view of alpha", "view of bravo", "drop the object view",
-    ]
+    assert trace == ["publish", "drop alpha's rig"]
     assert bridge._camera_sensors == {}
-    assert bridge.views_to_read
+    assert not bridge.views_to_read
 
 
 def test_taking_the_stage_up_again_builds_a_view_of_every_robot_on_it(bridge, monkeypatch):

@@ -34,6 +34,7 @@ from sim_robot_core.cameras import FramePacer
 from sim_robot_core.registry import Registry
 from sim_robot_core.setpoints import GripperSetpoint, JointSetpoint
 
+from render_products import RenderProducts
 from wheel_loop import WheelLoop
 from world import Robot, World
 from exts import (
@@ -196,6 +197,7 @@ class IsaacBridgeExtension:
         # is its robot's model's: a robot none of whose cameras is read
         # renders nothing and pays for nothing.
         self._camera_sensors: dict[str, IsaacCameraSensor] = {}
+        self._render_products = RenderProducts()
         # The sweep of each lidar of a robot on the stage that something has
         # read, by (robot, lidar), kept while the robot stands so its capture
         # index counts on, and the lidars read as of the last state tick: a
@@ -224,15 +226,11 @@ class IsaacBridgeExtension:
     def bind(self) -> None:
         """Builds a view of every robot on the stage, a camera rig on each
         robot of which something reads a camera, and a sweep of each lidar
-        something reads. The rigs follow their readers before the views are
-        built: a rig's drop removes its render product's prim, and Isaac's
-        Articulation drops its PhysX view on the removal of any prim. The
-        views read once resolve runs, or on the steps that follow, once the
-        stage is playing again. Every caller lets go of the views it held
-        first."""
+        something reads. The views read once resolve runs, or on the steps
+        that follow, once the stage is playing again. Every caller lets go of
+        the views it held first."""
         assert not self._limbs, "bind takes the stage up after unbind let it go"
-        self._drop_rigs(self._rigs_to_drop())
-        self._mount_rigs()
+        self._reconcile_rigs()
         self._limbs = {
             robot.instance: RobotLimbs(robot) for robot in self._world.robots()
         }
@@ -275,38 +273,18 @@ class IsaacBridgeExtension:
     def _reconcile_rigs(self) -> None:
         """Mounts the rig of its model on each robot on the stage of which
         something reads a camera and drops the rig of any other: a relay links
-        before or after its robot stands, and one that stops ends its link. A
-        drop is a removal (remove_from_stage)."""
-        dropped = self._rigs_to_drop()
-        if dropped:
-            self.remove_from_stage(lambda: self._drop_rigs(dropped))
-        self._mount_rigs()
-
-    def _rigs_to_drop(self) -> list[str]:
-        """The robots whose rig stands while nothing reads their cameras or
-        they have left the stage."""
-        if not self._camera_sensors:
-            return []
+        before or after its robot stands, and one that stops ends its link."""
         filmed = self._io.filmed_robots()
-        on_stage = {robot.instance for robot in self._world.robots()}
-        return [
-            instance for instance in self._camera_sensors
-            if instance not in filmed or instance not in on_stage
-        ]
-
-    def _drop_rigs(self, instances: list[str]) -> None:
-        for instance in instances:
+        robots = {
+            robot.instance: robot for robot in self._world.robots() if robot.instance in filmed
+        }
+        for instance in self._camera_sensors.keys() - robots.keys():
             self._camera_sensors.pop(instance).teardown()
-
-    def _mount_rigs(self) -> None:
-        """Mounts the rig of its model on each robot on the stage of which
-        something reads a camera and that has none."""
-        filmed = self._io.filmed_robots()
-        for robot in self._world.robots():
-            if robot.instance not in filmed or robot.instance in self._camera_sensors:
+        for instance, robot in robots.items():
+            if instance in self._camera_sensors:
                 continue
-            self._camera_sensors[robot.instance] = IsaacCameraSensor(
-                robot.instance, robot.prim(), robot.known, self._io
+            self._camera_sensors[instance] = IsaacCameraSensor(
+                instance, robot.prim(), robot.known, self._io, self._render_products
             )
 
     def _reconcile_sweeps(self) -> None:
@@ -411,8 +389,6 @@ class IsaacBridgeExtension:
         # domain's clock with it.
         self._io.publish_clock_tick()
         self._publish_state(ready)
-        # After the publish: a rig's drop lets every view go and takes them
-        # again, and the loop resolves them before the next step.
         self._reconcile_rigs()
 
     def _engine_time_s(self) -> float:
