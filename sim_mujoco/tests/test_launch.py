@@ -64,8 +64,8 @@ def node_fixture(monkeypatch):
         return ViewerServer(node.viser)
 
     class _Topics:
-        def __init__(self, *_args) -> None:
-            pass
+        def __init__(self, *_args, renders) -> None:
+            assert renders is _PARAMS.cameras_enabled
 
         async def start(self) -> None:
             take("topics")

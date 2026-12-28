@@ -239,8 +239,8 @@ class Rig(TickedRig):
 async def rig(*loops: str, follows_fleet: bool = False):
     """The rig with the named loops of the headset running."""
     async with boot_clocked(
-        robot_stop_instance_ids=[ROBOT],
-        postures_instance_ids=[ROBOT],
+        robot_stop_targets=[ROBOT],
+        postures_targets=[ROBOT],
         right_arm_members={ROBOT: None},
         right_gripper_members={ROBOT: None},
     ) as h:

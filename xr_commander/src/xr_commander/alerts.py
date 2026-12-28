@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from control_core_py import runtime
+from peppylib import ProducerRef
 
 from xr_commander.bus import (
     MACHINE_CLOCK,
@@ -20,7 +21,7 @@ from xr_commander.bus import (
     latch_for,
     log,
     messages,
-    producer_key,
+    producer_order,
     subscribe_or_log,
 )
 from xr_commander.motor_health import Level
@@ -86,13 +87,13 @@ class ActiveAlerts:
     def __init__(
         self,
         *,
-        bound_now: Callable[[], Iterable[tuple[str, str]]],
+        bound_now: Callable[[], Iterable[ProducerRef]],
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._bound_now = bound_now
         self._monotonic = monotonic
-        self._by_producer: dict[tuple[str, str], _ProducerSet] = {}
-        self._bound: set[tuple[str, str]] = set(bound_now())
+        self._by_producer: dict[ProducerRef, _ProducerSet] = {}
+        self._bound: set[ProducerRef] = set(bound_now())
 
     @property
     def producers_bound(self) -> bool:
@@ -105,7 +106,7 @@ class ActiveAlerts:
         """
         return bool(self._bound)
 
-    def replace(self, producer: tuple[str, str], active: Iterable[object]) -> list[str]:
+    def replace(self, producer: ProducerRef, active: Iterable[object]) -> list[str]:
         """Take `producer`'s set from the wire message's `active` entries.
 
         Answers the reasons any entry was dropped, for the caller to log.
@@ -141,7 +142,7 @@ class ActiveAlerts:
         """Keep the sets of the producers the slot holds now."""
         self.retain(self._bound_now())
 
-    def retain(self, producers: Iterable[tuple[str, str]]) -> None:
+    def retain(self, producers: Iterable[ProducerRef]) -> None:
         """Keep the sets of the producers the slot holds, and record them."""
         self._bound = set(producers)
         self._by_producer = {
@@ -168,7 +169,7 @@ class ActiveAlerts:
         # which carries a measurement that moves between re-publishes.
         ordered = sorted(
             (
-                (-alert.severity, producer, index, alert)
+                (-alert.severity, producer_order(producer), index, alert)
                 for producer, held in self._by_producer.items()
                 for index, alert in enumerate(held.alerts)
             ),
@@ -191,17 +192,16 @@ async def drain_alerts(
         return
     # Latched per producer: a producer's refusal logs once, until a set from
     # that same producer parses clean.
-    unusable: dict[tuple[str, str], Latch] = {}
+    unusable: dict[ProducerRef, Latch] = {}
     async for producer, message in messages(subscription, token, "alerts"):
-        key = producer_key(producer)
-        latch = latch_for(unusable, key)
+        latch = latch_for(unusable, producer)
         try:
-            refused = active.replace(key, message.active)
+            refused = active.replace(producer, message.active)
         except Exception as e:
-            latch.trip(f"alert set unusable from {key[1]}: {e!r}")
+            latch.trip(f"alert set unusable from {producer.link_target()}: {e!r}")
             continue
         if refused:
-            latch.trip(f"alert entry dropped from {key[1]}: {refused[0]}")
+            latch.trip(f"alert entry dropped from {producer.link_target()}: {refused[0]}")
         else:
             latch.clear()
     log("alerts stream ended")

@@ -591,7 +591,7 @@ impl<H: Host> Host for InTurns<'_, '_, H> {
                 role,
                 contract: target.contract.clone(),
                 member: target.member.to_string(),
-                instance: target.producer.instance.clone(),
+                instance: target.producer.instance_id.clone(),
                 request: request.clone(),
                 end: None,
             },
@@ -606,7 +606,7 @@ impl<H: Host> Host for InTurns<'_, '_, H> {
     fn latest(&self, target: &Target) -> Option<(Json, u64)> {
         let latest = self.0.inner.latest(target);
         let record = ReadRecord {
-            instance: target.producer.instance.clone(),
+            instance: target.producer.instance_id.clone(),
             contract: target.contract.clone(),
             member: target.member.to_string(),
             latest: latest.clone(),
@@ -624,7 +624,7 @@ impl<H: Host> Host for InTurns<'_, '_, H> {
             role: String::new(),
             wait,
             waited_for: WaitedFor::Message {
-                instance: target.producer.instance.clone(),
+                instance: target.producer.instance_id.clone(),
                 contract: target.contract.clone(),
                 member: target.member.to_string(),
             },
@@ -1244,7 +1244,7 @@ impl Host for ReplayHost {
                 Decision::Call {
                     contract: target.contract.clone(),
                     member: target.member.to_string(),
-                    instance: target.producer.instance.clone(),
+                    instance: target.producer.instance_id.clone(),
                     request,
                 },
             );
@@ -2289,7 +2289,7 @@ mod tests {
         let target = plan.observations[&name("state")].target.clone();
         let message = json!({ "busy": false, "holding": false });
         let read = ReadRecord {
-            instance: target.producer.instance.clone(),
+            instance: target.producer.instance_id.clone(),
             contract: target.contract.clone(),
             member: target.member.to_string(),
             latest: Some((message.clone(), 9_500_000_000)),

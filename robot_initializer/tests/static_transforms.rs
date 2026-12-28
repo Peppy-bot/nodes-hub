@@ -126,7 +126,7 @@ async fn a_node_that_subscribes_after_the_publication_receives_it() -> peppygen:
         "late-subscriber",
         peppylib::messaging::SenderTarget::contract("transforms", "v1")?,
         "static_transforms",
-        &harness.node_producer_ref(),
+        &harness.node_endpoint("transforms")?,
         peppylib::config::QoSProfile::Reliable,
         peppylib::config::TopicRetention::latest(1).expect("a depth in range"),
         peppylib::messaging::TopicBuffer::KeepLatest,

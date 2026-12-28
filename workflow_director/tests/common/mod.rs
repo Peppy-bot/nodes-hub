@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use control_core::test_support::fleet::{
-    RobotKind, ScriptedContract, ScriptedDocument, ScriptedFleet, ScriptedInstance, ScriptedNode,
-    ScriptedRobot, ScriptedStack,
+    RobotKind, ScriptedContract, ScriptedDocument, ScriptedEndpoint, ScriptedFleet,
+    ScriptedInstance, ScriptedNode, ScriptedRobot, ScriptedStack,
 };
 use peppy_codec::MessageCodec;
 use peppy_codec::contract::{InterfaceKind, MessageSide, PeppyContractParser};
@@ -21,8 +21,8 @@ use peppygen::fixtures::harness::{Config, Harness, Mocks};
 use peppygen::mock::deps::fleet;
 use peppylib::Payload;
 use peppylib::messaging::NonEmptyPayload;
+use peppylib::messaging::{EndpointRef, SenderTarget, ServedTarget, TopicMessenger};
 use peppylib::messaging::{Failure, FailureKindName};
-use peppylib::messaging::{SenderTarget, TopicMessenger};
 use peppylib::testing::{MockActionServerCore, MockServiceCore};
 use serde_json::{Value, json};
 use workflow_director::Fault;
@@ -103,6 +103,27 @@ fn alpha(kind: RobotKind) -> ScriptedRobot {
     }
 }
 
+/// The slot at which the arm serves `contract`: the one of its name.
+fn slot_of(contract: &str) -> ScriptedEndpoint {
+    ScriptedEndpoint {
+        slot: contract.to_owned(),
+        contract: contract.to_owned(),
+        contract_tag: "v1".to_owned(),
+    }
+}
+
+fn endpoint_of(contract: &str) -> EndpointRef {
+    slot_of(contract)
+        .slot
+        .parse()
+        .expect("a slot is an endpoint")
+}
+
+/// What the arm serves the members of `contract` as.
+fn served(contract: &str) -> peppygen::Result<ServedTarget> {
+    Ok(SenderTarget::contract(contract, "v1")?.at(endpoint_of(contract)))
+}
+
 /// The stack of the tests on `core_node`, running the peppy build `version`, whose client is the director
 /// `director`: the documents of the arm and of its locations, and the node of `alpha_arm`.
 fn the_stack(core_node: String, director: &str, version: &str) -> ScriptedStack {
@@ -123,6 +144,7 @@ fn the_stack(core_node: String, director: &str, version: &str) -> ScriptedStack 
         nodes: vec![ScriptedNode {
             name: ARM_NODE.to_owned(),
             tag: "v1".to_owned(),
+            endpoints: vec![slot_of("test_arm"), slot_of("locations")],
             manifest_sha256: "a".repeat(64),
             commit: "0123456".to_owned(),
         }],
@@ -269,7 +291,7 @@ impl ScriptedArm {
             .message_format(InterfaceKind::Service, "teach", MessageSide::Request)
             .expect("teach takes a request")
             .clone();
-        let identity = SenderTarget::contract("locations", "v1")?;
+        let identity = served("locations")?;
         let list = MockServiceCore::listen(
             harness.session(),
             core_node,
@@ -319,7 +341,7 @@ impl ScriptedArm {
                 }
             });
         }
-        let target = SenderTarget::contract("test_arm", "v1")?;
+        let target = served("test_arm")?;
         let finds = Arc::new(tokio::sync::Semaphore::new(0));
         let find_fails: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let finding = MockServiceCore::listen(
@@ -611,7 +633,7 @@ async fn serve_late_initializer(
             harness.session(),
             core,
             ARM_INSTANCE,
-            SenderTarget::contract("robot_identity", "v1")?,
+            served("robot_identity")?,
             member,
         )
         .await?;
@@ -740,6 +762,7 @@ impl Rig {
                 sha256: IDENTITY_PIN.to_owned(),
                 instances: vec![ARM_NAME.to_owned()],
             });
+            stack.nodes[0].endpoints.push(slot_of("robot_identity"));
         }
         let fleet = ScriptedFleet::launch(stack, vec![robot]);
         serve_the_fleet(deps.fleet, &fleet);
@@ -783,7 +806,7 @@ pub async fn publish_state_every(
         &core_node,
         ARM_INSTANCE,
         SenderTarget::contract("test_arm", "v1")?,
-        None,
+        Some(&endpoint_of("test_arm").to_wire_segment()),
         "state",
         topic.qos_profile,
         topic.retention,

@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use peppy_codec::consumer::{ConsumerIdentity, MemberBinding, TopicConsumer, contract_topic_codec};
 use peppygen::NodeRunner;
-use peppylib::messaging::ProducerRef;
 use serde_json::{Value as Json, json};
 use tokio::sync::mpsc;
 use workflow_documents::Name;
@@ -97,7 +96,10 @@ pub async fn watch(
                 contract_topic_codec(&shape.parsed, ALERTS_TOPIC).map_err(|e| e.to_string())?;
             let binding = MemberBinding::of_contract(&shape.parsed, ALERTS_TOPIC)
                 .map_err(|e| e.to_string())?;
-            let producer = ProducerRef::new(instance.core_node.clone(), instance.instance.clone());
+            let producer =
+                snapshot
+                    .fleet
+                    .producer_of(&instance.core_node, &instance.instance, name, tag)?;
             let mut consumer = TopicConsumer::of_producer(
                 runner.messenger(),
                 &identity,

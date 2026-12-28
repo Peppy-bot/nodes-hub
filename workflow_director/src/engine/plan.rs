@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use peppylib::messaging::ProducerRef;
 use serde_json::Value as Json;
 use workflow_documents::expression::{Expression, PathStep, RefPath, Type};
 
@@ -16,13 +17,6 @@ use workflow_documents::run::{Attendance, RunConfig, Severity};
 use workflow_documents::work_cell::ParameterKind;
 use workflow_documents::{Bound, Located, Name, RobotName, StepId, Validation, Workflow};
 
-/// The node instance that serves a call or an observation.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Producer {
-    pub core_node: String,
-    pub instance: String,
-}
-
 /// Whether a member is a service or an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberKind {
@@ -30,7 +24,7 @@ pub enum MemberKind {
     Action,
 }
 
-/// A member of a contract on one producer.
+/// A member of a contract on one producer, an endpoint of an instance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub role: Name,
@@ -39,7 +33,7 @@ pub struct Target {
     pub sha256: String,
     pub member: Name,
     pub kind: MemberKind,
-    pub producer: Producer,
+    pub producer: ProducerRef,
     /// Whether the member has the mark moves_robot, so the director asks
     /// `fleet.check_move` before each call.
     pub moves_robot: bool,
@@ -57,7 +51,7 @@ pub type TopicKey = (String, String, String);
 impl Target {
     pub fn topic_key(&self) -> TopicKey {
         (
-            self.producer.instance.clone(),
+            self.producer.instance_id.clone(),
             self.contract.clone(),
             self.member.to_string(),
         )
@@ -147,7 +141,7 @@ pub struct MonitorPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillLocations {
     pub role: Name,
-    pub producer: Producer,
+    pub producer: ProducerRef,
     pub names: BTreeSet<Name>,
 }
 

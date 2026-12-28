@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from peppygen.clock import PeppyClock
+from peppylib import ProducerRef
 
 # The machine's clock: the steps of the node's loops, the freshness of a
 # frame, the release burst, the panel notes and the retries toward the
@@ -81,10 +82,10 @@ def latch_for(latches: dict[Any, Latch], key: Any) -> Latch:
     return latch
 
 
-def producer_key(producer) -> tuple[str, str]:
-    """A producer's (core node, instance id): unique across the mesh, where
-    an instance id alone is unique only within one stack."""
-    return (producer.core_node, producer.instance_id)
+def producer_order(producer: ProducerRef) -> tuple[str, str]:
+    """The sort key of a producer: its core node, then its instance and the
+    endpoint of it."""
+    return (producer.core_node, producer.link_target())
 
 
 # How long an outcome flashes on a panel row.

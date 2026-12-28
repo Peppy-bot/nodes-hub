@@ -110,13 +110,13 @@ class PhysxLidarScene:
 
 class IsaacLidarSensor:
     """Sweeps one 2-D lidar of one robot's model on the engine clock and
-    publishes its scans, each on the pair of the lidar's relay.
+    publishes its scans at the lidar's endpoint.
 
     The sweep is sim_robot_core.lidars' LidarSweeper: after each step it
     casts every ray due since the step before from the lidar's frame, at the
     pose the frame takes at the ray's own time, and a scan starts only while
-    a pair views the lidar. The frame is the prim of the lidar's parent link,
-    placed in the rigid body that carries that prim, and each ray is cast in
+    something reads the lidar. The frame is the prim of the lidar's parent
+    link, placed in the rigid body that carries that prim, and each ray is cast in
     PhysX's scene: it passes the colliders of that body, as Waldo's passes
     the geoms of the body that carries its lidar's site, and meets every
     other collider of the scene, the robot's other bodies included. A scan
@@ -124,20 +124,19 @@ class IsaacLidarSensor:
 
     Setup is deferred like every other ext: the mount and the body's view
     can only be read once the stage plays. A teardown, which every edit of
-    the stage and every pair that goes runs, lets go of the body's view and
-    drops the scan in progress. The sweep stays, and with it the capture
-    index, for as long as the robot stands.
+    the stage and the end of the lidar's last reader run, lets go of the
+    body's view and drops the scan in progress. The sweep stays, and with it
+    the capture index, for as long as the robot stands.
     """
 
     def __init__(self, robot: str, root_prim: str, known, lidar: LidarConfig, io) -> None:
-        # The robot this lidar is mounted on: every scan goes to that robot's
-        # own lidar pair.
+        # The robot this lidar is mounted on, which offers it.
         self._robot = robot
         self._root = root_prim
         self._known = known
         self._lidar = lidar
         self._io = io
-        self._sweeper = LidarSweeper(lidar, lambda: io.lidar_viewed(robot, lidar.name))
+        self._sweeper = LidarSweeper(lidar, lambda: io.lidar_linked(robot, lidar.name))
         self._mount: Optional[LidarMount] = None
         self._scene: Optional[PhysxLidarScene] = None
         self._ready = False
@@ -204,7 +203,7 @@ class IsaacLidarSensor:
             self._dropping = True
             logger.warning(
                 f"'{self._robot}' {self._lidar.name}: a scan was dropped before the wire because "
-                "its pair is gone or the previous publish is still in flight, suppressing repeats"
+                "its robot left or the previous publish is still in flight, suppressing repeats"
             )
         elif published:
             self._dropping = False

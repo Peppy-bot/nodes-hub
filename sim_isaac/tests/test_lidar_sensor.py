@@ -85,13 +85,13 @@ class FakeIO:
     def __init__(self, delivers=True):
         self.scans = []
         self.delivers = delivers
-        self.viewed = True
+        self.linked = True
         self.asked = []
         self.stamped = []
 
-    def lidar_viewed(self, robot, name):
+    def lidar_linked(self, robot, name):
         self.asked.append((robot, name))
-        return self.viewed
+        return self.linked
 
     def timestamp_at_s(self, instant_s, now_s):
         self.stamped.append((instant_s, now_s))
@@ -156,9 +156,9 @@ class TestTheSweep:
         # Ray 0's engine time, stamped on the step that completed the scan.
         assert sensor._io.stamped == [(pytest.approx(0.1), 0.2)]
 
-    def test_a_scan_starts_only_while_the_lidars_own_pair_views_it(self):
+    def test_a_scan_starts_only_while_something_reads_the_lidar(self):
         io = FakeIO()
-        io.viewed = False
+        io.linked = False
         sensor = _sensor(io=io)
 
         _moving(sensor, 0.0, 0.29)
@@ -183,7 +183,8 @@ class TestATeardown:
         _moving(sensor, 0.01, 0.13)
 
         # unbind tears every sweep down before the stage changes, and so does
-        # a pair that goes; the next step it sweeps on sets it up again.
+        # the end of its last reader; the next step it sweeps on sets it up
+        # again.
         sensor.teardown()
         assert not sensor.is_ready
         assert (sensor._mount, sensor._scene) == (None, None)

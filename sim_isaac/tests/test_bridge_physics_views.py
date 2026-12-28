@@ -73,7 +73,7 @@ def bridge(monkeypatch):
     monkeypatch.setattr(bridge_extension, "IsaacCameraSensor", Mock())
 
     extension = bridge_extension.IsaacBridgeExtension(
-        Mock(), Mock(), Mock(), Mock(), state_rate_hz=60, renders=True
+        Mock(), Mock(), Mock(), Mock(), state_rate_hz=60
     )
     extension._world.take_set_down.return_value = set()
     # Two robots on the stage, each with views of its own.
@@ -84,11 +84,11 @@ def bridge(monkeypatch):
     camera = Mock(spec=["setup", "teardown", "step"])
     camera.setup.return_value = True
     extension._camera_sensors = {"alpha": camera}
-    # Which robots pair a camera is the transport's answer; this fixture
-    # stands two robots and rigs alpha unless a test says otherwise.
+    # Of which robots something reads a camera is the transport's answer; this
+    # fixture stands two robots and rigs alpha unless a test says otherwise.
     extension._world.robots.return_value = [Mock(instance="alpha"), Mock(instance="bravo")]
-    extension._io.camera_robots.return_value = {"alpha"}
-    extension._io.lidar_pairs.return_value = set()
+    extension._io.filmed_robots.return_value = {"alpha"}
+    extension._io.linked_lidars.return_value = set()
     return extension
 
 
@@ -166,7 +166,7 @@ def test_a_rig_dropped_while_its_robot_stands_takes_every_view_again(bridge, mon
     bridge._robots.standing.return_value = {}
 
     # alpha's relays stop while it stands.
-    bridge._io.camera_robots.return_value = set()
+    bridge._io.filmed_robots.return_value = set()
     bridge.step()
 
     # The tick publishes off the views it read, then the drop takes them all
@@ -223,8 +223,8 @@ def test_resolving_raises_for_a_robot_whose_joints_the_engine_cannot_drive(bridg
         bridge.resolve(Mock(), 10)
 
 
-def test_a_rig_follows_its_robots_camera_pair(bridge, monkeypatch):
-    # alpha's rig stands from the fixture; bravo holds no camera pair yet.
+def test_a_rig_follows_the_readers_of_its_robots_cameras(bridge, monkeypatch):
+    # alpha's rig stands from the fixture; nothing reads bravo's cameras yet.
     module = sys.modules["_bridge_under_test"]
     built = []
     module.IsaacCameraSensor.side_effect = lambda instance, *_: built.append(instance) or Mock(
@@ -237,19 +237,19 @@ def test_a_rig_follows_its_robots_camera_pair(bridge, monkeypatch):
     bridge._robots.standing.return_value = {}
     alpha_rig = bridge._camera_sensors["alpha"]
 
-    # bravo's relays pair in after it stood: its rig is mounted on the
-    # next state tick, alpha's is left as it is.
-    bridge._io.camera_robots.return_value = {"alpha", "bravo"}
+    # bravo's relays start after it stood: its rig is mounted on the next
+    # state tick, alpha's is left as it is.
+    bridge._io.filmed_robots.return_value = {"alpha", "bravo"}
     bridge.step()
     assert built == ["bravo"]
     assert bridge._camera_sensors["alpha"] is alpha_rig
 
     # alpha's relays stop: its rig goes, bravo's stays.
-    bridge._io.camera_robots.return_value = {"bravo"}
+    bridge._io.filmed_robots.return_value = {"bravo"}
     bridge.step()
     alpha_rig.teardown.assert_called_once_with()
     assert sorted(bridge._camera_sensors) == ["bravo"]
-    assert built == ["bravo"], "a rig is mounted once per pair"
+    assert built == ["bravo"], "a rig is mounted once while it is read"
 
 
 def test_each_state_tick_publishes_the_object_snapshot_it_captured(bridge, monkeypatch):

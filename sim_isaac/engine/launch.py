@@ -196,6 +196,7 @@ async def _node_setup(params, node_runner) -> list:
         node_runner,
         loop,
         robots,
+        renders=params.cameras_enabled,
     )
 
     await io.start()
@@ -470,7 +471,6 @@ def _run_isaac(handoff: _SimHandoff) -> None:
         handoff.robots,
         handoff.scene_actions,
         handoff.state_rate_hz,
-        handoff.renders,
     )
 
     launcher = SimLauncher(

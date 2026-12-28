@@ -9,6 +9,7 @@
     description: [
       "The Isaac Sim simulation: it stands any number of robots, of any model it has an entry for, on one stage, and streams its view over WebRTC. It needs an NVIDIA GPU with the proprietary driver on its machine.",
       "A robot joins by attaching over the simulation_robot contract, naming the copy it runs as, the model it is and where it stands; the engine references that model's stage and drives it for as long as the robot stays. The engine plays the follower role of every one of the robot's limb pairings and of its base's: the robot's backbone or base node leads each pair and the simulation's measured state streams back on it. Whether a robot stands with a pair for every limb and the base of its model is its readiness, answered on the same contract.",
+      "It offers each camera and each lidar of each robot standing as a named endpoint, <robot>.<sensor>, which it renders or sweeps while something reads it.",
       "The node also implements scene_manipulation, the runtime scene and object services and actions that tools such as scene_commander consume, and object_state, which reports what those tools spawned, streamed and on demand. These interfaces use stable asset_id and object_id identifiers rather than Isaac USD paths.",
     ],
 
@@ -26,6 +27,17 @@
       // Whether the asking instance's robot stands with every limb of its
       // model paired is its readiness.
       { name: "simulation_robot", tag: "v1", link_id: "robots" },
+      // The sensors of each robot standing, one named endpoint per sensor:
+      // the robot's copy and the name its description gives the sensor
+      // (alpha.wrist_left), or the name alone for a robot launched outside a
+      // copy. A robot's endpoints come and go with it, and a link that names a
+      // sensor its robot lacks is refused. A camera is rendered and a lidar is
+      // swept only while something is linked to it. A relay per sensor
+      // presents it as the contract its robot's nodes read (rgb_camera,
+      // rgbd_camera, lidar_2d).
+      { name: "sim_rgb_camera_link", tag: "v1", link_id: "rgb_cameras", cardinality: "zero_or_more" },
+      { name: "sim_rgbd_camera_link", tag: "v1", link_id: "rgbd_cameras", cardinality: "zero_or_more" },
+      { name: "sim_lidar_2d_link", tag: "v1", link_id: "lidars", cardinality: "zero_or_more" },
     ],
 
     depends_on: {
@@ -37,7 +49,7 @@
         // is the link it comes from on the robot's side (left_arm, arm), so
         // nothing on the wire carries an arm_id or a robot id, and robots of
         // any models pair here side by side. A robot whose pairs are not the
-        // limbs, cameras and lidars of its model does not stay.
+        // limbs and the base of its model does not stay.
         { name: "joint_link", tag: "v1", role: "follower", link_id: "arms", cardinality: "zero_or_more" },
         { name: "gripper_link", tag: "v1", role: "follower", link_id: "grippers", cardinality: "zero_or_more" },
         // A rolling robot's base: each wheel runs at the velocity its base
@@ -46,20 +58,6 @@
         // same pair. A pair's base is the link it comes from on the robot's
         // side, `base`, the one name a robot answers to for its base.
         { name: "joint_link", tag: "v1", role: "follower", link_id: "bases", cardinality: "zero_or_more" },
-        // Robot-mounted cameras rendered from the live scene, one slot per
-        // kind of camera: the engine plays the camera role and a per-camera
-        // relay presents the rgb/rgbd contract. A pair's camera is its
-        // relay's name in the copy (wrist_left, wrist), and it is rendered
-        // for the robot of its pair, so a stack that pairs no camera renders
-        // none and pays for none.
-        { name: "sim_rgb_camera_link", tag: "v1", role: "camera", link_id: "rgb_cameras", cardinality: "zero_or_more" },
-        { name: "sim_rgbd_camera_link", tag: "v1", role: "camera", link_id: "rgbd_cameras", cardinality: "zero_or_more" },
-        // Robot-mounted 2-D lidars swept in the live scene: the engine plays
-        // the lidar role and a per-lidar relay presents the lidar_2d
-        // contract. A pair's lidar is its relay's name in the copy (lidar),
-        // and it is swept for the robot of its pair, so a stack that pairs no
-        // lidar sweeps none and pays for none.
-        { name: "sim_lidar_2d_link", tag: "v1", role: "lidar", link_id: "lidars", cardinality: "zero_or_more" },
       ],
     },
   },
@@ -190,10 +188,9 @@
       // does.
       robot_pair_grace_ms: { $type: "u32", $default: 2000 },
 
-      // Render and stream the cameras of each robot's own model on the
-      // camera slots, each on the pair of its own relay: a rig per robot
-      // that pairs a camera, and none for a model that carries none.
-      // Required: the launcher states whether cameras are rendered.
+      // Offer the cameras of each standing robot's model on the camera slots.
+      // Without it the engine offers none, and a relay linked to one is
+      // refused. Required: the launcher states whether cameras are rendered.
       cameras_enabled: "bool",
     },
   },

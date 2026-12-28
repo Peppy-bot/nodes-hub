@@ -48,7 +48,7 @@ def loop_fixture():
 
 @pytest.fixture(name="io")
 def io_fixture(loop):
-    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=Registry())
+    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=Registry(), renders=False)
     io._clock_publisher = _FakeClockPublisher()
     return io
 
@@ -61,7 +61,7 @@ async def _drain(loop_turns: int = 10) -> None:
 
 
 def test_a_consumer_stamps_from_its_bound_clock(loop, monkeypatch):
-    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=Registry())
+    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=Registry(), renders=False)
     monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: 5_000_000_000)
     assert io.timestamp_s() == 5.0
     # And the publisher paths are inert: nothing declared, nothing recorded.
@@ -90,7 +90,7 @@ def test_a_past_engine_instant_is_stamped_by_a_consumer_as_long_ago_on_its_bound
 ):
     """The bound clock reads 5 s as the engine clock reads 1.19 s, so the
     engine's 1.1 s was 90 ms ago."""
-    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=Registry())
+    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=Registry(), renders=False)
     monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: 5_000_000_000)
     assert io.timestamp_at_s(1.1, 1.19) == pytest.approx(4.91, abs=1e-12)
 

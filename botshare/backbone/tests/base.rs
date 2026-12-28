@@ -2850,7 +2850,7 @@ async fn a_goal_after_a_clear_the_follow_has_not_given_runs_to_its_end_on_the_da
     rig.fleet.clear_halt();
     let goal = rig.send_drive(&drive_goal(0.2, 0.3)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
-    let by_the_node = MoveAsk::Instance(rig.harness.instance_id().to_owned());
+    let by_the_node = MoveAsk::Called(rig.harness.instance_id().to_owned());
     assert_eq!(
         rig.fleet.asked(),
         [by_the_node.clone(), by_the_node],
@@ -2880,7 +2880,7 @@ async fn a_lease_holders_goal_after_a_clear_the_follow_has_not_given_runs_to_its
     rig.fleet.start_lease("director_inst", "run 7");
     let goal = rig.send_drive(&drive_goal(0.2, 0.3)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
-    let by_the_node = MoveAsk::Instance(rig.harness.instance_id().to_owned());
+    let by_the_node = MoveAsk::Called(rig.harness.instance_id().to_owned());
     assert_eq!(rig.fleet.asked(), [by_the_node]);
     rig.fleet.release_feed();
     rig.step_to(rig.at(0.8)).await;

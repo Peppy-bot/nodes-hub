@@ -731,11 +731,11 @@ impl Director {
             let instance = robot
                 .instances
                 .iter()
-                .find(|instance| instance.instance == skill.producer.instance)
+                .find(|instance| instance.instance == skill.producer.instance_id)
                 .ok_or_else(|| {
                     format!(
                         "`{}` has no instance `{}`",
-                        robot.name, skill.producer.instance
+                        robot.name, skill.producer.instance_id
                     )
                 })?;
             let known =
@@ -1621,7 +1621,7 @@ pub fn run_nodes(snapshot: &Snapshot, plan: &Plan, me: &Caller) -> Vec<RunNode> 
     let monitor = plan
         .monitor
         .as_ref()
-        .map(|m| m.target.producer.instance.as_str());
+        .map(|m| m.target.producer.instance_id.as_str());
     let has_limbs = |role: &Name| {
         let (name, tag) = LIMB_STATE;
         fleet
@@ -1635,7 +1635,7 @@ pub fn run_nodes(snapshot: &Snapshot, plan: &Plan, me: &Caller) -> Vec<RunNode> 
             .fold(BTreeMap::new(), |mut called, call| {
                 let device = !has_limbs(&call.target.role);
                 let all_devices = called
-                    .entry(call.target.producer.instance.as_str())
+                    .entry(call.target.producer.instance_id.as_str())
                     .or_insert(true);
                 *all_devices = *all_devices && device;
                 called
@@ -2500,6 +2500,7 @@ mod tests {
         Node {
             name: name.to_owned(),
             tag: "v1".to_owned(),
+            endpoints: Vec::new(),
             machines: vec![Machine {
                 core_node: "core".to_owned(),
                 manifest_sha256: sha256.to_owned(),
@@ -2997,7 +2998,7 @@ mod tests {
         let spare = on("spare");
         let target = &spare.calls.values().next().unwrap().target;
         assert_eq!(
-            (target.producer.instance.as_str(), target.sha256.as_str()),
+            (target.producer.instance_id.as_str(), target.sha256.as_str()),
             ("arm_spare", SHA_B)
         );
     }

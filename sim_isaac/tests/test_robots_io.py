@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 import pytest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import robot_description_py
 from control_core_py.geometry import Pose
@@ -30,7 +30,7 @@ from sim_robot_core.world import UnknownFrame, attach_placement
 
 from _world import known, placement_at, refusal_of
 import runtime_fakes  # pylint: disable=W0611  (installs the runtime robots_io imports)
-from runtime_fakes import CANCEL_REASONS, FailureKind
+from runtime_fakes import CANCEL_REASONS, FailureKind, robot_topics
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 
@@ -87,9 +87,7 @@ def _robots_io(world) -> RobotsIO:
     io._handovers = {}
     io._promises = {}
     io._admitted = None
-    # The pairs, of which admitting a robot and giving its name back touch
-    # what it commanded alone.
-    io._io = Mock(spec=["setpoints"])
+    io._io = robot_topics()
     return io
 
 
@@ -445,6 +443,19 @@ def test_a_robot_that_joins_keeps_its_name_from_another_caller():
     assert "already stands as 'alpha'" in _refused(decision, FailureKind.PRECONDITION_FAILED)
 
 
+def test_a_second_robot_outside_a_robot_copy_is_refused():
+    """The cameras and lidars of a robot outside a copy are named with no
+    robot, so a stage that stands two could not tell theirs apart. A robot
+    that runs as a copy still joins beside it."""
+    io = _robots_io(_stage())
+    assert _accepted(io._admit(_request(robot="first_init", instance="first_init")))
+
+    decision = io._admit(_request(robot="second_init", instance="second_init"))
+
+    assert "stands outside a robot copy" in _refused(decision, FailureKind.PRECONDITION_FAILED)
+    assert _accepted(io._admit(_request(robot="bravo")))
+
+
 def test_a_copy_re_registering_as_another_model_is_refused():
     """A robot is the model it attached as, so the registry answers for the
     name and the goal is told."""
@@ -534,7 +545,7 @@ def _bare_io() -> RobotsIO:
     io = RobotsIO.__new__(RobotsIO)
     io._promises = {}
     io._handovers = {}
-    io._io = Mock(spec=["setpoints"])
+    io._io = robot_topics()
     return io
 
 
@@ -638,11 +649,13 @@ def test_the_stay_taking_a_robot_over_ends_the_one_hosting_it_and_not_itself():
 
 
 class _HoldsEverything:
-    """Pairs that answer for whichever robot is asked, all of them held, and
-    the setpoints of every robot."""
+    """Pairs that answer for whichever robot is asked, all of them held, the
+    setpoints of every robot, and the cameras and lidars each offers."""
 
     def __init__(self) -> None:
         self.setpoints = Mock(spec=["forget"])
+        self.offer_sensors = AsyncMock()
+        self.withdraw_sensors = Mock()
 
     def held_by(self, robot: str) -> Held:
         return Held(
@@ -765,3 +778,5 @@ def test_an_initializer_that_comes_back_takes_its_robot_over_and_the_old_goal_en
     assert gone.answers == [("cancelled", HANDED_OVER)]
     assert still_hosting
     io._edits.submit.assert_not_called()
+    io._io.offer_sensors.assert_not_called()
+    io._io.withdraw_sensors.assert_not_called()

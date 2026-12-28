@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use peppy_codec::contract::MOVES_ROBOT;
+use peppylib::messaging::ProducerRef;
 use serde_json::Value as Json;
 use workflow_documents::expression::{Expression, FieldType, PathStep, RefPath, Type, TypeScope};
 use workflow_documents::marks::{ITEM_ID, LOCATION};
@@ -24,7 +25,7 @@ use crate::config::AllowedContracts;
 use crate::contract::{ContractShape, Field, FieldKind, Format, Member};
 use crate::engine::plan::{
     BoundArg, BoundCall, BoundObservation, BoundRole, CallSite, MemberKind, MonitorPlan,
-    ObservationRead, Plan, Producer, ResetCalls, SkillLocations, Target, Watch,
+    ObservationRead, Plan, ResetCalls, SkillLocations, Target, Watch,
 };
 use crate::fleet::{LOCATIONS, Robot, Snapshot};
 use crate::frames::{self, Crossing, FrameOfValues, Holder, Holding, Placed};
@@ -57,7 +58,7 @@ pub const BRAIN_MODEL: (&str, &str) = ("brain_model", "v1");
 #[derive(Clone, Debug)]
 struct Origin {
     role: Name,
-    producer: Option<Producer>,
+    producer: Option<ProducerRef>,
     field: Field,
     holding: Holding,
 }
@@ -73,7 +74,7 @@ const LITERAL_FRAMES: &str = "a literal names the robot frame, by its name or by
 struct Callee<'c> {
     role: &'c Name,
     alias: &'c Name,
-    producer: Option<&'c Producer>,
+    producer: Option<&'c ProducerRef>,
 }
 
 struct Checker<'a> {
@@ -168,7 +169,7 @@ impl<'a> Checker<'a> {
         role: &Name,
         alias: &Name,
         instance: Option<&workflow_documents::InstanceName>,
-    ) -> Option<Producer> {
+    ) -> Option<ProducerRef> {
         let robot = self.robot_of(role)?;
         let contract = self.contract_ref(alias)?;
         let instances = robot.instances_of(contract.name.as_str(), contract.tag());
@@ -186,23 +187,27 @@ impl<'a> Checker<'a> {
                 return None;
             }
         };
-        match chosen {
-            Some(instance) => Some(Producer {
-                core_node: instance.core_node.clone(),
-                instance: instance.instance.clone(),
-            }),
-            None => {
-                self.error(
-                    at,
-                    format!(
-                        "the robot `{}` has no instance `{}` of `{contract}`",
-                        robot.name,
-                        instance.map(|i| i.to_string()).unwrap_or_default()
-                    ),
-                );
-                None
-            }
-        }
+        let Some(chosen) = chosen else {
+            self.error(
+                at,
+                format!(
+                    "the robot `{}` has no instance `{}` of `{contract}`",
+                    robot.name,
+                    instance.map(|i| i.to_string()).unwrap_or_default()
+                ),
+            );
+            return None;
+        };
+        self.snapshot
+            .fleet
+            .producer_of(
+                &chosen.core_node,
+                &chosen.instance,
+                contract.name.as_str(),
+                contract.tag(),
+            )
+            .map_err(|refusal| self.error(at, refusal))
+            .ok()
     }
 
     fn check_contracts(&mut self) {
@@ -410,7 +415,7 @@ impl<'a> Checker<'a> {
         name: &Name,
         role: &Name,
         format: &Format,
-        producer: Option<Producer>,
+        producer: Option<ProducerRef>,
     ) {
         self.observation_origins.insert(
             name.clone(),
@@ -1094,14 +1099,14 @@ impl<'a> Checker<'a> {
     /// Records that a call of `role` on `producer` gives `location`, so the
     /// run checks that the skill knows it. Whether the instance implements
     /// locations:v1 is a rule of the binding (`misfits`).
-    fn uses_location(&mut self, role: &Name, location: &Name, producer: Option<&Producer>) {
+    fn uses_location(&mut self, role: &Name, location: &Name, producer: Option<&ProducerRef>) {
         let Some(producer) = producer else {
             return;
         };
         match self
             .locations
             .iter_mut()
-            .find(|skill| skill.role == *role && skill.producer == *producer)
+            .find(|skill| skill.role == *role && skill.producer.is_same_instance(producer))
         {
             Some(skill) => {
                 skill.names.insert(location.clone());
@@ -1126,7 +1131,7 @@ impl<'a> Checker<'a> {
         member: &workflow_documents::MemberRef,
         instance: Option<&workflow_documents::InstanceName>,
         args: &BTreeMap<String, Arg>,
-    ) -> Option<(Format, Option<Producer>)> {
+    ) -> Option<(Format, Option<ProducerRef>)> {
         let found = self.members(at, role, member, instance);
         let mut result = None;
         for (shape, found_member) in found {
@@ -1337,9 +1342,9 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                     if let (Some(from), Some(to)) = (&origin.producer, callee.producer)
-                        && from != to
+                        && !from.is_same_instance(to)
                     {
-                        self.error(at, format!("the item id of `{path}` comes from `{}`, and `{name}` goes to `{}`: an item id is valid only on the instance that gives it", from.instance, to.instance));
+                        self.error(at, format!("the item id of `{path}` comes from `{}`, and `{name}` goes to `{}`: an item id is valid only on the instance that gives it", from.instance_id, to.instance_id));
                         return None;
                     }
                 }
@@ -1890,16 +1895,17 @@ fn reset_target(
                 }
             ))
         })?;
+    let producer = snapshot
+        .fleet
+        .producer_of(&instance.core_node, &instance.instance, name, tag)
+        .map_err(unresolved)?;
     Ok(Target {
         role: role.clone(),
         contract: shape.name_tag(),
         sha256: shape.sha256.clone(),
         member: Name::parse(member).expect("a member of the reset is a name"),
         kind,
-        producer: Producer {
-            core_node: instance.core_node.clone(),
-            instance: instance.instance.clone(),
-        },
+        producer,
         moves_robot: found.marks.contains(MOVES_ROBOT),
         activity: None,
     })
@@ -1947,23 +1953,24 @@ fn monitor_target(
             monitor.member
         ));
     }
-    let instance = snapshot
+    let (instance, core_node, _) = snapshot
         .fleet
         .nodes
         .iter()
         .flat_map(|node| node.instances.iter())
         .find(|(instance, _, _)| instance == &monitor.stack_instance)
         .ok_or_else(|| format!("`{}` is no instance of the stack", monitor.stack_instance))?;
+    let producer =
+        snapshot
+            .fleet
+            .producer_of(core_node, instance, contract.name.as_str(), contract.tag())?;
     Ok(Target {
         role: Name::parse("monitor").expect("a name"),
         contract: shape.name_tag(),
         sha256: shape.sha256.clone(),
         member: monitor.member.clone(),
         kind: MemberKind::Service,
-        producer: Producer {
-            core_node: instance.1.clone(),
-            instance: instance.0.clone(),
-        },
+        producer,
         moves_robot: false,
         activity: None,
     })

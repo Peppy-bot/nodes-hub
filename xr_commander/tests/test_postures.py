@@ -31,7 +31,7 @@ def boot_postures():
     """A stack whose one paired robot, outside any copy, offers the
     postures: the same instance id names the pair and the producer."""
     return boot(
-        postures_instance_ids=["backbone_inst"],
+        postures_targets=["backbone_inst"],
         right_arm_members={"backbone_inst": None},
     )
 
@@ -285,7 +285,7 @@ async def test_the_selector_decides_which_button_presses_the_posture():
 
 async def test_a_posture_press_is_inert_while_the_chosen_robot_offers_none(capsys):
     async with boot(
-        postures_instance_ids=["backbone_inst"],
+        postures_targets=["backbone_inst"],
         right_arm_members={"backbone_inst": None, "bravo_backbone_inst": "bravo"},
     ) as h:
         clock = ManualClock()

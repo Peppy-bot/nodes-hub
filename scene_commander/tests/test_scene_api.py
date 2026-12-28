@@ -3087,7 +3087,7 @@ def test_the_simulation_lists_every_robots_cameras_and_each_control_names_its_ca
         (200, {"success": True, "message": message, **values}) for message, values in zip(done, current)
     ]
     # Every call went to the simulation, naming the camera by its robot and
-    # slot.
+    # its part.
     assert _requests(commander, commander.cameras) == {
         "cameras.get_cameras": [(simulation, None)],
         "cameras.describe_camera": [
@@ -3113,11 +3113,11 @@ def test_the_simulation_lists_every_robots_cameras_and_each_control_names_its_ca
     ]
 
 
-def test_a_camera_the_simulation_does_not_render_is_refused_with_its_reason(commander, caplog):
+def test_a_camera_the_simulation_does_not_offer_is_refused_with_its_reason(commander, caplog):
     caplog.set_level(logging.INFO)
     commander.bind_cameras()
     commander.cameras.set_camera_gain.answers = [
-        _refused("robot 'charlie' renders no camera 'wrist_left'; get_cameras lists the cameras rendered"),
+        _refused("robot 'charlie' offers no camera 'wrist_left'; get_cameras lists the cameras offered"),
     ]
     commander.cameras.get_cameras.answers = [_cameras()]
 
@@ -3128,11 +3128,11 @@ def test_a_camera_the_simulation_does_not_render_is_refused_with_its_reason(comm
         )
 
     cameras, gain = _call(commander, scenario)
-    # No robot standing holds a camera pair: the list is empty, not refused.
+    # The simulation offers no camera: the list is empty, not refused.
     assert cameras == (200, {"success": True, "cameras": [], "count": 0})
     assert gain == (400, {
         "success": False,
-        "message": "rejected: robot 'charlie' renders no camera 'wrist_left'; get_cameras lists the cameras rendered",
+        "message": "rejected: robot 'charlie' offers no camera 'wrist_left'; get_cameras lists the cameras offered",
     })
 
 

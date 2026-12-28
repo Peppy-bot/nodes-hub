@@ -12,7 +12,7 @@ use peppy_codec::consumer::{ConsumerError, ConsumerIdentity, MemberBinding, Serv
 use peppygen::NodeRunner;
 use peppygen::consumed_actions::fleet::changes;
 use peppygen::consumed_services::fleet::{contract, list};
-use peppylib::messaging::ProducerRef;
+use peppylib::messaging::{EndpointRef, ProducerRef};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use workflow_documents::KnownLocation;
@@ -138,11 +138,21 @@ pub struct Machine {
     pub commit: String,
 }
 
+/// An implementation slot of a node, at which each instance of the node
+/// serves the contract.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub slot: String,
+    pub contract: String,
+    pub contract_tag: String,
+}
+
 /// A node of the stack.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub name: String,
     pub tag: String,
+    pub endpoints: Vec<Endpoint>,
     pub machines: Vec<Machine>,
     /// Each instance: its id, its machine and its robot (empty outside any
     /// copy).
@@ -176,6 +186,44 @@ pub struct Fleet {
 impl Fleet {
     pub fn lease_of(&self, robot: &str) -> Option<&Lease> {
         self.leases.iter().find(|lease| lease.robot == robot)
+    }
+
+    /// The producer that the instance `instance` of `core_node` is of
+    /// `name:tag`: the instance, at the slot that serves the contract. An
+    /// instance that serves it at no slot, or at several, is none.
+    pub fn producer_of(
+        &self,
+        core_node: &str,
+        instance: &str,
+        name: &str,
+        tag: &str,
+    ) -> Result<ProducerRef, String> {
+        let node = self
+            .nodes
+            .iter()
+            .find(|node| node.instances.iter().any(|(id, _, _)| id == instance))
+            .ok_or_else(|| format!("`{instance}` is no instance of the stack"))?;
+        let slots: Vec<&str> = node
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.contract == name && endpoint.contract_tag == tag)
+            .map(|endpoint| endpoint.slot.as_str())
+            .collect();
+        match slots.as_slice() {
+            [slot] => slot
+                .parse::<EndpointRef>()
+                .map(|endpoint| ProducerRef::new(core_node, instance).at(endpoint))
+                .map_err(|error| {
+                    format!("the slot `{slot}` of `{instance}` names no endpoint: {error}")
+                }),
+            [] => Err(format!(
+                "no slot of `{instance}` offers one endpoint of `{name}:{tag}`"
+            )),
+            several => Err(format!(
+                "`{instance}` implements `{name}:{tag}` at several slots ({}), and the director calls an instance that implements it at one",
+                several.join(", ")
+            )),
+        }
     }
 
     /// Each distinct pin of `name:tag` that a robot or an option of the
@@ -285,6 +333,15 @@ macro_rules! fleet_of {
                 .map(|n| Node {
                     name: n.name.clone(),
                     tag: n.tag.clone(),
+                    endpoints: n
+                        .endpoints
+                        .iter()
+                        .map(|e| Endpoint {
+                            slot: e.slot.clone(),
+                            contract: e.contract.clone(),
+                            contract_tag: e.contract_tag.clone(),
+                        })
+                        .collect(),
                     machines: n
                         .machines
                         .iter()
@@ -739,7 +796,10 @@ async fn call_skill(
         core_node: processor.bound_core_node().to_owned(),
         instance_id: processor.bound_instance_id().to_owned(),
     };
-    let producer = ProducerRef::new(instance.core_node.clone(), instance.instance.clone());
+    let producer = snapshot
+        .fleet
+        .producer_of(&instance.core_node, &instance.instance, name, tag)
+        .map_err(SkillCallError::of)?;
     let call = client.call(
         runner.messenger(),
         &identity,
@@ -956,6 +1016,42 @@ mod tests {
             response[field] = serde_json::json!(bad);
             assert!(reported_model(&response, &arm, provider).is_err());
         }
+    }
+
+    /// A contract is called at the one slot of the instance that serves it.
+    #[test]
+    fn a_producer_is_an_instance_at_the_slot_that_serves_the_contract() {
+        let mut fleet = crate::testing::snapshot(vec![robot("arm")]).fleet;
+        let core = fleet.core_node.clone();
+        let producer_of = |fleet: &Fleet, instance: &str, name: &str, tag: &str| {
+            fleet
+                .producer_of(&core, instance, name, tag)
+                .map(|producer| producer.link_target())
+        };
+        assert_eq!(
+            producer_of(&fleet, "arm_brain", "test_arm", "v1"),
+            Ok("arm_brain/test_arm".to_owned())
+        );
+        assert_eq!(
+            producer_of(&fleet, "arm_brain", "test_arm", "v2"),
+            Err("no slot of `arm_brain` offers one endpoint of `test_arm:v2`".to_owned())
+        );
+        assert_eq!(
+            producer_of(&fleet, "arm_eyes", "test_arm", "v1"),
+            Err("`arm_eyes` is no instance of the stack".to_owned())
+        );
+        fleet.nodes[0].endpoints.push(Endpoint {
+            slot: "spare".to_owned(),
+            contract: "test_arm".to_owned(),
+            contract_tag: "v1".to_owned(),
+        });
+        assert_eq!(
+            producer_of(&fleet, "arm_brain", "test_arm", "v1"),
+            Err(
+                "`arm_brain` implements `test_arm:v1` at several slots (test_arm, spare), and the director calls an instance that implements it at one"
+                    .to_owned()
+            )
+        );
     }
 
     /// Each instance of a contract that a robot lists at two pins serves the

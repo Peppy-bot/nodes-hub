@@ -11,11 +11,11 @@ async fn simulated_cameras_run_live_until_shutdown() {
         Config {
             parameters: Some(serde_json::from_str(include_str!("parameters.json")).unwrap()),
             clock: HarnessClock::Consumer,
-            cameras_instance_ids: names.clone(),
-            geometry_instance_ids: names.clone(),
-            lidars_instance_ids: vec!["roof".to_owned()],
+            cameras_targets: names.clone(),
+            geometry_targets: names.clone(),
+            lidars_targets: vec!["roof".to_owned()],
             room_map_vacant: true,
-            transforms_instance_ids: vec!["backbone".to_owned(), "initializer".to_owned()],
+            transforms_targets: vec!["backbone".to_owned(), "initializer".to_owned()],
             ..Config::default()
         },
         base_navigator::setup,

@@ -448,11 +448,22 @@ async fn a_run_takes_its_lease_moves_after_the_move_check_and_gives_the_lease_ba
     let order: Vec<&str> = calls
         .iter()
         .map(String::as_str)
-        .filter(|call| [take.as_str(), "check_move alpha_arm", "release alpha"].contains(call))
+        .filter(|call| {
+            [
+                take.as_str(),
+                "check_move alpha_arm/test_arm",
+                "release alpha",
+            ]
+            .contains(call)
+        })
         .collect();
     assert_eq!(
         order,
-        [take.as_str(), "check_move alpha_arm", "release alpha"],
+        [
+            take.as_str(),
+            "check_move alpha_arm/test_arm",
+            "release alpha"
+        ],
         "{calls:?}"
     );
     assert_eq!(*rig.arm.goals.lock().unwrap(), 1);

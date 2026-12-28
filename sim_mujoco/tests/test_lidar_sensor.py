@@ -86,24 +86,24 @@ _WALLS = (
 
 
 class FakeIO:
-    """The transport as the lidar sensor and the bridge meet it: whether a
-    viewer holds a lidar's pair, which pairs were asked for, and every scan
+    """The transport as the lidar sensor and the bridge meet it: whether
+    something reads a lidar, which lidars were asked for, and every scan
     published, each stamped at the engine instant of its ray 0. The post has
     no limb and no base, so the bridge reads no setpoint."""
 
-    def __init__(self, viewed: bool = True) -> None:
+    def __init__(self, linked: bool = True) -> None:
         self.setpoints = None
-        self.viewed = viewed
-        # (robot, lidar) of each pair asked for.
+        self.linked = linked
+        # (robot, lidar) of each lidar asked for.
         self.asked: list[tuple[str, str]] = []
         # (robot, lidar, timestamp, capture index, ranges) of each scan.
         self.scans: list[tuple] = []
         # (engine instant, engine clock of its step) of each stamp asked for.
         self.stamps: list[tuple[float, float]] = []
 
-    def lidar_viewed(self, robot, name) -> bool:
+    def lidar_linked(self, robot, name) -> bool:
         self.asked.append((robot, name))
-        return self.viewed
+        return self.linked
 
     def timestamp_at_s(self, instant_s, now_s) -> float:
         self.stamps.append((instant_s, now_s))
@@ -268,19 +268,37 @@ class TestWhereTheLidarStands:
 
 
 class TestTheSweep:
-    def test_a_lidar_is_swept_for_the_pair_its_robot_holds_of_it(self):
-        """Over 0.3 s, as the scans of 100 ms and 200 ms fall due, the sweep
-        asks for the pair of the robot's own lidar, and while none is held
-        casts no ray and publishes nothing."""
-        io = FakeIO(viewed=False)
+    def test_a_lidar_is_swept_only_while_something_reads_it(self):
+        """The sweep asks for the robot's own lidar as each scan falls due:
+        while nothing reads it, no ray is cast and nothing is published. The
+        first reader starts the next scan, and the last one to leave ends
+        the sweep with the scan in progress."""
+        io = FakeIO(linked=False)
         model, data, sensor = _sensor(io)
+        cast = sensor._cast  # pylint: disable=W0212
         casts = []
-        sensor._cast = lambda *ray: casts.append(ray)  # pylint: disable=W0212
 
+        def counted(*ray):
+            casts.append(ray)
+            return cast(*ray)
+
+        sensor._cast = counted  # pylint: disable=W0212
+
+        # 0.3 s, over which the scans of 100 ms and 200 ms fall due.
         _step(model, data, sensor, 150)
-
         assert (io.scans, casts) == ([], [])
         assert set(io.asked) == {(ROBOT, "lidar")}
+
+        io.linked = True
+        _step(model, data, sensor, 100)
+        assert len(io.scans) == 2
+        io.linked = False
+        _step(model, data, sensor, 50)
+        published, rays = len(io.scans), len(casts)
+        assert rays == published * _LIDAR.sweep.rays
+
+        _step(model, data, sensor, 150)
+        assert (len(io.scans), len(casts)) == (published, rays)
 
     def test_a_scene_composed_again_drops_the_scan_in_progress_and_counts_on(self):
         """The scene goes at 250 ms, the scan of 200 ms half cast; the engine

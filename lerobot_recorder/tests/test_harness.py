@@ -40,7 +40,7 @@ PICTURE = bytes([64, 96, 128]) * (W * H)  # bgr8: raw on the wire, no encoder ne
 # source link).
 OBSERVED = "mock-core/mock-observed_joints-0/mock_source"
 COMMANDED = "mock-core/mock-commanded_joints-0/mock_source"
-CAMERA = "mock-core/mock-color_cameras-0"
+CAMERA = "mock-core/mock-color_cameras-0/mock_slot"
 LIMB = "mock_source"
 # What the node's refusal says while its clock has read no instant.
 CLOCK_NOT_READY = "clock not ready"

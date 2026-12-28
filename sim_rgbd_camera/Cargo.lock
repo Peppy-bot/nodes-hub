@@ -356,7 +356,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "camera_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#65745c9932fecfe519aa8ac7795105fedc7b8466"
 dependencies = [
  "control_core",
  "frame_tree",
@@ -366,7 +366,7 @@ dependencies = [
 [[package]]
 name = "camera_core_testing"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#65745c9932fecfe519aa8ac7795105fedc7b8466"
 dependencies = [
  "camera_core",
 ]
@@ -547,7 +547,7 @@ dependencies = [
 [[package]]
 name = "control_core"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#65745c9932fecfe519aa8ac7795105fedc7b8466"
 dependencies = [
  "frame_tree",
  "thiserror 2.0.21",
@@ -1060,7 +1060,7 @@ dependencies = [
 [[package]]
 name = "frame_tree"
 version = "0.1.0"
-source = "git+https://github.com/Peppy-bot/public-peppy-libs#bd9841049b353cc0432761b2383c3f195eec327c"
+source = "git+https://github.com/Peppy-bot/public-peppy-libs#65745c9932fecfe519aa8ac7795105fedc7b8466"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3193,7 +3193,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3233,7 +3233,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]

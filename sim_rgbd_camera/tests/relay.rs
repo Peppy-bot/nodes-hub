@@ -1,5 +1,5 @@
 //! Integration tests over the generated harness: the node in-process, the
-//! simulation peer played by the generated pairing mock over the real wire,
+//! simulation played by the generated contract mock over the real wire,
 //! the camera response model played by the generated control mock, and the
 //! contract surface observed the way a consumer sees it.
 
@@ -8,6 +8,10 @@ use std::time::{Duration, SystemTime};
 
 use frame_tree::arithmetic;
 
+use peppygen::consumed_topics::simulation::{
+    depth_stream::MessageHeader as DepthHeader, geometry::MessageDepthToColor as DepthToColor,
+    video_stream::MessageHeader as ColorHeader,
+};
 use peppygen::fixtures::exposed_services::camera::{
     depth_stream_info, set_color_brightness, set_color_contrast, set_color_exposure,
     set_color_gain, set_color_white_balance, video_stream_info,
@@ -19,24 +23,24 @@ use peppygen::fixtures::exposed_services::profile::{get_camera_profile, reset_ca
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
 use peppygen::mock::deps::control as control_mock;
 use peppygen::mock::deps::sensor_mounts::describe_sensors;
-use peppygen::mock::pairings::simulation::{
+use peppygen::mock::deps::simulation::{
     depth_stream as simulation_depth, geometry as simulation_geometry,
     stream_info as simulation_info, video_stream as simulation_video,
-};
-use peppygen::paired_topics::simulation::{
-    depth_stream::MessageHeader as DepthHeader, geometry::MessageDepthToColor as DepthToColor,
-    video_stream::MessageHeader as ColorHeader,
 };
 
 /// Bounds every poll and every wait for a relayed frame. Generous: the
 /// assertions are about what arrives, never about how fast.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The id the forwarding, the frame and the geometry tests run the relay
-/// under. The harness runs a node outside any copy, so the id is the camera's
-/// name as it is; a copy's prefix coming off is covered by camera_core's own
-/// tests.
+/// The camera the tests link the relay to, by its name on its robot, and the
+/// endpoint that the simulation offers it at for the robot `alpha`.
 const CAMERA: &str = "chest";
+const ROBOT_CAMERA: &str = "alpha.chest";
+
+/// A link of the relay to the camera that the simulation offers at `endpoint`.
+fn link_to(endpoint: &str) -> String {
+    format!("simulation_inst/rgbd_cameras/{endpoint}")
+}
 
 /// The frame sensor_mounts gives the camera [`CAMERA`].
 const CAMERA_FRAME: &str = "chest_color_optical_frame";
@@ -232,7 +236,9 @@ async fn answer_describe_sensors(
 async fn mounted(config: Config) -> peppygen::Result<(Harness, Mocks)> {
     capture_logs();
     let config = Config {
-        instance_id: Some(CAMERA.to_string()),
+        simulation_target: config
+            .simulation_target
+            .or_else(|| Some(link_to(ROBOT_CAMERA))),
         ..config
     };
     let (harness, mocks) = Harness::start_with(config, sim_rgbd_camera::setup).await?;
@@ -317,10 +323,10 @@ async fn relays_both_streams_verbatim_at_any_timestamp() -> peppygen::Result<()>
         ),
     ];
     for sent in &colors {
-        mocks.pairings.simulation.video_stream.publish(sent).await?;
+        mocks.deps.simulation.video_stream.publish(sent).await?;
     }
     for sent in &depths {
-        mocks.pairings.simulation.depth_stream.publish(sent).await?;
+        mocks.deps.simulation.depth_stream.publish(sent).await?;
     }
 
     for sent in &colors {
@@ -358,12 +364,7 @@ async fn relays_both_streams_verbatim_at_any_timestamp() -> peppygen::Result<()>
 
     // The depth stream's pose against the colour one is in the frame the
     // simulation gives it.
-    mocks
-        .pairings
-        .simulation
-        .geometry
-        .publish(&geometry())
-        .await?;
+    mocks.deps.simulation.geometry.publish(&geometry()).await?;
     let pose = poll_until!(
         get_depth_to_color_extrinsics,
         &harness,
@@ -401,12 +402,7 @@ async fn a_picture_in_another_frame_than_the_cameras_is_dropped_and_the_first_of
         depth(CAMERA_FRAME, 12),
     ];
     for picture in &published {
-        mocks
-            .pairings
-            .simulation
-            .depth_stream
-            .publish(picture)
-            .await?;
+        mocks.deps.simulation.depth_stream.publish(picture).await?;
     }
 
     for capture_index in [10, 12] {
@@ -422,8 +418,8 @@ async fn a_picture_in_another_frame_than_the_cameras_is_dropped_and_the_first_of
     let dropped = format!(
         "relaying depth_stream failing, suppressing repeats: the simulation names the frame \
          {OTHER_FRAME:?} where sensor_mounts gives camera {CAMERA:?} the frame \
-         {CAMERA_FRAME:?}, so the relay drops it: pair the relay with the simulation's camera \
-         {CAMERA:?}, or bind the relay's sensor_mounts link to the robot the simulation renders"
+         {CAMERA_FRAME:?}, so the relay drops it: link its simulation and its sensor_mounts to \
+         the same robot"
     );
     assert_eq!(lines_holding(&dropped), 2);
 
@@ -433,7 +429,7 @@ async fn a_picture_in_another_frame_than_the_cameras_is_dropped_and_the_first_of
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_camera_sensor_mounts_does_not_list_fails_its_start() -> peppygen::Result<()> {
     let config = Config {
-        instance_id: Some("head".to_string()),
+        simulation_target: Some(link_to("alpha.head")),
         ..Config::default()
     };
     capture_logs();
@@ -449,8 +445,8 @@ async fn a_camera_sensor_mounts_does_not_list_fails_its_start() -> peppygen::Res
     assert!(
         refusal.contains(
             "sensor_mounts' describe_sensors names no sensor \"head\" (its sensor_names: chest, \
-             wrist_left): run the camera under one of those names, or bind its sensor_mounts \
-             link to the robot that carries it, whose robot_identity implementer serves \
+             wrist_left): link the relay to a camera of one of those names, or bind its \
+             sensor_mounts link to the robot that carries it, whose robot_identity implementer serves \
              sensor_mounts"
         ),
         "{refusal}"
@@ -469,7 +465,7 @@ async fn both_info_services_answer_from_the_simulation_description() -> peppygen
     assert_eq!(depth.width, 0);
 
     mocks
-        .pairings
+        .deps
         .simulation
         .stream_info
         .publish(&description(DEPTH_UNIT))
@@ -509,7 +505,7 @@ async fn a_description_with_an_unusable_depth_unit_is_ignored() -> peppygen::Res
     // Establish a usable description first, so a rejection can be told apart
     // from never having had one.
     mocks
-        .pairings
+        .deps
         .simulation
         .stream_info
         .publish(&description(DEPTH_UNIT))
@@ -527,7 +523,7 @@ async fn a_description_with_an_unusable_depth_unit_is_ignored() -> peppygen::Res
     // adopting it would show up on either field.
     for unusable in [0.0, -0.001, f32::NAN, f32::INFINITY] {
         mocks
-            .pairings
+            .deps
             .simulation
             .stream_info
             .publish(&simulation_info::Message {
@@ -556,7 +552,7 @@ async fn a_description_with_an_unusable_depth_unit_is_ignored() -> peppygen::Res
     // A later good description must still land, which proves the loop stayed
     // alive through the rejections rather than having ended.
     mocks
-        .pairings
+        .deps
         .simulation
         .stream_info
         .publish(&simulation_info::Message {
@@ -577,7 +573,7 @@ async fn a_description_with_an_unusable_depth_unit_is_ignored() -> peppygen::Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_control_refuses_without_a_response_model() -> peppygen::Result<()> {
     // A launch on a simulation without a camera response model writes the
-    // control slot vacant; the pairing itself is established as ever.
+    // control slot vacant; the simulation link is bound as ever.
     let (harness, mocks) = mounted(Config {
         control_vacant: true,
         ..Config::default()
@@ -659,6 +655,7 @@ async fn every_control_forwards_to_the_response_model_under_the_camera_name() ->
     camera_core_testing::assert_forwards!(
         harness: harness,
         model: control,
+        robot: Some("alpha"),
         camera: CAMERA,
         timeout: TIMEOUT,
         set_color_exposure => set_camera_exposure {
@@ -858,12 +855,7 @@ async fn the_geometry_services_answer_from_the_simulation_geometry() -> peppygen
     assert_early!(get_depth_intrinsics);
     assert_early!(get_depth_to_color_extrinsics);
 
-    mocks
-        .pairings
-        .simulation
-        .geometry
-        .publish(&geometry())
-        .await?;
+    mocks.deps.simulation.geometry.publish(&geometry()).await?;
 
     let color = poll_until!(
         get_color_intrinsics,
@@ -918,12 +910,7 @@ async fn the_geometry_services_answer_from_the_simulation_geometry() -> peppygen
         },
         ..geometry()
     };
-    mocks
-        .pairings
-        .simulation
-        .geometry
-        .publish(&unaligned)
-        .await?;
+    mocks.deps.simulation.geometry.publish(&unaligned).await?;
     let pose = poll_until!(
         get_depth_to_color_extrinsics,
         &harness,
@@ -950,12 +937,7 @@ async fn an_unusable_geometry_is_ignored() -> peppygen::Result<()> {
 
     // Establish a usable geometry first, so a rejection can be told apart
     // from never having had one.
-    mocks
-        .pairings
-        .simulation
-        .geometry
-        .publish(&geometry())
-        .await?;
+    mocks.deps.simulation.geometry.publish(&geometry()).await?;
     let accepted = poll_until!(
         get_color_intrinsics,
         &harness,
@@ -992,7 +974,7 @@ async fn an_unusable_geometry_is_ignored() -> peppygen::Result<()> {
     ];
     for bad in unusable {
         mocks
-            .pairings
+            .deps
             .simulation
             .geometry
             .publish(&simulation_geometry::Message {
@@ -1015,7 +997,7 @@ async fn an_unusable_geometry_is_ignored() -> peppygen::Result<()> {
     // A later good geometry must still land, which proves the loop stayed
     // alive through the rejections rather than having ended.
     mocks
-        .pairings
+        .deps
         .simulation
         .geometry
         .publish(&simulation_geometry::Message {
@@ -1031,4 +1013,48 @@ async fn an_unusable_geometry_is_ignored() -> peppygen::Result<()> {
     assert_eq!(settled.width, 1920);
 
     harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_of_a_robot_outside_a_copy_forwards_its_controls_with_no_robot()
+-> peppygen::Result<()> {
+    let (harness, mocks) = mounted(Config {
+        simulation_target: Some(link_to(CAMERA)),
+        ..Config::default()
+    })
+    .await?;
+    let control = mocks.deps.control.as_ref().expect("the control mock runs");
+    let answer = control_mock::set_camera_gain::ResponseData::new(12);
+    control.set_camera_gain.enqueue_response(answer)?;
+    let request = set_color_gain::RequestData { value: 10 };
+    set_color_gain::poll(&harness, &request, TIMEOUT).await?;
+
+    let captured = control.set_camera_gain.captured()?;
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].robot, None);
+    assert_eq!(captured[0].camera, CAMERA);
+    harness.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_simulation_link_that_names_no_camera_fails_the_start() -> peppygen::Result<()> {
+    let config = Config {
+        simulation_target: Some("simulation_inst/camera".to_string()),
+        ..Config::default()
+    };
+    let (harness, _mocks) = Harness::start_with(config, sim_rgbd_camera::setup).await?;
+    setup_returned(&harness).await;
+    let refusal = harness
+        .shutdown()
+        .await
+        .expect_err("the start fails")
+        .to_string();
+    assert!(
+        refusal.contains(
+            "the simulation link \"simulation_inst/camera\" names no camera: write it as \
+             <simulation>/<slot>/<camera>"
+        ),
+        "{refusal}"
+    );
+    Ok(())
 }

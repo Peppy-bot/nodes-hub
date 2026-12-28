@@ -1297,12 +1297,12 @@ async fn boot(
         Config {
             parameters: Some(params),
             clock: HarnessClock::Consumer,
-            cameras_instance_ids: names.clone(),
-            geometry_instance_ids: names,
-            lidars_instance_ids: lidar_names,
+            cameras_targets: names.clone(),
+            geometry_targets: names,
+            lidars_targets: lidar_names,
             sensor_streams_vacant: !links.live_cameras,
             room_map_vacant: links.room.is_none(),
-            transforms_instance_ids: vec![BACKBONE.to_string(), INITIALIZER.to_string()],
+            transforms_targets: vec![BACKBONE.to_string(), INITIALIZER.to_string()],
             ..Config::default()
         },
         move |params, runner| base_navigator::setup_with(params, runner, planner, node_lockstep),

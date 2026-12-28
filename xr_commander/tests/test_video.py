@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import pytest
 from peppygen.consumed_topics.color_cameras import video_stream as color_video_stream
+from peppylib import ProducerRef
 
 from tests.helpers import (
     FakeToken,
@@ -96,8 +97,7 @@ def test_a_payload_that_contradicts_its_header_is_refused():
 def member(instance_id, copy=None, in_copy_id=None, core_node="core"):
     """A bound camera as the generated slot answers it."""
     tag = None if copy is None else SimpleNamespace(name=copy, instance_id=in_copy_id)
-    producer = SimpleNamespace(core_node=core_node, instance_id=instance_id)
-    return SimpleNamespace(copy=tag, producer=producer)
+    return SimpleNamespace(copy=tag, producer=ProducerRef(core_node, instance_id))
 
 
 def test_a_camera_is_named_by_its_robot_and_the_id_its_copy_wrote():
@@ -251,7 +251,7 @@ def test_the_panels_are_fed_at_the_tracks_rate():
 
 
 async def test_following_the_slots_shows_a_panel_per_bound_camera_role():
-    async with boot(color_cameras_instance_ids=["wrist_left", "chest"]) as h:
+    async with boot(color_cameras_targets=["wrist_left", "chest"]) as h:
         panels, _sinks, _told = recording_panels()
         async with running_drain(
             lambda token: follow_camera_panels(
@@ -301,7 +301,7 @@ NO_ROBOTS = robots_choosing(None)
 
 
 async def test_an_undecodable_frame_is_dropped_and_logged_once(capsys):
-    async with boot(color_cameras_instance_ids=["chest"]) as h:
+    async with boot(color_cameras_targets=["chest"]) as h:
         camera = h.mocks.deps.color_cameras[0]
         panels, sinks, _told = recording_panels()
         panels.show_only(["chest"])
@@ -567,7 +567,7 @@ def test_shrink_never_upscales_and_zero_disables():
 
 
 async def test_a_frame_decoded_across_a_robot_change_is_dropped(monkeypatch):
-    async with boot(color_cameras_instance_ids=["chest"]) as h:
+    async with boot(color_cameras_targets=["chest"]) as h:
         camera = h.mocks.deps.color_cameras[0]
         panels, sinks, _told = recording_panels()
         panels.show_only(["chest"])
@@ -609,7 +609,7 @@ async def test_a_frame_decoded_across_a_robot_change_is_dropped(monkeypatch):
 
 
 async def test_drain_frames_routes_each_camera_into_the_panel_of_its_role():
-    async with boot(color_cameras_instance_ids=["wrist_left", "chest"]) as h:
+    async with boot(color_cameras_targets=["wrist_left", "chest"]) as h:
         wrist_mock, chest_mock = h.mocks.deps.color_cameras
         sinks: dict[str, RecordingSink] = {}
         panels = CameraPanels(

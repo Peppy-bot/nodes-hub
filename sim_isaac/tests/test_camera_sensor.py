@@ -62,6 +62,11 @@ class FakeIO:
         self.geometries = []
         self.depth_payloads = []
         self.delivers = delivers
+        # The cameras nothing reads now.
+        self.unread = set()
+
+    def camera_linked(self, robot, camera):
+        return camera.name not in self.unread
 
     def timestamp_s(self):
         return 123.0
@@ -261,6 +266,70 @@ class TestPacedOnTheEngineClock:
         assert armed_on == {camera.name: list(range(0, 60, 4)) for camera in cameras}
         assert Counter(name for _, name, _, _ in io.frames) == {camera.name: 15 for camera in cameras}
         assert Counter(name for _, name, *_ in io.infos) == {camera.name: 1 for camera in cameras}
+
+
+class TestReadBySomething:
+    """A camera renders and is described only while something reads it,
+    whatever the cameras beside it do."""
+
+    def _step(self, sensor, io, second):
+        """One second of steps: the cameras that rendered over it and those
+        described."""
+        io.infos.clear()
+        io.geometries.clear()
+        frames = len(io.frames)
+        for tick in range(3 * _FPS):
+            sensor.step(second + tick / (3 * _FPS))
+        described = {name for _, name, *_ in io.infos + io.geometries}
+        return {name for _, name, *_ in io.frames[frames:]}, described
+
+    def test_a_camera_starts_with_its_first_reader_and_stops_as_the_last_one_leaves(self):
+        sensor, annotators, render_products, io = _rig(_camera("wrist"), _camera("chest"))
+        for annotator in annotators.values():
+            annotator.make_valid()
+
+        io.unread = {"wrist", "chest"}
+        assert self._step(sensor, io, 1) == (set(), set())
+        assert [product.updates for product in render_products.values()] == [[], []]
+
+        io.unread = {"wrist"}
+        assert self._step(sensor, io, 2) == ({"chest"}, {"chest"})
+        assert render_products["wrist"].updates == []
+
+        io.unread = set()
+        assert self._step(sensor, io, 3) == ({"wrist", "chest"}, {"wrist", "chest"})
+
+        io.unread = {"chest"}
+        assert self._step(sensor, io, 4) == ({"wrist"}, {"wrist"})
+        assert render_products["chest"].updates[-1] is False
+
+    @pytest.mark.parametrize("steps_into_the_capture", [1, 2])
+    def test_a_camera_whose_last_reader_leaves_in_its_capture_stops_rendering(
+        self, steps_into_the_capture
+    ):
+        sensor, annotator, render_product, io = _sensor()
+        for _ in range(steps_into_the_capture):
+            sensor.step(0.0)
+        assert render_product.updates == [True]
+
+        io.unread = {"cam"}
+        annotator.make_valid()
+        sensor.step(0.0)
+
+        assert render_product.updates == [True, False]
+        assert sensor._armed == set() and sensor._warming == set()
+        assert io.frames == []
+
+    def test_a_reader_that_comes_back_finds_no_failed_read_counted(self):
+        sensor, _annotator, _render_product, io = _sensor()
+        for _ in range(4):
+            sensor.step(0.0)
+        assert sensor._capture_failures["cam"] > 0
+
+        io.unread = {"cam"}
+        sensor.step(0.0)
+
+        assert sensor._capture_failures["cam"] == 0
 
 
 class TestUnthrottled:

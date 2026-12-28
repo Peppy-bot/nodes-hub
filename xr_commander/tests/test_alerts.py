@@ -1,6 +1,7 @@
 import asyncio
 
 from peppygen.consumed_topics.alerts import alerts as alerts_topic
+from peppylib import ProducerRef
 
 from tests.helpers import FakeToken, boot, eventually, running_drain
 from xr_commander.alerts import (
@@ -12,8 +13,8 @@ from xr_commander.alerts import (
 from xr_commander.motor_health import Level
 
 STALE_AFTER_S = ALERT_STALE_AFTER_MS / 1000.0
-LEFT_ARM = ("core", "left_arm_inst")
-RIGHT_ARM = ("core", "right_arm_inst")
+LEFT_ARM = ProducerRef("core", "left_arm_inst", "alerts")
+RIGHT_ARM = ProducerRef("core", "right_arm_inst", "alerts")
 
 
 def _item(source, severity, kind="motor_condition", message="holding 96%"):
@@ -121,6 +122,17 @@ def test_a_producer_cannot_replace_or_clear_anothers_alert():
     assert alert.severity == 2, "the empty set removed only its own entry"
 
 
+def test_two_endpoints_of_one_instance_keep_their_own_alerts():
+    active = active_alerts()
+    other = ProducerRef("core", "left_arm_inst", "gripper_alerts")
+    raise_alert(active, producer=LEFT_ARM)
+    raise_alert(active, producer=other, severity=1, message="warm")
+    assert len(active.active()) == 2
+    publish_set(active, other)
+    (alert,) = active.active()
+    assert alert.severity == 2, "the empty set removed only its own entry"
+
+
 def test_a_set_that_omits_an_alert_clears_it():
     active = active_alerts()
     raise_alert(active)
@@ -201,7 +213,7 @@ def test_an_empty_slot_clears_every_alert_and_reads_as_unwired():
 
 
 def test_a_producer_that_joins_after_start_up_moves_the_panel_off_unwired():
-    bound: set[tuple[str, str]] = set()
+    bound: set[ProducerRef] = set()
     active = ActiveAlerts(bound_now=lambda: bound)
     assert not active.producers_bound
     bound.add(LEFT_ARM)
@@ -312,10 +324,7 @@ async def test_follow_producers_drops_a_departed_producers_alerts():
     async with boot(alerts_instances=1) as h:
         (left,) = h.mocks.deps.alerts
         active = ActiveAlerts(
-            bound_now=lambda: [
-                (p.core_node, p.instance_id)
-                for p in alerts_topic.bound_producers(h.node_runner)
-            ]
+            bound_now=lambda: alerts_topic.bound_producers(h.node_runner)
         )
         # Bound to nothing until the poll reads the slot.
         active.retain([])

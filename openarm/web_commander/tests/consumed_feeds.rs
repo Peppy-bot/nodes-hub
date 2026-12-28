@@ -95,7 +95,7 @@ where
 async fn consumed_topics_surface_on_the_panel() -> peppygen::Result<()> {
     let (harness, mocks) = helpers::start(Config {
         parameters: Some(helpers::test_parameters(PANEL_PORT)),
-        motor_health_instance_ids: vec![
+        motor_health_targets: vec![
             observed_left_arm::MOCK_INSTANCE_ID.to_string(),
             "alpha_right_arm_inst".to_string(),
         ],

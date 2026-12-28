@@ -52,7 +52,8 @@ _MAX_CAPTURE_FAILURES = 300
 
 class IsaacCameraSensor:
     """Renders the cameras of one robot's model through Replicator render
-    products and publishes their frames.
+    products and publishes their frames, each camera only while something is
+    linked to its endpoint (SimTopicIO.camera_linked).
 
     Setup is deferred like every other ext: camera prims and render products
     can only be created once the USD stage is live. Between captures each
@@ -69,8 +70,7 @@ class IsaacCameraSensor:
     """
 
     def __init__(self, robot: str, root_prim: str, known, io) -> None:
-        # The robot this rig is mounted on: every frame it publishes goes to
-        # that robot's own camera pair.
+        # The robot this rig is mounted on, which offers its cameras.
         self._robot = robot
         self._root = root_prim
         # The model the robot joined as: the rig is the cameras of its entry,
@@ -212,8 +212,9 @@ class IsaacCameraSensor:
         the engine clock, so a camera at f Hz renders f frames a simulated
         second, up to one every two steps, however long a loop takes on the
         wall clock."""
-        for name, pacer in self._info_pacers.items():
-            if pacer.take_if_due(now_s):
+        linked = self._linked_cameras()
+        for name in linked:
+            if self._info_pacers[name].take_if_due(now_s):
                 self._publish_stream_info(self._cameras[name])
                 self._publish_geometry(self._cameras[name])
 
@@ -233,8 +234,8 @@ class IsaacCameraSensor:
         self._armed |= self._warming
         self._warming.clear()
 
-        for name, pacer in self._frame_pacers.items():
-            if not pacer.take_if_due(now_s):
+        for name in linked:
+            if not self._frame_pacers[name].take_if_due(now_s):
                 continue
             if not self._throttled:
                 # Unthrottled render products render every update, so the
@@ -245,6 +246,22 @@ class IsaacCameraSensor:
                 continue
             self._set_camera_updates(name, True)
             self._warming.add(name)
+
+    def _linked_cameras(self) -> list[str]:
+        """The cameras that something reads now. One in capture that nothing
+        reads any more stops rendering, and the next one that reads it finds
+        no failed read counted."""
+        linked = [
+            name
+            for name, camera in self._cameras.items()
+            if self._io.camera_linked(self._robot, camera)
+        ]
+        for name in (self._armed | self._warming).difference(linked):
+            self._set_camera_updates(name, False)
+            self._armed.discard(name)
+            self._warming.discard(name)
+            self._capture_failures[name] = 0
+        return linked
 
     def _set_camera_updates(self, name: str, enabled: bool) -> None:
         for kind in ("color", "depth"):
