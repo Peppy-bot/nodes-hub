@@ -1,6 +1,6 @@
 //! The base the unit tests run on: the parameters of the harness rig's base
-//! (tests/helpers/parameters.rs), and its axes; botshare_sim's axes; and the
-//! halt gate of a stack that is not halted.
+//! (tests/helpers/parameters.rs), and its axes; botshare_sim's axes; the halt
+//! gate of a stack that is not halted; and the turn of a writer.
 
 #[path = "../tests/helpers/parameters.rs"]
 mod parameters;
@@ -12,6 +12,8 @@ use std::time::Duration;
 use control_core::halt::{FeedEvent, HaltGate, HaltReading};
 use control_core::node_clock::NodeClock;
 use control_core::robot_tree::{Placer, RobotTree};
+use peppygen::Turn;
+use peppylib::testing::MockTurns;
 
 use crate::config::{AxisSpec, BaseAxes, SlowestSpeeds};
 use crate::move_control::MoveAxes;
@@ -26,6 +28,14 @@ pub fn clear_gate() -> HaltGate {
         halted_by: None,
     }));
     gate
+}
+
+/// The turn of a writer of drive_link, which goes on for as long as the test.
+pub fn active_turn() -> Turn {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime")
+        .block_on(MockTurns::default().start("writer"))
 }
 
 /// A placer in the robot frame on an empty robot's tree on the wall clock,

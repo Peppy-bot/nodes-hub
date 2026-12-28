@@ -2,7 +2,8 @@
 //! clock the test ticks and told the robot's model, robot_description's
 //! botshare_base, and that the robot is ready, as the robot's initializer
 //! tells it, the wheels' follower played by the `base` pair's mock, the
-//! leader by the `leader_base` pair's mock, and the fleet of its stack by the
+//! writer of `drive_link` by a mocked writer that takes its turn at its first
+//! setpoint ([`Writer`]), and the fleet of its stack by the
 //! `fleet` mock, which serves control_core's [`ScriptedFleet`], the stack not
 //! halted unless a test scripts it. Each step publishes the wheels'
 //! measurement stamped with the step's time, waits until the node took it
@@ -23,6 +24,9 @@ use control_core::sync::lock_ignoring_poison;
 use control_core::test_support::fleet::ScriptedFleet;
 use frame_tree::Stamp;
 use frame_tree::arithmetic::quaternion_of_yaw;
+use peppygen::WriteGrant;
+use peppygen::fixtures::consumed_topics::drive_link::drive_setpoints;
+use peppygen::fixtures::emitted_topics::drive_link::drive_states;
 use peppygen::fixtures::emitted_topics::robot_stop::stops;
 use peppygen::fixtures::emitted_topics::transforms::transforms;
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
@@ -30,9 +34,11 @@ use peppygen::fixtures::exposed_services::robot_stop::stop;
 
 mod parameters;
 pub use parameters::*;
+use peppygen::WriteAccess;
 use peppygen::fixtures::harness::{Config, Harness, Mocks, PairingMocks};
 use peppygen::mock::deps::{other_transforms, robot_identity};
-use peppygen::mock::pairings::{base, leader_base};
+use peppygen::mock::pairings::base;
+use peppylib::testing::MockWriter;
 use tokio::task::JoinHandle;
 
 /// One step of the velocity limiter (ns): 20 Hz.
@@ -171,8 +177,40 @@ pub const ROBOT: &str = "base";
 /// One base_states message of the node.
 pub type BaseState = peppygen::fixtures::emitted_topics::base_state::base_states::Message;
 
+/// A writer of drive_link, as a controller of the base is one.
+pub struct Writer {
+    pub mock: MockWriter,
+    setpoints: drive_setpoints::Publisher,
+    grant: Option<WriteGrant>,
+}
+
+impl Writer {
+    /// Take the turn of the base, or answer why the base has none to give.
+    pub async fn acquire(&mut self) -> peppygen::Result<()> {
+        self.grant = Some(self.mock.acquire().await?);
+        Ok(())
+    }
+
+    /// Give the turn back.
+    pub async fn release(&mut self) {
+        let grant = self.grant.take().expect("the writer has the turn");
+        grant.release().await;
+    }
+
+    /// Publish `setpoint` in the turn of the writer.
+    pub async fn publish(&self, setpoint: &drive_setpoints::Message) {
+        let grant = self.grant.as_ref().expect("the writer has the turn");
+        self.setpoints
+            .publish_in_turn(grant.turn(), setpoint)
+            .await
+            .expect("the writer publishes");
+    }
+}
+
 pub struct Rig {
     pub motion_epoch: Option<u64>,
+    /// The writer that [`Rig::write`] speaks for, once it wrote.
+    pub writer: Option<Writer>,
     pub harness: Harness,
     pub pairings: PairingMocks,
     /// The robot's initializer, as the node asks it for the robot.
@@ -195,7 +233,7 @@ pub struct Rig {
     pub now_ns: i64,
     /// The time the test's timeline starts at (ns): [`START_NS`], or the
     /// time at which the node took the setpoint of
-    /// [`Rig::lead_until_it_drives`].
+    /// [`Rig::write_until_it_drives`].
     pub origin_ns: i64,
     /// The wheel angles the follower reports (rad), [left, right].
     pub wheels: [f64; 2],
@@ -203,9 +241,9 @@ pub struct Rig {
 
 impl Rig {
     /// The node on a simulated clock that reads no time yet, before the
-    /// wheels report, with its leader paired on drive_link, its model named,
-    /// its description served and the robot ready, in a stack that is not
-    /// halted: the wheels report `wheels` once the rig reports them.
+    /// wheels report, with no writer of drive_link, its model named, its
+    /// description served and the robot ready, in a stack that is not halted:
+    /// the wheels report `wheels` once the rig reports them.
     pub async fn boot(wheels: [f64; 2]) -> Self {
         Self::boot_on(wheels, ScriptedFleet::open(ROBOT)).await
     }
@@ -242,9 +280,9 @@ impl Rig {
             .await
     }
 
-    /// The node on a simulated clock that reads no time yet, with its leader
-    /// paired on drive_link, before the robot's initializer answers, in a
-    /// stack that is not halted.
+    /// The node on a simulated clock that reads no time yet, with no writer of
+    /// drive_link, before the robot's initializer answers, in a stack that is
+    /// not halted.
     pub async fn boot_unnamed(wheels: [f64; 2]) -> Self {
         Self::boot_unnamed_on(wheels, ScriptedFleet::open(ROBOT)).await
     }
@@ -288,6 +326,7 @@ impl Rig {
             now_ns: 0,
             origin_ns: START_NS,
             motion_epoch: None,
+            writer: None,
             wheels,
         }
     }
@@ -442,8 +481,8 @@ impl Rig {
     }
 
     /// The node's first drive_states of time `t_ns` or later.
-    pub async fn drive_state_at(&mut self, t_ns: i64) -> leader_base::drive_states::Message {
-        let states = &mut self.pairings.leader_base.drive_states;
+    pub async fn drive_state_at(&mut self, t_ns: i64) -> drive_states::Message {
+        let states = &mut self.harness.emitted.drive_link_drive_states;
         let drive = tokio::time::timeout(ANSWER_BUDGET, async {
             loop {
                 let state = states
@@ -568,52 +607,90 @@ impl Rig {
             .expect("joint_setpoints open")
     }
 
-    /// Publish the leader's setpoint on drive_link.
-    pub async fn lead(&mut self, linear_velocity: [f64; 3], yaw_rate: f64) {
-        self.lead_aged(linear_velocity, yaw_rate, 0).await;
+    /// Link `instance_id` to the base as a writer that takes turns.
+    pub async fn link_writer(&self, instance_id: &str) -> Writer {
+        let mock = self
+            .harness
+            .devices
+            .drive_link
+            .writer_as(instance_id, WriteAccess::OnDemand)
+            .await
+            .expect("the base takes the writer");
+        let setpoints = drive_setpoints::Publisher::declare(&mock)
+            .await
+            .expect("the writer declares its setpoints");
+        Writer {
+            mock,
+            setpoints,
+            grant: None,
+        }
     }
 
-    async fn lead_aged(&mut self, linear_velocity: [f64; 3], yaw_rate: f64, age_ns: i64) {
+    /// The writer of [`Rig::write`], which takes its turn at its first
+    /// setpoint.
+    async fn writer(&mut self) -> &Writer {
+        if self.writer.is_none() {
+            let mut writer = self.link_writer("writer").await;
+            writer.acquire().await.expect("the base has no writer");
+            self.writer = Some(writer);
+        }
+        self.writer.as_ref().expect("linked above")
+    }
+
+    /// The setpoint of `linear_velocity` and `yaw_rate` in the robot frame, on
+    /// the epoch the base reported last, stamped `age_ns` before the rig's
+    /// time.
+    pub async fn setpoint(
+        &mut self,
+        linear_velocity: [f64; 3],
+        yaw_rate: f64,
+        age_ns: i64,
+    ) -> drive_setpoints::Message {
         let motion_epoch = match self.motion_epoch {
             Some(epoch) => epoch,
             None => self.drive_state_at(START_NS).await.motion_epoch,
         };
-        self.pairings
-            .leader_base
-            .drive_setpoints
-            .publish(&leader_base::drive_setpoints::Message {
-                frame: None,
-                timestamp: Some(wire(self.now_ns - age_ns)),
-                linear_velocity,
-                angular_velocity: [0.0, 0.0, yaw_rate],
-                motion_epoch,
-            })
-            .await
-            .expect("the leader publishes");
+        drive_setpoints::Message {
+            frame: None,
+            timestamp: Some(wire(self.now_ns - age_ns)),
+            linear_velocity,
+            angular_velocity: [0.0, 0.0, yaw_rate],
+            motion_epoch,
+        }
     }
 
-    /// Lead the base at `linear_velocity` and `yaw_rate`, the clock standing
+    /// Publish the writer's setpoint on drive_link.
+    pub async fn write(&mut self, linear_velocity: [f64; 3], yaw_rate: f64) {
+        self.write_aged(linear_velocity, yaw_rate, 0).await;
+    }
+
+    async fn write_aged(&mut self, linear_velocity: [f64; 3], yaw_rate: f64, age_ns: i64) {
+        let setpoint = self.setpoint(linear_velocity, yaw_rate, age_ns).await;
+        self.writer().await.publish(&setpoint).await;
+    }
+
+    /// Drive the base at `linear_velocity` and `yaw_rate`, the clock standing
     /// still, until the node follows the setpoint, and start the test's
     /// timeline at the time the node took it ([`Rig::origin_ns`]). A probe
     /// goal refused with `leader_streaming` proves the node took the
     /// setpoint while no goal held the base. A probe admitted before the
     /// setpoint arrived keeps it from the base, as drive_link states: the rig
-    /// ends that probe and the leader's stream, then leads again.
-    pub async fn lead_until_it_drives(&mut self, linear_velocity: [f64; 3], yaw_rate: f64) {
-        self.lead_until_it_drives_with_age(linear_velocity, yaw_rate, 0)
+    /// ends that probe and the writer's stream, then writes again.
+    pub async fn write_until_it_drives(&mut self, linear_velocity: [f64; 3], yaw_rate: f64) {
+        self.write_until_it_drives_with_age(linear_velocity, yaw_rate, 0)
             .await;
     }
 
-    pub async fn lead_until_it_drives_with_age(
+    pub async fn write_until_it_drives_with_age(
         &mut self,
         linear_velocity: [f64; 3],
         yaw_rate: f64,
         age_ns: i64,
     ) {
-        /// How many leads the rig sends before it gives up on the node.
-        const LEADS: usize = 10;
-        for _ in 0..LEADS {
-            self.lead_aged(linear_velocity, yaw_rate, age_ns).await;
+        /// How many setpoints the rig sends before it gives up on the node.
+        const SETPOINTS: usize = 10;
+        for _ in 0..SETPOINTS {
+            self.write_aged(linear_velocity, yaw_rate, age_ns).await;
             let Some(probe) = self.probe_until_the_stream_refuses().await else {
                 self.origin_ns = self.now_ns;
                 return;
@@ -623,13 +700,13 @@ impl Rig {
             self.step_to(taken_ns + drive_link::WINDOW_NS + STEP_NS)
                 .await;
         }
-        panic!("the node follows none of {LEADS} leads");
+        panic!("the node follows none of {SETPOINTS} setpoints");
     }
 
     /// Send probe goals, the clock standing still, until one is refused with
-    /// `leader_streaming`, which proves the node took a setpoint the leader
+    /// `leader_streaming`, which proves the node took a setpoint the writer
     /// published. A probe admitted first is ended once one is refused.
-    pub async fn until_the_leader_stream_refuses_a_goal(&mut self) {
+    pub async fn until_the_writer_stream_refuses_a_goal(&mut self) {
         if let Some(probe) = self.probe_until_the_stream_refuses().await {
             self.end_probe(probe).await;
         }
@@ -637,7 +714,7 @@ impl Rig {
 
     /// Send drive_base goals, the clock standing still, until one is refused
     /// with `leader_streaming`. A probe the node admits first runs, so later
-    /// probes are refused with `precondition_failed` until the leader's
+    /// probes are refused with `precondition_failed` until the writer's
     /// setpoint arrives, which the running probe keeps from the base: that
     /// probe is returned.
     async fn probe_until_the_stream_refuses(&self) -> Option<drive_base::GoalHandle> {

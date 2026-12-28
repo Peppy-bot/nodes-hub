@@ -6,7 +6,7 @@ or of the fleet refreshes the page."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Literal, Protocol
@@ -46,6 +46,7 @@ from xr_commander.grip_world import (
     NOTE_TARGETS,
     POSTURE_NOTE,
     ROBOT_NOTE,
+    AcquireWrite,
     Call,
     CallDone,
     CallOutcome,
@@ -73,14 +74,16 @@ from xr_commander.grip_world import (
     ReleaseLease,
     ResultLost,
     RetryDue,
+    ReturnWrite,
     Shutdown,
     StartRetry,
     StopMoves,
     TakeLease,
     UnderOpen,
     Watch,
+    WatchWrite,
     World,
-    hands_of,
+    WriteEnded,
 )
 from xr_commander.robots import PairedRobots
 
@@ -95,6 +98,19 @@ class LeaseCalls(Protocol):
     async def check_move(
         self, *, robot: str | None = None, instance: str | None = None
     ) -> Outcome: ...
+
+
+class WriteAccess(Protocol):
+    """The write access of the bases (`base.BaseAccess`)."""
+
+    async def acquire(self, base: Hashable) -> Outcome:
+        """The grant of `base`, or why it is refused."""
+
+    async def give_back(self, grant: object) -> Outcome:
+        """The access of `grant` goes back."""
+
+    async def ended(self, grant: object) -> None:
+        """Wait until the access of `grant` ended."""
 
 
 class Stops(Protocol):
@@ -171,6 +187,7 @@ class Driver:
         self,
         me: Holder,
         calls: LeaseCalls,
+        access: WriteAccess,
         stops: Stops,
         goals: Goals,
         *,
@@ -180,6 +197,7 @@ class Driver:
     ) -> None:
         self._world = World.start(me)
         self._calls = calls
+        self._access = access
         self._stops = stops
         self._goals = goals
         self._timing = timing
@@ -220,6 +238,8 @@ class Driver:
                 spawn(self._call(robot, call, request))
             case Watch(robot=robot, start=start, label=label, goal=goal):
                 spawn(self._watch(robot, start, label, goal))
+            case WatchWrite(robot=robot, call=call, grant=grant):
+                spawn(self._watch_write(robot, call, grant))
             case CancelGoal(label=label, goal=goal):
                 self._goals.cancel(label, goal)
             case Note(target=target, text=text):
@@ -248,6 +268,10 @@ class Driver:
                 return await self._calls.check_move(robot=robot)
             case ReleaseLease():
                 return await self._calls.release(robot)
+            case AcquireWrite(base=base):
+                return await self._access.acquire(base)
+            case ReturnWrite(grant=grant):
+                return await self._access.give_back(grant)
             case CheckMoveInstance(instance=instance):
                 return await self._calls.check_move(instance=instance)
             case StopMoves():
@@ -272,6 +296,11 @@ class Driver:
             return
         self.step(PostureResult(robot, start, Finished(note)))
 
+    async def _watch_write(self, robot: str, call: int, grant: object) -> None:
+        """Step the end of the write access that call `call` got."""
+        await self._access.ended(grant)
+        self.step(WriteEnded(robot, call))
+
     async def _retry(self, robot: str, timer: int) -> None:
         await self._clock.sleep_until(self._clock.monotonic() + self._timing.retry_s)
         self.step(RetryDue(robot, timer))
@@ -290,10 +319,8 @@ class Driver:
     def grip_status(self, grip: GripName) -> GripStatus:
         """`grip` as the panel reads it now."""
         world = self._world
-        must_release = frozenset(
-            hand for hand in hands_of(grip) if world.hands.of(hand).must_release
-        )
-        return GripStatus(world.grips.of(grip).phase, must_release, self.note(grip))
+        owed = grip_world.must_release(world, grip)
+        return GripStatus(world.grips.of(grip).phase, owed, self.note(grip))
 
     def posture_line(self) -> str | None:
         """What the posture row says: its note while it stands, else the move

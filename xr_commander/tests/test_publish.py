@@ -40,6 +40,7 @@ from tests.helpers import (
     WIRE_TICKS,
     FakeCalls,
     FakeToken,
+    NoWireBases,
     NoWireSlot,
     Peer,
     ScriptedHeadset,
@@ -997,7 +998,7 @@ class Unwired:
             None,
             arms={Hand.RIGHT: self.arm},
             grippers={Hand.RIGHT: gripper},
-            base=NoWireSlot(),
+            base=NoWireBases(),
         )
         tick = publish.pose_tick(
             topic_module=self.arm,

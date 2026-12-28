@@ -1,14 +1,14 @@
 //! botshare_backbone: the robot's backbone of botshare.ai's mobile base,
 //! the base alone. It drives the two wheels over joint_link, reports the base's
 //! odometry and its limits (base_state, drive_link's drive_states) and the
-//! transforms it measures (transforms), follows its leader's velocity setpoints
+//! transforms it measures (transforms), follows its writer's velocity setpoints
 //! (drive_link), and runs the base's planned moves (base_motion) and the
 //! robot stop (robot_stop), each goal and setpoint placed by the robot's
 //! tree (transforms). The robot's initializer names the robot's model on
 //! robot_identity and reports the robot ready on robot_ready, and the model's
 //! URDF in robot_description gives the base's wheels and outline.
 //!
-//! One velocity path carries every motion: the leader's setpoint that the
+//! One velocity path carries every motion: the writer's setpoint that the
 //! base follows, or the setpoint a goal plans each step, passes
 //! control_core's limiter, stepped once per `1 / smoothing_frequency_hz` on
 //! the node's clock, and the limited body velocity is mixed into the two

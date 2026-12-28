@@ -1,12 +1,13 @@
 //! The differential base booted in-process on a simulated clock the test
-//! ticks, against mocks of its wheels, of its leader and of the fleet of its
-//! stack: the refusals of base_motion, the follower of drive_link's leader
+//! ticks, against mocks of its wheels, of its writer and of the fleet of its
+//! stack: the refusals of base_motion, the follower of drive_link's writer
 //! and its holds, the robot stop and the cancels, robot_stop's fleet hold,
 //! the velocity path, the wheel setpoints, the odometry, its epochs and its
 //! transforms, the cadence of base_states and the silence of the wheels,
 //! each judged on the node's own clock.
 
 mod helpers;
+mod writers;
 
 use std::f64::consts::PI;
 use std::num::NonZeroUsize;
@@ -108,13 +109,13 @@ async fn assert_speeds(rig: &mut Rig, speeds: &[(f64, f64)]) {
     }
 }
 
-/// The follow_state drive_states tells the leader at the rig's time.
+/// The follow_state drive_states tells the writer at the rig's time.
 async fn follow_state(rig: &mut Rig) -> String {
     rig.drive_state_at(rig.now_ns).await.follow_state
 }
 
 // A follower still runs the last setpoint of a backbone that ended: its
-// wheels turn as this one starts, with no goal and no setpoint of the leader.
+// wheels turn as this one starts, with no goal and no setpoint of the writer.
 // At their first measurement the base holds them where they stand, a setpoint
 // of rate 0 at the measured angles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -229,21 +230,24 @@ async fn a_move_the_limits_cannot_run_within_60_s_is_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_goal_while_the_leader_streams_is_refused_leader_streaming() {
+async fn a_goal_while_the_writer_streams_is_refused_leader_streaming() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.1, 0.0, 0.0], 0.0).await;
+    rig.write_until_it_drives([0.1, 0.0, 0.0], 0.0).await;
     let refused_move = rig
         .send_move(&move_goal(1.0, 0.0, 0.0, 1.0))
         .await
         .refusal
-        .expect("a move is refused while the leader streams");
+        .expect("a move is refused while the writer streams");
     assert_eq!(refused_move.kind, move_base::FailureKind::LeaderStreaming);
-    // The leader streams until more than 0.5 s pass after its setpoint
+    // The writer streams until more than 0.5 s pass after its setpoint
     // arrived, at the origin: a goal is refused at 0.5 s and taken a step
     // later.
     rig.step_to(rig.at(0.5)).await;
-    let still_led = refusal_of_drive(&rig, drive_goal(0.1, 1.0)).await;
-    assert_eq!(still_led.kind, drive_base::FailureKind::LeaderStreaming);
+    let still_streamed = refusal_of_drive(&rig, drive_goal(0.1, 1.0)).await;
+    assert_eq!(
+        still_streamed.kind,
+        drive_base::FailureKind::LeaderStreaming
+    );
     rig.step_to(rig.at(0.55)).await;
     let free = rig.send_drive(&drive_goal(0.1, 1.0)).await;
     assert!(
@@ -257,27 +261,27 @@ async fn a_goal_while_the_leader_streams_is_refused_leader_streaming() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_goal_with_two_causes_gets_the_kind_of_the_earlier_check() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.1, 0.0, 0.0], 0.0).await;
-    // A value the base does not take is checked before the leader.
+    rig.write_until_it_drives([0.1, 0.0, 0.0], 0.0).await;
+    // A value the base does not take is checked before the writer.
     let refused = refusal_of_drive(&rig, drive_goal(0.6, 1.0)).await;
     assert_eq!(refused.kind, drive_base::FailureKind::Rejected);
     rig.shutdown().await;
 }
 
-// A running move_base holds the base: the follower drops the leader's
-// setpoints, drive_states tells the leader so, and the move runs on, as
+// A running move_base holds the base: the follower drops the writer's
+// setpoints, drive_states tells the writer so, and the move runs on, as
 // drive_link states.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_running_move_base_drops_the_leaders_setpoints_and_runs_on() {
+async fn a_running_move_base_drops_the_writers_setpoints_and_runs_on() {
     let mut rig = Rig::start([0.0, 0.0]).await;
     let goal = rig.send_move(&move_goal(1.0, 0.0, 0.0, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     // The move drives toward its target, which stays 1 m ahead while the
     // wheels hold still, speeding up at the acceleration limit to the speed
-    // limit by 0.5 s. From 0.25 s the leader asks for rest at each step.
+    // limit by 0.5 s. From 0.25 s the writer asks for rest at each step.
     rig.step_to(rig.at(0.25)).await;
     for step in 1..=5 {
-        rig.lead([0.0, 0.0, 0.0], 0.0).await;
+        rig.write([0.0, 0.0, 0.0], 0.0).await;
         rig.step().await;
         assert_eq!(follow_state(&mut rig).await, "follower_goal", "step {step}");
     }
@@ -290,12 +294,12 @@ async fn a_running_move_base_drops_the_leaders_setpoints_and_runs_on() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_leader_setpoint_past_the_limits_is_clamped() {
+async fn a_writer_setpoint_past_the_limits_is_clamped() {
     let mut rig = Rig::start([0.0, 0.0]).await;
     // Twice the speed limit, a turn rate within its limit and a y the base
     // does not execute.
     let turn = MAX_ANGULAR_SPEED_RAD_S / 2.0;
-    rig.lead_until_it_drives([2.0 * MAX_LINEAR_SPEED_M_S, 0.3, 0.0], turn)
+    rig.write_until_it_drives([2.0 * MAX_LINEAR_SPEED_M_S, 0.3, 0.0], turn)
         .await;
     // The speed is clamped to its limit, y to 0, and the axes ramp together
     // toward the clamped velocity, the speed at its acceleration limit: each
@@ -328,16 +332,16 @@ async fn a_leader_setpoint_past_the_limits_is_clamped() {
 // A setpoint with a value that is not finite or with a z other than 0 counts
 // as no setpoint, as drive_link states.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_leader_setpoint_not_finite_or_off_the_floor_is_dropped() {
+async fn a_writer_setpoint_not_finite_or_off_the_floor_is_dropped() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
     rig.step_to(rig.at(0.25)).await;
-    rig.lead([f64::NAN, 0.0, 0.0], 0.0).await;
-    rig.lead([0.2, 0.0, 0.0], f64::INFINITY).await;
-    rig.lead([0.2, 0.0, 0.3], 0.0).await;
+    rig.write([f64::NAN, 0.0, 0.0], 0.0).await;
+    rig.write([0.2, 0.0, 0.0], f64::INFINITY).await;
+    rig.write([0.2, 0.0, 0.3], 0.0).await;
     // The setpoint of the origin holds the base at 0.2 m/s through 0.5 s,
     // and the base slows from the next step on: the dropped setpoints reached
-    // neither the limiter nor the leader's stream.
+    // neither the limiter nor the writer's stream.
     assert_speeds(&mut rig, &[(0.5, 0.2), (0.55, 0.2 - SLOW_DOWN)]).await;
     let free = rig.send_drive(&drive_goal(0.1, 1.0)).await;
     assert!(free.accepted, "{:?}", free.refusal);
@@ -487,9 +491,9 @@ async fn a_robot_stop_ends_a_running_move_base_cancelled() {
     let goal = rig.send_move(&move_goal(1.0, 0.5, PI / 2.0, 5.0)).await;
     assert!(goal.accepted, "{:?}", goal.refusal);
     rig.step_to(rig.at(0.25)).await;
-    // The leader streams to the base through the move and the stop: the move
+    // The writer streams to the base through the move and the stop: the move
     // drops its setpoints, and the stop holds the base against it.
-    rig.lead([0.2, 0.0, 0.0], 0.0).await;
+    rig.write([0.2, 0.0, 0.0], 0.0).await;
     let streamed = async {
         loop {
             let refused = refusal_of_drive(&rig, drive_goal(0.1, 1.0)).await;
@@ -502,14 +506,14 @@ async fn a_robot_stop_ends_a_running_move_base_cancelled() {
     };
     tokio::time::timeout(ANSWER_BUDGET, streamed)
         .await
-        .expect("the node takes the leader's setpoint");
+        .expect("the node takes the writer's setpoint");
     assert_eq!(
         rig.stop(Some("the test stops it")).await,
         vec!["base".to_string()]
     );
     let stopped_ns = rig.now_ns;
     while rig.now_ns < rig.at(1.25) {
-        rig.lead([0.2, 0.0, 0.0], 0.0).await;
+        rig.write([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
         assert_eq!(
             follow_state(&mut rig).await,
@@ -593,7 +597,7 @@ async fn a_stopped_goal_holds_the_base_until_it_rests() {
         vec!["base".to_string()]
     );
     // A second stop ends no goal, the first having ended it, and finds no
-    // leader streaming: it names nothing.
+    // writer streaming: it names nothing.
     let second = rig.stop(Some("the test stops it")).await;
     assert!(second.is_empty(), "{second:?}");
     // From 0.3 m/s the base slows at its deceleration limit, and the goal
@@ -673,7 +677,7 @@ async fn a_caller_cancel_ends_the_goal_cancelled_at_rest() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_base_rests_once_more_than_half_a_second_passes_after_the_last_setpoint() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
     // Up at the acceleration limit, held through the step 0.5 s after the
     // setpoint, and from the next step down at the deceleration limit, to
     // rest.
@@ -886,7 +890,7 @@ async fn odometry_follows_the_measured_wheels() {
     );
     assert_eq!(odom.start_timestamp, last.odometry_start_timestamp);
     // drive_states carries the same measurement, with the same stamps, to
-    // the leader, which the base would follow.
+    // the writer, which the base would follow.
     let drive = rig.drive_state_at(rig.now_ns).await;
     assert_eq!(ns(drive.timestamp), rig.now_ns);
     assert_eq!(drive.follow_state, "following");
@@ -1062,7 +1066,7 @@ async fn assert_announced(rig: &mut Rig, reason: &str) {
 async fn a_robot_stop_ends_every_base_goal() {
     let mut rig = Rig::start([0.0, 0.0]).await;
     let idle = rig.stop(Some("nothing to stop")).await;
-    assert!(idle.is_empty(), "no goal in flight, no leader: {idle:?}");
+    assert!(idle.is_empty(), "no goal in flight, no writer: {idle:?}");
     // Each stop is announced with its reason and the instance that sent it,
     // also one that ends no goal.
     assert_announced(&mut rig, "nothing to stop").await;
@@ -1364,25 +1368,25 @@ async fn a_future_wheel_stamp_cannot_keep_a_drive_alive_through_silence() {
 }
 
 // The wheels' silence holds the base, which comes to rest at its
-// deceleration limit. The leader streamed as the silence started, so the hold
+// deceleration limit. The writer streamed as the silence started, so the hold
 // lasts on once the wheels report again, until more than 0.5 s pass with no
 // setpoint, as drive_link states; the base takes none of the setpoints that
 // arrive meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_silence_holds_the_base_from_its_streaming_leader_until_the_leader_pauses() {
+async fn a_silence_holds_the_base_from_its_streaming_writer_until_the_writer_pauses() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
-    // The leader streams every step, and the base reaches 0.2 m/s in four.
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    // The writer streams every step, and the base reaches 0.2 m/s in four.
     for _ in 0..4 {
-        rig.lead([0.2, 0.0, 0.0], 0.0).await;
+        rig.write([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
     }
     // The steps of the 0.5 s within which the wheels still report, then two
-    // past it, the leader streaming through them: from the first silent
+    // past it, the writer streaming through them: from the first silent
     // step the base slows at its deceleration limit to rest.
     let mut speeds = Vec::new();
     for _ in 0..REPORTING_SILENT_STEPS + 2 {
-        rig.lead([0.2, 0.0, 0.0], 0.0).await;
+        rig.write([0.2, 0.0, 0.0], 0.0).await;
         rig.step_silently().await;
         speeds.push(forward_speed(&rig.wheel_setpoint_at(rig.now_ns).await));
     }
@@ -1394,14 +1398,14 @@ async fn a_silence_holds_the_base_from_its_streaming_leader_until_the_leader_pau
             &format!("the speed of silent step {step}"),
         );
     }
-    // The wheels report again, the leader streaming on: drive_states names
+    // The wheels report again, the writer streaming on: drive_states names
     // the silence's hold.
     for step in 1..=3 {
-        rig.lead([0.2, 0.0, 0.0], 0.0).await;
+        rig.write([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
         assert_eq!(follow_state(&mut rig).await, "base_silence", "step {step}");
     }
-    // The leader pauses: the hold lasts through 0.5 s after its last
+    // The writer pauses: the hold lasts through 0.5 s after its last
     // setpoint, sent at the step before the clock's, and ends after that.
     let last_sent = rig.now_ns - STEP_NS;
     while rig.now_ns < last_sent + drive_link::WINDOW_NS {
@@ -1415,13 +1419,13 @@ async fn a_silence_holds_the_base_from_its_streaming_leader_until_the_leader_pau
         }
         assert!(
             rig.now_ns < last_sent + 2 * drive_link::WINDOW_NS,
-            "the hold outlasts the leader's pause"
+            "the hold outlasts the writer's pause"
         );
     }
     // The base followed none of the setpoints that came during the hold: its
     // next wheel setpoint that moves is the first step of the ramp toward the
-    // leader's next setpoint.
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    // writer's next setpoint.
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
     rig.step().await;
     let resumed = loop {
         let setpoint = rig.next_wheel_setpoint().await;
@@ -1470,12 +1474,12 @@ async fn a_restarted_backbone_starts_a_new_odometry() {
     restarted.shutdown().await;
 }
 
-// Setpoints a leader sends while the wheels are silent start its stream:
+// Setpoints a writer sends while the wheels are silent start its stream:
 // once the wheels report again, a goal is refused with leader_streaming
 // through 0.5 s after the node took the last of them, and admitted after
 // that. A drive that moves the base into the silence fails, and the node
 // streams a wheel setpoint at each silent step until the base rests, so the
-// leader sends at a step whose time the node has shown, and the node takes
+// writer sends at a step whose time the node has shown, and the node takes
 // the setpoint at that time or later. It has taken it once a goal is refused
 // for the stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1492,9 +1496,9 @@ async fn setpoints_sent_while_the_wheels_are_silent_start_a_stream_that_ends_mor
         rig.wheel_setpoint_at(rig.now_ns).await;
     }
     let shown_ns = rig.now_ns;
-    rig.lead([0.2, 0.0, 0.0], 0.0).await;
+    rig.write([0.2, 0.0, 0.0], 0.0).await;
     rig.step().await;
-    rig.until_the_leader_stream_refuses_a_goal().await;
+    rig.until_the_writer_stream_refuses_a_goal().await;
     let taken_by_ns = rig.now_ns;
     // The node took the setpoint between `shown_ns` and `taken_by_ns`: the
     // stream refuses a goal 0.5 s after the earliest of those, and admits one
@@ -1621,18 +1625,18 @@ async fn wheels_that_start_over_at_a_later_stamp_fail_the_goal_and_start_the_odo
     rig.shutdown().await;
 }
 
-// At each start of the odometry the limiter starts over at rest: the leader
+// At each start of the odometry the limiter starts over at rest: the writer
 // streams 0.2 m/s, the wheels start over, and the base holds them where they
-// stand and sends nothing more until the leader's next setpoint, from which
+// stand and sends nothing more until the writer's next setpoint, from which
 // it speeds up from rest at its acceleration limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wheels_that_start_over_under_a_streaming_leader_speed_up_again_from_rest() {
+async fn wheels_that_start_over_under_a_streaming_writer_speed_up_again_from_rest() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
     assert_speeds(&mut rig, &[(0.2, 0.2)]).await;
     // The wheels report 20 rad a step later, farther from their last angles
     // than a wheel turns in a step within the base's limits: their positions
-    // started over, the leader's setpoint still live.
+    // started over, the writer's setpoint still live.
     rig.wheels = [20.0, 20.0];
     rig.step().await;
     let hold = rig.next_wheel_setpoint().await;
@@ -1642,10 +1646,10 @@ async fn wheels_that_start_over_under_a_streaming_leader_speed_up_again_from_res
         "the start-over holds the wheels"
     );
     rig.drive_state_at(rig.now_ns).await;
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
     rig.step().await;
     // The first setpoint after the hold that moves the base is the first
-    // step of the ramp from rest toward the leader's next setpoint.
+    // step of the ramp from rest toward the writer's next setpoint.
     let resumed = loop {
         let setpoint = rig.next_wheel_setpoint().await;
         if forward_speed(&setpoint) != 0.0 {
@@ -1803,7 +1807,7 @@ async fn a_tick_between_the_steps_publishes_the_measurement_it_reaches() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rewind_between_limiter_steps_invalidates_the_leaders_motion_epoch() {
+async fn a_rewind_between_limiter_steps_invalidates_the_writers_motion_epoch() {
     let mut rig = Rig::start([0.0, 0.0]).await;
     let start = rig.now_ns;
     let before = rig.drive_state_at(start).await;
@@ -1969,16 +1973,16 @@ async fn a_clock_that_goes_back_fails_the_goal_brings_the_base_to_rest_and_start
     rig.shutdown().await;
 }
 
-// After the clock went back, the leader's newest setpoint takes the new
-// time: the leader streams until more than 0.5 s pass from it.
+// After the clock went back, the writer's newest setpoint takes the new
+// time: the writer streams until more than 0.5 s pass from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_clock_that_goes_back_keeps_the_leaders_stream_from_its_new_time() {
+async fn a_clock_that_goes_back_keeps_the_writers_stream_from_its_new_time() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.0, 0.0, 0.0], 0.0).await;
+    rig.write_until_it_drives([0.0, 0.0, 0.0], 0.0).await;
     let back_ns = 2 * STEP_NS;
     rig.now_ns = back_ns;
     rig.tick().await;
-    // A goal is refused for the leader until the base starts its timing
+    // A goal is refused for the writer until the base starts its timing
     // over, and for the wheels, whose next measurement starts a new
     // odometry, from then on.
     let silent = async {
@@ -2000,14 +2004,14 @@ async fn a_clock_that_goes_back_keeps_the_leaders_stream_from_its_new_time() {
     assert_eq!(
         refused.kind,
         drive_base::FailureKind::LeaderStreaming,
-        "the leader streams from the new time on: {}",
+        "the writer streams from the new time on: {}",
         refused.message
     );
     rig.step_to(back_ns + drive_link::WINDOW_NS + STEP_NS).await;
     let goal = rig.send_drive(&drive_goal(0.1, 1.0)).await;
     assert!(
         goal.accepted,
-        "more than 0.5 s after the new time, the leader streams no more: {:?}",
+        "more than 0.5 s after the new time, the writer streams no more: {:?}",
         goal.refusal
     );
     rig.shutdown().await;
@@ -2156,7 +2160,7 @@ async fn describe_base_answers_the_limits_and_rest_bounds_of_its_parameters_and_
     rig.shutdown().await;
 }
 
-// A leader reads the base's limits from its pair: drive_states carries
+// A writer reads the base's limits from its pair: drive_states carries
 // linear_limits and angular_limits as describe_base answers them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drive_states_carry_the_limits_describe_base_answers() {
@@ -2321,19 +2325,21 @@ async fn base_states_repeat_the_newest_measurement_every_tenth_of_a_second_until
     rig.tick().await;
     let next = next_state(&mut rig).await;
     assert_eq!(ns(next.timestamp), rig.now_ns);
-    // drive_states tells the leader the same: the first measurement, its
+    // drive_states tells the writer the same: the first measurement, its
     // repeats, nothing through the silence, then the next measurement.
     let repeats = (1..=REPORTING_SILENT_STEPS)
         .filter(|step| step % 2 == 0)
         .count();
     let mut stamps = Vec::new();
     for _ in 0..repeats + 2 {
-        let drive =
-            tokio::time::timeout(ANSWER_BUDGET, rig.pairings.leader_base.drive_states.next())
-                .await
-                .expect("the node publishes drive_states")
-                .expect("drive_states receive")
-                .expect("drive_states open");
+        let drive = tokio::time::timeout(
+            ANSWER_BUDGET,
+            rig.harness.emitted.drive_link_drive_states.next(),
+        )
+        .await
+        .expect("the node publishes drive_states")
+        .expect("drive_states receive")
+        .expect("drive_states open");
         stamps.push(ns(drive.timestamp));
     }
     let expected: Vec<i64> = std::iter::repeat_n(START_NS, repeats + 1)
@@ -2387,16 +2393,16 @@ async fn a_clock_that_trails_the_measurements_publishes_the_newest_one_it_has_re
     rig.shutdown().await;
 }
 
-// A robot stop while the leader streams names the base, brings it to rest and
+// A robot stop while the writer streams names the base, brings it to rest and
 // holds it until more than 0.5 s pass, from the stop on, with no setpoint, and
 // a setpoint that arrives during the hold counts for that 0.5 s, as robot_stop
-// and drive_link state; drive_states tells the leader the stop holds the
+// and drive_link state; drive_states tells the writer the stop holds the
 // base, and its setpoint after the hold drives the base again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_robot_stop_holds_the_base_until_more_than_half_a_second_passes_without_a_setpoint() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
-    // The leader's one setpoint drives the base up to 0.2 m/s by 0.2 s, and
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    // The writer's one setpoint drives the base up to 0.2 m/s by 0.2 s, and
     // its stream runs on.
     assert_speeds(&mut rig, &[(0.2, 0.2)]).await;
     assert_eq!(rig.stop(Some("operator")).await, vec!["base".to_string()]);
@@ -2416,14 +2422,14 @@ async fn a_robot_stop_holds_the_base_until_more_than_half_a_second_passes_withou
     rig.step().await;
     assert_eq!(follow_state(&mut rig).await, "following");
     // A stop with no goal and no stream names nothing, and holds the base.
-    // The leader's setpoint 0.25 s into that hold, which the base drops,
+    // The writer's setpoint 0.25 s into that hold, which the base drops,
     // makes it last until more than 0.5 s pass after the setpoint.
     assert!(rig.stop(Some("operator")).await.is_empty());
     let second_stop = rig.now_ns;
     rig.step_to(second_stop + 5 * STEP_NS).await;
     let held_setpoint = rig.now_ns;
-    rig.lead([0.2, 0.0, 0.0], 0.0).await;
-    rig.until_the_leader_stream_refuses_a_goal().await;
+    rig.write([0.2, 0.0, 0.0], 0.0).await;
+    rig.until_the_writer_stream_refuses_a_goal().await;
     while rig.now_ns < held_setpoint + drive_link::WINDOW_NS {
         rig.step().await;
         assert_eq!(
@@ -2434,8 +2440,8 @@ async fn a_robot_stop_holds_the_base_until_more_than_half_a_second_passes_withou
     }
     rig.step().await;
     assert_eq!(follow_state(&mut rig).await, "following");
-    // The leader's next setpoint drives the base: it speeds up step by step.
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    // The writer's next setpoint drives the base: it speeds up step by step.
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
     assert_speeds(&mut rig, &[(0.05, SPEED_UP), (0.1, 2.0 * SPEED_UP)]).await;
     assert_eq!(follow_state(&mut rig).await, "following");
     rig.shutdown().await;
@@ -2633,7 +2639,7 @@ async fn a_goal_the_tree_cannot_place_is_refused_with_the_kind_of_the_lookup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delayed_setpoint_has_only_its_remaining_motion_time() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives_with_age([0.2, 0.0, 0.0], 0.0, drive_link::WINDOW_NS - STEP_NS)
+    rig.write_until_it_drives_with_age([0.2, 0.0, 0.0], 0.0, drive_link::WINDOW_NS - STEP_NS)
         .await;
     assert_speeds(&mut rig, &[(DT, SPEED_UP), (2.0 * DT, 0.0)]).await;
     assert_eq!(rig.stop(None).await, vec!["base".to_string()]);
@@ -2641,17 +2647,17 @@ async fn a_delayed_setpoint_has_only_its_remaining_motion_time() {
 }
 
 // drive_link counts stream ownership from the arrival of setpoints on the node's
-// clock. A simulation's clock reaches the node behind the leader's setpoints,
+// clock. A simulation's clock reaches the node behind the writer's setpoints,
 // so it can stand while they arrive and then leap: a leap of more than 0.5 s
 // past the last arrival ends the stream at the leap, and the robot stop's hold
-// with it, though the leader streamed on in its own time.
+// with it, though the writer streamed on in its own time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clock_that_leaps_past_half_a_second_after_a_setpoint_ends_the_stream_and_its_hold() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
     assert_eq!(rig.stop(Some("operator")).await, vec!["base".to_string()]);
     for _ in 0..3 {
-        rig.lead([0.2, 0.0, 0.0], 0.0).await;
+        rig.write([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
         assert_eq!(follow_state(&mut rig).await, "robot_stop");
     }
@@ -2735,9 +2741,9 @@ async fn a_halt_between_steps_cancels_the_goal_in_flight() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_halt_between_steps_expires_the_leaders_last_setpoint() {
+async fn a_halt_between_steps_expires_the_writers_last_setpoint() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
     assert_speeds(&mut rig, &[(0.2, 0.2)]).await;
     halt_before_next_step(&rig).await;
     rig.stop_answering_checks();
@@ -2753,25 +2759,25 @@ async fn a_halt_between_steps_expires_the_leaders_last_setpoint() {
     rig.shutdown().await;
 }
 
-// A leader that streams through a halt: the fleet hold brings the base to
-// rest and keeps it there while the leader streams on, and at the clear the
-// base follows the leader's next setpoint at once, with no pause, though the
-// leader's stream never stopped.
+// A writer that streams through a halt: the fleet hold brings the base to
+// rest and keeps it there while the writer streams on, and at the clear the
+// base follows the writer's next setpoint at once, with no pause, though the
+// writer's stream never stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_leader_that_streams_through_a_halt_drives_the_base_at_once_after_the_clear() {
+async fn a_writer_that_streams_through_a_halt_drives_the_base_at_once_after_the_clear() {
     let mut rig = Rig::start([0.0, 0.0]).await;
-    rig.lead_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
-    // The leader streams every step, and the base reaches 0.2 m/s in four.
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    // The writer streams every step, and the base reaches 0.2 m/s in four.
     for _ in 0..4 {
-        rig.lead([0.2, 0.0, 0.0], 0.0).await;
+        rig.write([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
     }
     rig.fleet.halt(HALTED_BY);
-    // The leader's stream refuses each probe until the node reads the halt.
+    // The writer's stream refuses each probe until the node reads the halt.
     rig.until_a_goal_is_refused(drive_base::FailureKind::Halted)
         .await;
     for (step, speed) in (1..).zip([0.2 - SLOW_DOWN, 0.0]) {
-        rig.lead([0.2, 0.0, 0.0], 0.0).await;
+        rig.write([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
         let setpoint = rig.wheel_setpoint_at(rig.now_ns).await;
         assert_close(
@@ -2781,31 +2787,31 @@ async fn a_leader_that_streams_through_a_halt_drives_the_base_at_once_after_the_
         );
     }
     for step in 1..=10 {
-        rig.lead([0.2, 0.0, 0.0], 0.0).await;
+        rig.write([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
         assert_eq!(follow_state(&mut rig).await, "fleet_hold", "step {step}");
     }
     rig.fleet.clear_halt();
     assert_eq!(rig.motion_epoch, Some(0));
     let cleared_ns = rig.now_ns;
-    // The leader's stream refuses each probe once the node reads the clear.
+    // The writer's stream refuses each probe once the node reads the clear.
     rig.until_a_goal_is_refused(drive_base::FailureKind::LeaderStreaming)
         .await;
     rig.step().await;
     assert_eq!(follow_state(&mut rig).await, "following");
     assert_ne!(rig.motion_epoch, Some(0));
     for _ in 0..4 {
-        rig.lead([0.2, 0.0, 0.0], 0.0).await;
+        rig.write([0.2, 0.0, 0.0], 0.0).await;
         rig.step().await;
     }
     assert_eq!(follow_state(&mut rig).await, "following");
     // The base rested from the halt's second step to the clear, with no
-    // setpoint, and speeds up from rest within the leader's stream.
+    // setpoint, and speeds up from rest within the writer's stream.
     let resumed = rig.next_wheel_setpoint().await;
     let resumed_ns = ns(resumed.timestamp);
     assert!(
         resumed_ns > cleared_ns && resumed_ns <= rig.now_ns,
-        "the base drives again after the clear, at {resumed_ns} ns, while the leader streams \
+        "the base drives again after the clear, at {resumed_ns} ns, while the writer streams \
          on from {cleared_ns} ns to {} ns",
         rig.now_ns
     );

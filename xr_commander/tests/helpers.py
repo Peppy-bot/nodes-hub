@@ -26,13 +26,15 @@ from fastapi.staticfiles import StaticFiles
 from peppygen.clock import PeppyClock
 from peppygen.consumed_services.fleet import check_move, release, take
 from peppygen.consumed_services.robot_stop import stop
+from peppygen.consumed_topics.base import drive_states
 from peppygen.consumed_topics.color_cameras import video_stream as color_video_stream
-from peppygen.paired_topics.base import drive_states
 from peppygen.fixtures import harness
 from peppygen.parameters import Parameters
+from peppygen.write_access import base as base_write_access
 
 from xr_commander import config
-from xr_commander.bus import MACHINE_CLOCK, Answered, Outcome
+from xr_commander.base import BaseAccess
+from xr_commander.bus import MACHINE_CLOCK, Answered, Failed, Outcome
 from xr_commander.clutch import HandClutch
 from xr_commander.devices import HandSample, XrFrame
 from xr_commander.drive import (
@@ -42,6 +44,7 @@ from xr_commander.drive import (
     LeaseCalls,
     RobotStops,
     Stops,
+    WriteAccess,
 )
 from xr_commander.fleet import (
     LEASE_NAME,
@@ -259,6 +262,29 @@ class NoWireSlot:
 
     async def declare_publisher(self, _runner):
         return self.publisher
+
+
+class NoWireBases:
+    """The contract slot of the bases in a test with no wire: the linked bases
+    in delivered order, each with its robot, which `set_pairs` changes, and a
+    message of the fields it is built from."""
+
+    def __init__(self, *bases: tuple[str, Peer]) -> None:
+        self.set_pairs(*bases)
+
+    def set_pairs(self, *bases: tuple[str, Peer]) -> None:
+        """The slot holds `bases` from its next read on, in delivered
+        order."""
+        self._members = tuple(
+            SimpleNamespace(copy=SimpleNamespace(name=robot), producer=base)
+            for robot, base in bases
+        )
+
+    def bound_members(self, _runner):
+        return list(self._members)
+
+    def build_message(self, *fields):
+        return fields
 
 
 def source(
@@ -548,7 +574,6 @@ class FakeToken:
 
 def robots_of(h):
     """The paired robots over the harness's real runner and slot modules."""
-    from peppygen.paired_topics.base import drive_setpoints as base
     from peppygen.paired_topics.left_arm import pose_setpoints as left_arm
     from peppygen.paired_topics.left_gripper import gripper_setpoints as left_gripper
     from peppygen.paired_topics.right_arm import pose_setpoints as right_arm
@@ -558,7 +583,7 @@ def robots_of(h):
         h.node_runner,
         arms={"left": left_arm, "right": right_arm},
         grippers={"left": left_gripper, "right": right_gripper},
-        base=base,
+        base=drive_states,
     )
 
 
@@ -760,6 +785,47 @@ class FakeStops:
         return self.refusal
 
 
+class FakeGrant:
+    """The write access of `base` as a test's daemon grants it."""
+
+    def __init__(self, base: Peer) -> None:
+        self.base = base
+        self.over = asyncio.Event()
+
+
+# Another node that drives a base, and its refusal of the headset.
+OTHER_DRIVER = "navigator_inst"
+BASE_DRIVEN = f"{OTHER_DRIVER} drives the base"
+
+
+class FakeAccess:
+    """The write access of the bases, each call in `log`: granted, or refused
+    with `refusal` while a test sets one. `grants` keeps each grant."""
+
+    def __init__(self, log: list) -> None:
+        self._log = log
+        self.refusal: str | None = None
+        self.grants: list[FakeGrant] = []
+
+    async def acquire(self, base):
+        self._log.append(("acquire", base.name))
+        await asyncio.sleep(0)
+        if self.refusal is not None:
+            return Failed(self.refusal)
+        grant = FakeGrant(base)
+        self.grants.append(grant)
+        return Answered(grant)
+
+    async def give_back(self, grant):
+        self._log.append(("give_back", grant.base.name))
+        await asyncio.sleep(0)
+        grant.over.set()
+        return AGREED
+
+    async def ended(self, grant):
+        await grant.over.wait()
+
+
 class StopsOnCue(OnCue):
     """A backbone that answers each stop once the test answers it, each stop
     kept in call order with its robot."""
@@ -822,18 +888,21 @@ def unlisted_driver(
     clock: PeppyClock = MACHINE_CLOCK,
     log: list | None = None,
     calls: LeaseCalls | None = None,
+    access: WriteAccess | None = None,
     stops: Stops | None = None,
     goals: Goals | None = None,
     timing: Timing = Timing(),
     on_change: Callable[[], None] = _no_refresh,
 ) -> Driver:
     """A driver whose goals have not started: its daemon agrees to every
-    call, its backbones stop on demand and its posture goals are accepted,
-    each a fake that records its calls in `log`, unless given."""
+    call, each base gives its write access, its backbones stop on demand and
+    its posture goals are accepted, each a fake that records its calls in
+    `log`, unless given."""
     log = log if log is not None else []
     return Driver(
         HEADSET,
         calls if calls is not None else FakeCalls(log),
+        access if access is not None else FakeAccess(log),
         stops if stops is not None else FakeStops(log),
         goals if goals is not None else FakeGoals(log),
         timing=timing,
@@ -899,8 +968,9 @@ def driver_on_the_wire(
     h, stops: Stops, clock: PeppyClock, goals: Goals | None = None
 ) -> Driver:
     """A driver whose daemon is the harness's mock of the target `fleet`,
-    whose backbones stop through `stops`, and whose posture goals are
-    `goals`, `FakeGoals` unless given. The caller lists it (`listed`)."""
+    which takes the write access of the harness's mocked bases, whose
+    backbones stop through `stops`, and whose posture goals are `goals`,
+    `FakeGoals` unless given. The caller lists it (`listed`)."""
     return Driver(
         HEADSET,
         FleetCalls(
@@ -910,6 +980,7 @@ def driver_on_the_wire(
             check_move_module=check_move,
             timing=WIRE_TIMING,
         ),
+        BaseAccess(h.node_runner, base_write_access, WIRE_TIMING),
         stops,
         goals if goals is not None else FakeGoals([]),
         timing=WIRE_TIMING,
@@ -1039,13 +1110,13 @@ def states(follow_state="following", limits=DIFFERENTIAL):
 
 
 def setpoint_sent(send) -> tuple[Peer, tuple[float, float, float]] | None:
-    """A base tick's send as its pair and its setpoint's x, y and turn, None
-    for silence. Only movement carries the report's timestamp."""
+    """A base tick's send as the base of its grant and its setpoint's x, y and
+    turn, None for silence. Only movement carries the report's timestamp."""
     if send is None:
         return None
-    pair, (frame, timestamp, linear, angular, motion_epoch) = send
+    grant, (frame, timestamp, linear, angular, motion_epoch) = send
     assert motion_epoch == 1
     velocity = (linear[0], linear[1], angular[2])
     assert frame is None
     assert timestamp == (REPORTED_AT_S if any(velocity) else None)
-    return pair, velocity
+    return grant.base, velocity

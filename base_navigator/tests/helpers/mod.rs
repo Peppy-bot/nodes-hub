@@ -1,9 +1,9 @@
 //! The rig the navigator's harness tests drive, through the node's wire
-//! alone: drive_link's pair, base_navigation's actions and clear_grid, and the
+//! alone: drive_link, base_navigation's actions and clear_grid, and the
 //! simulated clock the test ticks. The node boots in-process, its plans
 //! starting at once or each held until the test lets it start
 //! (`base_navigator::setup_with`). The base is played by a mock of
-//! drive_link's follower that executes the node's setpoints through
+//! drive_link's implementer that executes the node's setpoints through
 //! base_state's limiter ([`mock_base`]) and reports each step's drive_states
 //! with the transform odom to base_footprint of the same stamp, as botshare's
 //! backbone does; the robot's initializer by a publisher of each sensor's
@@ -75,6 +75,9 @@ use peppygen::consumed_services::base_state::describe_base::{
     ResponseDataLinearLimits,
 };
 use peppygen::consumed_services::geometry::get_depth_to_color_extrinsics::ResponseDataDepthToColor;
+use peppygen::consumed_topics::base::drive_states::{
+    MessageAngularLimits, MessageLinearLimits, MessagePose, MessageTwist,
+};
 use peppygen::consumed_topics::cameras::depth_stream::{self, MessageHeader};
 use peppygen::consumed_topics::lidars::scan_stream;
 use peppygen::exposed_actions::base_navigation::compute_path::GoalStart;
@@ -85,10 +88,8 @@ use peppygen::fixtures::exposed_actions::base_navigation::{
 };
 use peppygen::fixtures::exposed_services::base_navigation::{clear_grid, get_grid};
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
-use peppygen::mock::deps::{base_state, cameras, geometry, lidars, sensor_mounts, transforms};
-use peppygen::mock::pairings::base;
-use peppygen::paired_topics::base::drive_states::{
-    MessageAngularLimits, MessageLinearLimits, MessagePose, MessageTwist,
+use peppygen::mock::deps::{
+    base, base_state, cameras, geometry, lidars, sensor_mounts, transforms,
 };
 use peppylib::testing::{HarnessClock, MockClock};
 use tokio::sync::Mutex;
@@ -1131,7 +1132,7 @@ impl World {
                 next = self.wire.base.drive_setpoints.next() => next,
                 () = std::future::ready(()) => return,
             };
-            let setpoint = next
+            let (_turn, setpoint) = next
                 .expect("drive_setpoints receive")
                 .expect("drive_setpoints open");
             self.take(setpoint);
@@ -1146,7 +1147,7 @@ impl World {
             return stamp;
         }
         loop {
-            let next = within(
+            let (_turn, next) = within(
                 format!("a setpoint stamped at or after {at_ns} ns"),
                 self.wire.base.drive_setpoints.next(),
             )
@@ -1688,7 +1689,7 @@ impl Rig {
             gate,
             lockstep,
         } = boot(params, mounts, lidars, &links, plans).await;
-        let Mocks { deps, pairings, .. } = mocks;
+        let Mocks { deps, .. } = mocks;
         let fleet = control_core::test_support::fleet::ScriptedFleet::open("botshare");
         control_core::serve_fleet_changes!(deps.fleet.changes, &fleet);
         let awaited = Awaited::default();
@@ -1733,7 +1734,7 @@ impl Rig {
             streamed: BTreeMap::new(),
             reported: BTreeMap::new(),
             wire: Wire {
-                base: pairings.base,
+                base: deps.base,
                 backbone,
                 cameras: deps.cameras,
                 lidars: deps.lidars,
@@ -1750,6 +1751,7 @@ impl Rig {
         // The node's clock reads a time before the base's first state arrives.
         world.tick_and_see(&harness.clock).await;
         world.lock.until_fleet(false).await;
+        world.lock.until_write_access(true).await;
         Self {
             harness,
             world,
@@ -1937,6 +1939,12 @@ impl Rig {
 
     pub async fn step(&mut self) -> StepSeen {
         self.world.step(&self.harness.clock).await
+    }
+
+    /// Free the base as `peppy node free` does, and wait until the node knows.
+    pub async fn free_the_base(&mut self) {
+        self.world.wire.base.device.free().await;
+        self.world.lock.until_write_access(false).await;
     }
 
     /// `count` steps.

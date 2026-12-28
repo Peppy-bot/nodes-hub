@@ -21,6 +21,19 @@ def peer(instance_id, copy=None):
     )
 
 
+def linked(instance_id, copy=None):
+    """A bound producer as a contract slot gives it."""
+    return SimpleNamespace(
+        copy=None if copy is None else SimpleNamespace(name=copy),
+        producer=SimpleNamespace(instance_id=instance_id),
+    )
+
+
+def bases(*members):
+    """A module of the contract slot of the bases, with `members` linked."""
+    return SimpleNamespace(bound_members=lambda _runner: list(members))
+
+
 def slot(*peers):
     """A paired topic module standing in for one slot, answering the pairs
     it was given."""
@@ -34,7 +47,7 @@ def live_slot(peers):
 
 def one_slot(*peers):
     """The robots of one right-arm slot holding `peers`."""
-    return PairedRobots(None, arms={"right": slot(*peers)}, grippers={}, base=slot())
+    return PairedRobots(None, arms={"right": slot(*peers)}, grippers={}, base=bases())
 
 
 def test_a_pair_is_named_by_its_copy_else_its_instance():
@@ -64,7 +77,7 @@ def test_the_robots_are_listed_once_in_name_order_and_the_first_that_paired_is_d
         None,
         arms={"left": live_slot(left), "right": live_slot(right)},
         grippers={},
-        base=slot(),
+        base=bases(),
     )
     assert robots.names() == ["charlie"]
     # An OpenArm joins on both sides: the list is in name order, and
@@ -88,7 +101,7 @@ def test_the_first_robot_is_driven_until_one_is_chosen_and_while_it_stands():
         peer("bravo_backbone_inst", "bravo"),
     ]
     robots = PairedRobots(
-        None, arms={"right": live_slot(paired)}, grippers={}, base=slot()
+        None, arms={"right": live_slot(paired)}, grippers={}, base=bases()
     )
     assert robots.chosen() == "alpha"
     assert robots.choose("bravo")
@@ -103,7 +116,7 @@ def test_the_first_robot_is_driven_until_one_is_chosen_and_while_it_stands():
 def test_a_choice_of_a_robot_not_paired_is_refused_and_changes_nothing():
     paired = [peer("alpha_backbone_inst", "alpha")]
     robots = PairedRobots(
-        None, arms={"right": live_slot(paired)}, grippers={}, base=slot()
+        None, arms={"right": live_slot(paired)}, grippers={}, base=bases()
     )
     assert not robots.choose("delta")
     assert not robots.choose("")
@@ -119,7 +132,7 @@ def test_the_chosen_robots_pair_is_found_per_slot_and_absent_where_it_has_none()
         peer("charlie_backbone_inst", "charlie"), peer("alpha_backbone_inst", "alpha")
     )
     robots = PairedRobots(
-        None, arms={"left": left, "right": right}, grippers={}, base=slot()
+        None, arms={"left": left, "right": right}, grippers={}, base=bases()
     )
     assert (
         robots.peer_of(right, robots.chosen()).producer.instance_id
@@ -167,7 +180,7 @@ def test_a_robot_has_its_own_producers_only():
     # The robot outside any copy pairs first, so the hands drive it.
     paired = [peer("backbone_inst")]
     robots = PairedRobots(
-        None, arms={"right": live_slot(paired)}, grippers={}, base=slot()
+        None, arms={"right": live_slot(paired)}, grippers={}, base=bases()
     )
     assert robots.chosen() == "backbone_inst"
     paired.append(peer("alpha_backbone_inst", "alpha"))
@@ -199,7 +212,7 @@ def test_a_robot_drives_the_hands_whose_arm_slot_it_pairs():
         None,
         arms={"left": left, "right": right},
         grippers={"left": gripper},
-        base=slot(),
+        base=bases(),
     )
     assert robots.arm_sides("alpha") == {"left", "right"}
     assert robots.arm_sides("bravo") == {"right"}
@@ -243,7 +256,7 @@ def test_a_robot_that_left_is_still_no_shared_producer():
     # are down; it serves no other robot's posture buttons.
     paired = [peer("backbone_inst")]
     robots = PairedRobots(
-        None, arms={"right": live_slot(paired)}, grippers={}, base=slot()
+        None, arms={"right": live_slot(paired)}, grippers={}, base=bases()
     )
     assert robots.names() == ["backbone_inst"]
     paired.append(peer("alpha_backbone_inst", "alpha"))
@@ -257,9 +270,11 @@ def test_a_robot_that_left_is_still_no_shared_producer():
     assert robots.producer_for(postures) is None
 
 
-def test_a_robot_that_pairs_a_base_alone_is_listed_and_driven():
-    base = slot(peer("delta_backbone_inst", "delta"))
-    robots = PairedRobots(None, arms={"right": slot()}, grippers={}, base=base)
+def test_a_robot_that_links_a_base_alone_is_listed_and_driven():
+    base = linked("delta_backbone_inst", "delta")
+    robots = PairedRobots(None, arms={"right": slot()}, grippers={}, base=bases(base))
+    assert robots.bases().pin_of("delta") is base.producer
+    assert robots.bases().pin_of("alpha") is None
     assert robots.names() == ["delta"]
     assert robots.chosen() == "delta"
     assert robots.arm_sides("delta") == frozenset()

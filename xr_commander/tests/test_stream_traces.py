@@ -1,11 +1,13 @@
 """The base and pose streams' traces: hypothesis draws orders of the
 headset's events, the fleet's and each follower's, runs the streams' real
 ticks and the real driver on them with no wire, and checks at each tick that
-the sends keep the leader rule.
+the sends keep the rule of the base's writer.
 
 Every call the driver makes waits until a rule answers it. Behind each base
-pair runs drive_link's follower (`follower_model`), and each message on its
-way arrives after a drawn delay of at most 0.5 s, in order, or not at all.
+runs drive_link's follower (`follower_model`), one node at a time has its
+write access, and each message on its way arrives after a drawn delay of at
+most 0.5 s, in order, or not at all; a setpoint whose turn ended on its way
+never arrives.
 The daemon keeps its book by `daemon_book`, each change listed while the goals
 run, and each stream's sends keep the rule of `stream_model`. The host's clock
 is a `ManualClock`, the instance's clock a count of ns that the rules move,
@@ -24,6 +26,7 @@ import math
 from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from functools import partial
 from types import MappingProxyType, SimpleNamespace
 from typing import TypeVar
 
@@ -62,11 +65,15 @@ from tests.helpers import (
     HOLONOMIC,
     HOME_REACHED,
     MOST_PAIRS,
+    OTHER_DRIVER,
     POSE,
     REFUSED_GOAL,
     SETTINGS,
     START_NS,
     TICK_S,
+    BASE_DRIVEN,
+    FakeGrant,
+    NoWireBases,
     NoWireSlot,
     OnCue,
     Peer,
@@ -111,6 +118,8 @@ from xr_commander.grip_world import (
     Effect,
     Engaged,
     Idle,
+    Join,
+    JoinStage,
     Lingering,
     Phase,
     Pin,
@@ -121,6 +130,8 @@ from xr_commander.grip_world import (
     Reading,
     Requesting,
     Slot,
+    Take,
+    TakeStage,
     World,
     driven_pins,
     pin_on,
@@ -137,9 +148,11 @@ TRACES = settings(
     derandomize=True,
     database=None,
 )
+# The base's traces take more draws to reach each end of a write access.
+BASE_TRACES = settings(TRACES, max_examples=500)
 
-# The robots of the traces, each with a pair on the slot at the start, and
-# the limits of each one's base: alpha's differential, bravo's sideways too.
+# The robots of the traces, each with one member on the slot at the start (a
+# pair of an arm, or a linked base), and the limits of each one's base: alpha's differential, bravo's sideways too.
 ROBOTS = ("alpha", "bravo")
 LIMITS = MappingProxyType({"alpha": DIFFERENTIAL, "bravo": HOLONOMIC})
 NS_PER_S = 1_000_000_000
@@ -176,6 +189,14 @@ STICKS = st.sampled_from((0.0, 0.03, -0.03, 0.525, -0.525, 1.0, -1.0, math.nan))
 STALE_BY_S = 0.1
 # drive_link's follow_state of a base that follows.
 FOLLOWING = "following"
+# The steps of 0.1 s with no delay after which the base reports and waits for
+# the first, the second and the last call of its acquisition, and after which it
+# is driven: each call answered, and more than drive_link's half second past the
+# stop.
+WAITING_STEPS = (1, 2, 3)
+DRIVEN_STEPS = 10
+# A stick deflection that drives, forward or back.
+DRIVING = st.sampled_from((0.525, -1.0))
 
 # The posture the traces press, and a goal the backbone accepts.
 POSTURE_LABEL = "home"
@@ -197,6 +218,8 @@ class CallKind(StrEnum):
     RELEASE = "release"
     CHECK_MOVE = "check_move"
     CHECK_INSTANCE = "check_move_instance"
+    ACQUIRE = "acquire"
+    GIVE_BACK = "give_back"
     STOP = "stop"
     FIRE = "fire_goal"
     RESULT = "goal_result"
@@ -214,7 +237,8 @@ class Answer(StrEnum):
 
 
 # The answers each call may get: a stop names its own cause when it gets no
-# answer, and a goal's result comes or does not.
+# answer, the return of a write access is refused by nobody, and a goal's
+# result comes or does not.
 CALL_ANSWERS = (Answer.ANSWERED, Answer.FAILED, Answer.UNANSWERED, Answer.RAISED)
 ANSWERS: Mapping[CallKind, tuple[Answer, ...]] = MappingProxyType(
     {
@@ -222,6 +246,8 @@ ANSWERS: Mapping[CallKind, tuple[Answer, ...]] = MappingProxyType(
         CallKind.RELEASE: CALL_ANSWERS,
         CallKind.CHECK_MOVE: CALL_ANSWERS,
         CallKind.CHECK_INSTANCE: CALL_ANSWERS,
+        CallKind.ACQUIRE: CALL_ANSWERS,
+        CallKind.GIVE_BACK: (Answer.ANSWERED, Answer.UNANSWERED, Answer.RAISED),
         CallKind.STOP: (Answer.ANSWERED, Answer.FAILED, Answer.RAISED),
         CallKind.FIRE: CALL_ANSWERS,
         CallKind.RESULT: (Answer.FINISHED, Answer.LOST),
@@ -231,11 +257,11 @@ ANSWERS: Mapping[CallKind, tuple[Answer, ...]] = MappingProxyType(
 
 @dataclass(frozen=True)
 class CallOf:
-    """What a waiting lease or goal call names: its kind, and its robot,
-    instance or posture."""
+    """What a waiting call names: its kind, and its robot, instance, posture,
+    base or grant."""
 
     kind: CallKind
-    names: str
+    names: Hashable
 
 
 class CallsOnCue(OnCue):
@@ -254,6 +280,29 @@ class CallsOnCue(OnCue):
         if robot is not None:
             return await self.wait_for_answer(CallOf(CallKind.CHECK_MOVE, robot))
         return await self.wait_for_answer(CallOf(CallKind.CHECK_INSTANCE, instance))
+
+
+class AccessOnCue(OnCue):
+    """The write access of the bases (`drive.WriteAccess`): each acquire and
+    each return waits until a rule answers it, and a grant ends once a rule
+    sets it over."""
+
+    async def acquire(self, base: Hashable) -> Outcome:
+        return await self.wait_for_answer(CallOf(CallKind.ACQUIRE, base))
+
+    async def give_back(self, grant: FakeGrant) -> Outcome:
+        return await self.wait_for_answer(CallOf(CallKind.GIVE_BACK, grant))
+
+    async def ended(self, grant: FakeGrant) -> None:
+        await grant.over.wait()
+
+    def given_back(self) -> tuple[FakeGrant, ...]:
+        """Each grant whose return the driver asked for."""
+        return tuple(
+            call.names
+            for call, _answer in self.calls
+            if call.kind is CallKind.GIVE_BACK
+        )
 
 
 class GoalsOnCue(OnCue):
@@ -279,7 +328,17 @@ class WaitingCall:
     fake: OnCue
     index: int
     kind: CallKind
-    names: str
+    names: Hashable
+
+
+class NoDelay:
+    """The draws of a rule whose messages arrive at once."""
+
+    def draw(self, _strategy: st.SearchStrategy, label: str) -> int:
+        return 0
+
+
+AT_ONCE = NoDelay()
 
 
 class HandGrip(StrEnum):
@@ -341,16 +400,18 @@ class BaseEngagement:
 class DeadmanModel:
     """The base's deadman as a trace's own events and the world's let-go
     notes give it. It holds from the base's engagement on a squeeze of the
-    chosen robot, at the answer of its acquisition's stop or a rejoin at its
-    own tick, until a tick with no held hand, a change of the chosen robot,
-    the pin leaving, a let-go of the robot, a halt's start or the goals' end.
+    chosen robot, at the answer of its acquisition's last call or a rejoin at
+    its own tick, until a tick with no held hand, a change of the chosen
+    robot, the pin leaving, an end of its write access from outside, a let-go
+    of the robot, a halt's start or the goals' end.
     A let-go is the robot row's note `let go of <robot>: <why>`, which the
     world sets in the step that lets go of a robot it held: the deadman reads
     that output of the world, and the world's row tests hold the lease rules
     that decide when it comes. A hand whose squeeze an
     interruption covered counts again only after a fresh RELEASED: the
     interruptions of a tick and of a let-go (`hand_covers`), a refusal of the
-    base's request, a halt's start and the goals' end."""
+    base's request, an end of its write access, a halt's start and the goals'
+    end."""
 
     hands: ByHand[HandClaim] = ByHand(HandClaim(), HandClaim())
     choice: Choice = Choice()
@@ -411,9 +472,9 @@ class DeadmanModel:
         holds = self._held(readings) and self.choice.seen == phase.robot
         return self._engaging(phase, holds)
 
-    def engages_by_stop(self, phase: Engaged) -> DeadmanModel:
+    def engages_by_answer(self, phase: Engaged) -> DeadmanModel:
         """The deadman once the base engaged at the answer of its
-        acquisition's stop: it holds from its next tick while a hand still
+        acquisition's last call: it holds from its next tick while a hand still
         claims a squeeze, on the chosen robot."""
         claimed = any(self.hands.of(hand).claims for hand in Hand)
         holds = claimed and self.choice.seen == phase.robot
@@ -446,17 +507,24 @@ class DeadmanModel:
         model = replace(self, engaged=None) if ended else self
         return model._covered(let_go_covers(robot, self.choice))
 
+    def loses_access_of(self, base: Hashable) -> DeadmanModel:
+        """The deadman once the write access of `base` ended from outside: an
+        engagement on it lets go."""
+        engaged = self.engaged
+        on_it = engaged is not None and engaged.pin == base
+        return self.lets_go() if on_it else self
+
     def lets_go(self) -> DeadmanModel:
-        """The deadman at a halt's start or the goals' end: it lets go, and
-        both hands are interrupted."""
+        """The deadman at a halt's start, the goals' end or the end of its
+        write access: it lets go, and both hands are interrupted."""
         return replace(self._covered(Hand), engaged=None)
 
 
 @dataclass(frozen=True)
-class BasePair:
-    """A pair of the base slot: its robot, its peer, drive_link's follower
-    behind it, and the order of its drive_states and of its setpoints on
-    their way."""
+class LinkedBase:
+    """A base of the slot: its robot, its peer, drive_link's follower behind
+    it, and the order of its drive_states and of its setpoints on their
+    way."""
 
     robot: str
     peer: Peer
@@ -467,7 +535,7 @@ class BasePair:
 
 @dataclass(frozen=True)
 class StatesSent:
-    """A drive_states a follower published, and its place among its pair's
+    """A drive_states a follower published, and its place among its base's
     publications."""
 
     published: Published[SimpleNamespace]
@@ -488,7 +556,7 @@ class OnTheWay:
 @dataclass(frozen=True)
 class Arrival:
     """A drive_states as the headset's drain took it: when, on the
-    instance's monotonic reading (s), its place among its pair's
+    instance's monotonic reading (s), its place among its base's
     publications, its follow_state and its limits."""
 
     arrived_s: float
@@ -500,7 +568,7 @@ class Arrival:
 @dataclass(frozen=True)
 class StopNoted:
     """A stop the driver sent: its robot, when it went out on the instance's
-    monotonic reading (s), how many drive_states each pair had published by
+    monotonic reading (s), how many drive_states each base had published by
     then, and when it was answered or refused, None while in flight."""
 
     robot: str
@@ -512,13 +580,14 @@ class StopNoted:
 @dataclass(frozen=True)
 class TickRecord:
     """One base tick: the host's clock, what the frame's sticks command under
-    the report of the pin it drives, the base phase after it, and its
-    send."""
+    the report of the pin it drives, the base phase after it, its send, and
+    the grant the send goes out under."""
 
     host_s: float
     frame_twist: Twist | None
     phase_after: Phase
     send: tuple[Peer, Twist] | None
+    grant: FakeGrant | None
 
 
 def stick_of(frame: XrFrame | None, hand: Hand) -> Thumbstick:
@@ -573,6 +642,7 @@ class DriverTraces(RuleBasedStateMachine):
         self.loop.set_task_factory(self.kept_task)
         self.clock = ManualClock()
         self.calls = CallsOnCue()
+        self.access = AccessOnCue()
         self.stops = StopsOnCue()
         self.goals = GoalsOnCue()
         self.daemon = Daemon.start()
@@ -581,9 +651,13 @@ class DriverTraces(RuleBasedStateMachine):
         self.goals_run = True
         self.listed_view: FleetView | None = self.daemon.view(ROBOTS)
         self.session = ScriptedHeadset(self.clock)
-        self.slot = NoWireSlot()
+        self.slot = self.new_slot()
         self.pairs: tuple[tuple[str, Peer], ...] = ()
         self.peers_made = 0
+
+    def new_slot(self) -> NoWireSlot | NoWireBases:
+        """The slot of the machine's stream, empty."""
+        raise NotImplementedError
 
     def kept_task(self, loop, coro, **kwargs) -> asyncio.Task:
         """The loop's task factory: each task is kept until it ends."""
@@ -610,6 +684,7 @@ class DriverTraces(RuleBasedStateMachine):
         driver = NotingDriver(
             HEADSET,
             self.calls,
+            self.access,
             stops,
             self.goals,
             timing=Timing(),
@@ -706,7 +781,7 @@ class DriverTraces(RuleBasedStateMachine):
             WaitingCall(
                 fake, index, fake.calls[index][0].kind, fake.calls[index][0].names
             )
-            for fake in (self.calls, self.goals)
+            for fake in (self.calls, self.access, self.goals)
             for index in fake.unanswered()
         ]
         return stops + calls
@@ -815,9 +890,9 @@ class DriverTraces(RuleBasedStateMachine):
 
 class BaseTraces(DriverTraces):
     """`base_tick` and the real driver on the base slot, against drive_link's
-    follower behind each pair. Every tick keeps the deadman, follows now,
-    the headset's own stops, the liveness, the burst, the lease, the value
-    and the pins; the step rate rests on a tick that holds no await. The
+    follower behind each base. Every tick keeps the deadman, follows now, the
+    headset's own stops, the liveness, the burst, the write access, the lease,
+    the value and the pins; the step rate rests on a tick that holds no await. The
     burst's zeros alone while the base does not follow come from follows
     now, and the burst's length from the stream's rule."""
 
@@ -845,10 +920,15 @@ class BaseTraces(DriverTraces):
             "the step rate: the base tick awaits"
         )
         self.stream_model = StreamModel[Twist](Slot.BASE, BURST_S)
-        self.base_pairs: dict[Peer, BasePair] = {}
-        # The pairs whose follower's clock gave no reading yet.
+        self.bases: dict[Peer, LinkedBase] = {}
+        # The robot of each base the slot ever held.
+        self.base_robots: dict[Peer, str] = {}
+        # Who has the write access of each base: a grant of the headset, or
+        # another node by its name; a free base has no entry.
+        self.writers: dict[Peer, FakeGrant | str] = {}
+        # The bases whose follower's clock gave no reading yet.
         self.unread_clocks: frozenset[Peer] = frozenset()
-        # How many drive_states each pair published, and its newest one that
+        # How many drive_states each base published, and its newest one that
         # arrived.
         self.published: dict[Peer, int] = {}
         self.newest_arrival: dict[Peer, Arrival] = {}
@@ -858,6 +938,10 @@ class BaseTraces(DriverTraces):
         # order they ended, and of each stop a follower took.
         self.stops_ended: list[int] = []
         self.taken: frozenset[int] = frozenset()
+        # The call the rule at hand answered, and its answer; and how many of
+        # the lease calls the machine noted.
+        self.answered: tuple[WaitingCall, Answer] | None = None
+        self.lease_calls_noted = 0
         self.hand_grips = {hand: HandGrip.UNTRACKED for hand in Hand}
         self.deflections = (0.0, 0.0, 0.0)
         self.deadman = DeadmanModel()
@@ -868,11 +952,14 @@ class BaseTraces(DriverTraces):
         for robot in ROBOTS:
             self.join(robot, ahead=False, data=None)
 
-    # The pairs and their followers.
+    # The bases and their followers.
+
+    def new_slot(self) -> NoWireBases:
+        return NoWireBases()
 
     def paired(self, robot: str, peer: Peer, data: st.DataObject | None) -> None:
-        """A follower behind the new pair, its wheels reporting. A pair of
-        the trace's start reports every 0.1 s and its clock reads now; a pair
+        """A follower behind the new base, its wheels reporting. A base of
+        the trace's start reports every 0.1 s and its clock reads now; a base
         that joins later draws its report period and whether its clock reads
         now or at the `clock_reads` rule."""
         period = REPORT_PERIOD_NS
@@ -886,50 +973,140 @@ class BaseTraces(DriverTraces):
         else:
             self.unread_clocks = self.unread_clocks | {peer}
         follower.silence_ends()
-        self.base_pairs[peer] = BasePair(
+        self.bases[peer] = LinkedBase(
             robot, peer, follower, InOrderDelivery(), InOrderDelivery()
         )
+        self.base_robots[peer] = robot
         self.published[peer] = 0
 
     def unpaired(self, peer: Peer) -> None:
-        """The pair is gone, and every message on its way from or to it."""
-        del self.base_pairs[peer]
+        """The base is gone, and every message on its way from or to it. A
+        write access of it that the headset has stays until its return."""
+        del self.bases[peer]
+        if self.writers.get(peer) == OTHER_DRIVER:
+            del self.writers[peer]
         del self.published[peer]
         self.unread_clocks = self.unread_clocks - {peer}
         self.newest_arrival.pop(peer, None)
         self.on_the_way = tuple(m for m in self.on_the_way if m.peer != peer)
 
     def followers_of(self, robot: str) -> tuple[FollowerModel[SimpleNamespace], ...]:
-        """The followers of `robot`'s pairs, in delivered order."""
-        return tuple(self.base_pairs[peer].follower for peer in self.pairs_of(robot))
+        """The followers of `robot`'s bases, in delivered order."""
+        return tuple(self.bases[peer].follower for peer in self.pairs_of(robot))
 
     def untaken_stops(self) -> list[int]:
-        """Each stop sent that no follower took, of a robot with a pair."""
+        """Each stop sent that no follower took, of a robot with a base."""
         return [
             index
             for index, note in enumerate(self.stop_notes)
             if index not in self.taken and self.pairs_of(note.robot)
         ]
 
+    # The write access of the bases.
+
+    def has_access_of(self, base: Hashable) -> bool:
+        """Whether the headset has the write access of `base` and has not
+        asked for its return."""
+        grant = self.writers.get(base)
+        held = isinstance(grant, FakeGrant)
+        return held and grant not in self.access.given_back()
+
+    def turn_ends(self, grant: FakeGrant) -> None:
+        """The write access of `grant` ends: its base's follower ends the
+        stream with it, and no setpoint of it arrives any more."""
+        grant.over.set()
+        base = grant.base
+        if self.writers.get(base) is not grant:
+            return
+        del self.writers[base]
+        self.on_the_way = tuple(
+            message
+            for message in self.on_the_way
+            if message.peer != base or not isinstance(message.message, Twist)
+        )
+        if base in self.bases:
+            self.bases[base].follower.turn_ends()
+
+    def give(self, call: WaitingCall, answer: Answer) -> None:
+        """An acquire that its base's daemon serves grants a free base alone,
+        and a return goes on whatever its answer."""
+        self.answered = (call, answer)
+        match call.kind, answer:
+            case CallKind.ACQUIRE, Answer.ANSWERED if call.names in self.writers:
+                call.fake.answer(call.index, Failed(BASE_DRIVEN))
+            case CallKind.ACQUIRE, Answer.ANSWERED:
+                grant = FakeGrant(call.names)
+                self.writers[call.names] = grant
+                call.fake.answer(call.index, Answered(grant))
+            case CallKind.GIVE_BACK, Answer.ANSWERED:
+                self.turn_ends(call.names)
+                call.fake.answer(call.index, Answered(None))
+            case CallKind.GIVE_BACK, _:
+                self.turn_ends(call.names)
+                super().give(call, answer)
+            case _:
+                super().give(call, answer)
+
+    def free_bases(self) -> list[Peer]:
+        """Each base of the slot whose write access no node has."""
+        return [peer for _robot, peer in self.pairs if peer not in self.writers]
+
+    def bases_driven_by_another(self) -> list[Peer]:
+        """Each base of the slot whose write access another node has."""
+        return [base for base, by in self.writers.items() if by == OTHER_DRIVER]
+
+    def grants(self) -> list[FakeGrant]:
+        """Each write access the headset has, one on its way back included."""
+        return [by for by in self.writers.values() if isinstance(by, FakeGrant)]
+
+    @precondition(lambda self: self.free_bases())
+    @rule(data=st.data())
+    def another_node_drives(self, data: st.DataObject) -> None:
+        """Another node takes the write access of a free base and sends it a
+        setpoint."""
+        base = data.draw(st.sampled_from(self.free_bases()), label="base")
+        self.writers[base] = OTHER_DRIVER
+        self.bases[base].follower.setpoint()
+
+    @precondition(lambda self: self.bases_driven_by_another())
+    @rule(data=st.data())
+    def another_node_lets_go(self, data: st.DataObject) -> None:
+        """The other node that drives a base returns its write access."""
+        driven = self.bases_driven_by_another()
+        base = data.draw(st.sampled_from(driven), label="base")
+        del self.writers[base]
+        self.bases[base].follower.turn_ends()
+
+    @precondition(lambda self: self.grants())
+    @rule(data=st.data())
+    def access_ends(self, data: st.DataObject) -> None:
+        """A write access of the headset ends from outside: its base stops,
+        or an operator frees it."""
+        grant = data.draw(st.sampled_from(self.grants()), label="grant")
+        if self.has_access_of(grant.base):
+            event("a write access ends from outside")
+            self.deadman = self.deadman.loses_access_of(grant.base)
+        self.act(lambda: self.turn_ends(grant))
+
     # The messages on their way.
 
     def publish(
         self,
         data: st.DataObject,
-        pair: BasePair,
+        base: LinkedBase,
         published: list[Published[SimpleNamespace]],
     ) -> None:
-        """Each of `published`, numbered among its pair's publications, on
+        """Each of `published`, numbered among its base's publications, on
         its way after a drawn delay, or dropped."""
         for publication in published:
-            index = self.published[pair.peer]
-            self.published[pair.peer] = index + 1
+            index = self.published[base.peer]
+            self.published[base.peer] = index + 1
             delay_ns = data.draw(DELAYS_NS, label="drive_states delay (ns)")
             if delay_ns is None:
                 continue
-            arrival_ns = pair.states.arrival_ns(publication.published_ns, delay_ns)
+            arrival_ns = base.states.arrival_ns(publication.published_ns, delay_ns)
             sent = StatesSent(publication, index)
-            self.on_the_way += (OnTheWay(arrival_ns, pair.peer, sent),)
+            self.on_the_way += (OnTheWay(arrival_ns, base.peer, sent),)
 
     def arriving(self, kind: type, until_ns: int) -> list[OnTheWay]:
         """The messages of `kind` due by `until_ns`, in order of arrival,
@@ -951,13 +1128,13 @@ class BaseTraces(DriverTraces):
         start_ns, end_ns = self.instance_ns, self.instance_ns + dt_ns
         start_elapsed_ns = self.elapsed_ns
         for message in self.arriving(Twist, end_ns):
-            pair = self.base_pairs[message.peer]
-            if pair.peer not in self.unread_clocks:
-                self.publish(data, pair, pair.follower.advance_to(message.arrival_ns))
-            pair.follower.setpoint()
-        for pair in self.base_pairs.values():
-            if pair.peer not in self.unread_clocks:
-                self.publish(data, pair, pair.follower.advance_to(end_ns))
+            base = self.bases[message.peer]
+            if base.peer not in self.unread_clocks:
+                self.publish(data, base, base.follower.advance_to(message.arrival_ns))
+            base.follower.setpoint()
+        for base in self.bases.values():
+            if base.peer not in self.unread_clocks:
+                self.publish(data, base, base.follower.advance_to(end_ns))
         for message in self.arriving(StatesSent, end_ns):
             published = message.message.published
             self.instance_ns = message.arrival_ns
@@ -976,12 +1153,12 @@ class BaseTraces(DriverTraces):
         await self.clock.advance(dt_ns / NS_PER_S)
 
     def send_setpoint(self, data: st.DataObject, peer: Peer, twist: Twist) -> None:
-        """A setpoint the base tick sent, on its way to the pair's follower
+        """A setpoint the base tick sent, on its way to the base's follower
         after a drawn delay, or dropped."""
         delay_ns = data.draw(DELAYS_NS, label="setpoint delay (ns)")
         if delay_ns is None:
             return
-        arrival_ns = self.base_pairs[peer].setpoints.arrival_ns(
+        arrival_ns = self.bases[peer].setpoints.arrival_ns(
             self.instance_ns, delay_ns
         )
         self.on_the_way += (OnTheWay(arrival_ns, peer, twist),)
@@ -1038,8 +1215,8 @@ class BaseTraces(DriverTraces):
         return newest is not None and report.arrived_s - newest.ended_s > HALF_SECOND_S
 
     def slot_pins(self, chosen: str | None) -> tuple[Pins, Pins]:
-        """Every pair of the base slot, and the chosen robot's first pair on
-        it, as pins."""
+        """Every base of the slot, and the chosen robot's first one on it, as
+        pins."""
         peers = frozenset(Pin(Slot.BASE, peer) for peer in self.slot_peers())
         first = self.pairs_of(chosen)[:1] if chosen is not None else ()
         return peers, frozenset(Pin(Slot.BASE, peer) for peer in first)
@@ -1051,7 +1228,8 @@ class BaseTraces(DriverTraces):
         send checked, and its setpoint on its way."""
         before = self.driver.world.grips.base.phase
         frame = fresh_frame(self.session, SETTINGS.stale_timeout_s, self.clock)
-        sent = setpoint_sent(self.base_tick())
+        ticked = self.base_tick()
+        sent = setpoint_sent(ticked)
         _names, chosen = self.robots.standing()
         world = self.driver.world
         after = world.grips.base.phase
@@ -1074,6 +1252,7 @@ class BaseTraces(DriverTraces):
             frame_twist=commanded(frame, self.report_of(pin)),
             phase_after=after,
             send=None if sent is None else (sent[0], Twist(*sent[1])),
+            grant=None if ticked is None else ticked[0],
         )
         self.check_tick(record, world)
         self.base_phase = after
@@ -1081,9 +1260,16 @@ class BaseTraces(DriverTraces):
             self.send_setpoint(data, *record.send)
 
     def check_tick(self, record: TickRecord, world: World) -> None:
-        """The leader rule at the tick of `record`, after its steps of
+        """The writer's rule at the tick of `record`, after its steps of
         `world`."""
         send = record.send
+        if send is not None:
+            assert self.has_access_of(send[0]), (
+                f"the write access: {send!r} with none of its base"
+            )
+            assert self.writers[send[0]] is record.grant, (
+                f"the write access: {send!r} under an access that ended"
+            )
         if send is not None and not send[1].is_zero:
             self.check_stream_setpoint(record, world)
         engaged = self.deadman.engaged
@@ -1104,7 +1290,7 @@ class BaseTraces(DriverTraces):
             record.phase_after,
             target=target,
             held=STILL,
-            peers=self.slot_peers(),
+            peers=frozenset(filter(self.has_access_of, self.slot_peers())),
             now_s=record.host_s,
         )
         assert not ticked.broken, "; ".join(ticked.broken)
@@ -1158,12 +1344,49 @@ class BaseTraces(DriverTraces):
             f"the lease: {twist!r} with no hold of {engaged.robot} for the base"
         )
 
+    def check_access(self) -> None:
+        """The order of an acquisition and of a release after a rule: the
+        base's stop goes out, and the base drives, only with the write access
+        of its base; and the lease of a robot goes back only once the write
+        access of each of its bases did."""
+        world = self.driver.world
+        phase = world.grips.base.phase
+        stopping = isinstance(phase, Requesting) and any(
+            isinstance(op, Take | Join)
+            and op.stage in (TakeStage.STOP, JoinStage.STOP)
+            and any(requester.grip == BASE for requester in op.requesters)
+            for op in (world.robot(phase.robot).op,)
+        )
+        if stopping or isinstance(phase, Engaged):
+            base = pin_on(phase.pins, Slot.BASE)
+            assert self.has_access_of(base), (
+                f"the write access: the base is {phase} with none of {base!r}"
+            )
+        written = {self.base_robots[grant.base] for grant in self.grants()}
+        for call, _answer in self.calls.calls[self.lease_calls_noted :]:
+            assert call.kind is not CallKind.RELEASE or call.names not in written, (
+                f"the lease: {call.names} goes back before its write access"
+            )
+        self.lease_calls_noted = len(self.calls.calls)
+
+    def engages_by_answer(self, phase: Engaged) -> bool:
+        """Whether the rule at hand answered the last call of the acquisition
+        that `phase` came from: a stop of its robot, or the write access of
+        its base."""
+        if self.answered is None:
+            return False
+        call, answer = self.answered
+        last_calls = {
+            CallKind.STOP: phase.robot,
+            CallKind.ACQUIRE: pin_on(phase.pins, Slot.BASE),
+        }
+        return answer is Answer.ANSWERED and last_calls.get(call.kind) == call.names
+
     def observe(self) -> None:
         """The stops the rule sent and ended, then the deadman after the
         rule's steps: each let-go the driver noted, a base request refused or
         withdrawn by a let-go, by its phase turning idle outside its own tick,
-        and a base engaged at the answer of its stop."""
-        answered = None
+        and a base engaged at the answer of its acquisition's last call."""
         for robot, _stopped in self.stops.calls[len(self.stop_notes) :]:
             published = MappingProxyType(dict(self.published))
             self.stop_notes.append(StopNoted(robot, self.monotonic(), published))
@@ -1173,10 +1396,6 @@ class BaseTraces(DriverTraces):
                 continue
             self.stop_notes[index] = replace(note, ended_s=self.monotonic())
             self.stops_ended.append(index)
-            if stopped.cancelled() or stopped.exception() is not None:
-                continue
-            if stopped.result() is None:
-                answered = note.robot
         for robot in self.driver.let_gos[self.let_gos_read :]:
             self.deadman = self.deadman.let_go_of(robot)
         self.let_gos_read = len(self.driver.let_gos)
@@ -1185,12 +1404,14 @@ class BaseTraces(DriverTraces):
             self.deadman = self.deadman.refused()
         if isinstance(phase, Engaged) and not isinstance(self.base_phase, Engaged):
             self.deadman = (
-                self.deadman.engages_by_stop(phase)
-                if answered == phase.robot
+                self.deadman.engages_by_answer(phase)
+                if self.engages_by_answer(phase)
                 else self.deadman.refuses_engagement()
             )
             self.stream_model = self.stream_model.engaged(phase.pins)
         self.base_phase = phase
+        self.answered = None
+        self.check_access()
 
     # The frame.
 
@@ -1247,17 +1468,50 @@ class BaseTraces(DriverTraces):
         each follower that reads it with it, and every message on its way is
         dropped."""
         self.instance_ns -= back_ns
-        for pair in self.base_pairs.values():
-            if pair.peer not in self.unread_clocks:
-                pair.follower.clock_went_back(self.instance_ns)
-            pair.states.clock_went_back()
-            pair.setpoints.clock_went_back()
+        for base in self.bases.values():
+            if base.peer not in self.unread_clocks:
+                base.follower.clock_went_back(self.instance_ns)
+            base.states.clock_went_back()
+            base.setpoints.clock_went_back()
         self.on_the_way = ()
 
     @rule(data=st.data())
     def tick(self, data: st.DataObject) -> None:
         """One base tick, with no time passing."""
         self.act(lambda: self.tick_base(data))
+
+    @precondition(lambda self: self.pairs and not self.down)
+    @rule(hand=st.sampled_from(Hand), forward=DRIVING)
+    def drive(self, hand: Hand, forward: float) -> None:
+        """A base that nothing else holds is taken and driven, where the drawn
+        rules alone seldom get."""
+        self.take(hand, forward, DRIVEN_STEPS)
+
+    @precondition(lambda self: self.pairs and not self.down)
+    @rule(
+        hand=st.sampled_from(Hand),
+        forward=DRIVING,
+        steps=st.sampled_from(WAITING_STEPS),
+    )
+    def ask(self, hand: Hand, forward: float, steps: int) -> None:
+        """The acquisition of a base that nothing else holds waits for one of
+        its calls."""
+        self.take(hand, forward, steps)
+
+    def take(self, hand: Hand, forward: float, steps: int) -> None:
+        """`hand` squeezes anew and the left stick deflects; then `steps` in
+        which each message arrives at once and each call is answered the step
+        after it."""
+        self.stale(0.0)
+        self.sticks(forward, 0.0, 0.0)
+        self.grips(HandGrip.RELEASE, HandGrip.RELEASE)
+        self.advance(AT_ONCE, REPORT_PERIOD_NS)
+        self.hand_grips[hand] = HandGrip.SQUEEZE
+        self.show()
+        for _ in range(steps):
+            for call in self.waiting_calls():
+                self.act(partial(self.give, call, ANSWERS[call.kind][0]))
+            self.advance(AT_ONCE, REPORT_PERIOD_NS)
 
     # The followers.
 
@@ -1266,15 +1520,15 @@ class BaseTraces(DriverTraces):
     def clock_reads(self, data: st.DataObject) -> None:
         """The clock of a follower that gave no reading yet reads now."""
         unread = sorted(self.unread_clocks, key=lambda peer: peer.name)
-        peer = data.draw(st.sampled_from(unread), label="pair")
+        peer = data.draw(st.sampled_from(unread), label="base")
         self.unread_clocks = self.unread_clocks - {peer}
-        pair = self.base_pairs[peer]
-        self.publish(data, pair, pair.follower.advance_to(self.instance_ns))
+        base = self.bases[peer]
+        self.publish(data, base, base.follower.advance_to(self.instance_ns))
 
     @precondition(lambda self: self.untaken_stops())
     @rule(data=st.data())
     def follower_takes_stop(self, data: st.DataObject) -> None:
-        """The follower of a robot's first pair takes a stop the driver
+        """The follower of a robot's first base takes a stop the driver
         sent, waiting or answered."""
         index = data.draw(st.sampled_from(self.untaken_stops()), label="stop")
         self.taken = self.taken | {index}
@@ -1305,7 +1559,7 @@ class BaseTraces(DriverTraces):
     @precondition(lambda self: self.pairs)
     @rule(data=st.data(), on=st.booleans())
     def goal(self, data: st.DataObject, on: bool) -> None:
-        """A goal of a robot's first pair's node asks to start, or ends."""
+        """A goal of a robot's first base's node asks to start, or ends."""
         robot = data.draw(st.sampled_from(self.paired_robots()), label="robot")
         follower = self.followers_of(robot)[0]
         if on:
@@ -1544,7 +1798,7 @@ class PoseTraces(DriverTraces):
             None,
             arms={HAND: self.slot},
             grippers={HAND: self.gripper},
-            base=NoWireSlot(),
+            base=NoWireBases(),
         )
         self.measured = MeasuredPoses(self.clock)
         self.clutch = HandClutch(SETTINGS.motion_scale)
@@ -1571,6 +1825,9 @@ class PoseTraces(DriverTraces):
         self.anchor: Anchor | None = None
         for robot in ROBOTS:
             self.join(robot, ahead=False, data=None)
+
+    def new_slot(self) -> NoWireSlot:
+        return NoWireSlot()
 
     def paired(self, robot: str, peer: Peer, data: st.DataObject | None) -> None:
         """The new pair's arm reports its pose."""
@@ -1751,8 +2008,8 @@ class GripStreamRules(RuleBasedStateMachine):
             self.phase = Idle()
 
 
-def test_every_drawn_trace_of_the_base_stream_keeps_the_leader_rule():
-    run_state_machine_as_test(BaseTraces, settings=TRACES)
+def test_every_drawn_trace_of_the_base_stream_keeps_the_writers_rule():
+    run_state_machine_as_test(BaseTraces, settings=BASE_TRACES)
 
 
 def test_every_drawn_trace_of_a_hands_pose_stream_keeps_its_pins_and_burst():

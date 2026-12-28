@@ -73,7 +73,7 @@ pub async fn serve_describe_base(runner: Arc<NodeRunner>, config: Arc<BaseConfig
 /// Hand the robot stop to the control loop and return the parts it stopped,
 /// or why it could not, the loop taken and answered within `timeout`
 /// ([`ask_loop`]): the stop waits within `timeout` for its place in the loop's
-/// one queue, which the wheels' measurements and the leader's setpoints share.
+/// one queue, which the wheels' measurements and the writer's setpoints share.
 fn stop_moves(
     events: &mpsc::Sender<Event>,
     reason: String,

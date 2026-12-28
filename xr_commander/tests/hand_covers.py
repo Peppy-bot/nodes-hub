@@ -37,15 +37,15 @@ class Choice:
 
 
 def pins_lost(phase: Phase, peers: Pins, pins: Pins) -> bool:
-    """Whether a tick that reads `peers` on the grip's slots and the chosen
-    robot's `pins` loses a pin of the grip's `phase`: a pin of an engaged or
-    lingering phase left its slot, or a requesting phase's tick reads no
-    pin."""
+    """Whether a tick of the base that reads `peers` on its slot and the
+    chosen robot's `pins` loses a pin of its `phase`: the pin of an engaged or
+    lingering phase left the slot, or a requesting phase's tick reads another
+    pin than the base it requests, or none."""
     match phase:
         case Engaged(pins=driven) | Lingering(pins=driven):
             return not driven <= peers
-        case Requesting():
-            return not pins
+        case Requesting(pins=requested):
+            return pins != requested
     return False
 
 

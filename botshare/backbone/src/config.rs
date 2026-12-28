@@ -252,7 +252,7 @@ pub struct BaseAxes {
 
 impl BaseAxes {
     /// base_state's limiter of the base, stepping at `frequency_hz`: each
-    /// axis within its limits, and to rest once the leader sends nothing for
+    /// axis within its limits, and to rest once the writer sends nothing for
     /// [`drive_link::WINDOW_NS`].
     pub fn limiter_settings(&self, frequency_hz: f64) -> Result<LimiterSettings, ConfigError> {
         let smoothing_frequency_hz =

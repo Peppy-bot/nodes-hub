@@ -1,7 +1,8 @@
 // xr_commander serves the WebXR page with teleop_xr. One headset per stack:
-// the backbone of every robot it leads pairs into its slots. Carries no
+// the backbone of every robot it leads pairs into its arm and gripper slots,
+// and the base of every robot it drives is linked to it. Carries no
 // kinematics: solving a pose into joints, and limiting how fast a base's
-// velocity changes, are the follower's business.
+// velocity changes, are the business of the robot's own nodes.
 {
   peppy_schema: "node/v1",
   manifest: {
@@ -9,8 +10,8 @@
     tag: "v1",
     description: [
       "A teleoperation leader driven from a WebXR headset, for any robot. It needs a headset whose browser reaches its HTTPS page; it opens no device on its host.",
-      "It streams a Cartesian setpoint per hand on pose_link and an opening per hand on gripper_link to the robot it drives, and the velocity of its thumbsticks on drive_link to that robot's base within the limits that the base's drive_states give, relays bound cameras into the headset as WebRTC tracks, and publishes where its page is: the page's URLs. The robot card on its page chooses the robot the hands drive, else the robot they drive while it stays paired, else the first robot paired. The deadman is the grip button, per hand for an arm and either grip for the base; released streams the measured pose, or zero velocity, for a quarter second, then nothing: the arm's follower holds, and the base comes to rest.",
-      "The headset holds the robot lease of the robot a person drives: a squeeze takes it and stops the moves in flight on that robot, the headset releases it after the release burst of the last hand or of the base once no posture move of its own runs, and it drives only the robots of the fleet listing.",
+      "It streams a Cartesian setpoint per hand on pose_link and an opening per hand on gripper_link to the robot it drives, and the velocity of its thumbsticks on drive_link to that robot's base within the limits that the base's drive_states give and under the write access of that base, relays bound cameras into the headset as WebRTC tracks, and publishes where its page is: the page's URLs. The robot card on its page chooses the robot the hands drive, else the robot they drive while it stays paired, else the first robot paired. The deadman is the grip button, per hand for an arm and either grip for the base; released streams the measured pose, or zero velocity, for a quarter second, then nothing: the arm's follower holds, and the base comes to rest.",
+      "The headset holds the robot lease of the robot a person drives: a squeeze takes it, takes the write access of the base it drives, and stops the moves in flight on that robot. A squeeze that is refused the write access, since another node drives the base, moves no base and leaves a hand's drive as it is. The headset gives the write access back after the release burst of the base. It releases the lease after the release burst of the last hand or of the base, once the write access is back and no posture move of its own runs. It drives only the robots of the fleet listing.",
     ],
     labels: [
       "teleop",
@@ -51,6 +52,11 @@
         // when it chooses another robot or stops. Unbound (a physical
         // stack), the headset holds nothing.
         { name: "sim_sensor_streams", tag: "v1", link_id: "sensor_streams", cardinality: "zero_or_one" },
+        // The velocity loop of each robot's mobile base, driven by the
+        // thumbsticks while either grip is held, scaled to the limits that
+        // the base's drive_states give. The headset takes the write access of
+        // a base for the time of the drive.
+        { name: "drive_link", tag: "v1", link_id: "base", cardinality: "zero_or_more", write_access: "on_demand" },
       ],
       pairings: [
         // One Cartesian command loop per operator hand. Every robot the
@@ -61,10 +67,6 @@
         // The same hand's opening loop.
         { name: "gripper_link", tag: "v1", role: "leader", link_id: "left_gripper", cardinality: "zero_or_more" },
         { name: "gripper_link", tag: "v1", role: "leader", link_id: "right_gripper", cardinality: "zero_or_more" },
-        // The velocity loop of each robot's mobile base, driven by the
-        // thumbsticks while either grip is held, scaled to the limits that
-        // the base's drive_states give.
-        { name: "drive_link", tag: "v1", role: "leader", link_id: "base", cardinality: "zero_or_more" },
       ],
       // The robot leases and the halt of the stack: the fleet listing and
       // its changes, and the lease of the robot a person drives.
@@ -138,7 +140,7 @@
     parameters: {
       // Rate (Hz, 3..=1000) the setpoint streams of each hand and of the
       // base publish at while engaged. The base's stream sends a setpoint
-      // more often than every 0.5 s, as drive_link asks of its leader.
+      // more often than every 0.5 s, as drive_link asks of its writer.
       command_rate_hz: "u32",
       // Where the WebXR page is served (always TLS, self-generated cert).
       https_port: { $type: "u32", $default: 4443 },

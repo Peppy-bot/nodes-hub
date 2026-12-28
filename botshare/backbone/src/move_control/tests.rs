@@ -763,7 +763,7 @@ impl LimitedRun {
     }
 
     /// This run with the base rolling ahead at `speed` (m/s) as the move
-    /// starts, as on a move admitted the moment a leader's stream ends: the
+    /// starts, as on a move admitted the moment a writer's stream ends: the
     /// limiter held at `speed` over two seconds of steps before the start,
     /// longer than its ramp to `speed` takes, the base where it stands.
     fn rolling(mut self, speed: f64) -> Self {
@@ -971,7 +971,7 @@ fn a_drive_that_passes_a_target_abeam_turns_toward_it() {
     }
 }
 
-// A move admitted the moment a leader's stream ends starts with the limiter
+// A move admitted the moment a writer's stream ends starts with the limiter
 // still carrying the base ahead. On the rig's limits at 0.5 m/s, toward a
 // target 13 mm ahead within 2 cm, the base rolls past the target and out of
 // the tolerance: the limiter brings it to rest, and it backs up to the target

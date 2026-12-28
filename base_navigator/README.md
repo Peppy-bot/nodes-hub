@@ -5,7 +5,7 @@ and depth cameras see, follows a path a caller gives, plans the path of a naviga
 moved, turns the base in place, and drives it straight ahead or back clear of the same, as Nav2
 1.5.2's NavigateToPose, NavigateThroughPoses, FollowPath, ComputePathToPose,
 ComputePathThroughPoses, Spin, DriveOnHeading and BackUp do, on navigation_core's ports of Nav2. It
-implements `base_navigation` and leads the base over `drive_link`.
+implements `base_navigation` and drives the base as the writer of `drive_link`.
 
 ```text
    base_navigation: navigate_to_pose, navigate_through_poses, follow_path, compute_path,
@@ -26,7 +26,7 @@ implements `base_navigation` and leads the base over `drive_link`.
           +---------------------------------------------------------------+
                  |
                  v   drive_setpoints
-   base (drive_link, leader): the robot's backbone
+   base (drive_link, its writer while linked): the robot's backbone
 ```
 
 ## What it reads
@@ -35,7 +35,7 @@ implements `base_navigation` and leads the base over `drive_link`.
   `odometry_start_timestamp`, the first included: the base's name, its odometry source, the
   limits along x and of the turn, and its footprint, padded by `footprint_padding_m` and inflated
   by `inflation_radius_m` and `cost_scaling_factor`. Each read logs the stop's horizons.
-- `drive_link`'s `drive_states` on the `base` pair: where the odometry places the robot frame in
+- `drive_link`'s `drive_states` on the `base` link: where the odometry places the robot frame in
   odom, its velocity, mode, `parts_within_footprint`, `follow_state` and `motion_epoch`.
   The report expires when either its measurement or its arrival is more than 0.5 s old
   on the node's clock. Within one motion epoch, an older report cannot replace a newer
@@ -43,6 +43,8 @@ implements `base_navigation` and leads the base over `drive_link`.
   Each accepted goal keeps the first hold's state, pose and timestamp and remembers
   any footprint warning, even when the base resumes following and more than 0.5 s pass.
   The navigator checks reports again after publishing feedback, before it streams a command.
+- Whether it has the write access to the base (`access.rs`). It comes with the link to the base
+  and stays until the base's node ends or an operator frees the base with `peppy node free`.
 - The sensors of the grid, one or more between two slots: the depth cameras of the `cameras`
   slot, each bound with its `camera_geometry` under the same name in the `geometry` slot, and the
   2-D lidars of the `lidars` slot. Each runs under the name its copy's fragment wrote (its instance
@@ -155,37 +157,35 @@ The navigator checks a goal in base_navigation's order (`admission.rs`). It wait
 used to admit a goal, compute_path or get_grid report a different start from that read, the
 navigator refuses it with `resource_unavailable`. Send it again to use the new odometry.
 
-The navigator checks the goal's values, including an empty list of poses. A navigate_to_pose
-has one pose, its target. The navigator refuses poses in `map` with
-`not_localized` while the `room_map` slot is vacant and while get_map_state gives no answer within
-`source_timeout_s` on the node's clock, as base_navigation reads no node serving room_map as no
-map loaded; with `rejected` for a pose outside the loaded map's extent or on a map with no
-extent yet; with `not_localized` while no map is loaded or the base is not localized; with
-`precondition_failed` while room_map's set_initial_pose waits; and with `not_localized` when,
-within `source_timeout_s` of get_map_state's answer, there is no matching grid or no fresh
-map_poses reporting the base localized in the current odometry after get_map_state was asked.
-Both must match the map name and `map_load_timestamp` in that answer. The pose's timestamp and
-arrival must each be within `source_timeout_s` at admission and while the goal runs.
-A localized pose that arrives early waits for its timestamp. The navigator holds only the
-next such pose and drops it when a current pose supersedes it or the clock steps back.
-A pose more than `source_timeout_s` ahead expires before it can be used.
-A report of lost localization takes effect immediately, even if its timestamp is ahead.
-An observed loss of localization, silence beyond the timeout, change of map load or
-backward step of the clock interrupts a map request. Even if the mapper recovers before
-the next control step or the planner returns, that request fails with `not_localized`.
-A new request can use the recovered placement. An early loss counts at arrival.
-Recovery requires a later measurement in the same map load. A localized pose cannot replace
-a newer measurement in that odometry.
-Each `not_localized` names load_map, then
-set_initial_pose or reinitialize_global_localization. Poses in another frame are placed in odom
-by the tree at the goal's timestamp, refused with the lookup's kind, then with `rejected` for a
-pose outside the grid of the floor centered on the base. Then expiry of drive_states,
-base_silence and each silent sensor; base_mode, parts_within_footprint, fleet_hold, robot_stop
-and follower_goal. A goal refused for fleet_hold says that the stack is halted, or the base's
-node has no fleet listing: `peppy stack list` tells which. A check that several poses fail names
-the first of them, `poses[i]` by its place in the list as sent. A compute_path is a request and
-moves no base: it is checked in the same order up to and including the silences, and base_mode,
-parts_within_footprint, fleet_hold, robot_stop and follower_goal do not refuse it.
+The navigator checks the goal's values, including an empty list of poses. A navigate_to_pose has
+one pose, its target. The navigator refuses poses in `map` with `not_localized` while the
+`room_map` slot is vacant and while get_map_state gives no answer within `source_timeout_s` on the
+node's clock, as base_navigation reads no node serving room_map as no map loaded; with `rejected`
+for a pose outside the loaded map's extent or on a map with no extent yet; with `not_localized`
+while no map is loaded or the base is not localized; with `precondition_failed` while room_map's
+set_initial_pose waits; and with `not_localized` when, within `source_timeout_s` of get_map_state's
+answer, there is no matching grid or no fresh map_poses reporting the base localized in the current
+odometry after get_map_state was asked. Both must match the map name and `map_load_timestamp` in
+that answer. The pose's timestamp and arrival must each be within `source_timeout_s` at admission
+and while the goal runs. A localized pose that arrives early waits for its timestamp. The navigator
+holds only the next such pose and drops it when a current pose supersedes it or the clock steps
+back. A pose more than `source_timeout_s` ahead expires before it can be used. A report of lost
+localization takes effect immediately, even if its timestamp is ahead. An observed loss of
+localization, silence beyond the timeout, change of map load or backward step of the clock
+interrupts a map request. Even if the mapper recovers before the next control step or the planner
+returns, that request fails with `not_localized`. A new request can use the recovered placement. An
+early loss counts at arrival. Recovery requires a later measurement in the same map load. A
+localized pose cannot replace a newer measurement in that odometry. Each `not_localized` names
+load_map, then set_initial_pose or reinitialize_global_localization. Poses in another frame are
+placed in odom by the tree at the goal's timestamp, refused with the lookup's kind, then with
+`rejected` for a pose outside the grid of the floor centered on the base. Then expiry of
+drive_states, base_silence and each silent sensor; the write access to the base; base_mode,
+parts_within_footprint, fleet_hold, robot_stop and follower_goal. A goal refused for fleet_hold
+says that the stack is halted, or the base's node has no fleet listing: `peppy stack list` tells
+which. A check that several poses fail names the first of them, `poses[i]` by its place in the list
+as sent. A compute_path is a request and moves no base: it is checked in the same order up to and
+including the silences, and the write access, base_mode, parts_within_footprint, fleet_hold,
+robot_stop and follower_goal do not refuse it.
 
 A motion goal requires a clear fleet listing from the daemon's `robot_leases.changes` and
 a nonzero `motion_epoch` from the base. A halt, loss of the listing or change of epoch during
@@ -198,22 +198,22 @@ backward, the loop runs on the new timeline and restarts any release burst there
 
 A new goal replaces the goal in flight, which ends cancelled at once: by its caller's cancel when
 one came, its result where the newest drive_states placed the robot frame, and otherwise with its
-result where the robot frame stood at the newest drive_states when the new goal was accepted.
-Each step ends the goal in flight by the first of its endings (`control.rs`'s `Cause`), in this
-order: the caller's cancel, its result where the newest drive_states placed the robot frame; a
+result where the robot frame stood at the newest drive_states when the new goal was accepted. Each
+step ends the goal in flight by the first of its endings (`control.rs`'s `Cause`), in this order:
+the caller's cancel, its result where the newest drive_states placed the robot frame; a
 follow_state other than following, fleet_hold, robot_stop and follower_goal cancelling it with the
 result where drive_states first reported it, base_mode and base_silence failing it; the odometry
-starting over; an expired drive_states report; a silent sensor; a limb outside the
-footprint; the passing of the goal's `timeout_s`; the `not_localized` of a navigation or a
-follow_path in `map`, its map changed (the newest map_grids is of another map or another load, a
-load_map or a start_mapping, or the newest map_poses of its odometry names another load), its base
-not localized in it, or no map_poses of its odometry within `source_timeout_s`, as after a
-remove_map, which publishes no grid; the goal's completion at its end, its result where the newest
-drive_states placed the robot frame; then every other failure. After each ending, completed,
+starting over; an expired drive_states report; the loss of the write access to the base; a silent
+sensor; a limb outside the footprint; the passing of the goal's `timeout_s`; the `not_localized` of
+a navigation or a follow_path in `map`, its map changed (the newest map_grids is of another map or
+another load, a load_map or a start_mapping, or the newest map_poses of its odometry names another
+load), its base not localized in it, or no map_poses of its odometry within `source_timeout_s`, as
+after a remove_map, which publishes no grid; the goal's completion at its end, its result where the
+newest drive_states placed the robot frame; then every other failure. After each ending, completed,
 cancelled or failed, while the navigator's stream is live and the base follows it, the navigator
 streams its release burst, zero velocity for 0.25 s and at least 3 setpoints (control_core's
-`release_burst`), then nothing. A hold ends the burst even if the base resumes
-following between steps. The next goal's first setpoint also ends the burst.
+`release_burst`), then nothing. A hold ends the burst even if the base resumes following between
+steps. The next goal's first setpoint also ends the burst.
 
 ### A navigation
 
@@ -430,7 +430,7 @@ Every time the node reads is its instance's bound clock, the simulation clock in
 each sensor's readings, the waits of the tree's lookups and of the admission, and every timeout.
 The navigator stamps each setpoint it streams on `drive_link` with its step's time on that
 clock, the clock of transforms. Each nonzero command expires 0.5 s after that step. The
-follower counts stream ownership from receipt.
+base counts the 0.5 s of the stream from receipt.
 
 ## Parameters
 

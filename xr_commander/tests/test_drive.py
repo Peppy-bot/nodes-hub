@@ -26,6 +26,7 @@ from tests.helpers import (
     FakeCalls,
     FakeGoals,
     FakeStops,
+    NoWireBases,
     NoWireSlot,
     Peer,
     ScriptedHeadset,
@@ -35,6 +36,7 @@ from tests.helpers import (
     postures_of,
     reported,
     scripted_driver,
+    setpoint_sent,
     settle,
     states,
     unlisted_driver,
@@ -337,7 +339,7 @@ async def test_a_raise_after_a_step_still_runs_its_call():
         None,
         arms={Hand.RIGHT: arm},
         grippers={Hand.RIGHT: no_gripper},
-        base=NoWireSlot(),
+        base=NoWireBases(),
     )
     session = ScriptedHeadset(clock)
     session.press(right=(False, False, True))
@@ -376,7 +378,7 @@ async def test_a_slow_call_holds_no_tick():
     alpha_base = Peer("alpha base")
     left_arm = NoWireSlot(("alpha", alpha_left))
     right_arm = NoWireSlot(("bravo", bravo_right))
-    base_slot = NoWireSlot(("alpha", alpha_base))
+    base_slot = NoWireBases(("alpha", alpha_base))
     no_gripper = NoWireSlot()
     robots = PairedRobots(
         None,
@@ -429,18 +431,15 @@ async def test_a_slow_call_holds_no_tick():
     instance_s["now"] = 0.6
     reports.record(alpha_base, FOLLOWING)
     left()
-    assert base() == (
-        alpha_base,
-        (None, FOLLOWING.timestamp, [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1),
-    )
+    assert setpoint_sent(base()) == (alpha_base, (1.0, 0.0, 0.0))
     # Bravo chosen: the left arm and the base linger on alpha, and the right
     # squeeze asks for bravo, whose take does not answer yet.
     takes = calls.takes_on_cue()
     assert robots.choose("bravo")
     measured_pose = (ROBOT_FRAME, 0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
-    still = (None, None, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1)
+    still = (0.0, 0.0, 0.0)
     assert left() == (alpha_left, measured_pose)
-    assert base() == (alpha_base, still)
+    assert setpoint_sent(base()) == (alpha_base, still)
     session.hands = {Hand.LEFT: driving_left, Hand.RIGHT: squeezing_right}
     assert right() is None
     await settle()
@@ -448,7 +447,7 @@ async def test_a_slow_call_holds_no_tick():
     # Every tick steps both bursts while the take waits.
     for _ in range(3):
         assert left() == (alpha_left, measured_pose)
-        assert base() == (alpha_base, still)
+        assert setpoint_sent(base()) == (alpha_base, still)
         assert right() is None
     takes.answer(0, AGREED)
     await settle()

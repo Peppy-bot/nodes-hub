@@ -39,6 +39,7 @@ from peppygen.consumed_services.sensor_streams import (
     release as sensor_streams_release,
 )
 from peppygen.consumed_topics.alerts import alerts as alerts_topic
+from peppygen.consumed_topics.base import drive_states as base_drive_states
 from peppygen.consumed_topics.color_cameras import (
     video_stream as color_cameras_video_stream,
 )
@@ -48,9 +49,8 @@ from peppygen.consumed_topics.motor_health import (
 from peppygen.consumed_topics.rgbd_cameras import (
     video_stream as rgbd_cameras_video_stream,
 )
+from peppygen.emitted_topics.base import drive_setpoints as base_drive_setpoints
 from peppygen.emitted_topics.headset import page as headset_page_topic
-from peppygen.paired_topics.base import drive_setpoints as base_drive_setpoints
-from peppygen.paired_topics.base import drive_states as base_drive_states
 from peppygen.paired_topics.left_arm import pose_setpoints as left_arm_pose_setpoints
 from peppygen.paired_topics.left_arm import pose_states as left_arm_pose_states
 from peppygen.paired_topics.left_gripper import (
@@ -62,6 +62,7 @@ from peppygen.paired_topics.right_gripper import (
     gripper_setpoints as right_gripper_setpoints,
 )
 from peppygen.parameters import Parameters
+from peppygen.write_access import base as base_write_access
 from teleop_xr.video_stream import ExternalVideoSource
 
 from xr_commander import (
@@ -181,13 +182,13 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         video_sources=video_sources,
     )
 
-    # Every robot's backbone pairs into the slots of its arms, grippers and
-    # base; the hands drive the chosen one.
+    # Every robot's backbone pairs into the slots of its arms and grippers, and
+    # its base is linked; the hands drive the chosen one.
     robots = PairedRobots(
         node_runner,
         arms={hand: wiring.pose_setpoints for hand, wiring in _HANDS.items()},
         grippers={hand: wiring.gripper_setpoints for hand, wiring in _HANDS.items()},
-        base=base_drive_setpoints,
+        base=base_drive_states,
     )
     # The robot leases: the headset holds the lease of the robot a person
     # drives, and follows the fleet listing.
@@ -214,6 +215,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             check_move_module=fleet_check_move,
             timing=fleet_timing,
         ),
+        base.BaseAccess(node_runner, base_write_access, fleet_timing),
         stops,
         postures.PostureGoals(
             node_runner,
@@ -425,7 +427,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         grip=functools.partial(driver.grip_status, grip_world.BASE),
         reports=base_reports,
         stops=stops,
-        peer=slot_peer(base_drive_setpoints),
+        chosen=lambda: robots.bases().pin_of(robots.chosen()),
     )
     hands = tuple(
         panel.HandSource(

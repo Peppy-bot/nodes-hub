@@ -984,9 +984,9 @@ IDLE_BASE = GripStatus(Idle(), frozenset(), "")
 
 
 def base_source(
-    *, peer="base peer", reports=None, now_s=0.0, status=IDLE_BASE
+    *, linked="the base", reports=None, now_s=0.0, status=IDLE_BASE
 ) -> BaseSource:
-    """The panel's view of a base paired as `peer`, reporting into
+    """The panel's view of the base linked as `linked`, reporting into
     `reports`, on an instance clock at `now_s`, with the base grip at
     `status`."""
     reports = reports if reports is not None else BaseReports(lambda: now_s)
@@ -994,17 +994,17 @@ def base_source(
         grip=lambda: status,
         reports=reports,
         stops=NotedStops(FakeStops([]), reports),
-        peer=lambda: peer,
+        chosen=lambda: linked,
     )
 
 
-def reported_base(peer, follow_state="following", *, at_s=0.0):
-    """A base's reports holding one drive_states of `peer` that arrived at
+def reported_base(linked, follow_state="following", *, at_s=0.0):
+    """A base's reports holding one drive_states of `linked` that arrived at
     `at_s` on the instance's clock, on a clock the test sets."""
     clock = {"now_s": at_s}
     reports = BaseReports(lambda: clock["now_s"])
     reports.record(
-        peer,
+        linked,
         SimpleNamespace(
             follow_state=follow_state,
             motion_epoch=1,
@@ -1020,7 +1020,7 @@ def reported_base(peer, follow_state="following", *, at_s=0.0):
 
 
 def test_a_base_reports_for_half_a_second_of_the_instances_clock_after_its_report():
-    reports, clock = reported_base("base peer")
+    reports, clock = reported_base("the base")
     session = ScriptedHeadset(hands={"left": squeezing_hand()})
 
     def row():
@@ -1035,7 +1035,7 @@ def test_a_base_reports_for_half_a_second_of_the_instances_clock_after_its_repor
 
 
 def test_the_base_row_asks_for_a_release_while_every_squeezing_hand_must_release():
-    reports, _clock = reported_base("base peer")
+    reports, _clock = reported_base("the base")
     both = ScriptedHeadset(
         hands={"left": squeezing_hand(), "right": squeezing_hand()}
     )
@@ -1053,24 +1053,24 @@ def test_the_base_row_asks_for_a_release_while_every_squeezing_hand_must_release
     assert row(left_only, {Hand.LEFT}).state == release_first
 
 
-def test_the_base_row_reads_the_pair_its_grip_drives_else_the_chosen_robots():
-    reports, _clock = reported_base("driven peer", "robot_stop")
+def test_the_base_row_reads_the_base_its_grip_drives_else_the_chosen_robots():
+    reports, _clock = reported_base("driven base", "robot_stop")
     session = ScriptedHeadset(hands={"left": squeezing_hand()})
     lingering = GripStatus(
-        Lingering("alpha", frozenset({Pin(Slot.BASE, "driven peer")}), 1),
+        Lingering("alpha", frozenset({Pin(Slot.BASE, "driven base")}), 1),
         frozenset(),
         "",
     )
 
     def row(status):
-        base = base_source(peer="chosen peer", reports=reports, status=status)
+        base = base_source(linked="chosen base", reports=reports, status=status)
         return snapshot(session, [], 10.0, quiet(), no_health(), base=base).base
 
     assert row(lingering).state == "a robot stop holds the base"
     assert row(IDLE_BASE).state == "the base does not report: check its base node"
 
 
-def test_a_robot_that_pairs_a_base_alone_shows_the_base_and_no_hand():
+def test_a_robot_that_links_a_base_alone_shows_the_base_and_no_hand():
     session = ScriptedHeadset(hands={"left": squeezing_hand()})
     hands = [source("left", arm_bound=False), source("right", arm_bound=False)]
     state = snapshot(session, hands, 10.0, quiet(), no_health(), base=base_source())
@@ -1081,11 +1081,11 @@ def test_a_robot_that_pairs_a_base_alone_shows_the_base_and_no_hand():
         panel._NOT_REPORTING_MAGENTA,
     )
     # A robot with no base gets no base row.
-    unpaired = snapshot(
-        session, hands, 10.0, quiet(), no_health(), base=base_source(peer=None)
+    baseless = snapshot(
+        session, hands, 10.0, quiet(), no_health(), base=base_source(linked=None)
     )
-    assert unpaired.base is None
-    assert [row.state for row in unpaired.hands] == ["nothing bound"] * 2
+    assert baseless.base is None
+    assert [row.state for row in baseless.hands] == ["nothing bound"] * 2
 
 
 def test_the_base_row_is_drawn_after_the_hands_and_before_the_recorder():

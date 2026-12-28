@@ -22,6 +22,8 @@ use tokio::sync::{Semaphore, mpsc};
 pub enum Report {
     /// The navigator observed a change in whether the fleet holds motion.
     FleetHold(bool),
+    /// The navigator has, or lost, the write access to the base.
+    WriteAccess(bool),
     /// The link took, or dropped, the drive_states stamped this.
     DriveStates(SystemTime),
     /// The intake of the camera of this name inserted, or dropped, the depth frame

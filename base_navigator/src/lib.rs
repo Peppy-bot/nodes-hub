@@ -5,8 +5,9 @@
 //! same, as Nav2's NavigateToPose, NavigateThroughPoses, FollowPath,
 //! ComputePathToPose, ComputePathThroughPoses, Spin, DriveOnHeading and BackUp
 //! do, on navigation_core's ports of Nav2. It implements base_navigation and
-//! leads the base over drive_link.
+//! drives the base as the writer of drive_link.
 //!
+//! - [`access`]: whether the navigator has the write access to the base.
 //! - [`link`]: drive_states, the base's odometry, mode and whether it
 //!   follows.
 //! - [`base`]: describe_base's answer, read at each start of the odometry.
@@ -43,6 +44,7 @@
 
 #![forbid(unsafe_code)]
 
+mod access;
 mod actions;
 mod admission;
 mod base;

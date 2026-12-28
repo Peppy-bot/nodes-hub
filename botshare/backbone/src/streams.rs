@@ -1,7 +1,7 @@
 //! The streams the base receives: the wheels' measured angles on the `base`
-//! pair, with the instance that sent them, and the leader's velocity
-//! setpoints on the `leader_base` pair, each handed to the control loop in
-//! arrival order. A measurement with a value that is not finite is dropped. A
+//! pair, with the instance that sent them, and the writer's velocity
+//! setpoints on `drive_link`, each with the turn it came in, handed to the
+//! control loop in arrival order. A measurement with a value that is not finite is dropped. A
 //! nonzero setpoint needs a current timestamp. The robot's tree places the
 //! setpoint at its timestamp, or at the latest time for an unstamped zero.
 //! The follower drops a setpoint when a value is not finite, the tree cannot
@@ -22,9 +22,9 @@ use control_core::receiving::receive;
 use control_core::robot_tree::Placer;
 use control_core::throttle::{LOG_WINDOW, Throttle};
 use control_core::twist::PlanarTwist;
-use peppygen::NodeRunner;
+use peppygen::consumed_topics::drive_link::drive_setpoints;
 use peppygen::paired_topics::base::joint_states;
-use peppygen::paired_topics::leader_base::drive_setpoints;
+use peppygen::{NodeRunner, Turn};
 use tokio::sync::mpsc;
 use tracing::{error, warn};
 
@@ -80,7 +80,7 @@ pub async fn run_wheel_listener(
     .await;
 }
 
-/// Receive the leader's setpoints until the node cancels, each stamped with
+/// Receive the writer's setpoints until the node cancels, each stamped with
 /// its arrival on the node's clock, then placed in the robot frame by
 /// `placer`.
 pub async fn run_setpoint_listener(
@@ -99,15 +99,10 @@ pub async fn run_setpoint_listener(
         "drive_setpoints",
         runner.cancellation_token().cancelled(),
         async move || subscription.next().await,
-        async move |(_peer, message): (peppygen::PeerInfo, drive_setpoints::Message)| {
-            let Some(received_ns) = clock::now_ns() else {
-                return ControlFlow::Continue(());
-            };
-            let Some(permit) = status.setpoint_permit(&slot, message.motion_epoch) else {
-                return ControlFlow::Continue(());
-            };
-            let (velocity, stamp_ns) = match placed_setpoint(&placer, message, received_ns).await {
-                Ok(placed) => placed,
+        async move |(turn, message): (Turn, drive_setpoints::Message)| {
+            let event = match setpoint_event(&placer, &status, &slot, turn, message).await {
+                Ok(Some(event)) => event,
+                Ok(None) => return ControlFlow::Continue(()),
                 Err(reason) => {
                     warn_dropped(
                         &mut drop_log,
@@ -116,12 +111,6 @@ pub async fn run_setpoint_listener(
                     );
                     return ControlFlow::Continue(());
                 }
-            };
-            let event = Event::Setpoint {
-                velocity,
-                stamp_ns,
-                received_ns,
-                permit,
             };
             match events.send(event).await {
                 Ok(()) => ControlFlow::Continue(()),
@@ -132,6 +121,32 @@ pub async fn run_setpoint_listener(
     .await;
 }
 
+/// What the control loop gets for `message`, a setpoint that arrived in `turn`
+/// now: `None` while the clock reads no time or on another motion epoch than
+/// the base's, and the reason to drop it when it gives no velocity.
+pub async fn setpoint_event(
+    placer: &Placer,
+    status: &BaseStatus,
+    slot: &MoveSlot,
+    turn: Turn,
+    message: drive_setpoints::Message,
+) -> Result<Option<Event>, String> {
+    let Some(received_ns) = clock::now_ns() else {
+        return Ok(None);
+    };
+    let Some(permit) = status.setpoint_permit(slot, message.motion_epoch) else {
+        return Ok(None);
+    };
+    let (velocity, stamp_ns) = placed_setpoint(placer, message, received_ns).await?;
+    Ok(Some(Event::Setpoint {
+        velocity,
+        stamp_ns,
+        received_ns,
+        permit,
+        turn,
+    }))
+}
+
 /// Log `dropped`, why a stream dropped a message at `now`, at most once per
 /// [`LOG_WINDOW`] of the stream's `drop_log`.
 fn warn_dropped(drop_log: &mut Throttle, now: Instant, dropped: impl Display) {
@@ -140,7 +155,7 @@ fn warn_dropped(drop_log: &mut Throttle, now: Instant, dropped: impl Display) {
     }
 }
 
-/// A zero brings the base to rest even when its leader has lost feedback.
+/// A zero brings the base to rest even when its writer has lost feedback.
 fn command_stamp(
     message: &drive_setpoints::Message,
     received_ns: i64,

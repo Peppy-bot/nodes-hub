@@ -9,13 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-# drive_link's window: the leader streams from each setpoint until more than
-# 0.5 s pass with no setpoint (control_core::drive_link's `WINDOW_NS`).
+# drive_link's window: the writer streams from each setpoint until more than
+# 0.5 s pass with no setpoint, or until its turn ends
+# (control_core::drive_link's `WINDOW_NS`).
 WINDOW_NS = 500_000_000
 # The longest the follower goes without a drive_states while the wheels
 # report: base_state's 0.1 s (botshare_backbone's `REPORT_PERIOD_NS`).
 REPORT_PERIOD_NS = 100_000_000
-# The longest a message takes to arrive in a trace: 0.5 s, past which a leader
+# The longest a message takes to arrive in a trace: 0.5 s, past which a writer
 # counts the base as not reporting.
 MAX_DELIVERY_DELAY_NS = 500_000_000
 
@@ -34,7 +35,7 @@ class Published(Generic[Limits]):
 
 
 class FollowerModel(Generic[Limits]):
-    """The follower of one pair. Events happen at the time of the last
+    """The follower of one base. Events happen at the time of the last
     `advance_to`, which gives the drive_states published since the time
     before, each with the follow_state at its own time."""
 
@@ -52,6 +53,8 @@ class FollowerModel(Generic[Limits]):
         self._report_period_ns = report_period_ns
         self._now_ns: int | None = None
         self._last_setpoint_ns: int | None = None
+        # Whether the turn of the newest setpoint's writer runs.
+        self._in_turn = False
         self._fleet_holds = False
         self._silent = True
         self._silence_lingers = False
@@ -101,7 +104,13 @@ class FollowerModel(Generic[Limits]):
             return False
         self._release(self._now_ns)
         self._last_setpoint_ns = self._now_ns
+        self._in_turn = True
         return self._state_at(self._now_ns) == "following"
+
+    def turn_ends(self) -> None:
+        """The turn of the base's writer ends now, and its stream with it; a
+        hold that waits for a pause of the setpoints waits on."""
+        self._in_turn = False
 
     def stop(self) -> bool:
         """The follower takes a robot stop now: whether it holds the base,
@@ -123,7 +132,7 @@ class FollowerModel(Generic[Limits]):
         self._fleet_holds = False
 
     def silence_starts(self) -> None:
-        """The wheels fall silent now: the hold lingers when the leader
+        """The wheels fall silent now: the hold lingers when the writer
         streams (`Follower::silence_starts`), the goal fails (`Base::step`),
         and no drive_states goes out (`Base::publish_reports`)."""
         if self._silent:
@@ -148,7 +157,7 @@ class FollowerModel(Generic[Limits]):
 
     def start_goal(self) -> bool:
         """A goal of the follower's node asks to start now: admitted while
-        the wheels report, the leader does not stream and no goal runs
+        the wheels report, the writer does not stream and no goal runs
         (`BaseStatus::admit`)."""
         now_ns = self._now_ns
         if (
@@ -166,7 +175,12 @@ class FollowerModel(Generic[Limits]):
         self._goal_runs = False
 
     def _streams_at(self, now_ns: int) -> bool:
-        """Whether the leader streams at `now_ns` (`Follower::streams_at`)."""
+        """Whether the writer streams at `now_ns` (`Follower::streams_at`)."""
+        return self._in_turn and self._unpaused_at(now_ns)
+
+    def _unpaused_at(self, now_ns: int) -> bool:
+        """Whether no pause of the window followed the newest setpoint at
+        `now_ns`, whoever sent it (`Follower::unpaused_at`)."""
         return (
             self._last_setpoint_ns is not None
             and now_ns - self._last_setpoint_ns <= WINDOW_NS
@@ -183,7 +197,8 @@ class FollowerModel(Generic[Limits]):
             )
             if now_ns - quiet_from > WINDOW_NS:
                 self._stop_ns = None
-        if self._silence_lingers and not self._silent and not self._streams_at(now_ns):
+        lingers = self._silence_lingers and not self._silent
+        if lingers and not self._unpaused_at(now_ns):
             self._silence_lingers = False
 
     def _state_at(self, now_ns: int) -> str:

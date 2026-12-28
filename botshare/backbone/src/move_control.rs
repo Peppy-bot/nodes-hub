@@ -334,7 +334,7 @@ fn shown_rounded(value: f64, round: fn(f64) -> f64) -> f64 {
 /// commands at least its floor, above its deadband. A leg that starts at
 /// rest, or from the end of another leg, passes its end by at most its axis's
 /// bound, a turn also ending less than [`TURN_END_RAD`] short of it. A leg
-/// the limiter starts faster, as on a move admitted the moment a leader's
+/// the limiter starts faster, as on a move admitted the moment a writer's
 /// stream ends while the base still rolls, passes it farther: the README's
 /// move_base section names that start. A base at rest outside its
 /// tolerances always has a leg that runs. Within the position tolerance, a
