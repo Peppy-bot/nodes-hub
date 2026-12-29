@@ -45,13 +45,16 @@ MAX_SCHEDULE_LAG_S = 1.0
 # episode stats on two sides of a two-sample fork (compute_stats.py, `if
 # reshaped.shape[0] < 2`) whose branches disagree on dtype for the integer
 # columns, so a one-frame episode writes a schema every later episode is
-# rejected against, wedging the session. Its depth encoder (HEVC) gives every
-# video of three frames or more a two-frame decode delay, and a two-frame video
-# either fails its own save (the muxer's "pts/dts pair unsupported") or saves
-# without the delay; the next episode appended to that video file then starts
-# at or before its last timestamp, and the muxer refuses every later save into
-# the file.
-MIN_EPISODE_FRAMES = 3
+# rejected against, wedging the session. Its depth encoder (HEVC, x265) sets
+# the decode delay of a video at the third frame. A shorter video gets the
+# delay from uninitialized memory: its own save fails, or the muxer refuses
+# every later save into its file, or the next episode goes in, with or without
+# frames that no longer load. A three-frame video always gets a delay of two
+# frames, but its last key frame can still refer to its first frame. The
+# library loads the first frame of the next episode from that key frame on, and
+# the decoder then rejects the wanted frame as a duplicate. A longer video drops
+# that reference before it ends.
+MIN_EPISODE_FRAMES = 4
 
 
 @dataclass(frozen=True)

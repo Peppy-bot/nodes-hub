@@ -292,7 +292,7 @@ def test_a_too_short_failure_reports_the_shortfall_and_what_ended_it():
     # Both halves are needed: an episode cut short by a low disk is a disk
     # problem, not a recording-technique problem.
     both = episode._too_short(1, "only 12 MB free under the session directory")
-    assert "need 3" in both and "12 MB free" in both
+    assert f"need {recording.MIN_EPISODE_FRAMES}" in both and "12 MB free" in both
     # Nothing captured at all still says why it ended.
     assert "cancelled by its caller" in episode._too_short(0, "cancelled by its caller")
 
@@ -307,7 +307,7 @@ def test_a_one_frame_episode_fails_and_is_discarded(tmp_path):
     asyncio.run(recorder._record(ctx, FakeToken()))
     ending, kind, message = ctx.ending()
     assert (ending, kind) == ("failed", ATTEMPT_FAILED)
-    assert "too short to save: 1 frame(s), need 3" in message
+    assert f"too short to save: 1 frame(s), need {recording.MIN_EPISODE_FRAMES}" in message
     # What ended it survives alongside the shortfall.
     assert "cancelled by its caller" in message
     assert sink.saves == 0
@@ -729,7 +729,8 @@ def test_a_recording_takes_its_first_frame_at_the_start_of_its_grid(tmp_path):
     assert ctx.ending() == (
         "failed",
         ATTEMPT_FAILED,
-        "too short to save: 1 frame(s), need 3 (cancelled by its caller)",
+        f"too short to save: 1 frame(s), need {recording.MIN_EPISODE_FRAMES} "
+        "(cancelled by its caller)",
     )
 
 
@@ -781,25 +782,28 @@ def test_a_cancel_before_any_frame_fails_the_goal_with_nothing_saved(tmp_path):
         assert ctx.ending() == (
             "failed",
             ATTEMPT_FAILED,
-            "too short to save: 0 frame(s), need 3 (cancelled by its caller)",
+            f"too short to save: 0 frame(s), need {recording.MIN_EPISODE_FRAMES} "
+            "(cancelled by its caller)",
         )
         assert sink.saves == 0
 
     asyncio.run(run())
 
 
-def test_a_two_frame_episode_fails_and_is_discarded(tmp_path):
-    # The library's depth encoder writes a two-frame video that the mp4 muxer
-    # refuses to append a later episode to.
+def test_an_episode_one_frame_below_the_minimum_fails_and_is_discarded(tmp_path):
+    # Saving this would leave the first depth frame of the next episode
+    # impossible to load.
+    frames = recording.MIN_EPISODE_FRAMES - 1
     sink = FakeSink(fps=100)
     recorder = recorder_on_a_still_clock(tmp_path, sink)
-    ctx = StopAtFrame(2, lambda ctx: ctx.request_cancel())
+    ctx = StopAtFrame(frames, lambda ctx: ctx.request_cancel())
 
     asyncio.run(recorder._record(ctx, FakeToken()))
     assert ctx.ending() == (
         "failed",
         ATTEMPT_FAILED,
-        "too short to save: 2 frame(s), need 3 (cancelled by its caller)",
+        f"too short to save: {frames} frame(s), need {recording.MIN_EPISODE_FRAMES} "
+        "(cancelled by its caller)",
     )
     assert (sink.saves, sink.discards) == (0, 1)
 

@@ -210,10 +210,11 @@ the grid again.
 
 An episode that cannot be written or saved fails its goal with
 `attempt_failed`, and its frames are dropped. So does an episode of fewer
-than three frames. LeRobot
+than four frames. LeRobot
 computes episode stats differently below two samples and the two branches
 disagree on dtype for the integer columns, so a one-frame episode writes a
 dataset schema every later episode is rejected against, which wedges the
-session past rescue by `finish_session`. LeRobot's depth encoder gives a
-two-frame video timestamps that the mp4 muxer refuses, in that episode's own
-save or in the save of every later episode appended to the same video file.
+session past rescue by `finish_session`. LeRobot's depth encoder gives a video
+of one or two frames random decode times, which can make its own save or every
+later save into the same video file fail. After an episode of three frames, the
+first depth frame of the next episode can be impossible to load.
