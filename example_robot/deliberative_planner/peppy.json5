@@ -4,7 +4,7 @@
     name: "deliberative_planner",
     tag: "v1",
     description: [
-      "The slow half of an example manipulation stack that runs on two machines. It plans at about 1 Hz from the images of the robot camera (any rgb_camera:v1), so it can run away from the robot, for example on a server with an accelerator. It is the planner of a deliberation pairing with reactive_policy.",
+      "The slow half of an example manipulation stack that runs on two machines. It plans at about 1 Hz from the images of the robot camera (any rgb_camera:v1), so it can run away from the robot, for example on a server with an accelerator. It is the writer of deliberation:v1 on one executor, reactive_policy.",
       "A mock, to read rather than to deploy: it runs no inference and needs no model weights. It reads the situation that the executor reports and sends subgoals back. It has no access to an actuator.",
     ],
     depends_on: {
@@ -12,10 +12,10 @@
       // which machine the camera runs on: placement is declared once, on the
       // instance, and never repeated at the point of use.
       contracts: [
-        { name: "rgb_camera", tag: "v1", link_id: "scene" }
-      ],
-      pairings: [
-        { name: "deliberation", tag: "v1", role: "planner", link_id: "deliberation" }
+        { name: "rgb_camera", tag: "v1", link_id: "scene" },
+        // It emits the subgoals of this contract, so it is its writer: it has
+        // the write access of the executor from the moment they are linked.
+        { name: "deliberation", tag: "v1", link_id: "deliberation" }
       ]
     },
     labels: [

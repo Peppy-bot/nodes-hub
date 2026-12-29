@@ -8,8 +8,8 @@ local behavior.
 
 A mock in the shape of a small onboard model. It runs no inference; it reports
 which subgoal it is currently servoing on, which is what a reader (or a test)
-needs in order to tell whether the cross-machine pairing is actually
-delivering. The behaviors here that are not scaffolding are the staleness
+needs in order to tell whether the subgoals of the planner actually arrive across the
+machines. The behaviors here that are not scaffolding are the staleness
 watchdog and the frame check below.
 
 The policy holds no tree of the robot's frames. It adopts a subgoal whose
@@ -26,9 +26,10 @@ import peppygen.clock
 from peppygen import NodeBuilder, NodeRunner
 from peppygen.consumed_topics.arm import joint_states
 from peppygen.consumed_topics.camera import video_stream
-from peppygen.paired_topics.deliberation import situation, subgoal
+from peppygen.consumed_topics.deliberation import subgoal
+from peppygen.emitted_topics.deliberation import situation
 from peppygen.parameters import Parameters
-from peppylib import CancellationToken
+from peppylib import CancellationToken, Turn
 
 # How often the current situation is pushed up to the planner. Deliberately
 # decoupled from `control_rate_hz`: the servo loop is local and runs hot, while
@@ -46,7 +47,7 @@ HOME_POSITION = [0.0, 0.0, 0.0]
 NO_SUBGOAL = 0
 
 # How the log names the frame of a target that gives none: the deliberation
-# pairing places such a target in the executor's robot frame.
+# contract places such a target in the executor's robot frame.
 ROBOT_FRAME = "the robot frame"
 
 
@@ -75,18 +76,19 @@ class Situation:
         self.camera_frame: str | None = None
         self._subgoal_id = NO_SUBGOAL
         self._target = None
+        self._turn: Turn | None = None
         self._adopted_at = None
         self._unknown_frame_logged = False
 
-    def offer(self, subgoal_id: int, target: subgoal.MessageTarget) -> bool:
-        """Adopts the subgoal when the policy can place its target, and says
+    def offer(self, turn: Turn, subgoal_id: int, target: subgoal.MessageTarget) -> bool:
+        """Adopts the subgoal of `turn` when the policy can place its target, and says
         whether it did: a target with no frame lies in the robot frame, and
         one in `camera_frame` where the camera's picture shows it. A subgoal
         whose target lies in another frame is dropped, the subgoal in force
-        stays, and the first drop of the run logs unknown_frame."""
+        stays, and the first drop of the run logs unknown_frame. A subgoal
+        of a turn that ended is dropped too."""
         if target.frame is None or target.frame == self.camera_frame:
-            self._adopt(subgoal_id, target)
-            return True
+            return self._adopt(turn, subgoal_id, target)
         if not self._unknown_frame_logged:
             self._unknown_frame_logged = True
             camera = (
@@ -103,26 +105,35 @@ class Situation:
             )
         return False
 
-    def _adopt(self, subgoal_id: int, target: subgoal.MessageTarget) -> None:
-        """Takes a subgoal as authoritative, starting its lifetime now.
+    def _adopt(
+        self, turn: Turn, subgoal_id: int, target: subgoal.MessageTarget
+    ) -> bool:
+        """Takes a subgoal as authoritative, starting its lifetime now, unless
+        its turn ended.
 
         The lifetime counts from this moment on this instance's own clock,
         whatever the planner's `timestamp` says: the two nodes can run on
         machines whose clocks differ.
         """
-        self._subgoal_id = subgoal_id
-        self._target = target
-        self._adopted_at = self._instance_clock.monotonic()
+        permit = turn.try_apply()
+        if permit is None:
+            return False
+        with permit:
+            self._turn = turn
+            self._subgoal_id = subgoal_id
+            self._target = target
+            self._adopted_at = self._instance_clock.monotonic()
+        return True
 
     def authoritative_subgoal(self) -> tuple[int, subgoal.MessageTarget] | None:
         """The `(subgoal_id, target)` in force right now, or None if stale.
 
-        This is the whole staleness watchdog. Peppy guarantees a dissolution
-        notice when a peer instance dies cleanly, but an unreachable daemon
-        cannot send one, so a node whose correctness depends on freshness owns
-        the bound itself.
+        A subgoal ends with the turn of its planner, which Peppy ends when the
+        planner stops or crashes. The daemon of an unreachable planner cannot
+        say that it ended, so a node whose correctness depends on freshness
+        owns a staleness watchdog too.
         """
-        if self._adopted_at is None:
+        if self._turn is None or not self._turn.is_active():
             return None
         age_s = self._instance_clock.monotonic() - self._adopted_at
         if age_s > self._subgoal_ttl_s:
@@ -158,27 +169,24 @@ async def track_camera(node_runner: NodeRunner, state: Situation) -> None:
 
 
 async def adopt_subgoals(node_runner: NodeRunner, state: Situation) -> None:
-    """Takes subgoals from the paired planner.
-
-    Subscribing before the pair exists is legal: the subscription follows the
-    slot's live pin and stays silent until a planner is paired.
-    """
+    """Takes the subgoals of the one planner that has the write access."""
     subscription = await subgoal.subscribe(node_runner)
-
-    peer = await subgoal.wait_paired(node_runner)
-    print(
-        f"[reactive_policy] paired with planner "
-        f"{peer.producer.core_node}/{peer.producer.instance_id}",
-        flush=True,
-    )
-
+    planner_turn: Turn | None = None
     while True:
         received = await subscription.next()
         if received is None:
             break
-        _peer, message = received
+        turn, message = received
+        if turn != planner_turn:
+            planner_turn = turn
+            planner = turn.writer.instance
+            print(
+                f"[reactive_policy] taking the subgoals of planner "
+                f"{planner.core_node}/{planner.instance_id}",
+                flush=True,
+            )
         target = message.target
-        if not state.offer(message.subgoal_id, target):
+        if not state.offer(turn, message.subgoal_id, target):
             continue
         print(
             f"[reactive_policy] adopted subgoal {message.subgoal_id} "
@@ -191,12 +199,12 @@ async def adopt_subgoals(node_runner: NodeRunner, state: Situation) -> None:
 async def report_situation(
     node_runner: NodeRunner, instance_clock: peppygen.clock.PeppyClock, state: Situation
 ) -> None:
-    """Publishes what this node is facing, up to the paired planner, at each
-    step of the instance's clock.
+    """Publishes what this node is facing, to every consumer, at each step of
+    the instance's clock.
 
-    Runs whether or not anything is escalated, so the planner always has recent
-    state to plan against rather than only hearing from the robot when it is
-    already stuck.
+    Runs with no planner and whether or not anything is escalated, so a planner
+    always has recent state to plan against rather than only hearing from the
+    robot when it is already stuck.
     """
     publisher = await situation.declare_publisher(node_runner)
     steps = instance_clock.steps(1.0 / SITUATION_RATE_HZ)
@@ -206,7 +214,7 @@ async def report_situation(
         authoritative = state.authoritative_subgoal()
         # Echoing the adopted subgoal back is what makes adoption observable
         # rather than assumed: the planner learns that the subgoal it sent is
-        # the one being acted on, and so does anything observing this role.
+        # the one being acted on, and so does every reader.
         active_subgoal_id = authoritative[0] if authoritative else NO_SUBGOAL
         await publisher.publish(
             situation.build_message(

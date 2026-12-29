@@ -86,10 +86,14 @@ def test_each_step_of_the_instances_clock_gives_one_subgoal(monkeypatch):
             plan = clock.loops[PLAN_PERIOD_S]
             await asyncio.wait_for(until(lambda: plan.waits == 1), TIMEOUT_S)
             plan.release(3)
-            subgoals = h.mocks.pairings.deliberation.subgoal
-            received = [
-                await asyncio.wait_for(subgoals.next(), TIMEOUT_S) for _ in range(3)
-            ]
+            executor = h.mocks.deps.deliberation
+            received = []
+            for _ in range(3):
+                turn, subgoal = await asyncio.wait_for(
+                    executor.subgoal.next(), TIMEOUT_S
+                )
+                assert turn == executor.device.turn()
+                received.append(subgoal)
             assert [subgoal.subgoal_id for subgoal in received] == [1, 2, 3]
             assert [subgoal.timestamp for subgoal in received] == [NOW_S] * 3
             await asyncio.wait_for(until(lambda: plan.waits == 4), TIMEOUT_S)

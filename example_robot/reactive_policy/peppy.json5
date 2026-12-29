@@ -4,8 +4,13 @@
     name: "reactive_policy",
     tag: "v1",
     description: [
-      "The fast half of an example manipulation stack that runs on two machines. It runs on the robot, on the machine of its camera (any rgb_camera:v1) and its arm (my_python_robot_arm), and is the executor of a deliberation pairing with deliberative_planner.",
-      "A mock, to read rather than to deploy: it runs no inference and moves no joint. It reports its situation to the planner ten times a second and adopts the subgoals of the planner whose target gives no frame, for the robot frame, or names the frame of its camera's pictures; it holds no tree of the robot's frames, so it drops a subgoal whose target lies in another frame and logs unknown_frame for the first. A subgoal stays in force for subgoal_ttl_ms after the policy adopts it. Past that time, the policy falls back to its own local behavior, so a slow or lost link to the planner does not stop it.",
+      "The fast half of an example manipulation stack that runs on two machines. It runs on the robot, on the machine of its camera (any rgb_camera:v1) and its arm (my_python_robot_arm), and implements deliberation:v1, where it is the executor and deliberative_planner the planner.",
+      "A mock, to read rather than to deploy: it runs no inference and moves no joint. It reports its situation ten times a second, with a planner or without one, and adopts the subgoals of the one planner that is linked to it, those whose target gives no frame, for the robot frame, or names the frame of its camera's pictures; it holds no tree of the robot's frames, so it drops a subgoal whose target lies in another frame and logs unknown_frame for the first. A subgoal stays in force for subgoal_ttl_ms after the policy adopts it, or until its planner stops. The policy then falls back to its own local behavior, so a slow or lost link to the planner does not stop it.",
+    ],
+    // The escalation path to the planner. This node is the implementer, so it
+    // starts and runs with no planner, and a planner depends on it.
+    implements: [
+      { name: "deliberation", tag: "v1", link_id: "deliberation" }
     ],
     depends_on: {
       // The camera by CONTRACT, not by node: any `rgb_camera:v1` implementation
@@ -17,12 +22,6 @@
       // joints rather than an interchangeable role.
       nodes: [
         { name: "my_python_robot_arm", tag: "v1", link_id: "arm" }
-      ],
-      // The escalation path to the planner. Invisible to the dependency graph
-      // above by design: the planner also talks back, and a mutual edge there
-      // would be a cycle.
-      pairings: [
-        { name: "deliberation", tag: "v1", role: "executor", link_id: "deliberation" }
       ]
     },
     labels: [
