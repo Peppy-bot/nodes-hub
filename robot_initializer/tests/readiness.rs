@@ -227,14 +227,14 @@ async fn a_simulated_robot_is_as_ready_as_its_simulation_says() -> peppygen::Res
     let flag = Arc::new(AtomicBool::new(false));
     pump_simulation_is_ready(simulation.is_ready, &flag);
 
-    // The simulation has not stood every limb yet: the robot is not ready.
+    // The robot does not stand yet: it is not ready.
     poll_until(&harness, false, Duration::from_secs(10)).await?;
 
-    // The simulation holds every limb pair: the robot is ready.
+    // The robot stands in the simulation: it is ready.
     flag.store(true, Ordering::SeqCst);
     poll_until(&harness, true, Duration::from_secs(10)).await?;
 
-    // A limb pair dissolves: the simulation's answer flips the robot back.
+    // The robot left the simulation: its answer flips the robot back.
     flag.store(false, Ordering::SeqCst);
     poll_until(&harness, false, Duration::from_secs(10)).await?;
 

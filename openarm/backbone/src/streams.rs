@@ -725,9 +725,9 @@ pub async fn run_gripper_command_listener(
 }
 
 /// Receive both arm followers' measured state forever, keeping the latest per
-/// arm. The governor anchors only on the followers bound to the arm slots: a
-/// stray broadcast producer cannot pose as an arm. Non-finite states are dropped so the coordinator never anchors a
-/// trajectory or a governor query on a bad measurement.
+/// arm. The governor anchors only on the followers bound to the arm slots.
+/// Non-finite states are dropped so the coordinator never anchors a trajectory
+/// or a governor query on a bad measurement.
 pub async fn run_joint_state_listener(
     runner: Arc<NodeRunner>,
     clock: PeppyClock,

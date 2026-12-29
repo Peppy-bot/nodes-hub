@@ -69,11 +69,12 @@ shutdown grace, and cancels a goal that the engine accepts in that time.
 Then the node's process ends, so a goal that the engine accepts later gets
 no cancel from this node.
 
-The robot's parts reach the engine through the backbone's pairings, one pair
-per limb and one for both wheels of a mobile base, on the engine's slots, and
-the engine tells one robot's parts from another's by the copy each pair
-belongs to, which is the name this node attached under. Every simulation
-stands as many robots as its machine can run.
+Once the robot stands, the engine offers each of its parts, one per limb and
+one for both wheels of a mobile base, as a named endpoint of the engine's
+slots, which the robot's backbone links to. The engine tells one robot's parts
+from another's by the copy in the name of the endpoint, which is the name this
+node attached under. Every simulation stands as many robots as its machine can
+run.
 
 A robot that drives its own hardware leaves the `simulation` slot vacant: it
 joins no simulation and starts at once, and its `model` names the
@@ -198,11 +199,11 @@ peppy node info robot_initializer:v1
 **`is_ready` never becomes true**
 Something answering for the robot is not reporting ready, and an unreachable
 answer counts as not ready. On a real robot that is one of the limb drivers;
-in a simulation it is the simulation, which reports the robot ready only
-once it stands and every one of its limb pairs is held. This node reports
-the aggregate, and logs a limb driver whose poll fails with the reply it
-gave; find a holdout that answers not ready in the drivers' own logs
-(`peppy node info <node>:v1` per limb node) or the simulation's.
+in a simulation it is the simulation, which reports the robot ready as soon as
+it stands, before anything drives it. This node reports the aggregate, and logs
+a limb driver whose poll fails with the reply it gave; find a holdout that
+answers not ready in the drivers' own logs (`peppy node info <node>:v1` per
+limb node) or the simulation's.
 
 **the node fails at start, saying the simulation refused it or did not stand it**
 The message gives the engine's failure kind and its reason. The engine
