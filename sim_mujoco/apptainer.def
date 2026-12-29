@@ -1,5 +1,5 @@
 Bootstrap: docker
-From: ghcr.io/peppy-bot/sim-mujoco:4.0.1-26
+From: ghcr.io/peppy-bot/sim-mujoco:4.0.1-27
 
 %labels
     Name sim-mujoco
