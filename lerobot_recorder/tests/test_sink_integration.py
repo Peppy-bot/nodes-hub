@@ -371,6 +371,9 @@ def test_save_episode_reports_a_short_video(tmp_path):
 
 # Large enough for the depth encoder (HEVC) to take the frame.
 DEPTH_W, DEPTH_H = 64, 48
+# Between the depths of two frames in a row; many times the step of the
+# library's 12-bit depth codes, so a loaded depth names its frame.
+DEPTH_STEP_M = 0.01
 
 
 def rgbd_row(i: int) -> FrameRow:
@@ -381,7 +384,7 @@ def rgbd_row(i: int) -> FrameRow:
         efforts=None,
         images={
             "rgbd0": np.full((DEPTH_H, DEPTH_W, 3), (i * 20) % 255, dtype=np.uint8),
-            "rgbd0_depth": np.full((DEPTH_H, DEPTH_W, 1), 0.5 + i / 100, dtype=np.float32),
+            "rgbd0_depth": np.full((DEPTH_H, DEPTH_W, 1), 0.5 + i * DEPTH_STEP_M, dtype=np.float32),
         },
     )
 
@@ -401,40 +404,59 @@ def rgbd_plan():
     return make_plan(state=(joint_entry(),), action=(action_entry(),), rgbd=1)
 
 
-def _save_after_an_episode_of(tmp_path, first_frames: int) -> int:
+def _frames_lost_after(tmp_path, first_frames: int, streaming_encoding: bool) -> list[int]:
     """Records an rgbd episode of `first_frames` frames and then one of
-    FRAMES, saving each until a save fails, and returns the episodes the
-    dataset holds."""
-    sink = _sink(tmp_path)
+    FRAMES, reopens the dataset, and loads each frame at its own time. Returns
+    the frames that the library cannot load. Each frame has a depth of its
+    own, which shows that a loaded frame is the wanted one."""
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.datasets.video_utils import FrameTimestampError
+
+    sink = _sink(tmp_path, streaming_encoding)
+    rows = [rgbd_row(i) for i in range(first_frames + FRAMES)]
 
     async def record():
         await sink.create(rgbd_schema(), rgbd_plan())
-        try:
-            for frames in (first_frames, FRAMES):
-                for i in range(frames):
-                    sink.add_frame(rgbd_row(i), task="smoke")
-                await sink.save_episode()
-        except (ValueError, RuntimeError) as e:
-            # The library refuses the save; the count of saved episodes
-            # shows which one it refused.
-            assert "Not yet implemented" in str(e) or "Invalid argument" in str(e), e
-            sink.discard_open_frames()
-        finally:
-            await sink.finalize()
+        for episode in (rows[:first_frames], rows[first_frames:]):
+            for frame in episode:
+                sink.add_frame(frame, task="smoke")
+            shortfall = await sink.save_episode()
+            assert shortfall.video_frames_missing == 0
+        await sink.finalize()
 
     asyncio.run(record())
-    return sink.episodes_saved
+    ds = LeRobotDataset(
+        "test/session",
+        root=str(tmp_path / "dataset"),
+        video_backend="pyav",
+        depth_output_unit="m",
+    )
+    assert len(ds) == len(rows)
+    lost = []
+    for i, recorded in enumerate(rows):
+        try:
+            depth = ds[i]["observation.images.rgbd0_depth"]
+        except FrameTimestampError:
+            lost.append(i)
+            continue
+        assert float(depth.mean()) == pytest.approx(
+            float(recorded.images["rgbd0_depth"].mean()), abs=DEPTH_STEP_M / 4
+        )
+    return lost
 
 
-def test_the_shortest_saved_episode_takes_a_later_one_into_its_depth_video(tmp_path):
-    """The library's depth encoder gives every video of three frames or more
-    a two-frame decode delay. A two-frame video fails its own save, or saves
-    without the delay, and then the next episode appended to its file starts
-    at or before its last timestamp and the muxer refuses that save. Pinned
-    against the library: the shortest episode the recorder saves takes the
-    next one, and one frame fewer does not."""
-    assert _save_after_an_episode_of(tmp_path / "floor", MIN_EPISODE_FRAMES) == 2
-    assert _save_after_an_episode_of(tmp_path / "below", MIN_EPISODE_FRAMES - 1) < 2
+@pytest.mark.parametrize("streaming_encoding", [True, False])
+def test_the_shortest_saved_episode_leaves_every_frame_of_a_later_one_loadable(
+    tmp_path, streaming_encoding
+):
+    """Pins MIN_EPISODE_FRAMES against the library: after the shortest episode
+    that the recorder saves, every depth frame of both episodes loads at its
+    own time. After an episode of one frame fewer, the depth video still takes
+    the next episode, but the first frame of that episode does not load."""
+    shortest = MIN_EPISODE_FRAMES
+    assert _frames_lost_after(tmp_path / "floor", shortest, streaming_encoding) == []
+    below = shortest - 1
+    assert _frames_lost_after(tmp_path / "below", below, streaming_encoding) == [below]
 
 
 def test_the_episode_after_a_discarded_two_frame_rgbd_episode_saves_whole(tmp_path):
