@@ -2733,7 +2733,7 @@ async fn a_goal_after_a_clear_the_node_has_not_heard_runs_to_its_end() -> peppyg
     let asked = rig.fleet.asked();
     assert!(!asked.is_empty(), "the node asks before it admits");
     for ask in asked {
-        assert_eq!(ask, MoveAsk::Instance(harness.instance_id().to_owned()));
+        assert_eq!(ask, MoveAsk::Called(harness.instance_id().to_owned()));
     }
     harness.shutdown().await
 }

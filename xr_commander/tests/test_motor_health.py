@@ -1,9 +1,9 @@
 import asyncio
 import math
-from types import SimpleNamespace
 
 import pytest
 from peppygen.consumed_topics.motor_health import motor_health as motor_health_topic
+from peppylib import ProducerRef
 
 from tests.helpers import FakeToken, StubTopic, boot, eventually, running_drain
 from xr_commander.motor_health import (
@@ -41,7 +41,7 @@ def report(
         "winding_temp_c": (31.0,) * count,
     } | readings
     store.update(
-        (CORE, instance),
+        ProducerRef(CORE, instance),
         levels,
         values["effort_fraction_rated"],
         values["effort_fraction_rated_sustained"],
@@ -103,7 +103,7 @@ def test_a_non_finite_reading_is_refused():
 def test_wire_levels_arrive_as_bytes_and_are_accepted():
     # The generated module deserializes the u8 vector as bytes.
     store = MotorHealthReports()
-    store.update((CORE, "left_arm"), bytes(ARM_LEVELS), (), (), (), (), ())
+    store.update(ProducerRef(CORE, "left_arm"), bytes(ARM_LEVELS), (), (), (), (), ())
     assert len(store.by_instance()) == 1
 
 
@@ -123,8 +123,8 @@ def test_an_instance_never_received_renders_nothing():
 def test_instances_follow_configured_producer_order(prefix):
     store = MotorHealthReports(
         bound_now=lambda: (
-            (CORE, f"{prefix}right_arm_inst"),
-            (CORE, f"{prefix}left_gripper_inst"),
+            ProducerRef(CORE, f"{prefix}right_arm_inst"),
+            ProducerRef(CORE, f"{prefix}left_gripper_inst"),
         )
     )
     report(store, instance=f"{prefix}left_gripper_inst", levels=(0,))
@@ -207,7 +207,7 @@ def test_a_single_motor_instance_is_one_row_carrying_its_name():
 def test_a_sensed_motor_row_reads_compactly():
     store = MotorHealthReports()
     store.update(
-        (CORE, "left_arm"),
+        ProducerRef(CORE, "left_arm"),
         (0, 1, 0, 0, 0, 0, 0),
         (0.10, 0.96, 0.10, 0.10, 0.10, 0.10, 0.10),
         (0.09, 0.93, 0.09, 0.09, 0.09, 0.09, 0.09),
@@ -223,7 +223,7 @@ def test_a_sensed_motor_row_reads_compactly():
 
 def test_an_unsensed_report_shows_state_words_only():
     store = MotorHealthReports()
-    store.update((CORE, "left_arm"), (0, 4, 0, 0, 0, 0, 0), (), (), (), (), ())
+    store.update(ProducerRef(CORE, "left_arm"), (0, 4, 0, 0, 0, 0, 0), (), (), (), (), ())
     rows = health_rows(store.by_instance())
     assert rows[0].text == "LEFT ARM (6 nominal)"
     assert rows[1].text == "j2 NOT REPORTING"
@@ -232,7 +232,7 @@ def test_an_unsensed_report_shows_state_words_only():
 
 def test_an_unsensed_all_nominal_report_is_the_bare_state_word():
     store = MotorHealthReports()
-    store.update((CORE, "left_arm"), (0,) * 7, (), (), (), (), ())
+    store.update(ProducerRef(CORE, "left_arm"), (0,) * 7, (), (), (), (), ())
     (row,) = health_rows(store.by_instance())
     assert row == HealthRow("LEFT ARM nominal", 0)
 
@@ -348,8 +348,8 @@ async def test_one_instance_id_on_two_core_nodes_is_two_producers(capsys):
     # core-a's instance sends a bad report, core-b's a good one, then core-a's
     # a bad one and a good one. The test checks that both producers' reports
     # are stored and that core-a's bad reports log one refusal.
-    here = SimpleNamespace(core_node="core-a", instance_id="left_arm_inst")
-    there = SimpleNamespace(core_node="core-b", instance_id="left_arm_inst")
+    here = ProducerRef("core-a", "left_arm_inst")
+    there = ProducerRef("core-b", "left_arm_inst")
     bad = _wire(levels=(9,) * 7)
     store = MotorHealthReports()
     async with running_drain(
@@ -371,7 +371,7 @@ async def test_one_instance_id_on_two_core_nodes_is_two_producers(capsys):
 
 def test_an_unwired_health_slot_is_distinguishable_from_a_quiet_one():
     unwired = MotorHealthReports(bound_now=lambda: ())
-    wired = MotorHealthReports(bound_now=lambda: ((CORE, "motor_inst"),))
+    wired = MotorHealthReports(bound_now=lambda: (ProducerRef(CORE, "motor_inst"),))
     assert unwired.by_instance() == wired.by_instance() == ()
     assert not unwired.producers_bound
     assert wired.producers_bound

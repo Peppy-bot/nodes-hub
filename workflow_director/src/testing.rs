@@ -20,7 +20,7 @@ use crate::contract::tests::TEST_ARM;
 use crate::engine::failure::Failure;
 use crate::engine::host::{CallEnd, Event, Feedback, Host, Joining};
 use crate::engine::plan::{Plan, Target};
-use crate::fleet::{Fleet, Instance, Robot, RobotContract, RobotLinks, Snapshot};
+use crate::fleet::{Endpoint, Fleet, Instance, Node, Robot, RobotContract, RobotLinks, Snapshot};
 
 /// A perception contract for the tests: a scan that gives item ids and
 /// their points, in one frame at one time, a locate that gives the point of
@@ -190,7 +190,32 @@ pub fn robot_with_a_reset(name: &str) -> Robot {
     robot
 }
 
-/// A snapshot of a fleet of `robots`.
+/// The node of `instance` of `robot`, which serves each contract that the
+/// robot lists for it at the slot of the name of the contract.
+fn node_of(robot: &Robot, instance: &Instance) -> Node {
+    Node {
+        name: format!("test_{}", instance.name),
+        tag: "v1".to_owned(),
+        endpoints: robot
+            .contracts
+            .iter()
+            .filter(|contract| contract.instances.contains(&instance.name))
+            .map(|contract| Endpoint {
+                slot: contract.name.clone(),
+                contract: contract.name.clone(),
+                contract_tag: contract.tag.clone(),
+            })
+            .collect(),
+        machines: Vec::new(),
+        instances: vec![(
+            instance.instance.clone(),
+            instance.core_node.clone(),
+            robot.name.clone(),
+        )],
+    }
+}
+
+/// A snapshot of a fleet of `robots`, with the node of each instance.
 pub fn snapshot(robots: Vec<Robot>) -> Snapshot {
     let contracts = [
         (ARM_PIN, TEST_ARM),
@@ -212,9 +237,14 @@ pub fn snapshot(robots: Vec<Robot>) -> Snapshot {
         .iter()
         .map(|robot| (robot.name.clone(), robot_links()))
         .collect();
+    let nodes = robots
+        .iter()
+        .flat_map(|robot| robot.instances.iter().map(|i| node_of(robot, i)))
+        .collect();
     let fleet = Fleet {
         version: "0.0.0-test".to_owned(),
         core_node: CORE.to_owned(),
+        nodes,
         robots: robots
             .into_iter()
             .map(|robot| (robot.name.clone(), robot))

@@ -18,7 +18,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import robot_description_py
@@ -27,7 +27,7 @@ from sim_robot_core.registry import Caller, Registry
 
 from _world import known, placement_at
 import runtime_fakes  # noqa: F401  pylint: disable=W0611  (installs the runtime robots_io imports)
-from runtime_fakes import CANCEL_REASONS, FailureKind
+from runtime_fakes import CANCEL_REASONS, FailureKind, robot_topics
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 
@@ -46,7 +46,7 @@ def _robots_io(world):
     io = RobotsIO.__new__(RobotsIO)
     io._world = world
     io._robots = Mock(spec=["renew", "release"])
-    io._io = Mock(spec=["setpoints"])
+    io._io = robot_topics()
     io._loop = Mock()
     io._loop.time.return_value = 0.0
     io._bind = Mock()
@@ -181,10 +181,10 @@ def _joining_io(model: str = "openarm_v2"):
     io._edits = Edits()
     io._promises = {"alpha": _Promise(placement=Mock(), known=known(model))}
     io._handovers = {}
-    io._robots = Mock(spec=["release", "stand"])
+    io._robots = Mock(spec=["release", "stand", "of_name"])
     io._models = MODELS
     # What the robot commanded, which a stand that never happens drops.
-    io._io = Mock(spec=["setpoints"])
+    io._io = robot_topics()
     io._loop = Mock()
     io._loop.time.return_value = 0.0
     return io
@@ -299,6 +299,81 @@ def test_a_stand_asks_the_stage_for_the_robots_own_model(model):
     assert asked == [("alpha", promised.known, promised.placement)]
 
 
+async def _stood(io: RobotsIO, goal) -> bool:
+    """Whether the robot of `goal` stands, the thread that steps the scene
+    taking up each change as it comes."""
+    standing = asyncio.create_task(io._stand(goal, "alpha", "openarm_v2"))
+    while not standing.done():
+        await asyncio.sleep(0)
+        io._edits.drain()
+    return await standing
+
+
+def test_a_robot_offers_its_cameras_and_lidars_in_the_scene_before_it_is_said_to_stand():
+    """The links of a copy that joins are judged once its robot is reported
+    to stand, so its cameras and lidars are offered by then."""
+    io = _joining_io()
+    order = []
+    io.stand = lambda *_: order.append("on the stage")
+    io._robots.stand.side_effect = lambda _: order.append("standing")
+
+    async def offer(robot):
+        assert robot is io._robots.of_name.return_value
+        order.append("offered")
+
+    io._io.offer_sensors = offer
+
+    assert asyncio.run(_stood(io, _Goal())) is True
+    assert order == ["on the stage", "offered", "standing"]
+    io._io.withdraw_sensors.assert_not_called()
+
+
+def test_a_robot_whose_cameras_and_lidars_cannot_be_offered_is_taken_out():
+    io = _joining_io()
+    io.stand = Mock()
+    io.unstand = Mock()
+    io._io.offer_sensors.side_effect = RuntimeError("the daemon is away")
+    goal = _Goal()
+
+    assert asyncio.run(_stood(io, goal)) is False
+
+    assert goal.answers == [
+        (
+            "failed",
+            FailureKind.RESOURCE_UNAVAILABLE,
+            "the robot's cameras and lidars could not be offered: the daemon is away",
+        )
+    ]
+    io._robots.stand.assert_not_called()
+    io._robots.release.assert_called_once_with("alpha")
+    io.unstand.assert_called_once_with("alpha")
+    assert io._io.withdraw_sensors.call_args_list == [call(io._robots.release.return_value)]
+
+
+@pytest.mark.parametrize(
+    ("ending", "withdrawn"),
+    [
+        (Ending.LEFT, True),
+        (Ending.LAPSED, True),
+        (Ending.FAILED, True),
+        (Ending.HANDED_OVER, False),
+        (Ending.STOPPED, False),
+    ],
+)
+def test_the_cameras_and_lidars_of_a_robot_go_as_it_leaves_the_stage(ending, withdrawn):
+    """A robot handed over stays where it stands, so what reads its sensors
+    reads on. An engine that stops ends every endpoint of its own."""
+    io = _joining_io()
+    io._edits = Mock(spec=["submit"])
+    io._edits.submit.return_value = _done()
+
+    asyncio.run(io._take_out(_Goal(), "alpha", ending, "why"))
+
+    assert io._io.withdraw_sensors.call_args_list == (
+        [call(io._robots.release.return_value)] if withdrawn else []
+    )
+
+
 def _done():
     """A future the thread that steps the scene has already answered."""
     future = concurrent.futures.Future()
@@ -374,18 +449,14 @@ PAIR_GRACE = "2.0s, the pair grace time this scene gives"
 # What each model's side of a mismatch names.
 OPENARM_V2_HAS = (
     "the model openarm_v2 has arms ['left_arm', 'right_arm'], "
-    "grippers ['left_gripper', 'right_gripper'], bases [], rgb_cameras ['wrist_left', 'wrist_right'], "
-    "rgbd_cameras ['chest'], lidars []"
+    "grippers ['left_gripper', 'right_gripper'], bases []"
 )
-SO101_HAS = (
-    "the model so101 has arms ['arm'], grippers ['gripper'], bases [], rgb_cameras ['wrist'], "
-    "rgbd_cameras [], lidars []"
-)
+SO101_HAS = "the model so101 has arms ['arm'], grippers ['gripper'], bases []"
 
 
 class _Pairs:
-    """What each robot holds on the six slots, as the engine reads its
-    pairs, and the setpoints of every robot."""
+    """What each robot holds on the slots of the limbs and of the base, as
+    the engine reads its pairs, and the setpoints of every robot."""
 
     def __init__(self, held: dict) -> None:
         self.held = dict(held)
@@ -437,7 +508,7 @@ def test_a_robot_that_left_before_it_stood_gives_back_its_name_and_its_spot():
     """Its stand still waits for the thread that steps the scene, so the
     stand is withdrawn: nothing stood, and the next copy takes the name."""
     io = _joining_io()
-    io._io = Mock(spec=["setpoints"])
+    io._io = robot_topics()
 
     stood = asyncio.run(io._stand(_Withdrawing(), "alpha", "openarm_v2"))
 
@@ -450,8 +521,8 @@ def test_a_robot_the_stage_refused_gives_back_its_name_and_its_spot():
     """The stage answered the stand with why it will not take the robot, so
     what the admission held goes back with the answer."""
     io = _joining_io()
-    io._io = Mock(spec=["setpoints"])
-    io._robots = Mock(spec=["release", "stand", "renew"])
+    io._io = robot_topics()
+    io._robots = Mock(spec=["release", "stand", "of_name", "renew"])
     io._unbind = lambda: None
     io._rebind = lambda: None
     io._world = Mock(spec=["add", "remove"])
@@ -476,8 +547,8 @@ def test_a_robot_that_stood_is_recorded_as_standing():
     """What marks it standing is what tells a copy re-registering that its
     own robot is there to be handed over."""
     io = _joining_io()
-    io._io = Mock(spec=["setpoints"])
-    io._robots = Mock(spec=["release", "stand", "renew"])
+    io._io = robot_topics()
+    io._robots = Mock(spec=["release", "stand", "of_name", "renew"])
     io._unbind = lambda: None
     io._rebind = lambda: None
     io._world = Mock(spec=["add", "remove"])
@@ -615,20 +686,6 @@ class TestPairGrace:
         assert io._lapse(robot) is None
         assert robot.last_paired_s == 10.0
 
-    def test_a_camera_left_unpaired_does_not_end_a_stay(self):
-        """A camera nobody views is not rendered, so an OpenArm v2 holding
-        its limbs and one of its three cameras holds what its model asks."""
-        held = Held(
-            arms=OPENARM_LIMBS.arms,
-            grippers=OPENARM_LIMBS.grippers,
-            rgb_cameras=frozenset({"wrist_left"}),
-        )
-        io = _fleet_io_at(now_s=10.0, fleet={"alpha": ("openarm_v2", held)})
-        robot = io._robots.of_name("alpha")
-
-        assert io._lapse(robot) is None
-        assert robot.last_paired_s == 10.0
-
     def test_a_robot_holding_no_pair_for_the_pair_grace_time_lapses(self):
         io = _fleet_io_at(now_s=10.0, fleet={"alpha": ("openarm_v2", Held())})
 
@@ -651,25 +708,12 @@ class TestPairGrace:
 
         assert io._lapse(io._robots.of_name("alpha")) == (
             f"this robot's pairs were not its model's for {PAIR_GRACE}: its pairs name "
-            "arms ['left_arm', 'right_arm'], grippers ['left_gripper'], bases [], rgb_cameras [], "
-            f"rgbd_cameras [], lidars [], and {OPENARM_V2_HAS}"
-        )
-
-    def test_a_robot_streaming_a_camera_its_model_lacks_lapses_naming_both_lists(self):
-        held = Held(
-            arms=SO101_LIMBS.arms, grippers=SO101_LIMBS.grippers, rgbd_cameras=frozenset({"chest"})
-        )
-        io = _fleet_io_at(now_s=10.0, fleet={"charlo": ("so101", held)})
-
-        assert io._lapse(io._robots.of_name("charlo")) == (
-            f"this robot's pairs were not its model's for {PAIR_GRACE}: its pairs name "
-            "arms ['arm'], grippers ['gripper'], bases [], rgb_cameras [], rgbd_cameras ['chest'], "
-            f"lidars [], and {SO101_HAS}"
+            f"arms ['left_arm', 'right_arm'], grippers ['left_gripper'], bases [], and {OPENARM_V2_HAS}"
         )
 
     def test_each_robot_of_a_fleet_is_held_to_its_own_model(self):
-        """An SO-101 stands beside an OpenArm on the same six slots. Each
-        holds its own model's limbs, and neither is asked for the other's."""
+        """An SO-101 stands beside an OpenArm on the same slots. Each holds
+        its own model's limbs, and neither is asked for the other's."""
         io = _fleet_io_at(
             now_s=10.0,
             fleet={"alpha": ("openarm_v2", OPENARM_LIMBS), "charlo": ("so101", SO101_LIMBS)},
@@ -698,7 +742,7 @@ class TestPairGrace:
         assert why == (
             f"this robot's pairs were not its model's for {PAIR_GRACE}: its pairs name "
             "arms ['left_arm', 'right_arm'], grippers ['left_gripper', 'right_gripper'], "
-            f"bases [], rgb_cameras [], rgbd_cameras [], lidars [], and {SO101_HAS}"
+            f"bases [], and {SO101_HAS}"
         )
         assert io._robots.of_name("charlo").last_paired_s == 0.0
         assert io._lapse(io._robots.of_name("alpha")) is None
@@ -761,10 +805,6 @@ class TestReadiness:
             assert not self._ready(self._standing({"alpha": ("openarm_v2", held)}), "alpha")
         jawless = Held(arms=SO101_LIMBS.arms)
         assert not self._ready(self._standing({"charlo": ("so101", jawless)}), "charlo")
-
-    def test_a_camera_left_unpaired_does_not_hold_readiness_back(self):
-        io = self._standing({"charlo": ("so101", SO101_LIMBS)})
-        assert self._ready(io, "charlo")
 
     def test_each_robot_of_a_fleet_is_judged_on_its_own_pairs_and_its_own_model(self):
         io = self._standing(

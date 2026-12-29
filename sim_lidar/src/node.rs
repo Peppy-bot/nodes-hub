@@ -6,15 +6,16 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use camera_core::linked_sensor;
 use camera_core::sensor_mounts::{
     DESCRIBE_SENSORS_TIMEOUT, DescribedSensors, LIDAR_2D, MountedSensor, check_relayed_frame,
-    read_sensor,
+    read_linked_sensor,
 };
 use control_core::latched_log::LatchedLog;
 use control_core::receiving::receive;
 use peppygen::consumed_services::sensor_mounts::describe_sensors;
+use peppygen::consumed_topics::simulation::scan_stream as simulation_scans;
 use peppygen::emitted_topics::lidar::scan_stream as lidar_scans;
-use peppygen::paired_topics::simulation::scan_stream as simulation_scans;
 use peppygen::{NodeRunner, Parameters, Result};
 use peppylib::runtime::CancellationToken;
 use tracing::{error, info};
@@ -90,17 +91,18 @@ async fn relay_scans(runner: Arc<NodeRunner>, lidar: MountedSensor, token: Cance
 
 /// The node's entry point, which the binary and the test harness boot. It
 /// reads the lidar it relays first, and relays nothing before: a relay whose
-/// instance id names no lidar in its copy, or whose name sensor_mounts gives
-/// no lidar's frame, fails its start.
+/// simulation link names no lidar, or a lidar that sensor_mounts does not
+/// list, fails its start.
 pub async fn setup(_params: Parameters, node_runner: Arc<NodeRunner>) -> Result<()> {
     let token = node_runner.cancellation_token().clone();
+    let simulated = linked_sensor!(LIDAR_2D, simulation_scans::bound_producer(&node_runner))
+        .map_err(|refusal| peppygen::Error::Node(refusal.into()))?;
     let asker = node_runner.clone();
     let mounts = describe_sensors::bound_producer(&node_runner).clone();
-    let Some(lidar) = read_sensor(
+    let Some(lidar) = read_linked_sensor(
         LIDAR_2D,
-        node_runner.copy(),
-        node_runner.processor().bound_instance_id(),
-        Some(async move || {
+        &simulated.name,
+        async move || {
             describe_sensors::poll(&asker, &mounts, DESCRIBE_SENSORS_TIMEOUT)
                 .await
                 .map(|answer| DescribedSensors {
@@ -109,7 +111,7 @@ pub async fn setup(_params: Parameters, node_runner: Arc<NodeRunner>) -> Result<
                     sensor_frames: answer.data.sensor_frames,
                     carried_by: answer.data.carried_by,
                 })
-        }),
+        },
         node_runner.cancellation_token().cancelled(),
     )
     .await

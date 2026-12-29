@@ -58,7 +58,7 @@ class _Robots:
 
 @pytest.fixture(name="io")
 def io_fixture(loop):
-    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots())
+    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots(), renders=False)
     io._clock_publisher = _FakeClockPublisher()
     return io
 
@@ -71,7 +71,7 @@ async def _drain(loop_turns: int = 10) -> None:
 
 
 def test_a_consumer_stamps_from_its_bound_clock(loop, monkeypatch):
-    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots())
+    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots(), renders=False)
     monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: 5_000_000_000)
     assert io.timestamp_s() == 5.0
     # And the publisher paths are inert: nothing declared, nothing recorded.
@@ -97,7 +97,7 @@ def test_a_publisher_stamps_an_earlier_engine_instant_as_itself(io):
 def test_a_consumer_stamps_an_earlier_engine_instant_that_long_before_its_bound_clocks_now(
     loop, monkeypatch
 ):
-    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots())
+    io = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots(), renders=False)
     monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: 5_000_000_000)
     assert io.timestamp_at_s(1.1, 1.25) == pytest.approx(4.85)
 
@@ -188,7 +188,7 @@ def test_a_capture_is_stamped_on_the_state_timeline_or_not_at_all(io, loop, monk
     io.record_engine_time(3.25)
     assert io.capture_timestamp_s() == 3.25
 
-    follower = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots())
+    follower = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots(), renders=False)
     monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: 7_000_000_000)
     assert follower.capture_timestamp_s() == 7.0
 
@@ -205,7 +205,7 @@ def test_the_placements_stand_at_the_start_of_the_timeline_until_the_first_step(
     # The world's records hold at the step that recorded them.
     assert io.placement_timestamp_s(2.5) == 2.5
 
-    follower = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots())
+    follower = sim_topics.SimTopicIO(node_runner=object(), loop=loop, robots=_Robots(), renders=False)
     monkeypatch.setattr(sim_topics.clock, "now_ns", lambda: 7_000_000_000)
     assert follower.placement_timestamp_s(None) == 7.0
 

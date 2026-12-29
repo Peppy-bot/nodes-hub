@@ -16,7 +16,6 @@ use peppy_codec::consumer::{
     ServiceClient, TopicConsumer, contract_topic_codec,
 };
 use peppygen::NodeRunner;
-use peppylib::messaging::ProducerRef;
 use serde_json::Value as Json;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -97,13 +96,6 @@ fn client_of(
             binding,
         ),
     })
-}
-
-fn producer_of(target: &Target) -> ProducerRef {
-    ProducerRef::new(
-        target.producer.core_node.clone(),
-        target.producer.instance.clone(),
-    )
 }
 
 /// The feedback of `handle` as the codec decodes it, to the end of the stream
@@ -266,7 +258,7 @@ impl LiveHost {
                 runner.messenger(),
                 &identity,
                 &binding,
-                &producer_of(target),
+                &target.producer,
                 topic.qos_profile,
                 topic.retention,
                 codec,
@@ -338,13 +330,12 @@ impl LiveHost {
         feedback: Option<Feedback<'_>>,
     ) -> CallEnd {
         let messenger = self.runner.messenger();
-        let producer = producer_of(target);
         let handle = client
             .fire_goal(
                 messenger,
                 &self.identity,
                 binding,
-                &producer,
+                &target.producer,
                 &request,
                 peppylib::messaging::DEFAULT_FEEDBACK_BOUND,
                 ADMISSION,
@@ -367,7 +358,7 @@ impl LiveHost {
         let requests = handle.requests();
         let member = format!(
             "{}.{} on {}",
-            target.contract, target.member, target.producer.instance
+            target.contract, target.member, target.producer.instance_id
         );
         let (mut reports, _unread) = match feedback {
             Some(sink) => {
@@ -484,7 +475,7 @@ impl Host for LiveHost {
         feedback: Option<Feedback<'_>>,
     ) -> CallEnd {
         if target.moves_robot {
-            match self.leases.check_move(&target.producer.instance).await {
+            match self.leases.check_move(&target.producer).await {
                 Ok(None) => {}
                 Ok(Some(refused)) => {
                     return CallEnd::MoveRefused {
@@ -511,7 +502,7 @@ impl Host for LiveHost {
                         messenger,
                         &self.identity,
                         binding,
-                        &producer_of(target),
+                        &target.producer,
                         &request,
                         None,
                     )
@@ -566,7 +557,7 @@ impl Host for LiveHost {
 
     async fn stack_halted(&self, target: &Target) -> bool {
         matches!(
-            self.leases.check_move(&target.producer.instance).await,
+            self.leases.check_move(&target.producer).await,
             Ok(Some(Refused { halted: true, .. }))
         )
     }

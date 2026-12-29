@@ -372,8 +372,8 @@ async def rig(*robots: str):
     robots = list(robots or (ROBOT,))
     async with boot_clocked(
         clock="consumer",
-        robot_stop_instance_ids=robots,
-        base_instance_ids=robots,
+        robot_stop_targets=robots,
+        base_targets=robots,
     ) as h:
         await instance_clock_at(h, START_NS)
         the_rig = Rig(
@@ -393,9 +393,9 @@ async def test_a_stop_before_the_instance_clock_ticks_takes_holds_and_releases()
     by the take rule."""
     async with boot_clocked(
         clock="consumer",
-        robot_stop_instance_ids=[ROBOT],
-        postures_instance_ids=[ROBOT],
-        base_instance_ids=[ROBOT],
+        robot_stop_targets=[ROBOT],
+        postures_targets=[ROBOT],
+        base_targets=[ROBOT],
     ) as h:
         instance_clock = await peppygen.clock.init(h.node_runner)
         goals = postures.PostureGoals(

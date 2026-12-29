@@ -193,7 +193,7 @@ class _CameraStream:
         self, config: CameraConfig, robot: str, scene_name: str, capture_indices=None
     ) -> None:
         self.config = config
-        # The robot whose camera pair carries these frames.
+        # The robot that offers this camera.
         self.robot = robot
         # What this camera is called in the composed scene, which is the
         # robot's prefix and the camera's own name.
@@ -214,7 +214,8 @@ class _CameraStream:
 
 class MujocoCameraSensor:
     """Renders the configured robot-mounted cameras off the physics thread and
-    publishes their frames.
+    publishes their frames. A camera is rendered only while something is linked
+    to its endpoint (SimTopicIO.camera_linked).
 
     MuJoCo renders on demand rather than on a pipeline clock, so a private
     thread owns the GL context and every Renderer (EGL contexts are bound to
@@ -236,7 +237,7 @@ class MujocoCameraSensor:
         self._model = model
         # Every camera of every robot standing, keyed by the robot it belongs
         # to and the camera it is: two robots of one model carry the same
-        # camera names, and each publishes on its own pair. A camera that was
+        # camera names, and each publishes at its own endpoint. A camera that was
         # already streaming keeps counting its frames from where it was, so
         # what a consumer pairs a frame by runs on across a scene composed
         # again around it.
@@ -387,12 +388,13 @@ class MujocoCameraSensor:
 
         now = time.monotonic()
         self._report_late_deliveries(now)
-        for stream in self._streams.values():
+        linked = self._linked_streams()
+        for stream in linked:
             if stream.info.take_if_due(now):
                 self._publish_stream_info(stream)
                 self._publish_geometry(stream)
 
-        due = [s for s in self._streams.values() if s.frames.take_if_due(now)]
+        due = [stream for stream in linked if stream.frames.take_if_due(now)]
         if not due:
             return
         timestamp_s = self._pose.read_into(qpos)
@@ -412,6 +414,17 @@ class MujocoCameraSensor:
                 continue
             self._note_gap(stream, now)
             stream.last_delivery_s = now
+
+    def _linked_streams(self) -> list[_CameraStream]:
+        """The cameras that something reads now. The time that one goes unread
+        is no late delivery of it."""
+        linked = []
+        for stream in self._streams.values():
+            if self._io.camera_linked(stream.robot, stream.config):
+                linked.append(stream)
+            else:
+                stream.last_delivery_s = None
+        return linked
 
     def _note_gap(self, stream: _CameraStream, now: float) -> None:
         gap = stream.gap_s(now)

@@ -209,7 +209,7 @@ fn holds_an_item<H: Host>(ctx: &RunCtx<'_, H>, target: &Target, state: &Json) ->
         at: target.role.to_string(),
         message: format!(
             "`{robot}` holds an item in its {noun} {grippers}, as get_state of `{}` says",
-            target.producer.instance
+            target.producer.instance_id
         ),
     })
 }
@@ -313,7 +313,11 @@ fn refused<H: Host>(ctx: &RunCtx<'_, H>, target: &Target, failure: &Failure) -> 
         at: target.role.to_string(),
         message: format!(
             "the reset call `{}.{}` on `{}` of `{robot}` failed with {}: {}",
-            target.contract, target.member, target.producer.instance, failure.kind, failure.message
+            target.contract,
+            target.member,
+            target.producer.instance_id,
+            failure.kind,
+            failure.message
         ),
     })
 }

@@ -58,7 +58,7 @@ fn config() -> Config {
         parameters: Some(Parameters {
             cache_window_s: 10.0,
         }),
-        transforms_instance_ids: vec![INITIALIZER.into(), BACKBONE.into()],
+        transforms_targets: vec![INITIALIZER.into(), BACKBONE.into()],
         clock: HarnessClock::Consumer,
         ..Config::default()
     }

@@ -85,7 +85,7 @@ from xr_commander import (
     tls,
     video,
 )
-from xr_commander.bus import log, producer_key
+from xr_commander.bus import log
 from xr_commander.clutch import HandClutch
 from xr_commander.devices import Hand, primary_pressed, secondary_pressed
 from xr_commander.publish import MeasuredPoses
@@ -274,16 +274,12 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     # slot is read live, so a producer that joins after start-up brings the
     # section.
     active_alerts = alerts.ActiveAlerts(
-        bound_now=lambda: (
-            producer_key(p) for p in alerts_topic.bound_producers(node_runner)
-        ),
+        bound_now=lambda: alerts_topic.bound_producers(node_runner),
     )
     # Shared by the health listener and the status panel, on the same
     # unwired-is-not-healthy reasoning as the alerts.
     motor_reports = motor_health.MotorHealthReports(
-        bound_now=lambda: tuple(
-            producer_key(p) for p in motor_health_topic.bound_producers(node_runner)
-        ),
+        bound_now=lambda: motor_health_topic.bound_producers(node_runner),
     )
     tasks = [
         asyncio.create_task(

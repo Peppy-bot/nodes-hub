@@ -76,7 +76,8 @@ class Ending(enum.Enum):
     HANDED_OVER = "handed over"
     #: The engine is going down and takes every robot with it.
     STOPPED = "stopped"
-    #: Its holder could not be told it stands, so it is taken out.
+    #: Its cameras and lidars could not be offered, or its holder could not
+    #: be told it stands, so it is taken out.
     FAILED = "failed"
 
 
@@ -97,8 +98,8 @@ class RobotsIO:
     ) -> None:
         self._node_runner = node_runner
         self._loop = loop
-        # The models this engine stands, each with the limbs, cameras and
-        # lidars a robot of it pairs.
+        # The models this engine stands, each with the limbs and the base a
+        # robot of it pairs, and the cameras and the lidars it offers.
         self._models = models
         self._world = world
         self._robots = robots
@@ -431,8 +432,10 @@ class RobotsIO:
         # its name free, so it is stood afresh, under the name and on the
         # spot it is promised then.
         self._forget(name)
-        self._robots.release(name)
+        robot = self._robots.release(name)
         if ending is not Ending.STOPPED:
+            if robot is not None:
+                self._io.withdraw_sensors(robot)
             try:
                 await asyncio.wrap_future(self._edits.submit(lambda: self.unstand(name)))
             except Exception as error:  # pylint: disable=W0718
@@ -487,8 +490,26 @@ class RobotsIO:
                 f"the scene could not stand the robot: {error}",
             )
             return False
+        if not await self._offer_sensors(context, name):
+            return False
         self._robots.stand(name)
         logger.info("robot '%s' (%s) is in the scene", name, model)
+        return True
+
+    async def _offer_sensors(self, context: attach.GoalContext, name: str) -> bool:
+        """Offers the cameras and lidars of the robot, ahead of the report that
+        it stands, so each link of its copy is judged by then. False when they
+        could not be offered: the robot is taken out."""
+        try:
+            await self._io.offer_sensors(self._robots.of_name(name))
+        except Exception as error:  # pylint: disable=W0718
+            await self._take_out(
+                context,
+                name,
+                Ending.FAILED,
+                f"the robot's cameras and lidars could not be offered: {error}",
+            )
+            return False
         return True
 
     async def _watch(
@@ -535,14 +556,14 @@ class RobotsIO:
         starting its pair grace time again, and a robot no limb or base reached
         yet keeps its place for as long as its goal runs. A robot holding no
         pair is told so, and any other which of its pairs and its model's
-        limbs, base, cameras and lidars differ."""
+        limbs and base differ."""
         now = self._loop.time()
         held = self._io.held_by(robot.name)
         mismatch = robot.entry.mismatch(held)
         if mismatch is None:
             self._robots.note_paired({robot.name}, now)
             return None
-        if held.holds_a_driven_part():
+        if not held.is_empty():
             self._robots.note_driven_part_reached(robot.name, now)
         if not robot.pair_grace_ran_out(now, self._pair_grace_s):
             return None

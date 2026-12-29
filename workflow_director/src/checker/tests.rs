@@ -1418,16 +1418,6 @@ fn an_anomaly_monitor_answers_its_picture_as_data() {
             MONITOR_PIN.to_owned(),
             Arc::new(ContractShape::parse(&monitor(picture), MONITOR_PIN).unwrap()),
         );
-        fleet.fleet.nodes.push(crate::fleet::Node {
-            name: "monitor".to_owned(),
-            tag: "v1".to_owned(),
-            machines: Vec::new(),
-            instances: vec![(
-                "alpha_brain".to_owned(),
-                "core".to_owned(),
-                "alpha".to_owned(),
-            )],
-        });
         let incidents: Incidents = serde_json::from_value(json!({
             "monitor": { "contract": "test_monitor:v1", "member": "check", "stack_instance": "alpha_brain" },
         }))
@@ -1510,7 +1500,7 @@ fn the_reset_calls_each_contract_of_the_reset_that_a_bound_robot_has() {
                 (
                     target.role.to_string(),
                     format!("{}.{}", target.contract, target.member),
-                    target.producer.instance.clone(),
+                    target.producer.instance_id.clone(),
                     target.moves_robot,
                 )
             })

@@ -21,6 +21,7 @@ import _world  # noqa: E402
 import isaac_models  # noqa: E402
 from camera_sensor import _MAX_CAPTURE_FAILURES, IsaacCameraSensor  # noqa: E402
 from entries import entry  # noqa: E402
+from render_products import RenderProducts  # noqa: E402
 from sim_robot_core.cameras import DEPTH_TO_COLOR, CameraConfig, DepthSpec, pinhole  # noqa: E402
 
 _WIDTH, _HEIGHT = 4, 2
@@ -33,6 +34,10 @@ _HALF_RESOLUTION_DEPTH = DepthSpec(
 class FakeAnnotator:
     def __init__(self):
         self.data = np.zeros((0,), dtype=np.uint8)
+        self.attached = True
+
+    def detach(self):
+        self.attached = False
 
     def get_data(self):
         return self.data
@@ -48,6 +53,9 @@ class FakeHydraTexture:
     def set_updates_enabled(self, enabled):
         self._log.append(enabled)
 
+    def set_camera_path(self, path):
+        self.camera_path = path
+
 
 class FakeRenderProduct:
     def __init__(self):
@@ -62,6 +70,11 @@ class FakeIO:
         self.geometries = []
         self.depth_payloads = []
         self.delivers = delivers
+        # The cameras nothing reads now.
+        self.unread = set()
+
+    def camera_linked(self, robot, camera):
+        return camera.name not in self.unread
 
     def timestamp_s(self):
         return 123.0
@@ -115,7 +128,7 @@ def _rig(*cameras, throttled=True):
     """A sensor rendering `cameras`, each through a stand-in render product
     and color annotator of its own, and the IO it publishes to."""
     io = FakeIO()
-    sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(*cameras), io)
+    sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(*cameras), io, RenderProducts())
     annotators = {camera.name: FakeAnnotator() for camera in cameras}
     render_products = {camera.name: FakeRenderProduct() for camera in cameras}
     for camera in cameras:
@@ -263,6 +276,70 @@ class TestPacedOnTheEngineClock:
         assert Counter(name for _, name, *_ in io.infos) == {camera.name: 1 for camera in cameras}
 
 
+class TestReadBySomething:
+    """A camera renders and is described only while something reads it,
+    whatever the cameras beside it do."""
+
+    def _step(self, sensor, io, second):
+        """One second of steps: the cameras that rendered over it and those
+        described."""
+        io.infos.clear()
+        io.geometries.clear()
+        frames = len(io.frames)
+        for tick in range(3 * _FPS):
+            sensor.step(second + tick / (3 * _FPS))
+        described = {name for _, name, *_ in io.infos + io.geometries}
+        return {name for _, name, *_ in io.frames[frames:]}, described
+
+    def test_a_camera_starts_with_its_first_reader_and_stops_as_the_last_one_leaves(self):
+        sensor, annotators, render_products, io = _rig(_camera("wrist"), _camera("chest"))
+        for annotator in annotators.values():
+            annotator.make_valid()
+
+        io.unread = {"wrist", "chest"}
+        assert self._step(sensor, io, 1) == (set(), set())
+        assert [product.updates for product in render_products.values()] == [[], []]
+
+        io.unread = {"wrist"}
+        assert self._step(sensor, io, 2) == ({"chest"}, {"chest"})
+        assert render_products["wrist"].updates == []
+
+        io.unread = set()
+        assert self._step(sensor, io, 3) == ({"wrist", "chest"}, {"wrist", "chest"})
+
+        io.unread = {"chest"}
+        assert self._step(sensor, io, 4) == ({"wrist"}, {"wrist"})
+        assert render_products["chest"].updates[-1] is False
+
+    @pytest.mark.parametrize("steps_into_the_capture", [1, 2])
+    def test_a_camera_whose_last_reader_leaves_in_its_capture_stops_rendering(
+        self, steps_into_the_capture
+    ):
+        sensor, annotator, render_product, io = _sensor()
+        for _ in range(steps_into_the_capture):
+            sensor.step(0.0)
+        assert render_product.updates == [True]
+
+        io.unread = {"cam"}
+        annotator.make_valid()
+        sensor.step(0.0)
+
+        assert render_product.updates == [True, False]
+        assert sensor._armed == set() and sensor._warming == set()
+        assert io.frames == []
+
+    def test_a_reader_that_comes_back_finds_no_failed_read_counted(self):
+        sensor, _annotator, _render_product, io = _sensor()
+        for _ in range(4):
+            sensor.step(0.0)
+        assert sensor._capture_failures["cam"] > 0
+
+        io.unread = {"cam"}
+        sensor.step(0.0)
+
+        assert sensor._capture_failures["cam"] == 0
+
+
 class TestUnthrottled:
     def test_due_captures_immediately_without_arming(self):
         sensor, annotator, render_product, io = _sensor(throttled=False)
@@ -278,7 +355,7 @@ class TestRgbdCapture:
     def test_throttled_cycle_publishes_subsampled_depth(self):
         camera = _camera("rgbd", depth=_HALF_RESOLUTION_DEPTH)
         io = FakeIO()
-        sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(camera), io)
+        sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(camera), io, RenderProducts())
         color = FakeAnnotator()
         color.make_valid()
         depth = FakeAnnotator()
@@ -298,6 +375,20 @@ class TestRgbdCapture:
         assert len(payload) == (_WIDTH // 2) * (_HEIGHT // 2) * 2
 
 
+class TestTeardown:
+    def test_its_render_products_stop_and_go_back_for_the_next_rig_of_their_size(self):
+        sensor, annotators, render_products, _io = _rig(_camera("left"), _camera("right"))
+
+        sensor.teardown()
+
+        assert not any(annotator.attached for annotator in annotators.values())
+        assert [product.updates for product in render_products.values()] == [[False], [False]]
+        lent = [sensor._products.lend(f"/World/bravo/{side}", (_WIDTH, _HEIGHT)) for side in "ab"]
+        assert {id(product) for product in lent} == {
+            id(product) for product in render_products.values()
+        }
+
+
 class TestGeometry:
     def test_geometry_goes_out_with_the_stream_info(self):
         sensor, _, _, io = _sensor()
@@ -308,7 +399,7 @@ class TestGeometry:
     def test_an_rgbd_cameras_depth_grid_is_a_centred_pinhole(self):
         camera = _camera("rgbd", depth=_HALF_RESOLUTION_DEPTH)
         io = FakeIO()
-        sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(camera), io)
+        sensor = IsaacCameraSensor("alpha", "/World/alpha", _known(camera), io, RenderProducts())
 
         sensor._publish_geometry(camera)
 
@@ -344,7 +435,7 @@ class TestWhereAModelsCamerasHang:
 
     @staticmethod
     def _hang(stage, root: str, known):
-        sensor = IsaacCameraSensor("charlo", root, known, FakeIO())
+        sensor = IsaacCameraSensor("charlo", root, known, FakeIO(), RenderProducts())
         return [
             sensor._define_camera_prim(stage, stage.GetPrimAtPath(root), camera)
             for camera in known.entry.cameras
@@ -352,7 +443,7 @@ class TestWhereAModelsCamerasHang:
 
     def test_each_picture_names_the_optical_frame_the_robots_description_gives_its_camera(self):
         so101 = _world.known("so101")
-        sensor = IsaacCameraSensor("charlo", "/World/charlo", so101, FakeIO())
+        sensor = IsaacCameraSensor("charlo", "/World/charlo", so101, FakeIO(), RenderProducts())
         annotator = FakeAnnotator()
         annotator.data = np.ones((so101.entry.cameras[0].height, so101.entry.cameras[0].width, 4), dtype=np.uint8)
         sensor._annotators[("wrist", "color")] = annotator
@@ -365,11 +456,11 @@ class TestWhereAModelsCamerasHang:
 
     def test_the_rig_is_the_cameras_of_the_robots_own_model(self):
         so101 = _world.known("so101")
-        sensor = IsaacCameraSensor("charlo", "/World/charlo", so101, FakeIO())
+        sensor = IsaacCameraSensor("charlo", "/World/charlo", so101, FakeIO(), RenderProducts())
         assert list(sensor._cameras) == ["wrist"]
 
         openarm = _world.known("openarm_v2")
-        sensor = IsaacCameraSensor("alpha", "/World/alpha", openarm, FakeIO())
+        sensor = IsaacCameraSensor("alpha", "/World/alpha", openarm, FakeIO(), RenderProducts())
         assert list(sensor._cameras) == ["wrist_left", "wrist_right", "chest"]
 
     def test_an_so101s_wrist_camera_hangs_from_its_own_gripper_link(self):

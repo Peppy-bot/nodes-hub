@@ -3,7 +3,7 @@
 The Isaac Sim 6.2.0 simulation node. It opens an empty stage and stands every
 robot that attaches to it, of any model it has an entry for, side by side: an
 OpenArm v1, an OpenArm v2, an SO-101 and a botshare base share one stage, one
-physics scene and the same six pairing slots. It runs headless with WebRTC
+physics scene and the same slots. It runs headless with WebRTC
 streaming, renders each robot's own cameras, sweeps its own 2-D lidars, and
 serves runtime scene and object editing.
 
@@ -14,7 +14,8 @@ serves runtime scene and object editing.
   `openarm_v2`, `so101`, `botshare_base`
 - One entry per model under `engine/models/`, beside the entry
   `sim_robot_core` shares with every engine
-- Peppy runtime integration over six pairing slots that name no robot
+- Peppy runtime integration over pairing slots and named endpoints, whose slots
+  name no robot
 - A rolling robot, the botshare base, each wheel run as its driver runs it
   in profile velocity mode
 - Headless WebRTC streaming
@@ -53,7 +54,7 @@ Systems with less RAM may require additional swap during image build or startup.
 
 ```text
 sim_isaac/
-  peppy.json5          the node: its contracts, its six slots, its parameters
+  peppy.json5          the node: its contracts, its slots, its parameters
   apptainer.def        the node image, on ghcr.io/peppy-bot/sim-isaac
   engine/              the engine, copied to /opt/sim_isaac/engine
     launch.py          the entry point
@@ -65,21 +66,27 @@ sim_isaac/
   tests/               GPU-free suites, their own uv project
 ```
 
-## The six slots
+## The slots
 
-The engine declares one slot per kind of pair, each `zero_or_more`:
+The engine declares one pairing slot per kind of driven part, each
+`zero_or_more`:
 
 | Slot | Pairing | Role | A pair names |
 |---|---|---|---|
 | `arms` | `joint_link` | follower | an arm of a robot |
 | `grippers` | `gripper_link` | follower | a gripper of a robot |
 | `bases` | `joint_link` | follower | the base of a rolling robot |
-| `rgb_cameras` | `sim_rgb_camera_link` | camera | a colour camera of a robot |
-| `rgbd_cameras` | `sim_rgbd_camera_link` | camera | a colour and depth camera of a robot |
-| `lidars` | `sim_lidar_2d_link` | lidar | a 2-D lidar of a robot |
 
-Nothing in a slot's name says which robot, limb, base, camera or lidar a pair
-is, so every pair is read for it through `sim_robot_core.pairs`:
+and implements one contract per kind of sensor, each `zero_or_more` too:
+
+| Slot | Contract | An endpoint is |
+|---|---|---|
+| `rgb_cameras` | `sim_rgb_camera_link` | a colour camera of a robot |
+| `rgbd_cameras` | `sim_rgbd_camera_link` | a colour and depth camera of a robot |
+| `lidars` | `sim_lidar_2d_link` | a 2-D lidar of a robot |
+
+Nothing in a pairing slot's name says which robot, limb or base a pair is, so
+every pair is read for it through `sim_robot_core.pairs`:
 
 - a pair's robot is the copy it carries, which is the name the robot attached
   under. A pair with no copy belongs to the only robot on the stage;
@@ -89,22 +96,29 @@ is, so every pair is read for it through `sim_robot_core.pairs`:
   SO-101. Those are the names the robot answers to in `limb_motion` and
   `limb_state`, the names `attach` answers with, and the names the engine logs;
 - a base pair's base is the link it comes from on the robot's side too,
-  `base`, the one name a robot answers to for its base in `base_state`;
-- a camera pair's camera and a lidar pair's lidar is its relay's name in the
-  copy (`wrist_left`, `wrist`, `lidar`): the relay's instance id without the
-  copy's prefix.
+  `base`, the one name a robot answers to for its base in `base_state`.
+
+A camera or a lidar is an endpoint named after its robot and itself:
+`rgb_cameras/alpha.wrist_left` is the left wrist camera of robot `alpha`. A
+launcher links a relay to the part alone,
+`simulation: "simulation_inst/rgb_cameras/wrist_left"`, and Peppy puts the
+copy's name before it. A robot outside a robot copy has its sensors named
+alone (`rgb_cameras/wrist`), so a stage takes one such robot. A robot's
+endpoints are offered once it stands on the stage, before its `attach` goal
+reports that it stands, and they end as it leaves; a robot whose caller comes
+back keeps them. A link that names a camera or a lidar the robot lacks is
+refused, naming it. Nothing is rendered or swept for a camera or a lidar that
+nothing is linked to.
 
 A robot's pair grace time (`robot_pair_grace_ms`) starts again only while its
 pairs are its model's: every limb and the base of its model, and nothing its
-model lacks. A camera or a lidar its model carries may go unpaired, since a
-camera nobody views is not rendered and a lidar nobody views is not swept.
-When the pair grace time runs out the engine takes the
-robot out and fails its goal with `resource_unavailable`, saying either that
-the robot held no pair or naming both lists: what its pairs name and what its
-model has. A robot is ready once it stands and holds a pair
-for every limb and the base of its model, so an SO-101 is ready with its one
-arm and its one gripper, and a botshare base with its base. Each robot on the
-stage is held to its own model.
+model lacks. When the pair grace time runs out the engine takes the robot out
+and fails its goal with `resource_unavailable`, saying either that the robot
+held no pair or naming both lists: what its pairs name and what its model
+has. A robot is ready once it stands and holds a pair for every limb and the
+base of its model, so an SO-101 is ready with its one arm and its one gripper,
+and a botshare base with its base. Each robot on the stage is held to its own
+model.
 
 An arm's or a base's setpoint is taken as `sim_robot_core.setpoints` parses
 it: one position per joint, and no velocities or one per joint, each a
@@ -135,8 +149,8 @@ stand a robot under, or a placement that the shared parse of
 `control_core_py.geometry` refuses or that turns about another axis, with
 `busy` for the robot of the caller while it still joins,
 and with `precondition_failed` for a name or a spot another robot holds, a
-second robot of the same caller, or another model for the robot the caller
-stands. A goal refused with `busy` takes the robot over once it stands, so
+second robot of the same caller, a second robot outside a robot copy, or
+another model for the robot the caller stands. A goal refused with `busy` takes the robot over once it stands, so
 `robot_initializer` sends it again; any other refusal stays until someone
 changes the stage. A robot that leaves gives its name back as soon as its stay
 ends, before the stage lets it go, so a copy that joins straight back is never
@@ -148,8 +162,9 @@ goal and the robot leaves. A caller that comes back within it attaches the
 robot that still stands, and the goal that held the robot ends cancelled,
 saying that another goal of the same caller holds the robot now. The engine
 fails the goal with `resource_unavailable` when it takes the robot out
-itself: the pair grace time ran out, the caller could not be told that the
-robot stands, or the simulation stops. A stage that cannot stand the robot
+itself: the pair grace time ran out, the robot's cameras and lidars could not
+be offered, the caller could not be told that the robot stands, or the
+simulation stops. A stage that cannot stand the robot
 fails the goal with `attempt_failed`.
 
 ## Models
@@ -216,9 +231,10 @@ Everything downstream of `attach` takes the robot's own model:
   description's `closed` state puts it to where its `open` state does, and
   read back as the mean over every finger;
 - the camera rig, which is the cameras of the robot's own model, each defined
-  under the prim its parent link is on that robot. With `cameras_enabled` a rig
-  is mounted on each robot holding a camera pair, and a model with no camera
-  renders none. A camera renders its model's `fps` frames a simulated second,
+  under the prim its parent link is on that robot. With `cameras_enabled` the
+  engine offers those cameras, mounts the rig while something reads one of
+  them, and renders and describes each camera only while something reads it.
+  A camera renders its model's `fps` frames a simulated second,
   on the engine clock, up to one every two steps of the engine, the steps one
   capture takes, and sends its stream info and geometry on the same clock.
   Each picture's header names the camera's frame, the optical
@@ -227,15 +243,15 @@ Everything downstream of `attach` takes the robot's own model:
   and its `capture_index`, which a colour and a depth picture of one capture
   share; an rgbd camera's geometry gives `depth_to_color`, the identity in the
   camera's frame with no timestamp, since it holds at every time;
-- the sweep of each lidar of the robot's own model that the robot holds a
-  pair for, whatever `cameras_enabled` says. Its frame is the prim of its
+- the sweep of each lidar of the robot's own model that something reads,
+  whatever `cameras_enabled` says. Its frame is the prim of its
   parent link on that robot, placed in the rigid body that carries that
   prim, turned and moved by the frame's pose in the link. The lidar turns as
   `sim_robot_core.lidars`' `LidarSweeper` sweeps it, on the engine clock:
   after each step every ray due since the step before is cast with PhysX's
   scene query from the frame's pose at the ray's own time, linear in
   position and spherical in orientation between the two steps, and a scan
-  starts only while a pair views the lidar. A ray passes the colliders of
+  starts only while something reads the lidar. A ray passes the colliders of
   the body that carries the lidar and meets every other collider of the
   scene, the robot's other bodies included; geometry with no collider is not
   met. Each
@@ -244,8 +260,8 @@ Everything downstream of `attach` takes the robot's own model:
   gives for it), the time of its ray 0 and its `capture_index`; its ranges
   are in lidar_2d's marks, 0 for a surface nearer than its nearest range and
   10000 for none within its farthest, and it carries no intensities. A scan
-  that an edit of the stage, a pair that goes or a step that does not move
-  the engine clock forward interrupts is dropped, and the sweep starts again
+  that an edit of the stage, its last reader leaving or a step that does not
+  move the engine clock forward interrupts is dropped, and the sweep starts again
   at the next scan. The capture index counts on across them for as long as
   the robot stands;
 - the head camera pack, which is the business of the models whose entry says
@@ -406,10 +422,10 @@ the setup at once with its error, and a stop during the boot ends the setup.
 
 Both headless and windowed launches use the packaged
 `engine/config/sim_isaac.kit` experience with physics, USD/RTX rendering
-and viewport controls. Headless mode enables WebRTC; a robot that pairs a
-camera has its model's rig rendered for it through Replicator. Extensions
-resolve from the Isaac Sim installation, with settings persistence and
-extension-registry lookup disabled. Runtime scenes and props use
+and viewport controls. Headless mode enables WebRTC; a robot of which
+something reads a camera has its model's rig mounted through Replicator.
+Extensions resolve from the Isaac Sim installation, with settings persistence
+and extension-registry lookup disabled. Runtime scenes and props use
 `isaacsim.storage.native`'s default Isaac 6.2 asset root;
 `PEPPY_ROBOT_ASSETS_DIR` selects the directory the robots' USDs are baked
 under.

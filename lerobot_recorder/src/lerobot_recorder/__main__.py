@@ -29,6 +29,7 @@ from peppygen.consumed_topics.rgbd_cameras import (
 from peppygen.exposed_services.recording import finish_session as finish_session_svc
 from peppygen.exposed_services.recording import resume_session as resume_session_svc
 from peppygen.parameters import Parameters
+from peppylib import ProducerRef
 
 from . import params as params_mod
 from . import plan as plan_mod
@@ -121,10 +122,10 @@ def _link_routes(cache: Cache) -> list:
 
 
 def _route_frames(
-    cache: Cache, slots: list[CameraFrame | None], index: dict[plan_mod.ProducerKey, int]
+    cache: Cache, slots: list[CameraFrame | None], index: dict[ProducerRef, int]
 ):
     def route(producer, m):
-        slot = index.get(plan_mod.producer_key(producer))
+        slot = index.get(producer)
         if slot is None:
             return
         timestamp = timestamp_to_ns(m.header.timestamp)
@@ -209,6 +210,10 @@ def _resolve_existing_session(
     return session_dir
 
 
+def _address_of(producer: ProducerRef) -> str:
+    return f"{producer.core_node}/{producer.link_target()}"
+
+
 def _write_session_json(session_dir: Path, params: Parameters, plan: plan_mod.RecordingPlan) -> None:
     provenance = {
         "robot_type": params.robot_type,
@@ -216,8 +221,8 @@ def _write_session_json(session_dir: Path, params: Parameters, plan: plan_mod.Re
         "storage_root": params.storage_root,
         "s3_uri": params.s3_uri,
         **_recorded_links(plan),
-        "color_cameras": ["/".join(e.key) for e in plan.color_cameras],
-        "rgbd_cameras": ["/".join(e.key) for e in plan.rgbd_cameras],
+        "color_cameras": [_address_of(e.producer) for e in plan.color_cameras],
+        "rgbd_cameras": [_address_of(e.producer) for e in plan.rgbd_cameras],
     }
     (session_dir / "session.json").write_text(json.dumps(provenance, indent=2) + "\n")
 

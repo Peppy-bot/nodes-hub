@@ -37,6 +37,10 @@ missing answers when it reads the fleet. `robots` gives that snapshot, with
 the contracts of each robot filtered to the allowed ones and the director's
 `allowed_contracts` list even when zero robots are running.
 
+The listing names the slot at which each instance serves a contract, and the
+director calls the contract there. It refuses an instance that serves one
+contract at several slots, since a run names the instance and not the slot.
+
 ## Checking
 
 `check` checks a workflow against the contracts of the listing: without roles,

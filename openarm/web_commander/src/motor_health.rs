@@ -104,9 +104,12 @@ fn sources_of(
         .collect()
 }
 
-/// Match the full wire identity to exactly one observed limb.
+/// The one observed limb that runs on the instance of `producer`. The producer of a
+/// report also names the endpoint that serves it, which the source of a limb does not.
 fn classify(sources: &HealthSources, producer: &ProducerRef) -> Result<(ArmId, Limb), String> {
-    let mut matches = sources.iter().filter(|(source, _, _)| source == producer);
+    let mut matches = sources
+        .iter()
+        .filter(|(source, _, _)| source.is_same_instance(producer));
     let Some((_, arm, limb)) = matches.next() else {
         return Err(format!(
             "producer {producer:?} is outside this panel's observed limbs; wire motor_health to the observed followers"
@@ -228,8 +231,13 @@ mod tests {
     /// Parse from the named instance against a clock equal to the timestamp, so
     /// only routing and shape can fail.
     fn parse_fresh(instance: &str, msg: &motor_health::Message) -> Result<Feedback, String> {
-        let producer = ProducerRef::new("core", instance);
+        let producer = reporter("core", instance);
         parse_report(&sources(), &producer, msg, msg.timestamp, Instant::now())
+    }
+
+    /// The producer of the reports of `instance`, at the endpoint that serves them.
+    fn reporter(core_node: &str, instance: &str) -> ProducerRef {
+        ProducerRef::new(core_node, instance).at("motor_health".parse().expect("an endpoint"))
     }
 
     fn sources() -> HealthSources {
@@ -279,9 +287,9 @@ mod tests {
         let bound = sources();
         for prefix in ["alpha", "left", "right_arm", "gripper_robot"] {
             for (producer, _, _) in &bound {
-                let other_copy = ProducerRef::new(
+                let other_copy = reporter(
                     "jetson-1",
-                    format!("{prefix}_{}_inst", producer.instance_id),
+                    &format!("{prefix}_{}_inst", producer.instance_id),
                 );
                 assert!(classify(&bound, &other_copy).is_err());
             }
@@ -292,8 +300,8 @@ mod tests {
     fn unknown_remote_and_ambiguous_producers_are_refused() {
         let mut bound = sources();
         for producer in [
-            ProducerRef::new("core", "unknown"),
-            ProducerRef::new("another_robot", "left_arm"),
+            reporter("core", "unknown"),
+            reporter("another_robot", "left_arm"),
         ] {
             assert!(classify(&bound, &producer).is_err());
         }
@@ -386,7 +394,7 @@ mod tests {
     fn a_pre_aged_timestamp_rejects_the_report() {
         // A backlogged consumer must not re-stamp a stale report as fresh.
         let m = msg();
-        let producer = ProducerRef::new("core", "left_arm");
+        let producer = reporter("core", "left_arm");
         let just_inside = m.timestamp + HEALTH_STALE_AFTER + TIMESTAMP_SKEW_ALLOWANCE;
         assert!(parse_report(&sources(), &producer, &m, just_inside, Instant::now()).is_ok());
         let past = just_inside + Duration::from_millis(1);

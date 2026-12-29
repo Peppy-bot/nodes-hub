@@ -9,6 +9,7 @@ use control_core::robot_leases::{LeaseEventKind, MoveRefusalKind};
 use peppygen::NodeRunner;
 use peppygen::consumed_actions::fleet::lease;
 use peppygen::consumed_services::fleet::{check_move, close, open, release, take};
+use peppylib::messaging::ProducerRef;
 use tokio::sync::broadcast;
 
 use crate::Fault;
@@ -150,12 +151,12 @@ impl Leases {
     }
 
     /// Asks the daemon whether the director may call a member with the mark
-    /// moves_robot on `instance`: `Ok(None)` when it may, else the kind and
+    /// moves_robot at `producer`: `Ok(None)` when it may, else the kind and
     /// the message of the refusal; an error when the daemon does not answer
     /// or names a refusal kind robot_leases does not declare.
-    pub async fn check_move(&self, instance: &str) -> Result<Option<Refused>, String> {
+    pub async fn check_move(&self, producer: &ProducerRef) -> Result<Option<Refused>, String> {
         let daemon = check_move::bound_producer(&self.runner);
-        let request = check_move::Request::new(Some(instance.to_owned()), None);
+        let request = check_move::Request::new(Some(producer.link_target()), None);
         let response = check_move::poll(&self.runner, daemon, DAEMON_TIMEOUT, request)
             .await
             .map_err(|error| error.to_string())?;

@@ -8,8 +8,9 @@ each robot that rolls, reads the measured joint and gripper state, and
 (throttled to state_rate_hz) publishes the engine clock, the time Isaac's
 timeline played (`_engine_time_s`), followed by the state it stamps: each
 robot's joint, wheel and gripper states and a snapshot of every spawned
-object and standing robot. Each step also sweeps every lidar a robot holds a
-pair for on the engine clock (exts.lidar_sensor).
+object and standing robot. Each step also renders every camera and sweeps
+every lidar that something reads, on the engine clock (exts.camera_sensor,
+exts.lidar_sensor).
 
 Every robot is commanded through its own limb and base pairs and publishes
 its state back on them; the copy a pair carries is the robot it belongs to,
@@ -33,6 +34,7 @@ from sim_robot_core.cameras import FramePacer
 from sim_robot_core.registry import Registry
 from sim_robot_core.setpoints import GripperSetpoint, JointSetpoint
 
+from render_products import RenderProducts
 from wheel_loop import WheelLoop
 from world import Robot, World
 from exts import (
@@ -178,7 +180,6 @@ class IsaacBridgeExtension:
         robots: Registry,
         objects,
         state_rate_hz: int,
-        renders: bool,
     ) -> None:
         self._world = world
         self._io = io
@@ -192,18 +193,18 @@ class IsaacBridgeExtension:
         if state_rate_hz <= 0:
             raise ValueError(f"state_rate_hz must be positive, got {state_rate_hz}")
         self._state_pacer = FramePacer(state_rate_hz)
-        # Whether the robots' cameras are rendered. A rig is its robot's
-        # model's, mounted on each robot holding a camera pair: a robot with
-        # no camera pair, or of a model with no camera, renders nothing and
-        # pays for nothing.
-        self._renders = renders
+        # The camera rig of each robot of which something reads a camera. A rig
+        # is its robot's model's: a robot none of whose cameras is read
+        # renders nothing and pays for nothing.
         self._camera_sensors: dict[str, IsaacCameraSensor] = {}
-        # The sweep of each lidar a robot on the stage has held a pair for, by
-        # (robot, lidar), kept while the robot stands so its capture index
-        # counts on, and the lidar pairs the last state tick read: a sweep
-        # steps while its pair holds, and a lidar nobody views is not swept.
+        self._render_products = RenderProducts()
+        # The sweep of each lidar of a robot on the stage that something has
+        # read, by (robot, lidar), kept while the robot stands so its capture
+        # index counts on, and the lidars read as of the last state tick: a
+        # sweep steps while something reads it, and a lidar nothing reads is
+        # not swept.
         self._lidar_sensors: dict[tuple[str, str], IsaacLidarSensor] = {}
-        self._lidar_pairs: set[tuple[str, str]] = set()
+        self._linked_lidars: set[tuple[str, str]] = set()
         self._limbs: dict[str, RobotLimbs] = {}
         # The rate loop of each wheel of each robot that rolls, left then
         # right, kept while the stage is edited so the angle a wheel reports
@@ -224,16 +225,12 @@ class IsaacBridgeExtension:
 
     def bind(self) -> None:
         """Builds a view of every robot on the stage, a camera rig on each
-        robot holding a camera pair, and a sweep of each lidar a robot holds
-        a pair for. The rigs follow their pairs before the views are built: a
-        rig's drop removes its render product's prim, and Isaac's
-        Articulation drops its PhysX view on the removal of any prim. The
-        views read once resolve runs, or on the steps that follow, once the
-        stage is playing again. Every caller lets go of the views it held
-        first."""
+        robot of which something reads a camera, and a sweep of each lidar
+        something reads. The views read once resolve runs, or on the steps
+        that follow, once the stage is playing again. Every caller lets go of
+        the views it held first."""
         assert not self._limbs, "bind takes the stage up after unbind let it go"
-        self._drop_rigs(self._rigs_to_drop())
-        self._mount_rigs()
+        self._reconcile_rigs()
         self._limbs = {
             robot.instance: RobotLimbs(robot) for robot in self._world.robots()
         }
@@ -274,70 +271,43 @@ class IsaacBridgeExtension:
         self._objects.invalidate_physics_views()
 
     def _reconcile_rigs(self) -> None:
-        """Mounts the rig of its model on each robot on the stage that holds
-        a camera pair and drops the rig of one that holds none: a robot's
-        relays pair in after it stands, and a relay that stops takes its pair
-        with it. A drop is a removal (remove_from_stage)."""
-        dropped = self._rigs_to_drop()
-        if dropped:
-            self.remove_from_stage(lambda: self._drop_rigs(dropped))
-        self._mount_rigs()
-
-    def _rigs_to_drop(self) -> list[str]:
-        """The robots whose rig stands while they hold no camera pair or
-        have left the stage."""
-        if not self._camera_sensors:
-            return []
-        rigged = self._io.camera_robots()
-        on_stage = {robot.instance for robot in self._world.robots()}
-        return [
-            instance for instance in self._camera_sensors
-            if instance not in rigged or instance not in on_stage
-        ]
-
-    def _drop_rigs(self, instances: list[str]) -> None:
-        for instance in instances:
+        """Mounts the rig of its model on each robot on the stage of which
+        something reads a camera and drops the rig of any other: a relay links
+        before or after its robot stands, and one that stops ends its link."""
+        filmed = self._io.filmed_robots()
+        robots = {
+            robot.instance: robot for robot in self._world.robots() if robot.instance in filmed
+        }
+        for instance in self._camera_sensors.keys() - robots.keys():
             self._camera_sensors.pop(instance).teardown()
-
-    def _mount_rigs(self) -> None:
-        """Mounts the rig of its model on each robot on the stage that holds
-        a camera pair and has none."""
-        if not self._renders:
-            return
-        rigged = self._io.camera_robots()
-        for robot in self._world.robots():
-            if robot.instance not in rigged or robot.instance in self._camera_sensors:
+        for instance, robot in robots.items():
+            if instance in self._camera_sensors:
                 continue
-            if not robot.known.entry.cameras:
-                continue
-            self._camera_sensors[robot.instance] = IsaacCameraSensor(
-                robot.instance, robot.prim(), robot.known, self._io
+            self._camera_sensors[instance] = IsaacCameraSensor(
+                instance, robot.prim(), robot.known, self._io, self._render_products
             )
 
     def _reconcile_sweeps(self) -> None:
-        """Sweeps each lidar a robot on the stage holds a pair for, of the
-        lidars of its model, and tears down the sweep of one whose pair is
-        gone, which keeps it while its robot stands: a robot's relays pair
-        in after it stands, and a relay that stops takes its pair with it.
-        The sweep of a robot that left goes. A pair naming a lidar the model
-        lacks sweeps nothing, and its robot does not stay."""
-        paired = self._io.lidar_pairs()
+        """Sweeps each lidar of a robot on the stage that something reads,
+        and tears down the sweep of one that nothing reads any more, which
+        keeps it while its robot stands: a relay links before or after its
+        robot stands, and one that stops ends its link. The sweep of a robot
+        that left goes."""
+        linked = self._io.linked_lidars()
         on_stage = {robot.instance: robot for robot in self._world.robots()}
         for key, sensor in list(self._lidar_sensors.items()):
             robot, _ = key
-            if key in paired and robot in on_stage:
+            if key in linked and robot in on_stage:
                 continue
             sensor.teardown()
             if robot not in on_stage:
                 del self._lidar_sensors[key]
-        self._lidar_pairs = paired
-        for instance, name in sorted(paired - self._lidar_sensors.keys()):
+        self._linked_lidars = linked
+        for instance, name in sorted(linked - self._lidar_sensors.keys()):
             robot = on_stage.get(instance)
             if robot is None:
                 continue
-            lidar = next((one for one in robot.known.entry.lidars if one.name == name), None)
-            if lidar is None:
-                continue
+            lidar = next(one for one in robot.known.entry.lidars if one.name == name)
             self._lidar_sensors[(instance, name)] = IsaacLidarSensor(
                 instance, robot.prim(), robot.known, lidar, self._io
             )
@@ -363,7 +333,7 @@ class IsaacBridgeExtension:
         body's view and drops its scan in progress, and sets up again on the
         next step. The camera rigs stay: their render products ride the
         robots' prims, and the next bind drops the rigs of robots that left
-        or hold no camera pair."""
+        or whose cameras nothing reads."""
         for limbs in self._limbs.values():
             limbs.teardown()
         for sensor in self._lidar_sensors.values():
@@ -405,23 +375,20 @@ class IsaacBridgeExtension:
             if sensor.setup():
                 sensor.step(now_s)
         for key, sensor in self._lidar_sensors.items():
-            if key in self._lidar_pairs and sensor.setup():
+            if key in self._linked_lidars and sensor.setup():
                 sensor.step(now_s)
 
         if not self._state_pacer.take_if_due(time.monotonic()):
             return
-        # The camera, lidar and base pairs are read on each state tick: a
-        # base whose pair is gone holds its wheels where they stand, and a
-        # rig or a sweep follows its pair within a tick of it forming or
-        # dissolving.
+        # The base pairs and the readers of the cameras and lidars are read on
+        # each state tick: a base whose pair is gone holds its wheels where
+        # they stand, and a rig or a sweep follows its readers within a tick.
         self._io.setpoints.keep_paired_bases()
         self._reconcile_sweeps()
         # Published before the state it stamps; a stopped timeline stops the
         # domain's clock with it.
         self._io.publish_clock_tick()
         self._publish_state(ready)
-        # After the publish: a rig's drop lets every view go and takes them
-        # again, and the loop resolves them before the next step.
         self._reconcile_rigs()
 
     def _engine_time_s(self) -> float:

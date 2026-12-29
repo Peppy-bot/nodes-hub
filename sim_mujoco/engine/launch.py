@@ -55,7 +55,7 @@ async def _start_sim(params, node_runner, models: MujocoModels, viewer_server: V
     robots = Registry()
     edits = Edits()
     world = World(renders=params.cameras_enabled)
-    io = SimTopicIO(node_runner, loop, robots)
+    io = SimTopicIO(node_runner, loop, robots, renders=params.cameras_enabled)
     await io.start()
     robots_io = RobotsIO(
         node_runner,

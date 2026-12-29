@@ -169,7 +169,7 @@ async fn a_failing_limb_is_logged_once_per_reply_naming_it() -> peppygen::Result
     const GONE: &str = "the bus of the failing limb test is down";
     capture_logs();
     let config = Config {
-        limbs_instance_ids: vec![DRIVER.to_owned()],
+        limbs_targets: vec![DRIVER.to_owned()],
         ..an_so101_on_its_own_hardware()
     };
     let (harness, mut mocks) = Harness::start_with(config, robot_initializer::setup).await?;

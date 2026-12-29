@@ -37,7 +37,7 @@ def boot_recording():
     """A stack whose one paired robot, outside any copy, carries the
     recorder: the same instance id names the pair and the producer."""
     return boot(
-        recorder_instance_ids=["backbone_inst"],
+        recorder_targets=["backbone_inst"],
         right_arm_members={"backbone_inst": None},
     )
 

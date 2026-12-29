@@ -7,6 +7,7 @@ import pytest
 from control_core_py.drive_link import FLEET_HOLD_CAUSES
 from control_core_py_testing.clock import ManualClock
 from peppygen.consumed_topics.alerts import alerts as alerts_topic
+from peppylib import ProducerRef
 
 from tests.helpers import (
     DIRECTOR_LEASE,
@@ -49,7 +50,7 @@ from xr_commander.publish import MeasuredPoses
 from xr_commander.record import RecorderStatus
 from xr_commander.task_page import UNNAMED_TASK
 
-_PRODUCER = ("core", "left_arm_inst")
+_PRODUCER = ProducerRef("core", "left_arm_inst")
 
 
 def quiet():
@@ -87,7 +88,7 @@ def health_with(*sources):
     for source_name, levels in sources:
         count = len(levels)
         store.update(
-            ("core", source_name),
+            ProducerRef("core", source_name),
             levels,
             (0.10,) * count,
             (0.09,) * count,

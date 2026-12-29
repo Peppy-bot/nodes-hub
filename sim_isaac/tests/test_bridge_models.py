@@ -108,7 +108,7 @@ class _Views:
         self.sensors[(prim, tuple(finger_joints))] = built
         return built
 
-    def rig(self, robot, root_prim, known, io):
+    def rig(self, robot, root_prim, known, io, products):
         built = Mock(spec=["setup", "teardown", "step"])
         built.setup.return_value = True
         self.rigs.append((robot, root_prim, known))
@@ -285,13 +285,13 @@ def _fleet(engine, monkeypatch):
     world.robots.return_value = robots
     world.take_set_down.return_value = set()
     registry.standing.return_value = {"alpha": Mock(), "charlo": Mock()}
-    io.camera_robots.return_value = set()
-    io.lidar_pairs.return_value = set()
+    io.filmed_robots.return_value = set()
+    io.linked_lidars.return_value = set()
     io.setpoints.arm.return_value = None
     io.setpoints.gripper.return_value = None
     objects = Mock()
     objects.capture_object_states.return_value = None
-    bridge = engine.IsaacBridgeExtension(world, io, registry, objects, state_rate_hz=60, renders=True)
+    bridge = engine.IsaacBridgeExtension(world, io, registry, objects, state_rate_hz=60)
     monkeypatch.setattr(type(bridge), "_engine_time_s", lambda self: 0.0)
     bridge._state_pacer = Mock(take_if_due=Mock(return_value=True))
     bridge.bind()
@@ -404,7 +404,7 @@ class TestDrivingAFleet:
 
 class TestRigs:
     def test_a_robot_renders_the_rig_of_the_model_it_joined_as(self, engine, fleet):
-        fleet._io.camera_robots.return_value = {"alpha", "charlo"}
+        fleet._io.filmed_robots.return_value = {"alpha", "charlo"}
 
         fleet.step()
 
@@ -419,35 +419,15 @@ class TestRigs:
         assert rigs["charlo"][0] == "/World/charlo"
         assert [camera.name for camera in rigs["charlo"][1].entry.cameras] == ["wrist"]
 
-    def test_a_robot_pairing_no_camera_renders_none_whatever_its_model_carries(self, engine, fleet):
-        fleet._io.camera_robots.return_value = {"charlo"}
+    def test_a_robot_none_of_whose_cameras_is_read_mounts_no_rig(self, engine, fleet):
+        fleet._io.filmed_robots.return_value = {"charlo"}
 
         fleet.step()
 
         assert [robot for robot, _, _ in engine.views.rigs] == ["charlo"]
 
-    def test_a_model_with_no_camera_renders_none(self, engine, fleet):
-        fleet._world.robots.return_value = [_robot(engine, "bravo", _world.known("openarm_v1"))]
-        fleet._io.camera_robots.return_value = {"bravo"}
-
-        fleet._reconcile_rigs()
-
-        assert engine.views.rigs == []
-        assert fleet._camera_sensors == {}
-
-    def test_an_engine_that_renders_no_camera_mounts_no_rig(self, engine, fleet):
-        fleet._renders = False
-        fleet._io.camera_robots.reset_mock()
-        fleet._io.camera_robots.return_value = {"alpha", "charlo"}
-
-        fleet.step()
-
-        assert engine.views.rigs == []
-        fleet._io.camera_robots.assert_not_called()
-
-    def test_a_rig_its_robot_pairs_is_stepped_on_each_step_at_the_engine_time(self, engine, rolling):
-        rolling._renders = True
-        rolling._io.camera_robots.return_value = {"delta"}
+    def test_a_rig_is_stepped_on_each_step_at_the_engine_time(self, engine, rolling):
+        rolling._io.filmed_robots.return_value = {"delta"}
 
         # The state tick of this step mounts the rig, and the steps after it
         # render it.
@@ -480,12 +460,12 @@ def _rolling(engine, monkeypatch):
     world.robots.return_value = [robot]
     world.take_set_down.return_value = set()
     registry.standing.return_value = {"delta": Mock()}
-    io.camera_robots.return_value = set()
-    io.lidar_pairs.return_value = set()
+    io.filmed_robots.return_value = set()
+    io.linked_lidars.return_value = set()
     io.setpoints.base.return_value = (None, False)
     objects = Mock()
     objects.capture_object_states.return_value = None
-    bridge = engine.IsaacBridgeExtension(world, io, registry, objects, state_rate_hz=60, renders=False)
+    bridge = engine.IsaacBridgeExtension(world, io, registry, objects, state_rate_hz=60)
     clock = {"now_s": 0.0}
     monkeypatch.setattr(type(bridge), "_engine_time_s", lambda self: clock["now_s"])
     monkeypatch.setattr(type(bridge), "_timeline_time_s", staticmethod(lambda: clock["now_s"]))
@@ -688,14 +668,14 @@ class TestDrivingABase:
 
 
 class TestSweeps:
-    """The botshare base on the stage carries one lidar, `lidar`, and this
-    engine renders no camera."""
+    """The botshare base on the stage carries one lidar, `lidar`, and nothing
+    reads its camera."""
 
-    def test_a_lidar_its_robot_pairs_is_swept_on_each_step_at_the_engine_time(self, engine, rolling):
-        rolling._io.lidar_pairs.return_value = {("delta", "lidar")}
+    def test_a_lidar_something_reads_is_swept_on_each_step_at_the_engine_time(self, engine, rolling):
+        rolling._io.linked_lidars.return_value = {("delta", "lidar")}
 
-        # The state tick of this step reads the pair, and the steps after it
-        # sweep the lidar.
+        # The state tick of this step finds its reader, and the steps after
+        # it sweep the lidar.
         _step_at(rolling, 0.0)
         _step_at(rolling, _STEP_S)
         _step_at(rolling, 2 * _STEP_S)
@@ -704,31 +684,24 @@ class TestSweeps:
         assert (robot, prim, model, lidar) == ("delta", "/World/delta", "botshare_base", "lidar")
         assert [call.args for call in sweep.step.call_args_list] == [(_STEP_S,), (2 * _STEP_S,)]
 
-    def test_a_robot_pairing_no_lidar_has_none_swept(self, engine, rolling):
+    def test_a_lidar_nothing_reads_is_not_swept(self, engine, rolling):
         _step_at(rolling, 0.0)
 
         assert engine.views.sweeps == []
 
-    def test_a_pair_naming_a_lidar_the_model_lacks_sweeps_nothing(self, engine, rolling):
-        rolling._io.lidar_pairs.return_value = {("delta", "front_lidar")}
-
-        _step_at(rolling, 0.0)
-
-        assert engine.views.sweeps == []
-
-    def test_a_sweep_whose_pair_is_gone_is_torn_down_and_kept_while_its_robot_stands(self, engine, rolling):
-        rolling._io.lidar_pairs.return_value = {("delta", "lidar")}
+    def test_a_sweep_whose_last_reader_left_is_torn_down_and_kept_while_its_robot_stands(self, engine, rolling):
+        rolling._io.linked_lidars.return_value = {("delta", "lidar")}
         _step_at(rolling, 0.0)
         ((*_, sweep),) = engine.views.sweeps
 
-        rolling._io.lidar_pairs.return_value = set()
+        rolling._io.linked_lidars.return_value = set()
         _step_at(rolling, _STEP_S)
         _step_at(rolling, 2 * _STEP_S)
         sweep.teardown.assert_called_with()
         assert [call.args for call in sweep.step.call_args_list] == [(_STEP_S,)]
 
-        # The pair comes back: the same sweep, and its capture index, sweeps on.
-        rolling._io.lidar_pairs.return_value = {("delta", "lidar")}
+        # A reader comes back: the same sweep, and its capture index, sweeps on.
+        rolling._io.linked_lidars.return_value = {("delta", "lidar")}
         _step_at(rolling, 3 * _STEP_S)
         _step_at(rolling, 4 * _STEP_S)
         assert rolling._lidar_sensors == {("delta", "lidar"): sweep}
@@ -736,7 +709,7 @@ class TestSweeps:
         assert [call.args for call in sweep.step.call_args_list] == [(_STEP_S,), (4 * _STEP_S,)]
 
     def test_the_sweep_of_a_robot_gone_from_the_stage_goes(self, engine, rolling):
-        rolling._io.lidar_pairs.return_value = {("delta", "lidar")}
+        rolling._io.linked_lidars.return_value = {("delta", "lidar")}
         _step_at(rolling, 0.0)
         ((*_, sweep),) = engine.views.sweeps
 
@@ -747,7 +720,7 @@ class TestSweeps:
         assert rolling._lidar_sensors == {}
 
     def test_an_edit_of_the_stage_tears_each_sweep_down_and_keeps_it(self, engine, rolling):
-        rolling._io.lidar_pairs.return_value = {("delta", "lidar")}
+        rolling._io.linked_lidars.return_value = {("delta", "lidar")}
         _step_at(rolling, 0.0)
         ((*_, sweep),) = engine.views.sweeps
 
@@ -756,4 +729,4 @@ class TestSweeps:
 
         sweep.teardown.assert_called_once_with()
         assert rolling._lidar_sensors == {("delta", "lidar"): sweep}
-        assert len(engine.views.sweeps) == 1, "a sweep is mounted once per pair"
+        assert len(engine.views.sweeps) == 1, "a sweep is mounted once while its robot stands"

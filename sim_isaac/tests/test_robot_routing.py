@@ -1,14 +1,13 @@
-"""Which robot, limb, base, camera and lidar a pair names, and what that
-decides.
+"""Which robot, limb and base a pair names, which robot and sensor an
+endpoint is, and what that decides.
 
-Every robot's limbs reach the engine on two slots, its base on one more, its
-cameras on two more and its lidars on one more, each holding any number of
-pairs. The copy a pair carries is the robot that attached under that name,
-the link it comes from on the robot's side is its limb or its base, and its
-relay's name in the copy is its camera or its lidar. These cover the ways
-that is read: a setpoint arriving on a pair, a state, a frame or a scan
-published back on one, what a robot holds, which robots a rig is rendered
-for and which lidars are swept.
+Every robot's limbs reach the engine on two pairing slots and its base on one
+more, each holding any number of pairs: the copy a pair carries is the robot
+that attached under that name, and the link it comes from on the robot's side
+is its limb or its base. Its cameras and lidars are endpoints on three more
+slots. These cover a setpoint arriving on a pair, a state published back on
+one, what a robot holds, a frame or a scan published at an endpoint, which
+robots a rig is rendered for and which lidars are swept.
 """
 
 from __future__ import annotations
@@ -24,12 +23,13 @@ import pytest
 from robot_description_py import model as bundled
 from sim_robot_core.cameras import DEPTH_TO_COLOR, pinhole
 from sim_robot_core.models import shipped_entry
-from sim_robot_core.pairs import ARMS, BASES, GRIPPERS, LIDARS, RGB_CAMERAS, RGBD_CAMERAS, Held
+from sim_robot_core.pairs import ARMS, BASES, GRIPPERS, Held
 from sim_robot_core.registry import Caller, Registry
+from sim_robot_core.sensors import LIDARS, RGB_CAMERAS, RGBD_CAMERAS
 from sim_robot_core.setpoints import MAX_VALUE, GripperSetpoint, JointSetpoint
 
 import runtime_fakes
-from runtime_fakes import member, pair, topic
+from runtime_fakes import EndpointName, member, pair, topic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 
@@ -44,15 +44,15 @@ ALPHA_RIGHT_GRIPPER = member("alpha_backbone_inst", "right_gripper", "alpha")
 BRAVO_LEFT_ARM = member("bravo_backbone_inst", "left_arm", "bravo")
 CHARLO_ARM = member("charlo_backbone_inst", "arm", "charlo")
 CHARLO_GRIPPER = member("charlo_backbone_inst", "gripper", "charlo")
-# A camera pair comes from its relay, named after the camera in the copy.
-ALPHA_WRIST_LEFT = member("alpha_wrist_left", "simulation", "alpha")
-ALPHA_WRIST_RIGHT = member("alpha_wrist_right", "simulation", "alpha")
-ALPHA_CHEST = member("alpha_chest", "simulation", "alpha")
-CHARLO_WRIST = member("charlo_wrist", "simulation", "charlo")
+# A camera is an endpoint of the engine, named after its robot and itself.
+ALPHA_WRIST_LEFT = EndpointName("rgb_cameras", "alpha", "wrist_left")
+ALPHA_WRIST_RIGHT = EndpointName("rgb_cameras", "alpha", "wrist_right")
+ALPHA_CHEST = EndpointName("rgbd_cameras", "alpha", "chest")
+CHARLO_WRIST = EndpointName("rgb_cameras", "charlo", "wrist")
 # A base node leads its robot's wheels from the link named after the base.
 DELTA_BASE = member("delta_backbone_inst", "base", "delta")
-# A lidar pair comes from its relay, named after the lidar in the copy.
-DELTA_LIDAR = member("delta_lidar", "simulation", "delta")
+# A lidar is an endpoint of the engine, named after its robot and itself.
+DELTA_LIDAR = EndpointName("lidars", "delta", "lidar")
 
 
 @pytest.fixture(name="scene")
@@ -60,14 +60,31 @@ def scene_fixture():
     runtime_fakes.reset()
     loop = asyncio.new_event_loop()
     robots = Registry()
-    io = sim_topics.SimTopicIO(node_runner=runtime_fakes.NodeRunner(), loop=loop, robots=robots)
-    yield SimpleNamespace(io=io, robots=robots, loop=loop)
+    runner = runtime_fakes.NodeRunner()
+    io = sim_topics.SimTopicIO(node_runner=runner, loop=loop, robots=robots, renders=True)
+    yield SimpleNamespace(io=io, robots=robots, loop=loop, runner=runner)
     loop.close()
 
 
 def _admit(scene, name: str, model: str) -> None:
     entry = shipped_entry(model, bundled(model).description())
     scene.robots.admit(name, entry, Caller("sim16", f"{name}_init"))
+
+
+def _offer(scene, name: str) -> None:
+    """Offers the cameras and lidars of a robot admitted before."""
+    scene.loop.run_until_complete(scene.io.offer_sensors(scene.robots.of_name(name)))
+
+
+def _withdraw(scene, name: str) -> None:
+    """Takes the cameras and lidars of a robot out, to the end of their
+    endpoints."""
+
+    async def leave() -> None:
+        scene.io.withdraw_sensors(scene.robots.of_name(name))
+        await _drain()
+
+    scene.loop.run_until_complete(leave())
 
 
 def _arm_setpoint(sender, positions, velocities=()):
@@ -119,7 +136,7 @@ class TestTheNodesSlots:
     def node_fixture(self):
         return pyjson5.loads((Path(__file__).resolve().parents[1] / "peppy.json5").read_text())
 
-    def test_the_node_declares_the_six_slots_every_pair_is_read_from(self, node):
+    def test_the_node_declares_the_slots_of_every_pair_and_every_sensor(self, node):
         assert node["manifest"]["name"] == "sim_isaac"
         pairings = {
             pairing["link_id"]: (pairing["name"], pairing["role"], pairing["cardinality"])
@@ -129,20 +146,26 @@ class TestTheNodesSlots:
             ARMS: ("joint_link", "follower", "zero_or_more"),
             GRIPPERS: ("gripper_link", "follower", "zero_or_more"),
             BASES: ("joint_link", "follower", "zero_or_more"),
-            RGB_CAMERAS: ("sim_rgb_camera_link", "camera", "zero_or_more"),
-            RGBD_CAMERAS: ("sim_rgbd_camera_link", "camera", "zero_or_more"),
-            LIDARS: ("sim_lidar_2d_link", "lidar", "zero_or_more"),
+        }
+        named = {
+            contract["link_id"]: (contract["name"], contract["cardinality"])
+            for contract in node["manifest"]["implements"]
+            if "cardinality" in contract
+        }
+        assert named == {
+            RGB_CAMERAS: ("sim_rgb_camera_link", "zero_or_more"),
+            RGBD_CAMERAS: ("sim_rgbd_camera_link", "zero_or_more"),
+            LIDARS: ("sim_lidar_2d_link", "zero_or_more"),
         }
 
     def test_the_faked_runtime_carries_the_topics_the_node_declares_on_them(self, node):
         topics = node["interfaces"]["topics"]
+        faked = runtime_fakes.PAIRED_TOPICS | runtime_fakes.SENSOR_TOPICS
         declared: dict[str, set] = {}
         for entry in (*topics["emits"], *topics["consumes"]):
-            if entry["link_id"] in runtime_fakes.SLOT_TOPICS:
+            if entry["link_id"] in faked:
                 declared.setdefault(entry["link_id"], set()).add(entry["name"])
-        assert declared == {
-            slot: set(names) for slot, names in runtime_fakes.SLOT_TOPICS.items()
-        }
+        assert declared == {slot: set(names) for slot, names in faked.items()}
 
 
 class TestWhichRobotAPairBelongsTo:
@@ -304,43 +327,46 @@ class TestRobotsOfDifferentModels:
         ]
         assert _sent("grippers", "gripper_states") == [(CHARLO_GRIPPER.info, (0.0, 0.5, 0.0, 0.0))]
 
-    def test_a_rig_is_rendered_for_each_robot_holding_a_camera_pair(self, fleet):
-        """Whatever its model and whichever slot its camera pairs on, and for
+    def test_a_rig_is_rendered_for_each_robot_of_which_a_camera_is_read(self, fleet):
+        """Whatever its model and whichever slot offers its camera, and for
         no robot that pairs limbs alone."""
-        assert fleet.io.camera_robots() == set()
+        _offer(fleet, "alpha")
+        _offer(fleet, "charlo")
+        assert fleet.io.filmed_robots() == set()
 
-        pair("rgb_cameras", CHARLO_WRIST)
-        assert fleet.io.camera_robots() == {"charlo"}
+        fleet.runner.link("rgb_cameras", "charlo", "wrist")
+        assert fleet.io.filmed_robots() == {"charlo"}
 
-        pair("rgbd_cameras", ALPHA_CHEST)
-        assert fleet.io.camera_robots() == {"alpha", "charlo"}
+        fleet.runner.link("rgbd_cameras", "alpha", "chest")
+        assert fleet.io.filmed_robots() == {"alpha", "charlo"}
 
-        pair("rgb_cameras")
-        assert fleet.io.camera_robots() == {"alpha"}
+        fleet.runner.link("rgb_cameras", "charlo", "wrist", linked=False)
+        assert fleet.io.filmed_robots() == {"alpha"}
 
-    def test_a_camera_pair_with_no_copy_is_the_only_robots(self, scene):
-        _admit(scene, "solo", "so101")
-        pair("rgb_cameras", member("wrist", "simulation", None))
+    def test_the_cameras_of_a_robot_outside_a_copy_are_named_alone(self, scene):
+        entry = shipped_entry("so101", bundled("so101").description())
+        scene.robots.admit("init_inst", entry, Caller("sim16", "init_inst"))
+        _offer(scene, "init_inst")
+        scene.runner.link("rgb_cameras", None, "wrist")
 
-        assert scene.io.camera_robots() == {"solo"}
-        assert scene.io.held_by("solo") == Held(rgb_cameras=frozenset({"wrist"}))
+        assert scene.io.filmed_robots() == {"init_inst"}
 
     def test_each_robot_holds_its_own_pairs(self, fleet):
-        pair("rgb_cameras", CHARLO_WRIST, ALPHA_WRIST_LEFT)
-        pair("rgbd_cameras", ALPHA_CHEST)
-
         assert fleet.io.held_by("charlo") == Held(
-            arms=frozenset({"arm"}),
-            grippers=frozenset({"gripper"}),
-            rgb_cameras=frozenset({"wrist"}),
+            arms=frozenset({"arm"}), grippers=frozenset({"gripper"})
         )
         assert fleet.io.held_by("alpha") == Held(
             arms=frozenset({"left_arm", "right_arm"}),
             grippers=frozenset({"left_gripper", "right_gripper"}),
-            rgb_cameras=frozenset({"wrist_left"}),
-            rgbd_cameras=frozenset({"chest"}),
         )
         assert fleet.io.held_by("bravo").is_empty()
+
+
+def _wrist_frame(scene, robot: str, data: bytes) -> bool:
+    """Publishes one picture of an SO-101's wrist camera."""
+    return scene.io.publish_color_frame(
+        robot, "wrist", 1.0, "wrist_optical_frame", 0, "rgb8", 4, 2, data
+    )
 
 
 class TestCameras:
@@ -348,32 +374,31 @@ class TestCameras:
     def rig_fixture(self, scene):
         _admit(scene, "alpha", "openarm_v2")
         _admit(scene, "charlo", "so101")
-        pair("rgb_cameras", CHARLO_WRIST, ALPHA_WRIST_LEFT, ALPHA_WRIST_RIGHT)
-        pair("rgbd_cameras", ALPHA_CHEST)
-        _serve(scene)
+        _offer(scene, "alpha")
+        _offer(scene, "charlo")
         return scene
 
-    def test_a_color_frame_goes_to_the_relay_named_after_the_camera(self, rig):
+    def test_a_color_frame_goes_out_at_its_cameras_endpoint(self, rig):
         assert rig.io.publish_color_frame(
             "charlo", "wrist", 1.5, "wrist_optical_frame", 7, "rgb8", 4, 2, b"wrist"
         )
         _publishes(rig)
 
-        ((peer, payload),) = _sent("rgb_cameras", "video_stream")
+        ((name, payload),) = _sent("rgb_cameras", "video_stream")
         header, *picture = payload
-        assert peer == CHARLO_WRIST.info
+        assert name == CHARLO_WRIST
         assert vars(header) == {"timestamp": 1.5, "frame": "wrist_optical_frame", "capture_index": 7}
         assert picture == ["rgb8", 4, 2, b"wrist"]
 
-    def test_a_color_stream_is_described_to_its_own_relay(self, rig):
+    def test_a_color_stream_is_described_at_its_own_endpoint(self, rig):
         rig.io.publish_color_stream_info("alpha", "wrist_right", 960, 600, 15, "rgb8")
         _publishes(rig)
 
         assert _sent("rgb_cameras", "stream_info") == [
-            (ALPHA_WRIST_RIGHT.info, (960, 600, 15, "rgb8"))
+            (ALPHA_WRIST_RIGHT, (960, 600, 15, "rgb8"))
         ]
 
-    def test_an_rgbd_capture_goes_whole_to_its_relay_on_the_rgbd_slot(self, rig):
+    def test_an_rgbd_capture_goes_out_whole_at_one_endpoint(self, rig):
         assert rig.io.publish_rgbd_frames(
             "alpha", "chest", 2.5, "chest_optical_frame", 3, "depth_to_color", ("rgb8", 4, 2, b"color"),
             ("z16", 2, 1, b"depth"),
@@ -381,9 +406,9 @@ class TestCameras:
         rig.io.publish_rgbd_stream_info("alpha", "chest", 4, 2, 15, "rgb8", 2, 1, "z16", 0.001)
         _publishes(rig)
 
-        ((color_peer, color),) = _sent("rgbd_cameras", "video_stream")
-        ((depth_peer, depth),) = _sent("rgbd_cameras", "depth_stream")
-        assert color_peer == depth_peer == ALPHA_CHEST.info
+        ((color_name, color),) = _sent("rgbd_cameras", "video_stream")
+        ((depth_name, depth),) = _sent("rgbd_cameras", "depth_stream")
+        assert color_name == depth_name == ALPHA_CHEST
         for header in (color[0], depth[0]):
             assert vars(header) == {
                 "timestamp": 2.5, "frame": "chest_optical_frame", "capture_index": 3, "align_mode": "depth_to_color",
@@ -391,7 +416,7 @@ class TestCameras:
         assert list(color[1:]) == ["rgb8", 4, 2, b"color"]
         assert list(depth[1:]) == ["z16", 2, 1, b"depth"]
         assert _sent("rgbd_cameras", "stream_info") == [
-            (ALPHA_CHEST.info, (4, 2, 15, "rgb8", 2, 1, "z16", 0.001))
+            (ALPHA_CHEST, (4, 2, 15, "rgb8", 2, 1, "z16", 0.001))
         ]
         assert _sent("rgb_cameras", "video_stream") == []
 
@@ -405,17 +430,17 @@ class TestCameras:
         )
         _publishes(rig)
 
-        ((peer, payload),) = _sent("rgbd_cameras", "geometry")
-        assert peer == ALPHA_CHEST.info
+        ((name, payload),) = _sent("rgbd_cameras", "geometry")
+        assert name == ALPHA_CHEST
         assert vars(payload["depth_to_color"]) == {
             "frame": "chest_optical_frame", "position": [0.0, 0.0, 0.0],
             "orientation": [0.0, 0.0, 0.0, 1.0],
         }
 
     def test_a_camera_is_its_robots_on_the_slot_of_its_kind(self, rig):
-        """A camera nobody paired is delivered to nobody: another robot's
-        relay of the same slot does not stand in, and neither does the same
-        robot's relay on the other slot."""
+        """A camera its robot lacks is published nowhere: another robot's
+        camera of the same slot does not stand in, and neither does the same
+        robot's camera on the other slot."""
         assert not rig.io.publish_color_frame(
             "charlo", "wrist_left", 1.0, "wrist_left_optical_frame", 0, "rgb8", 4, 2, b""
         )
@@ -446,11 +471,68 @@ class TestCameras:
             "alpha", "wrist_left", 1.2, "wrist_left_optical_frame", 2, "rgb8", 4, 2, b"third"
         )
         _publishes(rig)
-        delivered = [(peer, payload[-1]) for peer, payload in _sent("rgb_cameras", "video_stream")]
+        delivered = [(name, payload[-1]) for name, payload in _sent("rgb_cameras", "video_stream")]
         assert delivered == [
-            (ALPHA_WRIST_LEFT.info, b"first"),
-            (ALPHA_WRIST_RIGHT.info, b"other"),
-            (ALPHA_WRIST_LEFT.info, b"third"),
+            (ALPHA_WRIST_LEFT, b"first"),
+            (ALPHA_WRIST_RIGHT, b"other"),
+            (ALPHA_WRIST_LEFT, b"third"),
+        ]
+
+    def test_a_frame_of_a_robot_that_left_is_published_nowhere(self, rig, caplog):
+        """Neither the frame on its way as its endpoints end, which is no
+        failure to report, nor any later one. The robot that comes back under
+        its name films at endpoints of its own."""
+
+        async def leave_with_a_frame_on_its_way() -> None:
+            assert _wrist_frame(rig, "charlo", b"on its way")
+            rig.io.withdraw_sensors(rig.robots.of_name("charlo"))
+            await _drain()
+
+        rig.loop.run_until_complete(leave_with_a_frame_on_its_way())
+        assert not _wrist_frame(rig, "charlo", b"late")
+        _publishes(rig)
+        assert _sent("rgb_cameras", "video_stream") == []
+        assert caplog.messages == []
+
+        _offer(rig, "charlo")
+        assert _wrist_frame(rig, "charlo", b"back")
+        _publishes(rig)
+        ((name, payload),) = _sent("rgb_cameras", "video_stream")
+        assert (name, payload[-1]) == (CHARLO_WRIST, b"back")
+
+    def test_a_camera_is_linked_on_its_own(self, rig):
+        """Neither the same camera of another robot nor another camera of the
+        same robot is linked with it."""
+        cameras = {
+            (robot.name, camera.name): camera
+            for robot in rig.robots.robots()
+            for camera in robot.entry.cameras
+        }
+
+        def linked() -> set:
+            return {key for key, camera in cameras.items() if rig.io.camera_linked(key[0], camera)}
+
+        assert linked() == set()
+        rig.runner.link("rgb_cameras", "alpha", "wrist_left")
+        rig.runner.link("rgbd_cameras", "alpha", "chest")
+        assert linked() == {("alpha", "wrist_left"), ("alpha", "chest")}
+        rig.runner.link("rgb_cameras", "alpha", "wrist_left", linked=False)
+        assert linked() == {("alpha", "chest")}
+        _withdraw(rig, "alpha")
+        assert linked() == set()
+
+    def test_an_engine_that_renders_no_camera_offers_none(self, scene):
+        _admit(scene, "delta", "botshare_base")
+        io = sim_topics.SimTopicIO(
+            node_runner=scene.runner, loop=scene.loop, robots=scene.robots, renders=False
+        )
+
+        scene.loop.run_until_complete(io.offer_sensors(scene.robots.of_name("delta")))
+
+        group = scene.runner.groups["delta"]
+        assert group.offered
+        assert [endpoint.name for endpoint in group.endpoints()] == [
+            EndpointName("lidars", "delta", "lidar")
         ]
 
 
@@ -458,9 +540,8 @@ class TestLidars:
     @pytest.fixture(name="swept")
     def swept_fixture(self, scene):
         _admit(scene, "delta", "botshare_base")
-        pair("bases", DELTA_BASE)
-        pair("lidars", DELTA_LIDAR)
-        _serve(scene)
+        _offer(scene, "delta")
+        scene.runner.link("lidars", "delta", "lidar")
         return scene
 
     @staticmethod
@@ -468,42 +549,26 @@ class TestLidars:
         (lidar,) = shipped_entry("botshare_base", bundled("botshare_base").description()).lidars
         return lidar
 
-    def test_a_lidar_pair_is_the_lidar_its_relay_is_named_after(self, swept):
-        assert swept.io.held_by("delta") == Held(
-            bases=frozenset({"base"}), lidars=frozenset({"lidar"})
-        )
-        assert swept.io.lidar_pairs() == {("delta", "lidar")}
-
-    def test_a_lidar_is_viewed_while_its_own_pair_holds(self, swept):
-        assert swept.io.lidar_viewed("delta", "lidar")
+    def test_a_lidar_is_linked_while_something_reads_it(self, swept):
+        assert swept.io.linked_lidars() == {("delta", "lidar")}
+        assert swept.io.lidar_linked("delta", "lidar")
         # Another lidar of the same robot, and the same lidar of another robot.
-        assert not swept.io.lidar_viewed("delta", "front_lidar")
-        assert not swept.io.lidar_viewed("echo", "lidar")
+        assert not swept.io.lidar_linked("delta", "front_lidar")
+        assert not swept.io.lidar_linked("echo", "lidar")
 
-        pair("lidars")
-        assert not swept.io.lidar_viewed("delta", "lidar")
+        swept.runner.link("lidars", "delta", "lidar", linked=False)
+        assert swept.io.linked_lidars() == set()
+        assert not swept.io.lidar_linked("delta", "lidar")
 
-    def test_a_lidar_pair_with_no_copy_is_the_only_robots(self, scene):
-        _admit(scene, "solo", "botshare_base")
-        pair("lidars", member("lidar", "simulation", None))
-
-        assert scene.io.lidar_pairs() == {("solo", "lidar")}
-
-    def test_a_robot_pairing_no_lidar_has_none_swept(self, scene):
-        _admit(scene, "delta", "botshare_base")
-        pair("bases", DELTA_BASE)
-
-        assert scene.io.lidar_pairs() == set()
-
-    def test_a_scan_goes_to_the_relay_named_after_the_lidar_naming_its_frame(self, swept):
+    def test_a_scan_goes_out_at_its_lidars_endpoint_naming_its_frame(self, swept):
         lidar = self._lidar()
 
         assert swept.io.publish_scan("delta", lidar, 1.5, 7, [0.0, 2.5, 10000.0])
         _publishes(swept)
 
-        ((peer, payload),) = _sent("lidars", "scan_stream")
+        ((name, payload),) = _sent("lidars", "scan_stream")
         header, *fields = payload
-        assert peer == DELTA_LIDAR.info
+        assert name == DELTA_LIDAR
         assert vars(header) == {"timestamp": 1.5, "frame": "lidar_frame", "capture_index": 7}
         # The sweep as the botshare base's entry gives it, the ranges its
         # description's gpu_lidar measures, and no intensities.
@@ -517,11 +582,11 @@ class TestLidars:
             [],
         ]
 
-    def test_a_scan_no_pair_views_is_delivered_to_nobody(self, swept):
+    def test_a_scan_of_a_robot_that_offers_no_lidar_is_published_nowhere(self, swept):
         lidar = self._lidar()
 
         assert not swept.io.publish_scan("echo", lidar, 1.5, 0, [])
-        pair("lidars")
+        _withdraw(swept, "delta")
         assert not swept.io.publish_scan("delta", lidar, 1.5, 0, [])
         _publishes(swept)
 

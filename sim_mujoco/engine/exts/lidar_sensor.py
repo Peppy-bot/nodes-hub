@@ -1,7 +1,7 @@
 """The 2-D lidars of the robots standing in the scene, swept on the engine
 clock by sim_robot_core.lidars' LidarSweeper, which holds when each ray of a
 scan falls due, the frame's pose at each ray's time, the scans each step
-completes and drops, their capture index and the scans no pair views. What
+completes and drops, their capture index and the scans nothing reads. What
 is MuJoCo's is here: where each lidar's frame stands, how a ray is cast, and
 when the sweep is stepped and interrupted.
 
@@ -18,8 +18,8 @@ of that body, as MuJoCo's rangefinder passes those of its site's body, and
 meets every other geom the cameras draw (geom groups 0 to 2), the floor and
 the robot's other bodies included.
 
-A scan starts only while the lidar's robot holds the lidar's pair
-(SimTopicIO.lidar_viewed). Composing the scene again interrupts each sweep,
+A scan starts only while something is linked to the lidar's endpoint
+(SimTopicIO.lidar_linked). Composing the scene again interrupts each sweep,
 which drops the scan in progress, and hands the sweep of each lidar of a
 robot that stays to the scene composed next, so its capture index counts on
 from where it was; a robot that stands again starts its count again.
@@ -42,9 +42,8 @@ _DRAWN_GEOM_GROUPS = np.array([1, 1, 1, 0, 0, 0], dtype=np.uint8)
 
 @dataclass(frozen=True)
 class _Lidar:
-    """One lidar of one standing robot: the robot whose pair carries its
-    scans, its config, the body that carries it, its pose in that body, and
-    its sweep."""
+    """One lidar of one standing robot: the robot that offers it, its config,
+    the body that carries it, its pose in that body, and its sweep."""
 
     robot: str
     config: LidarConfig
@@ -55,7 +54,7 @@ class _Lidar:
 
 class MujocoLidarSensor:
     """Sweeps the lidars of the robots standing in the scene on the physics
-    thread, and publishes each scan on the pair of its lidar's relay."""
+    thread, and publishes each scan at its lidar's endpoint."""
 
     def __init__(self, model, data, robots, io, sweepers=None) -> None:
         """`robots` are the robots standing (world.Robot), each lidar of
@@ -99,8 +98,8 @@ class MujocoLidarSensor:
                 self._publish(lidar, scan, engine_time_s)
 
     def _publish(self, lidar: _Lidar, scan: Scan, engine_time_s: float) -> None:
-        """One scan on the pair of its lidar's relay, stamped with the time
-        of its ray 0 (SimTopicIO.timestamp_at_s) and naming the lidar's
+        """One scan at its lidar's endpoint, stamped with the time of its ray
+        0 (SimTopicIO.timestamp_at_s) and naming the lidar's
         frame."""
         self._io.publish_scan(
             lidar.robot,
@@ -144,9 +143,9 @@ class MujocoLidarSensor:
 
 
 def _sweeper(io, robot: str, lidar: LidarConfig) -> LidarSweeper:
-    """A new sweep of `robot`'s lidar, which starts a scan only while the
-    robot holds the lidar's pair."""
-    return LidarSweeper(lidar, lambda: io.lidar_viewed(robot, lidar.name))
+    """A new sweep of `robot`'s lidar, which starts a scan only while
+    something reads the lidar."""
+    return LidarSweeper(lidar, lambda: io.lidar_linked(robot, lidar.name))
 
 
 def _carrier(model, robot, lidar: LidarConfig) -> int:

@@ -2,8 +2,8 @@
 //! surface, each in the camera's frame that sensor_mounts gives, the
 //! stream descriptions feed the info service, the camera geometry feeds
 //! get_color_intrinsics, the camera controls and the profile forward to the
-//! simulation's camera response model under the camera's name, which is this
-//! relay's name in its copy, and `setup` wires them together.
+//! simulation's camera response model under the names of the camera and its
+//! robot, which the simulation link gives, and `setup` wires them together.
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,9 +13,9 @@ use camera_core::geometry::{NO_DEPTH_STREAM_MESSAGE, pinhole_is_valid};
 use camera_core::relay::{ControlRoute, NO_GEOMETRY_MESSAGE};
 use camera_core::sensor_mounts::{
     CAMERA, DESCRIBE_SENSORS_TIMEOUT, DescribedSensors, MountedSensor, check_relayed_frame,
-    read_sensor,
+    read_linked_sensor,
 };
-use camera_core::spawn_forwarding_control;
+use camera_core::{linked_sensor, spawn_forwarding_control};
 use control_core::latched_log::LatchedLog;
 use control_core::receiving::receive;
 use control_core::report_once::ReportOnce;
@@ -26,6 +26,9 @@ use peppygen::consumed_services::control::{
     set_camera_contrast, set_camera_exposure, set_camera_gain, set_camera_white_balance,
 };
 use peppygen::consumed_services::sensor_mounts::describe_sensors;
+use peppygen::consumed_topics::simulation::{
+    geometry as simulation_geometry, stream_info, video_stream as simulation_video,
+};
 use peppygen::emitted_topics::camera::video_stream as camera_video;
 use peppygen::exposed_services::camera::{
     set_brightness, set_contrast, set_exposure, set_gain, set_white_balance, video_stream_info,
@@ -34,9 +37,6 @@ use peppygen::exposed_services::geometry::{
     get_color_intrinsics, get_depth_intrinsics, get_depth_to_color_extrinsics,
 };
 use peppygen::exposed_services::profile::{get_camera_profile, reset_camera};
-use peppygen::paired_topics::simulation::{
-    geometry as simulation_geometry, stream_info, video_stream as simulation_video,
-};
 use peppygen::{NodeRunner, Parameters, Result};
 use peppylib::runtime::CancellationToken;
 use tracing::{error, info, warn};
@@ -284,19 +284,20 @@ macro_rules! spawn_geometry_service {
 
 /// The node's entry point, which the binary and the test harness boot. It
 /// reads the camera it relays first, and relays and serves nothing before: a
-/// relay whose instance id names no camera in its copy, or whose name
-/// sensor_mounts gives no camera's frame, fails its start.
+/// relay whose simulation link names no camera, or a camera that sensor_mounts
+/// does not list, fails its start.
 pub async fn setup(_params: Parameters, node_runner: Arc<NodeRunner>) -> Result<()> {
     let token = node_runner.cancellation_token().clone();
     let description: SharedDescription = Arc::new(Mutex::new(StreamDescription::default()));
     let geometry: SharedGeometry = Arc::new(Mutex::new(None));
+    let simulated = linked_sensor!(CAMERA, simulation_video::bound_producer(&node_runner))
+        .map_err(|refusal| peppygen::Error::Node(refusal.into()))?;
     let asker = node_runner.clone();
     let mounts = describe_sensors::bound_producer(&node_runner).clone();
-    let Some(camera) = read_sensor(
+    let Some(camera) = read_linked_sensor(
         CAMERA,
-        node_runner.copy(),
-        node_runner.processor().bound_instance_id(),
-        Some(async move || {
+        &simulated.name,
+        async move || {
             describe_sensors::poll(&asker, &mounts, DESCRIBE_SENSORS_TIMEOUT)
                 .await
                 .map(|answer| DescribedSensors {
@@ -305,7 +306,7 @@ pub async fn setup(_params: Parameters, node_runner: Arc<NodeRunner>) -> Result<
                     sensor_frames: answer.data.sensor_frames,
                     carried_by: answer.data.carried_by,
                 })
-        }),
+        },
         node_runner.cancellation_token().cancelled(),
     )
     .await
@@ -318,7 +319,7 @@ pub async fn setup(_params: Parameters, node_runner: Arc<NodeRunner>) -> Result<
         "this relay is camera '{}', whose pictures name frame '{}'",
         camera.name, camera.frame
     );
-    let route = Arc::new(ControlRoute::new(node_runner.clone(), camera.name.clone()));
+    let route = Arc::new(ControlRoute::new(node_runner.clone(), simulated));
     if describe_camera::bound_producer(&node_runner).is_some() {
         info!("camera response model linked: controls forward to the simulation");
     } else {

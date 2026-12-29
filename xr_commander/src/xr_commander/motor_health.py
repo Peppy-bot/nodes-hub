@@ -15,13 +15,15 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 
+from peppylib import ProducerRef
+
 from xr_commander.bus import (
     CancellationToken,
     Latch,
     latch_for,
     log,
     messages,
-    producer_key,
+    producer_order,
     subscribe_or_log,
 )
 
@@ -137,7 +139,7 @@ class MotorHealthReports:
     def __init__(
         self,
         *,
-        bound_now: Callable[[], Sequence[tuple[str, str]]] = tuple,
+        bound_now: Callable[[], Sequence[ProducerRef]] = tuple,
         monotonic=time.monotonic,
     ) -> None:
         # The producers wired to the slot now, read live: the slot follows
@@ -145,7 +147,7 @@ class MotorHealthReports:
         self._bound_now = bound_now
         # Injectable so staleness tests can move time instead of sleeping.
         self._monotonic = monotonic
-        self._by_producer: dict[tuple[str, str], HealthReport] = {}
+        self._by_producer: dict[ProducerRef, HealthReport] = {}
 
     @property
     def producers_bound(self) -> bool:
@@ -159,7 +161,7 @@ class MotorHealthReports:
 
     def update(
         self,
-        producer: tuple[str, str],
+        producer: ProducerRef,
         level: Iterable[int],
         effort_fraction_rated: Iterable[float],
         effort_fraction_rated_sustained: Iterable[float],
@@ -167,7 +169,7 @@ class MotorHealthReports:
         driver_temp_c: Iterable[float],
         winding_temp_c: Iterable[float],
     ) -> None:
-        instance = producer[1]
+        instance = producer.instance_id
         if not instance:
             raise ValueError("a health report needs a producing instance")
         levels = _levels(level)
@@ -215,7 +217,7 @@ class MotorHealthReports:
             known,
             key=lambda producer: (
                 bound_order.get(producer, len(bound_order)),
-                producer,
+                producer_order(producer),
             ),
         )
         return tuple(entry(known[producer]) for producer in ordered)
@@ -318,13 +320,12 @@ async def drain_motor_health(
         return
     # Latched per producer: a malformed producer repeats every report, and a
     # shared latch would be cleared by any other producer's good message.
-    unusable: dict[tuple[str, str], Latch] = {}
+    unusable: dict[ProducerRef, Latch] = {}
     async for producer, message in messages(subscription, token, "motor health"):
-        key = producer_key(producer)
-        latch = latch_for(unusable, key)
+        latch = latch_for(unusable, producer)
         try:
             reports.update(
-                key,
+                producer,
                 message.level,
                 message.effort_fraction_rated,
                 message.effort_fraction_rated_sustained,
@@ -334,5 +335,5 @@ async def drain_motor_health(
             )
             latch.clear()
         except Exception as e:
-            latch.trip(f"health report unusable from {key[1]}: {e!r}")
+            latch.trip(f"health report unusable from {producer.link_target()}: {e!r}")
     log("motor health stream ended")

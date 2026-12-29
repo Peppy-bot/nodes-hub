@@ -7,6 +7,7 @@ import asyncio
 from collections.abc import Callable
 
 from peppygen.clock import PeppyClock
+from peppylib import ProducerRef
 
 from lerobot_recorder.plan import (
     CameraEntry,
@@ -50,10 +51,10 @@ ARM0 = joint_entry().key
 def make_plan(state=None, action=(), color=0, rgbd=0) -> RecordingPlan:
     state = (joint_entry(),) if state is None else state
     color_entries = tuple(
-        CameraEntry(key=("core", f"cam{i}"), name=f"cam{i}") for i in range(color)
+        CameraEntry(producer=ProducerRef("core", f"cam{i}"), name=f"cam{i}") for i in range(color)
     )
     rgbd_entries = tuple(
-        CameraEntry(key=("core", f"rgbd{i}"), name=f"rgbd{i}") for i in range(rgbd)
+        CameraEntry(producer=ProducerRef("core", f"rgbd{i}"), name=f"rgbd{i}") for i in range(rgbd)
     )
     # Discovery pairs a commanded source with the measured source of its own
     # limb; here the shared feature key stands in for that binding order.
@@ -63,8 +64,8 @@ def make_plan(state=None, action=(), color=0, rgbd=0) -> RecordingPlan:
         action=tuple(action),
         color_cameras=color_entries,
         rgbd_cameras=rgbd_entries,
-        color_index={e.key: i for i, e in enumerate(color_entries)},
-        rgbd_index={e.key: i for i, e in enumerate(rgbd_entries)},
+        color_index={e.producer: i for i, e in enumerate(color_entries)},
+        rgbd_index={e.producer: i for i, e in enumerate(rgbd_entries)},
         action_fallback={
             a.key: measured[(a.feature_key, a.kind)]
             for a in action

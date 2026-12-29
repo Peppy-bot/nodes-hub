@@ -168,12 +168,17 @@ ROBOT = "alpha"
 
 class FakeIO:
     def __init__(self, delivers=True):
+        # The cameras nothing reads now.
+        self.unread = set()
         self.frames = []
         self.rgbd = []
         self.infos = []
         self.geometries = []
         self.delivers = delivers
         self.now_s = 123.0
+
+    def camera_linked(self, _robot, camera):
+        return camera.name not in self.unread
 
     def timestamp_s(self):
         return self.now_s
@@ -489,6 +494,64 @@ def test_a_stalled_camera_is_reported_while_it_is_still_stalled(scene, clock, ca
         "1 late frame interval(s): worst 1000 ms on alpha/wrist",
         "1 late frame interval(s): worst 2000 ms on alpha/wrist",
     ]
+
+
+def test_a_camera_nothing_reads_is_neither_rendered_nor_described(scene, clock):
+    """It starts with its first reader and stops as the last one leaves, on
+    its own: the camera beside it renders throughout."""
+    cameras = [color_camera(), rgbd_camera()]
+    model = compile_model_with_cameras(scene, cameras)
+    io = FakeIO()
+    sensor, color, depth = sensor_with_fakes(model, cameras, io)
+    pose = np.zeros(model.nq)
+
+    def worked_on_over_a_second(second):
+        """The cameras rendered in colour, in depth, and described."""
+        for renderer in (*color.values(), *depth.values()):
+            renderer.rendered.clear()
+        io.infos.clear()
+        io.geometries.clear()
+        for tick in range(_FPS):
+            clock.set(second + tick / _FPS)
+            render_due(sensor, model, color, depth, pose=pose)
+        return tuple(
+            {name for renderer in made.values() for name in renderer.rendered}
+            for made in (color, depth)
+        ) + ({name for name, *_ in io.infos + io.geometries},)
+
+    io.unread = {"wrist", "chest"}
+    assert worked_on_over_a_second(1) == (set(), set(), set())
+
+    io.unread = {"wrist"}
+    assert worked_on_over_a_second(2) == ({"chest"}, {"chest"}, {"chest"})
+
+    io.unread = set()
+    assert worked_on_over_a_second(3) == ({"wrist", "chest"}, {"chest"}, {"wrist", "chest"})
+
+    io.unread = {"chest"}
+    assert worked_on_over_a_second(4) == ({"wrist"}, set(), {"wrist"})
+
+
+def test_the_time_a_camera_goes_unread_is_no_late_frame_of_it(scene, clock, caplog):
+    model = compile_model_with_cameras(scene, [color_camera()])
+    io = FakeIO()
+    sensor, color, depth = sensor_with_fakes(model, [color_camera()], io)
+    pose = np.zeros(model.nq)
+
+    with caplog.at_level(logging.WARNING):
+        render_due(sensor, model, color, depth, pose=pose)
+        io.unread = {"wrist"}
+        for period in range(1, 4):
+            clock.set(period / _FPS)
+            render_due(sensor, model, color, depth, pose=pose)
+        clock.set(5 * _LATE_REPORT_PERIOD_S)
+        io.unread = set()
+        for tick in range(2 * _FPS):
+            clock.set(5 * _LATE_REPORT_PERIOD_S + tick / _FPS)
+            render_due(sensor, model, color, depth, pose=pose)
+
+    assert caplog.messages == []
+    assert len(io.frames) == 1 + 2 * _FPS
 
 
 def test_a_dropped_publish_is_not_a_delivery(scene, clock):
@@ -836,8 +899,8 @@ def test_an_rgbd_camera_says_how_its_depth_sits_against_its_colour(scene, clock)
 
 def test_each_robots_cameras_render_under_its_own_prefix_and_publish_for_it(scene, clock):
     """Two robots of one model carry the same camera name. The scene names
-    them apart by their prefixes, and each robot's frames go out on its own
-    pair under the name its model gives the camera."""
+    them apart by their prefixes, and each robot's frames go out at its own
+    endpoint under the name its model gives the camera."""
 
     class FleetIO(FakeIO):
         def __init__(self):

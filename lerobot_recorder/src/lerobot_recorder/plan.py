@@ -27,12 +27,7 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 
-ProducerKey = tuple[str, str]
-
-
-def producer_key(producer) -> ProducerKey:
-    return (producer.core_node, producer.instance_id)
-
+from peppylib import ProducerRef
 
 @dataclass(frozen=True)
 class PairingEnd:
@@ -147,7 +142,7 @@ def assign_camera_names(
 
 @dataclass(frozen=True)
 class CameraEntry:
-    key: ProducerKey
+    producer: ProducerRef
     name: str
 
 
@@ -157,8 +152,8 @@ class RecordingPlan:
     action: tuple[SourceEntry, ...]
     color_cameras: tuple[CameraEntry, ...]
     rgbd_cameras: tuple[CameraEntry, ...]
-    color_index: dict[ProducerKey, int]
-    rgbd_index: dict[ProducerKey, int]
+    color_index: dict[ProducerRef, int]
+    rgbd_index: dict[ProducerRef, int]
     # Commanded source -> the measured source of the same limb. Until a leader
     # has commanded anything the action falls back to it, so the pairing the
     # launcher's binding order established has to outlive discovery.
@@ -284,7 +279,7 @@ def discover(bound: BoundSources) -> RecordingPlan:
         ids = [p.instance_id for p in producers]
         names = assign_camera_names(used_names, ids, with_depth=with_depth)
         return tuple(
-            CameraEntry(key=producer_key(p), name=name)
+            CameraEntry(producer=p, name=name)
             for p, name in zip(producers, names, strict=True)
         )
 
@@ -296,7 +291,7 @@ def discover(bound: BoundSources) -> RecordingPlan:
         action=tuple(action),
         color_cameras=color,
         rgbd_cameras=rgbd,
-        color_index={e.key: i for i, e in enumerate(color)},
-        rgbd_index={e.key: i for i, e in enumerate(rgbd)},
+        color_index={e.producer: i for i, e in enumerate(color)},
+        rgbd_index={e.producer: i for i, e in enumerate(rgbd)},
         action_fallback=action_fallback,
     )
