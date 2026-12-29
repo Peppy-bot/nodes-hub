@@ -1248,6 +1248,7 @@ def _spawn_request(payload: dict):
     only."""
 
     physics = _optional(_physics, payload, "physics", "none")
+    yaw = _optional(_number, payload, "yaw", None)
 
     return spawn_object.GoalRequest(
         asset_id=_name(payload, "asset_id"),
@@ -1256,7 +1257,7 @@ def _spawn_request(payload: dict):
         target=_in_world(
             spawn_object.GoalRequestTarget,
             position=_vector(payload, "position", 3),
-            orientation=_orientation_of_yaw(_optional(_number, payload, "yaw", 0.0)),
+            orientation=None if yaw is None else _orientation_of_yaw(yaw),
         ),
         scale=_optional(_number, payload, "scale", 1.0),
         physics=physics,
@@ -2106,8 +2107,9 @@ select:disabled {
 <input id="spawnZ" type="number" step="0.05" value="0.8">
 </div>
 
-<label>Yaw (rad, about +Z)</label>
-<input id="spawnYaw" type="number" step="0.05" value="0">
+<label for="spawnYaw">Yaw (rad, about +Z)</label>
+<p id="spawnYawHint" class="small">Leave this empty to stand the object as authored.</p>
+<input id="spawnYaw" type="number" step="0.05" aria-describedby="spawnYawHint">
 
 <div class="two">
 <div>
@@ -2609,11 +2611,17 @@ async function clearScene() {
     }
 }
 
+// The field a spawn posts for an input it may leave out: the number typed, and
+// none for an empty input.
+function typed(field, id) {
+    const value = number(id);
+    return Number.isNaN(value) ? {} : { [field]: value };
+}
+
 // The mass a spawn posts: the one typed for a dynamic object, and none for an
-// empty input or for an object of other physics.
+// object of other physics.
 function spawnMass() {
-    const mass = number("spawnMass");
-    return el("spawnPhysics").value === "dynamic" && !Number.isNaN(mass) ? { mass } : {};
+    return el("spawnPhysics").value === "dynamic" ? typed("mass", "spawnMass") : {};
 }
 
 async function spawnObject() {
@@ -2629,7 +2637,7 @@ async function spawnObject() {
         const result = await runGoal("/api/objects/spawn", {
             asset_id: assetId,
             position: position("spawn"),
-            yaw: number("spawnYaw"),
+            ...typed("yaw", "spawnYaw"),
             scale: number("spawnScale"),
             physics: el("spawnPhysics").value,
             ...spawnMass()
