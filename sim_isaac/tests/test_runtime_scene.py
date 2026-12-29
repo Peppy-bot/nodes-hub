@@ -69,13 +69,15 @@ class FakeStage:
                 del self.prims[existing]
 
 
-def _stand(prim, position, orientation=None):
-    """World.place on the fake stage: the prim records where it was stood
-    and the way it was turned, a unit quaternion (x, y, z, w), or keeps its
-    turn when none is given."""
+def _stand(prim, position, orientation=None, scale=None):
+    """World.place on the fake stage: the prim records where it was stood,
+    the way it was turned, a unit quaternion (x, y, z, w), and its scale, or
+    keeps its turn or its size when none is given."""
     prim.translate = tuple(position)
     if orientation is not None:
         prim.orientation = tuple(orientation)
+    if scale is not None:
+        prim.scale = tuple(scale)
 
 
 class FakeXformOp:
@@ -430,8 +432,8 @@ def test_a_spawned_object_stands_where_it_was_asked_turned_to_its_orientation_at
 
     prim = scene.stage.prims[f"{_OBJECTS}/{object_id}"]
     assert (prim.translate, prim.orientation, prim.scale) == ((0.5, 0.0, 0.8), _HALF_TURN, (2.0, 2.0, 2.0))
-    # The world stands it, as it stands a robot, once its scale is in place.
-    scene.world.place.assert_called_once_with(prim, [0.5, 0.0, 0.8], _HALF_TURN)
+    # The world stands it, as it stands a robot.
+    scene.world.place.assert_called_once_with(prim, [0.5, 0.0, 0.8], _HALF_TURN, [2.0, 2.0, 2.0])
 
 
 def test_a_spawned_object_whose_target_gives_no_orientation_stands_as_authored(scene, scene_manipulation):

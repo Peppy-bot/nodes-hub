@@ -1034,13 +1034,13 @@ class SimLauncher:
         command: dict,
         allow_remote: bool = False,
     ) -> None:
+        """Stands an object of the command's asset under its name, in the
+        place of the object that holds the name. A spawn that fails takes the
+        object it began off the stage again."""
+
         import omni.usd
 
-        from pxr import (
-            Gf,
-            Sdf,
-            UsdGeom,
-        )
+        from pxr import Sdf
 
         name = command["name"]
 
@@ -1107,59 +1107,36 @@ class SimLauncher:
             "Xform",
         )
 
-        prim.GetReferences().AddReference(
-            usd_path
-        )
-
-        xformable = UsdGeom.Xformable(
-            prim
-        )
-
-        # Converted OBJ -> USD assets commonly already contain
-        # translate/orient/scale xform ops. Reuse an existing scale op
-        # instead of trying to create a duplicate.
-        scale_op = next(
-            (
-                op
-                for op in xformable.GetOrderedXformOps()
-                if op.GetOpType() == UsdGeom.XformOp.TypeScale
-            ),
-            None,
-        ) or xformable.AddScaleOp()
-
-        scale_op.Set(
-            Gf.Vec3f(
-                float(scale[0]),
-                float(scale[1]),
-                float(scale[2]),
+        try:
+            prim.GetReferences().AddReference(
+                usd_path
             )
-        )
 
-        physics_mode = command.get(
-            "physics",
-            "none",
-        )
-
-        mass = float(
-            command.get(
-                "mass",
-                0.1,
+            # The object stands where a robot would: sized, turned about its
+            # own origin, then moved.
+            self._world.place(
+                prim,
+                [float(value) for value in position],
+                tuple(float(value) for value in orientation),
+                [float(scale[0]), float(scale[1]), float(scale[2])],
             )
-        )
 
-        # The object stands where a robot would: turned about its own
-        # origin, then moved, with its scale applied before both.
-        self._world.place(
-            prim,
-            [float(value) for value in position],
-            tuple(float(value) for value in orientation),
-        )
-
-        self._runtime_apply_physics(
-            prim,
-            physics_mode,
-            mass,
-        )
+            self._runtime_apply_physics(
+                prim,
+                command.get(
+                    "physics",
+                    "none",
+                ),
+                float(
+                    command.get(
+                        "mass",
+                        0.1,
+                    )
+                ),
+            )
+        except Exception:
+            self._remove_prim(stage, prim_path)
+            raise
 
         logger.info(
             "Spawned runtime object '%s' from %s at %s, turned to %s",

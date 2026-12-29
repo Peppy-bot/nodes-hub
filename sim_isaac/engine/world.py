@@ -845,26 +845,35 @@ class World:
         return compensated
 
     @staticmethod
-    def place(prim, position, orientation=None) -> None:
-        """Stands a prim, a robot or a spawned object, at `position` turned to
-        `orientation`, a unit quaternion (x, y, z, w), or turned as it stands
-        when none is given. USD applies an xform's ops in the order they are
-        listed and a referenced model brings its own, so the order is pinned
-        here: the prim turns about its own origin and is then moved. Left to
-        the order the reference happened to leave, a robot asked for
-        (1, 0, 0) at a quarter turn stands at (0, 1, 0)."""
+    def place(prim, position, orientation=None, scale=None) -> None:
+        """Stands a prim, a robot or a spawned object, at `position`, turned
+        to `orientation`, a unit quaternion (x, y, z, w), or turned as it
+        stands when none is given, and at `scale`, one factor per axis, or at
+        the size it has when none is given.
+
+        The pose is the pose of the prim, whatever its referenced model
+        brings. USD applies an xform's ops in the order they are listed, so
+        the order is pinned here: the prim is sized, turns about its own
+        origin and is then moved. Left to the order the reference happened
+        to leave, a robot asked for (1, 0, 0) at a quarter turn stands at
+        (0, 1, 0). An op the model brings as an attribute is written at the
+        width it was authored at, whether or not the model's order lists it.
+        An orientation replaces every turn the model's root brings, its
+        rotate ops, its pivots and the turn and offset of its matrices, as
+        it replaces the model's own orient: of the model's ops, only those
+        that size it stay."""
         from pxr import Gf, UsdGeom  # pylint: disable=C0415
 
         xform = UsdGeom.Xformable(prim)
-        ops = {op.GetOpType(): op for op in xform.GetOrderedXformOps()}
+        kept = xform.GetOrderedXformOps()
 
-        translate = ops.get(UsdGeom.XformOp.TypeTranslate) or xform.AddTranslateOp()
+        translate = _op_of(xform, UsdGeom.XformOp.TypeTranslate, UsdGeom.XformOp.PrecisionDouble)
         translate.Set(Gf.Vec3d(*position))
+        placing = [translate]
 
-        orient = ops.get(UsdGeom.XformOp.TypeOrient)
         if orientation is not None:
             w, x, y, z = (float(value) for value in wxyz_of_xyzw(orientation))
-            orient = orient or xform.AddOrientOp()
+            orient = _op_of(xform, UsdGeom.XformOp.TypeOrient, UsdGeom.XformOp.PrecisionFloat)
             # USD refuses a quaternion of the wrong width outright, and a
             # referenced model brings whichever its author chose.
             turn = {
@@ -872,13 +881,40 @@ class World:
                 UsdGeom.XformOp.PrecisionHalf: lambda: Gf.Quath(w, Gf.Vec3h(x, y, z)),
             }.get(orient.GetPrecision(), lambda: Gf.Quatf(w, Gf.Vec3f(x, y, z)))
             orient.Set(turn())
+            placing.append(orient)
+            kept = _sizes_of(kept)
 
-        # Whatever else the reference carried keeps its place after these.
-        placing = [translate] if orient is None else [translate, orient]
-        rest = [
-            op
-            for op in xform.GetOrderedXformOps()
-            if op.GetOpType()
-            not in (UsdGeom.XformOp.TypeTranslate, UsdGeom.XformOp.TypeOrient)
-        ]
-        xform.SetXformOpOrder([*placing, *rest])
+        if scale is not None:
+            size = _op_of(xform, UsdGeom.XformOp.TypeScale, UsdGeom.XformOp.PrecisionFloat)
+            size.Set(Gf.Vec3f(*scale))
+            kept = [*(op for op in kept if op != size), size]
+
+        xform.SetXformOpOrder([*placing, *(op for op in kept if op not in placing)])
+
+
+def _op_of(xform, op_type, precision):
+    """The prim's own op of `op_type`, at the width its attribute has, or a
+    new one at `precision` on a prim that holds none. A model can bring the
+    attribute and leave it out of its order, and USD refuses to add an op
+    whose attribute stands at another width."""
+    from pxr import UsdGeom  # pylint: disable=C0415
+
+    name = f"xformOp:{UsdGeom.XformOp.GetOpTypeToken(op_type)}"
+    return UsdGeom.XformOp(xform.GetPrim().GetAttribute(name)) or xform.AddXformOp(op_type, precision)
+
+
+def _sizes_of(ops) -> list:
+    """The ops of `ops` that size a prim, in their order: its scales, and its
+    matrices rid of the turn and the offset they hold."""
+    from pxr import Gf, Usd, UsdGeom  # pylint: disable=C0415
+
+    sizes = []
+    for op in ops:
+        if op.GetOpType() == UsdGeom.XformOp.TypeTransform:
+            matrix = op.GetOpTransform(Usd.TimeCode.Default())
+            turn = matrix.RemoveScaleShear().ExtractRotationMatrix()
+            op.Set(Gf.Matrix4d(matrix.ExtractRotationMatrix() * turn.GetInverse(), Gf.Vec3d(0)))
+            sizes.append(op)
+        elif UsdGeom.XformOp.GetOpTypeToken(op.GetOpType()).startswith("scale"):
+            sizes.append(op)
+    return sizes
