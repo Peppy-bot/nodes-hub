@@ -658,10 +658,6 @@ def _turn(yaw):
     return [0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)]
 
 
-# The orientation of an object as authored, and of a robot facing +x.
-_IDENTITY = [0.0, 0.0, 0.0, 1.0]
-
-
 def _snapshot(*records, robots=()):
     return SimpleNamespace(frame=_WORLD, timestamp=_CAPTURED, objects=list(records), robots=list(robots))
 
@@ -1074,7 +1070,7 @@ def test_spawn_object_reports_the_minted_object_id(commander, caplog):
     spawn.result = _completed(object_id="obj_42", name="red_block")
     done = (
         "spawn_object(asset_id=props/blocks/red_block, frame=world, position=[0.5, 0.0, 0.8], "
-        "orientation=[0.0, 0.0, 0.0, 1.0], physics=dynamic, mass=0.2) done"
+        "physics=dynamic, mass=0.2) done"
     )
 
     status, _, lines = _call(commander, lambda client: _stream(client, "/api/objects/spawn", {
@@ -1084,10 +1080,10 @@ def test_spawn_object_reports_the_minted_object_id(commander, caplog):
     assert (status, lines) == (
         200, [{"goal": "1"}, {"success": True, "message": done, "object_id": "obj_42", "name": "red_block"}],
     )
-    # A spawn naming no yaw stands as authored, turned by a yaw of 0; the
-    # panel turns an object by its yaw alone.
+    # A spawn naming no yaw names no orientation, so the object stands as
+    # authored.
     assert spawn.goals == [SimpleNamespace(
-        asset_id="props/blocks/red_block", target=_in_world(position=[0.5, 0.0, 0.8], orientation=_IDENTITY), scale=1.0,
+        asset_id="props/blocks/red_block", target=_in_world(position=[0.5, 0.0, 0.8], orientation=None), scale=1.0,
         physics="dynamic", mass=0.2, name=None, feeder=None, snap_to=None, fill=None,
     )]
     assert _node_log(commander, caplog) == [(logging.INFO, done, None)]
@@ -1140,7 +1136,7 @@ def test_a_spawn_naming_only_its_asset_and_position_takes_the_defaults(commander
     assert status == 200
     # Visual only, the spawn reads no mass.
     assert commander.actions.spawn_object.goals == [SimpleNamespace(
-        asset_id="props/furniture/desk", target=_in_world(position=[1.0, 0.0, 0.0], orientation=_IDENTITY), scale=1.0,
+        asset_id="props/furniture/desk", target=_in_world(position=[1.0, 0.0, 0.0], orientation=None), scale=1.0,
         physics="none", mass=None, name=None, feeder=None, snap_to=None, fill=None,
     )]
 
@@ -1160,8 +1156,7 @@ def test_a_dynamic_spawn_the_page_gives_no_mass_leaves_it_out_for_the_mass_of_a_
     assert (goal.physics, goal.mass) == ("dynamic", None)
     assert _node_log(commander, caplog) == [(
         logging.INFO,
-        "spawn_object(asset_id=props/blocks/red_block, frame=world, position=[0.5, 0.0, 0.8], "
-        "orientation=[0.0, 0.0, 0.0, 1.0], physics=dynamic) done",
+        "spawn_object(asset_id=props/blocks/red_block, frame=world, position=[0.5, 0.0, 0.8], physics=dynamic) done",
         None,
     )]
 
@@ -1448,7 +1443,7 @@ def _cancelled_by_its_caller(name):
 
 _SPAWN = {"asset_id": "props/furniture/desk", "position": [1.0, 0.0, 0.0], "physics": "static"}
 # Where the commander spawns the desk, as its log lines name a target.
-_DESK_TARGET = "frame=world, position=[1.0, 0.0, 0.0], orientation=[0.0, 0.0, 0.0, 1.0]"
+_DESK_TARGET = "frame=world, position=[1.0, 0.0, 0.0]"
 _SPAWN_SUMMARY = f"spawn_object(asset_id=props/furniture/desk, {_DESK_TARGET}, physics=static)"
 # The goals followed by their progress: the action, its route, a payload and
 # the summary its log lines open with.

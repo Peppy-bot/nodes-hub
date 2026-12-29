@@ -532,7 +532,7 @@ test('asset selection exposes descriptions and hints at the mass of each selecte
 test('the default spawn of an asset with no catalogue mass posts 0.1, and one with the mass emptied shows the refusal', async () => {
     const ui = await page([massless]);
     const spawns = () => ui.requests.filter(r => r.path === '/api/objects/spawn').map(r => r.body);
-    const body = { asset_id: massless.asset_id, position: [0.5, 0, 0.8], yaw: 0, scale: 1, physics: 'dynamic' };
+    const body = { asset_id: massless.asset_id, position: [0.5, 0, 0.8], scale: 1, physics: 'dynamic' };
     await ui.run('spawnObject()');
     assert.deepEqual(spawns(), [{ ...body, mass: 0.1 }]);
 
@@ -544,6 +544,21 @@ test('the default spawn of an asset with no catalogue mass posts 0.1, and one wi
     assert.equal(ui.element('status').textContent, refusal);
 });
 
+test('a spawn posts the yaw typed, 0 included, and none while the input is empty', async () => {
+    const ui = await page([block]);
+    const posted = async yaw => {
+        ui.element('spawnYaw').value = yaw;
+        await ui.run('spawnObject()');
+        return ui.requests.findLast(r => r.path === '/api/objects/spawn').body;
+    };
+
+    assert.equal(ui.element('spawnYaw').value, '');
+    assert.equal(ui.element('spawnYaw').attributes['aria-describedby'], 'spawnYawHint');
+    assert.equal('yaw' in await posted(''), false);
+    assert.equal((await posted('0')).yaw, 0);
+    assert.equal((await posted('-1.5')).yaw, -1.5);
+});
+
 test('a spawn posts the mass typed for a dynamic object alone', async () => {
     const ui = await page([block]);
     const posted = async (physics, mass) => {
@@ -553,7 +568,7 @@ test('a spawn posts the mass typed for a dynamic object alone', async () => {
         return ui.requests.findLast(r => r.path === '/api/objects/spawn').body;
     };
 
-    const body = { asset_id: block.asset_id, position: [0.5, 0, 0.8], yaw: 0, scale: 1 };
+    const body = { asset_id: block.asset_id, position: [0.5, 0, 0.8], scale: 1 };
     assert.deepEqual(await posted('dynamic', '0.4'), { ...body, physics: 'dynamic', mass: 0.4 });
     assert.deepEqual(await posted('dynamic', ''), { ...body, physics: 'dynamic' });
     assert.deepEqual(await posted('static', '0.4'), { ...body, physics: 'static' });
@@ -783,7 +798,7 @@ test('every scene edit reads the runtime objects again once its goal completes',
         '/api/objects/remove', '/api/objects',
     ]);
     assert.equal(ui.requests[since + 2].body.asset_id, block.asset_id);
-    assert.equal(ui.requests[since + 2].body.yaw, 0, 'a spawn stands as authored unless the form names a yaw');
+    assert.equal('yaw' in ui.requests[since + 2].body, false, 'a spawn stands as authored unless the form names a yaw');
     assert.deepEqual(ui.requests[since + 4].body, { object_id: 'obj_1', position: [0.5, 0, 0.8] });
     assert.deepEqual(ui.requests[since + 6].body, { object_id: 'obj_1' });
 });
