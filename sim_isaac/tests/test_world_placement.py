@@ -427,9 +427,21 @@ def _turned_and_moved_by_a_matrix(xform):
     xform.AddTransformOp().Set(matrix)
 
 
-@pytest.mark.parametrize(
-    "turned", [_turned_by_a_rotate, _turned_about_one_axis, _turned_about_a_pivot, _turned_and_moved_by_a_matrix]
-)
+def _turned_in_the_frame_of_a_matrix(xform):
+    frame = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 1, 1), 40))
+    frame.SetTranslateOnly(Gf.Vec3d(5, 6, 7))
+    xform.AddTransformOp(opSuffix="frame").Set(frame)
+    xform.AddRotateXOp().Set(90.0)
+    xform.AddTransformOp(opSuffix="frame", isInverseOp=True)
+
+
+_TURNED = [
+    _turned_by_a_rotate, _turned_about_one_axis, _turned_about_a_pivot, _turned_and_moved_by_a_matrix,
+    _turned_in_the_frame_of_a_matrix,
+]
+
+
+@pytest.mark.parametrize("turned", _TURNED)
 def test_the_pose_asked_for_replaces_the_turn_and_the_offset_a_model_brings(place, turned):
     stage = Usd.Stage.CreateInMemory()
     prim = stage.DefinePrim("/openarm/alpha", "Xform")
@@ -453,14 +465,21 @@ def test_a_model_sized_by_a_matrix_keeps_its_size(place):
     assert Gf.IsClose(local, size, 1e-9), local
 
 
-def test_a_placement_naming_no_orientation_keeps_the_turn_a_model_brings(place):
+@pytest.mark.parametrize("turned", _TURNED)
+def test_a_placement_naming_no_orientation_keeps_the_turn_a_model_brings_and_not_its_offset(place, turned):
     stage = Usd.Stage.CreateInMemory()
     prim = stage.DefinePrim("/openarm/alpha", "Xform")
-    UsdGeom.Xformable(prim).AddRotateZOp().Set(90.0)
+    turned(UsdGeom.Xformable(prim))
+    authored = UsdGeom.Xformable(prim).GetLocalTransformation(Usd.TimeCode.Default())
+    position = Gf.Vec3d(0, 2, 0)
 
-    place(prim, (0.0, 2.0, 0.0))
+    place(prim, tuple(position))
 
-    _assert_carries(prim, ahead=(0.0, 3.0, 0.0), above=(0.0, 2.0, 1.0))
+    ahead, above = (tuple(position + authored.TransformDir(axis)) for axis in (Gf.Vec3d(1, 0, 0), Gf.Vec3d(0, 0, 1)))
+    _assert_carries(prim, ahead=ahead, above=above)
+    # A second placement stands it the same way: the turn is its own now.
+    place(prim, tuple(position))
+    _assert_carries(prim, ahead=ahead, above=above)
 
 
 def test_a_placement_naming_no_scale_keeps_the_size_and_one_naming_it_replaces_it(place):

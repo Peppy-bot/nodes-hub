@@ -751,9 +751,8 @@ def test_a_spawn_with_no_orientation_reaches_the_stage_as_authored(provider):
     result = provider.io._execute(provider.launcher, "spawn_object", _spawn_request(**_STATIC))
 
     (spawned,) = provider.launcher._runtime_spawn_isaac_asset.call_args.args
-    assert (spawned["name"], spawned["position"], spawned["orientation"]) == (
-        result["object_id"], [0.5, 0.0, 0.8], [0.0, 0.0, 0.0, 1.0],
-    )
+    assert (spawned["name"], spawned["position"]) == (result["object_id"], [0.5, 0.0, 0.8])
+    assert "orientation" not in spawned
 
 
 def test_a_spawn_with_an_orientation_reaches_the_stage_normalized(provider):
@@ -858,9 +857,9 @@ def test_a_goals_frame_and_timestamp_place_its_value_in_world_at_any_time(provid
     provider.io.set_assets(_CATALOGUE)
 
     for target in (
-        _target([0.5, 0.0, 0.8]),
-        _target([0.5, 0.0, 0.8], timestamp=12.5),
-        _target([0.5, 0.0, 0.8], frame=None),
+        _target([0.5, 0.0, 0.8], _QUARTER_TURN),
+        _target([0.5, 0.0, 0.8], _QUARTER_TURN, timestamp=12.5),
+        _target([0.5, 0.0, 0.8], _QUARTER_TURN, frame=None),
     ):
         provider.io._execute(provider.launcher, "spawn_object", _spawn_request(target=target))
     object_id = _spawn(provider)
@@ -871,7 +870,7 @@ def test_a_goals_frame_and_timestamp_place_its_value_in_world_at_any_time(provid
     at_latest, at_a_time, in_no_frame, _ = provider.launcher._runtime_spawn_isaac_asset.call_args_list
     spawned = [call.args[0] for call in (at_latest, at_a_time, in_no_frame)]
     assert [spawn["position"] for spawn in spawned] == [[0.5, 0.0, 0.8]] * 3
-    assert spawned[0]["orientation"] == spawned[1]["orientation"] == spawned[2]["orientation"]
+    assert [spawn["orientation"] for spawn in spawned] == [pytest.approx(_QUARTER_TURN)] * 3
     provider.launcher._runtime_apply_force.assert_called_once_with(
         {"name": object_id, "force": [1.0, 0.0, 0.0], "duration_s": 0.5}
     )

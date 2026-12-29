@@ -1061,18 +1061,11 @@ class SimLauncher:
         )
 
         # The orientation, a unit quaternion (x, y, z, w) the command
-        # names, else the turn of its yaw about +z (0 = as authored).
+        # names, else the turn of its yaw about +z, else none: as authored.
         orientation = command.get("orientation")
 
-        if orientation is None:
-            orientation = quaternion_of_yaw(
-                float(
-                    command.get(
-                        "yaw",
-                        0.0,
-                    )
-                )
-            )
+        if orientation is None and command.get("yaw") is not None:
+            orientation = quaternion_of_yaw(float(command["yaw"]))
 
         scale = command.get(
             "scale",
@@ -1117,7 +1110,7 @@ class SimLauncher:
             self._world.place(
                 prim,
                 [float(value) for value in position],
-                tuple(float(value) for value in orientation),
+                None if orientation is None else tuple(float(value) for value in orientation),
                 [float(scale[0]), float(scale[1]), float(scale[2])],
             )
 
@@ -1139,11 +1132,11 @@ class SimLauncher:
             raise
 
         logger.info(
-            "Spawned runtime object '%s' from %s at %s, turned to %s",
+            "Spawned runtime object '%s' from %s at %s, %s",
             name,
             usd_path,
             position,
-            orientation,
+            "as authored" if orientation is None else f"turned to {orientation}",
         )
 
     def _runtime_apply_force(

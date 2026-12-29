@@ -37,7 +37,7 @@ from queue import Empty, Queue
 from types import ModuleType
 from typing import Callable
 
-from control_core_py.geometry import GeometryError, Pose, PoseTarget, UnitQuaternion
+from control_core_py.geometry import GeometryError, PoseTarget
 from peppygen.exposed_actions.scene import (
     apply_force,
     clear_scene,
@@ -141,10 +141,6 @@ _PHYSICS = ("none", "static", "dynamic")
 # mass its records report.
 _UNSIMULATED_MASS_KG = 0.0
 
-# How a spawned object stands when its target gives no orientation: as
-# authored.
-_AS_AUTHORED = UnitQuaternion.IDENTITY
-
 # How a refusal names each kind of asset.
 _ASSET_KIND_WORDS = {"scene": "a scene", "object": "an object"}
 
@@ -187,9 +183,9 @@ class _Spawn:
 
     asset_id: str
     path: str
-    # Where the object's origin stands in world, turned as authored when the
-    # goal gives no orientation.
-    pose: Pose
+    # Where the object's origin stands in world, with the orientation it takes
+    # or none to stand as authored.
+    target: PoseTarget
     scale: float
     physics: str
     # The mass (kg) of a dynamic object, and _UNSIMULATED_MASS_KG for one
@@ -1345,10 +1341,7 @@ class SceneActionIO:
         return _Spawn(
             asset_id=payload["asset_id"],
             path=asset["path"],
-            pose=Pose(
-                target.position,
-                _AS_AUTHORED if target.orientation is None else target.orientation,
-            ),
+            target=target,
             scale=scale,
             physics=physics,
             mass=_mass_of(payload, physics),
@@ -1364,8 +1357,7 @@ class SceneActionIO:
         command = {
             "name": object_id,
             "path": spawn.path,
-            "position": list(spawn.pose.position.position),
-            "orientation": list(spawn.pose.orientation.xyzw),
+            "position": list(spawn.target.position.position),
             "scale": [
                 spawn.scale,
                 spawn.scale,
@@ -1374,6 +1366,9 @@ class SceneActionIO:
             "physics": spawn.physics,
             "mass": spawn.mass,
         }
+
+        if spawn.target.orientation is not None:
+            command["orientation"] = list(spawn.target.orientation.xyzw)
 
         launcher._runtime_spawn_isaac_asset(command)
 

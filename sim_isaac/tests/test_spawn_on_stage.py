@@ -136,16 +136,30 @@ def test_an_asset_is_spawned_as_asked_whatever_width_its_root_op_was_authored_at
     _assert_stands_as_asked(stage)
 
 
-def test_an_asset_with_a_turn_of_its_own_faces_the_way_the_command_asks(launcher, stage, tmp_path):
-    asset = _asset(
-        tmp_path,
-        ("xformOp:rotateZYX", Sdf.ValueTypeNames.Double3, Gf.Vec3d(0, 0, 90)),
+def _turned_asset(directory):
+    """An asset whose root turns it a quarter about +x."""
+    return _asset(
+        directory,
+        ("xformOp:rotateZYX", Sdf.ValueTypeNames.Double3, Gf.Vec3d(90, 0, 0)),
         listed=("xformOp:rotateZYX",),
     )
 
-    _spawn(launcher, asset)
+
+def test_an_asset_with_a_turn_of_its_own_faces_the_way_the_command_asks(launcher, stage, tmp_path):
+    _spawn(launcher, _turned_asset(tmp_path))
 
     _assert_stands_as_asked(stage)
+
+
+def test_an_asset_with_a_turn_of_its_own_stands_as_authored_when_the_command_asks_for_no_orientation(
+    launcher, stage, tmp_path
+):
+    _spawn(launcher, _turned_asset(tmp_path), orientation=None)
+
+    position, orientation, scale = _standing(stage)
+    assert position == pytest.approx(_POSITION, abs=1e-3)
+    assert orientation == pytest.approx((2 ** -0.5, 0.0, 0.0, 2 ** -0.5), abs=1e-3)
+    assert scale == pytest.approx((_SCALE,) * 3, abs=1e-2)
 
 
 @pytest.mark.parametrize(

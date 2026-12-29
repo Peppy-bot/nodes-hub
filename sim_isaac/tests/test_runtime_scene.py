@@ -440,7 +440,7 @@ def test_a_spawned_object_whose_target_gives_no_orientation_stands_as_authored(s
     object_id = _spawn(scene, scene_manipulation)
 
     prim = scene.stage.prims[f"{_OBJECTS}/{object_id}"]
-    assert prim.orientation == (0.0, 0.0, 0.0, 1.0)
+    scene.world.place.assert_called_once_with(prim, [0.5, 0.0, 0.8], None, [1.0, 1.0, 1.0])
 
 
 def test_a_move_with_an_orientation_stands_the_object_anew_and_one_without_keeps_it(scene, scene_manipulation):
@@ -478,7 +478,7 @@ def test_a_runtime_spawn_naming_no_yaw_stands_as_authored(scene, scene_manipulat
         "command": "spawn_usd", "name": "Turned", "path": str(usd), "position": [1.0, 1.0, 0.8], "yaw": -0.75,
     })
 
-    assert scene.stage.prims[f"{_OBJECTS}/Authored"].orientation == (0.0, 0.0, 0.0, 1.0)
+    assert scene.stage.prims[f"{_OBJECTS}/Authored"].orientation is None
     assert scene.stage.prims[f"{_OBJECTS}/Turned"].orientation == quaternion_of_yaw(-0.75)
 
 
