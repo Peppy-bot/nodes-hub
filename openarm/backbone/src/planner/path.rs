@@ -48,7 +48,9 @@ use crate::failure::{Failure, FailureKind, PathFailure, stale_failure};
 use crate::goal_queue::{Cancellable, Cancelled};
 use crate::governor::{GuardAt, PathArms, PathBlocked};
 use crate::robot::{ARMS, DUAL_DOF, LIMBS};
-use crate::settle::{ContactGap, Settle, farthest_outside, joint_shortfall, verdict};
+use crate::settle::{
+    ContactGap, Settle, farthest_outside, joint_shortfall, settle_time_passed, verdict,
+};
 use crate::streams::ArmState;
 use crate::types::{DualJointVec, arm_joints, dual_joints};
 use control_core::move_seconds::MAX_MOVE_DURATION_S;
@@ -562,9 +564,7 @@ impl Planner {
 
     /// The contact the arm of a share that follows its path stands on, on the
     /// step it proposed this tick and before its commit
-    /// ([`Planner::find_contact`]). The plan is over once the step plays the
-    /// path to its end, which a path that the guard holds back reaches after
-    /// its planned end, or once the settle timeout has passed.
+    /// ([`Planner::find_contact`]).
     pub(super) fn find_path_contact(&mut self) -> Option<Contact> {
         let step = self.proposed?;
         let Mode::PathShare(PathShare {
@@ -577,8 +577,8 @@ impl Planner {
             return None;
         };
         let (gap, clock) = (*contact, traj.clock());
-        let over = clock.fraction(step.at) >= 1.0 || step.at >= planned_end(clock) + settle.timeout;
-        self.find_contact(gap, &step.measured, over)
+        let timing_out = settle_time_passed(planned_end(clock), settle.timeout, step.at);
+        self.find_contact(gap, &step.measured, timing_out)
     }
 
     /// Adopt `governed`, play a joint path's clock on at `pace`, and end the
