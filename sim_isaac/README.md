@@ -547,7 +547,10 @@ mass of 0. A `spawn_object` or `move_object` goal names its `target`, the
 pose of the object's origin in `world`: an orientation, a unit quaternion
 `[x, y, z, w]`, turns the object to it, and a target with no orientation
 stands a spawned object as authored and keeps the orientation a moved object
-has.
+has. The orientation is the one the object is listed with. A turn that the root
+of the asset's file carries is part of it: an object spawned as authored is
+listed with that turn, and an orientation in the target replaces the turn. A
+spawn that fails leaves nothing on the stage, and its name stays free.
 Isaac keeps no landmark, so a `spawn_object` or `move_object` goal that
 carries a `snap_to` is refused, naming the target to give instead, and
 nothing is spawned or moved. A goal that gives neither a `target` nor a
