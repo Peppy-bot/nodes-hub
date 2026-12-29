@@ -79,7 +79,9 @@ that catches up several steps runs each at its own time. Each step, in order:
    one or when it is older than base_state's 0.5 s. A late measurement
    ages from capture. An early one ages from receipt (the first clock
    reading if the clock has yet to tick), unless the clock reaches its
-   stamp before another step runs. Then it ages from that stamp.
+   stamp before another step runs. Then it ages from that stamp. A
+   measurement counts only while the base has the write access of the wheels,
+   so wheels it cannot command are silent.
 2. **The setpoint**: while the wheels report, a goal in flight hands the
    limiter the velocity it wants this step, and a goal that has its ending
    hands it zero. While they are silent, a goal in flight fails at once with

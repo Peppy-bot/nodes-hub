@@ -1176,7 +1176,7 @@ impl Base {
             self.silent = true;
             let failure = Failure::new(
                 FailureKind::ResourceUnavailable,
-                "the wheels stopped reporting",
+                "the wheels stopped reporting, or the base lost the write access to them",
             );
             self.fail_goal_now(failure, now_ns).await;
             // A base on silent wheels takes no setpoint, the writer's

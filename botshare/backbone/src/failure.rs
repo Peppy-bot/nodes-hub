@@ -20,8 +20,9 @@ pub enum FailureKind {
     /// base still comes to rest from one.
     PreconditionFailed,
     /// The wheels deliver no fresh state: before their first state and while
-    /// they are silent; the base's odometry started over; the base's clock
-    /// went back; or the node has no fleet listing.
+    /// they are silent, which includes the time the base has no write access
+    /// to them; the base's odometry started over; the base's clock went back;
+    /// or the node has no fleet listing.
     ResourceUnavailable,
     /// The stack is halted.
     Halted,

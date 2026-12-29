@@ -32,12 +32,17 @@ use helpers::{
 };
 use peppygen::fixtures::exposed_actions::base_motion::{drive_base, move_base};
 use peppygen::fixtures::exposed_services::base_state::describe_base;
+use peppylib::write_access::WriteAccess;
 
 /// How much the base speeds up in one step at its acceleration limit (m/s).
 const SPEED_UP: f64 = LINEAR_ACCELERATION_M_S2 * DT;
 
 /// How much the base slows in one step at its deceleration limit (m/s).
 const SLOW_DOWN: f64 = LINEAR_DECELERATION_M_S2 * DT;
+
+/// Why a goal in flight fails once the wheels are silent.
+const WHEELS_STOPPED_REPORTING: &str =
+    "the wheels stopped reporting, or the base lost the write access to them";
 
 /// The frame odom places: the robot frame, the root link of the model.
 const ROBOT_FRAME: [&str; 1] = ["base_footprint"];
@@ -131,10 +136,12 @@ async fn a_base_holds_its_wheels_where_they_stand_at_their_first_measurement() {
 }
 
 // The base has the write access of its wheels with the link to them. Wheels
-// that an operator freed run no setpoint of it, and it reports what they
-// measure all the same.
+// that an operator freed run no setpoint of it, so the measurements they still
+// send do not count: they are silent to the base. The goal in flight fails and
+// the next is refused, until the base has the write access again. Its odometry
+// then takes in what the wheels turned meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_base_writes_to_its_linked_wheels_and_reports_on_once_they_are_freed() {
+async fn wheels_the_base_cannot_write_to_are_silent_until_it_is_linked_again() {
     let mut rig = Rig::start([0.0, 0.0]).await;
     let (turn, _) = rig.next_wheel_command().await;
     assert_eq!(rig.base.device.turn(), Some(turn));
@@ -142,12 +149,55 @@ async fn the_base_writes_to_its_linked_wheels_and_reports_on_once_they_are_freed
     assert_eq!(writer.instance.instance_id, rig.harness.instance_id());
     assert_eq!(writer.link_id, "base");
 
-    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    let longest = drive_goal(0.2, 60.0);
+    let mut goal = rig.send_drive(&longest).await;
+    assert!(goal.accepted, "{:?}", goal.refusal);
+    rig.step().await;
     rig.base.device.free().await;
+    assert_eq!(rig.base.device.writer(), None);
     rig.wheels = [0.1, 0.1];
+    let freed = async {
+        loop {
+            rig.step_unconfirmed().await;
+            let probe = rig.send_drive(&longest).await;
+            match probe.refusal.as_ref().map(|refusal| refusal.kind) {
+                None => goal = probe,
+                Some(drive_base::FailureKind::ResourceUnavailable) => return,
+                Some(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(ANSWER_BUDGET, freed)
+        .await
+        .expect("a goal on freed wheels is refused");
+    let result = goal.get_result(ANSWER_BUDGET).await.expect("a result");
+    let drive_base::ResultOutcome::Failed(failure) = result.outcome else {
+        panic!("a goal on freed wheels fails: {:?}", result.outcome);
+    };
+    assert_eq!(failure.kind, drive_base::FailureKind::ResourceUnavailable);
+    assert_eq!(failure.message, WHEELS_STOPPED_REPORTING);
+
+    let node = rig.harness.node_producer_ref();
+    rig.base
+        .device
+        .link(&node, "base", WriteAccess::WhileLinked)
+        .await
+        .expect("the base is linked again");
+    let linked = async {
+        loop {
+            rig.step_unconfirmed().await;
+            if rig.send_drive(&longest).await.accepted {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(ANSWER_BUDGET, linked)
+        .await
+        .expect("the linked base takes a goal");
     let state = rig.step().await;
     assert!(state.pose.position[0] > 0.0, "{:?}", state.pose.position);
-    assert_eq!(rig.base.device.writer(), None);
+    let setpoint = rig.wheel_setpoint_at(rig.now_ns).await;
+    assert!(forward_speed(&setpoint) > 0.0, "{setpoint:?}");
     rig.shutdown().await;
 }
 
@@ -1361,7 +1411,7 @@ async fn a_future_wheel_stamp_cannot_keep_a_drive_alive_through_silence() {
             panic!("a goal on silent wheels fails: {:?}", result.outcome);
         };
         assert_eq!(failure.kind, drive_base::FailureKind::ResourceUnavailable);
-        assert_eq!(failure.message, "the wheels stopped reporting");
+        assert_eq!(failure.message, WHEELS_STOPPED_REPORTING);
         let refused = refusal_of_drive(&rig, drive_goal(0.1, 1.0)).await;
         assert_eq!(refused.kind, drive_base::FailureKind::ResourceUnavailable);
 

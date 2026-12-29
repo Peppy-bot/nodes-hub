@@ -510,6 +510,14 @@ impl Rig {
         self.state_at(self.now_ns).await
     }
 
+    /// Step with the wheels reporting, without waiting until the node took
+    /// their measurement: it drops the ones of wheels it cannot write to.
+    pub async fn step_unconfirmed(&mut self) {
+        self.now_ns += STEP_NS;
+        self.publish_wheels().await;
+        self.tick().await;
+    }
+
     /// Tick one step with the wheels silent.
     pub async fn step_silently(&mut self) {
         self.now_ns += STEP_NS;
