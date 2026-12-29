@@ -46,7 +46,8 @@ use crate::goal_queue::{Cancellable, Cancelled, GoalQueue};
 use crate::governor::{HandBasis, PathArms};
 use crate::robot::LIMBS;
 use crate::settle::{
-    ContactGap, PoseTolerance, Settle, Verdict, joint_shortfall, pose_shortfall, verdict,
+    ContactGap, PoseTolerance, Settle, Verdict, joint_shortfall, pose_shortfall,
+    settle_time_passed, verdict,
 };
 use crate::streams::ArmState;
 use crate::upstream::Upstream;
@@ -112,8 +113,9 @@ enum ContactRule {
     InForce,
     /// The last setpoint, for more than [`MAX_STEPS_PAST_GAP`] steps in a row.
     StepsPastGap,
-    /// The last setpoint, with the plan of the move over.
-    PlanOver,
+    /// The last setpoint, on a step that the settle timeout of the move has
+    /// passed on.
+    SettleTimeout,
 }
 
 impl std::fmt::Display for ContactRule {
@@ -124,7 +126,7 @@ impl std::fmt::Display for ContactRule {
                 f,
                 "the last setpoint for more than {MAX_STEPS_PAST_GAP} steps"
             ),
-            Self::PlanOver => write!(f, "the last setpoint at the end of its plan"),
+            Self::SettleTimeout => write!(f, "the last setpoint at the settle timeout"),
         }
     }
 }
@@ -252,13 +254,21 @@ impl JointReply {
         }
     }
 
+    /// The settle of the move: [`POSTURE_SETTLE`] for a posture share, and
+    /// the one its goal asked for otherwise.
+    fn settle(&self) -> &Settle<JointVec> {
+        match self {
+            Self::Posture(_) => &POSTURE_SETTLE,
+            Self::MoveArmJoints { settle, .. } => settle,
+        }
+    }
+
     /// How a joint move ends at `now`, with the arm measuring `measured`
     /// against `target` and `contact` saying whether it stands on contact
     /// ([`verdict`]): from its planned end on it completes once every joint
     /// stands within its settle tolerance, on any tick it completes on
     /// contact, it fails with `timeout` once its settle timeout has passed,
-    /// and it stays in flight otherwise; a posture share by
-    /// [`POSTURE_SETTLE`], a move_arm_joints goal by the settle it asked for.
+    /// and it stays in flight otherwise.
     fn settle_outcome(
         &self,
         measured: &JointVec,
@@ -267,10 +277,7 @@ impl JointReply {
         clock: &MotionClock,
         now: Instant,
     ) -> Option<Outcome> {
-        let settle = match self {
-            Self::Posture(_) => &POSTURE_SETTLE,
-            Self::MoveArmJoints { settle, .. } => settle,
-        };
+        let settle = self.settle();
         verdict(
             || joint_shortfall(measured, target, &settle.tolerance),
             contact,
@@ -775,9 +782,9 @@ impl Planner {
     /// - from the held setpoint, the one the arm was commanded to last, for
     ///   more than [`MAX_STEPS_PAST_GAP`] steps in a row, whatever the
     ///   measurement's stamp says; or
-    /// - from the held setpoint, on any step once the plan of the move is
-    ///   `over`: the command stands still then, and a contact found any later
-    ///   would lose to the settle timeout.
+    /// - from the held setpoint, on a step that the settle timeout of the
+    ///   move has passed on, as `timing_out` says: the move ends on that step,
+    ///   and an arm that stands on contact ends it on contact.
     ///
     /// Every arm move asks this once on every control step, which counts the
     /// steps. A goal with no contact check gets its answer with no
@@ -786,7 +793,7 @@ impl Planner {
         &mut self,
         gap: ContactGap,
         measured: &ArmState,
-        over: bool,
+        timing_out: bool,
     ) -> Option<Contact> {
         if gap == ContactGap::NONE {
             return None;
@@ -802,12 +809,12 @@ impl Planner {
         } else {
             0
         };
-        let rule = if over {
-            past_the_last.then_some(ContactRule::PlanOver)
-        } else if gap.is_exceeded_by(from_in_force_m) {
+        let rule = if gap.is_exceeded_by(from_in_force_m) {
             Some(ContactRule::InForce)
+        } else if self.steps_past_gap > MAX_STEPS_PAST_GAP {
+            Some(ContactRule::StepsPastGap)
         } else {
-            (self.steps_past_gap > MAX_STEPS_PAST_GAP).then_some(ContactRule::StepsPastGap)
+            (timing_out && past_the_last).then_some(ContactRule::SettleTimeout)
         };
         rule.map(|rule| Contact {
             rule,
@@ -1128,8 +1135,8 @@ impl Planner {
             _move_slot,
         } = m;
         let q_des = traj.sample(now);
-        let over = now >= planned_end(traj.clock());
-        let contact = self.find_contact(reply.contact_gap(), &measured, over);
+        let timing_out = settle_time_passed(planned_end(traj.clock()), reply.settle().timeout, now);
+        let contact = self.find_contact(reply.contact_gap(), &measured, timing_out);
         let outcome = match reply.goal().cancel_reason() {
             Some(reason) => Some(Outcome::Cancelled(reason)),
             None => reply.settle_outcome(&measured_q, &q_des, contact.is_some(), traj.clock(), now),
@@ -1169,8 +1176,8 @@ impl Planner {
     ) -> Advance {
         let measured_q = measured.positions;
         let q_des = m.traj.sample(now);
-        let over = now >= planned_end(m.traj.clock());
-        let contact = self.find_contact(m.contact, &measured, over);
+        let timing_out = settle_time_passed(planned_end(m.traj.clock()), m.settle.timeout, now);
+        let contact = self.find_contact(m.contact, &measured, timing_out);
         let outcome = match m.ctx.cancel_reason() {
             Some(reason) => Some(Outcome::Cancelled(reason)),
             None => {
@@ -2380,8 +2387,8 @@ mod tests {
 
     /// A command that stands past the gap from the measured arm is a contact
     /// on the sixth step in a row, though the measurement's stamp names a
-    /// setpoint the arm stands at, and at once with the plan of the move
-    /// over. A step within the gap starts the count over.
+    /// setpoint the arm stands at, and at once on a step that the settle
+    /// timeout passes on. A step within the gap starts the count over.
     #[test]
     fn a_command_past_the_gap_for_more_than_five_steps_is_a_contact() {
         let mut planner = pose_planner();
@@ -2395,8 +2402,8 @@ mod tests {
             timestamp: sent_again,
             ..standing_at(ahead)
         };
-        let mut found = |measured: &ArmState, over: bool| {
-            let contact = planner.find_contact(gap(1e-3), measured, over);
+        let mut found = |measured: &ArmState, timing_out: bool| {
+            let contact = planner.find_contact(gap(1e-3), measured, timing_out);
             contact.map(|contact| contact.rule)
         };
 
@@ -2406,7 +2413,7 @@ mod tests {
             }
             assert_eq!(found(&caught_up, false), None);
         }
-        assert_eq!(found(&behind, true), Some(ContactRule::PlanOver));
+        assert_eq!(found(&behind, true), Some(ContactRule::SettleTimeout));
         assert_eq!(found(&caught_up, true), None);
         for _ in 0..MAX_STEPS_PAST_GAP {
             assert_eq!(found(&behind, false), None);

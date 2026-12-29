@@ -14,9 +14,13 @@
 //!   mock (only the `collision_ctrl` and `perception_geometry` dependency
 //!   slots have a `_vacant` knob), so
 //!   each test pumps all four follower back-channels at a rate inside the
-//!   stale limit. The unselected slots (pose pairs, upstream gripper pairs,
+//!   stale limit, on a simulated clock that waits for them ([`helpers::pace`]).
+//!   The unselected slots (pose pairs, upstream gripper pairs,
 //!   and any leader pair a test does not drive) stay silent, which is exactly
 //!   what an unbound optional slot delivers.
+//! - Each test starts one node. The mocks live for as long as the test, and one
+//!   that outlives its node dials the port of the node's router until then. It
+//!   can join the node of another test that gets the port, and answer it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +48,7 @@ use control_core::halt::NO_LISTING_REASON;
 use control_core::test_support::fleet::{MoveAsk, ScriptedFleet};
 use helpers::MODEL;
 use helpers::fixtures::{contract_pose, description, posture, v1_left_arm};
+use helpers::pace::{Pace, Paced, STATE_PUMP_PERIOD, Turn, nanos};
 use helpers::params::params;
 use robot_description::states;
 
@@ -66,8 +71,7 @@ fn robot_frame() -> String {
 struct Captures(Arc<Mutex<Vec<SystemTime>>>);
 
 impl Captures {
-    fn stamp(&self) -> SystemTime {
-        let at = SystemTime::now();
+    fn stamp(&self, at: SystemTime) -> SystemTime {
         self.0.lock().unwrap().push(at);
         at
     }
@@ -174,10 +178,6 @@ fn launched_posture(arm_name: &str, state: &str) -> [f64; 7] {
 /// node's subscription to appear; only expires once the harness is gone.
 const PUMP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Follower back-channel period; must stay well inside the 100 ms follower
-/// stale timeout or the coordinator freezes that limb.
-const STATE_PUMP_PERIOD: Duration = Duration::from_millis(10);
-
 /// The Home posture of the arm `arm_name` of the launched model, where the
 /// tests seed its follower: inside every joint's limits, so the planner's
 /// limit clamp leaves it as it is and held setpoints echo it bit-exact. Its
@@ -280,22 +280,42 @@ fn pump_is_ready(
     });
 }
 
-/// Plays one follower's state back-channel: waits for the node's pinned
-/// subscription (opened only once the readiness gate passes), then publishes
-/// `$make()` every [`STATE_PUMP_PERIOD`]. Publishing before the match would
-/// hit the publisher's own 10 s readiness timeout while a test still holds
-/// the node not-ready, so the wait is explicit and effectively unbounded.
+/// Publishes `$state`, a state of a follower, on `$states`, and waits until it
+/// has reached the node: until `$arrivals`, a subscription of the node's
+/// session to the same states, gives it. False once a session closed.
+///
+/// A follower and the clock each reach the node over a session of their own,
+/// so without the wait a tick can overtake a state published before it.
+macro_rules! report {
+    ($states:ident, $arrivals:ident, $state:expr) => {
+        $states.publish(&$state).await.is_ok() && matches!($arrivals.next().await, Ok(Some(_)))
+    };
+}
+
+/// Plays one follower's state back-channel, whose messages are of `$message`:
+/// waits for the node's pinned subscription (opened only once the readiness
+/// gate passes), then reports `$state_at` of the time of each of its turns
+/// ([`helpers::pace`]). Publishing before the match would hit the publisher's
+/// own 10 s readiness timeout while a test still holds the node not-ready, so
+/// the wait is explicit and effectively unbounded.
 macro_rules! pump_states {
-    ($publisher:expr, $make:expr) => {{
-        let publisher = $publisher;
+    ($states:expr, $message:path, $state_at:expr $(,)?) => {{
+        let Paced {
+            publisher: states,
+            pace,
+        } = $states;
         tokio::spawn(async move {
-            if !matches!(publisher.wait_for_subscriber(PUMP_TIMEOUT).await, Ok(true)) {
+            use $message as message;
+            let state_at = $state_at;
+            if !matches!(states.wait_for_subscriber(PUMP_TIMEOUT).await, Ok(true)) {
                 return;
             }
-            let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
-            loop {
-                ticker.tick().await;
-                if publisher.publish(&$make()).await.is_err() {
+            let Ok(mut arrivals) = message::subscribe(pace.node()).await else {
+                return;
+            };
+            let mut turns = pace.join();
+            while let Some(turn) = turns.recv().await {
+                if !report!(states, arrivals, state_at(turn.at)) {
                     return;
                 }
             }
@@ -308,10 +328,10 @@ macro_rules! pump_states {
 macro_rules! pump_arm_at_home {
     ($publisher:expr, $message:path, $home:expr $(,)?) => {{
         let home: [f64; 7] = $home;
-        pump_states!($publisher, || {
+        pump_states!($publisher, $message, |at| {
             use $message as message;
             message::Message {
-                timestamp: SystemTime::now(),
+                timestamp: at,
                 positions: home.to_vec(),
                 velocities: vec![0.0; 7],
                 efforts: Vec::new(),
@@ -323,10 +343,10 @@ macro_rules! pump_arm_at_home {
 /// Static aperture pump for one gripper follower, half open.
 macro_rules! pump_gripper_half_open {
     ($publisher:expr, $message:path) => {
-        pump_states!($publisher, || {
+        pump_states!($publisher, $message, |at| {
             use $message as message;
             message::Message {
-                timestamp: SystemTime::now(),
+                timestamp: at,
                 opening: 0.5,
                 effort: 0.0,
                 max_effort: 1.0,
@@ -377,11 +397,30 @@ struct ArmFollower {
     received: Arc<Mutex<Vec<[f64; 7]>>>,
     velocities: Arc<Mutex<Vec<Vec<f64>>>>,
     brake: mpsc::Sender<oneshot::Sender<[f64; 7]>>,
+    pace: Pace,
 }
 
 impl ArmFollower {
+    /// Every setpoint the node sent the arm so far.
+    async fn received(&self) -> Vec<[f64; 7]> {
+        self.catch_up().await;
+        self.recorded()
+    }
+
+    /// Where the arm stands once it has every setpoint the node sent so far.
+    async fn stands(&self) -> [f64; 7] {
+        self.catch_up().await;
+        *self.followed.borrow()
+    }
+
+    async fn catch_up(&self) {
+        tokio::time::timeout(DEADLINE, self.pace.catch_up())
+            .await
+            .expect("a follower never took its turn");
+    }
+
     /// Every setpoint the arm received so far.
-    fn received(&self) -> Vec<[f64; 7]> {
+    fn recorded(&self) -> Vec<[f64; 7]> {
         self.received
             .lock()
             .expect("no panic while recording")
@@ -403,7 +442,7 @@ impl ArmFollower {
         let mut commanded = self.commanded.clone();
         let deadline = tokio::time::Instant::now() + DEADLINE;
         loop {
-            let moved = self.received().split_off(before);
+            let moved = self.recorded().split_off(before);
             let left = moved.iter().rposition(|q| *q != stood);
             if let Some(left) = left
                 && matches!(moved[..], [.., last, next] if last == stood && next == stood)
@@ -422,7 +461,7 @@ impl ArmFollower {
     async fn received_up_to(&self, count: usize) {
         let mut commanded = self.commanded.clone();
         let deadline = tokio::time::Instant::now() + DEADLINE;
-        while self.received().len() < count {
+        while self.recorded().len() < count {
             tokio::time::timeout_at(deadline, commanded.changed())
                 .await
                 .expect("the node stopped streaming to the arm")
@@ -456,8 +495,9 @@ impl ArmFollower {
 /// Plays an arm as a follower that stands `$standing_error` off each
 /// setpoint, as a servo held against gravity stands off its command,
 /// starting at [`home`]:
-/// - it publishes its measured state, a `$message`, every
-///   [`STATE_PUMP_PERIOD`] on `$states`;
+/// - it reports its measured state, a `$message`, on `$states` at each of its
+///   turns ([`helpers::pace`]), once it has the setpoint of every control step
+///   that the node took by then;
 /// - it adopts each governed setpoint that the node streams down
 ///   `$setpoints`, plus the standing error, as the new measurement, until
 ///   the test brakes it.
@@ -468,7 +508,10 @@ impl ArmFollower {
 /// the arm mock observed.
 macro_rules! spawn_arm_follower {
     ($states:expr, $setpoints:expr, $message:path, $standing_error:expr, $home:expr $(,)?) => {{
-        let states = $states;
+        let Paced {
+            publisher: states,
+            pace,
+        } = $states;
         let mut setpoints = $setpoints;
         let standing_error: [f64; 7] = $standing_error;
         let home: [f64; 7] = $home;
@@ -479,29 +522,37 @@ macro_rules! spawn_arm_follower {
         let record = received.clone();
         let velocities = Arc::new(Mutex::new(Vec::new()));
         let velocity_record = velocities.clone();
+        let paced = pace.clone();
         tokio::spawn(async move {
             if !matches!(states.wait_for_subscriber(PUMP_TIMEOUT).await, Ok(true)) {
                 return;
             }
+            use $message as message;
+            let Ok(mut arrivals) = message::subscribe(pace.node()).await else {
+                return;
+            };
+            let mut turns = pace.join();
+            let mut waiting: Option<Turn> = None;
+            let mut newest = None;
             let mut positions = home;
             let mut braked = false;
-            let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
             loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        use $message as message;
-                        let state = message::Message {
-                            timestamp: SystemTime::now(),
-                            positions: positions.to_vec(),
-                            velocities: vec![0.0; 7],
-                            efforts: Vec::new(),
-                        };
-                        if states.publish(&state).await.is_err() {
-                            return;
-                        }
+                if let Some(turn) = waiting.take_if(|turn| !turn.awaits_a_setpoint_after(newest)) {
+                    let state = message::Message {
+                        timestamp: turn.at,
+                        positions: positions.to_vec(),
+                        velocities: vec![0.0; 7],
+                        efforts: Vec::new(),
+                    };
+                    if !report!(states, arrivals, state) {
+                        return;
                     }
+                }
+                tokio::select! {
+                    Some(turn) = turns.recv(), if waiting.is_none() => waiting = Some(turn),
                     received = setpoints.next() => match received {
                         Ok(Some(m)) if m.positions.len() == 7 => {
+                            newest = Some(m.timestamp);
                             let setpoint: [f64; 7] =
                                 m.positions.try_into().expect("seven joint positions");
                             velocity_record
@@ -532,6 +583,7 @@ macro_rules! spawn_arm_follower {
             received,
             velocities,
             brake,
+            pace: paced,
         }
     }};
 }
@@ -541,7 +593,7 @@ const NO_STANDING_ERROR: [f64; 7] = [0.0; 7];
 
 /// Plays the left arm as a perfect follower ([`spawn_arm_follower`]).
 fn spawn_left_arm_follower(
-    states: peppygen::mock::pairings::left_arm::joint_states::Publisher,
+    states: Paced<peppygen::mock::pairings::left_arm::joint_states::Publisher>,
     setpoints: peppygen::mock::pairings::left_arm::joint_setpoints::Subscription,
 ) -> ArmFollower {
     spawn_left_arm_follower_off_by(states, setpoints, NO_STANDING_ERROR)
@@ -550,7 +602,7 @@ fn spawn_left_arm_follower(
 /// Plays the left arm as a follower that stands `standing_error` off each
 /// setpoint ([`spawn_arm_follower`]).
 fn spawn_left_arm_follower_off_by(
-    states: peppygen::mock::pairings::left_arm::joint_states::Publisher,
+    states: Paced<peppygen::mock::pairings::left_arm::joint_states::Publisher>,
     setpoints: peppygen::mock::pairings::left_arm::joint_setpoints::Subscription,
     standing_error: [f64; 7],
 ) -> ArmFollower {
@@ -565,7 +617,7 @@ fn spawn_left_arm_follower_off_by(
 
 /// Plays the right arm as a perfect follower ([`spawn_arm_follower`]).
 fn spawn_right_arm_follower(
-    states: peppygen::mock::pairings::right_arm::joint_states::Publisher,
+    states: Paced<peppygen::mock::pairings::right_arm::joint_states::Publisher>,
     setpoints: peppygen::mock::pairings::right_arm::joint_setpoints::Subscription,
 ) -> ArmFollower {
     spawn_right_arm_follower_off_by(states, setpoints, NO_STANDING_ERROR)
@@ -574,7 +626,7 @@ fn spawn_right_arm_follower(
 /// Plays the right arm as a follower that stands `standing_error` off each
 /// setpoint ([`spawn_arm_follower`]).
 fn spawn_right_arm_follower_off_by(
-    states: peppygen::mock::pairings::right_arm::joint_states::Publisher,
+    states: Paced<peppygen::mock::pairings::right_arm::joint_states::Publisher>,
     setpoints: peppygen::mock::pairings::right_arm::joint_setpoints::Subscription,
     standing_error: [f64; 7],
 ) -> ArmFollower {
@@ -667,17 +719,21 @@ impl GripperFollower {
     }
 }
 
-/// Plays a gripper as a follower whose jaws lag their commands: every
-/// [`STATE_PUMP_PERIOD`] the opening moves at most `$step` toward the latest
-/// setpoint the node streamed down `$setpoints`, landing on it exactly, and
-/// is published on `$states` as the measured state, a `$message`. An object
+/// Plays a gripper as a follower whose jaws lag their commands: at each of its
+/// turns ([`helpers::pace`]), every [`STATE_PUMP_PERIOD`], the opening moves at
+/// most `$step` toward the latest setpoint the node streamed down
+/// `$setpoints`, landing on it exactly, and is reported on `$states` as the
+/// measured state, a `$message`. An object
 /// between the jaws stops them at `$object_at`, the opening they cannot
 /// close past (0.0 for no object). It starts half open like the static
 /// gripper pumps, and records every setpoint it receives. It publishes no
 /// state once the test makes it stop reporting.
 macro_rules! spawn_gripper_follower {
     ($states:expr, $setpoints:expr, $message:path, $step:expr, $object_at:expr) => {{
-        let states = $states;
+        let Paced {
+            publisher: states,
+            pace,
+        } = $states;
         let mut setpoints = $setpoints;
         let step: f64 = $step;
         let object_at: f64 = $object_at;
@@ -692,15 +748,18 @@ macro_rules! spawn_gripper_follower {
             if !matches!(states.wait_for_subscriber(PUMP_TIMEOUT).await, Ok(true)) {
                 return;
             }
+            use $message as message;
+            let Ok(mut arrivals) = message::subscribe(pace.node()).await else {
+                return;
+            };
+            let mut turns = pace.join();
             let mut commanded = opening;
-            let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
             loop {
                 tokio::select! {
-                    _ = ticker.tick() => {
+                    Some(turn) = turns.recv() => {
                         if silenced.load(Ordering::SeqCst) {
                             continue;
                         }
-                        use $message as message;
                         let remaining: f64 = commanded - opening;
                         let next = if remaining.abs() <= step {
                             commanded
@@ -709,12 +768,12 @@ macro_rules! spawn_gripper_follower {
                         };
                         opening = next.max(object_at);
                         let state = message::Message {
-                            timestamp: SystemTime::now(),
+                            timestamp: turn.at,
                             opening,
                             effort: 0.0,
                             max_effort: 1.0,
                         };
-                        if states.publish(&state).await.is_err() {
+                        if !report!(states, arrivals, state) {
                             return;
                         }
                         tx.send_replace(opening);
@@ -746,7 +805,7 @@ macro_rules! spawn_gripper_follower {
 /// Plays the left gripper as a lagging follower whose jaws an object stops
 /// at `object_at` ([`spawn_gripper_follower`]).
 fn spawn_left_gripper_follower(
-    states: peppygen::mock::pairings::left_gripper::gripper_states::Publisher,
+    states: Paced<peppygen::mock::pairings::left_gripper::gripper_states::Publisher>,
     setpoints: peppygen::mock::pairings::left_gripper::gripper_setpoints::Subscription,
     object_at: f64,
 ) -> GripperFollower {
@@ -757,7 +816,7 @@ fn spawn_left_gripper_follower(
 /// [`STATE_PUMP_PERIOD`] and that an object stops at `object_at`
 /// ([`spawn_gripper_follower`]).
 fn spawn_left_gripper_follower_at(
-    states: peppygen::mock::pairings::left_gripper::gripper_states::Publisher,
+    states: Paced<peppygen::mock::pairings::left_gripper::gripper_states::Publisher>,
     setpoints: peppygen::mock::pairings::left_gripper::gripper_setpoints::Subscription,
     step: f64,
     object_at: f64,
@@ -775,7 +834,7 @@ fn spawn_left_gripper_follower_at(
 /// [`STATE_PUMP_PERIOD`], with nothing between them
 /// ([`spawn_gripper_follower`]).
 fn spawn_right_gripper_follower_at(
-    states: peppygen::mock::pairings::right_gripper::gripper_states::Publisher,
+    states: Paced<peppygen::mock::pairings::right_gripper::gripper_states::Publisher>,
     setpoints: peppygen::mock::pairings::right_gripper::gripper_setpoints::Subscription,
     step: f64,
 ) -> GripperFollower {
@@ -792,7 +851,7 @@ fn spawn_right_gripper_follower_at(
 /// [`spawn_left_gripper_follower`]). The returned watch carries the latest
 /// published opening.
 fn spawn_lagging_left_gripper_follower(
-    states: peppygen::mock::pairings::left_gripper::gripper_states::Publisher,
+    states: Paced<peppygen::mock::pairings::left_gripper::gripper_states::Publisher>,
     setpoints: peppygen::mock::pairings::left_gripper::gripper_setpoints::Subscription,
 ) -> watch::Receiver<f64> {
     spawn_left_gripper_follower(states, setpoints, 0.0).jaws
@@ -820,12 +879,13 @@ async fn start_ready_vacant(
 }
 
 /// The harness's config of a node of `parameters` with both dependency
-/// slots vacant.
+/// slots vacant, on a simulated clock.
 fn vacant(parameters: peppygen::Parameters) -> Config {
     Config {
         parameters: Some(parameters),
         collision_ctrl_vacant: true,
         perception_geometry_vacant: true,
+        clock: HarnessClock::Consumer,
         ..Default::default()
     }
 }
@@ -1258,10 +1318,16 @@ async fn complete_gripper_move_within(
 /// vacant and only the left leader driving, the leading node's joint command
 /// crosses the whole pipeline (listener -> chase -> governor -> pairing wire)
 /// to the left arm mock, while the uncommanded right arm holds its seeded pose
-/// bit-exact and the unselected slots stay silent.
+/// bit-exact and the unselected slots stay silent. The node reads its machine's
+/// clock here, as on a real robot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_command_fans_through_to_the_governed_arm_wire() -> peppygen::Result<()> {
-    let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
+    let (harness, mocks, _fault) = helpers::start(Config {
+        clock: HarnessClock::Wall,
+        ..vacant(params())
+    })
+    .await?;
+    answer_robot_identity(&mocks, MODEL).await?;
 
     pump_is_ready(
         mocks.deps.robot_init.is_ready,
@@ -1383,10 +1449,8 @@ async fn move_arm_joints_streams_a_trajectory_the_arm_follows_to_the_target() ->
     // collision_ctrl bound to its (silent) mock this time: the listener runs
     // against a live producer that never publishes, and the launch band stands.
     let (harness, mocks, _fault) = helpers::start(Config {
-        parameters: Some(params()),
         collision_ctrl_vacant: false,
-        perception_geometry_vacant: true,
-        ..Default::default()
+        ..vacant(params())
     })
     .await?;
     answer_robot_identity(&mocks, MODEL).await?;
@@ -1513,14 +1577,19 @@ async fn a_pose_move_that_cannot_settle_fails_and_a_cancelled_one_reports_the_me
     let ready = launched_posture("left_arm", states::READY);
     let arm_captures = Captures::default();
     let arm_clock = arm_captures.clone();
-    pump_states!(mocks.pairings.left_arm.joint_states, || {
-        peppygen::paired_topics::left_arm::joint_states::Message {
-            timestamp: arm_clock.stamp(),
-            positions: ready.to_vec(),
-            velocities: vec![0.0; 7],
-            efforts: Vec::new(),
+    let left_arm = mocks.pairings.left_arm.joint_states;
+    pump_states!(
+        left_arm,
+        peppygen::paired_topics::left_arm::joint_states,
+        |at| {
+            peppygen::paired_topics::left_arm::joint_states::Message {
+                timestamp: arm_clock.stamp(at),
+                positions: ready.to_vec(),
+                velocities: vec![0.0; 7],
+                efforts: Vec::new(),
+            }
         }
-    });
+    );
     pump_right_arm_and_grippers!(mocks);
 
     let snapshot = next_snapshot(&mut harness).await?;
@@ -1630,14 +1699,19 @@ async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
     let ready = launched_posture("left_arm", states::READY);
     let arm_captures = Captures::default();
     let arm_clock = arm_captures.clone();
-    pump_states!(mocks.pairings.left_arm.joint_states, || {
-        peppygen::paired_topics::left_arm::joint_states::Message {
-            timestamp: arm_clock.stamp(),
-            positions: ready.to_vec(),
-            velocities: vec![0.0; 7],
-            efforts: Vec::new(),
+    let left_arm = mocks.pairings.left_arm.joint_states;
+    pump_states!(
+        left_arm,
+        peppygen::paired_topics::left_arm::joint_states,
+        |at| {
+            peppygen::paired_topics::left_arm::joint_states::Message {
+                timestamp: arm_clock.stamp(at),
+                positions: ready.to_vec(),
+                velocities: vec![0.0; 7],
+                efforts: Vec::new(),
+            }
         }
-    });
+    );
     pump_right_arm_and_grippers!(mocks);
 
     let snapshot = next_snapshot(&mut harness).await?;
@@ -1678,24 +1752,34 @@ async fn relayed_states_carry_the_time_of_their_measurement() -> peppygen::Resul
     let mut gripper_states = mocks.pairings.leader_left_gripper.gripper_states;
     let arm_captures = Captures::default();
     let arm_clock = arm_captures.clone();
-    pump_states!(mocks.pairings.left_arm.joint_states, || {
-        peppygen::paired_topics::left_arm::joint_states::Message {
-            timestamp: arm_clock.stamp(),
-            positions: left_home().to_vec(),
-            velocities: vec![0.0; 7],
-            efforts: Vec::new(),
+    let left_arm = mocks.pairings.left_arm.joint_states;
+    pump_states!(
+        left_arm,
+        peppygen::paired_topics::left_arm::joint_states,
+        |at| {
+            peppygen::paired_topics::left_arm::joint_states::Message {
+                timestamp: arm_clock.stamp(at),
+                positions: left_home().to_vec(),
+                velocities: vec![0.0; 7],
+                efforts: Vec::new(),
+            }
         }
-    });
+    );
     let gripper_captures = Captures::default();
     let gripper_clock = gripper_captures.clone();
-    pump_states!(mocks.pairings.left_gripper.gripper_states, || {
-        peppygen::paired_topics::left_gripper::gripper_states::Message {
-            timestamp: gripper_clock.stamp(),
-            opening: 0.5,
-            effort: 0.0,
-            max_effort: 1.0,
+    let left_gripper = mocks.pairings.left_gripper.gripper_states;
+    pump_states!(
+        left_gripper,
+        peppygen::paired_topics::left_gripper::gripper_states,
+        |at| {
+            peppygen::paired_topics::left_gripper::gripper_states::Message {
+                timestamp: gripper_clock.stamp(at),
+                opening: 0.5,
+                effort: 0.0,
+                max_effort: 1.0,
+            }
         }
-    });
+    );
     pump_arm_at_home!(
         mocks.pairings.right_arm.joint_states,
         peppygen::paired_topics::right_arm::joint_states,
@@ -2526,7 +2610,7 @@ fn stream_left_gripper(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_halt_ends_a_planned_move_and_holds_the_arm_where_it_stands() -> peppygen::Result<()> {
     let (harness, rig) = start_left_rig(0.0).await?;
-    let before = rig.arm.received().len();
+    let before = rig.arm.received().await.len();
     let goal = start_long_left_arm_move(&harness, &rig.arm).await?;
     let stood = rig.arm.brake().await;
     let mut commanded = rig.arm.commanded.clone();
@@ -2632,9 +2716,9 @@ async fn an_arm_settled_on_a_target_keeps_that_command_through_a_halt() -> peppy
 
     rig.fleet.halt(HALTED_BY);
     await_hold(&harness, check_arm_move::FailureKind::Halted).await;
-    let held_from = rig.arm.received().len();
+    let held_from = rig.arm.received().await.len();
     rig.arm.received_up_to(held_from + 25).await;
-    for setpoint in &rig.arm.received()[held_from..] {
+    for setpoint in &rig.arm.received().await[held_from..] {
         assert_eq!(
             *setpoint, target,
             "the halt moved the settled arm's command"
@@ -2668,7 +2752,7 @@ async fn a_halt_holds_a_streamed_arm_where_it_stands_and_the_clear_follows_the_l
     .await
     .expect("the arm never followed its leader")
     .expect("the follower runs");
-    let before = arm.received().len();
+    let before = arm.received().await.len();
     let stood = arm.brake().await;
     let mut commanded = arm.commanded.clone();
     tokio::time::timeout(DEADLINE, commanded.wait_for(|q| *q != stood))
@@ -2681,9 +2765,9 @@ async fn a_halt_holds_a_streamed_arm_where_it_stands_and_the_clear_follows_the_l
 
     // The leader streams farther through the halt: the arm holds.
     target.send_replace(left_elbow_at(0.8));
-    let held_from = arm.received().len();
+    let held_from = arm.received().await.len();
     arm.received_up_to(held_from + 25).await;
-    for setpoint in &arm.received()[held_from..] {
+    for setpoint in &arm.received().await[held_from..] {
         assert_eq!(
             *setpoint, stood,
             "the node followed the leader through the halt"
@@ -2851,7 +2935,7 @@ async fn a_gripper_keeps_its_commanded_opening_through_a_halt() -> peppygen::Res
     rig.fleet.halt(HALTED_BY);
     await_hold(&harness, check_arm_move::FailureKind::Halted).await;
     let _streaming = stream_left_gripper(rig.gripper_leader, 0.9);
-    let ticks = rig.arm.received().len();
+    let ticks = rig.arm.received().await.len();
     rig.arm.received_up_to(ticks + 25).await;
     for setpoint in rig.gripper.received_since(before) {
         assert_eq!(setpoint.opening, 0.1, "the gripper got a new opening");
@@ -3323,7 +3407,11 @@ async fn move_to_home_parks_the_arms_of_a_robot_whose_gripper_stopped_reporting(
     let home = complete_posture!(harness, move_to_home, 0.0);
     assert_eq!(home.arm_names, ["left_arm", "right_arm"]);
     for (follower, arm_name) in followers.arms().into_iter().zip(ARM_NAMES) {
-        let last = follower.received().pop().expect("the arm got a setpoint");
+        let last = follower
+            .received()
+            .await
+            .pop()
+            .expect("the arm got a setpoint");
         assert_all_close(
             "the last arm setpoint",
             &last,
@@ -3362,7 +3450,10 @@ async fn a_stop_during_the_close_of_move_to_home_ends_it_before_the_arms_move()
     let (harness, followers) =
         start_with_every_follower(slow_grippers, MODEL, LAGGING_GRIPPER_STEP, 0.0).await?;
     complete_posture!(harness, move_to_ready, 0.0);
-    let at_ready = followers.arms().map(|arm| arm.received().len());
+    let at_ready = [
+        followers.left_arm.received().await.len(),
+        followers.right_arm.received().await.len(),
+    ];
 
     let goal = send_posture_goal!(harness, move_to_home, 0.0);
     assert!(goal.accepted, "goal refused: {:?}", goal.refusal);
@@ -3393,7 +3484,7 @@ async fn a_stop_during_the_close_of_move_to_home_ends_it_before_the_arms_move()
         followers.arms().into_iter().zip(ARM_NAMES).zip(at_ready)
     {
         let ready = launched_posture(arm_name, states::READY);
-        for setpoint in &follower.received()[ready_count..] {
+        for setpoint in &follower.received().await[ready_count..] {
             assert_all_close("an arm setpoint after the stop", setpoint, &ready, 1e-9);
         }
     }
@@ -4038,10 +4129,10 @@ async fn a_linked_camera_without_its_colour_intrinsics_is_refused_with_its_reaso
 /// Static aperture pump for one gripper follower, standing at `$opening`.
 macro_rules! pump_gripper_at {
     ($publisher:expr, $message:path, $opening:expr) => {
-        pump_states!($publisher, || {
+        pump_states!($publisher, $message, |at| {
             use $message as message;
             message::Message {
-                timestamp: SystemTime::now(),
+                timestamp: at,
                 opening: $opening,
                 effort: 0.0,
                 max_effort: 1.0,
@@ -4336,7 +4427,7 @@ async fn an_arm_move_ends_by_its_contact_gap_and_a_blocked_arm_holds_where_it_st
             },
         ),
     ] {
-        let before = arm.received().len();
+        let before = arm.received().await.len();
         let outcome =
             arm_joint_move_within(&harness, "left_arm", left_home(), 0.0, contact_gap_m).await?;
         let ended = arm_move_end!(
@@ -4347,7 +4438,7 @@ async fn an_arm_move_ends_by_its_contact_gap_and_a_blocked_arm_holds_where_it_st
         assert_eq!(ended, expected, "move_arm_joints, gap {contact_gap_m:?} m");
         held_again(before, &expected, "move_arm_joints").await;
 
-        let before = arm.received().len();
+        let before = arm.received().await.len();
         let path = execute_joint_path::GoalRequestData {
             contact_gap_m,
             ..left_joint_path(&[left_home()], 0.0)
@@ -4363,7 +4454,7 @@ async fn an_arm_move_ends_by_its_contact_gap_and_a_blocked_arm_holds_where_it_st
         );
         held_again(before, &expected, "execute_joint_path").await;
 
-        let before = arm.received().len();
+        let before = arm.received().await.len();
         let ended = raise_by(&mut harness, stood, 0.05, contact_gap_m).await?;
         assert_eq!(ended, expected, "move_arm, gap {contact_gap_m:?} m");
         held_again(before, &expected, "move_arm").await;
@@ -4588,7 +4679,7 @@ async fn a_joint_path_keeps_moving_through_its_inner_waypoints_on_its_rounded_pa
         &FIVE_WAYPOINTS[4],
         SETTLE_TOLERANCE_RAD,
     );
-    let trail = arm.received();
+    let trail = arm.received().await;
     let corners: Vec<Vec<f64>> = std::iter::once(left_home().to_vec())
         .chain(left_waypoints(&FIVE_WAYPOINTS))
         .collect();
@@ -4632,9 +4723,9 @@ async fn an_expected_start_off_the_measured_arm_fails_the_path_before_it_moves()
         )
     );
     assert!(
-        arm.received().iter().all(|q| *q == left_home()),
+        arm.received().await.iter().all(|q| *q == left_home()),
         "the arm moved: {:?}",
-        arm.received()
+        arm.received().await
     );
 
     goal.arms[0].expected_start_joint_positions = None;
@@ -4679,14 +4770,14 @@ async fn a_joint_path_whose_rounded_corner_cuts_the_other_arm_fails_unreachable(
     // joint move admits each arm.
     next_snapshot(&mut harness).await?;
     fold_both_arms_in(&harness).await?;
-    let folded_left = *left.followed.borrow();
+    let folded_left = left.stands().await;
     let shift = |by_j1: f64, by_j2: f64| {
         let mut to = folded_left;
         to[0] += by_j1;
         to[1] += by_j2;
         to
     };
-    let mut right_in = *right.followed.borrow();
+    let mut right_in = right.stands().await;
     right_in[1] -= 0.42;
     complete_joint_path(
         &harness,
@@ -4696,23 +4787,7 @@ async fn a_joint_path_whose_rounded_corner_cuts_the_other_arm_fails_unreachable(
     let (start, corner, end) = (shift(-0.46, 0.51), shift(-0.09, 0.09), shift(0.33, 0.26));
     complete_joint_path(&harness, &left_joint_path(&[shift(-0.46, 0.0)], 0.0)).await?;
     complete_joint_path(&harness, &left_joint_path(&[start], 0.0)).await?;
-    // The move's last setpoint reaches the follower before the failing path is sent, so
-    // all it receives from here on is that path's.
-    const SAME_RAD: f64 = 1e-9;
-    let mut followed = left.followed.clone();
-    tokio::time::timeout(
-        DEADLINE,
-        followed.wait_for(|q| {
-            q.iter()
-                .zip(&start)
-                .all(|(q, to)| (q - to).abs() < SAME_RAD)
-        }),
-    )
-    .await
-    .expect("the move's last setpoint arrives")
-    .expect("the follower runs");
-
-    let before = left.received().len();
+    let before = left.received().await.len();
     let failure = fail_joint_path(&harness, &left_joint_path(&[corner, end], 0.0)).await?;
     assert_eq!(failure.kind, execute_joint_path::FailureKind::Unreachable);
     assert!(
@@ -4720,9 +4795,9 @@ async fn a_joint_path_whose_rounded_corner_cuts_the_other_arm_fails_unreachable(
         "{}",
         failure.message
     );
-    let stood = left.received()[before - 1];
+    let stood = left.received().await[before - 1];
     assert!(
-        left.received()[before..].iter().all(|q| *q == stood),
+        left.received().await[before..].iter().all(|q| *q == stood),
         "the arm moved before the path failed"
     );
 
@@ -4771,8 +4846,8 @@ async fn a_joint_path_the_guard_slows_stays_on_its_rounded_path_and_ends_at_its_
     next_snapshot(&mut harness).await?;
     fold_both_arms_in(&harness).await?;
 
-    let folded_left = *left.followed.borrow();
-    let mut right_in = *right.followed.borrow();
+    let folded_left = left.stands().await;
+    let mut right_in = right.stands().await;
     right_in[1] -= 0.3;
     let shift = |from: [f64; 7], joint: usize, by: f64| {
         let mut to = from;
@@ -4784,7 +4859,7 @@ async fn a_joint_path_the_guard_slows_stays_on_its_rounded_path_and_ends_at_its_
     let w3 = shift(w2, 0, 0.3);
     let waypoints = [w1, w2, w3];
 
-    let before = left.received().len();
+    let before = left.received().await.len();
     let mut right_goal = joint_path(vec![path_arm("right_arm", &[right_in])], 1.0);
     right_goal.settle_timeout_s = 30.0;
     let right_goal = send_joint_path(&harness, &right_goal).await?;
@@ -4801,7 +4876,7 @@ async fn a_joint_path_the_guard_slows_stays_on_its_rounded_path_and_ends_at_its_
         &w3,
         SETTLE_TOLERANCE_RAD,
     );
-    let trail = &left.received()[before..];
+    let trail = &left.received().await[before..];
     let unslowed = unslowed_steps(&fastest_path(&wide, &[folded_left, w1, w2, w3]), &wide);
     let peak = unslowed.iter().map(|&(_, step)| step).fold(0.0, f64::max);
     let unslowed_at = |arc: f64| {
@@ -4862,18 +4937,22 @@ async fn a_joint_path_stops_where_it_turns_back_and_at_a_repeated_waypoint() -> 
 
     let out = FIVE_WAYPOINTS[0];
     complete_joint_path(&harness, &left_joint_path(&[out, left_home()], 0.0)).await?;
-    rests_at(&arm.received(), &out, "turned back");
+    rests_at(&arm.received().await, &out, "turned back");
 
     let corner = FIVE_WAYPOINTS[1];
     let mut repeat = corner;
     repeat[0] += 0.0005;
-    let before = arm.received().len();
+    let before = arm.received().await.len();
     complete_joint_path(
         &harness,
         &left_joint_path(&[FIVE_WAYPOINTS[0], corner, repeat, FIVE_WAYPOINTS[2]], 0.0),
     )
     .await?;
-    rests_at(&arm.received()[before..], &corner, "stopped at the repeat");
+    rests_at(
+        &arm.received().await[before..],
+        &corner,
+        "stopped at the repeat",
+    );
     harness.shutdown().await
 }
 
@@ -5141,7 +5220,7 @@ async fn a_joint_path_goal_the_backbone_does_not_take_is_refused_at_admission()
         refusal.message
     );
     assert!(
-        arm.received().iter().all(|q| *q == left_home()),
+        arm.received().await.iter().all(|q| *q == left_home()),
         "an arm moved"
     );
     harness.shutdown().await
@@ -5180,9 +5259,9 @@ async fn a_joint_path_the_caps_cannot_run_within_60_s_fails_rejected() -> peppyg
         )
     );
     assert!(
-        arm.received().iter().all(|q| *q == left_home()),
+        arm.received().await.iter().all(|q| *q == left_home()),
         "the arm moved: {:?}",
-        arm.received()
+        arm.received().await
     );
     harness.shutdown().await
 }
@@ -5287,14 +5366,11 @@ async fn both_arms_move_along_one_path_and_reach_each_waypoint_together() -> pep
     }
     // From the tick the arms leave HOME, which both do on the path's first
     // step: each follower's trail starts at the first setpoint it received.
-    let moving = |follower: &ArmFollower, home: [f64; 7]| -> Vec<[f64; 7]> {
-        follower
-            .received()
-            .into_iter()
-            .skip_while(|q| *q == home)
-            .collect()
+    let moving = |received: Vec<[f64; 7]>, home: [f64; 7]| -> Vec<[f64; 7]> {
+        received.into_iter().skip_while(|q| *q == home).collect()
     };
-    let (left_trail, right_trail) = (moving(&left, left_home()), moving(&right, right_home()));
+    let left_trail = moving(left.received().await, left_home());
+    let right_trail = moving(right.received().await, right_home());
     let together: Vec<Vec<f64>> = right_trail
         .iter()
         .zip(&left_trail)
@@ -5363,7 +5439,7 @@ async fn an_expected_start_of_either_arm_off_its_tolerance_fails_the_path_before
         ("right", &right, right_home()),
     ] {
         assert!(
-            follower.received().iter().all(|q| *q == home),
+            follower.received().await.iter().all(|q| *q == home),
             "the {arm} arm moved"
         );
     }
@@ -5400,7 +5476,7 @@ async fn held_command(arm: &ArmFollower) -> [f64; 7] {
     let mut followed = arm.followed.clone();
     let deadline = tokio::time::Instant::now() + DEADLINE;
     loop {
-        if let [.., last, next] = arm.received()[..]
+        if let [.., last, next] = arm.recorded()[..]
             && last == next
         {
             return next;
@@ -5462,7 +5538,7 @@ async fn a_joint_path_leaves_the_stop_distance_the_guard_holds_an_arm_at() -> pe
         start_with_the_left_arm_held_at_the_stop_distance(LEFT_STANDS_IN, NO_STANDING_ERROR)
             .await?;
 
-    let before = left.received().len();
+    let before = left.received().await.len();
     let further_in = left_joint_path(&[square_turned(held[2] + 0.2)], 0.0);
     let failure = fail_joint_path(&harness, &further_in).await?;
     assert_eq!(
@@ -5477,7 +5553,7 @@ async fn a_joint_path_leaves_the_stop_distance_the_guard_holds_an_arm_at() -> pe
         failure.message
     );
     assert!(
-        left.received()[before..].iter().all(|q| *q == held),
+        left.received().await[before..].iter().all(|q| *q == held),
         "the refused path moved the left arm's command off where the guard held it"
     );
 
@@ -5526,7 +5602,7 @@ async fn a_joint_path_of_both_arms_leaves_the_stop_distance_an_arm_is_held_at()
     let (harness, left, _right, _held) =
         start_with_the_left_arm_held_at_the_stop_distance(LEFT_STANDS_IN, RIGHT_STANDS_IN).await?;
 
-    let left_stands = *left.followed.borrow();
+    let left_stands = left.stands().await;
     let away = square_turned(0.6);
     let data = complete_joint_path(
         &harness,
@@ -6052,19 +6128,13 @@ const SIMULATION_START_NS: u64 = 1_000_000_000_000;
 /// reached: the rounding allowance of the instance's clock, a microsecond.
 const REACHED_WITHIN: Duration = Duration::from_micros(1);
 
-/// `at` in nanoseconds since the epoch.
-fn nanos(at: SystemTime) -> u128 {
-    at.duration_since(SystemTime::UNIX_EPOCH)
-        .expect("a time after the epoch")
-        .as_nanos()
-}
-
 /// How many steps of the loop a tick from `from` to `to` reaches. The
 /// tests' clock starts, and starts over, at a whole number of control periods,
 /// and ticks a control period at a time until the loop steps, so the loop's
 /// steps lie at whole control periods.
 fn steps_reached(from: SystemTime, to: SystemTime) -> u128 {
-    let steps_by = |at: SystemTime| (nanos(at) + REACHED_WITHIN.as_nanos()) / STEP.as_nanos();
+    let steps_by =
+        |at: SystemTime| (u128::from(nanos(at)) + REACHED_WITHIN.as_nanos()) / STEP.as_nanos();
     steps_by(to) - steps_by(from)
 }
 
@@ -6086,13 +6156,17 @@ struct SimFollower<T> {
 }
 
 impl<T> SimFollower<T> {
-    /// Publish one state stamped `at`, and return once it is out.
+    /// Publish one state stamped `at`, and return once it has reached the
+    /// node.
     async fn deliver(&self, at: SystemTime) {
-        let (sent, out) = oneshot::channel();
+        let (sent, reached) = oneshot::channel();
         self.deliver
             .send((at, sent))
             .expect("the follower takes a delivery");
-        out.await.expect("the follower publishes its state");
+        tokio::time::timeout(DEADLINE, reached)
+            .await
+            .expect("the state never reached the node")
+            .expect("the follower reports its state");
     }
 
     /// The setpoint the node streamed in its step of `at`, skipping those
@@ -6147,7 +6221,10 @@ macro_rules! spawn_sim_arm {
         $places:expr,
         $velocities:expr $(,)?
     ) => {{
-        let states = $states;
+        let Paced {
+            publisher: states,
+            pace,
+        } = $states;
         let mut setpoints = $setpoints;
         let braked: Arc<AtomicBool> = $braked;
         let mut places: mpsc::UnboundedReceiver<[f64; 7]> = $places;
@@ -6160,22 +6237,25 @@ macro_rules! spawn_sim_arm {
             if !matches!(states.wait_for_subscriber(PUMP_TIMEOUT).await, Ok(true)) {
                 return;
             }
+            use $message as message;
+            let Ok(mut arrivals) = message::subscribe(pace.node()).await else {
+                return;
+            };
             loop {
                 tokio::select! {
                     biased;
                     Some(placed) = places.recv() => positions = placed,
-                    Some((at, out)) = deliveries.recv() => {
-                        use $message as message;
+                    Some((at, reached)) = deliveries.recv() => {
                         let state = message::Message {
                             timestamp: at,
                             positions: positions.to_vec(),
                             velocities: vec![0.0; 7],
                             efforts: Vec::new(),
                         };
-                        if states.publish(&state).await.is_err() {
+                        if !report!(states, arrivals, state) {
                             return;
                         }
-                        let _ = out.send(());
+                        let _ = reached.send(());
                     }
                     setpoint = setpoints.next() => match setpoint {
                         Ok(Some(m)) if m.positions.len() == 7 => {
@@ -6207,7 +6287,10 @@ macro_rules! spawn_sim_arm {
 /// each setpoint. `$effort` holds the effort cap of the last one.
 macro_rules! spawn_sim_gripper {
     ($states:expr, $setpoints:expr, $message:path, $opening:expr, $effort:expr $(,)?) => {{
-        let states = $states;
+        let Paced {
+            publisher: states,
+            pace,
+        } = $states;
         let mut setpoints = $setpoints;
         let opening: watch::Receiver<f64> = $opening;
         let effort: watch::Sender<f64> = $effort;
@@ -6218,20 +6301,23 @@ macro_rules! spawn_sim_gripper {
             if !matches!(states.wait_for_subscriber(PUMP_TIMEOUT).await, Ok(true)) {
                 return;
             }
+            use $message as message;
+            let Ok(mut arrivals) = message::subscribe(pace.node()).await else {
+                return;
+            };
             loop {
                 tokio::select! {
-                    Some((at, out)) = deliveries.recv() => {
-                        use $message as message;
+                    Some((at, reached)) = deliveries.recv() => {
                         let state = message::Message {
                             timestamp: at,
                             opening: *opening.borrow(),
                             effort: 0.0,
                             max_effort: 1.0,
                         };
-                        if states.publish(&state).await.is_err() {
+                        if !report!(states, arrivals, state) {
                             return;
                         }
-                        let _ = out.send(());
+                        let _ = reached.send(());
                     }
                     setpoint = setpoints.next() => match setpoint {
                         Ok(Some(m)) => {
@@ -6301,11 +6387,8 @@ impl SimRig {
     /// Boots the node of `parameters` on the harness's simulation clock, which
     /// has yet to tick, the left gripper's jaws standing at `left_jaws`.
     async fn boot(parameters: peppygen::Parameters, left_jaws: f64) -> peppygen::Result<Self> {
-        let (harness, mocks, _fault) = helpers::start(Config {
-            clock: HarnessClock::Consumer,
-            ..vacant(parameters)
-        })
-        .await?;
+        let (harness, mocks, _fault, fleet_mock) = helpers::boot(vacant(parameters)).await?;
+        helpers::serve_fleet(fleet_mock, &mocks.fleet);
         answer_robot_identity(&mocks, MODEL).await?;
         pump_is_ready(
             mocks.deps.robot_init.is_ready,
@@ -6415,10 +6498,7 @@ impl SimRig {
     /// Publish the clock's tick of `at`, a time before the last one too.
     async fn tick_at(&mut self, at: SystemTime) -> peppygen::Result<()> {
         self.now = at;
-        self.harness
-            .clock
-            .tick(u64::try_from(nanos(at)).expect("a time within u64 nanoseconds"))
-            .await
+        self.harness.clock.tick(nanos(at)).await
     }
 
     /// Step the clock on `by`, every follower reporting, and return once the
@@ -6760,6 +6840,117 @@ async fn a_contact_just_before_the_end_of_a_move_is_no_timeout() -> peppygen::Re
     rig.harness.shutdown().await
 }
 
+/// The contact gap of the moves that [`a_late_step_is_no_contact`] ends.
+const LATE_STEP_GAP_M: f64 = 0.015;
+
+/// The node of a test that takes a step late.
+async fn late_step_rig() -> peppygen::Result<SimRig> {
+    let parameters = peppygen::Parameters {
+        follower_stale_timeout_s: 0.5,
+        // The elbow covers the jump in one step.
+        max_joint_velocity_rad_s_4: 20.0,
+        ..simulated_params()
+    };
+    SimRig::start(parameters, 0.5).await
+}
+
+/// The loop takes a step late, and the plan of the left arm's move to
+/// [`left_elbow_bent`] is over by then: the command jumps to catch up with it,
+/// farther than the contact gap. The next report of a free arm comes one step
+/// late, which is no contact, and the move settles on its target. `ended`
+/// gives whether the move completed on contact.
+async fn a_late_step_is_no_contact(
+    mut rig: SimRig,
+    ended: tokio::task::JoinHandle<peppygen::Result<bool>>,
+) -> peppygen::Result<()> {
+    const LATE: Duration = Duration::from_millis(200);
+    // Each plan covers it in less than `LATE`.
+    const LEFT_TO_GO_M: f64 = 0.035;
+    let mut before = left_home();
+    while left_grasp_points_apart_m(&before, &left_elbow_bent()) > LEFT_TO_GO_M {
+        rig.step(STEP).await?;
+        before = rig.left_streamed.expect("the node streams to the arm").1;
+    }
+
+    rig.tick(LATE, Deliveries::Every).await?;
+    let caught_up = rig.left.setpoint_at(rig.now).await;
+    let jumped_m = left_grasp_points_apart_m(&caught_up, &before);
+    assert!(jumped_m > LATE_STEP_GAP_M, "the command jumps {jumped_m} m");
+    rig.step_with(STEP, Deliveries::AllButTheLeftArm).await?;
+    rig.left.setpoint_at(rig.now).await;
+    rig.step_until(&ended, 200).await?;
+    assert!(!ended.await.expect("the goal's wait runs")?);
+    rig.harness.shutdown().await
+}
+
+/// [`a_late_step_is_no_contact`] of a move_arm_joints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_step_past_the_end_of_a_joint_move_is_no_contact_for_a_free_arm()
+-> peppygen::Result<()> {
+    let rig = late_step_rig().await?;
+    let ended = sent_left_joint_move_within(
+        &rig.harness,
+        left_elbow_bent(),
+        0.0,
+        SETTLE_TIMEOUT_S,
+        Some(LATE_STEP_GAP_M),
+    )
+    .await?;
+    a_late_step_is_no_contact(rig, tokio::spawn(completed_on_contact(ended))).await
+}
+
+/// [`a_late_step_is_no_contact`] of an execute_joint_path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_step_past_the_end_of_a_joint_path_is_no_contact_for_a_free_arm()
+-> peppygen::Result<()> {
+    let rig = late_step_rig().await?;
+    let path = execute_joint_path::GoalRequestData {
+        contact_gap_m: Some(LATE_STEP_GAP_M),
+        ..left_joint_path(&[left_elbow_bent()], 0.0)
+    };
+    let goal = send_joint_path(&rig.harness, &path).await?;
+    let ended = tokio::spawn(async move {
+        match goal.get_result(DEADLINE).await?.outcome {
+            execute_joint_path::ResultOutcome::Completed(data) => Ok(data.arms[0].ended_on_contact),
+            other => panic!("the path did not complete: {other:?}"),
+        }
+    });
+    a_late_step_is_no_contact(rig, ended).await
+}
+
+/// [`a_late_step_is_no_contact`] of a move_arm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_step_past_the_end_of_a_pose_move_is_no_contact_for_a_free_arm()
+-> peppygen::Result<()> {
+    use peppygen::fixtures::exposed_actions::limb_motion::move_arm;
+
+    let rig = late_step_rig().await?;
+    let (position, orientation) = pose_arrays(&v1_left_arm().root_ee_pose(&left_elbow_bent()));
+    let raise = move_arm::GoalRequestData {
+        contact_gap_m: Some(LATE_STEP_GAP_M),
+        ..left_arm_goal_to(robot_frame_target!(
+            MoveArmTarget,
+            position,
+            Some(orientation)
+        ))
+    };
+    let goal = move_arm::send_goal(
+        &rig.harness,
+        &raise,
+        peppygen::DEFAULT_FEEDBACK_BOUND,
+        DEADLINE,
+    )
+    .await?;
+    assert!(goal.accepted, "goal refused: {:?}", goal.refusal);
+    let ended = tokio::spawn(async move {
+        match goal.get_result(DEADLINE).await?.outcome {
+            move_arm::ResultOutcome::Completed(data) => Ok(data.ended_on_contact),
+            other => panic!("the pose move did not complete: {other:?}"),
+        }
+    });
+    a_late_step_is_no_contact(rig, ended).await
+}
+
 /// A move takes no contact from the one before it. Here a blocked arm's
 /// command stands past the contact gap of the second move as the first one is
 /// cancelled, and has come back to the arm as the second one starts, before
@@ -6976,10 +7167,10 @@ async fn the_proximity_is_read_out_while_an_arm_is_stale() -> peppygen::Result<(
     rig.harness.shutdown().await
 }
 
-/// How far the left arm's seventh joint moved under a leader that streams
-/// it far away over a simulated second, the clock ticking `tick` apart, and
-/// how many steps the loop took meanwhile.
-async fn streamed_travel(tick: Duration) -> peppygen::Result<(f64, u128)> {
+/// A leader streams the left arm's seventh joint far away over a simulated
+/// second, the clock ticking `tick` apart: each tick takes every step it
+/// reached, and each step moves the joint its cap times one control period.
+async fn a_clock_keeps_every_cap(tick: Duration) -> peppygen::Result<()> {
     let mut rig = SimRig::start(joint_capped_params(), 0.5).await?;
     let far = left_far();
     for _ in 0..2 {
@@ -6993,8 +7184,17 @@ async fn streamed_travel(tick: Duration) -> peppygen::Result<(f64, u128)> {
         rig.step(tick).await?;
     }
     let (end, to) = newest(&rig);
-    rig.harness.shutdown().await?;
-    Ok((to[6] - from[6], steps_reached(start, end)))
+    let (travel, steps) = (to[6] - from[6], steps_reached(start, end));
+    assert!(
+        (100..=101).contains(&steps),
+        "{steps} steps in a simulated second of ticks {tick:?} apart"
+    );
+    let expected = JOINT_CAP_RAD_S * STEP.as_secs_f64() * steps as f64;
+    assert!(
+        (travel - expected).abs() < 1e-9,
+        "{travel} rad in {steps} steps of ticks {tick:?} apart, {expected} expected"
+    );
+    rig.harness.shutdown().await
 }
 
 /// The cap of the left arm's seventh joint in [`joint_capped_params`].
@@ -7023,25 +7223,19 @@ fn left_far() -> [f64; 7] {
     far
 }
 
-/// A streamed joint moves at its velocity cap per second of simulated time,
-/// whether the clock ticks once a control period or, coarser than it, 60
-/// times a simulated second: each tick takes every step it reached, and
-/// each step moves the joint its cap times one control period.
+/// A streamed joint moves at its velocity cap per second of simulated time
+/// while the clock ticks once a control period.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_as_fine_as_the_control_period_keeps_every_cap() -> peppygen::Result<()> {
+    a_clock_keeps_every_cap(STEP).await
+}
+
+/// A streamed joint moves at its velocity cap per second of simulated time
+/// while the clock, coarser than the control period, ticks 60 times a
+/// simulated second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clock_coarser_than_the_control_period_keeps_every_cap() -> peppygen::Result<()> {
-    for tick in [STEP, SIXTIETH] {
-        let (travel, steps) = streamed_travel(tick).await?;
-        assert!(
-            (100..=101).contains(&steps),
-            "{steps} steps in a simulated second of ticks {tick:?} apart"
-        );
-        let expected = JOINT_CAP_RAD_S * STEP.as_secs_f64() * steps as f64;
-        assert!(
-            (travel - expected).abs() < 1e-9,
-            "{travel} rad in {steps} steps of ticks {tick:?} apart, {expected} expected"
-        );
-    }
-    Ok(())
+    a_clock_keeps_every_cap(SIXTIETH).await
 }
 
 /// Ticks of a clock that ticks 60 times a simulated second, two at a time with
@@ -7081,51 +7275,62 @@ async fn ticks_that_come_ahead_of_the_loop_keep_every_cap() -> peppygen::Result<
     rig.harness.shutdown().await
 }
 
-/// A clock that jumps while a streamed joint holds, and right behind it a state
-/// of its arm and a target far away: until the next tick the joint moves at
-/// most its velocity cap over 0.1 s, however far the clock jumped, each step at
-/// most its cap times one control period.
+/// The longest time a streamed joint catches up with after its clock jumps.
+const MOST_CAUGHT_UP: Duration = Duration::from_millis(100);
+
+/// The clock jumps by `jump` while a streamed joint holds, and right behind it
+/// come a state of its arm and a target far away: until the next tick the joint
+/// moves at most its velocity cap over [`MOST_CAUGHT_UP`], however far the
+/// clock jumped, each step at most its cap times one control period.
+async fn a_jump_keeps_every_cap(jump: Duration) -> peppygen::Result<()> {
+    let mut rig = SimRig::start(joint_capped_params(), 0.5).await?;
+    for _ in 0..5 {
+        rig.lead(left_home()).await?;
+        rig.step(STEP).await?;
+    }
+    let (_, stood) = rig.left_streamed.expect("the node streams to the left arm");
+    rig.tick(jump, Deliveries::Nobodys).await?;
+    let jumped = rig.now;
+    rig.left.deliver(jumped).await;
+    rig.right.deliver(jumped).await;
+    rig.left_gripper.deliver(jumped).await;
+    rig.right_gripper.deliver(jumped).await;
+    rig.lead(left_far()).await?;
+    // The node takes a probe behind the tick, the states and the target.
+    let _ = check_arm_move::poll(&rig.harness, &probe(), DEADLINE).await;
+    rig.tick(STEP, Deliveries::Every).await?;
+    let streamed = rig.left.setpoints_until(rig.now).await;
+    let mut reached = stood[6];
+    for (stamp, setpoint) in streamed {
+        assert!(
+            (setpoint[6] - reached).abs() <= most_a_step_moves(),
+            "a step of a jump of {jump:?} moved the joint {} rad",
+            setpoint[6] - reached
+        );
+        reached = setpoint[6];
+        assert!(
+            stamp > jumped
+                || (reached - stood[6]).abs()
+                    <= JOINT_CAP_RAD_S * MOST_CAUGHT_UP.as_secs_f64() + 1e-9,
+            "a jump of {jump:?} moved the joint {} rad",
+            reached - stood[6]
+        );
+    }
+    rig.harness.shutdown().await
+}
+
+/// [`a_jump_keeps_every_cap`] of a jump by the longest time a joint catches up
+/// with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_that_jumps_a_tenth_of_a_second_keeps_every_cap() -> peppygen::Result<()> {
+    a_jump_keeps_every_cap(MOST_CAUGHT_UP).await
+}
+
+/// [`a_jump_keeps_every_cap`] of a jump farther than a joint catches up with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clock_that_jumps_moves_a_streamed_joint_at_most_a_tenth_of_a_second_of_its_cap()
 -> peppygen::Result<()> {
-    const MOST_CAUGHT_UP: Duration = Duration::from_millis(100);
-    for jump in [MOST_CAUGHT_UP, Duration::from_millis(900)] {
-        let mut rig = SimRig::start(joint_capped_params(), 0.5).await?;
-        for _ in 0..5 {
-            rig.lead(left_home()).await?;
-            rig.step(STEP).await?;
-        }
-        let (_, stood) = rig.left_streamed.expect("the node streams to the left arm");
-        rig.tick(jump, Deliveries::Nobodys).await?;
-        let jumped = rig.now;
-        rig.left.deliver(jumped).await;
-        rig.right.deliver(jumped).await;
-        rig.left_gripper.deliver(jumped).await;
-        rig.right_gripper.deliver(jumped).await;
-        rig.lead(left_far()).await?;
-        // The node takes a probe behind the tick, the states and the target.
-        let _ = check_arm_move::poll(&rig.harness, &probe(), DEADLINE).await;
-        rig.tick(STEP, Deliveries::Every).await?;
-        let streamed = rig.left.setpoints_until(rig.now).await;
-        let mut reached = stood[6];
-        for (stamp, setpoint) in streamed {
-            assert!(
-                (setpoint[6] - reached).abs() <= most_a_step_moves(),
-                "a step of a jump of {jump:?} moved the joint {} rad",
-                setpoint[6] - reached
-            );
-            reached = setpoint[6];
-            assert!(
-                stamp > jumped
-                    || (reached - stood[6]).abs()
-                        <= JOINT_CAP_RAD_S * MOST_CAUGHT_UP.as_secs_f64() + 1e-9,
-                "a jump of {jump:?} moved the joint {} rad",
-                reached - stood[6]
-            );
-        }
-        rig.harness.shutdown().await?;
-    }
-    Ok(())
+    a_jump_keeps_every_cap(Duration::from_millis(900)).await
 }
 
 /// A leader that streams has the limb: a goal on it is refused with
@@ -7497,7 +7702,7 @@ async fn a_clock_that_goes_back_starts_the_node_over() -> peppygen::Result<()> {
         rig.step(STEP).await?;
     }
     let read_out = rig
-        .proximity_readout(|at| nanos(at) < u128::from(SIMULATION_START_NS))
+        .proximity_readout(|at| nanos(at) < SIMULATION_START_NS)
         .await?;
     assert!(read_out >= streamed_at);
 

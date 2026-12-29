@@ -64,6 +64,13 @@ pub enum Verdict {
     TimedOut(String),
 }
 
+/// Whether the settle `timeout` of a move whose motion ends at `planned_end`
+/// has passed at `now`.
+pub fn settle_time_passed(planned_end: Instant, timeout: Duration, now: Instant) -> bool {
+    now.checked_duration_since(planned_end)
+        .is_some_and(|since_end| since_end >= timeout)
+}
+
 /// Judge a move at `now` whose motion ends at `planned_end`, in the order
 /// limb_motion gives its ends. Before the planned end only a contact ends
 /// the move: `contact` says its grasp point stands past its contact gap.
@@ -84,10 +91,12 @@ pub fn verdict(
     match shortfall() {
         None => Some(Verdict::Settled),
         Some(_) if contact => Some(Verdict::Contact),
-        Some(shortfall) if since_end >= timeout => Some(Verdict::TimedOut(format!(
-            "still {shortfall}, {:.1} s after the planned end",
-            since_end.as_secs_f64()
-        ))),
+        Some(shortfall) if settle_time_passed(planned_end, timeout, now) => {
+            Some(Verdict::TimedOut(format!(
+                "still {shortfall}, {:.1} s after the planned end",
+                since_end.as_secs_f64()
+            )))
+        }
         Some(_) => None,
     }
 }
