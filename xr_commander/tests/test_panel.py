@@ -14,6 +14,7 @@ from tests.helpers import (
     HOME_REACHED,
     FakeStops,
     ScriptedHeadset,
+    driven_by_other,
     source,
     squeezing_hand,
 )
@@ -225,7 +226,7 @@ def test_each_row_reads_its_own_hand_not_a_neighbours():
 
 
 def test_an_unbound_arm_says_so_instead_of_waiting_forever():
-    # An optional pairing left unbound would otherwise read "waiting for arm"
+    # A slot with nothing linked would otherwise read "waiting for arm"
     # for the whole session.
     session = ScriptedHeadset(hands={"left": squeezing_hand()})
     rows = snapshot(
@@ -234,24 +235,24 @@ def test_an_unbound_arm_says_so_instead_of_waiting_forever():
     assert rows[0].state == "nothing bound"
 
 
-def test_a_pair_established_after_boot_reaches_the_panel():
-    # The daemon may finish establishing the launcher's pairs after setup, so
-    # a boot-time read would report "nothing bound" for the whole session.
+def test_an_arm_linked_after_boot_reaches_the_panel():
+    # A robot may join after setup, so a boot-time read would report
+    # "nothing bound" for the whole session.
     session = ScriptedHeadset(hands={"left": squeezing_hand()})
-    paired = []
+    linked = []
     hand = HandSource(
         handedness="left",
         clutch=HandClutch(1.0),
         grip=lambda: GripStatus(Idle(), frozenset(), ""),
         measured=MeasuredPoses(ManualClock()),
-        arm_peer=lambda: paired[0] if paired else None,
-        gripper_peer=lambda: None,
+        arm_device=lambda: linked[0] if linked else None,
+        gripper_device=lambda: None,
     )
     assert (
         snapshot(session, [hand], 10.0, quiet(), no_health()).hands[0].state
         == "nothing bound"
     )
-    paired.append("backbone")
+    linked.append("backbone")
     assert (
         snapshot(session, [hand], 10.0, quiet(), no_health()).hands[0].state
         != "nothing bound"
@@ -281,7 +282,7 @@ def test_a_one_armed_robots_only_row_carries_the_posture_note():
 
 
 def test_only_wired_hands_get_rows_and_a_lone_one_reads_arm():
-    # A single-arm robot pairs one hand; the other side's "nothing bound" row
+    # A single-arm robot takes one hand; the other side's "nothing bound" row
     # is noise, and the survivor needs no handedness to disambiguate it.
     session = ScriptedHeadset(hands={"right": squeezing_hand()})
     hands = [source("left", arm_bound=False), source("right")]
@@ -298,7 +299,7 @@ def test_a_gripper_only_hand_keeps_its_row():
 
 
 def test_nothing_wired_shows_every_hand():
-    # A stack with no pairs at all must say why nothing drives, per hand.
+    # A stack with nothing linked must say why nothing drives, per hand.
     session = ScriptedHeadset(hands={})
     hands = [source("left", arm_bound=False), source("right", arm_bound=False)]
     rows = snapshot(session, hands, 10.0, quiet(), no_health()).hands
@@ -734,15 +735,20 @@ def test_the_robot_row_comes_first_and_wears_the_colour_of_who_holds_the_robot()
     assert not np.array_equal(without[first_band], with_robot[first_band])
 
 
-def test_a_refused_squeeze_flashes_its_cause_on_the_hand_that_squeezed():
-    note = "squeeze refused: robot `alpha` is leased by `director_inst`"
+@pytest.mark.parametrize(
+    "why",
+    ["robot `alpha` is leased by `director_inst`", driven_by_other(Slot.ARM)],
+    ids=["the lease", "the write access"],
+)
+def test_a_refused_squeeze_flashes_its_cause_on_the_hand_that_squeezed(why):
+    note = f"squeeze refused: {why}"
     hand = HandSource(
         handedness="left",
         clutch=HandClutch(1.0),
         grip=lambda: GripStatus(Idle(), frozenset(), note),
         measured=MeasuredPoses(ManualClock()),
-        arm_peer=lambda: "peer",
-        gripper_peer=lambda: None,
+        arm_device=lambda: "backbone",
+        gripper_device=lambda: None,
     )
     rows = snapshot(
         ScriptedHeadset(hands={"left": squeezing_hand()}),

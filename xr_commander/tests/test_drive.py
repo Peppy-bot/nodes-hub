@@ -3,9 +3,11 @@ runs each step's effects, against a scripted daemon, scripted backbones and
 scripted posture goals, each call recorded in the order it is made. The
 world's own rules are `test_grip_world`'s."""
 
+import asyncio
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import peppylib
 import pytest
 from control_core_py_testing.clock import ManualClock
 
@@ -23,13 +25,19 @@ from tests.helpers import (
     RETRY_S,
     ROBOT_FRAME,
     SETTINGS,
+    WIRE_TIMING,
+    WRITE_ACCESS,
+    Device,
+    FakeAccess,
     FakeCalls,
     FakeGoals,
     FakeStops,
-    NoWireBases,
     NoWireSlot,
-    Peer,
+    OnCue,
     ScriptedHeadset,
+    boot,
+    device_on,
+    driven_by_other,
     fleet_view,
     limits_given,
     listed,
@@ -42,10 +50,10 @@ from tests.helpers import (
     unlisted_driver,
 )
 from xr_commander.base import BaseReports, NotedStops, base_tick
-from xr_commander.bus import FLASH_S, Failed, Unanswered
+from xr_commander.bus import FLASH_S, Answered, Failed, Unanswered
 from xr_commander.clutch import HandClutch
 from xr_commander.devices import Hand, HandSample, Thumbstick
-from xr_commander.drive import Driver
+from xr_commander.drive import Driver, SlotWriteAccess
 from xr_commander.fleet import (
     LEASE_NAME,
     DaemonLost,
@@ -69,13 +77,16 @@ from xr_commander.grip_world import (
     Slot,
     Tick,
     TickInputs,
+    write_ended,
 )
 from xr_commander.publish import MeasuredPoses, pose_tick
-from xr_commander.robots import PairedRobots
+from xr_commander.robots import LinkedRobots
 
 TIDY = Holder("tidy_inst", "fixture-core")
 CLOSED_LEASE = {"alpha": Lease(DIRECTOR, DIRECTOR_LEASE, open=False)}
 MINE = {"alpha": Lease(HEADSET, LEASE_NAME, open=False)}
+# The acquire of the arm that a squeeze of the right hand drives on alpha.
+ACQUIRED = ("acquire", "alpha right arm")
 # A drive_states of a base that follows, with unit limits along x and y and
 # of the turn.
 FOLLOWING = states(limits=limits_given(x=(-1.0, 1.0), y=(-1.0, 1.0), turn=(-1.0, 1.0)))
@@ -83,13 +94,14 @@ FOLLOWING = states(limits=limits_given(x=(-1.0, 1.0), y=(-1.0, 1.0), turn=(-1.0,
 
 @dataclass
 class Driving:
-    """A driver, the calls it makes in one log, its daemon, its backbones,
-    its posture goals, its clock, and the listing at each refresh of the
+    """A driver, the calls it makes in one log, its daemon, the write access
+    of its devices, its backbones, its posture goals, its clock, and the listing at each refresh of the
     page."""
 
     driver: Driver
     log: list
     calls: FakeCalls
+    access: FakeAccess
     stops: FakeStops
     goals: FakeGoals
     clock: ManualClock
@@ -97,8 +109,8 @@ class Driving:
 
     def squeeze(self, robot="alpha", hand=Hand.RIGHT, reading=Reading.SQUEEZE):
         """A tick of `hand`'s arm grip reading `reading`, with `robot`
-        chosen and its arm pair pinned and ready."""
-        pins = frozenset({Pin(Slot.ARM, Peer(f"{robot} {hand} arm"))})
+        chosen and its arm pinned and ready."""
+        pins = frozenset({Pin(Slot.ARM, Device(f"{robot} {hand} arm"))})
         inputs = TickInputs({hand: reading}, robot, pins, pins, Ready(), Ready())
         return self.driver.step(Tick(hand, inputs))
 
@@ -112,17 +124,19 @@ def driving(*robots, **view) -> Driving:
     clock = ManualClock()
     log = []
     calls, stops, goals = FakeCalls(log), FakeStops(log), FakeGoals(log)
+    access = FakeAccess(log)
     changes = []
     driver = unlisted_driver(
         clock=clock,
         calls=calls,
+        access=access,
         stops=stops,
         goals=goals,
         timing=Timing(retry_s=RETRY_S),
         on_change=lambda: changes.append(driver.world.fleet.view),
     )
     listed(driver, *robots, **view)
-    return Driving(driver, log, calls, stops, goals, clock, changes)
+    return Driving(driver, log, calls, access, stops, goals, clock, changes)
 
 
 # Calls, timers and notes
@@ -135,7 +149,7 @@ async def test_a_call_effect_runs_as_a_task_and_its_outcome_steps_the_world():
     assert isinstance(world.grips.right.phase, Requesting)
     assert r.log == []
     await settle()
-    assert r.log == [("take", "alpha"), ("stop", "alpha")]
+    assert r.log == [("take", "alpha"), ACQUIRED, ("stop", "alpha")]
     assert isinstance(r.driver.world.grips.right.phase, Engaged)
 
 
@@ -160,7 +174,13 @@ async def test_a_stop_reaches_the_robots_stops_and_its_refusal_is_a_failed_call(
     r.stops.refusal = "alpha did not answer"
     r.squeeze()
     await settle()
-    assert r.log == [("take", "alpha"), ("stop", "alpha"), ("release", "alpha")]
+    assert r.log == [
+        ("take", "alpha"),
+        ACQUIRED,
+        ("stop", "alpha"),
+        ("give_back", "alpha right arm"),
+        ("release", "alpha"),
+    ]
     assert r.driver.note(Hand.RIGHT) == (
         "squeeze refused: stop failed: alpha did not answer"
     )
@@ -263,6 +283,116 @@ async def test_no_event_steps_after_shutdown():
     assert r.driver.world is world
 
 
+# The write access of a grip
+
+
+async def test_an_arm_refused_by_name_gives_its_gripper_back_with_no_stop():
+    r = driving("alpha")
+    r.access.refusals[Slot.ARM] = driven_by_other(Slot.ARM)
+    arm, gripper = Device("alpha arm"), Device("alpha gripper")
+    pins = frozenset({Pin(Slot.ARM, arm), Pin(Slot.GRIPPER, gripper)})
+    r.driver.step(
+        Tick(
+            Hand.LEFT,
+            TickInputs(
+                {Hand.LEFT: Reading.SQUEEZE}, "alpha", pins, pins, Ready(), Ready()
+            ),
+        )
+    )
+    await settle()
+    assert r.log == [
+        ("take", "alpha"),
+        ("acquire", "alpha arm"),
+        ("acquire", "alpha gripper"),
+        ("give_back", "alpha gripper"),
+        ("release", "alpha"),
+    ]
+    assert r.driver.note(Hand.LEFT) == (f"squeeze refused: {driven_by_other(Slot.ARM)}")
+
+
+async def test_the_end_of_a_write_access_steps_the_world():
+    r = driving("alpha")
+    r.squeeze()
+    await settle()
+    (grant,) = r.access.grants
+    grant.over.set()
+    await settle()
+    assert r.driver.note(Hand.RIGHT) == f"let go: {write_ended(Slot.ARM)}"
+    assert r.driver.world.write_of(Hand.RIGHT, Slot.ARM) is None
+
+
+class AccessModule:
+    """The generated module of the write access of a slot as a test answers
+    it: each acquire waits until the test answers it."""
+
+    def __init__(self) -> None:
+        self.asked = OnCue()
+
+    async def acquire(self, _node_runner, device):
+        return await self.asked.wait_for_answer(device)
+
+
+class ModuleGrant:
+    """A grant of `AccessModule`, whose return the test answers."""
+
+    def __init__(self, device: Device) -> None:
+        self.device = device
+        self.returned = asyncio.Event()
+
+    async def release(self) -> None:
+        await self.returned.wait()
+
+
+# A bound that a call with no answer runs out of.
+SHORT = Timing(call_timeout_s=0.05)
+ARM_PIN = Pin(Slot.ARM, Device("alpha left arm"))
+
+
+def access_through(module: AccessModule, timing: Timing) -> SlotWriteAccess:
+    """The write access of the left arm through `module`."""
+    return SlotWriteAccess(None, {(Hand.LEFT, Slot.ARM): module}, timing)
+
+
+async def test_a_return_with_no_answer_holds_up_no_new_acquire():
+    module = AccessModule()
+    access = access_through(module, SHORT)
+    assert await access.give_back(ModuleGrant(ARM_PIN.device)) == Unanswered()
+    again = asyncio.create_task(access.acquire(Hand.LEFT, ARM_PIN))
+    await settle()
+    module.asked.answer(0, "the new grant")
+    assert await again == Answered("the new grant")
+
+
+async def test_an_acquire_with_no_answer_is_cancelled():
+    """A cancelled acquire gives back whatever the daemon granted it."""
+    module = AccessModule()
+    access = access_through(module, SHORT)
+    assert await access.acquire(Hand.LEFT, ARM_PIN) == Unanswered()
+    ((_named, asked),) = module.asked.calls
+    assert asked.cancelled()
+
+
+async def test_a_refused_acquire_gives_the_reason():
+    module = AccessModule()
+    access = access_through(module, Timing())
+    asked = asyncio.create_task(access.acquire(Hand.LEFT, ARM_PIN))
+    await settle()
+    module.asked.throw(0, peppylib.WriteAccessRefused("the arm is in repair"))
+    assert await asked == Failed("the arm is in repair")
+
+
+async def test_a_new_grant_outlives_the_late_return_of_the_last_one():
+    async with boot(left_arm_instances=1) as h:
+        module = WRITE_ACCESS[Hand.LEFT, Slot.ARM]
+        pin = Pin(Slot.ARM, device_on(h, module))
+        access = SlotWriteAccess(h.node_runner, WRITE_ACCESS, WIRE_TIMING)
+        first = (await access.acquire(Hand.LEFT, pin)).response
+        second = (await access.acquire(Hand.LEFT, pin)).response
+        assert await access.give_back(first) == Answered(None)
+        assert h.mocks.deps.left_arm[0].device.turn() == second.turn
+        assert second.is_active() and not first.is_active()
+
+
 # Posture goals
 
 
@@ -322,6 +452,12 @@ async def test_the_posture_line_gives_the_note_then_the_move_in_flight():
 # The streams' ticks
 
 
+def pose_sent(send) -> tuple[Device, tuple]:
+    """A pose tick's send as the arm of its grant and its setpoint."""
+    grant, payload = send
+    return grant.device, payload
+
+
 class RaisingClutch:
     """A clutch whose step raises, as a fault after the tick's step."""
 
@@ -333,21 +469,20 @@ async def test_a_raise_after_a_step_still_runs_its_call():
     clock = ManualClock()
     log = []
     driver = scripted_driver("alpha", clock=clock, log=log)
-    pair = Peer("alpha right arm")
-    arm, no_gripper = NoWireSlot(("alpha", pair)), NoWireSlot()
-    robots = PairedRobots(
+    linked = Device("alpha right arm")
+    arm = NoWireSlot(("alpha", linked))
+    robots = LinkedRobots(
         None,
         arms={Hand.RIGHT: arm},
-        grippers={Hand.RIGHT: no_gripper},
-        base=NoWireBases(),
+        grippers={Hand.RIGHT: NoWireSlot()},
+        base=NoWireSlot(),
     )
     session = ScriptedHeadset(clock)
     session.press(right=(False, False, True))
     measured = MeasuredPoses(clock)
-    measured.set(pair, reported(POSE))
+    measured.set(linked, reported(POSE))
     tick = pose_tick(
         topic_module=arm,
-        gripper_module=no_gripper,
         handedness=Hand.RIGHT,
         driver=driver,
         clutch=RaisingClutch(),
@@ -361,7 +496,7 @@ async def test_a_raise_after_a_step_still_runs_its_call():
     with pytest.raises(RuntimeError, match="clutch"):
         tick()
     await settle()
-    assert log == [("take", "alpha"), ("stop", "alpha")]
+    assert log == [("take", "alpha"), ACQUIRED, ("stop", "alpha")]
 
 
 async def test_a_slow_call_holds_no_tick():
@@ -374,13 +509,13 @@ async def test_a_slow_call_holds_no_tick():
     driver = scripted_driver(
         "alpha", "bravo", clock=clock, log=log, calls=calls, stops=stops
     )
-    alpha_left, bravo_right = Peer("alpha left arm"), Peer("bravo right arm")
-    alpha_base = Peer("alpha base")
+    alpha_left, bravo_right = Device("alpha left arm"), Device("bravo right arm")
+    alpha_base = Device("alpha base")
     left_arm = NoWireSlot(("alpha", alpha_left))
     right_arm = NoWireSlot(("bravo", bravo_right))
-    base_slot = NoWireBases(("alpha", alpha_base))
+    base_slot = NoWireSlot(("alpha", alpha_base))
     no_gripper = NoWireSlot()
-    robots = PairedRobots(
+    robots = LinkedRobots(
         None,
         arms={Hand.LEFT: left_arm, Hand.RIGHT: right_arm},
         grippers={Hand.LEFT: no_gripper, Hand.RIGHT: no_gripper},
@@ -394,7 +529,6 @@ async def test_a_slow_call_holds_no_tick():
     def arm_tick(hand, slot):
         return pose_tick(
             topic_module=slot,
-            gripper_module=no_gripper,
             handedness=hand,
             driver=driver,
             clutch=HandClutch(1.0),
@@ -438,7 +572,7 @@ async def test_a_slow_call_holds_no_tick():
     assert robots.choose("bravo")
     measured_pose = (ROBOT_FRAME, 0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
     still = (0.0, 0.0, 0.0)
-    assert left() == (alpha_left, measured_pose)
+    assert pose_sent(left()) == (alpha_left, measured_pose)
     assert setpoint_sent(base()) == (alpha_base, still)
     session.hands = {Hand.LEFT: driving_left, Hand.RIGHT: squeezing_right}
     assert right() is None
@@ -446,7 +580,7 @@ async def test_a_slow_call_holds_no_tick():
     assert takes.unanswered() == [0]
     # Every tick steps both bursts while the take waits.
     for _ in range(3):
-        assert left() == (alpha_left, measured_pose)
+        assert pose_sent(left()) == (alpha_left, measured_pose)
         assert setpoint_sent(base()) == (alpha_base, still)
         assert right() is None
     takes.answer(0, AGREED)
@@ -486,7 +620,7 @@ async def test_the_fleet_listener_steps_each_event():
     assert driver.world.fleet.goals_run
     driver.fleet_changed(fleet_view(["alpha"]))
     assert driver.world.fleet.view.robots == frozenset({"alpha"})
-    pins = frozenset({Pin(Slot.ARM, Peer("alpha right arm"))})
+    pins = frozenset({Pin(Slot.ARM, Device("alpha right arm"))})
     inputs = TickInputs(
         {Hand.RIGHT: Reading.SQUEEZE}, "alpha", pins, pins, Ready(), Ready()
     )
@@ -517,7 +651,7 @@ async def test_the_robot_row_says_who_holds_the_chosen_robot():
     r.driver.fleet_changed(fleet_view(["alpha"], halted_by=HALTER))
     line = r.driver.robot_line("alpha")
     assert (line.text, line.tone) == (f"alpha: {HALTED}", "waiting")
-    assert r.driver.robot_line(None).text == "no robot paired"
+    assert r.driver.robot_line(None).text == "no robot linked"
     r.driver.goals_ended("the daemon is lost")
     r.driver.goals_status(DaemonLost())
     assert r.driver.robot_line("alpha").text == "the daemon is lost"

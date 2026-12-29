@@ -136,9 +136,9 @@ class HandSource:
     """Everything the panel reads for one hand, in display order.
 
     Carried together so a hand cannot be described from another hand's clutch,
-    and so an unbound arm shows as a state of its own. The peer
-    callables answer the chosen robot's pair on the hand's slots, read live
-    each snapshot: the pairs follow the stack's joins and the choice.
+    and so an unbound arm shows as a state of its own. The device callables
+    answer the chosen robot's arm and gripper on the hand's slots, read live
+    each snapshot: they follow the stack's joins and the choice.
     """
 
     handedness: Hand
@@ -147,14 +147,16 @@ class HandSource:
     # must be released first, and its note.
     grip: Callable[[], GripStatus]
     measured: MeasuredPoses
-    arm_peer: Callable[[], object | None]
-    gripper_peer: Callable[[], object | None]
+    arm_device: Callable[[], object | None]
+    gripper_device: Callable[[], object | None]
 
     def bound(self) -> HandBinding:
         """This tick's view of what listens to the hand. Read once and
-        carried, because the peer callables go live to the daemon and a
+        carried, because the device callables go live to the daemon and a
         second read could describe a row the filter would not have admitted."""
-        return HandBinding(hand=self, arm=self.arm_peer(), gripper=self.gripper_peer())
+        return HandBinding(
+            hand=self, arm=self.arm_device(), gripper=self.gripper_device()
+        )
 
 
 @dataclass(frozen=True)
@@ -171,8 +173,8 @@ class BaseSource:
 
 @dataclass(frozen=True)
 class HandBinding:
-    """One hand with the chosen robot's pairs on its slots as read for this
-    snapshot, None where it holds none."""
+    """One hand with the chosen robot's arm and gripper on its slots as read
+    for this snapshot, None where it has none."""
 
     hand: HandSource
     arm: object | None

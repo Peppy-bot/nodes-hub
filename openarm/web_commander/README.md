@@ -6,8 +6,9 @@ with the name the wire carries (`left_arm`, `left_gripper`, ...), and three
 interaction modes:
 
 - **Streaming**: deadman-gated live control. Enabling an arm streams its joint
-  and gripper setpoints continuously on its joint_link / gripper_link pairing
-  slots. Per-arm controls: seven joint sliders, toward which the joint
+  and gripper setpoints continuously on its joint_link / gripper_link slots,
+  whose writer the panel is for as long as it is linked. Per-arm controls:
+  seven joint sliders, toward which the joint
   target ramps under the jog's speed and acceleration limits, and the gripper
   slider. The x/y/z sliders and the orientation arcball read the pose of the
   joint target here, in the robot frame, the root link of the robot's
@@ -109,14 +110,16 @@ It needs a running backbone, so the usual way is through a launcher; the
 peppy stack launch openarm_simulation --with mujoco
 ```
 
-You can also run it against a manually assembled stack. Every declared slot
-must be linked at start: the `robot_identity` slot to the robot's initializer,
-the `limb_motion` and `collision_status` slots to the backbone instance (the
-discrete moves and the proximity feed), and each per-arm
-state slot to that arm's or gripper's instance (sim followers here, the
-drivers on real hardware). The `fleet` target takes no link: the daemon binds
-it to itself. The required parameters have no defaults, so they are supplied
-too:
+You can also run it against a manually assembled stack: link the
+`robot_identity` slot to the robot's initializer, the `limb_motion` and
+`collision_status` slots to the backbone instance (the discrete moves and the
+proximity feed), and each `observed_` slot to the driver of that arm or
+gripper, or to its endpoint of a simulation (`simulation_inst/arms/left_arm`).
+The panel reads the measured states there, so it shows them whoever drives the
+arms. It drives each arm and each gripper on the slot of its name: write that
+slot vacant (`--vacant-link 'left_arm=<why>'`) for a limb the panel only shows.
+The `fleet` target takes no link: the daemon binds it to itself. The required
+parameters have no defaults, so they are supplied too:
 
 ```sh
 peppy node run openarm_web_commander:v1 \

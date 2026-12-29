@@ -73,7 +73,7 @@ _CAMERA_ARM_ENTRY = replace(
 
 
 class _NoSetpoints:
-    """The setpoints of a scene no leader drives."""
+    """The setpoints of a scene nothing drives."""
 
     def arm(self, robot, arm):
         return None

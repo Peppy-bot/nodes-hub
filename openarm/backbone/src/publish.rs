@@ -1,18 +1,18 @@
 //! Every publisher the backbone owns, and the one path that builds, publishes
 //! and reports a message. (Peppy vocabulary throughout: a *publisher* sends on
-//! a topic; a pairing *slot* carries one direction of a pairing's two one-way
-//! streams to its one *peer*; "wire" below means the encoded message on the
-//! transport, nothing else.)
+//! a topic, either to every reader of a slot that this node implements, or, as
+//! the *writer* of a slot, to the one device linked to it; "wire" below means
+//! the encoded message on the transport, nothing else.)
 //!
-//! Each pairing slot is its own generated module, so two slots carrying the
-//! same schema expose two distinct `build_message` items. Holding the builder
-//! as a function pointer lets one [`Publisher`] serve both arms of a pairing,
-//! and the send path is written once instead of once per slot.
+//! Each slot is its own generated module, so two slots carrying the same schema
+//! expose two distinct `build_message` items. Holding the builder as a function
+//! pointer lets one [`Publisher`] serve both arms, and the send path is written
+//! once instead of once per slot.
 //!
-//! Publishing on an unpaired slot is a legal no-op, so the backbone declares
-//! every slot at bringup and publishes regardless; a follower simply starts
-//! tracking once its pair is established. A slot that cannot be declared at
-//! all is a bringup fault and takes the node down.
+//! The backbone declares every slot at bringup and publishes its measured states
+//! whether or not anything is linked to it. A setpoint reaches a follower only
+//! under this node's write access to it. A slot that cannot be declared at all
+//! is a bringup fault and takes the node down.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -23,14 +23,14 @@ use control_core::positive_finite::PositiveFinite;
 use control_core::robot_tree::RobotTree;
 use control_core::throttle::{LOG_WINDOW, Throttle};
 use frame_tree::{MovingMessage, Publisher as TreePublisher};
-use peppygen::NodeRunner;
 use peppygen::emitted_topics::collision_status::collision_status;
 use peppygen::emitted_topics::limb_state::limb_states;
 use peppygen::emitted_topics::transforms::transforms;
-use peppygen::paired_topics::{
+use peppygen::emitted_topics::{
     leader_left_arm, leader_left_arm_pose, leader_left_gripper, leader_right_arm,
     leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper, right_arm, right_gripper,
 };
+use peppygen::{LinkedPublisher, NodeRunner, ProducerRef, write_access};
 use peppylib::{Payload, TopicPublisher};
 use robot_description::PerArm;
 use srs_model::JointVec;
@@ -90,10 +90,37 @@ pub struct LimbStateSnapshot {
     pub measured_at: SystemTime,
 }
 
-/// One outbound slot: its declared publisher, that slot's generated
+/// Whom the messages of a slot go to.
+enum Outlet {
+    /// Every reader of a slot this node implements.
+    Readers(TopicPublisher),
+    /// The device linked to a writer slot, under this node's write access to
+    /// it; `None` for a slot the launch leaves vacant.
+    Follower {
+        device: Option<ProducerRef>,
+        publisher: Box<LinkedPublisher>,
+    },
+}
+
+impl Outlet {
+    /// Publish `message`. Whether it went out: a vacant slot takes nothing.
+    async fn publish(&self, message: Payload) -> peppygen::Result<bool> {
+        match self {
+            Self::Readers(publisher) => publisher.publish(message).await?,
+            Self::Follower { device: None, .. } => return Ok(false),
+            Self::Follower {
+                device: Some(device),
+                publisher,
+            } => publisher.publish(device, message).await?,
+        }
+        Ok(true)
+    }
+}
+
+/// One outbound slot: whom it sends to, that slot's generated
 /// `build_message`, and the phrase naming it in a log line.
 pub struct Publisher<Build> {
-    publisher: TopicPublisher,
+    outlet: Outlet,
     build: Build,
     what: String,
     /// Throttles this slot's failure logs: a failing build or wire hits every
@@ -106,17 +133,37 @@ pub struct Publisher<Build> {
 }
 
 impl<Build> Publisher<Build> {
-    async fn declare(
-        what: String,
+    /// The publisher of a slot this node implements.
+    async fn to_readers(
+        what: &str,
         declaring: impl Future<Output = peppygen::Result<TopicPublisher>>,
         build: Build,
     ) -> peppygen::Result<Self> {
-        Ok(Self {
-            publisher: declare(&what, declaring).await?,
+        let publisher = declare(what, declaring).await?;
+        Ok(Self::new(what, Outlet::Readers(publisher), build))
+    }
+
+    /// The publisher of a writer slot, bound to `device`.
+    async fn to_follower(
+        what: &str,
+        device: Option<&ProducerRef>,
+        declaring: impl Future<Output = peppygen::Result<LinkedPublisher>>,
+        build: Build,
+    ) -> peppygen::Result<Self> {
+        let outlet = Outlet::Follower {
+            device: device.cloned(),
+            publisher: Box::new(declare(what, declaring).await?),
+        };
+        Ok(Self::new(what, outlet, build))
+    }
+
+    fn new(what: &str, outlet: Outlet, build: Build) -> Self {
+        Self {
+            outlet,
             build,
-            what,
+            what: what.to_owned(),
             error_log: Mutex::new(Throttle::new(LOG_WINDOW)),
-        })
+        }
     }
 }
 
@@ -296,30 +343,29 @@ impl<Build> Publisher<Build> {
                 return None;
             }
         };
-        let sent = self.publisher.publish(msg).await;
+        let sent = self.outlet.publish(msg).await;
         if let Err(e) = &sent {
             self.log_throttled(|| warn!("{} publish: {e}", self.what));
         }
         Some(Emitted {
             timestamp,
-            published: sent.is_ok(),
+            published: sent.unwrap_or(false),
         })
     }
 }
 
 /// Every publisher the coordination loop owns, declared once at bringup.
 pub struct Publishers {
-    /// The governed joint setpoints, one per paired arm.
+    /// The governed joint setpoints, one per arm follower.
     pub arm_setpoints: PerArm<Publisher<JointBuild>, ARMS>,
-    /// The governed gripper opening fractions, one per paired gripper.
+    /// The governed gripper opening fractions, one per gripper follower.
     pub gripper_setpoints: PerArm<Publisher<OpeningBuild>, ARMS>,
-    /// Each arm's measured state, relayed up its leader slot so the leading
-    /// node sees the same back-channel a follower gives the backbone.
+    /// Each arm's measured state, relayed on its leader slot so the leading
+    /// node reads the same states a follower gives the backbone.
     pub arm_states: PerArm<Publisher<JointBuild>, ARMS>,
-    /// Each gripper's measured state, relayed up its leader slot.
+    /// Each gripper's measured state, relayed on its leader slot.
     pub gripper_states: PerArm<Publisher<ApertureBuild>, ARMS>,
-    /// Each arm's measured end-effector pose, relayed up its Cartesian leader
-    /// slot in pose mode (an unpaired slot is a no-op).
+    /// Each arm's measured end-effector pose, on its Cartesian leader slot.
     pub arm_pose_states: PerArm<Publisher<PoseBuild>, ARMS>,
     /// The governor proximity readout, on its contract-backed topic.
     status: Publisher<StatusBuild>,
@@ -355,89 +401,93 @@ impl Publishers {
                 instance_id: processor.bound_instance_id().to_owned(),
             },
             arm_setpoints: PerArm::new([
-                Publisher::declare(
-                    "left_arm joint_setpoints".to_owned(),
+                Publisher::to_follower(
+                    "left_arm joint_setpoints",
+                    write_access::left_arm::bound_producer(runner),
                     left_arm::joint_setpoints::declare_publisher(runner),
                     left_arm::joint_setpoints::build_message as JointBuild,
                 )
                 .await?,
-                Publisher::declare(
-                    "right_arm joint_setpoints".to_owned(),
+                Publisher::to_follower(
+                    "right_arm joint_setpoints",
+                    write_access::right_arm::bound_producer(runner),
                     right_arm::joint_setpoints::declare_publisher(runner),
                     right_arm::joint_setpoints::build_message as JointBuild,
                 )
                 .await?,
             ]),
             gripper_setpoints: PerArm::new([
-                Publisher::declare(
-                    "left_gripper gripper_setpoints".to_owned(),
+                Publisher::to_follower(
+                    "left_gripper gripper_setpoints",
+                    write_access::left_gripper::bound_producer(runner),
                     left_gripper::gripper_setpoints::declare_publisher(runner),
                     left_gripper::gripper_setpoints::build_message as OpeningBuild,
                 )
                 .await?,
-                Publisher::declare(
-                    "right_gripper gripper_setpoints".to_owned(),
+                Publisher::to_follower(
+                    "right_gripper gripper_setpoints",
+                    write_access::right_gripper::bound_producer(runner),
                     right_gripper::gripper_setpoints::declare_publisher(runner),
                     right_gripper::gripper_setpoints::build_message as OpeningBuild,
                 )
                 .await?,
             ]),
             arm_states: PerArm::new([
-                Publisher::declare(
-                    "upstream left_arm joint_states".to_owned(),
+                Publisher::to_readers(
+                    "upstream left_arm joint_states",
                     leader_left_arm::joint_states::declare_publisher(runner),
                     leader_left_arm::joint_states::build_message as JointBuild,
                 )
                 .await?,
-                Publisher::declare(
-                    "upstream right_arm joint_states".to_owned(),
+                Publisher::to_readers(
+                    "upstream right_arm joint_states",
                     leader_right_arm::joint_states::declare_publisher(runner),
                     leader_right_arm::joint_states::build_message as JointBuild,
                 )
                 .await?,
             ]),
             gripper_states: PerArm::new([
-                Publisher::declare(
-                    "upstream left_gripper gripper_states".to_owned(),
+                Publisher::to_readers(
+                    "upstream left_gripper gripper_states",
                     leader_left_gripper::gripper_states::declare_publisher(runner),
                     leader_left_gripper::gripper_states::build_message as ApertureBuild,
                 )
                 .await?,
-                Publisher::declare(
-                    "upstream right_gripper gripper_states".to_owned(),
+                Publisher::to_readers(
+                    "upstream right_gripper gripper_states",
                     leader_right_gripper::gripper_states::declare_publisher(runner),
                     leader_right_gripper::gripper_states::build_message as ApertureBuild,
                 )
                 .await?,
             ]),
             arm_pose_states: PerArm::new([
-                Publisher::declare(
-                    "upstream left_arm pose_states".to_owned(),
+                Publisher::to_readers(
+                    "upstream left_arm pose_states",
                     leader_left_arm_pose::pose_states::declare_publisher(runner),
                     leader_left_arm_pose::pose_states::build_message as PoseBuild,
                 )
                 .await?,
-                Publisher::declare(
-                    "upstream right_arm pose_states".to_owned(),
+                Publisher::to_readers(
+                    "upstream right_arm pose_states",
                     leader_right_arm_pose::pose_states::declare_publisher(runner),
                     leader_right_arm_pose::pose_states::build_message as PoseBuild,
                 )
                 .await?,
             ]),
-            status: Publisher::declare(
-                "collision_status".to_owned(),
+            status: Publisher::to_readers(
+                "collision_status",
                 collision_status::declare_publisher(runner),
                 collision_status::build_message as StatusBuild,
             )
             .await?,
-            limb_states: Publisher::declare(
-                "limb_states".to_owned(),
+            limb_states: Publisher::to_readers(
+                "limb_states",
                 limb_states::declare_publisher(runner),
                 limb_states::build_message as LimbStateBuild,
             )
             .await?,
-            transforms: Publisher::declare(
-                "transforms".to_owned(),
+            transforms: Publisher::to_readers(
+                "transforms",
                 transforms::declare_publisher(runner),
                 transforms::build_message as TransformsBuild,
             )
@@ -496,10 +546,10 @@ impl Publishers {
 }
 
 /// Declare one publisher, naming it in the error.
-async fn declare(
+async fn declare<Declared>(
     what: &str,
-    declaring: impl Future<Output = peppygen::Result<TopicPublisher>>,
-) -> peppygen::Result<TopicPublisher> {
+    declaring: impl Future<Output = peppygen::Result<Declared>>,
+) -> peppygen::Result<Declared> {
     declaring
         .await
         .inspect_err(|e| error!("declare {what} publisher: {e}"))

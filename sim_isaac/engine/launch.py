@@ -168,8 +168,8 @@ async def _wait_for_isaac() -> None:
 
 
 async def _node_setup(params, node_runner) -> list:
-    # Typed peppygen pub/sub lives on this loop; declare publishers and start
-    # the command-consume tasks before the sim thread starts reading from them.
+    # Typed peppygen pub/sub lives on this loop; the topics start before the sim
+    # thread reads from them.
     sys.path.insert(
         0,
         str(_ENGINE_DIR),
@@ -195,7 +195,6 @@ async def _node_setup(params, node_runner) -> list:
     io = SimTopicIO(
         node_runner,
         loop,
-        robots,
         renders=params.cameras_enabled,
     )
 
@@ -213,13 +212,12 @@ async def _node_setup(params, node_runner) -> list:
 
     robots_io = RobotsIO(
         node_runner,
-        loop,
         models,
         robots,
         world,
         edits,
         io,
-        params.robot_pair_grace_ms / 1000.0,
+        params.robot_sender_grace_ms / 1000.0,
     )
     await robots_io.start()
 
@@ -238,13 +236,12 @@ async def _node_setup(params, node_runner) -> list:
     _handoff_ready.set()
 
     async def _shutdown_hook() -> None:
-        # Tell the Isaac main-thread simulation loop to exit,
-        # then stop Peppy topic IO.
+        # Tell the Isaac main-thread simulation loop to exit, then end the
+        # robots' stays and stop serving.
 
         _stop.set()
         await robots_io.stop()
         await scene_actions.stop()
-        await io.stop()
 
     node_runner.on_shutdown(
         _shutdown_hook

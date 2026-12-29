@@ -3,9 +3,10 @@
 
 A robot joins by attaching with the copy it runs as, the model it is and
 where it stands, and its goal runs for as long as it is in the scene. Its
-limbs and base reach it through its own pairs, so nothing here carries
-motion: what this serves is who may join, how long they stay, and whether a
-robot that joined is ready to be driven.
+limbs and base are endpoints of the engine that it offers as it stands, so
+nothing here carries motion: what this serves is who may join, how long they
+stay, and whether a robot that joined is ready to be driven. A robot stays for
+as long as its goal runs, whether or not something drives it.
 
 The scene belongs to the thread that steps it, so standing a robot and taking
 one out are handed to that thread as edits and waited on here.
@@ -25,21 +26,13 @@ from peppygen.exposed_services.robots import is_ready
 from robot_description_py import RobotDescription
 
 from sim_robot_core.models import hold_to_bundled
-from sim_robot_core.registry import Caller, Registry, Robot, StillJoining
+from sim_robot_core.registry import Caller, Registry, StillJoining
 from sim_robot_core.world import attach_placement, failure_kind_of
 
 from edits import Edits
 from isaac_models import IsaacModel, IsaacModels
 from world import SPOT_PITCH_M, World, name_in_the_stage, within_one_spot
 
-# How long a robot's stay waits between checks of its own pair grace time, as
-# a share of that time: a robot whose limbs are gone leaves within a quarter
-# of its pair grace time after that time runs out. The same tick records
-# which robots hold the pairs their models ask for, which is what starts a
-# pair grace time again.
-_PAIR_GRACE_CHECK_SHARE = 0.25
-# The shortest pair grace check, for a pair grace time too short to share.
-_PAIR_GRACE_CHECK_FLOOR_S = 0.05
 # Pause after a runtime error before serving again, so a broken transport
 # cannot hot-spin a loop or flood the log.
 _RETRY_BACKOFF_S = 1.0
@@ -70,48 +63,44 @@ class Ending(enum.Enum):
     #: Its goal received its cancel signal: a cancel of its caller, or a
     #: sender gone for longer than the sender grace.
     LEFT = "left"
-    #: Its pairs were not the ones its model asks for, for the pair grace time.
-    LAPSED = "lapsed"
     #: Another goal of the same caller hosts the robot now.
     HANDED_OVER = "handed over"
     #: The engine is going down and takes every robot with it.
     STOPPED = "stopped"
-    #: Its cameras and lidars could not be offered, or its holder could not
-    #: be told it stands, so it is taken out.
+    #: Its parts could not be offered, or its holder could not be told it
+    #: stands, so it is taken out.
     FAILED = "failed"
 
 
 class RobotsIO:
     """Serves how a robot joins the scene and whether it is ready: who may
-    attach, how long a robot stays, and which robots hold every limb pair."""
+    attach, how long a robot stays, and which robots stand."""
 
     def __init__(
         self,
         node_runner,
-        loop: asyncio.AbstractEventLoop,
         models: IsaacModels,
         robots: Registry,
         world: World,
         edits: Edits,
         io,
-        pair_grace_s: float,
+        sender_grace_s: float,
     ) -> None:
         self._node_runner = node_runner
-        self._loop = loop
-        # The models this engine stands, each with the limbs and the base a
-        # robot of it pairs, and the cameras and the lidars it offers.
+        # The models this engine stands, each with the limbs, the base, the
+        # cameras and the lidars a robot of it offers.
         self._models = models
         self._world = world
         self._robots = robots
         self._edits = edits
-        # The limb pairs, which are what a robot is driven through and what
-        # keeps it in the scene.
+        # The endpoints of each robot's parts, which are what it is driven
+        # through.
         self._io = io
-        if pair_grace_s <= 0.0:
+        if sender_grace_s <= 0.0:
             raise ValueError(
-                f"robot_pair_grace_ms must be positive, got {pair_grace_s * 1000:g}"
+                f"robot_sender_grace_ms must be positive, got {sender_grace_s * 1000:g}"
             )
-        self._pair_grace_s = pair_grace_s
+        self._sender_grace_s = sender_grace_s
         # Set by the launch once the engine exists: a scene that changed has
         # to be resolved again before it is stepped, and an engine that reads
         # it through handles it cannot keep lets go of them first.
@@ -128,15 +117,9 @@ class RobotsIO:
         # out of the scene, which is how a re-registering copy takes its own
         # robot over. Node loop only.
         self._handovers: dict[str, asyncio.Event] = {}
-        self._stopping = asyncio.Event()
         # The name an admission reserved, until the goal it was reserved for
         # reaches its stay. Node loop only.
         self._admitted: Optional[str] = None
-
-    def _pair_grace_check_period(self) -> float:
-        """How often a stay checks its pair grace time: a share of that time,
-        floored."""
-        return max(self._pair_grace_s * _PAIR_GRACE_CHECK_SHARE, _PAIR_GRACE_CHECK_FLOOR_S)
 
     def binds_with(self, rebind, unbind=None) -> None:
         """How the engine resolves the scene again once it changed, and how
@@ -165,8 +148,6 @@ class RobotsIO:
             # running after a robot fails to join.
             self._rebind()
             raise
-        finally:
-            self._robots.renew(self._loop.time())
 
     def unstand(self, name: str) -> None:
         """Takes a robot out and resolves the scene around the robots that
@@ -179,56 +160,34 @@ class RobotsIO:
             self._io.setpoints.forget(name)
         finally:
             self._rebind()
-        self._robots.renew(self._loop.time())
 
     async def start(self) -> None:
         """Exposes both contracts and spawns their loops. Runs on the node
         loop before the sim thread starts, so a robot that attaches early
-        waits while the scene compiles and then stands. The sender grace of
-        the attach goal is the pair grace time: a robot whose initializer is
-        gone stays that long, so an initializer that comes back within it
-        registers the robot that still stands."""
+        waits while the scene compiles and then stands. A robot whose
+        initializer is gone stays for the sender grace of its attach goal, so
+        an initializer that comes back within it registers the robot that
+        still stands."""
         handle = await attach.ActionHandle.expose(self._node_runner)
-        await handle.set_sender_grace(self._pair_grace_s)
+        await handle.set_sender_grace(self._sender_grace_s)
         self._tasks = [
             asyncio.create_task(self._serve_attach(handle)),
             asyncio.create_task(self._serve_ready()),
-            asyncio.create_task(self._watch_pairs()),
         ]
         logger.info(
-            "the scene is open: robots attach with a model of %s, pair grace time %.1fs",
+            "the scene is open: robots attach with a model of %s, sender grace %.1fs",
             ", ".join(self._models.names()),
-            self._pair_grace_s,
+            self._sender_grace_s,
         )
 
     async def stop(self) -> None:
         """Ends every stay and stops serving. A robot whose engine is going
         down is told so on its own goal."""
-        self._stopping.set()
         for task in self._tasks:
             task.cancel()
         for task in list(self._stays):
             task.cancel()
         await asyncio.gather(*self._tasks, *self._stays, return_exceptions=True)
-
-    async def _watch_pairs(self) -> None:
-        """Records which robots hold the pairs their models ask for, on the
-        same tick a stay checks its pair grace time. A robot's pairs dissolve
-        when its nodes stop, so this is how a robot that is gone stops starting
-        its pair grace time again, and a robot paired as another model never
-        starts it again at all."""
-        period = self._pair_grace_check_period()
-        while True:
-            try:
-                matched = {
-                    robot.name for robot in self._robots.robots() if self._mismatch(robot) is None
-                }
-                self._robots.note_paired(matched, self._loop.time())
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # pylint: disable=W0718
-                logger.exception("reading the limb pairs failed")
-            await asyncio.sleep(period)
 
     async def _serve_attach(self, handle: attach.ActionHandle) -> None:
         while True:
@@ -251,9 +210,8 @@ class RobotsIO:
     def _withdraw(self) -> None:
         """Gives back what an admission reserved for a goal that never
         reached its stay. A goal is accepted on a hop of its own after this
-        engine has answered for it, and a robot with no stay has nothing
-        watching its pair grace time, so its name and its spot are held by
-        nobody."""
+        engine has answered for it, and nothing ends a robot with no stay, so
+        its name and its spot are held by nobody."""
         name, self._admitted = self._admitted, None
         if name is None:
             return
@@ -366,10 +324,9 @@ class RobotsIO:
         return None if promised is None else f"'{promised}' is about to stand"
 
     async def _stay(self, context: attach.GoalContext) -> None:
-        """One robot's stay in the scene: it joins, it is driven through its
-        limb pairs, and it leaves when the goal is cancelled, when its pairs
-        have not been its model's for the pair grace time, or when the engine
-        takes it out.
+        """One robot's stay in the scene: it joins, it is driven through the
+        endpoints of its parts, and it leaves when the goal is cancelled or
+        when the engine takes it out.
 
         A goal admitted for the robot its caller already stands takes that
         stay over instead: the scene is untouched, and the goal that hosted
@@ -387,9 +344,8 @@ class RobotsIO:
         adopted = robot.standing()
         if adopted:
             # The goal that hosted this robot ends here, where the goal
-            # taking it over exists and is about to watch the robot's pair
-            # grace time. Ending it takes the signal this stay then waits on,
-            # so the two happen in this order.
+            # taking it over exists. Ending it takes the signal this stay then
+            # waits on, so the two happen in this order.
             self._hand_over(name)
             logger.info("robot '%s' (%s) is hosted by its new goal", name, model)
         handover = self._handover(name)
@@ -435,7 +391,7 @@ class RobotsIO:
         robot = self._robots.release(name)
         if ending is not Ending.STOPPED:
             if robot is not None:
-                self._io.withdraw_sensors(robot)
+                self._io.withdraw(robot)
             try:
                 await asyncio.wrap_future(self._edits.submit(lambda: self.unstand(name)))
             except Exception as error:  # pylint: disable=W0718
@@ -490,24 +446,25 @@ class RobotsIO:
                 f"the scene could not stand the robot: {error}",
             )
             return False
-        if not await self._offer_sensors(context, name):
+        if not await self._offer_parts(context, name):
             return False
         self._robots.stand(name)
         logger.info("robot '%s' (%s) is in the scene", name, model)
         return True
 
-    async def _offer_sensors(self, context: attach.GoalContext, name: str) -> bool:
-        """Offers the cameras and lidars of the robot, ahead of the report that
-        it stands, so each link of its copy is judged by then. False when they
-        could not be offered: the robot is taken out."""
+    async def _offer_parts(self, context: attach.GoalContext, name: str) -> bool:
+        """Offers the limbs, the base, the cameras and the lidars of the robot,
+        ahead of the report that it stands, so each link of its copy is judged
+        by then. False when they could not be offered: the robot is taken
+        out."""
         try:
-            await self._io.offer_sensors(self._robots.of_name(name))
+            await self._io.offer(self._robots.of_name(name))
         except Exception as error:  # pylint: disable=W0718
             await self._take_out(
                 context,
                 name,
                 Ending.FAILED,
-                f"the robot's cameras and lidars could not be offered: {error}",
+                f"the robot's parts could not be offered: {error}",
             )
             return False
         return True
@@ -519,68 +476,21 @@ class RobotsIO:
         A robot that left gives the cause of the cancel of its goal."""
         cancel = asyncio.create_task(context.cancel_signal())
         handed = asyncio.create_task(handover.wait())
-        period = self._pair_grace_check_period()
         try:
-            while True:
-                done, _ = await asyncio.wait(
-                    {cancel, handed}, timeout=period, return_when=asyncio.FIRST_COMPLETED
-                )
-                if handed in done:
-                    return Ending.HANDED_OVER, _HANDED_OVER
-                if cancel in done:
-                    return Ending.LEFT, context.cancel_reason()
-                if self._stopping.is_set():
-                    return Ending.STOPPED, "the engine stopped"
-                robot = self._robots.of_name(name)
-                if robot is None:
-                    return Ending.STOPPED, "the name was given back"
-                lapse = self._lapse(robot)
-                if lapse is not None:
-                    return Ending.LAPSED, lapse
+            done, _ = await asyncio.wait({cancel, handed}, return_when=asyncio.FIRST_COMPLETED)
+            if handed in done:
+                return Ending.HANDED_OVER, _HANDED_OVER
+            return Ending.LEFT, context.cancel_reason()
         except asyncio.CancelledError:
             return Ending.STOPPED, "the engine stopped"
         finally:
             cancel.cancel()
             handed.cancel()
 
-    def _mismatch(self, robot: Robot) -> Optional[str]:
-        """Why the robot's pairs are not the ones its model asks for, naming
-        both lists, or None when they are."""
-        return robot.entry.mismatch(self._io.held_by(robot.name))
-
-    def _lapse(self, robot: Robot) -> Optional[str]:
-        """Why the robot's pair grace time ran out, or None while it runs: its
-        pairs are not its model's now, and were not for the pair grace time.
-        They are read here as well as on the watcher's tick, so a robot still
-        holding them keeps its place however long the node loop went without
-        starting its pair grace time again, and a robot no limb or base reached
-        yet keeps its place for as long as its goal runs. A robot holding no
-        pair is told so, and any other which of its pairs and its model's
-        limbs and base differ."""
-        now = self._loop.time()
-        held = self._io.held_by(robot.name)
-        mismatch = robot.entry.mismatch(held)
-        if mismatch is None:
-            self._robots.note_paired({robot.name}, now)
-            return None
-        if not held.is_empty():
-            self._robots.note_driven_part_reached(robot.name, now)
-        if not robot.pair_grace_ran_out(now, self._pair_grace_s):
-            return None
-        if held.is_empty():
-            return (
-                f"this robot held no pair for {self._pair_grace_s:.1f}s, "
-                "the pair grace time this scene gives"
-            )
-        return (
-            f"this robot's pairs were not its model's for {self._pair_grace_s:.1f}s, "
-            f"the pair grace time this scene gives: {mismatch}"
-        )
-
     def _forget(self, name: str) -> None:
         """Drops what this robot's joining held, and what it commanded,
         leaving the scene alone: a robot that joins again under its name
-        drives nothing until its own leaders send."""
+        drives nothing until its own writers send."""
         self._handovers.pop(name, None)
         self._promises.pop(name, None)
         self._io.setpoints.forget(name)
@@ -602,15 +512,10 @@ class RobotsIO:
             await asyncio.sleep(_READY_RETRY_BACKOFF_S)
 
     def _ready(self, request: is_ready.Request) -> is_ready.Response:
-        """Whether the asking instance's robot is ready to be driven: it
-        stands in the scene and holds a pair for every limb and the base of its
-        model, so a setpoint reaches each one and its state comes back. A
-        robot's parts go ready together, so one answer covers them all."""
+        """Whether the asking instance's robot is ready to be driven: it stands
+        in the scene, where every limb and the base of its model is an endpoint
+        that takes a writer and gives its state. A robot's parts go ready
+        together, so one answer covers them all."""
         caller = Caller(core_node=request.core_node, instance_id=request.instance_id)
         robot = self._robots.of_caller(caller)
-        ready = (
-            robot is not None
-            and robot.standing()
-            and robot.entry.holds_every_driven_part(self._io.held_by(robot.name))
-        )
-        return is_ready.Response(ready=ready)
+        return is_ready.Response(ready=robot is not None and robot.standing())

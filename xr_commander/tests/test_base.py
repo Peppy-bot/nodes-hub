@@ -25,7 +25,6 @@ from peppygen.consumed_services.robot_stop import stop
 from peppygen.consumed_actions.postures import move_to_home
 from peppygen.consumed_topics.base import drive_states
 from peppygen.emitted_topics.base import drive_setpoints
-from peppygen.write_access import base as base_write_access
 from peppylib import WriteAccess
 from peppylib.encoding import convert_time, convert_time_from_capnp
 
@@ -43,11 +42,9 @@ from tests.helpers import (
     START_NS,
     TICK_S,
     WIRE_TICKS,
-    WIRE_TIMING,
+    Device,
     FakeStops,
-    NoWireBases,
-    OnCue,
-    Peer,
+    NoWireSlot,
     ScriptedHeadset,
     StopsOnCue,
     TickedRig,
@@ -83,23 +80,24 @@ from xr_commander.base import (
     Twist,
     twist_of,
 )
-from xr_commander.bus import FLASH_S, Answered, Failed, Unanswered
+from xr_commander.bus import FLASH_S
 from xr_commander.devices import Thumbstick, parse_hands, primary_pressed
 from xr_commander.drive import Goals
-from xr_commander.fleet import LEASE_NAME, Timing
+from xr_commander.fleet import LEASE_NAME
 from xr_commander.grip_world import (
     BASE,
     ROBOT_NOTE,
-    WRITE_ENDED,
     Engaged,
     NotReady,
     Phase,
     Ready,
     Requesting,
+    Slot,
     robot_of_phase,
+    write_ended,
 )
 from xr_commander.motor_health import MotorHealthReports
-from xr_commander.robots import PairedRobots
+from xr_commander.robots import LinkedRobots
 
 # When the base's odometry started, on the wall clock of its machine (s).
 ODOMETRY_START_S = 500.0
@@ -194,7 +192,7 @@ class Rig(TickedRig):
         headset's newest write access."""
         next_command = self.bases[robot].drive_setpoints.next()
         turn, message = await asyncio.wait_for(next_command, CALL_S)
-        assert turn == self.driver.world.base_write().grant.turn
+        assert turn == self.driver.world.write_of(BASE, Slot.BASE).grant.turn
         return message
 
     def hold(self, *, squeeze=False, forward=0.0, sideways=0.0, turn=0.0, a=False):
@@ -245,17 +243,17 @@ class Rig(TickedRig):
     ):
         """`robot`'s base reports once; wait until the headset keeps the
         report."""
-        peer = self.peer(robot)
-        before = self.reports.newest(peer)
+        base = self.producer(robot)
+        before = self.reports.newest(base)
         await self.send_report(
             follow_state, robot=robot, mode=mode, limits=limits, motion_epoch=motion_epoch
         )
         await eventually(
-            lambda: self.reports.newest(peer) is not before,
+            lambda: self.reports.newest(base) is not before,
             message=f"a report of {robot}",
         )
 
-    def peer(self, robot=ROBOT):
+    def producer(self, robot=ROBOT):
         return next(
             base
             for base in drive_states.bound_producers(self.h.node_runner)
@@ -270,7 +268,7 @@ class Rig(TickedRig):
         """Whether the engaged base of `robot` follows now, as its stream
         reads it."""
         return isinstance(self.phase(), Engaged) and base.follows_now(
-            self.reports.newest(self.peer(robot)),
+            self.reports.newest(self.producer(robot)),
             stops_in_flight=self.noted.in_flight(robot),
             stop_ended_s=self.noted.ended_at(robot),
         )
@@ -351,7 +349,7 @@ class Rig(TickedRig):
             grip=partial(self.driver.grip_status, BASE),
             reports=self.reports,
             stops=self.noted,
-            chosen=lambda: self.robots.bases().pin_of(self.robots.chosen()),
+            chosen=lambda: self.robots.bases().of(self.robots.chosen()),
         )
         state = panel.snapshot(
             self.session,
@@ -500,18 +498,18 @@ def test_limits_that_base_state_does_not_allow_are_refused_by_name(limits, messa
 def test_a_base_reports_by_arrival_on_the_instances_clock_and_its_newest_goes_stale():
     now = {"s": 7.0}
     reports = BaseReports(lambda: now["s"])
-    assert reports.newest("peer") is None
+    assert reports.newest("base") is None
     assert reports.newest(None) is None
-    reports.record("peer", states("robot_stop"))
+    reports.record("base", states("robot_stop"))
     now["s"] += 0.25
-    reports.record("peer", states("robot_stop", HOLONOMIC))
-    newest = reports.newest("peer")
+    reports.record("base", states("robot_stop", HOLONOMIC))
+    newest = reports.newest("base")
     assert newest.follow_state is FollowState.ROBOT_STOP
     assert (newest.arrived_s, newest.limits) == (7.25, limits_of(HOLONOMIC))
     now["s"] += base.REPORT_SILENCE_S
-    assert reports.newest("peer") is newest
+    assert reports.newest("base") is newest
     now["s"] += NS
-    assert reports.newest("peer") is None
+    assert reports.newest("base") is None
 
 
 @pytest.mark.parametrize(
@@ -520,14 +518,14 @@ def test_a_base_reports_by_arrival_on_the_instances_clock_and_its_newest_goes_st
 )
 def test_a_drive_states_that_drive_link_does_not_allow_is_dropped_and_named(dropped):
     reports = BaseReports(lambda: 0.0)
-    reports.record("peer", states())
-    kept = reports.newest("peer")
+    reports.record("base", states())
+    kept = reports.newest("base")
     with pytest.raises(ValueError) as refused:
-        reports.record("peer", dropped)
-    assert reports.newest("peer") is kept
-    assert reports.dropped("peer") == str(refused.value)
-    reports.record("peer", states())
-    assert reports.dropped("peer") is None
+        reports.record("base", dropped)
+    assert reports.newest("base") is kept
+    assert reports.dropped("base") == str(refused.value)
+    reports.record("base", states())
+    assert reports.dropped("base") is None
 
 
 async def test_a_stop_is_noted_in_flight_and_at_its_answer_or_its_refusal():
@@ -584,7 +582,7 @@ def test_a_following_more_than_half_a_second_after_the_answer_follows():
 
 def test_a_follow_state_outside_drive_link_is_named():
     with pytest.raises(ValueError) as refused:
-        BaseReports(lambda: 0.0).record("peer", states("resting"))
+        BaseReports(lambda: 0.0).record("base", states("resting"))
     assert str(refused.value) == "follow_state 'resting' is none of drive_link's"
 
 
@@ -594,9 +592,9 @@ def test_the_limits_the_follower_owns_are_not_judged():
     owned.linear_limits.max_acceleration = [-1.0, float("nan")]
     owned.angular_limits.deadband = -1.0
     reports = BaseReports(lambda: 0.0)
-    reports.record("peer", states(limits=owned))
-    assert reports.newest("peer").limits == limits_of()
-    assert reports.dropped("peer") is None
+    reports.record("base", states(limits=owned))
+    assert reports.newest("base").limits == limits_of()
+    assert reports.dropped("base") is None
 
 
 # When the robot's stop of `test_follows_now_...` ends, on the instance's
@@ -670,15 +668,15 @@ def test_base_ready_needs_a_pin_and_a_report():
     following = BaseReport(FollowState.FOLLOWING, "standing", limits_of(), 0.0, 1, 0.0)
     held = BaseReport(FollowState.ROBOT_STOP, "standing", limits_of(), 0.0, 1, 0.0)
     assert base.base_ready(None, following) == NotReady("no base linked")
-    assert base.base_ready("peer", None) == NotReady("the base does not report")
-    assert base.base_ready("peer", following) == Ready()
+    assert base.base_ready("base", None) == NotReady("the base does not report")
+    assert base.base_ready("base", following) == Ready()
     # A hold the report gives asks for no other readiness: the take stops the
     # robot, and the base streams once it follows.
-    assert base.base_ready("peer", held) == Ready()
+    assert base.base_ready("base", held) == Ready()
 
 
-ALPHA_BASE = Peer("alpha base")
-BRAVO_BASE = Peer("bravo base")
+ALPHA_BASE = Device("alpha base")
+BRAVO_BASE = Device("bravo base")
 
 
 class TickRig:
@@ -695,8 +693,8 @@ class TickRig:
         self.driver = scripted_driver(
             "alpha", "bravo", clock=self.clock, log=self.log, stops=self.noted
         )
-        slot = NoWireBases(("alpha", ALPHA_BASE), ("bravo", BRAVO_BASE))
-        self.robots = PairedRobots(None, arms={}, grippers={}, base=slot)
+        slot = NoWireSlot(("alpha", ALPHA_BASE), ("bravo", BRAVO_BASE))
+        self.robots = LinkedRobots(None, arms={}, grippers={}, base=slot)
         self.session = ScriptedHeadset(self.clock)
         self._tick = base.base_tick(
             topic_module=slot,
@@ -1102,10 +1100,10 @@ async def test_an_operator_who_frees_the_base_ends_the_drive_until_a_new_squeeze
         await r.next_setpoint()
         await r.bases[ROBOT].device.free()
         await eventually(
-            lambda: r.driver.note(BASE) == f"let go of the base: {WRITE_ENDED}",
+            lambda: r.driver.note(BASE) == f"let go: {write_ended(Slot.BASE)}",
             message="the end's note",
         )
-        assert r.driver.world.base_write() is None
+        assert r.driver.world.write_of(BASE, Slot.BASE) is None
         # No burst goes out with no write access, and the held grip drives
         # nothing.
         await r.tick(HELD_TICKS)
@@ -1127,76 +1125,11 @@ async def test_a_base_whose_node_stops_ends_the_drive():
         await r.next_setpoint()
         r.bases[ROBOT].device.stop()
         await eventually(
-            lambda: r.driver.note(BASE) == f"let go of the base: {WRITE_ENDED}",
+            lambda: r.driver.note(BASE) == f"let go: {write_ended(Slot.BASE)}",
             message="the end's note",
         )
         await r.tick(HELD_TICKS)
         await daemon_answers_release(r.daemon, ROBOT)
-
-
-class AccessModule:
-    """The generated module of the base's write access as a test answers it:
-    each acquire waits until the test answers it."""
-
-    def __init__(self) -> None:
-        self.asked = OnCue()
-
-    async def acquire(self, _node_runner, base):
-        return await self.asked.wait_for_answer(base)
-
-
-class ModuleGrant:
-    """A grant of `AccessModule`, whose return the test answers."""
-
-    def __init__(self, device) -> None:
-        self.device = device
-        self.returned = asyncio.Event()
-
-    async def release(self) -> None:
-        await self.returned.wait()
-
-
-# A bound that a call with no answer runs out of.
-SHORT = Timing(call_timeout_s=0.05)
-
-
-async def test_a_return_with_no_answer_holds_up_no_new_acquire():
-    module = AccessModule()
-    access = base.BaseAccess(None, module, SHORT)
-    assert await access.give_back(ModuleGrant("base")) == Unanswered()
-    again = asyncio.create_task(access.acquire("base"))
-    await settle()
-    module.asked.answer(0, "the new grant")
-    assert await again == Answered("the new grant")
-
-
-async def test_a_new_grant_outlives_the_late_return_of_the_last_one():
-    async with rig() as r:
-        (linked,) = base_write_access.bound_producers(r.h.node_runner)
-        access = base.BaseAccess(r.h.node_runner, base_write_access, WIRE_TIMING)
-        first = (await access.acquire(linked)).response
-        second = (await access.acquire(linked)).response
-        assert await access.give_back(first) == Answered(None)
-        assert r.bases[ROBOT].device.turn() == second.turn
-        assert second.is_active() and not first.is_active()
-
-
-async def test_an_acquire_with_no_answer_is_cancelled():
-    """A cancelled acquire gives back whatever the daemon granted it."""
-    module = AccessModule()
-    access = base.BaseAccess(None, module, SHORT)
-    assert await access.acquire("base") == Unanswered()
-    ((_named, asked),) = module.asked.calls
-    assert asked.cancelled()
-
-
-async def test_a_refused_acquire_gives_the_reason():
-    module = AccessModule()
-    access = base.BaseAccess(None, module, Timing())
-    asked = asyncio.create_task(access.acquire("base"))
-    await settle()
-    module.asked.throw(0, peppylib.WriteAccessRefused("the base charges"))
-    assert await asked == Failed("the base charges")
 
 
 @pytest.mark.parametrize(
@@ -1364,7 +1297,7 @@ async def test_a_drive_states_outside_the_contract_is_dropped_logged_once_and_sh
         outside, why = OUTSIDE_THE_CONTRACT[0]
         r.hold(squeeze=True, forward=FULL)
         await r.send_report(limits=outside)
-        await eventually(lambda: r.reports.dropped(r.peer()) == why)
+        await eventually(lambda: r.reports.dropped(r.producer()) == why)
         await r.tick(HELD_TICKS)
         # Dropped, the base has not reported: the squeeze takes nothing, and
         # the row says why for three seconds, then names the dropped value.
@@ -1374,13 +1307,13 @@ async def test_a_drive_states_outside_the_contract_is_dropped_logged_once_and_sh
         assert r.row() == f"drive_states unreadable ({why}): check its base node"
         await r.send_report("resting")
         await eventually(
-            lambda: r.reports.dropped(r.peer())
+            lambda: r.reports.dropped(r.producer())
             == "follow_state 'resting' is none of drive_link's"
         )
         assert capsys.readouterr().out.count("base drive_states unusable") == 1
         # The base's next drive_states is kept, and the held grip takes it.
         await r.report()
-        assert r.reports.dropped(r.peer()) is None
+        assert r.reports.dropped(r.producer()) is None
         await r.tick()
         await r.answer_take()
         await r.answer_stop()
@@ -1450,7 +1383,7 @@ async def test_motion_timestamp_round_trips_without_advancing_base_time(
         r.hold(squeeze=True, turn=HALF)
         report = states()
         report.timestamp = convert_time_from_capnp(seconds, nanoseconds)
-        r.reports.record(r.peer(), report)
+        r.reports.record(r.producer(), report)
         sent = convert_time((await r.next_setpoint()).timestamp)
         assert (sent.sec, sent.nsec) == (seconds, sent_ns)
 

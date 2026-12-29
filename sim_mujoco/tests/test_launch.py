@@ -37,7 +37,7 @@ _PARAMS = types.SimpleNamespace(
     viewer_port=PREFERRED_PORT,
     cameras_enabled=False,
     state_rate_hz=100,
-    robot_pair_grace_ms=2000,
+    robot_sender_grace_ms=2000,
 )
 
 

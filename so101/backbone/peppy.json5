@@ -1,6 +1,6 @@
 // so101_backbone: the upstream command is joints (joint_link) or an
 // end-effector pose (pose_link), never both: `upstream_mode` picks one per
-// instance and only that slot kind is subscribed. Poses are solved with
+// instance, and the slot of the other kind refuses every writer. Poses are solved with
 // placo's kinematics against the URDF of SO-101's model in
 // robot_description, the model its postures and limits are read from.
 {
@@ -9,13 +9,23 @@
     name: "so101_backbone",
     tag: "v1",
     description: [
-      "The motion authority of an SO-101 robot, one arm with a gripper: it plans and streams every move of the arm and its gripper. It opens no device: it drives so101_follower, or a simulation, over the downstream pairings.",
-      "\"Leader\" and \"follower\" here name pairing roles, not the lerobot arms. The node plays the follower role toward the commander (so101_leader, xr_commander, a policy runner): raw setpoints stream in on the leader_* slots and the measured state relays back up them. It plays the leader role toward the arm and the gripper. It runs the joint, Cartesian and gripper moves itself, and answers where the robot can work (workspace) from its design alone. Everything the follower executes leaves through the arm and gripper slots, so a recorder that observes those slots captures teleoperation and moves identically.",
-      "The backbone follows the fleet of the stack: while the stack is halted (`peppy stack halt`), and while it has no fleet listing, it ends every move, holds the arm where it stands and the gripper where it is commanded, drops every setpoint its leader streams and refuses every move, as robot_stop states; at `peppy stack clear-halt` it follows its leader and takes goals again at once.",
+      "The motion authority of an SO-101 robot, one arm with a gripper: it plans and streams every move of the arm and its gripper. It opens no device: it drives so101_follower, or the endpoints of a simulation, over joint_link and gripper_link.",
+      "A controller (so101_leader, xr_commander, a policy runner) links to its leader_* slots, each with one writer of its own: raw setpoints stream in, and the measured state streams back to every consumer. upstream_mode names whether the arm takes joint setpoints (joint_link) or poses (pose_link), and a writer of the other kind is refused as it links. The backbone starts and runs with no controller. It is the writer of the arm and of the gripper. When a controller's turn ends, the backbone discards the targets it keeps from it, and the limb holds. It runs the joint, Cartesian and gripper moves itself, and answers where the robot can work (workspace) from its design alone. Everything the arm and the gripper execute comes from this node, so a recorder linked to them captures teleoperation and moves identically.",
+      "The backbone follows the fleet of the stack: while the stack is halted (`peppy stack halt`), and while it has no fleet listing, it ends every move, holds the arm where it stands and the gripper where it is commanded, drops every setpoint its controller streams and refuses every move, as robot_stop states; at `peppy stack clear-halt` it follows its controller and takes goals again at once.",
       "Every pose this node reports or takes is the fixed gripper_frame_link TCP of the URDF: the limb_state poses, the limb_motion goal and result poses, the postures result poses and the grasp point of the workspace answers. On this gripper, with one moving jaw, the midpoint of the pads shifts with the opening, so no static frame is exactly the grasp point of the contracts.",
     ],
     implements: [
-      // Whole-robot state snapshots for consumers that hold no pairing:
+      // The command loop with the controllers, one slot per limb, each with
+      // one writer of its own. A writer of joint_link is refused under
+      // upstream_mode "pose".
+      { name: "joint_link", tag: "v1", link_id: "leader_arm" },
+      // The Cartesian alternative: an end-effector pose in a frame of the
+      // robot's tree streams in, placed into the robot frame, and the
+      // measured pose streams back in the robot frame. A writer of pose_link
+      // is refused under upstream_mode "joints".
+      { name: "pose_link", tag: "v1", link_id: "leader_pose" },
+      { name: "gripper_link", tag: "v1", link_id: "leader_gripper" },
+      // Whole-robot state snapshots for consumers that link to no limb:
       // joint positions, the end-effector pose, and the gripper opening.
       { name: "limb_state", tag: "v1", link_id: "limb_state" },
       // The transforms of the arm's and the gripper's joints, at the
@@ -41,27 +51,12 @@
       { name: "workspace", tag: "v1", link_id: "workspace" },
     ],
     depends_on: {
-      pairings: [
-        // Upstream: the exclusive command loop with the one leading node.
-        // Optional: action-only sessions boot with these unbound.
-        // Subscribed only under upstream_mode "joints".
-        { name: "joint_link", tag: "v1", role: "follower", link_id: "leader_arm", cardinality: "zero_or_one" },
-        // The Cartesian alternative: an end-effector pose in a frame of the
-        // robot's tree streams in, placed into the robot frame, and the
-        // measured pose relays back in the robot frame. Subscribed only
-        // under upstream_mode "pose".
-        { name: "pose_link", tag: "v1", role: "follower", link_id: "leader_pose", cardinality: "zero_or_one" },
-        { name: "gripper_link", tag: "v1", role: "follower", link_id: "leader_gripper", cardinality: "zero_or_one" },
-        // Downstream: the exclusive command loops with the follower. The
-        // slots scope both directions, so no id demux and no other producer
-        // can pose as the arm. Each slot takes its limb's own name, the one
-        // the robot answers to in limb_motion and limb_state: a simulation
-        // engine learns which limb a pair drives from the name of the link on
-        // this side.
-        { name: "joint_link", tag: "v1", role: "leader", link_id: "arm", cardinality: "zero_or_one" },
-        { name: "gripper_link", tag: "v1", role: "leader", link_id: "gripper", cardinality: "zero_or_one" },
-      ],
       contracts: [
+        // The command loops with the arm and the gripper, whose writer the
+        // backbone is. Each slot takes its limb's own name, the one the robot
+        // answers to in limb_motion and limb_state.
+        { name: "joint_link", tag: "v1", link_id: "arm", cardinality: "zero_or_one" },
+        { name: "gripper_link", tag: "v1", link_id: "gripper", cardinality: "zero_or_one" },
         // The robot's model and its description. The backbone asks for them
         // once its setup has returned, while it serves, until the initializer
         // answers, and ends when the model is not so101 or the description's
@@ -85,7 +80,7 @@
       // The backbone's move actions. The backbone runs each move itself
       // (trajectory + velocity caps + streamed setpoints); progress is
       // observed on the state streams. Discrete goals that return a result,
-      // distinct from the streamed setpoints on the upstream pairing slots.
+      // distinct from the streamed setpoints on the leader_* slots.
       exposes: [
         // The postures contract's actions; formats come from the contract.
         { link_id: "postures", name: "move_to_ready" },
@@ -158,15 +153,15 @@
     },
     topics: {
       emits: [
-        // The leader role's topic on each downstream slot.
+        // The setpoints this node streams to the arm and the gripper, as
+        // their writer.
         { link_id: "arm", name: "joint_setpoints", refine: { message_format: { positions: { $length: 5 } } } },
         { link_id: "gripper", name: "gripper_setpoints" },
-        // The follower role's state back-channel on each upstream slot: the
-        // measured state relayed from the matching downstream pair.
+        // The measured state of each limb, relayed on its leader_* slot.
         { link_id: "leader_arm", name: "joint_states", refine: { message_format: { positions: { $length: 5 } } } },
         { link_id: "leader_gripper", name: "gripper_states" },
-        // The measured end-effector pose (FK of the measured joints).
-        // Published only under upstream_mode "pose".
+        // The measured end-effector pose (FK of the measured joints), under
+        // either upstream_mode.
         { link_id: "leader_pose", name: "pose_states" },
         // The contract-backed whole-robot readout; format comes from the
         // contract.
@@ -221,8 +216,8 @@
     parameters: {
       // Which upstream command kind this instance follows: "joints"
       // (joint_link: so101_leader, a policy runner) or "pose" (pose_link:
-      // xr_commander, a keyboard teleop). Only the named kind is subscribed;
-      // a leader linked to the other kind streams into a slot nothing reads.
+      // xr_commander, a keyboard teleop). A writer of the other kind is
+      // refused as it links, and the reason names the mode.
       upstream_mode: "string",
       // Coordination loop rate (Hz, 1..=1000): the rate setpoints stream
       // downstream. 60 is the validated rate; in pose mode the streaming IK

@@ -30,26 +30,15 @@ reading.
 
 from __future__ import annotations
 
-import asyncio
 import math
 from collections import Counter
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from types import ModuleType
 
 from peppygen.clock import PeppyClock
-from peppylib import WriteAccessHeld, WriteAccessRefused
 
-from xr_commander.bus import (
-    MACHINE_CLOCK,
-    Answered,
-    CancellationToken,
-    Failed,
-    Outcome,
-    Unanswered,
-    log,
-)
+from xr_commander.bus import MACHINE_CLOCK, CancellationToken
 from xr_commander.config import Settings
 from xr_commander.devices import (
     RESTING,
@@ -61,7 +50,6 @@ from xr_commander.devices import (
     hand_squeezing,
 )
 from xr_commander.drive import Driver, Stops
-from xr_commander.fleet import Timing
 from xr_commander.grip_world import (
     BASE,
     Engaged,
@@ -78,8 +66,8 @@ from xr_commander.grip_world import (
     reading_of,
     slot_pins,
 )
-from xr_commander.publish import GripStream, run_stream
-from xr_commander.robots import PairedRobots
+from xr_commander.publish import GripStream, run_stream, writable
+from xr_commander.robots import LinkedRobots
 
 # The thumbstick that gives the velocity along x and y, and the one whose
 # left and right give the turn.
@@ -258,45 +246,6 @@ class BaseReports:
         return self._dropped.get(base) if base is not None else None
 
 
-class BaseAccess:
-    """The write access of the bases of the slot `access` is the generated
-    module of. One node at a time has the access of a base."""
-
-    def __init__(self, node_runner, access: ModuleType, timing: Timing) -> None:
-        self._node_runner = node_runner
-        self._access = access
-        self._timeout_s = timing.call_timeout_s
-
-    async def acquire(self, base) -> Outcome:
-        """The grant of `base`, or why it is refused: at once while another
-        node has it."""
-        try:
-            async with asyncio.timeout(self._timeout_s):
-                return Answered(await self._access.acquire(self._node_runner, base))
-        except WriteAccessHeld as held:
-            return Failed(f"{held.holder.instance.instance_id} drives the base")
-        except WriteAccessRefused as refused:
-            return Failed(str(refused))
-        except Exception as e:
-            log(f"the write access of {base} unanswered: {e!r}")
-            return Unanswered()
-
-    async def give_back(self, grant) -> Outcome:
-        """The access of `grant` goes back: answered once the base takes no
-        setpoint of it any more. With no answer in time the return goes on."""
-        try:
-            async with asyncio.timeout(self._timeout_s):
-                await grant.release()
-        except TimeoutError:
-            log(f"the return of the write access of {grant.device} unanswered")
-            return Unanswered()
-        return Answered(None)
-
-    async def ended(self, grant) -> None:
-        """Wait until the access of `grant` ended."""
-        await grant.ended()
-
-
 class NotedStops:
     """The robot stops of the headset, each noted on the monotonic reading of
     `BaseReports`: how many stops of a robot are in flight, and when the
@@ -397,11 +346,6 @@ def follows_now(
     return report.follows_after(stop_ended_s)
 
 
-async def _send_under_grant(publisher, grant, payload: bytes) -> None:
-    """Send `payload` to the base of `grant`."""
-    await publisher.publish(grant, payload)
-
-
 async def stream_base(
     node_runner,
     *,
@@ -410,7 +354,7 @@ async def stream_base(
     stops: NotedStops,
     reports: BaseReports,
     session: FrameSource,
-    robots: PairedRobots,
+    robots: LinkedRobots,
     settings: Settings,
     token: CancellationToken,
     clock: PeppyClock = MACHINE_CLOCK,
@@ -434,7 +378,6 @@ async def stream_base(
             clock=clock,
         ),
         clock,
-        send=_send_under_grant,
     )
 
 
@@ -483,7 +426,7 @@ def base_tick(
     stops: NotedStops,
     reports: BaseReports,
     session: FrameSource,
-    robots: PairedRobots,
+    robots: LinkedRobots,
     settings: Settings,
     clock: PeppyClock,
 ) -> Callable[[], tuple[object, bytes] | None]:
@@ -498,35 +441,37 @@ def base_tick(
         frame = fresh_frame(session, settings.stale_timeout_s, clock)
         _names, chosen = robots.standing()
         bases = robots.bases()
-        reported = {base: reports.newest(base) for base in bases.peers}
+        reported = {base: reports.newest(base) for base in bases.devices}
         stops_in_flight = stops.in_flight(chosen) if chosen is not None else 0
         stop_ended_s = stops.ended_at(chosen) if chosen is not None else None
         now_s = clock.monotonic()
-        peers, pins = slot_pins({Slot.BASE: bases}, chosen)
+        linked, pins = slot_pins({Slot.BASE: bases}, chosen)
         pin = pin_on(pins, Slot.BASE)
         readings = {hand: reading_of(hand_squeezing(frame, hand)) for hand in Hand}
         phase_pin = pin_on(driven_pins(driver.world.grips.base.phase), Slot.BASE)
         inputs = TickInputs(
             readings,
             chosen,
-            peers,
+            linked,
             pins,
             base_ready(pin, reported.get(pin)),
             base_ready(phase_pin, reported.get(phase_pin)),
         )
         world = driver.step(Tick(BASE, inputs))
-        phase, write = world.grips.base.phase, world.base_write()
+        phase, write = world.grips.base.phase, world.write_of(BASE, Slot.BASE)
         target = _target(phase, frame, reported, stops_in_flight, stop_ended_s)
-        writable = bases.peers if write is not None else frozenset()
         streamed = stream.step(
-            phase, target=target, held=STILL, peers=writable, now_s=now_s
+            phase,
+            target=target,
+            held=STILL,
+            writable=writable(bases, write),
+            now_s=now_s,
         )
         driver.step(Streamed(BASE, streamed.burst_running))
         if streamed.send is None:
             epochs = None
             return None
         base, twist = streamed.send
-        assert write is not None, "a setpoint goes out under a write access"
         if epochs is None or epochs.base != base:
             epochs = _DriveEpochs(base)
         epoch, timestamp = epochs.setpoint(twist, reported.get(base), reports.mark())

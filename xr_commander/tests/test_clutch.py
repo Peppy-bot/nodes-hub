@@ -168,7 +168,7 @@ def test_the_arm_tracking_normally_does_not_read_as_a_jump():
 
 
 def test_a_teleporting_end_effector_drops_the_engagement():
-    # A re-anchor or re-pair moves the arm without it traveling: the
+    # An arm that reports from another place did not travel there: the
     # engagement drops.
     clutch = engaged_clutch()
     teleported = at(HOME, [_MEASURED_JUMP_M * 10.0, 0.0, 0.0])

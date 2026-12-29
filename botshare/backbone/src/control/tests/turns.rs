@@ -87,7 +87,6 @@ impl Loop {
             timestamp_ns: self.now_ns,
             received_ns: Some(self.now_ns),
             steps_back: 0,
-            follower: "wheels".to_owned(),
         };
         self.base.handle(Event::Wheels(wheels)).await;
         self.base.advance(self.now_ns, 0, false).await;

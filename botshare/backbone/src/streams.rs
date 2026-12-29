@@ -1,14 +1,14 @@
 //! The streams the base receives: the wheels' measured angles on the `base`
-//! pair, with the instance that sent them, and the writer's velocity
-//! setpoints on `drive_link`, each with the turn it came in, handed to the
-//! control loop in arrival order. A measurement with a value that is not finite is dropped. A
-//! nonzero setpoint needs a current timestamp. The robot's tree places the
-//! setpoint at its timestamp, or at the latest time for an unstamped zero.
-//! The follower drops a setpoint when a value is not finite, the tree cannot
-//! place it, or its placed linear_velocity's z or angular_velocity's x or y lies
-//! farther than 1e-9 from 0. A setpoint's y reaches the limiter, whose range
-//! along y on a differential base is 0 alone. Each stream logs at most one
-//! dropped message per [`LOG_WINDOW`] ([`warn_dropped`]).
+//! link, and the writer's velocity setpoints on `drive_link`, each with the
+//! turn it came in, handed to the control loop in arrival order. A measurement
+//! with a value that is not finite is dropped. A nonzero setpoint needs a
+//! current timestamp. The robot's tree places the setpoint at its timestamp, or
+//! at the latest time for an unstamped zero. The follower drops a setpoint when
+//! a value is not finite, the tree cannot place it, or its placed
+//! linear_velocity's z or angular_velocity's x or y lies farther than 1e-9 from
+//! 0. A setpoint's y reaches the limiter, whose range along y on a differential
+//! base is 0 alone. Each stream logs at most one dropped message per
+//! [`LOG_WINDOW`] ([`warn_dropped`]).
 
 use std::fmt::Display;
 use std::ops::ControlFlow;
@@ -22,9 +22,9 @@ use control_core::receiving::receive;
 use control_core::robot_tree::Placer;
 use control_core::throttle::{LOG_WINDOW, Throttle};
 use control_core::twist::PlanarTwist;
+use peppygen::consumed_topics::base::joint_states;
 use peppygen::consumed_topics::drive_link::drive_setpoints;
-use peppygen::paired_topics::base::joint_states;
-use peppygen::{NodeRunner, Turn};
+use peppygen::{NodeRunner, ProducerRef, Turn};
 use tokio::sync::mpsc;
 use tracing::{error, warn};
 
@@ -48,7 +48,7 @@ pub async fn run_wheel_listener(
         "wheel joint_states",
         runner.cancellation_token().cancelled(),
         async move || subscription.next().await,
-        async move |(peer, message): (peppygen::PeerInfo, joint_states::Message)| {
+        async move |(_, message): (ProducerRef, joint_states::Message)| {
             let finite = message.positions.iter().all(|angle| angle.is_finite());
             let Some(timestamp_ns) = clock::ns_from_wire(message.timestamp).filter(|_| finite)
             else {
@@ -69,7 +69,6 @@ pub async fn run_wheel_listener(
                 timestamp_ns,
                 received_ns,
                 steps_back,
-                follower: peer.producer.instance_id,
             };
             match events.send(Event::Wheels(state)).await {
                 Ok(()) => ControlFlow::Continue(()),

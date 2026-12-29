@@ -1,5 +1,5 @@
 //! The robot this node is built for: [`ARMS`] arms of [`ARM_DOF`] joints, each with a
-//! gripper, named as the pairing slots this node serves them on ([`LIMBS`]). A model's
+//! gripper, named as the slots this node commands them on ([`LIMBS`]). A model's
 //! description drives this node only when its arms are these ([`NodeArms::model`]).
 
 use control_core::requested_arms::{place_of_arm, place_of_gripper};
@@ -12,8 +12,8 @@ pub const ARMS: usize = 2;
 /// Every arm's joints, in place order.
 pub const DUAL_DOF: usize = ARMS * ARM_DOF;
 
-/// This node's arms, in place order, each by the link ids of the pairing slots this node
-/// serves the arm and its gripper on: the names the wire carries.
+/// This node's arms, in place order, each by the link ids of the slots this node
+/// commands the arm and its gripper on: the names the wire carries.
 pub const LIMBS: NodeArms<ARM_DOF, ARMS> =
     NodeArms::new([("left_arm", "left_gripper"), ("right_arm", "right_gripper")]);
 

@@ -114,10 +114,9 @@ async fn follow_state(rig: &mut Rig) -> String {
     rig.drive_state_at(rig.now_ns).await.follow_state
 }
 
-// A follower still runs the last setpoint of a backbone that ended: its
-// wheels turn as this one starts, with no goal and no setpoint of the writer.
-// At their first measurement the base holds them where they stand, a setpoint
-// of rate 0 at the measured angles.
+// The wheels turn as the base starts, with no goal and no setpoint of the
+// writer. At their first measurement the base holds them where they stand, a
+// setpoint of rate 0 at the measured angles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_base_holds_its_wheels_where_they_stand_at_their_first_measurement() {
     let mut rig = Rig::boot([0.7, -0.3]).await;
@@ -128,6 +127,27 @@ async fn a_base_holds_its_wheels_where_they_stand_at_their_first_measurement() {
         ([0.7, -0.3], [0.0, 0.0]),
         "the first wheel setpoint holds the wheels"
     );
+    rig.shutdown().await;
+}
+
+// The base has the write access of its wheels with the link to them. Wheels
+// that an operator freed run no setpoint of it, and it reports what they
+// measure all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_base_writes_to_its_linked_wheels_and_reports_on_once_they_are_freed() {
+    let mut rig = Rig::start([0.0, 0.0]).await;
+    let (turn, _) = rig.next_wheel_command().await;
+    assert_eq!(rig.base.device.turn(), Some(turn));
+    let writer = rig.base.device.writer().expect("the base is the writer");
+    assert_eq!(writer.instance.instance_id, rig.harness.instance_id());
+    assert_eq!(writer.link_id, "base");
+
+    rig.write_until_it_drives([0.2, 0.0, 0.0], 0.0).await;
+    rig.base.device.free().await;
+    rig.wheels = [0.1, 0.1];
+    let state = rig.step().await;
+    assert!(state.pose.position[0] > 0.0, "{:?}", state.pose.position);
+    assert_eq!(rig.base.device.writer(), None);
     rig.shutdown().await;
 }
 
@@ -2160,7 +2180,7 @@ async fn describe_base_answers_the_limits_and_rest_bounds_of_its_parameters_and_
     rig.shutdown().await;
 }
 
-// A writer reads the base's limits from its pair: drive_states carries
+// A writer reads the base's limits from its link: drive_states carries
 // linear_limits and angular_limits as describe_base answers them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drive_states_carry_the_limits_describe_base_answers() {

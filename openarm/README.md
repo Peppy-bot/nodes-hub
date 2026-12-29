@@ -16,7 +16,7 @@
 | [`isaac_webviewer`](../isaac_webviewer) | serves the Isaac Sim WebRTC browser viewer |
 | [`scene_commander`](../scene_commander) | browser scene/object/physics control for any simulation implementing the `scene_manipulation` and `object_state` contracts (the Isaac Sim simulation and the Waldo simulation): it edits the scene through `scene_manipulation` and reads the spawned objects through `object_state` |
 
-A simulation plays the follower role of every limb pairing, so the backbone leads the simulation exactly as it leads the real drivers and the backbone and the UI never know which simulation is underneath. Every robot joins its simulation through its own `robot_initializer`, which attaches it over the `simulation_robot` contract naming the copy it runs as and the model to stand. A simulation holds every robot's pairs on one slot per kind of pair (`arms`, `grippers`, `rgb_cameras`, `rgbd_cameras`): a pair's robot is the copy it belongs to, and a limb pair's limb is the link it comes from on the backbone, which is why the backbone's downstream links carry its limbs' names (`left_arm`, `right_arm`, `left_gripper`, `right_gripper`). The same contract answers whether the robot stands with a pair for every limb of its model, which is the readiness the initializer reports, and a robot whose pairs are not its model's limbs and cameras does not stay. An initializer that died and came back attaches the robot it already stands: the engine hands that robot's stay to the new goal, so a copy registering again changes nothing in the scene. `sim_mujoco`, `sim_isaac` and `waldo` each stand any number of robots in one scene, of any model they carry, an OpenArm of either generation beside an SO-101.
+A simulation implements the same `joint_link` and `gripper_link` contracts as the arm and gripper drivers, so the backbone writes to the simulation exactly as it writes to the real drivers and the backbone and the UI never know which simulation is underneath. Every robot joins its simulation through its own `robot_initializer`, which attaches it over the `simulation_robot` contract naming the copy it runs as and the model to stand. A simulation offers each part of each robot as an endpoint, on one slot per kind of part (`arms`, `grippers`, `rgb_cameras`, `rgbd_cameras`), named after the robot and the part: `arms/alpha.left_arm` is the left arm of robot `alpha`. A launcher links the backbone to the part alone (`left_arm: "simulation_inst/arms/left_arm"`), and Peppy puts the copy's name before it. The `simulation_robot` contract also answers whether the robot stands, which is the readiness the initializer reports: a robot is ready as soon as it stands, with a backbone linked to it or without one. An initializer that died and came back attaches the robot it already stands: the engine hands that robot's stay to the new goal, so a copy registering again changes nothing in the scene. `sim_mujoco`, `sim_isaac` and `waldo` each stand any number of robots in one scene, of any model they carry, an OpenArm of either generation beside an SO-101.
 
 The third simulation, `waldo`, is published by the `private-nodes-hub` repository, and the launchers that run it by the `private-launchers-hub` repository. The launchers of [launchers-hub](https://github.com/Peppy-bot/launchers-hub), which this guide follows, run MuJoCo and Isaac Sim.
 
@@ -26,6 +26,12 @@ robots, `physical` the physical ones. Every simulation
 stands as many simulated robots as join it, and physical robots join beside
 the simulated ones on wall time.
 
+### Who drives a limb
+
+Each arm and each gripper has one writer at a time, by the write access that Peppy gives for it, and any number of readers. The backbone is the writer of the arm and gripper drivers, or of the simulation's endpoints, and a controller is the writer of the backbone's `leader_*` slots, one per limb: the browser panel and the KER lead with joints, a headset with poses. The backbone's `upstream_mode` names which of the two its arms take, and it refuses a writer of the other kind as it links, with a reason that names the slot to use.
+
+Nothing waits for a writer. The drivers publish their measured states with no backbone, and the backbone starts, reports and runs its own moves with no controller, so a recorder or a panel can read a robot that nothing drives. When a writer's turn ends, the limb holds the last target it was commanded until the first setpoint of the next writer.
+
 ## 1. Prerequisites
 
 - Ubuntu 22.04 or 24.04
@@ -33,12 +39,11 @@ the simulated ones on wall time.
 - Docker, running
 - For Isaac only: an NVIDIA GPU with the [Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) configured
 
-Clone this repo together with [contracts-hub](https://github.com/Peppy-bot/contracts-hub) (the contracts), [pairings-hub](https://github.com/Peppy-bot/pairings-hub) (the pairings), and [launchers-hub](https://github.com/Peppy-bot/launchers-hub) (the stack launchers) so the paths below line up:
+Clone this repo together with [contracts-hub](https://github.com/Peppy-bot/contracts-hub) (the contracts) and [launchers-hub](https://github.com/Peppy-bot/launchers-hub) (the stack launchers) so the paths below line up:
 
 ```text
 ws/
 ├── contracts-hub/
-├── pairings-hub/
 ├── launchers-hub/
 └── nodes-hub/
 ```
@@ -51,7 +56,6 @@ The daemon builds, runs, and connects every node. Registering the repos is what 
 peppy service serve &
 
 peppy repo add /path/to/ws/contracts-hub
-peppy repo add /path/to/ws/pairings-hub
 peppy repo add /path/to/ws/nodes-hub
 peppy repo add /path/to/ws/launchers-hub
 peppy repo refresh
@@ -195,7 +199,7 @@ instances: [{
     PEPPY_ISAAC_SIGNAL_PORT: "49100",
     PEPPY_ISAAC_STREAM_PORT: "47998",
   },
-  arguments: { cameras_enabled: false, state_rate_hz: 60, robot_pair_grace_ms: 10000 },
+  arguments: { cameras_enabled: false, state_rate_hz: 60, robot_sender_grace_ms: 10000 },
 }],
 ```
 

@@ -7,7 +7,7 @@
 //! goals both feed the coordinator, the grippers ride the same governed
 //! configuration as the arm joints (a gripper cannot open its
 //! fingers into the other arm), and the governed opening streams to each
-//! gripper over its gripper_link pairing slot. The governor is URDF-based, so
+//! gripper over its gripper_link slot. The governor is URDF-based, so
 //! it runs identically for the sim and the real arms. Every pose a command
 //! names, in a frame at a time, is placed in the robot frame by the robot's
 //! tree, which the backbone follows on its other_transforms link.

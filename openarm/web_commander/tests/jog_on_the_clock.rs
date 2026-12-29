@@ -12,13 +12,13 @@
 mod helpers;
 
 use std::ops::RangeInclusive;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use peppygen::Parameters;
 use peppygen::fixtures::harness::{Config, Mocks};
-use peppygen::paired_topics::observed_left_arm::joint_states;
-use peppygen::paired_topics::observed_left_gripper::gripper_states;
 use peppylib::testing::HarnessClock;
+
+use helpers::{SNAPSHOT_BUDGET, enable_left_arm, measure_left_arm};
 
 const PANEL_PORT: u16 = 18635;
 
@@ -56,16 +56,15 @@ const JOINT_TOLERANCE: f64 = 1e-9;
 /// The gripper opening the panel sends after the arm target.
 const BARRIER_OPENING: f64 = 0.3;
 
-/// The jogged joint the follower measures once the domain went back, away from
+/// The jogged joint the arm measures once the domain went back, away from
 /// every target of the jog.
 const RESTARTED_JOINT: f64 = -0.2;
 
 /// The snapshots read while the domain sends no tick.
 const STANDING_SNAPSHOTS: usize = 3;
 
-/// How long a test waits for a setpoint, and for a snapshot to show a target.
+/// How long a test waits for a setpoint.
 const SETPOINT_BUDGET: Duration = Duration::from_secs(10);
-const SNAPSHOT_BUDGET: Duration = Duration::from_secs(10);
 
 /// The simulated time the domain has passed at its `tick`-th tick after the
 /// first.
@@ -124,14 +123,16 @@ async fn target_reaches(ws: &mut helpers::WsClient, joint: f64) -> f64 {
 /// jog step side by side, so a setpoint holds the target of any step between
 /// the tick before and this one.
 async fn next_setpoint_is_of_tick(mocks: &mut Mocks, tick_ns: u64, jogged: RangeInclusive<f64>) {
-    let setpoint = tokio::time::timeout(
-        SETPOINT_BUDGET,
-        mocks.pairings.left_arm.joint_setpoints.next(),
-    )
-    .await
-    .expect("each step of the stream sends a setpoint")
-    .expect("the setpoint subscription reads")
-    .expect("the setpoint subscription is open");
+    let left_arm = mocks
+        .deps
+        .left_arm
+        .as_mut()
+        .expect("the left arm is linked");
+    let (_, setpoint) = tokio::time::timeout(SETPOINT_BUDGET, left_arm.joint_setpoints.next())
+        .await
+        .expect("each step of the stream sends a setpoint")
+        .expect("the setpoint subscription reads")
+        .expect("the setpoint subscription is open");
     assert_eq!(
         setpoint.timestamp,
         UNIX_EPOCH + Duration::from_nanos(tick_ns),
@@ -145,49 +146,6 @@ async fn next_setpoint_is_of_tick(mocks: &mut Mocks, tick_ns: u64, jogged: Range
         "a setpoint holds the jogged target, within {jogged:?}: {:?}",
         setpoint.positions
     );
-}
-
-/// Publishes a measured state of the left arm, at `joints`, and of its gripper.
-async fn measure_left_arm(mocks: &Mocks, joints: [f64; 7]) -> peppygen::Result<()> {
-    mocks
-        .observed
-        .observed_left_arm
-        .joint_states
-        .publish(&joint_states::Message {
-            timestamp: SystemTime::now(),
-            positions: joints.to_vec(),
-            velocities: Vec::new(),
-            efforts: Vec::new(),
-        })
-        .await?;
-    mocks
-        .observed
-        .observed_left_gripper
-        .gripper_states
-        .publish(&gripper_states::Message {
-            timestamp: SystemTime::now(),
-            opening: 0.5,
-            effort: 0.0,
-            max_effort: 0.0,
-        })
-        .await
-}
-
-/// Waits until the panel shows the left arm and its gripper measured, enables the
-/// arm, and waits until the panel shows it enabled.
-async fn enable_left_arm(ws: &mut helpers::WsClient) {
-    ws.snapshot_until(SNAPSHOT_BUDGET, "left arm measured", |s| {
-        let left = helpers::arm(s, "left_arm");
-        !left["arm"]["feedback"].is_null() && !left["gripper"]["feedback"].is_null()
-    })
-    .await;
-    ws.send_text(r#"{"cmd":"set_enabled","arm":"left_arm","on":true}"#)
-        .await
-        .expect("send set_enabled");
-    ws.snapshot_until(SNAPSHOT_BUDGET, "left arm enabled", |s| {
-        helpers::arm(s, "left_arm")["enabled"] == true
-    })
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

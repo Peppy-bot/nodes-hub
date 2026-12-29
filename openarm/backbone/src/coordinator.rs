@@ -82,7 +82,7 @@ use crate::publish::{LimbStateSnapshot, Publishers};
 use crate::robot::{ARMS, LIMBS};
 use crate::streams::{ArmState, GovernorConfig, GripperCommand, GripperState, LeaderActivity};
 use crate::transforms::JointTransforms;
-use crate::upstream::{Upstream, UpstreamMode};
+use crate::upstream::Upstream;
 
 /// How long [`seed_all`] waits for an arm's first measured state before warning that
 /// the backbone is still blocked, so a silent arm is visible in the log instead of an
@@ -104,7 +104,8 @@ pub struct ArmChannels {
     pub command: watch::Sender<Option<Upstream>>,
     pub gripper_command: watch::Sender<Option<GripperCommand>>,
     /// When the arm's and the gripper's leaders last streamed a well-formed
-    /// command. A command is followed only while its leader is streaming.
+    /// command, and in which turn. A command is followed only while its leader
+    /// is streaming in that turn.
     pub leader: LeaderActivity,
     pub gripper_leader: LeaderActivity,
     pub measured: watch::Receiver<Option<ArmState>>,
@@ -125,8 +126,9 @@ pub struct ArmChannels {
 }
 
 /// The coordinator's run parameters. A *leading node* that stops streaming is
-/// held off by the leader window ([`crate::streams::LEADER_STREAMING_WINDOW`]):
-/// its last command is dropped and the limb holds its governed setpoint. A
+/// held off by the leader window ([`crate::streams::LEADER_STREAMING_WINDOW`]),
+/// and one whose turn ends at once: its last command is dropped and the limb
+/// holds its governed setpoint. A
 /// *follower* that stops delivering has its own window, `follower_window` (see
 /// [`crate::liveness`]).
 pub struct RunConfig {
@@ -138,9 +140,6 @@ pub struct RunConfig {
     /// by the control rate; filtering it keeps the arm's Kd term from buzzing on a noisy
     /// stream without touching the desired position.
     pub velocity_filter_cutoff_hz: f64,
-    /// Which upstream kind this instance follows. Joints mode has no pose_link
-    /// peer, so the upstream relay skips the per-tick FK and pose publish.
-    pub upstream_mode: UpstreamMode,
 }
 
 /// The grasp pose of one arm in the robot frame, from the joints it
@@ -231,7 +230,6 @@ pub async fn run(
         cycle_period,
         follower_window,
         velocity_filter_cutoff_hz,
-        upstream_mode,
     } = config;
     let publishers = Publishers::declare(&runner, joint_transforms, tree).await?;
     let mut ticks = clock.clone();
@@ -434,8 +432,8 @@ pub async fn run(
 
         // Resolve each gripper's target for this tick: an in-flight move owns the
         // opening; otherwise the latest leader command drives it, while the
-        // fleet hold lets it; otherwise the gripper idles (never commanded,
-        // unpaired, stale, or under the fleet hold), silent on the wire with
+        // fleet hold lets it; otherwise the gripper idles (never commanded, no
+        // leader streaming, stale, or under the fleet hold), silent on the wire with
         // the governed opening re-anchored on the measured grippers.
         let targets: PerArm<_, ARMS> = PerArm::from_fn(|arm| {
             gripper_target(
@@ -481,8 +479,8 @@ pub async fn run(
         // the frozen setpoint), and a stale arm stays silent, so its
         // follower holds its own last setpoint.
         commit_both(&mut planners, &governed.arms);
-        // Publish one governed setpoint per arm on its pairing slot; the slot
-        // scopes the stream to its paired arm, so the message names no arm.
+        // Publish one governed setpoint per arm on its slot; the slot scopes the
+        // stream to the arm linked to it, so the message names no arm.
         for arm in PerArm::<(), ARMS>::ids() {
             let governed_q = governed.arms[arm];
             // Desired velocity is the per-tick position delta; low-pass it per joint so a
@@ -509,10 +507,10 @@ pub async fn run(
             }
         }
 
-        // Publish each active arm's governed opening fraction on its pairing
-        // slot (the slot scopes the stream to its paired gripper, so the message
-        // names no arm); an idle arm stays silent and its gripper holds its
-        // opening.
+        // Publish each active arm's governed opening fraction on its gripper's
+        // slot (the slot scopes the stream to the gripper linked to it, so the
+        // message names no arm); an idle arm stays silent and its gripper holds
+        // its opening.
         for arm in PerArm::<(), ARMS>::ids() {
             if let Some(target) = targets[arm] {
                 publishers.gripper_setpoints[arm]
@@ -528,7 +526,6 @@ pub async fn run(
             &mut planners,
             arm_admission,
             gripper_admission,
-            upstream_mode,
         )
         .await;
 
@@ -1413,9 +1410,10 @@ fn limb_state_snapshot(
     })
 }
 
-/// Relay every limb's measured state up its leader pairing slot, so the
-/// leading node sees the same back-channel a follower gives the backbone. A
-/// stale arm's relay goes silent with its setpoint stream:
+/// Relay every limb's measured state on its leader slots, linked or not, so the
+/// leading node reads the same states a follower gives the backbone, and the
+/// end-effector pose of the same measurement. A stale arm's relay goes silent
+/// with its setpoint stream:
 /// republishing a frozen measurement under a fresh timestamp would show
 /// the leading node a live-looking limb the backbone has stopped vouching
 /// for. Each watch is read out before its send, so no borrow guard is held
@@ -1426,23 +1424,17 @@ async fn relay_upstream(
     planners: &mut PerArm<Planner, ARMS>,
     arm_admission: PerArm<Admission, ARMS>,
     gripper_admission: PerArm<Admission, ARMS>,
-    upstream_mode: UpstreamMode,
 ) {
     let (arms, grippers) = live_limbs(channels, arm_admission, gripper_admission);
-    // In pose mode the arm back-channel also carries the same measurement as
-    // the end-effector pose, FK'd here; joints mode has no pose_link peer, so
-    // that work is skipped.
     for arm in PerArm::<(), ARMS>::ids() {
         if let Some(m) = arms[arm] {
             publishers.arm_states[arm]
                 .send(m.timestamp, &m.positions, &m.velocities)
                 .await;
-            if upstream_mode == UpstreamMode::Pose {
-                let pose = planners[arm].root_ee_pose(&m.positions);
-                publishers.arm_pose_states[arm]
-                    .send(publishers.robot_frame(), m.timestamp, &pose)
-                    .await;
-            }
+            let pose = planners[arm].root_ee_pose(&m.positions);
+            publishers.arm_pose_states[arm]
+                .send(publishers.robot_frame(), m.timestamp, &pose)
+                .await;
         }
     }
     for arm in PerArm::<(), ARMS>::ids() {
@@ -1603,9 +1595,9 @@ async fn tick_arm(
         .borrow()
         .expect("seed gated on the first state");
     // Read out so no watch borrow guard is held across the await below. A
-    // leader that has stopped streaming, or that the fleet hold ignores,
-    // leaves nothing to follow: its last command is dropped and the limb
-    // holds its setpoint.
+    // leader that has stopped streaming, whose turn ended, or that the fleet
+    // hold ignores, leaves nothing to follow: its last command is dropped and
+    // the limb holds its setpoint.
     let command = follows_leader(&channels.leader, &channels.fleet_hold, now)
         .then(|| *channels.command.borrow())
         .flatten();
@@ -1622,14 +1614,14 @@ async fn tick_arm(
 }
 
 /// Whether the loop follows the command of a limb's leader, `leader`, at
-/// `now`: while the leader streams and robot_stop's fleet hold, `fleet_hold`,
-/// does not hold the robot.
+/// `now`: while the leader streams, in a turn that has not ended, and
+/// robot_stop's fleet hold, `fleet_hold`, does not hold the robot.
 fn follows_leader(leader: &LeaderActivity, fleet_hold: &HoldReader, now: Instant) -> bool {
     leader.streaming(now) && !fleet_hold.holds()
 }
 
 /// One arm's resolved tick command: the opening fraction to chase and the
-/// effort cap to relay on the pairing setpoint (`None` = no preference, sent
+/// effort cap to relay with the setpoint (`None` = no preference, sent
 /// as the wire's 0, leaving the follower's configured ceiling in charge).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GripperTarget {
@@ -1641,7 +1633,7 @@ struct GripperTarget {
 /// move owns it, through its chase and its settle alike, so a settling gripper
 /// keeps being commanded to the move's target; otherwise the leading node's
 /// streamed command drives it, as [`follows_leader`] lets it; otherwise
-/// `None` (idle: before any command, on an unpaired gripper, or while the
+/// `None` (idle: before any command, with no leader streaming, or while the
 /// fleet hold holds the robot). A stale gripper, by its `admission`, gets none.
 /// `sent_effort` is the effort cap of the last setpoint the gripper got, which a
 /// move that keeps the effort of its gripper relays.
@@ -1667,10 +1659,10 @@ fn gripper_target(
 }
 
 /// Resolve the streamed target: the latest leader command with its opening
-/// clamped into `[0, 1]`, or `None` when none has arrived. The stream is
-/// paired to one producer, so there is nothing to arbitrate; the caller hands
-/// a stopped producer's command in as `None`, which leaves the gripper holding
-/// its setpoint.
+/// clamped into `[0, 1]`, or `None` when none has arrived. A gripper takes one
+/// writer at a time, so there is nothing to arbitrate; the caller hands a
+/// stopped writer's command in as `None`, which leaves the gripper holding its
+/// setpoint.
 fn follow_gripper_target(command: &Option<GripperCommand>) -> Option<GripperTarget> {
     command.as_ref().map(|c| GripperTarget {
         frac: c.opening.clamp(0.0, 1.0),
@@ -1712,9 +1704,10 @@ mod tests {
     use super::*;
     use crate::goal_queue::goal_queue;
     use crate::test_support::{
-        ARMS_WOULD_MEET, BOTH_HELD, HALTED_BY, OpenGuard, Refusing, clear_hold, counted_hold,
-        distance_to_segment, listed_gate, listed_hold, measured_at, measured_at_setpoints,
-        path_goal_through, planner_holding, share_reply, standing_at, test_guard, test_settle,
+        ARMS_WOULD_MEET, BOTH_HELD, HALTED_BY, OpenGuard, Refusing, active_turn, clear_hold,
+        counted_hold, distance_to_segment, listed_gate, listed_hold, measured_at,
+        measured_at_setpoints, path_goal_through, planner_holding, share_reply, standing_at,
+        test_guard, test_settle,
     };
     use crate::test_support::{LEFT, RIGHT};
 
@@ -1964,7 +1957,7 @@ mod tests {
         let silent = tick_arm(&mut channels, &mut planner, Admission::Live, now).await;
         assert_eq!(silent.candidate, held, "no leader streaming: the arm holds");
 
-        channels.leader.note(now);
+        channels.leader.note(now, active_turn());
         let streaming = tick_arm(&mut channels, &mut planner, Admission::Live, now).await;
         assert!(
             streaming.candidate[0] > held[0],
@@ -2540,7 +2533,7 @@ mod tests {
         .await;
         assert!(done_rx.try_recv().is_err(), "the move is in flight");
 
-        channels[LEFT].leader.note(now);
+        channels[LEFT].leader.note(now, active_turn());
         halt(&mut channels);
         follow_alone(vec![entered(1)], &mut channels, &mut planners, now).await;
         assert_eq!(
@@ -2775,7 +2768,7 @@ mod tests {
                 () = std::future::ready(()) => {}
             }
             command.send_replace(Some(Upstream::Joints(BOTH_HELD[LEFT])));
-            leader.note(now);
+            leader.note(now, active_turn());
             followers[LEFT].send_replace(Some(standing_at(BOTH_HELD[LEFT])));
             done_rx.recv().await.expect("what filled the channel");
             starting_over.await;
@@ -2798,8 +2791,8 @@ mod tests {
         let mut streamed = BOTH_HELD[LEFT];
         streamed[0] += 0.3;
         let now = Instant::now();
-        channels[LEFT].leader.note(now);
-        channels[LEFT].gripper_leader.note(now);
+        channels[LEFT].leader.note(now, active_turn());
+        channels[LEFT].gripper_leader.note(now, active_turn());
         channels[LEFT]
             .command
             .send_replace(Some(Upstream::Joints(streamed)));
@@ -3149,7 +3142,7 @@ mod tests {
         let period = Duration::from_millis(10);
         let mut now = start;
         for _ in 0..100 {
-            channels[RIGHT].leader.note(now);
+            channels[RIGHT].leader.note(now, active_turn());
             let held = measured_at_setpoints(&planners);
             path_checks.resume_judged_by_test_guard(&mut planners, &held, now);
             let ticks = advance_arms(&mut channels, &mut planners, LIVE, now).await;

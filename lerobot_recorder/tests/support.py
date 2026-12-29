@@ -1,7 +1,7 @@
-"""Builders the suites share: source keys and entries on one core node, a
-recording plan over them, the node's launch parameters, and the instance's
-clock for the suites that run without a node: the machine's clock with
-stamps the test gives, or a simulated clock the test ticks."""
+"""Builders the suites share: limbs on one core node, a recording plan over
+them, the node's launch parameters, and the instance's clock for the suites
+that run without a node: the machine's clock with stamps the test gives, or a
+simulated clock the test ticks."""
 
 import asyncio
 from collections.abc import Callable
@@ -9,68 +9,46 @@ from collections.abc import Callable
 from peppygen.clock import PeppyClock
 from peppylib import ProducerRef
 
-from lerobot_recorder.plan import (
-    CameraEntry,
-    LinkKind,
-    PairingEnd,
-    RecordingPlan,
-    SourceEntry,
-    SourceKey,
-)
+from lerobot_recorder.plan import CameraEntry, Limb, LinkKind, RecordingPlan
 from lerobot_recorder.recording import Cache
 
 NOW_NS = 1_000_000_000_000
 STALENESS_S = 0.25
-
-
 CORE = "cn"
 
 
-def key(instance_id: str, link_id: str = "link", peer: PairingEnd | None = None) -> SourceKey:
-    """A source on `CORE`, named directly unless a peer names its pair."""
-    return SourceKey(source=PairingEnd(CORE, instance_id, link_id), peer=peer)
+def device(target: str) -> ProducerRef:
+    """The device on `CORE` that a launcher links as `target`."""
+    instance_id, _, endpoint = target.partition("/")
+    return ProducerRef(CORE, instance_id, endpoint)
 
 
-def joint_entry(i=0) -> SourceEntry:
-    return SourceEntry(key=key(f"arm{i}"), kind=LinkKind.JOINT, feature_key=f"arm{i}")
+def arm(i=0) -> Limb:
+    return Limb(device=device(f"arm{i}_inst/arm"), kind=LinkKind.JOINT, name=f"arm{i}")
 
 
-def gripper_entry(i=0) -> SourceEntry:
-    return SourceEntry(key=key(f"grip{i}"), kind=LinkKind.GRIPPER, feature_key=f"grip{i}")
+def gripper(i=0) -> Limb:
+    return Limb(device=device(f"grip{i}_inst/gripper"), kind=LinkKind.GRIPPER, name=f"grip{i}")
 
 
-# The commanded source of a limb sits on its own instance but records under
-# the limb's name, exactly as discovery pairs them.
-def action_entry(i=0) -> SourceEntry:
-    return SourceEntry(key=key(f"commanded_arm{i}"), kind=LinkKind.JOINT, feature_key=f"arm{i}")
+ARM0 = arm().device
+GRIP0 = gripper().device
 
 
-ARM0 = joint_entry().key
-
-
-def make_plan(state=None, action=(), color=0, rgbd=0) -> RecordingPlan:
-    state = (joint_entry(),) if state is None else state
+def make_plan(*limbs: Limb, color=0, rgbd=0) -> RecordingPlan:
+    """A plan over `limbs`, one arm when a test names none."""
     color_entries = tuple(
         CameraEntry(producer=ProducerRef("core", f"cam{i}"), name=f"cam{i}") for i in range(color)
     )
     rgbd_entries = tuple(
         CameraEntry(producer=ProducerRef("core", f"rgbd{i}"), name=f"rgbd{i}") for i in range(rgbd)
     )
-    # Discovery pairs a commanded source with the measured source of its own
-    # limb; here the shared feature key stands in for that binding order.
-    measured = {(s.feature_key, s.kind): s.key for s in state}
     return RecordingPlan(
-        state=tuple(state),
-        action=tuple(action),
+        limbs=limbs or (arm(),),
         color_cameras=color_entries,
         rgbd_cameras=rgbd_entries,
         color_index={e.producer: i for i, e in enumerate(color_entries)},
         rgbd_index={e.producer: i for i, e in enumerate(rgbd_entries)},
-        action_fallback={
-            a.key: measured[(a.feature_key, a.kind)]
-            for a in action
-            if (a.feature_key, a.kind) in measured
-        },
     )
 
 
@@ -89,6 +67,8 @@ def make_params(**overrides):
 
     values = dict(
         robot_type="bot",
+        joint_names="arm",
+        gripper_names="",
         fps=30,
         storage_root="/tmp/unused",
         s3_uri="",

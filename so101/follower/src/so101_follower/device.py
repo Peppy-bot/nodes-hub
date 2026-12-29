@@ -184,7 +184,7 @@ class DeviceLoop(DeviceThread):
             self._target_arrived.set()
 
     def submit_gripper_target(self, percent: float) -> None:
-        """The leader sends a step's gripper target ahead of its arm target,
+        """The backbone sends a step's gripper target ahead of its arm target,
         whose tick writes both. While no arm target streams, the gripper's
         ticks the loop."""
         with self._targets_lock:

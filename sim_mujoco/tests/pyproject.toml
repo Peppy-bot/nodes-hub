@@ -10,7 +10,7 @@
 [project]
 name = "sim-mujoco-tests"
 version = "0.1.0"
-description = "Tests for the sim_mujoco node: its model entries, pair routing, robot stays, bridge, camera and lidar plumbing"
+description = "Tests for the sim_mujoco node: its model entries, endpoint routing, robot stays, bridge, camera and lidar plumbing"
 # The interpreter the node's base image is built on
 # (sim_base_images/Dockerfile.mujoco: python:3.12-slim).
 requires-python = ">=3.12,<3.13"
@@ -21,10 +21,10 @@ dependencies = [
     "mujoco==4.0.1",
     "numpy==2.5.4",
     "pyjson5==2.0.1",
-    # What the engine shares with every other one: the registry, the pairing
-    # slots of the limbs and the base, the endpoints of the cameras and the
-    # lidars, the model entries, the setpoints it takes on a pair, the camera
-    # and lidar configuration and world, the one frame of a simulation.
+    # What the engine shares with every other one: the registry, the endpoints
+    # of the limbs, the base, the cameras and the lidars, the model entries,
+    # the setpoints it takes, the camera and lidar configuration and world,
+    # the one frame of a simulation.
     "sim_robot_core",
     # The geometry types of the contracts and the rotation arithmetic the
     # engine places poses with.

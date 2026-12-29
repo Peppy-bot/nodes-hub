@@ -49,7 +49,7 @@ def names_of(served) -> list[str]:
     return [robot["name"] for robot in json.loads(served.body)["robots"]]
 
 
-def test_the_offer_lists_the_paired_robots_their_states_and_the_chosen_one():
+def test_the_offer_lists_the_linked_robots_their_states_and_the_chosen_one():
     robots = FakeRobots(["alpha", "bravo"], "bravo")
     states = states_of(robots, {"alpha": "free", "bravo": LEASED_BY_DIRECTOR})
     states.refresh()
@@ -67,12 +67,12 @@ def test_the_offer_lists_the_paired_robots_their_states_and_the_chosen_one():
     assert served.headers["cache-control"] == "no-store"
 
 
-def test_the_offer_says_what_to_type_while_nothing_is_paired():
+def test_the_offer_says_what_to_type_while_nothing_is_linked():
     served = json.loads(asgi_request(app_over(FakeRobots()), "GET", ROBOT_PATH).body)
     assert served["robots"] == [] and served["chosen"] is None
     assert served["empty"] == NO_ROBOT_TEXT
     assert NO_ROBOT_TEXT == (
-        "No robot is paired with the headset. To pair one, join an OpenArm or an"
+        "No robot is linked to the headset. To link one, join an OpenArm or an"
         " SO-101 with robot_commander=none, or a botshare base with"
         " navigator=none, such as with peppy stack join openarm_sim:bravo --with"
         " robot_commander=none."
@@ -108,7 +108,7 @@ def test_the_installed_page_reads_the_cards_route():
     assert any(f'"{EVENTS_PATH}"' in chunk for chunk in bundle)
 
 
-def test_choosing_a_paired_robot_drives_it():
+def test_choosing_a_linked_robot_drives_it():
     robots = FakeRobots(["alpha", "bravo"], "alpha")
     served = asgi_request(
         app_over(robots), "POST", ROBOT_PATH, body=b"robot=bravo", headers=FORM
@@ -117,26 +117,26 @@ def test_choosing_a_paired_robot_drives_it():
     assert robots.chosen() == "bravo"
 
 
-def test_choosing_an_unpaired_robot_is_refused_naming_the_paired_ones():
+def test_choosing_a_robot_that_is_not_linked_is_refused_naming_the_linked_ones():
     robots = FakeRobots(["alpha"], "alpha")
     served = asgi_request(
         app_over(robots), "POST", ROBOT_PATH, body=b"robot=delta", headers=FORM
     )
     assert served.status == 400
-    assert (
-        "'delta' is not paired" in served.body and "paired robots: alpha" in served.body
+    assert served.body == (
+        "robot 'delta' is not linked to the headset; linked robots: alpha"
     )
     assert robots.chosen() == "alpha"
 
 
-def test_a_pick_while_nothing_is_paired_says_what_to_type():
+def test_a_pick_while_nothing_is_linked_says_what_to_type():
     served = asgi_request(
         app_over(FakeRobots()), "POST", ROBOT_PATH, body=b"robot=delta", headers=FORM
     )
     assert served.status == 400
     assert (
         served.body
-        == f"robot 'delta' is not paired with the headset; none is. {JOIN_HINT}"
+        == f"robot 'delta' is not linked to the headset; none is. {JOIN_HINT}"
     )
 
 
@@ -270,7 +270,7 @@ async def test_the_stream_route_ends_as_the_node_stops():
     assert len(events) == 1
 
 
-async def test_the_node_sends_a_pair_that_joins_and_a_choice_within_a_period():
+async def test_the_node_sends_a_robot_that_joins_and_a_choice_within_a_period():
     clock = ManualClock()
     robots = FakeRobots(["alpha"], "alpha")
     states = states_of(robots)

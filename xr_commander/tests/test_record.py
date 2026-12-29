@@ -34,11 +34,11 @@ TASK = "wipe the table"
 
 
 def boot_recording():
-    """A stack whose one paired robot, outside any copy, carries the
-    recorder: the same instance id names the pair and the producer."""
+    """A stack whose one robot, outside any copy, is a node with its right
+    arm and its recorder."""
     return boot(
         recorder_targets=["backbone_inst"],
-        right_arm_members={"backbone_inst": None},
+        right_arm_targets=["backbone_inst"],
     )
 
 
@@ -529,7 +529,7 @@ async def test_each_episode_carries_the_label_live_when_it_started():
 
 
 async def test_a_press_with_no_recorder_on_the_chosen_robot_is_inert(capsys):
-    async with boot() as h:  # nothing paired, nothing bound: no robot to record
+    async with boot() as h:  # nothing linked: no robot to record
         session = ScriptedHeadset()
         token = FakeToken()
         task = asyncio.create_task(

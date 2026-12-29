@@ -31,7 +31,7 @@ from xr_commander.devices import (
 )
 from xr_commander.drive import Driver
 from xr_commander.grip_world import PostureTarget, Press, PressInputs
-from xr_commander.robots import PairedRobots
+from xr_commander.robots import LinkedRobots
 
 _GOAL_RESULT_FLOOR_S = 120.0
 # A follower may stretch a short requested duration to its own limits, so the
@@ -53,7 +53,7 @@ def label_of(action_module) -> str:
 
 
 def posture_target(
-    robots: PairedRobots, action_module, robot: str | None
+    robots: LinkedRobots, action_module, robot: str | None
 ) -> PostureTarget | None:
     """`robot`'s producer of the module's postures, None while it has none."""
     producer = robots.producer_of(action_module, robot)
@@ -110,7 +110,7 @@ async def run_posture_button(
     action_module,
     pressed: Callable[[HandSample], bool],
     session: FrameSource,
-    robots: PairedRobots,
+    robots: LinkedRobots,
     driver: Driver,
     settings: Settings,
     token: CancellationToken,

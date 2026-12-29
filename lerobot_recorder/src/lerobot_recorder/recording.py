@@ -1,4 +1,4 @@
-"""Latest-value cache keyed by observed link, the source schema captured at
+"""Latest-value cache keyed by linked device, the source schema captured at
 the first episode, and the pure zero-order-hold sampler.
 
 Every cached sample carries its producer timestamp; producers stamp from the
@@ -7,13 +7,28 @@ reading of that same clock, so freshness holds across hosts and under sim
 time only when both sides honor that convention. The sampler never waits for
 a fresher value, so no future data leaks into a frame.
 Link vector layouts (joint counts, which optional vectors a source delivers)
-come from each source's first message and are locked into the schema; a wire
+come from each source's first measurement and are locked into the schema; a wire
 message that no longer fits ends the episode.
 Camera frames are cached and sampled undecoded; `decode_images` then decodes
 a frame's color (rgb8, bgr8, yuyv, mjpeg) and depth (z16) payloads into
 images, off the event loop.
 Throughout this module "action" is LeRobot's action feature (the commanded
 setpoints recorded per frame), not a peppy action.
+
+The action of a limb is the last command its device took, because the device
+keeps following it: while the writer is silent, after the writer's turn, and
+until the first command of the next writer. Before any command it is the
+measured position.
+A device that restarts, and a simulated robot that detaches, lose their last
+command, and nothing on a link tells a reader so. The recorder infers it from
+the measurements. When they stop for longer than the staleness limit, or the
+clock steps back between two of them, the device was away, and the commands
+from before that lapse are forgotten: the action is the measured position again
+until the next command. The inference has two limits. A network cut longer than
+the staleness limit looks the same as a restart, so the measured position is
+recorded after it although the device still follows its command. A device that
+is away for less than the limit is not noticed, so its lost command stays the
+action until the next one.
 """
 
 from __future__ import annotations
@@ -26,8 +41,9 @@ from enum import StrEnum
 
 import cv2
 import numpy as np
+from peppylib import ProducerRef
 
-from .plan import LinkKind, RecordingPlan, SourceEntry, SourceKey, depth_image_key
+from .plan import Limb, LinkKind, RecordingPlan, depth_image_key
 
 # Episodes auto-stop at this length. The library stores frame timestamps as
 # float32 k/fps and reads them back against a fixed 1e-4 s tolerance; float32
@@ -86,12 +102,50 @@ class CameraFrame:
 
 
 @dataclass
+class LimbSamples:
+    """What one limb last measured and the last command its device took."""
+
+    measured: _LinkSample | None = None
+    commanded: _LinkSample | None = None
+    # The last measurement before the device was last away.
+    before_lapse: _LinkSample | None = None
+
+    def measure(self, sample: _LinkSample, staleness_s: float) -> None:
+        if self.measured is not None and _stale_at(self.measured, sample, staleness_s):
+            self.before_lapse = self.measured
+        self.measured = sample
+
+    def command(self, sample: _LinkSample) -> None:
+        self.commanded = sample
+
+    def held_command(self, staleness_s: float) -> _LinkSample | None:
+        """The command that the device follows, None before the first one. The
+        two streams of a device arrive in no common order, so the stamps tell
+        whether a command came before the lapse or from within it."""
+        if (
+            self.commanded is not None
+            and self.before_lapse is not None
+            and not _stale_at(self.before_lapse, self.commanded, staleness_s)
+        ):
+            return None
+        return self.commanded
+
+
+def _stale_at(sample: _LinkSample, later: _LinkSample, staleness_s: float) -> bool:
+    """Whether `sample` was stale at the time of `later`. A sample from before
+    a step back of the clock is no later than one from after it."""
+    if later.steps_back < sample.steps_back:
+        return False
+    return _stale_by(sample, later.timestamp_ns, later.steps_back, staleness_s) is not None
+
+
+@dataclass
 class Cache:
-    """One latest-value slot per observed link and per bound camera stream,
+    """The latest samples of each limb and of each bound camera stream,
     written by the drain tasks and read by the sampler; all access stays on
     the event loop."""
 
-    links: dict[SourceKey, _LinkSample | None]
+    limbs: dict[ProducerRef, LimbSamples]
     color: list[CameraFrame | None]
     rgbd_video: list[CameraFrame | None]
     rgbd_depth: list[CameraFrame | None]
@@ -101,7 +155,7 @@ class Cache:
     @staticmethod
     def for_plan(plan: RecordingPlan, steps_back: Callable[[], int]) -> Cache:
         return Cache(
-            links={entry.key: None for entry in (*plan.state, *plan.action)},
+            limbs={limb.device: LimbSamples() for limb in plan.limbs},
             color=[None] * len(plan.color_cameras),
             rgbd_video=[None] * len(plan.rgbd_cameras),
             rgbd_depth=[None] * len(plan.rgbd_cameras),
@@ -140,7 +194,7 @@ def _joint_sample(message) -> JointSample | None:
     )
 
 
-def action_sample(kind: LinkKind, message) -> _LinkSample | None:
+def command_sample(kind: LinkKind, message) -> _LinkSample | None:
     """Cacheable sample from one setpoint message. Joint setpoints share the
     state wire shape; gripper setpoints carry no effort (the cap is not the
     action), so the sample's effort stays 0 and is never recorded."""
@@ -157,12 +211,12 @@ def _gripper_sample(timestamp: float, opening: float, effort: float) -> GripperS
 
 
 def _stale_by(
-    cache: Cache, sample: _LinkSample | CameraFrame, now_ns: int, staleness_s: float
+    sample: _LinkSample | CameraFrame, now_ns: int, steps_back: int, staleness_s: float
 ) -> str | None:
-    """Why `sample` is stale: it arrived before the clock last stepped back,
-    or its stamp lies more than `staleness_s` behind now. None for a fresh
-    one."""
-    if sample.steps_back != cache.steps_back():
+    """Why `sample` is stale at `now_ns`, a time after `steps_back` steps back
+    of the clock: it arrived before the last of them, or its stamp lies more
+    than `staleness_s` behind. None for a fresh one."""
+    if sample.steps_back != steps_back:
         return "last sampled before the clock stepped back"
     age_s = (now_ns - sample.timestamp_ns) / 1e9
     return f"{age_s:.2f}s behind" if age_s > staleness_s else None
@@ -184,12 +238,9 @@ GRIPPER_LAYOUT = LinkLayout(dims=1, has_velocities=False, has_efforts=True)
 @dataclass(frozen=True)
 class SourceSchema:
     """Source shapes locked at the first episode; a mid-session change is a
-    gap. layouts aligns 1:1 with the plan's state entries."""
+    gap. layouts aligns 1:1 with the plan's limbs."""
 
     layouts: tuple[LinkLayout, ...]
-    # Aligns 1:1 with the plan's action entries; only dims matters (the action
-    # records commanded positions alone).
-    action_layouts: tuple[LinkLayout, ...]
     color_geometry: tuple[tuple[int, int], ...]
     rgbd_geometry: tuple[tuple[int, int], ...]
     depth_geometry: tuple[tuple[int, int], ...]
@@ -197,51 +248,45 @@ class SourceSchema:
     depth_units: tuple[float, ...]
 
 
-def state_dim_names(plan: RecordingPlan, schema: SourceSchema) -> tuple[str, ...]:
+def position_dim_names(plan: RecordingPlan, schema: SourceSchema) -> tuple[str, ...]:
+    """The dimensions of the state and of the action, which hold the measured
+    and the commanded positions of the same limbs."""
     return tuple(
         name
-        for entry, layout in zip(plan.state, schema.layouts, strict=True)
-        for name in _entry_dim_names(entry, layout)
+        for limb, layout in zip(plan.limbs, schema.layouts, strict=True)
+        for name in _limb_dim_names(limb, layout)
     )
 
 
 def velocities_dim_names(plan: RecordingPlan, schema: SourceSchema) -> tuple[str, ...]:
     return tuple(
         name
-        for entry, layout in zip(plan.state, schema.layouts, strict=True)
+        for limb, layout in zip(plan.limbs, schema.layouts, strict=True)
         if layout.has_velocities
-        for name in _entry_dim_names(entry, layout)
+        for name in _limb_dim_names(limb, layout)
     )
 
 
 def efforts_dim_names(plan: RecordingPlan, schema: SourceSchema) -> tuple[str, ...]:
     return tuple(
         name
-        for entry, layout in zip(plan.state, schema.layouts, strict=True)
+        for limb, layout in zip(plan.limbs, schema.layouts, strict=True)
         if layout.has_efforts
         # A gripper's effort dimension carries force, not the opening its
         # state dimension carries, so it cannot share that name.
-        for name in _entry_dim_names(entry, layout, gripper_quantity="effort")
+        for name in _limb_dim_names(limb, layout, gripper_quantity="effort")
     )
 
 
-def action_dim_names(plan: RecordingPlan, schema: SourceSchema) -> tuple[str, ...]:
-    return tuple(
-        name
-        for entry, layout in zip(plan.action, schema.action_layouts, strict=True)
-        for name in _entry_dim_names(entry, layout)
-    )
-
-
-def _entry_dim_names(
-    entry: SourceEntry, layout: LinkLayout, *, gripper_quantity: str = "opening"
+def _limb_dim_names(
+    limb: Limb, layout: LinkLayout, *, gripper_quantity: str = "opening"
 ) -> tuple[str, ...]:
     """Dimension names for one link. A joint link names its joints, which are
     the same in every feature; a gripper link's single dimension names the
     quantity that feature carries."""
-    if entry.kind is LinkKind.GRIPPER:
-        return (f"{entry.feature_key}_{gripper_quantity}",)
-    return tuple(f"{entry.feature_key}_j{i}" for i in range(layout.dims))
+    if limb.kind is LinkKind.GRIPPER:
+        return (f"{limb.name}_{gripper_quantity}",)
+    return tuple(f"{limb.name}_j{i}" for i in range(layout.dims))
 
 
 class NotReady(Exception):
@@ -253,60 +298,40 @@ class SampleGap(Exception):
     ends with a save, and its goal ends cancelled for this reason."""
 
 
-def _fresh_link_sample(
-    cache: Cache, entry: SourceEntry, now_ns: int, staleness_s: float, gap: type[Exception]
-) -> _LinkSample:
-    sample = cache.links[entry.key]
-    if sample is None:
-        raise gap(f"link {entry.label} has not produced yet")
-    stale_by = _stale_by(cache, sample, now_ns, staleness_s)
+def _limb_samples(
+    cache: Cache, limb: Limb, now_ns: int, staleness_s: float, gap: type[Exception]
+) -> tuple[_LinkSample, _LinkSample]:
+    """The state and the action of `limb`: its fresh measurement, and the
+    command that its device holds, which age never gates. Before a command the
+    measurement is the action too, as hold-in-place."""
+    samples = cache.limbs[limb.device]
+    measured = samples.measured
+    if measured is None:
+        raise gap(f"link {limb.label} has not produced yet")
+    stale_by = _stale_by(measured, now_ns, cache.steps_back(), staleness_s)
     if stale_by is not None:
-        raise gap(f"link {entry.label} stale ({stale_by})")
-    return sample
-
-
-def _hold_in_place(sample: _LinkSample) -> _LinkSample:
-    """The action recorded before any command exists: the measured pose as a
-    setpoint. The gripper cap is not the action, so effort stays 0 exactly as
-    it does for a real gripper setpoint."""
-    if isinstance(sample, JointSample):
-        return JointSample(
-            positions=sample.positions, velocities=(), efforts=(), timestamp_ns=sample.timestamp_ns
+        raise gap(f"link {limb.label} stale ({stale_by})")
+    command = samples.held_command(staleness_s)
+    if command is None:
+        return measured, measured
+    if isinstance(command, JointSample) and len(command.positions) != len(measured.positions):
+        raise gap(
+            f"link {limb.label} is commanded {len(command.positions)} joints and measures "
+            f"{len(measured.positions)}"
         )
-    return GripperSample(opening=sample.opening, effort=0.0, timestamp_ns=sample.timestamp_ns)
+    return measured, command
 
 
-def _held_link_sample(
-    cache: Cache, entry: SourceEntry, fallback_keys: dict[SourceKey, SourceKey], gap: type[Exception]
-) -> _LinkSample:
-    """A setpoint is a latest-wins command: the last one remains the action
-    until replaced, so age never gates it. Before the first command, the
-    paired state link stands in (see _hold_in_place); with neither, the
-    source is genuinely absent."""
-    sample = cache.links[entry.key]
-    if sample is not None:
-        return sample
-    fallback_key = fallback_keys.get(entry.key)
-    fallback = cache.links.get(fallback_key) if fallback_key is not None else None
-    if fallback is None:
-        raise gap(f"link {entry.label} has not produced yet")
-    return _hold_in_place(fallback)
-
-
-def _dims_only(layout: LinkLayout) -> LinkLayout:
-    return LinkLayout(dims=layout.dims, has_velocities=False, has_efforts=False)
-
-
-def _link_layout(entry: SourceEntry, sample: _LinkSample) -> LinkLayout:
+def _link_layout(limb: Limb, sample: _LinkSample) -> LinkLayout:
     if isinstance(sample, GripperSample):
         return GRIPPER_LAYOUT
     dims = len(sample.positions)
     if dims == 0:
-        raise NotReady(f"link {entry.label} reports no joints")
+        raise NotReady(f"link {limb.label} reports no joints")
     for what, values in (("velocities", sample.velocities), ("efforts", sample.efforts)):
         if len(values) not in (0, dims):
             raise NotReady(
-                f"link {entry.label} reports {len(values)} {what} for {dims} joints"
+                f"link {limb.label} reports {len(values)} {what} for {dims} joints"
             )
     return LinkLayout(
         dims=dims,
@@ -334,22 +359,18 @@ def capture_schema(
     """None depth_units marks a probe from before the units were polled; the
     result then carries no units and exists only for liveness and mismatch
     checks, which do not read them."""
-    layouts = tuple(
-        _link_layout(entry, _fresh_link_sample(cache, entry, now_ns, staleness_s, NotReady))
-        for entry in plan.state
-    )
-    # Only dims matters for an action layout (positions alone are recorded);
-    # normalizing keeps a fallback-captured layout identical to one captured
-    # from a real setpoint stream carrying optional vectors.
-    action_layouts = tuple(
-        _dims_only(_link_layout(entry, _held_link_sample(cache, entry, plan.action_fallback, NotReady)))
-        for entry in plan.action
-    )
+    layouts = []
+    for limb in plan.limbs:
+        measured, _action = _limb_samples(cache, limb, now_ns, staleness_s, NotReady)
+        layouts.append(_link_layout(limb, measured))
 
     def fresh_geometry(frames, entries, what):
         geometry = []
         for entry, frame in zip(entries, frames, strict=True):
-            if frame is None or _stale_by(cache, frame, now_ns, staleness_s) is not None:
+            if (
+                frame is None
+                or _stale_by(frame, now_ns, cache.steps_back(), staleness_s) is not None
+            ):
                 raise NotReady(f"{what} {entry.name} has no fresh frame")
             if frame.width <= 0 or frame.height <= 0:
                 raise NotReady(f"{what} {entry.name} reports {frame.width}x{frame.height}")
@@ -357,8 +378,7 @@ def capture_schema(
         return tuple(geometry)
 
     return SourceSchema(
-        layouts=layouts,
-        action_layouts=action_layouts,
+        layouts=tuple(layouts),
         color_geometry=fresh_geometry(cache.color, plan.color_cameras, "camera"),
         rgbd_geometry=fresh_geometry(cache.rgbd_video, plan.rgbd_cameras, "rgbd camera"),
         depth_geometry=fresh_geometry(cache.rgbd_depth, plan.rgbd_cameras, "rgbd depth"),
@@ -369,7 +389,7 @@ def capture_schema(
 def schema_mismatch(locked: SourceSchema, probe: SourceSchema) -> str | None:
     """Refusal reason when live sources no longer fit the dataset schema
     locked at creation."""
-    if probe.layouts != locked.layouts or probe.action_layouts != locked.action_layouts:
+    if probe.layouts != locked.layouts:
         return "a source changed shape since the dataset was created"
     locked_geometry = (locked.color_geometry, locked.rgbd_geometry, locked.depth_geometry)
     probe_geometry = (probe.color_geometry, probe.rgbd_geometry, probe.depth_geometry)
@@ -381,7 +401,7 @@ def schema_mismatch(locked: SourceSchema, probe: SourceSchema) -> str | None:
 @dataclass
 class FrameRow:
     state: np.ndarray
-    # The commanded positions, concatenated in the state's source order.
+    # The commanded positions, in the dimensions of the state.
     action: np.ndarray
     # None when no source delivers the vector (feature absent from the dataset).
     velocities: np.ndarray | None
@@ -403,15 +423,6 @@ class _PendingImage:
     depth_unit_m: float | None
 
 
-def _require_locked_joint_count(entry: SourceEntry, s: JointSample, dims: int) -> None:
-    """SampleGap when a joint sample carries other than the schema's locked
-    joint count."""
-    if len(s.positions) != dims:
-        raise SampleGap(
-            f"link {entry.label} carries {len(s.positions)} joints, schema locked {dims}"
-        )
-
-
 def sample(
     cache: Cache,
     schema: SourceSchema,
@@ -422,33 +433,31 @@ def sample(
     """Assemble one frame: vectors filled, camera frames freshness-checked but
     undecoded; `decode_images` finishes the row off the event loop."""
     state: list[float] = []
+    action: list[float] = []
     velocities: list[float] = []
     efforts: list[float] = []
-    for entry, layout in zip(plan.state, schema.layouts, strict=True):
-        s = _fresh_link_sample(cache, entry, now_ns, staleness_s, SampleGap)
+    for limb, layout in zip(plan.limbs, schema.layouts, strict=True):
+        s, commanded = _limb_samples(cache, limb, now_ns, staleness_s, SampleGap)
         if isinstance(s, JointSample):
-            _require_locked_joint_count(entry, s, layout.dims)
+            if len(s.positions) != layout.dims:
+                raise SampleGap(
+                    f"link {limb.label} carries {len(s.positions)} joints, "
+                    f"schema locked {layout.dims}"
+                )
             state.extend(s.positions)
+            action.extend(commanded.positions)
             if layout.has_velocities:
                 if len(s.velocities) != layout.dims:
-                    raise SampleGap(f"link {entry.label} dropped velocities")
+                    raise SampleGap(f"link {limb.label} dropped velocities")
                 velocities.extend(s.velocities)
             if layout.has_efforts:
                 if len(s.efforts) != layout.dims:
-                    raise SampleGap(f"link {entry.label} dropped efforts")
+                    raise SampleGap(f"link {limb.label} dropped efforts")
                 efforts.extend(s.efforts)
         else:
             state.append(s.opening)
+            action.append(commanded.opening)
             efforts.append(s.effort)
-
-    action: list[float] = []
-    for entry, layout in zip(plan.action, schema.action_layouts, strict=True):
-        s = _held_link_sample(cache, entry, plan.action_fallback, SampleGap)
-        if isinstance(s, JointSample):
-            _require_locked_joint_count(entry, s, layout.dims)
-            action.extend(s.positions)
-        else:
-            action.append(s.opening)
 
     row = FrameRow(
         state=np.asarray(state, dtype=np.float32),
@@ -460,7 +469,7 @@ def sample(
     def pend(frame: CameraFrame | None, geometry, entry, name, depth_unit_m=None):
         if frame is None:
             raise SampleGap(f"camera {entry.name} stopped producing")
-        stale_by = _stale_by(cache, frame, now_ns, staleness_s)
+        stale_by = _stale_by(frame, now_ns, cache.steps_back(), staleness_s)
         if stale_by is not None:
             raise SampleGap(f"camera {entry.name} silent ({stale_by})")
         if (frame.width, frame.height) != geometry:

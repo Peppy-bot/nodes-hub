@@ -31,7 +31,6 @@ from tests.support import (
     STALENESS_S,
     TickedClock,
     empty_cache,
-    joint_entry,
     make_plan,
     wall_clock_stamped_by,
 )
@@ -60,7 +59,7 @@ def fresh_joints(n=2) -> JointSample:
 
 
 def arm_plan(color=0):
-    return make_plan(state=(joint_entry(),), color=color)
+    return make_plan(color=color)
 
 
 def fresh_rgb(w=4, h=2) -> CameraFrame:
@@ -263,7 +262,7 @@ def test_save_failure_recovers_for_next_goal(tmp_path):
 
     async def run():
         # Stamped once: staleness ends each episode after STALENESS_S.
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         recorder._schema = capture_now(cache, plan)
         token = FakeToken()
         first = FakeCtx()
@@ -274,7 +273,7 @@ def test_save_failure_recovers_for_next_goal(tmp_path):
         assert "episode save failed" in message
         assert sink.discards == 1
 
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         second = FakeCtx()
         await recorder._record(second, token)
         # The recorder ended the episode itself on a stale source, with a
@@ -323,14 +322,14 @@ def test_a_too_short_episode_leaves_the_session_recordable(tmp_path):
 
     async def run():
         token = FakeToken()
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         recorder._schema = capture_now(cache, plan)
         first = FakeCtx()
         await recorder._record(first, token)
         assert first.ending()[0] == "failed"  # too short
 
         sink.fps = 100
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         second = FakeCtx()
         await recorder._record(second, token)
         ending, _reason, index, frames, missing = second.ending()
@@ -349,7 +348,7 @@ def test_add_frame_failure_fails_the_goal_and_discards(tmp_path):
     recorder, cache = recorder_with(plan, sink, tmp_path)
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         recorder._schema = capture_now(cache, plan)
         ctx = FakeCtx()
         await recorder._record(ctx, FakeToken())
@@ -371,12 +370,12 @@ def test_schedule_lag_ends_episode_with_save(tmp_path):
     )
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         recorder._schema = capture_now(cache, plan)
 
         async def refresher():
             while True:
-                cache.links[ARM0] = fresh_joints()
+                cache.limbs[ARM0].measured = fresh_joints()
                 await asyncio.sleep(0.02)
 
         keep_fresh = asyncio.create_task(refresher())
@@ -406,7 +405,7 @@ def test_disk_floor_trips_on_its_own_cadence(tmp_path):
     )
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         recorder._schema = capture_now(cache, plan)
         ctx = FakeCtx()
         await recorder._record(ctx, FakeToken())
@@ -431,7 +430,7 @@ def test_feedback_per_frame_with_slow_disk_field(tmp_path):
     )
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         recorder._schema = capture_now(cache, plan)
         ctx = FakeCtx()
         await recorder._record(ctx, FakeToken())
@@ -457,7 +456,7 @@ def test_decide_claims_the_slot_at_admission(tmp_path):
     """finish_session must not slip between accepting a goal and the run
     loop starting its episode."""
     recorder, cache = recorder_with(arm_plan(), FakeSink(), tmp_path)
-    cache.links[ARM0] = fresh_joints()
+    cache.limbs[ARM0].measured = fresh_joints()
     recorder._schema = capture_now(cache, arm_plan())
 
     assert recorder._decide(goal_request()).refusal is None
@@ -517,7 +516,7 @@ def test_goal_refused_before_the_clock_is_ready(tmp_path):
 def test_goal_refused_when_camera_dead_after_first_episode(tmp_path):
     plan = arm_plan(color=1)
     recorder, cache = recorder_with(plan, FakeSink(), tmp_path)
-    cache.links[ARM0] = fresh_joints()
+    cache.limbs[ARM0].measured = fresh_joints()
     cache.color = [fresh_rgb()]
     recorder._schema = capture_now(cache, plan)
 
@@ -535,9 +534,9 @@ def test_goal_before_creation_probes_no_depth_units(tmp_path):
     """Before the dataset exists there are no units to probe; fabricating
     them refused every pre-creation rgbd goal with a camera fault the camera
     never reported."""
-    plan = make_plan(state=(joint_entry(),), rgbd=1)
+    plan = make_plan(rgbd=1)
     recorder, cache = recorder_with(plan, FakeSink(), tmp_path)
-    cache.links[ARM0] = fresh_joints()
+    cache.limbs[ARM0].measured = fresh_joints()
     cache.rgbd_video = [fresh_rgb()]
     cache.rgbd_depth = [fresh_rgb()]
     assert recorder._refuse_reason() is None
@@ -546,10 +545,10 @@ def test_goal_before_creation_probes_no_depth_units(tmp_path):
 def test_goal_refused_on_schema_drift(tmp_path):
     plan = arm_plan()
     recorder, cache = recorder_with(plan, FakeSink(), tmp_path)
-    cache.links[ARM0] = fresh_joints(n=2)
+    cache.limbs[ARM0].measured = fresh_joints(n=2)
     recorder._schema = capture_now(cache, plan)
 
-    cache.links[ARM0] = fresh_joints(n=3)
+    cache.limbs[ARM0].measured = fresh_joints(n=3)
     reason = recorder._refuse_reason()
     assert reason is not None
     assert "changed shape" in reason
@@ -561,7 +560,7 @@ def test_create_failure_fails_the_goal_and_leaves_schema_unset(tmp_path):
     recorder, cache = recorder_with(plan, sink, tmp_path)
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         ctx = FakeCtx()
         await recorder._run_episode(None, ctx, FakeToken())
         assert ctx.ending() == ("failed", ATTEMPT_FAILED, "dataset create failed: mkdir failed")
@@ -606,7 +605,7 @@ def test_max_episode_length_ends_with_save(tmp_path):
     recorder, cache = recorder_with(plan, sink, tmp_path, timing=Timing(max_episode_s=0.05))
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         recorder._schema = capture_now(cache, plan)
         ctx = FakeCtx()
         await recorder._record(ctx, FakeToken())
@@ -644,7 +643,7 @@ def recorder_on_a_still_clock(tmp_path, sink, clock=None):
     recorder, cache = recorder_with(
         plan, sink, tmp_path, clock=clock, timing=Timing(max_episode_s=1.0)
     )
-    cache.links[ARM0] = JointSample(
+    cache.limbs[ARM0].measured = JointSample(
         positions=(0.0, 0.0), velocities=(0.0, 0.0), efforts=(), timestamp_ns=stamp
     )
     recorder._schema = recording.capture_schema(cache, plan, None, stamp, STALENESS_S)
@@ -809,7 +808,7 @@ def test_create_failure_fails_a_cancelled_goal(tmp_path):
     recorder, cache = recorder_with(plan, FailingCreateSink(created=False), tmp_path)
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         ctx = FakeCtx()
         ctx.request_cancel()
         await recorder._run_episode(None, ctx, FakeToken())
@@ -823,12 +822,11 @@ def test_depth_unit_drift_ends_goal_before_recording(tmp_path):
     async def drifted_probe(_node_runner, _plan):
         return [0.002]
 
-    plan = make_plan(state=(joint_entry(),), rgbd=1)
+    plan = make_plan(rgbd=1)
     sink = FakeSink()
     recorder, _cache = recorder_with(plan, sink, tmp_path, depth_probe=drifted_probe)
     recorder._schema = SourceSchema(
         layouts=(LinkLayout(dims=2, has_velocities=True, has_efforts=False),),
-        action_layouts=(),
         color_geometry=(),
         rgbd_geometry=((4, 2),),
         depth_geometry=((4, 2),),
@@ -874,7 +872,7 @@ def test_resume_swaps_onto_the_existing_session(tmp_path):
     recorder, cache = resume_recorder(tmp_path, existing=existing)
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         session, episodes = await recorder.resume_session("2026-07-27_10-00-00", None)
         assert (session, episodes) == ("2026-07-27_10-00-00", 3)
         assert recorder._session.sink is existing
@@ -895,7 +893,7 @@ def test_resume_finalizes_the_abandoned_empty_session(tmp_path):
     recorder, cache = resume_recorder(tmp_path, current=current, existing=existing)
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         await recorder.resume_session("2026-07-27_10-00-00", None)
         assert current.finalized
 
@@ -950,7 +948,7 @@ def test_resume_error_replies_leave_state_untouched(tmp_path):
         assert kind is RESUME_PRECONDITION_FAILED and "not ready to resume" in message
 
         # The live sources no longer match the session.
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         existing.resume_error = ValueError("dataset fps is 30, this recorder runs 100")
         kind, message = await refused()
         assert kind is RESUME_PRECONDITION_FAILED and "cannot resume" in message
@@ -1044,7 +1042,7 @@ def test_resume_serializes_against_a_warmup_create_in_flight(tmp_path):
     runner = SimpleNamespace(cancellation_token=lambda: token)
 
     def keep_live():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
 
     async def run():
         warmup = asyncio.create_task(recorder.warm_up(runner))
@@ -1080,7 +1078,7 @@ def test_warmup_creates_dataset_before_any_goal(tmp_path):
     recorder, cache = recorder_with(plan, sink, tmp_path)
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         # No rgbd cameras in the plan, so the runner is never touched.
         await recorder._ensure_created(None)
         assert sink.created
@@ -1100,7 +1098,7 @@ def test_warmup_waits_for_a_live_source_then_creates(tmp_path):
     runner = SimpleNamespace(cancellation_token=lambda: token)
 
     def keep_live():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
 
     async def run():
         warmup = asyncio.create_task(recorder.warm_up(runner))
@@ -1128,7 +1126,7 @@ def test_warmup_rearms_the_session_finish_session_rolls_to(tmp_path):
         return Session(directory=next_dir, sink=second_sink, mirror=None)
 
     def keep_live():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
 
     recorder._open_session = open_session
 
@@ -1164,7 +1162,7 @@ def test_finish_session_rolls_to_a_fresh_session(tmp_path):
     recorder._open_session = open_session
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         await recorder._ensure_created(None)
         first_sink.saves = 2
         name = await recorder.finish_session()
@@ -1341,7 +1339,7 @@ def test_a_short_video_saves_the_episode_and_gives_its_missing_frames(tmp_path, 
     recorder, cache = recorder_with(plan, sink, tmp_path)
 
     async def run():
-        cache.links[ARM0] = fresh_joints()
+        cache.limbs[ARM0].measured = fresh_joints()
         recorder._schema = capture_now(cache, plan)
         ctx = FakeCtx()
         await recorder._record(ctx, FakeToken())

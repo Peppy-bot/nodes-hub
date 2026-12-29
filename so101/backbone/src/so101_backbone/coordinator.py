@@ -7,10 +7,11 @@ otherwise a fresh streamed leader target, or the pose-mode stream's IK
 output, goes downstream within the joint limits, rate-stepped per joint, under
 the end-effector-speed governor; otherwise silence, and the follower holds. The
 arm and the gripper claim independently, so a long arm move never freezes
-gripper teleop and vice versa. An arm plan owns the arm past the planned end
-of its trajectory: it keeps commanding its end sample until the measured
-joints, or the measured grasp point, stand within the goal's settle
-tolerance of the target, or the goal's settle timeout fails it. An arm plan
+gripper teleop and vice versa. Each has a leader of its own, whose target
+counts as none from the end of the leader's turn on. An arm plan owns the arm
+past the planned end of its trajectory: it keeps commanding its end sample
+until the measured joints, or the measured grasp point, stand within the goal's
+settle tolerance of the target, or the goal's settle timeout fails it. An arm plan
 whose goal names a contact gap also completes on contact: on the tick the
 measured grasp point stands farther than the gap from the grasp point of the
 joints commanded last, as an arm that an object holds on its way does. A
@@ -62,6 +63,7 @@ import peppygen.clock
 from control_core_py.geometry import angle_shortest_path
 from control_core_py.runtime import Latch
 from path_timing_py import JointTrajectory
+from peppylib import Turn
 from so101.staleness import COMMAND_SILENCE_LIMIT_S
 
 from so101_backbone.failures import FailureKind
@@ -162,6 +164,30 @@ class _LatestValue:
 
     def clear(self) -> None:
         self._value = None
+
+
+class _LeaderInput(_LatestValue):
+    """The latest setpoint of a leader stream, with the turn of the leader
+    that sent it. From the end of that turn on it counts as no setpoint."""
+
+    def __init__(self, clock: peppygen.clock.PeppyClock) -> None:
+        super().__init__(clock)
+        self._turn: Turn | None = None
+
+    def take(self, turn: Turn, value, wire_timestamp_s: float | None = None) -> None:
+        """Take `value`, sent under `turn`. It changes nothing once `turn`
+        ended."""
+        permit = turn.try_apply()
+        if permit is None:
+            return
+        with permit:
+            self._turn = turn
+            self.set(value, wire_timestamp_s)
+
+    def set_within(self, timeout_s: float) -> bool:
+        return (
+            self._turn is not None and self._turn.is_active() and super().set_within(timeout_s)
+        )
 
 
 @dataclass(frozen=True)
@@ -439,9 +465,9 @@ class Coordinator:
         # How many times the clock had gone back when the limbs last started
         # over.
         self._steps_back = clock.steps_back()
-        self.leader_joints = _LatestValue(clock)
-        self.leader_pose = _LatestValue(clock)
-        self.leader_gripper = _LatestValue(clock)
+        self.leader_joints = _LeaderInput(clock)
+        self.leader_pose = _LeaderInput(clock)
+        self.leader_gripper = _LeaderInput(clock)
         self.measured_joints = _LatestValue(clock)
         self.measured_gripper = _LatestValue(clock)
 
@@ -490,13 +516,14 @@ class Coordinator:
         return self._gripper.tick_stamp_s
 
     def leader_streams_arm(self) -> bool:
-        """True while a leader's arm command arrived within the deadman. Reads
-        the arrival time, which goal boundaries do not clear, so a leader
-        keeps the arm across them."""
+        """True while a leader's arm command arrived within the deadman and
+        its turn runs. Reads the arrival time, which goal boundaries do not
+        clear, so a leader keeps the arm across them."""
         return self._leader_arm.set_within(COMMAND_SILENCE_LIMIT_S)
 
     def leader_streams_gripper(self) -> bool:
-        """Whether a leader's gripper command arrived within the deadman."""
+        """Whether a leader's gripper command arrived within the deadman and
+        its turn runs."""
         return self.leader_gripper.set_within(COMMAND_SILENCE_LIMIT_S)
 
     # ------------------------------------------------------------------ anchors
@@ -512,7 +539,7 @@ class Coordinator:
         return self.measured_gripper.fresh(self._config.follower_stale_timeout_s)
 
     @property
-    def _leader_arm(self) -> _LatestValue:
+    def _leader_arm(self) -> _LeaderInput:
         """The holder the configured mode drives the arm from: it owns both
         the streamed target and the capture stamp that rides downstream with
         it."""

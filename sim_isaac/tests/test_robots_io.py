@@ -20,11 +20,10 @@ from types import SimpleNamespace
 from typing import Optional
 
 import pytest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import robot_description_py
 from control_core_py.geometry import Pose
-from sim_robot_core.pairs import Held
 from sim_robot_core.registry import Caller, Registry
 from sim_robot_core.world import UnknownFrame, attach_placement
 
@@ -46,6 +45,8 @@ CORE_NODE = "sim16"
 # The spot a robot in the way stands on, and the one a copy coming straight
 # back is owed.
 ORIGIN = placement_at(0.0)
+# How long every test keeps the robot of a goal whose sender is gone.
+SENDER_GRACE_S = 2.0
 
 
 def _promised(model: str = "openarm_v2", placement: Pose = ORIGIN) -> _Promise:
@@ -83,7 +84,6 @@ def _robots_io(world) -> RobotsIO:
     io._models = MODELS
     io._robots = Registry()
     io._world = world
-    io._loop = SimpleNamespace(time=lambda: 0.0)
     io._handovers = {}
     io._promises = {}
     io._admitted = None
@@ -266,9 +266,8 @@ def test_a_copy_admitted_while_its_robot_leaves_is_stood_afresh():
 
 def test_a_goal_that_never_reached_its_stay_gives_back_its_name_and_its_spot():
     """A goal is accepted on a hop of its own after this engine has answered
-    for it, and a robot with no stay has nothing watching its pair grace time:
-    what its admission reserved is held by nobody, and the copy that comes after it
-    takes the name."""
+    for it, and nothing ends a robot with no stay: what its admission reserved
+    is held by nobody, and the copy that comes after it takes the name."""
     io = _robots_io(_stage())
 
     assert _accepted(io._admit(_request()))
@@ -315,8 +314,8 @@ class _Hop:
 
 def test_a_goal_lost_on_the_way_back_frees_the_name_it_was_admitted_under():
     """The engine answers each attach and then waits for the goal it
-    accepted. A goal that never arrives has nothing watching its pair grace
-    time, so serving the attaches gives its name and its spot back."""
+    accepted. Nothing ends a robot whose goal never arrives, so serving the
+    attaches gives its name and its spot back."""
     io = _robots_io(_stage())
     handle = _Hop(_request())
 
@@ -361,18 +360,17 @@ def test_a_copy_re_registering_its_own_robot_takes_it_over_where_it_stands():
     assert list(io._robots.standing()) == ["alpha"]
 
 
-def _built(pair_grace_s: float = 2.0) -> RobotsIO:
+def _built(sender_grace_s: float = SENDER_GRACE_S) -> RobotsIO:
     """A RobotsIO built the way the launch builds it, so the order its parts
     are given in is the order it reads them."""
     return RobotsIO(
         None,
-        asyncio.new_event_loop(),
         MODELS,
         Registry(),
         World(head_camera_pack=None),
         Edits(),
-        _HoldsEverything(),
-        pair_grace_s,
+        robot_topics(),
+        sender_grace_s,
     )
 
 
@@ -387,11 +385,11 @@ def test_a_robots_io_reads_each_part_as_the_launch_gives_it():
     assert io._models is MODELS
 
 
-def test_a_pair_grace_time_no_robot_can_keep_is_refused_as_the_engine_is_built():
-    """The pair grace time is how long a robot whose pairs are gone stays, so
-    one that is zero or below takes every robot off the stage as it stands."""
-    with pytest.raises(ValueError, match="robot_pair_grace_ms must be positive"):
-        _built(pair_grace_s=0.0)
+def test_a_sender_grace_no_initializer_can_come_back_in_is_refused_as_the_engine_is_built():
+    """The sender grace is how long the robot of a gone sender stays, so one
+    that is zero or below hands no robot over to a sender that comes back."""
+    with pytest.raises(ValueError, match="robot_sender_grace_ms must be positive"):
+        _built(sender_grace_s=0.0)
 
 
 def test_another_caller_naming_the_standing_robot_is_refused():
@@ -489,9 +487,6 @@ def _ending_io() -> RobotsIO:
     io._promises["alpha"] = _promised()
     io._edits = Mock(spec=["submit"])
     io._edits.submit.return_value = _done()
-    io._pair_grace_s = 2.0
-    io._io = _HoldsEverything()
-    io._stopping = asyncio.Event()
     return io
 
 
@@ -522,7 +517,6 @@ def test_a_robot_whose_goal_is_cancelled_is_taken_out_and_its_goal_ends_cancelle
 @pytest.mark.parametrize(
     ("ending", "why"),
     [
-        (Ending.LAPSED, "this robot held no pair for 2.0s"),
         (Ending.FAILED, "the robot's holder could not be told it stands: the holder is away"),
         (Ending.STOPPED, "the engine stopped"),
     ],
@@ -539,50 +533,12 @@ def test_a_robot_the_engine_takes_out_fails_its_goal_as_gone(ending, why):
     assert goal.answers == [("failed", FailureKind.RESOURCE_UNAVAILABLE, why)]
 
 
-def _bare_io() -> RobotsIO:
-    """A RobotsIO with only the parts a pair grace check and a forget
-    touch."""
-    io = RobotsIO.__new__(RobotsIO)
-    io._promises = {}
-    io._handovers = {}
-    io._io = robot_topics()
-    return io
-
-
-class TestHowOftenAStayChecksItsPairGrace:
-    """A stay wakes on a share of its pair grace time so a robot whose pairs
-    are gone leaves within it, and no faster than the floor, because every wake is a
-    turn of the node loop the whole engine shares."""
-
-    def test_the_period_is_a_share_of_the_pair_grace_time(self):
-        io = _bare_io()
-        io._pair_grace_s = 8.0
-
-        assert io._pair_grace_check_period() == 8.0 * 0.25
-
-    def test_a_short_pair_grace_time_is_checked_no_faster_than_the_floor(self):
-        """`robot_pair_grace_ms` takes any positive number, and a pair grace
-        time of one millisecond would wake the node loop a thousand times a
-        second."""
-        io = _bare_io()
-        io._pair_grace_s = 0.001
-
-        assert io._pair_grace_check_period() == 0.05
-
-    def test_every_pair_grace_time_is_checked_inside_itself(self):
-        io = _bare_io()
-        for pair_grace_s in (0.001, 0.05, 1.0, 8.0, 600.0):
-            io._pair_grace_s = pair_grace_s
-            assert 0.0 < io._pair_grace_check_period()
-            assert io._pair_grace_check_period() <= max(pair_grace_s, 0.05)
-
-
 def test_forgetting_a_robot_drops_its_spot_its_signal_and_its_setpoints():
     """What a robot's joining held is a spot promised and a signal its own
     goal waits on, and a name given back leaves neither behind, nor what the
-    robot commanded: a robot joining again under its name drives nothing
-    until its own leaders send."""
-    io = _bare_io()
+    robot was commanded: a robot joining again under its name moves nothing
+    until its own writers send."""
+    io = _robots_io(_ClosedStage())
     io._promises["alpha"] = _promised()
     io._handover("alpha")
 
@@ -624,16 +580,13 @@ def test_the_stay_taking_a_robot_over_ends_the_one_hosting_it_and_not_itself():
     io = _robots_io(_stage(("alpha", "openarm_v2", ORIGIN)))
     assert _accepted(io._admit(_request()))
     io._robots.stand("alpha")
-    io._pair_grace_s = 2.0
-    io._io = _HoldsEverything()
-    io._stopping = asyncio.Event()
     hosted = io._handover("alpha")
     goal = _Hosting()
 
     async def take_over() -> tuple:
         stay = asyncio.create_task(io._stay(goal))
         # Enough turns for the stay to end the goal it took the robot from
-        # and to settle into watching the robot's pair grace time.
+        # and to settle into watching its own.
         for _ in range(50):
             await asyncio.sleep(0)
         watching = not stay.done(), list(goal.answers)
@@ -646,22 +599,6 @@ def test_the_stay_taking_a_robot_over_ends_the_one_hosting_it_and_not_itself():
     assert hosted.is_set()
     assert still_hosting
     assert answered == []
-
-
-class _HoldsEverything:
-    """Pairs that answer for whichever robot is asked, all of them held, the
-    setpoints of every robot, and the cameras and lidars each offers."""
-
-    def __init__(self) -> None:
-        self.setpoints = Mock(spec=["forget"])
-        self.offer_sensors = AsyncMock()
-        self.withdraw_sensors = Mock()
-
-    def held_by(self, robot: str) -> Held:
-        return Held(
-            arms=frozenset({"left_arm", "right_arm"}),
-            grippers=frozenset({"left_gripper", "right_gripper"}),
-        )
 
 
 @pytest.mark.parametrize("placement", [
@@ -723,13 +660,12 @@ def test_a_model_the_engine_has_no_entry_for_is_rejected():
     assert io._robots.robots() == []
 
 
-def test_the_attach_goal_keeps_the_robot_of_a_gone_sender_for_the_pair_grace_time():
-    """The sender grace of the attach action is the pair grace time, set
-    before the engine serves its first goal: peppy keeps the goal of an
-    initializer that is gone for that long before it cancels it, so an
-    initializer that comes back within it registers the robot that still
-    stands."""
-    io = _built(pair_grace_s=2.0)
+def test_the_attach_goal_keeps_the_robot_of_a_gone_sender_for_the_sender_grace():
+    """The sender grace of the attach action is set before the engine serves
+    its first goal: peppy keeps the goal of an initializer that is gone for
+    that long before it cancels it, so an initializer that comes back within
+    it registers the robot that still stands."""
+    io = _built()
 
     async def start_and_stop():
         await io.start()
@@ -740,8 +676,8 @@ def test_the_attach_goal_keeps_the_robot_of_a_gone_sender_for_the_pair_grace_tim
     asyncio.run(start_and_stop())
 
     handle = runtime_fakes.ATTACH_HANDLES[-1]
-    assert handle.sender_grace_s == 2.0
-    assert handle.sender_grace_s_when_served == 2.0
+    assert handle.sender_grace_s == SENDER_GRACE_S
+    assert handle.sender_grace_s_when_served == SENDER_GRACE_S
 
 
 def test_an_initializer_that_comes_back_takes_its_robot_over_and_the_old_goal_ends_cancelled():
@@ -752,9 +688,6 @@ def test_an_initializer_that_comes_back_takes_its_robot_over_and_the_old_goal_en
     io = _robots_io(_stage(("alpha", "openarm_v2", ORIGIN)))
     assert _accepted(io._admit(_request()))
     io._robots.stand("alpha")
-    io._pair_grace_s = 2.0
-    io._io = _HoldsEverything()
-    io._stopping = asyncio.Event()
     io._edits = Mock(spec=["submit"])
     gone, back = _Hosting(), _Hosting()
 
@@ -778,5 +711,5 @@ def test_an_initializer_that_comes_back_takes_its_robot_over_and_the_old_goal_en
     assert gone.answers == [("cancelled", HANDED_OVER)]
     assert still_hosting
     io._edits.submit.assert_not_called()
-    io._io.offer_sensors.assert_not_called()
-    io._io.withdraw_sensors.assert_not_called()
+    io._io.offer.assert_not_called()
+    io._io.withdraw.assert_not_called()

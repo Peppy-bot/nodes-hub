@@ -10,13 +10,20 @@ import sys
 import tomllib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import ANY, Mock
+from unittest.mock import ANY, AsyncMock, Mock, create_autospec
 
 import pytest
 
+import runtime_fakes  # noqa: F401  pylint: disable=W0611  (installs the runtime the engine imports)
 from _world import known
 
 _ENGINE_DIR = Path(__file__).resolve().parents[1] / "engine"
+sys.path.insert(0, str(_ENGINE_DIR))
+
+import head_camera  # noqa: E402  pylint: disable=C0413
+import robots_io  # noqa: E402  pylint: disable=C0413
+import sim_topics  # noqa: E402  pylint: disable=C0413
+
 _LAUNCH_PATH = _ENGINE_DIR / "launch.py"
 _KIT_PATH = _ENGINE_DIR / "config" / "sim_isaac.kit"
 _STREAM_PREFIX = "--/exts/omni.kit.livestream.app/primaryStream/"
@@ -337,6 +344,48 @@ def test_setup_failure_does_not_construct_isaac(startup):
     assert raised.value.__cause__ is failure
     state.simulation_app.assert_not_called()
     state.sim_launcher.assert_not_called()
+
+
+def test_setup_serves_the_robots_with_the_sender_grace_and_ends_their_stays_on_a_stop(
+    startup, monkeypatch
+):
+    module = startup().module
+    monkeypatch.setattr(head_camera, "load_for", Mock(return_value=None))
+    topics = create_autospec(sim_topics.SimTopicIO)
+    robots = create_autospec(robots_io.RobotsIO)
+    monkeypatch.setattr(sim_topics, "SimTopicIO", topics)
+    monkeypatch.setattr(robots_io, "RobotsIO", robots)
+    scene_actions = ModuleType("scene_actions")
+    scene_actions.SceneActionIO = Mock(return_value=Mock(start=AsyncMock(), stop=AsyncMock()))
+    monkeypatch.setitem(sys.modules, "scene_actions", scene_actions)
+    params = SimpleNamespace(
+        cameras_enabled=True, headless=True, robot_sender_grace_ms=1500, state_rate_hz=17
+    )
+    runner = Mock(spec=["on_shutdown"])
+
+    async def set_up_and_stop():
+        await module._node_setup(params, runner)
+        topics.assert_called_once_with(runner, asyncio.get_running_loop(), renders=True)
+        robots.return_value.stop.assert_not_called()
+        (stop,) = runner.on_shutdown.call_args.args
+        await stop()
+
+    asyncio.run(set_up_and_stop())
+
+    robots.assert_called_once_with(
+        node_runner=runner,
+        models=ANY,
+        robots=ANY,
+        world=ANY,
+        edits=ANY,
+        io=topics.return_value,
+        sender_grace_s=1.5,
+    )
+    topics.return_value.start.assert_awaited_once_with()
+    robots.return_value.start.assert_awaited_once_with()
+    assert module._stop.is_set()
+    robots.return_value.stop.assert_awaited_once_with()
+    scene_actions.SceneActionIO.return_value.stop.assert_awaited_once_with()
 
 
 def _setup_handing_off(state, monkeypatch):

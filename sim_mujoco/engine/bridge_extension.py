@@ -9,11 +9,12 @@ object_state under the same stamp, records where each robot that rolls
 stands, and sweeps the lidars of the robots standing against the geometry
 the step computed (exts.lidar_sensor).
 
-Every robot is driven through its own limb and base pairs and publishes its
-state back on them. A base's wheels follow the latest valid rates, or rate
-0 while the base has no setpoint. When sim_robot_core.setpoints reports a
-lost pair or an expired command, the engine clears each wheel's integral
-and holds it where it stands. A robot's joints, actuators,
+Every robot is driven at the endpoints of its own limbs and base and publishes
+its state there, whether something drives it or not. A base's wheels follow the
+latest valid rates, or rate 0 while the base has no setpoint. When
+sim_robot_core.setpoints reports that the writer of a base is gone or that its
+command expired, the engine clears each wheel's integral and holds it where it
+stands. A robot's joints, actuators,
 cameras and bodies carry its own prefix in the scene, which is what tells one
 robot's limbs and lidars from another's when two robots of the same model
 stand together.
@@ -283,7 +284,7 @@ class _RobotLimbs:
 
 class MujocoBridgeExtension:
     """Drives every robot standing in the scene from its own command streams,
-    publishes its state on its own pairs, and records in the world where each
+    publishes its state at its own endpoints, and records in the world where each
     robot that rolls stands."""
 
     def __init__(

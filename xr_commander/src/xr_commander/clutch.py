@@ -27,9 +27,9 @@ from control_core_py.geometry import (
 )
 
 # A measured pose that moved this far between consecutive state reports did not
-# travel, it was re-anchored or re-paired. Assumes a state stream fast enough
-# (>= ~10 Hz at the follower's speed caps) that real travel per report stays
-# well under this.
+# travel: its frame was re-anchored or its node restarted. Assumes a state
+# stream fast enough (>= ~10 Hz at the follower's speed caps) that real travel
+# per report stays well under this.
 _MEASURED_JUMP_M = 0.10
 # The rotational analog: a wrist that swung this far in one report flipped, it
 # did not track. Far above per-report travel at any sane slew cap.
@@ -134,7 +134,7 @@ class HandClutch:
         engagement = self._engagement
         anchor = engagement.ee_at_engage
         # A measured pose in another frame than the snapshot's, or one that
-        # teleported, is a re-anchor or a re-pair underneath the snapshot: the
+        # teleported, is a re-anchor or a restart underneath the snapshot: the
         # engagement drops, this tick commands nothing, and the next tick
         # re-snapshots where the arm now is, in the frame it is now measured
         # in.

@@ -69,32 +69,29 @@ fn a_cancel_ends_a_running_or_completed_goal_cancelled_and_keeps_an_earlier_canc
 }
 
 #[test]
-fn an_epoch_goes_on_with_its_follower_at_or_after_its_last_stamp_within_the_wheels_reach() {
-    let state = |follower: &str, timestamp_ns, angle| WheelState {
+fn an_epoch_goes_on_at_or_after_its_last_stamp_within_the_wheels_reach() {
+    let state = |timestamp_ns, angle| WheelState {
         positions: [angle; 2],
         timestamp_ns,
         received_ns: Some(timestamp_ns),
         steps_back: 0,
-        follower: follower.to_string(),
     };
     let epoch = Epoch {
-        follower: "wheels".to_string(),
         odometry_start: std::time::SystemTime::UNIX_EPOCH,
-        last: state("wheels", 1_000, 0.0),
+        last: state(1_000, 0.0),
         sent: None,
         closed: false,
     };
     // A wheel reaches 1 rad a second and 0.5 rad more.
     let reach = |dt_s: f64| dt_s + 0.5;
-    assert!(epoch.continues_with(&state("wheels", 1_000, 0.5), reach));
+    assert!(epoch.continues_with(&state(1_000, 0.5), reach));
     assert!(
-        epoch.continues_with(&state("wheels", 9_000_001_000, 9.5), reach),
+        epoch.continues_with(&state(9_000_001_000, 9.5), reach),
         "a silence goes on with the epoch"
     );
-    assert!(!epoch.continues_with(&state("wheels", 999, 0.0), reach));
-    assert!(!epoch.continues_with(&state("other_wheels", 2_000, 0.0), reach));
+    assert!(!epoch.continues_with(&state(999, 0.0), reach));
     assert!(
-        !epoch.continues_with(&state("wheels", 1_001_000, -0.6), reach),
+        !epoch.continues_with(&state(1_001_000, -0.6), reach),
         "wheels past their reach started over"
     );
     let closed = Epoch {
@@ -102,7 +99,7 @@ fn an_epoch_goes_on_with_its_follower_at_or_after_its_last_stamp_within_the_whee
         ..epoch
     };
     assert!(
-        !closed.continues_with(&state("wheels", 2_000, 0.0), reach),
+        !closed.continues_with(&state(2_000, 0.0), reach),
         "a closed epoch takes no measurement"
     );
 }

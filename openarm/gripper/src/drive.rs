@@ -1,5 +1,5 @@
 //! Drive policy for the gripper motor: what one tick's status requires of
-//! the follow loop. The arm follower's policy sized down to one motor, so
+//! the follow loop. openarm_arm's policy sized down to one motor, so
 //! both ends of the robot respond to a limp motor the same way.
 
 use std::time::Instant;

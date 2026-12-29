@@ -8,12 +8,12 @@
     tag: "v1",
     description: [
       "The commander driven by the SO-101 leader arm, the passive twin of the follower in lerobot, with the same six STS3215 servos. It needs the leader arm on a serial device of its host and its lerobot calibration file: it refuses to start uncalibrated.",
-      "It reads the joint positions off the serial bus, maps them to radians and the gripper to an opening fraction, and streams both to the backbone in the leader role of the joint_link and gripper_link pairings, as xr_commander does on pose_link. It is open loop: it reads no state back. The leader arm has no engage button, so the deadman is silence alone: each read is streamed as it is captured, a silent or unplugged device stops the stream, and the follower holds.",
+      "It reads the joint positions off the serial bus, maps them to radians and the gripper to an opening fraction, and streams both to the backbone, as the writer of its arm and its gripper over joint_link and gripper_link for as long as it is linked. It is open loop: it reads no state back. The leader arm has no engage button, so the deadman is silence alone: each read is streamed as it is captured, a silent or unplugged device stops the stream, and the follower holds.",
     ],
     depends_on: {
-      pairings: [
-        { name: "joint_link", tag: "v1", role: "leader", link_id: "arm", cardinality: "zero_or_one" },
-        { name: "gripper_link", tag: "v1", role: "leader", link_id: "gripper", cardinality: "zero_or_one" },
+      contracts: [
+        { name: "joint_link", tag: "v1", link_id: "arm", cardinality: "zero_or_one" },
+        { name: "gripper_link", tag: "v1", link_id: "gripper", cardinality: "zero_or_one" },
       ],
     },
   },

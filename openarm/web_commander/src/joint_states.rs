@@ -1,15 +1,15 @@
-//! Live arm joint state for the UI. Observes each arm's backbone<->arm pairing
-//! and reports the follower's measured positions to the owner. The observer slot
-//! fixes the arm (an observed pairing delivers only its one follower), so there
-//! is no id demux. It runs continuously and works in every deployment, including
-//! ones where another node commands; the owner decides how to fold each
-//! measurement into the target.
+//! Live arm joint state for the UI. Reads each arm's measured positions from the
+//! node that measures them, a driver or a simulation, and reports them to the
+//! owner. The slot fixes the arm, so there is no id demux. It runs continuously
+//! and works in every deployment, including ones where another node commands the
+//! arm or none does; the owner decides how to fold each measurement into the
+//! target.
 
 use std::sync::Arc;
 
 use peppygen::NodeRunner;
-use peppygen::paired_topics::observed_left_arm::joint_states as observed_left_arm_joint_states;
-use peppygen::paired_topics::observed_right_arm::joint_states as observed_right_arm_joint_states;
+use peppygen::consumed_topics::observed_left_arm::joint_states as observed_left_arm_joint_states;
+use peppygen::consumed_topics::observed_right_arm::joint_states as observed_right_arm_joint_states;
 use peppylib::runtime::CancellationToken;
 use robot_description::PerArm;
 use srs_model::JointVec;
@@ -23,10 +23,10 @@ use crate::robot::ARMS;
 /// Each arm's observed slot, in place order.
 const SLOTS: PerArm<&str, ARMS> = PerArm::new(["observed_left_arm", "observed_right_arm"]);
 
-const CLOSED: &str = "joint_states observation closed; live joint readouts stopped";
+const CLOSED: &str = "joint_states subscription closed; live joint readouts stopped";
 
-/// Report each arm's measured joints to the owner until `token` cancels, an
-/// observation closes, or the owner is gone.
+/// Report each arm's measured joints to the owner until `token` cancels, a
+/// subscription closes, or the owner is gone.
 pub async fn run(
     runner: Arc<NodeRunner>,
     feedback: mpsc::Sender<Feedback>,
@@ -56,12 +56,12 @@ pub async fn run(
                 received = left_subscription.next() => consumer::observed(
                     left,
                     CLOSED,
-                    received.map(|pair| pair.map(|(_source, msg)| msg.positions)),
+                    received.map(|sent| sent.map(|(_producer, msg)| msg.positions)),
                 ),
                 received = right_subscription.next() => consumer::observed(
                     right,
                     CLOSED,
-                    received.map(|pair| pair.map(|(_source, msg)| msg.positions)),
+                    received.map(|sent| sent.map(|(_producer, msg)| msg.positions)),
                 ),
             }
         },

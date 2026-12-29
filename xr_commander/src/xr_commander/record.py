@@ -34,7 +34,7 @@ from xr_commander.devices import (
     fresh_sample,
     primary_pressed,
 )
-from xr_commander.robots import PairedRobots
+from xr_commander.robots import LinkedRobots
 
 
 @dataclass(frozen=True)
@@ -102,7 +102,7 @@ async def run_recorder_buttons(
     finish_module,
     status: RecorderStatus,
     session: FrameSource,
-    robots: PairedRobots,
+    robots: LinkedRobots,
     settings: Settings,
     token: CancellationToken,
     read_task: Callable[[], str],
@@ -144,7 +144,7 @@ async def run_recorder_buttons(
                 target = robots.producer_for(action_module)
                 if target is None:
                     unbound.trip(
-                        "record_episode: the chosen robot has no recorder, or no robot is paired"
+                        "record_episode: the chosen robot has no recorder, or no robot is linked"
                     )
                 else:
                     unbound.clear()
@@ -173,7 +173,7 @@ async def run_recorder_buttons(
                 target = finish_target(robots, finish_module, episode)
                 if target is None:
                     unbound.trip(
-                        "finish_session: the chosen robot has no recorder, or no robot is paired"
+                        "finish_session: the chosen robot has no recorder, or no robot is linked"
                     )
                 else:
                     unbound.clear()
@@ -191,7 +191,7 @@ async def run_recorder_buttons(
             episode.watcher.cancel()
 
 
-def finish_target(robots: PairedRobots, finish_module, episode: _Episode | None):
+def finish_target(robots: LinkedRobots, finish_module, episode: _Episode | None):
     """The recorder a Y hold finishes: the one recording the episode in
     flight, else the chosen robot's; None while there is none."""
     if episode is not None:

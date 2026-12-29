@@ -295,7 +295,7 @@ async def test_the_headset_drives_the_chosen_robot_only_while_a_page_is_in_sessi
     assert driven() is None
 
 
-def test_a_session_without_a_robot_paired_drives_none():
+def test_a_session_without_a_robot_linked_drives_none():
     clock = ManualClock()
     frame = XrFrame(received_monotonic_s=clock.monotonic(), hands={})
     assert driven_robot(lambda: None, lambda: frame, 5.0, clock.monotonic)() is None

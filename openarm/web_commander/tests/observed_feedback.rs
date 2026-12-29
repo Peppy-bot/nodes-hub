@@ -1,9 +1,9 @@
-//! Observed-source flow: the harness seeds one mock source per pairing
-//! observer slot; publishing `joint_states` / `gripper_states` from those
-//! sources must surface as the panel's live feedback, and once measurements
-//! exist the operator can enable an arm's deadman, at which point the node
-//! streams that arm's setpoints on the leader pairing slots (received here by
-//! the pairing peer mocks).
+//! Observed-source flow: the harness seeds one mock device per `observed_`
+//! slot; publishing `joint_states` / `gripper_states` from those devices must
+//! surface as the panel's live feedback, and once measurements exist the
+//! operator can enable an arm's deadman, at which point the node streams that
+//! arm's setpoints on the slots of the arm and its gripper, as the writer of
+//! the devices linked there.
 //!
 //! One booting test per binary: `limits::init_limits` is once-per-process.
 
@@ -11,9 +11,11 @@ mod helpers;
 
 use std::time::{Duration, SystemTime};
 
+use peppygen::consumed_topics::observed_left_arm::joint_states;
+use peppygen::consumed_topics::observed_left_gripper::gripper_states;
 use peppygen::fixtures::harness::Config;
-use peppygen::paired_topics::observed_left_arm::joint_states;
-use peppygen::paired_topics::observed_left_gripper::gripper_states;
+use peppylib::testing::HarnessDevice;
+use peppylib::write_access::TurnId;
 
 const PANEL_PORT: u16 = 18632;
 
@@ -29,18 +31,27 @@ fn joints_of(value: &serde_json::Value) -> Option<Vec<f64>> {
         .collect()
 }
 
+/// Checks that a setpoint sent under `turn` came from the slot `link_id` of the
+/// node `instance_id`, the writer of `device`.
+fn written_on(device: &HarnessDevice, turn: TurnId, instance_id: &str, link_id: &str) {
+    assert_eq!(Some(turn), device.turn());
+    let writer = device.writer().expect("the panel is the writer");
+    assert_eq!(writer.instance.instance_id, instance_id);
+    assert_eq!(writer.link_id, link_id);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observed_states_feed_the_panel_and_gate_streaming() -> peppygen::Result<()> {
-    let (harness, mut mocks) = helpers::start(Config {
+    let (harness, mocks) = helpers::start(Config {
         parameters: Some(helpers::test_parameters(PANEL_PORT)),
         ..Config::default()
     })
     .await?;
 
-    // The observed sources publish the followers' measured state. The first
-    // publish waits for the node's observation subscription, so nothing races.
+    // The observed devices publish their measured state. The first publish
+    // waits for the node's subscription, so nothing races.
     mocks
-        .observed
+        .deps
         .observed_left_arm
         .joint_states
         .publish(&joint_states::Message {
@@ -51,7 +62,7 @@ async fn observed_states_feed_the_panel_and_gate_streaming() -> peppygen::Result
         })
         .await?;
     mocks
-        .observed
+        .deps
         .observed_left_gripper
         .gripper_states
         .publish(&gripper_states::Message {
@@ -96,13 +107,13 @@ async fn observed_states_feed_the_panel_and_gate_streaming() -> peppygen::Result
     })
     .await;
 
-    let setpoint = tokio::time::timeout(
-        Duration::from_secs(10),
-        mocks.pairings.left_arm.joint_setpoints.next(),
-    )
-    .await
-    .expect("enabled left arm must stream joint_setpoints")?
-    .expect("pairing subscription should be open");
+    let mut left_arm = mocks.deps.left_arm.expect("linked");
+    let (turn, setpoint) =
+        tokio::time::timeout(Duration::from_secs(10), left_arm.joint_setpoints.next())
+            .await
+            .expect("enabled left arm must stream joint_setpoints")?
+            .expect("the setpoint subscription is open");
+    written_on(&left_arm.device, turn, harness.instance_id(), "left_arm");
     assert!(
         helpers::approx_eq(&setpoint.positions, &MEASURED_JOINTS),
         "the streamed setpoint must hold the established target: {:?}",
@@ -111,13 +122,20 @@ async fn observed_states_feed_the_panel_and_gate_streaming() -> peppygen::Result
     assert!(setpoint.velocities.is_empty());
     assert!(setpoint.efforts.is_empty());
 
-    let gripper_setpoint = tokio::time::timeout(
+    let mut left_gripper = mocks.deps.left_gripper.expect("linked");
+    let (turn, gripper_setpoint) = tokio::time::timeout(
         Duration::from_secs(10),
-        mocks.pairings.left_gripper.gripper_setpoints.next(),
+        left_gripper.gripper_setpoints.next(),
     )
     .await
     .expect("enabled left gripper must stream gripper_setpoints")?
-    .expect("pairing subscription should be open");
+    .expect("the setpoint subscription is open");
+    written_on(
+        &left_gripper.device,
+        turn,
+        harness.instance_id(),
+        "left_gripper",
+    );
     assert!((gripper_setpoint.opening - MEASURED_OPENING).abs() < 1e-9);
     assert!(
         gripper_setpoint.max_effort.abs() < 1e-12,
@@ -126,11 +144,9 @@ async fn observed_states_feed_the_panel_and_gate_streaming() -> peppygen::Result
 
     // The right arm never armed, so its slots stay silent even while the
     // left streams (bounded absence check, ~20 left-arm ticks long).
-    let quiet = tokio::time::timeout(
-        Duration::from_millis(400),
-        mocks.pairings.right_arm.joint_setpoints.next(),
-    )
-    .await;
+    let mut right_arm = mocks.deps.right_arm.expect("linked");
+    let quiet =
+        tokio::time::timeout(Duration::from_millis(400), right_arm.joint_setpoints.next()).await;
     assert!(
         quiet.is_err(),
         "right_arm joint_setpoints must stay silent while disabled"

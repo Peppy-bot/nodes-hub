@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use control_core::fault::Fault;
 use control_core::test_support::fleet::ScriptedFleet;
-use peppygen::fixtures::harness::{Config, DepMocks, Harness, PairingMocks};
+use peppygen::fixtures::harness::{Config, DepMocks, Harness};
 use peppygen::mock::deps::{
-    collision_ctrl, fleet, other_transforms, perception_geometry, robot_identity, robot_init,
+    collision_ctrl, fleet, left_arm, left_gripper, other_transforms, perception_geometry,
+    right_arm, right_gripper, robot_identity, robot_init,
 };
 
 /// The model of the tests' robot, as its initializer names it: v1 hardware.
@@ -32,12 +33,16 @@ const SETUP_POLL: Duration = Duration::from_millis(50);
 /// scripts ([`ScriptedFleet`]).
 pub struct Mocks {
     pub deps: Deps,
-    pub pairings: PairingMocks,
     pub fleet: ScriptedFleet,
 }
 
-/// The mocks of the node's dependencies on contracts.
+/// The mocks of the node's dependencies on contracts: its followers, each of
+/// which takes it as its writer, and the nodes it reads and asks.
 pub struct Deps {
+    pub left_arm: left_arm::Mock,
+    pub right_arm: right_arm::Mock,
+    pub left_gripper: left_gripper::Mock,
+    pub right_gripper: right_gripper::Mock,
     pub collision_ctrl: Option<collision_ctrl::Mock>,
     pub other_transforms: Vec<other_transforms::Mock>,
     pub robot_init: robot_init::Mock,
@@ -68,6 +73,10 @@ pub async fn start_unserved(
     })
     .await?;
     let DepMocks {
+        left_arm,
+        right_arm,
+        left_gripper,
+        right_gripper,
         collision_ctrl,
         other_transforms,
         robot_init,
@@ -77,13 +86,16 @@ pub async fn start_unserved(
     } = mocks.deps;
     let mocks = Mocks {
         deps: Deps {
+            left_arm: left_arm.expect("a bound left arm"),
+            right_arm: right_arm.expect("a bound right arm"),
+            left_gripper: left_gripper.expect("a bound left gripper"),
+            right_gripper: right_gripper.expect("a bound right gripper"),
             collision_ctrl,
             other_transforms,
             robot_init,
             robot_identity,
             perception_geometry,
         },
-        pairings: mocks.pairings,
         fleet: ScriptedFleet::open(ROBOT),
     };
     Ok((harness, mocks, fault, fleet))

@@ -1,10 +1,10 @@
 """Tests for the lidar sensor around sim_robot_core's LidarSweeper, whose
 own tests cover when each ray is due, the pose it takes at its time, its
 range and the scans a sweep drops: the frame the sensor sweeps from, the
-scans it publishes, what its teardown drops and keeps, the pair it asks
-about, the rays that pass the lidar's own body, and where a model's lidar is
-mounted on its robot's stage. Fakes stand in for PhysX's scene; its own
-behavior is exercised only in a live engine."""
+scans it publishes, what its teardown drops and keeps, the lidar whose reader
+it asks about, the rays that pass the lidar's own body, and where a model's
+lidar is mounted on its robot's stage. Fakes stand in for PhysX's scene; its
+own behavior is exercised only in a live engine."""
 
 import math
 import sys

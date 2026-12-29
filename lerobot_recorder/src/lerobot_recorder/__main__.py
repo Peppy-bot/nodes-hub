@@ -1,6 +1,6 @@
-"""Wiring: parse parameters, discover the cameras, run one drain task per
-observed link and per camera stream into the latest-value cache, and serve
-record_episode.
+"""Wiring: parse parameters, discover the limbs and the cameras, run one drain
+task per stream of the limb and camera slots into the latest-value cache, and
+serve record_episode.
 
 Drain rule: a drain task only decodes and caches; anything slow (dataset
 writes, uploads) lives elsewhere, so a stalled sink can never block message
@@ -13,6 +13,7 @@ import asyncio
 import datetime
 import json
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import peppygen.clock
@@ -20,6 +21,8 @@ from peppygen import NodeBuilder, NodeRunner
 from peppygen.consumed_topics.color_cameras import (
     video_stream as color_cameras_video_stream,
 )
+from peppygen.consumed_topics.grippers import gripper_setpoints, gripper_states
+from peppygen.consumed_topics.joints import joint_setpoints, joint_states
 from peppygen.consumed_topics.rgbd_cameras import (
     depth_stream as rgbd_cameras_depth_stream,
 )
@@ -36,7 +39,7 @@ from . import plan as plan_mod
 from . import recording, storage
 from .episode import Recorder, Session
 from .log import log
-from .recording import Cache, CameraFrame, timestamp_to_ns
+from .recording import Cache, CameraFrame, LimbSamples, timestamp_to_ns
 from .sink import Sink
 
 # Backoff after a failed receive or service request, so a persistently
@@ -47,8 +50,8 @@ _SERVICE_RETRY_S = 1.0
 
 async def _drain(topic_module, route, token, label: str) -> None:
     """Route every (source, message) from one held subscription into the
-    cache; the generated subscription fans in every member bound to the slot,
-    tagging each message with the member that sent it. One bad message never
+    cache; the generated subscription fans in every producer linked to the
+    slot, tagging each message with the one it belongs to. One bad message never
     kills the drain: a decode or route error is logged and the next message is
     served. The drain returns when the node shuts down."""
     subscription = await topic_module.subscribe(token.node_runner)
@@ -92,31 +95,46 @@ class _DrainToken:
         await self._token.cancelled()
 
 
-def _route_link(cache: Cache, kind: plan_mod.LinkKind, parse_sample):
-    def route(source, message):
-        sample = parse_sample(kind, message)
-        if sample is None:
+def _route_link(cache: Cache, unpinned: set[ProducerRef], parse_sample, store):
+    def route(device, message):
+        limb = cache.limbs.get(device)
+        if limb is None:
+            if device not in unpinned:
+                unpinned.add(device)
+                log(
+                    f"{_address_of(device)} was linked after the start, so it has no name and "
+                    f"no dataset columns: its messages are not recorded"
+                )
             return
-        # The observed member set is live, but the recorded shape is the plan
-        # captured at startup, so a member that joined since then has no slot
-        # to write into and its messages are not recorded.
-        key = plan_mod.source_key(source)
-        if key in cache.links:
-            cache.links[key] = replace(sample, steps_back=cache.steps_back())
+        sample = parse_sample(message)
+        if sample is not None:
+            store(limb, replace(sample, steps_back=cache.steps_back()))
 
     return route
 
 
-def _link_routes(cache: Cache) -> list:
-    """Per observed slot, the (topic module, route, label) its drain runs
-    with; built as data so tests can check which parser each slot was wired
-    to without running a drain."""
+def _link_routes(cache: Cache, staleness_s: float) -> list:
+    """Per stream of the limb slots, the (topic module, route, label) its drain
+    runs with; built as data so tests can check which parser each stream was
+    wired to without running a drain."""
+    unpinned: set[ProducerRef] = set()
+
+    def measure(limb: LimbSamples, sample) -> None:
+        limb.measure(sample, staleness_s)
+
     return [
-        (topic_module, _route_link(cache, kind, parse), topic_module.LINK_ID)
-        for kind, observed, commanded in plan_mod.limb_slots()
-        for topic_module, parse in (
-            (observed, recording.state_sample),
-            (commanded, recording.action_sample),
+        (
+            topic_module,
+            _route_link(cache, unpinned, partial(parse, kind), store),
+            f"{kind.slot} {stream}",
+        )
+        for kind, states, setpoints in (
+            (plan_mod.LinkKind.JOINT, joint_states, joint_setpoints),
+            (plan_mod.LinkKind.GRIPPER, gripper_states, gripper_setpoints),
+        )
+        for topic_module, parse, store, stream in (
+            (states, recording.state_sample, measure, "states"),
+            (setpoints, recording.command_sample, LimbSamples.command, "setpoints"),
         )
     ]
 
@@ -143,49 +161,44 @@ def _route_frames(
     return route
 
 
-def _recorded_links(plan: plan_mod.RecordingPlan) -> dict:
-    """Which source fed which dataset dimension, as the session records it.
-    Keys are full source identities: the label alone drops core_node, and two
-    sources differing only there would collapse into one entry and hide a
-    swap between them."""
-    links = {
-        "state_links": {str(e.key): e.feature_key for e in plan.state},
-        "action_links": {str(e.key): e.feature_key for e in plan.action},
-    }
-    assert len(links["state_links"]) == len(plan.state)
-    assert len(links["action_links"]) == len(plan.action)
-    return links
+def _address_of(producer: ProducerRef) -> str:
+    return f"{producer.core_node}/{producer.link_target()}"
 
 
-def _check_same_links(session_dir: Path, plan: plan_mod.RecordingPlan) -> None:
-    """Refuse a session whose limbs were fed by different sources than this
-    launch binds, with `precondition_failed`. The dataset's own features
-    cannot catch a swap: limbs are named after the link their command
-    travels on, so relaunching with the sources bound in another order keeps
-    every name and shape identical while crossing one limb's measured stream
-    with another's commands. Every session this node opens records its
-    links, so a session without them is not one of ours, and is refused with
-    `rejected`."""
+def _recorded_limbs(plan: plan_mod.RecordingPlan) -> dict[str, str]:
+    """Which device fed which limb, as the session records it. The address is
+    full: two devices that differ only in their core node or in their endpoint
+    stay two, or a swap between them would not show."""
+    return {limb.name: _address_of(limb.device) for limb in plan.limbs}
+
+
+def _check_same_limbs(session_dir: Path, plan: plan_mod.RecordingPlan) -> None:
+    """Refuse a session whose limbs were fed by different devices than this
+    launch links, with `precondition_failed`. The dataset's own features
+    cannot catch a swap: the launcher names the limbs, so a launch that links
+    the devices in another order keeps every name and shape while one arm's
+    motion lands in the columns of the other. Every session this node opens
+    records its limbs, so a session without them is not one of ours, and is
+    refused with `rejected`."""
     provenance = session_dir / "session.json"
     try:
-        recorded = json.loads(provenance.read_text())
+        was = json.loads(provenance.read_text()).get("limbs")
     except (OSError, json.JSONDecodeError) as e:
         raise resume_session_svc.Failure(
             resume_session_svc.FailureKind.REJECTED, f"session.json unreadable: {e}"
         ) from e
-    for field, bound in _recorded_links(plan).items():
-        was = recorded.get(field)
-        if was is None:
-            raise resume_session_svc.Failure(
-                resume_session_svc.FailureKind.REJECTED,
-                f"session.json records no {field}; not a session this node wrote",
-            )
-        if was != bound:
-            raise resume_session_svc.Failure(
-                resume_session_svc.FailureKind.PRECONDITION_FAILED,
-                f"session recorded {field} {was}, this launch binds {bound}; "
-                f"appending would cross the limbs already in the dataset",
-            )
+    if was is None:
+        raise resume_session_svc.Failure(
+            resume_session_svc.FailureKind.REJECTED,
+            "session.json records no limbs; not a session this node wrote",
+        )
+    linked = _recorded_limbs(plan)
+    if was != linked:
+        raise resume_session_svc.Failure(
+            resume_session_svc.FailureKind.PRECONDITION_FAILED,
+            f"session recorded the limbs {was}, this launch links {linked}; "
+            f"appending would cross the limbs already in the dataset",
+        )
 
 
 def _resolve_existing_session(
@@ -194,7 +207,7 @@ def _resolve_existing_session(
     """The one path where an operator-supplied name reaches the filesystem:
     parsed before it touches a path, then checked against the session's
     recorded provenance. Raises resume_session's Failure: `rejected` for a
-    name that names no session of this node, and as _check_same_links
+    name that names no session of this node, and as _check_same_limbs
     does."""
     try:
         name = storage.parse_session_name(name)
@@ -206,12 +219,8 @@ def _resolve_existing_session(
             resume_session_svc.FailureKind.REJECTED,
             f"no session named {name} under this storage target",
         )
-    _check_same_links(session_dir, plan)
+    _check_same_limbs(session_dir, plan)
     return session_dir
-
-
-def _address_of(producer: ProducerRef) -> str:
-    return f"{producer.core_node}/{producer.link_target()}"
 
 
 def _write_session_json(session_dir: Path, params: Parameters, plan: plan_mod.RecordingPlan) -> None:
@@ -220,7 +229,7 @@ def _write_session_json(session_dir: Path, params: Parameters, plan: plan_mod.Re
         "fps": params.fps,
         "storage_root": params.storage_root,
         "s3_uri": params.s3_uri,
-        **_recorded_links(plan),
+        "limbs": _recorded_limbs(plan),
         "color_cameras": [_address_of(e.producer) for e in plan.color_cameras],
         "rgbd_cameras": [_address_of(e.producer) for e in plan.rgbd_cameras],
     }
@@ -251,11 +260,11 @@ async def setup(
     # the frame grid steps on it.
     clock = await clock_init(node_runner)
 
-    # The boot config seeds every observer slot with the launch's membership,
-    # so the robot's shape is readable right here in setup.
-    plan = plan_mod.discover(read_sources(node_runner))
+    # The boot config seeds every slot with the launch's membership, so the
+    # robot's shape is readable right here in setup.
+    plan = plan_mod.discover(read_sources(node_runner), config.limb_names)
     log(
-        f"{len(plan.state)} state link(s), "
+        f"limbs {', '.join(limb.label for limb in plan.limbs)}; "
         f"{len(plan.color_cameras)} color camera(s), {len(plan.rgbd_cameras)} rgbd camera(s)"
     )
 
@@ -344,7 +353,7 @@ async def setup(
     ]
     link_drains = [
         _drain(topic_module, route, token, label)
-        for topic_module, route, label in _link_routes(cache)
+        for topic_module, route, label in _link_routes(cache, config.max_staleness_s)
     ]
     return [
         asyncio.create_task(coro) for coro in link_drains + camera_drains

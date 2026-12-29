@@ -3,22 +3,24 @@ stream: measured state out, setpoints in, health and alerts out, readiness."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import asyncio
 import time
+from collections.abc import Callable
 
 import peppygen.clock
 from control_core_py import runtime
 from control_core_py.runtime import CancellationToken
 from peppygen import NodeBuilder, NodeRunner
+from peppygen.consumed_topics.arm import joint_setpoints
+from peppygen.consumed_topics.gripper import gripper_setpoints
 from peppygen.emitted_topics.alerts import alerts as alerts_topic
+from peppygen.emitted_topics.arm import joint_states
+from peppygen.emitted_topics.gripper import gripper_states
 from peppygen.emitted_topics.motor_health import motor_health as motor_health_topic
 from peppygen.exposed_services.ready import is_ready as is_ready_svc
 from peppygen.exposed_services.ready import set_model as set_model_svc
-from peppygen.paired_topics.arm import joint_setpoints, joint_states
-from peppygen.paired_topics.gripper import gripper_setpoints, gripper_states
 from peppygen.parameters import Parameters
+from peppylib import Turn
 from so101 import units
 from so101.device import PositionSample, captures_into
 from so101.setpoints import parse_gripper_setpoint, parse_joint_setpoints
@@ -103,16 +105,33 @@ async def _stream_states(
 async def _consume_setpoints(
     node_runner: NodeRunner,
     topic_module,
-    label: str,
-    parse_and_submit,
+    parse,
+    submit,
     token: CancellationToken,
 ):
-    """One setpoint stream over the shared gated consume, which drops a
-    violating message with its own edge-triggered log; the alert surface
-    carries motor conditions only."""
+    """The setpoints of one limb's writer over the shared gated consume, which
+    drops a violating message with its own edge-triggered log; the alert
+    surface carries motor conditions only. The target `parse` gives goes to
+    `submit` only while the turn of its writer runs. The device keeps the last
+    target it took past the end of that turn, until the first of the next
+    writer."""
+
+    def take(turn: Turn, message) -> None:
+        target = parse(message)
+        permit = turn.try_apply()
+        if permit is None:
+            return
+        with permit:
+            submit(target)
+
     subscription = await topic_module.subscribe(node_runner)
     await runtime.consume_gated(
-        subscription, token, label, peppygen.clock.now, WIRE_AGE_LIMIT_S, parse_and_submit,
+        subscription,
+        token,
+        topic_module.TOPIC_NAME,
+        peppygen.clock.now,
+        WIRE_AGE_LIMIT_S,
+        take,
     )
 
 
@@ -288,15 +307,15 @@ def make_setup(hardware_factory=_lerobot_hardware):
         alert_publisher = await alerts_topic.declare_publisher(node_runner)
         alert_bus = _AlertBus(alert_publisher)
 
-        def submit_joints(message):
+        def parse_arm_target(message) -> tuple[float, ...]:
             positions_rad = parse_joint_setpoints(
                 message.positions, message.velocities, message.efforts
             )
-            device.submit_arm_target(units.joints_deg_from_rad(positions_rad))
+            return units.joints_deg_from_rad(positions_rad)
 
-        def submit_gripper(message):
+        def parse_gripper_target(message) -> float:
             opening = parse_gripper_setpoint(message.opening, message.max_effort)
-            device.submit_gripper_target(units.gripper_percent_from_fraction(opening))
+            return units.gripper_percent_from_fraction(opening)
 
         def build_joint_states(stamp: float, sample: PositionSample):
             positions = list(units.joints_rad_from_deg(sample.positions_deg))
@@ -347,14 +366,14 @@ def make_setup(hardware_factory=_lerobot_hardware):
             ),
             asyncio.create_task(
                 _consume_setpoints(
-                    node_runner, joint_setpoints, "joint_setpoints",
-                    submit_joints, token,
+                    node_runner, joint_setpoints, parse_arm_target,
+                    device.submit_arm_target, token,
                 )
             ),
             asyncio.create_task(
                 _consume_setpoints(
-                    node_runner, gripper_setpoints, "gripper_setpoints",
-                    submit_gripper, token,
+                    node_runner, gripper_setpoints, parse_gripper_target,
+                    device.submit_gripper_target, token,
                 )
             ),
             asyncio.create_task(

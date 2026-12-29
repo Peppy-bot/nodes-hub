@@ -15,16 +15,16 @@ base's node limits how fast the base's velocity changes.
 
 ## Making a robot drivable from a headset
 
-One headset serves the whole stack. Every robot that should be drivable from
-it pairs into the headset's slots, an arm and a gripper per hand, and its
-mobile base is linked to the headset. The controllers drive one robot at a
+One headset serves the whole stack. The arms, the grippers and the mobile base
+of every robot that should be drivable from it are linked to the headset's
+slots, an arm and a gripper per hand. The controllers drive one robot at a
 time: the one chosen on the headset's page. Implement these on the robot's
-side and bind them in a launcher. No code here changes.
+side and link them in a launcher. No code here changes.
 
 | Interface | Kind | Your robot's side | Slots on this node |
 |---|---|---|---|
-| `pose_link/v1` | pairing | `follower` | `left_arm`, `right_arm` (any number of robots) |
-| `gripper_link/v1` | pairing | `follower` | `left_gripper`, `right_gripper` (any number of robots) |
+| `pose_link/v1` | contract | implementer | `left_arm`, `right_arm` (any number of robots; the headset writes to the chosen robot's while a person drives it) |
+| `gripper_link/v1` | contract | implementer | `left_gripper`, `right_gripper` (any number of robots; the headset writes to the chosen robot's while a person drives it) |
 | `drive_link/v1` | contract | implementer | `base` (any number of robots; the headset writes to the chosen robot's while a person drives it) |
 | `rgb_camera/v1` | contract | implementer | `color_cameras` (any number) |
 | `rgbd_camera/v1` | contract | implementer | `rgbd_cameras` (any number, colour half only) |
@@ -32,9 +32,8 @@ side and bind them in a launcher. No code here changes.
 | `robot_stop/v1` | contract | implementer | `robot_stop` (any number; a squeeze stops the moves in flight on the robot it takes) |
 | `episode_recording/v1` | contract | implementer | `recorder` (any number; the chosen robot's takes the left face buttons) |
 
-The pairings are defined in `pairings-hub` (`robot/pose_link.json5`,
-`robot/gripper_link.json5`), and `drive_link` in `contracts-hub`
-(`robot/drive_link.json5`). On the wire:
+The three links are defined in `contracts-hub` (`robot/pose_link.json5`,
+`robot/gripper_link.json5`, `robot/drive_link.json5`). On the wire:
 positions are metres, orientations are unit quaternions `[x, y, z, w]`
 (scalar last), each `pose_states` message names the follower's robot frame
 in `frame`, and each setpoint of an arm names the frame
@@ -54,35 +53,33 @@ Every slot is optional. A robot is named by the copy its backbone runs in,
 or, outside any copy, by its backbone's instance id. The headset drives only
 the robots of the fleet listing, the copies of the stack: a robot that a
 launcher deploys outside any copy shows on the page, and a squeeze on it
-does nothing. A robot pairs only the parts it has: a single-arm robot pairs
-the right side, and a robot without grippers leaves the gripper slots alone.
-The robot declares the pairs from its own side, naming this node's slots:
+does nothing. The launcher links the headset to the parts that the robot has:
+the right side for a single-arm robot, and no gripper for a robot without
+one. It does so under the option that selects the robot, with the robot's
+postures, robot_stop, recorder and cameras, so a robot that joins later brings
+them with it:
 
 ```json5
 {
-  source: { name: "openarm_backbone", tag: "v1" },
-  instances: [{
-    instance_id: "backbone_inst",
-    links: {
-      leader_left_arm_pose: "headset_inst/left_arm",
-      leader_right_arm_pose: "headset_inst/right_arm",
-      leader_left_gripper: "headset_inst/left_gripper",
-      leader_right_gripper: "headset_inst/right_gripper",
-    },
-  }],
+  target: "headset_inst",
+  add_links: {
+    left_arm: ["backbone_inst/leader_left_arm_pose"],
+    right_arm: ["backbone_inst/leader_right_arm_pose"],
+    left_gripper: ["backbone_inst/leader_left_gripper"],
+    right_gripper: ["backbone_inst/leader_right_gripper"],
+    postures: ["backbone_inst"],
+    robot_stop: ["backbone_inst"],
+    rgbd_cameras: ["chest"],
+  },
 }
 ```
 
-and the launcher adds the robot's postures, robot_stop, recorder and cameras
-to the headset under the option that selects the robot, so a robot that
-joins later brings them with it: `add_links: { postures: ["backbone_inst"],
-robot_stop: ["backbone_inst"], rgbd_cameras: ["chest"] }` on
-`headset_inst`. A mobile base's backbone pairs nothing: the launcher links the
-headset to it, and adds its robot_stop for the squeeze: `add_links: { base:
-["backbone_inst"], robot_stop: ["backbone_inst"] }`. The page's **Robot** card
-lists these robots, the paired and the linked ones, in name order and picks
-the one to drive; it works from a laptop's browser as well as the headset's.
-Until a robot is chosen, or while the
+For a mobile base, the launcher links its backbone, and the backbone's
+robot_stop for the squeeze:
+`add_links: { base: ["backbone_inst"], robot_stop: ["backbone_inst"] }`.
+The page's **Robot** card lists the robots with a linked arm, gripper or base
+in name order and picks the one to drive; it works from a laptop's browser as
+well as the headset's. Until a robot is chosen, or while the
 chosen one is away, the controllers keep the robot they are driving; if that
 robot leaves, they fall back to the first robot in the slots. When the chosen
 robot returns, it takes over again.
@@ -91,7 +88,7 @@ The headset shows the chosen robot's cameras, one panel per camera role,
 where the role is the camera's instance id in the robot's fragment
 (`wrist_left`, `chest`). The roles `wrist_left` and `wrist_right` are
 special: those panels anchor to the controllers instead of floating. A robot
-that pairs one arm, such as the SO-101, shows its one `wrist` camera on the
+with one linked arm, such as the SO-101, shows its one `wrist` camera on the
 wrist panel of the hand that drives it. `status` is reserved for the status
 panel while it is on. When another robot is chosen, the hands and the panels
 switch to it at once: the page drops the panels the new robot has no camera
@@ -99,31 +96,37 @@ for and adds its own. Every panel is fed the chosen robot's newest frame 30
 times a second, the rate the headset's video tracks play at, and a camera
 that stops delivering reads NO SIGNAL.
 
-## The write access of a base
+## The write access of an arm, a gripper and a base
 
-One node at a time writes to a base: its daemon gives the write access of
-`drive_link` to one writer and refuses every other one at once. The headset
-declares the slot `base` with `write_access: "on_demand"`: being linked to a
-base drives nothing and excludes nobody, so a headset, a console and a program
-that declare the same can be linked to one base and drive it in turn.
+One node at a time writes to each arm, each gripper and each base: the daemon
+gives the write access of a device to one writer and refuses every other one
+at once. The headset declares its arm, gripper and base slots with
+`write_access: "on_demand"`: being linked to a device drives nothing and
+excludes nobody, so a headset, a console and a program that declare the same
+can be linked to one robot and drive it in turn.
 
-- **Taking the base.** A squeeze takes the robot's lease, or has the daemon
-  check a take-over, then takes the write access of the base, then stops the
-  planned moves in flight, and only then streams.
-- **A base that another node drives.** The squeeze is refused at once, and the
-  `BASE` row names the node: `squeeze refused: navigator_inst drives the
-  base`. The headset stops no move of the robot and gives back the lease when
-  the squeeze alone took it. An arm that a hand drives goes on under the
-  lease, and so does a posture move.
-- **Giving it back.** The write access stays while either grip is held on the
-  base, the sticks at rest or not. Once both let go, the headset ends its
-  release burst, gives the write access back, and releases the lease last.
-  A write access whose answer comes after the grip was released goes back at
-  once, and the base does not move.
-- **An end from outside.** When the base's node stops, or an operator frees
-  the base (`peppy node free`), the headset lets go of the base alone, and the
-  `BASE` row says so. The held grip drives the base no more until it is
-  released and squeezed again; the hands' arms go on.
+- **Taking it.** A squeeze takes the arm and the gripper of its hand, both or
+  neither, and one for the base takes the base. Each takes the robot's lease
+  first, or has the daemon check a take-over, then the write access, then
+  stops the planned moves in flight, and only then streams.
+- **A device that another node drives.** The squeeze is refused at once, and
+  the row of the hand or of the base names the node: `squeeze refused:
+  policy_inst drives the right arm`, or `squeeze refused: navigator_inst
+  drives the base`. A hand that got one of its arm and its gripper gives it
+  back at once and drives neither. The headset stops no move of the robot and
+  gives back the lease when nothing else holds it. What the other hand and the
+  thumbsticks drive goes on under the lease, and so does a posture move.
+- **Giving it back.** A hand keeps its write access while its grip is held,
+  and the base's stays while either grip is held on the base, the sticks at
+  rest or not. After the let-go, the headset ends the release burst, gives the
+  write access back, and releases the lease last. A write access whose answer
+  comes after the grip was released goes back at once, and nothing moves.
+- **An end from outside.** When the device's node stops, or an operator frees
+  the device (`peppy node free`), the headset lets go of what it drove with
+  that device alone, and the row says so. An arm and a base get no release
+  burst then; an arm whose gripper is freed gets its burst, then goes back.
+  The held grip drives that hand, or the base, no more until it is released
+  and squeezed again; the rest goes on.
 
 ## Robot leases
 
@@ -140,12 +143,12 @@ outside any copy:
 
 - **The lease follows the grip.** A squeeze on a robot that the headset does
   not drive yet takes the robot's lease under the name `driven from the
-  headset`, takes the write access of the base when the squeeze is for the
-  base, stops the planned moves in flight on the robot (`stop` of
-  `robot_stop`, with that name as the reason), and only then streams. The
-  headset releases the lease once no hand drives the robot's arms or its
-  base, after the release burst of the last of them and the return of the
-  base's write access, and no posture move of its own runs.
+  headset`, takes the write access of what it drives, stops the planned moves
+  in flight on the robot (`stop` of `robot_stop`, with that name as the
+  reason), and only then streams. The headset releases the lease once no hand
+  drives the robot's arms or its base, after the release burst of the last of
+  them and the return of every write access on the robot, and no posture move
+  of its own runs.
 - **A held robot.** While another client holds the lease, a squeeze does
   nothing and the hand's row names the holder and the lease name. The other
   clients see the lease in the fleet listing under the holder
@@ -166,8 +169,8 @@ outside any copy:
   whether it may still move that robot, and lets go unless a fleet listing
   as recent as a yes names it as the holder. A squeeze held through a let-go
   of the chosen robot, a refused lease, a change of robot or the loss of the
-  robot's pair or base drives nothing until it is released, on every grip it
-  drives: its hand's arm and gripper, and the base. A squeeze or a press
+  robot's arm, gripper or base drives nothing until it is released, on every
+  grip it drives: its hand's arm and gripper, and the base. A squeeze or a press
   still waiting when the headset lets go of its robot is dropped, and its
   row says why, so nothing started before a let-go runs after it. While the
   headset asks the daemon whether a lease of the robot ended, a squeeze
@@ -185,18 +188,17 @@ outside any copy:
   before its lease is released. After a let-go, such as at a halt, it is
   stopped too, unless another client holds the robot by then.
 
-After the headset releases a lease, a program that takes it at once can see
-the backbone refuse its first goals with `leader_streaming` for up to 250
-ms. After a let-go at once, the refusals can last until the headset sees the
-change, then for the release burst, and for 250 ms more. The headset's stream
-to a base ends with its write access, which goes back before the lease: a
-program that takes the lease of a base finds no stream of the headset on it.
+The headset's streams end with their write access, which goes back before the
+lease: a program that takes the lease finds no stream of the headset on the
+robot, and the backbone refuses none of its goals with `leader_streaming`.
+After a let-go at once, such as at a lost lease, these refusals can last until
+the headset sees the change, then for the release burst.
 
 ## Operating it
 
 Open the URL the node prints at startup in the headset's browser and press
 **Start**, or **Start Passthrough** to see the room around the panels. The
-page is teleop_xr's; it holds the **Robot** card, which lists each paired
+page is teleop_xr's; it holds the **Robot** card, which lists each linked
 robot with who holds it, read from this node's `/robot` route and kept
 current by its `/robot/events` stream, and the camera feeds, which list the
 headset's panels from the first load. Without a bound camera only the
@@ -209,11 +211,14 @@ whatever camera you bind.
   nothing until it is released. Release to let go. Letting go streams the
   measured pose for a quarter second and at least three setpoints, so the
   follower stops where it is, and then that hand's slots fall silent until
-  the next squeeze. A squeeze on a robot whose pair has no fresh measured
+  the next squeeze. A squeeze on a robot whose arm has no fresh measured
   pose says `squeeze refused: no measured pose` on the hand's row for three
   seconds.
-- **Motion**: relative to the squeeze. The commanded pose is where the
-  end-effector was when you engaged, displaced by your hand's motion since,
+- **Motion**: relative to the squeeze. The hand starts from the pose the arm
+  measures once the robot is taken and its planned moves are stopped, so an
+  arm that another client moved since the last release stays where it is; with
+  no fresh measured pose then, the hand sends nothing until one comes. The
+  commanded pose is that start, displaced by your hand's motion since,
   scaled by `motion_scale` (orientation is never scaled). Release, reposition,
   and squeeze again to re-centre.
 - **Trigger**: the gripper, analog. Released rests at `gripper_open_fraction`
@@ -332,10 +337,10 @@ the headset holds every sensor of the chosen robot under the holder name
 `headset`, so that its panels show that robot's cameras at their own rate.
 Without a session it holds nothing: a launcher deploys the headset beside a
 simulation whether or not someone wears it, and the chosen robot falls back
-to the first robot paired, which would keep that robot's cameras live for
+to the first robot linked, which would keep that robot's cameras live for
 nobody. The headset renews the hold a third of the way through each hold
 length (`hold_ms`) that the simulation answers with. When another robot is
-chosen, no robot is paired or the session ends, it releases its hold on the robot it held
+chosen, no robot is linked or the session ends, it releases its hold on the robot it held
 before, and it releases its hold when the node stops. A hold that gets an error reply, or whose call fails, is logged once and
 tried again a second later; until then the cameras stream at 1 Hz. The
 launcher binds the simulation to the `sensor_streams` slot. On a physical
@@ -409,11 +414,12 @@ panel. See `peppy.json5` for the full list and defaults.
 
 ## Development
 
-`__main__`, `publish` and `page` import the generated modules, `base` and
-`panel` import them through `publish`, and `base` and `sensor_hold` import
-peppylib; every other module is pure of peppy. The tests drive the generated
-modules through the peppygen harness, so the full suite needs the synced
-environment (and nothing served):
+`__main__` alone imports the generated modules of the slots and hands them to
+the others. `drive` takes the refusals of a write access from peppylib, and
+`sensor_hold` its error; the other modules use only the clock, the node runner
+and `ProducerRef` of peppy, or nothing. The tests drive the generated modules
+through the peppygen harness, so the full suite needs the synced environment
+(and nothing served):
 
 ```bash
 peppy node sync   # resolves the peppygen/peppylib path dependencies uv needs

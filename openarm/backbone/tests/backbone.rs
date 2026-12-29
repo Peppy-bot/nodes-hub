@@ -1,5 +1,5 @@
 //! Integration tests over the generated harness: the backbone in-process, the
-//! robot initializer, the leading node and the four limb followers all played
+//! robot initializer, the leading nodes and the four limb followers all played
 //! by generated mocks over the real wire.
 //!
 //! Fixture notes, from what the node actually does:
@@ -10,13 +10,10 @@
 //!   services stand outside that gate and answer from bringup.
 //! - `coordinator::seed_all` then gates streaming on a first measured state
 //!   from BOTH arms and BOTH grippers, and `liveness` freezes a limb that goes
-//!   silent for `follower_stale_timeout_s`. The harness pins every pairing slot to a
-//!   mock (only the `collision_ctrl` and `perception_geometry` dependency
-//!   slots have a `_vacant` knob), so
-//!   each test pumps all four follower back-channels at a rate inside the
-//!   stale limit. The unselected slots (pose pairs, upstream gripper pairs,
-//!   and any leader pair a test does not drive) stay silent, which is exactly
-//!   what an unbound optional slot delivers.
+//!   silent for `follower_stale_timeout_s`. The harness links the node to a mock
+//!   of every follower, so each test pumps the states of all four at a rate
+//!   inside the stale limit. Every leader slot has no writer until the test
+//!   links one ([`link_leader`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,7 +33,8 @@ use peppygen::fixtures::exposed_actions::limb_motion::{move_arm_joints, move_gri
 use peppygen::fixtures::exposed_services::limb_motion::check_arm_move;
 use peppygen::fixtures::harness::{Config, Harness};
 use peppygen::mock::deps::perception_geometry::{get_color_intrinsics, get_depth_intrinsics};
-use peppylib::testing::HarnessClock;
+use peppylib::testing::{HarnessClock, HarnessDevice, MockWriter};
+use peppylib::write_access::WriteAccess;
 use tokio::sync::{mpsc, oneshot, watch};
 
 mod helpers;
@@ -340,27 +338,60 @@ macro_rules! pump_gripper_half_open {
 macro_rules! pump_right_arm_and_grippers {
     ($mocks:ident) => {
         pump_arm_at_home!(
-            $mocks.pairings.right_arm.joint_states,
-            peppygen::paired_topics::right_arm::joint_states,
+            $mocks.deps.right_arm.joint_states,
+            peppygen::consumed_topics::right_arm::joint_states,
             right_home(),
         );
         pump_gripper_half_open!(
-            $mocks.pairings.left_gripper.gripper_states,
-            peppygen::paired_topics::left_gripper::gripper_states
+            $mocks.deps.left_gripper.gripper_states,
+            peppygen::consumed_topics::left_gripper::gripper_states
         );
         pump_gripper_half_open!(
-            $mocks.pairings.right_gripper.gripper_states,
-            peppygen::paired_topics::right_gripper::gripper_states
+            $mocks.deps.right_gripper.gripper_states,
+            peppygen::consumed_topics::right_gripper::gripper_states
         );
     };
 }
+
+/// A leader of one limb: a controller that has the write access of the limb's
+/// leader slot for as long as this is kept, and the publisher of its setpoints.
+struct Leader<Setpoints> {
+    _writer: MockWriter,
+    setpoints: Setpoints,
+}
+
+/// Links a controller to the leader slot `$slot` of the node under `$harness`,
+/// a [`Leader`] that sends `$topic`.
+macro_rules! link_leader {
+    ($harness:expr, $slot:ident :: $topic:ident) => {{
+        let writer = $harness
+            .devices
+            .$slot
+            .writer_as(
+                concat!("mock-", stringify!($slot)),
+                WriteAccess::WhileLinked,
+            )
+            .await?;
+        let setpoints =
+            peppygen::fixtures::consumed_topics::$slot::$topic::Publisher::declare(&writer).await?;
+        Leader {
+            _writer: writer,
+            setpoints,
+        }
+    }};
+}
+
+type LeftArmLeader =
+    Leader<peppygen::fixtures::consumed_topics::leader_left_arm::joint_setpoints::Publisher>;
+type LeftGripperLeader =
+    Leader<peppygen::fixtures::consumed_topics::leader_left_gripper::gripper_setpoints::Publisher>;
 
 /// One leader `joint_setpoints` command at `positions` (velocities/efforts
 /// ride empty: the backbone plans its own velocity shaping).
 fn leader_command(
     positions: [f64; 7],
-) -> peppygen::paired_topics::leader_left_arm::joint_setpoints::Message {
-    peppygen::paired_topics::leader_left_arm::joint_setpoints::Message {
+) -> peppygen::consumed_topics::leader_left_arm::joint_setpoints::Message {
+    peppygen::consumed_topics::leader_left_arm::joint_setpoints::Message {
         timestamp: SystemTime::now(),
         positions: positions.to_vec(),
         velocities: Vec::new(),
@@ -501,7 +532,7 @@ macro_rules! spawn_arm_follower {
                         }
                     }
                     received = setpoints.next() => match received {
-                        Ok(Some(m)) if m.positions.len() == 7 => {
+                        Ok(Some((_, m))) if m.positions.len() == 7 => {
                             let setpoint: [f64; 7] =
                                 m.positions.try_into().expect("seven joint positions");
                             velocity_record
@@ -541,8 +572,8 @@ const NO_STANDING_ERROR: [f64; 7] = [0.0; 7];
 
 /// Plays the left arm as a perfect follower ([`spawn_arm_follower`]).
 fn spawn_left_arm_follower(
-    states: peppygen::mock::pairings::left_arm::joint_states::Publisher,
-    setpoints: peppygen::mock::pairings::left_arm::joint_setpoints::Subscription,
+    states: peppygen::mock::deps::left_arm::joint_states::Publisher,
+    setpoints: peppygen::mock::deps::left_arm::joint_setpoints::Subscription,
 ) -> ArmFollower {
     spawn_left_arm_follower_off_by(states, setpoints, NO_STANDING_ERROR)
 }
@@ -550,14 +581,14 @@ fn spawn_left_arm_follower(
 /// Plays the left arm as a follower that stands `standing_error` off each
 /// setpoint ([`spawn_arm_follower`]).
 fn spawn_left_arm_follower_off_by(
-    states: peppygen::mock::pairings::left_arm::joint_states::Publisher,
-    setpoints: peppygen::mock::pairings::left_arm::joint_setpoints::Subscription,
+    states: peppygen::mock::deps::left_arm::joint_states::Publisher,
+    setpoints: peppygen::mock::deps::left_arm::joint_setpoints::Subscription,
     standing_error: [f64; 7],
 ) -> ArmFollower {
     spawn_arm_follower!(
         states,
         setpoints,
-        peppygen::paired_topics::left_arm::joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         standing_error,
         left_home(),
     )
@@ -565,8 +596,8 @@ fn spawn_left_arm_follower_off_by(
 
 /// Plays the right arm as a perfect follower ([`spawn_arm_follower`]).
 fn spawn_right_arm_follower(
-    states: peppygen::mock::pairings::right_arm::joint_states::Publisher,
-    setpoints: peppygen::mock::pairings::right_arm::joint_setpoints::Subscription,
+    states: peppygen::mock::deps::right_arm::joint_states::Publisher,
+    setpoints: peppygen::mock::deps::right_arm::joint_setpoints::Subscription,
 ) -> ArmFollower {
     spawn_right_arm_follower_off_by(states, setpoints, NO_STANDING_ERROR)
 }
@@ -574,14 +605,14 @@ fn spawn_right_arm_follower(
 /// Plays the right arm as a follower that stands `standing_error` off each
 /// setpoint ([`spawn_arm_follower`]).
 fn spawn_right_arm_follower_off_by(
-    states: peppygen::mock::pairings::right_arm::joint_states::Publisher,
-    setpoints: peppygen::mock::pairings::right_arm::joint_setpoints::Subscription,
+    states: peppygen::mock::deps::right_arm::joint_states::Publisher,
+    setpoints: peppygen::mock::deps::right_arm::joint_setpoints::Subscription,
     standing_error: [f64; 7],
 ) -> ArmFollower {
     spawn_arm_follower!(
         states,
         setpoints,
-        peppygen::paired_topics::right_arm::joint_states,
+        peppygen::consumed_topics::right_arm::joint_states,
         standing_error,
         right_home(),
     )
@@ -720,7 +751,7 @@ macro_rules! spawn_gripper_follower {
                         tx.send_replace(opening);
                     }
                     received = setpoints.next() => match received {
-                        Ok(Some(m)) => {
+                        Ok(Some((_, m))) => {
                             commanded = m.opening;
                             record.lock().expect("no panic while recording").push(GripperSetpoint {
                                 opening: m.opening,
@@ -746,8 +777,8 @@ macro_rules! spawn_gripper_follower {
 /// Plays the left gripper as a lagging follower whose jaws an object stops
 /// at `object_at` ([`spawn_gripper_follower`]).
 fn spawn_left_gripper_follower(
-    states: peppygen::mock::pairings::left_gripper::gripper_states::Publisher,
-    setpoints: peppygen::mock::pairings::left_gripper::gripper_setpoints::Subscription,
+    states: peppygen::mock::deps::left_gripper::gripper_states::Publisher,
+    setpoints: peppygen::mock::deps::left_gripper::gripper_setpoints::Subscription,
     object_at: f64,
 ) -> GripperFollower {
     spawn_left_gripper_follower_at(states, setpoints, LAGGING_GRIPPER_STEP, object_at)
@@ -757,15 +788,15 @@ fn spawn_left_gripper_follower(
 /// [`STATE_PUMP_PERIOD`] and that an object stops at `object_at`
 /// ([`spawn_gripper_follower`]).
 fn spawn_left_gripper_follower_at(
-    states: peppygen::mock::pairings::left_gripper::gripper_states::Publisher,
-    setpoints: peppygen::mock::pairings::left_gripper::gripper_setpoints::Subscription,
+    states: peppygen::mock::deps::left_gripper::gripper_states::Publisher,
+    setpoints: peppygen::mock::deps::left_gripper::gripper_setpoints::Subscription,
     step: f64,
     object_at: f64,
 ) -> GripperFollower {
     spawn_gripper_follower!(
         states,
         setpoints,
-        peppygen::paired_topics::left_gripper::gripper_states,
+        peppygen::consumed_topics::left_gripper::gripper_states,
         step,
         object_at
     )
@@ -775,14 +806,14 @@ fn spawn_left_gripper_follower_at(
 /// [`STATE_PUMP_PERIOD`], with nothing between them
 /// ([`spawn_gripper_follower`]).
 fn spawn_right_gripper_follower_at(
-    states: peppygen::mock::pairings::right_gripper::gripper_states::Publisher,
-    setpoints: peppygen::mock::pairings::right_gripper::gripper_setpoints::Subscription,
+    states: peppygen::mock::deps::right_gripper::gripper_states::Publisher,
+    setpoints: peppygen::mock::deps::right_gripper::gripper_setpoints::Subscription,
     step: f64,
 ) -> GripperFollower {
     spawn_gripper_follower!(
         states,
         setpoints,
-        peppygen::paired_topics::right_gripper::gripper_states,
+        peppygen::consumed_topics::right_gripper::gripper_states,
         step,
         0.0
     )
@@ -792,8 +823,8 @@ fn spawn_right_gripper_follower_at(
 /// [`spawn_left_gripper_follower`]). The returned watch carries the latest
 /// published opening.
 fn spawn_lagging_left_gripper_follower(
-    states: peppygen::mock::pairings::left_gripper::gripper_states::Publisher,
-    setpoints: peppygen::mock::pairings::left_gripper::gripper_setpoints::Subscription,
+    states: peppygen::mock::deps::left_gripper::gripper_states::Publisher,
+    setpoints: peppygen::mock::deps::left_gripper::gripper_setpoints::Subscription,
 ) -> watch::Receiver<f64> {
     spawn_left_gripper_follower(states, setpoints, 0.0).jaws
 }
@@ -834,7 +865,7 @@ fn vacant(parameters: peppygen::Parameters) -> Config {
 /// coordinator has then seeded every limb. Thus a goal sent from now on
 /// runs, and the seed wait does not refuse it.
 async fn await_streaming(
-    mut right_wire: peppygen::mock::pairings::right_arm::joint_setpoints::Subscription,
+    mut right_wire: peppygen::mock::deps::right_arm::joint_setpoints::Subscription,
 ) -> peppygen::Result<()> {
     tokio::time::timeout(DEADLINE, right_wire.next())
         .await
@@ -856,8 +887,8 @@ struct LeftFollowers {
 struct LeftRig {
     arm: ArmFollower,
     gripper: GripperFollower,
-    arm_leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
-    gripper_leader: peppygen::mock::pairings::leader_left_gripper::gripper_setpoints::Publisher,
+    arm_leader: LeftArmLeader,
+    gripper_leader: LeftGripperLeader,
     fleet: ScriptedFleet,
 }
 
@@ -866,17 +897,19 @@ struct LeftRig {
 /// follower.
 async fn start_left_rig(object_at: f64) -> peppygen::Result<(Harness, LeftRig)> {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
-    let rig = left_rig_of(mocks, object_at, NO_STANDING_ERROR).await?;
+    let rig = left_rig_of(&harness, mocks, object_at, NO_STANDING_ERROR).await?;
     Ok((harness, rig))
 }
 
-/// The robot of the node that `mocks` serve, ready, once streaming begins:
+/// The robot of the node under `harness` that `mocks` serve, ready, once
+/// streaming begins:
 /// - The left arm is a follower that stands `standing_error` off each
 ///   setpoint (see [`spawn_left_arm_follower_off_by`]).
 /// - The left gripper lags its commands, and an object stops its jaws at
 ///   `object_at` (see [`spawn_left_gripper_follower`]).
 /// - The right arm stands at [`home`] and the right gripper is half open.
 async fn left_rig_of(
+    harness: &Harness,
     mocks: helpers::Mocks,
     object_at: f64,
     standing_error: [f64; 7],
@@ -886,30 +919,30 @@ async fn left_rig_of(
         Arc::new(AtomicBool::new(true)),
     );
     let arm = spawn_left_arm_follower_off_by(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
         standing_error,
     );
     pump_arm_at_home!(
-        mocks.pairings.right_arm.joint_states,
-        peppygen::paired_topics::right_arm::joint_states,
+        mocks.deps.right_arm.joint_states,
+        peppygen::consumed_topics::right_arm::joint_states,
         right_home(),
     );
     pump_gripper_half_open!(
-        mocks.pairings.right_gripper.gripper_states,
-        peppygen::paired_topics::right_gripper::gripper_states
+        mocks.deps.right_gripper.gripper_states,
+        peppygen::consumed_topics::right_gripper::gripper_states
     );
     let gripper = spawn_left_gripper_follower(
-        mocks.pairings.left_gripper.gripper_states,
-        mocks.pairings.left_gripper.gripper_setpoints,
+        mocks.deps.left_gripper.gripper_states,
+        mocks.deps.left_gripper.gripper_setpoints,
         object_at,
     );
-    await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
+    await_streaming(mocks.deps.right_arm.joint_setpoints).await?;
     Ok(LeftRig {
         arm,
         gripper,
-        arm_leader: mocks.pairings.leader_left_arm.joint_setpoints,
-        gripper_leader: mocks.pairings.leader_left_gripper.gripper_setpoints,
+        arm_leader: link_leader!(harness, leader_left_arm::joint_setpoints),
+        gripper_leader: link_leader!(harness, leader_left_gripper::gripper_setpoints),
         fleet: mocks.fleet,
     })
 }
@@ -1256,9 +1289,9 @@ async fn complete_gripper_move_within(
 
 /// Readiness gate + minimal fan-through: with the robot ready, `collision_ctrl`
 /// vacant and only the left leader driving, the leading node's joint command
-/// crosses the whole pipeline (listener -> chase -> governor -> pairing wire)
+/// crosses the whole pipeline (listener -> chase -> governor -> arm wire)
 /// to the left arm mock, while the uncommanded right arm holds its seeded pose
-/// bit-exact and the unselected slots stay silent.
+/// bit-exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_command_fans_through_to_the_governed_arm_wire() -> peppygen::Result<()> {
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
@@ -1268,20 +1301,19 @@ async fn a_leader_command_fans_through_to_the_governed_arm_wire() -> peppygen::R
         Arc::new(AtomicBool::new(true)),
     );
     pump_arm_at_home!(
-        mocks.pairings.left_arm.joint_states,
-        peppygen::paired_topics::left_arm::joint_states,
+        mocks.deps.left_arm.joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         left_home(),
     );
     pump_right_arm_and_grippers!(mocks);
 
-    let mut left_wire = mocks.pairings.left_arm.joint_setpoints;
-    let mut right_wire = mocks.pairings.right_arm.joint_setpoints;
-    let leader = mocks.pairings.leader_left_arm.joint_setpoints;
+    let mut left_wire = mocks.deps.left_arm.joint_setpoints;
+    let mut right_wire = mocks.deps.right_arm.joint_setpoints;
 
     // Streaming begins (both arms + both grippers seeded): before any command,
     // every published setpoint is the held seed. The uncommanded right arm
     // holds it bit-exact through the whole governed pipeline.
-    let first_right = tokio::time::timeout(DEADLINE, right_wire.next())
+    let (_, first_right) = tokio::time::timeout(DEADLINE, right_wire.next())
         .await
         .expect("the right arm wire must start streaming once all followers report")?
         .expect("right arm subscription open");
@@ -1294,28 +1326,24 @@ async fn a_leader_command_fans_through_to_the_governed_arm_wire() -> peppygen::R
         );
     }
 
-    // The leading node commands an elbow bend on the left arm only, once the
-    // node's subscription to it stands. The watch keeps the latest command, so
-    // one delivery suffices; the republish on an empty read window covers a
-    // best-effort drop.
+    // The leading node commands an elbow bend on the left arm only. The watch
+    // keeps the latest command, so one delivery suffices; the republish on an
+    // empty read window covers a best-effort drop.
     let mut target = left_home();
     target[3] = 0.4;
-    assert!(
-        leader.wait_for_subscriber(DEADLINE).await?,
-        "the node never subscribed to the left leader"
-    );
+    let leader = link_leader!(harness, leader_left_arm::joint_setpoints);
     let deadline = tokio::time::Instant::now() + DEADLINE;
-    leader.publish(&leader_command(target)).await?;
+    leader.setpoints.publish(&leader_command(target)).await?;
     loop {
         match tokio::time::timeout(READ_WINDOW, left_wire.next()).await {
             Ok(setpoint) => {
-                let setpoint = setpoint?.expect("left arm subscription open");
+                let (_, setpoint) = setpoint?.expect("left arm subscription open");
                 assert_eq!(setpoint.positions.len(), 7);
                 if (setpoint.positions[3] - target[3]).abs() < 0.05 {
                     break;
                 }
             }
-            Err(_) => leader.publish(&leader_command(target)).await?,
+            Err(_) => leader.setpoints.publish(&leader_command(target)).await?,
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -1375,7 +1403,7 @@ async fn a_goal_on_a_limb_with_no_fresh_follower_state_is_refused_at_admission()
 /// Exposed action end-to-end: `move_arm_joints` through the real action
 /// engine, with the left arm mock playing a perfect follower (it adopts every
 /// governed setpoint as its measured state). The goal must be admitted, the
-/// trajectory streamed down the pairing wire, and the goal must complete with
+/// trajectory streamed down the arm's wire, and the goal must complete with
 /// the measured (echoed) pose on the commanded target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn move_arm_joints_streams_a_trajectory_the_arm_follows_to_the_target() -> peppygen::Result<()>
@@ -1397,8 +1425,8 @@ async fn move_arm_joints_streams_a_trajectory_the_arm_follows_to_the_target() ->
         Arc::new(AtomicBool::new(true)),
     );
     let followed = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     )
     .followed;
     pump_right_arm_and_grippers!(mocks);
@@ -1407,7 +1435,7 @@ async fn move_arm_joints_streams_a_trajectory_the_arm_follows_to_the_target() ->
     // coordinator's first tick is refused at admission ("no fresh follower
     // state to anchor the move from"), so wait for the first governed
     // setpoint on the (uncommanded) right wire first.
-    await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
+    await_streaming(mocks.deps.right_arm.joint_setpoints).await?;
 
     // A known-good working posture (the coordinator's own unit tests hold it),
     // well clear of the other arm, so the tiny validated band never throttles.
@@ -1455,12 +1483,12 @@ async fn a_joint_move_the_governor_holds_fails_its_settle_with_timeout() -> pepp
         Arc::new(AtomicBool::new(true)),
     );
     let followed = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     )
     .followed;
     pump_right_arm_and_grippers!(mocks);
-    await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
+    await_streaming(mocks.deps.right_arm.joint_setpoints).await?;
 
     let mut inward = left_home();
     inward[2] = 1.5;
@@ -1513,8 +1541,8 @@ async fn a_pose_move_that_cannot_settle_fails_and_a_cancelled_one_reports_the_me
     let ready = launched_posture("left_arm", states::READY);
     let arm_captures = Captures::default();
     let arm_clock = arm_captures.clone();
-    pump_states!(mocks.pairings.left_arm.joint_states, || {
-        peppygen::paired_topics::left_arm::joint_states::Message {
+    pump_states!(mocks.deps.left_arm.joint_states, || {
+        peppygen::consumed_topics::left_arm::joint_states::Message {
             timestamp: arm_clock.stamp(),
             positions: ready.to_vec(),
             velocities: vec![0.0; 7],
@@ -1608,30 +1636,23 @@ async fn a_pose_move_that_cannot_settle_fails_and_a_cancelled_one_reports_the_me
     harness.shutdown().await
 }
 
-/// In pose mode the backbone relays each arm's measured grasp point up its
-/// pose_link slot: each pose_states names the robot frame and the time of the
-/// joints it comes from, and stands where limb_states reports the grasp point.
+/// The backbone reports each arm's measured grasp point on its pose_link slot,
+/// with no leader linked: each pose_states names the robot frame and the time of
+/// the joints it comes from, and stands where limb_states reports the grasp
+/// point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
 -> peppygen::Result<()> {
-    let (mut harness, mocks) = start_ready_vacant(
-        peppygen::Parameters {
-            upstream_mode: "pose".to_string(),
-            ..params()
-        },
-        MODEL,
-    )
-    .await?;
+    let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
     pump_is_ready(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
-    let mut pose_states = mocks.pairings.leader_left_arm_pose.pose_states;
     let ready = launched_posture("left_arm", states::READY);
     let arm_captures = Captures::default();
     let arm_clock = arm_captures.clone();
-    pump_states!(mocks.pairings.left_arm.joint_states, || {
-        peppygen::paired_topics::left_arm::joint_states::Message {
+    pump_states!(mocks.deps.left_arm.joint_states, || {
+        peppygen::consumed_topics::left_arm::joint_states::Message {
             timestamp: arm_clock.stamp(),
             positions: ready.to_vec(),
             velocities: vec![0.0; 7],
@@ -1642,6 +1663,7 @@ async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
 
     let snapshot = next_snapshot(&mut harness).await?;
     let (position, orientation) = grasp_point_of(&snapshot, 0);
+    let pose_states = &mut harness.emitted.leader_left_arm_pose_pose_states;
     let state = tokio::time::timeout(DEADLINE, pose_states.next())
         .await
         .expect("no pose_states before the deadline")?
@@ -1665,21 +1687,20 @@ async fn pose_states_name_the_robot_frame_and_the_time_of_the_measured_joints()
     harness.shutdown().await
 }
 
-/// The states that the backbone relays up an arm's and a gripper's leader
-/// slots carry the time their followers measured them at.
+/// The states that the backbone relays on an arm's and a gripper's leader
+/// slots, with no leader linked, carry the time their followers measured them
+/// at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relayed_states_carry_the_time_of_their_measurement() -> peppygen::Result<()> {
-    let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
+    let (mut harness, mocks) = start_ready_vacant(params(), MODEL).await?;
     pump_is_ready(
         mocks.deps.robot_init.is_ready,
         Arc::new(AtomicBool::new(true)),
     );
-    let mut joint_states = mocks.pairings.leader_left_arm.joint_states;
-    let mut gripper_states = mocks.pairings.leader_left_gripper.gripper_states;
     let arm_captures = Captures::default();
     let arm_clock = arm_captures.clone();
-    pump_states!(mocks.pairings.left_arm.joint_states, || {
-        peppygen::paired_topics::left_arm::joint_states::Message {
+    pump_states!(mocks.deps.left_arm.joint_states, || {
+        peppygen::consumed_topics::left_arm::joint_states::Message {
             timestamp: arm_clock.stamp(),
             positions: left_home().to_vec(),
             velocities: vec![0.0; 7],
@@ -1688,8 +1709,8 @@ async fn relayed_states_carry_the_time_of_their_measurement() -> peppygen::Resul
     });
     let gripper_captures = Captures::default();
     let gripper_clock = gripper_captures.clone();
-    pump_states!(mocks.pairings.left_gripper.gripper_states, || {
-        peppygen::paired_topics::left_gripper::gripper_states::Message {
+    pump_states!(mocks.deps.left_gripper.gripper_states, || {
+        peppygen::consumed_topics::left_gripper::gripper_states::Message {
             timestamp: gripper_clock.stamp(),
             opening: 0.5,
             effort: 0.0,
@@ -1697,15 +1718,17 @@ async fn relayed_states_carry_the_time_of_their_measurement() -> peppygen::Resul
         }
     });
     pump_arm_at_home!(
-        mocks.pairings.right_arm.joint_states,
-        peppygen::paired_topics::right_arm::joint_states,
+        mocks.deps.right_arm.joint_states,
+        peppygen::consumed_topics::right_arm::joint_states,
         right_home(),
     );
     pump_gripper_half_open!(
-        mocks.pairings.right_gripper.gripper_states,
-        peppygen::paired_topics::right_gripper::gripper_states
+        mocks.deps.right_gripper.gripper_states,
+        peppygen::consumed_topics::right_gripper::gripper_states
     );
 
+    let joint_states = &mut harness.emitted.leader_left_arm_joint_states;
+    let gripper_states = &mut harness.emitted.leader_left_gripper_gripper_states;
     let relayed = tokio::time::timeout(DEADLINE, async {
         peppygen::Result::Ok((joint_states.next().await?, gripper_states.next().await?))
     })
@@ -1765,27 +1788,27 @@ async fn move_gripper_answers_with_the_opening_the_lagging_jaws_stopped_at() -> 
         Arc::new(AtomicBool::new(true)),
     );
     pump_arm_at_home!(
-        mocks.pairings.left_arm.joint_states,
-        peppygen::paired_topics::left_arm::joint_states,
+        mocks.deps.left_arm.joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         left_home(),
     );
     pump_arm_at_home!(
-        mocks.pairings.right_arm.joint_states,
-        peppygen::paired_topics::right_arm::joint_states,
+        mocks.deps.right_arm.joint_states,
+        peppygen::consumed_topics::right_arm::joint_states,
         right_home(),
     );
     pump_gripper_half_open!(
-        mocks.pairings.right_gripper.gripper_states,
-        peppygen::paired_topics::right_gripper::gripper_states
+        mocks.deps.right_gripper.gripper_states,
+        peppygen::consumed_topics::right_gripper::gripper_states
     );
     let followed = spawn_lagging_left_gripper_follower(
-        mocks.pairings.left_gripper.gripper_states,
-        mocks.pairings.left_gripper.gripper_setpoints,
+        mocks.deps.left_gripper.gripper_states,
+        mocks.deps.left_gripper.gripper_setpoints,
     );
 
     // Gate the goal on streaming having begun, as the arm move above does: a
     // goal that reaches the coordinator during the seed wait is refused.
-    await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
+    await_streaming(mocks.deps.right_arm.joint_setpoints).await?;
 
     // Close from half open: the commanded ramp covers the 0.4 travel in about
     // 70 ms, the lagging jaws need 40 state periods and then stand still.
@@ -1871,21 +1894,24 @@ async fn the_coordinator_holds_everything_until_robot_init_reports_ready() -> pe
     pump_is_ready(mocks.deps.robot_init.is_ready, ready.clone());
     // The follower pumps park on wait_for_subscriber while the gate holds.
     pump_arm_at_home!(
-        mocks.pairings.left_arm.joint_states,
-        peppygen::paired_topics::left_arm::joint_states,
+        mocks.deps.left_arm.joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         left_home(),
     );
     pump_right_arm_and_grippers!(mocks);
 
     // Not ready: the leading node finds no subscriber (the listener is behind
     // the gate), so there is nothing a streamed command could even reach.
-    let leader = mocks.pairings.leader_left_arm.joint_setpoints;
+    let leader = link_leader!(harness, leader_left_arm::joint_setpoints);
+    let command = leader_command(left_home());
     assert!(
-        !leader.wait_for_subscriber(Duration::from_secs(2)).await?,
+        tokio::time::timeout(READ_WINDOW, leader.setpoints.publish(&command))
+            .await
+            .is_err(),
         "the backbone subscribed to the leader stream before the robot was ready"
     );
     // And the downstream wire stays silent: no publisher, no setpoints.
-    let mut left_wire = mocks.pairings.left_arm.joint_setpoints;
+    let mut left_wire = mocks.deps.left_arm.joint_setpoints;
     assert!(
         tokio::time::timeout(READ_WINDOW, left_wire.next())
             .await
@@ -1897,15 +1923,12 @@ async fn the_coordinator_holds_everything_until_robot_init_reports_ready() -> pe
     // the pumps un-park and seed both arms and both grippers, and governed
     // streaming begins.
     ready.store(true, Ordering::SeqCst);
-    assert!(
-        leader.wait_for_subscriber(DEADLINE).await?,
-        "the backbone never subscribed to the leader stream after ready"
-    );
-    let first = tokio::time::timeout(DEADLINE, left_wire.next())
+    let (_, first) = tokio::time::timeout(DEADLINE, left_wire.next())
         .await
         .expect("no governed setpoint streamed after the robot became ready")?
         .expect("left arm subscription open");
     assert_eq!(first.positions.len(), 7);
+    leader.setpoints.publish(&command).await?;
 
     harness.shutdown().await
 }
@@ -1931,8 +1954,8 @@ async fn a_closing_command_inside_d_stop_reads_stopped_on_collision_status() -> 
         Arc::new(AtomicBool::new(true)),
     );
     pump_arm_at_home!(
-        mocks.pairings.left_arm.joint_states,
-        peppygen::paired_topics::left_arm::joint_states,
+        mocks.deps.left_arm.joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         left_home(),
     );
     pump_right_arm_and_grippers!(mocks);
@@ -1940,8 +1963,9 @@ async fn a_closing_command_inside_d_stop_reads_stopped_on_collision_status() -> 
     // Both wrists commanded toward the centerline (the governor unit tests'
     // own closing geometry: left j3 positive, right j3 negative), so the
     // candidate motion unambiguously closes the gap.
-    let left_leader = mocks.pairings.leader_left_arm.joint_setpoints;
-    let right_leader = mocks.pairings.leader_right_arm.joint_setpoints;
+    await_streaming(mocks.deps.right_arm.joint_setpoints).await?;
+    let left_leader = link_leader!(harness, leader_left_arm::joint_setpoints);
+    let right_leader = link_leader!(harness, leader_right_arm::joint_setpoints);
     let mut inward_left = left_home();
     inward_left[2] = 1.5;
     inward_left[3] = 0.4;
@@ -1950,10 +1974,12 @@ async fn a_closing_command_inside_d_stop_reads_stopped_on_collision_status() -> 
     inward_right[3] = 0.4;
 
     let publish_commands = || async {
-        left_leader.publish(&leader_command(inward_left)).await?;
+        let command = leader_command(inward_left);
+        left_leader.setpoints.publish(&command).await?;
         right_leader
+            .setpoints
             .publish(
-                &peppygen::paired_topics::leader_right_arm::joint_setpoints::Message {
+                &peppygen::consumed_topics::leader_right_arm::joint_setpoints::Message {
                     timestamp: SystemTime::now(),
                     positions: inward_right.to_vec(),
                     velocities: Vec::new(),
@@ -2010,8 +2036,8 @@ async fn limb_states_snapshots_carry_names_counts_and_measured_state() -> peppyg
         Arc::new(AtomicBool::new(true)),
     );
     pump_arm_at_home!(
-        mocks.pairings.left_arm.joint_states,
-        peppygen::paired_topics::left_arm::joint_states,
+        mocks.deps.left_arm.joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         left_home(),
     );
     pump_right_arm_and_grippers!(mocks);
@@ -2076,15 +2102,15 @@ async fn goals_for_unknown_limb_names_are_refused() -> peppygen::Result<()> {
         Arc::new(AtomicBool::new(true)),
     );
     pump_arm_at_home!(
-        mocks.pairings.left_arm.joint_states,
-        peppygen::paired_topics::left_arm::joint_states,
+        mocks.deps.left_arm.joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         left_home(),
     );
     pump_right_arm_and_grippers!(mocks);
 
     // Wait for streaming so the refusal below is the name check, not the
     // seed gate's blanket refusal.
-    await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
+    await_streaming(mocks.deps.right_arm.joint_setpoints).await?;
 
     let goal = move_arm_joints::send_goal(
         &harness,
@@ -2469,7 +2495,7 @@ async fn cancel_reason(goal: move_arm_joints::GoalHandle) -> peppygen::Result<St
 /// holds, every [`STATE_PUMP_PERIOD`], as a leader arm does, until the
 /// returned sender fires or drops.
 fn stream_left_arm(
-    leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
+    leader: LeftArmLeader,
     target: watch::Receiver<[f64; 7]>,
 ) -> oneshot::Sender<()> {
     let (let_go, mut released) = oneshot::channel::<()>();
@@ -2480,7 +2506,7 @@ fn stream_left_arm(
                 _ = &mut released => return,
                 _ = ticker.tick() => {
                     let command = leader_command(*target.borrow());
-                    if leader.publish(&command).await.is_err() {
+                    if leader.setpoints.publish(&command).await.is_err() {
                         return;
                     }
                 }
@@ -2492,11 +2518,8 @@ fn stream_left_arm(
 
 /// Stream the left gripper's leader command to `opening`, every
 /// [`STATE_PUMP_PERIOD`], until the returned sender fires or drops.
-fn stream_left_gripper(
-    leader: peppygen::mock::pairings::leader_left_gripper::gripper_setpoints::Publisher,
-    opening: f64,
-) -> oneshot::Sender<()> {
-    use peppygen::paired_topics::leader_left_gripper::gripper_setpoints::Message;
+fn stream_left_gripper(leader: LeftGripperLeader, opening: f64) -> oneshot::Sender<()> {
+    use peppygen::consumed_topics::leader_left_gripper::gripper_setpoints::Message;
     let (let_go, mut released) = oneshot::channel::<()>();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(STATE_PUMP_PERIOD);
@@ -2509,7 +2532,7 @@ fn stream_left_gripper(
                         opening,
                         max_effort: 0.0,
                     };
-                    if leader.publish(&command).await.is_err() {
+                    if leader.setpoints.publish(&command).await.is_err() {
                         return;
                     }
                 }
@@ -2626,7 +2649,7 @@ async fn an_arm_settled_on_a_target_keeps_that_command_through_a_halt() -> peppy
     let (harness, mocks) = start_ready_vacant(params(), MODEL).await?;
     let mut sagging = NO_STANDING_ERROR;
     sagging[3] = 0.02;
-    let rig = left_rig_of(mocks, 0.0, sagging).await?;
+    let rig = left_rig_of(&harness, mocks, 0.0, sagging).await?;
     let target = left_elbow_bent();
     complete_left_arm_joint_move(&harness, target, 1.0).await?;
 
@@ -2747,7 +2770,7 @@ async fn a_halt_holds_while_the_daemon_gives_no_answer_to_a_move_check() -> pepp
     control_core::serve_fleet_changes!(fleet_mock.changes, &mocks.fleet);
     let _unanswered = fleet_mock.check_move;
     answer_robot_identity(&mocks, MODEL).await?;
-    let rig = left_rig_of(mocks, 0.0, NO_STANDING_ERROR).await?;
+    let rig = left_rig_of(&harness, mocks, 0.0, NO_STANDING_ERROR).await?;
     rig.fleet.halt(HALTED_BY);
     await_hold(&harness, check_arm_move::FailureKind::Halted).await;
     rig.fleet.hold_feed();
@@ -2785,8 +2808,8 @@ async fn setup_returns_while_the_fleet_is_silent_and_the_node_serves_from_its_fi
         Arc::new(AtomicBool::new(true)),
     );
     let arm = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     );
     pump_right_arm_and_grippers!(mocks);
     helpers::await_setup_return(&harness).await;
@@ -2795,12 +2818,10 @@ async fn setup_returns_while_the_fleet_is_silent_and_the_node_serves_from_its_fi
         .expect("the node never followed the fleet");
 
     mocks.fleet.answer_again();
-    let leader = mocks.pairings.leader_left_arm.joint_setpoints;
-    assert!(
-        leader.wait_for_subscriber(DEADLINE).await?,
-        "the node never subscribed to the leader after its first fleet listing"
-    );
     arm.first_setpoint().await;
+    let leader = link_leader!(harness, leader_left_arm::joint_setpoints);
+    let command = leader_command(left_home());
+    leader.setpoints.publish(&command).await?;
     harness.shutdown().await
 }
 
@@ -2880,20 +2901,20 @@ async fn a_posture_result_reports_each_arms_measured_grasp_point() -> peppygen::
         Arc::new(AtomicBool::new(true)),
     );
     let _left = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     );
     let _right = spawn_right_arm_follower(
-        mocks.pairings.right_arm.joint_states,
-        mocks.pairings.right_arm.joint_setpoints,
+        mocks.deps.right_arm.joint_states,
+        mocks.deps.right_arm.joint_setpoints,
     );
     pump_gripper_half_open!(
-        mocks.pairings.left_gripper.gripper_states,
-        peppygen::paired_topics::left_gripper::gripper_states
+        mocks.deps.left_gripper.gripper_states,
+        peppygen::consumed_topics::left_gripper::gripper_states
     );
     pump_gripper_half_open!(
-        mocks.pairings.right_gripper.gripper_states,
-        peppygen::paired_topics::right_gripper::gripper_states
+        mocks.deps.right_gripper.gripper_states,
+        peppygen::consumed_topics::right_gripper::gripper_states
     );
     next_snapshot(&mut harness).await?;
 
@@ -2934,8 +2955,8 @@ async fn a_posture_an_arm_stops_short_of_fails_with_timeout() -> peppygen::Resul
         Arc::new(AtomicBool::new(true)),
     );
     let _left = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     );
     pump_right_arm_and_grippers!(mocks);
     next_snapshot(&mut harness).await?;
@@ -2989,12 +3010,12 @@ async fn a_posture_goal_above_the_duration_ceiling_is_refused() -> peppygen::Res
         Arc::new(AtomicBool::new(true)),
     );
     pump_arm_at_home!(
-        mocks.pairings.left_arm.joint_states,
-        peppygen::paired_topics::left_arm::joint_states,
+        mocks.deps.left_arm.joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         left_home(),
     );
     pump_right_arm_and_grippers!(mocks);
-    await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
+    await_streaming(mocks.deps.right_arm.joint_setpoints).await?;
 
     let ceiling = "duration_s must be a number of seconds from 0 to 60, got 61";
     assert_posture_refused!(harness, move_to_ready, 61.0, Rejected, ceiling);
@@ -3022,8 +3043,8 @@ async fn a_stopped_posture_reports_where_the_arms_stopped() -> peppygen::Result<
         Arc::new(AtomicBool::new(true)),
     );
     let left = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     );
     pump_right_arm_and_grippers!(mocks);
     next_snapshot(&mut harness).await?;
@@ -3114,22 +3135,22 @@ async fn start_with_every_follower(
     );
     let followers = EveryFollower {
         left_arm: spawn_left_arm_follower(
-            mocks.pairings.left_arm.joint_states,
-            mocks.pairings.left_arm.joint_setpoints,
+            mocks.deps.left_arm.joint_states,
+            mocks.deps.left_arm.joint_setpoints,
         ),
         right_arm: spawn_right_arm_follower(
-            mocks.pairings.right_arm.joint_states,
-            mocks.pairings.right_arm.joint_setpoints,
+            mocks.deps.right_arm.joint_states,
+            mocks.deps.right_arm.joint_setpoints,
         ),
         left_gripper: spawn_left_gripper_follower_at(
-            mocks.pairings.left_gripper.gripper_states,
-            mocks.pairings.left_gripper.gripper_setpoints,
+            mocks.deps.left_gripper.gripper_states,
+            mocks.deps.left_gripper.gripper_setpoints,
             gripper_step,
             left_object_at,
         ),
         right_gripper: spawn_right_gripper_follower_at(
-            mocks.pairings.right_gripper.gripper_states,
-            mocks.pairings.right_gripper.gripper_setpoints,
+            mocks.deps.right_gripper.gripper_states,
+            mocks.deps.right_gripper.gripper_setpoints,
             gripper_step,
         ),
     };
@@ -3416,8 +3437,8 @@ async fn a_plan_check_answers_without_moving_the_arm() -> peppygen::Result<()> {
         Arc::new(AtomicBool::new(true)),
     );
     let followed = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     )
     .followed;
     pump_right_arm_and_grippers!(mocks);
@@ -3509,8 +3530,8 @@ async fn a_position_goal_completes_at_the_turn_the_hand_starts_with() -> peppyge
         Arc::new(AtomicBool::new(true)),
     );
     let _followed = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     )
     .followed;
     pump_right_arm_and_grippers!(mocks);
@@ -3620,8 +3641,8 @@ async fn transforms_at_each_snapshot_place_the_grasp_points_it_reports() -> pepp
         Arc::new(AtomicBool::new(true)),
     );
     pump_arm_at_home!(
-        mocks.pairings.left_arm.joint_states,
-        peppygen::paired_topics::left_arm::joint_states,
+        mocks.deps.left_arm.joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         posture(V2, "left_arm", states::READY),
     );
     pump_right_arm_and_grippers!(mocks);
@@ -4178,11 +4199,11 @@ async fn a_joint_path_whose_arm_stops_short_fails_its_settle_with_timeout() -> p
         Arc::new(AtomicBool::new(true)),
     );
     let arm = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     );
     pump_right_arm_and_grippers!(mocks);
-    await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
+    await_streaming(mocks.deps.right_arm.joint_setpoints).await?;
     assert_eq!(arm.brake().await, left_home());
 
     let mut out = left_home();
@@ -4270,8 +4291,8 @@ async fn an_arm_move_ends_by_its_contact_gap_and_a_blocked_arm_holds_where_it_st
         Arc::new(AtomicBool::new(true)),
     );
     let arm = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     );
     pump_right_arm_and_grippers!(mocks);
     next_snapshot(&mut harness).await?;
@@ -4564,11 +4585,11 @@ async fn start_with_left_arm() -> peppygen::Result<(Harness, ArmFollower)> {
         Arc::new(AtomicBool::new(true)),
     );
     let arm = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     );
     pump_right_arm_and_grippers!(mocks);
-    await_streaming(mocks.pairings.right_arm.joint_setpoints).await?;
+    await_streaming(mocks.deps.right_arm.joint_setpoints).await?;
     arm.first_setpoint().await;
     Ok((harness, arm))
 }
@@ -4658,21 +4679,21 @@ async fn a_joint_path_whose_rounded_corner_cuts_the_other_arm_fails_unreachable(
         Arc::new(AtomicBool::new(true)),
     );
     let left = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     );
     let right = spawn_right_arm_follower(
-        mocks.pairings.right_arm.joint_states,
-        mocks.pairings.right_arm.joint_setpoints,
+        mocks.deps.right_arm.joint_states,
+        mocks.deps.right_arm.joint_setpoints,
     );
     pump_gripper_at!(
-        mocks.pairings.left_gripper.gripper_states,
-        peppygen::paired_topics::left_gripper::gripper_states,
+        mocks.deps.left_gripper.gripper_states,
+        peppygen::consumed_topics::left_gripper::gripper_states,
         1.0
     );
     pump_gripper_at!(
-        mocks.pairings.right_gripper.gripper_states,
-        peppygen::paired_topics::right_gripper::gripper_states,
+        mocks.deps.right_gripper.gripper_states,
+        peppygen::consumed_topics::right_gripper::gripper_states,
         1.0
     );
     // The first limb_states snapshot says that every limb reported, so a
@@ -4749,21 +4770,21 @@ async fn a_joint_path_the_guard_slows_stays_on_its_rounded_path_and_ends_at_its_
         Arc::new(AtomicBool::new(true)),
     );
     let left = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     );
     let right = spawn_right_arm_follower(
-        mocks.pairings.right_arm.joint_states,
-        mocks.pairings.right_arm.joint_setpoints,
+        mocks.deps.right_arm.joint_states,
+        mocks.deps.right_arm.joint_setpoints,
     );
     pump_gripper_at!(
-        mocks.pairings.left_gripper.gripper_states,
-        peppygen::paired_topics::left_gripper::gripper_states,
+        mocks.deps.left_gripper.gripper_states,
+        peppygen::consumed_topics::left_gripper::gripper_states,
         0.5
     );
     pump_gripper_at!(
-        mocks.pairings.right_gripper.gripper_states,
-        peppygen::paired_topics::right_gripper::gripper_states,
+        mocks.deps.right_gripper.gripper_states,
+        peppygen::consumed_topics::right_gripper::gripper_states,
         0.5
     );
     // The first limb_states snapshot says that every limb reported, so a
@@ -5222,23 +5243,23 @@ async fn start_with_arm_followers_off_by(
         Arc::new(AtomicBool::new(true)),
     );
     let left = spawn_left_arm_follower_off_by(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
         left_error,
     );
     let right = spawn_right_arm_follower_off_by(
-        mocks.pairings.right_arm.joint_states,
-        mocks.pairings.right_arm.joint_setpoints,
+        mocks.deps.right_arm.joint_states,
+        mocks.deps.right_arm.joint_setpoints,
         right_error,
     );
     pump_gripper_at!(
-        mocks.pairings.left_gripper.gripper_states,
-        peppygen::paired_topics::left_gripper::gripper_states,
+        mocks.deps.left_gripper.gripper_states,
+        peppygen::consumed_topics::left_gripper::gripper_states,
         0.5
     );
     pump_gripper_at!(
-        mocks.pairings.right_gripper.gripper_states,
-        peppygen::paired_topics::right_gripper::gripper_states,
+        mocks.deps.right_gripper.gripper_states,
+        peppygen::consumed_topics::right_gripper::gripper_states,
         0.5
     );
     next_snapshot(&mut harness).await?;
@@ -5710,8 +5731,8 @@ async fn start_on_a_moving_base(
         Arc::new(AtomicBool::new(true)),
     );
     let followed = spawn_left_arm_follower(
-        mocks.pairings.left_arm.joint_states,
-        mocks.pairings.left_arm.joint_setpoints,
+        mocks.deps.left_arm.joint_states,
+        mocks.deps.left_arm.joint_setpoints,
     )
     .followed;
     pump_right_arm_and_grippers!(mocks);
@@ -5988,8 +6009,8 @@ async fn a_point_in_a_link_the_backbone_measures_is_placed_by_the_transforms_it_
         Arc::new(AtomicBool::new(true)),
     );
     pump_arm_at_home!(
-        mocks.pairings.left_arm.joint_states,
-        peppygen::paired_topics::left_arm::joint_states,
+        mocks.deps.left_arm.joint_states,
+        peppygen::consumed_topics::left_arm::joint_states,
         left_home(),
     );
     pump_right_arm_and_grippers!(mocks);
@@ -6178,7 +6199,7 @@ macro_rules! spawn_sim_arm {
                         let _ = out.send(());
                     }
                     setpoint = setpoints.next() => match setpoint {
-                        Ok(Some(m)) if m.positions.len() == 7 => {
+                        Ok(Some((_, m))) if m.positions.len() == 7 => {
                             let setpoint: [f64; 7] =
                                 m.positions.try_into().expect("seven joint positions");
                             if !braked.load(Ordering::SeqCst) {
@@ -6234,7 +6255,7 @@ macro_rules! spawn_sim_gripper {
                         let _ = out.send(());
                     }
                     setpoint = setpoints.next() => match setpoint {
-                        Ok(Some(m)) => {
+                        Ok(Some((_, m))) => {
                             effort.send_replace(m.max_effort);
                             if received.send((m.timestamp, m.opening)).is_err() {
                                 return;
@@ -6268,8 +6289,10 @@ struct SimRig {
     right: SimFollower<[f64; 7]>,
     left_gripper: SimFollower<f64>,
     right_gripper: SimFollower<f64>,
-    leader: peppygen::mock::pairings::leader_left_arm::joint_setpoints::Publisher,
-    gripper_leader: peppygen::mock::pairings::leader_left_gripper::gripper_setpoints::Publisher,
+    leader: LeftArmLeader,
+    gripper_leader: LeftGripperLeader,
+    /// The right arm as the device this node writes to.
+    right_device: HarnessDevice,
     left_braked: Arc<AtomicBool>,
     right_braked: Arc<AtomicBool>,
     right_places: mpsc::UnboundedSender<[f64; 7]>,
@@ -6317,46 +6340,46 @@ impl SimRig {
         let (left_jaws, left_opening) = watch::channel(left_jaws);
         let (velocities, left_velocities) = watch::channel(Vec::new());
         let (effort, left_effort) = watch::channel(0.0);
-        let pairings = mocks.pairings;
         Ok(Self {
+            leader: link_leader!(harness, leader_left_arm::joint_setpoints),
+            gripper_leader: link_leader!(harness, leader_left_gripper::gripper_setpoints),
+            right_device: mocks.deps.right_arm.device.clone(),
             harness,
             now: SystemTime::UNIX_EPOCH + Duration::from_nanos(SIMULATION_START_NS),
             left_streamed: None,
             right_streamed: None,
             left: spawn_sim_arm!(
-                pairings.left_arm.joint_states,
-                pairings.left_arm.joint_setpoints,
-                peppygen::paired_topics::left_arm::joint_states,
+                mocks.deps.left_arm.joint_states,
+                mocks.deps.left_arm.joint_setpoints,
+                peppygen::consumed_topics::left_arm::joint_states,
                 left_home(),
                 left_braked.clone(),
                 mpsc::unbounded_channel().1,
                 velocities,
             ),
             right: spawn_sim_arm!(
-                pairings.right_arm.joint_states,
-                pairings.right_arm.joint_setpoints,
-                peppygen::paired_topics::right_arm::joint_states,
+                mocks.deps.right_arm.joint_states,
+                mocks.deps.right_arm.joint_setpoints,
+                peppygen::consumed_topics::right_arm::joint_states,
                 right_home(),
                 right_braked.clone(),
                 right_placed,
                 watch::channel(Vec::new()).0,
             ),
             left_gripper: spawn_sim_gripper!(
-                pairings.left_gripper.gripper_states,
-                pairings.left_gripper.gripper_setpoints,
-                peppygen::paired_topics::left_gripper::gripper_states,
+                mocks.deps.left_gripper.gripper_states,
+                mocks.deps.left_gripper.gripper_setpoints,
+                peppygen::consumed_topics::left_gripper::gripper_states,
                 left_opening,
                 effort,
             ),
             right_gripper: spawn_sim_gripper!(
-                pairings.right_gripper.gripper_states,
-                pairings.right_gripper.gripper_setpoints,
-                peppygen::paired_topics::right_gripper::gripper_states,
+                mocks.deps.right_gripper.gripper_states,
+                mocks.deps.right_gripper.gripper_setpoints,
+                peppygen::consumed_topics::right_gripper::gripper_states,
                 watch::channel(0.5).1,
                 watch::channel(0.0).0,
             ),
-            leader: pairings.leader_left_arm.joint_setpoints,
-            gripper_leader: pairings.leader_left_gripper.gripper_setpoints,
             left_braked,
             right_braked,
             right_places,
@@ -6480,8 +6503,9 @@ impl SimRig {
     /// Publish the left arm's leader command at `positions`, stamped now.
     async fn lead(&self, positions: [f64; 7]) -> peppygen::Result<()> {
         self.leader
+            .setpoints
             .publish(
-                &peppygen::paired_topics::leader_left_arm::joint_setpoints::Message {
+                &peppygen::consumed_topics::leader_left_arm::joint_setpoints::Message {
                     timestamp: self.now,
                     positions: positions.to_vec(),
                     velocities: Vec::new(),
@@ -6494,8 +6518,9 @@ impl SimRig {
     /// Publish the left gripper's leader command of `opening`, stamped now.
     async fn lead_gripper(&self, opening: f64) -> peppygen::Result<()> {
         self.gripper_leader
+            .setpoints
             .publish(
-                &peppygen::paired_topics::leader_left_gripper::gripper_setpoints::Message {
+                &peppygen::consumed_topics::leader_left_gripper::gripper_setpoints::Message {
                     timestamp: self.now,
                     opening,
                     max_effort: 0.0,
@@ -6810,7 +6835,7 @@ async fn a_move_after_a_cancelled_one_takes_no_contact_from_it() -> peppygen::Re
 }
 
 /// A steady stream of invalid measurements cannot keep a follower live.
-/// Both paired links report on the same simulation clock as the backbone.
+/// Both followers report on the same simulation clock as the backbone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_replayed_and_future_limb_measurements_do_not_extend_the_window()
 -> peppygen::Result<()> {
@@ -6954,6 +6979,258 @@ async fn a_stale_gripper_gets_no_setpoint_and_follows_its_leader_from_where_it_r
         assert!((opening - expected).abs() < 1e-9, "{followed:?}");
     }
     rig.harness.shutdown().await
+}
+
+/// A setpoint of the right arm's leader at `positions`, stamped `at`.
+fn right_leader_command(
+    positions: [f64; 7],
+    at: SystemTime,
+) -> peppygen::consumed_topics::leader_right_arm::joint_setpoints::Message {
+    peppygen::consumed_topics::leader_right_arm::joint_setpoints::Message {
+        timestamp: at,
+        positions: positions.to_vec(),
+        velocities: Vec::new(),
+        efforts: Vec::new(),
+    }
+}
+
+/// Home, the right arm's seventh joint far away from it.
+fn right_far() -> [f64; 7] {
+    let mut far = right_home();
+    far[6] -= 1.0;
+    far
+}
+
+/// Each arm and each gripper has a leader of its own. A leader moves its own
+/// limb alone, and at the end of its turn the arm holds at once, with 1 rad
+/// still to go, while the other arm goes on after its leader and the gripper of
+/// the same side after its own. The next leader of the arm moves it from its
+/// first setpoint on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_a_leaders_turn_holds_its_arm_and_leaves_the_other_limbs_to_their_leaders()
+-> peppygen::Result<()> {
+    let mut rig = SimRig::start(joint_capped_params(), 0.5).await?;
+    let right_leader = link_leader!(rig.harness, leader_right_arm::joint_setpoints);
+    let left = |rig: &SimRig| {
+        rig.left_streamed
+            .expect("the node streams to the left arm")
+            .1
+    };
+    let right = |rig: &SimRig| {
+        rig.right_streamed
+            .expect("the node streams to the right arm")
+    };
+    let home = (left_home(), right_home());
+    rig.step(STEP).await?;
+
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while left(&rig) == home.0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the left arm never followed"
+        );
+        rig.lead(left_far()).await?;
+        rig.step(STEP).await?;
+        assert_eq!(
+            right(&rig),
+            home.1,
+            "the left arm's leader moved the right arm"
+        );
+    }
+    while right(&rig) == home.1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the right arm never followed"
+        );
+        let command = right_leader_command(right_far(), rig.now);
+        right_leader.setpoints.publish(&command).await?;
+        rig.lead(left_far()).await?;
+        rig.step(STEP).await?;
+    }
+
+    rig.harness.devices.leader_left_arm.free().await;
+    let held = left(&rig);
+    assert!(
+        (left_far()[6] - held[6]).abs() > 0.5,
+        "the left arm has far to go"
+    );
+    rig.left_gripper.setpoints_so_far();
+    // Ten steps are 0.1 s, well inside the leaders' streaming window.
+    for _ in 0..10 {
+        let before = right(&rig);
+        let command = right_leader_command(right_far(), rig.now);
+        right_leader.setpoints.publish(&command).await?;
+        rig.lead_gripper(0.0).await?;
+        rig.step(STEP).await?;
+        assert_eq!(left(&rig), held, "the arm of the turn that ended moved");
+        assert!(right(&rig)[6] < before[6], "the other arm stopped");
+    }
+    let (_, opening) = tokio::time::timeout(DEADLINE, rig.left_gripper.setpoints.recv())
+        .await
+        .expect("the gripper of the same side follows its own leader")
+        .expect("the follower runs");
+    assert!(opening < 0.5, "the gripper closes: {opening}");
+
+    rig.leader = link_leader!(rig.harness, leader_left_arm::joint_setpoints);
+    rig.step(STEP).await?;
+    assert_eq!(left(&rig), held, "the next leader has sent no setpoint yet");
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while left(&rig) == held {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the arm never followed its next leader"
+        );
+        rig.lead(left_home()).await?;
+        rig.step(STEP).await?;
+    }
+    assert!(
+        left(&rig)[6] < held[6],
+        "the arm goes where its next leader asks"
+    );
+    rig.harness.shutdown().await
+}
+
+/// An arm that reports to the node and takes no command of it, as after `peppy
+/// node free`, counts as a stale one: a goal on it is refused, and its command
+/// stands still while its leader keeps asking for a far pose. Once the node has
+/// the write access again, the stream starts from where the arm measures then,
+/// here where someone put it by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arm_the_node_cannot_write_to_is_stale_and_followed_from_where_it_measures()
+-> peppygen::Result<()> {
+    let mut rig = SimRig::start(joint_capped_params(), 0.5).await?;
+    let leader = link_leader!(rig.harness, leader_right_arm::joint_setpoints);
+    let mut moved_by_hand = right_home();
+    moved_by_hand[6] += 0.5;
+
+    rig.right_device.free().await;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the arm never went stale"
+        );
+        lead_right_unlinked(&mut rig, &leader).await?;
+        let goal = move_arm_joints::GoalRequestData {
+            arm_name: "right_arm".to_string(),
+            joint_positions: right_home(),
+            duration_s: 1.0,
+            settle_tolerances_rad: [SETTLE_TOLERANCE_RAD; 7],
+            settle_timeout_s: SETTLE_TIMEOUT_S,
+            contact_gap_m: None,
+        };
+        let goal = move_arm_joints::send_goal(
+            &rig.harness,
+            &goal,
+            peppygen::DEFAULT_FEEDBACK_BOUND,
+            DEADLINE,
+        )
+        .await?;
+        let refusal = goal.refusal.expect("a leader streams the arm");
+        if refusal.kind == move_arm_joints::FailureKind::ResourceUnavailable {
+            break;
+        }
+    }
+    rig.right_places
+        .send(moved_by_hand)
+        .expect("the right arm takes a place");
+    for _ in 0..20 {
+        lead_right_unlinked(&mut rig, &leader).await?;
+    }
+
+    let linked_from = rig.now;
+    let node = rig.harness.node_producer_ref();
+    rig.right_device
+        .link(&node, "right_arm", WriteAccess::WhileLinked)
+        .await?;
+    let first = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the arm got no setpoint again"
+        );
+        lead_right_unlinked(&mut rig, &leader).await?;
+        let streamed = rig.right.setpoints_so_far();
+        if let Some((_, first)) = streamed.into_iter().find(|(stamp, _)| *stamp > linked_from) {
+            break first;
+        }
+    };
+    assert_all_close(
+        "the first setpoint of the new link",
+        &first,
+        &moved_by_hand,
+        most_a_step_moves(),
+    );
+    rig.harness.shutdown().await
+}
+
+/// Step the clock on a control period, every follower reporting and the right
+/// arm's leader asking for a far pose, and return once the node has taken the
+/// step: the left arm's setpoint of it is out. The right arm gets one only
+/// while the node has the write access to it.
+async fn lead_right_unlinked(
+    rig: &mut SimRig,
+    leader: &Leader<
+        peppygen::fixtures::consumed_topics::leader_right_arm::joint_setpoints::Publisher,
+    >,
+) -> peppygen::Result<()> {
+    let command = right_leader_command(right_far(), rig.now);
+    leader.setpoints.publish(&command).await?;
+    rig.tick(STEP, Deliveries::Every).await?;
+    rig.left.setpoint_at(rig.now).await;
+    Ok(())
+}
+
+/// A writer on an arm slot that `upstream_mode` does not follow is refused at
+/// its link, with the mode and what to link in its place. A writer of the
+/// followed kind is linked, and so is a reader of either kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_of_the_kind_the_mode_does_not_follow_is_refused_at_its_link()
+-> peppygen::Result<()> {
+    for (mode, other) in [("joints", "pose"), ("pose", "joints")] {
+        let parameters = peppygen::Parameters {
+            upstream_mode: mode.to_string(),
+            ..params()
+        };
+        let (harness, _mocks, _fault) = helpers::start(vacant(parameters)).await?;
+        let devices = &harness.devices;
+        let of_joints = [
+            ("leader_left_arm", &devices.leader_left_arm),
+            ("leader_right_arm", &devices.leader_right_arm),
+        ];
+        let of_poses = [
+            ("leader_left_arm_pose", &devices.leader_left_arm_pose),
+            ("leader_right_arm_pose", &devices.leader_right_arm_pose),
+        ];
+        let (followed, refused) = match mode {
+            "joints" => (of_joints, of_poses),
+            _ => (of_poses, of_joints),
+        };
+        for ((followed_slot, followed), (slot, unfollowed)) in followed.into_iter().zip(refused) {
+            for access in [WriteAccess::WhileLinked, WriteAccess::OnDemand] {
+                let refusal = unfollowed
+                    .writer_as("controller", access)
+                    .await
+                    .expect_err("the mode does not follow this writer");
+                let peppygen::Error::WriteAccessRefused { reason, .. } = refusal else {
+                    panic!("{slot} gave no reason: {refusal}");
+                };
+                assert!(
+                    reason.contains(&format!("runs with upstream_mode \"{mode}\""))
+                        && reason.contains(&format!("to {followed_slot},"))
+                        && reason.contains(&format!("upstream_mode \"{other}\"")),
+                    "{reason}"
+                );
+                assert_eq!(unfollowed.writer(), None);
+            }
+            followed
+                .writer_as("controller", WriteAccess::WhileLinked)
+                .await?;
+            assert!(followed.writer().is_some());
+            harness.reader_as("recorder", slot).await?;
+        }
+        harness.shutdown().await?;
+    }
+    Ok(())
 }
 
 /// The proximity readout goes out while one arm's follower is silent: the

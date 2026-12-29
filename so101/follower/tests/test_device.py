@@ -58,7 +58,7 @@ def arm_goals(value):
 
 
 def stream(virtual_time, count, offset_s, send, period_s=PERIOD_S):
-    """Schedule `send(k)` for each of `count` steps of a leader that beats on
+    """Schedule `send(k)` for each of `count` steps of a writer that beats on
     its own, the first `offset_s` after a second, and give when each
     comes."""
     start_s = virtual_time.now_s + 1.0 + offset_s
@@ -73,7 +73,7 @@ def gaps(times):
 
 
 @pytest.mark.parametrize("offset_ms", range(17))
-def test_each_step_of_the_leader_reaches_the_bus_once_as_it_arrives(virtual_time, offset_ms):
+def test_each_step_of_the_writer_reaches_the_bus_once_as_it_arrives(virtual_time, offset_ms):
     hardware = TimedHardware(virtual_time)
     loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
 
@@ -223,16 +223,16 @@ def test_with_no_target_the_loop_ticks_every_period_and_a_late_tick_moves_the_re
     assert ticks[:late] + ticks[late + 1 :] == pytest.approx([PERIOD_S] * (len(ticks) - 1))
 
 
-@pytest.mark.parametrize("leader_hz", [32, 60, 125])
-def test_health_is_read_at_its_rate_whatever_rate_the_leader_streams_at(virtual_time, leader_hz):
+@pytest.mark.parametrize("writer_hz", [32, 60, 125])
+def test_health_is_read_at_its_rate_whatever_rate_the_writer_streams_at(virtual_time, writer_hz):
     hardware = TimedHardware(virtual_time)
     loop = DeviceLoop(hardware, CONTROL_RATE_HZ, on_capture=lambda sample: None)
     arrivals = stream(
         virtual_time,
-        10 * leader_hz,
+        10 * writer_hz,
         0.0,
         lambda k: loop.submit_arm_target((float(k),) * len(JOINT_NAMES)),
-        period_s=1.0 / leader_hz,
+        period_s=1.0 / writer_hz,
     )
     virtual_time.run(loop, until_s=arrivals[-1])
     reads_s = [at_s for at_s in hardware.health_times if at_s >= arrivals[0]]

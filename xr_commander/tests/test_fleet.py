@@ -537,7 +537,7 @@ def stops_of(h, call_timeout_s=CALL_S) -> RobotStops:
 
 ROBOT_AND_BRAVO = {
     "robot_stop_targets": ["backbone_inst"],
-    "right_arm_members": {"backbone_inst": None, "bravo_backbone_inst": "bravo"},
+    "right_arm_targets": ["backbone_inst", "bravo"],
 }
 
 

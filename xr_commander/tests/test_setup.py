@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from control_core_py_testing.clock import ManualClock
 
-from tests.helpers import PEER, POSE, default_parameters, reported
+from tests.helpers import DEVICE, POSE, default_parameters, reported
 from xr_commander import __main__ as wiring
 
 
@@ -145,7 +145,7 @@ async def test_setup_times_the_follower_poses_and_the_base_reports_on_the_instan
         ]
         reports = stream_base.await_args.kwargs["reports"]
         for holder in holders:
-            holder.set(PEER, reported(POSE))
+            holder.set(DEVICE, reported(POSE))
         await instance.advance(1.0)
-        assert [holder.fresh(PEER, 0.5) for holder in holders] == [None, None]
+        assert [holder.fresh(DEVICE, 0.5) for holder in holders] == [None, None]
         assert reports.mark() == 1.0

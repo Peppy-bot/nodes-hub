@@ -91,7 +91,6 @@ mod tests {
             received_ns: None,
             steps_back: 0,
             positions: [0.0; 2],
-            follower: "wheels".to_owned(),
         }
     }
 

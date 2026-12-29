@@ -11,7 +11,7 @@ import pytest
 
 from lerobot_recorder.recording import MIN_EPISODE_FRAMES, FrameRow, LinkLayout, SourceSchema
 from lerobot_recorder.sink import Sink
-from tests.support import action_entry, joint_entry, make_plan
+from tests.support import make_plan
 
 lerobot = pytest.importorskip("lerobot")
 
@@ -24,7 +24,6 @@ ARM_LAYOUT = LinkLayout(dims=7, has_velocities=True, has_efforts=False)
 def schema_with_camera() -> SourceSchema:
     return SourceSchema(
         layouts=(ARM_LAYOUT,),
-        action_layouts=(ARM_LAYOUT,),
         color_geometry=((W, H),),
         rgbd_geometry=(),
         depth_geometry=(),
@@ -37,7 +36,7 @@ ACTION_OFFSET = 100.0
 
 
 def camera_plan():
-    return make_plan(state=(joint_entry(),), action=(action_entry(),), color=1)
+    return make_plan(color=1)
 
 
 def row(i: int) -> FrameRow:
@@ -135,11 +134,10 @@ def test_failed_save_recovers_via_discard(tmp_path):
 
 
 def test_zero_frame_episode_discards(tmp_path):
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     sink = _sink(tmp_path)
     schema = SourceSchema(
         layouts=(ARM_LAYOUT,),
-        action_layouts=(),
         color_geometry=(),
         rgbd_geometry=(),
         depth_geometry=(),
@@ -389,7 +387,6 @@ def rgbd_row(i: int) -> FrameRow:
 def rgbd_schema() -> SourceSchema:
     return SourceSchema(
         layouts=(ARM_LAYOUT,),
-        action_layouts=(ARM_LAYOUT,),
         color_geometry=(),
         rgbd_geometry=((DEPTH_W, DEPTH_H),),
         depth_geometry=((DEPTH_W, DEPTH_H),),
@@ -398,7 +395,7 @@ def rgbd_schema() -> SourceSchema:
 
 
 def rgbd_plan():
-    return make_plan(state=(joint_entry(),), action=(action_entry(),), rgbd=1)
+    return make_plan(rgbd=1)
 
 
 def _save_after_an_episode_of(tmp_path, first_frames: int) -> int:
@@ -491,7 +488,6 @@ def test_resume_refuses_incompatible_live_sources(tmp_path):
 
     wrong_geometry = SourceSchema(
         layouts=(ARM_LAYOUT,),
-        action_layouts=(ARM_LAYOUT,),
         color_geometry=((W * 2, H),),
         rgbd_geometry=(),
         depth_geometry=(),

@@ -12,14 +12,14 @@ object and standing robot. Each step also renders every camera and sweeps
 every lidar that something reads, on the engine clock (exts.camera_sensor,
 exts.lidar_sensor).
 
-Every robot is commanded through its own limb and base pairs and publishes
-its state back on them; the copy a pair carries is the robot it belongs to,
-and the parts it is driven by are its own model's. A base's wheels follow
-the latest valid rates, or rate 0 while the base has no setpoint. When
-sim_robot_core.setpoints reports a lost pair or an expired command, the
-engine clears each wheel's integral and holds it where it stands. Transport is
-typed peppygen via SimTopicIO; there is no JSON and no raw peppylib on the
-path.
+Every robot is commanded at the endpoints of its own limbs and base and
+publishes its state there, whether something drives it or not; the copy an
+endpoint names is the robot it belongs to, and the parts it is driven by are
+its own model's. A base's wheels follow the latest valid rates, or rate 0 while
+the base has no setpoint. When sim_robot_core.setpoints reports that the writer
+of a base is gone or that its command expired, the engine clears each wheel's
+integral and holds it where it stands. Transport is typed peppygen via
+SimTopicIO; there is no JSON and no raw peppylib on the path.
 """
 from __future__ import annotations
 
@@ -60,8 +60,8 @@ class RobotLimbs:
 
     def __init__(self, robot: Robot) -> None:
         self.robot = robot
-        # What this robot's model is made of: its limbs under the names its
-        # pairs carry, and the joints each one moves.
+        # What this robot's model is made of: its limbs under the names of
+        # their endpoints, and the joints each one moves.
         self.entry = robot.known.entry
         known = robot.known
         prim = robot.articulation()
@@ -380,10 +380,8 @@ class IsaacBridgeExtension:
 
         if not self._state_pacer.take_if_due(time.monotonic()):
             return
-        # The base pairs and the readers of the cameras and lidars are read on
-        # each state tick: a base whose pair is gone holds its wheels where
-        # they stand, and a rig or a sweep follows its readers within a tick.
-        self._io.setpoints.keep_paired_bases()
+        # The readers of the cameras and lidars are read on each state tick: a
+        # rig or a sweep follows its readers within a tick.
         self._reconcile_sweeps()
         # Published before the state it stamps; a stopped timeline stops the
         # domain's clock with it.
@@ -471,7 +469,7 @@ class IsaacBridgeExtension:
         """Sets each robot of `ready` that rolls and was moved since it was
         last set down at rest where the move stood it: its root and its joints
         still, the integral of each wheel's loop cleared, and its base's
-        setpoint dropped, so its wheels hold at rate 0 until its leader sends
+        setpoint dropped, so its wheels hold at rate 0 until its writer sends
         again. A moved robot whose views do not read yet is set down by the
         first step that reads them; one whose set-down is not written
         (IsaacArticulation.set_down_at) keeps its loops and its setpoint."""
@@ -498,7 +496,7 @@ class IsaacBridgeExtension:
             self._wheels[robot] = tuple(loop.let_go() for loop in loops)
 
     def _setpoints(self, limbs: RobotLimbs):
-        """One robot's latest setpoints, from the pairs its backbone leads,
+        """One robot's latest setpoints, from the writers of its endpoints,
         limb by limb of its model. A limb nothing has commanded holds where
         it stands."""
         robot = limbs.robot.instance
@@ -561,7 +559,7 @@ class IsaacBridgeExtension:
                 )
                 for gripper in limbs.entry.grippers
             ]
-            self._publish_pairs(limbs, arms, grippers)
+            self._publish_limbs(limbs, arms, grippers)
             self._publish_base(limbs, velocities)
 
         # A full snapshot of the spawned objects rides the same tick; it is
@@ -570,7 +568,7 @@ class IsaacBridgeExtension:
         if snapshot is not None:
             self._io.publish_object_states(snapshot)
 
-    def _publish_pairs(self, limbs: RobotLimbs, arms, grippers) -> None:
+    def _publish_limbs(self, limbs: RobotLimbs, arms, grippers) -> None:
         robot = limbs.robot.instance
         for arm, (positions, velocities) in zip(limbs.entry.arms, arms):
             self._io.publish_arm_states(robot, arm.name, positions, velocities)
@@ -580,7 +578,7 @@ class IsaacBridgeExtension:
 
     def _publish_base(self, limbs: RobotLimbs, velocities: list[float]) -> None:
         """The wheels' angles, as their loops count them, and their measured
-        rates, back on the base's pair. A wheel whose loop has not read the
+        rates, at the base's endpoint. A wheel whose loop has not read the
         stage yet reports nothing."""
         base = limbs.entry.base
         loops = self._wheels.get(limbs.robot.instance)

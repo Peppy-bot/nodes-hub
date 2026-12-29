@@ -9,7 +9,7 @@ from robot_description_py import FingerSpan
 from sim_robot_core.cameras import CameraConfig
 from sim_robot_core.lidars import LidarConfig
 from sim_robot_core.models import Arm, Base, Gripper, ModelEntry
-from sim_robot_core.pairs import BASE_NAME
+from sim_robot_core.slots import BASE_NAME
 
 
 def entry(

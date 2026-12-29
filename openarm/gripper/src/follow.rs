@@ -4,8 +4,8 @@
 //! setpoint as it arrives, and every cycle period while the next is overdue.
 //! Either way it receives and refreshes the motor state every tick and
 //! publishes each reading it receives, stamped with the time of the receive, so
-//! the pairing carries a live reading from bring-up on (the arm control loop
-//! ticks, reads and publishes its state the same way).
+//! every consumer has a live reading from bring-up on, with a writer or without
+//! one (the arm control loop ticks, reads and publishes its state the same way).
 //! The opening is commanded directly; the motor eases to it. Which control mode
 //! carries that command, and whether the effort cap reaches the wire, is the
 //! gripper's own business (hardware.rs), so this loop is the same for both

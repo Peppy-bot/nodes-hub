@@ -1,15 +1,14 @@
 //! Every subscription the backbone holds. (Peppy vocabulary throughout: a
-//! pairing *slot* delivers one direction of its pairing's two one-way *streams*
-//! from its one *peer*; a *subscription* receives a stream, live and never
-//! replayed, and delivers nothing while the slot is unpaired.)
+//! *writer* sends the commands of a slot, each in the writer's *turn*; a
+//! *subscription* receives a stream, live and never replayed.)
 //!
-//! The streams: the leading node's per-limb setpoints (the upstream pairings'
-//! command direction), both paired arms' measured joint state, both paired
-//! grippers' measured aperture, and the runtime governor controls. Each
-//! listener holds one subscription and keeps the latest well-formed message in
-//! a watch channel the coordinator reads every tick. One held subscription per
-//! stream means no re-subscribe gap, so a message is never dropped between
-//! receives.
+//! The streams: the leading nodes' per-limb setpoints (the commands of the
+//! leader slots, each limb with a writer of its own), both arm followers'
+//! measured joint state, both gripper followers' measured aperture, and the
+//! runtime governor controls. Each listener holds one subscription and keeps
+//! the latest well-formed message in a watch channel the coordinator reads
+//! every tick. One held subscription per stream means no re-subscribe gap, so a
+//! message is never dropped between receives.
 
 use std::fmt::Display;
 use std::future::{Future, ready};
@@ -23,14 +22,15 @@ use control_core::receiving::{Tagged, receive, tagged};
 use control_core::robot_tree::Placer;
 use control_core::stream_window::StreamWindow;
 use control_core::throttle::{LOG_WINDOW, Throttle};
-use peppygen::NodeRunner;
 use peppygen::clock::PeppyClock;
 use peppygen::consumed_topics::collision_ctrl::governor_control as collision_ctrl_governor_control;
-use peppygen::paired_topics::{
+use peppygen::consumed_topics::{
     leader_left_arm, leader_left_arm_pose, leader_left_gripper, leader_right_arm,
     leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper, right_arm, right_gripper,
 };
+use peppygen::{NodeRunner, ProducerRef, Turn, write_access};
 use peppylib::runtime::CancellationToken;
+use peppylib::write_access::EndpointWriter;
 use robot_description::{ArmId, PerArm};
 use srs_model::JointVec;
 use tokio::sync::watch;
@@ -39,8 +39,8 @@ use tracing::{error, warn};
 use crate::robot::{ARMS, LIMBS};
 use crate::upstream::Upstream;
 
-/// The latest commanded opening for one gripper, fed by the upstream
-/// pairing's `gripper_setpoints`: the raw wire opening fraction, clamped into
+/// The latest commanded opening for one gripper, fed by the leader slot's
+/// `gripper_setpoints`: the raw wire opening fraction, clamped into
 /// `[0, 1]` by the coordinator as it applies it, plus the commanded effort
 /// cap (`None` when the wire carried no preference).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,8 +49,8 @@ pub struct GripperCommand {
     pub max_effort: Option<PositiveFinite>,
 }
 
-/// The latest measured joint state for one arm, fed by the joint_link
-/// pairing's `joint_states` back-channel. The backbone anchors trajectories and
+/// The latest measured joint state for one arm, fed by its follower's
+/// `joint_states`. The backbone anchors trajectories and
 /// governor queries on position; the velocities ride along for the upstream
 /// state relay only. `timestamp` is the time of the measurement, as its
 /// follower stamps it on the clock of transforms: the time of each pose the
@@ -163,10 +163,7 @@ async fn follow_states<Raw, Parsed>(
     runner: Arc<NodeRunner>,
     mut clock: PeppyClock,
     window: StreamWindow<Duration>,
-    mut next_message: impl AsyncFnMut() -> Result<
-        Option<(ArmId, (SystemTime, Raw))>,
-        Tagged<ArmId, peppygen::Error>,
-    >,
+    mut next_message: impl AsyncFnMut() -> Received<(SystemTime, Raw)>,
     parse: impl Fn(Instant, SystemTime, Raw) -> Result<Parsed, &'static str>,
     latest: PerArm<watch::Sender<Option<Parsed>>, ARMS>,
 ) {
@@ -208,18 +205,68 @@ async fn follow_states<Raw, Parsed>(
             },
         ));
     };
-    follow_pair(
+    follow_both(
         what,
         runner.cancellation_token().cancelled(),
         next_state,
         ready,
-        latest,
-        None,
+        move |arm, state| {
+            latest[arm].send_replace(Some(state));
+        },
     )
     .await;
 }
 
-/// Parses one paired arm's inbound joint_states payload. This backbone drives
+/// This backbone as the writer of each follower of `devices`, the devices bound
+/// to its slots in that order, once it has the write access of each; `None` for
+/// a slot the launch leaves vacant. A listener takes the links before it
+/// subscribes, so the first state that reaches it finds its link.
+async fn follower_links(
+    what: &'static str,
+    runner: &NodeRunner,
+    devices: [(&str, Option<&ProducerRef>); ARMS],
+) -> Option<PerArm<Option<EndpointWriter>, ARMS>> {
+    let mut links = PerArm::from_fn(|_| None);
+    for (arm, (slot, device)) in slot_arms().into_iter().zip(devices) {
+        let Some(device) = device else {
+            continue;
+        };
+        let link = match runner.endpoint_writer(slot, device).await {
+            Ok(link) => link,
+            Err(e) => {
+                error!("{what}: the write access to {slot}: {e}");
+                return None;
+            }
+        };
+        if !link.wait_linked().await {
+            return None;
+        }
+        links[arm] = Some(link);
+    }
+    Some(links)
+}
+
+/// The next state of `next_message` that counts. A follower reports to every
+/// reader, so its state counts only while this backbone has the write access to
+/// it, by `links`. A limb the backbone cannot command goes stale like a silent
+/// one: its setpoint freezes, and starts again from where the limb measures.
+async fn next_linked<Raw>(
+    links: &PerArm<Option<EndpointWriter>, ARMS>,
+    next_message: &mut impl AsyncFnMut() -> Received<Raw>,
+) -> Received<Raw> {
+    loop {
+        let message = next_message().await?;
+        let linked = message.as_ref().is_none_or(|(arm, _)| {
+            let link = links[*arm].as_ref();
+            link.and_then(EndpointWriter::linked_turn).is_some()
+        });
+        if linked {
+            return Ok(message);
+        }
+    }
+}
+
+/// Parses one arm follower's inbound joint_states payload. This backbone drives
 /// fixed 7-joint arms whose followers always measure velocity, so a message
 /// must carry exactly [`ARM_DOF`] positions with matching velocities,
 /// all finite; the generic contract's empty-velocities form is deliberately
@@ -311,7 +358,7 @@ fn parse_gripper_command(opening: f64, max_effort: f64) -> Result<GripperCommand
     })
 }
 
-/// Parses one paired gripper's inbound measured state: finite fields, the
+/// Parses one gripper follower's inbound measured state: finite fields, the
 /// fraction clamped into the contract's `[0, 1]`, the ceiling non-negative.
 fn parse_gripper_state(
     received: Instant,
@@ -335,16 +382,17 @@ fn parse_gripper_state(
     })
 }
 
-/// The arms the `left_*` and the `right_*` pairing slots serve, in that order:
+/// The arms the `left_*` and the `right_*` slots serve, in that order:
 /// the first and the second arm, as the robot's limb names place `left_arm`
 /// and `right_arm`.
 fn slot_arms() -> [ArmId; ARMS] {
     PerArm::from_fn(|arm| arm).into_array()
 }
 
-/// Subscribe both of a pairing's slots, naming the stream if either fails.
-/// `None` ends the listener: a stream that cannot be subscribed never delivers.
-async fn subscribe_pair<L, R>(
+/// Subscribe the left and the right slot of a stream, naming the stream if
+/// either fails. `None` ends the listener: a stream that cannot be subscribed
+/// never delivers.
+async fn subscribe_both<L, R>(
     what: &'static str,
     left: impl Future<Output = peppygen::Result<L>>,
     right: impl Future<Output = peppygen::Result<R>>,
@@ -372,13 +420,13 @@ pub const LEADER_STREAMING_WINDOW: Duration = Duration::from_millis(250);
 /// [`LEADER_STREAMING_WINDOW`] of its newest command.
 const LEADER_STREAM: StreamWindow<Duration> = StreamWindow::new(LEADER_STREAMING_WINDOW);
 
-/// When a leader last streamed a well-formed command for one limb. Written by
-/// the limb's listener, read by the goal handlers, which refuse a goal on a
-/// limb a leader is streaming, and by the coordinator, which follows a command
-/// only while its leader is streaming.
+/// When a leader last streamed a well-formed command for one limb, and the turn
+/// the command came in. Written by the limb's listener, read by the goal
+/// handlers, which refuse a goal on a limb a leader is streaming, and by the
+/// coordinator, which follows a command only while its leader is streaming.
 #[derive(Clone, Default)]
 pub struct LeaderActivity {
-    last: Arc<Mutex<Option<Instant>>>,
+    last: Arc<Mutex<Option<(Instant, Turn)>>>,
 }
 
 /// The leaders of one kind of limb by arm: each arm's activity, noted as its
@@ -391,16 +439,16 @@ pub struct Leaders {
 }
 
 impl Leaders {
-    /// A command from the leader of `arm` arrived now.
-    fn note(&self, arm: ArmId) {
-        self.activity[arm].note(self.clock.monotonic());
+    /// A command from the leader of `arm` arrived now, in `turn`.
+    fn note(&self, arm: ArmId, turn: Turn) {
+        self.activity[arm].note(self.clock.monotonic(), turn);
     }
 }
 
 impl LeaderActivity {
-    /// A leader command arrived at `now`.
-    pub fn note(&self, now: Instant) {
-        *self.last.lock().expect("stamp lock poisoned") = Some(now);
+    /// A leader command arrived at `now`, in `turn`.
+    pub fn note(&self, now: Instant, turn: Turn) {
+        *self.last.lock().expect("stamp lock poisoned") = Some((now, turn));
     }
 
     /// Forget the last command: no leader streams the limb until the next one.
@@ -409,34 +457,38 @@ impl LeaderActivity {
     }
 
     /// Whether a leader command arrived within [`LEADER_STREAMING_WINDOW`]
-    /// of `now`. A command noted after `now`, as one that arrived after the
-    /// step being judged, counts as one at `now`.
+    /// of `now`, in a turn that has not ended: the end of a turn ends its
+    /// stream at once. A command noted after `now`, as one that arrived after
+    /// the step being judged, counts as one at `now`.
     pub fn streaming(&self, now: Instant) -> bool {
-        let last = *self.last.lock().expect("stamp lock poisoned");
-        LEADER_STREAM.streams(last.map(|last| last.min(now)), now)
+        let last = self.last.lock().expect("stamp lock poisoned");
+        let running = last.as_ref().filter(|(_, turn)| turn.is_active());
+        LEADER_STREAM.streams(running.map(|&(last, _)| last.min(now)), now)
     }
 }
 
-/// Receive a paired stream until `cancelled` resolves or a subscription
-/// `next_message` receives closes, keeping the latest well-formed message per
-/// arm: `next_message` gives the next message tagged with its arm, by a
+/// What a listener receives next: a message tagged with its arm, `None` once a
+/// subscription closed, or the error of an arm's subscription.
+type Received<Raw> = Result<Option<(ArmId, Raw)>, Tagged<ArmId, peppygen::Error>>;
+
+/// Receive the streams of both arms until `cancelled` resolves or a
+/// subscription `next_message` receives closes, handing each well-formed message
+/// to `take`: `next_message` gives the next message tagged with its arm, by a
 /// select over both arms' subscriptions, so whichever arm delivers next wins
 /// and the other stays queued in its own subscription, or from one arm's
 /// subscription alone ([`follow_pose_setpoints`]).
 ///
-/// This is the whole receive policy, in one place: a well-formed message
-/// replaces that arm's latest and, on a leader's stream, notes the leader's
-/// activity, and a malformed one is dropped with a throttled reason and
-/// drives no arm. Receive errors take control_core's receive policy. Each
-/// generated slot has its own message type and the subscriptions share no
-/// trait, so the select stays with its listener; everything after it is here.
-async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
+/// This is the whole receive policy, in one place: a malformed message is
+/// dropped with a throttled reason and drives no arm. Receive errors take
+/// control_core's receive policy. Each generated slot has its own message type
+/// and the subscriptions share no trait, so the select stays with its listener;
+/// everything after it is here.
+async fn follow_both<Raw, Parsed, Reason: Display, Parsing>(
     what: &'static str,
     cancelled: impl Future<Output = ()>,
-    mut next_message: impl AsyncFnMut() -> Result<Option<(ArmId, Raw)>, Tagged<ArmId, peppygen::Error>>,
+    mut next_message: impl AsyncFnMut() -> Received<Raw>,
     parse: impl Fn(Raw) -> Parsing,
-    latest: PerArm<watch::Sender<Option<Parsed>>, ARMS>,
-    leaders: Option<Leaders>,
+    take: impl Fn(ArmId, Parsed),
 ) where
     Parsing: Future<Output = Result<Parsed, Reason>>,
 {
@@ -452,12 +504,7 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
     };
     receive(what, cancelled, named_errors, async move |(arm, raw)| {
         match parse(raw).await {
-            Ok(parsed) => {
-                latest[arm].send_replace(Some(parsed));
-                if let Some(leaders) = &leaders {
-                    leaders.note(arm);
-                }
-            }
+            Ok(parsed) => take(arm, parsed),
             Err(reason) => {
                 if reject_warn.admit() {
                     warn!(
@@ -469,6 +516,43 @@ async fn follow_pair<Raw, Parsed, Reason: Display, Parsing>(
         }
         ControlFlow::Continue(())
     })
+    .await;
+}
+
+/// Follow both arms' leaders as [`follow_both`] follows a stream, keeping each
+/// arm's latest command and noting its leader's activity. Each raw command
+/// comes with its turn, and one whose turn ended before it was parsed changes
+/// nothing.
+///
+/// The command is kept before its turn is noted: the coordinator follows what
+/// is kept while the noted turn runs, so it never follows the command of an
+/// earlier turn in the turn after it.
+async fn follow_leaders<Raw, Command, Reason: Display, Parsing>(
+    what: &'static str,
+    cancelled: impl Future<Output = ()>,
+    next_command: impl AsyncFnMut() -> Received<(Turn, Raw)>,
+    parse: impl Fn(Raw) -> Parsing,
+    latest: PerArm<watch::Sender<Option<Command>>, ARMS>,
+    leaders: Leaders,
+) where
+    Parsing: Future<Output = Result<Command, Reason>>,
+{
+    follow_both(
+        what,
+        cancelled,
+        next_command,
+        move |(turn, raw)| {
+            let parsing = parse(raw);
+            async move { parsing.await.map(|command| (turn, command)) }
+        },
+        move |arm, (turn, command)| {
+            let Some(_permit) = turn.try_apply() else {
+                return;
+            };
+            latest[arm].send_replace(Some(command));
+            leaders.note(arm, turn.clone());
+        },
+    )
     .await;
 }
 
@@ -484,7 +568,7 @@ pub async fn run_pose_command_listener(
 ) {
     const WHAT: &str = "upstream pose_setpoints";
     let [left_arm, right_arm] = slot_arms();
-    let Some((mut left, mut right)) = subscribe_pair(
+    let Some((mut left, mut right)) = subscribe_both(
         WHAT,
         leader_left_arm_pose::pose_setpoints::subscribe(&runner),
         leader_right_arm_pose::pose_setpoints::subscribe(&runner),
@@ -500,11 +584,14 @@ pub async fn run_pose_command_listener(
             tagged(
                 left_arm,
                 left.next().await.map(|m| {
-                    m.map(|(_, msg)| PoseSetpoint {
-                        frame: msg.frame,
-                        timestamp: msg.timestamp,
-                        position: msg.position,
-                        orientation: msg.orientation,
+                    m.map(|(turn, msg)| {
+                        let setpoint = PoseSetpoint {
+                            frame: msg.frame,
+                            timestamp: msg.timestamp,
+                            position: msg.position,
+                            orientation: msg.orientation,
+                        };
+                        (turn, setpoint)
                     })
                 }),
             )
@@ -513,11 +600,14 @@ pub async fn run_pose_command_listener(
             tagged(
                 right_arm,
                 right.next().await.map(|m| {
-                    m.map(|(_, msg)| PoseSetpoint {
-                        frame: msg.frame,
-                        timestamp: msg.timestamp,
-                        position: msg.position,
-                        orientation: msg.orientation,
+                    m.map(|(turn, msg)| {
+                        let setpoint = PoseSetpoint {
+                            frame: msg.frame,
+                            timestamp: msg.timestamp,
+                            position: msg.position,
+                            orientation: msg.orientation,
+                        };
+                        (turn, setpoint)
                     })
                 }),
             )
@@ -529,7 +619,7 @@ pub async fn run_pose_command_listener(
     .await;
 }
 
-/// Follow both arms' pose setpoints as [`follow_pair`] follows a stream, each
+/// Follow both arms' pose setpoints as [`follow_leaders`] follows them, each
 /// arm's on a loop of its own, until `stopped` cancels or either arm's
 /// subscription closes: `next_left` and `next_right` receive the next
 /// setpoint of each arm, and `placer` places it, waiting up to its lookup
@@ -537,38 +627,36 @@ pub async fn run_pose_command_listener(
 async fn follow_pose_setpoints(
     what: &'static str,
     stopped: &CancellationToken,
-    next_left: impl AsyncFnMut()
-        -> Result<Option<(ArmId, PoseSetpoint)>, Tagged<ArmId, peppygen::Error>>,
-    next_right: impl AsyncFnMut()
-        -> Result<Option<(ArmId, PoseSetpoint)>, Tagged<ArmId, peppygen::Error>>,
+    next_left: impl AsyncFnMut() -> Received<(Turn, PoseSetpoint)>,
+    next_right: impl AsyncFnMut() -> Received<(Turn, PoseSetpoint)>,
     placer: Arc<Placer>,
     latest: PerArm<watch::Sender<Option<Upstream>>, ARMS>,
     leaders: Leaders,
 ) {
     let left_placer = placer.clone();
     tokio::select! {
-        () = follow_pair(
+        () = follow_leaders(
             what,
             stopped.cancelled(),
             next_left,
             move |setpoint| place_pose_command(left_placer.clone(), setpoint),
             latest.clone(),
-            Some(leaders.clone()),
+            leaders.clone(),
         ) => {}
-        () = follow_pair(
+        () = follow_leaders(
             what,
             stopped.cancelled(),
             next_right,
             move |setpoint| place_pose_command(placer.clone(), setpoint),
             latest,
-            Some(leaders),
+            leaders,
         ) => {}
     }
 }
 
-/// Receive both upstream arm setpoint streams forever (the leading node's
-/// joint_link command direction), keeping the latest well-formed message per
-/// arm. The slot IS the arm (a pairing delivers only its one peer), so there
+/// Receive both upstream arm setpoint streams forever (the joint_link commands
+/// of each arm's writer), keeping the latest well-formed message per arm. The
+/// slot IS the arm (it delivers only the commands of its one writer), so there
 /// is no id demux. Whichever slot delivers next wins the select; the other
 /// stays queued in its own subscription, so neither arm can starve the other.
 pub async fn run_joint_command_listener(
@@ -578,7 +666,7 @@ pub async fn run_joint_command_listener(
 ) {
     const WHAT: &str = "upstream joint_setpoints";
     let [left_arm, right_arm] = slot_arms();
-    let Some((mut left, mut right)) = subscribe_pair(
+    let Some((mut left, mut right)) = subscribe_both(
         WHAT,
         leader_left_arm::joint_setpoints::subscribe(&runner),
         leader_right_arm::joint_setpoints::subscribe(&runner),
@@ -587,18 +675,18 @@ pub async fn run_joint_command_listener(
     else {
         return;
     };
-    follow_pair(
+    follow_leaders(
         WHAT,
         runner.cancellation_token().cancelled(),
         async move || {
             tokio::select! {
-                r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| msg.positions))),
-                r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| msg.positions))),
+                r = left.next() => tagged(left_arm, r.map(|m| m.map(|(turn, msg)| (turn, msg.positions)))),
+                r = right.next() => tagged(right_arm, r.map(|m| m.map(|(turn, msg)| (turn, msg.positions)))),
             }
         },
         |positions| ready(parse_joint_command(positions)),
         latest,
-        Some(leaders),
+        leaders,
     )
     .await;
 }
@@ -613,7 +701,7 @@ pub async fn run_gripper_command_listener(
 ) {
     const WHAT: &str = "upstream gripper_setpoints";
     let [left_arm, right_arm] = slot_arms();
-    let Some((mut left, mut right)) = subscribe_pair(
+    let Some((mut left, mut right)) = subscribe_both(
         WHAT,
         leader_left_gripper::gripper_setpoints::subscribe(&runner),
         leader_right_gripper::gripper_setpoints::subscribe(&runner),
@@ -622,24 +710,23 @@ pub async fn run_gripper_command_listener(
     else {
         return;
     };
-    follow_pair(
+    follow_leaders(
         WHAT,
         runner.cancellation_token().cancelled(),
         async move || tokio::select! {
-            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.max_effort)))),
-            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.opening, msg.max_effort)))),
+            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(turn, msg)| (turn, (msg.opening, msg.max_effort))))),
+            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(turn, msg)| (turn, (msg.opening, msg.max_effort))))),
         },
         |(opening, max_effort)| ready(parse_gripper_command(opening, max_effort)),
         latest,
-        Some(leaders),
+        leaders,
     )
     .await;
 }
 
-/// Receive both paired arms' measured state forever (the joint_link
-/// back-channel), keeping the latest per arm. The governor anchors only on its
-/// exclusive command-loop peers: a stray broadcast producer cannot pose as an
-/// arm. Non-finite states are dropped so the coordinator never anchors a
+/// Receive both arm followers' measured state forever, keeping the latest per
+/// arm. The governor anchors only on the followers bound to the arm slots: a
+/// stray broadcast producer cannot pose as an arm. Non-finite states are dropped so the coordinator never anchors a
 /// trajectory or a governor query on a bad measurement.
 pub async fn run_joint_state_listener(
     runner: Arc<NodeRunner>,
@@ -649,7 +736,17 @@ pub async fn run_joint_state_listener(
 ) {
     const WHAT: &str = "joint_states";
     let [left_arm, right_arm] = slot_arms();
-    let Some((mut left, mut right)) = subscribe_pair(
+    let followers = [
+        ("left_arm", write_access::left_arm::bound_producer(&runner)),
+        (
+            "right_arm",
+            write_access::right_arm::bound_producer(&runner),
+        ),
+    ];
+    let Some(links) = follower_links(WHAT, &runner, followers).await else {
+        return;
+    };
+    let Some((mut left, mut right)) = subscribe_both(
         WHAT,
         left_arm::joint_states::subscribe(&runner),
         right_arm::joint_states::subscribe(&runner),
@@ -658,25 +755,30 @@ pub async fn run_joint_state_listener(
     else {
         return;
     };
+    let mut next_state = async move || {
+        tokio::select! {
+            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.positions, msg.velocities))))),
+            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.positions, msg.velocities))))),
+        }
+    };
     follow_states(
         WHAT,
         runner,
         clock,
         window,
-        async move || tokio::select! {
-            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.positions, msg.velocities))))),
-            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.positions, msg.velocities))))),
+        async move || next_linked(&links, &mut next_state).await,
+        |since, stamp, (positions, velocities)| {
+            parse_joint_state(since, stamp, positions, velocities)
         },
-        |since, stamp, (positions, velocities)| parse_joint_state(since, stamp, positions, velocities),
         latest,
     )
     .await;
 }
 
-/// Receive both paired grippers' measured aperture forever (the gripper_link
-/// back-channel), keeping the latest opening fraction per arm. The collision
-/// model reads finger positions only from these exclusive command-loop peers,
-/// so a stray broadcast producer cannot spoof the modeled fingers.
+/// Receive both gripper followers' measured aperture forever, keeping the
+/// latest opening fraction per arm. The collision model reads finger positions
+/// only from the followers bound to the gripper slots, so a stray broadcast
+/// producer cannot spoof the modeled fingers.
 pub async fn run_gripper_state_listener(
     runner: Arc<NodeRunner>,
     clock: PeppyClock,
@@ -685,7 +787,20 @@ pub async fn run_gripper_state_listener(
 ) {
     const WHAT: &str = "gripper_states";
     let [left_arm, right_arm] = slot_arms();
-    let Some((mut left, mut right)) = subscribe_pair(
+    let followers = [
+        (
+            "left_gripper",
+            write_access::left_gripper::bound_producer(&runner),
+        ),
+        (
+            "right_gripper",
+            write_access::right_gripper::bound_producer(&runner),
+        ),
+    ];
+    let Some(links) = follower_links(WHAT, &runner, followers).await else {
+        return;
+    };
+    let Some((mut left, mut right)) = subscribe_both(
         WHAT,
         left_gripper::gripper_states::subscribe(&runner),
         right_gripper::gripper_states::subscribe(&runner),
@@ -694,16 +809,21 @@ pub async fn run_gripper_state_listener(
     else {
         return;
     };
+    let mut next_state = async move || {
+        tokio::select! {
+            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.opening, msg.effort, msg.max_effort))))),
+            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.opening, msg.effort, msg.max_effort))))),
+        }
+    };
     follow_states(
         WHAT,
         runner,
         clock,
         window,
-        async move || tokio::select! {
-            r = left.next() => tagged(left_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.opening, msg.effort, msg.max_effort))))),
-            r = right.next() => tagged(right_arm, r.map(|m| m.map(|(_, msg)| (msg.timestamp, (msg.opening, msg.effort, msg.max_effort))))),
+        async move || next_linked(&links, &mut next_state).await,
+        |since, stamp, (opening, effort, max_effort)| {
+            parse_gripper_state(since, stamp, opening, effort, max_effort)
         },
-        |since, stamp, (opening, effort, max_effort)| parse_gripper_state(since, stamp, opening, effort, max_effort),
         latest,
     )
     .await;
@@ -759,10 +879,11 @@ mod tests {
     use control_core::node_clock::NodeClock;
     use control_core::robot_tree::RobotTree;
     use frame_tree::{FrameName, MovingMessage, Publisher, StaticMessage, TransformRecord};
+    use peppylib::testing::MockTurns;
     use srs_model::ARM_DOF;
     use srs_model::nalgebra::{Isometry3, Vector3};
 
-    use crate::test_support::{LEFT, RIGHT, measured_at};
+    use crate::test_support::{LEFT, RIGHT, active_turn, measured_at};
 
     #[test]
     fn simultaneous_ticks_and_reports_keep_both_followers_in_order() {
@@ -829,7 +950,7 @@ mod tests {
         let activity = LeaderActivity::default();
         let now = Instant::now();
         assert!(!activity.streaming(now));
-        activity.note(now);
+        activity.note(now, active_turn());
         assert!(activity.streaming(now));
         assert!(activity.streaming(now + LEADER_STREAMING_WINDOW));
         assert!(!activity.streaming(now + LEADER_STREAMING_WINDOW + Duration::from_nanos(1)));
@@ -839,8 +960,69 @@ mod tests {
     fn a_command_noted_after_the_instant_judged_streams_at_it() {
         let activity = LeaderActivity::default();
         let now = Instant::now();
-        activity.note(now + Duration::from_millis(10));
+        activity.note(now + Duration::from_millis(10), active_turn());
         assert!(activity.streaming(now));
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_turn_ends_its_stream_at_once() {
+        let turns = MockTurns::default();
+        let activity = LeaderActivity::default();
+        let now = Instant::now();
+        activity.note(now, turns.start("first").await);
+        assert!(activity.streaming(now));
+        turns.end().await;
+        assert!(!activity.streaming(now));
+        let next = turns.start("second").await;
+        assert!(
+            !activity.streaming(now),
+            "the next writer has sent no command yet"
+        );
+        activity.note(now, next);
+        assert!(activity.streaming(now));
+    }
+
+    /// The leaders of a kind of limb, none of which has sent a command.
+    fn silent_leaders() -> Leaders {
+        Leaders {
+            activity: PerArm::from_fn(|_| LeaderActivity::default()),
+            clock: PeppyClock::wall(),
+        }
+    }
+
+    // A gripper setpoint received in a turn and taken after its end changes
+    // nothing, and the next writer's one is kept.
+    #[tokio::test]
+    async fn a_gripper_setpoint_paused_across_a_change_of_writer_changes_nothing() {
+        let turns = MockTurns::default();
+        let latest = PerArm::from_fn(|_| watch::Sender::new(None));
+        let leaders = silent_leaders();
+        let paused = turns.start("first").await;
+        let next = turns.start("second").await;
+        let mut taken = 0;
+        follow_leaders(
+            "gripper_setpoints",
+            std::future::pending(),
+            async || {
+                taken += 1;
+                match taken {
+                    1 => Ok(Some((LEFT, (paused.clone(), (0.9, 0.0))))),
+                    2 => {
+                        assert_eq!(*latest[LEFT].borrow(), None);
+                        assert!(!leaders.activity[LEFT].streaming(leaders.clock.monotonic()));
+                        Ok(Some((LEFT, (next.clone(), (0.2, 0.0)))))
+                    }
+                    _ => Ok(None),
+                }
+            },
+            |(opening, max_effort)| ready(parse_gripper_command(opening, max_effort)),
+            latest.clone(),
+            leaders.clone(),
+        )
+        .await;
+        let kept = latest[LEFT].borrow().map(|command| command.opening);
+        assert_eq!(kept, Some(0.2));
+        assert!(leaders.activity[LEFT].streaming(leaders.clock.monotonic()));
     }
 
     #[test]
@@ -920,31 +1102,38 @@ mod tests {
         FrameName::parse(name).expect("a frame name")
     }
 
-    /// A placer whose tree holds the frame `mount` fixed 1 m above the robot
-    /// frame, `base_link`, and that waits `wait` for the tree.
-    fn placer_waiting(wait: Duration) -> Placer {
-        let tree = RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window");
+    /// Fixes `child_frame` in `tree`, 1 m above the robot frame, `base_link`.
+    fn fix(tree: &RobotTree, child_frame: &str) {
         let fixed = StaticMessage {
             transforms: vec![TransformRecord {
                 frame: "base_link".to_string(),
-                child_frame: "mount".to_string(),
+                child_frame: child_frame.to_string(),
                 position: [0.0, 0.0, 1.0],
                 orientation: [0.0, 0.0, 0.0, 1.0],
             }],
         };
         let initializer = Publisher {
             core_node: "core".to_string(),
-            instance_id: "init_inst".to_string(),
+            instance_id: format!("init_{child_frame}"),
         };
         tree.take_static(&initializer, &fixed)
             .expect("a fixed transform");
-        Placer::new(Arc::new(tree), frame("base_link"), wait)
+    }
+
+    /// A placer that waits `wait` for its tree, which [`fix`]es the frame
+    /// `mount`, and the tree.
+    fn placer_waiting(wait: Duration) -> (Placer, Arc<RobotTree>) {
+        let tree = RobotTree::new(Duration::from_secs(10), NodeClock::wall()).expect("a window");
+        fix(&tree, "mount");
+        let tree = Arc::new(tree);
+        let placer = Placer::new(tree.clone(), frame("base_link"), wait);
+        (placer, tree)
     }
 
     /// A placer whose tree holds the frame `mount` fixed 1 m above the robot
     /// frame, `base_link`, and that waits for nothing.
     fn placer() -> Placer {
-        placer_waiting(Duration::ZERO)
+        placer_waiting(Duration::ZERO).0
     }
 
     /// The robot frame of the tests' base standing at `x, y` (m) on the floor
@@ -1092,32 +1281,31 @@ mod tests {
     // alone, the bound first.
     #[tokio::test(start_paused = true)]
     async fn a_setpoint_that_waits_for_the_tree_holds_back_only_its_own_arm() {
-        type Received = Result<Option<(ArmId, PoseSetpoint)>, Tagged<ArmId, peppygen::Error>>;
         let identity = [0.0, 0.0, 0.0, 1.0];
-        let placer = Arc::new(placer_waiting(Duration::from_secs(3600)));
+        let placer = Arc::new(placer_waiting(Duration::from_secs(3600)).0);
+        let (left_turn, right_turn) = (active_turn(), active_turn());
         let latest = PerArm::from_fn(|_| watch::Sender::new(None));
         let mut right_latest = latest[RIGHT].subscribe();
         let left_taken = tokio::sync::Notify::new();
         let mut left_sent = false;
-        let next_left = async || -> Received {
+        let next_left = async || {
             if left_sent {
                 return std::future::pending().await;
             }
             left_sent = true;
             left_taken.notify_one();
-            Ok(Some((LEFT, setpoint("nowhere", None, [0.0; 3], identity))))
+            let unplaced = setpoint("nowhere", None, [0.0; 3], identity);
+            Ok(Some((LEFT, (left_turn.clone(), unplaced))))
         };
         let mut right_sent = false;
-        let next_right = async || -> Received {
+        let next_right = async || {
             if right_sent {
                 return std::future::pending().await;
             }
             left_taken.notified().await;
             right_sent = true;
-            Ok(Some((
-                RIGHT,
-                setpoint("base_link", None, [0.4, -0.1, 0.3], identity),
-            )))
+            let in_robot = setpoint("base_link", None, [0.4, -0.1, 0.3], identity);
+            Ok(Some((RIGHT, (right_turn.clone(), in_robot))))
         };
         let stopped = CancellationToken::new();
         let following = follow_pose_setpoints(
@@ -1127,10 +1315,7 @@ mod tests {
             next_right,
             placer,
             latest.clone(),
-            Leaders {
-                activity: PerArm::from_fn(|_| LeaderActivity::default()),
-                clock: PeppyClock::wall(),
-            },
+            silent_leaders(),
         );
         tokio::select! {
             () = following => panic!("the setpoints stopped being followed"),
@@ -1142,6 +1327,61 @@ mod tests {
         }
         assert!(matches!(*right_latest.borrow(), Some(Upstream::Pose(_))));
         assert_eq!(*latest[LEFT].borrow(), None);
+    }
+
+    // A setpoint that waits for its frame while its writer loses the arm
+    // changes nothing once the frame comes, and the next writer's one is
+    // kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_pose_setpoint_paused_across_a_change_of_writer_changes_nothing() {
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let (placer, tree) = placer_waiting(Duration::from_secs(3600));
+        let turns = MockTurns::default();
+        let latest = PerArm::from_fn(|_| watch::Sender::new(None));
+        let leaders = silent_leaders();
+        let paused = turns.start("first").await;
+        let left_taken = tokio::sync::Notify::new();
+        let stopped = CancellationToken::new();
+        let mut taken = 0;
+        let next_left = async || {
+            taken += 1;
+            match taken {
+                1 => {
+                    left_taken.notify_one();
+                    let waiting = setpoint("late", None, [0.0; 3], identity);
+                    Ok(Some((LEFT, (paused.clone(), waiting))))
+                }
+                2 => {
+                    assert_eq!(*latest[LEFT].borrow(), None);
+                    assert!(!leaders.activity[LEFT].streaming(leaders.clock.monotonic()));
+                    let next = turns.start("third").await;
+                    let in_robot = setpoint("base_link", None, [0.4, -0.1, 0.3], identity);
+                    Ok(Some((LEFT, (next, in_robot))))
+                }
+                _ => Ok(None),
+            }
+        };
+        let following = follow_pose_setpoints(
+            "pose_setpoints",
+            &stopped,
+            next_left,
+            async || std::future::pending().await,
+            Arc::new(placer),
+            latest.clone(),
+            leaders.clone(),
+        );
+        let changing_writer = async {
+            left_taken.notified().await;
+            assert!(paused.is_active(), "the setpoint was accepted in its turn");
+            turns.start("second").await;
+            fix(&tree, "late");
+        };
+        tokio::join!(following, changing_writer);
+        let Some(Upstream::Pose(kept)) = *latest[LEFT].borrow() else {
+            panic!("the next writer's setpoint is kept");
+        };
+        assert_eq!(kept.translation.vector, Vector3::new(0.4, -0.1, 0.3));
+        assert!(leaders.activity[LEFT].streaming(leaders.clock.monotonic()));
     }
 
     #[tokio::test]
