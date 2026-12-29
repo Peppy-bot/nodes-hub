@@ -189,11 +189,11 @@ where
 }
 
 /// Runs the control loop `control` in one task with the listeners of its
-/// followers' states, and polls the listeners first. The loop waits for its
-/// clock ahead of each step, so each step reads every report that has reached
-/// the node by then: on tasks of their own, a busy machine can run the loop
-/// ahead of a listener, and the loop then judges a limb by old reports. The
-/// first of the three to end ends them all.
+/// followers' states, and polls the listeners first. `Steps::next_step` gives
+/// up its turn ahead of each step, a step already due included, so each step
+/// reads every report that has reached the node by then: on tasks of their own,
+/// a busy machine can run the loop ahead of a listener, and the loop then
+/// judges a limb by old reports. The first of the three to end ends them all.
 async fn with_the_reports_read_first(
     joint_states: impl Future<Output = ()>,
     gripper_states: impl Future<Output = ()>,
@@ -838,8 +838,18 @@ mod tests {
     use super::*;
 
     use std::future::pending;
+    use std::time::Duration;
 
+    use peppygen::clock::PeppyClock;
     use tokio::sync::{mpsc, watch};
+
+    /// Keeps the newest of `reports` in `latest`, as a listener of the node.
+    async fn listener(mut reports: mpsc::UnboundedReceiver<u32>, latest: watch::Sender<u32>) {
+        while let Some(report) = reports.recv().await {
+            latest.send_replace(report);
+        }
+        pending().await
+    }
 
     /// A report and a tick that reach the node together: the step of the
     /// tick reads the report, of the arms and of the grippers.
@@ -852,13 +862,6 @@ mod tests {
         let (stepped_tx, mut stepped) = mpsc::unbounded_channel();
         let (arm_latest, arm) = watch::channel(0);
         let (gripper_latest, gripper) = watch::channel(0);
-        let listener = async |mut reports: mpsc::UnboundedReceiver<u32>,
-                              latest: watch::Sender<u32>| {
-            while let Some(report) = reports.recv().await {
-                latest.send_replace(report);
-            }
-            pending().await
-        };
         let control = async move {
             while let Some(tick) = ticks.recv().await {
                 let read = (tick, *arm.borrow(), *gripper.borrow());
@@ -882,5 +885,38 @@ mod tests {
         );
         let ((), ended) = tokio::join!(reports_and_ticks, node);
         ended.expect("the loop ends as its ticks end");
+    }
+
+    /// A step that runs past the time of the next one, with reports that reach
+    /// the node at its end: the next step is due at once, and reads them.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_is_already_due_reads_the_reports_that_came_meanwhile() {
+        const PERIOD: Duration = Duration::from_millis(10);
+        const STEPS: u32 = 10;
+        let (arm_tx, arm_reports) = mpsc::unbounded_channel();
+        let (gripper_tx, gripper_reports) = mpsc::unbounded_channel();
+        let (arm_latest, arm) = watch::channel(0);
+        let (gripper_latest, gripper) = watch::channel(0);
+        let control = async move {
+            let mut steps = PeppyClock::wall().steps(PERIOD)?;
+            for report in 1..=STEPS {
+                tokio::time::advance(2 * PERIOD).await;
+                arm_tx.send(report).expect("the arms' listener runs");
+                gripper_tx
+                    .send(report)
+                    .expect("the grippers' listener runs");
+                assert_eq!(steps.next_step().await.late, PERIOD);
+                assert_eq!((*arm.borrow(), *gripper.borrow()), (report, report));
+            }
+            Ok(())
+        };
+
+        with_the_reports_read_first(
+            listener(arm_reports, arm_latest),
+            listener(gripper_reports, gripper_latest),
+            control,
+        )
+        .await
+        .expect("the loop ends after its last step");
     }
 }
