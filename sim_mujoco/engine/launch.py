@@ -49,8 +49,8 @@ async def _start_sim(params, node_runner, models: MujocoModels, viewer_server: V
     # The daemon renders the URLs an operator opens from this announcement,
     # one per address of the machine.
     node_runner.announce_endpoint("viewer", "http", viewer_server.host, viewer_server.port)
-    # Typed peppygen pub/sub lives on this loop; declare publishers and start the
-    # command-consume tasks before the sim thread starts reading from them.
+    # Typed peppygen pub/sub lives on this loop; the topics start before the sim
+    # thread reads from them.
     loop = asyncio.get_running_loop()
     robots = Registry()
     edits = Edits()
@@ -59,13 +59,12 @@ async def _start_sim(params, node_runner, models: MujocoModels, viewer_server: V
     await io.start()
     robots_io = RobotsIO(
         node_runner,
-        loop,
         models,
         robots,
         world,
         edits,
         io,
-        params.robot_pair_grace_ms / 1000.0,
+        params.robot_sender_grace_ms / 1000.0,
     )
     await robots_io.start()
     launcher = SimLauncher(world, edits, _stop, io, params.state_rate_hz, viewer_server)
@@ -83,8 +82,8 @@ async def _start_sim(params, node_runner, models: MujocoModels, viewer_server: V
 
     async def _shutdown_hook() -> None:
         # Drive the sim executor to exit inside the runtime grace window so
-        # the standing scene is shut down, then end the robot's stay and
-        # cancel the consume tasks.
+        # the standing scene is shut down, then end the robots' stays and
+        # stop serving.
         _stop.set()
         await robots_io.stop()
         await io.stop()

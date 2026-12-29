@@ -1,5 +1,5 @@
 """The physics tick of the scene: the posture each robot starts in, the limbs
-its setpoints drive under the names its pairs carry, how a gripper's opening
+its setpoints drive under the names its endpoints carry, how a gripper's opening
 maps onto its finger joints, the rate loop each wheel of a base runs, and the
 state it publishes back. Every name a
 robot answers to carries its own prefix in the composed scene, so two robots
@@ -764,7 +764,7 @@ class TestTheWheelsOfABase:
         assert _wheel_ctrls(model, data) == [0.0, 0.0, 0.0, 0.0]
 
     def test_released_wheels_are_held_where_they_stand_their_integrals_cleared(self):
-        """A base whose leader is gone stalled against something: its loop
+        """A base whose writer is gone stalled against something: its loop
         stored the integral its cap holds. Released, its wheels push nothing
         and hold where they stand."""
         io = FakeIO()
@@ -788,7 +788,7 @@ class TestTheWheelsOfABase:
         assert not io.setpoints.released, "a release is held once"
 
     def test_each_step_reads_the_bases_setpoint_at_the_engine_time_it_steps_from(self):
-        """The leader's window runs on the engine's clock, the simulation
+        """The setpoint's window runs on the engine's clock, the simulation
         clock, which carries on from the scenes before this one."""
         io = FakeIO()
         model, _, _, bridge = _stand(WHEELED, _known("wheeled", WHEELED_ENTRY, WHEELED), io, 12.0)

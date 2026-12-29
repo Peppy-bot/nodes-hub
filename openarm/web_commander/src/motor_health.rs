@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime};
 
 use peppygen::NodeRunner;
 use peppygen::consumed_topics::motor_health::motor_health;
-use peppygen::paired_topics::{
+use peppygen::consumed_topics::{
     observed_left_arm::joint_states as left_arm,
     observed_left_gripper::gripper_states as left_gripper,
     observed_right_arm::joint_states as right_arm,
@@ -37,16 +37,7 @@ pub async fn run(
     feedback: mpsc::Sender<Feedback>,
     token: CancellationToken,
 ) {
-    // The limbs this panel attributes reports to, resolved once: they are
-    // fixed for the run, and a slot that cannot resolve ends this task at
-    // startup.
-    let sources = match observed_sources(&runner) {
-        Ok(sources) => sources,
-        Err(e) => {
-            error!(error = %e, "motor_health observed limbs");
-            return;
-        }
-    };
+    let sources = observed_sources(&runner);
     let mut subscription = match motor_health::subscribe(&runner).await {
         Ok(subscription) => subscription,
         Err(e) => {
@@ -75,19 +66,19 @@ pub async fn run(
 }
 
 /// Each observed limb's producer, with the arm it belongs to and which limb of
-/// the arm it is.
+/// the arm it is, fixed for the run.
 type HealthSources = Vec<(ProducerRef, ArmId, Limb)>;
 
-fn observed_sources(runner: &NodeRunner) -> peppygen::Result<HealthSources> {
+fn observed_sources(runner: &NodeRunner) -> HealthSources {
     let arms = PerArm::new([
-        left_arm::source(runner)?.producer,
-        right_arm::source(runner)?.producer,
+        left_arm::bound_producer(runner).clone(),
+        right_arm::bound_producer(runner).clone(),
     ]);
     let grippers = PerArm::new([
-        left_gripper::source(runner)?.producer,
-        right_gripper::source(runner)?.producer,
+        left_gripper::bound_producer(runner).clone(),
+        right_gripper::bound_producer(runner).clone(),
     ]);
-    Ok(sources_of(arms, grippers))
+    sources_of(arms, grippers)
 }
 
 /// The sources of each arm's producer and its gripper's, in place order.
@@ -104,20 +95,20 @@ fn sources_of(
         .collect()
 }
 
-/// The one observed limb that runs on the instance of `producer`. The producer of a
-/// report also names the endpoint that serves it, which the source of a limb does not.
+/// The one observed limb that runs on the instance of `producer`: an instance
+/// reports its health and its limb's state on two endpoints.
 fn classify(sources: &HealthSources, producer: &ProducerRef) -> Result<(ArmId, Limb), String> {
     let mut matches = sources
         .iter()
         .filter(|(source, _, _)| source.is_same_instance(producer));
     let Some((_, arm, limb)) = matches.next() else {
         return Err(format!(
-            "producer {producer:?} is outside this panel's observed limbs; wire motor_health to the observed followers"
+            "producer {producer:?} is outside this panel's observed limbs; link motor_health to the nodes of the observed limbs"
         ));
     };
     if matches.next().is_some() {
         return Err(format!(
-            "producer {producer:?} fills multiple observed limbs; bind each limb to its own follower"
+            "producer {producer:?} fills multiple observed limbs; link each limb to its own node"
         ));
     }
     Ok((*arm, *limb))

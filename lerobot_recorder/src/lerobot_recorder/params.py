@@ -6,11 +6,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from . import storage
+from . import plan, storage
 
 
 @dataclass(frozen=True)
 class Config:
+    limb_names: dict[plan.LinkKind, tuple[str, ...]]
     fps: int
     image_writer_threads: int
     max_staleness_s: float
@@ -30,6 +31,12 @@ def parse(params) -> Config:
     if not math.isfinite(params.max_staleness_s) or params.max_staleness_s <= 0:
         raise ValueError(f"max_staleness_s must be positive, got {params.max_staleness_s}")
     return Config(
+        limb_names=plan.parse_limb_names(
+            {
+                plan.LinkKind.JOINT: params.joint_names,
+                plan.LinkKind.GRIPPER: params.gripper_names,
+            }
+        ),
         fps=params.fps,
         image_writer_threads=params.image_writer_threads,
         max_staleness_s=params.max_staleness_s,

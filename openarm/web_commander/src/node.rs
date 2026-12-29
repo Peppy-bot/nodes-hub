@@ -180,8 +180,8 @@ impl Launch {
 }
 
 async fn assemble(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> NodeResult {
-    // Pairing timestamps read this instance's bound clock, so the backbone
-    // ages setpoints on one timeline; the jog and gestures step on it too.
+    // The setpoints are stamped with this instance's bound clock, so the
+    // backbone ages them on one timeline; the jog and gestures step on it too.
     let clock = peppygen::clock::init(&node_runner).await?;
     let launch = Launch::parse(&params)?;
 

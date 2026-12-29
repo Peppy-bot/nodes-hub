@@ -34,11 +34,11 @@ use control_core::twist::PlanarTwist;
 use frame_tree::arithmetic::normalize_angle;
 use frame_tree::{MovingMessage, Publisher as TreePublisher};
 use peppygen::clock::PeppyClock;
+use peppygen::emitted_topics::base::joint_setpoints;
 use peppygen::emitted_topics::base_state::base_states;
 use peppygen::emitted_topics::drive_link::drive_states;
 use peppygen::exposed_actions::base_motion::{drive_base, move_base};
-use peppygen::paired_topics::base::joint_setpoints;
-use peppygen::{NodeRunner, Result, Turn};
+use peppygen::{LinkedPublisher, NodeRunner, ProducerRef, Result, Turn, write_access};
 use peppylib::{Payload, TopicPublisher};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
@@ -54,10 +54,9 @@ use crate::rest::{RestWindow, Stillness};
 use crate::status::{Admitted, BaseStatus, SetpointPermit};
 use crate::transforms::{self, TransformsError};
 
-/// The base's part name: the link id of its wheels' pairing slot, the name
-/// describe_base answers and the name a robot stop answers when it stopped
-/// the base.
-pub const BASE_NAME: &str = joint_setpoints::LINK_ID;
+/// The base's part name: the link id of its wheels, the name describe_base
+/// answers and the name a robot stop answers when it stopped the base.
+pub const BASE_NAME: &str = "base";
 
 /// How old the wheels' newest measurement may be before they are silent
 /// (ns): base_state's 0.5 s.
@@ -73,16 +72,14 @@ pub fn fresh_at(stamp_ns: i64, at_ns: i64) -> bool {
 /// (ns): base_state's 0.1 s.
 const REPORT_PERIOD_NS: i64 = 100_000_000;
 
-/// A measurement of both wheels, [left, right]: their angles (rad), when the
-/// wheels measured them on the node's clock (ns), and the instance of the
-/// wheel follower that sent it.
+/// A measurement of both wheels, [left, right]: their angles (rad), and when
+/// the wheels measured them on the node's clock (ns).
 pub struct WheelState {
     pub positions: [f64; 2],
     pub timestamp_ns: i64,
     /// Receipt on the node clock, counting a simulator's pre-tick reading at its tick.
     pub received_ns: Option<i64>,
     pub steps_back: u64,
-    pub follower: String,
 }
 
 impl WheelState {
@@ -563,17 +560,36 @@ impl RunningGoal {
     }
 }
 
+/// Whom a topic of the loop goes to: everyone who reads it, or the wheels,
+/// under this node's write access to them.
+enum Publisher {
+    Readers(TopicPublisher),
+    Wheels {
+        device: ProducerRef,
+        publisher: Box<LinkedPublisher>,
+    },
+}
+
+impl Publisher {
+    async fn publish(&self, message: Payload) -> Result<()> {
+        match self {
+            Self::Readers(publisher) => publisher.publish(message).await,
+            Self::Wheels { device, publisher } => publisher.publish(device, message).await,
+        }
+    }
+}
+
 /// One topic the loop publishes on, named `what`, with the throttle of its
 /// failure log: a message that fails to build or to publish fails at every
 /// step, and the log says so once per [`LOG_WINDOW`] per topic.
 struct Slot {
-    publisher: TopicPublisher,
+    publisher: Publisher,
     what: &'static str,
     error_log: Throttle,
 }
 
 impl Slot {
-    fn new(what: &'static str, publisher: TopicPublisher) -> Self {
+    fn new(what: &'static str, publisher: Publisher) -> Self {
         Self {
             publisher,
             what,
@@ -619,17 +635,19 @@ pub struct Publishers {
 impl Publishers {
     pub async fn declare(runner: &NodeRunner, tree: Arc<RobotTree>) -> Result<Self> {
         let processor = runner.processor();
+        let to_readers = |what, publisher| Slot::new(what, Publisher::Readers(publisher));
+        let wheels = Publisher::Wheels {
+            device: write_access::base::bound_producer(runner).clone(),
+            publisher: Box::new(joint_setpoints::declare_publisher(runner).await?),
+        };
         Ok(Self {
-            wheels: Slot::new(
-                "wheel joint_setpoints",
-                joint_setpoints::declare_publisher(runner).await?,
-            ),
-            base_states: Slot::new("base_states", base_states::declare_publisher(runner).await?),
-            drive_states: Slot::new(
+            wheels: Slot::new("wheel joint_setpoints", wheels),
+            base_states: to_readers("base_states", base_states::declare_publisher(runner).await?),
+            drive_states: to_readers(
                 "drive_states",
                 drive_states::declare_publisher(runner).await?,
             ),
-            transforms: Slot::new("transforms", transforms::declare_publisher(runner).await?),
+            transforms: to_readers("transforms", transforms::declare_publisher(runner).await?),
             tree,
             measured_by: TreePublisher {
                 core_node: processor.bound_core_node().to_owned(),
@@ -649,15 +667,13 @@ fn grid_point_at_or_before(now: i64, period: i64) -> i64 {
     now.div_euclid(period) * period
 }
 
-/// One odometry epoch: the wheel follower it measures, its
-/// odometry_start_timestamp on the wall clock, the last measurement the
-/// odometry took, the wheel setpoint last sent, and whether the base's clock
-/// went back to before its last measurement, which closes it: a closed
-/// epoch takes no measurement and its wheels report nothing, while the wheel
-/// setpoints run on from the one it sent last until the next measurement
-/// starts a new epoch.
+/// One odometry epoch: its odometry_start_timestamp on the wall clock, the
+/// last measurement the odometry took, the wheel setpoint last sent, and
+/// whether the base's clock went back to before its last measurement, which
+/// closes it: a closed epoch takes no measurement and its wheels report
+/// nothing, while the wheel setpoints run on from the one it sent last until
+/// the next measurement starts a new epoch.
 struct Epoch {
-    follower: String,
     odometry_start: SystemTime,
     last: WheelState,
     sent: Option<WheelSetpoint>,
@@ -665,13 +681,12 @@ struct Epoch {
 }
 
 impl Epoch {
-    /// Whether `state` continues the epoch: an open one, from its wheel
-    /// follower, stamped at or after its last measurement, each wheel within
-    /// `reach_rad` of the time between them (s) of its last angle.
+    /// Whether `state` continues the epoch: an open one, `state` stamped at or
+    /// after its last measurement, each wheel within `reach_rad` of the time
+    /// between them (s) of its last angle.
     fn continues_with(&self, state: &WheelState, reach_rad: impl Fn(f64) -> f64) -> bool {
         let reach = reach_rad(seconds(state.timestamp_ns - self.last.timestamp_ns));
         !self.closed
-            && state.follower == self.follower
             && state.timestamp_ns >= self.last.timestamp_ns
             && state
                 .positions
@@ -887,9 +902,9 @@ impl Base {
         }
     }
 
-    /// Hold a follower that can still be running a previous node's
-    /// command, even before the simulation clock starts. Wheel transforms
-    /// carry the sensor stamp. Odometry waits for the clock to reach it.
+    /// Hold the wheels at their first measurement, even before the simulation
+    /// clock starts: they can still be turning. Wheel transforms carry the
+    /// sensor stamp. Odometry waits for the clock to reach it.
     async fn take_wheels(&mut self, state: WheelState) {
         if self.epoch.is_none() && self.startup_hold.is_none() && state.received_ns.is_none() {
             self.publish_wheel_setpoint(state.timestamp_ns, state.positions, [0.0; 2])
@@ -933,8 +948,8 @@ impl Base {
     async fn start_epoch(&mut self, state: WheelState) {
         if self.epoch.as_ref().is_some_and(|epoch| !epoch.closed) {
             warn!(
-                "the wheels of {} started over at {} ns: the odometry starts over",
-                state.follower, state.timestamp_ns
+                "the wheels started over at {} ns: the odometry starts over",
+                state.timestamp_ns
             );
             let failure = Failure::new(FailureKind::ResourceUnavailable, ODOMETRY_STARTED_OVER);
             self.end_goal_now(Outcome::Failed(failure)).await;
@@ -953,7 +968,6 @@ impl Base {
         let odometry_start = self.new_odometry_start();
         let held_ns = clock::now_ns().unwrap_or(state.timestamp_ns);
         self.epoch = Some(Epoch {
-            follower: state.follower.clone(),
             odometry_start,
             last: state,
             sent: None,
@@ -1162,7 +1176,7 @@ impl Base {
             self.silent = true;
             let failure = Failure::new(
                 FailureKind::ResourceUnavailable,
-                "the wheels stopped reporting",
+                "the wheels stopped reporting, or the base lost the write access to them",
             );
             self.fail_goal_now(failure, now_ns).await;
             // A base on silent wheels takes no setpoint, the writer's

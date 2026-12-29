@@ -1,252 +1,118 @@
-"""Discovery: the launcher's bindings decide which limbs get recorded, how
-they are named, and which commanded source belongs to which measured one."""
-
-from types import SimpleNamespace
+"""Discovery: the launcher's links decide which limbs get recorded, and its
+names decide the dataset columns of each one."""
 
 import pytest
 
-from lerobot_recorder.plan import (
-    BoundSources,
-    LinkKind,
-    PairingEnd,
-    discover,
-    limb_name,
-    snapshot_sources,
-)
-from tests.support import CORE, key
+from lerobot_recorder.plan import BoundSources, Limb, LinkKind, discover, parse_limb_names
+from lerobot_recorder.recording import GripperSample, JointSample, capture_schema
+from lerobot_recorder.sink import build_features
+from tests.shapes import LAUNCH_SHAPES
+from tests.support import NOW_NS, STALENESS_S, device, empty_cache
 
 
-def peer(instance_id: str, link_id: str):
-    """The far end a launcher names a pair by, as the runtime tags it."""
-    return SimpleNamespace(
-        producer=SimpleNamespace(core_node=CORE, instance_id=instance_id),
-        peer_link_id=link_id,
-    )
-
-
-def source(instance_id: str, link_id: str = "link", peer=None):
-    return SimpleNamespace(
-        producer=SimpleNamespace(core_node=CORE, instance_id=instance_id),
-        source_link_id=link_id,
-        peer=peer,
-    )
-
-
-def bind(*, joints=((), ()), grippers=((), ())) -> BoundSources:
-    """The snapshot a launcher's bindings would read as: (measured,
-    commanded) per pairing kind, no cameras."""
-    return BoundSources(
-        limbs=(
-            (LinkKind.JOINT, tuple(joints[0]), tuple(joints[1])),
-            (LinkKind.GRIPPER, tuple(grippers[0]), tuple(grippers[1])),
-        ),
+def plan_of(targets: dict[LinkKind, tuple[str, ...]], names: dict[LinkKind, str]):
+    """The plan of a launch with these link targets and these names, and no
+    camera."""
+    bound = BoundSources(
+        limbs={kind: tuple(device(target) for target in targets.get(kind, ())) for kind in LinkKind},
         color_producers=(),
         rgbd_producers=(),
     )
+    return discover(bound, parse_limb_names({kind: names.get(kind, "") for kind in LinkKind}))
 
 
-def bimanual() -> BoundSources:
-    return bind(
-        joints=(
-            [source("left_arm_inst"), source("right_arm_inst")],
-            [source("backbone_inst", "left_arm"), source("backbone_inst", "right_arm")],
-        ),
-        grippers=(
-            [source("left_gripper_inst"), source("right_gripper_inst")],
-            [
-                source("backbone_inst", "left_gripper"),
-                source("backbone_inst", "right_gripper"),
-            ],
-        ),
+def test_name_n_is_the_name_of_link_n():
+    shape = LAUNCH_SHAPES["openarm"]
+    assert plan_of(shape.targets, shape.names).limbs == (
+        Limb(device("left_arm_inst/arm"), LinkKind.JOINT, "left_arm"),
+        Limb(device("right_arm_inst/arm"), LinkKind.JOINT, "right_arm"),
+        Limb(device("left_gripper_inst/gripper"), LinkKind.GRIPPER, "left_gripper"),
+        Limb(device("right_gripper_inst/gripper"), LinkKind.GRIPPER, "right_gripper"),
     )
 
 
-def test_limbs_are_named_after_the_pairing_their_command_travels_on():
-    plan = discover(bimanual())
-    assert [e.feature_key for e in plan.state] == [
-        "left_arm",
-        "right_arm",
-        "left_gripper",
-        "right_gripper",
-    ]
-    assert [e.kind for e in plan.state] == [
-        LinkKind.JOINT,
-        LinkKind.JOINT,
-        LinkKind.GRIPPER,
-        LinkKind.GRIPPER,
-    ]
-    # The action records the same limbs under the same names, so a dataset's
-    # state and action dimensions line up.
-    assert [e.feature_key for e in plan.action] == [
-        "left_arm",
-        "right_arm",
-        "left_gripper",
-        "right_gripper",
-    ]
+@pytest.mark.parametrize("commanded", [False, True], ids=["no controller", "a controller"])
+@pytest.mark.parametrize("shape", LAUNCH_SHAPES.values(), ids=LAUNCH_SHAPES)
+def test_each_robot_records_its_own_columns(shape, commanded):
+    """The exact columns of every launch, in order. A controller changes none
+    of them, whatever optional vectors its setpoints carry."""
+    plan = plan_of(shape.targets, shape.names)
+    cache = empty_cache(plan)
+    zeros = (0.0,) * shape.joints_per_arm
+    for limb in plan.limbs:
+        samples = cache.limbs[limb.device]
+        if limb.kind is LinkKind.JOINT:
+            samples.measured = JointSample(
+                positions=zeros,
+                velocities=zeros if shape.arm_velocities else (),
+                efforts=zeros if shape.arm_efforts else (),
+                timestamp_ns=NOW_NS,
+            )
+            command = JointSample(zeros, velocities=zeros, efforts=zeros, timestamp_ns=NOW_NS)
+        else:
+            samples.measured = GripperSample(opening=0.5, effort=0.0, timestamp_ns=NOW_NS)
+            command = GripperSample(opening=0.0, effort=0.0, timestamp_ns=NOW_NS)
+        if commanded:
+            samples.command(command)
+
+    schema = capture_schema(cache, plan, None, NOW_NS, STALENESS_S)
+    features = build_features(schema, plan)
+    assert {key: " ".join(feature["names"]) for key, feature in features.items()} == shape.columns
 
 
-def simulated_bimanual() -> BoundSources:
-    """The engines' shape: one simulation answers for every limb it stands
-    on a single slot per kind of limb, `arms` and `grippers`, each pair
-    named by the backbone link that opened it."""
-    return bind(
-        joints=(
-            [
-                source("simulation_inst", "arms", peer("backbone_inst", "left_arm")),
-                source("simulation_inst", "arms", peer("backbone_inst", "right_arm")),
-            ],
-            [source("backbone_inst", "left_arm"), source("backbone_inst", "right_arm")],
-        ),
-        grippers=(
-            [
-                source("simulation_inst", "grippers", peer("backbone_inst", "left_gripper")),
-                source("simulation_inst", "grippers", peer("backbone_inst", "right_gripper")),
-            ],
-            [source("backbone_inst", "left_gripper"), source("backbone_inst", "right_gripper")],
-        ),
-    )
-
-
-def test_a_simulated_robot_records_the_columns_a_physical_one_does():
-    """A simulated robot's four limbs all answer from one simulation instance
-    on one slot per kind; a physical robot's answer from a driver each. Both
-    are commanded on the backbone's four limb links, so both datasets carry
-    the same columns, which is what lets a policy trained on one run on the
-    other."""
-    simulated = discover(simulated_bimanual())
-    physical = discover(bimanual())
-    assert [e.feature_key for e in simulated.state] == [e.feature_key for e in physical.state]
-    assert [e.feature_key for e in simulated.action] == [e.feature_key for e in physical.action]
-
-
-def test_measured_sources_sharing_a_slot_are_told_apart_by_their_pair():
-    """A simulation stands both arms on its one `arms` slot, so the pair's
-    far end, the backbone link it was opened from, is the only thing telling
-    the two measured sources apart; without it both arms would share one
-    cache slot. Each command still falls back to the measured source of its
-    own limb."""
-    plan = discover(simulated_bimanual())
-    left = key("simulation_inst", "arms", PairingEnd(CORE, "backbone_inst", "left_arm"))
-    right = key("simulation_inst", "arms", PairingEnd(CORE, "backbone_inst", "right_arm"))
-    assert [e.key for e in plan.state[:2]] == [left, right]
-    assert plan.action_fallback[key("backbone_inst", "left_arm")] == left
-    assert plan.action_fallback[key("backbone_inst", "right_arm")] == right
-
-
-def test_commanded_sources_sharing_an_instance_stay_distinct():
-    """Every openarm pairing is led by the one backbone instance, so the
-    observed link is the only thing telling the two arms apart."""
-    plan = discover(bimanual())
-    assert [e.key for e in plan.action] == [
-        key("backbone_inst", "left_arm"),
-        key("backbone_inst", "right_arm"),
-        key("backbone_inst", "left_gripper"),
-        key("backbone_inst", "right_gripper"),
-    ]
-
-
-def test_action_falls_back_to_the_measured_source_of_its_own_limb():
-    plan = discover(bimanual())
-    assert plan.action_fallback == {
-        key("backbone_inst", "left_arm"): key("left_arm_inst"),
-        key("backbone_inst", "right_arm"): key("right_arm_inst"),
-        key("backbone_inst", "left_gripper"): key("left_gripper_inst"),
-        key("backbone_inst", "right_gripper"): key("right_gripper_inst"),
-    }
-
-
-def test_a_robot_the_launcher_bound_differently_records_what_it_has():
+def test_a_robot_the_launcher_linked_differently_records_what_it_has():
     """One arm, no gripper: the manifest fixes nothing about the robot."""
-    plan = discover(
-        bind(joints=([source("arm_inst")], [source("leader_inst", "arm")]))
-    )
-    assert [e.feature_key for e in plan.state] == ["arm"]
-    assert [e.feature_key for e in plan.action] == ["arm"]
+    plan = plan_of({LinkKind.JOINT: ("arm_inst/arm",)}, {LinkKind.JOINT: "arm"})
+    assert [limb.name for limb in plan.limbs] == ["arm"]
 
 
-def test_copies_keep_separate_dataset_dimensions_and_fallbacks():
-    for name in ["alpha", "bravo"]:
-        follower = f"{name}_left_gripper_inst"
-        backbone = f"{name}_backbone_inst"
-        plan = discover(bind(grippers=(
-            [source(follower)], [source(backbone, "left_gripper")],
-        )))
-        # A copy records its own dataset, so the columns carry no copy name.
-        assert [entry.feature_key for entry in plan.state] == ["left_gripper"]
-        assert [entry.feature_key for entry in plan.action] == ["left_gripper"]
-        assert plan.action_fallback == {
-            key(backbone, "left_gripper"): key(follower),
-        }
+def test_a_limb_is_labelled_by_its_name_and_its_device():
+    """Operator-facing messages name a limb as the launcher does, with the
+    device behind it, without its core node."""
+    plan = plan_of({LinkKind.JOINT: ("simulation_inst/arms/arm",)}, {LinkKind.JOINT: "arm"})
+    assert plan.limbs[0].label == "arm (simulation_inst/arms/arm)"
 
 
-def test_unpairable_bindings_are_refused():
-    """A measured source with no commanded source of its own has no action to
-    record, and nothing here can guess which one it should have been."""
-    bound = bind(
-        joints=(
-            [source("left_arm_inst"), source("right_arm_inst")],
-            [source("backbone_inst", "left_arm")],
+@pytest.mark.parametrize(
+    ("targets", "names", "refusal"),
+    [
+        (
+            {LinkKind.JOINT: ("left_arm_inst/arm", "right_arm_inst/arm")},
+            {LinkKind.JOINT: "left_arm"},
+            "joint_names holds 1 name(s) (left_arm) for the 2 link(s) of `joints` "
+            "(left_arm_inst/arm, right_arm_inst/arm)",
         ),
+        (
+            {LinkKind.JOINT: ("arm_inst/arm",)},
+            {LinkKind.JOINT: "left_arm right_arm"},
+            "joint_names holds 2 name(s) (left_arm right_arm) for the 1 link(s) of `joints` "
+            "(arm_inst/arm)",
+        ),
+        (
+            {LinkKind.JOINT: ("arm_inst/arm",), LinkKind.GRIPPER: ("gripper_inst/gripper",)},
+            {LinkKind.JOINT: "arm"},
+            "gripper_names holds 0 name(s) (none) for the 1 link(s) of `grippers` "
+            "(gripper_inst/gripper)",
+        ),
+        (
+            {LinkKind.JOINT: ("arm_inst/arm",)},
+            {LinkKind.JOINT: "arm", LinkKind.GRIPPER: "gripper"},
+            "gripper_names holds 1 name(s) (gripper) for the 0 link(s) of `grippers` (none)",
+        ),
+    ],
+)
+def test_another_count_of_names_than_links_is_refused(targets, names, refusal):
+    """The recorder guesses no name, and records no limb without one."""
+    with pytest.raises(ValueError) as raised:
+        plan_of(targets, names)
+    assert str(raised.value) == (
+        f"{refusal}: write one name for each link, in link order, with one space between two "
+        f'names, and "" for a slot with no link'
     )
-    with pytest.raises(ValueError, match="joint limbs are bound 2 measured to 1 commanded"):
-        discover(bound)
-
-
-def test_limbs_commanded_on_one_backbone_are_told_apart_by_link():
-    used: set[str] = set()
-    first = limb_name(used, source("backbone_inst", "left_arm"))
-    second = limb_name(used, source("backbone_inst", "right_arm"))
-    assert (first, second) == ("left_arm", "right_arm")
-
-
-def test_two_limbs_commanded_on_one_link_are_refused():
-    used = {"left_arm"}
-    with pytest.raises(ValueError, match="both name themselves 'left_arm'"):
-        limb_name(used, source("backbone_inst", "left_arm"))
 
 
 def test_a_launch_with_no_limbs_is_refused():
     """Cameras alone are not a robot dataset: nothing would fill
     observation.state or action."""
-    with pytest.raises(ValueError, match="no limbs are bound"):
-        discover(bind())
-
-
-def test_one_source_bound_to_two_limbs_is_refused():
-    """Two limbs sharing an identity would share one cache slot, so both would
-    record whichever message landed last."""
-    twice = source("arm_inst", "arm")
-    bound = bind(joints=([twice, twice], [source("lead", "a"), source("lead", "b")]))
-    with pytest.raises(ValueError, match="bound to two limbs"):
-        discover(bound)
-
-
-def test_the_snapshot_is_immune_to_the_live_sets_moving_on():
-    """The sets stay live after boot, so the snapshot must materialize its
-    one read, or a replan mid-discovery could pair sources from two plan
-    revisions."""
-    deliveries = {
-        "joints": [source("arm_inst")],
-        "joints_cmd": [source("lead", "arm")],
-        "grippers": [],
-        "grippers_cmd": [],
-    }
-
-    def live_slot(bucket):
-        return SimpleNamespace(sources=lambda _runner: deliveries[bucket])
-
-    no_cameras = SimpleNamespace(bound_producers=lambda _runner: [])
-    snapshot = snapshot_sources(
-        None,
-        (
-            (LinkKind.JOINT, live_slot("joints"), live_slot("joints_cmd")),
-            (LinkKind.GRIPPER, live_slot("grippers"), live_slot("grippers_cmd")),
-        ),
-        no_cameras,
-        no_cameras,
-    )
-    deliveries["joints"].clear()
-    deliveries["joints_cmd"].clear()
-
-    plan = discover(snapshot)
-    assert [e.feature_key for e in plan.state] == ["arm"]
+    with pytest.raises(ValueError, match="no limb is linked"):
+        plan_of({}, {})

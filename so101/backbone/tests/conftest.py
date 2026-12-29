@@ -8,6 +8,7 @@
   hold;
 - wide limits;
 - the measured joints;
+- the turn of a leader, running all along;
 - a fake kinematics;
 - one gripper control tick;
 - an execute_joint_path goal, and the joints of its result;
@@ -19,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
@@ -55,6 +57,10 @@ WIDE_REACH = ReachBall(center=(0.0, 0.0, 0.0), radius=1e9)
 # target of the tests. Thus the grasp point of the measurement is different
 # from the grasp point of each target.
 MEASURED = (0.0, 0.1, 0.2, 0.3, 0.4)
+
+# The turn of the leader whose setpoints a test hands to the coordinator: it
+# runs all along.
+LEADING = SimpleNamespace(is_active=lambda: True, try_apply=contextlib.nullcontext)
 
 # Targets of the robot frame (m). The arm reaches NEAR pointing down. Its grasp
 # point gets to CLOSE, but in no grasp direction: forward points 0.27 rad away

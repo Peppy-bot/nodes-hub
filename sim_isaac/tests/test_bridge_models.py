@@ -2,9 +2,9 @@
 under the names its own robot answers to, its drives under its own model's
 gains, its gripper opening mapped onto its own fingers' travel, its base's
 wheels on their rate loops, the rig of its own model's cameras and the sweep
-of each of its model's lidars it pairs. An SO-101 stands beside an OpenArm
-here, and a botshare base rolls beside them, on stand-in views, so nothing of
-one leaks into another.
+of each of its model's lidars that something reads. An SO-101 stands beside an
+OpenArm here, and a botshare base rolls beside them, on stand-in views, so
+nothing of one leaks into another.
 """
 
 import importlib.util
@@ -536,7 +536,7 @@ class TestDrivingABase:
         }
 
     def test_each_step_reads_the_bases_setpoint_at_the_timelines_time(self, engine, rolling):
-        """The leader's window runs on the engine's clock, the simulation
+        """The setpoint's window runs on the engine's clock, the simulation
         clock."""
         _step_at(rolling, 2.5)
 

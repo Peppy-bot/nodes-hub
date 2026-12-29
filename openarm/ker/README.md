@@ -6,8 +6,11 @@ OpenArm v2 1:1 (link lengths scaled to 70%), so leader joint angles map to
 follower joint targets with no coordinate transform. The node reads the KER's
 M5Stack CoreS3 over USB vendor mode (or its serial device), maps its channels to
 clamped joint radians and gripper openings, and streams them exactly like
-`openarm_web_commander`: each limb on its own joint_link / gripper_link pairing
-slot (the backbone governs them all).
+`openarm_web_commander`: each limb on its own joint_link / gripper_link slot,
+whose writer it is for as long as it is linked (the backbone governs them all).
+It starts with or without the backbone, streams on each slot as soon as its
+link is up, and drives one side alone when the slots of the other are written
+vacant.
 
 The joint limits it clamps to are those of the follower's model, which the
 node asks the robot's initializer for on its `robot_identity` link. It asks

@@ -12,8 +12,8 @@ pub const ARMS: usize = 2;
 pub const ARM_DOF: usize = 7;
 
 /// The arms the KER leads, in place order, each by the link ids of the
-/// joint_link and gripper_link pairing slots this node streams that arm and its
-/// gripper on.
+/// joint_link and gripper_link slots this node streams that arm and its gripper
+/// on.
 pub const LIMBS: NodeArms<ARM_DOF, ARMS> =
     NodeArms::new([("left_arm", "left_gripper"), ("right_arm", "right_gripper")]);
 

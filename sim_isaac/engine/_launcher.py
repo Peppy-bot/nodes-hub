@@ -254,8 +254,8 @@ class SimLauncher:
                 self._isaac_assets
             )
 
-            # The rig of its model is rendered for each robot that pairs a
-            # camera, and the settings below are what a capture needs from
+            # The rig of its model is rendered for each robot of which something
+            # reads a camera, and the settings below are what a capture needs from
             # the renderer.
             self._configure_camera_rendering()
 

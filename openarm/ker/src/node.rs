@@ -191,8 +191,8 @@ pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Faul
 }
 
 async fn assemble(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> NodeResult {
-    // Pairing timestamps read this instance's bound clock, so the backbone
-    // ages setpoints on one timeline.
+    // The setpoints are stamped with this instance's bound clock, so the
+    // backbone ages them on one timeline.
     peppygen::clock::init(&node_runner).await?;
 
     // Parse every parameter up front (parse, don't validate): a bad launch

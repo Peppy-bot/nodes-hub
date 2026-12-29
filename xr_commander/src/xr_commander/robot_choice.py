@@ -1,8 +1,8 @@
-"""The robot choice behind the page's Robot card: the robots paired into
-the headset, who holds each, and the one the hands drive.
+"""The robot choice behind the page's Robot card: the robots linked to the
+headset, who holds each, and the one the hands drive.
 
 teleop_xr's page carries the card. As it loads, the card reads `GET /robot`
-and lists the paired robots in name order, each with its state in the words
+and lists the linked robots in name order, each with its state in the words
 of `fleet.state_text`, the halt, or why the headset cannot ask the fleet,
 with the chosen one selected, or says `NO_ROBOT_TEXT` while there is none. It then follows
 `GET /robot/events`, a stream of server-sent events, each the same JSON as
@@ -27,12 +27,12 @@ from peppygen.clock import PeppyClock
 
 from xr_commander.bus import MACHINE_CLOCK, CancellationToken, log
 from xr_commander.forms import BAD_REQUEST, NO_CONTENT, form_field, read_capped_body
-from xr_commander.robots import JOIN_HINT, PairedRobots
+from xr_commander.robots import JOIN_HINT, LinkedRobots
 
 ROBOT_PATH = "/robot"
 EVENTS_PATH = "/robot/events"
 _ROBOT_FIELD = "robot"
-NO_ROBOT_TEXT = f"No robot is paired with the headset. {JOIN_HINT}"
+NO_ROBOT_TEXT = f"No robot is linked to the headset. {JOIN_HINT}"
 
 # How often the node reads the robots and the choice for a change to send;
 # the driver sends each change of a hold or of the listing at once.
@@ -40,14 +40,14 @@ STATES_PERIOD_S = 0.2
 
 
 class RobotOffer(TypedDict):
-    """One paired robot on the card: its name and its state."""
+    """One linked robot on the card: its name and its state."""
 
     name: str
     state: str
 
 
 class _RobotChoice(TypedDict):
-    """What the card reads: the paired robots, the one driven, and what to
+    """What the card reads: the linked robots, the one driven, and what to
     say while there is none."""
 
     robots: list[RobotOffer]
@@ -82,7 +82,7 @@ class RobotStates:
     once a period; it sends what changed to each page's stream, which reads
     it on the page server's loop from a queue of its own."""
 
-    def __init__(self, robots: PairedRobots, state_of: Callable[[str], str]) -> None:
+    def __init__(self, robots: LinkedRobots, state_of: Callable[[str], str]) -> None:
         self._robots = robots
         self._state_of = state_of
         self._states: Mapping[str, str] = MappingProxyType({})
@@ -132,8 +132,8 @@ class RobotStates:
 async def follow_robot_states(
     states: RobotStates, token: CancellationToken, clock: PeppyClock = MACHINE_CLOCK
 ) -> None:
-    """Send the robots and the choice whenever they change: a pair that
-    joins or leaves, or a robot chosen on the page."""
+    """Send the robots and the choice whenever they change: a robot that
+    joins or leaves, or one chosen on the page."""
     async for _ in runtime.steps(clock.steps(STATES_PERIOD_S), token):
         states.refresh()
 
@@ -142,7 +142,7 @@ def _event(choice: _RobotChoice) -> str:
     return f"data: {json.dumps(choice)}\n\n"
 
 
-def build_router(robots: PairedRobots, states: RobotStates) -> APIRouter:
+def build_router(robots: LinkedRobots, states: RobotStates) -> APIRouter:
     """The card's routes, over the robots as they stand at each request."""
     router = APIRouter()
 
@@ -180,13 +180,13 @@ def build_router(robots: PairedRobots, states: RobotStates) -> APIRouter:
             return Response(str(e), status_code=BAD_REQUEST, media_type="text/plain")
         if not robots.choose(name):
             names = robots.names()
-            paired = (
-                f"paired robots: {', '.join(names)}"
+            linked = (
+                f"linked robots: {', '.join(names)}"
                 if names
                 else f"none is. {JOIN_HINT}"
             )
             return Response(
-                f"robot {name!r} is not paired with the headset; {paired}",
+                f"robot {name!r} is not linked to the headset; {linked}",
                 status_code=BAD_REQUEST,
                 media_type="text/plain",
             )

@@ -6,13 +6,15 @@ or of the fleet refreshes the page."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable
+import asyncio
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Literal, Protocol
 
 from control_core_py.halt import halt_reason
 from peppygen.clock import PeppyClock
+from peppylib import WriteAccessHeld, WriteAccessRefused
 
 from xr_commander import grip_world
 from xr_commander.bus import (
@@ -68,6 +70,7 @@ from xr_commander.grip_world import (
     Note,
     NoteTarget,
     Phase,
+    Pin,
     PostureResult,
     PostureTarget,
     Raised,
@@ -76,6 +79,7 @@ from xr_commander.grip_world import (
     RetryDue,
     ReturnWrite,
     Shutdown,
+    Slot,
     StartRetry,
     StopMoves,
     TakeLease,
@@ -85,7 +89,7 @@ from xr_commander.grip_world import (
     World,
     WriteEnded,
 )
-from xr_commander.robots import PairedRobots
+from xr_commander.robots import LinkedRobots
 
 Tone = Literal["driving", "waiting", "resting"]
 
@@ -101,16 +105,62 @@ class LeaseCalls(Protocol):
 
 
 class WriteAccess(Protocol):
-    """The write access of the bases (`base.BaseAccess`)."""
+    """The write access of what the grips drive (`SlotWriteAccess`)."""
 
-    async def acquire(self, base: Hashable) -> Outcome:
-        """The grant of `base`, or why it is refused."""
+    async def acquire(self, grip: GripName, pin: Pin) -> Outcome:
+        """The grant of `pin` for `grip`, or why it is refused."""
 
     async def give_back(self, grant: object) -> Outcome:
         """The access of `grant` goes back."""
 
     async def ended(self, grant: object) -> None:
         """Wait until the access of `grant` ended."""
+
+
+class SlotWriteAccess:
+    """The write access of the devices on the slots of the grips, each through
+    the generated module of its slot. One node at a time has the access of a
+    device."""
+
+    def __init__(
+        self,
+        node_runner,
+        modules: Mapping[tuple[GripName, Slot], ModuleType],
+        timing: Timing,
+    ) -> None:
+        self._node_runner = node_runner
+        self._modules = dict(modules)
+        self._timeout_s = timing.call_timeout_s
+
+    async def acquire(self, grip: GripName, pin: Pin) -> Outcome:
+        """The grant of `pin`, or why it is refused: at once while another
+        node has it."""
+        module = self._modules[grip, pin.slot]
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                return Answered(await module.acquire(self._node_runner, pin.device))
+        except WriteAccessHeld as held:
+            return Failed(f"{held.holder.instance.instance_id} drives the {pin.slot}")
+        except WriteAccessRefused as refused:
+            return Failed(str(refused))
+        except Exception as e:
+            log(f"the write access of {pin.device} unanswered: {e!r}")
+            return Unanswered()
+
+    async def give_back(self, grant) -> Outcome:
+        """The access of `grant` goes back: answered once its device takes no
+        setpoint of it any more. With no answer in time the return goes on."""
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                await grant.release()
+        except TimeoutError:
+            log(f"the return of the write access of {grant.device} unanswered")
+            return Unanswered()
+        return Answered(None)
+
+    async def ended(self, grant) -> None:
+        """Wait until the access of `grant` ended."""
+        await grant.ended()
 
 
 class Stops(Protocol):
@@ -127,7 +177,7 @@ class RobotStops:
     def __init__(
         self,
         node_runner,
-        robots: PairedRobots,
+        robots: LinkedRobots,
         stop_module: ModuleType,
         timing: Timing,
     ) -> None:
@@ -268,8 +318,8 @@ class Driver:
                 return await self._calls.check_move(robot=robot)
             case ReleaseLease():
                 return await self._calls.release(robot)
-            case AcquireWrite(base=base):
-                return await self._access.acquire(base)
+            case AcquireWrite(grip=grip, pin=pin):
+                return await self._access.acquire(grip, pin)
             case ReturnWrite(grant=grant):
                 return await self._access.give_back(grant)
             case CheckMoveInstance(instance=instance):
@@ -349,7 +399,7 @@ class Driver:
         if unavailable is not None:
             return RobotLine(unavailable, "waiting")
         if chosen is None:
-            return RobotLine("no robot paired", "resting")
+            return RobotLine("no robot linked", "resting")
         text, tone = self._state(chosen)
         return RobotLine(f"{chosen}: {text}", tone)
 

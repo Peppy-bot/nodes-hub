@@ -14,7 +14,7 @@ from tests.helpers import (
     HEADSET,
     HOME_REACHED,
     OTHER,
-    Peer,
+    Device,
     fleet_view,
     postures_of,
 )
@@ -34,7 +34,6 @@ from xr_commander.grip_world import (
     POSTURE,
     POSTURE_NOTE,
     ROBOT_NOTE,
-    WRITE_ENDED,
     AcceptedGoal,
     AcquireWrite,
     Brought,
@@ -94,15 +93,17 @@ from xr_commander.grip_world import (
     Watch,
     WatchWrite,
     World,
+    Write,
     WriteEnded,
     driven_pins,
     pin_on,
     reading_of,
     slot_pins,
     step,
+    write_ended,
 )
-from xr_commander.publish import NO_MEASURED_POSE, NO_PAIR
-from xr_commander.robots import JOIN_COMMAND, SlotPairs
+from xr_commander.publish import NO_MEASURED_POSE, NO_DEVICE
+from xr_commander.robots import JOIN_COMMAND, SlotDevices
 
 
 LEFT, RIGHT = Hand.LEFT, Hand.RIGHT
@@ -113,13 +114,14 @@ ALPHA, BRAVO, CHARLIE, DELTA, ECHO = "alpha", "bravo", "charlie", "delta", "echo
 def own_pin(robot: str, grip) -> Pin:
     """The pin `robot` gives `grip` in a test: its base, or the hand's arm."""
     if grip == BASE:
-        return Pin(Slot.BASE, Peer(f"{robot} base"))
-    return Pin(Slot.ARM, Peer(f"{robot} {grip} arm"))
+        return Pin(Slot.BASE, Device(f"{robot} base"))
+    return Pin(Slot.ARM, Device(f"{robot} {grip} arm"))
 
 
 ALPHA_ARM = own_pin(ALPHA, LEFT)
-ALPHA_GRIPPER = Pin(Slot.GRIPPER, Peer("alpha left gripper"))
+ALPHA_GRIPPER = Pin(Slot.GRIPPER, Device("alpha left gripper"))
 ALPHA_BASE = own_pin(ALPHA, BASE)
+ARM_AND_GRIPPER = frozenset({ALPHA_ARM, ALPHA_GRIPPER})
 HOME = postures_of(ALPHA)
 BRAVO_HOME = postures_of(BRAVO)
 # The handle of an accepted posture goal.
@@ -172,7 +174,7 @@ def inputs(
     """A tick of `grip`: an arm grip's own hand reads `left` or `right`,
     `SQUEEZE` when not given; the base's hands read what is given, `UNKNOWN`
     otherwise. `pins` defaults to the chosen robot's pin for the grip, and
-    `ready` to ready while the tick has a pin; every pair is
+    `ready` to ready while the tick has a pin; every linked device is
     `pins | others`."""
     if grip == BASE:
         readings = {
@@ -185,7 +187,7 @@ def inputs(
     if pins is None:
         pins = frozenset() if chosen is None else frozenset({own_pin(chosen, grip)})
     if ready is None:
-        ready = READY if pins else NotReady(NO_BASE if grip == BASE else NO_PAIR)
+        ready = READY if pins else NotReady(NO_BASE if grip == BASE else NO_DEVICE)
     return TickInputs(readings, chosen, pins | others, pins, ready, phase_ready)
 
 
@@ -214,22 +216,37 @@ def requests(effects) -> list:
 
 
 def asks_for_write(world: World, robot: str) -> bool:
-    """Whether `robot`'s op waits for the write access of its base."""
+    """Whether `robot`'s op waits for a write access."""
     op = world.robot(robot).op
     return isinstance(op, Take | Join) and op.stage in (TakeStage.WRITE, JoinStage.WRITE)
 
 
+def asked_writes(world: World, robot: str) -> list[Write]:
+    """Each write access of `robot` that was asked and has no answer yet."""
+    return [write for write in world.robot(robot).writes if write.grant is None]
+
+
 def answer(world: World, robot: str, outcome=None):
-    """`CallDone` of `robot`'s op's call: `Answered(None)` unless given,
-    `Answered(FIRST_REVISION)` for a `Confirm`, and a grant for the write
-    access of a base."""
+    """`CallDone` of the call that `robot`'s op waits for, or of each write
+    access it waits for: `Answered(None)` unless given, `Answered` of a grant
+    for a write access and `Answered(FIRST_REVISION)` for a `Confirm`."""
     op = world.robot(robot).op
+    if asks_for_write(world, robot):
+        effects = ()
+        for write in asked_writes(world, robot):
+            world, stepped = answer_write(world, robot, write, outcome)
+            effects += stepped
+        return world, effects
     if outcome is None:
-        if asks_for_write(world, robot):
-            outcome = Answered(grant_of(op.call))
-        else:
-            outcome = Answered(FIRST_REVISION if isinstance(op, Confirm) else None)
+        outcome = Answered(FIRST_REVISION if isinstance(op, Confirm) else None)
     return step(world, CallDone(robot, op.call, outcome))
+
+
+def answer_write(world: World, robot: str, write: Write, outcome=None):
+    """`CallDone` of the acquire of `write`: its grant unless given."""
+    if outcome is None:
+        outcome = Answered(grant_of(write.call))
+    return step(world, CallDone(robot, write.call, outcome))
 
 
 def grant_of(call: int) -> str:
@@ -238,10 +255,13 @@ def grant_of(call: int) -> str:
 
 
 def give_back(world: World, robot: str, outcome=Answered(None)):
-    """`CallDone` of the return of the one write access of `robot` on its way
-    back."""
-    (returning,) = [w.returning for w in world.robot(robot).writes if w.returning]
-    return step(world, CallDone(robot, returning, outcome))
+    """`CallDone` of each return of a write access of `robot` that runs."""
+    effects = ()
+    for write in world.robot(robot).writes:
+        if write.returning is not None:
+            world, stepped = step(world, CallDone(robot, write.returning, outcome))
+            effects += stepped
+    return world, effects
 
 
 def answer_lost_stop(world: World, robot: str, outcome=Answered(None)):
@@ -263,20 +283,32 @@ def must_release(world: World, hand=LEFT) -> bool:
 
 def taken(world: World, grip=LEFT, robot=ALPHA, **given) -> World:
     """`world` once `grip` squeezes on `robot` and its take, or move check,
-    the write access of its base for the base, and its stop are answered."""
+    the write access of its pins, and its stop are answered."""
     world, _ = tick(world, grip, chosen=robot, **given)
-    world, _ = answer(world, robot)
-    if grip == BASE:
+    for _ in ("the lease", "the write access", "the stop"):
         world, _ = answer(world, robot)
-    world, _ = answer(world, robot)
+    return world
+
+
+def joined(world: World, grip, **given) -> World:
+    """`world` once `grip` squeezes on alpha beside a hold on which no planned
+    move can run, and drives once its write access is answered, with no other
+    call."""
+    world, asked = tick(world, grip, **given)
+    assert calls(asked) == [(ALPHA, AcquireWrite)]
+    world, granted = answer(world, ALPHA)
+    assert calls(granted) == []
+    assert isinstance(phase(world, grip), Engaged)
     return world
 
 
 def released(world: World) -> World:
-    """`world` once the left hand reads released and its burst ended."""
+    """`world` once the left hand reads released, its burst ended and its
+    write access went back."""
     world, _ = run(
         world, Tick(LEFT, inputs(LEFT, left=RELEASED)), Streamed(LEFT, False)
     )
+    world, _ = give_back(world, ALPHA)
     return world
 
 
@@ -321,12 +353,12 @@ def test_a_reading_comes_from_a_fresh_samples_grip():
     assert reading_of(False) is RELEASED
 
 
-def test_slot_pins_give_every_pair_and_the_chosen_robots_first_pair_per_slot():
-    first, second, other = Peer("alpha 1"), Peer("alpha 2"), Peer("bravo")
-    gripper = Peer("bravo gripper")
+def test_slot_pins_give_every_device_and_the_chosen_robots_first_one_per_slot():
+    first, second, other = Device("alpha 1"), Device("alpha 2"), Device("bravo")
+    gripper = Device("bravo gripper")
     reads = {
-        Slot.ARM: SlotPairs(((ALPHA, first), (BRAVO, other), (ALPHA, second))),
-        Slot.GRIPPER: SlotPairs(((BRAVO, gripper),)),
+        Slot.ARM: SlotDevices(((ALPHA, first), (BRAVO, other), (ALPHA, second))),
+        Slot.GRIPPER: SlotDevices(((BRAVO, gripper),)),
     }
     every = frozenset(
         {
@@ -342,10 +374,10 @@ def test_slot_pins_give_every_pair_and_the_chosen_robots_first_pair_per_slot():
     assert slot_pins(reads, None) == (every, frozenset())
 
 
-def test_a_pin_on_a_slot_is_its_pair_and_none_where_it_pins_nothing():
+def test_a_pin_on_a_slot_is_its_device_and_none_where_it_pins_nothing():
     pins = frozenset({ALPHA_ARM, ALPHA_GRIPPER})
-    assert pin_on(pins, Slot.ARM) == ALPHA_ARM.peer
-    assert pin_on(pins, Slot.GRIPPER) == ALPHA_GRIPPER.peer
+    assert pin_on(pins, Slot.ARM) == ALPHA_ARM.device
+    assert pin_on(pins, Slot.GRIPPER) == ALPHA_GRIPPER.device
     assert pin_on(pins, Slot.BASE) is None
 
 
@@ -422,8 +454,8 @@ def test_the_first_robot_chosen_engages_a_squeeze_already_held():
     world, effects = tick(world, LEFT, chosen=ALPHA)
     assert not must_release(world)
     assert calls(effects) == [(ALPHA, TakeLease)]
-    world, _ = answer(world, ALPHA)
-    world, _ = answer(world, ALPHA)
+    for _ in ("the lease", "the write access", "the stop"):
+        world, _ = answer(world, ALPHA)
     assert phase(world) == Engaged(ALPHA, frozenset({ALPHA_ARM}), 1)
 
 
@@ -477,9 +509,7 @@ def test_a_change_to_no_robot_and_back_is_a_change_each_time():
 
 
 def test_a_let_go_of_the_chosen_robot_makes_both_squeezing_hands_release_first():
-    world = taken(listed_world(ALPHA, leases=OPEN))
-    world, _ = tick(world, RIGHT)
-    assert isinstance(phase(world, RIGHT), Engaged)
+    world = joined(taken(listed_world(ALPHA, leases=OPEN)), RIGHT)
     world, effects = step(world, listing_of(ALPHA))
     assert notes(effects) == [(ROBOT_NOTE, f"let go of alpha: {OPEN_CLOSED}")]
     assert isinstance(phase(world, LEFT), Lingering)
@@ -534,9 +564,7 @@ def test_a_refusal_withdraws_every_request_its_hands_alone_held():
 
 
 def _both_squeezing_on_alpha() -> World:
-    world, _ = tick(taken(listed_world(ALPHA)), RIGHT)
-    assert isinstance(phase(world, RIGHT), Engaged)
-    return world
+    return joined(taken(listed_world(ALPHA)), RIGHT)
 
 
 def test_a_halt_start_makes_both_squeezing_hands_release_first():
@@ -703,14 +731,14 @@ def test_a_base_that_leaves_makes_the_arm_of_the_same_squeeze_linger():
 def test_a_request_of_a_base_that_changed_interrupts_its_hands():
     """The write access that the request asked for is of one base."""
     world, _ = tick(listed_world(ALPHA), BASE, left=SQUEEZE)
-    other = frozenset({Pin(Slot.BASE, Peer("another base of alpha"))})
+    other = frozenset({Pin(Slot.BASE, Device("another base of alpha"))})
     world, _ = tick(world, BASE, left=SQUEEZE, pins=other)
     assert phase(world, BASE) == Idle()
     assert must_release(world)
     assert world.robot(ALPHA).op.requesters == ()
 
 
-def test_an_arm_pair_that_leaves_makes_the_base_of_the_same_squeeze_linger():
+def test_an_arm_that_leaves_makes_the_base_of_the_same_squeeze_linger():
     world, _ = tick(_arm_and_base_of_one_squeeze(), LEFT, pins=frozenset())
     assert must_release(world)
     world, _ = tick(world, BASE, left=SQUEEZE)
@@ -758,9 +786,9 @@ def test_an_engaged_grip_held_on_its_robot_with_its_pins_stays_engaged():
     assert phase(world) == engaged
 
 
-def test_an_engaged_grip_keeps_its_pins_when_another_pair_comes_first():
+def test_an_engaged_grip_keeps_its_pins_when_another_device_comes_first():
     world = taken(listed_world(ALPHA))
-    ahead = Pin(Slot.ARM, Peer("alpha left arm, second"))
+    ahead = Pin(Slot.ARM, Device("alpha left arm, second"))
     world, _ = tick(world, LEFT, pins=frozenset({ahead}), others=frozenset({ALPHA_ARM}))
     assert phase(world) == Engaged(ALPHA, frozenset({ALPHA_ARM}), 1)
 
@@ -801,11 +829,31 @@ def test_an_engaged_grip_lingers_otherwise(after):
     assert phase(world) == Lingering(ALPHA, frozenset({ALPHA_ARM}), 1)
 
 
-def test_a_requesting_grip_held_on_its_robot_takes_the_new_pins():
-    world, _ = tick(listed_world(ALPHA), LEFT)
-    both = frozenset({ALPHA_ARM, ALPHA_GRIPPER})
-    world, _ = tick(world, LEFT, pins=both)
-    assert phase(world) == Requesting(ALPHA, phase(world).request, both)
+def test_a_requesting_grip_held_on_its_robot_with_its_pins_keeps_its_request():
+    world, _ = tick(listed_world(ALPHA), LEFT, pins=ARM_AND_GRIPPER)
+    before = world
+    world, effects = tick(world, LEFT, pins=ARM_AND_GRIPPER)
+    assert world == before
+    assert effects == ()
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        frozenset({ALPHA_ARM}),
+        frozenset({ALPHA_GRIPPER}),
+        frozenset({Pin(Slot.ARM, Device("alpha left arm, second")), ALPHA_GRIPPER}),
+    ],
+    ids=["the gripper left", "the arm left", "another arm"],
+)
+def test_a_request_whose_pins_changed_interrupts_its_hand(now):
+    """The write access that a request asks for is of the arm and the gripper
+    that it was made with."""
+    world, _ = tick(listed_world(ALPHA), LEFT, pins=ARM_AND_GRIPPER)
+    world, _ = tick(world, LEFT, pins=now)
+    assert phase(world) == Idle()
+    assert must_release(world)
+    assert world.robot(ALPHA).op.requesters == ()
 
 
 @pytest.mark.parametrize(
@@ -830,12 +878,12 @@ def test_a_requesting_grip_withdraws_otherwise(given):
     [
         {},
         {
-            "pins": frozenset({Pin(Slot.ARM, Peer("alpha left arm, second"))}),
+            "pins": frozenset({Pin(Slot.ARM, Device("alpha left arm, second"))}),
             "others": frozenset({ALPHA_ARM}),
             "ready": NotReady(NO_MEASURED_POSE),
         },
     ],
-    ids=["its pins", "a new arm pair ahead with no measured pose"],
+    ids=["its pins", "a new arm ahead with no measured pose"],
 )
 def test_a_lingering_grip_rejoins_under_the_headsets_own_lease(given):
     world = taken(listed_world(ALPHA))
@@ -847,7 +895,7 @@ def test_a_lingering_grip_rejoins_under_the_headsets_own_lease(given):
 
 
 def test_a_lingering_grip_rejoins_beside_another_engaged_grip_under_an_open_lease():
-    world, _ = tick(taken(listed_world(ALPHA, leases=OPEN)), RIGHT)
+    world = joined(taken(listed_world(ALPHA, leases=OPEN)), RIGHT)
     engaged = phase(world, RIGHT)
     world, _ = tick(world, RIGHT, right=UNKNOWN)
     world, effects = tick(world, RIGHT)
@@ -870,10 +918,17 @@ def _lingering_with_must_release():
     return world, {}
 
 
-def _beside_a_posture_move_alone():
+def _hand_beside_a_posture_move() -> World:
+    """Alpha moves home, and the left hand drives it."""
     world, _ = tick(posture_held(listed_world(ALPHA)), LEFT)
-    world, _ = answer(world, ALPHA)
-    return _lingering(world), {}
+    for _ in ("the write access", "the stop"):
+        world, _ = answer(world, ALPHA)
+    assert isinstance(phase(world), Engaged)
+    return world
+
+
+def _beside_a_posture_move_alone():
+    return _lingering(_hand_beside_a_posture_move()), {}
 
 
 def _while_a_confirm_runs():
@@ -959,12 +1014,12 @@ def test_an_idle_grip_with_must_release_requests_nothing():
 @pytest.mark.parametrize(
     ("grip", "pins", "why"),
     [
-        (LEFT, frozenset(), NO_PAIR),
+        (LEFT, frozenset(), NO_DEVICE),
         (LEFT, frozenset({ALPHA_ARM}), NO_MEASURED_POSE),
         (BASE, frozenset(), NO_BASE),
         (BASE, frozenset({ALPHA_BASE}), NOT_REPORTING),
     ],
-    ids=[NO_PAIR, NO_MEASURED_POSE, NO_BASE, NOT_REPORTING],
+    ids=[NO_DEVICE, NO_MEASURED_POSE, NO_BASE, NOT_REPORTING],
 )
 def test_an_idle_grip_not_ready_notes_why_at_its_own_rising_edge_only(grip, pins, why):
     given = {"left": SQUEEZE, "pins": pins, "ready": NotReady(why)}
@@ -989,15 +1044,18 @@ def test_a_lingering_grip_drops_once_its_burst_has_ended():
     world, ended = step(world, Streamed(LEFT, False))
     assert phase(world) == Idle()
     assert world.robot(ALPHA).hold is None
+    world, back = give_back(world, ALPHA)
     assert calls(running) == []
-    assert calls(ended) == [(ALPHA, ReleaseLease)]
+    assert calls(ended) == [(ALPHA, ReturnWrite)]
+    assert calls(back) == [(ALPHA, ReleaseLease)]
 
 
 def test_a_lingering_grip_drops_its_own_robot_after_a_change_of_robot():
     world, _ = tick(taken(listed_world(ALPHA, BRAVO)), LEFT, chosen=BRAVO)
     assert isinstance(phase(world), Lingering)
-    world, effects = step(world, Streamed(LEFT, False))
+    world, _ = step(world, Streamed(LEFT, False))
     assert world.robot(ALPHA).hold is None
+    world, effects = give_back(world, ALPHA)
     assert calls(effects) == [(ALPHA, ReleaseLease)]
     assert world.robot(BRAVO) == Robot(BRAVO)
 
@@ -1026,19 +1084,9 @@ def test_streamed_changes_nothing_outside_lingering(reach):
     assert effects == ()
 
 
-def test_a_grip_held_at_once_by_its_own_request_engages_in_its_tick():
-    world, effects = tick(taken(listed_world(ALPHA)), RIGHT)
-    assert phase(world, RIGHT) == Engaged(ALPHA, frozenset({own_pin(ALPHA, RIGHT)}), 1)
-    assert calls(effects) == []
-
-
-def test_a_grip_held_by_a_call_engages_in_that_step_on_its_latest_pins():
-    world, _ = tick(listed_world(ALPHA), LEFT)
-    world, _ = answer(world, ALPHA)
-    both = frozenset({ALPHA_ARM, ALPHA_GRIPPER})
-    world, _ = tick(world, LEFT, pins=both)
-    world, _ = answer(world, ALPHA)
-    assert phase(world) == Engaged(ALPHA, both, 1)
+def test_a_grip_engages_at_the_answer_of_its_last_call_on_the_pins_of_its_request():
+    world = taken(listed_world(ALPHA), pins=ARM_AND_GRIPPER)
+    assert phase(world) == Engaged(ALPHA, ARM_AND_GRIPPER, 1)
 
 
 def test_a_refusal_turns_each_requester_idle_with_its_note():
@@ -1141,12 +1189,22 @@ def test_nothing_owes_a_release_while_the_goals_do_not_run():
     assert calls(answered + again) == []
 
 
-@pytest.mark.parametrize("answered_first", [0, 1], ids=["ADMIT", "STOP"])
-def test_a_take_with_no_requester_left_ends_at_its_answer(answered_first):
+def test_a_take_with_no_requester_left_ends_at_its_lease():
     world, _ = tick(listed_world(ALPHA), LEFT)
-    for _ in range(answered_first):
-        world, _ = answer(world, ALPHA)
     world, _ = tick(world, LEFT, left=RELEASED)
+    world, effects = answer(world, ALPHA)
+    assert world.robot(ALPHA).hold is None
+    assert calls(effects) == [(ALPHA, ReleaseLease)]
+
+
+def test_a_take_with_no_requester_left_ends_at_its_stop():
+    world, _ = tick(listed_world(ALPHA), LEFT)
+    for _ in ("the lease", "the write access"):
+        world, _ = answer(world, ALPHA)
+    world, let_go = tick(world, LEFT, left=RELEASED)
+    assert calls(let_go) == [(ALPHA, ReturnWrite)]
+    world, returned = give_back(world, ALPHA)
+    assert calls(returned) == []
     world, effects = answer(world, ALPHA)
     assert world.robot(ALPHA).hold is None
     assert calls(effects) == [(ALPHA, ReleaseLease)]
@@ -1202,7 +1260,8 @@ def _take_answered(outcome):
 def _stop_answered(outcome):
     def reach():
         world, _ = tick(listed_world(ALPHA), LEFT)
-        world, _ = answer(world, ALPHA)
+        for _ in ("the lease", "the write access"):
+            world, _ = answer(world, ALPHA)
         return answer(world, ALPHA, outcome)
 
     return reach
@@ -1315,19 +1374,8 @@ def test_an_op_both_moved_and_lost_takes_its_lost_cause():
     assert CancelGoal(ALPHA, "home", GOAL) in effects
 
 
-def test_a_take_asks_the_lease_then_the_stop():
-    world, asked = tick(listed_world(ALPHA), LEFT)
-    world, stopped = answer(world, ALPHA)
-    assert calls(asked) == [(ALPHA, TakeLease)]
-    assert calls(stopped) == [(ALPHA, StopMoves)]
-
-
-def test_a_take_under_another_clients_open_lease_checks_the_move_then_stops():
-    world, asked = tick(listed_world(ALPHA, leases=OPEN), LEFT)
-    world, stopped = answer(world, ALPHA)
-    world, _ = answer(world, ALPHA)
-    assert calls(asked) == [(ALPHA, CheckMove)]
-    assert calls(stopped) == [(ALPHA, StopMoves)]
+def test_a_take_under_another_clients_open_lease_drives_under_it():
+    world = taken(listed_world(ALPHA, leases=OPEN))
     assert world.robot(ALPHA).hold.mode == UnderOpen("director_inst")
 
 
@@ -1350,6 +1398,8 @@ def test_a_take_whose_stop_answers_holds_every_requester_at_a_new_epoch():
 def test_a_failed_stop_after_a_take_owes_a_release():
     world, effects = _stop_answered(Failed("alpha did not answer"))()
     assert world.robot(ALPHA).hold is None
+    assert calls(effects) == [(ALPHA, ReturnWrite)]
+    world, effects = give_back(world, ALPHA)
     assert calls(effects) == [(ALPHA, ReleaseLease)]
 
 
@@ -1369,13 +1419,15 @@ def test_a_take_of_a_robot_not_listed_is_refused_at_once():
     assert calls(effects) == []
 
 
-def test_a_join_under_an_open_lease_with_no_grip_engaged_checks_then_stops():
+def test_a_join_under_an_open_lease_with_no_grip_engaged_checks_acquires_then_stops():
     world = _released(taken(listed_world(ALPHA, leases=OPEN)))
     world, checked = tick(world, RIGHT)
     assert isinstance(world.robot(ALPHA).op, Join)
+    world, acquired = answer(world, ALPHA)
     world, stopped = answer(world, ALPHA)
     world, engaged = answer(world, ALPHA)
     assert calls(checked) == [(ALPHA, CheckMove)]
+    assert calls(acquired) == [(ALPHA, AcquireWrite)]
     assert calls(stopped) == [(ALPHA, StopMoves)]
     assert phase(world, RIGHT) == Engaged(
         ALPHA, frozenset({own_pin(ALPHA, RIGHT)}), world.robot(ALPHA).hold.epoch
@@ -1384,7 +1436,9 @@ def test_a_join_under_an_open_lease_with_no_grip_engaged_checks_then_stops():
 
 
 def test_a_join_during_a_posture_move_stops_with_no_check():
-    world, stopped = tick(posture_held(listed_world(ALPHA)), LEFT)
+    world, acquired = tick(posture_held(listed_world(ALPHA)), LEFT)
+    assert calls(acquired) == [(ALPHA, AcquireWrite)]
+    world, stopped = answer(world, ALPHA)
     assert calls(stopped) == [(ALPHA, StopMoves)]
     world, _ = answer(world, ALPHA)
     assert isinstance(phase(world), Engaged)
@@ -1393,15 +1447,16 @@ def test_a_join_during_a_posture_move_stops_with_no_check():
 def test_a_join_whose_posture_ends_before_its_stop_answers_engages_with_no_check():
     world = posture_held(listed_world(ALPHA, leases=OPEN))
     start = world.posture_moving.start
-    world, effects = run(
-        world,
-        Tick(LEFT, inputs(LEFT)),
-        PostureResult(ALPHA, start, Finished(HOME_REACHED)),
-    )
+    world, acquired = tick(world, LEFT)
+    world, stopped = answer(world, ALPHA)
+    world, _ = step(world, PostureResult(ALPHA, start, Finished(HOME_REACHED)))
     assert not world.robot(ALPHA).hold.has(POSTURE)
     world, engaged = answer(world, ALPHA)
     assert isinstance(phase(world), Engaged)
-    assert calls(effects + engaged) == [(ALPHA, StopMoves)]
+    assert calls(acquired + stopped + engaged) == [
+        (ALPHA, AcquireWrite),
+        (ALPHA, StopMoves),
+    ]
 
 
 def test_a_join_whose_stop_answers_holds_every_requester_at_the_holds_epoch():
@@ -1435,6 +1490,7 @@ def test_the_end_of_a_posture_move_a_join_stops_releases_nothing():
 
 def test_a_refused_join_refuses_its_requesters_and_drops_their_reasons():
     world, _ = tick(posture_held(listed_world(ALPHA)), LEFT)
+    world, _ = answer(world, ALPHA)
     world, effects = answer(world, ALPHA, Failed("alpha did not answer"))
     assert notes(effects) == [
         (LEFT, "squeeze refused: stop failed: alpha did not answer")
@@ -1455,7 +1511,8 @@ def _press_queued_beside_an_engaged_grip():
     world, _ = pressed(world)
     assert isinstance(world.robot(ALPHA).queue[0], QueuedPosture)
     world, _ = tick(world, LEFT)
-    world, _ = answer(world, ALPHA)
+    for _ in ("the lease", "the write access"):
+        world, _ = answer(world, ALPHA)
     world, effects = answer(world, ALPHA)
     assert isinstance(phase(world), Engaged)
     return world, effects, "release the grip first"
@@ -1476,7 +1533,8 @@ def _press_queued_beside_a_lingering_grip():
     queued = [type(entry) for entry in world.robot(ALPHA).queue]
     assert queued == [QueuedConfirm, QueuedPosture]
     world, _ = tick(world, LEFT)
-    world, _ = answer(world, ALPHA)
+    for _ in ("the lease", "the write access"):
+        world, _ = answer(world, ALPHA)
     world, _ = step(world, listing_of(ALPHA, leases=MINE))
     world, _ = answer(world, ALPHA)
     assert isinstance(world.robot(ALPHA).op, Confirm)
@@ -1648,9 +1706,12 @@ def test_a_lost_stops_answer_drops_the_posture_and_clears_the_move(outcome, note
     assert calls(effects) == [(ALPHA, ReleaseLease)]
 
 
-def test_a_release_starts_once_a_taken_hold_ends():
+def test_a_release_starts_once_a_taken_hold_ends_and_its_write_access_is_back():
     world, _ = tick(taken(listed_world(ALPHA)), LEFT, left=RELEASED)
-    world, effects = step(world, Streamed(LEFT, False))
+    world, _ = step(world, Streamed(LEFT, False))
+    assert world.robot(ALPHA).hold is None
+    assert world.robot(ALPHA).release_owed
+    world, effects = give_back(world, ALPHA)
     assert calls(effects) == [(ALPHA, ReleaseLease)]
     assert isinstance(world.robot(ALPHA).op, Release)
 
@@ -1759,10 +1820,10 @@ def test_the_reconcile_releases_nothing_beside_a_hold_an_op_a_retry_or_at_a_halt
 
 
 def test_the_reconcile_waits_for_the_first_listing_after_the_goals_start():
-    world, effects = run(
-        taken_and_listed(), *GOALS_END, GoalsStarted(2), GoalsStatusChanged(Following())
-    )
-    assert calls(effects) == []
+    world, _ = run(taken_and_listed(), *GOALS_END, Streamed(LEFT, False))
+    world, back = give_back(world, ALPHA)
+    world, effects = run(world, GoalsStarted(2), GoalsStatusChanged(Following()))
+    assert calls(back + effects) == []
     world, effects = step(world, listing_of(ALPHA, leases=MINE, revision=3))
     assert calls(effects) == [(ALPHA, ReleaseLease)]
 
@@ -1821,6 +1882,9 @@ def test_an_unanswered_or_raised_confirm_lets_go_and_releases(outcome, why):
     world, effects = answer(world, ALPHA, outcome)
     assert notes(effects) == [(ROBOT_NOTE, f"let go of alpha: {why}")]
     assert world.robot(ALPHA).release_owed
+    assert calls(effects) == [], "the burst runs under the lease"
+    world, _ = step(world, Streamed(LEFT, False))
+    world, effects = give_back(world, ALPHA)
     assert calls(effects) == [(ALPHA, ReleaseLease)]
 
 
@@ -1898,9 +1962,10 @@ def test_an_owed_release_starts_only_with_no_hold_no_retry_and_an_empty_queue():
     world, beside = step(world, RetryDue(ALPHA, timer))
     assert world.robot(ALPHA).release_owed
     assert calls(beside) == []
-    world, after = run(
+    world, _ = run(
         world, Tick(LEFT, inputs(LEFT, left=RELEASED)), Streamed(LEFT, False)
     )
+    world, after = give_back(world, ALPHA)
     assert calls(after) == [(ALPHA, ReleaseLease)]
 
 
@@ -1946,6 +2011,7 @@ def test_a_request_joins_the_running_take():
     assert calls(asked + acquired + stopped) == [
         (ALPHA, TakeLease),
         (ALPHA, AcquireWrite),
+        (ALPHA, AcquireWrite),
         (ALPHA, StopMoves),
     ]
     assert isinstance(phase(world, LEFT), Engaged)
@@ -1981,25 +2047,24 @@ def test_a_request_beside_a_running_join_waits_for_its_stop():
     assert isinstance(phase(world, RIGHT), Engaged)
 
 
-def test_a_request_joins_a_taken_hold_at_once():
-    world, effects = tick(taken(listed_world(ALPHA)), RIGHT)
-    assert isinstance(phase(world, RIGHT), Engaged)
+@pytest.mark.parametrize(
+    "reach",
+    [
+        lambda: taken(listed_world(ALPHA)),
+        lambda: released(joined(taken(listed_world(ALPHA)), BASE, right=SQUEEZE)),
+        lambda: taken(listed_world(ALPHA, leases=OPEN)),
+        lambda: _hand_beside_a_posture_move(),
+    ],
+    ids=[
+        "a taken hold",
+        "a taken hold that another grip keeps",
+        "beside another engaged grip under an open lease",
+        "beside another engaged grip under a posture move",
+    ],
+)
+def test_a_request_where_no_move_can_run_drives_once_its_write_access_is_answered(reach):
+    world = joined(reach(), RIGHT)
     assert world.robot(ALPHA).hold.has(RIGHT)
-    assert calls(effects) == []
-
-
-def test_a_request_joins_at_once_beside_another_engaged_grip_under_an_open_lease():
-    world, effects = tick(taken(listed_world(ALPHA, leases=OPEN)), RIGHT)
-    assert isinstance(phase(world, RIGHT), Engaged)
-    assert calls(effects) == []
-
-
-def test_a_request_joins_at_once_beside_another_engaged_grip_under_a_posture_move():
-    world, joining = tick(posture_held(listed_world(ALPHA)), LEFT)
-    world, stopped = answer(world, ALPHA)
-    world, beside = tick(world, RIGHT)
-    assert isinstance(phase(world, RIGHT), Engaged)
-    assert calls(joining + stopped + beside) == [(ALPHA, StopMoves)]
 
 
 def test_a_request_waits_while_a_confirm_runs():
@@ -2010,8 +2075,9 @@ def test_a_request_waits_while_a_confirm_runs():
     assert calls(effects) == []
 
 
-def test_a_request_does_not_join_at_once_while_a_posture_runs_alone():
-    world, effects = tick(posture_held(listed_world(ALPHA)), LEFT)
+def test_a_request_waits_for_a_stop_while_a_posture_runs_alone():
+    world, _ = tick(posture_held(listed_world(ALPHA)), LEFT)
+    world, effects = answer(world, ALPHA)
     assert isinstance(phase(world), Requesting)
     assert isinstance(world.robot(ALPHA).op, Join)
     assert calls(effects) == [(ALPHA, StopMoves)]
@@ -2066,26 +2132,19 @@ def test_a_request_waits_behind_a_release_a_confirm_or_a_posture_start(reach):
     assert calls(effects) == []
 
 
-def test_a_queued_acquisition_at_its_turn_joins_at_once_beside_an_engaged_grip():
+@pytest.mark.parametrize("grip", [RIGHT, BASE])
+def test_a_queued_grip_at_its_turn_asks_for_its_write_access_beside_an_engaged_one(
+    grip,
+):
     world, _ = lease_ended(taken_and_listed())
-    world, _ = tick(world, RIGHT)
-    assert isinstance(phase(world, RIGHT), Requesting)
-    world, effects = answer(world, ALPHA)
-    assert phase(world, RIGHT) == Engaged(
-        ALPHA, frozenset({own_pin(ALPHA, RIGHT)}), world.robot(ALPHA).hold.epoch
-    )
-    assert calls(effects) == []
-
-
-def test_a_queued_base_at_its_turn_asks_for_its_write_access_beside_an_engaged_grip():
-    world, _ = lease_ended(taken_and_listed())
-    world, _ = tick(world, BASE, right=SQUEEZE)
-    assert isinstance(phase(world, BASE), Requesting)
+    world, _ = tick(world, grip, right=SQUEEZE)
+    assert isinstance(phase(world, grip), Requesting)
     world, asked = answer(world, ALPHA)
-    assert requests(asked) == [AcquireWrite(ALPHA_BASE.peer)]
+    pin = own_pin(ALPHA, grip)
+    assert requests(asked) == [AcquireWrite(grip, pin)]
     world, effects = answer(world, ALPHA)
-    assert phase(world, BASE) == Engaged(
-        ALPHA, frozenset({ALPHA_BASE}), world.robot(ALPHA).hold.epoch
+    assert phase(world, grip) == Engaged(
+        ALPHA, frozenset({pin}), world.robot(ALPHA).hold.epoch
     )
     assert calls(effects) == []
 
@@ -2111,7 +2170,7 @@ def test_a_withdrawn_request_leaves_the_take_the_join_or_the_queue():
     joining, _ = tick(posture_held(listed_world(ALPHA)), LEFT)
     assert joining.robot(ALPHA).hold.has(LEFT)
     joining, _ = tick(joining, LEFT, left=RELEASED)
-    assert joining.robot(ALPHA).op.requesters == ()
+    assert joining.robot(ALPHA).op is None
     assert not joining.robot(ALPHA).hold.has(LEFT)
     queued, _ = tick(release_running(), LEFT)
     assert queued.robot(ALPHA).queue != ()
@@ -2170,7 +2229,7 @@ def test_a_let_go_drops_the_queued_requests_posture_starts_and_confirms():
 def _five_robots() -> tuple[World, int]:
     """Alpha held by the left arm; bravo owing a release whose retry waits on
     its timer; charlie listed with no state; echo's take answered, its stop
-    in flight; delta chosen, not listed, with no state. With bravo's
+    and the return of its write access in flight; delta chosen, not listed, with no state. With bravo's
     timer."""
     world = listed_world(ALPHA, BRAVO, CHARLIE, ECHO)
     world, _ = tick(world, BASE, right=SQUEEZE, chosen=BRAVO)
@@ -2184,7 +2243,8 @@ def _five_robots() -> tuple[World, int]:
         Tick(RIGHT, inputs(RIGHT, right=RELEASED, chosen=ECHO)),
         Tick(RIGHT, inputs(RIGHT, chosen=ECHO)),
     )
-    world, _ = answer(world, ECHO)
+    for _ in ("the lease", "the write access"):
+        world, _ = answer(world, ECHO)
     world, _ = tick(world, BASE, chosen=DELTA, pins=frozenset())
     assert world.robot(ALPHA).hold is not None
     assert world.robot(BRAVO).retry == timer
@@ -2208,7 +2268,9 @@ def test_a_halt_start_lets_go_of_every_robot():
     world, retried = step(world, RetryDue(BRAVO, timer))
     assert calls(retried) == [(BRAVO, ReleaseLease)]
     world, stopped = answer(world, ECHO)
-    assert calls(stopped) == [(ECHO, ReleaseLease)]
+    assert calls(stopped) == []
+    world, returned = give_back(world, ECHO)
+    assert calls(returned) == [(ECHO, ReleaseLease)]
 
 
 @pytest.mark.parametrize(
@@ -2282,7 +2344,7 @@ def test_a_drop_of_the_last_reason_ends_the_hold_and_owes_a_release_of_a_taken_l
     assert robot.hold is None
     assert robot.epoch == before.robot(ALPHA).epoch + 1
     assert robot.release_owed
-    assert calls(effects) == [(ALPHA, ReleaseLease)]
+    assert calls(effects) == [(ALPHA, ReturnWrite)]
 
 
 def test_a_drop_under_an_open_lease_owes_nothing():
@@ -2290,7 +2352,7 @@ def test_a_drop_under_an_open_lease_owes_nothing():
     world, effects = step(world, Streamed(LEFT, False))
     assert world.robot(ALPHA).hold is None
     assert not world.robot(ALPHA).release_owed
-    assert calls(effects) == []
+    assert calls(effects) == [(ALPHA, ReturnWrite)]
 
 
 def test_a_drop_under_another_epoch_changes_nothing():
@@ -2299,7 +2361,7 @@ def test_a_drop_under_another_epoch_changes_nothing():
     world, effects = step(world, Streamed(LEFT, False))
     assert phase(world) == Idle()
     assert world.robot(ALPHA).hold == hold
-    assert calls(effects) == []
+    assert calls(effects) == [(ALPHA, ReturnWrite)]
 
 
 def _moving_on_bravo() -> World:
@@ -2352,7 +2414,7 @@ def _halted() -> World:
             PressInputs(False, ALPHA, None),
             "move to home ignored: still moving to home",
         ),
-        (_halted, PressInputs(False, None, None), "move to home: no robot paired"),
+        (_halted, PressInputs(False, None, None), "move to home: no robot linked"),
         (
             _halted,
             PressInputs(False, ALPHA, None),
@@ -2452,7 +2514,8 @@ def test_a_step_that_changes_a_hold_or_the_fleet_facts_ends_with_changed():
     assert Changed() not in following
     assert listed[-1] == Changed()
     world, requested = tick(world, LEFT)
-    world, _ = answer(world, ALPHA)
+    for _ in ("the lease", "the write access"):
+        world, _ = answer(world, ALPHA)
     world, held = answer(world, ALPHA)
     assert Changed() not in requested
     assert held[-1] == Changed()
@@ -2465,6 +2528,7 @@ def test_a_step_that_changes_a_hold_or_the_fleet_facts_ends_with_changed():
 def test_a_squeeze_during_a_release_takes_the_lease_anew_after_it():
     world, _ = tick(release_running(), LEFT)
     world, released_effects = answer(world, ALPHA)
+    world, _ = answer(world, ALPHA)
     world, stopped = answer(world, ALPHA)
     world, _ = answer(world, ALPHA)
     assert calls(released_effects) == [(ALPHA, TakeLease)]
@@ -2481,16 +2545,16 @@ def test_a_squeeze_whose_burst_ends_during_a_confirm_takes_again():
     assert calls(effects) == [(ALPHA, TakeLease)]
 
 
-def test_a_pinned_pair_restarted_with_the_same_peer_info_keeps_the_grip():
+def test_a_pinned_device_restarted_with_the_same_producer_keeps_the_grip():
     world = taken(listed_world(ALPHA))
     engaged = phase(world)
-    restarted = Pin(Slot.ARM, Peer("alpha left arm"))
+    restarted = Pin(Slot.ARM, Device("alpha left arm"))
     assert restarted is not ALPHA_ARM
     world, _ = tick(world, LEFT, pins=frozenset({restarted}))
     assert phase(world) == engaged
 
 
-def test_a_pair_that_joins_while_engaged_is_not_pinned():
+def test_a_device_that_joins_while_engaged_is_not_pinned():
     world = taken(listed_world(ALPHA))
     world, _ = tick(world, LEFT, pins=frozenset({ALPHA_ARM, ALPHA_GRIPPER}))
     assert phase(world) == Engaged(ALPHA, frozenset({ALPHA_ARM}), 1)
@@ -2512,8 +2576,11 @@ def test_a_release_or_a_choice_no_tick_read_before_a_take_is_answered_still_gets
     world, _ = tick(listed_world(ALPHA, BRAVO), LEFT)
     if read is not None:
         world, _ = tick(world, LEFT, **read)
-    world, effects = answer(world, ALPHA)
-    assert ((ALPHA, StopMoves) in calls(effects)) is stops
+    world, _ = answer(world, ALPHA)
+    assert asks_for_write(world, ALPHA) is stops
+    if stops:
+        world, effects = answer(world, ALPHA)
+        assert calls(effects) == [(ALPHA, StopMoves)]
 
 
 def test_a_press_queued_ahead_of_a_squeeze_is_refused_at_its_start_and_the_squeeze_takes_the_robot():
@@ -2554,19 +2621,20 @@ def _burst_after_a_let_go():
     world = taken(listed_world(ALPHA, leases=OPEN))
     world, _ = step(world, listing_of(ALPHA))
     world, _ = tick(world, LEFT, left=RELEASED)
-    return world, [[(ALPHA, TakeLease)], [(ALPHA, StopMoves)]]
+    return world, [[(ALPHA, TakeLease)], [(ALPHA, AcquireWrite)], [(ALPHA, StopMoves)]]
 
 
 def _burst_under_an_open_lease():
     world, _ = tick(taken(listed_world(ALPHA, leases=OPEN)), LEFT, left=RELEASED)
-    return world, [[(ALPHA, CheckMove)], [(ALPHA, StopMoves)]]
+    return world, [[(ALPHA, CheckMove)], [(ALPHA, AcquireWrite)], [(ALPHA, StopMoves)]]
 
 
 def _burst_beside_a_posture():
     world, _ = tick(posture_held(listed_world(ALPHA)), LEFT)
-    world, _ = answer(world, ALPHA)
+    for _ in ("the write access", "the stop"):
+        world, _ = answer(world, ALPHA)
     world, _ = tick(world, LEFT, left=RELEASED)
-    return world, [[(ALPHA, StopMoves)]]
+    return world, [[(ALPHA, AcquireWrite)], [(ALPHA, StopMoves)]]
 
 
 @pytest.mark.parametrize(
@@ -2602,123 +2670,288 @@ def test_each_hands_squeeze_is_its_own_claim_on_the_base():
     assert must_release(world, LEFT)
 
 
-# The write access of the base, which one node at a time has.
+# The write access of what a grip drives, which one node at a time has. A
+# hand's arm and gripper are one claim of two, the base is a claim of one.
 
-HELD = "another_inst drives the base"
+HAND_CLAIM = (LEFT, ARM_AND_GRIPPER)
+BASE_CLAIM = (BASE, frozenset({ALPHA_BASE}))
+CLAIMS = pytest.mark.parametrize(
+    ("grip", "pins"),
+    [
+        HAND_CLAIM,
+        (LEFT, frozenset({ALPHA_ARM})),
+        (LEFT, frozenset({ALPHA_GRIPPER})),
+        BASE_CLAIM,
+    ],
+    ids=["an arm and its gripper", "an arm alone", "a gripper alone", "a base"],
+)
+LEASES = pytest.mark.parametrize(
+    "leases", [None, OPEN], ids=["its own lease", "an open lease"]
+)
+NO_GRANT = pytest.mark.parametrize(
+    "outcome",
+    [Failed("held"), Unanswered(), Raised(RAISED)],
+    ids=["refused", "unanswered", "raised"],
+)
+RIGHT_PINS = frozenset(
+    {own_pin(ALPHA, RIGHT), Pin(Slot.GRIPPER, Device("alpha right gripper"))}
+)
 
 
-def base_released(world: World, *hands):
-    """`world` once `hands` read released at a tick of the base."""
-    return tick(world, BASE, **{str(hand): RELEASED for hand in hands})
+def held_elsewhere(slot: Slot) -> str:
+    """The refusal of what another node drives, as the headset words it."""
+    return f"another_inst drives the {slot}"
 
 
-def asked_so_far(world: World, *events) -> tuple[World, list]:
-    """The world after `events`, and every request they started."""
-    world, effects = run(world, *events)
-    return world, requests(effects)
+def asked_on(world: World, grip, slot: Slot) -> Write:
+    """The write access that `grip` asked for on `slot` of alpha and that has
+    no answer yet."""
+    (write,) = [
+        write
+        for write in asked_writes(world, ALPHA)
+        if (write.grip, write.pin.slot) == (grip, slot)
+    ]
+    return write
 
 
+def answer_on(world: World, grip, slot: Slot, outcome=None):
+    """`CallDone` of the acquire of `grip` on `slot`: its grant unless
+    given."""
+    return answer_write(world, ALPHA, asked_on(world, grip, slot), outcome)
+
+
+def grants(world: World, grip) -> list:
+    """The grant of each write access that `grip` holds on alpha."""
+    writes = world.robot(ALPHA).writes
+    return [write.grant for write in writes if write.grip == grip and write.held]
+
+
+def returns(granted) -> list[ReturnWrite]:
+    return [ReturnWrite(grant) for grant in granted]
+
+
+def requested(grip, pins, **given) -> World:
+    """Alpha's lease, or the check under its open lease, answered for `grip`
+    squeezed on `pins`: it waits for its write access."""
+    world, _ = tick(listed_world(ALPHA, **given), grip, left=SQUEEZE, pins=pins)
+    world, _ = answer(world, ALPHA)
+    assert {write.pin for write in asked_writes(world, ALPHA)} == pins
+    return world
+
+
+def claimed(grip, pins, **given) -> World:
+    """Alpha taken by `grip` with `pins`."""
+    return taken(listed_world(ALPHA, **given), grip, left=SQUEEZE, pins=pins)
+
+
+def let_go(world: World, grip, pins, burst_running=False):
+    """`grip` reads released, and its stream says whether its burst runs."""
+    return run(
+        world,
+        Tick(grip, inputs(grip, left=RELEASED, pins=pins)),
+        Streamed(grip, burst_running),
+    )
+
+
+@CLAIMS
 @pytest.mark.parametrize(
     ("leases", "admits"),
     [(None, TakeLease()), (OPEN, CheckMove())],
     ids=["its own lease", "an open lease"],
 )
-def test_the_base_takes_its_write_access_after_the_lease_and_before_the_stop(
-    leases, admits
+def test_a_grip_takes_the_write_access_of_all_it_drives_after_the_lease_and_before_the_stop(
+    grip, pins, leases, admits
 ):
-    world, first = tick(listed_world(ALPHA, leases=leases), BASE, left=SQUEEZE)
+    world, first = tick(
+        listed_world(ALPHA, leases=leases), grip, left=SQUEEZE, pins=pins
+    )
+    assert requests(first) == [admits]
     world, second = answer(world, ALPHA)
-    acquire = world.robot(ALPHA).op.call
-    assert world.base_write() is None
+    asked = asked_writes(world, ALPHA)
+    assert requests(second) == [AcquireWrite(grip, write.pin) for write in asked]
+    assert {write.pin for write in asked} == pins
+    assert grants(world, grip) == []
     world, third = answer(world, ALPHA)
-    assert isinstance(phase(world, BASE), Requesting)
-    assert requests(first + second + third) == [
-        admits,
-        AcquireWrite(ALPHA_BASE.peer),
-        StopMoves(),
-    ]
-    assert WatchWrite(ALPHA, acquire, grant_of(acquire)) in third
+    assert isinstance(phase(world, grip), Requesting)
+    assert requests(third) == [StopMoves()]
+    for write in asked:
+        assert WatchWrite(ALPHA, write.call, grant_of(write.call)) in third
     world, last = answer(world, ALPHA)
     assert calls(last) == []
-    assert isinstance(phase(world, BASE), Engaged)
-    assert world.base_write().grant == grant_of(acquire)
+    assert phase(world, grip) == Engaged(ALPHA, pins, 1)
+    for write in asked:
+        assert world.write_of(grip, write.pin.slot).grant == grant_of(write.call)
 
 
-def test_a_hand_that_drives_its_arm_alone_takes_no_write_access():
-    world, effects = tick(listed_world(ALPHA), LEFT)
-    for _ in ("the lease", "the stop"):
-        world, answered = answer(world, ALPHA)
-        effects += answered
-    assert requests(effects) == [TakeLease(), StopMoves()]
-    assert world.robot(ALPHA).writes == ()
+def test_the_stop_waits_for_the_answer_of_both_the_arm_and_the_gripper():
+    world = requested(*HAND_CLAIM)
+    world, one = answer_on(world, LEFT, Slot.GRIPPER)
+    assert requests(one) == []
+    world, held = tick(world, LEFT, pins=ARM_AND_GRIPPER)
+    assert requests(held) == []
+    world, both = answer_on(world, LEFT, Slot.ARM)
+    assert requests(both) == [StopMoves()]
+
+
+def test_one_address_for_every_slot_gives_each_grip_and_slot_an_access_of_its_own():
+    """One backbone can be both arms and both grippers of a robot."""
+    backbone = Device("alpha backbone")
+    pins = frozenset({Pin(Slot.ARM, backbone), Pin(Slot.GRIPPER, backbone)})
+    world, _ = tick(claimed(LEFT, pins), RIGHT, pins=pins)
+    assert [(w.grip, w.pin.slot) for w in asked_writes(world, ALPHA)] == [
+        (RIGHT, Slot.ARM),
+        (RIGHT, Slot.GRIPPER),
+    ]
+    world, _ = answer(world, ALPHA)
+    every = {
+        world.write_of(grip, slot).grant
+        for grip in (LEFT, RIGHT)
+        for slot in (Slot.ARM, Slot.GRIPPER)
+    }
+    assert len(every) == 4
 
 
 @pytest.mark.parametrize(
-    ("outcome", "why"),
+    ("grip", "pins", "slot"),
     [
-        (Failed(HELD), HELD),
-        (Unanswered(), DAEMON_SILENT),
-        (Raised(RAISED), RAISED),
+        (*HAND_CLAIM, Slot.ARM),
+        (*HAND_CLAIM, Slot.GRIPPER),
+        (*BASE_CLAIM, Slot.BASE),
     ],
-    ids=["refused", "unanswered", "raised"],
+    ids=["the arm", "the gripper", "the base"],
 )
 @pytest.mark.parametrize(
     ("leases", "goes_back"),
     [(None, [ReleaseLease()]), (OPEN, [])],
     ids=["its own lease", "an open lease"],
 )
-def test_a_refused_write_access_stops_nothing_and_gives_back_the_lease_it_took(
-    outcome, why, leases, goes_back
+@pytest.mark.parametrize(
+    ("outcome", "why"),
+    [
+        (Failed("another_inst drives it"), "another_inst drives it"),
+        (Unanswered(), DAEMON_SILENT),
+        (Raised(RAISED), RAISED),
+    ],
+    ids=["refused", "unanswered", "raised"],
+)
+def test_a_refused_write_access_gives_back_the_other_at_once_then_the_lease_with_no_stop(
+    grip, pins, slot, leases, goes_back, outcome, why
 ):
-    world, _ = tick(listed_world(ALPHA, leases=leases), BASE, left=SQUEEZE)
-    world, _ = answer(world, ALPHA)
-    world, effects = answer(world, ALPHA, outcome)
-    assert phase(world, BASE) == Idle()
-    assert notes(effects) == [(BASE, f"squeeze refused: {why}")]
-    assert requests(effects) == goes_back
+    world = requested(grip, pins, leases=leases)
+    for pin in pins - {pin for pin in pins if pin.slot is slot}:
+        world, _ = answer_on(world, grip, pin.slot)
+    others = grants(world, grip)
+    world, refused = answer_on(world, grip, slot, outcome)
+    assert phase(world, grip) == Idle()
+    assert notes(refused) == [(grip, f"squeeze refused: {why}")]
     assert world.robot(ALPHA).hold is None
+    world, back = give_back(world, ALPHA)
+    assert requests(refused + back) == returns(others) + goes_back
 
 
-def test_a_refused_write_access_lets_the_hand_of_the_same_take_drive():
+@LEASES
+@pytest.mark.parametrize("slot", [Slot.ARM, Slot.GRIPPER])
+def test_a_write_access_that_comes_after_the_other_was_refused_goes_back_at_once(
+    slot, leases
+):
+    (other,) = {Slot.ARM, Slot.GRIPPER} - {slot}
+    world = requested(*HAND_CLAIM, leases=leases)
+    world, refused = answer_on(world, LEFT, slot, Failed(held_elsewhere(slot)))
+    assert notes(refused) == [(LEFT, f"squeeze refused: {held_elsewhere(slot)}")]
+    assert requests(refused) == [], "the lease waits for the answer that is out"
+    call = asked_on(world, LEFT, other).call
+    world, late = answer_on(world, LEFT, other)
+    assert requests(late) == [ReturnWrite(grant_of(call))]
+    world, back = give_back(world, ALPHA)
+    assert requests(back) == ([ReleaseLease()] if leases is None else [])
+
+
+def test_an_arm_and_a_gripper_both_refused_are_one_refusal():
+    world = requested(*HAND_CLAIM)
+    world, effects = answer(world, ALPHA, Failed("another_inst drives it"))
+    assert notes(effects) == [(LEFT, "squeeze refused: another_inst drives it")]
+    assert requests(effects) == [ReleaseLease()]
+
+
+@LEASES
+@pytest.mark.parametrize("gripper_first", [True, False], ids=["after", "before"])
+def test_a_refused_right_arm_leaves_the_left_hand_and_the_lease_as_they_are(
+    gripper_first, leases
+):
+    """The right gripper is granted before or after the right arm is
+    refused."""
+    driving = claimed(*HAND_CLAIM, leases=leases)
+    world, asked = tick(driving, RIGHT, pins=RIGHT_PINS)
+    assert calls(asked) == [(ALPHA, AcquireWrite)] * 2
+    gripper = asked_on(world, RIGHT, Slot.GRIPPER).call
+    answers = [
+        (Slot.GRIPPER, None),
+        (Slot.ARM, Failed(held_elsewhere(Slot.ARM))),
+    ]
+    effects = ()
+    for slot, outcome in answers if gripper_first else reversed(answers):
+        world, stepped = answer_on(world, RIGHT, slot, outcome)
+        effects += stepped
+        assert phase(world, LEFT) == phase(driving, LEFT)
+    assert notes(effects) == [
+        (RIGHT, f"squeeze refused: {held_elsewhere(Slot.ARM)}")
+    ]
+    world, back = give_back(world, ALPHA)
+    assert requests(effects + back) == [ReturnWrite(grant_of(gripper))]
+    assert phase(world, RIGHT) == Idle()
+    assert phase(world, LEFT) == phase(driving, LEFT)
+    assert grants(world, LEFT) == grants(driving, LEFT)
+    assert world.robot(ALPHA).hold == driving.robot(ALPHA).hold
+    world, held_on = run(
+        world,
+        Tick(LEFT, inputs(LEFT, pins=ARM_AND_GRIPPER)),
+        Tick(RIGHT, inputs(RIGHT, pins=RIGHT_PINS)),
+    )
+    assert held_on == (), "the squeeze that was refused asks once"
+
+
+@pytest.mark.parametrize(
+    ("start", "admissions"),
+    [(lambda world: world, 1), (posture_held, 0)],
+    ids=["a take", "a join"],
+)
+@pytest.mark.parametrize(
+    ("refused_grip", "refused_slot", "driving"),
+    [(BASE, Slot.BASE, LEFT), (LEFT, Slot.ARM, BASE)],
+    ids=["the base refused", "the arm refused"],
+)
+def test_a_refused_grip_lets_the_other_grip_of_the_same_squeeze_drive(
+    refused_grip, refused_slot, driving, start, admissions
+):
     world, _ = run(
-        listed_world(ALPHA),
+        start(listed_world(ALPHA)),
         Tick(BASE, inputs(BASE, left=SQUEEZE)),
         Tick(LEFT, inputs(LEFT)),
     )
+    for _ in range(admissions):
+        world, _ = answer(world, ALPHA)
+    refusal = held_elsewhere(refused_slot)
+    world, refused = answer_on(world, refused_grip, refused_slot, Failed(refusal))
+    assert notes(refused) == [(refused_grip, f"squeeze refused: {refusal}")]
+    assert requests(refused) == []
+    world, granted = answer(world, ALPHA)
+    assert requests(granted) == [StopMoves()]
     world, _ = answer(world, ALPHA)
-    world, refused = answer(world, ALPHA, Failed(HELD))
-    assert notes(refused) == [(BASE, f"squeeze refused: {HELD}")]
-    assert requests(refused) == [StopMoves()]
-    world, _ = answer(world, ALPHA)
-    assert isinstance(phase(world, LEFT), Engaged)
-    assert phase(world, BASE) == Idle()
-    world, effects = tick(world, LEFT)
-    assert isinstance(phase(world, LEFT), Engaged)
+    assert isinstance(phase(world, driving), Engaged)
+    assert phase(world, refused_grip) == Idle()
+    world, effects = tick(world, driving, left=SQUEEZE)
+    assert isinstance(phase(world, driving), Engaged)
     assert effects == ()
 
 
-def test_a_refused_write_access_lets_the_hand_of_the_same_join_drive():
-    world, _ = run(
-        posture_held(listed_world(ALPHA)),
-        Tick(BASE, inputs(BASE, left=SQUEEZE)),
-        Tick(LEFT, inputs(LEFT)),
-    )
-    world, refused = answer(world, ALPHA, Failed(HELD))
-    assert notes(refused) == [(BASE, f"squeeze refused: {HELD}")]
-    assert requests(refused) == [StopMoves()]
-    world, _ = answer(world, ALPHA)
-    world, _ = tick(world, LEFT)
-    assert isinstance(phase(world, LEFT), Engaged)
-    assert phase(world, BASE) == Idle()
-
-
-@pytest.mark.parametrize("leases", [None, OPEN], ids=["its own lease", "an open lease"])
-def test_a_refused_write_access_keeps_the_hand_drive_and_its_lease(leases):
+@LEASES
+def test_a_refused_base_keeps_the_hand_drive_and_its_lease(leases):
     driving = taken(listed_world(ALPHA, leases=leases), LEFT)
     world, asked = tick(driving, BASE, right=SQUEEZE)
-    assert requests(asked) == [AcquireWrite(ALPHA_BASE.peer)]
-    world, effects = answer(world, ALPHA, Failed(HELD))
-    assert notes(effects) == [(BASE, f"squeeze refused: {HELD}")]
+    assert requests(asked) == [AcquireWrite(BASE, ALPHA_BASE)]
+    refusal = held_elsewhere(Slot.BASE)
+    world, effects = answer(world, ALPHA, Failed(refusal))
+    assert notes(effects) == [(BASE, f"squeeze refused: {refusal}")]
     assert calls(effects) == []
     assert phase(world, LEFT) == phase(driving, LEFT)
     assert world.robot(ALPHA).hold == driving.robot(ALPHA).hold
@@ -2727,49 +2960,54 @@ def test_a_refused_write_access_keeps_the_hand_drive_and_its_lease(leases):
 def test_a_refused_write_access_keeps_the_lease_in_the_release_burst_of_a_hand():
     world, _ = tick(taken(listed_world(ALPHA), LEFT), BASE, right=SQUEEZE)
     world, _ = tick(world, LEFT, left=RELEASED)
-    world, effects = answer(world, ALPHA, Failed(HELD))
+    world, effects = answer(world, ALPHA, Failed("held"))
     assert calls(effects) == []
     assert isinstance(phase(world, LEFT), Lingering)
-    world, effects = step(world, Streamed(LEFT, False))
+    world, _ = step(world, Streamed(LEFT, False))
+    world, effects = give_back(world, ALPHA)
     assert requests(effects) == [ReleaseLease()]
 
 
-def test_a_refused_write_access_leaves_the_posture_move_running():
+@pytest.mark.parametrize("grip", [LEFT, BASE])
+def test_a_refused_write_access_leaves_the_posture_move_running(grip):
     moving = posture_held(listed_world(ALPHA))
-    world, asked = tick(moving, BASE, left=SQUEEZE)
-    assert requests(asked) == [AcquireWrite(ALPHA_BASE.peer)]
-    world, effects = answer(world, ALPHA, Failed(HELD))
+    world, asked = tick(moving, grip, left=SQUEEZE)
+    assert requests(asked) == [AcquireWrite(grip, own_pin(ALPHA, grip))]
+    world, effects = answer(world, ALPHA, Failed("held"))
     assert calls(effects) == []
     assert not [e for e in effects if isinstance(e, CancelGoal)]
     assert world.robot(ALPHA).hold == moving.robot(ALPHA).hold
 
 
-def test_a_refused_squeeze_asks_for_the_write_access_once():
-    world, _ = tick(listed_world(ALPHA), BASE, left=SQUEEZE)
-    world, _ = answer(world, ALPHA)
-    world, _ = answer(world, ALPHA, Failed(HELD))
-    world, _ = answer(world, ALPHA)
-    world, held_on = tick(world, BASE, left=SQUEEZE)
+@CLAIMS
+def test_a_refused_squeeze_asks_for_the_write_access_once(grip, pins):
+    world = requested(grip, pins)
+    for _ in ("the write access", "the release of the lease"):
+        world, _ = answer(world, ALPHA, Failed("held"))
+    assert world.robot(ALPHA) == Robot(
+        ALPHA, release_seq=world.robot(ALPHA).release_seq
+    )
+    world, held_on = tick(world, grip, left=SQUEEZE, pins=pins)
     assert held_on == ()
-    assert not must_release(world), "the squeeze counts for the arm"
-    world, _ = base_released(world, LEFT)
-    world, again = tick(world, BASE, left=SQUEEZE)
+    assert not must_release(world), "the squeeze counts for the other grips"
+    world, _ = tick(world, grip, left=RELEASED, pins=pins)
+    world, again = tick(world, grip, left=SQUEEZE, pins=pins)
     assert requests(again) == [TakeLease()]
 
 
 def test_a_refused_squeeze_leaves_the_other_hand_its_own_claim_on_the_base():
-    world, _ = tick(listed_world(ALPHA), BASE, left=SQUEEZE)
-    world, _ = answer(world, ALPHA)
-    world, _ = answer(world, ALPHA, Failed(HELD))
-    world, _ = answer(world, ALPHA)
+    world = requested(*BASE_CLAIM)
+    for _ in ("the write access", "the release of the lease"):
+        world, _ = answer(world, ALPHA, Failed("held"))
     world, effects = tick(world, BASE, left=SQUEEZE, right=SQUEEZE)
     assert requests(effects) == [TakeLease()]
 
 
-def test_a_hand_joins_at_once_beside_the_write_access_that_the_base_waits_for():
+def test_a_hand_drives_beside_the_write_access_that_the_base_still_waits_for():
     driving = taken(listed_world(ALPHA), LEFT)
     world, _ = tick(driving, BASE, left=SQUEEZE)
-    world, effects = tick(world, RIGHT)
+    world, _ = tick(world, RIGHT)
+    world, effects = answer_on(world, RIGHT, Slot.ARM)
     assert isinstance(phase(world, RIGHT), Engaged)
     assert calls(effects) == []
     assert isinstance(phase(world, BASE), Requesting)
@@ -2777,85 +3015,165 @@ def test_a_hand_joins_at_once_beside_the_write_access_that_the_base_waits_for():
     assert isinstance(phase(world, BASE), Engaged)
 
 
+def test_grips_that_join_where_a_move_may_run_wait_for_one_stop_together():
+    """The left hand drives under an open lease and lets go before the
+    write access of the right hand and of the base came."""
+    world = claimed(*HAND_CLAIM, leases=OPEN)
+    world, _ = tick(world, RIGHT)
+    world, _ = tick(world, BASE, right=SQUEEZE)
+    world, _ = let_go(world, *HAND_CLAIM)
+    world, one = answer_on(world, RIGHT, Slot.ARM)
+    assert requests(one) == []
+    assert isinstance(phase(world, RIGHT), Requesting)
+    world, both = answer_on(world, BASE, Slot.BASE)
+    assert requests(both) == [StopMoves()]
+    world, _ = answer(world, ALPHA)
+    assert isinstance(phase(world, RIGHT), Engaged)
+    assert isinstance(phase(world, BASE), Engaged)
+
+
 def test_the_write_access_stays_until_both_hands_let_go_of_the_base():
     world = taken(listed_world(ALPHA), BASE, left=SQUEEZE, right=SQUEEZE)
-    write = world.base_write()
-    world, one = asked_so_far(
+    (grant,) = grants(world, BASE)
+    world, one = run(
         world,
         Tick(BASE, inputs(BASE, left=RELEASED, right=SQUEEZE)),
         Streamed(BASE, False),
     )
     assert isinstance(phase(world, BASE), Engaged)
-    assert one == []
-    assert world.base_write() == write
-    world, both = asked_so_far(
+    assert requests(one) == []
+    assert grants(world, BASE) == [grant]
+    world, both = run(
         world,
         Tick(BASE, inputs(BASE, left=RELEASED, right=RELEASED)),
         Streamed(BASE, False),
     )
-    assert both == [ReturnWrite(write.grant)]
+    assert requests(both) == [ReturnWrite(grant)]
 
 
+@CLAIMS
 @pytest.mark.parametrize(
     "outcome",
     [Answered(None), Unanswered(), Raised(RAISED)],
     ids=["answered", "unanswered", "raised"],
 )
-def test_the_burst_ends_then_the_write_access_goes_back_then_the_lease(outcome):
-    world = taken(listed_world(ALPHA), BASE, left=SQUEEZE)
-    grant = world.base_write().grant
-    world, in_burst = asked_so_far(
-        world, Tick(BASE, inputs(BASE, left=RELEASED)), Streamed(BASE, True)
-    )
-    assert in_burst == []
-    assert world.base_write().grant == grant, "the burst goes out under the grant"
-    world, after_burst = asked_so_far(world, Streamed(BASE, False))
-    assert after_burst == [ReturnWrite(grant)]
+def test_the_burst_ends_then_the_write_access_goes_back_then_the_lease(
+    grip, pins, outcome
+):
+    world = claimed(grip, pins)
+    held = grants(world, grip)
+    assert len(held) == len(pins)
+    world, in_burst = let_go(world, grip, pins, burst_running=True)
+    assert requests(in_burst) == []
+    assert grants(world, grip) == held, "the burst goes out under the grant"
+    world, after_burst = step(world, Streamed(grip, False))
+    assert requests(after_burst) == returns(held)
     world, effects = give_back(world, ALPHA, outcome)
     assert requests(effects) == [ReleaseLease()]
 
 
-def test_the_write_access_goes_back_while_a_hand_drives_on_under_the_lease():
-    world, _ = tick(_arm_and_base_of_one_squeeze(), RIGHT)
-    grant = world.base_write().grant
-    world, effects = asked_so_far(
-        world,
-        Tick(RIGHT, inputs(RIGHT)),
-        Tick(BASE, inputs(BASE, left=RELEASED)),
-        Streamed(BASE, False),
-    )
-    assert effects == [ReturnWrite(grant)]
+def test_the_lease_waits_for_the_return_of_the_arm_and_of_the_gripper():
+    world, _ = let_go(claimed(*HAND_CLAIM), *HAND_CLAIM)
+    first, second = (write.returning for write in world.robot(ALPHA).writes)
+    world, effects = step(world, CallDone(ALPHA, second, Answered(None)))
+    assert requests(effects) == []
+    world, effects = step(world, CallDone(ALPHA, first, Answered(None)))
+    assert requests(effects) == [ReleaseLease()]
+
+
+@LEASES
+def test_the_write_access_goes_back_while_another_grip_drives_on_under_the_lease(
+    leases,
+):
+    world = joined(claimed(*HAND_CLAIM, leases=leases), RIGHT)
+    held = grants(world, LEFT)
+    world, effects = let_go(world, *HAND_CLAIM)
+    assert requests(effects) == returns(held)
     world, effects = give_back(world, ALPHA)
     assert requests(effects) == []
     assert isinstance(phase(world, RIGHT), Engaged)
+    assert world.robot(ALPHA).hold.has(RIGHT)
 
 
-def test_a_write_access_granted_after_the_release_goes_back_with_no_stop():
-    world, _ = tick(listed_world(ALPHA), BASE, left=SQUEEZE)
-    world, _ = answer(world, ALPHA)
-    acquire = world.robot(ALPHA).op.call
-    world, let_go = base_released(world, LEFT)
-    assert phase(world, BASE) == Idle()
-    assert calls(let_go) == []
-    world, late = answer(world, ALPHA)
-    assert requests(late) == [ReturnWrite(grant_of(acquire))]
-    assert phase(world, BASE) == Idle()
+def _let_go_of(world: World, grip, pins) -> World:
+    return tick(world, grip, left=RELEASED, pins=pins)[0]
+
+
+def _headset_lost(world: World, grip, pins) -> World:
+    return tick(world, grip, left=UNKNOWN, pins=pins)[0]
+
+
+def _robot_left(world: World, grip, _pins) -> World:
+    return tick(world, grip, left=SQUEEZE, chosen=None)[0]
+
+
+def _halted_meanwhile(world: World, _grip, _pins) -> World:
+    return step(world, halt(ALPHA))[0]
+
+
+GAVE_UP = pytest.mark.parametrize(
+    "gives_up",
+    [_let_go_of, _headset_lost, _robot_left, _halted_meanwhile],
+    ids=["a release", "no fresh frame", "the robot left", "a halt"],
+)
+
+
+@CLAIMS
+@GAVE_UP
+def test_a_write_access_granted_after_the_grip_gave_up_goes_back_with_no_stop(
+    grip, pins, gives_up
+):
+    world = requested(grip, pins)
+    asked = [write.call for write in asked_writes(world, ALPHA)]
+    world = gives_up(world, grip, pins)
+    assert phase(world, grip) == Idle()
+    late = ()
+    for write in asked_writes(world, ALPHA):
+        world, stepped = answer_write(world, ALPHA, write)
+        late += stepped
+    assert notes(late) == []
+    assert requests(late) == returns(map(grant_of, asked))
+    assert phase(world, grip) == Idle()
     world, last = give_back(world, ALPHA)
     assert requests(last) == [ReleaseLease()]
 
 
-def test_a_write_access_refused_after_the_release_gives_back_the_lease_alone():
-    world, _ = tick(listed_world(ALPHA), BASE, left=SQUEEZE)
-    world, _ = answer(world, ALPHA)
-    world, _ = base_released(world, LEFT)
-    world, effects = answer(world, ALPHA, Unanswered())
+@CLAIMS
+@GAVE_UP
+@NO_GRANT
+def test_a_write_access_not_granted_after_the_grip_gave_up_gives_back_the_lease_alone(
+    grip, pins, gives_up, outcome
+):
+    world = gives_up(requested(grip, pins), grip, pins)
+    effects = ()
+    for write in asked_writes(world, ALPHA):
+        world, stepped = answer_write(world, ALPHA, write, outcome)
+        effects += stepped
+    assert notes(effects) == []
     assert requests(effects) == [ReleaseLease()]
+
+
+def test_a_write_access_still_asked_serves_the_next_squeeze():
+    """The hand lets go and squeezes again before the first acquire is
+    answered: one acquire of each stays out."""
+    world = requested(*HAND_CLAIM)
+    first = asked_writes(world, ALPHA)
+    world = _let_go_of(world, *HAND_CLAIM)
+    world, again = tick(world, LEFT, pins=ARM_AND_GRIPPER)
+    assert requests(again) == [TakeLease()]
+    world, admitted = answer(world, ALPHA)
+    assert requests(admitted) == []
+    assert asked_writes(world, ALPHA) == first
+    world, granted = answer(world, ALPHA)
+    assert requests(granted) == [StopMoves()]
+    world, _ = answer(world, ALPHA)
+    assert isinstance(phase(world), Engaged)
 
 
 @pytest.mark.parametrize(
     ("outcome", "goes_back"),
     [
-        (Failed(HELD), []),
+        (Failed("held"), []),
         (Unanswered(), []),
         (Raised(RAISED), []),
         (None, [ReturnWrite]),
@@ -2877,134 +3195,190 @@ def test_the_answer_to_a_base_that_let_go_leaves_the_waiting_hand_its_drive(
     )
     for _ in range(admissions):
         world, _ = answer(world, ALPHA)
-    assert asks_for_write(world, ALPHA)
-    world, _ = base_released(world, RIGHT)
+    base = asked_on(world, BASE, Slot.BASE)
+    world, _ = tick(world, BASE, right=RELEASED)
     assert phase(world, BASE) == Idle()
     assert isinstance(phase(world, LEFT), Requesting)
-    world, effects = answer(world, ALPHA, outcome)
+    world, effects = answer_write(world, ALPHA, base, outcome)
     assert notes(effects) == []
-    assert [type(request) for request in requests(effects)] == [StopMoves, *goes_back]
+    assert [type(request) for request in requests(effects)] == goes_back
+    world, granted = answer(world, ALPHA)
+    assert requests(granted) == [StopMoves()]
     world, _ = answer(world, ALPHA)
     assert isinstance(phase(world, LEFT), Engaged)
     assert phase(world, BASE) == Idle()
 
 
-def test_a_failed_stop_gives_back_the_write_access_then_the_lease():
-    world, _ = tick(listed_world(ALPHA), BASE, left=SQUEEZE)
-    for _ in ("the lease", "the write access"):
-        world, _ = answer(world, ALPHA)
-    grant = world.base_write().grant
+@CLAIMS
+def test_a_failed_stop_gives_back_the_write_access_then_the_lease(grip, pins):
+    world, _ = answer(requested(grip, pins), ALPHA)
+    held = grants(world, grip)
     world, effects = answer(world, ALPHA, Failed("alpha did not answer"))
     assert notes(effects) == [
-        (BASE, "squeeze refused: stop failed: alpha did not answer")
+        (grip, "squeeze refused: stop failed: alpha did not answer")
     ]
-    assert requests(effects) == [ReturnWrite(grant)]
+    assert requests(effects) == returns(held)
     world, effects = give_back(world, ALPHA)
     assert requests(effects) == [ReleaseLease()]
 
 
-def test_a_halt_ends_the_burst_under_the_write_access_which_then_goes_back():
-    world = taken(listed_world(ALPHA), BASE, left=SQUEEZE)
-    grant = world.base_write().grant
+@CLAIMS
+def test_a_halt_ends_the_burst_under_the_write_access_which_then_goes_back(grip, pins):
+    world = claimed(grip, pins)
+    held = grants(world, grip)
     world, effects = step(world, halt(ALPHA))
-    assert isinstance(phase(world, BASE), Lingering)
+    assert isinstance(phase(world, grip), Lingering)
     assert requests(effects) == []
-    world, effects = step(world, Streamed(BASE, False))
-    assert requests(effects) == [ReturnWrite(grant)]
+    world, effects = step(world, Streamed(grip, False))
+    assert requests(effects) == returns(held)
 
 
-def test_a_write_access_that_ends_from_outside_lets_go_of_the_base_alone():
-    world = _arm_and_base_of_one_squeeze()
-    write = world.base_write()
-    arm = phase(world, LEFT)
-    world, effects = step(world, WriteEnded(ALPHA, write.call))
-    assert notes(effects) == [(BASE, f"let go of the base: {WRITE_ENDED}")]
+def test_an_open_lease_that_closes_while_the_write_access_is_asked_refuses_the_take():
+    world = requested(*HAND_CLAIM, leases=OPEN)
+    world, granted = answer_on(world, LEFT, Slot.GRIPPER)
+    (gripper,) = grants(world, LEFT)
+    world, effects = step(world, listing_of(ALPHA))
+    assert notes(effects) == [(LEFT, f"squeeze refused: {OPEN_CLOSED}")]
+    assert requests(granted + effects) == [ReturnWrite(gripper)]
+    assert world.robot(ALPHA).op is None
+
+
+@pytest.mark.parametrize(
+    ("grip", "pins", "slot"),
+    [
+        (*HAND_CLAIM, Slot.ARM),
+        (*HAND_CLAIM, Slot.GRIPPER),
+        (*BASE_CLAIM, Slot.BASE),
+    ],
+    ids=["the arm", "the gripper", "the base"],
+)
+@LEASES
+def test_a_write_access_that_ends_from_outside_lets_go_of_its_grip_alone(
+    grip, pins, slot, leases
+):
+    """A device that stopped or was freed ends its access in the middle of a
+    drive: the burst goes out under what is left, which then goes back."""
+    world = joined(claimed(grip, pins, leases=leases), RIGHT)
+    right = phase(world, RIGHT)
+    ended = world.write_of(grip, slot)
+    left_over = [grant for grant in grants(world, grip) if grant != ended.grant]
+    world, effects = step(world, WriteEnded(ALPHA, ended.call))
+    assert notes(effects) == [(grip, f"let go: {write_ended(slot)}")]
     assert calls(effects) == []
-    assert isinstance(phase(world, BASE), Lingering)
-    assert world.base_write() is None
-    assert phase(world, LEFT) == arm
+    assert isinstance(phase(world, grip), Lingering)
+    assert world.write_of(grip, slot) is None
+    assert grants(world, grip) == left_over
     world, held_on = run(
         world,
-        Tick(LEFT, inputs(LEFT)),
-        Tick(BASE, inputs(BASE, left=SQUEEZE)),
-        Streamed(BASE, False),
-        Tick(BASE, inputs(BASE, left=SQUEEZE)),
+        Tick(RIGHT, inputs(RIGHT)),
+        Tick(grip, inputs(grip, left=SQUEEZE, pins=pins)),
+        Streamed(grip, False),
+        Tick(grip, inputs(grip, left=SQUEEZE, pins=pins)),
     )
-    assert calls(held_on) == []
-    assert phase(world, LEFT) == arm
-    assert phase(world, BASE) == Idle()
-    assert world.robot(ALPHA).hold.has(LEFT)
+    assert requests(held_on) == returns(left_over)
+    world, back = give_back(world, ALPHA)
+    assert requests(back) == []
+    assert phase(world, RIGHT) == right
+    assert phase(world, grip) == Idle(), "the squeeze that let go claims nothing"
+    assert world.robot(ALPHA).hold.has(RIGHT)
 
 
-def test_a_write_access_that_ended_from_outside_is_asked_for_by_a_new_squeeze():
-    world = taken(listed_world(ALPHA), BASE, left=SQUEEZE)
-    world, _ = step(world, WriteEnded(ALPHA, world.base_write().call))
-    world, _ = base_released(world, LEFT)
-    world, in_burst = tick(world, BASE, left=SQUEEZE)
+@pytest.mark.parametrize("slot", [Slot.ARM, Slot.GRIPPER])
+def test_a_write_access_that_ended_from_outside_is_asked_for_by_a_new_squeeze(slot):
+    world = claimed(*HAND_CLAIM)
+    world, _ = step(world, WriteEnded(ALPHA, world.write_of(LEFT, slot).call))
+    world = _let_go_of(world, *HAND_CLAIM)
+    world, in_burst = tick(world, LEFT, pins=ARM_AND_GRIPPER)
     assert calls(in_burst) == []
-    assert isinstance(phase(world, BASE), Lingering), "it rejoins no ended access"
-    world, effects = step(world, Streamed(BASE, False))
+    assert isinstance(phase(world), Lingering), "it rejoins no ended access"
+    world, _ = step(world, Streamed(LEFT, False))
+    world, effects = give_back(world, ALPHA)
     assert requests(effects) == [ReleaseLease()]
     world, _ = answer(world, ALPHA)
-    world, effects = tick(world, BASE, left=SQUEEZE)
+    world, effects = tick(world, LEFT, pins=ARM_AND_GRIPPER)
     assert requests(effects) == [TakeLease()]
 
 
-def test_a_write_access_that_ends_before_the_stop_answers_refuses_the_squeeze():
-    world, _ = tick(listed_world(ALPHA), BASE, left=SQUEEZE)
-    for _ in ("the lease", "the write access"):
-        world, _ = answer(world, ALPHA)
-    world, effects = step(world, WriteEnded(ALPHA, world.base_write().call))
-    assert notes(effects) == [(BASE, f"squeeze refused: {WRITE_ENDED}")]
-    assert phase(world, BASE) == Idle()
+@pytest.mark.parametrize("slot", [Slot.ARM, Slot.GRIPPER])
+def test_a_write_access_that_ends_before_the_stop_answers_refuses_the_squeeze(slot):
+    (other,) = {Slot.ARM, Slot.GRIPPER} - {slot}
+    world, _ = answer(requested(*HAND_CLAIM), ALPHA)
+    kept = world.write_of(LEFT, other).grant
+    world, effects = step(world, WriteEnded(ALPHA, world.write_of(LEFT, slot).call))
+    assert notes(effects) == [(LEFT, f"squeeze refused: {write_ended(slot)}")]
+    assert requests(effects) == [ReturnWrite(kept)]
+    assert phase(world) == Idle()
+    world, _ = give_back(world, ALPHA)
     world, effects = answer(world, ALPHA)
     assert requests(effects) == [ReleaseLease()]
 
 
+def test_a_write_access_that_ends_while_the_other_is_asked_refuses_the_squeeze():
+    world = requested(*HAND_CLAIM)
+    world, _ = answer_on(world, LEFT, Slot.GRIPPER)
+    gripper = world.write_of(LEFT, Slot.GRIPPER)
+    world, effects = step(world, WriteEnded(ALPHA, gripper.call))
+    assert notes(effects) == [
+        (LEFT, f"squeeze refused: {write_ended(Slot.GRIPPER)}")
+    ]
+    assert requests(effects) == []
+    arm = asked_on(world, LEFT, Slot.ARM).call
+    world, effects = answer_on(world, LEFT, Slot.ARM)
+    assert requests(effects) == [ReturnWrite(grant_of(arm))]
+
+
+@CLAIMS
+def test_a_write_access_that_ends_in_the_release_burst_is_no_let_go(grip, pins):
+    world = claimed(grip, pins)
+    ended, *_others = world.robot(ALPHA).writes
+    world, _ = let_go(world, grip, pins, burst_running=True)
+    world, effects = step(world, WriteEnded(ALPHA, ended.call))
+    assert notes(effects) == []
+    assert requests(effects) == []
+    assert ended.grant not in grants(world, grip)
+
+
 def test_the_end_of_a_write_access_on_its_way_back_changes_nothing():
-    world = taken(listed_world(ALPHA), BASE, left=SQUEEZE)
-    call = world.base_write().call
-    world, _ = run(
-        world, Tick(BASE, inputs(BASE, left=RELEASED)), Streamed(BASE, False)
-    )
-    after, effects = step(world, WriteEnded(ALPHA, call))
+    world = claimed(*BASE_CLAIM)
+    (write,) = world.robot(ALPHA).writes
+    world, _ = let_go(world, *BASE_CLAIM)
+    after, effects = step(world, WriteEnded(ALPHA, write.call))
     assert after == world
     assert effects == ()
 
 
-def test_a_new_squeeze_beside_a_return_gets_an_access_of_its_own():
-    world = taken(listed_world(ALPHA), BASE, left=SQUEEZE)
-    first = world.base_write()
-    world, _ = run(
-        world, Tick(BASE, inputs(BASE, left=RELEASED)), Streamed(BASE, False)
-    )
-    world, again = tick(world, BASE, left=SQUEEZE)
+@CLAIMS
+def test_a_new_squeeze_beside_a_return_gets_an_access_of_its_own(grip, pins):
+    world = claimed(grip, pins)
+    first = grants(world, grip)
+    world, _ = let_go(world, grip, pins)
+    world, again = tick(world, grip, left=SQUEEZE, pins=pins)
     assert requests(again) == [TakeLease()]
     world, _ = answer(world, ALPHA)
     world, _ = answer(world, ALPHA)
-    second = world.base_write()
-    assert second.call != first.call
+    second = grants(world, grip)
+    assert len(second) == len(first) and not set(first) & set(second)
     world, effects = give_back(world, ALPHA)
     assert calls(effects) == []
-    assert world.base_write() == second
+    assert grants(world, grip) == second
     world, _ = answer(world, ALPHA)
-    assert isinstance(phase(world, BASE), Engaged)
+    assert isinstance(phase(world, grip), Engaged)
 
 
-def test_each_robot_keeps_the_write_access_of_its_own_base():
-    world = taken(listed_world(ALPHA, BRAVO), BASE, left=SQUEEZE)
-    grant = world.base_write().grant
-    alpha_pin = frozenset({ALPHA_BASE})
-    world, _ = tick(world, BASE, left=RELEASED, chosen=BRAVO, others=alpha_pin)
-    world, effects = step(world, Streamed(BASE, False))
-    assert requests(effects) == [ReturnWrite(grant)]
-    world, _ = tick(world, BASE, left=SQUEEZE, chosen=BRAVO, others=alpha_pin)
+@pytest.mark.parametrize("grip", [LEFT, BASE])
+def test_each_robot_keeps_the_write_access_of_what_it_drives(grip):
+    alpha_pin = frozenset({own_pin(ALPHA, grip)})
+    world = taken(listed_world(ALPHA, BRAVO), grip, left=SQUEEZE)
+    held = grants(world, grip)
+    world, _ = tick(world, grip, left=RELEASED, chosen=BRAVO, others=alpha_pin)
+    world, effects = step(world, Streamed(grip, False))
+    assert requests(effects) == returns(held)
+    world, _ = tick(world, grip, left=SQUEEZE, chosen=BRAVO, others=alpha_pin)
     world, effects = answer(world, BRAVO)
-    assert requests(effects) == [AcquireWrite(own_pin(BRAVO, BASE).peer)]
+    assert requests(effects) == [AcquireWrite(grip, own_pin(BRAVO, grip))]
 
 
 def test_a_shutdown_sends_no_return_of_the_write_access():
     """The end of the node's process ends its write access."""
-    world = taken(listed_world(ALPHA), BASE, left=SQUEEZE)
-    _, effects = step(world, Shutdown())
+    _, effects = step(claimed(*HAND_CLAIM), Shutdown())
     assert calls(effects) == []

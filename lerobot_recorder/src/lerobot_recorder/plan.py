@@ -1,114 +1,89 @@
-"""What this launch records: the limbs and cameras discovered from the bound
-sources at startup.
+"""What this launch records: the limbs and the cameras that the launcher links,
+read once at startup.
 
-The observer slots are `zero_or_more`, so the robot's shape comes from the
-launcher rather than this node: each pairing kind contributes as many limbs as
-the launcher bound. A limb is one measured source paired with the commanded
-source at the same position in its slot, which is what makes the launcher's
-binding order load-bearing. A source is identified by the pair it is observed
-on, not by its instance alone: one backbone leads every limb of its robot, and
-one simulation answers for every limb it stands on a single slot.
+The limb slots are `zero_or_more`, so the robot's shape comes from the launcher
+rather than this node: it links the device that measures each limb, a driver or
+one endpoint of a simulation, and names the links in order in `joint_names` and
+`gripper_names`. joint_link and gripper_link messages carry no joint names, so
+dataset dimension names derive from the limb's name plus joint index
+(left_arm_j0, left_gripper_opening): a physical robot and a simulated one that
+get the same names record dimensions of the same names, whatever their nodes
+are called.
+Joint counts and which optional vectors a device delivers are discovered from
+its first message and locked into the schema at the first episode. Each camera
+producer becomes one dataset image key derived from its instance id, in link
+order.
 
-Pairing wire messages carry no joint names, so dataset dimension names derive
-from each limb's name plus joint index (left_arm_j0, left_gripper_opening); a
-limb is named after the link of the pairing its command travels on, the
-backbone's end, which a physical robot and a simulated one share, so their
-datasets carry the same columns. Joint counts and which
-optional vectors a source delivers are discovered from its first message and
-locked into the schema at the first episode. Each camera producer becomes one
-dataset image key derived from its instance id, in binding order. The plan's
-`action` entries name the sources recorded into LeRobot's action feature
-(peppy actions are unrelated).
+The set of a slot is live: when a copy joins or leaves, the daemon replaces the
+whole set, in the order of the new plan. So a place in the set says nothing
+about a limb. The plan pins each name to the full address of its device (core
+node, instance and endpoint), and nothing reads the set again.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 
 from peppylib import ProducerRef
 
-@dataclass(frozen=True)
-class PairingEnd:
-    """One end of a pairing: an instance's wire address and the link of the
-    slot it holds the pair on."""
-
-    core_node: str
-    instance_id: str
-    link_id: str
-
-    def __str__(self) -> str:
-        return f"{self.core_node}/{self.instance_id}/{self.link_id}"
-
-    @property
-    def label(self) -> str:
-        """The end without its core node, for operator-facing messages."""
-        return f"{self.instance_id}/{self.link_id}"
-
-
-@dataclass(frozen=True)
-class SourceKey:
-    """An observed source's identity, what every message is tagged with and a
-    cache slot is keyed on: the end the source publishes from, and the end it
-    publishes to when the launcher named the pair by that far end. The link
-    keeps two sources apart when one instance leads several pairings, the
-    backbone's shape; the peer keeps them apart when one slot holds several
-    pairs, a simulation's shape, which answers for every limb of a robot on
-    one slot, each on the pair its backbone link opened. `None` is a source
-    named directly, observed across every pair its slot holds."""
-
-    source: PairingEnd
-    peer: PairingEnd | None
-
-    def __str__(self) -> str:
-        """`core/instance/link`, then `->core/instance/link` of the peer when
-        the pair was named by it; how `session.json` records a source."""
-        if self.peer is None:
-            return str(self.source)
-        return f"{self.source}->{self.peer}"
-
-    @property
-    def label(self) -> str:
-        if self.peer is None:
-            return self.source.label
-        return f"{self.source.label}->{self.peer.label}"
-
-
-def _peer_end(peer) -> PairingEnd | None:
-    """The far end of the pair a source was named by; None for a source named
-    directly."""
-    if peer is None:
-        return None
-    return PairingEnd(peer.producer.core_node, peer.producer.instance_id, peer.peer_link_id)
-
-
-def source_key(source) -> SourceKey:
-    return SourceKey(
-        source=PairingEnd(
-            source.producer.core_node, source.producer.instance_id, source.source_link_id
-        ),
-        peer=_peer_end(source.peer),
-    )
-
 
 class LinkKind(Enum):
-    JOINT = "joint"
-    GRIPPER = "gripper"
+    """A kind of limb: the slot that links its devices, and the launch
+    parameter that names them."""
+
+    JOINT = ("joints", "joint_names")
+    GRIPPER = ("grippers", "gripper_names")
+
+    def __init__(self, slot: str, names_parameter: str) -> None:
+        self.slot = slot
+        self.names_parameter = names_parameter
 
 
 @dataclass(frozen=True)
-class SourceEntry:
-    """One observed source's contribution to a recorded vector."""
+class Limb:
+    """One recorded limb: the device that measures it and takes its commands,
+    and the name its dataset dimensions start with."""
 
-    key: SourceKey
+    device: ProducerRef
     kind: LinkKind
-    feature_key: str
+    name: str
 
     @property
     def label(self) -> str:
-        """How this source is named in operator-facing messages."""
-        return self.key.label
+        """How this limb is named in operator-facing messages."""
+        return f"{self.name} ({self.device.link_target()})"
+
+
+# The part of a dataset key that a limb gives: at least one letter or digit.
+_LIMB_NAME = re.compile(r"_*[a-z0-9][a-z0-9_]*")
+
+
+def parse_limb_names(texts: Mapping[LinkKind, str]) -> dict[LinkKind, tuple[str, ...]]:
+    """The names of each kind of limb, in link order, from the text of its
+    launch parameter. ValueError for a name no dataset key can hold, and for
+    one that two limbs would share."""
+    used: dict[str, LinkKind] = {}
+    names = {}
+    for kind, text in texts.items():
+        names[kind] = tuple(text.split(" ")) if text else ()
+        for name in names[kind]:
+            if _LIMB_NAME.fullmatch(name) is None:
+                raise ValueError(
+                    f"{kind.names_parameter} is {text!r}, and {name!r} in it is no limb name: "
+                    f"write one name for each link of `{kind.slot}`, in link order, of lowercase "
+                    f"letters, digits and underscores, with one space between two names"
+                )
+            if name in used:
+                raise ValueError(
+                    f"{kind.names_parameter} names a link of `{kind.slot}` {name!r}, and "
+                    f"{used[name].names_parameter} names another limb so: write a name of its "
+                    f"own for each link of `joints` and `grippers`"
+                )
+            used[name] = kind
+    return names
 
 
 def sanitize_key(instance_id: str) -> str:
@@ -148,129 +123,74 @@ class CameraEntry:
 
 @dataclass(frozen=True)
 class RecordingPlan:
-    state: tuple[SourceEntry, ...]
-    action: tuple[SourceEntry, ...]
+    limbs: tuple[Limb, ...]
     color_cameras: tuple[CameraEntry, ...]
     rgbd_cameras: tuple[CameraEntry, ...]
     color_index: dict[ProducerRef, int]
     rgbd_index: dict[ProducerRef, int]
-    # Commanded source -> the measured source of the same limb. Until a leader
-    # has commanded anything the action falls back to it, so the pairing the
-    # launcher's binding order established has to outlive discovery.
-    action_fallback: dict[SourceKey, SourceKey]
-
-
-def limb_slots():
-    """Per pairing kind, the generated (measured, commanded) topic modules.
-    Imported on call so the pure planning logic stays importable without the
-    peppy runtime (unit tests)."""
-    from peppygen.paired_topics.commanded_grippers import (
-        gripper_setpoints as commanded_grippers,
-    )
-    from peppygen.paired_topics.commanded_joints import (
-        joint_setpoints as commanded_joints,
-    )
-    from peppygen.paired_topics.observed_grippers import (
-        gripper_states as observed_grippers,
-    )
-    from peppygen.paired_topics.observed_joints import joint_states as observed_joints
-
-    return (
-        (LinkKind.JOINT, observed_joints, commanded_joints),
-        (LinkKind.GRIPPER, observed_grippers, commanded_grippers),
-    )
 
 
 @dataclass(frozen=True)
 class BoundSources:
-    """One read of everything the launcher bound, the only input `discover`
-    consumes. The boot config seeds every slot with the launch's membership,
-    so this answers the robot's shape from setup onward; the live sets are
-    materialized into tuples here (the daemon replaces them whole when the
-    plan changes), so everything downstream works from this one snapshot
-    instead of re-reading."""
+    """One read of everything the launcher linked, in link order: the only
+    input `discover` consumes. The boot config seeds every slot with the
+    launch's membership, so this answers the robot's shape from setup onward."""
 
-    # Per pairing kind, the (kind, measured, commanded) member lists read
-    # together.
-    limbs: tuple[tuple[LinkKind, tuple, tuple], ...]
-    color_producers: tuple
-    rgbd_producers: tuple
-
-
-def snapshot_sources(node_runner, slots, color_module, rgbd_module) -> BoundSources:
-    """One read of every slot's member list into an immutable snapshot; the
-    slot and camera modules arrive as arguments so the read is testable
-    against scripted slots."""
-    return BoundSources(
-        limbs=tuple(
-            (kind, tuple(observed.sources(node_runner)), tuple(commanded.sources(node_runner)))
-            for kind, observed, commanded in slots
-        ),
-        color_producers=tuple(color_module.bound_producers(node_runner)),
-        rgbd_producers=tuple(rgbd_module.bound_producers(node_runner)),
-    )
+    limbs: Mapping[LinkKind, tuple[ProducerRef, ...]]
+    color_producers: tuple[ProducerRef, ...]
+    rgbd_producers: tuple[ProducerRef, ...]
 
 
 def read_bound_sources(node_runner) -> BoundSources:
-    """`snapshot_sources` over the real generated modules."""
+    """Reads every slot. The generated modules are imported on call, so the
+    pure planning logic stays importable without them."""
     from peppygen.consumed_topics.color_cameras import (
         video_stream as color_cameras_video_stream,
     )
     from peppygen.consumed_topics.rgbd_cameras import (
         video_stream as rgbd_cameras_video_stream,
     )
+    from peppygen.write_access import grippers, joints
 
-    return snapshot_sources(
-        node_runner, limb_slots(), color_cameras_video_stream, rgbd_cameras_video_stream
+    return BoundSources(
+        limbs={
+            LinkKind.JOINT: tuple(joints.bound_producers(node_runner)),
+            LinkKind.GRIPPER: tuple(grippers.bound_producers(node_runner)),
+        },
+        color_producers=tuple(color_cameras_video_stream.bound_producers(node_runner)),
+        rgbd_producers=tuple(rgbd_cameras_video_stream.bound_producers(node_runner)),
     )
 
 
-def limb_name(used_names: set[str], command) -> str:
-    """Dataset name for one limb: the link of the pairing its command travels
-    on, the backbone's end. What answers for the limb (a driver per limb on a
-    physical robot, one simulation for all of a simulated robot's) plays no
-    part, so the two record the same columns. Two limbs commanded on one link
-    are refused."""
-    name = sanitize_key(command.source_link_id)
-    if name in used_names:
+def _pin_limbs(
+    kind: LinkKind, devices: tuple[ProducerRef, ...], names: tuple[str, ...]
+) -> tuple[Limb, ...]:
+    """The limbs of one slot, name N at link N."""
+    if len(names) != len(devices):
+        linked = ", ".join(device.link_target() for device in devices) or "none"
         raise ValueError(
-            f"two limbs both name themselves {name!r}: each limb's command needs a "
-            "pairing of its own"
+            f"{kind.names_parameter} holds {len(names)} name(s) ({' '.join(names) or 'none'}) "
+            f"for the {len(devices)} link(s) of `{kind.slot}` ({linked}): write one name for "
+            f"each link, in link order, with one space between two names, and \"\" for a slot "
+            f"with no link"
         )
-    used_names.add(name)
-    return name
+    return tuple(
+        Limb(device=device, kind=kind, name=name)
+        for device, name in zip(devices, names, strict=True)
+    )
 
 
-def discover(bound: BoundSources) -> RecordingPlan:
-    limb_names: set[str] = set()
-    state: list[SourceEntry] = []
-    action: list[SourceEntry] = []
-    action_fallback: dict[SourceKey, SourceKey] = {}
-    for kind, measured_sources, commanded_sources in bound.limbs:
-        if len(measured_sources) != len(commanded_sources):
-            raise ValueError(
-                f"{kind.value} limbs are bound {len(measured_sources)} measured to "
-                f"{len(commanded_sources)} commanded; each measured source needs the "
-                f"commanded source of its own pairing, bound in the same order"
-            )
-        for measured, command in zip(measured_sources, commanded_sources, strict=True):
-            name = limb_name(limb_names, command)
-            measured_entry = SourceEntry(key=source_key(measured), kind=kind, feature_key=name)
-            command_entry = SourceEntry(key=source_key(command), kind=kind, feature_key=name)
-            state.append(measured_entry)
-            action.append(command_entry)
-            action_fallback[command_entry.key] = measured_entry.key
-    recorded = [*state, *action]
-    if len({entry.key for entry in recorded}) != len(recorded):
+def discover(
+    bound: BoundSources, limb_names: Mapping[LinkKind, tuple[str, ...]]
+) -> RecordingPlan:
+    limbs = tuple(
+        limb for kind in LinkKind for limb in _pin_limbs(kind, bound.limbs[kind], limb_names[kind])
+    )
+    if not limbs:
         raise ValueError(
-            "one source is bound to two limbs; each limb needs its own pairing, "
-            "or both would share a cache slot and record the same values twice"
-        )
-    if not state:
-        raise ValueError(
-            "no limbs are bound; a dataset with no observation.state and no action "
-            "records nothing a policy can be trained on. If the launcher does bind "
-            "pairings, the daemon predates observation seeding (peppy too old)"
+            "no limb is linked; a dataset with no observation.state and no action "
+            "records nothing a policy can be trained on: link the robot's limbs on "
+            "`joints` and `grippers`"
         )
 
     used_names: set[str] = set()
@@ -287,11 +207,9 @@ def discover(bound: BoundSources) -> RecordingPlan:
     rgbd = camera_entries(bound.rgbd_producers, with_depth=True)
 
     return RecordingPlan(
-        state=tuple(state),
-        action=tuple(action),
+        limbs=limbs,
         color_cameras=color,
         rgbd_cameras=rgbd,
         color_index={e.producer: i for i, e in enumerate(color)},
         rgbd_index={e.producer: i for i, e in enumerate(rgbd)},
-        action_fallback=action_fallback,
     )

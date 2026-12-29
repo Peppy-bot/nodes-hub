@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from lerobot_recorder.plan import LinkKind, SourceEntry
+from lerobot_recorder.plan import LinkKind
 from lerobot_recorder.recording import (
     GRIPPER_LAYOUT,
     MAX_EPISODE_S,
@@ -18,34 +18,30 @@ from lerobot_recorder.recording import (
     NotReady,
     SampleGap,
     SourceSchema,
-    action_sample,
     capture_schema,
+    command_sample,
     decode_color,
     decode_depth,
     decode_images,
     efforts_dim_names,
+    position_dim_names,
     sample,
     schema_mismatch,
-    timestamp_to_ns,
-    state_dim_names,
     state_sample,
+    timestamp_to_ns,
     validate_depth_units,
     velocities_dim_names,
 )
 from tests.support import (
     ARM0,
+    GRIP0,
     NOW_NS,
     STALENESS_S,
-    action_entry,
+    arm,
     empty_cache,
-    gripper_entry,
-    joint_entry,
-    key,
+    gripper,
     make_plan,
 )
-
-GRIP0 = gripper_entry().key
-COMMANDED_ARM0 = action_entry().key
 
 
 def joints(n, timestamp_ns=NOW_NS, velocities=True, efforts=False) -> JointSample:
@@ -110,16 +106,16 @@ def test_state_sample_parses_gripper_message():
 
 
 def test_schema_locks_layouts_and_derives_names():
-    plan = make_plan(state=(joint_entry(), gripper_entry()))
+    plan = make_plan(arm(), gripper())
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7, efforts=True)
-    cache.links[GRIP0] = grip()
+    cache.limbs[ARM0].measured = joints(7, efforts=True)
+    cache.limbs[GRIP0].measured = grip()
     schema = capture(cache, plan)
     assert schema.layouts == (
         LinkLayout(dims=7, has_velocities=True, has_efforts=True),
         GRIPPER_LAYOUT,
     )
-    names = state_dim_names(plan, schema)
+    names = position_dim_names(plan, schema)
     assert names[:2] == ("arm0_j0", "arm0_j1")
     assert names[-1] == "grip0_opening"
     assert len(names) == 8
@@ -130,10 +126,10 @@ def test_schema_locks_layouts_and_derives_names():
 
 
 def test_schema_then_sample_roundtrip():
-    plan = make_plan(state=(joint_entry(), gripper_entry()), color=1)
+    plan = make_plan(arm(), gripper(), color=1)
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7, efforts=True)
-    cache.links[GRIP0] = grip(opening=0.5, effort=0.3)
+    cache.limbs[ARM0].measured = joints(7, efforts=True)
+    cache.limbs[GRIP0].measured = grip(opening=0.5, effort=0.3)
     cache.color = [rgb_frame()]
     schema = capture(cache, plan)
 
@@ -149,9 +145,9 @@ def test_schema_then_sample_roundtrip():
 
 
 def test_vectors_absent_when_wire_omits_them():
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(2, velocities=False)
+    cache.limbs[ARM0].measured = joints(2, velocities=False)
     schema = capture(cache, plan)
     assert schema.layouts == (LinkLayout(dims=2, has_velocities=False, has_efforts=False),)
     row, _pending = sample(cache, schema, plan, NOW_NS, STALENESS_S)
@@ -160,10 +156,10 @@ def test_vectors_absent_when_wire_omits_them():
 
 
 def test_gripper_effort_recorded_even_without_arm_efforts():
-    plan = make_plan(state=(joint_entry(), gripper_entry()))
+    plan = make_plan(arm(), gripper())
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
-    cache.links[GRIP0] = grip(effort=0.3)
+    cache.limbs[ARM0].measured = joints(7)
+    cache.limbs[GRIP0].measured = grip(effort=0.3)
     schema = capture(cache, plan)
     assert efforts_dim_names(plan, schema) == ("grip0_effort",)
     row, _pending = sample(cache, schema, plan, NOW_NS, STALENESS_S)
@@ -172,33 +168,33 @@ def test_gripper_effort_recorded_even_without_arm_efforts():
 
 
 def test_schema_requires_every_link():
-    plan = make_plan(state=(joint_entry(), gripper_entry()))
+    plan = make_plan(arm(), gripper())
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     with pytest.raises(NotReady, match="grip0"):
         capture(cache, plan)
 
 
 def test_schema_requires_fresh_links():
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7, timestamp_ns=NOW_NS - 10_000_000_000)
+    cache.limbs[ARM0].measured = joints(7, timestamp_ns=NOW_NS - 10_000_000_000)
     with pytest.raises(NotReady, match="stale"):
         capture(cache, plan)
 
 
 def test_layout_rejects_empty_joints():
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = JointSample(positions=(), velocities=(), efforts=(), timestamp_ns=NOW_NS)
+    cache.limbs[ARM0].measured = JointSample(positions=(), velocities=(), efforts=(), timestamp_ns=NOW_NS)
     with pytest.raises(NotReady, match="no joints"):
         capture(cache, plan)
 
 
 def test_layout_rejects_mismatched_vector_lengths():
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = JointSample(
+    cache.limbs[ARM0].measured = JointSample(
         positions=(0.1,) * 7, velocities=(0.0,) * 3, efforts=(), timestamp_ns=NOW_NS
     )
     with pytest.raises(NotReady, match="3 velocities for 7 joints"):
@@ -206,35 +202,35 @@ def test_layout_rejects_mismatched_vector_lengths():
 
 
 def test_schema_requires_fresh_camera():
-    plan = make_plan(state=(joint_entry(),), color=1)
+    plan = make_plan(color=1)
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     cache.color = [rgb_frame(timestamp_ns=NOW_NS - 10_000_000_000)]
     with pytest.raises(NotReady, match="no fresh frame"):
         capture(cache, plan)
 
 
 def test_schema_mismatch_flags_layout_drift():
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     locked = capture(cache, plan)
-    cache.links[ARM0] = joints(8)
+    cache.limbs[ARM0].measured = joints(8)
     assert "changed shape" in schema_mismatch(locked, capture(cache, plan))
-    cache.links[ARM0] = joints(7, velocities=False)
+    cache.limbs[ARM0].measured = joints(7, velocities=False)
     assert "changed shape" in schema_mismatch(locked, capture(cache, plan))
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     assert schema_mismatch(locked, capture(cache, plan)) is None
 
 
 def test_sample_tolerates_future_timestamps():
     """Producer/recorder clock skew within the gate must not read as stale:
     a future timestamp ages as zero rather than negative."""
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     schema = capture(cache, plan)
-    cache.links[ARM0] = joints(7, timestamp_ns=NOW_NS + 10_000_000_000)
+    cache.limbs[ARM0].measured = joints(7, timestamp_ns=NOW_NS + 10_000_000_000)
     row, _pending = sample(cache, schema, plan, NOW_NS, STALENESS_S)
     assert row.state.shape == (7,)
 
@@ -243,14 +239,14 @@ def test_a_sample_from_before_the_clock_stepped_back_is_not_fresh():
     """After the clock steps back, by however little, a source is fresh once
     it samples again: here the link has, and the camera has not."""
     clock = SimpleNamespace(steps_back=0)
-    plan = make_plan(state=(joint_entry(),), color=1)
+    plan = make_plan(color=1)
     cache = Cache.for_plan(plan, lambda: clock.steps_back)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     cache.color = [rgb_frame()]
     schema = capture(cache, plan)
 
     clock.steps_back = 1
-    cache.links[ARM0] = replace(joints(7), steps_back=1)
+    cache.limbs[ARM0].measured = replace(joints(7), steps_back=1)
     silent = r"camera cam0 silent \(last sampled before the clock stepped back\)"
     with pytest.raises(SampleGap, match=silent):
         sample(cache, schema, plan, NOW_NS, STALENESS_S)
@@ -262,60 +258,48 @@ def test_a_sample_from_before_the_clock_stepped_back_is_not_fresh():
     assert row.state.shape == (7,)
 
 
-def test_action_holds_last_setpoint_regardless_of_age():
-    """A setpoint is a latest-wins command: the last one stays the action
-    until replaced, so age never gates it the way state staleness does."""
-    plan = make_plan(state=(joint_entry(),), action=(action_entry(),))
-    cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
-    cache.links[COMMANDED_ARM0] = joints(7, timestamp_ns=NOW_NS - 600_000_000_000)
-    schema = capture(cache, plan)
-    row, _pending = sample(cache, schema, plan, NOW_NS, STALENESS_S)
-    assert row.action.shape == (7,)
-
-
-def test_action_sample_reads_gripper_setpoints_without_effort():
+def test_command_sample_reads_gripper_setpoints_without_effort():
     # Gripper setpoints carry no effort field; the sample must not touch one.
     message = SimpleNamespace(timestamp=NOW_NS / 1e9, opening=0.4)
-    s = action_sample(LinkKind.GRIPPER, message)
+    s = command_sample(LinkKind.GRIPPER, message)
     assert s.opening == 0.4
     assert s.effort == 0.0
 
 
 def test_sample_flags_stale_link_by_producer_timestamp():
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     schema = capture(cache, plan)
-    cache.links[ARM0] = joints(7, timestamp_ns=NOW_NS - 300_000_000)
+    cache.limbs[ARM0].measured = joints(7, timestamp_ns=NOW_NS - 300_000_000)
     with pytest.raises(SampleGap, match=r"stale \(0\.30s behind\)"):
         sample(cache, schema, plan, NOW_NS, STALENESS_S)
 
 
 def test_sample_flags_shape_change():
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     schema = capture(cache, plan)
-    cache.links[ARM0] = joints(8)
+    cache.limbs[ARM0].measured = joints(8)
     with pytest.raises(SampleGap, match="carries 8 joints"):
         sample(cache, schema, plan, NOW_NS, STALENESS_S)
 
 
 def test_sample_flags_dropped_velocities():
-    plan = make_plan(state=(joint_entry(),))
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     schema = capture(cache, plan)
-    cache.links[ARM0] = joints(7, velocities=False)
+    cache.limbs[ARM0].measured = joints(7, velocities=False)
     with pytest.raises(SampleGap, match="dropped velocities"):
         sample(cache, schema, plan, NOW_NS, STALENESS_S)
 
 
 def test_sample_flags_resolution_change():
-    plan = make_plan(state=(joint_entry(),), color=1)
+    plan = make_plan(color=1)
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     cache.color = [rgb_frame(w=4, h=2)]
     schema = capture(cache, plan)
     cache.color = [rgb_frame(w=8, h=2)]
@@ -331,9 +315,9 @@ def test_sample_flags_mjpeg_payload_header_mismatch():
 
     buffer = io.BytesIO()
     Image.new("RGB", (2, 2)).save(buffer, format="JPEG")
-    plan = make_plan(state=(joint_entry(),), color=1)
+    plan = make_plan(color=1)
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     # Header claims 4x4; the embedded JPEG is 2x2.
     cache.color = [
         CameraFrame(encoding="mjpeg", width=4, height=4, data=buffer.getvalue(), timestamp_ns=NOW_NS)
@@ -344,9 +328,9 @@ def test_sample_flags_mjpeg_payload_header_mismatch():
 
 
 def test_sample_flags_truncated_payload():
-    plan = make_plan(state=(joint_entry(),), color=1)
+    plan = make_plan(color=1)
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
+    cache.limbs[ARM0].measured = joints(7)
     cache.color = [rgb_frame()]
     schema = capture(cache, plan)
     cache.color = [
@@ -359,9 +343,9 @@ def test_sample_flags_truncated_payload():
 def test_sample_defers_decode_to_decode_images():
     """Camera payloads leave `sample` undecoded (the decode runs off the
     event loop) and `decode_images` fills every image key, depth included."""
-    plan = make_plan(state=(joint_entry(),), rgbd=1)
+    plan = make_plan(rgbd=1)
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(2)
+    cache.limbs[ARM0].measured = joints(2)
     cache.rgbd_video = [rgb_frame()]
     z16 = np.zeros((2, 4), dtype="<u2")
     cache.rgbd_depth = [
@@ -379,7 +363,6 @@ def test_sample_defers_decode_to_decode_images():
 def make_schema(color=()) -> SourceSchema:
     return SourceSchema(
         layouts=(),
-        action_layouts=(),
         color_geometry=tuple(color),
         rgbd_geometry=(),
         depth_geometry=(),
@@ -463,72 +446,176 @@ def test_max_episode_cap_stays_within_float32_timestamp_tolerance():
     assert rounding_error(61441 / 30) > 1e-4
 
 
-def gripper_action_entry(i=0) -> SourceEntry:
-    return SourceEntry(
-        key=key(f"commanded_grip{i}"), kind=LinkKind.GRIPPER, feature_key=f"grip{i}"
-    )
+CLOSED = 0.0
+PARTLY_OPEN = 0.3
 
 
-def test_action_falls_back_to_measured_until_commanded():
-    """No command yet records as hold-in-place: schema capture and sampling
-    take the paired state link's values, then follow the real setpoint the
-    moment one arrives."""
-    plan = make_plan(
-        state=(joint_entry(), gripper_entry()),
-        action=(action_entry(), gripper_action_entry()),
-    )
+class RecordedGripper:
+    """A gripper that a recording samples, on a clock in seconds from the
+    start. It measures `PARTLY_OPEN` in every message, whatever it is told."""
+
+    def __init__(self) -> None:
+        self.steps_back = 0
+        self._plan = make_plan(gripper())
+        self._cache = Cache.for_plan(self._plan, lambda: self.steps_back)
+
+    def _sample(self, opening: float, at_s: float) -> GripperSample:
+        stamp = NOW_NS + round(at_s * 1e9)
+        return replace(grip(opening=opening, timestamp_ns=stamp), steps_back=self.steps_back)
+
+    def measures(self, *at_s: float) -> None:
+        for at in at_s:
+            self._cache.limbs[GRIP0].measure(self._sample(PARTLY_OPEN, at), STALENESS_S)
+
+    def is_commanded(self, opening: float, at_s: float) -> None:
+        self._cache.limbs[GRIP0].command(self._sample(opening, at_s))
+
+    def action(self, at_s: float) -> float:
+        """The action of a frame at `at_s`, whose state is the measured
+        opening."""
+        now_ns = NOW_NS + round(at_s * 1e9)
+        schema = capture_schema(self._cache, self._plan, None, now_ns, STALENESS_S)
+        row, _pending = sample(self._cache, schema, self._plan, now_ns, STALENESS_S)
+        assert row.state.tolist() == pytest.approx([PARTLY_OPEN])
+        return pytest.approx(row.action.item())
+
+
+def every(period_s: float, start_s: float, end_s: float) -> list[float]:
+    """The times from `start_s` to `end_s`, both included, `period_s` apart."""
+    return [start_s + i * period_s for i in range(round((end_s - start_s) / period_s) + 1)]
+
+
+def test_the_action_is_the_measured_position_until_the_first_command():
+    recorded = RecordedGripper()
+    recorded.measures(0.0)
+    assert recorded.action(0.0) == PARTLY_OPEN
+    recorded.is_commanded(CLOSED, 0.1)
+    assert recorded.action(0.1) == CLOSED
+
+
+def test_the_last_command_stays_the_action_however_old_it_is():
+    """A gripper closed around an object measures a partly open position and
+    keeps its force, because it still follows its last command. So the action
+    says closed for as long as the gripper measures, with no command for ten
+    minutes, and until the next command, whoever gives it."""
+    recorded = RecordedGripper()
+    recorded.measures(0.0)
+    recorded.is_commanded(CLOSED, 0.0)
+    recorded.measures(*every(0.2, 0.2, 600.0))
+    assert recorded.action(600.0) == CLOSED
+    recorded.is_commanded(0.8, 600.1)
+    assert recorded.action(600.1) == 0.8
+
+
+def test_a_silence_of_the_measurements_within_the_limit_keeps_the_command():
+    recorded = RecordedGripper()
+    recorded.measures(0.0)
+    recorded.is_commanded(CLOSED, 0.0)
+    recorded.measures(STALENESS_S)
+    assert recorded.action(STALENESS_S) == CLOSED
+
+
+def test_a_device_that_was_away_has_forgotten_its_command():
+    """The measurements stopped for longer than the staleness limit: a driver
+    that restarted holds no command, so its measured position is the action
+    until the next one."""
+    recorded = RecordedGripper()
+    recorded.measures(0.0)
+    recorded.is_commanded(CLOSED, 0.0)
+    recorded.measures(STALENESS_S + 0.01)
+    assert recorded.action(0.3) == PARTLY_OPEN
+    recorded.is_commanded(CLOSED, 0.3)
+    assert recorded.action(0.3) == CLOSED
+
+
+def test_a_device_can_forget_a_command_more_than_once():
+    recorded = RecordedGripper()
+    for start in (0.0, 1.0, 2.0):
+        recorded.measures(start)
+        assert recorded.action(start) == PARTLY_OPEN
+        recorded.is_commanded(CLOSED, start)
+        assert recorded.action(start) == CLOSED
+
+
+def test_a_command_that_the_returned_device_took_stays_the_action():
+    """The device came back, took a command at 0.9 s, and its first new
+    measurement reached the recorder after that command."""
+    recorded = RecordedGripper()
+    recorded.measures(0.0)
+    recorded.is_commanded(0.8, 0.0)
+    recorded.is_commanded(CLOSED, 0.9)
+    recorded.measures(1.0)
+    assert recorded.action(1.0) == CLOSED
+
+
+def test_a_command_from_before_the_lapse_that_arrives_late_is_not_the_action():
+    """The device lost this command too, although it reached the recorder
+    after the first measurement of the returned device."""
+    recorded = RecordedGripper()
+    recorded.measures(0.0)
+    recorded.measures(1.0)
+    recorded.is_commanded(CLOSED, 0.1)
+    assert recorded.action(1.0) == PARTLY_OPEN
+
+
+def test_a_step_back_of_the_clock_forgets_the_command_from_before_it():
+    """A simulation that starts again steps its clock back, by however little,
+    and its robot holds no command. The stamps on both sides of the step do not
+    compare, so a command from after it counts whatever its stamp says."""
+    recorded = RecordedGripper()
+    recorded.measures(1.0)
+    recorded.is_commanded(CLOSED, 1.0)
+    recorded.steps_back = 1
+    recorded.measures(0.99)
+    assert recorded.action(1.0) == PARTLY_OPEN
+    recorded.is_commanded(CLOSED, 0.99)
+    assert recorded.action(1.0) == CLOSED
+
+
+def test_a_command_forgotten_at_a_step_back_stays_forgotten():
+    """A later lapse is on the other side of the step than the command."""
+    recorded = RecordedGripper()
+    recorded.measures(1.0)
+    recorded.is_commanded(CLOSED, 1.0)
+    recorded.steps_back = 1
+    recorded.measures(0.0, 5.0)
+    assert recorded.action(5.0) == PARTLY_OPEN
+
+
+def test_a_command_never_changes_what_the_dataset_holds():
+    """The optional vectors of a setpoint, which its state may lack, are not
+    recorded: the first command of a session is no change of shape."""
+    plan = make_plan()
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
-    cache.links[GRIP0] = grip(opening=0.4, effort=0.3)
+    cache.limbs[ARM0].measured = joints(7, velocities=False)
+    without_command = capture(cache, plan)
+    cache.limbs[ARM0].command(
+        replace(joints(7, velocities=True, efforts=True), positions=(0.9,) * 7)
+    )
+    assert capture(cache, plan) == without_command
+    row, _pending = sample(cache, without_command, plan, NOW_NS, STALENESS_S)
+    assert row.state.tolist() == pytest.approx([0.1] * 7)
+    assert row.action.tolist() == pytest.approx([0.9] * 7)
 
+
+def test_a_command_of_another_joint_count_than_the_measurement_is_refused():
+    """The state and the action share the dataset's columns."""
+    plan = make_plan()
+    cache = empty_cache(plan)
+    cache.limbs[ARM0].measured = joints(7)
     schema = capture(cache, plan)
-    assert [layout.dims for layout in schema.action_layouts] == [7, 1]
-
-    row, _pending = sample(cache, schema, plan, NOW_NS, STALENESS_S)
-    assert row.action[:7].tolist() == pytest.approx([0.1] * 7)
-    assert row.action[7] == pytest.approx(0.4)
-
-    commanded = JointSample(
-        positions=(0.9,) * 7, velocities=(), efforts=(), timestamp_ns=NOW_NS
-    )
-    cache.links[COMMANDED_ARM0] = commanded
-    cache.links[gripper_action_entry().key] = grip(opening=0.8, effort=0.0)
-    row, _pending = sample(cache, schema, plan, NOW_NS, STALENESS_S)
-    assert row.action[:7].tolist() == pytest.approx([0.9] * 7)
-    assert row.action[7] == pytest.approx(0.8)
-
-
-def test_action_layout_normalizes_optional_vectors():
-    """A layout captured from a real setpoint stream carrying velocities must
-    equal one captured through the fallback, or a mid-session first command
-    would falsely read as a shape change."""
-    plan = make_plan(state=(joint_entry(),), action=(action_entry(),))
-    cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
-    fallback_schema = capture(cache, plan)
-    cache.links[COMMANDED_ARM0] = joints(7, velocities=True, efforts=True)
-    real_schema = capture(cache, plan)
-    assert fallback_schema.action_layouts == real_schema.action_layouts
-
-
-def test_action_without_command_or_paired_state_still_refuses():
-    plan = make_plan(
-        state=(joint_entry(),),
-        action=(
-            action_entry(),
-            SourceEntry(key=key("commanded_arm9"), kind=LinkKind.JOINT, feature_key="arm9"),
-        ),
-    )
-    cache = empty_cache(plan)
-    cache.links[ARM0] = joints(7)
-    with pytest.raises(NotReady, match="commanded_arm9/link has not produced"):
+    cache.limbs[ARM0].command(joints(6))
+    refusal = r"link arm0 \(arm0_inst/arm\) is commanded 6 joints and measures 7"
+    with pytest.raises(NotReady, match=refusal):
         capture(cache, plan)
+    with pytest.raises(SampleGap, match=refusal):
+        sample(cache, schema, plan, NOW_NS, STALENESS_S)
 
 
 def test_unusable_depth_units_are_rejected_where_they_enter():
     """Every depth sample is scaled by its unit, so an unusable one would
     encode a whole dataset of meaningless metres."""
-    plan = make_plan(state=(joint_entry(),), rgbd=1)
+    plan = make_plan(rgbd=1)
     for unit in (0.0, -0.001, float("nan"), float("inf")):
         with pytest.raises(NotReady, match="depth_unit"):
             validate_depth_units(plan, [unit])
@@ -538,9 +625,9 @@ def test_unusable_depth_units_are_rejected_where_they_enter():
 def test_a_probe_before_creation_needs_no_depth_units():
     """A pre-creation liveness probe has no polled units; fabricating some
     would refuse the goal blaming a camera for a number it never sent."""
-    plan = make_plan(state=(joint_entry(),), rgbd=1)
+    plan = make_plan(rgbd=1)
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(2)
+    cache.limbs[ARM0].measured = joints(2)
     cache.rgbd_video = [rgb_frame()]
     cache.rgbd_depth = [rgb_frame()]
     assert capture(cache, plan, depth_units=None).depth_units == ()
@@ -548,9 +635,9 @@ def test_a_probe_before_creation_needs_no_depth_units():
 
 
 def test_schema_rejects_degenerate_camera_geometry():
-    plan = make_plan(state=(joint_entry(),), color=1)
+    plan = make_plan(color=1)
     cache = empty_cache(plan)
-    cache.links[ARM0] = joints(2)
+    cache.limbs[ARM0].measured = joints(2)
     cache.color = [CameraFrame(encoding="rgb8", width=0, height=0, data=b"", timestamp_ns=NOW_NS)]
     with pytest.raises(NotReady, match="0x0"):
         capture(cache, plan)

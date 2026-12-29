@@ -15,8 +15,8 @@ use peppylib::runtime::CancellationToken;
 pub struct Identity {
     /// The name this robot stands under everywhere: the copy the launch put
     /// it in, or its own instance id for a robot launched outside one. It is
-    /// the name the engine reads on every one of this robot's limb pairs,
-    /// which is how it tells one robot's limbs from another's.
+    /// the name the engine stands the robot under, which is how it tells one
+    /// robot's limbs from another's.
     pub robot: String,
     /// The model this robot is, as a simulation's catalogue names it and as
     /// the launcher wrote it.

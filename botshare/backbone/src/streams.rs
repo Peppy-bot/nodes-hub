@@ -1,14 +1,15 @@
 //! The streams the base receives: the wheels' measured angles on the `base`
-//! pair, with the instance that sent them, and the writer's velocity
-//! setpoints on `drive_link`, each with the turn it came in, handed to the
-//! control loop in arrival order. A measurement with a value that is not finite is dropped. A
-//! nonzero setpoint needs a current timestamp. The robot's tree places the
-//! setpoint at its timestamp, or at the latest time for an unstamped zero.
-//! The follower drops a setpoint when a value is not finite, the tree cannot
-//! place it, or its placed linear_velocity's z or angular_velocity's x or y lies
-//! farther than 1e-9 from 0. A setpoint's y reaches the limiter, whose range
-//! along y on a differential base is 0 alone. Each stream logs at most one
-//! dropped message per [`LOG_WINDOW`] ([`warn_dropped`]).
+//! link, and the writer's velocity setpoints on `drive_link`, each with the
+//! turn it came in, handed to the control loop in arrival order. A measurement
+//! that arrives while the base has no write access to the wheels, or with a
+//! value that is not finite, is dropped. A nonzero setpoint needs a
+//! current timestamp. The robot's tree places the setpoint at its timestamp, or
+//! at the latest time for an unstamped zero. The follower drops a setpoint when
+//! a value is not finite, the tree cannot place it, or its placed
+//! linear_velocity's z or angular_velocity's x or y lies farther than 1e-9 from
+//! 0. A setpoint's y reaches the limiter, whose range along y on a differential
+//! base is 0 alone. Each stream logs at most one dropped message per
+//! [`LOG_WINDOW`] ([`warn_dropped`]).
 
 use std::fmt::Display;
 use std::ops::ControlFlow;
@@ -22,23 +23,35 @@ use control_core::receiving::receive;
 use control_core::robot_tree::Placer;
 use control_core::throttle::{LOG_WINDOW, Throttle};
 use control_core::twist::PlanarTwist;
+use peppygen::consumed_topics::base::joint_states;
 use peppygen::consumed_topics::drive_link::drive_setpoints;
-use peppygen::paired_topics::base::joint_states;
-use peppygen::{NodeRunner, Turn};
+use peppygen::{NodeRunner, ProducerRef, Turn, write_access};
 use tokio::sync::mpsc;
 use tracing::{error, warn};
 
 use crate::clock;
-use crate::control::{Event, WheelState};
+use crate::control::{BASE_NAME, Event, WheelState};
 use crate::goal::velocity_off_the_floor;
 use crate::status::BaseStatus;
 
-/// Receive the wheels' measured angles until the node cancels.
+/// Receive the wheels' measured angles until the node cancels. The wheels report
+/// to every reader, so a measurement counts only while this base has the write
+/// access to them: wheels it cannot command are silent, and its goals fail. The
+/// listener takes the link before it subscribes, so the first measurement that
+/// reaches it finds the link.
 pub async fn run_wheel_listener(
     runner: Arc<NodeRunner>,
     clock: peppygen::clock::PeppyClock,
     events: mpsc::Sender<Event>,
 ) {
+    let wheels = write_access::base::bound_producer(&runner);
+    let link = match runner.endpoint_writer(BASE_NAME, wheels).await {
+        Ok(link) => link,
+        Err(e) => return error!("the write access to the wheels: {e}"),
+    };
+    if !link.wait_linked().await {
+        return;
+    }
     let mut subscription = match joint_states::subscribe(&runner).await {
         Ok(subscription) => subscription,
         Err(e) => return error!("wheel joint_states subscribe: {e}"),
@@ -48,7 +61,10 @@ pub async fn run_wheel_listener(
         "wheel joint_states",
         runner.cancellation_token().cancelled(),
         async move || subscription.next().await,
-        async move |(peer, message): (peppygen::PeerInfo, joint_states::Message)| {
+        async move |(_, message): (ProducerRef, joint_states::Message)| {
+            if link.linked_turn().is_none() {
+                return ControlFlow::Continue(());
+            }
             let finite = message.positions.iter().all(|angle| angle.is_finite());
             let Some(timestamp_ns) = clock::ns_from_wire(message.timestamp).filter(|_| finite)
             else {
@@ -69,7 +85,6 @@ pub async fn run_wheel_listener(
                 timestamp_ns,
                 received_ns,
                 steps_back,
-                follower: peer.producer.instance_id,
             };
             match events.send(Event::Wheels(state)).await {
                 Ok(()) => ControlFlow::Continue(()),

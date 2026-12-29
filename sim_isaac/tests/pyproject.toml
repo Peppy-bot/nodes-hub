@@ -9,7 +9,7 @@
 [project]
 name = "sim-isaac-tests"
 version = "0.1.0"
-description = "GPU-free tests for the sim_isaac node: its model entries, pair routing, robot stays, stage, visuals, startup, loop pacing, cameras, lidars and clock"
+description = "GPU-free tests for the sim_isaac node: its model entries, endpoint routing, robot stays, stage, visuals, startup, loop pacing, cameras, lidars and clock"
 # One minor, so every run resolves the same interpreter: the 3.12 that Isaac
 # Sim 6.2's python.sh runs.
 requires-python = ">=3.12,<3.13"
@@ -21,9 +21,10 @@ dependencies = [
     # Sim, which is free to move it, hence the floor here.
     "numpy>=1.26",
     "pyjson5==2.0.1",
-    # What the engine shares with every other one: the registry, the six
-    # slots, the model entries, the camera and lidar configurations and
-    # world, the one frame of a simulation.
+    # What the engine shares with every other one: the registry, the endpoints
+    # of the limbs, the base, the cameras and the lidars, the model entries,
+    # the setpoints it takes, the camera and lidar configurations and world,
+    # the one frame of a simulation.
     "sim_robot_core",
     # The geometry types of the contracts and the rotation arithmetic the
     # engine places poses with.
@@ -53,6 +54,6 @@ dev = [
 package = false
 
 [tool.uv.sources]
-control_core_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "control_core_py", rev = "65745c9932fecfe519aa8ac7795105fedc7b8466" }
-sim_robot_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "sim_robot_core", rev = "65745c9932fecfe519aa8ac7795105fedc7b8466" }
-robot_description_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "robot_description_py", rev = "65745c9932fecfe519aa8ac7795105fedc7b8466" }
+control_core_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "control_core_py", rev = "31ef9236c44bee6a5798081675280b82933489e2" }
+sim_robot_core = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "sim_robot_core", rev = "31ef9236c44bee6a5798081675280b82933489e2" }
+robot_description_py = { git = "https://github.com/Peppy-bot/public-peppy-libs", subdirectory = "robot_description_py", rev = "31ef9236c44bee6a5798081675280b82933489e2" }

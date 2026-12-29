@@ -1,53 +1,61 @@
 # lerobot_recorder
 
-Records a robot's pairing traffic plus any bound cameras into a
-[LeRobot v3](https://github.com/huggingface/lerobot) dataset. The node is a
-read-only observer: it attaches to each pairing's measured back-channel
-(`observation.state`, plus velocities/efforts where sensed) and to the same
-pairing's leader setpoint stream (LeRobot's `action` feature: commanded
-positions and gripper openings) without claiming either endpoint, samples
-every source onto a fixed fps grid, and writes episodes driven by the
-`record_episode` peppy action of the `episode_recording:v1` contract the node
-implements, beside its `finish_session` and `resume_session` services. The
-two "action"s are unrelated: LeRobot's is
-a per-frame dataset feature, peppy's is a goal/feedback/result RPC. A
-setpoint is a latest-wins command, so the action feature holds the last
-commanded value between messages rather than aging out the way state
-staleness does.
+Records the motions of a robot's limbs and the images of its cameras into a
+[LeRobot v3](https://github.com/huggingface/lerobot) dataset. The node links to
+the device that measures each limb, a driver or a simulation, over `joint_link`
+and `gripper_link`, and only reads it. On that one link it gets what the device
+measures (`observation.state`, plus velocities and efforts where sensed) and
+the setpoints of the writer that commands it (LeRobot's `action` feature:
+commanded positions and gripper openings). It takes no turn on the device, so
+it records with a controller or without one, and through a change of the
+controller. It samples every source onto a fixed fps grid, and writes episodes
+driven by the `record_episode` peppy action of the `episode_recording:v1`
+contract the node implements, beside its `finish_session` and `resume_session`
+services. The two "action"s are unrelated: LeRobot's is a per-frame dataset
+feature, peppy's is a goal/feedback/result RPC.
 
 ### What gets recorded
 
-Nothing here names a robot. The observer slots are `zero_or_more`, so a
-launcher binds as many `joint_link` and `gripper_link` pairings as its robot
-has and the node records exactly those: one arm or two, grippers or none.
+Nothing here fixes a robot. The slots `joints` and `grippers` are
+`zero_or_more`, so a launcher links as many limbs as its robot has and the node
+records exactly those: one arm or two, grippers or none. It refuses to start
+with no limb at all.
 
-A limb is one measured source paired with the commanded source bound at the
-same position in the matching slot, so the launcher's binding order is what
-says which leader drives which follower. Bind a slot's measured and commanded
-sides in the same order; a count that does not line up is refused at startup,
-because nothing here can guess which leader a follower was missing. Pairing
-the two sides by position (rather than by instance) is what lets one leader
-instance drive every limb, which is the shape the openarm backbone has.
+The launcher also names the limbs, in `joint_names` and `gripper_names`: name N
+is the name of link N of the slot. The recorder of a physical OpenArm has these
+links and arguments:
 
-A limb is named after the link of the pairing its command travels on, the
-backbone's end, and dimension names are that name plus a joint index
+```json5
+links: {
+  joints: ["left_arm_inst/arm", "right_arm_inst/arm"],
+  grippers: ["left_gripper_inst/gripper", "right_gripper_inst/gripper"],
+},
+arguments: {
+  joint_names: "left_arm right_arm",
+  gripper_names: "left_gripper right_gripper",
+},
+```
+
+The dataset dimensions take the name of their limb plus a joint index
 (`left_arm_j0`); a gripper's single dimension names the quantity its feature
-carries (`left_gripper_opening` in state, `left_gripper_effort` in efforts).
-What answers for a limb plays no part in its name: a physical OpenArm answers
-from a driver per limb and a simulated one from one simulation for all four,
-and both record the same columns. A source is identified by the pair it is
-observed on, the end it publishes from plus the far end when the launcher
-named the pair by it (`simulation_inst/arms->backbone_inst/left_arm`): one
-simulation answers for every arm it stands on its one `arms` slot, and the
-far end is what keeps its limbs in separate cache slots. Two limbs commanded
-on one link, or one source bound to two limbs, are refused at startup. Joint
-counts and which optional vectors (velocities, efforts) a source delivers are
-discovered from its first message.
-See `peppy.json5` for the parameter reference.
+carries (`left_gripper_opening` in state and action, `left_gripper_effort` in
+efforts). What answers for a limb plays no part in its name: a physical OpenArm
+answers from a driver per limb and a simulated one from one simulation for all
+four, and the dimensions of both have the same names in the same order. A name
+holds lowercase letters, digits and underscores, with at least one letter or
+digit, and belongs to one limb of the robot. The node refuses to start when a
+parameter holds another count of names than its slot has links, or a name that
+breaks these rules, and says what to write.
 
-Requires peppy v0.23.0 or newer: the observed membership is read from the
-boot config the daemon stamps at spawn, and an older daemon does not stamp
-it (startup refuses with an error naming the skew).
+At its start the node pins each name to the full address of its device: core
+node, instance and endpoint. Links that come or go later move no column, and
+the messages of a device that was linked after the start are not recorded (the
+log says so once). To record such a device, name it and start the node again.
+
+Joint counts and which optional vectors (velocities, efforts) a device delivers
+are discovered from its first message: a simulated arm that senses no efforts
+adds no effort dimension.
+See `peppy.json5` for the parameter reference.
 
 ### Sessions
 
@@ -80,25 +88,44 @@ Resume gets an error reply with `precondition_failed` until every live
 source is fresh, because the session's recorded features are checked
 against the live sources before anything is constructed; a session recorded
 with different cameras, rates, or joints gets the same error reply, with
-the difference named. Each session also records which source fed which
-dimension (`session.json`), and a launch that binds the same sources to
-different limbs gets that error reply too: features alone cannot catch that
-swap, since limbs keep the names of their command links either way. A name that
-names no session of this node, or a session with no saved episode, gets an
-error reply with `rejected`. After an error reply the open session stays as
-it was. After
-an unclean stop a session
-remains resumable, but episodes since its last chunk rotation may be
-unreadable (their parquet footer was never written).
+the difference named. Each session also records which device fed which limb
+(`limbs` in `session.json`), and a launch that gives the same names to other
+devices gets that error reply too: features alone cannot catch a swap of two
+arms, since the names and the shapes stay the same. A name that names no
+session of this node, or a session with no saved episode, gets an error reply
+with `rejected`. After an error reply the open session stays as it was. After
+an unclean stop a session remains resumable, but episodes since its last chunk
+rotation may be unreadable (their parquet footer was never written).
 
 ### The action feature
 
-The dataset's `action` feature holds the leader's commanded positions. A
-commanded link that has not produced yet falls back to the state link
-observing the same limb: before the first command, the recorded action is
-hold-in-place (the measured pose), so recording works from a cold start in
-Actions mode or with only one side driven. The moment a real setpoint
-arrives, the action follows it.
+The dataset's `action` feature holds the last command that each device took,
+because that is what the device follows. A gripper that is told to close around
+an object stays partly open and keeps its force: its state says partly open,
+and its action says closed. The last command stays the action while the
+controller is silent, after its turn on the device ends, while no controller is
+linked, and after another controller takes its turn, until that one sends its
+first command.
+
+Before the first command the action is the measured position. So the recorder
+needs no controller to start or to record.
+
+A driver that restarts, and a simulated robot that detaches, lose their last
+command, and no message says so. The recorder infers it from the measurements:
+when they stop for longer than `max_staleness_s`, or when the clock steps back,
+it forgets the commands from before that. The action is then the measured
+position until the next command. A command that the device took after it came
+back counts, even when it reaches the recorder before the first new
+measurement. The inference has two limits:
+
+- **A long network cut looks like a restart.** When the measurements of a
+  device do not reach the recorder for longer than `max_staleness_s`, the
+  recorder forgets the command, although the device may still follow it. The
+  recorded action is the measured position until the controller sends its next
+  command.
+- **A short absence is not noticed.** A device that restarts and measures again
+  within `max_staleness_s` has lost its command, and the recorder still holds
+  it as the action until the next one.
 
 ## Storage
 
@@ -186,7 +213,7 @@ convention (aws-cli, spark, smart_open).
 ## Episodes
 
 One `record_episode` goal is one episode, and the goal never completes. A
-goal is refused with `precondition_failed` until every observed source and
+goal is refused with `precondition_failed` until every linked limb and
 camera has produced a fresh sample (within `max_staleness_s`, and since a
 simulation's clock last stepped back), the disk floor holds
 (`min_remaining_disk_bytes`), and the dataset schema still matches the live

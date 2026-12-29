@@ -1,6 +1,5 @@
 // xr_commander serves the WebXR page with teleop_xr. One headset per stack:
-// the backbone of every robot it leads pairs into its arm and gripper slots,
-// and the base of every robot it drives is linked to it. Carries no
+// every robot it can drive links its arms, its grippers and its base to it. Carries no
 // kinematics: solving a pose into joints, and limiting how fast a base's
 // velocity changes, are the business of the robot's own nodes.
 {
@@ -10,8 +9,8 @@
     tag: "v1",
     description: [
       "A teleoperation leader driven from a WebXR headset, for any robot. It needs a headset whose browser reaches its HTTPS page; it opens no device on its host.",
-      "It streams a Cartesian setpoint per hand on pose_link and an opening per hand on gripper_link to the robot it drives, and the velocity of its thumbsticks on drive_link to that robot's base within the limits that the base's drive_states give and under the write access of that base, relays bound cameras into the headset as WebRTC tracks, and publishes where its page is: the page's URLs. The robot card on its page chooses the robot the hands drive, else the robot they drive while it stays paired, else the first robot paired. The deadman is the grip button, per hand for an arm and either grip for the base; released streams the measured pose, or zero velocity, for a quarter second, then nothing: the arm's follower holds, and the base comes to rest.",
-      "The headset holds the robot lease of the robot a person drives: a squeeze takes it, takes the write access of the base it drives, and stops the moves in flight on that robot. A squeeze that is refused the write access, since another node drives the base, moves no base and leaves a hand's drive as it is. The headset gives the write access back after the release burst of the base. It releases the lease after the release burst of the last hand or of the base, once the write access is back and no posture move of its own runs. It drives only the robots of the fleet listing.",
+      "It streams a Cartesian setpoint per hand on pose_link and an opening per hand on gripper_link to the robot it drives, and the velocity of its thumbsticks on drive_link to that robot's base within the limits that the base's drive_states give, each under the write access of the arm, the gripper or the base it drives, relays bound cameras into the headset as WebRTC tracks, and publishes where its page is: the page's URLs. The robot card on its page chooses the robot the hands drive, else the robot they drive while it stays linked, else the first robot linked. The deadman is the grip button, per hand for an arm and either grip for the base; released streams the measured pose, or zero velocity, for a quarter second, then nothing: the arm holds, and the base comes to rest.",
+      "The headset holds the robot lease of the robot a person drives: a squeeze takes it, takes the write access of what it drives, a hand's arm and its gripper together or the base, and stops the moves in flight on that robot. A hand then starts from the arm's measured pose, and streams nothing while it has no fresh one. A squeeze that is refused the write access, since another node drives the arm, the gripper or the base, gives back what it took and moves nothing, and leaves what the other hand and the base do as it is. The headset gives the write access back after the release burst of the hand or of the base. It releases the lease after the release burst of the last hand or of the base, once every write access is back and no posture move of its own runs. It drives only the robots of the fleet listing.",
     ],
     labels: [
       "teleop",
@@ -57,16 +56,15 @@
         // the base's drive_states give. The headset takes the write access of
         // a base for the time of the drive.
         { name: "drive_link", tag: "v1", link_id: "base", cardinality: "zero_or_more", write_access: "on_demand" },
-      ],
-      pairings: [
-        // One Cartesian command loop per operator hand. Every robot the
-        // launcher pairs in holds a pair here; the hand drives the pair of
-        // the chosen robot and is silent toward the others.
-        { name: "pose_link", tag: "v1", role: "leader", link_id: "left_arm", cardinality: "zero_or_more" },
-        { name: "pose_link", tag: "v1", role: "leader", link_id: "right_arm", cardinality: "zero_or_more" },
-        // The same hand's opening loop.
-        { name: "gripper_link", tag: "v1", role: "leader", link_id: "left_gripper", cardinality: "zero_or_more" },
-        { name: "gripper_link", tag: "v1", role: "leader", link_id: "right_gripper", cardinality: "zero_or_more" },
+        // One Cartesian command loop per operator hand. The launcher links
+        // the arm of every robot here; the hand drives the arm of the chosen
+        // robot, whose write access it holds for the time of the drive, and
+        // is silent toward the others.
+        { name: "pose_link", tag: "v1", link_id: "left_arm", cardinality: "zero_or_more", write_access: "on_demand" },
+        { name: "pose_link", tag: "v1", link_id: "right_arm", cardinality: "zero_or_more", write_access: "on_demand" },
+        // The same hand's opening loop, taken and given back with the arm.
+        { name: "gripper_link", tag: "v1", link_id: "left_gripper", cardinality: "zero_or_more", write_access: "on_demand" },
+        { name: "gripper_link", tag: "v1", link_id: "right_gripper", cardinality: "zero_or_more", write_access: "on_demand" },
       ],
       // The robot leases and the halt of the stack: the fleet listing and
       // its changes, and the lease of the robot a person drives.

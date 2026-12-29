@@ -1,6 +1,8 @@
-"""The lease follows the grip on the wire: the pose stream and the posture
-button against the generated mocks of the daemon target `fleet`, of the
-robot's `robot_stop` and of its postures, on an injected clock.
+"""The lease and the write access follow the grip on the wire: the streams of
+both hands and the posture button against the generated mocks of the daemon
+target `fleet`, of the robot's `robot_stop`, of its postures, and of its arms
+and grippers, whose write access the mocks give to one writer at a time as
+their daemon does, on an injected clock.
 
 Each test follows a fixed order of events: the clock moves only once every
 loop of the test waits on it, so one tick is one step of each loop, and an
@@ -13,9 +15,11 @@ being the new pose proves that nothing went out before it.
 
 import asyncio
 import contextlib
+from functools import partial
 from itertools import groupby
 
 import peppygen.clock
+import peppylib
 import pytest
 from control_core_py.robot_leases import ChangeKind, LeaseEventKind
 from control_core_py_testing.clock import ManualClock
@@ -24,10 +28,15 @@ from peppygen.consumed_actions.fleet import changes, lease
 from peppygen.consumed_actions.postures import move_to_home
 from peppygen.consumed_services.fleet import check_move
 from peppygen.consumed_services.robot_stop import stop
-from peppygen.paired_topics.right_arm import pose_setpoints as right_arm_pose_setpoints
-from peppygen.paired_topics.right_gripper import (
+from peppygen.emitted_topics.left_arm import pose_setpoints as left_arm_setpoints
+from peppygen.emitted_topics.left_gripper import (
+    gripper_setpoints as left_gripper_setpoints,
+)
+from peppygen.emitted_topics.right_arm import pose_setpoints as right_arm_setpoints
+from peppygen.emitted_topics.right_gripper import (
     gripper_setpoints as right_gripper_setpoints,
 )
+from peppylib import WriteAccess
 
 from tests.helpers import (
     CALL_S,
@@ -38,6 +47,7 @@ from tests.helpers import (
     HALTER,
     HELD_TICKS,
     HOME_REACHED,
+    OTHER_DRIVER,
     OTHER_FRAME,
     POSE,
     REPORTED_AT_S,
@@ -54,6 +64,7 @@ from tests.helpers import (
     daemon_answers_check_move,
     daemon_answers_release,
     daemon_answers_take,
+    driven_by_other,
     driver_on_the_wire,
     eventually,
     fleet_feedback,
@@ -61,28 +72,54 @@ from tests.helpers import (
     listed,
     pose_at,
     posture_done,
+    received,
     reported,
     robots_of,
     running,
     settle,
     wire_stops,
 )
-from xr_commander import fleet, postures, publish
+from xr_commander import fleet, panel, postures, publish
+from xr_commander.alerts import ActiveAlerts
 from xr_commander.clutch import HandClutch
-from xr_commander.devices import Hand, primary_pressed
-from xr_commander.fleet import LEASE_NAME, Timing
-from xr_commander.grip_world import ROBOT_NOTE, Engaged, Idle, Requesting
+from xr_commander.devices import Hand, HandSample, primary_pressed
+from xr_commander.fleet import LEASE_NAME, Lease, Timing
+from xr_commander.grip_world import (
+    ROBOT_NOTE,
+    Engaged,
+    Idle,
+    Requesting,
+    Slot,
+    must_release,
+    write_ended,
+)
+from xr_commander.motor_health import MotorHealthReports
 
 # Where the hand drives the arm in the halt test: neither the arm's pose nor
 # the pose it moves to later.
 HAND_AWAY = pose_at((0.1, 0.0, 0.0))
+# How far a driving hand moves along x at each tick (m).
+STEP_M = 0.01
+
+SETPOINTS = {
+    (Hand.LEFT, Slot.ARM): left_arm_setpoints,
+    (Hand.LEFT, Slot.GRIPPER): left_gripper_setpoints,
+    (Hand.RIGHT, Slot.ARM): right_arm_setpoints,
+    (Hand.RIGHT, Slot.GRIPPER): right_gripper_setpoints,
+}
+HAND_SLOTS = (Slot.ARM, Slot.GRIPPER)
+# The slot of the headset for each arm and gripper of the robot, each a slot
+# of its own on the robot's one backbone.
+ROBOT_TARGETS = {
+    f"{hand}_{slot}_targets": [f"{ROBOT}/{hand}_{slot}"] for hand, slot in SETPOINTS
+}
 
 
 class Rig(TickedRig):
-    """The headset's right hand on one robot of the fleet listing, with the
-    daemon, the robot's robot_stop and its postures played by the mocks.
-    The driver is listed with the robot unless the rig `follows_fleet`: the
-    goals of the fleet then give it its listing."""
+    """The headset's hands on one robot of the fleet listing, with the
+    daemon, the robot's robot_stop, its postures, its arms and its grippers
+    played by the mocks. The driver is listed with the robot unless the rig
+    `follows_fleet`: the goals of the fleet then give it its listing."""
 
     def __init__(self, h, clock: ManualClock, *, follows_fleet: bool = False) -> None:
         super().__init__(clock)
@@ -99,26 +136,88 @@ class Rig(TickedRig):
             listed(self.driver, ROBOT)
         self.robots = robots
         self.session = ScriptedHeadset(clock)
-        self.measured = publish.MeasuredPoses(clock)
-        self.peer = robots.peer_of(right_arm_pose_setpoints, robots.chosen())
-        # Where the follower measures the arm, and the frame it reports it
-        # in; it reports at every tick.
+        self.hands = {
+            hand: panel.HandSource(
+                handedness=hand,
+                clutch=HandClutch(1.0),
+                grip=partial(self.driver.grip_status, hand),
+                measured=publish.MeasuredPoses(clock),
+                arm_device=lambda arms=robots.arms(hand): arms.of(ROBOT),
+                gripper_device=lambda grippers=robots.grippers(hand): grippers.of(
+                    ROBOT
+                ),
+            )
+            for hand in Hand
+        }
+        # Where the followers measure both arms, and the frame they report
+        # them in; they report at every tick while they are `reporting`.
         self.arm_at = POSE
         self.arm_frame = ROBOT_FRAME
+        self.reporting = True
+        # How many ticks `drive_left` ran.
+        self.left_ticks = 0
         self.daemon = h.mocks.deps.fleet
         self.stops = h.mocks.deps.robot_stop[0].robot_stop_stop
         self.postures = h.mocks.deps.postures[0].move_to_home
-        self.wire = h.mocks.pairings.right_arm[0].pose_setpoints
+        self.wire = self.commands(Hand.RIGHT, Slot.ARM)
 
-    def phase(self):
-        """The right hand's grip phase."""
-        return self.driver.world.grips.right.phase
+    def linked(self, hand: Hand, slot: Slot):
+        """The mock of the arm or the gripper that `hand` drives."""
+        (mock,) = getattr(self.h.mocks.deps, f"{hand}_{slot}")
+        return mock
 
-    def engaged(self) -> bool:
-        return isinstance(self.phase(), Engaged)
+    def commands(self, hand: Hand, slot: Slot):
+        """What the arm or the gripper that `hand` drives receives."""
+        mock = self.linked(hand, slot)
+        return mock.pose_setpoints if slot is Slot.ARM else mock.gripper_setpoints
+
+    def writer_of(self, hand: Hand, slot: Slot) -> str | None:
+        """The instance that has the write access of the arm or the gripper
+        that `hand` drives, by the daemon of the robot."""
+        writer = self.linked(hand, slot).device.writer()
+        return writer.instance.instance_id if writer is not None else None
+
+    def driven(self, hand: Hand) -> list[Slot]:
+        """The slots of `hand` whose write access the headset has."""
+        me = self.h.instance_id
+        return [slot for slot in HAND_SLOTS if self.writer_of(hand, slot) == me]
+
+    async def other_on(self, hand: Hand, slot: Slot, name=OTHER_DRIVER):
+        """Another on-demand writer of the arm or the gripper that `hand`
+        drives."""
+        device = self.linked(hand, slot).device
+        return await device.writer_as(name, WriteAccess.OnDemand)
+
+    def row(self, hand: Hand) -> str:
+        """What the panel says of `hand` now."""
+        state = panel.snapshot(
+            self.session,
+            [self.hands[hand]],
+            SETTINGS.stale_timeout_s,
+            ActiveAlerts(bound_now=lambda: []),
+            MotorHealthReports(),
+            clock=self.clock,
+        )
+        (line,) = state.hands
+        return line.state
+
+    async def refused(self, why: str, hand=Hand.RIGHT) -> None:
+        """Wait until the panel says that the squeeze of `hand` is refused
+        for `why`."""
+        await eventually(
+            lambda: self.row(hand) == f"squeeze refused: {why}", message=why
+        )
+
+    def phase(self, hand=Hand.RIGHT):
+        """The grip phase of `hand`."""
+        return self.driver.world.grips.of(hand).phase
+
+    def engaged(self, hand=Hand.RIGHT) -> bool:
+        return isinstance(self.phase(hand), Engaged)
 
     def must_release(self) -> bool:
-        return self.driver.world.hands.right.must_release
+        """Whether the right hand must let go before a squeeze counts."""
+        return bool(must_release(self.driver.world, Hand.RIGHT))
 
     def holds(self) -> bool:
         """Whether the headset holds the robot."""
@@ -129,21 +228,40 @@ class Rig(TickedRig):
         hold = self.driver.world.robot(ROBOT).hold
         return hold is not None and hold.has(Hand.RIGHT)
 
-    def pose_stream(self, token):
+    def pose_stream(self, token, hand=Hand.RIGHT):
         return publish.stream_pose(
             self.h.node_runner,
-            topic_module=right_arm_pose_setpoints,
-            gripper_module=right_gripper_setpoints,
-            handedness="right",
+            topic_module=SETPOINTS[hand, Slot.ARM],
+            handedness=hand,
             driver=self.driver,
-            clutch=HandClutch(1.0),
+            clutch=self.hands[hand].clutch,
             session=self.session,
-            measured=self.measured,
+            measured=self.hands[hand].measured,
             robots=self.robots,
             settings=SETTINGS,
             token=token,
             clock=self.clock,
         )
+
+    def gripper_stream(self, token, hand=Hand.RIGHT):
+        return publish.stream_gripper(
+            self.h.node_runner,
+            topic_module=SETPOINTS[hand, Slot.GRIPPER],
+            handedness=hand,
+            driver=self.driver,
+            clutch=self.hands[hand].clutch,
+            session=self.session,
+            robots=self.robots,
+            settings=SETTINGS,
+            token=token,
+            clock=self.clock,
+        )
+
+    def left_pose_stream(self, token):
+        return self.pose_stream(token, Hand.LEFT)
+
+    def left_gripper_stream(self, token):
+        return self.gripper_stream(token, Hand.LEFT)
 
     def follow(self, token):
         """The two long goals of the fleet, with the driver as their
@@ -170,24 +288,79 @@ class Rig(TickedRig):
             clock=self.clock,
         )
 
-    def hold(self, *, squeeze=False, a=False, hand=POSE):
-        """The right hand at `hand`, its grip and its A button."""
-        self.session.press(pose=hand, right=(a, False, squeeze))
+    def hold(self, *, squeeze=False, a=False, hand=POSE, trigger=0.0, side=Hand.RIGHT):
+        """The hand `side` at `hand`, its grip, its lower button and its
+        trigger. The other hand stays as it is."""
+        sample = HandSample(
+            pose=hand, squeezing=squeeze, trigger=trigger, primary_button=a
+        )
+        self.session.hands = {**self.session.hands, side: sample}
 
     async def tick(self, count=1):
-        """The follower reports the arm's pose at every tick."""
+        """The followers report the arms' pose at every tick."""
         for _ in range(count):
-            self.measured.set(self.peer, reported(self.arm_at, self.arm_frame))
+            if self.reporting:
+                for hand in self.hands.values():
+                    pose = reported(self.arm_at, self.arm_frame)
+                    hand.measured.set(hand.arm_device(), pose)
             await super().tick()
+
+    async def drive_left(self, count: int) -> None:
+        """`count` ticks of the left hand, which moves by `STEP_M` and turns
+        its trigger at each: its arm and its gripper receive one setpoint per
+        tick, each at the hand of that tick."""
+        for _ in range(count):
+            self.left_ticks += 1
+            away_m = self.left_ticks * STEP_M
+            trigger = 0.25 if self.left_ticks % 2 else 0.75
+            self.hold(
+                side=Hand.LEFT,
+                squeeze=True,
+                hand=pose_at((away_m, 0.0, 0.0)),
+                trigger=trigger,
+            )
+            await self.tick()
+            pose = await received(self.commands(Hand.LEFT, Slot.ARM))
+            assert position_of(pose) == pytest.approx(away_m)
+            opening = await received(self.commands(Hand.LEFT, Slot.GRIPPER))
+            assert opening.opening == pytest.approx(1.0 - trigger)
+
+    async def left_drives(self) -> None:
+        """The left hand takes the robot and drives its arm and its gripper,
+        whose setpoints are read up to this tick's."""
+        await self.squeeze_and_take(Hand.LEFT)
+        await received(self.commands(Hand.LEFT, Slot.ARM))
+        self.hold(side=Hand.LEFT, squeeze=True, trigger=1.0)
+        await self.tick()
+        await received(self.commands(Hand.LEFT, Slot.ARM))
+        # The gripper opens from the tick on that reads that the arm follows,
+        # which is the first or the second one.
+        while (await received(self.commands(Hand.LEFT, Slot.GRIPPER))).opening > 0.0:
+            pass
 
     async def answer_take(self, refusal=None):
         await daemon_answers_take(self.daemon, ROBOT, refusal)
+
+    async def answer_lease(self):
+        """The daemon's yes to the lease of the robot, or to its move while
+        another client has it open."""
+        if self.driver.world.fleet.view.leases:
+            request, responder = await self.daemon.check_move.next_request(CALL_S)
+            assert (request.instance, request.robot) == (None, ROBOT)
+            await responder.respond(check_move.ResponseData(refusal=None, revision=1))
+        else:
+            await self.answer_take()
 
     async def answer_stop(self):
         await backbone_answers_stop(self.stops, ["right_arm"])
 
     async def answer_release(self):
-        await daemon_answers_release(self.daemon, ROBOT)
+        """The daemon's yes to the release of the lease, which comes once
+        every write access went back."""
+        request, responder = await self.daemon.release.next_request(CALL_S)
+        assert request.robot == ROBOT
+        assert self.driven(Hand.LEFT) == self.driven(Hand.RIGHT) == []
+        await responder.respond()
 
     async def answer_check_move(self, refusal=None):
         await daemon_answers_check_move(self.daemon, ROBOT, refusal)
@@ -208,21 +381,22 @@ class Rig(TickedRig):
             lambda: not self.must_release() and isinstance(self.phase(), Idle)
         )
 
-    async def squeeze_and_take(self):
-        """A squeeze that takes the robot: the take, then the stop, then the
-        grip engages, and its next tick streams from the measured pose."""
-        self.hold(squeeze=True)
+    async def squeeze_and_take(self, side=Hand.RIGHT, hand=POSE):
+        """A squeeze of `side` at `hand` that takes the robot: the lease,
+        then the write access, then the stop, then the grip engages, and its
+        next tick streams from the measured pose."""
+        self.hold(side=side, squeeze=True, hand=hand)
         await self.tick()
-        await self.answer_take()
+        await self.answer_lease()
         await self.answer_stop()
-        await eventually(self.engaged)
+        await eventually(partial(self.engaged, side))
         await self.tick()
 
     async def next_streamed(self):
         """One tick, then the next pose on the wire: for a hand that streams
         at every tick."""
         await self.tick()
-        return await asyncio.wait_for(self.wire.next(), CALL_S)
+        return await received(self.wire)
 
     async def streamed_until(self, position: float) -> list[float]:
         """The positions on the wire before the first at `position`."""
@@ -241,8 +415,7 @@ async def rig(*loops: str, follows_fleet: bool = False):
     async with boot_clocked(
         robot_stop_targets=[ROBOT],
         postures_targets=[ROBOT],
-        right_arm_members={ROBOT: None},
-        right_gripper_members={ROBOT: None},
+        **ROBOT_TARGETS,
     ) as h:
         the_rig = Rig(h, ManualClock(), follows_fleet=follows_fleet)
         async with running(*(getattr(the_rig, loop) for loop in loops)) as tasks:
@@ -285,15 +458,20 @@ async def start_home(r: "Rig"):
     return await (await r.postures.next_goal(CALL_S)).accept()
 
 
-async def test_a_squeeze_takes_the_lease_then_stops_the_moves_then_streams():
+async def test_a_squeeze_takes_the_lease_then_the_arm_and_its_gripper_then_stops_then_streams():
     async with rig("pose_stream") as r:
         r.hold(squeeze=True)
         await r.tick()
-        await r.answer_take()
+        request, responder = await r.daemon.take.next_request(CALL_S)
+        assert (request.robot, request.name) == (ROBOT, LEASE_NAME)
+        await settle()
+        assert r.driven(Hand.RIGHT) == []
+        await responder.respond()
         # The stop is asked and not answered yet: the stream waits on it, so
         # the hand does not engage.
         request, responder = await r.stops.next_request(CALL_S)
         assert request.reason == LEASE_NAME
+        assert r.driven(Hand.RIGHT) == [Slot.ARM, Slot.GRIPPER]
         await settle()
         assert isinstance(r.phase(), Requesting)
         await responder.respond(stop.ResponseData(stopped=["right_arm"]))
@@ -647,3 +825,227 @@ async def test_a_lease_end_that_a_listing_settles_against_the_headset_lets_go():
         )
         await eventually(lambda: not r.holds())
         assert r.driver.note(ROBOT_NOTE) == f"let go of {ROBOT}: the stack was reset"
+
+
+# The write access of an arm and its gripper
+
+BOTH_HANDS = (
+    "pose_stream",
+    "gripper_stream",
+    "left_pose_stream",
+    "left_gripper_stream",
+)
+EACH_SLOT = pytest.mark.parametrize("slot", HAND_SLOTS)
+LEASES = pytest.mark.parametrize(
+    "lent", [False, True], ids=["its own lease", "an open lease"]
+)
+
+
+def lend(r: Rig) -> None:
+    """The director has the robot, with its lease open to every client."""
+    lease = Lease(DIRECTOR, DIRECTOR_LEASE, open=True)
+    r.driver.fleet_changed(fleet_view([ROBOT], leases={ROBOT: lease}))
+
+
+def assert_one_admission(r: Rig, lent: bool) -> None:
+    """The headset asked once for the robot, stopped its moves once, and
+    keeps it."""
+    asked = r.daemon.check_move if lent else r.daemon.take
+    assert len(asked.captured()) == 1
+    assert len(r.stops.captured()) == 1
+    assert r.daemon.release.captured() == []
+    assert r.holds()
+
+
+@EACH_SLOT
+async def test_what_another_node_drives_refuses_the_squeeze_by_its_name_and_frees_the_other(
+    slot,
+):
+    (other_slot,) = set(HAND_SLOTS) - {slot}
+    async with rig("pose_stream", "gripper_stream") as r:
+        other = await r.other_on(Hand.RIGHT, slot)
+        others_grant = await other.acquire()
+        r.hold(squeeze=True)
+        await r.tick()
+        await r.answer_take()
+        await r.refused(driven_by_other(slot))
+        await r.answer_release()
+        # The held grip asks nothing again until it is released.
+        await r.tick(HELD_TICKS)
+        assert len(r.daemon.take.captured()) == 1
+        assert r.stops.captured() == []
+        assert r.writer_of(Hand.RIGHT, slot) == OTHER_DRIVER
+        third = await r.other_on(Hand.RIGHT, other_slot, "third_inst")
+        async with await third.acquire():
+            assert r.writer_of(Hand.RIGHT, other_slot) == "third_inst"
+        # Once the other node lets go, a new squeeze drives both, from the
+        # arm's pose: nothing was streamed before.
+        await others_grant.release()
+        await r.release_grip()
+        r.arm_at = ELSEWHERE
+        await r.squeeze_and_take()
+        assert position_of(await received(r.wire)) == pytest.approx(0.4)
+
+
+async def test_the_headset_and_another_controller_drive_an_arm_and_its_gripper_in_turn():
+    async with rig("pose_stream", "gripper_stream") as r:
+        others = [await r.other_on(Hand.RIGHT, slot) for slot in HAND_SLOTS]
+        for _ in range(3):
+            await r.squeeze_and_take()
+            for other in others:
+                with pytest.raises(peppylib.WriteAccessHeld) as held:
+                    await other.acquire()
+                assert held.value.holder.instance.instance_id == r.h.instance_id
+            await r.release_grip()
+            await r.answer_release()
+            grants = [await other.acquire() for other in others]
+            r.hold(squeeze=True)
+            await r.tick()
+            await r.answer_take()
+            # The first of the two refusals to come is the one shown.
+            refusals = {
+                f"squeeze refused: {driven_by_other(slot)}" for slot in HAND_SLOTS
+            }
+            await eventually(lambda: r.row(Hand.RIGHT) in refusals)
+            await r.answer_release()
+            for grant in grants:
+                await grant.release()
+            await r.release_grip()
+
+
+@LEASES
+async def test_a_refused_right_arm_leaves_the_left_hand_driving_with_no_gap(lent):
+    async with rig(*BOTH_HANDS) as r:
+        if lent:
+            lend(r)
+        others_grant = await (await r.other_on(Hand.RIGHT, Slot.ARM)).acquire()
+        await r.left_drives()
+        await r.drive_left(HELD_TICKS)
+        r.hold(squeeze=True)
+        # The left hand drives while the right one asks, at its refusal and
+        # after it.
+        await r.drive_left(HELD_TICKS)
+        await r.refused(driven_by_other(Slot.ARM))
+        await r.drive_left(HELD_TICKS)
+        await eventually(lambda: r.writer_of(Hand.RIGHT, Slot.GRIPPER) is None)
+        await r.drive_left(HELD_TICKS)
+        assert r.driven(Hand.LEFT) == [Slot.ARM, Slot.GRIPPER]
+        assert r.driver.note(Hand.LEFT) == ""
+        assert others_grant.is_active()
+        assert_one_admission(r, lent)
+
+
+async def join_right(r: Rig) -> None:
+    """The right hand joins the robot that the left one drives."""
+    r.hold(squeeze=True)
+    await r.drive_left(1)
+    await eventually(r.engaged)
+    await r.drive_left(HELD_TICKS)
+
+
+@LEASES
+@EACH_SLOT
+async def test_an_operator_who_frees_an_arm_or_a_gripper_ends_the_drive_of_its_hand_alone(
+    slot, lent
+):
+    async with rig(*BOTH_HANDS) as r:
+        if lent:
+            lend(r)
+        await r.left_drives()
+        await join_right(r)
+        await r.linked(Hand.RIGHT, slot).device.free()
+        await r.drive_left(HELD_TICKS)
+        why = f"let go: {write_ended(slot)}"
+        await eventually(lambda: r.row(Hand.RIGHT) == why, message=why)
+        assert not r.engaged()
+        # The right hand drives neither of its two until a new squeeze, once
+        # its release burst ended.
+        await r.drive_left(int(publish.RELEASE_HOLD_S / TICK_S) + HELD_TICKS)
+        assert isinstance(r.phase(), Idle)
+        await eventually(lambda: r.driven(Hand.RIGHT) == [])
+        assert r.driven(Hand.LEFT) == [Slot.ARM, Slot.GRIPPER]
+        assert_one_admission(r, lent)
+        r.hold()
+        await r.drive_left(1)
+        await join_right(r)
+        assert r.driven(Hand.RIGHT) == [Slot.ARM, Slot.GRIPPER]
+
+
+async def test_a_robot_whose_backbone_stops_ends_the_drive():
+    async with rig("pose_stream", "gripper_stream") as r:
+        await r.squeeze_and_take()
+        r.linked(Hand.RIGHT, Slot.ARM).device.stop()
+        await eventually(lambda: r.row(Hand.RIGHT).startswith("let go: "))
+        await r.ticks_until(lambda: isinstance(r.phase(), Idle))
+        await daemon_answers_release(r.daemon, ROBOT)
+        assert not r.holds()
+
+
+async def test_an_arm_that_another_client_moved_stays_there_at_the_next_squeeze():
+    """The hand stays where it let go, away from where it began."""
+    async with rig("pose_stream") as r:
+        await r.squeeze_and_take()
+        r.hold(squeeze=True, hand=HAND_AWAY)
+        await r.streamed_until(0.1)
+        r.hold(hand=HAND_AWAY)
+        await r.ticks_until(lambda: isinstance(r.phase(), Idle))
+        await r.answer_release()
+        # Another client moves the arm.
+        async with await (await r.other_on(Hand.RIGHT, Slot.ARM)).acquire():
+            r.arm_at = ELSEWHERE
+            await r.tick(HELD_TICKS)
+        await r.squeeze_and_take(hand=HAND_AWAY)
+        (target, _), (burst, _), (stays, _) = runs(
+            [*await r.streamed_until(0.4), 0.4]
+            + [position_of(await r.next_streamed()) for _ in range(HELD_TICKS)]
+        )
+        assert (target, burst, stays) == (0.1, 0.0, 0.4)
+
+
+async def test_the_hand_starts_from_the_pose_measured_after_the_stop():
+    """The arm moves on until the stop: the hand starts where it came to
+    rest, and not where it was at the squeeze."""
+    async with rig("pose_stream") as r:
+        r.hold(squeeze=True)
+        await r.tick()
+        await r.answer_take()
+        r.arm_at = ELSEWHERE
+        await r.answer_stop()
+        await eventually(r.engaged)
+        assert position_of(await r.next_streamed()) == pytest.approx(0.4)
+
+
+async def test_a_hand_with_no_fresh_pose_after_the_stop_sends_nothing_until_one_comes():
+    async with rig("pose_stream", "gripper_stream") as r:
+        r.hold(squeeze=True)
+        await r.tick()
+        # The arm goes silent while the headset takes the robot.
+        r.reporting = False
+        past_the_window = int(SETTINGS.stale_timeout_s / TICK_S) + 1
+        await r.tick(past_the_window)
+        await r.answer_take()
+        await r.answer_stop()
+        await eventually(r.engaged)
+        r.hold(squeeze=True, trigger=1.0)
+        await r.tick(HELD_TICKS)
+        # The arm reports again, elsewhere, and the trigger is let go: the
+        # first setpoints are of now.
+        r.reporting = True
+        r.arm_at = ELSEWHERE
+        r.hold(squeeze=True, trigger=0.0)
+        assert position_of(await r.next_streamed()) == pytest.approx(0.4)
+        await r.tick()
+        gripper = await received(r.commands(Hand.RIGHT, Slot.GRIPPER))
+        assert gripper.opening == 1.0
+
+
+async def test_a_headset_that_disconnects_gives_back_everything_it_drove():
+    async with rig(*BOTH_HANDS) as r:
+        await r.left_drives()
+        await join_right(r)
+        r.session.age_s = SETTINGS.stale_timeout_s + 1.0
+        await r.ticks_until(
+            lambda: isinstance(r.phase(Hand.LEFT), Idle) and isinstance(r.phase(), Idle)
+        )
+        await r.answer_release()
+        assert not r.holds()

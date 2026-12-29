@@ -108,7 +108,7 @@ pub async fn forward_parsed<M>(
 }
 
 /// One slot of a per-arm observed feed: the name of the slot, for the log,
-/// and the arm whose follower it observes.
+/// and the arm it observes.
 #[derive(Clone, Copy)]
 pub struct ObservedSlot {
     pub name: &'static str,
@@ -127,12 +127,12 @@ impl fmt::Display for ObservedSlot {
 }
 
 /// One receive of a per-arm observed feed: a message with its slot, `None`
-/// once a slot's observation closes, or a receive error tagged with its slot.
+/// once a slot's subscription closes, or a receive error tagged with its slot.
 pub type ObservedReceive<M> =
     Result<Option<(ObservedSlot, M)>, Tagged<ObservedSlot, Box<peppygen::Error>>>;
 
 /// One receive on `slot`'s subscription of a per-arm observed feed, tagged
-/// with the slot through [`tagged`]. A closed observation is logged with
+/// with the slot through [`tagged`]. A closed subscription is logged with
 /// `closed`, the words that name what stops, and ends the feed.
 pub fn observed<M>(
     slot: ObservedSlot,
@@ -146,7 +146,7 @@ pub fn observed<M>(
 }
 
 /// Report a per-arm observed feed to the owner until `token` cancels,
-/// any slot's observation closes, or the owner is gone: `next_message`
+/// any slot's subscription closes, or the owner is gone: `next_message`
 /// selects over every slot's subscription through [`observed`], so whichever
 /// slot delivers next wins and the others stay queued in their own
 /// subscriptions, and `to_feedback` turns one slot's message into owner
@@ -195,23 +195,23 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_observation_ends_the_feed() {
+    fn a_closed_subscription_ends_the_feed() {
         assert!(matches!(
-            observed(LEFT, "observation closed", Ok::<Option<()>, _>(None)),
+            observed(LEFT, "subscription closed", Ok::<Option<()>, _>(None)),
             Ok(None)
         ));
     }
 
     #[test]
     fn a_message_and_an_error_carry_their_slot() {
-        let Ok(Some((slot, message))) = observed(LEFT, "observation closed", Ok(Some(7))) else {
+        let Ok(Some((slot, message))) = observed(LEFT, "subscription closed", Ok(Some(7))) else {
             panic!("the message comes through");
         };
         assert_eq!(
             (slot.name, slot.arm, message),
             ("observed_left_arm", test_support::LEFT, 7)
         );
-        let Err(error) = observed::<()>(LEFT, "observation closed", Err(receive_error())) else {
+        let Err(error) = observed::<()>(LEFT, "subscription closed", Err(receive_error())) else {
             panic!("the error comes through");
         };
         assert_eq!(error.tag.arm, test_support::LEFT);

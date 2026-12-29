@@ -544,7 +544,7 @@ mod tests {
     use crate::gripper_move::{EffortCap, GripperReply};
     use crate::robot::LIMBS;
     use crate::streams::LeaderActivity;
-    use crate::test_support::{LEFT, RIGHT, V2, postures};
+    use crate::test_support::{LEFT, RIGHT, V2, active_turn, postures};
     use peppygen::clock::PeppyClock;
 
     /// The limbs of one kind, each with no leader and a free move slot, and
@@ -690,7 +690,7 @@ mod tests {
         let arms = admitted_limbs();
         let grippers = admitted_limbs::<GripperGoal>();
         let now = Instant::now();
-        grippers.leaders.activity[RIGHT].note(now);
+        grippers.leaders.activity[RIGHT].note(now, active_turn());
         assert_eq!(
             admit_at(1.0, &arms, Some(&grippers), now).err(),
             refused(FailureKind::LeaderStreaming, GRIPPER_WORDS.leader_streaming)
@@ -776,8 +776,8 @@ mod tests {
         let arms = admitted_limbs();
         let grippers = admitted_limbs::<GripperGoal>();
         let now = Instant::now();
-        arms.leaders.activity[LEFT].note(now);
-        grippers.leaders.activity[LEFT].note(now);
+        arms.leaders.activity[LEFT].note(now, active_turn());
+        grippers.leaders.activity[LEFT].note(now, active_turn());
         assert_eq!(
             admit_at(1.0, &arms, Some(&grippers), now).err(),
             refused(FailureKind::LeaderStreaming, ARM_WORDS.leader_streaming)

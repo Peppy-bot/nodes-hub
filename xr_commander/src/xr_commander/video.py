@@ -1,8 +1,8 @@
 """Camera frames off the peppy bus and into the headset's WebRTC tracks.
 
 The headset shows the chosen robot's cameras, one panel per camera role, the
-id a camera's copy wrote for it (`wrist_left`, `chest`). A robot that pairs
-one arm shows its one `wrist` camera on the wrist panel of the hand driving
+id a camera's copy wrote for it (`wrist_left`, `chest`). A robot with one
+arm linked shows its one `wrist` camera on the wrist panel of the hand driving
 that arm. When the choice changes the panels change with it, on the pages in
 session too. Every shown panel is fed the chosen robot's newest frame at
 `TRACK_HZ`, steadily. Frames are handed to teleop_xr as BGR: its track
@@ -34,7 +34,7 @@ from xr_commander.bus import (
     subscribe_or_log,
 )
 from xr_commander.devices import Hand
-from xr_commander.robots import PairedRobots
+from xr_commander.robots import LinkedRobots
 
 
 class _Encoding(StrEnum):
@@ -143,9 +143,9 @@ def panel_of(
     source: CameraSource, arm_sides: Callable[[str], frozenset[Hand]]
 ) -> str | None:
     """The panel a camera fills: its role, or for the `wrist` camera of a
-    robot that pairs one arm, the wrist panel of the hand driving that arm.
-    None while the camera's robot pairs no arm with the headset: the headset
-    has nothing of it to show."""
+    robot with one arm linked, the wrist panel of the hand driving that arm.
+    None while no arm of the camera's robot is linked to the headset: the
+    headset has nothing of it to show."""
     if source.robot is None:
         return source.role
     sides = arm_sides(source.robot)
@@ -163,7 +163,7 @@ def shows_for(source: CameraSource, chosen_robot: str | None) -> bool:
     return source.robot is None or source.robot == chosen_robot
 
 
-def _panel_for(source: CameraSource, robots: PairedRobots) -> str | None:
+def _panel_for(source: CameraSource, robots: LinkedRobots) -> str | None:
     """The panel a camera fills now, None while it is not the chosen
     robot's."""
     if not shows_for(source, robots.chosen()):
@@ -268,7 +268,7 @@ async def feed_panels(
 
 
 def chosen_panels(
-    node_runner, slot_modules: Sequence[ModuleType], robots: PairedRobots
+    node_runner, slot_modules: Sequence[ModuleType], robots: LinkedRobots
 ) -> set[str]:
     """The panels the chosen robot's bound cameras fill."""
     sources = (
@@ -285,11 +285,11 @@ async def follow_camera_panels(
     node_runner,
     slot_modules: Sequence[ModuleType],
     panels: CameraPanels,
-    robots: PairedRobots,
+    robots: LinkedRobots,
     token: CancellationToken,
     period_s: float = _FOLLOW_PERIOD_S,
 ) -> None:
-    """Show the chosen robot's panels as its cameras and arms pair and as
+    """Show the chosen robot's panels as its cameras and arms are linked and as
     the choice changes, so a camera that joins late has a panel before its
     first frame, and a silent one reads NO SIGNAL."""
     async for _ in runtime.steps(MACHINE_CLOCK.steps(period_s), token):
@@ -321,7 +321,7 @@ async def drain_frames(
     node_runner,
     topic_module,
     panels: CameraPanels,
-    robots: PairedRobots,
+    robots: LinkedRobots,
     token: CancellationToken,
     label: str,
     view_max_width: int = 0,

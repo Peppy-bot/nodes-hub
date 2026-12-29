@@ -205,7 +205,7 @@ fn configure(model: &str, arm_id: u8) -> NodeResult<Config> {
 
 /// Readiness as the initializer sees it. A latched fault or a started
 /// shutdown revokes it: peppy keeps services reachable while the shutdown
-/// hooks run, so without the cancellation term a leader polling during a
+/// hooks run, so without the cancellation term an initializer polling during a
 /// bounce would be told a limb is ready while its motor is being disabled.
 fn reports_ready(brought_up: bool, hard_faulted: bool, shutting_down: bool) -> bool {
     brought_up && !hard_faulted && !shutting_down
@@ -224,7 +224,7 @@ pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Faul
 }
 
 async fn assemble(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> NodeResult {
-    // Pairing timestamps read this instance's bound clock, so state
+    // joint_states timestamps read this instance's bound clock, so state
     // consumers age samples on one timeline.
     peppygen::clock::init(&node_runner).await?;
 
@@ -528,9 +528,8 @@ async fn bring_up(
     });
     // Cancel the node the moment any stream task stops: a dead listener
     // or health publisher would otherwise hold the arm silently while is_ready
-    // stays true (same supervision as the sim followers). A stop before
-    // the token was cancelled is the fault, not a reaction to shutdown,
-    // so raise it and exit as failed.
+    // stays true. A stop before the token was cancelled is the fault, not a
+    // reaction to shutdown, so raise it and exit as failed.
     {
         let token = node_runner.cancellation_token().clone();
         let fault = fault.clone();

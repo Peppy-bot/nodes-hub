@@ -7,7 +7,7 @@ headset holds every sensor of the robot it drives, under the holder name
 It drives the chosen robot while a headset page is in session: the page
 sent an XR frame within `Timing.session_timeout_s`. A launcher deploys the
 headset beside a simulation whether or not someone wears it, and the
-chosen robot falls back to the first robot paired, so without a session
+chosen robot falls back to the first robot linked, so without a session
 the headset holds nothing and the robots' cameras stay idle. The headset
 renews the hold a third of the way through each hold length (`hold_ms`) the
 simulation answers with. When the robot it drives changes, or it drives none,

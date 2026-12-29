@@ -15,6 +15,7 @@ from conftest import (
     FIRST_REVISION,
     HALTED,
     HALTER,
+    LEADING,
     MAX_JOINT_ACCELERATION_RAD_S2,
     MEASURED,
     NO_LISTING,
@@ -866,7 +867,7 @@ async def test_an_arm_with_stale_state_after_the_close_fails_move_to_home():
 def test_move_to_home_is_refused_as_a_gripper_goal_is_and_claims_nothing():
     # A leader streams the gripper.
     coordinator, layer = home_layer()
-    coordinator.leader_gripper.set(0.5)
+    coordinator.leader_gripper.take(LEADING, 0.5)
     with pytest.raises(Refusal) as raised:
         admit_home(layer)
     assert refusal_of(raised) == (FailureKind.LEADER_STREAMING, GRIPPER_WORDS.leader_streaming)
@@ -1683,8 +1684,8 @@ async def test_a_goal_on_a_limb_a_leader_streams_is_refused_with_leader_streamin
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
     coordinator.measured_gripper.set(0.5)
-    coordinator.leader_joints.set((0.0,) * 5)
-    coordinator.leader_gripper.set(0.5)
+    coordinator.leader_joints.take(LEADING, (0.0,) * 5)
+    coordinator.leader_gripper.take(LEADING, 0.5)
     pose = SimpleNamespace(data=pose_goal_data([0.1, 0.0, 0.2], [0.0, 0.0, 0.0, 1.0]))
     gripper = SimpleNamespace(
         data=SimpleNamespace(
@@ -1725,8 +1726,8 @@ async def test_a_leader_of_the_run_before_refuses_no_goal_and_one_of_this_run_do
     coordinator, layer = make_layer(clock=clock)
 
     def leader_streams():
-        coordinator.leader_joints.set((0.0,) * 5)
-        coordinator.leader_gripper.set(0.5)
+        coordinator.leader_joints.take(LEADING, (0.0,) * 5)
+        coordinator.leader_gripper.take(LEADING, 0.5)
 
     leader_streams()
     clock.restart()
@@ -1750,7 +1751,7 @@ async def test_a_leader_of_the_run_before_refuses_no_goal_and_one_of_this_run_do
 async def test_a_joint_path_on_an_arm_a_leader_streams_is_refused_with_leader_streaming():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
-    coordinator.leader_joints.set((0.0,) * 5)
+    coordinator.leader_joints.take(LEADING, (0.0,) * 5)
     request = SimpleNamespace(data=joint_path_goal((0.1,) * 5))
     decision = await layer.decide_joint_path(PendingSlot())(request)
     assert decision.refusal == execute_joint_path.Failure(
@@ -2787,8 +2788,8 @@ async def test_a_streaming_leader_keeps_the_limbs_until_its_stream_stops():
     coordinator, layer = make_layer(clock=clock)
     coordinator.measured_joints.set((0.0,) * 5)
     coordinator.measured_gripper.set(0.5)
-    coordinator.leader_joints.set((0.0,) * 5)
-    coordinator.leader_gripper.set(0.5)
+    coordinator.leader_joints.take(LEADING, (0.0,) * 5)
+    coordinator.leader_gripper.take(LEADING, 0.5)
     pose = ((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0))
     with pytest.raises(Refusal) as raised:
         admit_joints(layer, (0.1,) * 5, 0.0)
@@ -2823,7 +2824,7 @@ async def test_the_move_check_refuses_in_the_goals_order():
     # No follower state and a streaming leader: the anchor is refused first,
     # by the check and by the goal alike.
     coordinator, layer = make_layer()
-    coordinator.leader_joints.set((0.0,) * 5)
+    coordinator.leader_joints.take(LEADING, (0.0,) * 5)
     pose = ((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0))
     with pytest.raises(Refusal) as raised:
         await layer.check_arm_move("arm", check_target(*pose), 0.0, None)
@@ -2836,7 +2837,7 @@ async def test_the_move_check_refuses_in_the_goals_order():
 async def test_the_move_check_gives_the_streaming_refusal_without_claiming():
     coordinator, layer = make_layer()
     coordinator.measured_joints.set((0.0,) * 5)
-    coordinator.leader_joints.set((0.0,) * 5)
+    coordinator.leader_joints.take(LEADING, (0.0,) * 5)
     with pytest.raises(Refusal) as raised:
         await layer.check_arm_move(
             "arm", check_target((0.1, 0.0, 0.2), (0.0, 0.0, 0.0, 1.0)), 0.0, None

@@ -6,14 +6,12 @@ the engine imports, once, ahead of the engine's own imports. Every suite that
 needs the runtime imports it, so they all meet the same modules whichever of
 them a session collects first.
 
-The pairing modules follow the node's three pairing slots (PAIRED_TOPICS). A
-slot's pairs are the slot's, so every topic module of a slot reads the same
-members, exactly as the generated `peers()` does. A setpoint module hands the
-engine the arrivals a test queued and then ends its subscription, saying so,
-and every publisher records the peer each payload was addressed to, so nothing
-here waits on a clock. The modules of the three slots of named endpoints
-(SENSOR_TOPICS) declare a publisher at an endpoint, and record the endpoint's
-name beside each payload.
+The topic modules follow the node's six slots of named endpoints: what the
+engine emits at each (EMITTED_TOPICS) and the commands it takes at the driven
+ones (COMMAND_TOPICS). A publisher records the name of its endpoint beside each
+payload, and a command subscription hands the engine what a test sent to the
+endpoint, each command with the turn of its writer, until the endpoint is
+withdrawn, so nothing here waits on a clock.
 """
 
 from __future__ import annotations
@@ -23,22 +21,23 @@ import enum
 import math
 import sys
 import types
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional
 
-PAIRED_TOPICS = {
-    "arms": ("joint_setpoints", "joint_states"),
-    "grippers": ("gripper_setpoints", "gripper_states"),
-    "bases": ("joint_setpoints", "joint_states"),
-}
-SENSOR_TOPICS = {
+EMITTED_TOPICS = {
+    "arms": ("joint_states",),
+    "grippers": ("gripper_states",),
+    "bases": ("joint_states",),
     "rgb_cameras": ("video_stream", "stream_info", "geometry"),
     "rgbd_cameras": ("video_stream", "depth_stream", "stream_info", "geometry"),
     "lidars": ("scan_stream",),
 }
-
-# The core node every fake instance runs on.
-CORE_NODE = "sim16"
+COMMAND_TOPICS = {
+    "arms": "joint_setpoints",
+    "grippers": "gripper_setpoints",
+    "bases": "joint_setpoints",
+}
 
 
 # peppylib's encoding of the timestamp of every message the engine builds.
@@ -63,46 +62,32 @@ def convert_time(timestamp: float) -> WireTime:
     return WireTime(sec, nsec)
 
 
-@dataclass(frozen=True)
-class Producer:
-    core_node: str
-    instance_id: str
+class Turn:
+    """One stay of the writer `writer` at an endpoint, as peppylib gives it
+    with each command, which `end` ends."""
 
+    def __init__(self, writer: str) -> None:
+        self.writer = writer
+        self._active = True
 
-@dataclass(frozen=True)
-class Peer:
-    """A peer as peppylib reports it: the instance at the other end of a pair,
-    and the link the pair comes from on its side."""
+    def end(self) -> None:
+        self._active = False
 
-    producer: Producer
-    peer_link_id: str
+    def is_active(self) -> bool:
+        return self._active
 
-
-@dataclass(frozen=True)
-class Member:
-    """One pair of a slot: the peer it reaches and the copy that peer runs
-    as."""
-
-    info: Peer
-    copy: Optional[str]
-
-
-def member(instance: str, link: str, copy: Optional[str], core_node: str = CORE_NODE) -> Member:
-    return Member(info=Peer(producer=Producer(core_node, instance), peer_link_id=link), copy=copy)
+    def try_apply(self):
+        return nullcontext() if self._active else None
 
 
 class Publisher:
-    """A publisher: records the peer each payload was addressed to, None for
-    a topic the node emits to whoever consumes it."""
+    """The publisher of a topic the node emits to whoever consumes it."""
 
     def __init__(self) -> None:
-        self.sent: list[tuple[Optional[Peer], object]] = []
-
-    async def publish_to(self, peer: Peer, payload) -> None:
-        self.sent.append((peer, payload))
+        self.sent: list = []
 
     async def publish(self, payload) -> None:
-        self.sent.append((None, payload))
+        self.sent.append(payload)
 
 
 class ServiceFailure(Exception):
@@ -113,22 +98,6 @@ class ServiceFailure(Exception):
         super().__init__(message)
         self.kind = kind
         self.message = message
-
-
-class Subscription:
-    """A slot's setpoint subscription: hands over what the test queued, in
-    order, then ends, setting `ended` once its consumer took every
-    arrival."""
-
-    def __init__(self, arrivals: list, ended: asyncio.Event) -> None:
-        self._arrivals = arrivals
-        self._ended = ended
-
-    async def next(self):
-        if self._arrivals:
-            return self._arrivals.pop(0)
-        self._ended.set()
-        return None
 
 
 class EndpointWithdrawn(Exception):
@@ -147,13 +116,16 @@ class EndpointName:
 
 
 class Endpoint:
-    """One named endpoint the engine opened, which a test links and
-    unlinks."""
+    """One named endpoint the engine opened, which a test links, unlinks and
+    sends commands to."""
 
     def __init__(self, name: EndpointName) -> None:
         self.name = name
         self.linked = False
         self.withdrawn = False
+        # What the command subscription of the endpoint receives: a command
+        # with its turn, and None once the endpoint is withdrawn.
+        self.commands: asyncio.Queue = asyncio.Queue()
 
     def is_linked(self) -> bool:
         return self.linked and not self.withdrawn
@@ -177,10 +149,11 @@ class EndpointGroup:
     async def withdraw(self) -> None:
         for endpoint in self._endpoints:
             endpoint.withdrawn = True
+            endpoint.commands.put_nowait(None)
         del self._runner.groups[self._copy]
 
 
-class SensorPublisher:
+class EndpointPublisher:
     """A publisher at one endpoint: records the endpoint's name beside each
     payload with the topic's publisher, and fails once it is withdrawn."""
 
@@ -222,11 +195,17 @@ class NodeRunner:
         self.groups[copy] = group
         return group
 
+    def _endpoint(self, name: EndpointName) -> Endpoint:
+        (endpoint,) = [one for one in self.groups[name.copy].endpoints() if one.name == name]
+        return endpoint
+
     def link(self, slot: str, copy: Optional[str], part: str, linked: bool = True) -> None:
         """Links a reader to an endpoint, or ends the link of its last one."""
-        name = EndpointName(slot, copy, part)
-        (endpoint,) = [one for one in self.groups[copy].endpoints() if one.name == name]
-        endpoint.linked = linked
+        self._endpoint(EndpointName(slot, copy, part)).linked = linked
+
+    def command(self, name: EndpointName, turn: Turn, message) -> None:
+        """Sends one command to the endpoint `name`, in `turn`."""
+        self._endpoint(name).commands.put_nowait((turn, message))
 
 
 class FailureKind(str, enum.Enum):
@@ -336,46 +315,36 @@ class _ClockPublisher:
         return None
 
 
-def _topic_module(slot_module: types.ModuleType, slot: str, topic: str) -> types.ModuleType:
-    module = types.ModuleType(f"peppygen.paired_topics.{slot}.{topic}")
-    module.LINK_ID = slot
-    module.arrivals = []
-    module.ended = asyncio.Event()
-    module.publisher = Publisher()
-    module.peers = lambda _runner: list(slot_module.members)
-    module.build_message = _payload
-    module.MessageHeader = lambda **fields: types.SimpleNamespace(**fields)
-
-    async def subscribe(_runner) -> Subscription:
-        return Subscription(module.arrivals, module.ended)
-
-    async def declare_publisher(_runner) -> Publisher:
-        return module.publisher
-
-    module.subscribe = subscribe
-    module.declare_publisher = declare_publisher
-    return module
-
-
-def _sensor_topic_module(slot: str, topic: str) -> types.ModuleType:
-    """The generated module of a topic of a slot that offers named
-    endpoints."""
+def _emitted_topic_module(slot: str, topic: str) -> types.ModuleType:
+    """The generated module of a topic the engine emits at the named endpoints
+    of a slot."""
     module = types.ModuleType(f"peppygen.emitted_topics.{slot}.{topic}")
     module.publisher = Publisher()
     module.build_message = _payload
     module.MessageHeader = lambda **fields: types.SimpleNamespace(**fields)
 
-    async def declare_publisher(_runner, endpoint: Endpoint) -> SensorPublisher:
-        return SensorPublisher(module, endpoint)
+    async def declare_publisher(_runner, endpoint: Endpoint) -> EndpointPublisher:
+        return EndpointPublisher(module, endpoint)
 
     module.declare_publisher = declare_publisher
+    return module
+
+
+def _command_topic_module(slot: str, topic: str) -> types.ModuleType:
+    """The generated module of the topic a driven slot takes its commands
+    on."""
+    module = types.ModuleType(f"peppygen.consumed_topics.{slot}.{topic}")
+
+    async def subscribe(_runner, endpoint: Endpoint) -> types.SimpleNamespace:
+        return types.SimpleNamespace(next=endpoint.commands.get)
+
+    module.subscribe = subscribe
     return module
 
 
 def _install() -> None:
     peppylib = types.ModuleType("peppylib")
     peppylib.NodeRunner = object
-    peppylib.PeerPublisher = object
     peppylib.TopicPublisher = object
     peppylib.EndpointWithdrawn = EndpointWithdrawn
     peppylib_clock = types.ModuleType("peppylib.clock")
@@ -432,7 +401,7 @@ def _install() -> None:
     services_objects = types.ModuleType("peppygen.exposed_services.objects")
     services_objects.get_object_states = get_object_states
 
-    paired = types.ModuleType("peppygen.paired_topics")
+    consumed = types.ModuleType("peppygen.consumed_topics")
     emitted = types.ModuleType("peppygen.emitted_topics")
     modules = {
         "peppylib": peppylib,
@@ -450,19 +419,17 @@ def _install() -> None:
         "peppygen.emitted_topics": emitted,
         "peppygen.emitted_topics.objects": emitted_objects,
         "peppygen.emitted_topics.objects.object_states": object_states,
-        "peppygen.paired_topics": paired,
+        "peppygen.consumed_topics": consumed,
     }
-    for slot, topics in PAIRED_TOPICS.items():
-        slot_module = types.ModuleType(f"peppygen.paired_topics.{slot}")
-        slot_module.members = []
-        for topic in topics:
-            setattr(slot_module, topic, _topic_module(slot_module, slot, topic))
-        setattr(paired, slot, slot_module)
-        modules[f"peppygen.paired_topics.{slot}"] = slot_module
-    for slot, topics in SENSOR_TOPICS.items():
+    for slot, name in COMMAND_TOPICS.items():
+        slot_module = types.ModuleType(f"peppygen.consumed_topics.{slot}")
+        setattr(slot_module, name, _command_topic_module(slot, name))
+        setattr(consumed, slot, slot_module)
+        modules[f"peppygen.consumed_topics.{slot}"] = slot_module
+    for slot, topics in EMITTED_TOPICS.items():
         slot_module = types.ModuleType(f"peppygen.emitted_topics.{slot}")
         for topic in topics:
-            setattr(slot_module, topic, _sensor_topic_module(slot, topic))
+            setattr(slot_module, topic, _emitted_topic_module(slot, topic))
         setattr(emitted, slot, slot_module)
         modules[f"peppygen.emitted_topics.{slot}"] = slot_module
     emitted.rgbd_cameras.geometry.MessageDepthToColor = MessageDepthToColor
@@ -472,37 +439,14 @@ def _install() -> None:
 _install()
 
 
-def _slot(slot: str) -> types.ModuleType:
-    topics = "paired_topics" if slot in PAIRED_TOPICS else "emitted_topics"
-    return sys.modules[f"peppygen.{topics}.{slot}"]
-
-
 def topic(slot: str, name: str) -> types.ModuleType:
-    """The generated module of one topic of a slot."""
-    return getattr(_slot(slot), name)
-
-
-def pair(slot: str, *members: Member) -> None:
-    """Gives one slot the pairs it holds."""
-    _slot(slot).members = list(members)
-
-
-def queue(slot: str, name: str, arrivals) -> asyncio.Event:
-    """Queues `arrivals` on the setpoint topic `name` of `slot`, and gives
-    the event its next subscription sets once it handed them all over."""
-    module = topic(slot, name)
-    module.arrivals = list(arrivals)
-    module.ended = asyncio.Event()
-    return module.ended
+    """The generated module of one topic the engine emits at a slot."""
+    return getattr(sys.modules[f"peppygen.emitted_topics.{slot}"], name)
 
 
 def reset() -> None:
-    """Empties every slot, its queued arrivals and what it published."""
-    for slot, topics in PAIRED_TOPICS.items():
-        pair(slot)
-        for name in topics:
-            topic(slot, name).arrivals = []
-    for slot, topics in (PAIRED_TOPICS | SENSOR_TOPICS).items():
+    """Forgets what every topic published."""
+    for slot, topics in EMITTED_TOPICS.items():
         for name in topics:
             topic(slot, name).publisher = Publisher()
     sys.modules["peppygen.emitted_topics.objects.object_states"].publisher = Publisher()

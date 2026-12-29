@@ -80,21 +80,18 @@ class Timing:
 
 
 async def _poll_depth_units(node_runner, plan: RecordingPlan) -> list[float]:
-    """Each bound rgbd camera's current depth unit, from the wire."""
+    """Each planned rgbd camera's current depth unit, from the wire."""
     from peppygen.consumed_services.rgbd_cameras import (
         depth_stream_info as rgbd_cameras_depth_stream_info,
-    )
-    from peppygen.consumed_topics.rgbd_cameras import (
-        video_stream as rgbd_cameras_video_stream,
     )
 
     units = [
         (
             await rgbd_cameras_depth_stream_info.poll(
-                node_runner, producer, _DEPTH_INFO_TIMEOUT_S
+                node_runner, entry.producer, _DEPTH_INFO_TIMEOUT_S
             )
         ).data.depth_unit
-        for producer in rgbd_cameras_video_stream.bound_producers(node_runner)
+        for entry in plan.rgbd_cameras
     ]
     recording.validate_depth_units(plan, units)
     return units

@@ -332,9 +332,10 @@ impl Launch {
 /// `fault`.
 pub async fn setup(params: Parameters, node_runner: Arc<NodeRunner>, fault: Fault) -> Result<()> {
     let launch = Launch::parse(&params)?;
-    // Pairing timestamps read this instance's bound clock, so setpoint
-    // consumers age samples on one timeline, and the node's behavior times
-    // itself on the same clock's monotonic reading.
+    launch.upstream_mode.admit_arm_writers(&node_runner)?;
+    // Every timestamp this node sends reads its instance's bound clock, so
+    // setpoint consumers age samples on one timeline, and the node's behavior
+    // times itself on the same clock's monotonic reading.
     let clock = peppygen::clock::init(&node_runner).await?;
     // The robot's tree, on the same clock, filled from the start, so a
     // command's placement finds every transform published since.
@@ -671,7 +672,6 @@ fn run(
                     cycle_period,
                     follower_window,
                     velocity_filter_cutoff_hz,
-                    upstream_mode,
                 },
                 clock.clone(),
                 token.clone(),
@@ -782,8 +782,8 @@ fn run(
             // slots, each on a task of its own. They run under the same
             // fatal-first-exit supervision as the rest of the backbone: a listener
             // that ends takes the node down, the coordinator with it.
-            // Exactly one upstream listener; the other slot kind is never
-            // subscribed.
+            // Exactly one upstream listener: the other slot kind takes no
+            // writer.
             match upstream_mode {
                 UpstreamMode::Joints => spawn_supervised(
                     &mut set,

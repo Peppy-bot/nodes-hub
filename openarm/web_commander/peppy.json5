@@ -7,7 +7,7 @@
     tag: "v1",
     description: [
       "The browser control panel of an OpenArm robot, either hardware generation. It opens no device: it needs only a browser that reaches its page.",
-      "The panel streams arm and gripper setpoints to openarm_backbone over the joint_link and gripper_link pairings (the backbone governs and streams them again), reads the live state by observing the downstream pairings of the backbone, jogs the arm in joint space, and sends move_arm_joints, move_arm and move_gripper goals through the limb_motion slot. It also controls the self-collision governor of the backbone at run time, and records episodes when a recorder is bound.",
+      "The panel is the writer of each arm and each gripper of openarm_backbone, over joint_link and gripper_link, for as long as it is linked (the backbone governs its setpoints and streams them again). It reads the live state from the arm and gripper nodes themselves, or from the endpoints of a simulation, so it shows the robot with a backbone or without one. It jogs the arm in joint space, and sends move_arm_joints, move_arm and move_gripper goals through the limb_motion slot. It also controls the self-collision governor of the backbone at run time, and records episodes when a recorder is bound.",
     ],
     implements: [
       // Runtime on/off for the backbone's self-collision governor, driven by the UI.
@@ -15,6 +15,24 @@
     ],
     depends_on: {
       contracts: [
+        // The command loop with the backbone, one slot per driven limb: this
+        // panel writes the operator's raw setpoints, and the backbone governs
+        // them before anything reaches a motor. Optional: a monitor-only
+        // deployment, where another node drives the backbone, boots with
+        // these unlinked and the panel is read-only.
+        { name: "joint_link", tag: "v1", link_id: "left_arm", cardinality: "zero_or_one" },
+        { name: "joint_link", tag: "v1", link_id: "right_arm", cardinality: "zero_or_one" },
+        { name: "gripper_link", tag: "v1", link_id: "left_gripper", cardinality: "zero_or_one" },
+        { name: "gripper_link", tag: "v1", link_id: "right_gripper", cardinality: "zero_or_one" },
+        // Live readouts: the measured state of each arm and each gripper, off
+        // the node that measures it, a driver or a simulation (positions for
+        // the sliders, gripper opening and effort ceiling for the aperture and
+        // effort controls). The panel only reads these links, whoever drives
+        // the limb.
+        { name: "joint_link", tag: "v1", link_id: "observed_left_arm" },
+        { name: "joint_link", tag: "v1", link_id: "observed_right_arm" },
+        { name: "gripper_link", tag: "v1", link_id: "observed_left_gripper" },
+        { name: "gripper_link", tag: "v1", link_id: "observed_right_gripper" },
         // The robot's model, whose description the panel's arm models, joint
         // ranges (the URDF's limits) and ready and home postures come from. The
         // panel asks for it once its setup has returned, until the robot's
@@ -34,34 +52,13 @@
         // the collision governor: one slot, bound by the launcher to the
         // backbone instance.
         { name: "collision_status", tag: "v1", link_id: "collision_status" },
-        // Per-motor health from every motor-bearing follower the launcher
+        // Per-motor health from every motor-bearing node the launcher
         // wires, demuxed by the report's source. Zero producers is legal: a
         // stack without health producers just renders n/a.
         { name: "motor_health", tag: "v1", link_id: "motor_health", cardinality: "zero_or_more" },
         // Operator alerts from any producer the launcher wires; the panel
         // renders them without knowing what any producer measures.
         { name: "alert", tag: "v1", link_id: "alerts", cardinality: "zero_or_more" }
-      ],
-      pairings: [
-        // The exclusive command loop with the backbone, one slot per driven
-        // limb: this panel plays the leader role and streams the operator's
-        // raw setpoints; the backbone governs them before anything reaches a
-        // follower. Optional: a monitor-only deployment (the leader owns the
-        // command loop) boots with these unbound and the panel is read-only.
-        { name: "joint_link", tag: "v1", role: "leader", link_id: "left_arm", cardinality: "zero_or_one" },
-        { name: "joint_link", tag: "v1", role: "leader", link_id: "right_arm", cardinality: "zero_or_one" },
-        { name: "gripper_link", tag: "v1", role: "leader", link_id: "left_gripper", cardinality: "zero_or_one" },
-        { name: "gripper_link", tag: "v1", role: "leader", link_id: "right_gripper", cardinality: "zero_or_one" },
-      ],
-      // Live readouts: observe each backbone<->follower pairing's state
-      // back-channel (positions for the sliders, gripper opening and effort
-      // ceiling for the aperture and effort controls). Observing works in
-      // every deployment, including ones where another node commands.
-      pairing_observers: [
-        { name: "joint_link", tag: "v1", role: "follower", link_id: "observed_left_arm" },
-        { name: "joint_link", tag: "v1", role: "follower", link_id: "observed_right_arm" },
-        { name: "gripper_link", tag: "v1", role: "follower", link_id: "observed_left_gripper" },
-        { name: "gripper_link", tag: "v1", role: "follower", link_id: "observed_right_gripper" },
       ],
       // The halt of the stack, which the status line shows: the fleet
       // listing and each change of it.
@@ -115,10 +112,10 @@
       ]
     },
     topics: {
-      // Streams operator setpoints to the backbone on the per-limb pairing
+      // Streams operator setpoints to the backbone on the per-limb
       // slots. Producing these is what lets the panel drive an enabled
       // arm/gripper continuously instead of one move at a time; the backbone
-      // governs each and re-streams the governed value, so a follower clamps
+      // governs each and re-streams the governed value, so a driver clamps
       // and rate-limits on its side. The governor control is a latched
       // setting: it goes out when the operator moves one, and the topic
       // retains the newest message for a backbone that starts later.
@@ -133,7 +130,7 @@
         { link_id: "collision_status", name: "collision_status" },
         { link_id: "motor_health", name: "motor_health" },
         { link_id: "alerts", name: "alerts" },
-        // The observed pairings' state back-channels.
+        // The measured state of each limb.
         { link_id: "observed_left_arm", name: "joint_states" },
         { link_id: "observed_right_arm", name: "joint_states" },
         { link_id: "observed_left_gripper", name: "gripper_states" },
@@ -163,7 +160,7 @@
       http_port: { $type: "u16", $default: 8765 },
       // Rate (Hz) on the instance's clock at which the jog and the gestures
       // step and enabled targets are re-published on the arm and gripper
-      // pairing slots, which the backbone consumes.
+      // slots, which the backbone consumes.
       command_rate_hz: "u32",
       // Operator's launch end-effector speed cap (m/s), streamed live to the backbone on
       // governor_control and retunable from the UI. Require > 0. The sim launchers

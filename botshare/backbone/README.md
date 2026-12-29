@@ -4,9 +4,10 @@ The robot's backbone of a differential mobile base alone: a base on two driven
 wheels, left and right. One node sits between whatever drives the base (its
 writer on drive_link, or a client of base_motion) and the wheels, and every
 velocity that reaches the wheels has passed through base_state's limiter at
-describe_base's limits. The node opens no device: its `base` link pairs with
-whatever follows joint_link for the wheels, the simulation's `bases` slot in
-simulation, and the launcher decides what pairs there.
+describe_base's limits. The node opens no device: it is the writer of its
+`base` link, whatever implements joint_link for the wheels, an endpoint of the
+simulation's `bases` slot in simulation, and the launcher decides what it links
+to there.
 
 The node asks the robot's initializer for the robot's model on
 robot_identity's `get_identity`, and for the digest of the description it
@@ -59,7 +60,7 @@ their own time, so a velocity in the robot frame stands in it at any time.
           +--------------------------------------------------------+
                  |                                        ^
                  v   joint_setpoints [left, right]        |   joint_states [left, right]
-   base (joint_link, leader): what follows joint_link for the wheels, the simulation's `bases` slot in simulation
+   base (joint_link, writer while linked): the wheels, an endpoint of the simulation's `bases` slot in simulation
 ```
 
 ## The step
@@ -78,7 +79,9 @@ that catches up several steps runs each at its own time. Each step, in order:
    one or when it is older than base_state's 0.5 s. A late measurement
    ages from capture. An early one ages from receipt (the first clock
    reading if the clock has yet to tick), unless the clock reaches its
-   stamp before another step runs. Then it ages from that stamp.
+   stamp before another step runs. Then it ages from that stamp. A
+   measurement counts only while the base has the write access of the wheels,
+   so wheels it cannot command are silent.
 2. **The setpoint**: while the wheels report, a goal in flight hands the
    limiter the velocity it wants this step, and a goal that has its ending
    hands it zero. While they are silent, a goal in flight fails at once with
@@ -243,14 +246,13 @@ replaces queued readings at or after its stamp. A reading more than 0.5 s
 beyond the earliest sample waiting for a tick leaves that sample in place.
 
 The odometry runs in epochs. The first measurement starts one, and so does a
-measurement of another wheel follower than the epoch's, one stamped before the
-epoch's last, or one with a wheel farther from its last angle than a wheel
-turns in the time between them at the fastest wheel rate the base's limits
-allow, with the anchor bound and one limiter step of travel of lag on top
-(`BaseConfig::wheel_reach_rad`): the odometry starts at the origin,
-`odometry_start_timestamp` takes the wall clock's time then, raised 1 ns past
-the last epoch's when the wall clock reads no later, so each epoch's value is
-new, and a goal in flight fails with `resource_unavailable`, its message `the
+measurement stamped before the epoch's last, or one with a wheel farther from
+its last angle than a wheel turns in the time between them at the fastest wheel
+rate the base's limits allow, with the anchor bound and one limiter step of
+travel of lag on top (`BaseConfig::wheel_reach_rad`): the odometry starts at the
+origin, `odometry_start_timestamp` takes the wall clock's time then, raised 1 ns
+past the last epoch's when the wall clock reads no later, so each epoch's value
+is new, and a goal in flight fails with `resource_unavailable`, its message `the
 base's odometry started over`. A measurement stamped less than a microsecond
 after the last one is dropped.
 
@@ -406,8 +408,8 @@ turn a goal that runs, or a drive that completed and still comes to rest,
 into a cancelled one, and leave a goal already cancelled as it was. The goal's move slot is freed before the outcome goes out, so a client
 that sends its next goal on the result is admitted.
 
-`describe_base` answers the base's name, `base`, the name of its wheels'
-pairing slot, its odometry source, `measured`, its linear_limits along x and
+`describe_base` answers the base's name, `base`, the name of the link to its
+wheels, its odometry source, `measured`, its linear_limits along x and
 y, y 0 to 0, and its angular_limits, each with its rest bound, the turn's
 derived from `linear_limits.rest_velocity` as above, and the four corners of
 its footprint, counterclockwise, in base_footprint at every time. Each
@@ -454,7 +456,8 @@ each above 0, the turn's overshoot bound at most 0.25 rad, Nav2's default
 goal yaw tolerance), how long a robot stop waits for the control loop, and
 how long a placement waits for the robot's tree.
 `cache_window_s` keeps tf2's 10 s by default. The `base` slot is required and
-names the wheels' follower. A controller of the base links its own `base` slot
+names the node of the wheels, which takes setpoints from this node alone for as
+long as the two are linked. A controller of the base links its own `base` slot
 to this node's drive_link; a launcher names nothing here for it.
 `robot_init`, `robot_identity` and `other_transforms` bind to the robot's
 initializer. `fleet` is the daemon's robot_leases target, whose `changes` and

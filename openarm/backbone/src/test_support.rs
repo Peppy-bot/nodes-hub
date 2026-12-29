@@ -1,5 +1,5 @@
-//! What the unit tests share: the arms by their places, the bundled
-//! descriptions, the arms and the postures built from them, the planner
+//! What the unit tests share: the turn of a leader, the arms by their places,
+//! the bundled descriptions, the arms and the postures built from them, the planner
 //! config and the planners of the tests, the poses the tests hold the arms
 //! at, an arm's joint state measured standing still at a time of its own,
 //! each arm measured where its planner holds it, how far a point
@@ -11,15 +11,19 @@
 //! the refusal of a contact gap, and the node's parameter set the integration
 //! tests boot the harness with.
 
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
 use control_core::halt::{FeedEvent, HaltGate, HaltReading};
 use control_core::move_slot::{MoveSlot, SlotRelease};
 use control_core::path_timing::RoundedPath;
+use peppygen::Turn;
 use peppygen::clock::PeppyClock;
 use peppylib::runtime::CancellationToken;
+use peppylib::testing::MockTurns;
 use robot_description::{ArmId, Driven, PerArm, RobotDescription};
 use srs_model::{ARM_DOF, Arm, JointVec, Limit};
 use tokio::sync::mpsc;
@@ -47,6 +51,16 @@ const A_MAX: JointVec = [5.0; ARM_DOF];
 
 /// The control period of the test planners.
 const TEST_PERIOD: Duration = Duration::from_millis(10);
+
+/// The turn of a leader, which goes on for as long as the test.
+pub(crate) fn active_turn() -> Turn {
+    let turns = MockTurns::default();
+    let starting = pin!(turns.start("leader"));
+    match starting.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(turn) => turn,
+        Poll::Pending => unreachable!("no permit of an earlier turn is open"),
+    }
+}
 
 /// The refusal of a goal whose `contact_gap_m` is `gap_m`, no positive finite
 /// number.

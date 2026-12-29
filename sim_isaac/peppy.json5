@@ -8,8 +8,8 @@
     tag: "v1",
     description: [
       "The Isaac Sim simulation: it stands any number of robots, of any model it has an entry for, on one stage, and streams its view over WebRTC. It needs an NVIDIA GPU with the proprietary driver on its machine.",
-      "A robot joins by attaching over the simulation_robot contract, naming the copy it runs as, the model it is and where it stands; the engine references that model's stage and drives it for as long as the robot stays. The engine plays the follower role of every one of the robot's limb pairings and of its base's: the robot's backbone or base node leads each pair and the simulation's measured state streams back on it. Whether a robot stands with a pair for every limb and the base of its model is its readiness, answered on the same contract.",
-      "It offers each camera and each lidar of each robot standing as a named endpoint, <robot>.<sensor>, which it renders or sweeps while something reads it.",
+      "A robot joins by attaching over the simulation_robot contract, naming the copy it runs as, the model it is and where it stands; the engine references that model's stage and drives it for as long as the robot stays.",
+      "It offers each arm, each gripper and the wheels of the base of each robot standing as a named endpoint, <robot>.<part>, on the slots arms, grippers and bases: the robot's backbone, or its base's node, is the writer of each, and the measured state streams with a writer or without one. A robot is ready as soon as it stands, before anything drives it. It offers each camera and each lidar the same way, <robot>.<sensor>, and renders or sweeps it while something reads it.",
       "The node also implements scene_manipulation, the runtime scene and object services and actions that tools such as scene_commander consume, and object_state, which reports what those tools spawned, streamed and on demand. These interfaces use stable asset_id and object_id identifiers rather than Isaac USD paths.",
     ],
 
@@ -24,9 +24,23 @@
       // How a robot joins this stage: it attaches with the copy it runs as,
       // its model and where it stands, and stays for as long as its goal
       // runs. Any number of robots stand at a time, each of its own model.
-      // Whether the asking instance's robot stands with every limb of its
-      // model paired is its readiness.
+      // Whether the asking instance's robot stands is its readiness.
       { name: "simulation_robot", tag: "v1", link_id: "robots" },
+      // The driven parts of each robot standing, one named endpoint per part:
+      // the robot's copy and the name the robot answers to for it
+      // (alpha.left_arm), or the name alone for a robot launched outside a
+      // copy. A robot's endpoints come and go with it. The setpoints of an
+      // endpoint's one writer stream in, and the part's measured state streams
+      // to every consumer, with a writer or without one. An arm follows its
+      // positions and a gripper its opening, and both hold their last setpoint
+      // when the writer's turn ends.
+      { name: "joint_link", tag: "v1", link_id: "arms", cardinality: "zero_or_more" },
+      { name: "gripper_link", tag: "v1", link_id: "grippers", cardinality: "zero_or_more" },
+      // A rolling robot's base, `base`: each wheel runs at the velocity its
+      // writer streams for it, as the base's driver runs it in profile
+      // velocity mode, and the measured wheel angles and rates stream back.
+      // The wheels hold at rate 0 when the writer's turn ends.
+      { name: "joint_link", tag: "v1", link_id: "bases", cardinality: "zero_or_more" },
       // The sensors of each robot standing, one named endpoint per sensor:
       // the robot's copy and the name its description gives the sensor
       // (alpha.wrist_left), or the name alone for a robot launched outside a
@@ -39,27 +53,6 @@
       { name: "sim_rgbd_camera_link", tag: "v1", link_id: "rgbd_cameras", cardinality: "zero_or_more" },
       { name: "sim_lidar_2d_link", tag: "v1", link_id: "lidars", cardinality: "zero_or_more" },
     ],
-
-    depends_on: {
-      pairings: [
-        // The engine plays the follower role of every limb's pairing, one
-        // slot per kind of limb, each holding any number of pairs: governed
-        // setpoints stream in, the robot's measured state streams back on
-        // the same pair. A pair's robot is the copy it carries and its limb
-        // is the link it comes from on the robot's side (left_arm, arm), so
-        // nothing on the wire carries an arm_id or a robot id, and robots of
-        // any models pair here side by side. A robot whose pairs are not the
-        // limbs and the base of its model does not stay.
-        { name: "joint_link", tag: "v1", role: "follower", link_id: "arms", cardinality: "zero_or_more" },
-        { name: "gripper_link", tag: "v1", role: "follower", link_id: "grippers", cardinality: "zero_or_more" },
-        // A rolling robot's base: each wheel runs at the velocity its base
-        // node streams for it, as the base's driver runs it in profile
-        // velocity mode, and its measured angle and rate stream back on the
-        // same pair. A pair's base is the link it comes from on the robot's
-        // side, `base`, the one name a robot answers to for its base.
-        { name: "joint_link", tag: "v1", role: "follower", link_id: "bases", cardinality: "zero_or_more" },
-      ],
-    },
   },
 
   interfaces: {
@@ -179,14 +172,12 @@
         $default: true,
       },
 
-      // The pair grace time: how long a robot may go without holding the
-      // pairs its model asks for before it leaves the stage, once a limb
-      // first reached it. A robot's pairs dissolve when its nodes stop, so a
-      // robot whose process is gone leaves within this window, and one paired
-      // as another model stays this long before its stay ends naming both
-      // lists; a robot no limb reached yet stays for as long as its goal
-      // does.
-      robot_pair_grace_ms: { $type: "u32", $default: 2000 },
+      // How long a robot whose attach goal lost its sender stays in the scene:
+      // when the process that attached a robot is gone, the robot stays this
+      // long before its goal is cancelled, so a copy that comes back within it
+      // registers the robot that still stands. A robot stays for as long as
+      // its goal runs otherwise, whoever drives it.
+      robot_sender_grace_ms: { $type: "u32", $default: 2000 },
 
       // Offer the cameras of each standing robot's model on the camera slots.
       // Without it the engine offers none, and a relay linked to one is

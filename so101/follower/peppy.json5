@@ -11,9 +11,13 @@
     tag: "v1",
     description: [
       "One real SO-101 follower arm: five revolute joints and the gripper, six Feetech STS3215 servos on one half-duplex serial bus. It needs the arm on a serial device of its host and its lerobot calibration file: it refuses to start uncalibrated.",
-      "A pure follower of so101_backbone: setpoints stream in on its two pairing slots and the measured state streams back on them; the node carries no motion logic of its own. The servos run position control in firmware, so the node drops any setpoint that carries a non-empty efforts vector, with a logged refusal. It also reports its readiness, the health of each motor, and alerts for a motor that runs hot, is overloaded, has a fault, is disabled or does not report.",
+      "It implements joint_link for the arm and gripper_link for the gripper, each with one writer of its own, so101_backbone on a robot: it follows the writer's setpoints and streams the measured state to every consumer, with a writer or without one. When a writer's turn ends, the servos hold its last setpoint. The node carries no motion logic of its own. The servos run position control in firmware, so the node drops any setpoint that carries a non-empty efforts vector, with a logged refusal. It also reports its readiness, the health of each motor, and alerts for a motor that runs hot, is overloaded, has a fault, is disabled or does not report.",
     ],
     implements: [
+      // The two command loops: the setpoints of each limb's one writer stream
+      // in and the measured state streams back to every consumer.
+      { name: "joint_link", tag: "v1", link_id: "arm" },
+      { name: "gripper_link", tag: "v1", link_id: "gripper" },
       // Ready once the bus is connected, calibration is verified, and the
       // first full position read has landed. The initializer tells it the
       // robot's model (set_model): a model other than so101 gets an error
@@ -28,14 +32,6 @@
       // silently disabled, or not reporting.
       { name: "alert", tag: "v1", link_id: "alerts" },
     ],
-    depends_on: {
-      pairings: [
-        // The exclusive command loops with the backbone. Optional: the arm
-        // boots, holds position, and reports health with nothing paired.
-        { name: "joint_link", tag: "v1", role: "follower", link_id: "arm", cardinality: "zero_or_one" },
-        { name: "gripper_link", tag: "v1", role: "follower", link_id: "gripper", cardinality: "zero_or_one" },
-      ],
-    },
   },
   interfaces: {
     topics: {

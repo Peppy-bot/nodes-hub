@@ -1,9 +1,9 @@
 //! The rig the base's harness tests drive: the node booted on a simulated
 //! clock the test ticks and told the robot's model, robot_description's
 //! botshare_base, and that the robot is ready, as the robot's initializer
-//! tells it, the wheels' follower played by the `base` pair's mock, the
-//! writer of `drive_link` by a mocked writer that takes its turn at its first
-//! setpoint ([`Writer`]), and the fleet of its stack by the
+//! tells it, the wheels played by the mock of its `base` link, the writer of
+//! `drive_link` by a mocked writer that takes its turn at its first setpoint
+//! ([`Writer`]), and the fleet of its stack by the
 //! `fleet` mock, which serves control_core's [`ScriptedFleet`], the stack not
 //! halted unless a test scripts it. Each step publishes the wheels'
 //! measurement stamped with the step's time, waits until the node took it
@@ -35,10 +35,10 @@ use peppygen::fixtures::exposed_services::robot_stop::stop;
 mod parameters;
 pub use parameters::*;
 use peppygen::WriteAccess;
-use peppygen::fixtures::harness::{Config, Harness, Mocks, PairingMocks};
-use peppygen::mock::deps::{other_transforms, robot_identity};
-use peppygen::mock::pairings::base;
+use peppygen::fixtures::harness::{Config, Harness, Mocks};
+use peppygen::mock::deps::{base, other_transforms, robot_identity};
 use peppylib::testing::MockWriter;
+use peppylib::write_access::TurnId;
 use tokio::task::JoinHandle;
 
 /// One step of the velocity limiter (ns): 20 Hz.
@@ -212,7 +212,8 @@ pub struct Rig {
     /// The writer that [`Rig::write`] speaks for, once it wrote.
     pub writer: Option<Writer>,
     pub harness: Harness,
-    pub pairings: PairingMocks,
+    /// The wheels, as the node that drives them.
+    pub base: base::Mock,
     /// The robot's initializer, as the node asks it for the robot.
     pub identity: robot_identity::Mock,
     /// The robot's initializer, as a publisher of the robot's tree.
@@ -235,7 +236,7 @@ pub struct Rig {
     /// time at which the node took the setpoint of
     /// [`Rig::write_until_it_drives`].
     pub origin_ns: i64,
-    /// The wheel angles the follower reports (rad), [left, right].
+    /// The wheel angles the wheels report (rad), [left, right].
     pub wheels: [f64; 2],
 }
 
@@ -301,7 +302,7 @@ impl Rig {
         )
         .await
         .expect("the harness starts the node");
-        let Mocks { deps, pairings, .. } = mocks;
+        let Mocks { deps, .. } = mocks;
         let ready = Arc::new(AtomicBool::new(false));
         let ready_answers = Arc::new(Mutex::new(Vec::new()));
         answer_readiness(
@@ -315,7 +316,7 @@ impl Rig {
         let check_moves = control_core::serve_fleet_check_move!(deps.fleet.check_move, &fleet);
         Self {
             harness,
-            pairings,
+            base: deps.base,
             identity: deps.robot_identity,
             initializer_transforms,
             ready,
@@ -424,11 +425,9 @@ impl Rig {
     }
 
     /// Publish the wheels' measurement, stamped `stamp_ns`, the wheels
-    /// turning at `rates` (rad/s), as a follower that runs a setpoint reports
-    /// them.
+    /// turning at `rates` (rad/s), as wheels that run a setpoint report them.
     pub async fn publish_wheels_turning(&self, stamp_ns: i64, rates: Vec<f64>) {
-        self.pairings
-            .base
+        self.base
             .joint_states
             .publish(&base::joint_states::Message {
                 timestamp: wire(stamp_ns),
@@ -511,6 +510,14 @@ impl Rig {
         self.state_at(self.now_ns).await
     }
 
+    /// Step with the wheels reporting, without waiting until the node took
+    /// their measurement: it drops the ones of wheels it cannot write to.
+    pub async fn step_unconfirmed(&mut self) {
+        self.now_ns += STEP_NS;
+        self.publish_wheels().await;
+        self.tick().await;
+    }
+
     /// Tick one step with the wheels silent.
     pub async fn step_silently(&mut self) {
         self.now_ns += STEP_NS;
@@ -526,8 +533,7 @@ impl Rig {
 
     /// Step with the wheels where the node's last setpoint sent them, read
     /// the node's setpoint of the step, and move the wheels there for the
-    /// next one: a follower that reaches each setpoint by its next
-    /// measurement.
+    /// next one: wheels that reach each setpoint by their next measurement.
     pub async fn step_following(&mut self) {
         self.step().await;
         let setpoint = self.wheel_setpoint_at(self.now_ns).await;
@@ -575,10 +581,10 @@ impl Rig {
     /// The node's wheel setpoint of the step at `t_ns`, skipping earlier
     /// ones.
     pub async fn wheel_setpoint_at(&mut self, t_ns: i64) -> base::joint_setpoints::Message {
-        let setpoints = &mut self.pairings.base.joint_setpoints;
+        let setpoints = &mut self.base.joint_setpoints;
         tokio::time::timeout(ANSWER_BUDGET, async {
             loop {
-                let setpoint = setpoints
+                let (_, setpoint) = setpoints
                     .next()
                     .await
                     .expect("joint_setpoints receive")
@@ -599,10 +605,16 @@ impl Rig {
 
     /// The node's next wheel setpoint, in the order it streamed them.
     pub async fn next_wheel_setpoint(&mut self) -> base::joint_setpoints::Message {
-        let setpoints = &mut self.pairings.base.joint_setpoints;
+        self.next_wheel_command().await.1
+    }
+
+    /// The next wheel setpoint that any writer of the wheels sends, with the
+    /// turn it came in.
+    pub async fn next_wheel_command(&mut self) -> (TurnId, base::joint_setpoints::Message) {
+        let setpoints = &mut self.base.joint_setpoints;
         tokio::time::timeout(ANSWER_BUDGET, setpoints.next())
             .await
-            .expect("the node streams a wheel setpoint")
+            .expect("a writer streams a wheel setpoint")
             .expect("joint_setpoints receive")
             .expect("joint_setpoints open")
     }

@@ -97,8 +97,8 @@ async fn every_source_ready(runner: &NodeRunner, model: &str, failures: &mut Lim
     simulation && limbs
 }
 
-/// Whether the simulation standing this robot reports it ready: standing,
-/// with every limb pair held. True for a robot that stands in none.
+/// Whether the simulation standing this robot reports it ready, which it does
+/// as soon as the robot stands. True for a robot that stands in none.
 async fn simulation_ready(runner: &NodeRunner) -> bool {
     match simulation_is_ready::bound_producer(runner) {
         None => true,

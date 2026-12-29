@@ -16,7 +16,7 @@ use peppygen::consumed_topics::alerts::alerts;
 use peppygen::consumed_topics::collision_status::collision_status;
 use peppygen::consumed_topics::motor_health::motor_health;
 use peppygen::fixtures::harness::Config;
-use peppygen::mock::observed::observed_left_arm;
+use peppygen::mock::deps::observed_left_arm;
 
 const PANEL_PORT: u16 = 18633;
 

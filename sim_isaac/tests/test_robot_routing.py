@@ -1,13 +1,11 @@
-"""Which robot, limb and base a pair names, which robot and sensor an
-endpoint is, and what that decides.
+"""Which robot and part an endpoint is, and what that decides.
 
-Every robot's limbs reach the engine on two pairing slots and its base on one
-more, each holding any number of pairs: the copy a pair carries is the robot
-that attached under that name, and the link it comes from on the robot's side
-is its limb or its base. Its cameras and lidars are endpoints on three more
-slots. These cover a setpoint arriving on a pair, a state published back on
-one, what a robot holds, a frame or a scan published at an endpoint, which
-robots a rig is rendered for and which lidars are swept.
+Every robot offers its arms, its grippers, its base, its cameras and its
+lidars as named endpoints on six slots, each named by the copy the robot
+attached under and the part. These cover a setpoint its writer sends to a
+driven part, the state the engine publishes there, a frame or a scan
+published at a sensor's endpoint, which robots a rig is rendered for and which
+lidars are swept.
 """
 
 from __future__ import annotations
@@ -23,47 +21,43 @@ import pytest
 from robot_description_py import model as bundled
 from sim_robot_core.cameras import DEPTH_TO_COLOR, pinhole
 from sim_robot_core.models import shipped_entry
-from sim_robot_core.pairs import ARMS, BASES, GRIPPERS, Held
 from sim_robot_core.registry import Caller, Registry
-from sim_robot_core.sensors import LIDARS, RGB_CAMERAS, RGBD_CAMERAS
 from sim_robot_core.setpoints import MAX_VALUE, GripperSetpoint, JointSetpoint
+from sim_robot_core.slots import ARMS, BASES, GRIPPERS, LIDARS, RGB_CAMERAS, RGBD_CAMERAS
 
 import runtime_fakes
-from runtime_fakes import EndpointName, member, pair, topic
+from runtime_fakes import EndpointName, Turn, topic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 
 import sim_topics  # noqa: E402  (needs the runtime fakes)
 
-# One backbone leads every limb pair of its robot, each from the link named
-# after the limb.
-ALPHA_LEFT_ARM = member("alpha_backbone_inst", "left_arm", "alpha")
-ALPHA_RIGHT_ARM = member("alpha_backbone_inst", "right_arm", "alpha")
-ALPHA_LEFT_GRIPPER = member("alpha_backbone_inst", "left_gripper", "alpha")
-ALPHA_RIGHT_GRIPPER = member("alpha_backbone_inst", "right_gripper", "alpha")
-BRAVO_LEFT_ARM = member("bravo_backbone_inst", "left_arm", "bravo")
-CHARLO_ARM = member("charlo_backbone_inst", "arm", "charlo")
-CHARLO_GRIPPER = member("charlo_backbone_inst", "gripper", "charlo")
-# A camera is an endpoint of the engine, named after its robot and itself.
+# A part is an endpoint of the engine, named after its robot and itself.
+ALPHA_LEFT_ARM = EndpointName("arms", "alpha", "left_arm")
+ALPHA_RIGHT_ARM = EndpointName("arms", "alpha", "right_arm")
+ALPHA_LEFT_GRIPPER = EndpointName("grippers", "alpha", "left_gripper")
+ALPHA_RIGHT_GRIPPER = EndpointName("grippers", "alpha", "right_gripper")
+BRAVO_LEFT_ARM = EndpointName("arms", "bravo", "left_arm")
+CHARLO_ARM = EndpointName("arms", "charlo", "arm")
+CHARLO_GRIPPER = EndpointName("grippers", "charlo", "gripper")
+DELTA_BASE = EndpointName("bases", "delta", "base")
 ALPHA_WRIST_LEFT = EndpointName("rgb_cameras", "alpha", "wrist_left")
 ALPHA_WRIST_RIGHT = EndpointName("rgb_cameras", "alpha", "wrist_right")
 ALPHA_CHEST = EndpointName("rgbd_cameras", "alpha", "chest")
 CHARLO_WRIST = EndpointName("rgb_cameras", "charlo", "wrist")
-# A base node leads its robot's wheels from the link named after the base.
-DELTA_BASE = member("delta_backbone_inst", "base", "delta")
-# A lidar is an endpoint of the engine, named after its robot and itself.
 DELTA_LIDAR = EndpointName("lidars", "delta", "lidar")
 
 
 @pytest.fixture(name="scene")
 def scene_fixture():
     runtime_fakes.reset()
-    loop = asyncio.new_event_loop()
     robots = Registry()
     runner = runtime_fakes.NodeRunner()
-    io = sim_topics.SimTopicIO(node_runner=runner, loop=loop, robots=robots, renders=True)
-    yield SimpleNamespace(io=io, robots=robots, loop=loop, runner=runner)
-    loop.close()
+    # The runner ends the tasks that still take commands as the test ends.
+    with asyncio.Runner() as node:
+        loop = node.get_loop()
+        io = sim_topics.SimTopicIO(node_runner=runner, loop=loop, renders=True)
+        yield SimpleNamespace(io=io, robots=robots, loop=loop, runner=runner)
 
 
 def _admit(scene, name: str, model: str) -> None:
@@ -72,32 +66,41 @@ def _admit(scene, name: str, model: str) -> None:
 
 
 def _offer(scene, name: str) -> None:
-    """Offers the cameras and lidars of a robot admitted before."""
-    scene.loop.run_until_complete(scene.io.offer_sensors(scene.robots.of_name(name)))
+    """Offers the parts of a robot admitted before."""
+    scene.loop.run_until_complete(scene.io.offer(scene.robots.of_name(name)))
+
+
+def _join(scene, name: str, model: str) -> None:
+    """Admits a robot and offers its parts."""
+    _admit(scene, name, model)
+    _offer(scene, name)
 
 
 def _withdraw(scene, name: str) -> None:
-    """Takes the cameras and lidars of a robot out, to the end of their
-    endpoints."""
+    """Takes the parts of a robot out, to the end of their endpoints."""
 
     async def leave() -> None:
-        scene.io.withdraw_sensors(scene.robots.of_name(name))
+        scene.io.withdraw(scene.robots.of_name(name))
         await _drain()
 
     scene.loop.run_until_complete(leave())
 
 
-def _arm_setpoint(sender, positions, velocities=()):
-    return sender.info, SimpleNamespace(positions=list(positions), velocities=list(velocities))
+def _joints(positions, velocities=(), timestamp=0.0):
+    """A setpoint of joint_link, as its writer sends it."""
+    return SimpleNamespace(
+        positions=list(positions), velocities=list(velocities), timestamp=timestamp
+    )
+
+
+def _opening(opening, max_effort=0.0):
+    """A setpoint of gripper_link, as its writer sends it."""
+    return SimpleNamespace(opening=opening, max_effort=max_effort)
 
 
 def _arm(positions, velocities=()) -> JointSetpoint:
     """The setpoint the engine takes from these positions and velocities."""
     return JointSetpoint(positions=tuple(positions), velocities=tuple(velocities))
-
-
-def _gripper_setpoint(sender, opening, max_effort=0.0):
-    return sender.info, SimpleNamespace(opening=opening, max_effort=max_effort)
 
 
 async def _drain(loop_turns: int = 10) -> None:
@@ -107,19 +110,12 @@ async def _drain(loop_turns: int = 10) -> None:
         await asyncio.sleep(0)
 
 
-def _serve(scene, arms=(), grippers=(), bases=()) -> None:
-    """Starts the transport with these setpoints queued on the two limb
-    slots and the base slot, and runs each consume task to the end of its
-    subscription."""
-    topic("arms", "joint_setpoints").arrivals = list(arms)
-    topic("grippers", "gripper_setpoints").arrivals = list(grippers)
-    topic("bases", "joint_setpoints").arrivals = list(bases)
-
-    async def serve() -> None:
-        await scene.io.start()
-        await asyncio.gather(*scene.io._tasks)  # pylint: disable=W0212
-
-    scene.loop.run_until_complete(serve())
+def _send(scene, *commands, turn: Turn | None = None) -> None:
+    """Sends each (endpoint, message) in `turn`, or in a turn of its own
+    writer, and lets the engine take it."""
+    for endpoint, message in commands:
+        scene.runner.command(endpoint, turn or Turn(f"writer of {endpoint.part}"), message)
+    scene.loop.run_until_complete(_drain())
 
 
 def _publishes(scene) -> None:
@@ -136,23 +132,17 @@ class TestTheNodesSlots:
     def node_fixture(self):
         return pyjson5.loads((Path(__file__).resolve().parents[1] / "peppy.json5").read_text())
 
-    def test_the_node_declares_the_slots_of_every_pair_and_every_sensor(self, node):
+    def test_the_node_declares_the_slots_of_every_part(self, node):
         assert node["manifest"]["name"] == "sim_isaac"
-        pairings = {
-            pairing["link_id"]: (pairing["name"], pairing["role"], pairing["cardinality"])
-            for pairing in node["manifest"]["depends_on"]["pairings"]
-        }
-        assert pairings == {
-            ARMS: ("joint_link", "follower", "zero_or_more"),
-            GRIPPERS: ("gripper_link", "follower", "zero_or_more"),
-            BASES: ("joint_link", "follower", "zero_or_more"),
-        }
         named = {
             contract["link_id"]: (contract["name"], contract["cardinality"])
             for contract in node["manifest"]["implements"]
             if "cardinality" in contract
         }
         assert named == {
+            ARMS: ("joint_link", "zero_or_more"),
+            GRIPPERS: ("gripper_link", "zero_or_more"),
+            BASES: ("joint_link", "zero_or_more"),
             RGB_CAMERAS: ("sim_rgb_camera_link", "zero_or_more"),
             RGBD_CAMERAS: ("sim_rgbd_camera_link", "zero_or_more"),
             LIDARS: ("sim_lidar_2d_link", "zero_or_more"),
@@ -160,206 +150,122 @@ class TestTheNodesSlots:
 
     def test_the_faked_runtime_carries_the_topics_the_node_declares_on_them(self, node):
         topics = node["interfaces"]["topics"]
-        faked = runtime_fakes.PAIRED_TOPICS | runtime_fakes.SENSOR_TOPICS
-        declared: dict[str, set] = {}
-        for entry in (*topics["emits"], *topics["consumes"]):
-            if entry["link_id"] in faked:
-                declared.setdefault(entry["link_id"], set()).add(entry["name"])
-        assert declared == {slot: set(names) for slot, names in faked.items()}
+        emitted: dict[str, set] = {}
+        for entry in topics["emits"]:
+            if entry["link_id"] in runtime_fakes.EMITTED_TOPICS:
+                emitted.setdefault(entry["link_id"], set()).add(entry["name"])
+        assert emitted == {slot: set(names) for slot, names in runtime_fakes.EMITTED_TOPICS.items()}
+        consumed = [(entry["link_id"], entry["name"]) for entry in topics["consumes"]]
+        assert sorted(consumed) == sorted(runtime_fakes.COMMAND_TOPICS.items())
 
 
-class TestWhichRobotAPairBelongsTo:
-    def test_a_pair_belongs_to_the_copy_it_carries(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        _admit(scene, "bravo", "openarm_v2")
-        pair("arms", ALPHA_LEFT_ARM, BRAVO_LEFT_ARM)
+class TestDrivenParts:
+    def test_a_setpoint_reaches_the_robot_and_the_limb_its_endpoint_names(self, scene):
+        """Two robots of one model with two arms each: neither the same arm of
+        the other robot nor the other arm of the same one moves with it."""
+        _join(scene, "alpha", "openarm_v2")
+        _join(scene, "bravo", "openarm_v2")
 
-        _serve(
-            scene, arms=[_arm_setpoint(BRAVO_LEFT_ARM, [0.9] * 7), _arm_setpoint(ALPHA_LEFT_ARM, [0.5] * 7)]
-        )
-
-        assert scene.io.setpoints.arm("alpha", "left_arm") == _arm([0.5] * 7)
-        assert scene.io.setpoints.arm("bravo", "left_arm") == _arm([0.9] * 7)
-
-    def test_a_pair_with_no_copy_belongs_to_the_only_robot_in_the_scene(self, scene):
-        _admit(scene, "solo", "so101")
-        backbone = member("backbone_inst", "arm", None)
-        pair("arms", backbone)
-
-        _serve(scene, arms=[_arm_setpoint(backbone, [0.1] * 5)])
-
-        assert scene.io.setpoints.arm("solo", "arm") == _arm([0.1] * 5)
-        assert scene.io.held_by("solo") == Held(arms=frozenset({"arm"}))
-
-    def test_a_pair_with_no_copy_names_no_robot_in_a_fleet(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        _admit(scene, "bravo", "openarm_v2")
-        backbone = member("backbone_inst", "left_arm", None)
-        pair("arms", backbone)
-
-        _serve(scene, arms=[_arm_setpoint(backbone, [0.5] * 7)])
-
-        for robot in ("alpha", "bravo"):
-            assert scene.io.setpoints.arm(robot, "left_arm") is None
-            assert scene.io.held_by(robot).is_empty()
-
-    def test_a_peer_the_slot_does_not_hold_belongs_to_no_robot(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-
-        _serve(scene, arms=[_arm_setpoint(ALPHA_LEFT_ARM, [0.5] * 7)])
-
-        assert scene.io.setpoints.arm("alpha", "left_arm") is None
-
-
-class TestLimbsOfOneSlot:
-    def test_each_arm_of_one_backbone_takes_its_own_setpoint(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        pair("arms", ALPHA_LEFT_ARM, ALPHA_RIGHT_ARM)
-
-        _serve(
+        _send(
             scene,
-            arms=[
-                _arm_setpoint(ALPHA_LEFT_ARM, [0.1] * 7, [1.0] * 7),
-                _arm_setpoint(ALPHA_RIGHT_ARM, [0.2] * 7, [2.0] * 7),
-            ],
+            (BRAVO_LEFT_ARM, _joints([0.9] * 7)),
+            (ALPHA_RIGHT_ARM, _joints([0.5] * 7, [2.0] * 7)),
+            (ALPHA_RIGHT_GRIPPER, _opening(0.75, max_effort=4.0)),
         )
 
-        assert scene.io.setpoints.arm("alpha", "left_arm") == _arm([0.1] * 7, [1.0] * 7)
-        assert scene.io.setpoints.arm("alpha", "right_arm") == _arm([0.2] * 7, [2.0] * 7)
+        setpoints = scene.io.setpoints
+        assert setpoints.arm("alpha", "right_arm") == _arm([0.5] * 7, [2.0] * 7)
+        assert setpoints.arm("bravo", "left_arm") == _arm([0.9] * 7)
+        assert setpoints.arm("alpha", "left_arm") is None
+        assert setpoints.arm("bravo", "right_arm") is None
+        assert setpoints.gripper("alpha", "right_gripper") == GripperSetpoint(0.75, 4.0)
+        assert setpoints.gripper("alpha", "left_gripper") is None
+        assert setpoints.gripper("bravo", "right_gripper") is None
 
-    def test_each_arms_state_goes_back_to_the_peer_of_the_same_limb_only(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        pair("arms", ALPHA_LEFT_ARM, ALPHA_RIGHT_ARM)
-        _serve(scene)
+    def test_robots_of_different_models_offer_the_parts_of_their_own(self, scene):
+        _join(scene, "alpha", "openarm_v2")
+        _join(scene, "charlo", "so101")
+        _join(scene, "delta", "botshare_base")
 
-        scene.io.publish_arm_states("alpha", "left_arm", [0.1] * 7, [1.0] * 7)
+        def driven(robot: str) -> set:
+            return {
+                endpoint.name
+                for endpoint in scene.runner.groups[robot].endpoints()
+                if endpoint.name.slot in runtime_fakes.COMMAND_TOPICS
+            }
+
+        assert driven("alpha") == {
+            ALPHA_LEFT_ARM, ALPHA_RIGHT_ARM, ALPHA_LEFT_GRIPPER, ALPHA_RIGHT_GRIPPER
+        }
+        assert driven("charlo") == {CHARLO_ARM, CHARLO_GRIPPER}
+        assert driven("delta") == {DELTA_BASE}
+
+    def test_a_robot_outside_a_copy_offers_its_parts_under_their_own_names(self, scene):
+        entry = shipped_entry("so101", bundled("so101").description())
+        scene.robots.admit("init_inst", entry, Caller("sim16", "init_inst"))
+        _offer(scene, "init_inst")
+
+        _send(scene, (EndpointName("arms", None, "arm"), _joints([0.1] * 5)))
+        scene.runner.link("rgb_cameras", None, "wrist")
+
+        assert scene.io.setpoints.arm("init_inst", "arm") == _arm([0.1] * 5)
+        assert scene.io.filmed_robots() == {"init_inst"}
+
+    def test_each_part_gives_its_state_at_its_own_endpoint_with_no_writer(self, scene):
+        _join(scene, "alpha", "openarm_v2")
+        _join(scene, "charlo", "so101")
+
         scene.io.publish_arm_states("alpha", "right_arm", [0.2] * 7, [2.0] * 7)
+        scene.io.publish_arm_states("charlo", "arm", [0.3] * 5, [0.0] * 5)
+        scene.io.publish_gripper_states("alpha", "right_gripper", 0.7)
         _publishes(scene)
 
         # The engine measures no joint torques, so efforts ride empty.
         assert _sent("arms", "joint_states") == [
-            (ALPHA_LEFT_ARM.info, (0.0, [0.1] * 7, [1.0] * 7, [])),
-            (ALPHA_RIGHT_ARM.info, (0.0, [0.2] * 7, [2.0] * 7, [])),
+            (ALPHA_RIGHT_ARM, (0.0, [0.2] * 7, [2.0] * 7, [])),
+            (CHARLO_ARM, (0.0, [0.3] * 5, [0.0] * 5, [])),
         ]
+        assert _sent("grippers", "gripper_states") == [(ALPHA_RIGHT_GRIPPER, (0.0, 0.7, 0.0, 0.0))]
 
-    def test_each_gripper_of_one_backbone_is_driven_and_answered_on_its_own_pair(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        pair("grippers", ALPHA_LEFT_GRIPPER, ALPHA_RIGHT_GRIPPER)
+    def test_a_state_on_its_way_as_its_robot_leaves_is_dropped_with_no_word(self, scene, caplog):
+        _join(scene, "alpha", "openarm_v2")
 
-        _serve(
-            scene,
-            grippers=[
-                _gripper_setpoint(ALPHA_RIGHT_GRIPPER, 0.75, max_effort=4.0),
-                _gripper_setpoint(ALPHA_LEFT_GRIPPER, 0.25),
-            ],
-        )
-        scene.io.publish_gripper_states("alpha", "right_gripper", 0.7)
-        _publishes(scene)
+        async def leave_with_a_state_on_its_way() -> None:
+            scene.io.publish_arm_states("alpha", "left_arm", [0.1] * 7, [0.0] * 7)
+            scene.io.withdraw(scene.robots.of_name("alpha"))
+            await _drain()
 
-        assert scene.io.setpoints.gripper("alpha", "left_gripper") == GripperSetpoint(0.25, 0.0)
-        assert scene.io.setpoints.gripper("alpha", "right_gripper") == GripperSetpoint(0.75, 4.0)
-        assert _sent("grippers", "gripper_states") == [
-            (ALPHA_RIGHT_GRIPPER.info, (0.0, 0.7, 0.0, 0.0))
-        ]
-
-    def test_a_limb_the_robot_holds_no_pair_for_publishes_nothing(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        pair("arms", ALPHA_LEFT_ARM)
-        _serve(scene)
-
-        scene.io.publish_arm_states("alpha", "right_arm", [0.2] * 7, [0.0] * 7)
+        scene.loop.run_until_complete(leave_with_a_state_on_its_way())
+        scene.io.publish_arm_states("alpha", "left_arm", [0.2] * 7, [0.0] * 7)
         _publishes(scene)
 
         assert _sent("arms", "joint_states") == []
-
-    def test_a_state_whose_pair_ended_before_its_publish_is_dropped(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        pair("arms", ALPHA_LEFT_ARM)
-        _serve(scene)
-
-        scene.io.publish_arm_states("alpha", "left_arm", [0.1] * 7, [0.0] * 7)
-        pair("arms")
-        _publishes(scene)
-
-        assert _sent("arms", "joint_states") == []
+        assert caplog.messages == []
 
 
-class TestRobotsOfDifferentModels:
-    @pytest.fixture(name="fleet")
-    def fleet_fixture(self, scene):
-        """An OpenArm and an SO-101 on the same slots."""
-        _admit(scene, "alpha", "openarm_v2")
-        _admit(scene, "charlo", "so101")
-        pair("arms", ALPHA_LEFT_ARM, ALPHA_RIGHT_ARM, CHARLO_ARM)
-        pair("grippers", ALPHA_LEFT_GRIPPER, ALPHA_RIGHT_GRIPPER, CHARLO_GRIPPER)
-        return scene
+class TestTheWriterOfAPart:
+    def test_a_limb_holds_the_last_setpoint_of_a_writer_that_is_gone(self, scene):
+        _join(scene, "charlo", "so101")
+        turn = Turn("backbone")
+        _send(scene, (CHARLO_ARM, _joints([0.3] * 5)), (CHARLO_GRIPPER, _opening(0.0, 2.0)), turn=turn)
 
-    def test_each_robots_setpoints_reach_its_own_limbs(self, fleet):
-        _serve(
-            fleet,
-            arms=[
-                _arm_setpoint(CHARLO_ARM, [0.3] * 5),
-                _arm_setpoint(ALPHA_LEFT_ARM, [0.1] * 7),
-            ],
-            grippers=[_gripper_setpoint(CHARLO_GRIPPER, 1.0)],
-        )
+        turn.end()
 
-        assert fleet.io.setpoints.arm("charlo", "arm") == _arm([0.3] * 5)
-        assert fleet.io.setpoints.gripper("charlo", "gripper") == GripperSetpoint(1.0, 0.0)
-        assert fleet.io.setpoints.arm("alpha", "left_arm") == _arm([0.1] * 7)
-        # A limb belongs to the robot that names it: neither answers to the
-        # other's.
-        assert fleet.io.setpoints.arm("alpha", "arm") is None
-        assert fleet.io.setpoints.arm("charlo", "left_arm") is None
-        assert fleet.io.setpoints.gripper("alpha", "gripper") is None
+        assert scene.io.setpoints.arm("charlo", "arm") == _arm([0.3] * 5)
+        assert scene.io.setpoints.gripper("charlo", "gripper") == GripperSetpoint(0.0, 2.0)
 
-    def test_each_robots_state_goes_back_on_its_own_pairs(self, fleet):
-        _serve(fleet)
+    def test_a_setpoint_that_arrives_after_its_turn_changes_nothing(self, scene):
+        """The engine takes it once the next writer already drives."""
+        _join(scene, "charlo", "so101")
+        first, second = Turn("first"), Turn("second")
+        _send(scene, (CHARLO_ARM, _joints([0.1] * 5)), (CHARLO_GRIPPER, _opening(0.1)), turn=first)
+        first.end()
+        _send(scene, (CHARLO_ARM, _joints([0.2] * 5)), (CHARLO_GRIPPER, _opening(0.2)), turn=second)
 
-        fleet.io.publish_arm_states("charlo", "arm", [0.3] * 5, [0.0] * 5)
-        fleet.io.publish_gripper_states("charlo", "gripper", 0.5)
-        fleet.io.publish_arm_states("alpha", "right_arm", [0.2] * 7, [0.0] * 7)
-        _publishes(fleet)
+        _send(scene, (CHARLO_ARM, _joints([0.9] * 5)), (CHARLO_GRIPPER, _opening(0.9)), turn=first)
 
-        assert _sent("arms", "joint_states") == [
-            (CHARLO_ARM.info, (0.0, [0.3] * 5, [0.0] * 5, [])),
-            (ALPHA_RIGHT_ARM.info, (0.0, [0.2] * 7, [0.0] * 7, [])),
-        ]
-        assert _sent("grippers", "gripper_states") == [(CHARLO_GRIPPER.info, (0.0, 0.5, 0.0, 0.0))]
-
-    def test_a_rig_is_rendered_for_each_robot_of_which_a_camera_is_read(self, fleet):
-        """Whatever its model and whichever slot offers its camera, and for
-        no robot that pairs limbs alone."""
-        _offer(fleet, "alpha")
-        _offer(fleet, "charlo")
-        assert fleet.io.filmed_robots() == set()
-
-        fleet.runner.link("rgb_cameras", "charlo", "wrist")
-        assert fleet.io.filmed_robots() == {"charlo"}
-
-        fleet.runner.link("rgbd_cameras", "alpha", "chest")
-        assert fleet.io.filmed_robots() == {"alpha", "charlo"}
-
-        fleet.runner.link("rgb_cameras", "charlo", "wrist", linked=False)
-        assert fleet.io.filmed_robots() == {"alpha"}
-
-    def test_the_cameras_of_a_robot_outside_a_copy_are_named_alone(self, scene):
-        entry = shipped_entry("so101", bundled("so101").description())
-        scene.robots.admit("init_inst", entry, Caller("sim16", "init_inst"))
-        _offer(scene, "init_inst")
-        scene.runner.link("rgb_cameras", None, "wrist")
-
-        assert scene.io.filmed_robots() == {"init_inst"}
-
-    def test_each_robot_holds_its_own_pairs(self, fleet):
-        assert fleet.io.held_by("charlo") == Held(
-            arms=frozenset({"arm"}), grippers=frozenset({"gripper"})
-        )
-        assert fleet.io.held_by("alpha") == Held(
-            arms=frozenset({"left_arm", "right_arm"}),
-            grippers=frozenset({"left_gripper", "right_gripper"}),
-        )
-        assert fleet.io.held_by("bravo").is_empty()
+        assert scene.io.setpoints.arm("charlo", "arm") == _arm([0.2] * 5)
+        assert scene.io.setpoints.gripper("charlo", "gripper") == GripperSetpoint(0.2, 0.0)
 
 
 def _wrist_frame(scene, robot: str, data: bytes) -> bool:
@@ -372,11 +278,23 @@ def _wrist_frame(scene, robot: str, data: bytes) -> bool:
 class TestCameras:
     @pytest.fixture(name="rig")
     def rig_fixture(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        _admit(scene, "charlo", "so101")
-        _offer(scene, "alpha")
-        _offer(scene, "charlo")
+        _join(scene, "alpha", "openarm_v2")
+        _join(scene, "charlo", "so101")
         return scene
+
+    def test_a_rig_is_rendered_for_each_robot_of_which_a_camera_is_read(self, rig):
+        """Whatever its model and whichever slot offers its camera, and for
+        no robot of which nothing reads a camera."""
+        assert rig.io.filmed_robots() == set()
+
+        rig.runner.link("rgb_cameras", "charlo", "wrist")
+        assert rig.io.filmed_robots() == {"charlo"}
+
+        rig.runner.link("rgbd_cameras", "alpha", "chest")
+        assert rig.io.filmed_robots() == {"alpha", "charlo"}
+
+        rig.runner.link("rgb_cameras", "charlo", "wrist", linked=False)
+        assert rig.io.filmed_robots() == {"alpha"}
 
     def test_a_color_frame_goes_out_at_its_cameras_endpoint(self, rig):
         assert rig.io.publish_color_frame(
@@ -485,7 +403,7 @@ class TestCameras:
 
         async def leave_with_a_frame_on_its_way() -> None:
             assert _wrist_frame(rig, "charlo", b"on its way")
-            rig.io.withdraw_sensors(rig.robots.of_name("charlo"))
+            rig.io.withdraw(rig.robots.of_name("charlo"))
             await _drain()
 
         rig.loop.run_until_complete(leave_with_a_frame_on_its_way())
@@ -523,24 +441,19 @@ class TestCameras:
 
     def test_an_engine_that_renders_no_camera_offers_none(self, scene):
         _admit(scene, "delta", "botshare_base")
-        io = sim_topics.SimTopicIO(
-            node_runner=scene.runner, loop=scene.loop, robots=scene.robots, renders=False
-        )
+        io = sim_topics.SimTopicIO(node_runner=scene.runner, loop=scene.loop, renders=False)
 
-        scene.loop.run_until_complete(io.offer_sensors(scene.robots.of_name("delta")))
+        scene.loop.run_until_complete(io.offer(scene.robots.of_name("delta")))
 
         group = scene.runner.groups["delta"]
         assert group.offered
-        assert [endpoint.name for endpoint in group.endpoints()] == [
-            EndpointName("lidars", "delta", "lidar")
-        ]
+        assert [endpoint.name for endpoint in group.endpoints()] == [DELTA_BASE, DELTA_LIDAR]
 
 
 class TestLidars:
     @pytest.fixture(name="swept")
     def swept_fixture(self, scene):
-        _admit(scene, "delta", "botshare_base")
-        _offer(scene, "delta")
+        _join(scene, "delta", "botshare_base")
         scene.runner.link("lidars", "delta", "lidar")
         return scene
 
@@ -607,11 +520,10 @@ class TestLidars:
 
 class TestSetpoints:
     def test_the_latest_setpoint_of_a_limb_wins(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        pair("arms", ALPHA_LEFT_ARM)
+        _join(scene, "alpha", "openarm_v2")
 
-        _serve(
-            scene, arms=[_arm_setpoint(ALPHA_LEFT_ARM, [0.1] * 7), _arm_setpoint(ALPHA_LEFT_ARM, [0.4] * 7)]
+        _send(
+            scene, (ALPHA_LEFT_ARM, _joints([0.1] * 7)), (ALPHA_LEFT_ARM, _joints([0.4] * 7))
         )
 
         assert scene.io.setpoints.arm("alpha", "left_arm") == _arm([0.4] * 7)
@@ -630,18 +542,16 @@ class TestSetpoints:
     def test_an_arm_setpoint_the_shared_parse_refuses_never_reaches_the_scene(self, scene, positions, velocities):
         """A value that is not a number or lies past the largest a simulation
         holds, and a count that is not the arm's."""
-        _admit(scene, "alpha", "openarm_v2")
-        pair("arms", ALPHA_LEFT_ARM)
+        _join(scene, "alpha", "openarm_v2")
 
-        _serve(scene, arms=[_arm_setpoint(ALPHA_LEFT_ARM, positions, velocities)])
+        _send(scene, (ALPHA_LEFT_ARM, _joints(positions, velocities)))
 
         assert scene.io.setpoints.arm("alpha", "left_arm") is None
 
     def test_an_arm_setpoint_at_the_bound_reaches_the_scene(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        pair("arms", ALPHA_LEFT_ARM)
+        _join(scene, "alpha", "openarm_v2")
 
-        _serve(scene, arms=[_arm_setpoint(ALPHA_LEFT_ARM, [MAX_VALUE] * 7, [-MAX_VALUE] * 7)])
+        _send(scene, (ALPHA_LEFT_ARM, _joints([MAX_VALUE] * 7, [-MAX_VALUE] * 7)))
 
         assert scene.io.setpoints.arm("alpha", "left_arm") == _arm([MAX_VALUE] * 7, [-MAX_VALUE] * 7)
 
@@ -650,22 +560,20 @@ class TestSetpoints:
         [(float("nan"), 0.0), (0.5, float("inf")), (0.5, -1.0)],
     )
     def test_an_unusable_gripper_setpoint_never_reaches_the_scene(self, scene, opening, max_effort):
-        _admit(scene, "charlo", "so101")
-        pair("grippers", CHARLO_GRIPPER)
+        _join(scene, "charlo", "so101")
 
-        _serve(scene, grippers=[_gripper_setpoint(CHARLO_GRIPPER, opening, max_effort)])
+        _send(scene, (CHARLO_GRIPPER, _opening(opening, max_effort)))
 
         assert scene.io.setpoints.gripper("charlo", "gripper") is None
 
     def test_a_robot_that_left_takes_its_setpoints_with_it(self, scene):
-        _admit(scene, "alpha", "openarm_v2")
-        _admit(scene, "bravo", "openarm_v2")
-        pair("arms", ALPHA_LEFT_ARM, BRAVO_LEFT_ARM)
-        pair("grippers", ALPHA_LEFT_GRIPPER)
-        _serve(
+        _join(scene, "alpha", "openarm_v2")
+        _join(scene, "bravo", "openarm_v2")
+        _send(
             scene,
-            arms=[_arm_setpoint(ALPHA_LEFT_ARM, [0.5] * 7), _arm_setpoint(BRAVO_LEFT_ARM, [0.9] * 7)],
-            grippers=[_gripper_setpoint(ALPHA_LEFT_GRIPPER, 0.25)],
+            (ALPHA_LEFT_ARM, _joints([0.5] * 7)),
+            (BRAVO_LEFT_ARM, _joints([0.9] * 7)),
+            (ALPHA_LEFT_GRIPPER, _opening(0.25)),
         )
 
         scene.io.setpoints.forget("alpha")
@@ -675,18 +583,12 @@ class TestSetpoints:
         assert scene.io.setpoints.arm("bravo", "left_arm") == _arm([0.9] * 7)
 
 
-def _base_setpoint(sender, positions, velocities=(), timestamp=0.0):
-    return sender.info, SimpleNamespace(
-        positions=list(positions), velocities=list(velocities), timestamp=timestamp
-    )
-
-
 class TestBases:
     @pytest.fixture(name="rolling")
     def rolling_fixture(self, scene):
-        """A botshare base, whose base node leads its wheels on the bases slot."""
-        _admit(scene, "delta", "botshare_base")
-        pair("bases", DELTA_BASE)
+        """A botshare base, whose base node writes to its wheels on the bases
+        slot."""
+        _join(scene, "delta", "botshare_base")
         return scene
 
     @pytest.mark.parametrize("publisher", [True, False])
@@ -695,7 +597,7 @@ class TestBases:
     ):
         epoch_s = 1_700_000_000
         stamp = 0.0 if publisher else epoch_s + 0.125
-        _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, -1.0], stamp)])
+        _send(rolling, (DELTA_BASE, _joints([0.0, 0.0], [1.0, -1.0], stamp)))
         io = rolling.io
         if publisher:
             io._clock_publisher = object()
@@ -709,7 +611,7 @@ class TestBases:
         def no_tick():
             raise RuntimeError("no clock tick yet")
 
-        _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, 1.0])])
+        _send(rolling, (DELTA_BASE, _joints([0.0, 0.0], [1.0, 1.0])))
         setpoints = rolling.io.setpoints
         monkeypatch.setattr(sim_topics.clock, "now_ns", no_tick)
         assert setpoints.base("delta", 0.0) == (None, True)
@@ -717,10 +619,9 @@ class TestBases:
         assert setpoints.base("delta", 0.1) == (None, False)
 
     def test_a_base_setpoint_reaches_its_robots_wheels_at_its_velocities(self, rolling):
-        _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, -1.0])])
+        _send(rolling, (DELTA_BASE, _joints([0.0, 0.0], [1.0, -1.0])))
 
         assert rolling.io.setpoints.base("delta", 0.0) == (_arm([0.0, 0.0], [1.0, -1.0]), False)
-        assert rolling.io.held_by("delta") == Held(bases=frozenset({"base"}))
 
     @pytest.mark.parametrize(
         ("positions", "velocities"),
@@ -734,58 +635,37 @@ class TestBases:
         ],
     )
     def test_a_base_setpoint_the_shared_parse_refuses_never_reaches_the_wheels(self, rolling, positions, velocities):
-        _serve(rolling, bases=[_base_setpoint(DELTA_BASE, positions, velocities)])
+        _send(rolling, (DELTA_BASE, _joints(positions, velocities)))
 
         assert rolling.io.setpoints.base("delta", 0.0) == (None, False)
 
-    def test_a_base_the_robot_lacks_or_names_otherwise_drives_nothing(self, scene):
-        _admit(scene, "charlo", "so101")
-        _admit(scene, "delta", "botshare_base")
-        charlo_base = member("charlo_base_inst", "base", "charlo")
-        delta_wheels = member("delta_backbone_inst", "wheels", "delta")
-        pair("bases", charlo_base, delta_wheels)
-
-        _serve(
-            scene,
-            bases=[
-                _base_setpoint(charlo_base, [0.0, 0.0], [1.0, 1.0]),
-                _base_setpoint(delta_wheels, [0.0, 0.0], [1.0, 1.0]),
-            ],
-        )
-
-        assert scene.io.setpoints.base("charlo", 0.0) == (None, False)
-        assert scene.io.setpoints.base("delta", 0.0) == (None, False)
-
-    def test_once_its_pair_is_gone_the_wheels_hold_and_a_returning_pair_drives_nothing_until_it_sends(
-        self, rolling
-    ):
-        _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, 1.0])])
-
-        rolling.io.setpoints.keep_paired_bases()
+    def test_the_wheels_hold_at_rate_0_from_the_first_step_after_their_writer_is_gone(self, rolling):
+        first, second = Turn("first"), Turn("second")
+        _send(rolling, (DELTA_BASE, _joints([0.0, 0.0], [1.0, -1.0])), turn=first)
         assert rolling.io.setpoints.base("delta", 0.0)[0] is not None
-        pair("bases")
-        rolling.io.setpoints.keep_paired_bases()
+
+        first.end()
         assert rolling.io.setpoints.base("delta", 0.0) == (None, True)
-        pair("bases", DELTA_BASE)
-        rolling.io.setpoints.keep_paired_bases()
+        _send(rolling, (DELTA_BASE, _joints([0.0, 0.0], [1.0, -1.0])), turn=first)
         assert rolling.io.setpoints.base("delta", 0.0) == (None, False)
+
+        _send(rolling, (DELTA_BASE, _joints([0.0, 0.0], [0.5, 0.5])), turn=second)
+        assert rolling.io.setpoints.base("delta", 0.0) == (_arm([0.0, 0.0], [0.5, 0.5]), False)
 
     def test_a_dropped_setpoint_holds_the_wheels_and_a_robot_that_left_takes_its_own(self, rolling):
-        _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [1.0, 1.0])])
+        _send(rolling, (DELTA_BASE, _joints([0.0, 0.0], [1.0, 1.0])))
 
         rolling.io.setpoints.drop_base("delta")
         assert rolling.io.setpoints.base("delta", 0.0) == (None, False)
 
-        _serve(rolling, bases=[_base_setpoint(DELTA_BASE, [0.0, 0.0], [0.5, 0.5])])
+        _send(rolling, (DELTA_BASE, _joints([0.0, 0.0], [0.5, 0.5])))
         assert rolling.io.setpoints.base("delta", 0.0)[0] is not None
         rolling.io.setpoints.forget("delta")
         assert rolling.io.setpoints.base("delta", 0.0) == (None, False)
 
-    def test_the_wheels_state_goes_back_on_the_bases_pair(self, rolling):
-        _serve(rolling)
-
+    def test_the_wheels_give_their_state_at_the_endpoint_of_their_base(self, rolling):
         rolling.io.publish_base_states("delta", [7.5, -7.5], [1.0, -1.0])
         _publishes(rolling)
 
         # The engine measures no joint torques, so efforts ride empty.
-        assert _sent("bases", "joint_states") == [(DELTA_BASE.info, (0.0, [7.5, -7.5], [1.0, -1.0], []))]
+        assert _sent("bases", "joint_states") == [(DELTA_BASE, (0.0, [7.5, -7.5], [1.0, -1.0], []))]

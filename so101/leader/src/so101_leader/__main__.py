@@ -1,6 +1,6 @@
-"""Wiring: bring up the reader thread and run one publish task per pairing
-slot. Silence is the deadman: a failed read publishes nothing and every
-downstream consumer's hold behavior takes over."""
+"""Wiring: bring up the reader thread and run one publish task per limb this
+node writes to. Silence is the deadman: a failed read publishes nothing and
+the backbone's hold behavior takes over."""
 
 from __future__ import annotations
 
@@ -9,9 +9,11 @@ import asyncio
 import peppygen.clock
 from control_core_py import runtime
 from peppygen import NodeBuilder, NodeRunner
-from peppygen.paired_topics.arm import joint_setpoints
-from peppygen.paired_topics.gripper import gripper_setpoints
+from peppygen.emitted_topics.arm import joint_setpoints
+from peppygen.emitted_topics.gripper import gripper_setpoints
 from peppygen.parameters import Parameters
+from peppygen.write_access import arm as arm_access
+from peppygen.write_access import gripper as gripper_access
 from so101 import units
 from so101.device import PositionSample, captures_into
 
@@ -21,19 +23,23 @@ from so101_leader.device import DeviceLoop, LerobotLeader
 runtime.configure("so101_leader")
 
 
-async def _stream_setpoints(node_runner, topic_module, captures, token, build):
-    """Publish build(stamp, sample) of each sample the reader thread captures,
-    and of the newest one after a publish that took longer than a read. Each
-    publish is guarded: one that raises logs and goes on, never kills the
-    stream task."""
+async def _stream_setpoints(node_runner, topic_module, access, captures, token, build):
+    """Publish build(stamp, sample) of each sample the reader thread captures
+    to the device of the slot, if the launch linked one, while this node has
+    its write access. After a wait for the write access, and after a publish
+    that took longer than a read, the newest sample goes out. Each publish is
+    guarded: one that raises logs and goes on, never kills the stream task."""
+    device = access.bound_producer(node_runner)
+    if device is None:
+        return
     publisher = await topic_module.declare_publisher(node_runner)
     failing = runtime.Latch()
-    while True:
+    while await access.wait_linked(node_runner, device):
         captured, capture = await runtime.unless_cancelled(captures.get, token)
         if not captured:
             return
         try:
-            await publisher.publish(build(*capture))
+            await publisher.publish(device, build(*capture))
             failing.clear()
         except Exception as e:
             failing.trip(f"{topic_module.TOPIC_NAME} publish failing: {e!r}")
@@ -91,11 +97,14 @@ def make_setup(hardware_factory=_lerobot_hardware):
         token = node_runner.cancellation_token()
         return [
             asyncio.create_task(
-                _stream_setpoints(node_runner, joint_setpoints, arm_captures, token, build_arm)
+                _stream_setpoints(
+                    node_runner, joint_setpoints, arm_access, arm_captures, token, build_arm
+                )
             ),
             asyncio.create_task(
                 _stream_setpoints(
-                    node_runner, gripper_setpoints, gripper_captures, token, build_gripper
+                    node_runner, gripper_setpoints, gripper_access, gripper_captures, token,
+                    build_gripper,
                 )
             ),
         ]

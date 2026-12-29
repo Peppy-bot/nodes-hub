@@ -12,14 +12,12 @@ use std::time::Duration;
 
 use control_core::fault::Fault;
 use control_core::test_support::fleet::ScriptedFleet;
-use peppygen::fixtures::harness::{Config, DepMocks, Harness, PairingMocks};
+use peppygen::fixtures::harness::{Config, DepMocks, Harness};
 use peppygen::mock::deps::{
-    collision_ctrl, fleet, other_transforms, perception_geometry, robot_identity, robot_init,
+    collision_ctrl, fleet, left_arm, left_gripper, other_transforms, perception_geometry,
+    right_arm, right_gripper, robot_identity, robot_init,
 };
-use peppygen::mock::pairings::{
-    leader_left_arm, leader_left_arm_pose, leader_left_gripper, leader_right_arm,
-    leader_right_arm_pose, leader_right_gripper, left_arm, left_gripper, right_arm, right_gripper,
-};
+use peppylib::testing::HarnessDevice;
 
 use pace::{Pace, Paced};
 
@@ -39,29 +37,14 @@ const SETUP_POLL: Duration = Duration::from_millis(50);
 /// scripts ([`ScriptedFleet`]).
 pub struct Mocks {
     pub deps: Deps,
-    pub pairings: Pairings,
     pub fleet: ScriptedFleet,
     pace: Pace,
 }
 
-/// The mocks of the node's dependencies on contracts.
+/// The mocks of the node's dependencies on contracts: its followers, each of
+/// which takes it as its writer and reports at the pace of its clock, and the
+/// nodes it reads and asks.
 pub struct Deps {
-    pub collision_ctrl: Option<collision_ctrl::Mock>,
-    pub other_transforms: Vec<other_transforms::Mock>,
-    pub robot_init: robot_init::Mock,
-    pub robot_identity: robot_identity::Mock,
-    pub perception_geometry: Option<perception_geometry::Mock>,
-}
-
-/// The mocks of the node's pairings: its leaders, and its followers on the
-/// pace of its clock.
-pub struct Pairings {
-    pub leader_left_arm: leader_left_arm::Mock,
-    pub leader_right_arm: leader_right_arm::Mock,
-    pub leader_left_arm_pose: leader_left_arm_pose::Mock,
-    pub leader_right_arm_pose: leader_right_arm_pose::Mock,
-    pub leader_left_gripper: leader_left_gripper::Mock,
-    pub leader_right_gripper: leader_right_gripper::Mock,
     pub left_arm: Arm<left_arm::joint_states::Publisher, left_arm::joint_setpoints::Subscription>,
     pub right_arm:
         Arm<right_arm::joint_states::Publisher, right_arm::joint_setpoints::Subscription>,
@@ -73,47 +56,27 @@ pub struct Pairings {
         right_gripper::gripper_states::Publisher,
         right_gripper::gripper_setpoints::Subscription,
     >,
+    pub collision_ctrl: Option<collision_ctrl::Mock>,
+    pub other_transforms: Vec<other_transforms::Mock>,
+    pub robot_init: robot_init::Mock,
+    pub robot_identity: robot_identity::Mock,
+    pub perception_geometry: Option<perception_geometry::Mock>,
 }
 
 /// The mock of one arm's follower.
 pub struct Arm<States, Setpoints> {
+    /// The arm as the device this node writes to.
+    pub device: HarnessDevice,
     pub joint_states: Paced<States>,
     pub joint_setpoints: Setpoints,
 }
 
 /// The mock of one gripper's follower.
 pub struct Gripper<States, Setpoints> {
+    /// The gripper as the device this node writes to.
+    pub device: HarnessDevice,
     pub gripper_states: Paced<States>,
     pub gripper_setpoints: Setpoints,
-}
-
-impl Pairings {
-    /// `mocks`, whose followers report at `pace`.
-    fn at(pace: &Pace, mocks: PairingMocks) -> Self {
-        macro_rules! follower {
-            ($mock:ident: $kind:ident { $states:ident, $setpoints:ident }) => {
-                $kind {
-                    $states: Paced {
-                        publisher: mocks.$mock.$states,
-                        pace: pace.clone(),
-                    },
-                    $setpoints: mocks.$mock.$setpoints,
-                }
-            };
-        }
-        Self {
-            left_arm: follower!(left_arm: Arm { joint_states, joint_setpoints }),
-            right_arm: follower!(right_arm: Arm { joint_states, joint_setpoints }),
-            left_gripper: follower!(left_gripper: Gripper { gripper_states, gripper_setpoints }),
-            right_gripper: follower!(right_gripper: Gripper { gripper_states, gripper_setpoints }),
-            leader_left_arm: mocks.leader_left_arm,
-            leader_right_arm: mocks.leader_right_arm,
-            leader_left_arm_pose: mocks.leader_left_arm_pose,
-            leader_right_arm_pose: mocks.leader_right_arm_pose,
-            leader_left_gripper: mocks.leader_left_gripper,
-            leader_right_gripper: mocks.leader_right_gripper,
-        }
-    }
 }
 
 /// Boots the node over the harness as `config` binds it, with the fault that
@@ -161,6 +124,10 @@ pub async fn boot(config: Config) -> peppygen::Result<(Harness, Mocks, Fault, fl
     })
     .await?;
     let DepMocks {
+        left_arm,
+        right_arm,
+        left_gripper,
+        right_gripper,
         collision_ctrl,
         other_transforms,
         robot_init,
@@ -169,15 +136,31 @@ pub async fn boot(config: Config) -> peppygen::Result<(Harness, Mocks, Fault, fl
         fleet,
     } = mocks.deps;
     let pace = Pace::of(&harness);
+    macro_rules! follower {
+        ($mock:ident: $kind:ident { $states:ident, $setpoints:ident }) => {{
+            let mock = $mock.expect("the harness binds every follower");
+            $kind {
+                device: mock.device,
+                $states: Paced {
+                    publisher: mock.$states,
+                    pace: pace.clone(),
+                },
+                $setpoints: mock.$setpoints,
+            }
+        }};
+    }
     let mocks = Mocks {
         deps: Deps {
+            left_arm: follower!(left_arm: Arm { joint_states, joint_setpoints }),
+            right_arm: follower!(right_arm: Arm { joint_states, joint_setpoints }),
+            left_gripper: follower!(left_gripper: Gripper { gripper_states, gripper_setpoints }),
+            right_gripper: follower!(right_gripper: Gripper { gripper_states, gripper_setpoints }),
             collision_ctrl,
             other_transforms,
             robot_init,
             robot_identity,
             perception_geometry,
         },
-        pairings: Pairings::at(&pace, mocks.pairings),
         fleet: ScriptedFleet::open(ROBOT),
         pace,
     };

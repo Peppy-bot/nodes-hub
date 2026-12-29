@@ -45,9 +45,10 @@ def _image_key(name: str) -> str:
 
 
 def build_features(schema: SourceSchema, plan: RecordingPlan) -> dict:
+    positions = recording.position_dim_names(plan, schema)
     features: dict = {
-        _STATE_KEY: _vector_feature(list(recording.state_dim_names(plan, schema))),
-        _ACTION_KEY: _vector_feature(list(recording.action_dim_names(plan, schema))),
+        _STATE_KEY: _vector_feature(list(positions)),
+        _ACTION_KEY: _vector_feature(list(positions)),
     }
     # Optional vectors cover exactly the sources whose wire delivers them,
     # named per dimension so the subset is self-describing.

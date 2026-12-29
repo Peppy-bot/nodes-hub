@@ -132,12 +132,12 @@ def recording_panels(reserved=frozenset()):
 
 
 def sides(**by_robot):
-    """An arm_sides answering the hands each named robot pairs an arm with."""
+    """An arm_sides answering the hands that drive an arm of each named robot."""
     return lambda robot: frozenset(by_robot.get(robot, ()))
 
 
 def robots_choosing(chosen, **by_robot):
-    """The paired robots as the camera code reads them."""
+    """The linked robots as the camera code reads them."""
     return SimpleNamespace(chosen=lambda: chosen, arm_sides=sides(**by_robot))
 
 
@@ -154,7 +154,7 @@ def test_a_one_armed_robots_wrist_camera_fills_the_wrist_panel_of_its_hand():
     assert panel_of(wrist, sides(bravo=["left", "right"])) == "wrist"
 
 
-def test_a_camera_of_a_robot_pairing_no_arm_fills_no_panel():
+def test_a_camera_of_a_robot_with_no_arm_fills_no_panel():
     assert panel_of(CameraSource("charlie", "wrist"), sides()) is None
     assert panel_of(CameraSource("charlie", "chest"), sides()) is None
 
@@ -173,9 +173,9 @@ OPENARM_AND_SO101 = cameras_of(
 
 
 def test_the_chosen_robots_cameras_alone_are_its_panels():
-    pairs = {"alpha": ["left", "right"], "bravo": ["right"]}
-    openarm = robots_choosing("alpha", **pairs)
-    so101 = robots_choosing("bravo", **pairs)
+    arms = {"alpha": ["left", "right"], "bravo": ["right"]}
+    openarm = robots_choosing("alpha", **arms)
+    so101 = robots_choosing("bravo", **arms)
     assert chosen_panels(None, [OPENARM_AND_SO101], openarm) == {
         "wrist_left",
         "wrist_right",
@@ -269,7 +269,7 @@ async def test_following_the_slots_shows_a_panel_per_bound_camera_role():
             )
 
 
-async def test_the_panels_follow_the_choice_and_the_arms_as_they_pair():
+async def test_the_panels_follow_the_choice_and_the_arms_as_they_are_linked():
     arms: dict[str, list[str]] = {}
     chosen = ["bravo"]
     robots = SimpleNamespace(
@@ -295,7 +295,7 @@ async def test_the_panels_follow_the_choice_and_the_arms_as_they_pair():
         )
 
 
-# No robot chosen and none pairing an arm: the harness's cameras are
+# No robot chosen and none with an arm: the harness's cameras are
 # outside any copy, which every robot shows.
 NO_ROBOTS = robots_choosing(None)
 

@@ -10,9 +10,11 @@
 //! one booting test.
 #![allow(dead_code)]
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use control_core::fault::Fault;
+use peppygen::consumed_topics::observed_left_arm::joint_states;
+use peppygen::consumed_topics::observed_left_gripper::gripper_states;
 use peppygen::fixtures::harness::{Config, Harness, Mocks};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -29,6 +31,9 @@ const IDENTITY_BUDGET: Duration = Duration::from_secs(30);
 
 /// How long one handshake attempt may take before it is retried.
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long a test waits for a snapshot to show what it owes.
+pub const SNAPSHOT_BUDGET: Duration = Duration::from_secs(10);
 
 /// How long a test waits for the node's `setup` to return.
 const SETUP_BUDGET: Duration = Duration::from_secs(30);
@@ -293,6 +298,49 @@ pub async fn start(config: Config) -> peppygen::Result<(Harness, Mocks)> {
     let (harness, mocks, _fault) = boot(config).await?;
     answer_identity(&mocks, MODEL).await?;
     Ok((harness, mocks))
+}
+
+/// Publishes a measured state of the left arm, at `joints`, and of its gripper.
+pub async fn measure_left_arm(mocks: &Mocks, joints: [f64; 7]) -> peppygen::Result<()> {
+    mocks
+        .deps
+        .observed_left_arm
+        .joint_states
+        .publish(&joint_states::Message {
+            timestamp: SystemTime::now(),
+            positions: joints.to_vec(),
+            velocities: Vec::new(),
+            efforts: Vec::new(),
+        })
+        .await?;
+    mocks
+        .deps
+        .observed_left_gripper
+        .gripper_states
+        .publish(&gripper_states::Message {
+            timestamp: SystemTime::now(),
+            opening: 0.5,
+            effort: 0.0,
+            max_effort: 0.0,
+        })
+        .await
+}
+
+/// Waits until the panel shows the left arm and its gripper measured, enables the
+/// arm, and waits until the panel shows it enabled.
+pub async fn enable_left_arm(ws: &mut WsClient) {
+    ws.snapshot_until(SNAPSHOT_BUDGET, "left arm measured", |s| {
+        let left = arm(s, "left_arm");
+        !left["arm"]["feedback"].is_null() && !left["gripper"]["feedback"].is_null()
+    })
+    .await;
+    ws.send_text(r#"{"cmd":"set_enabled","arm":"left_arm","on":true}"#)
+        .await
+        .expect("send set_enabled");
+    ws.snapshot_until(SNAPSHOT_BUDGET, "left arm enabled", |s| {
+        arm(s, "left_arm")["enabled"] == true
+    })
+    .await;
 }
 
 /// Waits for the node's `setup` to return, failing the test after

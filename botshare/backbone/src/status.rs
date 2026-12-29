@@ -17,7 +17,7 @@ use control_core::sync::lock_ignoring_poison;
 use crate::failure::{Failure, FailureKind};
 use crate::follower::{Arrival, Follower};
 
-const WHEELS_SILENT: &str = "the base's wheels are silent: retry once base_states reports";
+const WHEELS_SILENT: &str = "the base's wheels are silent, or the base has no write access to them: retry once base_states reports, and after a `peppy node free` of the wheels restart the base's backbone first";
 const NO_ODOMETRY: &str = "the base's odometry has no report yet: retry once base_states reports";
 const WRITER_STREAMS: &str = "the writer of drive_link streams to the base: stop the writer, or wait until 0.5 s pass after its last setpoint, then retry";
 const GOAL_RUNS: &str =

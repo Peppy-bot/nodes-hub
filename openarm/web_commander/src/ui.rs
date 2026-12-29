@@ -230,7 +230,7 @@ pub(crate) enum Command {
         settle_timeout_s: f64,
     },
     // Toggle the streaming deadman for one arm. While enabled, the command stream
-    // emits the arm's target and its gripper's opening on their pairing slots;
+    // emits the arm's target and its gripper's opening on their slots;
     // while disabled it emits nothing for either.
     SetEnabled {
         #[serde(deserialize_with = "arm_by_name")]

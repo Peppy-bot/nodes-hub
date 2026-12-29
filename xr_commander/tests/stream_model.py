@@ -3,11 +3,11 @@ streams to it. Each send goes to the pin of the grip's phase
 after its tick's step. A target drives that pin, and only while the phase is
 engaged. At the first tick with no target after driving, a burst of the value
 held then starts, to the pin last driven, when there is a value; each tick of
-the burst sends it while its pair is in the slot, and the burst ends after
-its send once it sent `BURST_VALUES` values and the stream's burst time
-passed since its first tick, or at the tick its pair left. The stream drives
-another pin only once its burst to the pin it drove ended or that pin left.
-A pair first in delivered order since it joined ahead gets nothing until an
+the burst sends it while the stream may send to that pin, and the burst ends
+after its send once it sent `BURST_VALUES` values and the stream's burst time
+passed since its first tick, or at the tick that may not send to its pin. The
+stream drives another pin only once its burst to the pin it drove ended. A
+device first in delivered order since it joined ahead gets nothing until an
 engagement takes it."""
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ Held = TypeVar("Held")
 
 @dataclass(frozen=True)
 class Burst(Generic[Held]):
-    """A release burst: its pair, the value it holds, its first tick on the
+    """A release burst: its device, the value it holds, its first tick on the
     host's clock, and the values it sent."""
 
     pin: Hashable
@@ -54,7 +54,7 @@ class StreamTick(Generic[Held]):
 class StreamModel(Generic[Held]):
     """A grip stream on `slot` by the rule, whose bursts run `burst_s` at
     least: the pin last driven, whether its last tick drove it, its burst,
-    and the pairs that joined ahead."""
+    and the devices that joined ahead."""
 
     slot: Slot
     burst_s: float
@@ -72,13 +72,13 @@ class StreamModel(Generic[Held]):
             "the burst goes to the pin last driven"
         )
 
-    def with_join_ahead(self, peer: Hashable) -> StreamModel[Held]:
-        """The stream once `peer` joined first in delivered order."""
-        return replace(self, joined_ahead=self.joined_ahead | {peer})
+    def with_join_ahead(self, device: Hashable) -> StreamModel[Held]:
+        """The stream once `device` joined first in delivered order."""
+        return replace(self, joined_ahead=self.joined_ahead | {device})
 
     def engaged(self, pins: Pins) -> StreamModel[Held]:
         """The stream once its grip engaged on `pins`."""
-        taken = frozenset(pin.peer for pin in pins if pin.slot is self.slot)
+        taken = frozenset(pin.device for pin in pins if pin.slot is self.slot)
         return replace(self, joined_ahead=self.joined_ahead - taken)
 
     def stepped(
@@ -87,13 +87,14 @@ class StreamModel(Generic[Held]):
         *,
         target: Held | None,
         held: Held | None,
-        peers: frozenset[Hashable],
+        writable: frozenset[Hashable],
         now_s: float,
     ) -> StreamTick[Held]:
         """The tick whose phase after its step is `phase`, with `target` to
-        drive, `held` for a burst and `peers` on the slot, at `now_s`."""
+        drive, `held` for a burst and `writable` the devices that the
+        stream may send to, at `now_s`."""
         pin = pin_on(driven_pins(phase), self.slot)
-        broken = self._target_broken(phase, pin, target, held, peers)
+        broken = self._target_broken(phase, pin, target, held, writable)
         if target is not None and isinstance(phase, Engaged) and pin is not None:
             driving = replace(self, driven=pin, driving=True, burst=None)
             return StreamTick(driving, (pin, target), False, broken)
@@ -101,7 +102,7 @@ class StreamModel(Generic[Held]):
         if self.driving:
             burst = None if held is None else Burst(self.driven, held, now_s)
         resting = replace(self, driving=False, burst=None)
-        if burst is None or burst.pin not in peers:
+        if burst is None or burst.pin not in writable:
             return StreamTick(resting, None, False, broken)
         sent = burst.sent + 1
         ended = sent >= BURST_VALUES and now_s - burst.started_s >= self.burst_s
@@ -115,21 +116,21 @@ class StreamModel(Generic[Held]):
         pin: Hashable | None,
         target: Held | None,
         held: Held | None,
-        peers: frozenset[Hashable],
+        writable: frozenset[Hashable],
     ) -> tuple[str, ...]:
         """The clauses a tick's target breaks: it drives only an engaged
         phase's pin, and another pin than the one driven only once the burst
-        to that one ended or that one left."""
+        to that one ended or the stream may not send to that one."""
         if target is None:
             return ()
         if not isinstance(phase, Engaged) or pin is None:
             return (f"the pins: a target {target!r} with the phase {phase}",)
         due = self.burst is not None or (self.driving and held is not None)
         old = self.driven
-        if old is not None and old != pin and old in peers and due:
+        if old is not None and old != pin and old in writable and due:
             return (
                 f"the pins: the stream drives {pin!r} while its burst to {old!r},"
-                f" a pair of the slot, runs or is due",
+                f" which may still go out, runs or is due",
             )
         return self._send_broken((pin, target), pin)
 
@@ -137,10 +138,10 @@ class StreamModel(Generic[Held]):
         self, send: tuple[Hashable, Held], pin: Hashable | None
     ) -> tuple[str, ...]:
         """The clauses a send breaks: it goes to the phase's pin, and to no
-        pair that joined ahead."""
+        device that joined ahead."""
         broken: tuple[str, ...] = ()
         if send[0] != pin:
             broken += (f"the pins: {send!r} goes past the pin {pin!r}",)
         if send[0] in self.joined_ahead:
-            broken += (f"the pins: {send!r} goes to a pair that joined ahead",)
+            broken += (f"the pins: {send!r} goes to a device that joined ahead",)
         return broken

@@ -14,8 +14,7 @@ serves runtime scene and object editing.
   `openarm_v2`, `so101`, `botshare_base`
 - One entry per model under `engine/models/`, beside the entry
   `sim_robot_core` shares with every engine
-- Peppy runtime integration over pairing slots and named endpoints, whose slots
-  name no robot
+- Peppy runtime integration over named endpoints, on slots that name no robot
 - A rolling robot, the botshare base, each wheel run as its driver runs it
   in profile velocity mode
 - Headless WebRTC streaming
@@ -68,57 +67,48 @@ sim_isaac/
 
 ## The slots
 
-The engine declares one pairing slot per kind of driven part, each
-`zero_or_more`:
-
-| Slot | Pairing | Role | A pair names |
-|---|---|---|---|
-| `arms` | `joint_link` | follower | an arm of a robot |
-| `grippers` | `gripper_link` | follower | a gripper of a robot |
-| `bases` | `joint_link` | follower | the base of a rolling robot |
-
-and implements one contract per kind of sensor, each `zero_or_more` too:
+The engine implements one contract per kind of part, each on a `zero_or_more`
+slot of named endpoints:
 
 | Slot | Contract | An endpoint is |
 |---|---|---|
+| `arms` | `joint_link` | an arm of a robot |
+| `grippers` | `gripper_link` | a gripper of a robot |
+| `bases` | `joint_link` | the base of a rolling robot: its wheels |
 | `rgb_cameras` | `sim_rgb_camera_link` | a colour camera of a robot |
 | `rgbd_cameras` | `sim_rgbd_camera_link` | a colour and depth camera of a robot |
 | `lidars` | `sim_lidar_2d_link` | a 2-D lidar of a robot |
 
-Nothing in a pairing slot's name says which robot, limb or base a pair is, so
-every pair is read for it through `sim_robot_core.pairs`:
+An endpoint is named after its robot and its part: `arms/alpha.left_arm` is the
+left arm of robot `alpha`, and `rgb_cameras/alpha.wrist_left` its left wrist
+camera. A limb goes by the name the robot answers to in `limb_motion` and
+`limb_state`: `left_arm`, `right_arm`, `left_gripper` and `right_gripper` on an
+OpenArm, `arm` and `gripper` on an SO-101. A base goes by `base`, the one name a
+robot answers to for it in `base_state`. The engine logs the same names.
 
-- a pair's robot is the copy it carries, which is the name the robot attached
-  under. A pair with no copy belongs to the only robot on the stage;
-- a limb pair's limb is the link the pair comes from on the robot's side, so a
-  backbone names its downstream links after its limbs: `left_arm`, `right_arm`,
-  `left_gripper`, `right_gripper` on an OpenArm, `arm` and `gripper` on an
-  SO-101. Those are the names the robot answers to in `limb_motion` and
-  `limb_state`, the names `attach` answers with, and the names the engine logs;
-- a base pair's base is the link it comes from on the robot's side too,
-  `base`, the one name a robot answers to for its base in `base_state`.
-
-A camera or a lidar is an endpoint named after its robot and itself:
-`rgb_cameras/alpha.wrist_left` is the left wrist camera of robot `alpha`. A
-launcher links a relay to the part alone,
-`simulation: "simulation_inst/rgb_cameras/wrist_left"`, and Peppy puts the
-copy's name before it. A robot outside a robot copy has its sensors named
-alone (`rgb_cameras/wrist`), so a stage takes one such robot. A robot's
-endpoints are offered once it stands on the stage, before its `attach` goal
-reports that it stands, and they end as it leaves; a robot whose caller comes
-back keeps them. A link that names a camera or a lidar the robot lacks is
+A launcher links a node to the part alone, and Peppy puts the copy's name before
+it: `left_arm: "simulation_inst/arms/left_arm"` for an OpenArm's backbone,
+`arm: "simulation_inst/arms/arm"` for an SO-101's,
+`base: "simulation_inst/bases/base"` for a rolling robot's,
+`simulation: "simulation_inst/rgb_cameras/wrist_left"` for a camera relay. A
+robot outside a robot copy has its parts named alone (`rgb_cameras/wrist`), so a
+stage takes one such robot. A robot's endpoints are offered once it stands on the
+stage, before its `attach` goal reports that it stands, and they end as it
+leaves; a robot whose caller comes back keeps them, and so does every robot on a
+stage that another joins or leaves. A link that names a part the robot lacks is
 refused, naming it. Nothing is rendered or swept for a camera or a lidar that
-nothing is linked to.
+nothing is linked to. The endpoints are `sim_robot_core`'s, which the MuJoCo node
+shares.
 
-A robot's pair grace time (`robot_pair_grace_ms`) starts again only while its
-pairs are its model's: every limb and the base of its model, and nothing its
-model lacks. When the pair grace time runs out the engine takes the robot out
-and fails its goal with `resource_unavailable`, saying either that the robot
-held no pair or naming both lists: what its pairs name and what its model
-has. A robot is ready once it stands and holds a pair for every limb and the
-base of its model, so an SO-101 is ready with its one arm and its one gripper,
-and a botshare base with its base. Each robot on the stage is held to its own
-model.
+Each arm, gripper and base takes the setpoints of one writer at a time, and
+publishes its states to everything linked to it. The engine checks the turn of
+the writer as it takes each setpoint, so a setpoint that arrives after its
+writer's turn changes nothing. An arm and a gripper hold the last setpoint they
+took once that turn ends, with no writer or with the next one, until a setpoint
+of the next writer.
+
+A robot keeps its place for as long as its `attach` goal runs, whether or not
+something drives it, and it is ready as soon as it stands.
 
 An arm's or a base's setpoint is taken as `sim_robot_core.setpoints` parses
 it: one position per joint, and no velocities or one per joint, each a
@@ -132,13 +122,12 @@ most 0.5 s old on the `joint_states` clock. A future stamp, a missing
 clock or a step back on either clock cancels motion. The engine always
 accepts a valid all-zero rate command. A setpoint expires after 0.5 s of
 engine time from the first step that reads it. On expiry the engine
-clears each wheel's integral and holds the wheel at rate 0. The setpoint also
-belongs to the pair it came on: once a state tick reads the base's pairs
-without that pair, the log says so, naming the pair's leader, the wheels
-are held the same way, and a pair that comes back drives nothing until its
-leader sends. A robot that leaves takes its
-setpoints with it, so a copy that joins again under its name drives nothing
-until its own leaders send.
+clears each wheel's integral and holds the wheel at rate 0. A base's setpoint
+also belongs to the turn of its writer: from the first step after that turn
+ends the wheels are held the same way, the log says so, naming the writer, and
+the next writer drives nothing until it sends. A robot that leaves takes its
+setpoints with it, so a copy that joins again under its name moves nothing
+until its own writers send.
 
 An `attach` goal's `placement` is a pose in `world`, the one frame of the
 simulation, which a placement with no frame names, whose orientation turns
@@ -155,17 +144,16 @@ another model for the robot the caller stands. A goal refused with `busy` takes 
 changes the stage. A robot that leaves gives its name back as soon as its stay
 ends, before the stage lets it go, so a copy that joins straight back is never
 refused for it.
-A cancel of its caller takes the robot out and ends the goal cancelled. The
-sender grace of `attach` is the pair grace time: when the process that sent
-the goal is gone, the robot stays for that time, and then peppy cancels the
-goal and the robot leaves. A caller that comes back within it attaches the
-robot that still stands, and the goal that held the robot ends cancelled,
-saying that another goal of the same caller holds the robot now. The engine
-fails the goal with `resource_unavailable` when it takes the robot out
-itself: the pair grace time ran out, the robot's cameras and lidars could not
-be offered, the caller could not be told that the robot stands, or the
-simulation stops. A stage that cannot stand the robot
-fails the goal with `attempt_failed`.
+A cancel of its caller takes the robot out and ends the goal cancelled. When
+the process that sent the goal is gone, the robot stays for the sender grace of
+`attach` (`robot_sender_grace_ms`), and then peppy cancels the goal and the
+robot leaves. A caller that comes back within it attaches the robot that still
+stands, and the goal that held the robot ends cancelled, saying that another
+goal of the same caller holds the robot now. The engine fails the goal with
+`resource_unavailable` when it takes the robot out itself: the robot's parts
+could not be offered, the caller could not be told that the robot stands, or
+the simulation stops. A stage that cannot stand the robot fails the goal with
+`attempt_failed`.
 
 ## Models
 
@@ -300,8 +288,8 @@ Everything downstream of `attach` takes the robot's own model:
   it turned, summed each step from the angles the articulation reads and
   clamped at the torque over the integral gain either way. PhysX wraps the
   angle of a joint without limits at a full turn, so the loop counts each
-  step's turn less whole turns: the angle a wheel reports on its pair runs
-  on without a jump, a stand or a leave of another robot included.
+  step's turn less whole turns: the angle a wheel reports runs on without a
+  jump, a stand or a leave of another robot included.
 
 ### What a model's USD carries
 
@@ -479,9 +467,9 @@ in radians about +Z:
 {"command": "move_robot_root", "robot": "alpha", "position": [1.5, 0.0, 0.0], "yaw": 1.57}
 ```
 
-A robot's limbs are driven through its own backbone over the limb pairings;
-the scene commander's `move_robot` moves the robot the same way, to a
-`target` in `world`.
+A robot's limbs are driven at their own endpoints, by its backbone; the scene
+commander's `move_robot` moves the robot the same way, to a `target` in
+`world`.
 
 ## Runtime USD Loading
 

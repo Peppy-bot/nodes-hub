@@ -401,7 +401,7 @@ pub async fn run_execute_joint_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LEFT, RIGHT};
+    use crate::test_support::{LEFT, RIGHT, active_turn};
 
     use execute_joint_path::{GoalArmsItem, GoalArmsItemWaypointsItem, GoalRequestData};
 
@@ -690,7 +690,7 @@ mod tests {
         );
 
         let left_streamed = PerArm::from_fn(|_| LeaderActivity::default());
-        left_streamed[LEFT].note(now);
+        left_streamed[LEFT].note(now, active_turn());
         assert_eq!(
             admit_arms(
                 &both,

@@ -8,9 +8,12 @@
     tag: "v1",
     description: [
       "One arm of a real OpenArm robot, v1.0 or v2.0: it drives the seven joint motors of the arm over a CAN interface of its host. It needs the arm hardware on that CAN interface. A robot runs one instance per arm.",
-      "It follows the governed setpoints of openarm_backbone over a joint_link pairing and streams the measured joint states back. It runs the control loop of the hardware (gravity, Coriolis and friction feedforward, plus MIT control) and has no motion logic of its own: the backbone plans and governs every move. It also reports its readiness, the health of each motor, and alerts for a motor that runs hot, is overloaded or has a fault.",
+      "It implements joint_link: it follows the setpoints of its one writer, the governed ones of openarm_backbone on a robot, and streams the measured joint states to every consumer, with a writer or without one. When the writer's turn ends, the arm holds its last setpoint. It runs the control loop of the hardware (gravity, Coriolis and friction feedforward, plus MIT control) and has no motion logic of its own: the backbone plans and governs every move. It also reports its readiness, the health of each motor, and alerts for a motor that runs hot, is overloaded or has a fault.",
     ],
     implements: [
+      // The arm's command loop: the setpoints of its one writer stream in and
+      // the measured state streams back to every consumer.
+      { name: "joint_link", tag: "v1", link_id: "arm" },
       // Per-component readiness a real robot's robot_initializer aggregates.
       // The initializer tells the arm the robot's model (set_model): the arm
       // configures for it, then enables the motors, and is ready once the
@@ -25,27 +28,16 @@
       // alert consumer renders these without knowing this node exists.
       { name: "alert", tag: "v1", link_id: "alerts" },
     ],
-    depends_on: {
-      pairings: [
-        // The exclusive command loop with the backbone: governed setpoints stream in
-        // and the measured state streams back, both scoped to the pair (no
-        // arm_id demux). Optional: the arm boots and holds with no backbone paired,
-        // and the pair is established at the backbone's start (launcher `links:`).
-        { name: "joint_link", tag: "v1", role: "follower", link_id: "backbone", cardinality: "zero_or_one" },
-      ],
-    },
   },
   interfaces: {
     topics: {
       emits: [
-        // The `backbone` pairing slot: the topic this role emits.
-        { link_id: "backbone", name: "joint_states" },
+        { link_id: "arm", name: "joint_states" },
         { link_id: "motor_health", name: "motor_health" },
         { link_id: "alerts", name: "alerts" },
       ],
       consumes: [
-        // The counterpart role's topic on the same slot.
-        { link_id: "backbone", name: "joint_setpoints" },
+        { link_id: "arm", name: "joint_setpoints" },
       ],
     },
     services: {

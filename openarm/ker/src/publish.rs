@@ -1,28 +1,28 @@
 //! Always-on command publisher, the same shape as the commander's: for each
 //! arm, one task streams the arm setpoint at command_rate_hz on that limb's
-//! joint_link pairing slot and one streams the commanded gripper opening on
-//! its gripper_link slot (the slot is the limb, so no id demux), each stamped
+//! joint_link slot and one streams the commanded gripper opening on its
+//! gripper_link slot (the slot is the limb, so no id demux), each stamped
 //! with the time the reader received its frame; the backbone governs
-//! everything before it reaches a follower. A step publishes nothing
+//! everything before it reaches a motor. A step publishes nothing
 //! when the newest sample is missing or stale, or its arm is not engaged, so
 //! that limb holds at its last governed setpoints: skipping is the deadman. Re-publishing an
 //! unchanged sample every step keeps the stream trivially fresh for a backbone
-//! that starts mid-session.
+//! that starts mid-session. A vacant slot has no task.
 //!
 //! Each limb's stream runs its own publish task on its own steps of the
-//! machine's clock, which a leader device streams on, owning its pairing slot's
-//! publisher. Honez publish resolves synchronously, and each task publishes on
-//! its own step, so no limb's setpoint waits behind another's.
+//! machine's clock, which a leader arm streams on, owning its slot's
+//! publisher. Each task publishes on its own step, so no limb's setpoint
+//! waits behind another's.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use control_core::setpoint_stream::{SetpointSink, stream_setpoints};
-use peppygen::NodeRunner;
 use peppygen::clock::PeppyClock;
-use peppygen::paired_topics::{left_arm, left_gripper, right_arm, right_gripper};
+use peppygen::emitted_topics::{left_arm, left_gripper, right_arm, right_gripper};
+use peppygen::{LinkedPublisher, NodeRunner, ProducerRef, write_access};
+use peppylib::Payload;
 use peppylib::runtime::CancellationToken;
-use peppylib::{Payload, TopicPublisher};
 use robot_description::{ArmId, PerArm};
 use tokio::sync::watch;
 
@@ -32,12 +32,12 @@ use crate::robot::{ARMS, LIMBS};
 type BuildJointSetpoint = fn(SystemTime, Vec<f64>, Vec<f64>, Vec<f64>) -> peppygen::Result<Payload>;
 type BuildGripperSetpoint = fn(SystemTime, f64, f64) -> peppygen::Result<Payload>;
 
-/// Each arm's pairing slot message builder, in place order.
+/// Each arm's setpoint message builder, in place order.
 const BUILD_ARM_SETPOINT: PerArm<BuildJointSetpoint, ARMS> = PerArm::new([
     left_arm::joint_setpoints::build_message,
     right_arm::joint_setpoints::build_message,
 ]);
-/// Each gripper's pairing slot message builder, in place order.
+/// Each gripper's setpoint message builder, in place order.
 const BUILD_GRIPPER_SETPOINT: PerArm<BuildGripperSetpoint, ARMS> = PerArm::new([
     left_gripper::gripper_setpoints::build_message,
     right_gripper::gripper_setpoints::build_message,
@@ -47,7 +47,7 @@ const BUILD_GRIPPER_SETPOINT: PerArm<BuildGripperSetpoint, ARMS> = PerArm::new([
 /// means for the node; this only reports.
 #[derive(Debug, thiserror::Error)]
 pub enum PublishFault {
-    #[error("declare the pairing setpoint publishers")]
+    #[error("declare the setpoint publishers")]
     Declare(#[source] peppygen::Error),
 
     #[error("a command stream task died")]
@@ -62,8 +62,7 @@ pub async fn run(
     token: CancellationToken,
 ) -> Result<(), PublishFault> {
     // A failed publisher declaration leaves the node connected to the device
-    // but unable to command anything. One publisher per pairing slot;
-    // publishing while unbound is a legal no-op.
+    // but unable to command anything.
     let (left_arm_pub, right_arm_pub, left_gripper_pub, right_gripper_pub) = tokio::try_join!(
         left_arm::joint_setpoints::declare_publisher(&runner),
         right_arm::joint_setpoints::declare_publisher(&runner),
@@ -71,8 +70,26 @@ pub async fn run(
         right_gripper::gripper_setpoints::declare_publisher(&runner),
     )
     .map_err(PublishFault::Declare)?;
-    let arm_pubs = PerArm::new([left_arm_pub, right_arm_pub]);
-    let gripper_pubs = PerArm::new([left_gripper_pub, right_gripper_pub]);
+    let arm_sinks = PerArm::new([
+        SetpointPublisher::to(
+            write_access::left_arm::bound_producer(&runner),
+            left_arm_pub,
+        ),
+        SetpointPublisher::to(
+            write_access::right_arm::bound_producer(&runner),
+            right_arm_pub,
+        ),
+    ]);
+    let gripper_sinks = PerArm::new([
+        SetpointPublisher::to(
+            write_access::left_gripper::bound_producer(&runner),
+            left_gripper_pub,
+        ),
+        SetpointPublisher::to(
+            write_access::right_gripper::bound_producer(&runner),
+            right_gripper_pub,
+        ),
+    ]);
 
     let mut tasks = tokio::task::JoinSet::new();
     let limb_steps = || {
@@ -81,14 +98,15 @@ pub async fn run(
             .expect("parse_config's period_from_hz refuses a zero period")
     };
 
-    for ((arm, arm_pub), gripper_pub) in PerArm::<(), ARMS>::ids().zip(arm_pubs).zip(gripper_pubs) {
-        // Arm: velocities and efforts stay empty; the backbone shapes its own
-        // velocity feedforward over the governed stream.
+    // Arm: velocities and efforts stay empty; the backbone shapes its own
+    // velocity feedforward over the governed stream.
+    for (arm, sink) in PerArm::<(), ARMS>::ids().zip(arm_sinks) {
+        let Some(sink) = sink else { continue };
         let build_arm = BUILD_ARM_SETPOINT[arm];
         let sample_rx = rx.clone();
         let mut steps = limb_steps();
         tasks.spawn(stream_setpoints(
-            SetpointPublisher(arm_pub),
+            sink,
             async move || steps.next_step().await,
             cancelled(token.clone()),
             LIMBS.arm_name(arm).to_owned(),
@@ -105,14 +123,17 @@ pub async fn run(
                 }))
             },
         ));
-        // Gripper: stream the commanded opening while its arm streams. The
-        // leader trigger carries no effort source: max_effort 0 (no
-        // preference) leaves the follower's ceiling in charge.
+    }
+    // Gripper: stream the commanded opening while its arm streams. The KER's
+    // trigger carries no effort source: max_effort 0 (no preference) leaves
+    // the gripper's own ceiling in charge.
+    for (arm, sink) in PerArm::<(), ARMS>::ids().zip(gripper_sinks) {
+        let Some(sink) = sink else { continue };
         let build_gripper = BUILD_GRIPPER_SETPOINT[arm];
         let sample_rx = rx.clone();
         let mut steps = limb_steps();
         tasks.spawn(stream_setpoints(
-            SetpointPublisher(gripper_pub),
+            sink,
             async move || steps.next_step().await,
             cancelled(token.clone()),
             LIMBS.gripper_name(arm).to_owned(),
@@ -131,6 +152,9 @@ pub async fn run(
     while let Some(result) = tasks.join_next().await {
         result.map_err(PublishFault::StreamTask)?;
     }
+    // With every slot vacant there is no stream, and the end of this function
+    // is the end of the node.
+    token.cancelled().await;
     Ok(())
 }
 
@@ -145,14 +169,28 @@ fn streamable(
     (sample.engaged[arm] && sample.received_at.elapsed() < stale_timeout).then_some(sample)
 }
 
-/// One pairing slot's publisher, as the sink of its setpoint stream.
-struct SetpointPublisher(TopicPublisher);
+/// The sink of one limb's setpoint stream: the device linked to its slot,
+/// which takes a setpoint while this node has the write access to it.
+struct SetpointPublisher {
+    device: ProducerRef,
+    publisher: LinkedPublisher,
+}
+
+impl SetpointPublisher {
+    /// `None` for a vacant slot.
+    fn to(device: Option<&ProducerRef>, publisher: LinkedPublisher) -> Option<Self> {
+        device.cloned().map(|device| Self { device, publisher })
+    }
+}
 
 impl SetpointSink for SetpointPublisher {
     type Message = Payload;
 
     async fn send(&self, message: Payload) -> Result<(), String> {
-        self.0.publish(message).await.map_err(|e| e.to_string())
+        self.publisher
+            .publish(&self.device, message)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -165,8 +203,10 @@ async fn cancelled(token: CancellationToken) {
 mod tests {
     use std::time::{Instant, UNIX_EPOCH};
 
-    use peppygen::fixtures::harness::{Config, Harness};
+    use peppygen::fixtures::harness::{Config, Harness, Mocks};
     use peppylib::testing::HarnessClock;
+    use peppylib::write_access::WriteAccess;
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::engage::fixtures::{BOTH_ENGAGED, STALE};
@@ -260,43 +300,142 @@ mod tests {
         assert_eq!(right.joints[RIGHT], RIGHT_JOINTS);
     }
 
-    // A leader device streams on the machine's clock: while the instance's clock
+    /// A node under `config` that streams the samples of `samples`.
+    async fn start(
+        config: Config,
+        samples: watch::Receiver<Option<KerSample>>,
+    ) -> peppygen::Result<(Harness, Mocks)> {
+        Harness::start_with(
+            Config {
+                parameters: Some(params()),
+                ..config
+            },
+            move |_parameters, runner| async move {
+                peppygen::clock::init(&runner).await?;
+                let token = runner.cancellation_token().clone();
+                tokio::spawn(run(runner, samples, COMMAND_PERIOD, NEVER_STALE, token));
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    /// The setpoint `next` gives, which the stream owes within the budget.
+    async fn setpoint<T>(
+        next: impl Future<Output = peppygen::Result<Option<T>>>,
+    ) -> peppygen::Result<T> {
+        let setpoint = tokio::time::timeout(SETPOINT_BUDGET, next)
+            .await
+            .expect("an engaged arm streams")?;
+        Ok(setpoint.expect("the setpoint subscription is open"))
+    }
+
+    // The KER streams on the machine's clock: while the instance's clock
     // stands at its first tick, an engaged arm streams on, each setpoint stamped
     // with the time its frame was received, before that tick.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engaged_arm_streams_its_captures_while_the_instance_clock_stands_still()
     -> peppygen::Result<()> {
-        let (_, sample_rx) = watch::channel(Some(sample(BOTH_ENGAGED, Duration::ZERO)));
-        let (harness, mut mocks) = Harness::start_with(
-            Config {
-                parameters: Some(params()),
-                clock: HarnessClock::Consumer,
-                ..Config::default()
-            },
-            move |_parameters, runner| async move {
-                peppygen::clock::init(&runner).await?;
-                let token = runner.cancellation_token().clone();
-                tokio::spawn(run(runner, sample_rx, COMMAND_PERIOD, NEVER_STALE, token));
-                Ok(())
-            },
-        )
-        .await?;
+        let (_, samples) = watch::channel(Some(sample(BOTH_ENGAGED, Duration::ZERO)));
+        let on_simulated_time = Config {
+            clock: HarnessClock::Consumer,
+            ..Config::default()
+        };
+        let (harness, mocks) = start(on_simulated_time, samples).await?;
+        let mut left_arm = mocks.deps.left_arm.expect("linked");
 
         harness.clock.tick(STANDING_AT_NS).await?;
         for _ in 0..SETPOINTS {
-            let setpoint = tokio::time::timeout(
-                SETPOINT_BUDGET,
-                mocks.pairings.left_arm.joint_setpoints.next(),
-            )
-            .await
-            .expect("the engaged arm streams while the instance's clock stands still")?
-            .expect("the setpoint subscription is open");
+            let (_, setpoint) = setpoint(left_arm.joint_setpoints.next()).await?;
             assert_eq!(
                 setpoint.timestamp,
                 UNIX_EPOCH + Duration::from_nanos(CAPTURED_AT_NS),
                 "a setpoint is stamped with its frame's capture"
             );
         }
+        harness.shutdown().await
+    }
+
+    // The left arm has no backbone as the KER starts to stream: the right arm
+    // streams all the same, and the left one under the turn of its link as
+    // soon as that link is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_arm_streams_as_soon_as_its_link_is_up() -> peppygen::Result<()> {
+        let (sample_tx, samples) = watch::channel(None);
+        let (harness, mocks) = start(Config::default(), samples).await?;
+        let mut left_arm = mocks.deps.left_arm.expect("linked");
+        let mut right_arm = mocks.deps.right_arm.expect("linked");
+        left_arm.device.free().await;
+
+        sample_tx.send_replace(Some(sample(BOTH_ENGAGED, Duration::ZERO)));
+        let (_, right) = setpoint(right_arm.joint_setpoints.next()).await?;
+        assert_eq!(right.positions, RIGHT_JOINTS);
+
+        left_arm
+            .device
+            .link(
+                &harness.node_producer_ref(),
+                "left_arm",
+                WriteAccess::WhileLinked,
+            )
+            .await?;
+        let (turn, left) = setpoint(left_arm.joint_setpoints.next()).await?;
+        assert_eq!(Some(turn), left_arm.device.turn());
+        assert_eq!(left.positions, LEFT_JOINTS);
+        harness.shutdown().await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_side_streams_with_the_slots_of_the_other_vacant() -> peppygen::Result<()> {
+        let (_, samples) = watch::channel(Some(sample(BOTH_ENGAGED, Duration::ZERO)));
+        let right_alone = Config {
+            left_arm_vacant: true,
+            left_gripper_vacant: true,
+            ..Config::default()
+        };
+        let (harness, mocks) = start(right_alone, samples).await?;
+        let mut right_arm = mocks.deps.right_arm.expect("linked");
+        let mut right_gripper = mocks.deps.right_gripper.expect("linked");
+
+        let (_, arm) = setpoint(right_arm.joint_setpoints.next()).await?;
+        assert_eq!(arm.positions, RIGHT_JOINTS);
+        let (_, gripper) = setpoint(right_gripper.gripper_setpoints.next()).await?;
+        assert_eq!(gripper.opening, RIGHT_OPENING);
+        harness.shutdown().await
+    }
+
+    // The end of the publisher ends the node, so with nothing to drive it
+    // waits for the node's own end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_every_slot_vacant_the_publisher_ends_only_once_cancelled() -> peppygen::Result<()>
+    {
+        let all_vacant = Config {
+            parameters: Some(params()),
+            left_arm_vacant: true,
+            left_gripper_vacant: true,
+            right_arm_vacant: true,
+            right_gripper_vacant: true,
+            ..Config::default()
+        };
+        let (runner_tx, runner_rx) = oneshot::channel();
+        let (harness, _mocks) = Harness::start_with(all_vacant, |_parameters, runner| async move {
+            let _ = runner_tx.send(runner);
+            Ok(())
+        })
+        .await?;
+        let runner = runner_rx.await.expect("the setup ran");
+
+        let token = CancellationToken::new();
+        let (_, samples) = watch::channel(None);
+        let publisher = run(runner, samples, COMMAND_PERIOD, NEVER_STALE, token.clone());
+        let ended_once_cancelled = async {
+            publisher.await.expect("no stream died");
+            token.is_cancelled()
+        };
+        let (ended_once_cancelled, ()) = tokio::join!(ended_once_cancelled, async {
+            token.cancel();
+        });
+        assert!(ended_once_cancelled);
         harness.shutdown().await
     }
 }

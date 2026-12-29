@@ -175,7 +175,8 @@ async fn collect_ends<T>(pending: usize, ends: &mut mpsc::Receiver<T>) -> Vec<T>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{LEFT, RIGHT, contact_gap_refusal};
+    use crate::test_support::{LEFT, RIGHT, active_turn, contact_gap_refusal};
+    use peppylib::testing::MockTurns;
 
     /// A limb with no fresh state is unavailable whatever its leader does;
     /// a fresh limb a leader streams is the leader's.
@@ -237,6 +238,34 @@ mod tests {
         assert!(!free.is_claimed(), "a refusal claims nothing");
     }
 
+    /// A limb its leader streams is free for a goal at the end of the leader's
+    /// turn, however short a time ago its last command came.
+    #[tokio::test]
+    async fn a_limb_is_free_at_the_end_of_its_leaders_turn() {
+        let fresh = AtomicBool::new(true);
+        let move_slot = MoveSlot::default();
+        let now = Instant::now();
+        let turns = MockTurns::default();
+        let streamed = LeaderActivity::default();
+        streamed.note(now, turns.start("leader").await);
+        let admit = || {
+            admit_limb(
+                &HaltState::Clear,
+                &fresh,
+                &streamed,
+                &move_slot,
+                &ARM_WORDS,
+                now,
+            )
+        };
+        assert_eq!(
+            admit().err().map(|f| f.kind),
+            Some(FailureKind::LeaderStreaming)
+        );
+        turns.end().await;
+        assert!(admit().is_ok(), "no leader has the arm");
+    }
+
     /// The fleet hold refuses a goal ahead of every check of its limb: with
     /// `halted`, naming who halted the stack, and with
     /// `resource_unavailable` while the backbone has no fleet listing; a
@@ -246,7 +275,7 @@ mod tests {
         let stale = AtomicBool::new(false);
         let now = Instant::now();
         let streamed = LeaderActivity::default();
-        streamed.note(now);
+        streamed.note(now, active_turn());
         let move_slot = MoveSlot::default();
         let halted = HaltState::Halted {
             by: "mcp_inst".to_string(),

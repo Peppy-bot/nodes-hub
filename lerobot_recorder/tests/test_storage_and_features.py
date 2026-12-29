@@ -24,7 +24,7 @@ from lerobot_recorder.storage import (
     probe_credentials,
     resolved_endpoint,
 )
-from tests.support import action_entry, gripper_entry, joint_entry, make_plan
+from tests.support import arm, gripper, make_plan
 
 
 def test_parse_local_only():
@@ -157,18 +157,12 @@ def test_probe_credentials_refuses_one_key_of_the_pair_alone(tmp_path, held, mis
 
 
 def test_build_features_shapes():
-    plan = make_plan(
-        state=(joint_entry(), gripper_entry()),
-        action=(action_entry(),),
-        color=1,
-        rgbd=1,
-    )
+    plan = make_plan(arm(), gripper(), color=1, rgbd=1)
     schema = SourceSchema(
         layouts=(
             LinkLayout(dims=7, has_velocities=True, has_efforts=False),
             GRIPPER_LAYOUT,
         ),
-        action_layouts=(LinkLayout(dims=7, has_velocities=True, has_efforts=False),),
         color_geometry=((640, 480),),
         rgbd_geometry=((640, 480),),
         depth_geometry=((320, 240),),
@@ -177,8 +171,8 @@ def test_build_features_shapes():
     features = build_features(schema, plan)
     assert features["observation.state"]["shape"] == (8,)
     assert features["observation.state"]["names"][-1] == "grip0_opening"
-    assert features["action"]["shape"] == (7,)
-    assert features["action"]["names"][0] == "arm0_j0"
+    # The action holds the commanded positions of the same limbs.
+    assert features["action"] == features["observation.state"]
     # Optional vectors cover exactly the sources whose wire delivers them.
     assert features["observation.velocities"]["shape"] == (7,)
     assert features["observation.efforts"]["names"] == ["grip0_effort"]

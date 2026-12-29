@@ -1,25 +1,22 @@
 """Typed peppygen IO for the Isaac Sim simulation.
 
 Bridges the physics thread (sync, runs the engine step in an executor) to the
-node_runner's asyncio loop, where peppygen pairing pub/sub lives. The engine
-plays the follower role of every limb's joint_link / gripper_link pairing on
-two slots, `arms` and `grippers`, and of every base's joint_link pairing on
-`bases`, each holding any number of pairs: one consume task per slot holds a
-generated `subscribe()` subscription (gap-free, in-order) and hands each
-setpoint to sim_robot_core's `Setpoints`, which keeps the latest of each
-limb and base of each robot; the physics thread reads those and publishes
-each robot's stamped measured state back on the pair of the same limb or
-base. A pair carries the copy its robot attached under and the link it comes
-from on the robot's side, which is what tells one robot's parts from
-another's and one part from the next (sim_robot_core.pairs), and a pair of a
-robot the engine does not stand is left alone.
+node_runner's asyncio loop, where the peppygen topics live. The engine
+implements joint_link for every arm on `arms` and for the wheels of every base
+on `bases`, and gripper_link for every gripper on `grippers`, one named
+endpoint per part of each robot standing (sim_robot_core.endpoints). Each
+endpoint takes the setpoints of the one writer that has it, through a held
+subscription (gap-free, in-order) that hands them to sim_robot_core's
+`Setpoints`, which keeps the latest of each part of each robot; the physics
+thread reads those and publishes the part's stamped measured state at the same
+endpoint, whether something writes or not.
 
 The engine implements sim_rgb_camera_link and sim_rgbd_camera_link on
 `rgb_cameras` and `rgbd_cameras` and sim_lidar_2d_link on `lidars`, one named
-endpoint per camera and lidar of each robot standing (sim_robot_core.sensors).
-Finished frames go to the same loop, and a frame whose stream's previous
-publish is still in flight is dropped; a lidar's scans go out the same way. Every
-hop is a generated peppygen topic.
+endpoint per camera and lidar of each robot standing. Finished frames go to the
+same loop, and a frame whose stream's previous publish is still in flight is
+dropped; a lidar's scans go out the same way. Every hop is a generated peppygen
+topic.
 
 Beside these, the engine emits object_state's object_states topic: a
 full snapshot of every spawned object on the state tick, dropped instead of
@@ -41,13 +38,17 @@ import logging
 import math
 import threading
 import time
-from functools import partial
 from typing import Optional
 
 import peppylib
 from control_core_py.geometry import Pose
 from peppygen import clock
-from peppylib.clock import ClockPublisher
+from peppygen.consumed_topics.arms import joint_setpoints as arm_setpoints
+from peppygen.consumed_topics.bases import joint_setpoints as base_setpoints
+from peppygen.consumed_topics.grippers import gripper_setpoints
+from peppygen.emitted_topics.arms import joint_states as arm_states
+from peppygen.emitted_topics.bases import joint_states as base_states
+from peppygen.emitted_topics.grippers import gripper_states
 from peppygen.emitted_topics.lidars import scan_stream as lidar_scans
 from peppygen.emitted_topics.objects import object_states
 from peppygen.emitted_topics.rgb_cameras import geometry as rgb_geometry
@@ -57,41 +58,24 @@ from peppygen.emitted_topics.rgbd_cameras import depth_stream as rgbd_depth
 from peppygen.emitted_topics.rgbd_cameras import geometry as rgbd_geometry
 from peppygen.emitted_topics.rgbd_cameras import stream_info as rgbd_info
 from peppygen.emitted_topics.rgbd_cameras import video_stream as rgbd_video
-from peppygen.paired_topics.arms import joint_setpoints as arm_setpoints
-from peppygen.paired_topics.arms import joint_states as arm_states
-from peppygen.paired_topics.bases import joint_setpoints as base_setpoints
-from peppygen.paired_topics.bases import joint_states as base_states
-from peppygen.paired_topics.grippers import gripper_setpoints
-from peppygen.paired_topics.grippers import gripper_states
+from peppylib.clock import ClockPublisher
 from sim_robot_core.cameras import DISTORTION_MODEL, CameraConfig
+from sim_robot_core.endpoints import RobotEndpoints, camera_slot
 from sim_robot_core.lidars import LidarConfig
-from sim_robot_core.pairs import (
+from sim_robot_core.registry import Robot
+from sim_robot_core.setpoints import Setpoints
+from sim_robot_core.slots import (
     ARMS,
     BASE_NAME,
     BASES,
     GRIPPERS,
-    Held,
-    PairTable,
-)
-from sim_robot_core.registry import Registry, Robot
-from sim_robot_core.sensors import (
     LIDARS,
     RGB_CAMERAS,
     RGBD_CAMERAS,
-    SensorEndpoints,
-    camera_slot,
 )
-from sim_robot_core.setpoints import Setpoints
 from sim_robot_core.world import WORLD
 
 logger = logging.getLogger(__name__)
-
-# The topic each driven slot's setpoints arrive on.
-_SETPOINT_TOPICS = (
-    (ARMS, arm_setpoints),
-    (GRIPPERS, gripper_setpoints),
-    (BASES, base_setpoints),
-)
 
 # The clock topic reserves zero for "no tick observed yet", so the smallest
 # instant an engine can carry is one nanosecond. A timeline still sitting at
@@ -100,8 +84,10 @@ _SETPOINT_TOPICS = (
 # the same instant instead of differing by the wire's own clamp.
 _MIN_ENGINE_TIME_S = 1e-9
 
-# Topic and surface names, spelled once: a sensor's publishers are keyed by
+# Topic and surface names, spelled once: a part's publishers are keyed by
 # topic and a guard by (robot, camera or lidar, surface).
+_JOINT_STATES = "joint_states"
+_GRIPPER_STATES = "gripper_states"
 _VIDEO_STREAM = "video_stream"
 _DEPTH_STREAM = "depth_stream"
 _STREAM_INFO = "stream_info"
@@ -165,44 +151,33 @@ class _PublishGuard:
 
 
 class SimTopicIO:
-    """Owns the typed publishers + setpoint-consume tasks on the node loop, and
-    the setpoints they take, which the physics thread reads each step
-    (`setpoints`)."""
+    """Owns the endpoints of the robots standing and their typed publishers on
+    the node loop, and the setpoints they take, which the physics thread reads
+    each step (`setpoints`)."""
 
     def __init__(
         self,
         node_runner: peppylib.NodeRunner,
         loop: asyncio.AbstractEventLoop,
-        robots: Registry,
         renders: bool,
     ) -> None:
         self._node_runner = node_runner
         self._loop = loop
-        # The three pairing slots, read into robots, limbs and bases.
-        self._pairs = PairTable(
-            {
-                ARMS: lambda: arm_setpoints.peers(node_runner),
-                GRIPPERS: lambda: gripper_setpoints.peers(node_runner),
-                BASES: lambda: base_setpoints.peers(node_runner),
-            },
-            robots.sole_name,
-        )
-        self._arm_pub: Optional[peppylib.PeerPublisher] = None
-        self._gripper_pub: Optional[peppylib.PeerPublisher] = None
-        self._base_pub: Optional[peppylib.PeerPublisher] = None
-        # The latest setpoint of each limb and base of each robot admitted to
-        # the scene, whose models say how many joints each of their arms and
-        # bases takes a setpoint for.
-        self.setpoints = Setpoints(self._pairs, robots, self._base_clocks)
+        # The latest setpoint of each arm, gripper and base of each robot, from
+        # the writer of its endpoint.
+        self.setpoints = Setpoints(self._base_clocks)
         # Held while a camera's or a lidar's guard is made, on the physics
         # thread.
         self._guards_lock = threading.Lock()
-        # The cameras and lidars each robot standing offers, with a publisher
-        # for each of their topics.
+        # The parts each robot standing offers, with a publisher for each of
+        # the topics the engine emits there.
         self._renders = renders
-        self._sensors = SensorEndpoints(
+        self._parts = RobotEndpoints(
             node_runner,
             {
+                ARMS: {_JOINT_STATES: arm_states},
+                GRIPPERS: {_GRIPPER_STATES: gripper_states},
+                BASES: {_JOINT_STATES: base_states},
                 RGB_CAMERAS: {
                     _VIDEO_STREAM: rgb_video,
                     _STREAM_INFO: rgb_info,
@@ -216,6 +191,8 @@ class SimTopicIO:
                 },
                 LIDARS: {_SCAN_STREAM: lidar_scans},
             },
+            {ARMS: arm_setpoints, GRIPPERS: gripper_setpoints, BASES: base_setpoints},
+            self.setpoints,
         )
         # The in-flight guards of the cameras and lidars.
         self._sensor_guards: dict[tuple[str, str, str], _PublishGuard] = {}
@@ -223,7 +200,6 @@ class SimTopicIO:
         # objects are one stream.
         self._object_states_pub: Optional[peppylib.TopicPublisher] = None
         self._object_states_guard = _PublishGuard()
-        self._tasks: list[asyncio.Task] = []
         # Set in start() when the deployment names this instance the
         # publisher of a clock domain.
         self._clock_publisher: Optional[ClockPublisher] = None
@@ -238,9 +214,9 @@ class SimTopicIO:
         self._clock_publish_failed = False
 
     async def start(self) -> None:
-        """Declare publishers and spawn the setpoint-consume loops. Runs on the
-        node loop before the sim thread starts. A publish to a robot holding
-        no pair is dropped, so bringup order never matters."""
+        """Binds the clock and declares the object_states publisher. Runs on
+        the node loop before the sim thread starts. A robot's own publishers
+        come with its endpoints (`offer`)."""
         # State timestamps read this instance's bound clock, the one its
         # consumers read too, so samples age on one timeline.
         await clock.init(self._node_runner)
@@ -249,62 +225,40 @@ class SimTopicIO:
         self._clock_publisher = await ClockPublisher.for_node(self._node_runner)
         if self._clock_publisher is not None:
             logger.info(f"publishing clock domain {self._clock_publisher.domain}")
-        self._arm_pub = await arm_states.declare_publisher(self._node_runner)
-        self._gripper_pub = await gripper_states.declare_publisher(self._node_runner)
-        self._base_pub = await base_states.declare_publisher(self._node_runner)
         self._object_states_pub = await object_states.declare_publisher(self._node_runner)
-        runner = self._node_runner
-        token = runner.cancellation_token()
-        self._tasks = [
-            asyncio.create_task(
-                self.setpoints.consume(slot, partial(topic.subscribe, runner), token)
-            )
-            for slot, topic in _SETPOINT_TOPICS
-        ]
 
-    async def stop(self) -> None:
-        for task in self._tasks:
-            task.cancel()
-        # Let the cancellations land so the consume loops exit before teardown.
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+    async def offer(self, robot: Robot) -> None:
+        """Offers the arms, the grippers, the base, the cameras and the lidars
+        of `robot`, which now stands, and no camera when the engine renders
+        none. Runs on the node loop."""
+        await self._parts.offer(robot, self._renders)
 
-    def held_by(self, robot: str) -> Held:
-        """What `robot` holds on the three pairing slots: the limbs and the
-        base its pairs drive. Read on the node loop, which is what keeps a
-        robot in the scene and what its readiness asks."""
-        return self._pairs.held_by(robot)
-
-    async def offer_sensors(self, robot: Robot) -> None:
-        """Offers the cameras and lidars of `robot`, which now stands, and no
-        camera when the engine renders none. Runs on the node loop."""
-        await self._sensors.offer(robot, self._renders)
-
-    def withdraw_sensors(self, robot: Robot) -> None:
-        """Takes the cameras and lidars of `robot`, which leaves, out. Runs on
-        the node loop."""
-        self._sensors.withdraw(robot)
+    def withdraw(self, robot: Robot) -> None:
+        """Takes the parts of `robot`, which leaves, out. Runs on the node
+        loop."""
+        self._parts.withdraw(robot)
 
     def filmed_robots(self) -> set[str]:
         """The robots of which something reads a camera: the engine mounts a
         rig on those and on no others. Read on the physics thread, once per
         state tick."""
-        return {robot for robot, _ in self._sensors.linked(RGB_CAMERAS, RGBD_CAMERAS)}
+        return {robot for robot, _ in self._parts.linked(RGB_CAMERAS, RGBD_CAMERAS)}
 
     def camera_linked(self, robot: str, camera: CameraConfig) -> bool:
         """Whether something reads `robot`'s `camera`, which is rendered only
         while something does. Read on the physics thread, each step."""
-        return self._sensors.is_linked(camera_slot(camera), robot, camera.name)
+        return self._parts.is_linked(camera_slot(camera), robot, camera.name)
 
     def linked_lidars(self) -> set[tuple[str, str]]:
         """Each lidar that something reads, as (robot, lidar): the engine
         sweeps those and no others. Read on the physics thread, once per state
         tick."""
-        return self._sensors.linked(LIDARS)
+        return self._parts.linked(LIDARS)
 
     def lidar_linked(self, robot: str, name: str) -> bool:
         """Whether something reads the scans of `robot`'s lidar `name`. Read
         on the physics thread, at each scan start."""
-        return self._sensors.is_linked(LIDARS, robot, name)
+        return self._parts.is_linked(LIDARS, robot, name)
 
     # --- called from the physics thread ---
 
@@ -399,33 +353,27 @@ class SimTopicIO:
     def publish_arm_states(
         self, robot: str, arm: str, positions: list[float], velocities: list[float]
     ) -> None:
-        if self._arm_pub is None:
-            return
         # Efforts are empty: the engine measures no joint torques.
         payload = arm_states.build_message(self.timestamp_s(), positions, velocities, [])
-        self._schedule_publish(self._arm_pub, ARMS, robot, arm, payload)
+        self._schedule_publish(ARMS, robot, arm, _JOINT_STATES, payload)
 
     def publish_base_states(
         self, robot: str, positions: list[float], velocities: list[float]
     ) -> None:
         """The measured angles and rates of `robot`'s wheels, left then
-        right, on its base's pair."""
-        if self._base_pub is None:
-            return
+        right, at its base's endpoint."""
         # Efforts are empty, as an arm's are: the engine measures no joint
         # torques.
         payload = base_states.build_message(self.timestamp_s(), positions, velocities, [])
-        self._schedule_publish(self._base_pub, BASES, robot, BASE_NAME, payload)
+        self._schedule_publish(BASES, robot, BASE_NAME, _JOINT_STATES, payload)
 
     def publish_gripper_states(
         self, robot: str, gripper: str, opening: float, force: float = 0.0
     ) -> None:
-        if self._gripper_pub is None:
-            return
-        # The engine torque rides as the pairing effort; the ceiling is 0
+        # The engine torque rides as the effort; the ceiling is 0
         # (no effort control).
         payload = gripper_states.build_message(self.timestamp_s(), opening, force, 0.0)
-        self._schedule_publish(self._gripper_pub, GRIPPERS, robot, gripper, payload)
+        self._schedule_publish(GRIPPERS, robot, gripper, _GRIPPER_STATES, payload)
 
     def publish_color_frame(
         self,
@@ -696,7 +644,7 @@ class SimTopicIO:
         """One camera's or lidar's batch, behind that robot's own guard on
         this surface. False when the robot offers no such camera or lidar on
         `slot`, so there is nothing to publish on."""
-        sensor = self._sensors.of(slot, robot, name)
+        sensor = self._parts.of(slot, robot, name)
         if sensor is None:
             return False
         return self._publish_batch(
@@ -751,22 +699,18 @@ class SimTopicIO:
         return True
 
     def _schedule_publish(
-        self,
-        publisher: peppylib.PeerPublisher,
-        slot: str,
-        robot: str,
-        limb: str,
-        payload: bytes,
+        self, slot: str, robot: str, part: str, topic: str, payload: bytes
     ) -> None:
-        # Hand the publish to the node loop and return immediately; the physics
-        # thread must never block on messaging. The pair this limb reaches is
-        # read on the loop, so a publish to a robot whose pair ended between
-        # the step and the publish is dropped.
+        """Hands the measured state of a driven part to the node loop and
+        returns: the physics thread must never block on messaging. The state of
+        a robot whose parts are not offered goes nowhere."""
+        offered = self._parts.of(slot, robot, part)
+        if offered is None:
+            return
+        publisher = offered.publishers[topic]
+
         def _publish() -> None:
-            peer = self._pairs.peer_of(slot, robot, limb)
-            if peer is None:
-                return
-            task = asyncio.ensure_future(publisher.publish_to(peer, payload))
+            task = asyncio.ensure_future(publisher.publish(payload))
             task.add_done_callback(_log_publish_error)
 
         try:

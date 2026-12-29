@@ -1,4 +1,4 @@
-"""Wiring: parameters, the WebXR server, the paired robots, the fleet, one
+"""Wiring: parameters, the WebXR server, the linked robots, the fleet, one
 task per stream.
 
 The server is started, never awaited: the health probe registers only once
@@ -43,26 +43,32 @@ from peppygen.consumed_topics.base import drive_states as base_drive_states
 from peppygen.consumed_topics.color_cameras import (
     video_stream as color_cameras_video_stream,
 )
+from peppygen.consumed_topics.left_arm import pose_states as left_arm_pose_states
 from peppygen.consumed_topics.motor_health import (
     motor_health as motor_health_topic,
 )
 from peppygen.consumed_topics.rgbd_cameras import (
     video_stream as rgbd_cameras_video_stream,
 )
+from peppygen.consumed_topics.right_arm import pose_states as right_arm_pose_states
 from peppygen.emitted_topics.base import drive_setpoints as base_drive_setpoints
 from peppygen.emitted_topics.headset import page as headset_page_topic
-from peppygen.paired_topics.left_arm import pose_setpoints as left_arm_pose_setpoints
-from peppygen.paired_topics.left_arm import pose_states as left_arm_pose_states
-from peppygen.paired_topics.left_gripper import (
+from peppygen.emitted_topics.left_arm import pose_setpoints as left_arm_pose_setpoints
+from peppygen.emitted_topics.left_gripper import (
     gripper_setpoints as left_gripper_setpoints,
 )
-from peppygen.paired_topics.right_arm import pose_setpoints as right_arm_pose_setpoints
-from peppygen.paired_topics.right_arm import pose_states as right_arm_pose_states
-from peppygen.paired_topics.right_gripper import (
+from peppygen.emitted_topics.right_arm import (
+    pose_setpoints as right_arm_pose_setpoints,
+)
+from peppygen.emitted_topics.right_gripper import (
     gripper_setpoints as right_gripper_setpoints,
 )
 from peppygen.parameters import Parameters
 from peppygen.write_access import base as base_write_access
+from peppygen.write_access import left_arm as left_arm_write_access
+from peppygen.write_access import left_gripper as left_gripper_write_access
+from peppygen.write_access import right_arm as right_arm_write_access
+from peppygen.write_access import right_gripper as right_gripper_write_access
 from teleop_xr.video_stream import ExternalVideoSource
 
 from xr_commander import (
@@ -89,14 +95,16 @@ from xr_commander.bus import log
 from xr_commander.clutch import HandClutch
 from xr_commander.devices import Hand, primary_pressed, secondary_pressed
 from xr_commander.publish import MeasuredPoses
-from xr_commander.robots import PairedRobots
+from xr_commander.robots import LinkedRobots
 from xr_commander.xr import XrSession
 
 
 @dataclass(frozen=True)
 class _HandWiring:
-    """The three generated modules one operator hand drives."""
+    """The generated modules of what one operator hand drives."""
 
+    arm: ModuleType
+    gripper: ModuleType
     pose_setpoints: ModuleType
     pose_states: ModuleType
     gripper_setpoints: ModuleType
@@ -105,11 +113,15 @@ class _HandWiring:
 # Keyed by WebXR handedness; the launcher decides which limb a hand drives.
 _HANDS = {
     Hand.LEFT: _HandWiring(
+        arm=left_arm_write_access,
+        gripper=left_gripper_write_access,
         pose_setpoints=left_arm_pose_setpoints,
         pose_states=left_arm_pose_states,
         gripper_setpoints=left_gripper_setpoints,
     ),
     Hand.RIGHT: _HandWiring(
+        arm=right_arm_write_access,
+        gripper=right_gripper_write_access,
         pose_setpoints=right_arm_pose_setpoints,
         pose_states=right_arm_pose_states,
         gripper_setpoints=right_gripper_setpoints,
@@ -129,6 +141,17 @@ _POSTURE_BUTTONS = (
     (postures_move_to_home, primary_pressed),
     (postures_move_to_ready, secondary_pressed),
 )
+
+
+def _write_access_modules() -> dict[
+    tuple[grip_world.GripName, grip_world.Slot], ModuleType
+]:
+    """The write access module of each slot of each grip."""
+    modules = {(grip_world.BASE, grip_world.Slot.BASE): base_write_access}
+    for hand, wiring in _HANDS.items():
+        modules[hand, grip_world.Slot.ARM] = wiring.arm
+        modules[hand, grip_world.Slot.GRIPPER] = wiring.gripper
+    return modules
 
 
 def _headset_url_hint(page_urls: Sequence[str], port: int) -> str:
@@ -182,13 +205,13 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         video_sources=video_sources,
     )
 
-    # Every robot's backbone pairs into the slots of its arms and grippers, and
-    # its base is linked; the hands drive the chosen one.
-    robots = PairedRobots(
+    # The arms, the grippers and the base of every robot are linked to the
+    # slots; the hands drive the chosen robot.
+    robots = LinkedRobots(
         node_runner,
-        arms={hand: wiring.pose_setpoints for hand, wiring in _HANDS.items()},
-        grippers={hand: wiring.gripper_setpoints for hand, wiring in _HANDS.items()},
-        base=base_drive_states,
+        arms={hand: wiring.arm for hand, wiring in _HANDS.items()},
+        grippers={hand: wiring.gripper for hand, wiring in _HANDS.items()},
+        base=base_write_access,
     )
     # The robot leases: the headset holds the lease of the robot a person
     # drives, and follows the fleet listing.
@@ -215,7 +238,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             check_move_module=fleet_check_move,
             timing=fleet_timing,
         ),
-        base.BaseAccess(node_runner, base_write_access, fleet_timing),
+        drive.SlotWriteAccess(node_runner, _write_access_modules(), fleet_timing),
         stops,
         postures.PostureGoals(
             node_runner,
@@ -414,16 +437,14 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         )
     )
 
-    # Shared with the status panel, which reports the same pairs the streams
-    # command.
-    def slot_peer(topic_module):
-        return lambda: robots.peer_of(topic_module, robots.chosen())
+    def chosen_device(slot, handedness):
+        return lambda: slot(handedness).of(robots.chosen())
 
     base_source = panel.BaseSource(
         grip=functools.partial(driver.grip_status, grip_world.BASE),
         reports=base_reports,
         stops=stops,
-        chosen=lambda: robots.bases().pin_of(robots.chosen()),
+        chosen=lambda: robots.bases().of(robots.chosen()),
     )
     hands = tuple(
         panel.HandSource(
@@ -431,10 +452,10 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
             clutch=HandClutch(settings.motion_scale),
             grip=functools.partial(driver.grip_status, handedness),
             measured=MeasuredPoses(instance_clock),
-            arm_peer=slot_peer(wiring.pose_setpoints),
-            gripper_peer=slot_peer(wiring.gripper_setpoints),
+            arm_device=chosen_device(robots.arms, handedness),
+            gripper_device=chosen_device(robots.grippers, handedness),
         )
-        for handedness, wiring in _HANDS.items()
+        for handedness in _HANDS
     )
     if panel_sink is not None:
         tasks.append(
@@ -474,7 +495,6 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                 publish.stream_pose(
                     node_runner,
                     topic_module=wiring.pose_setpoints,
-                    gripper_module=wiring.gripper_setpoints,
                     handedness=hand.handedness,
                     driver=driver,
                     clutch=hand.clutch,
@@ -493,6 +513,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
                     topic_module=wiring.gripper_setpoints,
                     handedness=hand.handedness,
                     driver=driver,
+                    clutch=hand.clutch,
                     session=session,
                     robots=robots,
                     settings=settings,

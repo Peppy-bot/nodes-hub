@@ -28,6 +28,18 @@ from control_core_py.halt import (
 )
 from control_core_py.runtime import CancellationToken, SetpointError
 from peppygen import NodeBuilder, NodeRunner
+from peppygen.consumed_topics.arm import joint_states as follower_joint_states
+from peppygen.consumed_topics.gripper import gripper_states as follower_gripper_states
+from peppygen.consumed_topics.leader_arm import joint_setpoints as leader_joint_setpoints
+from peppygen.consumed_topics.leader_gripper import (
+    gripper_setpoints as leader_gripper_setpoints,
+)
+from peppygen.consumed_topics.leader_pose import pose_setpoints as leader_pose_setpoints
+from peppygen.emitted_topics.arm import joint_setpoints as follower_joint_setpoints
+from peppygen.emitted_topics.gripper import gripper_setpoints as follower_gripper_setpoints
+from peppygen.emitted_topics.leader_arm import joint_states as leader_joint_states
+from peppygen.emitted_topics.leader_gripper import gripper_states as leader_gripper_states
+from peppygen.emitted_topics.leader_pose import pose_states as leader_pose_states
 from peppygen.emitted_topics.limb_state import limb_states
 from peppygen.emitted_topics.robot_stop import stops as robot_stops
 from peppygen.emitted_topics.transforms import transforms
@@ -41,21 +53,12 @@ from peppygen.exposed_actions.postures import move_to_home, move_to_ready
 from peppygen.exposed_services.limb_motion import check_arm_move
 from peppygen.exposed_services.robot_stop import stop as robot_stop
 from peppygen.exposed_services.limb_state import get_limb_names
-from peppygen.paired_topics.arm import joint_setpoints as follower_joint_setpoints
-from peppygen.paired_topics.arm import joint_states as follower_joint_states
-from peppygen.paired_topics.gripper import (
-    gripper_setpoints as follower_gripper_setpoints,
-)
-from peppygen.paired_topics.gripper import gripper_states as follower_gripper_states
-from peppygen.paired_topics.leader_arm import joint_setpoints as leader_joint_setpoints
-from peppygen.paired_topics.leader_arm import joint_states as leader_joint_states
-from peppygen.paired_topics.leader_gripper import (
-    gripper_setpoints as leader_gripper_setpoints,
-)
-from peppygen.paired_topics.leader_gripper import gripper_states as leader_gripper_states
-from peppygen.paired_topics.leader_pose import pose_setpoints as leader_pose_setpoints
-from peppygen.paired_topics.leader_pose import pose_states as leader_pose_states
 from peppygen.parameters import Parameters
+from peppygen.write_access import arm as arm_access
+from peppygen.write_access import gripper as gripper_access
+from peppygen.write_access import leader_arm as leader_arm_access
+from peppygen.write_access import leader_pose as leader_pose_access
+from peppylib import Turn
 from so101.setpoints import parse_gripper_setpoint, parse_joint_setpoints
 from so101.staleness import WIRE_AGE_LIMIT_S
 
@@ -164,7 +167,10 @@ async def _run_control(
 ):
     """The control loop: one step every `period_s` of the clock's monotonic
     reading, each ticking both limbs at the step's time and publishing what
-    they command."""
+    they command to the limb's follower. A limb with no follower linked has
+    no fresh state, so it commands nothing."""
+    arm_follower = arm_access.bound_producer(node_runner)
+    gripper_follower = gripper_access.bound_producer(node_runner)
     arm_pub = await follower_joint_setpoints.declare_publisher(node_runner)
     gripper_pub = await follower_gripper_setpoints.declare_publisher(node_runner)
     arm_computing = runtime.Latch()
@@ -178,7 +184,7 @@ async def _run_control(
         now."""
         return stamp if stamp is not None else clock.now()
 
-    async def publish_setpoint(publisher, failing, report, command, build, label):
+    async def publish_setpoint(publisher, follower, failing, report, command, build, label):
         """Publish one tick's setpoint and report its fate. The fate feeds the
         plan lifecycle: a goal completes only when its final sample is
         delivered, and an undelivered mid-plan sample fails the plan it came
@@ -190,7 +196,7 @@ async def _run_control(
         if coordinator.clock_went_back():
             return
         try:
-            await publisher.publish(build(command))
+            await publisher.publish(follower, build(command))
         except Exception as e:
             failing.trip(f"{label} publish failing: {e!r}")
             fate = (False, None)
@@ -224,6 +230,7 @@ async def _run_control(
             if gripper_target is not None:
                 await publish_setpoint(
                     gripper_pub,
+                    gripper_follower,
                     gripper_failing,
                     coordinator.gripper_published,
                     gripper_target,
@@ -235,6 +242,7 @@ async def _run_control(
             if arm_target is not None:
                 await publish_setpoint(
                     arm_pub,
+                    arm_follower,
                     arm_failing,
                     coordinator.arm_published,
                     arm_target,
@@ -243,6 +251,28 @@ async def _run_control(
                     ),
                     "arm setpoint",
                 )
+
+
+# The leader slot of the arm that each mode follows, and the contract of the
+# slot's writer.
+_ARM_LEADERS = {
+    UpstreamMode.JOINTS: (leader_arm_access, "joint_link:v1"),
+    UpstreamMode.POSE: (leader_pose_access, "pose_link:v1"),
+}
+
+
+def _refuse_the_other_kind(node_runner: NodeRunner, mode: UpstreamMode) -> None:
+    """Refuse, as it links, every writer of the arm's leader slot that `mode`
+    does not follow: nothing reads its setpoints."""
+    other = UpstreamMode.POSE if mode is UpstreamMode.JOINTS else UpstreamMode.JOINTS
+    followed, contract = _ARM_LEADERS[mode]
+    refused, refused_contract = _ARM_LEADERS[other]
+    reason = (
+        f'this backbone runs with upstream_mode "{mode.value}", so it follows no '
+        f"{refused_contract} writer: link a node that writes {contract} to "
+        f'{followed.LINK_ID}, or start the backbone with upstream_mode "{other.value}"'
+    )
+    refused.admit_writers(node_runner, lambda _writer, _access: reason)
 
 
 async def _consume(
@@ -255,7 +285,8 @@ async def _consume(
     handle,
 ):
     """One upstream leader stream over the shared gated consume, from the
-    clock's first time on."""
+    clock's first time on: `handle` gets each setpoint with the turn of the
+    leader that sent it."""
     subscription = await topic_module.subscribe(node_runner)
     await clock.started()
     await runtime.consume_gated(subscription, token, label, clock.now, stale_timeout_s, handle)
@@ -275,13 +306,14 @@ async def _consume_pose_setpoints(
     the latest time, is stamped as it is taken. A setpoint the tree cannot
     place is rejected, as one no contract takes is."""
 
-    async def handle(m) -> None:
+    async def handle(turn: Turn, m) -> None:
         setpoint = parse_pose_setpoint(m.frame, m.timestamp, m.position, m.orientation)
         try:
             pose = await placer.place_setpoint(setpoint)
         except Refusal as e:
             raise SetpointError(str(e)) from None
-        coordinator.leader_pose.set(
+        coordinator.leader_pose.take(
+            turn,
             (pose.position.position, pose.orientation.xyzw),
             wire_timestamp_s=clock.now() if m.timestamp is None else m.timestamp,
         )
@@ -361,20 +393,19 @@ async def _publish_readouts(
     clock: peppygen.clock.PeppyClock,
     coordinator: Coordinator,
     kinematics: Kinematics,
-    pose_mode: bool,
     started_s: float,
     token: CancellationToken,
 ):
     """The FK-backed readouts on the clock's steps, one solve per snapshot:
-    limb_states (the pairing-free whole-robot readout; any stale limb skips
-    the step, a partial robot is not a snapshot), the transforms of the arm's
-    and the gripper's joints of that snapshot, which started over at
-    `started_s`, and, in pose mode, the pose_states relay on the leader slot.
-    Every pose is in the robot frame, and stamps are the measurement's
-    capture time."""
+    limb_states (the whole-robot readout; any stale limb skips the step, a
+    partial robot is not a snapshot), the transforms of the arm's and the
+    gripper's joints of that snapshot, which started over at `started_s`, and
+    the pose_states of leader_pose, which pose_link publishes whichever
+    command kind the arm takes. Every pose is in the robot frame, and stamps
+    are the measurement's capture time."""
     limb_publisher = await limb_states.declare_publisher(node_runner)
     transforms_publisher = await transforms.declare_publisher(node_runner)
-    pose_publisher = await leader_pose_states.declare_publisher(node_runner) if pose_mode else None
+    pose_publisher = await leader_pose_states.declare_publisher(node_runner)
     failing = runtime.Latch()
     steps = clock.steps(_READOUT_PERIOD_S)
     async for _ in runtime.steps(steps, token):
@@ -387,12 +418,11 @@ async def _publish_readouts(
                 "the relay sets the capture stamp with the value it belongs to"
             )
             position, orientation = kinematics.forward_kinematics(measured)
-            if pose_publisher is not None:
-                await pose_publisher.publish(
-                    leader_pose_states.build_message(
-                        ROBOT_FRAME, timestamp, list(position), list(orientation)
-                    )
+            await pose_publisher.publish(
+                leader_pose_states.build_message(
+                    ROBOT_FRAME, timestamp, list(position), list(orientation)
                 )
+            )
             opening = coordinator.fresh_measured_gripper()
             if opening is not None:
                 grasp_point = limb_states.MessageGraspPointsItem(
@@ -437,6 +467,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     # the machine's clock, where transforms gives a publisher's starts.
     started_s = time.time()
     config = params_mod.parse(params)
+    _refuse_the_other_kind(node_runner, config.upstream_mode)
     clock = await peppygen.clock.init(node_runner)
 
     # The point-to-point solver is a second instance: move_arm solves run off
@@ -474,18 +505,19 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     period_s = 1.0 / config.control_rate_hz
     effort_unsupported = runtime.Latch()
 
-    def on_joint_setpoints(m):
-        coordinator.leader_joints.set(
+    def on_joint_setpoints(turn: Turn, m):
+        coordinator.leader_joints.take(
+            turn,
             parse_joint_setpoints(m.positions, m.velocities, m.efforts),
             wire_timestamp_s=m.timestamp,
         )
 
-    def on_gripper_setpoints(m):
+    def on_gripper_setpoints(turn: Turn, m):
         opening = parse_gripper_setpoint(m.opening, m.max_effort)
         # The opening still streams, and the follower's states already
         # advertise max_effort 0 (no effort control).
         note_ignored_max_effort(effort_unsupported, m.max_effort > 0.0, "leader")
-        coordinator.leader_gripper.set(opening, wire_timestamp_s=m.timestamp)
+        coordinator.leader_gripper.take(turn, opening, wire_timestamp_s=m.timestamp)
 
     tasks = [
         asyncio.create_task(_run_control(node_runner, clock, coordinator, layer, period_s, token)),
@@ -530,8 +562,6 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
         # another build ends the node.
         asyncio.create_task(description_check.check(node_runner)),
     ]
-    # Only the mode's slot kind is subscribed: a leader linked to the other
-    # kind streams into a slot nothing reads.
     if config.upstream_mode is UpstreamMode.JOINTS:
         tasks.append(
             asyncio.create_task(
@@ -629,10 +659,7 @@ async def setup(params: Parameters, node_runner: NodeRunner) -> list[asyncio.Tas
     tasks.append(asyncio.create_task(serve_once_listed(token, gate, serve_moving)))
     tasks.append(
         asyncio.create_task(
-            _publish_readouts(
-                node_runner, clock, coordinator, kinematics,
-                config.upstream_mode is UpstreamMode.POSE, started_s, token,
-            )
+            _publish_readouts(node_runner, clock, coordinator, kinematics, started_s, token)
         )
     )
     # The workspace answers measure reach in a worker process of their own,
