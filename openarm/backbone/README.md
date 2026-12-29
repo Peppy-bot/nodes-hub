@@ -330,9 +330,13 @@ gap from that of either:
   at most 0.1 s), so one late measurement of a free arm is no contact;
 - the last setpoint, for more than 5 control steps in a row, whatever the
   timestamp says;
-- the last setpoint, on any step once the plan of the move is over: at the
-  planned end of a `move_arm` or `move_arm_joints`, and for a joint path once
-  it has played to its end or its settle timeout has passed.
+- the last setpoint, on a step that the settle timeout of the move has passed
+  on: the move ends on that step, and an arm that stands on contact ends it on
+  contact.
+
+Each control step first reads every measurement that has reached the node
+(`node::with_the_reports_read_first`), so no measurement waits in the node
+while the command goes on, however busy the machine is.
 
 A late measurement lets the command go on past the gap by at most the hand
 speed times min(its age, 0.1 s), and never by more than 5 control steps past

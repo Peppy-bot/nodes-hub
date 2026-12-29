@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod fixtures;
+pub mod pace;
 pub mod params;
 
 use std::time::Duration;
@@ -16,6 +17,9 @@ use peppygen::mock::deps::{
     collision_ctrl, fleet, left_arm, left_gripper, other_transforms, perception_geometry,
     right_arm, right_gripper, robot_identity, robot_init,
 };
+use peppylib::testing::HarnessDevice;
+
+use pace::{Pace, Paced};
 
 /// The model of the tests' robot, as its initializer names it: v1 hardware.
 pub const MODEL: &str = "openarm_v1";
@@ -34,15 +38,24 @@ const SETUP_POLL: Duration = Duration::from_millis(50);
 pub struct Mocks {
     pub deps: Deps,
     pub fleet: ScriptedFleet,
+    pace: Pace,
 }
 
 /// The mocks of the node's dependencies on contracts: its followers, each of
-/// which takes it as its writer, and the nodes it reads and asks.
+/// which takes it as its writer and reports at the pace of its clock, and the
+/// nodes it reads and asks.
 pub struct Deps {
-    pub left_arm: left_arm::Mock,
-    pub right_arm: right_arm::Mock,
-    pub left_gripper: left_gripper::Mock,
-    pub right_gripper: right_gripper::Mock,
+    pub left_arm: Arm<left_arm::joint_states::Publisher, left_arm::joint_setpoints::Subscription>,
+    pub right_arm:
+        Arm<right_arm::joint_states::Publisher, right_arm::joint_setpoints::Subscription>,
+    pub left_gripper: Gripper<
+        left_gripper::gripper_states::Publisher,
+        left_gripper::gripper_setpoints::Subscription,
+    >,
+    pub right_gripper: Gripper<
+        right_gripper::gripper_states::Publisher,
+        right_gripper::gripper_setpoints::Subscription,
+    >,
     pub collision_ctrl: Option<collision_ctrl::Mock>,
     pub other_transforms: Vec<other_transforms::Mock>,
     pub robot_init: robot_init::Mock,
@@ -50,14 +63,36 @@ pub struct Deps {
     pub perception_geometry: Option<perception_geometry::Mock>,
 }
 
+/// The mock of one arm's follower.
+pub struct Arm<States, Setpoints> {
+    /// The arm as the device this node writes to.
+    pub device: HarnessDevice,
+    pub joint_states: Paced<States>,
+    pub joint_setpoints: Setpoints,
+}
+
+/// The mock of one gripper's follower.
+pub struct Gripper<States, Setpoints> {
+    /// The gripper as the device this node writes to.
+    pub device: HarnessDevice,
+    pub gripper_states: Paced<States>,
+    pub gripper_setpoints: Setpoints,
+}
+
 /// Boots the node over the harness as `config` binds it, with the fault that
 /// ends it once its setup has returned, on a fleet that lists its robot, not
-/// halted, from the node's first follow and answers each move check.
+/// halted, from the node's first follow and answers each move check. The
+/// followers the test plays keep the pace of the node's clock ([`pace`]).
 pub async fn start(config: Config) -> peppygen::Result<(Harness, Mocks, Fault)> {
     let (harness, mocks, fault, fleet_mock) = start_unserved(config).await?;
-    control_core::serve_fleet_changes!(fleet_mock.changes, &mocks.fleet);
-    control_core::serve_fleet_check_move!(fleet_mock.check_move, &mocks.fleet);
+    serve_fleet(fleet_mock, &mocks.fleet);
     Ok((harness, mocks, fault))
+}
+
+/// Answers the node on `fleet_mock` as `fleet` scripts it.
+pub fn serve_fleet(fleet_mock: fleet::Mock, fleet: &ScriptedFleet) {
+    control_core::serve_fleet_changes!(fleet_mock.changes, fleet);
+    control_core::serve_fleet_check_move!(fleet_mock.check_move, fleet);
 }
 
 /// [`start`] with the harness's fleet mock unserved, for the test to serve
@@ -66,6 +101,22 @@ pub async fn start(config: Config) -> peppygen::Result<(Harness, Mocks, Fault)> 
 pub async fn start_unserved(
     config: Config,
 ) -> peppygen::Result<(Harness, Mocks, Fault, fleet::Mock)> {
+    let clock = config.clock;
+    let parameters = config.parameters.as_ref();
+    let control_rate_hz = parameters
+        .expect("a test gives every parameter")
+        .control_rate_hz;
+    let (mut harness, mocks, fault, fleet_mock) = boot(config).await?;
+    mocks
+        .pace
+        .keep(&mut harness, clock, control_rate_hz)
+        .await?;
+    Ok((harness, mocks, fault, fleet_mock))
+}
+
+/// [`start_unserved`] with no pace kept: no follower reports, and a simulated
+/// clock stands still until the test ticks it.
+pub async fn boot(config: Config) -> peppygen::Result<(Harness, Mocks, Fault, fleet::Mock)> {
     let fault = Fault::default();
     let raised = fault.clone();
     let (harness, mocks) = Harness::start_with(config, move |params, runner| {
@@ -84,12 +135,26 @@ pub async fn start_unserved(
         perception_geometry,
         fleet,
     } = mocks.deps;
+    let pace = Pace::of(&harness);
+    macro_rules! follower {
+        ($mock:ident: $kind:ident { $states:ident, $setpoints:ident }) => {{
+            let mock = $mock.expect("the harness binds every follower");
+            $kind {
+                device: mock.device,
+                $states: Paced {
+                    publisher: mock.$states,
+                    pace: pace.clone(),
+                },
+                $setpoints: mock.$setpoints,
+            }
+        }};
+    }
     let mocks = Mocks {
         deps: Deps {
-            left_arm: left_arm.expect("a bound left arm"),
-            right_arm: right_arm.expect("a bound right arm"),
-            left_gripper: left_gripper.expect("a bound left gripper"),
-            right_gripper: right_gripper.expect("a bound right gripper"),
+            left_arm: follower!(left_arm: Arm { joint_states, joint_setpoints }),
+            right_arm: follower!(right_arm: Arm { joint_states, joint_setpoints }),
+            left_gripper: follower!(left_gripper: Gripper { gripper_states, gripper_setpoints }),
+            right_gripper: follower!(right_gripper: Gripper { gripper_states, gripper_setpoints }),
             collision_ctrl,
             other_transforms,
             robot_init,
@@ -97,6 +162,7 @@ pub async fn start_unserved(
             perception_geometry,
         },
         fleet: ScriptedFleet::open(ROBOT),
+        pace,
     };
     Ok((harness, mocks, fault, fleet))
 }
